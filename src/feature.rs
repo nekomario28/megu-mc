@@ -11570,6 +11570,15 @@ fn origin_carvers(g: &mut Gen, ox: i32, oz: i32) -> OriginCarvers {
     })
 }
 
+#[derive(Clone, Copy)]
+struct SpawnedCarver {
+    biome: &'static str,
+    name: &'static str,
+    k: u16,
+    def_idx: u16,
+    r: Lcg,
+}
+
 /// Resolved origin-carver lists shared read-only by every carve worker. Contiguous batches
 /// use a flat rectangle; distant batches keep only origins within reach of a claim.
 /// All values borrow from `creg()` and are `Send + Sync`.
@@ -11580,6 +11589,9 @@ struct OriginGrid {
     h: usize,
     cells: Vec<OriginCarvers>,
     sparse: Option<CoordMap<(i32, i32), OriginCarvers>>,
+    spawned: Vec<SpawnedCarver>,
+    spawned_ranges: Vec<(u32, u16)>,
+    spawned_sparse: Option<CoordMap<(i32, i32), (u32, u16)>>,
 }
 
 impl OriginGrid {
@@ -11593,6 +11605,9 @@ impl OriginGrid {
                 h: 0,
                 cells: Vec::new(),
                 sparse: None,
+                spawned: Vec::new(),
+                spawned_ranges: Vec::new(),
+                spawned_sparse: None,
             };
         }
         let min_tx = order.iter().map(|p| p.0).min().unwrap_or(0);
@@ -11615,6 +11630,13 @@ impl OriginGrid {
                 vec![None; w * h]
             },
             sparse: sparse.then(CoordMap::default),
+            spawned: Vec::new(),
+            spawned_ranges: if sparse {
+                Vec::new()
+            } else {
+                vec![(0, 0); w * h]
+            },
+            spawned_sparse: sparse.then(CoordMap::default),
         }
     }
     #[inline]
@@ -11638,6 +11660,76 @@ impl OriginGrid {
         }
         if let Some(i) = self.idx(ox, oz) {
             self.cells[i] = v;
+        }
+    }
+    #[inline]
+    fn spawned_at(&self, ox: i32, oz: i32) -> &[SpawnedCarver] {
+        let range = if let Some(sparse) = &self.spawned_sparse {
+            sparse.get(&(ox, oz)).copied().unwrap_or((0, 0))
+        } else {
+            self.idx(ox, oz)
+                .map_or((0, 0), |i| self.spawned_ranges[i])
+        };
+        if range.1 == 0 {
+            return &[];
+        }
+        let start = range.0 as usize;
+        let end = start + range.1 as usize;
+        &self.spawned[start..end]
+    }
+    fn build_spawned(&mut self, wseed: u64, only: Option<&str>) {
+        let reg = creg();
+        let push_origin = |spawned: &mut Vec<SpawnedCarver>, ox: i32, oz: i32, origin: OriginCarvers| -> (u32, u16) {
+            let Some((biome, list)) = origin else {
+                return (0, 0);
+            };
+            let start = spawned.len() as u32;
+            let mut count = 0u16;
+            for (k, rc) in list.iter().enumerate() {
+                if only.is_some_and(|only| only != rc.name) {
+                    continue;
+                }
+                if rc.def_idx == usize::MAX {
+                    continue;
+                }
+                let c = reg.defs[rc.def_idx];
+                let mut r = Lcg::new(0);
+                set_large_feature_seed(&mut r, wseed.wrapping_add(k as u64), ox, oz);
+                if r.next_f32() > c.probability {
+                    continue;
+                }
+                spawned.push(SpawnedCarver {
+                    biome,
+                    name: rc.name.as_str(),
+                    k: k as u16,
+                    def_idx: rc.def_idx as u16,
+                    r,
+                });
+                count += 1;
+            }
+            (start, count)
+        };
+        if let Some(sparse) = &self.sparse {
+            let mut spawned_sparse = CoordMap::default();
+            spawned_sparse.reserve(sparse.len());
+            for (&(ox, oz), &origin) in sparse.iter() {
+                let range = push_origin(&mut self.spawned, ox, oz, origin);
+                if range.1 > 0 {
+                    spawned_sparse.insert((ox, oz), range);
+                }
+            }
+            self.spawned_sparse = Some(spawned_sparse);
+        } else {
+            for ix in 0..self.w {
+                let ox = self.ox0 + ix as i32;
+                let base = ix * self.h;
+                for iz in 0..self.h {
+                    let oz = self.oz0 + iz as i32;
+                    let origin = self.cells[base + iz];
+                    self.spawned_ranges[base + iz] =
+                        push_origin(&mut self.spawned, ox, oz, origin);
+                }
+            }
         }
     }
 }
@@ -11737,6 +11829,7 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
             }
         }
     });
+    grid.build_spawned(g.wseed(), env_str!("CARVE_ONLY"));
     grid
 }
 
@@ -11838,6 +11931,7 @@ struct CarveRun<'a, 's> {
     /// (`None`: the generator being carved). A worker's scratch generator has no prefetch of
     /// its own, so its owner supplies the answers (see [`prefetched_cell`]).
     pref: Option<&'a Gen>,
+    pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>>,
     /// Probe mode: pretend every cell is stone and every aquifer sample is cave
     /// air, and print the writes. That is the world `CarverProbe.java` gives
     /// vanilla, so the two cell sets can be compared without a worldgen behind
@@ -11883,6 +11977,13 @@ impl<'a, 's> CarveRun<'a, 's> {
         scratch.reset_for(height as usize);
         let br = breg();
         let (grass_block, mycelium_block) = br.map_or((-1, -1), surface_tops);
+        let sec_count = ((height + 15) / 16).max(0) as usize;
+        let src = pref.unwrap_or(g);
+        let mut pref_secs = Vec::with_capacity(sec_count);
+        for si in 0..sec_count {
+            let sy = min_y + (si as i32) * 16;
+            pref_secs.push(src.prefetched_section(tx, sy, tz));
+        }
         Self {
             tx,
             tz,
@@ -11894,6 +11995,7 @@ impl<'a, 's> CarveRun<'a, 's> {
             lava: min_y - 1,
             scratch,
             pref,
+            pref_secs,
             probe: false,
             probe_air: br.map_or(12959, |b| b.state_of("minecraft:cave_air", None)),
             probe_lava: br.map_or(96, |b| b.state_of("minecraft:lava", None)),
@@ -11990,10 +12092,14 @@ impl<'a, 's> CarveRun<'a, 's> {
         //   write *would* be the one the mark gate sees; the prefetch fast path simply
         //   cannot answer there, because it has no flag of its own to write.
         if y > self.lava && (x >> 4) == self.tx && (z >> 4) == self.tz {
-            if let Some(st) = prefetched_cell(g, self.pref, x, y, z) {
-                #[cfg(test)]
-                CARVE_PREFETCH_READS.with(|c| c.set(c.get() + 1));
-                return st;
+            if y >= self.min_y && y < self.min_y + self.height {
+                let si = ((y - self.min_y) >> 4) as usize;
+                if let Some(Some(rows)) = self.pref_secs.get(si) {
+                    let st = rows[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
+                    #[cfg(test)]
+                    CARVE_PREFETCH_READS.with(|c| c.set(c.get() + 1));
+                    return st;
+                }
             }
         }
         // Keep the flag across the fallback too: a `terrain_cell` call here stands in for
@@ -12042,10 +12148,10 @@ fn apply_carvers_body(g: &mut Gen, tx: i32, tz: i32, grid: Option<&OriginGrid>) 
     if reg.defs.is_empty() || reg.biome.is_empty() || breg().is_none() {
         return;
     }
-    let Some(cc) = g.cols(tx, tz) else { return };
     if !g.begin_carve(tx, tz) {
         return;
     }
+    let Some(cc) = g.cols(tx, tz) else { return };
     let out = CARVE_SCRATCH.with(|s| {
         let mut scratch = s.borrow_mut();
         compute_carve_chunk(g, None, grid, &cc, tx, tz, &mut scratch)
@@ -12355,10 +12461,10 @@ pub(crate) fn precarve_order(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
         }
     }
     // Carve writes live in the same `feat_c` buckets as feature writes, bounded by
-    // `FEATURE_BUCKET_BOUND` (384). A recorded plan can cover far more than 42 source chunks;
-    // keep each batch under 9*32 = 288 buckets so no carve output is evicted before the
-    // feature pass that reads it.
-    const PER_CALL: usize = 32;
+    // `FEATURE_BUCKET_BOUND` (4096). Keep each batch under 9*450 = 4050 buckets so no
+    // carve output is evicted before the feature pass that reads it, while avoiding
+    // unnecessary `carve_batch` / `OriginGrid` barriers.
+    const PER_CALL: usize = 450;
     for part in order.chunks(PER_CALL) {
         carve_batch(g, part, jobs);
     }
@@ -12602,8 +12708,8 @@ fn populate_worker(
     let (leaves, fluids) = gen.take_generated_ticks();
     // A3-a: snapshot the worker's resident terrain answers (its built columns and the
     // biome unions it computed) so the owner can install them after the wave.
-    let cols = gen.col_c_snapshot();
-    let chunk_biomes = gen.chunk_biomes_snapshot();
+    let cols = gen.col_c_drain();
+    let chunk_biomes = gen.chunk_biomes_drain();
     PopulateWorkerResult {
         wr,
         shape_marks,
@@ -12655,7 +12761,7 @@ fn commit_populate(g: &mut Gen, sx: i32, sz: i32, res: PopulateWorkerResult) -> 
     let mut ctx = FC::new_commit(g, wr, shape_marks, payloads);
     promote_full_chunks(&mut ctx, sx, sz);
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
-    for ((x, y, z), st) in std::mem::take(&mut ctx.wr) {
+    for (&(x, y, z), &st) in ctx.wr.iter() {
         ctx.g.feat_write(x, y, z, st);
     }
     ctx.g.stage_payloads((sx, sz), &mut staged_payloads);
@@ -12818,16 +12924,25 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             });
         }
         // The owner event loop: feed the ready queue, land results, and commit
-        // in the fixed (level, index) order as soon as each result is in.
+        // in the fixed (level, index) order, draining all already-arrived
+        // completions so each contiguous prefix commits under one `shared.write()`.
         let mut next_commit = 0usize;
         loop {
             if next_commit >= n {
                 break;
             }
-            while let Some(&i) = ready.front() {
-                ready.pop_front();
-                queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(i);
-                queue_cv.notify_one();
+            if !ready.is_empty() {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                let pushed = ready.len();
+                while let Some(i) = ready.pop_front() {
+                    q.push_back(i);
+                }
+                drop(q);
+                if pushed == 1 {
+                    queue_cv.notify_one();
+                } else {
+                    queue_cv.notify_all();
+                }
             }
             let Ok((i, res)) = rrx.recv() else { break };
             arrived[i] = true;
@@ -12919,9 +13034,8 @@ fn commit_carve(g: &mut Gen, out: CarveOutput) {
         g.store_shape_mark_from(x, y, z, crate::worldgen::MarkSrc::Carver);
     }
     let mut out_writes = out_writes;
-    for (x, y, z, st) in out_writes.drain(..) {
-        g.feat_write(x, y, z, st);
-    }
+    g.feat_write_carve_batch(tx, tz, &out_writes);
+    out_writes.clear();
     // The emptied buffer goes back to the owner's scratch so the next committed
     // carve writes into the same allocation.
     CARVE_SCRATCH.with(|s| {
@@ -12973,54 +13087,86 @@ fn compute_carve_chunk(
     let mut run = CarveRun::empty(g, pref, tx, tz, scratch);
     run.probe = probe_here;
     let mut starts = 0u32;
-    for ox in tx - 8..=tx + 8 {
-        for oz in tz - 8..=tz + 8 {
-            // the carver list comes from the biome at the neighbour chunk's
-            // minimum corner at y=0, not from its centre. With a shared grid this is one
-            // bounds-checked slice read per origin, with no lock and no duplicate sampling.
-            let origin = match grid {
-                Some(grid) => grid.get(ox, oz),
-                None => origin_carvers(g, ox, oz),
-            };
-            let Some((biome, list)) = origin else {
-                continue;
-            };
-            for (k, rc) in list.iter().enumerate() {
-                let name = &rc.name;
-                if only.is_some_and(|only| only != name) {
-                    continue;
-                }
-                // An unconfigured name was skipped at this same `k` before any RNG draw; keep
-                // the sentinel so the carver's seed offset is unchanged.
-                if rc.def_idx == usize::MAX {
-                    continue;
-                }
-                let c = reg.defs[rc.def_idx];
-                let mut r = Lcg::new(0);
-                set_large_feature_seed(&mut r, wseed.wrapping_add(k as u64), ox, oz);
-                if r.next_f32() > c.probability {
-                    continue;
-                }
-                starts += 1;
-                // The `format!` here only runs when CARVE_RNG is actually set.
-                if let Some(spec) = carve_rng {
-                    if spec == format!("{ox},{oz}") || spec == "all" {
-                        crate::generation_math::RNG_TRACE
-                            .store(400, std::sync::atomic::Ordering::Relaxed);
+    if let Some(grid) = grid {
+        for ox in tx - 8..=tx + 8 {
+            for oz in tz - 8..=tz + 8 {
+                for &sc in grid.spawned_at(ox, oz) {
+                    starts += 1;
+                    let c = reg.defs[sc.def_idx as usize];
+                    let mut r = sc.r;
+                    let k = sc.k as usize;
+                    let name = sc.name;
+                    let biome = sc.biome;
+                    if let Some(spec) = carve_rng {
+                        if spec == format!("{ox},{oz}") || spec == "all" {
+                            crate::generation_math::RNG_TRACE
+                                .store(400, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    if trace {
+                        eprintln!("START target={tx},{tz} origin={ox},{oz} k={k} {name} ({biome})");
+                    }
+                    run.mark = None;
+                    match c.kind {
+                        CKind::Cave | CKind::NetherCave => run.cave(g, cc, c, &mut r, ox, oz),
+                        CKind::Canyon => run.canyon(g, cc, c, &mut r, ox, oz),
+                    }
+                    if let Some(spec) = carve_src {
+                        if spec == "all" || here_str.is_some_and(|h| spec == h) {
+                            if let Some((x, y, z)) = run.mark {
+                                eprintln!("SRC ox={ox} oz={oz} k={k} first={x},{y},{z}");
+                            }
+                        }
                     }
                 }
-                if trace {
-                    eprintln!("START target={tx},{tz} origin={ox},{oz} k={k} {name} ({biome})");
-                }
-                run.mark = None;
-                match c.kind {
-                    CKind::Cave | CKind::NetherCave => run.cave(g, cc, c, &mut r, ox, oz),
-                    CKind::Canyon => run.canyon(g, cc, c, &mut r, ox, oz),
-                }
-                if let Some(spec) = carve_src {
-                    if spec == "all" || here_str.is_some_and(|h| spec == h) {
-                        if let Some((x, y, z)) = run.mark {
-                            eprintln!("SRC ox={ox} oz={oz} k={k} first={x},{y},{z}");
+            }
+        }
+    } else {
+        for ox in tx - 8..=tx + 8 {
+            for oz in tz - 8..=tz + 8 {
+                // the carver list comes from the biome at the neighbour chunk's
+                // minimum corner at y=0, not from its centre. With a shared grid this is one
+                // bounds-checked slice read per origin, with no lock and no duplicate sampling.
+                let Some((biome, list)) = origin_carvers(g, ox, oz) else {
+                    continue;
+                };
+                for (k, rc) in list.iter().enumerate() {
+                    let name = &rc.name;
+                    if only.is_some_and(|only| only != name) {
+                        continue;
+                    }
+                    // An unconfigured name was skipped at this same `k` before any RNG draw; keep
+                    // the sentinel so the carver's seed offset is unchanged.
+                    if rc.def_idx == usize::MAX {
+                        continue;
+                    }
+                    let c = reg.defs[rc.def_idx];
+                    let mut r = Lcg::new(0);
+                    set_large_feature_seed(&mut r, wseed.wrapping_add(k as u64), ox, oz);
+                    if r.next_f32() > c.probability {
+                        continue;
+                    }
+                    starts += 1;
+                    // The `format!` here only runs when CARVE_RNG is actually set.
+                    if let Some(spec) = carve_rng {
+                        if spec == format!("{ox},{oz}") || spec == "all" {
+                            crate::generation_math::RNG_TRACE
+                                .store(400, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    if trace {
+                        eprintln!("START target={tx},{tz} origin={ox},{oz} k={k} {name} ({biome})");
+                    }
+                    run.mark = None;
+                    match c.kind {
+                        CKind::Cave | CKind::NetherCave => run.cave(g, cc, c, &mut r, ox, oz),
+                        CKind::Canyon => run.canyon(g, cc, c, &mut r, ox, oz),
+                    }
+                    if let Some(spec) = carve_src {
+                        if spec == "all" || here_str.is_some_and(|h| spec == h) {
+                            if let Some((x, y, z)) = run.mark {
+                                eprintln!("SRC ox={ox} oz={oz} k={k} first={x},{y},{z}");
+                            }
                         }
                     }
                 }
@@ -14090,6 +14236,7 @@ fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
             if !ctx.g.mark_chunk_promoted(cx, cz) {
                 continue;
             }
+            ctx.set_pref_anchor(cx, cz);
             if ctx.g.has_skylight() {
                 // `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`): `LIGHT` on `(cx, cz)` requires
                 // `INITIALIZE_LIGHT` (`ChunkSkyLightSources.fillFrom`, `eoo.a(duy)`) on its

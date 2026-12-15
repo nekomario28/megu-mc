@@ -4406,12 +4406,13 @@ impl Drop for FlightToken {
 /// build **without the lock** (a column build resolves structures, which would otherwise
 /// serialise the whole round); every other asker waits on that flight's condvar, also
 /// without the cache's lock held.
+const FLIGHT_SHARDS: usize = 64;
+
 pub(crate) struct FlightCache<K, V> {
-    /// FIFO retention over published keys, or `None` for a cache that lives as long as its
-    /// round. Same eviction discipline as `Gen`'s own caches so the two cannot disagree about
-    /// what "resident" means.
+    /// Per-shard FIFO retention over published keys, or `None` for a cache that lives as
+    /// long as its round.
     bound: Option<usize>,
-    inner: Mutex<FlightCacheInner<K, V>>,
+    shards: [Mutex<FlightCacheInner<K, V>>; FLIGHT_SHARDS],
     /// Test probe: leaders that actually built a value, and askers that took one without
     /// building. A single-flight claim is exactly the difference between the two, and it is
     /// read by `m3_p1b_single_flight_deduplicates_chunk_starts_and_cols`.
@@ -4430,17 +4431,49 @@ struct FlightCacheInner<K, V> {
 
 impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightCache<K, V> {
     pub(crate) fn new(bound: Option<usize>) -> Self {
+        let per_shard_bound = bound.map(|b| b.div_ceil(FLIGHT_SHARDS).max(4));
         FlightCache {
-            bound,
-            inner: Mutex::new(FlightCacheInner {
-                map: HashMap::default(),
-                ord: std::collections::VecDeque::new(),
+            bound: per_shard_bound,
+            shards: std::array::from_fn(|_| {
+                Mutex::new(FlightCacheInner {
+                    map: HashMap::default(),
+                    ord: std::collections::VecDeque::new(),
+                })
             }),
             #[cfg(test)]
             built: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             shared: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn shard_index(&self, key: &K) -> usize {
+        struct MixHasher(u64);
+        impl std::hash::Hasher for MixHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = self.0.rotate_left(5) ^ u64::from(b);
+                    self.0 = self.0.wrapping_mul(0x517cc1b727220a95);
+                }
+            }
+            #[inline]
+            fn write_i32(&mut self, i: i32) {
+                self.0 = (self.0.rotate_left(5) ^ (i as u32 as u64)).wrapping_mul(0x517cc1b727220a95);
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+            }
+        }
+        let mut h = MixHasher(0);
+        key.hash(&mut h);
+        (std::hash::Hasher::finish(&h) as usize) & (FLIGHT_SHARDS - 1)
     }
 
     /// Test probe: `(values this cache built, values it served from a flight or a slot)`.
@@ -4454,7 +4487,8 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightCache<K, V> {
 
     /// The value for `key`, if it is resident or already published. Never builds, never waits.
     pub(crate) fn peek(&self, key: &K) -> Option<V> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = self.shard_index(key);
+        let inner = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
         match inner.map.get(key) {
             Some(RoundSlot::Ready(v)) => Some(v.clone()),
             Some(RoundSlot::InFlight(f)) => f.value(),
@@ -4472,7 +4506,8 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightCache<K, V> {
         if flight_stack_contains(token) {
             return build();
         }
-        match self.claim(&key) {
+        let shard_idx = self.shard_index(&key);
+        match self.claim(shard_idx, &key) {
             Claim::Ready(v) => {
                 #[cfg(test)]
                 self.shared
@@ -4502,6 +4537,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightCache<K, V> {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut leader = FlightLeader {
                     cache: self,
+                    shard_idx,
                     key,
                     flight,
                     _token: FlightToken::push(token),
@@ -4514,8 +4550,10 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightCache<K, V> {
         }
     }
 
-    fn claim(&self, key: &K) -> Claim<V> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    fn claim(&self, shard_idx: usize, key: &K) -> Claim<V> {
+        let mut inner = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match inner.map.get(key) {
             Some(RoundSlot::Ready(v)) => Claim::Ready(v.clone()),
             Some(RoundSlot::InFlight(f)) => Claim::Wait(f.clone()),
@@ -4544,6 +4582,7 @@ enum Claim<V> {
 /// and removes the slot, so waiters compute inline and later askers become leaders.
 struct FlightLeader<'a, K: std::hash::Hash + Eq + Clone, V: Clone> {
     cache: &'a FlightCache<K, V>,
+    shard_idx: usize,
     key: K,
     flight: std::sync::Arc<RoundFlight<V>>,
     // Retain the re-entry token until after the leader's Drop cleanup finishes.
@@ -4556,7 +4595,9 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightLeader<'_, K, V> {
         // Publish first: a waiter that grabbed the flight before the promotion below must
         // find the value, not a pending flight nothing will ever fill.
         self.flight.publish(value.clone());
-        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.cache.shards[self.shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(RoundSlot::InFlight(f)) = inner.map.get(&self.key) {
             if std::sync::Arc::ptr_eq(f, &self.flight) {
                 inner.map.insert(self.key.clone(), RoundSlot::Ready(value));
@@ -4582,7 +4623,9 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Drop for FlightLeader<'_, K, V> 
             return;
         }
         self.flight.abandon();
-        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.cache.shards[self.shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ours = matches!(
             inner.map.get(&self.key),
             Some(RoundSlot::InFlight(f)) if std::sync::Arc::ptr_eq(f, &self.flight)
@@ -13311,6 +13354,16 @@ pub(crate) use bg_scope;
 mod bg_pool_tests {
     use super::*;
 
+    impl<K, V> FlightCache<K, V> {
+        pub(crate) fn clear(&self) {
+            for shard in &self.shards {
+                let mut inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+                inner.map.clear();
+                inner.ord.clear();
+            }
+        }
+    }
+
     /// `bg_scope!` must dispatch its batch to the resident `MeguTaskPool` in
     /// every build — default included, not only `mod-suite`. The executed-job
     /// counter proves the pool ran the work rather than a silent serial
@@ -14395,6 +14448,15 @@ impl Gen {
     /// `full - nofeat` (the feature stage) went 3.97 s serial -> 19.7 s at 5 terrain
     /// workers. The landed row is that same cell's base state, so answering from it keeps
     /// the feature stage's cost where it was.
+    pub(crate) fn prefetched_section(
+        &self,
+        cx: i32,
+        sy: i32,
+        cz: i32,
+    ) -> Option<std::sync::Arc<[u32; 4096]>> {
+        self.terr_c.get(&(cx, sy, cz)).map(std::sync::Arc::clone)
+    }
+
     pub(crate) fn prefetched_cell(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         // An empty store answers `None` without the tuple-hash probe; the miss
         // count still has to move or the report under-counts exactly the stage
@@ -15943,6 +16005,7 @@ impl Gen {
         }
     }
 
+    #[inline]
     fn vein_override(&mut self, cc: &ChunkCols, x: i32, y: i32, z: i32, st: u32) -> u32 {
         let v = match self.vein {
             Some(v) => v,
@@ -16263,18 +16326,10 @@ impl Gen {
             inc_if(m3_read, M3_FALLBACK_AQUIFER);
             return (st, terrain_mark(reg, fill_mark, st));
         }
-        match aq {
-            Some(st) => {
-                inc_if(m3_read, M3_FALLBACK_AQUIFER);
-                (st, terrain_mark(reg, fill_mark, st))
-            }
-            None => {
-                let st = self.deep_state_cached(x, y, z, cc);
-                let st = self.vein_override(cc, x, y, z, st);
-                inc_if(m3_read, M3_FALLBACK_DEEP);
-                (st, 0)
-            }
-        }
+        let st = self.deep_state_cached(x, y, z, cc);
+        let st = self.vein_override(cc, x, y, z, st);
+        inc_if(m3_read, M3_FALLBACK_DEEP);
+        (st, 0)
     }
     /// `DimensionType.hasSkyLight()` for this preset. Only the Overworld has a sky
     /// light layer.
@@ -16750,19 +16805,14 @@ impl Gen {
         self.col_c.get(&(cx, cz)).cloned()
     }
 
-    /// This generator's resident columns as a snapshot: `(chunk, Arc)` pairs, for the
-    /// owner to install after a wave (`Gen::install_cols`). `Arc` clones only.
-    pub(crate) fn col_c_snapshot(&self) -> Vec<((i32, i32), std::sync::Arc<ChunkCols>)> {
-        self.col_c.iter().map(|(k, v)| (*k, v.clone())).collect()
+    pub(crate) fn col_c_drain(&mut self) -> Vec<((i32, i32), std::sync::Arc<ChunkCols>)> {
+        self.col_ord.clear();
+        self.col_c.drain().collect()
     }
 
-    /// This generator's resident biome unions as a snapshot: `(chunk, Arc)` pairs, for
-    /// the owner to merge after a wave (`Gen::merge_chunk_biomes`). `Arc` clones only.
-    pub(crate) fn chunk_biomes_snapshot(&self) -> ChunkBiomeEntries {
-        self.chunk_biomes
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect()
+    pub(crate) fn chunk_biomes_drain(&mut self) -> ChunkBiomeEntries {
+        self.chunk_biomes_ord.clear();
+        self.chunk_biomes.drain().collect()
     }
 
     /// Clear per-batch column and biome union caches on a persistent worker scratch
@@ -17353,6 +17403,40 @@ impl Gen {
             self.feat_ord.push_back(key);
         }
         self.feat_c.entry(key).or_default().insert(k, st);
+    }
+
+    pub(crate) fn feat_write_carve_batch(&mut self, tx: i32, tz: i32, writes: &[(i32, i32, i32, u32)]) {
+        if writes.is_empty() {
+            return;
+        }
+        let min_y = self.world_min_y;
+        let top = min_y + self.world_height;
+        let gen_min_y = self.min_y;
+        let key = (tx, tz);
+        let mut fallback_from = writes.len();
+        {
+            if !self.feat_c.contains_key(&key) {
+                self.feat_ord.push_back(key);
+            }
+            let bucket = self.feat_c.entry(key).or_default();
+            bucket.reserve(writes.len());
+            for (idx, &(x, y, z, st)) in writes.iter().enumerate() {
+                if y < min_y || y >= top {
+                    continue;
+                }
+                if (x >> 4) == tx && (z >> 4) == tz {
+                    let k =
+                        ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
+                    bucket.insert(k, st);
+                } else {
+                    fallback_from = idx;
+                    break;
+                }
+            }
+        }
+        for &(x, y, z, st) in &writes[fallback_from..] {
+            self.feat_write(x, y, z, st);
+        }
     }
     pub(crate) fn stage_payloads(
         &mut self,

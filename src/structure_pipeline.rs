@@ -856,17 +856,6 @@ thread_local! {
     /// Building it costs a few LCG draws and **no** biome lookups.
     static RING_CANDIDATES: std::cell::RefCell<RingCandidateMap> =
         std::cell::RefCell::new(HashMap::new());
-    /// Lazily relocated chunk for one ring index, keyed by `(seed, preset_tag, set, index)`.
-    static RING_I_CACHE: std::cell::RefCell<RingIndexCache> = std::cell::RefCell::new(RingIndexCache {
-        map: HashMap::new(),
-        ord: std::collections::VecDeque::new(),
-    });
-}
-
-/// TLS retention for [`RING_I_CACHE`], bounded FIFO like the other caches.
-struct RingIndexCache {
-    map: HashMap<(u64, u8, usize, i32), (i32, i32)>,
-    ord: std::collections::VecDeque<(u64, u8, usize, i32)>,
 }
 
 /// The ring placement parameters, or `None` outside an Overworld concentric-ring set.
@@ -954,28 +943,16 @@ fn ring_chunk_i_uncached(d: &Defs, g: &mut Gen, set: usize, i: i32) -> (i32, i32
     .unwrap_or(candidate)
 }
 
-/// One resolved ring index, single-flight inside a round and TLS-cached otherwise.
+/// One resolved ring index, single-flight inside a round and shared bounded-flight otherwise.
 fn ring_chunk_i(d: &Defs, g: &mut Gen, set: usize, i: i32) -> (i32, i32) {
     let key = (g.wseed(), preset_tag(g.preset), set, i);
     if let Some(cache) = g.starts_round.and_then(round_cache) {
         let token = crate::worldgen::flight_token(RING_I_FLIGHT_DOMAIN, &key);
         return cache.ring_i.get_or_build(key, token, || ring_chunk_i_uncached(d, g, set, i));
     }
-    if let Some(v) = RING_I_CACHE.with(|c| c.borrow().map.get(&key).copied()) {
-        return v;
-    }
-    let v = ring_chunk_i_uncached(d, g, set, i);
-    RING_I_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.map.insert(key, v);
-        c.ord.push_back(key);
-        if c.ord.len() > 4096 {
-            if let Some(old) = c.ord.pop_front() {
-                c.map.remove(&old);
-            }
-        }
-    });
-    v
+    let fkey = (std::sync::Arc::as_ptr(&g.data) as usize, key.0, key.1, key.2, key.3);
+    let token = crate::worldgen::flight_token(RING_I_FLIGHT_DOMAIN, &fkey);
+    fallback_ring_i().get_or_build(fkey, token, || ring_chunk_i_uncached(d, g, set, i))
 }
 
 /// `ConcentricRingsStructurePlacement`'s candidate-to-relocation bound, in chunks: the
@@ -1941,34 +1918,6 @@ fn non_adapting_starts_uncached(d: &Defs, g: &mut Gen, cx: i32, cz: i32) -> Vec<
     starts_for_sets(d, g, &d.non_adapting_sets, cx, cz)
 }
 
-thread_local! {
-    /// Starts per (seed, dimension, chunk), shared by the decoration pass so the
-    /// admission scan runs once. Pure in its key.
-    static STARTS: std::cell::RefCell<StartsCache> =
-        std::cell::RefCell::new(StartsCache { seed: 0, preset: 0, map: std::collections::HashMap::new(), ord: std::collections::VecDeque::new() });
-    /// Adapting-only starts per (seed, dimension, chunk), used by beard resolution.
-    /// Kept separate so a beard read never generates non-adapting structures.
-    static ADAPTING_STARTS: std::cell::RefCell<AdaptingStartsCache> =
-        std::cell::RefCell::new(AdaptingStartsCache { seed: 0, preset: 0, map: std::collections::HashMap::new(), ord: std::collections::VecDeque::new() });
-}
-
-type StartsByChunk = HashMap<(i32, i32), std::sync::Arc<Vec<Start>>>;
-type AdaptingStartsByChunk = HashMap<(i32, i32), std::sync::Arc<Vec<(usize, Start)>>>;
-
-struct StartsCache {
-    seed: u64,
-    preset: u8,
-    map: StartsByChunk,
-    ord: std::collections::VecDeque<(i32, i32)>,
-}
-
-struct AdaptingStartsCache {
-    seed: u64,
-    preset: u8,
-    map: AdaptingStartsByChunk,
-    ord: std::collections::VecDeque<(i32, i32)>,
-}
-
 type StartsFlight =
     crate::worldgen::FlightCache<(u64, u8, i32, i32), std::sync::Arc<Vec<Start>>>;
 type AdaptingStartsFlight =
@@ -2066,14 +2015,56 @@ pub(crate) fn round_adapting_flight_counts(round: u64) -> Option<(u64, u64)> {
     round_cache(round).map(|c| c.adapting_starts.flight_counts())
 }
 
+type FallbackRingIFlight =
+    crate::worldgen::FlightCache<(usize, u64, u8, usize, i32), (i32, i32)>;
+type FallbackAdaptingStartsFlight = crate::worldgen::FlightCache<
+    (usize, u64, u8, i32, i32),
+    std::sync::Arc<Vec<(usize, Start)>>,
+>;
+type FallbackStartsFlight =
+    crate::worldgen::FlightCache<(usize, u64, u8, i32, i32), std::sync::Arc<Vec<Start>>>;
+
+fn fallback_ring_i() -> &'static FallbackRingIFlight {
+    static CACHE: std::sync::OnceLock<FallbackRingIFlight> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| crate::worldgen::FlightCache::new(Some(4096)))
+}
+
+fn fallback_adapting_starts() -> &'static FallbackAdaptingStartsFlight {
+    static CACHE: std::sync::OnceLock<FallbackAdaptingStartsFlight> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| crate::worldgen::FlightCache::new(Some(4096)))
+}
+
+fn fallback_starts() -> &'static FallbackStartsFlight {
+    static CACHE: std::sync::OnceLock<FallbackStartsFlight> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| crate::worldgen::FlightCache::new(Some(4096)))
+}
+
+thread_local! {
+    static TLS_ROUND_CACHE: std::cell::RefCell<Option<(u64, std::sync::Arc<RoundCache>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The round's cache, cloned out of the map so a caller never holds the map's mutex while it
-/// waits for (or builds) a value.
+/// waits for (or builds) a value. Memoized per-thread by round id to avoid mutex contention.
 fn round_cache(round: u64) -> Option<std::sync::Arc<RoundCache>> {
-    starts_rounds()
+    if let Some(hit) = TLS_ROUND_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        match &*borrow {
+            Some((id, arc)) if *id == round => Some(arc.clone()),
+            _ => None,
+        }
+    }) {
+        return Some(hit);
+    }
+    let arc = starts_rounds()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&round)
-        .cloned()
+        .cloned()?;
+    TLS_ROUND_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((round, arc.clone()));
+    });
+    Some(arc)
 }
 
 /// Open a round-scoped start cache and return its id (`Gen::starts_round` selects it).
@@ -2093,6 +2084,12 @@ pub(crate) fn starts_round_begin() -> u64 {
 
 /// Drop a round-scoped start cache; called after the round's workers have joined.
 pub(crate) fn starts_round_end(id: u64) {
+    TLS_ROUND_CACHE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if matches!(&*borrow, Some((r, _)) if *r == id) {
+            *borrow = None;
+        }
+    });
     starts_rounds()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2128,39 +2125,9 @@ fn adapting_starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<(
             build(g)
         });
     }
-    if let Some(v) = ADAPTING_STARTS.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        if cache.seed != seed || cache.preset != preset {
-            cache.seed = seed;
-            cache.preset = preset;
-            cache.map.clear();
-            cache.ord.clear();
-        }
-        cache.map.get(&(cx, cz)).cloned()
-    }) {
-        return v;
-    }
-    let starts = build(g);
-    ADAPTING_STARTS.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        if cache.seed != seed || cache.preset != preset {
-            cache.seed = seed;
-            cache.preset = preset;
-            cache.map.clear();
-            cache.ord.clear();
-        }
-        if let Some(existing) = cache.map.get(&(cx, cz)) {
-            return existing.clone();
-        }
-        cache.ord.push_back((cx, cz));
-        if cache.ord.len() > 1024 {
-            if let Some(old) = cache.ord.pop_front() {
-                cache.map.remove(&old);
-            }
-        }
-        cache.map.insert((cx, cz), starts.clone());
-        starts
-    })
+    let fkey = (std::sync::Arc::as_ptr(&g.data) as usize, seed, preset, cx, cz);
+    let token = crate::worldgen::flight_token(ADAPTING_STARTS_FLIGHT_DOMAIN, &fkey);
+    fallback_adapting_starts().get_or_build(fkey, token, || build(g))
 }
 
 /// The full start list: reuse the already-cached adapting half and evaluate only the
@@ -2200,39 +2167,9 @@ fn starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<Start>> {
             std::sync::Arc::new(starts_uncached_reusing(g, cx, cz))
         });
     }
-    if let Some(v) = STARTS.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        if cache.seed != seed || cache.preset != preset {
-            cache.seed = seed;
-            cache.preset = preset;
-            cache.map.clear();
-            cache.ord.clear();
-        }
-        cache.map.get(&(cx, cz)).cloned()
-    }) {
-        return v;
-    }
-    let starts = std::sync::Arc::new(starts_uncached_reusing(g, cx, cz));
-    STARTS.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        if cache.seed != seed || cache.preset != preset {
-            cache.seed = seed;
-            cache.preset = preset;
-            cache.map.clear();
-            cache.ord.clear();
-        }
-        if let Some(existing) = cache.map.get(&(cx, cz)) {
-            return existing.clone();
-        }
-        cache.ord.push_back((cx, cz));
-        if cache.ord.len() > 1024 {
-            if let Some(old) = cache.ord.pop_front() {
-                cache.map.remove(&old);
-            }
-        }
-        cache.map.insert((cx, cz), starts.clone());
-        starts
-    })
+    let fkey = (std::sync::Arc::as_ptr(&g.data) as usize, seed, preset, cx, cz);
+    let token = crate::worldgen::flight_token(STARTS_FLIGHT_DOMAIN, &fkey);
+    fallback_starts().get_or_build(fkey, token, || std::sync::Arc::new(starts_uncached_reusing(g, cx, cz)))
 }
 
 /// `(seed, preset, structure idx, start chunk)` — the vanilla slot a start's mutated piece
@@ -2401,36 +2338,23 @@ impl ScatteredStore {
 /// starts cold; this exists for a caller that reuses a seed with different structure data.
 #[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn reset_cache() {
-    STARTS.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        cache.seed = 0;
-        cache.preset = 0;
-        cache.map.clear();
-        cache.ord.clear();
-    });
-    ADAPTING_STARTS.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        cache.seed = 0;
-        cache.preset = 0;
-        cache.map.clear();
-        cache.ord.clear();
-    });
+    fallback_starts().clear();
+    fallback_adapting_starts().clear();
+    fallback_ring_i().clear();
     RING_CACHE.with(|c| c.borrow_mut().clear());
     RING_CANDIDATES.with(|c| c.borrow_mut().clear());
     *shared_scattered()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = ScatteredCache::default();
-    RING_I_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.map.clear();
-        c.ord.clear();
-    });
     SPAWN_OVERRIDES.with(|slot| {
         let mut cache = slot.borrow_mut();
         cache.seed = 0;
         cache.preset = 0;
         cache.map.clear();
         cache.ord.clear();
+    });
+    TLS_ROUND_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
     });
     starts_rounds()
         .lock()

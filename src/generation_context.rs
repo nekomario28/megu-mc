@@ -5,7 +5,6 @@
 
 use crate::block_registry::{breg, BReg, HeightmapKind};
 use crate::worldgen::{CoordMap, DimId, Gen};
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[allow(unused_imports)]
@@ -205,7 +204,7 @@ pub(crate) struct FlatChunkWriteMap {
     /// absent).
     len: usize,
     /// Materialised compatibility view; when present it is the map.
-    view: OnceCell<HashMap<(i32, i32, i32), u32>>,
+    view: std::sync::OnceLock<HashMap<(i32, i32, i32), u32>>,
 }
 
 /// The dense slot of a coordinate: `(section_index, cell_index)`, or `None`
@@ -394,6 +393,41 @@ impl FlatChunkWriteMap {
         self.len() == 0
     }
 
+    /// Upper bound on `y` of any write in this map targeting chunk `(cx, cz)` in O(24).
+    pub(crate) fn chunk_max_y(&self, cx: i32, cz: i32, min_y: i32) -> i32 {
+        if let Some(view) = self.view.get() {
+            let mut max_y = min_y - 1;
+            for &(wx, wy, wz) in view.keys() {
+                if (wx >> 4) == cx && (wz >> 4) == cz && wy > max_y {
+                    max_y = wy;
+                }
+            }
+            return max_y;
+        }
+        let mut max_y = min_y - 1;
+        if let Some((ax, az)) = self.anchor {
+            let dx = cx - ax;
+            let dz = cz - az;
+            if (-1..=1).contains(&dx) && (-1..=1).contains(&dz) {
+                let dense_y_bounds = dimension_build_bounds(DimId::Overworld);
+                let chunk = (dx + 1) as usize + (dz + 1) as usize * 3;
+                let base = chunk * WR_Y_SECTIONS;
+                for si in (0..WR_Y_SECTIONS).rev() {
+                    if self.sections[base + si].is_some() {
+                        max_y = dense_y_bounds.min_y + (si as i32) * 16 + 15;
+                        break;
+                    }
+                }
+            }
+        }
+        for &(wx, wy, wz) in self.overflow.keys() {
+            if (wx >> 4) == cx && (wz >> 4) == cz && wy > max_y {
+                max_y = wy;
+            }
+        }
+        max_y
+    }
+
     pub(crate) fn iter(&self) -> WrIter<'_> {
         match self.view.get() {
             Some(view) => WrIter::Map(view.iter()),
@@ -493,7 +527,7 @@ impl Default for FlatChunkWriteMap {
             order: Vec::new(),
             overflow: HashMap::new(),
             len: 0,
-            view: OnceCell::new(),
+            view: std::sync::OnceLock::new(),
         }
     }
 }
@@ -568,6 +602,14 @@ pub(crate) struct FC<'a> {
     pub(crate) payloads: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
 
     cc: Option<(i32, i32, std::sync::Arc<crate::worldgen::ChunkCols>)>,
+    /// Flat 3x3-chunk section cache for prefetched base terrain (`terr_c`), anchored on
+    /// `pop_active` so in-window `FC::get` reads skip both `rc` and `terr_c` HashMaps.
+    pref_anchor: Option<(i32, i32)>,
+    pref_min_y: i32,
+    pref_secs_y: usize,
+    /// `0` = unprobed, `1` = present in `pref_secs`, `2` = absent.
+    pref_state: Vec<u8>,
+    pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>>,
     /// The block-light field of the chunk-promotion pass that is running, or `None`
     /// outside one (the sky term is computed per query from the column). Sampled once per promoted chunk, before the pass rewrites
     /// anything, because `postProcessGeneration` writes with
@@ -592,6 +634,8 @@ impl<'a> FC<'a> {
         // legal write on the flat path. Outside a FEATURES pass (tests, dump
         // helpers) the buffer anchors lazily on its first write.
         let anchor = g.pop_active;
+        let pref_min_y = g.world_min_y;
+        let pref_secs_y = ((g.world_height + 15) / 16).max(1) as usize;
         let mut ctx = FC {
             g,
             owner: None,
@@ -602,6 +646,11 @@ impl<'a> FC<'a> {
             hmwg: CoordMap::default(),
             payloads: Vec::new(),
             cc: None,
+            pref_anchor: anchor,
+            pref_min_y,
+            pref_secs_y,
+            pref_state: Vec::new(),
+            pref_secs: Vec::new(),
             promo_light: None,
             prof: crate::trace_env::env_flag!("FEAT_PROFILE"),
             #[cfg(test)]
@@ -688,6 +737,62 @@ impl<'a> FC<'a> {
             self.owner
                 .and_then(|o| o.prefetched_cell(x, y, z))
         })
+    }
+
+    pub(crate) fn set_pref_anchor(&mut self, cx: i32, cz: i32) {
+        if self.pref_anchor == Some((cx, cz)) {
+            return;
+        }
+        self.pref_anchor = Some((cx, cz));
+        self.pref_state.fill(0);
+        for s in &mut self.pref_secs {
+            *s = None;
+        }
+    }
+
+    #[inline]
+    fn prefetched_cell_flat(&mut self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let (ax, az) = self.pref_anchor?;
+        let dx = (x >> 4) - ax + 1;
+        let dz = (z >> 4) - az + 1;
+        if (dx as usize) >= 3 || (dz as usize) >= 3 {
+            return None;
+        }
+        let sy_off = (y - self.pref_min_y) >> 4;
+        if (sy_off as usize) >= self.pref_secs_y {
+            return None;
+        }
+        if self.pref_state.is_empty() {
+            let n = 9 * self.pref_secs_y;
+            self.pref_state.resize(n, 0);
+            self.pref_secs.resize(n, None);
+        }
+        let slot = ((dx as usize) * 3 + (dz as usize)) * self.pref_secs_y + (sy_off as usize);
+        let state = self.pref_state[slot];
+        if state == 0 {
+            let cx = x >> 4;
+            let cz = z >> 4;
+            let sy = y & !15;
+            let found = self
+                .g
+                .prefetched_section(cx, sy, cz)
+                .or_else(|| self.owner.and_then(|o| o.prefetched_section(cx, sy, cz)));
+            if let Some(sec) = found {
+                self.pref_state[slot] = 1;
+                let cell = sec[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
+                self.pref_secs[slot] = Some(sec);
+                return Some(cell);
+            } else {
+                self.pref_state[slot] = 2;
+                return None;
+            }
+        }
+        if state == 1 {
+            if let Some(sec) = &self.pref_secs[slot] {
+                return Some(sec[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize]);
+            }
+        }
+        None
     }
 
     /// Columns for a terrain read: the owner's resident columns first (A3-a leaves them
@@ -808,11 +913,6 @@ impl<'a> FC<'a> {
         if let Some(&s) = self.wr.get(&(x, y, z)) {
             return s;
         }
-        if let Some(&s) = self.rc.get(&(x, y, z)) {
-            // M3 P1a M3: answered from this pass' own terrain read-through cache.
-            crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
-            return s;
-        }
         // Carvers run before features and write into the feature layer. A feature
         // reading terrain_cell alone would see the uncarved stone and, for example,
         // place an ore into the reference cave air.
@@ -828,6 +928,14 @@ impl<'a> FC<'a> {
             !self.test_no_terrain,
             "unprovided scripted world input at {x},{y},{z}"
         );
+        if let Some(st) = self.prefetched_cell_flat(x, y, z) {
+            return st;
+        }
+        if let Some(&s) = self.rc.get(&(x, y, z)) {
+            // M3 P1a M3: answered from this pass' own terrain read-through cache.
+            crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
+            return s;
+        }
         let t0 = if self.prof {
             Some(std::time::Instant::now())
         } else {
@@ -842,7 +950,12 @@ impl<'a> FC<'a> {
         // misses are attributed to the feature layer's cold reads.
         let st = {
             let _read = crate::worldgen::M3FeatureRead::enter();
-            match self.prefetched_cell(x, y, z) {
+            let fall = if self.pref_anchor.is_none() {
+                self.prefetched_cell(x, y, z)
+            } else {
+                None
+            };
+            match fall {
                 Some(st) => st,
                 None => {
                     let (cx, cz) = (x >> 4, z >> 4);
@@ -1196,6 +1309,14 @@ impl<'a> FC<'a> {
         if self.g.chunk_promoted(cx, cz) && self.g.has_sky_light_sources(cx, cz) {
             return;
         }
+        if self.owner.is_none() {
+            if let Some(sources) =
+                Self::compute_sky_light_sources_readonly(self.g, &self.wr, cx, cz)
+            {
+                self.g.store_sky_light_sources(cx, cz, sources);
+                return;
+            }
+        }
         let Some(reg) = breg() else { return };
         let min_y = self.g.world_min_y;
         let top = min_y + self.g.world_height - 1;
@@ -1217,6 +1338,67 @@ impl<'a> FC<'a> {
             }
         }
         self.g.store_sky_light_sources(cx, cz, sources);
+    }
+
+    /// Lock-free, read-only variant of `ensure_sky_light_sources` used to compute
+    /// sky-light sources for promoted chunk neighbours in parallel when every
+    /// section of `(cx, cz)` is already prefetched in `g.terr_c`.
+    pub(crate) fn compute_sky_light_sources_readonly(
+        g: &Gen,
+        wr: &FlatChunkWriteMap,
+        cx: i32,
+        cz: i32,
+    ) -> Option<Box<[i16; 256]>> {
+        let reg = breg()?;
+        let min_y = g.world_min_y;
+        let height = g.world_height;
+        let top = min_y + height - 1;
+        let sec_count = ((height + 15) / 16).max(0) as usize;
+        if sec_count == 0 {
+            return Some(Box::new([min_y as i16; 256]));
+        }
+        let mut secs: Vec<std::sync::Arc<[u32; 4096]>> = Vec::with_capacity(sec_count);
+        for si in 0..sec_count {
+            let sy = min_y + (si as i32) * 16;
+            secs.push(g.prefetched_section(cx, sy, cz)?);
+        }
+        // Highest section index containing any non-air prefetched cell.
+        let mut base_top_y = min_y - 1;
+        for si in (0..sec_count).rev() {
+            if secs[si].iter().any(|&v| v != 0) {
+                base_top_y = (min_y + (si as i32) * 16 + 15).min(top);
+                break;
+            }
+        }
+        // Upper bound of any write in `wr` targeting `(cx, cz)` in O(24).
+        let wr_top_y = wr.chunk_max_y(cx, cz, min_y);
+        let mut sources = Box::new([min_y as i16; 256]);
+        for lz in 0..16i32 {
+            let wz = cz * 16 + lz;
+            for lx in 0..16i32 {
+                let wx = cx * 16 + lx;
+                let fh = g.feature_height(wx, wz, 0) - 1;
+                let mut yy = base_top_y.max(fh).max(wr_top_y).min(top);
+                let mut lowest = min_y;
+                while yy >= min_y {
+                    let st = if let Some(&s) = wr.get(&(wx, yy, wz)) {
+                        s
+                    } else if let Some(s) = g.feature_override(wx, yy, wz) {
+                        s
+                    } else {
+                        let si = ((yy - min_y) >> 4) as usize;
+                        secs[si][(((yy & 15) << 8) | (lz << 4) | lx) as usize]
+                    };
+                    if reg.opacity_of(st) > 0 {
+                        lowest = yy + 1;
+                        break;
+                    }
+                    yy -= 1;
+                }
+                sources[(lz as usize) * 16 + lx as usize] = lowest as i16;
+            }
+        }
+        Some(sources)
     }
 
     /// The chunk-promotion boundary: sample the light the pass reads once.

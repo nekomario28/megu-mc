@@ -36645,6 +36645,10 @@ fn main() {
                 terrain_group(dump_workers)
             };
             let mut prefetched_keys: HashSet<(i32, i32)> = HashSet::new();
+            let mut t_pref_ns = 0u128;
+            let mut t_pop_ns = 0u128;
+            let mut t_take_ns = 0u128;
+            let mut t_mat_ns = 0u128;
             for chunk_group in keys.chunks(group_size) {
                 // Prefetch each group plus its 1-chunk decoration halo (deduplicated
                 // across groups) so carvers and features read 100% prefetched base rows
@@ -36661,20 +36665,73 @@ fn main() {
                         }
                     }
                 }
+                let tp0 = Instant::now();
                 prefetch_terrain_group(&to_prefetch, lo, hi, dump_workers, dump_round);
+                t_pref_ns += tp0.elapsed().as_nanos();
+                let tp1 = Instant::now();
                 let batches = worldgen::with_gen(|g| {
                     g.ensure_populated_batch(chunk_group, crate::feature::populate);
-                    g.take_columns_sections_batch(chunk_group, lo, hi + 16, crate::feature::populate)
+                    t_pop_ns += tp1.elapsed().as_nanos();
+                    let tp2 = Instant::now();
+                    let b = g.take_columns_sections_batch(
+                        chunk_group,
+                        lo,
+                        hi + 16,
+                        crate::feature::populate,
+                    );
+                    t_take_ns += tp2.elapsed().as_nanos();
+                    b
                 })
                 .unwrap_or_default();
-                for batch in batches {
-                    let (rows_list, _, _) = batch.into_parts();
-                    for (_sy, rows) in rows_list {
-                        for v in rows.iter() {
-                            out.extend_from_slice(&v.to_le_bytes());
+                let tp3 = Instant::now();
+                let sec_count = ((hi - lo).max(0) / 16 + 1) as usize;
+                let chunk_bytes = sec_count * 4096 * 4;
+                if dump_workers > 1 && batches.len() > 1 {
+                    let mut slots: Vec<Option<worldgen::ColumnSectionBatch>> =
+                        batches.into_iter().map(Some).collect();
+                    let mut parts_out: Vec<Vec<u8>> = vec![Vec::new(); slots.len()];
+                    let per = slots.len().div_ceil(dump_workers.min(slots.len())).max(1);
+                    worldgen::bg_scope!(|s| {
+                        for (sslice, pslice) in slots.chunks_mut(per).zip(parts_out.chunks_mut(per))
+                        {
+                            s.spawn(move || {
+                                for (slot, buf) in sslice.iter_mut().zip(pslice.iter_mut()) {
+                                    if let Some(batch) = slot.take() {
+                                        buf.reserve(chunk_bytes);
+                                        let (rows_list, _, _) = batch.into_parts();
+                                        for (_sy, rows) in rows_list {
+                                            for v in rows.iter() {
+                                                buf.extend_from_slice(&v.to_le_bytes());
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    for buf in parts_out {
+                        out.extend_from_slice(&buf);
+                    }
+                } else {
+                    for batch in batches {
+                        let (rows_list, _, _) = batch.into_parts();
+                        for (_sy, rows) in rows_list {
+                            for v in rows.iter() {
+                                out.extend_from_slice(&v.to_le_bytes());
+                            }
                         }
                     }
                 }
+                t_mat_ns += tp3.elapsed().as_nanos();
+            }
+            if worldgen::m3_on() {
+                eprintln!(
+                    "[wgdump-prof] prefetch={:.1}ms populate={:.1}ms take={:.1}ms mat={:.1}ms",
+                    t_pref_ns as f64 / 1e6,
+                    t_pop_ns as f64 / 1e6,
+                    t_take_ns as f64 / 1e6,
+                    t_mat_ns as f64 / 1e6,
+                );
             }
             if let Some(round) = dump_round {
                 let _ = worldgen::with_gen(|g| g.starts_round = None);

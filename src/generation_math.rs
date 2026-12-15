@@ -443,6 +443,7 @@ fn rtrace(name: &str, v: impl std::fmt::Display) {
 /// -1 = disarmed; otherwise the number of draws already traced.
 pub(crate) static RAW_ARM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+#[derive(Clone, Copy)]
 pub(crate) struct Lcg {
     seed: u64,
 }
