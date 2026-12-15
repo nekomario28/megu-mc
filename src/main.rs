@@ -788,28 +788,33 @@ fn compute_world_surface_chunk(dim: DimId, cx: i32, cz: i32) -> [i16; 256] {
         .get(&key)
         .cloned()
         .unwrap_or_default();
-    let cols = if worldgen::enabled() {
-        worldgen::chunk_cols_dim(dim, cx, cz)
+    let (cols, feature) = if let Some((c, f)) = published_chunk_height_meta(dim, cx, cz) {
+        (Some(c), f)
     } else {
-        None
-    };
-    // Ensure generated features (trees/foliage) are populated for this chunk
-    // before reading `feature_height`, matching Vanilla `getChunk(cx, cz)`
-    // loading to `FULL` before `PlayerRespawnLogic` reads heightmaps.
-    if worldgen::enabled() && !worldgen::world_is_flat() && !worldgen::world_is_debug() {
-        let _ = base_state_dim(dim, cx * 16, min_y, cz * 16);
-    }
-    let feature = worldgen::with_gen_dim(dim, |g| {
-        let mut values = [i32::MIN; 256];
-        for lz in 0..16usize {
-            for lx in 0..16usize {
-                values[(lz << 4) | lx] =
-                    g.feature_height(cx * 16 + lx as i32, cz * 16 + lz as i32, 0);
-            }
+        let cols = if worldgen::enabled() {
+            worldgen::chunk_cols_dim(dim, cx, cz)
+        } else {
+            None
+        };
+        // Ensure generated features (trees/foliage) are populated for this chunk
+        // before reading `feature_height`, matching Vanilla `getChunk(cx, cz)`
+        // loading to `FULL` before `PlayerRespawnLogic` reads heightmaps.
+        if worldgen::enabled() && !worldgen::world_is_flat() && !worldgen::world_is_debug() {
+            let _ = base_state_dim(dim, cx * 16, min_y, cz * 16);
         }
-        values
-    })
-    .unwrap_or([i32::MIN; 256]);
+        let feature = worldgen::with_gen_dim(dim, |g| {
+            let mut values = [i32::MIN; 256];
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    values[(lz << 4) | lx] =
+                        g.feature_height(cx * 16 + lx as i32, cz * 16 + lz as i32, 0);
+                }
+            }
+            values
+        })
+        .unwrap_or([i32::MIN; 256]);
+        (cols, feature)
+    };
 
     let mut upper = [min_y; 256];
     for lz in 0..16usize {
@@ -26615,35 +26620,74 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
             }
         }
     }
-    // The heights for the search area, once. A dense row per z rather than a map: the closure
-    // is called six times per visited cell, and a hash lookup there would cost what the
-    // height lookup it replaces did.
+    // Snapshot the 3x3 published sections once so the block-light BFS reads
+    // packed sections directly instead of acquiring `GEN.lock()` on every
+    // visited cell via `base_state_h` -> `wg2_block`.
+    let mut sec_grid: [Option<Vec<Option<std::sync::Arc<PalettedSection>>>>; 9] =
+        std::array::from_fn(|_| None);
+    {
+        let store = section_store();
+        if store_is_current(store) {
+            for dx in -1..=1i32 {
+                for dz in -1..=1i32 {
+                    let key = (dim, cx + dx, cz + dz);
+                    if let Some(cols) = store.map.read(&key).get(&key) {
+                        sec_grid[((dx + 1) * 3 + (dz + 1)) as usize] = Some(cols.clone());
+                    }
+                }
+            }
+        }
+    }
+    // The heights for the search area, once — only needed for the classic
+    // noise fallback when datapack worldgen is disabled (`base_state_h`
+    // ignores `h` whenever `wg2_block` answers).
     let (hx0, hx1) = (cx * 16 - 15, cx * 16 + 30);
     let (hz0, hz1) = (cz * 16 - 15, cz * 16 + 30);
     let hw = (hx1 - hx0 + 1) as usize;
     let hd = (hz1 - hz0 + 1) as usize;
-    let mut heights = Vec::with_capacity(hw * hd);
-    for z in hz0..=hz1 {
-        for x in hx0..=hx1 {
-            heights.push(height_at_dim(dim, x, z));
+    let mut heights = Vec::new();
+    if dim == DimId::Overworld && !worldgen::enabled() {
+        heights.reserve(hw * hd);
+        for z in hz0..=hz1 {
+            for x in hx0..=hx1 {
+                heights.push(height_at_dim(dim, x, z));
+            }
         }
     }
     let height_of = |x: i32, z: i32| -> i32 {
-        let (ix, iz) = ((x - hx0) as usize, (z - hz0) as usize);
-        if ix < hw && iz < hd {
-            heights[iz * hw + ix]
-        } else {
-            height_at_dim(dim, x, z)
+        if !heights.is_empty() {
+            let (ix, iz) = ((x - hx0) as usize, (z - hz0) as usize);
+            if ix < hw && iz < hd {
+                return heights[iz * hw + ix];
+            }
         }
+        height_at_dim(dim, x, z)
     };
     let out = block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| {
-        let h = height_of(x, z);
         let st = w
             .get(&(dim, x >> 4, z >> 4))
             .and_then(|c| c.get(&local_idx(x, y, z)).copied())
+            .or_else(|| {
+                let dcx = (x >> 4) - cx + 1;
+                let dcz = (z >> 4) - cz + 1;
+                if (0..=2).contains(&dcx) && (0..=2).contains(&dcz) {
+                    let idx = section_index_dim(dim, y & !15)?;
+                    let sec = sec_grid[(dcx * 3 + dcz) as usize]
+                        .as_ref()?
+                        .get(idx)?
+                        .as_ref()?;
+                    Some(sec.get(
+                        (((y & 15) as usize) << 8)
+                            | (((z & 15) as usize) << 4)
+                            | ((x & 15) as usize),
+                    ))
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| {
                 if dim == DimId::Overworld {
-                    base_state_h(x, y, z, h)
+                    base_state_h(x, y, z, height_of(x, z))
                 } else {
                     base_state_dim(dim, x, y, z)
                 }
@@ -27236,12 +27280,12 @@ fn pack_section(states: &[u32; 4096]) -> PalettedSection {
     PalettedSection::pack(states, &is_opaque, &is_hid)
 }
 
-const SECTION_STORE_CAP: usize = 128;
+const SECTION_STORE_CAP: usize = 1024;
 
 #[inline]
 fn section_store_cap() -> usize {
     if connection_limits::low_memory_mode() {
-        SECTION_STORE_CAP / 2
+        128
     } else {
         SECTION_STORE_CAP
     }
@@ -27276,6 +27320,153 @@ fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<Pa
             store.map.write(&old).remove(&old);
         }
     }
+}
+
+const PUBLISHED_EMITTERS_CAP: usize = 4096;
+
+struct PublishedChunkMeta {
+    emitters: Vec<((i32, i32, i32), u8)>,
+    cols: Option<std::sync::Arc<worldgen::ChunkCols>>,
+    feature_heights: Option<[i32; 256]>,
+}
+
+type PublishedEmittersInner = (
+    std::collections::HashMap<(DimId, i32, i32), PublishedChunkMeta>,
+    std::collections::VecDeque<(DimId, i32, i32)>,
+);
+
+struct PublishedEmittersStore {
+    generation: AtomicU64,
+    inner: Mutex<PublishedEmittersInner>,
+}
+
+fn published_emitters_store() -> &'static PublishedEmittersStore {
+    static STORE: OnceLock<PublishedEmittersStore> = OnceLock::new();
+    STORE.get_or_init(|| PublishedEmittersStore {
+        generation: AtomicU64::new(current_gen_seq()),
+        inner: Mutex::new((
+            std::collections::HashMap::new(),
+            std::collections::VecDeque::new(),
+        )),
+    })
+}
+
+/// Extract generated block-light emitters from a packed section in the exact
+/// `(ly, lz, lx)` order used by `build_map_chunk_lane`, using the O(1) uniform
+/// and palette pre-checks so emitter-free sections skip the 4,096-cell scan.
+pub(crate) fn collect_section_emitters(
+    cx: i32,
+    sy: i32,
+    cz: i32,
+    sec: &PalettedSection,
+    out: &mut Vec<((i32, i32, i32), u8)>,
+) {
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    if let Some(st) = sec.uniform_state() {
+        let lum = reg.luminance_of(st);
+        if lum > 0 {
+            for ly in 0..16i32 {
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        out.push((
+                            (cx * 16 + lx as i32, sy + ly, cz * 16 + lz as i32),
+                            lum,
+                        ));
+                    }
+                }
+            }
+        }
+    } else if sec.any_palette_entry(|st| reg.luminance_of(st) > 0) {
+        for ly in 0..16usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let gen = sec.get((ly << 8) | (lz << 4) | lx);
+                    let lum = reg.luminance_of(gen);
+                    if lum > 0 {
+                        out.push((
+                            (cx * 16 + lx as i32, sy + ly as i32, cz * 16 + lz as i32),
+                            lum,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Record a `stream_gen`-published chunk's generated block-light emitters and
+/// column height metadata so `warm_chunk_frames` can settle 3×3 neighbor
+/// lighting and `chunk-delivery-w*` can build sky floors + heightmaps without
+/// acquiring `GEN.lock()`.
+pub(crate) fn publish_chunk_emitters(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    emitters: Vec<((i32, i32, i32), u8)>,
+    cols: Option<std::sync::Arc<worldgen::ChunkCols>>,
+    feature_heights: Option<[i32; 256]>,
+) {
+    let store = published_emitters_store();
+    let mut inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = current_gen_seq();
+    if store.generation.swap(seq, Ordering::Relaxed) != seq {
+        inner.0.clear();
+        inner.1.clear();
+    }
+    let key = (dim, cx, cz);
+    let meta = PublishedChunkMeta {
+        emitters,
+        cols,
+        feature_heights,
+    };
+    if inner.0.insert(key, meta).is_none() {
+        inner.1.push_back(key);
+    }
+    while inner.1.len() > PUBLISHED_EMITTERS_CAP {
+        if let Some(old) = inner.1.pop_front() {
+            inner.0.remove(&old);
+        }
+    }
+}
+
+/// Seed `gen` with any `stream_gen`-published emitters for `coords` not yet
+/// recorded in `gen` (unoccluded lane only).
+pub(crate) fn seed_published_emitters(dim: DimId, coords: &[(i32, i32)], gen: &mut GenSources) {
+    let store = published_emitters_store();
+    let seq = current_gen_seq();
+    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if store.generation.load(Ordering::Relaxed) != seq {
+        return;
+    }
+    for &(cx, cz) in coords {
+        if gen.contains_key(&(cx, cz)) {
+            continue;
+        }
+        if let Some(meta) = inner.0.get(&(dim, cx, cz)) {
+            gen.insert((cx, cz), meta.emitters.clone());
+        }
+    }
+}
+
+/// Lock-free (wrt `GEN.lock()`) lookup of `(ChunkCols, feature_heights)`
+/// published by `stream_gen` for a populated chunk.
+fn published_chunk_height_meta(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+) -> Option<(std::sync::Arc<worldgen::ChunkCols>, [i32; 256])> {
+    let store = published_emitters_store();
+    let seq = current_gen_seq();
+    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if store.generation.load(Ordering::Relaxed) != seq {
+        return None;
+    }
+    let meta = inner.0.get(&(dim, cx, cz))?;
+    let cols = meta.cols.as_ref().map(std::sync::Arc::clone)?;
+    let fh = meta.feature_heights?;
+    Some((cols, fh))
 }
 
 /// The published section, *without* removing it: the light pass for this chunk and for its
@@ -27644,6 +27835,10 @@ fn light_block_windowed_dim(dim: DimId, x: i32, y: i32, z: i32) -> LightBlock {
     let Some(reg) = breg() else {
         return LightBlock::default();
     };
+    let min_y = dim.min_y();
+    if y < min_y || y >= min_y + dim.height() {
+        return LightBlock::default();
+    }
     if !worldgen::enabled() {
         return light_properties(reg, block_at_dim(dim, x, y, z));
     }
@@ -27703,7 +27898,7 @@ struct SkyFloorsCache {
 impl SkyFloorsCache {
     /// Entries retained; a moving viewer asks for a chunk's floors while it is in reach and
     /// never again, so eviction order is insertion order.
-    const CAP: usize = 256;
+    const CAP: usize = 1024;
 
     fn len(&self) -> usize {
         self.map.len()
@@ -28041,18 +28236,23 @@ fn sky_floors_dim(
     // so this costs one pass over the chunk's columns rather than a per-cell scan.
     let __ts = chunkprof::enabled().then(std::time::Instant::now);
     let starts: [i32; 256] = {
-        let cols = worldgen::chunk_cols_dim(dim, cx, cz);
-        let feature = worldgen::with_gen_dim(dim, |g| {
-            let mut v = [i32::MIN; 256];
-            for lz in 0..16usize {
-                for lx in 0..16usize {
-                    let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-                    v[(lz << 4) | lx] = g.feature_height(x, z, 0);
+        let (cols, feature) = if let Some((c, f)) = published_chunk_height_meta(dim, cx, cz) {
+            (Some(c), f)
+        } else {
+            let cols = worldgen::chunk_cols_dim(dim, cx, cz);
+            let feature = worldgen::with_gen_dim(dim, |g| {
+                let mut v = [i32::MIN; 256];
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                        v[(lz << 4) | lx] = g.feature_height(x, z, 0);
+                    }
                 }
-            }
-            v
-        })
-        .unwrap_or([i32::MIN; 256]);
+                v
+            })
+            .unwrap_or([i32::MIN; 256]);
+            (cols, feature)
+        };
         let mut starts = [0i32; 256];
         for lz in 0..16usize {
             for lx in 0..16usize {
@@ -28165,11 +28365,56 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     if let Some(sky) = stored_gen_sky_light(dim, cx, cz) {
         return sky;
     }
-    if crate::block_registry::breg().is_none() {
+    let Some(reg) = crate::block_registry::breg() else {
         return vec![[0u8; 2048]; dim.light_sections()];
-    }
+    };
     let versions = chunk_light_versions_3x3(dim, cx, cz);
-    let lb = |x: i32, y: i32, z: i32| light_block_windowed_dim(dim, x, y, z);
+    // Snapshot the 3x3 published sections once so sky-floor scans and the
+    // spill BFS read packed `PalettedSection`s directly without per-cell
+    // shard locks or `band_for` / `GEN.lock()` fallbacks.
+    let mut sec_grid: [Option<Vec<Option<std::sync::Arc<PalettedSection>>>>; 9] =
+        std::array::from_fn(|_| None);
+    if worldgen::enabled() {
+        let store = section_store();
+        if store_is_current(store) {
+            for dx in -1..=1i32 {
+                for dz in -1..=1i32 {
+                    let key = (dim, cx + dx, cz + dz);
+                    if let Some(cols) = store.map.read(&key).get(&key) {
+                        sec_grid[((dx + 1) * 3 + (dz + 1)) as usize] = Some(cols.clone());
+                    }
+                }
+            }
+        }
+    }
+    let min_y = dim.min_y();
+    let max_y_excl = min_y + dim.height();
+    let lb = |x: i32, y: i32, z: i32| -> LightBlock {
+        if y < min_y || y >= max_y_excl {
+            return LightBlock::default();
+        }
+        let dcx = (x >> 4) - cx + 1;
+        let dcz = (z >> 4) - cz + 1;
+        if (0..=2).contains(&dcx) && (0..=2).contains(&dcz) {
+            if let Some(sec) = sec_grid[(dcx * 3 + dcz) as usize]
+                .as_ref()
+                .and_then(|cols| cols.get(((y - min_y) >> 4) as usize))
+                .and_then(|slot| slot.as_ref())
+            {
+                return match sec.light_class() {
+                    SectionLightClass::Empty => LightBlock::default(),
+                    SectionLightClass::Opaque => LightBlock::new(15, 0),
+                    SectionLightClass::Mixed => {
+                        let idx = (((y & 15) as usize) << 8)
+                            | (((z & 15) as usize) << 4)
+                            | ((x & 15) as usize);
+                        light_properties(reg, sec.get(idx))
+                    }
+                };
+            }
+        }
+        light_block_windowed_dim(dim, x, y, z)
+    };
     let floors = sky_floors_dim(dim, cx, cz, &lb);
     // Floors for the 3x3 window: a margin cell (a neighbour chunk) must be tested against its own
     // column, not wrapped onto the centre chunk's, or the BFS routes through cells that are not dark.
@@ -29121,12 +29366,12 @@ impl MapChunkCache {
 static MAP_CHUNK_CACHE: OnceLock<Mutex<MapChunkCache>> = OnceLock::new();
 
 /// Entries retained in the `map_chunk` metadata cache; scaled down on <= 2.5 GiB hosts.
-const MAP_CHUNK_CACHE_CAP: usize = 128;
+const MAP_CHUNK_CACHE_CAP: usize = 1024;
 
 #[inline]
 fn map_chunk_cache_cap() -> usize {
     if connection_limits::low_memory_mode() {
-        MAP_CHUNK_CACHE_CAP / 2
+        128
     } else {
         MAP_CHUNK_CACHE_CAP
     }
@@ -29515,7 +29760,9 @@ fn build_map_chunk_lane(
     let mut tops = [0i32; 256];
     let mut ws_tops = [0i32; 256];
     let mut top_block_y: Option<i32> = None;
-    if let Some(c) = worldgen::chunk_cols_dim(dim, cx, cz) {
+    let published_meta = published_chunk_height_meta(dim, cx, cz);
+    if let Some((c, feature)) = published_meta.or_else(|| {
+        let c = worldgen::chunk_cols_dim(dim, cx, cz)?;
         // WORLD_SURFACE bounds, per column: `wtop` only tracks solid-or-fluid
         // terrain, so the scan start must also cover the feature layer's
         // highest non-air write (`feature_height(x,z,0)` is that write's y+1)
@@ -29537,6 +29784,8 @@ fn build_map_chunk_lane(
             v
         })
         .unwrap_or([i32::MIN; 256]);
+        Some((c, feature))
+    }) {
         let mut edit_tops = [i32::MIN; 256];
         let reg = breg();
         if let Some(reg) = reg {
@@ -30469,12 +30718,12 @@ struct GenLightCache {
 }
 
 /// Stored light entries retained; each holds up to two full section vectors.
-const GEN_LIGHT_CACHE_CAP: usize = 64;
+const GEN_LIGHT_CACHE_CAP: usize = 512;
 
 #[inline]
 fn gen_light_cache_cap() -> usize {
     if connection_limits::low_memory_mode() {
-        GEN_LIGHT_CACHE_CAP / 2
+        64
     } else {
         GEN_LIGHT_CACHE_CAP
     }
@@ -30494,8 +30743,28 @@ fn gen_light_cache() -> &'static Mutex<GenLightCache> {
 /// `cell_source` and move only with `store_patch`'s version bump, and overlay
 /// edits move the opacity versions — both already inside the store key. A
 /// dimension with no generator has no lazy layer at all.
+fn published_chunk_3x3_populated(dim: DimId, cx: i32, cz: i32) -> bool {
+    let store = published_emitters_store();
+    let seq = current_gen_seq();
+    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if store.generation.load(Ordering::Relaxed) != seq {
+        return false;
+    }
+    (-1..=1).all(|dx| {
+        (-1..=1).all(|dz| {
+            inner
+                .0
+                .get(&(dim, cx + dx, cz + dz))
+                .is_some_and(|m| m.feature_heights.is_some())
+        })
+    })
+}
+
 fn gen_light_settled(dim: DimId, cx: i32, cz: i32) -> bool {
     if !worldgen::enabled() {
+        return true;
+    }
+    if published_chunk_3x3_populated(dim, cx, cz) {
         return true;
     }
     worldgen::with_gen_dim(dim, |g| {

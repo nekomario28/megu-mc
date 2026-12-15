@@ -18726,6 +18726,158 @@ impl Gen {
         }
         out
     }
+
+    /// Snapshot `(cols, feature_heights)` for a populated chunk while already
+    /// holding `GEN` so `chunk-delivery-w*` can build sky-light floors and
+    /// heightmaps without re-acquiring `GEN.lock()`.
+    pub(crate) fn snapshot_chunk_height_meta(
+        &self,
+        cx: i32,
+        cz: i32,
+    ) -> (Option<std::sync::Arc<ChunkCols>>, Option<[i32; 256]>) {
+        let cols = self.col_c.get(&(cx, cz)).cloned();
+        let feature_heights = if self.pop_done.contains(&(cx, cz)) && self.chunk_promoted(cx, cz) {
+            let mut fh = [i32::MIN; 256];
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                    fh[(lz << 4) | lx] = self.feature_height(x, z, 0);
+                }
+            }
+            Some(fh)
+        } else {
+            None
+        };
+        (cols, feature_heights)
+    }
+
+    /// Lock-free batch handoff of chunk columns from `commit_batch` to `section_pool`.
+    /// When `terr_c` and `pop_done` are already populated (the normal streamed path),
+    /// clones only the 24 `Arc` pointers and the chunk's feature-override map under `GEN`
+    /// so `apply_feat_bucket` runs completely outside `GEN.lock()` on `streamgen-sect*`
+    /// workers without holding `GEN` across any thread-pool barrier.
+    pub(crate) fn take_columns_sections_batch(
+        &mut self,
+        coords: &[(i32, i32)],
+        min_y: i32,
+        top: i32,
+        mut populate: impl FnMut(&mut Gen, i32, i32),
+    ) -> Vec<ColumnSectionBatch> {
+        let cap = ((top - min_y).max(0) / 16) as usize;
+        let can_defer = cap > 0
+            && self.pop_region.is_none()
+            && self.feat_ord.len() <= FEATURE_BUCKET_BOUND
+            && coords.iter().all(|&(cx, cz)| {
+                self.pop_done.contains(&(cx, cz))
+                    && (0..cap).all(|i| {
+                        let sy = min_y + (i as i32) * 16;
+                        self.terr_c.contains_key(&(cx, sy, cz))
+                    })
+            });
+        if !can_defer {
+            return coords
+                .iter()
+                .map(|&(cx, cz)| {
+                    let sections =
+                        self.terrain_column_sections_at(cx, cz, min_y, top, &mut populate);
+                    let (cols, feature_heights) = self.snapshot_chunk_height_meta(cx, cz);
+                    ColumnSectionBatch::ready(sections, cols, feature_heights)
+                })
+                .collect();
+        }
+        let gen_min_y = self.min_y;
+        let m3 = m3_on();
+        for &(cx, cz) in coords {
+            for i in 0..cap {
+                let sy = min_y + (i as i32) * 16;
+                m3_inc(M3_TERR_HIT);
+                if m3 {
+                    self.terr_pending.remove(&(cx, sy, cz));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(coords.len());
+        for &(cx, cz) in coords {
+            let mut base = Vec::with_capacity(cap);
+            for i in 0..cap {
+                let sy = min_y + (i as i32) * 16;
+                if let Some(rows) = self.terr_c.get(&(cx, sy, cz)) {
+                    base.push((sy, std::sync::Arc::clone(rows)));
+                }
+            }
+            let bucket = self.feat_c.get(&(cx, cz)).cloned();
+            let (cols, feature_heights) = self.snapshot_chunk_height_meta(cx, cz);
+            out.push(ColumnSectionBatch {
+                kind: ColumnSectionKind::Deferred {
+                    gen_min_y,
+                    base,
+                    bucket,
+                },
+                cols,
+                feature_heights,
+            });
+        }
+        out
+    }
+}
+
+/// Payload handed from `WorldGenJob::commit_batch` to `stream_gen`'s section workers.
+/// `Deferred` runs `apply_feat_bucket` outside `GEN.lock()` on the section workers.
+pub(crate) struct ColumnSectionBatch {
+    kind: ColumnSectionKind,
+    pub(crate) cols: Option<std::sync::Arc<ChunkCols>>,
+    pub(crate) feature_heights: Option<[i32; 256]>,
+}
+
+enum ColumnSectionKind {
+    Ready(Vec<(i32, TerrainSectionRows)>),
+    Deferred {
+        gen_min_y: i32,
+        base: Vec<(i32, std::sync::Arc<[u32; 4096]>)>,
+        bucket: Option<CoordMap<u32, u32>>,
+    },
+}
+
+impl ColumnSectionBatch {
+    pub(crate) fn ready(
+        sections: Vec<(i32, TerrainSectionRows)>,
+        cols: Option<std::sync::Arc<ChunkCols>>,
+        feature_heights: Option<[i32; 256]>,
+    ) -> Self {
+        Self {
+            kind: ColumnSectionKind::Ready(sections),
+            cols,
+            feature_heights,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<(i32, TerrainSectionRows)>,
+        Option<std::sync::Arc<ChunkCols>>,
+        Option<[i32; 256]>,
+    ) {
+        let sections = match self.kind {
+            ColumnSectionKind::Ready(v) => v,
+            ColumnSectionKind::Deferred {
+                gen_min_y,
+                base,
+                bucket,
+            } => {
+                let bucket_ref = bucket.as_ref();
+                let mut out = Vec::with_capacity(base.len());
+                for (sy, arc) in base {
+                    let first = ((sy - gen_min_y) as u32) << 8;
+                    let rows =
+                        apply_feat_bucket(TerrainSectionRows::Shared(arc), bucket_ref, first);
+                    out.push((sy, rows));
+                }
+                out
+            }
+        };
+        (sections, self.cols, self.feature_heights)
+    }
 }
 
 /// feature-layer override lookup (populates 3x3 chunks lazily on first touch)

@@ -147,9 +147,8 @@ impl Ticket {
         }
     }
 
-    /// The resolved outcome without blocking, for tests and counters.
-    #[cfg(test)]
-    fn peek(&self) -> Option<bool> {
+    /// The resolved outcome without blocking.
+    pub(crate) fn peek(&self) -> Option<bool> {
         *self.0.outcome.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -547,7 +546,10 @@ impl<J: StreamJob> QueueShared<J> {
     /// outcome to the job's own asynchronous tail — populate order, the
     /// determinism contract, is complete either way.
     fn commit_loop(self: &Arc<Self>) {
-        const COMMIT_BATCH_MAX: usize = 16;
+        // Balance batch throughput against `GEN` lock latency so tick-thread
+        // queries stay under budget while `chunk-delivery-w*` reads cached
+        // column metadata without touching `GEN`.
+        const COMMIT_BATCH_MAX: usize = 2;
         self.live.fetch_add(1, Ordering::Relaxed);
         let _live = LiveGuard(&self.live);
         loop {
@@ -756,7 +758,9 @@ impl StreamJob for WorldGenJob {
                 g.install_prefetched(vec![Some(chunk)]);
             }
             g.ensure_populated_batch(&[(cx, cz)], crate::feature::populate);
-            g.terrain_column_sections_at(cx, cz, min_y, top, crate::feature::populate)
+            let rows = g.terrain_column_sections_at(cx, cz, min_y, top, crate::feature::populate);
+            let (cols, feature_heights) = g.snapshot_chunk_height_meta(cx, cz);
+            worldgen::ColumnSectionBatch::ready(rows, cols, feature_heights)
         });
         if section_pool().submit_with_sections(dim, cx, cz, ticket, sections) {
             CommitDisposition::Deferred
@@ -788,12 +792,7 @@ impl StreamJob for WorldGenJob {
         let batch_sections = worldgen::with_gen_dim(dim, |g| {
             g.install_prefetched(prefetched);
             g.ensure_populated_batch(&coords, crate::feature::populate);
-            coords
-                .iter()
-                .map(|&(cx, cz)| {
-                    g.terrain_column_sections_at(cx, cz, min_y, top, crate::feature::populate)
-                })
-                .collect::<Vec<_>>()
+            g.take_columns_sections_batch(&coords, min_y, top, crate::feature::populate)
         });
         let pool = section_pool();
         let mut sections_iter = batch_sections.into_iter().flatten();
@@ -829,7 +828,7 @@ struct SectionTask {
     cx: i32,
     cz: i32,
     ticket: Ticket,
-    sections: Option<Vec<(i32, worldgen::TerrainSectionRows)>>,
+    sections: Option<worldgen::ColumnSectionBatch>,
 }
 
 struct SectionState {
@@ -877,7 +876,13 @@ struct SectionPool {
 /// locally constructed pool goes away cleanly.
 fn section_pool() -> &'static SectionPool {
     static POOL: OnceLock<SectionPool> = OnceLock::new();
-    POOL.get_or_init(|| SectionPool::new(stream_gen_jobs(), STREAM_GEN_CAP, run_section_task))
+    POOL.get_or_init(|| {
+        // Section packing + emitter collection is ~1-2ms/chunk vs ~150ms for
+        // terrain noise; capping section workers avoids oversubscribing cores
+        // alongside `streamgen-w*` and `chunk-delivery-w*`.
+        let workers = (stream_gen_jobs() / 3).clamp(2, 4);
+        SectionPool::new(workers, STREAM_GEN_CAP, run_section_task)
+    })
 }
 
 impl SectionPool {
@@ -910,7 +915,7 @@ impl SectionPool {
         cx: i32,
         cz: i32,
         ticket: Ticket,
-        sections: Option<Vec<(i32, worldgen::TerrainSectionRows)>>,
+        sections: Option<worldgen::ColumnSectionBatch>,
     ) -> bool {
         if !self.ensure_spawned() {
             return false;
@@ -1013,14 +1018,18 @@ fn run_section_task_preloaded(
     dim: DimId,
     cx: i32,
     cz: i32,
-    sections: Vec<(i32, worldgen::TerrainSectionRows)>,
+    sections: worldgen::ColumnSectionBatch,
 ) -> bool {
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        for (sy, rows) in sections {
+        let (rows_list, cols, feature_heights) = sections.into_parts();
+        let mut emitters = Vec::new();
+        for (sy, rows) in rows_list {
             let sec = crate::pack_section(&rows);
+            crate::collect_section_emitters(cx, sy, cz, &sec, &mut emitters);
             crate::install_band_rows(dim, cx, cz, sy, &sec);
             crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
         }
+        crate::publish_chunk_emitters(dim, cx, cz, emitters, cols, feature_heights);
     }))
     .is_ok();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1088,11 +1097,14 @@ fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
             top,
             crate::feature::populate,
         ) {
+            let mut emitters = Vec::new();
             for (sy, rows) in sections {
                 let sec = crate::pack_section(&rows);
+                crate::collect_section_emitters(cx, sy, cz, &sec, &mut emitters);
                 crate::install_band_rows(dim, cx, cz, sy, &sec);
                 crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
             }
+            crate::publish_chunk_emitters(dim, cx, cz, emitters, None, None);
         }
     }));
     r.is_ok()

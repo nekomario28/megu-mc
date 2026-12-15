@@ -2531,6 +2531,10 @@ struct ChunkWarmEntry {
     dim: DimId,
     attempted: u64,
     ticket: Option<async_chunk_delivery::Ticket<FrameOutcome>>,
+    /// Live `stream_gen` ticket held while waiting for a column (or halo
+    /// neighbor) to finish worldgen and publish its sections + emitters before
+    /// any `chunk_frame_pool` build is queued.
+    gen_ticket: Option<stream_gen::Ticket>,
     /// Already-framed `0x27` wire bytes built by a background worker (or
     /// verified in the shared cache), used as a non-blocking fallback if live
     /// ticks bump `chunk_versions_3x3` between worker completion and send.
@@ -12222,7 +12226,9 @@ fn block_entity_fully_buried(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
         .iter()
         .all(|&(dx, dy, dz)| {
-            reg.is_solid_render(block_at_dim(dim, x + dx, y + dy, z + dz))
+            reg.is_solid_render(
+                block_at_loaded_dim(dim, x + dx, y + dy, z + dz).unwrap_or(0),
+            )
         })
 }
 
@@ -12243,7 +12249,7 @@ fn live_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEnti
             .filter_map(|(&(edim, x, y, z), &(block, ref entity))| {
                 // The entry only reaches the client while the block it
                 // describes is still in place.
-                let state = block_at_dim(edim, x, y, z);
+                let state = block_at_loaded_dim(edim, x, y, z).unwrap_or(0);
                 if reg.block_id_of(state) != Some(block) {
                     return None;
                 }
@@ -12710,8 +12716,10 @@ fn warm_chunk_frames(
     // send pass holds `chunks → gen`, so nesting them here in the other order
     // could deadlock a tick-side warm against a connection-side send.
     let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+    let mut in_window: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let mut warm: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     for c in window.unsent(&sent) {
+        in_window.insert(c);
         // The halo is the 3x3 emitter neighbourhood `block_light_sections_dim`
         // and `light_dirty_for_dim` read: a chunk's light is only final once
         // every neighbour that can contribute has recorded emitters.
@@ -12768,6 +12776,7 @@ fn warm_chunk_frames(
                         dim,
                         attempted: tick,
                         ticket: None,
+                        gen_ticket: None,
                         ready: Some(frame),
                     });
             }
@@ -12799,12 +12808,97 @@ fn warm_chunk_frames(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .seed_emitters(current_gen_seq(), dim, occluded, &warm_ordered, &mut gen);
+    // For unoccluded worldgen, also seed `gen` from emitters harvested on the
+    // `stream_gen` section workers. That lets 3x3 neighbor light settle without
+    // building throwaway preliminary frames or outer-halo wire packets.
+    let stream_emitters_mode = worldgen::enabled() && !occluded && allow_generate;
+    if stream_emitters_mode {
+        crate::seed_published_emitters(dim, &warm_ordered, &mut gen);
+        for (&c, e) in warm_state.iter_mut() {
+            if gen.contains_key(&c) || e.gen_ticket.as_ref().is_some_and(|t| t.peek().is_some()) {
+                e.gen_ticket = None;
+            }
+        }
+    }
     const WARM_MAX_INFLIGHT: usize = 64;
+    const GEN_MAX_INFLIGHT: usize = 32;
     let mut in_flight = warm_state
         .values()
         .filter(|e| e.ticket.is_some())
         .count();
+    let mut gen_in_flight = warm_state
+        .values()
+        .filter(|e| e.gen_ticket.as_ref().is_some_and(|gt| gt.peek().is_none()))
+        .count();
+    let ensure_gen_in_flight = |warm_state: &mut HashMap<(i32, i32), ChunkWarmEntry>,
+                                gen_in_flight: &mut usize,
+                                nx: i32,
+                                nz: i32|
+     -> bool {
+        if let Some(e) = warm_state.get(&(nx, nz)) {
+            if e.gen_ticket.as_ref().is_some_and(|gt| gt.peek().is_none()) {
+                return true;
+            }
+        }
+        if *gen_in_flight >= GEN_MAX_INFLIGHT {
+            return true;
+        }
+        if let Some(gt) = stream_gen::request(dim, nx, nz) {
+            if gt.peek().is_none() {
+                *gen_in_flight += 1;
+                warm_state
+                    .entry((nx, nz))
+                    .and_modify(|e| {
+                        e.dim = dim;
+                        e.gen_ticket = Some(gt.clone());
+                    })
+                    .or_insert(ChunkWarmEntry {
+                        dim,
+                        attempted: tick.saturating_sub(WARM_RETRY_TICKS),
+                        ticket: None,
+                        gen_ticket: Some(gt),
+                        ready: None,
+                    });
+                return true;
+            }
+        }
+        false
+    };
     for (cx, cz) in warm_ordered {
+        if stream_emitters_mode {
+            if !in_window.contains(&(cx, cz)) {
+                if gen.contains_key(&(cx, cz)) {
+                    continue;
+                }
+                if ensure_gen_in_flight(&mut warm_state, &mut gen_in_flight, cx, cz) {
+                    continue;
+                }
+            } else if !chunk_light_settled(dim, cx, cz, &gen, allow_generate) {
+                let mut waiting_on_gen = false;
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        let (nx, nz) = (cx + dx, cz + dz);
+                        if gen.contains_key(&(nx, nz)) {
+                            continue;
+                        }
+                        if ensure_gen_in_flight(&mut warm_state, &mut gen_in_flight, nx, nz) {
+                            waiting_on_gen = true;
+                        }
+                    }
+                }
+                if waiting_on_gen {
+                    continue;
+                }
+            }
+        }
+        if in_flight >= WARM_MAX_INFLIGHT {
+            if !stream_emitters_mode || gen_in_flight >= GEN_MAX_INFLIGHT {
+                // `warm_ordered` is sorted closest-first: once both budgets are
+                // full, stop probing farther uncached columns on the tick thread.
+                break;
+            }
+            continue;
+        }
         if !warm_probe_due(warm_state.get(&(cx, cz)), tick) {
             continue;
         }
@@ -12816,15 +12910,10 @@ fn warm_chunk_frames(
                 }
             }
             ChunkFrameLookup::Miss(plan) => {
-                if in_flight >= WARM_MAX_INFLIGHT {
-                    // `warm_ordered` is sorted closest-first: once the in-flight
-                    // pool budget is full and we hit an uncached frontier column,
-                    // stop probing hundreds of farther uncached columns on the
-                    // tick thread every tick.
-                    break;
-                }
                 let prev_ready = warm_state.get(&(cx, cz)).and_then(|e| e.ready.clone());
-                let gen_ticket = allow_generate
+                let prev_gen_ticket = warm_state.get(&(cx, cz)).and_then(|e| e.gen_ticket.clone());
+                let gen_ticket = (allow_generate
+                    && !(stream_emitters_mode && gen.contains_key(&(cx, cz))))
                     .then(|| stream_gen::request(dim, cx, cz))
                     .flatten();
                 let revision = plan.revision;
@@ -12845,6 +12934,7 @@ fn warm_chunk_frames(
                         dim,
                         attempted: tick,
                         ticket,
+                        gen_ticket: prev_gen_ticket,
                         ready: prev_ready,
                     },
                 );
@@ -12892,12 +12982,17 @@ fn rearm_warm_recheck(
         .get(&c)
         .filter(|e| e.dim == dim)
         .and_then(|e| e.ready.clone());
+    let prev_gen_ticket = warm_state
+        .get(&c)
+        .filter(|e| e.dim == dim)
+        .and_then(|e| e.gen_ticket.clone());
     warm_state.insert(
         c,
         ChunkWarmEntry {
             dim,
             attempted: tick,
             ticket: None,
+            gen_ticket: prev_gen_ticket,
             ready: prev_ready,
         },
     );
@@ -13013,6 +13108,7 @@ mod chunk_warm_delivery_tests {
                 dim: DimId::Overworld,
                 attempted: 110,
                 ticket: None,
+                gen_ticket: None,
                 ready: None,
             },
         );
@@ -13049,6 +13145,7 @@ mod chunk_warm_delivery_tests {
             dim: DimId::Overworld,
             attempted: 0,
             ticket: Some(ticket),
+            gen_ticket: None,
             ready: None,
         };
         assert!(!warm_probe_due(Some(&inflight), u64::MAX));
