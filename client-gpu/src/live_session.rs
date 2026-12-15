@@ -17111,6 +17111,12 @@ fn run_connection(
     // a seated player reports look only, because the seat owns its position.
     let mut seated = false;
     let mut last_send = Instant::now();
+    // Vanilla 1.21.1 `ChunkBatchSizeCalculator`: track per-batch decode time so
+    // `chunk_batch_received` scales up to 64 chunks/tick during fast flight
+    // instead of latching to 1 chunk/tick after a small batch.
+    let mut chunk_batch_start: Option<Instant> = None;
+    let mut chunk_batch_ns_per_chunk: f64 = 2_000_000.0;
+    let mut chunk_batch_samples: u32 = 1;
     // Last spawn dimension seen on the wire, used only to approximate the
     // `respawn` `data_kept` byte the typed event drops.
     let mut last_dimension: Option<DimensionMeta> = None;
@@ -17456,11 +17462,30 @@ fn run_connection(
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::CookieRequest(key))),
                 )?;
             }
+            Some(ClientPlayEvent::Play(PlayEvent::ChunkBatchStart)) => {
+                chunk_batch_start = Some(Instant::now());
+            }
             Some(ClientPlayEvent::Play(PlayEvent::ChunkBatchFinished(count))) => {
-                // Vanilla reports the chunks-per-tick rate it actually
-                // consumed; echoing the server window would request a batch
-                // larger than the render side can absorb during join.
-                client.send_chunk_batch_received(count.clamp(1, 10) as f32)?;
+                // Vanilla 1.21.1 `ChunkBatchSizeCalculator`: smooth per-chunk
+                // receive/decode latency and request `25ms / avg_ns_per_chunk`
+                // clamped to `[1.0, 64.0]` (never latching to `1.0` on a 1-chunk
+                // trickle batch).
+                if count > 0 {
+                    if let Some(started) = chunk_batch_start.take() {
+                        let sample = started.elapsed().as_nanos() as f64 / f64::from(count);
+                        let clamped = sample.clamp(
+                            chunk_batch_ns_per_chunk / 3.0,
+                            chunk_batch_ns_per_chunk * 3.0,
+                        );
+                        let n = f64::from(chunk_batch_samples.min(49));
+                        chunk_batch_ns_per_chunk =
+                            (chunk_batch_ns_per_chunk * n + clamped) / (n + 1.0);
+                        chunk_batch_samples = chunk_batch_samples.saturating_add(1);
+                    }
+                }
+                let desired = (25_000_000.0 / chunk_batch_ns_per_chunk.max(1.0))
+                    .clamp(1.0, 64.0) as f32;
+                client.send_chunk_batch_received(desired)?;
             }
             Some(ClientPlayEvent::Play(PlayEvent::Teleport(ref teleport))) => {
                 let previous_pose = last_input.map(|(movement, _)| movement.pose);

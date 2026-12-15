@@ -796,7 +796,9 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     let mut in_water = false;
     let mut on_soul_block = false;
     for dy in [-1.0f64, 0.0, 1.0] {
-        let raw_name = ac_block_name(block_at_dim(dim, bx, (y + dy).floor() as i32, bz));
+        let raw_name = ac_block_name(
+            block_at_loaded_dim(dim, bx, (y + dy).floor() as i32, bz).unwrap_or(0),
+        );
         if !raw_name.is_empty() && !raw_name.starts_with("minecraft:") {
             s.mod_transport = true;
             s.unknown_modifiers = true;
@@ -823,7 +825,9 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     s.soul_speed = ac_soul_speed_effective(soul_speed_lvl, on_soul_block);
     // Under the feet for a step or two: slime/beds bounce from below; modded blocks
     // (belts/elevators/contraptions) keep generous transport allowance.
-    let below = ac_block_name(block_at_dim(dim, bx, (y - 2.0).floor() as i32, bz));
+    let below = ac_block_name(
+        block_at_loaded_dim(dim, bx, (y - 2.0).floor() as i32, bz).unwrap_or(0),
+    );
     if !below.is_empty() && !below.starts_with("minecraft:") {
         s.mod_transport = true;
         s.unknown_modifiers = true;
@@ -2048,7 +2052,7 @@ fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
     for by in (min[1].floor() as i32 - 1)..=(max[1].floor() as i32) {
         for bz in (min[2].floor() as i32)..=(max[2].floor() as i32) {
             for bx in (min[0].floor() as i32)..=(max[0].floor() as i32) {
-                let st = block_at_dim(dim, bx, by, bz);
+                let st = block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
                 if reg.is_air(st) {
                     continue;
                 }
@@ -2127,7 +2131,7 @@ fn ac_solid_ground_underfoot(dim: DimId, pos: (f64, f64, f64)) -> bool {
         return false;
     };
     ac_solid_ground_underfoot_with(pos, |bx, by, bz| {
-        let st = block_at_dim(dim, bx, by, bz);
+        let st = block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
         if reg.is_air(st) {
             return None;
         }
@@ -2239,7 +2243,7 @@ fn ac_dest_collides_solid(
     };
     let height = ac_player_pose_height(me, dim, from, state);
     ac_aabb_collides_new_solid(from, to, height, |bx, by, bz| {
-        let st = block_at_dim(dim, bx, by, bz);
+        let st = block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
         if reg.is_air(st) {
             None
         } else {

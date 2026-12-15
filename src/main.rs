@@ -19106,10 +19106,7 @@ fn chunk_is_materialized_for_tick(dim: DimId, cx: i32, cz: i32) -> bool {
         return true;
     }
     let key = (dim, cx, cz);
-    if section_store().map.read(&key).contains_key(&key) {
-        return true;
-    }
-    world().read(&key).contains_key(&key)
+    section_store().map.read(&key).contains_key(&key)
 }
 
 /// Surface height (`first non-solid cell above the highest solid block`) read

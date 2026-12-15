@@ -2406,7 +2406,7 @@ pub(crate) fn register_beard_resolver(resolver: BeardResolver) {
         .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
 }
 
-fn global_beard_resolver() -> Option<BeardResolver> {
+pub(crate) fn global_beard_resolver() -> Option<BeardResolver> {
     *GLOBAL_BEARD_RESOLVER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4232,7 +4232,7 @@ const CARVE_WG_BOUND: usize = 4096;
 
 /// Chunks whose FEATURES-layer bucket (`feat_c` + `pop_done`) stays resident. Unchanged
 /// by the chunk-state repair: it is a cache of block writes, not of stage identity.
-const FEATURE_BUCKET_BOUND: usize = 384;
+const FEATURE_BUCKET_BOUND: usize = 4096;
 
 /// Base terrain sections (`terr_c`) retained for chunks a worker has already filled:
 /// 512 x 16 KiB = 8 MiB. One prefetched group is at most `2 * jobs` chunks (24 sections
@@ -4242,7 +4242,7 @@ const FEATURE_BUCKET_BOUND: usize = 384;
 /// The A/B switch is `MEGU_TERRAIN_STORE_BOUND` (see [`terrain_store_bound`]): retention
 /// is the only thing the bound decides, so the two arms must produce the same bytes and the
 /// same `terr_c` hit/miss counts for every section a caller actually asks for.
-const TERRAIN_STORE_BOUND: usize = 512;
+const TERRAIN_STORE_BOUND: usize = 4096;
 
 /// The retention bound in force, `MEGU_TERRAIN_STORE_BOUND` or [`TERRAIN_STORE_BOUND`].
 pub fn terrain_store_bound() -> usize {
@@ -4641,10 +4641,10 @@ fn share_nofeat() -> bool {
     *NOFEAT.get_or_init(|| env_flag!("MEGU_NOFEAT"))
 }
 
-const BASE_CACHE_CAP: usize = 64;
-const BEARD_CACHE_CAP: usize = 128;
-const COL_CACHE_CAP: usize = 128;
-const PRELIM_CACHE_CAP: usize = 512;
+const BASE_CACHE_CAP: usize = 2048;
+const BEARD_CACHE_CAP: usize = 1024;
+const COL_CACHE_CAP: usize = 1024;
+const PRELIM_CACHE_CAP: usize = 4096;
 
 #[inline]
 fn base_cache_cap() -> usize {
@@ -13277,7 +13277,20 @@ pub fn chunk_cols_scratch(
 pub(crate) fn bg_task_pool() -> &'static megu_core::task_pool::MeguTaskPool {
     static POOL: std::sync::OnceLock<megu_core::task_pool::MeguTaskPool> =
         std::sync::OnceLock::new();
-    POOL.get_or_init(megu_core::task_pool::MeguTaskPool::for_host)
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let bg_workers = if cores <= 2 {
+            1
+        } else {
+            cores.saturating_sub(2).max(1)
+        };
+        megu_core::task_pool::MeguTaskPool::new(megu_core::task_pool::PoolTopologyConfig::new(
+            1,
+            bg_workers,
+        ))
+    })
 }
 
 /// Run `f` in a scoped parallel batch on the resident background task pool.
@@ -13589,6 +13602,31 @@ pub fn terrain_jobs() -> usize {
 /// `Gen`'s caches of RSS.
 pub const TERRAIN_MAX_JOBS: usize = 8;
 
+/// Parallelism for multi-chunk pre-carve and dependency-DAG feature waves on
+/// the resident background pool. Honors `MEGU_GEN_JOBS`/`MEGU_GEN_WORKERS`
+/// when set; otherwise scales with host cores (leaving 2 cores for the tick
+/// loop and network/delivery threads).
+pub(crate) fn worldgen_parallel_jobs() -> usize {
+    if let Some(v) = env_str!("MEGU_GEN_JOBS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n;
+        }
+    }
+    if let Some(v) = env_str!("MEGU_GEN_WORKERS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n;
+        }
+    }
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    if cores <= 2 {
+        1
+    } else {
+        cores.saturating_sub(2).clamp(1, 16)
+    }
+}
+
 /// Is this chunk's `ChunkCols` already in the generator's cache? Diagnostic only: it
 /// tells whether a caller that asks for columns also pays for their generation.
 /// Does this chunk's column set carry beardifier data? Diagnostic for the cache rule
@@ -13861,6 +13899,11 @@ impl Gen {
             }
             self.col_c.insert((cx, cz), arc);
         }
+    }
+
+    /// Borrow already-cached columns from the owner without recomputing them.
+    pub(crate) fn cached_cols(&self, cx: i32, cz: i32) -> Option<std::sync::Arc<ChunkCols>> {
+        self.col_c.get(&(cx, cz)).cloned()
     }
 
     /// Install a wave worker's biome unions onto the owner (A3-a): `populate_worker`
@@ -17030,6 +17073,40 @@ impl Gen {
         }
     }
 
+    /// Populate a contiguous batch of streamed chunks in one `populate_in_order`
+    /// pass using each chunk's exact `POP_WRITE_RADIUS` (`3x3`) promotion window
+    /// (`ChunkStatus.FULL` requirement), instead of the 3-ring (`7x7`) single-ticket
+    /// cascade used by isolated offline dumps. Every cross-border feature/tree/ore
+    /// write and post-processing mark that can reach `(cx, cz)` comes from its `3x3`
+    /// neighborhood, so every delivered chunk promotes to `FULL` with identical
+    /// Vanilla 1.21.1 block/feature parity at ~5x lower frontier cost.
+    pub(crate) fn ensure_populated_batch(
+        &mut self,
+        chunks: &[(i32, i32)],
+        mut populate: impl FnMut(&mut Gen, i32, i32),
+    ) {
+        let mut order: Vec<(i32, i32)> = Vec::new();
+        let mut seen: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        for &(cx, cz) in chunks {
+            if self.promotion_window_ready(cx, cz) {
+                continue;
+            }
+            for c in request_box(
+                cx - POP_WRITE_RADIUS,
+                cz - POP_WRITE_RADIUS,
+                cx + POP_WRITE_RADIUS,
+                cz + POP_WRITE_RADIUS,
+            ) {
+                if !self.pop_done.contains(&c) && seen.insert(c) {
+                    order.push(c);
+                }
+            }
+        }
+        if !order.is_empty() {
+            self.populate_in_order(order, &mut populate);
+        }
+    }
+
     /// Highest non-air (`0`) / solid (`1`) feature-written block + 1 in a column.
     pub(crate) fn feature_height(&self, x: i32, z: i32, solid: usize) -> i32 {
         match self.feat_hm.get(&(x, z)) {
@@ -20132,21 +20209,32 @@ pub fn biome_section_dim(dimension: DimId, cx: i32, sy: i32, cz: i32) -> Option<
     if let Some(biome) = custom_biome_id(dimension) {
         return Some(Box::new([biome; 64]));
     }
-    ensure_dim_generator(dimension);
-    let mut gg = gen_lock_dim(dimension);
-    let g = gg.as_mut()?;
-    let mut out = Box::new([39i64; 64]); // plains
-    let (qx0, qy0, qz0) = (cx * 4, sy >> 2, cz * 4);
-    for lx in 0..4 {
-        for ly in 0..4 {
-            for lz in 0..4 {
-                if let Some((b, _)) = g.biome_container_quart(qx0 + lx, qy0 + ly, qz0 + lz) {
-                    out[((ly << 4) | (lz << 2) | lx) as usize] = b;
+    let generation = crate::current_gen_seq();
+    thread_local! {
+        static BIOME_SCRATCH: std::cell::RefCell<Option<(DimId, u64, Gen)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    BIOME_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_init = !matches!(slot.as_ref(), Some((d, g_seq, _)) if *d == dimension && *g_seq == generation);
+        if needs_init {
+            let data = data_snapshot_dim(dimension)?;
+            *slot = Some((dimension, generation, Gen::fresh_scratch(data)));
+        }
+        let (_, _, g) = slot.as_mut()?;
+        let mut out = Box::new([39i64; 64]); // plains
+        let (qx0, qy0, qz0) = (cx * 4, sy >> 2, cz * 4);
+        for lx in 0..4 {
+            for ly in 0..4 {
+                for lz in 0..4 {
+                    if let Some((b, _)) = g.biome_container_quart(qx0 + lx, qy0 + ly, qz0 + lz) {
+                        out[((ly << 4) | (lz << 2) | lx) as usize] = b;
+                    }
                 }
             }
         }
-    }
-    Some(out)
+        Some(out)
+    })
 }
 
 #[cfg(all(test, megu_vanilla_data))]

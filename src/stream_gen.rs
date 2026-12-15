@@ -49,6 +49,23 @@ trait StreamJob: Send + Sync + 'static {
     /// ticket itself; `Deferred` hands settlement to work the job queued
     /// elsewhere (it was given the `Ticket` to resolve when that work lands).
     fn commit(&self, key: GenKey, prepared: Self::Prepared, ticket: Ticket) -> CommitDisposition;
+
+    /// Run a contiguous batch of same-dimension, same-generation commits.
+    /// Default delegates to `commit` in order; `WorldGenJob` overrides this to
+    /// install all prefetched chunks and run `ensure_populated_batch` so the
+    /// parallel pre-carve and dependency-DAG feature waves fire across cores.
+    fn commit_batch(
+        &self,
+        items: Vec<(GenKey, Self::Prepared, Ticket)>,
+    ) -> Vec<(Ticket, CommitDisposition)> {
+        items
+            .into_iter()
+            .map(|(key, prepared, ticket)| {
+                let disp = self.commit(key, prepared, ticket.clone());
+                (ticket, disp)
+            })
+            .collect()
+    }
 }
 
 /// How a commit leaves its ticket.
@@ -66,20 +83,31 @@ struct TicketInner {
     key: GenKey,
     outcome: Mutex<Option<bool>>,
     ready: Condvar,
+    waiters: AtomicUsize,
+}
+
+impl TicketInner {
+    fn resolve(&self, ok: bool) {
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+        self.ready.notify_all();
+    }
 }
 
 /// One streamed chunk's generation, shared by every requester that asked for
 /// the same `(dim, cx, cz)` before it finished.
-#[derive(Clone)]
 pub(crate) struct Ticket(Arc<TicketInner>);
 
 impl Ticket {
+    fn from_inner(inner: Arc<TicketInner>) -> Self {
+        inner.waiters.fetch_add(1, Ordering::Relaxed);
+        Ticket(inner)
+    }
+
     /// Write the outcome and wake every waiter. The committer calls this for
     /// commits that settle in-line; a job that deferred its commit calls it
     /// from whatever worker finishes the deferred half.
     fn resolve(&self, ok: bool) {
-        *self.0.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
-        self.0.ready.notify_all();
+        self.0.resolve(ok);
     }
 
     /// Block until the queued generation resolves. `true` when the committer
@@ -123,6 +151,18 @@ impl Ticket {
     #[cfg(test)]
     fn peek(&self) -> Option<bool> {
         *self.0.outcome.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Clone for Ticket {
+    fn clone(&self) -> Self {
+        Ticket::from_inner(self.0.clone())
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -262,7 +302,7 @@ impl<J: StreamJob> Queue<J> {
             st.clear(generation);
         }
         if let Some(t) = st.tickets.get(&key) {
-            return Some(Ticket(t.clone()));
+            return Some(Ticket::from_inner(t.clone()));
         }
         if st.tickets.len() >= self.cap {
             // Resolved tickets are dead weight a re-request would regenerate
@@ -301,6 +341,7 @@ impl<J: StreamJob> Queue<J> {
             key,
             outcome: Mutex::new(None),
             ready: Condvar::new(),
+            waiters: AtomicUsize::new(1),
         });
         st.tickets.insert(key, inner.clone());
         st.ticket_order.push_back((seq, key));
@@ -420,6 +461,10 @@ mod stream_gen_test_support {
         pub(super) fn shared_handle(&self) -> Arc<SectionShared> {
             Arc::clone(&self.shared)
         }
+
+        pub(super) fn submit(&self, dim: DimId, cx: i32, cz: i32, ticket: Ticket) -> bool {
+            self.submit_with_sections(dim, cx, cz, ticket, None)
+        }
     }
 }
 
@@ -449,6 +494,24 @@ impl<J: StreamJob> QueueShared<J> {
                 let mut st = self.lock();
                 loop {
                     if let Some(t) = st.pending.pop_front() {
+                        // Every requester dropped its ticket (e.g. a fast-flying
+                        // player already left this column's window). Skip `prepare`
+                        // and record a failed sentinel for `commit_loop` so `commit_next`
+                        // advances without breaking sequence ordering; remove from
+                        // `st.tickets` while still holding `st` so a racing requester
+                        // cannot attach to this cancelled ticket.
+                        if t.waiters.load(Ordering::Acquire) == 0 {
+                            if st.tickets.get(&t.key).is_some_and(|e| e.seq == t.seq) {
+                                st.tickets.remove(&t.key);
+                            }
+                            t.resolve(false);
+                            st.prepared.insert(t.seq, (t, Err(())));
+                            drop(st);
+                            self.commit_cv.notify_one();
+                            STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
+                            st = self.lock();
+                            continue;
+                        }
                         break t;
                     }
                     // Checked under the lock `shutdown` sets it under, and
@@ -484,10 +547,11 @@ impl<J: StreamJob> QueueShared<J> {
     /// outcome to the job's own asynchronous tail — populate order, the
     /// determinism contract, is complete either way.
     fn commit_loop(self: &Arc<Self>) {
+        const COMMIT_BATCH_MAX: usize = 16;
         self.live.fetch_add(1, Ordering::Relaxed);
         let _live = LiveGuard(&self.live);
         loop {
-            let (ticket, prepared) = {
+            let (first, extras, current) = {
                 let mut st = self.lock();
                 loop {
                     // Stop is checked before claiming more work: `shutdown`
@@ -498,42 +562,121 @@ impl<J: StreamJob> QueueShared<J> {
                     }
                     let next = st.commit_next;
                     if let Some(v) = st.prepared.remove(&next) {
-                        break v;
+                        // Abandoned before commit: skip populate/section work so
+                        // stale warmup/behind-player chunks never starve flight.
+                        if v.0.waiters.load(Ordering::Acquire) == 0 {
+                            if st.tickets.get(&v.0.key).is_some_and(|e| e.seq == v.0.seq) {
+                                st.tickets.remove(&v.0.key);
+                            }
+                            v.0.resolve(false);
+                            st.commit_next += 1;
+                            STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let current = st.generation;
+                        let mut extras = Vec::new();
+                        if v.0.generation == current && v.1.is_ok() {
+                            let dim = v.0.key.0;
+                            let mut seq = next + 1;
+                            while extras.len() + 1 < COMMIT_BATCH_MAX {
+                                let eligible = st.prepared.get(&seq).is_some_and(|(t, res)| {
+                                    t.generation == current
+                                        && t.key.0 == dim
+                                        && res.is_ok()
+                                        && t.waiters.load(Ordering::Acquire) > 0
+                                });
+                                if !eligible {
+                                    break;
+                                }
+                                if let Some(ev) = st.prepared.remove(&seq) {
+                                    extras.push(ev);
+                                    seq += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        break (v, extras, current);
                     }
                     st = self.commit_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let current = self.lock().generation;
-            let disposition = if ticket.generation != current {
-                CommitDisposition::Resolve(false)
-            } else {
-                match prepared {
-                    Ok(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.job.commit(ticket.key, p, Ticket(ticket.clone()))
-                    }))
-                    .unwrap_or(CommitDisposition::Resolve(false)),
-                    Err(()) => CommitDisposition::Resolve(false),
-                }
-            };
-            match disposition {
-                CommitDisposition::Resolve(ok) => {
-                    {
+            if extras.is_empty() {
+                let (ticket, prepared) = first;
+                let disposition = if ticket.generation != current {
+                    CommitDisposition::Resolve(false)
+                } else {
+                    match prepared {
+                        Ok(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.job.commit(ticket.key, p, Ticket::from_inner(ticket.clone()))
+                        }))
+                        .unwrap_or(CommitDisposition::Resolve(false)),
+                        Err(()) => CommitDisposition::Resolve(false),
+                    }
+                };
+                match disposition {
+                    CommitDisposition::Resolve(ok) => {
+                        {
+                            let mut st = self.lock();
+                            st.commit_next += 1;
+                        }
+                        ticket.resolve(ok);
+                        if ok {
+                            STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
+                            prof_note();
+                        } else {
+                            STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    CommitDisposition::Deferred => {
+                        // The job owns settlement from here; the sequence still
+                        // advances so the ordered lane never waits on it.
                         let mut st = self.lock();
                         st.commit_next += 1;
                     }
-                    Ticket(ticket.clone()).resolve(ok);
-                    if ok {
-                        STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
-                        prof_note();
-                    } else {
-                        STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                let batch_len = 1 + extras.len();
+                let mut tickets_fallback = Vec::with_capacity(batch_len);
+                let mut items = Vec::with_capacity(batch_len);
+                let (t0, p0) = first;
+                tickets_fallback.push(t0.clone());
+                if let Ok(p) = p0 {
+                    items.push((t0.key, p, Ticket::from_inner(t0)));
+                }
+                for (t, p) in extras {
+                    tickets_fallback.push(t.clone());
+                    if let Ok(p) = p {
+                        items.push((t.key, p, Ticket::from_inner(t)));
                     }
                 }
-                CommitDisposition::Deferred => {
-                    // The job owns settlement from here; the sequence still
-                    // advances so the ordered lane never waits on it.
+                let outcomes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.job.commit_batch(items)
+                }));
+                {
                     let mut st = self.lock();
-                    st.commit_next += 1;
+                    st.commit_next += batch_len as u64;
+                }
+                match outcomes {
+                    Ok(results) => {
+                        for (ticket, disposition) in results {
+                            if let CommitDisposition::Resolve(ok) = disposition {
+                                ticket.resolve(ok);
+                                if ok {
+                                    STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
+                                    prof_note();
+                                } else {
+                                    STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for ticket in tickets_fallback {
+                            ticket.resolve(false);
+                            STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -556,21 +699,36 @@ impl StreamJob for WorldGenJob {
     /// itself is the parallelism, so each prepare is a single scratch generator.
     fn prepare(&self, key: GenKey) -> Result<PreparedChunk, ()> {
         let (dim, cx, cz) = key;
-        let data = worldgen::data_snapshot_dim(dim).ok_or(())?;
-        let resolver = worldgen::with_gen_dim(dim, |g| g.beard_resolver()).flatten();
+        let generation = crate::current_gen_seq();
         let (lo, hi) = (dim.min_y(), dim.min_y() + dim.height() - 16);
-        let mut g = Gen::fresh_scratch(data);
-        if let Some(resolver) = resolver {
-            g.set_beard_resolver(resolver);
+        // Reuse one scratch `Gen` per worker thread per `(dim, generation)` so
+        // structure starts, beardifier chunks, and column/biome memos stay warm
+        // across consecutive chunks instead of rebuilding from scratch every chunk.
+        thread_local! {
+            static WORKER_SCRATCH: std::cell::RefCell<Option<(DimId, u64, Gen)>> =
+                const { std::cell::RefCell::new(None) };
         }
-        let cols = g.cols(cx, cz);
-        Ok(g
-            .build_terrain_rows(cx, cz, lo, hi, cols)
-            .map(|(cols, rows)| PrefetchedTerrain {
-                key: (cx, cz),
-                cols,
-                rows,
-            }))
+        WORKER_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_init = !matches!(slot.as_ref(), Some((d, g_seq, _)) if *d == dim && *g_seq == generation);
+            if needs_init {
+                let data = worldgen::data_snapshot_dim(dim).ok_or(())?;
+                let mut g = Gen::fresh_scratch(data);
+                if let Some(resolver) = worldgen::global_beard_resolver() {
+                    g.set_beard_resolver(resolver);
+                }
+                *slot = Some((dim, generation, g));
+            }
+            let (_, _, g) = slot.as_mut().ok_or(())?;
+            let cols = g.cols(cx, cz);
+            Ok(g
+                .build_terrain_rows(cx, cz, lo, hi, cols)
+                .map(|(cols, rows)| PrefetchedTerrain {
+                    key: (cx, cz),
+                    cols,
+                    rows,
+                }))
+        })
     }
 
     /// The lock half, split at the point where order stops mattering.
@@ -591,13 +749,16 @@ impl StreamJob for WorldGenJob {
     /// synchronous commit gave.
     fn commit(&self, key: GenKey, prepared: PreparedChunk, ticket: Ticket) -> CommitDisposition {
         let (dim, cx, cz) = key;
-        let _ = worldgen::with_gen_dim(dim, |g| {
+        let min_y = dim.min_y();
+        let top = min_y + dim.height();
+        let sections = worldgen::with_gen_dim(dim, |g| {
             if let Some(chunk) = prepared {
                 g.install_prefetched(vec![Some(chunk)]);
             }
-            g.ensure_populated(cx, cz, crate::feature::populate);
+            g.ensure_populated_batch(&[(cx, cz)], crate::feature::populate);
+            g.terrain_column_sections_at(cx, cz, min_y, top, crate::feature::populate)
         });
-        if section_pool().submit(dim, cx, cz, ticket) {
+        if section_pool().submit_with_sections(dim, cx, cz, ticket, sections) {
             CommitDisposition::Deferred
         } else {
             // No section lane (spawn failure or a full queue): settle failed
@@ -605,6 +766,49 @@ impl StreamJob for WorldGenJob {
             // sections itself.
             CommitDisposition::Resolve(false)
         }
+    }
+
+    fn commit_batch(
+        &self,
+        items: Vec<(GenKey, PreparedChunk, Ticket)>,
+    ) -> Vec<(Ticket, CommitDisposition)> {
+        let Some(&((dim, _, _), _, _)) = items.first() else {
+            return Vec::new();
+        };
+        let min_y = dim.min_y();
+        let top = min_y + dim.height();
+        let mut prefetched: Vec<Option<PrefetchedTerrain>> = Vec::with_capacity(items.len());
+        let mut coords: Vec<(i32, i32)> = Vec::with_capacity(items.len());
+        let mut tickets: Vec<(i32, i32, Ticket)> = Vec::with_capacity(items.len());
+        for ((_, cx, cz), prepared, ticket) in items {
+            prefetched.push(prepared);
+            coords.push((cx, cz));
+            tickets.push((cx, cz, ticket));
+        }
+        let batch_sections = worldgen::with_gen_dim(dim, |g| {
+            g.install_prefetched(prefetched);
+            g.ensure_populated_batch(&coords, crate::feature::populate);
+            coords
+                .iter()
+                .map(|&(cx, cz)| {
+                    g.terrain_column_sections_at(cx, cz, min_y, top, crate::feature::populate)
+                })
+                .collect::<Vec<_>>()
+        });
+        let pool = section_pool();
+        let mut sections_iter = batch_sections.into_iter().flatten();
+        tickets
+            .into_iter()
+            .map(|(cx, cz, ticket)| {
+                let t_ret = ticket.clone();
+                let sections = sections_iter.next();
+                if pool.submit_with_sections(dim, cx, cz, ticket, sections) {
+                    (t_ret, CommitDisposition::Deferred)
+                } else {
+                    (t_ret, CommitDisposition::Resolve(false))
+                }
+            })
+            .collect()
     }
 }
 
@@ -625,6 +829,7 @@ struct SectionTask {
     cx: i32,
     cz: i32,
     ticket: Ticket,
+    sections: Option<Vec<(i32, worldgen::TerrainSectionRows)>>,
 }
 
 struct SectionState {
@@ -699,7 +904,14 @@ impl SectionPool {
     /// when the lanes could not start, the queue is at its bound, or the pool is
     /// stopping — the caller then resolves its ticket failed and the waiter
     /// builds inline.
-    fn submit(&self, dim: DimId, cx: i32, cz: i32, ticket: Ticket) -> bool {
+    fn submit_with_sections(
+        &self,
+        dim: DimId,
+        cx: i32,
+        cz: i32,
+        ticket: Ticket,
+        sections: Option<Vec<(i32, worldgen::TerrainSectionRows)>>,
+    ) -> bool {
         if !self.ensure_spawned() {
             return false;
         }
@@ -714,6 +926,7 @@ impl SectionPool {
                 cx,
                 cz,
                 ticket,
+                sections,
             });
         }
         self.shared.cv.notify_one();
@@ -796,6 +1009,26 @@ fn run_section_task(dim: DimId, cx: i32, cz: i32) -> bool {
     ok
 }
 
+fn run_section_task_preloaded(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    sections: Vec<(i32, worldgen::TerrainSectionRows)>,
+) -> bool {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for (sy, rows) in sections {
+            let sec = crate::pack_section(&rows);
+            crate::install_band_rows(dim, cx, cz, sy, &sec);
+            crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
+        }
+    }))
+    .is_ok();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::chunkgen_spawn_committed(dim, cx, cz);
+    }));
+    ok
+}
+
 /// Worker loop for the section lane: build, pack and publish every section of
 /// the chunk, then settle its ticket. A panic anywhere in the pass resolves the
 /// ticket failed — the waiter regenerates inline, the same fallback a failed
@@ -819,8 +1052,9 @@ fn section_worker_loop(shared: Arc<SectionShared>) {
                 st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (shared.run)(task.dim, task.cx, task.cz)
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task.sections {
+            Some(sections) => run_section_task_preloaded(task.dim, task.cx, task.cz, sections),
+            None => (shared.run)(task.dim, task.cx, task.cz),
         }))
         .unwrap_or(false);
         {
@@ -869,13 +1103,13 @@ fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
 /// Outstanding-ticket cap. A window's `next_batch` is ack-paced well below
 /// this; the cap exists for pathological request floods, where declining is
 /// safer than queuing unbounded `PrefetchedTerrain` (~0.4 MiB per chunk).
-const STREAM_GEN_CAP: usize = 512;
+const STREAM_GEN_CAP: usize = 2048;
 
 fn stream_gen_jobs_for_cores(cores: usize) -> usize {
     if cores <= 2 {
         1
     } else {
-        cores.saturating_sub(2).clamp(1, 8)
+        cores.saturating_sub(2).clamp(1, 14)
     }
 }
 
@@ -929,6 +1163,8 @@ pub(crate) static STREAMGEN_COMMITTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STREAMGEN_FAILED: AtomicU64 = AtomicU64::new(0);
 /// Requests declined because the ticket map was full of unresolved work.
 pub(crate) static STREAMGEN_FULL: AtomicU64 = AtomicU64::new(0);
+/// Queued chunks skipped before prepare or commit because every requester dropped its ticket.
+pub(crate) static STREAMGEN_CANCELLED: AtomicU64 = AtomicU64::new(0);
 /// Chunks a `populate` pass decorated *on the tick thread* — the stall this
 /// queue exists to remove. Owned by `worldgen` so the module graph stays acyclic.
 pub(crate) use crate::worldgen::TICK_GENERATED_CHUNKS;
@@ -944,11 +1180,12 @@ pub(crate) fn prof_note() {
     let committed = STREAMGEN_COMMITTED.load(Ordering::Relaxed);
     if committed.is_multiple_of(64) {
         eprintln!(
-            "[streamgen] requested={} committed={} failed={} full={} tick_generated={}",
+            "[streamgen] requested={} committed={} failed={} full={} cancelled={} tick_generated={}",
             STREAMGEN_REQUESTED.load(Ordering::Relaxed),
             committed,
             STREAMGEN_FAILED.load(Ordering::Relaxed),
             STREAMGEN_FULL.load(Ordering::Relaxed),
+            STREAMGEN_CANCELLED.load(Ordering::Relaxed),
             TICK_GENERATED_CHUNKS.load(Ordering::Relaxed),
         );
     }
@@ -1217,6 +1454,7 @@ mod tests {
             key,
             outcome: Mutex::new(None),
             ready: Condvar::new(),
+            waiters: AtomicUsize::new(1),
         }))
     }
 

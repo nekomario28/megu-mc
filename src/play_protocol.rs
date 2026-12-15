@@ -12775,7 +12775,11 @@ fn warm_chunk_frames(
     }
     // Bound the state map to the live warm set: columns that left the window
     // (or whose lane flipped) are re-probed fresh if they ever return.
+    let before_retain = warm_state.len();
     warm_state.retain(|c, _| warm.contains(c));
+    if warm_state.len() < before_retain {
+        chunk_frame_pool().prune_cancelled();
+    }
     if warm.is_empty() {
         return HashMap::new();
     }
@@ -12795,7 +12799,7 @@ fn warm_chunk_frames(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .seed_emitters(current_gen_seq(), dim, occluded, &warm_ordered, &mut gen);
-    const WARM_MAX_INFLIGHT: usize = 32;
+    const WARM_MAX_INFLIGHT: usize = 64;
     let mut in_flight = warm_state
         .values()
         .filter(|e| e.ticket.is_some())

@@ -1522,8 +1522,9 @@ impl OverworldSpawnQueries for LiveNaturalSpawnQueries<'_> {
     fn can_see_sky_from_below_water(&self, pos: NaturalSpawnPos) -> bool {
         // `Level.canSeeSkyFromBelowWater`: full sky light, or the water column
         // whose surface height reaches the cell.
-        self.sky_light(pos) >= 15
-            || (self.fluid_is_water(pos) && world_surface_dim(self.dim, pos.x, pos.z) <= pos.y)
+        let surface = height_at_published_dim(self.dim, pos.x, pos.z)
+            .unwrap_or_else(|| world_surface_dim(self.dim, pos.x, pos.z));
+        self.sky_light(pos) >= 15 || (self.fluid_is_water(pos) && surface <= pos.y)
     }
 
     fn is_valid_spawn(&self, pos: NaturalSpawnPos) -> bool {
@@ -2093,7 +2094,14 @@ fn spawn_nightly_hostile_scratch_bounded(
     for &(cx, cz) in &sorted_chunks {
         let ox = cx * 16 + rng.next_bound(16);
         let oz = cz * 16 + rng.next_bound(16);
-        let Some(oy) = nightly_spawn_origin_y(dim, world_surface_dim(dim, ox, oz) as f64, &mut rng) else {
+        let surface = if let Some(h) = height_at_published_dim(dim, ox, oz) {
+            h
+        } else if !worldgen::enabled() || worldgen::world_is_flat() || worldgen::world_is_debug() {
+            world_surface_dim(dim, ox, oz)
+        } else {
+            continue;
+        };
+        let Some(oy) = nightly_spawn_origin_y(dim, surface as f64, &mut rng) else {
             continue;
         };
         let origin = NaturalSpawnPos { x: ox, y: oy, z: oz };
@@ -2388,7 +2396,14 @@ fn spawn_natural_category_scratch_bounded(
         // skips the whole call when the roll lands on the world bottom.
         let ox = cx * 16 + rng.next_bound(16);
         let oz = cz * 16 + rng.next_bound(16);
-        let top = (world_surface_dim(dim, ox, oz) + 1).min(dim.min_y() + dim.height() - 1);
+        let surface = if let Some(h) = height_at_published_dim(dim, ox, oz) {
+            h
+        } else if !worldgen::enabled() || worldgen::world_is_flat() || worldgen::world_is_debug() {
+            world_surface_dim(dim, ox, oz)
+        } else {
+            continue;
+        };
+        let top = (surface + 1).min(dim.min_y() + dim.height() - 1);
         if top <= dim.min_y() {
             continue;
         }

@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Shared resolution slot for one in-flight build. `Some(Ok)` is a finished
@@ -39,6 +39,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 struct TicketInner<R> {
     outcome: Mutex<Option<Result<Arc<R>, ()>>>,
     ready: Condvar,
+    waiters: AtomicUsize,
 }
 
 /// One in-flight build, shared by every requester that asked for the same key
@@ -47,7 +48,14 @@ pub(crate) struct Ticket<R>(Arc<TicketInner<R>>);
 
 impl<R> Clone for Ticket<R> {
     fn clone(&self) -> Self {
+        self.0.waiters.fetch_add(1, Ordering::Relaxed);
         Ticket(self.0.clone())
+    }
+}
+
+impl<R> Drop for Ticket<R> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -161,6 +169,16 @@ impl<K: Eq + Hash, J, R> Shared<K, J, R> {
                 let mut st = self.lock();
                 loop {
                     if let Some(p) = st.pending.pop_front() {
+                        // Every requester dropped its ticket (e.g. a fast-flying
+                        // player already left this column's window). Drop the
+                        // stale build while still holding `st` so a racing
+                        // requester cannot attach to this ticket.
+                        if p.ticket.waiters.load(Ordering::Acquire) == 0 {
+                            st.in_flight.remove(&p.key);
+                            Self::resolve(&p.ticket, Err(()));
+                            ASYNC_FRAMES_CANCELLED.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         break p;
                     }
                     if self.stop.load(Ordering::Relaxed) {
@@ -260,6 +278,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
         }
         let mut st = self.shared.lock();
         if let Some(t) = st.in_flight.get(&key) {
+            t.waiters.fetch_add(1, Ordering::Relaxed);
             ASYNC_FRAMES_DEDUPED.fetch_add(1, Ordering::Relaxed);
             return Some(Ticket(t.clone()));
         }
@@ -270,6 +289,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
         let ticket = Arc::new(TicketInner {
             outcome: Mutex::new(None),
             ready: Condvar::new(),
+            waiters: AtomicUsize::new(1),
         });
         st.in_flight.insert(key, ticket.clone());
         st.pending.push_back(Pending {
@@ -281,6 +301,35 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
         self.shared.work_cv.notify_one();
         ASYNC_FRAMES_REQUESTED.fetch_add(1, Ordering::Relaxed);
         Some(Ticket(ticket))
+    }
+
+    /// Drop queued jobs whose callers have all abandoned their tickets (e.g.
+    /// columns that left a fast-flying player's window). Dropping `Pending`
+    /// releases `J` immediately — including any nested `stream_gen::Ticket` —
+    /// so downstream worldgen workers can cancel the column without waiting
+    /// for a delivery worker to pop the queue.
+    pub(crate) fn prune_cancelled(&self) -> usize {
+        let mut dropped = Vec::new();
+        {
+            let mut st = self.shared.lock();
+            let mut kept = VecDeque::with_capacity(st.pending.len());
+            while let Some(p) = st.pending.pop_front() {
+                if p.ticket.waiters.load(Ordering::Acquire) == 0 {
+                    st.in_flight.remove(&p.key);
+                    Shared::<K, J, R>::resolve(&p.ticket, Err(()));
+                    dropped.push(p);
+                } else {
+                    kept.push_back(p);
+                }
+            }
+            st.pending = kept;
+        }
+        let n = dropped.len();
+        if n > 0 {
+            ASYNC_FRAMES_CANCELLED.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        drop(dropped);
+        n
     }
 
     /// Stop accepting work, resolve every queued job as failed so waiters take
@@ -331,7 +380,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
 /// Outstanding-job cap. A window's `next_batch` is ack-paced far below this;
 /// the cap exists for pathological request floods where declining is safer
 /// than queuing unbounded frame builds (~tens of KiB of state per job).
-pub(crate) const ASYNC_FRAME_CAP: usize = 512;
+pub(crate) const ASYNC_FRAME_CAP: usize = 2048;
 
 /// Whether the asynchronous delivery lane is live. `MEGU_ASYNC_CHUNK_DELIVERY=0`
 /// restores the fully synchronous send loop for deterministic tests; async is
@@ -371,6 +420,8 @@ pub(crate) static ASYNC_FRAMES_COMPLETED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ASYNC_FRAMES_DEDUPED: AtomicU64 = AtomicU64::new(0);
 /// Requests declined because the in-flight map was full.
 pub(crate) static ASYNC_FRAMES_FULL: AtomicU64 = AtomicU64::new(0);
+/// Queued jobs skipped before running because every waiter dropped its ticket.
+pub(crate) static ASYNC_FRAMES_CANCELLED: AtomicU64 = AtomicU64::new(0);
 
 /// The profiling line, under `MEGU_ASYNC_CHUNK_PROF=1`, throttled to one per
 /// 64 completed builds so a join burst logs its own drain rate — the proof the
@@ -384,11 +435,12 @@ pub(crate) fn prof_note() {
     let completed = ASYNC_FRAMES_COMPLETED.load(Ordering::Relaxed);
     if completed.is_multiple_of(64) {
         eprintln!(
-            "[async-chunk] requested={} completed={} deduped={} full={}",
+            "[async-chunk] requested={} completed={} deduped={} full={} cancelled={}",
             ASYNC_FRAMES_REQUESTED.load(Ordering::Relaxed),
             completed,
             ASYNC_FRAMES_DEDUPED.load(Ordering::Relaxed),
             ASYNC_FRAMES_FULL.load(Ordering::Relaxed),
+            ASYNC_FRAMES_CANCELLED.load(Ordering::Relaxed),
         );
     }
 }
@@ -677,5 +729,47 @@ mod tests {
             assert_eq!(running.wait().as_deref(), Some(&10));
         });
         assert!(pool.request(3, job(3)).is_none(), "a stopped pool declines");
+    }
+
+    #[test]
+    fn dropped_queued_ticket_cancels_before_running() {
+        let pool = Pool::<u64, Job, u64>::new(1, 64, run);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let running = pool
+            .request(
+                1,
+                Job {
+                    builds: Arc::new(AtomicUsize::new(0)),
+                    started: started.clone(),
+                    gate: Some(gate.clone()),
+                    ..job(1)
+                },
+            )
+            .unwrap();
+        wait_started(&started, 1);
+        let cancelled_builds = Arc::new(AtomicUsize::new(0));
+        let stale = pool
+            .request(
+                2,
+                Job {
+                    builds: cancelled_builds.clone(),
+                    ..job(2)
+                },
+            )
+            .unwrap();
+        drop(stale);
+        let live = pool.request(3, job(3)).unwrap();
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        assert_eq!(running.wait().as_deref(), Some(&10));
+        assert_eq!(live.wait().as_deref(), Some(&30));
+        assert_eq!(
+            cancelled_builds.load(Ordering::Relaxed),
+            0,
+            "queued job with zero live waiters must be skipped before running"
+        );
+        assert_eq!(pool.in_flight_len(), 0);
+        pool.shutdown();
     }
 }

@@ -12155,7 +12155,19 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                     CARVE_RING_WORKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // M3 P1a M1/M4: everything this thread does is off-owner work.
                     let _m3w = crate::worldgen::M3WorkerScope::enter();
-                    let mut gen = Gen::fresh_scratch(owner.data.clone());
+                    let data_ptr = std::sync::Arc::as_ptr(&owner.data) as usize;
+                    let gen_seq = crate::current_gen_seq();
+                    thread_local! {
+                        static CARVE_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
+                            const { std::cell::RefCell::new(None) };
+                    }
+                    let mut gen = CARVE_WORKER_GEN.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        match slot.take() {
+                            Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
+                            _ => Gen::fresh_scratch(owner.data.clone()),
+                        }
+                    });
                     gen.starts_round = owner.starts_round;
                     if let Some(resolver) = owner.beard_resolver() {
                         gen.set_beard_resolver(resolver);
@@ -12164,7 +12176,7 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                     for (slot, &(tx, tz)) in slice.iter_mut().zip(cslice) {
                         let t0 = crate::worldgen::m3_start();
                         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            match gen.cols(tx, tz) {
+                            match owner.cached_cols(tx, tz).or_else(|| gen.cols(tx, tz)) {
                                 Some(cc) => {
                                     let out = compute_carve_chunk(
                                         &mut gen,
@@ -12204,6 +12216,9 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                             }
                         }
                     }
+                    CARVE_WORKER_GEN.with(|cell| {
+                        *cell.borrow_mut() = Some((data_ptr, gen_seq, gen));
+                    });
                     // The meter is per thread: without this the workers' counts die with
                     // them and the report under-counts exactly the stage being measured.
                     crate::worldgen::m3_flush();
@@ -12787,25 +12802,45 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             let Ok((i, res)) = rrx.recv() else { break };
             arrived[i] = true;
             results[i] = res;
+            // Drain any additional already-completed worker results without
+            // blocking so a contiguous ready prefix commits under a single
+            // `shared.write()` lock instead of stalling all workers per chunk.
+            while let Ok((j, rj)) = rrx.try_recv() {
+                arrived[j] = true;
+                results[j] = rj;
+            }
+            let run_start = next_commit;
+            let mut any_res = false;
             while next_commit < n {
                 let ci = commit_seq[next_commit];
                 if !arrived[ci] {
                     break;
                 }
+                if results[ci].is_some() {
+                    any_res = true;
+                }
                 next_commit += 1;
-                if let Some(res) = results[ci].take() {
+            }
+            if run_start < next_commit {
+                if any_res {
                     commit_pending.store(true, std::sync::atomic::Ordering::Release);
                     {
                         let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
-                        let (sx, sz) = pending[ci];
-                        ticks[ci] = Some(commit_populate(&mut guard, sx, sz, res));
+                        for &ci in &commit_seq[run_start..next_commit] {
+                            if let Some(res) = results[ci].take() {
+                                let (sx, sz) = pending[ci];
+                                ticks[ci] = Some(commit_populate(&mut guard, sx, sz, res));
+                            }
+                        }
                     }
                     commit_pending.store(false, std::sync::atomic::Ordering::Release);
                 }
-                for &d in &dependents[ci] {
-                    dep_left[d] -= 1;
-                    if dep_left[d] == 0 {
-                        ready.push_back(d);
+                for &ci in &commit_seq[run_start..next_commit] {
+                    for &d in &dependents[ci] {
+                        dep_left[d] -= 1;
+                        if dep_left[d] == 0 {
+                            ready.push_back(d);
+                        }
                     }
                 }
             }
@@ -13708,7 +13743,7 @@ pub(crate) fn populate(g: &mut Gen, sx: i32, sz: i32) {
     // remaining calls in its serial loop are no-ops on `pop_done`.
     if let Some(pending) = g.a3a_dispatch.take() {
         if !populate_diag_env() {
-            let jobs = crate::worldgen::terrain_jobs();
+            let jobs = crate::worldgen::worldgen_parallel_jobs();
             precarve_order(g, &pending, jobs);
             if pending.len() >= 4 {
                 let _ = populate_parallel(g, &pending, jobs);
