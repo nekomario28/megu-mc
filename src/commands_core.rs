@@ -4388,14 +4388,13 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
             progress: session.xp_bar.1,
             total_experience: 0,
         };
-        // Vanilla's ExperienceCommands.queryExperience reports
-        // `experienceLevel` for levels and
-        // `Math.round(experienceProgress * getXpNeededForNextLevel())` for
-        // points — round, not floor.
+        // Vanilla's ExperienceCommand.Type.POINTS reports
+        // `Mth.floor(experienceProgress * getXpNeededForNextLevel())` for
+        // points and `experienceLevel` for levels.
         let amount = if *unit == "levels" {
             xp.query_experience_levels()
         } else {
-            (xp.progress * xp.points_to_next_level() as f32).round() as i32
+            xp.query_experience_points()
         };
         record_command_result(amount);
         let query_key = if *unit == "levels" {
@@ -14658,15 +14657,15 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 [] => (ctx.x, ctx.y, ctx.z, None),
                 [tag] if tag.starts_with('{') => (ctx.x, ctx.y, ctx.z, Some(*tag)),
                 [a, b, c] => (
-                    coord(a, ctx.x),
-                    coord(b, ctx.y),
-                    coord(c, ctx.z),
+                    tp_axis(a, ctx.x, true),
+                    tp_axis(b, ctx.y, false),
+                    tp_axis(c, ctx.z, true),
                     None,
                 ),
                 [a, b, c, tag] if tag.starts_with('{') => (
-                    coord(a, ctx.x),
-                    coord(b, ctx.y),
-                    coord(c, ctx.z),
+                    tp_axis(a, ctx.x, true),
+                    tp_axis(b, ctx.y, false),
+                    tp_axis(c, ctx.z, true),
                     Some(*tag),
                 ),
                 _ => {
@@ -15536,6 +15535,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             ) else {
                                 continue;
                             };
+                            if matches!(slot, 6..=8)
+                                && item != 0
+                                && cnt != 0
+                                && armor_slot_for(item) != slot
+                            {
+                                continue;
+                            }
                             {
                                 let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
                                 if item == 0 || cnt == 0 {
@@ -15767,9 +15773,20 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     continue;
                                 }
                                 let Some(slot) = slot_of(slot_sp, *c.held.lock().unwrap_or_else(|e| e.into_inner())) else { continue };
+                                if matches!(slot, 6..=8)
+                                    && item != 0
+                                    && cnt != 0
+                                    && armor_slot_for(item) != slot
+                                {
+                                    continue;
+                                }
                                 {
                                     let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                                    inv.insert(slot, (item, cnt, comps.clone()));
+                                    if item == 0 || cnt == 0 {
+                                        inv.remove(&slot);
+                                    } else {
+                                        inv.insert(slot, (item, cnt, comps.clone()));
+                                    }
                                     *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
                                 }
                                 {   // resync the touched slot (held fast path + generic)
@@ -20016,11 +20033,11 @@ mod issue225_parity_tests {
             c225_run(&ctx, "/experience query c225-xp levels"),
             "c225-xp has 10 experience levels"
         );
-        // Level 10 needs 27 points to the next level; 0.5 progress rounds to
-        // 14 like Java's Math.round, not 13 like floor.
+        // Level 10 needs 27 points to the next level; 0.5 progress floors to
+        // 13 like Vanilla's ExperienceCommand.Type.POINTS (`Mth.floor`).
         assert_eq!(
             c225_run(&ctx, "/experience query c225-xp points"),
-            "c225-xp has 14 experience points"
+            "c225-xp has 13 experience points"
         );
 
         // The exact vanilla total-XP formulas across the three ranges.

@@ -3464,7 +3464,6 @@ impl PlayerXpState {
         Ok(())
     }
 
-    #[cfg(test)]
     fn query_experience_points(&self) -> i32 {
         (self.progress * self.points_to_next_level() as f32).floor() as i32
     }
