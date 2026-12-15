@@ -2194,8 +2194,16 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 };
                 match option {
                     "displayName" => {
-                        team.display_name = value.clone();
-                        Ok(format!("Updated display name for team {name}"))
+                        let plain = value
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(&value);
+                        if team.display_name == plain {
+                            Err("Nothing changed. The team already has that name".into())
+                        } else {
+                            team.display_name = plain.to_owned();
+                            Ok(format!("Updated display name for team {name}"))
+                        }
                     }
                     "color" => match team_color_id(&value) {
                         Some(id) => {
@@ -8975,6 +8983,16 @@ fn attr_effective_of(key: &str, name: &str) -> f64 {
         if let Some(c) = player {
             if name == "generic.armor" {
                 add += f64::from(*c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            // Vanilla 1.21.1 `ServerPlayerGameMode` / `Player`: Creative mode applies
+            // transient additive modifiers `minecraft:creative_mode_block_range` (+0.5)
+            // and `minecraft:creative_mode_entity_range` (+2.0).
+            if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+                if name == "player.block_interaction_range" {
+                    add += 0.5;
+                } else if name == "player.entity_interaction_range" {
+                    add += 2.0;
+                }
             }
             c.effs
                 .lock()
