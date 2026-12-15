@@ -20354,13 +20354,7 @@ pub fn biome_section(cx: i32, sy: i32, cz: i32) -> Option<Box<[i64; 64]>> {
     biome_section_dim(active_dim(), cx, sy, cz)
 }
 
-/// [`biome_section`] for one named dimension. An unset quart keeps the same default the
-/// dim-less form used: 39 (plains) is the protocol-767 default biome and is what a caller
-/// writes when the generator has no answer for that cell.
-pub fn biome_section_dim(dimension: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[i64; 64]>> {
-    if let Some(biome) = custom_biome_id(dimension) {
-        return Some(Box::new([biome; 64]));
-    }
+fn with_biome_scratch_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> Option<R>) -> Option<R> {
     let generation = crate::current_gen_seq();
     thread_local! {
         static BIOME_SCRATCH: std::cell::RefCell<Option<(DimId, u64, Gen)>> =
@@ -20374,6 +20368,28 @@ pub fn biome_section_dim(dimension: DimId, cx: i32, sy: i32, cz: i32) -> Option<
             *slot = Some((dimension, generation, Gen::fresh_scratch(data)));
         }
         let (_, _, g) = slot.as_mut()?;
+        f(g)
+    })
+}
+
+/// Lock-free `biome_name_at` for one named dimension using the thread-local
+/// `BIOME_SCRATCH` generator snapshot, avoiding `GEN.lock()` contention when
+/// tick or connection threads build entity spawn metadata during chunk streaming.
+pub fn biome_name_at_dim_lockfree(dimension: DimId, x: i32, y: i32, z: i32) -> Option<String> {
+    if let Some(name) = with_biome_scratch_dim(dimension, |g| g.biome_name_at(x, y, z)) {
+        return Some(name);
+    }
+    with_gen_dim(dimension, |g| g.biome_name_at(x, y, z)).flatten()
+}
+
+/// [`biome_section`] for one named dimension. An unset quart keeps the same default the
+/// dim-less form used: 39 (plains) is the protocol-767 default biome and is what a caller
+/// writes when the generator has no answer for that cell.
+pub fn biome_section_dim(dimension: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[i64; 64]>> {
+    if let Some(biome) = custom_biome_id(dimension) {
+        return Some(Box::new([biome; 64]));
+    }
+    with_biome_scratch_dim(dimension, |g| {
         let mut out = Box::new([39i64; 64]); // plains
         let (qx0, qy0, qz0) = (cx * 4, sy >> 2, cz * 4);
         for lx in 0..4 {

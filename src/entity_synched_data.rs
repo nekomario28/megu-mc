@@ -608,9 +608,7 @@ fn creeper_swell_sent() -> &'static Mutex<HashMap<i32, i32>> {
 fn villager_kind_at(dim: DimId, x: f64, y: f64, z: f64) -> i32 {
     villager_type_facts()
         .map(|facts| {
-            let biome =
-                worldgen::with_gen_dim(dim, |g| g.biome_name_at(x as i32, y as i32, z as i32))
-                    .flatten();
+            let biome = worldgen::biome_name_at_dim_lockfree(dim, x as i32, y as i32, z as i32);
             let name = biome.as_deref().unwrap_or("");
             let normalized = if name.contains(':') {
                 name.to_owned()
@@ -874,7 +872,7 @@ fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
 
 fn mob_biome_name(mob: &Mob) -> Option<String> {
     let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    worldgen::with_gen_dim(mob.dim, |g| g.biome_name_at(x as i32, y as i32, z as i32)).flatten()
+    worldgen::biome_name_at_dim_lockfree(mob.dim, x as i32, y as i32, z as i32)
 }
 
 fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {

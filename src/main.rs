@@ -14896,6 +14896,9 @@ fn height_at(x: i32, z: i32) -> i32 {
         if worldgen::on_tick_thread() {
             return height_at_published_dim(DimId::Overworld, x, z).unwrap_or(15);
         }
+        if let Some(c) = published_chunk_cols(DimId::Overworld, x >> 4, z >> 4) {
+            return c.surface((x & 15) as usize, (z & 15) as usize);
+        }
         return worldgen::chunk_cols(x >> 4, z >> 4)
             .map(|c| c.surface((x & 15) as usize, (z & 15) as usize))
             .unwrap_or(15);
@@ -14919,6 +14922,9 @@ fn height_at_dim(dim: DimId, x: i32, z: i32) -> i32 {
     if worldgen::enabled() {
         if worldgen::on_tick_thread() {
             return height_at_published_dim(dim, x, z).unwrap_or_else(|| dim.min_y());
+        }
+        if let Some(c) = published_chunk_cols(dim, x >> 4, z >> 4) {
+            return c.surface((x & 15) as usize, (z & 15) as usize);
         }
         return worldgen::chunk_cols_dim(dim, x >> 4, z >> 4)
             .map(|c| c.surface((x & 15) as usize, (z & 15) as usize))
@@ -27450,6 +27456,22 @@ pub(crate) fn seed_published_emitters(dim: DimId, coords: &[(i32, i32)], gen: &m
     }
 }
 
+/// Lock-free (wrt `GEN.lock()`) lookup of `ChunkCols` published by `stream_gen`
+/// for a populated chunk, avoiding a `[i32; 256]` copy when only column heights
+/// are needed.
+fn published_chunk_cols(dim: DimId, cx: i32, cz: i32) -> Option<std::sync::Arc<worldgen::ChunkCols>> {
+    let store = published_emitters_store();
+    let seq = current_gen_seq();
+    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if store.generation.load(Ordering::Relaxed) != seq {
+        return None;
+    }
+    inner
+        .0
+        .get(&(dim, cx, cz))
+        .and_then(|meta| meta.cols.as_ref().map(std::sync::Arc::clone))
+}
+
 /// Lock-free (wrt `GEN.lock()`) lookup of `(ChunkCols, feature_heights)`
 /// published by `stream_gen` for a populated chunk.
 fn published_chunk_height_meta(
@@ -27616,7 +27638,7 @@ fn band_state_dim(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
 /// spill BFS spreads ±15 around a floor), and it is derived from `ChunkCols`, so it
 /// costs one hash lookup rather than a terrain pass.
 fn band_range(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32)> {
-    let cols = worldgen::chunk_cols_dim(dim, cx, cz)?;
+    let cols = published_chunk_cols(dim, cx, cz).or_else(|| worldgen::chunk_cols_dim(dim, cx, cz))?;
     let (mut lo, mut hi) = (i32::MAX, i32::MIN);
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -28607,6 +28629,23 @@ fn underground_occlude_ceil(dim: DimId, cx: i32, cz: i32) -> Option<i32> {
         return None;
     }
     let mut hmin = i32::MAX;
+    if worldgen::enabled()
+        && worldgen::custom_surface_height(dim).is_none()
+        && !worldgen::on_tick_thread()
+    {
+        if let Some(cols) = published_chunk_cols(dim, cx, cz)
+            .or_else(|| worldgen::chunk_cols_dim(dim, cx, cz))
+        {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    hmin = hmin.min(cols.surface(lx, lz));
+                }
+            }
+            return Some(occlusion_ceil_from_hmin(hmin));
+        }
+        let fallback = if dim == DimId::Overworld { 15 } else { dim.min_y() };
+        return Some(occlusion_ceil_from_hmin(fallback));
+    }
     for lz in 0..16 {
         for lx in 0..16 {
             hmin = hmin.min(height_at_dim(dim, cx * 16 + lx, cz * 16 + lz));
@@ -28720,12 +28759,35 @@ fn chunk_data_lane_inner(
     let top_y = min_y + dim.height();
     let mut hs = [0i32; 256];
     let (mut hmin, mut hmax) = (i32::MAX, i32::MIN);
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let h = height_at_dim(dim, cx * 16 + lx, cz * 16 + lz);
-            hs[((lz << 4) | lx) as usize] = h;
-            hmin = hmin.min(h);
-            hmax = hmax.max(h);
+    if worldgen::enabled()
+        && worldgen::custom_surface_height(dim).is_none()
+        && !worldgen::on_tick_thread()
+    {
+        if let Some(cols) = published_chunk_cols(dim, cx, cz)
+            .or_else(|| worldgen::chunk_cols_dim(dim, cx, cz))
+        {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let h = cols.surface(lx, lz);
+                    hs[(lz << 4) | lx] = h;
+                    hmin = hmin.min(h);
+                    hmax = hmax.max(h);
+                }
+            }
+        } else {
+            let fallback = if dim == DimId::Overworld { 15 } else { dim.min_y() };
+            hs.fill(fallback);
+            hmin = fallback;
+            hmax = fallback;
+        }
+    } else {
+        for lz in 0..16 {
+            for lx in 0..16 {
+                let h = height_at_dim(dim, cx * 16 + lx, cz * 16 + lz);
+                hs[((lz << 4) | lx) as usize] = h;
+                hmin = hmin.min(h);
+                hmax = hmax.max(h);
+            }
         }
     }
     // Occluded lane: sections fully below the ceiling are sent as solid host rock

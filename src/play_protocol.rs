@@ -12632,12 +12632,14 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // and holding `chunks`/`gen` across that acquisition would invert the
     // `dim → chunks` order other readers use.
     let (dim, x, _, z, ..) = client_dim_pos(client);
+    let (lx, _, lz) = *client.lastp.lock().unwrap_or_else(|e| e.into_inner());
     let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
     let window = ChunkWindow::at(x, z, view);
     let player = (x, z);
     let allow_generate =
         !client.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0;
-    let ready_frames = warm_chunk_frames(client, dim, window, occluded, allow_generate);
+    let ready_frames =
+        warm_chunk_frames(client, dim, window, occluded, allow_generate, (x - lx, z - lz));
     // `seen` precedes `ack` here for the same reason `switch_client_dimension`
     // takes it first: entity pairing inside the batch mutates `seen`, and the
     // interest sweep holds `seen → chunks`.
@@ -12710,6 +12712,7 @@ fn warm_chunk_frames(
     window: ChunkWindow,
     occluded: bool,
     allow_generate: bool,
+    vel: (f64, f64),
 ) -> HashMap<(i32, i32), Arc<[u8]>> {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     // `sent` is sampled and released before `gen`/`chunk_warm` are taken: the
@@ -12792,13 +12795,28 @@ fn warm_chunk_frames(
     if warm.is_empty() {
         return HashMap::new();
     }
+    // Shift prefetch priority ahead of a fast-moving player (elytra / flight)
+    // so `stream_gen` and `chunk_frame_pool` focus on the forward corridor
+    // instead of columns about to leave the window behind them.
+    let speed = vel.0.hypot(vel.1);
+    let (lead_x4, lead_z4) = if speed >= 0.75 {
+        let lead = (speed * 1.2).min((window.radius / 2).max(1) as f64);
+        (
+            ((vel.0 / speed) * lead * 4.0).round() as i64,
+            ((vel.1 / speed) * lead * 4.0).round() as i64,
+        )
+    } else {
+        (0, 0)
+    };
+    let anchor_x4 = i64::from(window.center.0) * 4 + lead_x4;
+    let anchor_z4 = i64::from(window.center.1) * 4 + lead_z4;
     let mut warm_ordered: Vec<(i32, i32)> = warm.into_iter().collect();
     warm_ordered.sort_by_key(|&(cx, cz)| {
         let has_ready = warm_state
             .get(&(cx, cz))
             .is_some_and(|e| e.ready.is_some());
-        let dx = i64::from(cx) - i64::from(window.center.0);
-        let dz = i64::from(cz) - i64::from(window.center.1);
+        let dx = i64::from(cx) * 4 - anchor_x4;
+        let dz = i64::from(cz) * 4 - anchor_z4;
         (has_ready, dx * dx + dz * dz, cx, cz)
     });
     // Seed `gen` from already-cached frames (e.g. boot spawn prewarm or peer
@@ -13246,7 +13264,7 @@ mod chunk_warm_eviction_tests {
         // recheck tombstone, not retire the column. Emitters stay recorded:
         // the column is gen-covered while its frame is only *currently*
         // cached, which is exactly what the old gate mistook for resolved.
-        warm_chunk_frames(&client, dim, window, false, true);
+        warm_chunk_frames(&client, dim, window, false, true, (0.0, 0.0));
         {
             let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
             let entry = warm
@@ -13311,7 +13329,7 @@ mod chunk_warm_eviction_tests {
         // gen-skip defeated. The neighbours re-arm alongside; only the
         // target's resolution is asserted.
         TICK_IDX.fetch_add(WARM_RETRY_TICKS + 1, Ordering::Relaxed);
-        warm_chunk_frames(&client, dim, window, false, true);
+        warm_chunk_frames(&client, dim, window, false, true, (0.0, 0.0));
         let ticket = {
             let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
             warm.get(&target)
@@ -13330,7 +13348,7 @@ mod chunk_warm_eviction_tests {
         // The next pass harvests the ticket and re-verifies: the frame is
         // back in the shared cache, so the sender's cache-only resolve hits
         // — the column is no longer pending forever.
-        warm_chunk_frames(&client, dim, window, false, true);
+        warm_chunk_frames(&client, dim, window, false, true, (0.0, 0.0));
         {
             let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
