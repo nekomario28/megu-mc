@@ -894,7 +894,7 @@ fn section_pool() -> &'static SectionPool {
         // Section packing + emitter collection is ~1-2ms/chunk vs ~150ms for
         // terrain noise; capping section workers avoids oversubscribing cores
         // alongside `streamgen-w*` and `chunk-delivery-w*`.
-        let workers = (stream_gen_jobs() / 3).clamp(2, 4);
+        let workers = (stream_gen_jobs() / 2).clamp(2, 6);
         SectionPool::new(workers, STREAM_GEN_CAP, run_section_task)
     })
 }
@@ -1036,11 +1036,15 @@ fn run_section_task_preloaded(
 ) -> bool {
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (rows_list, cols, feature_heights) = sections.into_parts();
+        let bounds = cols
+            .as_deref()
+            .map(|c| crate::band_range_from_cols(dim, c))
+            .or_else(|| crate::band_range(dim, cx, cz));
         let mut emitters = Vec::new();
         for (sy, rows) in rows_list {
             let sec = crate::pack_section(&rows);
             crate::collect_section_emitters(cx, sy, cz, &sec, &mut emitters);
-            crate::install_band_rows(dim, cx, cz, sy, &sec);
+            crate::install_band_rows_with_bounds(dim, cx, cz, sy, &sec, bounds);
             crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
         }
         crate::publish_chunk_emitters(dim, cx, cz, emitters, cols, feature_heights);
@@ -1103,7 +1107,7 @@ fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
     let min_y = dim.min_y();
     let top = min_y + dim.height();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(sections) = worldgen::terrain_column_sections_dim(
+        if let Some(batch) = worldgen::terrain_column_batch_dim(
             dim,
             cx,
             cz,
@@ -1111,14 +1115,19 @@ fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
             top,
             crate::feature::populate,
         ) {
+            let (sections, cols, feature_heights) = batch.into_parts();
+            let bounds = cols
+                .as_deref()
+                .map(|c| crate::band_range_from_cols(dim, c))
+                .or_else(|| crate::band_range(dim, cx, cz));
             let mut emitters = Vec::new();
             for (sy, rows) in sections {
                 let sec = crate::pack_section(&rows);
                 crate::collect_section_emitters(cx, sy, cz, &sec, &mut emitters);
-                crate::install_band_rows(dim, cx, cz, sy, &sec);
+                crate::install_band_rows_with_bounds(dim, cx, cz, sy, &sec, bounds);
                 crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
             }
-            crate::publish_chunk_emitters(dim, cx, cz, emitters, None, None);
+            crate::publish_chunk_emitters(dim, cx, cz, emitters, cols, feature_heights);
         }
     }));
     r.is_ok()

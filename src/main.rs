@@ -27620,8 +27620,7 @@ fn band_state_dim(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
 /// Both users stay inside it (the sky floor scan walks down from `surface + 17`, the
 /// spill BFS spreads ±15 around a floor), and it is derived from `ChunkCols`, so it
 /// costs one hash lookup rather than a terrain pass.
-fn band_range(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32)> {
-    let cols = published_chunk_cols(dim, cx, cz).or_else(|| worldgen::chunk_cols_dim(dim, cx, cz))?;
+pub(crate) fn band_range_from_cols(dim: DimId, cols: &worldgen::ChunkCols) -> (i32, i32) {
     let (mut lo, mut hi) = (i32::MAX, i32::MIN);
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -27630,10 +27629,15 @@ fn band_range(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32)> {
             hi = hi.max(t);
         }
     }
-    Some((
+    (
         (lo - 18).max(dim.min_y()),
         (hi + 18).min(dim.min_y() + dim.height() - 1),
-    ))
+    )
+}
+
+fn band_range(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32)> {
+    let cols = published_chunk_cols(dim, cx, cz).or_else(|| worldgen::chunk_cols_dim(dim, cx, cz))?;
+    Some(band_range_from_cols(dim, &cols))
 }
 
 /// Record the opacity rows `chunk_data` has just computed for this section.
@@ -28140,7 +28144,14 @@ impl SkyFloorCells {
                 None
             }
         };
-        let band = band_for(dim, cx, cz);
+        let band = if sections
+            .as_ref()
+            .is_some_and(|cols| cols.iter().all(|slot| slot.is_some()))
+        {
+            None
+        } else {
+            band_for(dim, cx, cz)
+        };
         let overlay = timed_world_read(&(dim, cx, cz))
             .get(&(dim, cx, cz))
             .cloned()
@@ -28239,43 +28250,74 @@ fn sky_floors_dim(
     // topmost solid-or-fluid of the *generated* column) raised by whatever the feature layer
     // wrote above it, which is where trees live. Both are reads of state that already exists,
     // so this costs one pass over the chunk's columns rather than a per-cell scan.
+    // Snapshot the chunk's published sections, band and overlay once so both the
+    // start-height upper bound and the per-column walk avoid `world_surface_dim`
+    // and `GEN.lock()` whenever `SECTION_STORE` / `PUBLISHED_EMITTERS` already
+    // hold the chunk.
+    let cells = SkyFloorCells::snapshot(dim, cx, cz);
     let __ts = chunkprof::enabled().then(std::time::Instant::now);
-    let starts: [i32; 256] = {
-        let (cols, feature) = if let Some((c, f)) = published_chunk_height_meta(dim, cx, cz) {
-            (Some(c), f)
-        } else {
-            let cols = worldgen::chunk_cols_dim(dim, cx, cz);
-            let feature = worldgen::with_gen_dim(dim, |g| {
-                let mut v = [i32::MIN; 256];
-                for lz in 0..16usize {
-                    for lx in 0..16usize {
-                        let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-                        v[(lz << 4) | lx] = g.feature_height(x, z, 0);
-                    }
+    let mut starts = [0i32; 256];
+    if let Some((cols, feature)) = published_chunk_height_meta(dim, cx, cz) {
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let i = (lz << 4) | lx;
+                starts[i] = cols.wtop(lx, lz).max(feature[i]) + 1;
+            }
+        }
+    } else if let Some(sec_cols) = cells.as_ref().and_then(|c| c.sections.as_ref()) {
+        // Sections are already published in `SECTION_STORE` without height
+        // metadata (e.g., custom dims or a cold metadata eviction): start at
+        // the top non-empty section so the scan stays completely off `GEN.lock()`.
+        let min_y = dim.min_y();
+        let mut top_y = min_y;
+        for (idx, slot) in sec_cols.iter().enumerate().rev() {
+            if let Some(sec) = slot.as_ref() {
+                if sec.non_air() > 0 {
+                    top_y = min_y + (idx as i32) * 16 + 16;
+                    break;
                 }
-                v
-            })
-            .unwrap_or([i32::MIN; 256]);
-            (cols, feature)
-        };
-        let mut starts = [0i32; 256];
+            }
+        }
+        starts.fill(top_y);
+    } else {
+        let cols = worldgen::chunk_cols_dim(dim, cx, cz);
+        let feature = worldgen::with_gen_dim(dim, |g| {
+            let mut v = [i32::MIN; 256];
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                    v[(lz << 4) | lx] = g.feature_height(x, z, 0);
+                }
+            }
+            v
+        })
+        .unwrap_or([i32::MIN; 256]);
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let i = (lz << 4) | lx;
                 let base = cols.as_ref().map(|c| c.wtop(lx, lz)).unwrap_or_else(|| {
                     height_at_dim(dim, cx * 16 + lx as i32, cz * 16 + lz as i32)
                 });
-                starts[i] = (base.max(feature[i]) + 1).max(
-                    world_surface_dim(dim, cx * 16 + lx as i32, cz * 16 + lz as i32) + 1,
-                );
+                starts[i] = base.max(feature[i]) + 1;
             }
         }
-        starts
-    };
-    // One snapshot of the chunk's published sections, band and overlay; the scan then
-    // answers from L1 instead of taking the store/band/world locks per cell. Cells the
-    // snapshot does not cover still go through `opacity`, so the floors are identical.
-    let cells = SkyFloorCells::snapshot(dim, cx, cz);
+    }
+    if let Some(ref c) = cells {
+        for (&idx, &st) in &c.overlay {
+            if st != 0 && world_surface_counts(st) {
+                let lx = (idx & 15) as usize;
+                let lz = ((idx >> 4) & 15) as usize;
+                let y = MIN_Y + (idx >> 8) as i32 + 1;
+                let i = (lz << 4) | lx;
+                if y > starts[i] {
+                    starts[i] = y;
+                }
+            }
+        }
+    }
+    if let Some(t) = __ts {
+        chunkprof::add(&chunkprof::FLOORS_STARTS, t);
+    }
     let mut floors = [0i32; 256];
     // The scan is identical either way; only the per-cell resolver changes.
     // A column's sky floor is the highest cell sky light cannot enter: the
@@ -28420,7 +28462,6 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
         }
         light_block_windowed_dim(dim, x, y, z)
     };
-    let floors = sky_floors_dim(dim, cx, cz, &lb);
     // Floors for the 3x3 window: a margin cell (a neighbour chunk) must be tested against its own
     // column, not wrapped onto the centre chunk's, or the BFS routes through cells that are not dark.
     let mut f9 = [[0i32; 256]; 9];
@@ -28429,6 +28470,7 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
             f9[((dx + 1) * 3 + (dz + 1)) as usize] = sky_floors_dim(dim, cx + dx, cz + dz, &lb);
         }
     }
+    let floors = f9[4];
     let floor_of = |x: i32, z: i32| -> i32 {
         let dx = (x >> 4) - cx + 1;
         let dz = (z >> 4) - cz + 1;
@@ -31634,8 +31676,7 @@ fn prefetch_terrain_group_dim(
     // comparison of the same thing.
     let jobs = workers.max(1);
     let resolver = worldgen::with_gen_dim(dim, |g| g.beard_resolver()).flatten();
-    let cols = worldgen::prefetch_cols_with(&data, resolver, news, jobs, round);
-    let chunks = worldgen::prefetch_terrain(&data, resolver, news, &cols, lo, hi, jobs, round);
+    let chunks = worldgen::prefetch_terrain_with_cols(&data, resolver, news, lo, hi, jobs, round);
     let _ = worldgen::with_gen_dim(dim, |g| g.install_prefetched(chunks));
 }
 
@@ -36599,7 +36640,7 @@ fn main() {
                 .flat_map(|dz| (0..n).map(move |dx| (ox + dx, oz + dz)))
                 .collect();
             let group_size = if dump_workers > 1 {
-                (dump_workers * 16).clamp(terrain_group(dump_workers), 256)
+                (dump_workers * 20).clamp(terrain_group(dump_workers), 512)
             } else {
                 terrain_group(dump_workers)
             };
@@ -36621,18 +36662,17 @@ fn main() {
                     }
                 }
                 prefetch_terrain_group(&to_prefetch, lo, hi, dump_workers, dump_round);
-                let _ = worldgen::with_gen(|g| {
+                let batches = worldgen::with_gen(|g| {
                     g.ensure_populated_batch(chunk_group, crate::feature::populate);
-                });
-                for &(cx, cz) in chunk_group {
-                    let mut sy = lo;
-                    while sy <= hi {
-                        let arr = worldgen::terrain_section(cx, sy, cz, crate::feature::populate)
-                            .unwrap_or_else(|| Box::new([0u32; 4096]));
-                        for v in arr.iter() {
+                    g.take_columns_sections_batch(chunk_group, lo, hi + 16, crate::feature::populate)
+                })
+                .unwrap_or_default();
+                for batch in batches {
+                    let (rows_list, _, _) = batch.into_parts();
+                    for (_sy, rows) in rows_list {
+                        for v in rows.iter() {
                             out.extend_from_slice(&v.to_le_bytes());
                         }
-                        sy += 16;
                     }
                 }
             }

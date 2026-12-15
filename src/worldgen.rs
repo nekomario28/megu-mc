@@ -13468,6 +13468,101 @@ impl MarkSrc {
     }
 }
 
+/// Build both `ChunkCols` and `BaseRow`s for `keys` in a single `bg_scope!`
+/// pass, reusing a `thread_local!` scratch `Gen` per worker thread so noise,
+/// aquifer, and structure memos stay hot across `cols` -> `build_terrain_rows`
+/// and across consecutive prefetch rounds.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn prefetch_terrain_with_cols(
+    data: &std::sync::Arc<GenData>,
+    resolver: Option<BeardResolver>,
+    keys: &[(i32, i32)],
+    lo: i32,
+    hi: i32,
+    jobs: usize,
+    starts_round: Option<u64>,
+) -> Vec<Option<PrefetchedTerrain>> {
+    let mut out: Vec<Option<PrefetchedTerrain>> = keys.iter().map(|_| None).collect();
+    if keys.is_empty() {
+        return out;
+    }
+    let started = std::time::Instant::now();
+    let jobs = jobs.max(1).min(keys.len());
+    let per = keys.len().div_ceil(jobs).max(1);
+    let data_key = std::sync::Arc::as_ptr(data) as usize;
+    let res_key = resolver.map(|r| r as usize).unwrap_or(0);
+    bg_scope!(|s| {
+        for (i, oslice) in out.chunks_mut(per).enumerate() {
+            let start = i * per;
+            let end = (start + per).min(keys.len());
+            let kslice = &keys[start..end];
+            s.spawn(move || {
+                let _m3w = M3WorkerScope::enter();
+                thread_local! {
+                    static TERRAIN_WORKER_GEN: std::cell::RefCell<Option<(usize, usize, Option<u64>, Gen)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let mut g = TERRAIN_WORKER_GEN.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    match slot.take() {
+                        Some((dk, rk, sr, g)) if dk == data_key && rk == res_key && sr == starts_round => g,
+                        _ => {
+                            let mut g = Gen::fresh_scratch(data.clone());
+                            g.starts_round = starts_round;
+                            if let Some(resolver) = resolver {
+                                g.set_beard_resolver(resolver);
+                            }
+                            g
+                        }
+                    }
+                });
+                for (&key, slot) in kslice.iter().zip(oslice.iter_mut()) {
+                    let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        g.build_terrain_rows(key.0, key.1, lo, hi, None)
+                    }));
+                    match filled {
+                        Ok(Some((cc, rows))) => {
+                            *slot = Some(PrefetchedTerrain {
+                                key,
+                                cols: cc,
+                                rows,
+                            })
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            g = Gen::fresh_scratch(data.clone());
+                            g.starts_round = starts_round;
+                            if let Some(resolver) = resolver {
+                                g.set_beard_resolver(resolver);
+                            }
+                        }
+                    }
+                }
+                g.clear_worker_transferred_caches();
+                TERRAIN_WORKER_GEN.with(|cell| {
+                    *cell.borrow_mut() = Some((data_key, res_key, starts_round, g));
+                });
+                m3_flush();
+            });
+        }
+    });
+    if env_flag!("MEGU_GEN_TRACE") {
+        let filled = out.iter().filter(|c| c.is_some()).count();
+        eprintln!(
+            "[terrain] round chunks={} filled={} jobs={} sections={} fill_ms={:.1}",
+            keys.len(),
+            filled,
+            jobs,
+            out.iter()
+                .flatten()
+                .map(|c| c.rows.len())
+                .sum::<usize>(),
+            started.elapsed().as_secs_f64() * 1e3,
+        );
+    }
+    out
+}
+
 /// Build the base terrain rows of `keys` on `jobs` scratch generators, one chunk per job
 /// claim, without the world lock.
 ///
@@ -15313,37 +15408,87 @@ impl Gen {
         let top = self.min_y + self.height - 1;
         let has_aq = self.aq.is_some();
         for lz in 0..16usize {
-            for lx in 0..16usize {
-                let sy = cc.surf[lz * 16 + lx] as i32;
-                let mut wt = sy;
-                let wx = cx * 16 + lx as i32;
-                let wz = cz * 16 + lz as i32;
-                let probe_cap = if has_aq {
-                    let prelim = self.prelim_est(wx, wz);
-                    self.sea
-                        .max(prelim.saturating_add(8))
-                        .saturating_add(4)
-                        .min(top)
-                } else {
-                    self.sea.min(top)
-                };
-                if sy < probe_cap {
-                    let mut yy = probe_cap;
-                    while yy > sy {
-                        let aq = if has_aq {
-                            let d = self.block_density(cc, wx, yy, wz);
-                            self.aq_state(wx, yy, wz, d)
-                        } else {
-                            self.aq_state(wx, yy, wz, -1.0)
-                        };
-                        if aq.is_none() || aq == Some(water_st) || aq == Some(lava_st) {
-                            wt = yy;
-                            break;
-                        }
-                        yy -= 1;
+            let wz = cz * 16 + lz as i32;
+            let mut xb = 0usize;
+            while xb < 16 {
+                let wx = cx * 16 + xb as i32;
+                let mut sy = [0i32; DF8];
+                let mut cap = [0i32; DF8];
+                let mut wt = [0i32; DF8];
+                let mut live = 0usize;
+                let mut max_cap = i32::MIN;
+                let mut min_sy = i32::MAX;
+                for k in 0..DF8 {
+                    let s = cc.surf[lz * 16 + xb + k] as i32;
+                    sy[k] = s;
+                    wt[k] = s;
+                    let c = if has_aq {
+                        let prelim = self.prelim_est(wx + k as i32, wz);
+                        self.sea
+                            .max(prelim.saturating_add(8))
+                            .saturating_add(4)
+                            .min(top)
+                    } else {
+                        self.sea.min(top)
+                    };
+                    cap[k] = c;
+                    if s < c {
+                        live += 1;
+                        max_cap = max_cap.max(c);
+                        min_sy = min_sy.min(s);
                     }
                 }
-                cc.wtop[lz * 16 + lx] = wt as i16;
+                if live > 0 {
+                    if has_aq {
+                        let mut yy = max_cap;
+                        while yy > min_sy && live > 0 {
+                            let mut any_active = false;
+                            for k in 0..DF8 {
+                                if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
+                                    any_active = true;
+                                    break;
+                                }
+                            }
+                            if any_active {
+                                let d = self.block_density_x8(cc, wx, yy, wz);
+                                for k in 0..DF8 {
+                                    if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
+                                        let aq = self.aq_state(wx + k as i32, yy, wz, d[k]);
+                                        if aq.is_none()
+                                            || aq == Some(water_st)
+                                            || aq == Some(lava_st)
+                                        {
+                                            wt[k] = yy;
+                                            live -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                            yy -= 1;
+                        }
+                    } else {
+                        for k in 0..DF8 {
+                            if sy[k] < cap[k] {
+                                let mut yy = cap[k];
+                                while yy > sy[k] {
+                                    let aq = self.aq_state(wx + k as i32, yy, wz, -1.0);
+                                    if aq.is_none()
+                                        || aq == Some(water_st)
+                                        || aq == Some(lava_st)
+                                    {
+                                        wt[k] = yy;
+                                        break;
+                                    }
+                                    yy -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for k in 0..DF8 {
+                    cc.wtop[lz * 16 + xb + k] = wt[k] as i16;
+                }
+                xb += DF8;
             }
         }
     }
@@ -18606,8 +18751,24 @@ pub fn terrain_column_sections_dim(
     top: i32,
     populate: impl FnMut(&mut Gen, i32, i32),
 ) -> Option<Vec<(i32, TerrainSectionRows)>> {
+    terrain_column_batch_dim(dimension, cx, cz, min_y, top, populate)
+        .map(|batch| batch.into_parts().0)
+}
+
+/// Like [`terrain_column_sections_dim`], but also returns `(cols, feature_heights)`
+/// snapshot metadata when a generator owns the dimension so `stream_gen`'s
+/// `publish_chunk_sections` can populate `PUBLISHED_EMITTERS` without dropping
+/// height metadata.
+pub(crate) fn terrain_column_batch_dim(
+    dimension: DimId,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    top: i32,
+    populate: impl FnMut(&mut Gen, i32, i32),
+) -> Option<ColumnSectionBatch> {
     if min_y >= top {
-        return Some(Vec::new());
+        return Some(ColumnSectionBatch::ready(Vec::new(), None, None));
     }
     if let Some(first_sec) = custom_terrain_section(dimension, cx, min_y, cz) {
         let cap = ((top - min_y) / 16) as usize;
@@ -18620,14 +18781,14 @@ pub fn terrain_column_sections_dim(
             }
             sy += 16;
         }
-        return Some(out);
+        return Some(ColumnSectionBatch::ready(out, None, None));
     }
     ensure_dim_generator(dimension);
     let mut gg = gen_lock_dim(dimension);
-    Some(
-        gg.as_mut()?
-            .terrain_column_sections_at(cx, cz, min_y, top, populate),
-    )
+    let g = gg.as_mut()?;
+    let sections = g.terrain_column_sections_at(cx, cz, min_y, top, populate);
+    let (cols, feature_heights) = g.snapshot_chunk_height_meta(cx, cz);
+    Some(ColumnSectionBatch::ready(sections, cols, feature_heights))
 }
 
 impl Gen {
