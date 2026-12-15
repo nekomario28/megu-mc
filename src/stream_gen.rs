@@ -546,14 +546,14 @@ impl<J: StreamJob> QueueShared<J> {
     /// outcome to the job's own asynchronous tail — populate order, the
     /// determinism contract, is complete either way.
     fn commit_loop(self: &Arc<Self>) {
-        // Balance batch throughput against `GEN` lock latency so tick-thread
-        // queries stay under budget while `chunk-delivery-w*` reads cached
-        // column metadata without touching `GEN`.
-        const COMMIT_BATCH_MAX: usize = 2;
+        // Batch ready commits so `ensure_populated_batch` feeds `precarve_order`
+        // and dependency-DAG `populate_parallel` across all background cores
+        // while keeping per-batch latency low enough for 100 b/s streaming.
+        const COMMIT_BATCH_MAX: usize = 12;
         self.live.fetch_add(1, Ordering::Relaxed);
         let _live = LiveGuard(&self.live);
         loop {
-            let (first, extras, current) = {
+            let (first, extras, current, advance) = {
                 let mut st = self.lock();
                 loop {
                     // Stop is checked before claiming more work: `shutdown`
@@ -577,28 +577,42 @@ impl<J: StreamJob> QueueShared<J> {
                         }
                         let current = st.generation;
                         let mut extras = Vec::new();
+                        let mut advance = 1u64;
                         if v.0.generation == current && v.1.is_ok() {
                             let dim = v.0.key.0;
                             let mut seq = next + 1;
                             while extras.len() + 1 < COMMIT_BATCH_MAX {
-                                let eligible = st.prepared.get(&seq).is_some_and(|(t, res)| {
-                                    t.generation == current
-                                        && t.key.0 == dim
-                                        && res.is_ok()
-                                        && t.waiters.load(Ordering::Acquire) > 0
-                                });
+                                let Some((t, res)) = st.prepared.get(&seq) else {
+                                    break;
+                                };
+                                if t.waiters.load(Ordering::Acquire) == 0 {
+                                    if let Some((ct, _)) = st.prepared.remove(&seq) {
+                                        if st.tickets.get(&ct.key).is_some_and(|e| e.seq == ct.seq) {
+                                            st.tickets.remove(&ct.key);
+                                        }
+                                        ct.resolve(false);
+                                        STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
+                                        seq += 1;
+                                        advance += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                let eligible =
+                                    t.generation == current && t.key.0 == dim && res.is_ok();
                                 if !eligible {
                                     break;
                                 }
                                 if let Some(ev) = st.prepared.remove(&seq) {
                                     extras.push(ev);
                                     seq += 1;
+                                    advance += 1;
                                 } else {
                                     break;
                                 }
                             }
                         }
-                        break (v, extras, current);
+                        break (v, extras, current, advance);
                     }
                     st = self.commit_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
@@ -620,7 +634,7 @@ impl<J: StreamJob> QueueShared<J> {
                     CommitDisposition::Resolve(ok) => {
                         {
                             let mut st = self.lock();
-                            st.commit_next += 1;
+                            st.commit_next += advance;
                         }
                         ticket.resolve(ok);
                         if ok {
@@ -634,7 +648,7 @@ impl<J: StreamJob> QueueShared<J> {
                         // The job owns settlement from here; the sequence still
                         // advances so the ordered lane never waits on it.
                         let mut st = self.lock();
-                        st.commit_next += 1;
+                        st.commit_next += advance;
                     }
                 }
             } else {
@@ -657,7 +671,7 @@ impl<J: StreamJob> QueueShared<J> {
                 }));
                 {
                     let mut st = self.lock();
-                    st.commit_next += batch_len as u64;
+                    st.commit_next += advance;
                 }
                 match outcomes {
                     Ok(results) => {

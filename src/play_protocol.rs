@@ -12838,8 +12838,8 @@ fn warm_chunk_frames(
             }
         }
     }
-    const WARM_MAX_INFLIGHT: usize = 64;
-    const GEN_MAX_INFLIGHT: usize = 32;
+    const WARM_MAX_INFLIGHT: usize = 96;
+    const GEN_MAX_INFLIGHT: usize = 64;
     let mut in_flight = warm_state
         .values()
         .filter(|e| e.ticket.is_some())

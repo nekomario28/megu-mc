@@ -27160,7 +27160,7 @@ impl BandStore {
         if self.map.write(&key).insert(key, (version, band)).is_none() {
             order.push_back(key);
         }
-        while order.len() > 256 {
+        while order.len() > 1024 {
             if let Some(old) = order.pop_front() {
                 self.map.write(&old).remove(&old);
             }
@@ -27286,7 +27286,7 @@ fn pack_section(states: &[u32; 4096]) -> PalettedSection {
     PalettedSection::pack(states, &is_opaque, &is_hid)
 }
 
-const SECTION_STORE_CAP: usize = 1024;
+const SECTION_STORE_CAP: usize = 2048;
 
 #[inline]
 fn section_store_cap() -> usize {
@@ -27512,23 +27512,6 @@ fn take_published(
         .get(&(dim, cx, cz))?
         .get(idx)?
         .clone()
-}
-
-/// Is this section already published? The ring prefetch asks before computing, so a section
-/// is computed once no matter how many neighbours want it.
-fn has_section(dim: DimId, cx: i32, cz: i32, sy: i32) -> bool {
-    let Some(idx) = section_index_dim(dim, sy) else {
-        return false;
-    };
-    let store = section_store();
-    if !store_is_current(store) {
-        return false;
-    }
-    store
-        .map
-        .read(&(dim, cx, cz))
-        .get(&(dim, cx, cz))
-        .is_some_and(|s| s[idx].is_some())
 }
 
 /// The published section as a shared handle, for a scan that reads many of its cells.
@@ -28959,35 +28942,6 @@ fn chunk_data_lane_inner(
             if prefetch {
                 if let Some(sec) = &base {
                     publish_section(dim, cx, cz, sy, sec.clone());
-                    // Only +x. The exposure test also reads +z and the diagonal, and
-                    // prefetching those too (measured) takes encode from 29 to 12 ms but
-                    // raises the window's CPU from 29.6 to 32.1 s: the diagonal's sections
-                    // are often computed for a chunk that is not delivered next. The +x
-                    // neighbour is the one a sweep is about to deliver, so only it is
-                    // worth computing early.
-                    // +x only. Publishing the whole 3x3 ring answers the light pass's
-                    // ring reads (light 34.9 -> 14.8 ms, `block_at` 14,012 -> 2,991) but
-                    // costs far more in terrain: measured 19 terrain passes per chunk
-                    // against 10, because the ring includes rows and diagonals whose own
-                    // deliveries are not next. The section phase went 33.4 -> 106.2 ms and
-                    // the window's CPU 29.3 -> 31.0 s, so it is a net loss and only +x is
-                    // prefetched.
-                    if !has_section(dim, cx + 1, cz, sy) {
-                        if chunkprof::enabled() {
-                            chunkprof::TERRAIN_N.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if let Some(nbr) =
-                            worldgen::terrain_section_dim(dim, cx + 1, sy, cz, feature::populate)
-                        {
-                            publish_section(
-                                dim,
-                                cx + 1,
-                                cz,
-                                sy,
-                                std::sync::Arc::new(pack_section(&nbr)),
-                            );
-                        }
-                    }
                 }
             }
             // The section above, computed now so this section's reads have it and the next
@@ -30413,14 +30367,31 @@ fn write_light_arrays_lane(
     // highest non-air block section across the 3x3 box (terrain + features).
     // Note `feature_height` is exclusive (`y + 1`), so convert to inclusive `y`.
     if has_sky && worldgen::enabled() && !worldgen::world_is_flat() {
+        let mut missing_neighbors: Vec<(i32, i32)> = Vec::new();
         for dx in -1..=1 {
             for dz in -1..=1 {
                 if dx == 0 && dz == 0 {
                     continue;
                 }
-                if let worldgen::PeekCols::Ready(cc) =
-                    worldgen::peek_cols_dim(dim, cx + dx, cz + dz)
-                {
+                let (ncx, ncz) = (cx + dx, cz + dz);
+                if let Some((cc, feature)) = published_chunk_height_meta(dim, ncx, ncz) {
+                    for lz in 0..16usize {
+                        for lx in 0..16usize {
+                            top_block_y = top_block_y.max(cc.wtop(lx, lz));
+                            let fh = feature[(lz << 4) | lx];
+                            if fh > i32::MIN && fh - 1 > top_block_y {
+                                top_block_y = fh - 1;
+                            }
+                        }
+                    }
+                } else {
+                    missing_neighbors.push((ncx, ncz));
+                }
+            }
+        }
+        if !missing_neighbors.is_empty() {
+            for &(ncx, ncz) in &missing_neighbors {
+                if let worldgen::PeekCols::Ready(cc) = worldgen::peek_cols_dim(dim, ncx, ncz) {
                     for lz in 0..16usize {
                         for lx in 0..16usize {
                             top_block_y = top_block_y.max(cc.wtop(lx, lz));
@@ -30428,14 +30399,8 @@ fn write_light_arrays_lane(
                     }
                 }
             }
-        }
-        worldgen::with_gen_dim(dim, |g| {
-            for dx in -1..=1 {
-                for dz in -1..=1 {
-                    if dx == 0 && dz == 0 {
-                        continue;
-                    }
-                    let (ncx, ncz) = (cx + dx, cz + dz);
+            worldgen::with_gen_dim(dim, |g| {
+                for &(ncx, ncz) in &missing_neighbors {
                     for lz in 0..16usize {
                         for lx in 0..16usize {
                             let fh =
@@ -30446,8 +30411,8 @@ fn write_light_arrays_lane(
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     }
     let mut window = light_window_sections(dim, top_block_y);
     for (i, s) in sky.iter().enumerate().skip(window) {
@@ -30780,7 +30745,7 @@ struct GenLightCache {
 }
 
 /// Stored light entries retained; each holds up to two full section vectors.
-const GEN_LIGHT_CACHE_CAP: usize = 512;
+const GEN_LIGHT_CACHE_CAP: usize = 1024;
 
 #[inline]
 fn gen_light_cache_cap() -> usize {
@@ -31585,7 +31550,7 @@ fn light_dirty_for_dim(dim: DimId, gen: &GenSources, cx: i32, cz: i32) -> Vec<(i
 /// threads, with wall clock down several times and CPU slightly up. `MEGU_GEN_JOBS=1`
 /// restores the serial arm for a CPU-sensitive comparison.
 fn gen_workers() -> usize {
-    worldgen::terrain_jobs()
+    worldgen::worldgen_parallel_jobs()
 }
 
 /// How many chunks one prefetch round covers: two per worker, so a round has a second
@@ -36633,8 +36598,32 @@ fn main() {
             let keys: Vec<(i32, i32)> = (0..n)
                 .flat_map(|dz| (0..n).map(move |dx| (ox + dx, oz + dz)))
                 .collect();
-            for chunk_group in keys.chunks(terrain_group(dump_workers)) {
-                prefetch_terrain_group(chunk_group, lo, hi, dump_workers, dump_round);
+            let group_size = if dump_workers > 1 {
+                (dump_workers * 16).clamp(terrain_group(dump_workers), 256)
+            } else {
+                terrain_group(dump_workers)
+            };
+            let mut prefetched_keys: HashSet<(i32, i32)> = HashSet::new();
+            for chunk_group in keys.chunks(group_size) {
+                // Prefetch each group plus its 1-chunk decoration halo (deduplicated
+                // across groups) so carvers and features read 100% prefetched base rows
+                // instead of falling back to single-cell density/aquifer evaluation.
+                let mut to_prefetch: Vec<(i32, i32)> =
+                    Vec::with_capacity(chunk_group.len().saturating_mul(2));
+                for &(cx, cz) in chunk_group {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            let k = (cx + dx, cz + dz);
+                            if prefetched_keys.insert(k) {
+                                to_prefetch.push(k);
+                            }
+                        }
+                    }
+                }
+                prefetch_terrain_group(&to_prefetch, lo, hi, dump_workers, dump_round);
+                let _ = worldgen::with_gen(|g| {
+                    g.ensure_populated_batch(chunk_group, crate::feature::populate);
+                });
                 for &(cx, cz) in chunk_group {
                     let mut sy = lo;
                     while sy <= hi {

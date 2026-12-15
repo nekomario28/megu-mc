@@ -4242,7 +4242,7 @@ const FEATURE_BUCKET_BOUND: usize = 4096;
 /// The A/B switch is `MEGU_TERRAIN_STORE_BOUND` (see [`terrain_store_bound`]): retention
 /// is the only thing the bound decides, so the two arms must produce the same bytes and the
 /// same `terr_c` hit/miss counts for every section a caller actually asks for.
-const TERRAIN_STORE_BOUND: usize = 4096;
+const TERRAIN_STORE_BOUND: usize = 16384;
 
 /// The retention bound in force, `MEGU_TERRAIN_STORE_BOUND` or [`TERRAIN_STORE_BOUND`].
 pub fn terrain_store_bound() -> usize {
@@ -16618,6 +16618,16 @@ impl Gen {
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect()
+    }
+
+    /// Clear per-batch column and biome union caches on a persistent worker scratch
+    /// `Gen` before a new `populate_parallel` batch, so snapshots only transfer entries
+    /// newly built during that batch while keeping deeper noise/aquifer/structure memos hot.
+    pub(crate) fn clear_worker_transferred_caches(&mut self) {
+        self.col_c.clear();
+        self.col_ord.clear();
+        self.chunk_biomes.clear();
+        self.chunk_biomes_ord.clear();
     }
 
     /// feature-layer lookup: runs the default population dispatch on demand, then

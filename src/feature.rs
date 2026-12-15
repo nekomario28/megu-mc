@@ -11690,7 +11690,19 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
         bg_scope!(|s| {
             for (chunk, out) in missing.chunks(per).zip(resolved.chunks_mut(per)) {
                 s.spawn(move || {
-                    let mut scratch = Gen::fresh_scratch(owner.data.clone());
+                    let data_ptr = std::sync::Arc::as_ptr(&owner.data) as usize;
+                    let gen_seq = crate::current_gen_seq();
+                    thread_local! {
+                        static ORIGIN_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
+                            const { std::cell::RefCell::new(None) };
+                    }
+                    let mut scratch = ORIGIN_WORKER_GEN.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        match slot.take() {
+                            Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
+                            _ => Gen::fresh_scratch(owner.data.clone()),
+                        }
+                    });
                     scratch.starts_round = owner.starts_round;
                     if let Some(resolver) = owner.beard_resolver() {
                         scratch.set_beard_resolver(resolver);
@@ -11698,6 +11710,9 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
                     for (&(ox, oz), slot) in chunk.iter().zip(out.iter_mut()) {
                         *slot = resolve_origin(&mut scratch, ox, oz);
                     }
+                    ORIGIN_WORKER_GEN.with(|cell| {
+                        *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
+                    });
                 });
             }
         });
@@ -12045,11 +12060,7 @@ fn apply_carvers_body(g: &mut Gen, tx: i32, tz: i32, grid: Option<&OriginGrid>) 
 /// its own carver stage, so the ring is carved once and the claims are made in the order the
 /// serial loop made them — which is also the order the outputs are committed in.
 pub(crate) fn carve_ring(g: &mut Gen, sx: i32, sz: i32) {
-    let jobs = if g.starts_round.is_some() {
-        crate::worldgen::terrain_jobs()
-    } else {
-        1
-    };
+    let jobs = crate::worldgen::worldgen_parallel_jobs();
     carve_ring_with(g, sx, sz, jobs);
 }
 
@@ -12739,10 +12750,26 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             let order = &order;
             s.spawn(move || {
                 let _m3w = crate::worldgen::M3WorkerScope::enter();
-                // One scratch generator per worker (not per chunk): the structure
-                // starts, columns and memos it warms are reused by the next chunk on
-                // this thread, which is where the per-chunk arm paid most of its cost.
-                let mut scratch = Gen::fresh_scratch(data);
+                // Reuse one scratch generator per resident pool thread across batches
+                // keyed by `(Arc::as_ptr(&data), gen_seq)` so noise, aquifer, biome,
+                // and structure caches stay warm across consecutive `populate_parallel`
+                // calls instead of rebuilding from cold every batch.
+                let data_ptr = std::sync::Arc::as_ptr(&data) as usize;
+                let gen_seq = crate::current_gen_seq();
+                thread_local! {
+                    static POP_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let mut scratch = POP_WORKER_GEN.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    match slot.take() {
+                        Some((ptr, seq, mut g)) if ptr == data_ptr && seq == gen_seq => {
+                            g.clear_worker_transferred_caches();
+                            g
+                        }
+                        _ => Gen::fresh_scratch(data.clone()),
+                    }
+                });
                 scratch.starts_round = starts_round;
                 if let Some(resolver) = resolver {
                     scratch.set_beard_resolver(resolver);
@@ -12784,6 +12811,9 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     };
                     let _ = rtx.send((i, res));
                 }
+                POP_WORKER_GEN.with(|cell| {
+                    *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
+                });
                 crate::worldgen::m3_flush();
             });
         }
