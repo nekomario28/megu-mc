@@ -1581,30 +1581,32 @@ impl<'a> FC<'a> {
                 let xz_bits = lz_bits | (lx & 15) as u32;
                 let cell_xz = (lz << 4) | lx;
                 while yy >= min_y {
+                    let si = ((yy - min_y) >> 4) as usize;
+                    let base_st = secs[si][(((yy & 15) << 8) | cell_xz) as usize];
                     let st = if has_wr && yy <= wr_top_y {
                         if let Some(&s) = wr.get(&(wx, yy, wz)) {
                             s
-                        } else if let Some(b) = feat_bucket {
-                            let k = ((yy - gen_min_y) as u32) << 8 | xz_bits;
-                            b.get(&k).copied().unwrap_or_else(|| {
-                                let si = ((yy - min_y) >> 4) as usize;
-                                secs[si][(((yy & 15) << 8) | cell_xz) as usize]
-                            })
+                        } else if yy <= fh || base_st != 0 {
+                            feat_bucket
+                                .and_then(|b| {
+                                    let k = ((yy - gen_min_y) as u32) << 8 | xz_bits;
+                                    b.get(&k).copied()
+                                })
+                                .unwrap_or(base_st)
                         } else {
-                            let si = ((yy - min_y) >> 4) as usize;
-                            secs[si][(((yy & 15) << 8) | cell_xz) as usize]
+                            0
                         }
-                    } else if let Some(b) = feat_bucket {
-                        let k = ((yy - gen_min_y) as u32) << 8 | xz_bits;
-                        b.get(&k).copied().unwrap_or_else(|| {
-                            let si = ((yy - min_y) >> 4) as usize;
-                            secs[si][(((yy & 15) << 8) | cell_xz) as usize]
-                        })
+                    } else if yy <= fh || base_st != 0 {
+                        feat_bucket
+                            .and_then(|b| {
+                                let k = ((yy - gen_min_y) as u32) << 8 | xz_bits;
+                                b.get(&k).copied()
+                            })
+                            .unwrap_or(base_st)
                     } else {
-                        let si = ((yy - min_y) >> 4) as usize;
-                        secs[si][(((yy & 15) << 8) | cell_xz) as usize]
+                        0
                     };
-                    if reg.opacity_of(st) > 0 {
+                    if st != 0 && reg.opacity_of(st) > 0 {
                         lowest = yy + 1;
                         break;
                     }
@@ -1645,14 +1647,13 @@ impl<'a> FC<'a> {
     pub(crate) fn begin_promotion_pass(&mut self, cx: i32, cz: i32, marks: &[(i32, i32, i32)]) {
         self.promo_light = None;
         let Some(reg) = breg() else { return };
-        let mut needed = false;
+        let mut targets: Vec<(i32, i32, i32)> = Vec::new();
         for &(x, y, z) in marks {
             if reg.has_post_process(self.get(x, y, z)) {
-                needed = true;
-                break;
+                targets.push((x, y, z));
             }
         }
-        if needed {
+        if !targets.is_empty() {
             if self.g.has_skylight() {
                 // `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`): `LIGHT` on `(cx, cz)` requires
                 // `INITIALIZE_LIGHT` (`ChunkSkyLightSources.fillFrom`, `eoo.a(duy)`) on its
@@ -1665,7 +1666,12 @@ impl<'a> FC<'a> {
                     }
                 }
             }
-            let field = self.sample_block_light(cx, cz, reg);
+            let effective_targets = if crate::trace_env::env_str!("POSTPROC_TRACE").is_some() {
+                marks
+            } else {
+                targets.as_slice()
+            };
+            let field = self.sample_block_light(cx, cz, reg, effective_targets);
             self.promo_light = Some(field);
         }
     }
@@ -1677,23 +1683,47 @@ impl<'a> FC<'a> {
         self.promo_light = None;
     }
 
-    fn sample_block_light(&mut self, cx: i32, cz: i32, reg: &BReg) -> PromoLight {
+    fn sample_block_light(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        reg: &BReg,
+        targets: &[(i32, i32, i32)],
+    ) -> PromoLight {
+        #[inline]
+        fn can_reach_any(pos: (i32, i32, i32), v: u8, targets: &[(i32, i32, i32)]) -> bool {
+            let lim = v as i32;
+            targets.iter().any(|&(tx, ty, tz)| {
+                (pos.0 - tx).abs() + (pos.1 - ty).abs() + (pos.2 - tz).abs() < lim
+            })
+        }
         let mut sources: Vec<((i32, i32, i32), u8)> = Vec::new();
         for (&pos, &st) in self.wr.iter() {
+            if st == 0 {
+                continue;
+            }
             let l = reg.luminance_of(st);
-            if l > 0 {
+            if l > 0 && can_reach_any(pos, l, targets) {
                 sources.push((pos, l));
             }
         }
         for dx in -1..=1 {
             for dz in -1..=1 {
                 for (pos, st) in self.g.feature_bucket_writes(cx + dx, cz + dz) {
+                    if st == 0 {
+                        continue;
+                    }
                     let l = reg.luminance_of(st);
-                    if l > 0 {
+                    if l > 0 && can_reach_any(pos, l, targets) {
                         sources.push((pos, l));
                     }
                 }
             }
+        }
+        if sources.is_empty() {
+            return PromoLight {
+                block: HashMap::new(),
+            };
         }
         // Max-propagation is a fixed point, so the seed order cannot change the answer; the
         // sort is for the *trace*: two runs of the same chunk must flood in the same order.
@@ -1727,7 +1757,10 @@ impl<'a> FC<'a> {
                 let Some(nv) = v.checked_sub(cost) else {
                     continue;
                 };
-                if nv >= 1 && block.get(&n).copied().unwrap_or(0) < nv {
+                if nv >= 1
+                    && can_reach_any(n, nv, targets)
+                    && block.get(&n).copied().unwrap_or(0) < nv
+                {
                     block.insert(n, nv);
                     queue.push_back((n, nv));
                 }

@@ -1247,6 +1247,17 @@ fn load_template_arc(id: &str, reg: &BReg) -> Result<std::sync::Arc<Template>, S
 
 static LIVE_JIGSAW_DEFS: std::sync::OnceLock<Option<LiveJigsawDefs>> = std::sync::OnceLock::new();
 
+/// Upper bound on cached templates in `LIVE_JIGSAW_TEMPLATES_SHARED` (vanilla 1.21.1
+/// ships ~700 `.nbt` structure templates; 2048 covers every vanilla template plus room
+/// for custom datapacks without unbounded growth).
+const MAX_LIVE_JIGSAW_TEMPLATES_SHARED: usize = 2048;
+
+/// Process-wide L2 template cache shared across all terrain/feature worker threads so
+/// each structure `.nbt` file is GZIP-decompressed and NBT-parsed at most once.
+static LIVE_JIGSAW_TEMPLATES_SHARED: std::sync::OnceLock<
+    std::sync::RwLock<HashMap<String, std::sync::Arc<Template>>>,
+> = std::sync::OnceLock::new();
+
 thread_local! {
     static LIVE_JIGSAW_TEMPLATES: std::cell::RefCell<HashMap<String, std::sync::Arc<Template>>> =
         std::cell::RefCell::new(HashMap::new());
@@ -1288,7 +1299,27 @@ impl JigsawData for LiveJigsawRepo<'_> {
         if let Some(hit) = LIVE_JIGSAW_TEMPLATES.with(|slot| slot.borrow().get(&key).cloned()) {
             return Ok(hit);
         }
+        let shared = LIVE_JIGSAW_TEMPLATES_SHARED
+            .get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        if let Some(hit) = shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            LIVE_JIGSAW_TEMPLATES.with(|slot| {
+                slot.borrow_mut().insert(key, hit.clone());
+            });
+            return Ok(hit);
+        }
         let tpl = load_template_arc(&key, reg)?;
+        {
+            let mut map = shared.write().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_LIVE_JIGSAW_TEMPLATES_SHARED {
+                map.clear();
+            }
+            map.insert(key.clone(), tpl.clone());
+        }
         LIVE_JIGSAW_TEMPLATES.with(|slot| {
             slot.borrow_mut().insert(key, tpl.clone());
         });
@@ -1847,12 +1878,17 @@ fn element_shuffled_jigsaws<D: JigsawData>(
     }
 }
 
-fn pool_max_size<D: JigsawData>(
+fn pool_max_size_cached<D: JigsawData>(
     repo: &mut D,
     pool_id: &str,
     reg: &BReg,
+    memo: &mut HashMap<String, i32>,
 ) -> Result<i32, String> {
+    if let Some(&v) = memo.get(pool_id) {
+        return Ok(v);
+    }
     let Some(pool) = repo.pool(pool_id).cloned() else {
+        memo.insert(pool_id.to_owned(), 0);
         return Ok(0);
     };
     let mut best = 0i32;
@@ -1863,6 +1899,7 @@ fn pool_max_size<D: JigsawData>(
         let bb = element_bounding_box(repo, el, (0, 0, 0), Rotation::None, reg)?;
         best = best.max(bb_yspan(bb));
     }
+    memo.insert(pool_id.to_owned(), best);
     Ok(best)
 }
 
@@ -2274,6 +2311,7 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
     }
     let mut local_shapes: Vec<Option<FreeShape>> = Vec::new();
     let mut queue: PriorityQueue<(usize, ShapeSlot, i32)> = PriorityQueue::new();
+    let mut pool_max_memo: HashMap<String, i32> = HashMap::new();
 
     let mut try_place_children =
         |parent_idx: usize,
@@ -2314,7 +2352,7 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
                 // non-existent fallback pool: {}` here (`ekv$b` 169-326); this dropped
                 // the jigsaw silently, which is indistinguishable from "nothing to
                 // attach" in a capture log.
-                let Some(pool) = repo.pool(&pool_id).cloned() else {
+                let Some(pool) = repo.pool(&pool_id) else {
                     if jigsaw_trace() {
                         eprintln!("SPIPE jigsaw skip jigsaw-children: empty or non-existent pool {pool_id}");
                     }
@@ -2327,7 +2365,7 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
                     continue;
                 }
                 let fallback_id = pool.fallback.clone();
-                let Some(fallback) = repo.pool(&fallback_id).cloned() else {
+                let Some(fallback) = repo.pool(&fallback_id) else {
                     if jigsaw_trace() {
                         eprintln!("SPIPE jigsaw skip jigsaw-children: empty or non-existent fallback pool {fallback_id}");
                     }
@@ -2391,10 +2429,10 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
                                             .and_then(|t| nbt_str(t, "pool"))
                                             .unwrap_or_else(|| "minecraft:empty".to_owned()),
                                     );
-                                    let s1 = pool_max_size(repo, &cj_pool_id, reg)?;
+                                    let s1 = pool_max_size_cached(repo, &cj_pool_id, reg, &mut pool_max_memo)?;
                                     let s2 = if let Some(p) = repo.pool(&cj_pool_id) {
                                         let fb = p.fallback.clone();
-                                        pool_max_size(repo, &fb, reg)?
+                                        pool_max_size_cached(repo, &fb, reg, &mut pool_max_memo)?
                                     } else {
                                         0
                                     };

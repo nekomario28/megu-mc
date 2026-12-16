@@ -2424,6 +2424,9 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
     let ticker = global_fluid_ticker();
     for &pos in marks {
         let state = world.get(pos.0, pos.1, pos.2);
+        if !states && state == 0 {
+            continue;
+        }
         if states {
             eprintln!(
                 "POSTPROCSTATE {} {} {} {} fluid={}",
