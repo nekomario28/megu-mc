@@ -14184,17 +14184,30 @@ impl Gen {
             return Vec::new();
         }
         let aq_trace = aq_trace_enabled();
+        let ext_top = self.max_extension_top(cc);
+        let check_ext = sy <= ext_top;
         let mut skip_air_cells = false;
+        let mut max_surf = i32::MAX;
+        let mut strip_max = [i32::MAX; 32];
         if !aq_trace && sy >= self.min_y && sy + 16 <= ly_top && self.aq_section_all_air(cx, sy, cz)
         {
-            let ext_top = self.max_extension_top(cc);
-            if sy > ext_top {
-                let max_surf = cc
-                    .surf
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or((self.min_y - 1) as i16) as i32;
+            if !check_ext {
+                let mut m = self.min_y - 1;
+                for lz in 0..16usize {
+                    let row_base = lz * 16;
+                    let mut m0 = self.min_y - 1;
+                    for lx in 0..8usize {
+                        m0 = m0.max(cc.surf[row_base + lx] as i32);
+                    }
+                    let mut m1 = self.min_y - 1;
+                    for lx in 8..16usize {
+                        m1 = m1.max(cc.surf[row_base + lx] as i32);
+                    }
+                    strip_max[lz * 2] = m0;
+                    strip_max[lz * 2 + 1] = m1;
+                    m = m.max(m0).max(m1);
+                }
+                max_surf = m;
                 if sy > max_surf {
                     self.aq_sched = false;
                     m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
@@ -14203,6 +14216,7 @@ impl Gen {
                 skip_air_cells = true;
             }
         }
+        let check_vein = self.section_may_have_vein(cc, sy);
         let mut marks: Vec<(u8, i32, i32, i32)> = Vec::new();
         // M3 P4 / A2-c: the section's densities are asked for eight columns at a time
         // (`Gen::block_density_x8`, falling back to two `x4` calls where the 8-lane arm
@@ -14222,6 +14236,9 @@ impl Gen {
             if y < self.min_y || y >= ly_top {
                 continue;
             }
+            if skip_air_cells && y > max_surf {
+                continue;
+            }
             for lz in 0..16i32 {
                 let z = cz * 16 + lz;
                 // A z-row's 16 cells are contiguous in the section array: write through
@@ -14230,6 +14247,10 @@ impl Gen {
                     [((ly << 8) | (lz << 4)) as usize..((ly << 8) | (lz << 4) | 15) as usize + 1];
                 let mut lx = 0i32;
                 while lx < 16 {
+                    if skip_air_cells && y > strip_max[(lz as usize) * 2 + (lx as usize >> 3)] {
+                        lx += DF8 as i32;
+                        continue;
+                    }
                     let x = cx * 16 + lx;
                     let d = self.block_density_x8(cc, x, y, z);
                     for (k, &lane_v) in d.iter().enumerate() {
@@ -14241,6 +14262,8 @@ impl Gen {
                             &mut mats,
                             m3_read,
                             aq_trace,
+                            check_ext,
+                            check_vein,
                             reg,
                             x + k as i32,
                             y,
@@ -15491,6 +15514,15 @@ impl Gen {
         let lava_st = self.lava_st;
         let top = self.min_y + self.height - 1;
         let has_aq = self.aq.is_some();
+        let aq_trace = aq_trace_enabled();
+        let m3_read = m3_on() && m3_in_feature_read();
+        // Per-section `aq_section_all_air` memo for this chunk (0=unknown, 1=false, 2=true).
+        // In an all-air aquifer section above sea level, every cell with `density <= 0`
+        // returns `Some(0)` (never sets `wt`), so we skip the entire section and replay only
+        // the very last skipped cell at the end if no later real aquifer call overwrote
+        // `self.aq_sched` (preserving `cc.carve_sched` bit for bit).
+        let mut sec_all_air = [0u8; 32];
+        let mut last_skipped: Option<(i32, i32, i32)> = None;
         for lz in 0..16usize {
             let wz = cz * 16 + lz as i32;
             let mut xb = 0usize;
@@ -15526,6 +15558,45 @@ impl Gen {
                     if has_aq {
                         let mut yy = max_cap;
                         while yy > min_sy && live > 0 {
+                            if !aq_trace && yy >= self.min_y {
+                                let sec_y = yy & !15;
+                                let si = ((sec_y - self.min_y) >> 4) as usize;
+                                if si < sec_all_air.len() && sec_y + 15 <= top {
+                                    let flag = if sec_all_air[si] == 0 {
+                                        let v = if self.aq_section_all_air(cx, sec_y, cz) {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        sec_all_air[si] = v;
+                                        v
+                                    } else {
+                                        sec_all_air[si]
+                                    };
+                                    if flag == 2 {
+                                        let mut best_y = i32::MAX;
+                                        let mut best_k = 0usize;
+                                        for k in 0..DF8 {
+                                            if wt[k] == sy[k] {
+                                                let lo_k = (sy[k] + 1).max(sec_y);
+                                                let hi_k = cap[k].min(yy);
+                                                if lo_k <= hi_k
+                                                    && (lo_k < best_y
+                                                        || (lo_k == best_y && k > best_k))
+                                                {
+                                                    best_y = lo_k;
+                                                    best_k = k;
+                                                }
+                                            }
+                                        }
+                                        if best_y != i32::MAX {
+                                            last_skipped = Some((wx + best_k as i32, best_y, wz));
+                                        }
+                                        yy = sec_y - 1;
+                                        continue;
+                                    }
+                                }
+                            }
                             let mut any_active = false;
                             for k in 0..DF8 {
                                 if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
@@ -15537,7 +15608,15 @@ impl Gen {
                                 let d = self.block_density_x8(cc, wx, yy, wz);
                                 for k in 0..DF8 {
                                     if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
-                                        let aq = self.aq_state(wx + k as i32, yy, wz, d[k]);
+                                        last_skipped = None;
+                                        let aq = self.aq_state_fast(
+                                            wx + k as i32,
+                                            yy,
+                                            wz,
+                                            d[k],
+                                            aq_trace,
+                                            m3_read,
+                                        );
                                         if aq.is_none()
                                             || aq == Some(water_st)
                                             || aq == Some(lava_st)
@@ -15555,7 +15634,15 @@ impl Gen {
                             if sy[k] < cap[k] {
                                 let mut yy = cap[k];
                                 while yy > sy[k] {
-                                    let aq = self.aq_state(wx + k as i32, yy, wz, -1.0);
+                                    last_skipped = None;
+                                    let aq = self.aq_state_fast(
+                                        wx + k as i32,
+                                        yy,
+                                        wz,
+                                        -1.0,
+                                        aq_trace,
+                                        m3_read,
+                                    );
                                     if aq.is_none()
                                         || aq == Some(water_st)
                                         || aq == Some(lava_st)
@@ -15574,6 +15661,9 @@ impl Gen {
                 }
                 xb += DF8;
             }
+        }
+        if let Some((sx, sy, sz)) = last_skipped {
+            let _ = self.aq_state_fast(sx, sy, sz, -1.0, false, m3_read);
         }
     }
 
@@ -16027,6 +16117,58 @@ impl Gen {
         }
     }
 
+    /// Sound section-level ore-vein gate: checks whether any corner of the `vein_toggle`
+    /// interpolated grid covering `sy..sy+16` can reach the `|t| >= 0.4` threshold for the
+    /// active iron (`-60..=-8`) or copper (`0..=50`) vertical band. Because trilinear
+    /// interpolation is a convex combination of its corners, a `false` answer proves no cell
+    /// in the section can ever receive an ore-vein override.
+    fn section_may_have_vein(&self, cc: &ChunkCols, sy: i32) -> bool {
+        let Some(v) = self.vein else {
+            return false;
+        };
+        let sec_hi = sy + 15;
+        let has_iron = sy <= -8 && sec_hi >= -60;
+        let has_copper = sy <= 50 && sec_hi >= 0;
+        if !has_iron && !has_copper {
+            return false;
+        }
+        static VEIN_TRACE_ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace_on = *VEIN_TRACE_ANY.get_or_init(|| std::env::var("MEGU_VEINTRACE").is_ok());
+        if wg_count() || trace_on {
+            return true;
+        }
+        let mut id = v.toggle;
+        loop {
+            match &self.dfs[id] {
+                DF::Cache(a) | DF::BlendD(a) => id = *a,
+                DF::Interp(_) => break,
+                _ => return true,
+            }
+        }
+        let Some(cells) = cc.grids.get(id).and_then(|g| g.as_deref()) else {
+            return true;
+        };
+        let nx = (16 / cc.cell_w + 1) as usize;
+        let ny = cc.ny;
+        if ny < 2 {
+            return true;
+        }
+        let yi_lo = ((sy - cc.min_y).max(0) / cc.cell_h) as usize;
+        let yi_hi = (((sec_hi - cc.min_y).max(0) / cc.cell_h) as usize + 1).min(ny - 1);
+        for zi in 0..nx {
+            for xi in 0..nx {
+                let base = (zi * nx + xi) * ny;
+                for yi in yi_lo..=yi_hi {
+                    let val = cells[base + yi];
+                    if (has_copper && !(val < 0.399999)) || (has_iron && !(val > -0.399999)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     #[inline]
     fn vein_override(&mut self, cc: &ChunkCols, x: i32, y: i32, z: i32, st: u32) -> u32 {
         let v = match self.vein {
@@ -16259,6 +16401,8 @@ impl Gen {
             &mut mats,
             m3_on() && m3_in_feature_read(),
             aq_trace_enabled(),
+            true,
+            true,
             breg(),
             x,
             y,
@@ -16277,6 +16421,8 @@ impl Gen {
         mats: &mut Option<&'a SurfaceMats>,
         m3_read: bool,
         aq_trace_any: bool,
+        check_ext: bool,
+        check_vein: bool,
         reg: Option<&BReg>,
         x: i32,
         y: i32,
@@ -16301,44 +16447,54 @@ impl Gen {
                 y,
             ) {
                 let st = if st == u32::MAX { self.def_st } else { st };
-                let st = self.vein_override(cc, x, y, z, st);
+                let st = if check_vein {
+                    self.vein_override(cc, x, y, z, st)
+                } else {
+                    st
+                };
                 inc_if(m3_read, M3_FALLBACK_DENSITY);
                 return (st, terrain_mark(reg, 0, st));
             }
             let st = self.deep_state_cached(x, y, z, cc);
-            let st = self.vein_override(cc, x, y, z, st);
+            let st = if check_vein {
+                self.vein_override(cc, x, y, z, st)
+            } else {
+                st
+            };
             inc_if(m3_read, M3_FALLBACK_DEEP);
             return (st, 0);
         }
         let aq = self.aq_state_fast(x, y, z, d, aq_trace_any, m3_read);
         let fill_mark = if self.aq_sched { MARK_FILL } else { 0 };
-        let lx = (x & 15) as usize;
-        let lz = (z & 15) as usize;
-        let m = mats.get_or_insert_with(|| cc.surface_mats(self));
-        // Vanilla applies the surface stage (`SurfaceSystem.buildSurface`, `dzq.class`)
-        // to the finished column: both extension cells (`ext_range`, where
-        // `frozenOceanExtension` replaces air/water) and every aquifer barrier cell
-        // (`aq.is_none()`, which writes `defaultBlock` `stone` regardless of depth
-        // below `cc.wtop`, e.g., lukewarm ocean floors at `y = 31..45` under `wtop = 62`).
-        let (ext_low, ext_high) = m.ext_range[lz * 16 + lx];
-        let in_ext = y >= i32::from(ext_low) && y <= i32::from(ext_high);
-        if in_ext || aq.is_none() {
-            if let Some(st) = mat_in(m, lx, lz, y) {
-                if st != u32::MAX {
-                    // `frozenOceanExtension` runs during `SURFACE` (after `NOISE`
-                    // `OreVeinifier`), so only aquifer-barrier cells (`aq.is_none()`)
-                    // participate in ore veins.
-                    let st = if aq.is_none() {
-                        self.vein_override(cc, x, y, z, st)
-                    } else {
-                        st
-                    };
-                    // The aquifer answered a barrier here, so this state is the surface
-                    // stage's write and only its own fluid test applies.
-                    let _ = fill_mark;
-                    m3_inc(M3_SURFACE_CELLS);
-                    inc_if(m3_read, M3_FALLBACK_SURFACE);
-                    return (st, terrain_mark(reg, MARK_SURFACE, st));
+        if check_ext || aq.is_none() {
+            let lx = (x & 15) as usize;
+            let lz = (z & 15) as usize;
+            let m = mats.get_or_insert_with(|| cc.surface_mats(self));
+            // Vanilla applies the surface stage (`SurfaceSystem.buildSurface`, `dzq.class`)
+            // to the finished column: both extension cells (`ext_range`, where
+            // `frozenOceanExtension` replaces air/water) and every aquifer barrier cell
+            // (`aq.is_none()`, which writes `defaultBlock` `stone` regardless of depth
+            // below `cc.wtop`, e.g., lukewarm ocean floors at `y = 31..45` under `wtop = 62`).
+            let (ext_low, ext_high) = m.ext_range[lz * 16 + lx];
+            let in_ext = check_ext && y >= i32::from(ext_low) && y <= i32::from(ext_high);
+            if in_ext || aq.is_none() {
+                if let Some(st) = mat_in(m, lx, lz, y) {
+                    if st != u32::MAX {
+                        // `frozenOceanExtension` runs during `SURFACE` (after `NOISE`
+                        // `OreVeinifier`), so only aquifer-barrier cells (`aq.is_none()`)
+                        // participate in ore veins.
+                        let st = if aq.is_none() && check_vein {
+                            self.vein_override(cc, x, y, z, st)
+                        } else {
+                            st
+                        };
+                        // The aquifer answered a barrier here, so this state is the surface
+                        // stage's write and only its own fluid test applies.
+                        let _ = fill_mark;
+                        m3_inc(M3_SURFACE_CELLS);
+                        inc_if(m3_read, M3_FALLBACK_SURFACE);
+                        return (st, terrain_mark(reg, MARK_SURFACE, st));
+                    }
                 }
             }
         }
@@ -16351,7 +16507,11 @@ impl Gen {
             return (st, terrain_mark(reg, fill_mark, st));
         }
         let st = self.deep_state_cached(x, y, z, cc);
-        let st = self.vein_override(cc, x, y, z, st);
+        let st = if check_vein {
+            self.vein_override(cc, x, y, z, st)
+        } else {
+            st
+        };
         inc_if(m3_read, M3_FALLBACK_DEEP);
         (st, 0)
     }
