@@ -14611,7 +14611,7 @@ impl Gen {
     /// same per-column decisions `build_surface_mats` makes, without running its scan: this
     /// is asked from the per-section gate, and the scan is the fill's *first material read*
     /// (`ChunkCols::surface_mats`), not a column fact a gate may build.
-    fn max_extension_top(&mut self, cc: &ChunkCols) -> i32 {
+    pub(crate) fn max_extension_top(&mut self, cc: &ChunkCols) -> i32 {
         let e = self.ext;
         if e.eroded_badlands.is_none() && e.frozen_ocean.is_none() && e.deep_frozen_ocean.is_none()
         {
@@ -14822,6 +14822,48 @@ impl Gen {
                 }
             }
         }
+        if use_strip_sign && in_y_window {
+            if strip_sign.iter().all(|&s| s == 2) {
+                let all_air_sec = skip_air_cells
+                    || (can_uniform_aq
+                        && match aq_uniform {
+                            AqSecUniform::MixedMaxY(max_lvl_y) => sy >= max_lvl_y.saturating_add(5),
+                            AqSecUniform::Uniform((lvl_y, _)) => sy >= lvl_y,
+                            _ => false,
+                        });
+                if all_air_sec {
+                    if skip_air_cells {
+                        self.aq_sched = false;
+                    }
+                    m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
+                    return Vec::new();
+                }
+                if deep_lava_section {
+                    self.aq_sched = false;
+                    if lava_solid {
+                        arr.fill(lava_st);
+                    }
+                    m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
+                    return Vec::new();
+                }
+            } else if !check_vein && !m3_read && strip_sign.iter().all(|&s| s == 1) {
+                if let Some(deep_st) = self.deep_state_uniform_for_section(sy) {
+                    if !mats_checked {
+                        let m = cc.surface_mats(self);
+                        mats = Some(m);
+                        mats_checked = true;
+                        section_has_mats = m.section_has_mats(sy, self.min_y);
+                    }
+                    if !section_has_mats {
+                        self.aq_sched = false;
+                        arr.fill(deep_st);
+                        m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+        let mut deep_fast = !section_has_mats && !check_vein && !m3_read;
         for ly in 0..16i32 {
             let y = sy + ly;
             if y < self.min_y || y >= ly_top {
@@ -14897,7 +14939,6 @@ impl Gen {
                         lx += DF8 as i32;
                         continue;
                     }
-                    let deep_fast = !section_has_mats && !check_vein && !m3_read;
                     if sign == 1 {
                         if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
                             self.aq_sched = false;
@@ -14926,6 +14967,7 @@ impl Gen {
                                 if let Some(m) = mats {
                                     mats_checked = true;
                                     section_has_mats = m.section_has_mats(sy, self.min_y);
+                                    deep_fast = !section_has_mats && !check_vein && !m3_read;
                                 }
                             }
                             row[(lx + k as i32) as usize] = state;
@@ -15059,6 +15101,7 @@ impl Gen {
                             if let Some(m) = mats {
                                 mats_checked = true;
                                 section_has_mats = m.section_has_mats(sy, self.min_y);
+                                deep_fast = !section_has_mats && !check_vein && !m3_read;
                             }
                         }
                         let lx = lx + k as i32;
@@ -16900,10 +16943,51 @@ impl Gen {
             // stand over the water the scan stops at).
             let mut roofs = [None::<i32>; DF8];
             let mut icebergs: [Option<Iceberg>; DF8] = std::array::from_fn(|_| None);
+            let reg = breg();
+            let has_aq = g.aq.is_some();
+            let aq_trace = aq_trace_enabled();
+            let water_st = g.aq.as_ref().map(|a| a.water).unwrap_or(g.def_fl);
+            let lava_st = g.lava_st;
+            let lava_cut = LAVA_FLOOR_Y.min(g.sea);
+            let top = g.min_y + g.height - 1;
+            let water_is_air = water_st == 0 || reg.is_some_and(|r| r.is_air(water_st));
+            let water_is_fluid = g.is_fluid_state(water_st);
+            let lava_is_air = lava_st == 0 || reg.is_some_and(|r| r.is_air(lava_st));
+            let lava_is_fluid = g.is_fluid_state(lava_st);
+            let mut sec_uniform = [AqSecUniform::Unknown; 32];
+            let can_strip = !wg_count()
+                && cc.cell_w == 4
+                && cc.cell_h == 8
+                && cc.beard.as_deref().is_none_or(|b| b.is_empty());
+            let guard_pair = if can_strip {
+                g.min_pos_guard.and_then(|gr| {
+                    cc.grids
+                        .get(gr.interp)
+                        .and_then(|c| c.as_deref())
+                        .map(|gc| (gr, gc))
+                })
+            } else {
+                None
+            };
+            let can_solid = can_strip
+                && g.exact_sign_interp.is_some()
+                && (g.min_pos_guard.is_none() || guard_pair.is_some());
+            let can_air = can_strip && !aq_trace && has_aq && g.upper_bound_interp.is_some();
+            let sign_cells = if can_strip {
+                g.exact_sign_interp
+                    .or(if can_air { g.upper_bound_interp } else { None })
+                    .and_then(|id| cc.grids.get(id))
+                    .and_then(|gr| gr.as_deref())
+            } else {
+                None
+            };
+            let ny = cc.ny;
             for lz in 0..16usize {
                 let z = cz * 16 + lz as i32;
+                let zi = lz >> 2;
                 let mut xb = 0usize;
                 while xb < 16 {
+                    let half_x = xb >> 3;
                     let mut min_lo = i32::MAX;
                     let mut max_top = i32::MIN;
                     for k in 0..DF8 {
@@ -16936,10 +17020,96 @@ impl Gen {
                     if min_lo <= max_top {
                         let gx = cx * 16 + xb as i32;
                         let span = (max_top - min_lo + 1) as usize;
-                        dbuf.extend((0..span).map(|yi| {
-                            let y = min_lo + yi as i32;
-                            g.block_density_x8(cc, gx, y, z)
-                        }));
+                        let mut last_yi = usize::MAX;
+                        let mut last_sign = 0u8;
+                        for off in 0..span {
+                            let y = min_lo + off as i32;
+                            if let Some(scells) = sign_cells {
+                                if y >= g.min_y && y <= top {
+                                    let yi = ((y - g.min_y) >> 3) as usize;
+                                    if yi != last_yi {
+                                        last_yi = yi;
+                                        last_sign = 0;
+                                        if yi + 1 < ny {
+                                            let xi0 = half_x * 2;
+                                            let mut all_pos = can_solid;
+                                            let mut all_le0 = can_air;
+                                            for dz in 0..=1usize {
+                                                let z_base = (zi + dz) * 5;
+                                                for xi in xi0..=(xi0 + 2) {
+                                                    let base = (z_base + xi) * ny + yi;
+                                                    let v0 = scells[base];
+                                                    let v1 = scells[base + 1];
+                                                    if all_pos && (!(v0 > 1e-12) || !(v1 > 1e-12)) {
+                                                        all_pos = false;
+                                                    }
+                                                    if all_le0 && (v0 > 0.0 || v1 > 0.0) {
+                                                        all_le0 = false;
+                                                    }
+                                                    if all_pos {
+                                                        if let Some((gr, gc)) = guard_pair {
+                                                            let g0 = gc[base];
+                                                            let g1 = gc[base + 1];
+                                                            let lo_g = gr.mi + 1e-12;
+                                                            let hi_g = gr.ma - 1e-12;
+                                                            if !(g0 >= lo_g
+                                                                && g0 <= hi_g
+                                                                && g1 >= lo_g
+                                                                && g1 <= hi_g)
+                                                            {
+                                                                all_pos = false;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if all_pos {
+                                                last_sign = 1;
+                                            } else if all_le0 {
+                                                last_sign = 2;
+                                            }
+                                        }
+                                    }
+                                    if last_sign == 1 {
+                                        dbuf.push([1.0; DF8]);
+                                        continue;
+                                    }
+                                    if last_sign == 2 {
+                                        if y < lava_cut {
+                                            dbuf.push([0.0; DF8]);
+                                            continue;
+                                        }
+                                        let sec_y = y & !15;
+                                        let si = ((sec_y - g.min_y) >> 4) as usize;
+                                        if sec_y >= -53
+                                            && si < sec_uniform.len()
+                                            && sec_y + 15 <= top
+                                        {
+                                            let u = match sec_uniform[si] {
+                                                AqSecUniform::Unknown => {
+                                                    let v = g.aq_section_uniform(cx, sec_y, cz);
+                                                    sec_uniform[si] = v;
+                                                    v
+                                                }
+                                                other => other,
+                                            };
+                                            let uniform_ok = match u {
+                                                AqSecUniform::Uniform(_) => true,
+                                                AqSecUniform::MixedMaxY(max_lvl_y) => {
+                                                    y >= max_lvl_y.saturating_add(5)
+                                                }
+                                                _ => false,
+                                            };
+                                            if uniform_ok {
+                                                dbuf.push([0.0; DF8]);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            dbuf.push(g.block_density_x8(cc, gx, y, z));
+                        }
                     }
                     for k in 0..DF8 {
                         let lx = xb + k;
@@ -16958,9 +17128,72 @@ impl Gen {
                         c.est_min = est_min;
                         let lo = est_min.max(g.min_y);
                         cells.clear();
-                        cells.extend((lo..=scan_top).map(|y| {
-                            g.surface_cell_density(dbuf[(y - min_lo) as usize][k], x, y, z)
-                        }));
+                        for y in lo..=scan_top {
+                            let d = dbuf[(y - min_lo) as usize][k];
+                            if d > 0.0 {
+                                cells.push(SurfaceCell::Solid);
+                                continue;
+                            }
+                            if !aq_trace && has_aq {
+                                if y < lava_cut {
+                                    cells.push(classify_surface_cell(
+                                        d,
+                                        Some(lava_st),
+                                        lava_is_air,
+                                        lava_is_fluid,
+                                    ));
+                                    continue;
+                                }
+                                let sec_y = y & !15;
+                                let si = ((sec_y - g.min_y) >> 4) as usize;
+                                if sec_y >= -53
+                                    && y >= g.min_y
+                                    && si < sec_uniform.len()
+                                    && sec_y + 15 <= top
+                                {
+                                    let u = match sec_uniform[si] {
+                                        AqSecUniform::Unknown => {
+                                            let v = g.aq_section_uniform(cx, sec_y, cz);
+                                            sec_uniform[si] = v;
+                                            v
+                                        }
+                                        other => other,
+                                    };
+                                    match u {
+                                        AqSecUniform::MixedMaxY(max_lvl_y)
+                                            if y >= max_lvl_y.saturating_add(5) =>
+                                        {
+                                            cells.push(SurfaceCell::Air);
+                                            continue;
+                                        }
+                                        AqSecUniform::Uniform((lvl_y, lvl_kind)) => {
+                                            let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
+                                            let sc = if blk == 0 {
+                                                SurfaceCell::Air
+                                            } else if blk == 1 {
+                                                classify_surface_cell(
+                                                    d,
+                                                    Some(water_st),
+                                                    water_is_air,
+                                                    water_is_fluid,
+                                                )
+                                            } else {
+                                                classify_surface_cell(
+                                                    d,
+                                                    Some(lava_st),
+                                                    lava_is_air,
+                                                    lava_is_fluid,
+                                                )
+                                            };
+                                            cells.push(sc);
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            cells.push(g.surface_cell_density(d, x, y, z));
+                        }
                         // `erodedBadlandsExtension` runs before the scan: its stone is
                         // what the rule then paints with `bandlands`.
                         let mut ext_range_lane: Option<(i32, i32)> = None;
@@ -18964,10 +19197,16 @@ impl Gen {
             let mut vbucket = vlock.write().unwrap_or_else(|e| e.into_inner());
             vbucket.reserve(pairs.len());
             let mut chunk_emitters: Vec<u32> = Vec::new();
-            for &(k, st) in pairs {
-                vbucket.insert(k, st);
-                if st != 0 && reg.is_some_and(|r| r.luminance_of(st) > 0) {
-                    chunk_emitters.push(k);
+            if let Some(r) = reg {
+                for &(k, st) in pairs {
+                    vbucket.insert(k, st);
+                    if st != 0 && r.luminance_of(st) > 0 {
+                        chunk_emitters.push(k);
+                    }
+                }
+            } else {
+                for &(k, st) in pairs {
+                    vbucket.insert(k, st);
                 }
             }
             drop(vbucket);
@@ -19735,6 +19974,32 @@ impl Gen {
                         return Some(st);
                     }
                     if y < fa {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(self.def_st)
+    }
+
+    fn deep_state_uniform_for_section(&self, sy: i32) -> Option<u32> {
+        let steps = self.deep_fast.as_deref()?;
+        let sy_hi = sy + 15;
+        if flat_bedrock() && sy_hi >= self.min_y && sy < self.min_y + 5 {
+            return if sy >= self.min_y && sy_hi < self.min_y + 5 {
+                Some(self.bedrock_st)
+            } else {
+                None
+            };
+        }
+        for step in steps {
+            match *step {
+                DeepStep::Block(st) => return Some(st),
+                DeepStep::VGrad { ta, fa, st, .. } => {
+                    if sy_hi <= ta {
+                        return Some(st);
+                    }
+                    if sy < fa {
                         return None;
                     }
                 }

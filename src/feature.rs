@@ -12294,6 +12294,8 @@ struct CarveScratch {
     /// The write list a finished carve hands to the owner; the commit returns the
     /// emptied buffer here so the next chunk's `out_writes` needs no allocation.
     out_writes: Vec<(i32, i32, i32, u32)>,
+    /// Reusable per-section prefetch slice for the current chunk, avoiding a fresh `Vec` per chunk.
+    pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>>,
 }
 
 impl CarveScratch {
@@ -12305,6 +12307,7 @@ impl CarveScratch {
             out_order: Vec::new(),
             shape_marks: Vec::new(),
             out_writes: Vec::new(),
+            pref_secs: Vec::new(),
         }
     }
     /// Make the buffers ready for a chunk of `height` blocks. On the common same-height path
@@ -12324,10 +12327,47 @@ impl CarveScratch {
         self.out_order.clear();
         self.shape_marks.clear();
         self.out_writes.clear();
+        self.pref_secs.clear();
         // The write list is committed one bucket at a time; a bucket that ever
         // grew past the idle bound is shrunk so a parked scratch stays tiny.
         if self.out_writes.capacity() > (256 * 1024) / std::mem::size_of::<(i32, i32, i32, u32)>() {
             self.out_writes = Vec::new();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CarveStaticIds {
+    probe_air: u32,
+    probe_lava: u32,
+    stone_state: u32,
+    grass_block: i32,
+    mycelium_block: i32,
+    dirt_block: i32,
+}
+
+fn carve_static_ids(br: Option<&'static BReg>) -> CarveStaticIds {
+    if let Some(b) = br {
+        static IDS: std::sync::OnceLock<CarveStaticIds> = std::sync::OnceLock::new();
+        *IDS.get_or_init(|| {
+            let (grass_block, mycelium_block) = surface_tops(b);
+            CarveStaticIds {
+                probe_air: b.state_of("minecraft:cave_air", None),
+                probe_lava: b.state_of("minecraft:lava", None),
+                stone_state: b.state_of("minecraft:stone", None),
+                grass_block,
+                mycelium_block,
+                dirt_block: block_id_named(b, "minecraft:dirt"),
+            }
+        })
+    } else {
+        CarveStaticIds {
+            probe_air: 12959,
+            probe_lava: 96,
+            stone_state: 1,
+            grass_block: -1,
+            mycelium_block: -1,
+            dirt_block: -1,
         }
     }
 }
@@ -12353,12 +12393,14 @@ struct CarveRun<'s> {
     /// [`CarveRun::read`] for why the prefetch fast path refuses a cell at or below it.
     lava: i32,
     scratch: &'s mut CarveScratch,
-    pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>>,
     /// Probe mode: pretend every cell is stone and every aquifer sample is cave
     /// air, and print the writes. That is the world `CarverProbe.java` gives
     /// vanilla, so the two cell sets can be compared without a worldgen behind
     /// either side.
     probe: bool,
+    trace: bool,
+    /// Chunk's maximum surface-extension height (`i32::MIN` when none, `i32::MAX` when unknown).
+    ext_top: i32,
     probe_air: u32,
     probe_lava: u32,
     /// `minecraft:stone`, for the probe read; resolved once per run.
@@ -12402,13 +12444,13 @@ impl<'s> CarveRun<'s> {
         let (min_y, height) = (g.min_y, g.height);
         scratch.reset_for(height as usize);
         let br = breg();
-        let (grass_block, mycelium_block) = br.map_or((-1, -1), surface_tops);
+        let ids = carve_static_ids(br);
         let sec_count = ((height + 15) / 16).max(0) as usize;
         let src = pref.unwrap_or(g);
-        let mut pref_secs = Vec::with_capacity(sec_count);
+        scratch.pref_secs.reserve(sec_count);
         for si in 0..sec_count {
             let sy = min_y + (si as i32) * 16;
-            pref_secs.push(src.prefetched_section(tx, sy, tz));
+            scratch.pref_secs.push(src.prefetched_section(tx, sy, tz));
         }
         Self {
             tx,
@@ -12420,14 +12462,15 @@ impl<'s> CarveRun<'s> {
             // the first `carve_block` sets it before its first read.
             lava: min_y - 1,
             scratch,
-            pref_secs,
             probe: false,
-            probe_air: br.map_or(12959, |b| b.state_of("minecraft:cave_air", None)),
-            probe_lava: br.map_or(96, |b| b.state_of("minecraft:lava", None)),
-            stone_state: br.map_or(1, |b| b.state_of("minecraft:stone", None)),
-            grass_block,
-            mycelium_block,
-            dirt_block: br.map_or(-1, |b| block_id_named(b, "minecraft:dirt")),
+            trace: false,
+            ext_top: i32::MAX,
+            probe_air: ids.probe_air,
+            probe_lava: ids.probe_lava,
+            stone_state: ids.stone_state,
+            grass_block: ids.grass_block,
+            mycelium_block: ids.mycelium_block,
+            dirt_block: ids.dirt_block,
             nofold: env_flag!("MEGU_NOFOLD"),
             br,
             aq_trace: crate::worldgen::Gen::aq_trace_flag(),
@@ -12513,7 +12556,7 @@ impl<'s> CarveRun<'s> {
         if (x >> 4) == self.tx && (z >> 4) == self.tz {
             if y >= self.min_y && y < self.min_y + self.height {
                 let si = ((y - self.min_y) >> 4) as usize;
-                if let Some(Some(rows)) = self.pref_secs.get(si) {
+                if let Some(Some(rows)) = self.scratch.pref_secs.get(si) {
                     let st = rows[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
                     #[cfg(test)]
                     CARVE_PREFETCH_READS.with(|c| c.set(c.get() + 1));
@@ -13242,16 +13285,26 @@ fn commit_populate(
     // A3-a: install the worker's resident terrain answers (built columns, biome unions)
     // before the promotion pass, so `FC::cols_for` and any later-wave read answer from
     // the owner instead of rebuilding them.
-    view.install_cols(&cols);
-    g.install_cols(cols);
-    view.merge_chunk_biomes(&chunk_biomes);
-    g.merge_chunk_biomes(chunk_biomes);
+    if !cols.is_empty() {
+        view.install_cols(&cols);
+        g.install_cols(cols);
+    }
+    if !chunk_biomes.is_empty() {
+        view.merge_chunk_biomes(&chunk_biomes);
+        g.merge_chunk_biomes(chunk_biomes);
+    }
     g.mark_pop_done(sx, sz);
     g.suppress_generated_ticks = g.restores_ticks_for((sx, sz));
-    g.merge_shape_marks(direct_marks);
-    g.merge_feat_hm_with_view(feat_hm, view);
-    view.extend_mineshaft_spawners(&mineshaft_spawners);
-    g.extend_mineshaft_spawners(mineshaft_spawners);
+    if !direct_marks.is_empty() {
+        g.merge_shape_marks(direct_marks);
+    }
+    if !feat_hm.is_empty() {
+        g.merge_feat_hm_with_view(feat_hm, view);
+    }
+    if !mineshaft_spawners.is_empty() {
+        view.extend_mineshaft_spawners(&mineshaft_spawners);
+        g.extend_mineshaft_spawners(mineshaft_spawners);
+    }
 
     let mut ctx = FC::new_commit(g, view, wr, shape_marks, payloads);
     promote_full_chunks(&mut ctx, sx, sz);
@@ -13474,7 +13527,8 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 None
             };
             c_batches += 1;
-            for (ci, res) in arrived.drain(..) {
+            let batch_len = arrived.len();
+            for (idx_in_batch, (ci, res)) in arrived.drain(..).enumerate() {
                 committed += 1;
                 if let Some(res) = res {
                     let (sx, sz) = pending[ci];
@@ -13485,6 +13539,21 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     dep_left[d] -= 1;
                     if dep_left[d] == 0 {
                         ready.push(d);
+                    }
+                }
+                // Wake idle workers immediately when a multi-chunk commit batch unblocks
+                // dependents before moving on to the next commit in the batch.
+                if idx_in_batch + 1 < batch_len && !ready.is_empty() {
+                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let pushed = ready.len();
+                    for i in ready.drain(..) {
+                        q.push((tail_depth[i], std::cmp::Reverse(i)));
+                    }
+                    drop(q);
+                    if pushed == 1 {
+                        queue_cv.notify_one();
+                    } else {
+                        queue_cv.notify_all();
                     }
                 }
             }
@@ -13597,6 +13666,8 @@ fn compute_carve_chunk(
     }
     let mut run = CarveRun::empty(g, pref, tx, tz, scratch);
     run.probe = probe_here;
+    run.trace = trace;
+    run.ext_top = g.max_extension_top(cc);
     let mut starts = 0u32;
     if let Some(grid) = grid {
         let use_traced = !grid.traced.is_empty() && carve_rng.is_none();
@@ -13808,15 +13879,26 @@ fn wg_heightmaps_after_carve_run(
         let slot = &mut carve_top[(lz & 15) as usize][(lx & 15) as usize];
         *slot = (*slot).max(y);
     }
+    let ext_max = if run.ext_top == i32::MAX {
+        g.max_extension_top(cc)
+    } else {
+        run.ext_top
+    };
+    let has_ext = ext_max != i32::MIN;
+    let pref_secs = &run.scratch.pref_secs;
     for (lz, carve_row) in carve_top.iter().enumerate() {
         for (lx, &ct) in carve_row.iter().enumerate() {
             let (wx, wz) = (tx * 16 + lx as i32, tz * 16 + lz as i32);
-            let ext_top = g
-                .surface_ext_column_top(tx, tz, lx, lz, cc)
-                .unwrap_or(i32::MIN);
+            let ext_top = if has_ext {
+                g.surface_ext_column_top(tx, tz, lx, lz, cc)
+                    .unwrap_or(i32::MIN)
+            } else {
+                i32::MIN
+            };
             let mut y = cc.wtop(lx, lz).max(ct).max(ext_top).min(min_y + height - 1);
             let mut surface = None;
             let mut floor = None;
+            let col_off = (lz << 4) | lx;
             while y >= min_y {
                 // Every `(wx, wz)` here is inside `(tx, tz)`, so the prefetched row is this
                 // chunk's own cell (see `CarveRun::read` for the two gates a carver read
@@ -13825,8 +13907,8 @@ fn wg_heightmaps_after_carve_run(
                 // that lookup entirely there — the base/terrain answer is identical.
                 let st = if ct == i32::MIN {
                     let si = ((y - min_y) >> 4) as usize;
-                    if let Some(Some(rows)) = run.pref_secs.get(si) {
-                        rows[(((y & 15) << 8) | ((lz as i32) << 4) | (lx as i32)) as usize]
+                    if let Some(Some(rows)) = pref_secs.get(si) {
+                        rows[(((y & 15) as usize) << 8) | col_off]
                     } else {
                         g.terrain_cell(cc, wx, y, wz)
                     }
@@ -13835,22 +13917,24 @@ fn wg_heightmaps_after_carve_run(
                         Some(st) => st,
                         None => {
                             let si = ((y - min_y) >> 4) as usize;
-                            if let Some(Some(rows)) = run.pref_secs.get(si) {
-                                rows[(((y & 15) << 8) | ((lz as i32) << 4) | (lx as i32)) as usize]
+                            if let Some(Some(rows)) = pref_secs.get(si) {
+                                rows[(((y & 15) as usize) << 8) | col_off]
                             } else {
                                 g.terrain_cell(cc, wx, y, wz)
                             }
                         }
                     }
                 };
-                if surface.is_none() && reg.heightmap_counts(st, HeightmapKind::WorldSurfaceWg) {
-                    surface = Some(y + 1);
-                }
-                if floor.is_none() && reg.heightmap_counts(st, HeightmapKind::OceanFloorWg) {
-                    floor = Some(y + 1);
-                }
-                if surface.is_some() && floor.is_some() {
-                    break;
+                if st != 0 {
+                    if surface.is_none() && reg.heightmap_counts(st, HeightmapKind::WorldSurfaceWg) {
+                        surface = Some(y + 1);
+                    }
+                    if floor.is_none() && reg.heightmap_counts(st, HeightmapKind::OceanFloorWg) {
+                        floor = Some(y + 1);
+                    }
+                    if surface.is_some() && floor.is_some() {
+                        break;
+                    }
                 }
                 y -= 1;
             }
@@ -14112,6 +14196,7 @@ impl CarveRun<'_> {
             return false;
         }
         self.lava = c.lava.resolve(self.min_y, self.height);
+        let clamp_top = !self.probe && !c.debug.on() && !self.trace && self.ext_top != i32::MAX;
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14127,8 +14212,15 @@ impl CarveRun<'_> {
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
+                let mut yy = if clamp_top {
+                    y1.min(cc.wtop(lx as usize, lz as usize).max(self.ext_top))
+                } else {
+                    y1
+                };
+                if yy <= y0 {
+                    continue;
+                }
                 let mut reached_surface = false;
-                let mut yy = y1;
                 while yy > y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
                     // `+ 0.5` the x and z coordinates use (carveEllipsoid's
@@ -14288,6 +14380,7 @@ impl CarveRun<'_> {
         }
         self.lava = c.lava.resolve(self.min_y, self.height);
         let debug_on = c.debug.on();
+        let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14303,8 +14396,7 @@ impl CarveRun<'_> {
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
-                let mut reached_surface = false;
-                let (col_y0, col_y1) = if vr > 0.0 {
+                let (col_y0, mut col_y1) = if vr > 0.0 {
                     let max_ny = (1.0 - nx2_nz2).sqrt();
                     (
                         y0.max((y + 0.5 - max_ny * vr).floor() as i32 - 1),
@@ -14313,6 +14405,13 @@ impl CarveRun<'_> {
                 } else {
                     (y0, y1)
                 };
+                if clamp_top {
+                    col_y1 = col_y1.min(cc.wtop(lx as usize, lz as usize).max(self.ext_top));
+                }
+                if col_y1 <= col_y0 {
+                    continue;
+                }
+                let mut reached_surface = false;
                 let mut yy = col_y1;
                 while yy > col_y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
