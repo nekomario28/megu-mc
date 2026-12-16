@@ -36704,31 +36704,41 @@ fn main() {
                 let sec_count = ((hi - lo).max(0) / 16 + 1) as usize;
                 let chunk_bytes = sec_count * 4096 * 4;
                 if dump_workers > 1 && batches.len() > 1 {
+                    let batch_count = batches.len();
+                    let out_base = out.len();
+                    out.resize(out_base + batch_count * chunk_bytes, 0);
                     let mut slots: Vec<Option<worldgen::ColumnSectionBatch>> =
                         batches.into_iter().map(Some).collect();
-                    let mut parts_out: Vec<Vec<u8>> = vec![Vec::new(); slots.len()];
-                    let per = slots.len().div_ceil(dump_workers.min(slots.len())).max(1);
+                    let per = batch_count
+                        .div_ceil(dump_workers.min(batch_count))
+                        .max(1);
+                    let out_tail = &mut out[out_base..];
                     worldgen::bg_scope!(|s| {
-                        for (sslice, pslice) in slots.chunks_mut(per).zip(parts_out.chunks_mut(per))
+                        for (sslice, bslice) in slots
+                            .chunks_mut(per)
+                            .zip(out_tail.chunks_mut(per * chunk_bytes))
                         {
                             s.spawn(move || {
-                                for (slot, buf) in sslice.iter_mut().zip(pslice.iter_mut()) {
+                                for (slot, chunk_dst) in
+                                    sslice.iter_mut().zip(bslice.chunks_exact_mut(chunk_bytes))
+                                {
                                     if let Some(batch) = slot.take() {
-                                        buf.reserve(chunk_bytes);
                                         let (rows_list, _, _) = batch.into_parts();
+                                        let mut off = 0usize;
                                         for (_sy, rows) in rows_list {
-                                            for v in rows.iter() {
-                                                buf.extend_from_slice(&v.to_le_bytes());
+                                            let sec_dst = &mut chunk_dst[off..off + 4096 * 4];
+                                            for (d, v) in
+                                                sec_dst.chunks_exact_mut(4).zip(rows.iter())
+                                            {
+                                                d.copy_from_slice(&v.to_le_bytes());
                                             }
+                                            off += 4096 * 4;
                                         }
                                     }
                                 }
                             });
                         }
                     });
-                    for buf in parts_out {
-                        out.extend_from_slice(&buf);
-                    }
                 } else {
                     for batch in batches {
                         let (rows_list, _, _) = batch.into_parts();

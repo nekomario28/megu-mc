@@ -143,8 +143,10 @@ impl PalettedSection {
         entries[0] = first;
         let mut entries_len = 1usize;
         let mut non_air: u16 = if is_air_state(first) { 0 } else { i as u16 };
-        let mut table = [0u64; 512];
-        table[hash_state(first)] = (first as u64) | (1u64 << 32);
+        // Most mixed Overworld sections have <= 8 distinct states (stone/deepslate/air/water/ores).
+        // Keep a tiny linear scan while `entries_len <= 8` and lazily allocate/populate the 512-slot
+        // hash table only if a 9th unique state appears.
+        let mut table: Option<[u64; 512]> = None;
 
         let mut prev_st = first;
         let mut prev_idx = 0u16;
@@ -158,24 +160,44 @@ impl PalettedSection {
             let pal_idx = if st == prev_st {
                 prev_idx
             } else {
-                let mut h = hash_state(st);
-                let found = loop {
-                    let slot = table[h];
-                    if slot == 0 {
-                        if entries_len == 256 {
-                            overflow_direct = true;
-                            break 0;
+                let found = if let Some(ref mut tbl) = table {
+                    let mut h = hash_state(st);
+                    loop {
+                        let slot = tbl[h];
+                        if slot == 0 {
+                            if entries_len == 256 {
+                                overflow_direct = true;
+                                break 0;
+                            }
+                            let new_idx = entries_len as u16;
+                            entries[entries_len] = st;
+                            entries_len += 1;
+                            tbl[h] = (st as u64) | (((new_idx as u64) + 1) << 32);
+                            break new_idx;
                         }
-                        let new_idx = entries_len as u16;
-                        entries[entries_len] = st;
-                        entries_len += 1;
-                        table[h] = (st as u64) | (((new_idx as u64) + 1) << 32);
-                        break new_idx;
+                        if (slot as u32) == st {
+                            break ((slot >> 32) - 1) as u16;
+                        }
+                        h = (h + 1) & 511;
                     }
-                    if (slot as u32) == st {
-                        break ((slot >> 32) - 1) as u16;
+                } else if let Some(pos) = entries[..entries_len].iter().position(|&e| e == st) {
+                    pos as u16
+                } else {
+                    let new_idx = entries_len as u16;
+                    entries[entries_len] = st;
+                    entries_len += 1;
+                    if entries_len > 8 {
+                        let mut tbl = [0u64; 512];
+                        for (ei, &e) in entries[..entries_len].iter().enumerate() {
+                            let mut h = hash_state(e);
+                            while tbl[h] != 0 {
+                                h = (h + 1) & 511;
+                            }
+                            tbl[h] = (e as u64) | (((ei as u64) + 1) << 32);
+                        }
+                        table = Some(tbl);
                     }
-                    h = (h + 1) & 511;
+                    new_idx
                 };
                 if overflow_direct {
                     break;

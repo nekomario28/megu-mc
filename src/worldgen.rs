@@ -18894,6 +18894,9 @@ impl Gen {
     /// value until `set_wg_after_carve` hands over its scan. Evicting a completed WG
     /// value invalidates the claim too, allowing the next generation to re-derive it.
     pub(crate) fn wg_after_carve_height(&self, ocean_floor: bool, x: i32, z: i32) -> Option<i32> {
+        if self.carve_c.is_empty() {
+            return None;
+        }
         let tops = self.carve_c.get(&(x >> 4, z >> 4))?.wg.as_ref()?;
         let base = if ocean_floor { 256 } else { 0 };
         Some(tops[base + (z & 15) as usize * 16 + (x & 15) as usize])

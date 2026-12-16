@@ -764,6 +764,8 @@ pub(crate) struct FC<'a> {
     /// Live `PopReadView` holding `feat_c` during owner-side `commit_populate` so
     /// promotion reads directly from `view` without duplicating every write into `g.feat_c`.
     commit_view: Option<&'a crate::worldgen::PopReadView>,
+    br: Option<&'static BReg>,
+    write_trace_any: bool,
     prof: bool,
     #[cfg(test)]
     pub(crate) test_no_terrain: bool,
@@ -804,6 +806,9 @@ impl<'a> FC<'a> {
             pref_secs: Vec::new(),
             promo_light: None,
             commit_view: None,
+            br: breg(),
+            write_trace_any: crate::trace_env::env_str!("FEATURE_CELL_TRACE").is_some()
+                || crate::trace_env::env_str!("FEATURE_WRITE_TRACE").is_some(),
             prof: crate::trace_env::env_flag!("FEAT_PROFILE"),
             #[cfg(test)]
             test_no_terrain: false,
@@ -967,10 +972,12 @@ impl<'a> FC<'a> {
             let cx = x >> 4;
             let cz = z >> 4;
             let sy = y & !15;
-            let found = self
-                .g
-                .prefetched_section(cx, sy, cz)
-                .or_else(|| self.owner.and_then(|o| o.prefetched_section(cx, sy, cz)));
+            let found = if let Some(o) = self.owner {
+                o.prefetched_section(cx, sy, cz)
+                    .or_else(|| self.g.prefetched_section(cx, sy, cz))
+            } else {
+                self.g.prefetched_section(cx, sy, cz)
+            };
             if let Some(sec) = found {
                 self.pref_state[slot] = 1;
                 let cell = sec[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
@@ -1230,43 +1237,46 @@ impl<'a> FC<'a> {
         if let Some(writes) = &mut self.test_writes {
             writes.push(((x, y, z), st));
         }
-        if crate::trace_env::env_str!("FEATURE_CELL_TRACE")
-            .is_some_and(|want| want.split(';').any(|cell| cell == format!("{x},{y},{z}")))
-        {
-            let f = crate::generation_math::XTRACE_FEAT.load(Ordering::Relaxed);
-            eprintln!(
-                "FCELL {x} {y} {z} state={st} feature={},{}",
-                f >> 32,
-                f & 0xFFFF
-            );
-        }
-        // `FEATURE_WRITE_TRACE=<cx>,<cz>`: every feature write in that chunk, in the order it
-        // happened. A per-cell filter cannot answer "which write diverged first", and a digest
-        // cannot either - the order is the only place the first difference is visible.
-        if crate::trace_env::env_str!("FEATURE_WRITE_TRACE")
-            .is_some_and(|want| want == "all" || want == format!("{},{}", x >> 4, z >> 4))
-        {
-            let f = crate::generation_math::XTRACE_FEAT.load(Ordering::Relaxed);
-            let c = crate::generation_math::CUR_POP_CHUNK.load(Ordering::Relaxed);
-            eprintln!(
-                "FWRITE {x} {y} {z} state={st} feature={},{} pop={},{}",
-                f >> 32,
-                f & 0xFFFF,
-                c >> 32,
-                c & 0xFFFF_FFFF
-            );
+        if self.write_trace_any {
+            if crate::trace_env::env_str!("FEATURE_CELL_TRACE")
+                .is_some_and(|want| want.split(';').any(|cell| cell == format!("{x},{y},{z}")))
+            {
+                let f = crate::generation_math::XTRACE_FEAT.load(Ordering::Relaxed);
+                eprintln!(
+                    "FCELL {x} {y} {z} state={st} feature={},{}",
+                    f >> 32,
+                    f & 0xFFFF
+                );
+            }
+            // `FEATURE_WRITE_TRACE=<cx>,<cz>`: every feature write in that chunk, in the order it
+            // happened. A per-cell filter cannot answer "which write diverged first", and a digest
+            // cannot either - the order is the only place the first difference is visible.
+            if crate::trace_env::env_str!("FEATURE_WRITE_TRACE")
+                .is_some_and(|want| want == "all" || want == format!("{},{}", x >> 4, z >> 4))
+            {
+                let f = crate::generation_math::XTRACE_FEAT.load(Ordering::Relaxed);
+                let c = crate::generation_math::CUR_POP_CHUNK.load(Ordering::Relaxed);
+                eprintln!(
+                    "FWRITE {x} {y} {z} state={st} feature={},{} pop={},{}",
+                    f >> 32,
+                    f & 0xFFFF,
+                    c >> 32,
+                    c & 0xFFFF_FFFF
+                );
+            }
         }
         // If post-processing (outside a FEATURES window) is about to change block opacity in an
         // already-promoted chunk whose `ChunkSkyLightSources` has not been materialized yet,
         // snapshot it right before the write so any later neighbour's promotion pass sees the
         // exact pre-postprocess sky-light sources.
+        let reg = self.br;
         if self.g.pop_active.is_none()
             && self.g.has_skylight()
             && self.g.chunk_promoted(x >> 4, z >> 4)
             && !self.g.has_sky_light_sources(x >> 4, z >> 4)
         {
             let old = self.get(x, y, z);
-            if breg().is_some_and(|r| r.opacity_of(old) != r.opacity_of(st)) {
+            if reg.is_some_and(|r| r.opacity_of(old) != r.opacity_of(st)) {
                 self.ensure_sky_light_sources(x >> 4, z >> 4);
             }
         }
@@ -1275,7 +1285,6 @@ impl<'a> FC<'a> {
         // the next chunk's placements too (vanilla updates the owning chunk's
         // heightmap on every setBlock). This layer classifies the state, because
         // the block knowledge sits below worldgen and worldgen may not reach for it.
-        let reg = breg();
         if chunk_update {
             let solid = reg.map(|r| r.is_solid(st)).unwrap_or(false);
             let air = reg.map(|r| r.is_air(st)).unwrap_or(st == 0);
@@ -1300,7 +1309,7 @@ impl<'a> FC<'a> {
     }
     pub(crate) fn is_air(&mut self, x: i32, y: i32, z: i32) -> bool {
         let st = self.get(x, y, z);
-        breg().map(|r| r.is_air(st)).unwrap_or(st == 0)
+        self.br.map(|r| r.is_air(st)).unwrap_or(st == 0)
     }
     /// Read the first available Y using the native type's state predicate.
     /// WG maps freeze when the carver pass ends (see `Gen::wg_after_carve`) and this
@@ -1310,7 +1319,7 @@ impl<'a> FC<'a> {
     /// kelp fixture), so the density top alone is not a heightmap. Conversely,
     /// a removed top must be scanned down, not retained as a max-only result.
     fn heightmap_above(&mut self, x: i32, z: i32, from: i32, kind: HeightmapKind) -> i32 {
-        let reg = breg();
+        let reg = self.br;
         let terrain = if kind.is_wg() {
             self.cols_for(x >> 4, z >> 4)
         } else {
