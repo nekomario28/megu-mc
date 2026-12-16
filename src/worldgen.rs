@@ -4033,6 +4033,9 @@ pub struct Gen {
     pub(crate) a3a_dispatch: Option<Vec<(i32, i32)>>,
     // per column: (highest non-air + 1, highest solid + 1) written by the feature layer
     feat_hm: CoordMap<(i32, i32), Box<[i32; 512]>>,
+    // per chunk: packed `feat_c` keys that ever received a block with `luminance_of(st) > 0`
+    // (owner-only candidate index for `FC::sample_block_light`; verified against live `feat_c`)
+    feat_emitters: CoordMap<(i32, i32), Vec<u32>>,
     // Each generator owns its pending ticks; only the active world's handles are published.
     generated_ticks: GeneratedTickQueues,
     /// The most precise `(id, reason)` a failed surface-rule parse recorded on
@@ -14472,6 +14475,7 @@ impl Gen {
             }),
             a3a_dispatch: None,
             feat_hm: HashMap::default(),
+            feat_emitters: HashMap::default(),
             generated_ticks: GeneratedTickQueues::default(),
             rule_diag: None,
         }
@@ -15942,16 +15946,15 @@ impl Gen {
         // unsmoothed estimate and is not affected; a nested heightmap query during
         // resolution runs with `beard_depth > 0`, gets `None` here, and is therefore
         // excluded from `col_c` (see the cache rule at the end of this function).
-        let beard = if final_columns && !wg_count() {
+        // Build the pure noise corner grids *before* resolving the chunk's beardifier:
+        // `build_interp_grids` does not depend on `beard`, so when an adapting start is
+        // still in-flight on another worker this thread computes its 3D noise grids
+        // concurrently instead of blocking immediately on `FlightCache`'s condvar.
+        let grids = self.build_interp_grids(cx, cz, nx, ny, final_columns);
+        let beard = if final_columns {
             self.resolve_beard(cx, cz)
         } else {
             None
-        };
-        let grids = self.build_interp_grids(cx, cz, nx, ny, final_columns);
-        let beard = if final_columns && wg_count() {
-            self.resolve_beard(cx, cz)
-        } else {
-            beard
         };
         let mut cc = ChunkCols {
             grids,
@@ -17966,35 +17969,6 @@ impl Gen {
         self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
     }
 
-    /// Every FEATURES-layer write this generator still holds for one chunk, decoded back to
-    /// positions and states: `(pos, state)` for each entry of the chunk's bucket, in the
-    /// bucket's own order.
-    ///
-    /// The promotion-boundary light sample (`generation_context::FC::begin_promotion_pass`) is
-    /// the one caller. It needs the emitters a chunk can see, and the write layers are the only
-    /// place they can be enumerated without a full terrain scan; the cell *reads* during the
-    /// flood still go through `FC::get`, so the terrain is not skipped, only not scanned.
-    /// A chunk with no bucket yields nothing, which is the right answer for a chunk nothing
-    /// wrote to.
-    pub(crate) fn feature_bucket_writes(
-        &self,
-        cx: i32,
-        cz: i32,
-    ) -> impl Iterator<Item = ((i32, i32, i32), u32)> + '_ {
-        let min_y = self.min_y;
-        self.feat_c
-            .get(&(cx, cz))
-            .into_iter()
-            .flat_map(move |bucket| {
-                bucket.iter().map(move |(&k, &st)| {
-                    let y = min_y + (k >> 8) as i32;
-                    let z = cz * 16 + ((k >> 4) & 15) as i32;
-                    let x = cx * 16 + (k & 15) as i32;
-                    ((x, y, z), st)
-                })
-            })
-    }
-
     pub(crate) fn col_c_drain(&mut self) -> Vec<((i32, i32), std::sync::Arc<ChunkCols>)> {
         self.col_ord.clear();
         self.col_c.drain().collect()
@@ -18068,8 +18042,21 @@ impl Gen {
     /// stood for them falls here too — otherwise `apply_carvers` returns at `begin_carve`
     /// and the next FEATURES pass reads uncarved stone. `CarveStage::wg` is *not* touched:
     /// it is a scan of the carved terrain with its own 4096-chunk retention.
+    pub(crate) fn feat_emitter_keys(&self, cx: i32, cz: i32) -> Option<&[u32]> {
+        self.feat_emitters.get(&(cx, cz)).map(|v| v.as_slice())
+    }
+
+    #[inline]
+    fn record_feat_emitter(&mut self, key: (i32, i32), k: u32) {
+        let vec = self.feat_emitters.entry(key).or_default();
+        if !vec.contains(&k) {
+            vec.push(k);
+        }
+    }
+
     fn forget_feature_bucket(&mut self, key: (i32, i32)) {
         self.feat_c.remove(&key);
+        self.feat_emitters.remove(&key);
         self.pop_done.remove(&key);
         if let Some(i) = self.feat_ord.iter().position(|k| *k == key) {
             self.feat_ord.remove(i);
@@ -18638,6 +18625,9 @@ impl Gen {
             self.feat_ord.push_back(key);
         }
         std::sync::Arc::make_mut(self.feat_c.entry(key).or_default()).insert(k, st);
+        if st != 0 && breg().is_some_and(|r| r.luminance_of(st) > 0) {
+            self.record_feat_emitter(key, k);
+        }
     }
 
     pub(crate) fn feat_write_carve_batch(&mut self, tx: i32, tz: i32, writes: &[(i32, i32, i32, u32)]) {
@@ -18648,6 +18638,8 @@ impl Gen {
         let top = min_y + self.world_height;
         let gen_min_y = self.min_y;
         let key = (tx, tz);
+        let reg = breg();
+        let mut emitters: Vec<u32> = Vec::new();
         let mut fallback_from = writes.len();
         {
             if !self.promoted_chunks.contains(&key) {
@@ -18666,11 +18658,17 @@ impl Gen {
                     let k =
                         ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
                     bucket.insert(k, st);
+                    if st != 0 && reg.is_some_and(|r| r.luminance_of(st) > 0) {
+                        emitters.push(k);
+                    }
                 } else {
                     fallback_from = idx;
                     break;
                 }
             }
+        }
+        for k in emitters {
+            self.record_feat_emitter(key, k);
         }
         for &(x, y, z, st) in &writes[fallback_from..] {
             self.feat_write(x, y, z, st);
@@ -18685,6 +18683,7 @@ impl Gen {
         let min_y = self.world_min_y;
         let top = min_y + self.world_height;
         let gen_min_y = self.min_y;
+        let reg = breg();
         wr.for_each_chunk_packed(min_y, top, gen_min_y, |key, pairs| {
             if !self.promoted_chunks.contains(&key) {
                 self.sky_light_sources.remove(&key);
@@ -18695,8 +18694,16 @@ impl Gen {
             }
             let mut vbucket = vlock.write().unwrap_or_else(|e| e.into_inner());
             vbucket.reserve(pairs.len());
+            let mut chunk_emitters: Vec<u32> = Vec::new();
             for &(k, st) in pairs {
                 vbucket.insert(k, st);
+                if st != 0 && reg.is_some_and(|r| r.luminance_of(st) > 0) {
+                    chunk_emitters.push(k);
+                }
+            }
+            drop(vbucket);
+            for k in chunk_emitters {
+                self.record_feat_emitter(key, k);
             }
         });
     }

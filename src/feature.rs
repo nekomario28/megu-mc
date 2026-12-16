@@ -15127,7 +15127,23 @@ mod carver_parity_tests {
     );
 
     fn snapshot(g: &mut Gen, cx: i32, cz: i32) -> Snapshot {
-        let mut writes: Vec<((i32, i32, i32), u32)> = g.feature_bucket_writes(cx, cz).collect();
+        let min_y = g.min_y;
+        let mut writes: Vec<((i32, i32, i32), u32)> = g
+            .feat_c_bucket(cx, cz)
+            .into_iter()
+            .flat_map(|b| {
+                b.iter().map(move |(&k, &st)| {
+                    (
+                        (
+                            cx * 16 + (k & 15) as i32,
+                            min_y + (k >> 8) as i32,
+                            cz * 16 + ((k >> 4) & 15) as i32,
+                        ),
+                        st,
+                    )
+                })
+            })
+            .collect();
         writes.sort();
         let mut wg = Vec::with_capacity(512);
         for ocean_floor in [false, true] {
@@ -15668,7 +15684,23 @@ mod a3a_tests {
         let mut wg = Vec::new();
         for cz in z0 - 1..=z0 + n {
             for cx in x0 - 1..=x0 + n {
-                let mut w: Vec<_> = g.feature_bucket_writes(cx, cz).collect();
+                let min_y = g.min_y;
+                let mut w: Vec<_> = g
+                    .feat_c_bucket(cx, cz)
+                    .into_iter()
+                    .flat_map(|b| {
+                        b.iter().map(move |(&k, &st)| {
+                            (
+                                (
+                                    cx * 16 + (k & 15) as i32,
+                                    min_y + (k >> 8) as i32,
+                                    cz * 16 + ((k >> 4) & 15) as i32,
+                                ),
+                                st,
+                            )
+                        })
+                    })
+                    .collect();
                 w.sort();
                 writes.push(((cx, cz), w));
                 heights.push((

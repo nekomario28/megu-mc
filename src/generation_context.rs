@@ -540,6 +540,35 @@ impl FlatChunkWriteMap {
         max_y
     }
 
+    /// Per-column upper bound on `y` of writes in this map targeting chunk `(cx, cz)`.
+    /// Returns `None` in O(24) when the chunk has no writes at all.
+    pub(crate) fn chunk_col_max_y(&self, cx: i32, cz: i32, min_y: i32) -> Option<[i32; 256]> {
+        if self.chunk_max_y(cx, cz, min_y) < min_y {
+            return None;
+        }
+        let mut tops = [min_y - 1; 256];
+        if let Some(view) = self.view.get() {
+            for &(wx, wy, wz) in view.keys() {
+                if (wx >> 4) == cx && (wz >> 4) == cz {
+                    let idx = (((wz & 15) << 4) | (wx & 15)) as usize;
+                    if wy > tops[idx] {
+                        tops[idx] = wy;
+                    }
+                }
+            }
+        } else {
+            for &(wx, wy, wz) in &self.order {
+                if (wx >> 4) == cx && (wz >> 4) == cz {
+                    let idx = (((wz & 15) << 4) | (wx & 15)) as usize;
+                    if wy > tops[idx] {
+                        tops[idx] = wy;
+                    }
+                }
+            }
+        }
+        Some(tops)
+    }
+
     pub(crate) fn iter(&self) -> WrIter<'_> {
         match self.view.get() {
             Some(view) => WrIter::Map(view.iter()),
@@ -1581,9 +1610,8 @@ impl<'a> FC<'a> {
                 break;
             }
         }
-        // Upper bound of any write in `wr` targeting `(cx, cz)` in O(24).
-        let wr_top_y = wr.chunk_max_y(cx, cz, min_y);
-        let has_wr = wr_top_y >= min_y;
+        // Per-column upper bound of writes in `wr` targeting `(cx, cz)` (`None` in O(24) when empty).
+        let wr_col_tops = wr.chunk_col_max_y(cx, cz, min_y);
         let view_feat_lock = commit_view.and_then(|v| v.feat_c_lock(cx, cz));
         let view_feat_guard = view_feat_lock
             .as_ref()
@@ -1603,18 +1631,20 @@ impl<'a> FC<'a> {
             let lz_bits = ((lz & 15) as u32) << 4;
             for lx in 0..16i32 {
                 let wx = cx * 16 + lx;
+                let col_idx = (lz as usize) * 16 + lx as usize;
                 let fh = match &view_hm_guard {
-                    Some(arr) => arr[(lz as usize) * 16 + lx as usize].saturating_sub(1),
+                    Some(arr) => arr[col_idx].saturating_sub(1),
                     None => g.feature_height(wx, wz, 0).saturating_sub(1),
                 };
-                let mut yy = base_top_y.max(fh).max(wr_top_y).min(top);
+                let col_wr_top = wr_col_tops.map_or(min_y - 1, |t| t[col_idx]);
+                let mut yy = base_top_y.max(fh).max(col_wr_top).min(top);
                 let mut lowest = min_y;
                 let xz_bits = lz_bits | (lx & 15) as u32;
                 let cell_xz = (lz << 4) | lx;
                 while yy >= min_y {
                     let si = ((yy - min_y) >> 4) as usize;
                     let base_st = secs[si][(((yy & 15) << 8) | cell_xz) as usize];
-                    let st = if has_wr && yy <= wr_top_y {
+                    let st = if yy <= col_wr_top {
                         if let Some(&s) = wr.get(&(wx, yy, wz)) {
                             s
                         } else if yy <= fh || base_st != 0 {
@@ -1643,7 +1673,7 @@ impl<'a> FC<'a> {
                     }
                     yy -= 1;
                 }
-                sources[(lz as usize) * 16 + lx as usize] = lowest as i16;
+                sources[col_idx] = lowest as i16;
             }
         }
         Some(sources)
@@ -1743,10 +1773,19 @@ impl<'a> FC<'a> {
             for dz in -1..=1 {
                 let ncx = cx + dx;
                 let ncz = cz + dz;
+                let Some(emitter_keys) = self.g.feat_emitter_keys(ncx, ncz) else {
+                    continue;
+                };
+                if emitter_keys.is_empty() {
+                    continue;
+                }
                 if let Some(v) = self.commit_view {
                     if let Some(lock) = v.feat_c_lock(ncx, ncz) {
                         let bucket = lock.read().unwrap_or_else(|e| e.into_inner());
-                        for (&k, &st) in bucket.iter() {
+                        for &k in emitter_keys {
+                            let Some(&st) = bucket.get(&k) else {
+                                continue;
+                            };
                             if st == 0 {
                                 continue;
                             }
@@ -1763,14 +1802,24 @@ impl<'a> FC<'a> {
                             }
                         }
                     }
-                } else {
-                    for (pos, st) in self.g.feature_bucket_writes(ncx, ncz) {
+                } else if let Some(bucket) = self.g.feat_c_bucket(ncx, ncz) {
+                    for &k in emitter_keys {
+                        let Some(&st) = bucket.get(&k) else {
+                            continue;
+                        };
                         if st == 0 {
                             continue;
                         }
                         let l = reg.luminance_of(st);
-                        if l > 0 && can_reach_any(pos, l, targets) {
-                            sources.push((pos, l));
+                        if l > 0 {
+                            let pos = (
+                                ncx * 16 + (k & 15) as i32,
+                                gen_min_y + (k >> 8) as i32,
+                                ncz * 16 + ((k >> 4) & 15) as i32,
+                            );
+                            if can_reach_any(pos, l, targets) {
+                                sources.push((pos, l));
+                            }
                         }
                     }
                 }
