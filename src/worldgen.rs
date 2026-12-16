@@ -14239,6 +14239,7 @@ impl Gen {
             if skip_air_cells && y > max_surf {
                 continue;
             }
+            let uniform_deep = self.deep_state_uniform_for_y(y);
             for lz in 0..16i32 {
                 let z = cz * 16 + lz;
                 // A z-row's 16 cells are contiguous in the section array: write through
@@ -14264,6 +14265,7 @@ impl Gen {
                             aq_trace,
                             check_ext,
                             check_vein,
+                            uniform_deep,
                             reg,
                             x + k as i32,
                             y,
@@ -16403,6 +16405,7 @@ impl Gen {
             aq_trace_enabled(),
             true,
             true,
+            None,
             breg(),
             x,
             y,
@@ -16423,6 +16426,7 @@ impl Gen {
         aq_trace_any: bool,
         check_ext: bool,
         check_vein: bool,
+        uniform_deep: Option<u32>,
         reg: Option<&BReg>,
         x: i32,
         y: i32,
@@ -16455,7 +16459,10 @@ impl Gen {
                 inc_if(m3_read, M3_FALLBACK_DENSITY);
                 return (st, terrain_mark(reg, 0, st));
             }
-            let st = self.deep_state_cached(x, y, z, cc);
+            let st = match uniform_deep {
+                Some(st) => st,
+                None => self.deep_state_cached(x, y, z, cc),
+            };
             let st = if check_vein {
                 self.vein_override(cc, x, y, z, st)
             } else {
@@ -16506,7 +16513,10 @@ impl Gen {
             inc_if(m3_read, M3_FALLBACK_AQUIFER);
             return (st, terrain_mark(reg, fill_mark, st));
         }
-        let st = self.deep_state_cached(x, y, z, cc);
+        let st = match uniform_deep {
+            Some(st) => st,
+            None => self.deep_state_cached(x, y, z, cc),
+        };
         let st = if check_vein {
             self.vein_override(cc, x, y, z, st)
         } else {
@@ -18391,6 +18401,31 @@ impl Gen {
     /// The material rule below the surface window. Running the rule is the most expensive
     /// terrain work the feature pass does, and the same cell is read again by the send pass
     /// (`wg2_block`) immediately after, so the result is memoized here rather than recomputed.
+    /// If every `(x, z)` at level `y` maps to the same deep-layer state without any
+    /// positional RNG draw (e.g. `y >= 8` -> stone, `-59..=0` -> deepslate, `-64` -> bedrock),
+    /// return that state once per horizontal plane instead of re-evaluating per cell.
+    #[inline]
+    fn deep_state_uniform_for_y(&self, y: i32) -> Option<u32> {
+        let steps = self.deep_fast.as_deref()?;
+        if flat_bedrock() && y >= self.min_y && y < self.min_y + 5 {
+            return Some(self.bedrock_st);
+        }
+        for step in steps {
+            match *step {
+                DeepStep::Block(st) => return Some(st),
+                DeepStep::VGrad { ta, fa, st, .. } => {
+                    if y <= ta {
+                        return Some(st);
+                    }
+                    if y < fa {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(self.def_st)
+    }
+
     #[inline]
     fn deep_state_fast(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let steps = self.deep_fast.as_deref()?;
@@ -18464,11 +18499,27 @@ impl Gen {
     /// The lava branch is unconditional in vanilla — it never asks the aquifer — so it reads the
     /// generator's resolved lava state rather than the aquifer's copy, which is absent on a
     /// dimension that disables aquifers (`noise_settings/nether.json`).
-    pub(crate) fn carve_state(&mut self, x: i32, y: i32, z: i32, lava_level: i32) -> Option<u32> {
+    pub(crate) fn carve_state_fast(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        lava_level: i32,
+        aq_trace_any: bool,
+        m3_read: bool,
+    ) -> Option<u32> {
         if y <= lava_level {
             return Some(self.lava_st);
         }
-        self.aq_state(x, y, z, 0.0)
+        self.aq_state_fast(x, y, z, 0.0, aq_trace_any, m3_read)
+    }
+
+    pub(crate) fn aq_trace_flag() -> bool {
+        aq_trace_enabled()
+    }
+
+    pub(crate) fn m3_feature_read() -> bool {
+        m3_on() && m3_in_feature_read()
     }
 
     /// Vanilla `CarvingContext.topMaterial` / `SurfaceSystem.buildSurface` for a
@@ -18931,7 +18982,7 @@ impl Gen {
     /// same selection directly instead.
     fn aq_near3(&mut self, x: i32, y: i32, z: i32) -> Option<(AqNear, usize)> {
         let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
-        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let (cx, cz) = (x >> 4, z >> 4);
         if self.aq_cell12.valid
             && self.aq_cell12.sx == sx
             && self.aq_cell12.sy == sy
@@ -29759,7 +29810,7 @@ mod wg_terrain_fix_tests {
         assert_eq!(g.aq_state(0, sea, 0, 0.0), Some(0));
         assert_eq!(g.aq_state_if_nonpos_independent(0, sea, 0), Some(Some(0)));
         // `getCarveState` never asks the aquifer for a cell at or below the lava level.
-        assert_eq!(g.carve_state(0, 0, 0, 10), Some(lava));
+        assert_eq!(g.carve_state_fast(0, 0, 0, 10, false, false), Some(lava));
         assert!(g.is_fluid_state(lava), "a carved lava cell is a fluid cell");
     }
 

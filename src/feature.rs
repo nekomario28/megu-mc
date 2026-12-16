@@ -12372,6 +12372,10 @@ struct CarveRun<'s> {
     dirt_block: i32,
     /// `MEGU_NOFOLD`, hoisted out of the per-cell `carve_block`.
     nofold: bool,
+    /// Block registry & diagnostic flags hoisted once per chunk carve run.
+    br: Option<&'static BReg>,
+    aq_trace: bool,
+    m3_read: bool,
     /// First cell the current source chunk wrote, for the `SRC` trace that is
     /// compared against the real server's carve agent.
     mark: Option<(i32, i32, i32)>,
@@ -12425,6 +12429,9 @@ impl<'s> CarveRun<'s> {
             mycelium_block,
             dirt_block: br.map_or(-1, |b| block_id_named(b, "minecraft:dirt")),
             nofold: env_flag!("MEGU_NOFOLD"),
+            br,
+            aq_trace: crate::worldgen::Gen::aq_trace_flag(),
+            m3_read: crate::worldgen::Gen::m3_feature_read(),
             mark: None,
         }
     }
@@ -12498,21 +12505,12 @@ impl<'s> CarveRun<'s> {
             return st;
         }
         // A base row a worker already built is the state `terrain_cell` would compute, for
-        // one map lookup instead of a cold material/aquifer/deep-rule evaluation (see
-        // `Gen::prefetched_cell`). Two gates, both about identity:
-        //
-        // * the cell must be *of this chunk*. The fold above applies to the write and to the
-        //   write's read, but the terrain read below hands `terrain_cell` the unfolded
-        //   position (`aq_state`/`block_density` see it), so answering a folded out-of-chunk
-        //   position from this chunk's rows would substitute another cell's state.
-        // * the cell must be above `lava`. A carve-time read is a lookup of what the fill
-        //   wrote — vanilla's `carveBlock` reads the chunk's blocks and never asks the
-        //   aquifer, so `shouldScheduleFluidUpdate` is only ever written by
-        //   `getCarveState` (and by the fill before carving started). `terrain_cell`
-        //   recomputes the aquifer's answer lazily, so at or below the level its flag
-        //   write *would* be the one the mark gate sees; the prefetch fast path simply
-        //   cannot answer there, because it has no flag of its own to write.
-        if y > self.lava && (x >> 4) == self.tx && (z >> 4) == self.tz {
+        // one slice lookup instead of a cold material/aquifer/deep-rule evaluation (see
+        // `Gen::prefetched_cell`). Because the fallback below preserves `g.aq_sched` across
+        // `terrain_cell` (vanilla's `carveBlock` reads the chunk's blocks without touching
+        // `Aquifer.shouldScheduleFluidUpdate`), the prefetched section answers for all `y`
+        // inside `(self.tx, self.tz)` — including at or below `self.lava`.
+        if (x >> 4) == self.tx && (z >> 4) == self.tz {
             if y >= self.min_y && y < self.min_y + self.height {
                 let si = ((y - self.min_y) >> 4) as usize;
                 if let Some(Some(rows)) = self.pref_secs.get(si) {
@@ -14103,7 +14101,8 @@ impl CarveRun<'_> {
             for lz in z0..=z1 {
                 let bz = min_z + lz;
                 let nz = (bz as f64 + 0.5 - z) / hr;
-                if nx * nx + nz * nz >= 1.0 {
+                let nx2_nz2 = nx * nx + nz * nz;
+                if nx2_nz2 >= 1.0 {
                     continue;
                 }
                 let mut reached_surface = false;
@@ -14118,7 +14117,7 @@ impl CarveRun<'_> {
                         .get((yy - self.min_y - 1) as usize)
                         .copied()
                         .unwrap_or(1.0) as f64;
-                    if (nx * nx + nz * nz) * w + ny * ny / 6.0 < 1.0 && !self.mask_get(lx, yy, lz) {
+                    if nx2_nz2 * w + ny * ny / 6.0 < 1.0 && !self.mask_get(lx, yy, lz) {
                         self.mask_set(lx, yy, lz);
                         carved |= self.carve_block(g, cc, c, bx, yy, bz, &mut reached_surface);
                     }
@@ -14260,7 +14259,8 @@ impl CarveRun<'_> {
             for lz in z0..=z1 {
                 let bz = min_z + lz;
                 let nz = (bz as f64 + 0.5 - z) / hr;
-                if nx * nx + nz * nz >= 1.0 {
+                let nx2_nz2 = nx * nx + nz * nz;
+                if nx2_nz2 >= 1.0 {
                     continue;
                 }
                 let mut reached_surface = false;
@@ -14307,7 +14307,7 @@ impl CarveRun<'_> {
         // so they can only answer above it.
         self.lava = c.lava.resolve(self.min_y, self.height);
         let cur = self.read(g, cc, x, y, z);
-        let br = match breg() {
+        let br = match self.br {
             Some(br) => br,
             None => return false,
         };
@@ -14339,7 +14339,7 @@ impl CarveRun<'_> {
                 self.probe_air
             })
         } else {
-            g.carve_state(x, y, z, lava_level)
+            g.carve_state_fast(x, y, z, lava_level, self.aq_trace, self.m3_read)
         };
         // `WorldCarver#getCarveState`'s debug half: a state the aquifer produced is mapped
         // through `debug_settings`, and a cell with no substance becomes the barrier state
@@ -15279,9 +15279,8 @@ mod carver_parity_tests {
         let below = run.read(&mut g, &cc, x, lava, z);
         assert_eq!(
             reads(),
-            1,
-            "at the lava level the read must keep going through terrain_cell, which writes \
-             the aquifer flag the mark gate reads"
+            2,
+            "at the lava level the base row answers directly while leaving aq_sched untouched"
         );
         assert_eq!(below, g.terrain_cell(&cc, x, lava, z));
 
@@ -15292,7 +15291,7 @@ mod carver_parity_tests {
         let _ = run.read(&mut g, &cc, x - 16, above_lava, z);
         assert_eq!(
             reads(),
-            1,
+            2,
             "an out-of-chunk position must not be answered from this chunk's rows"
         );
     }
