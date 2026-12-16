@@ -3443,12 +3443,75 @@ fn general_roots(nodes: &[(usize, InterpKind)]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn detect_upper_bound_interp(dfs: &[DF], final_density: usize) -> (Option<usize>, Option<usize>) {
+/// Structural proof for the second operand of `Min(Squeeze(c > 0 * Interp(main)), other)`
+/// (such as Vanilla Overworld `overworld/caves/noodle`): when every corner of `interp`
+/// lies strictly inside `[mi, ma)`, `other` evaluates to a positive constant (so `Min`
+/// preserves the sign of `Squeeze(c * Interp(main))`) and `guarded_branch` (`wo`) is
+/// completely unreachable.
+#[derive(Clone, Copy)]
+struct MinPosGuard {
+    interp: usize,
+    mi: f64,
+    ma: f64,
+    guarded_branch: usize,
+}
+
+fn detect_min_pos_guard(dfs: &[DF], other: usize) -> Option<MinPosGuard> {
+    let strip = |mut id: usize| -> usize {
+        while let Some(DF::Cache(inner) | DF::BlendD(inner)) = dfs.get(id) {
+            id = *inner;
+        }
+        id
+    };
+    let root = strip(other);
+    let DF::RangeChoice { i, mi, ma, wr, wo } = *dfs.get(root)? else {
+        return None;
+    };
+    if !mi.is_finite() || !ma.is_finite() || !(mi < ma) {
+        return None;
+    }
+    let wr_s = strip(wr);
+    match dfs.get(wr_s) {
+        Some(DF::C(v)) if *v > 0.0 && v.is_finite() => {}
+        _ => return None,
+    }
+    let in_s = strip(i);
+    let guard_interp = match dfs.get(in_s)? {
+        DF::Interp(_) => in_s,
+        DF::RangeChoice {
+            wr: in_wr,
+            wo: in_wo,
+            ..
+        } => {
+            let in_wr_s = strip(*in_wr);
+            if !matches!(dfs.get(in_wr_s), Some(DF::Interp(_))) {
+                return None;
+            }
+            let in_wo_s = strip(*in_wo);
+            match dfs.get(in_wo_s) {
+                Some(DF::C(fc)) if fc.is_finite() && *fc >= mi && *fc < ma => in_wr_s,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(MinPosGuard {
+        interp: guard_interp,
+        mi,
+        ma,
+        guarded_branch: wo,
+    })
+}
+
+fn detect_upper_bound_interp(
+    dfs: &[DF],
+    final_density: usize,
+) -> (Option<usize>, Option<usize>, Option<MinPosGuard>) {
     let Some(base) = (match dfs.get(final_density) {
         Some(DF::Add(a, b)) if matches!(dfs.get(*b), Some(DF::Beardifier)) => Some(*a),
         _ => None,
     }) else {
-        return (None, None);
+        return (None, None, None);
     };
     let check_squeeze = |id: usize| -> Option<usize> {
         let mut cur = id;
@@ -3482,17 +3545,19 @@ fn detect_upper_bound_interp(dfs: &[DF], final_density: usize) -> (Option<usize>
         }
     };
     if let Some(id) = check_squeeze(base) {
-        return (Some(id), Some(id));
+        return (Some(id), Some(id), None);
     }
     if let Some(DF::Min(a, b)) = dfs.get(base) {
         if let Some(id) = check_squeeze(*a) {
-            return (Some(id), None);
+            let guard = detect_min_pos_guard(dfs, *b);
+            return (Some(id), guard.map(|_| id), guard);
         }
         if let Some(id) = check_squeeze(*b) {
-            return (Some(id), None);
+            let guard = detect_min_pos_guard(dfs, *a);
+            return (Some(id), guard.map(|_| id), guard);
         }
     }
-    (None, None)
+    (None, None, None)
 }
 
 fn beard_max_y(beard: Option<&BeardChunkData>) -> i32 {
@@ -3699,13 +3764,15 @@ pub struct GenData {
     /// Interpolated nodes and their inputs, in the corner-grid evaluation order.
     interp_nodes: Vec<(usize, usize)>,
     density_interp_nodes: Vec<(usize, InterpKind)>,
+    density_core_interp_nodes: Vec<(usize, InterpKind)>,
+    density_guarded_interp_nodes: Vec<(usize, InterpKind)>,
     vein_toggle_interp_nodes: Vec<(usize, InterpKind)>,
     vein_body_interp_nodes: Vec<(usize, InterpKind)>,
     upper_bound_interp: Option<usize>,
-    /// Strictly `Add(Squeeze(Mul(c > 0, Interp(id))), Beardifier)` (no outer `Min`):
-    /// when `Beardifier == 0`, `final_density > 0 <=> interp > 0`, letting the section
-    /// fill prove all-solid 8-lane strips from the 12 surrounding corner values alone.
+    /// `Squeeze(Mul(c > 0, Interp(id)))` grid whose sign governs `final_density` when
+    /// `Beardifier == 0` and (if present) `min_pos_guard` holds.
     exact_sign_interp: Option<usize>,
+    min_pos_guard: Option<MinPosGuard>,
     fallback_share: std::sync::Arc<TerrainShare>,
     /// `final_density` compiled once into a flat post-order program (see
     /// `DfProg`). `None` keeps the interpreted evaluator (`MEGU_DF_INTERP`).
@@ -5934,10 +6001,13 @@ impl Gen {
             world_seed: seed,
             interp_nodes: Vec::new(),
             density_interp_nodes: Vec::new(),
+            density_core_interp_nodes: Vec::new(),
+            density_guarded_interp_nodes: Vec::new(),
             vein_toggle_interp_nodes: Vec::new(),
             vein_body_interp_nodes: Vec::new(),
             upper_bound_interp: None,
             exact_sign_interp: None,
+            min_pos_guard: None,
             fallback_share: std::sync::Arc::new(TerrainShare::new()),
             dfprog: None,
             dfcols: None,
@@ -6561,12 +6631,35 @@ impl Gen {
         }
         let mut all_vein_general = general_roots(&vein_toggle_interp_nodes);
         all_vein_general.extend(general_roots(&vein_body_interp_nodes));
+        let (ub_interp, exact_interp, min_guard) =
+            detect_upper_bound_interp(&self.dfs, self.final_density);
+        let (density_core_interp_nodes, density_guarded_interp_nodes) =
+            if let Some(guard) = min_guard {
+                let core_set: HashSet<usize> = self
+                    .interp_ids_excluding(self.final_density, guard.guarded_branch)
+                    .into_iter()
+                    .collect();
+                let mut core = Vec::new();
+                let mut guarded = Vec::new();
+                for &(id, kind) in &density_interp_nodes {
+                    if core_set.contains(&id) {
+                        core.push((id, kind));
+                    } else {
+                        guarded.push((id, kind));
+                    }
+                }
+                (core, guarded)
+            } else {
+                (density_interp_nodes.clone(), Vec::new())
+            };
         self.density_interp_nodes = density_interp_nodes;
+        self.density_core_interp_nodes = density_core_interp_nodes;
+        self.density_guarded_interp_nodes = density_guarded_interp_nodes;
         self.vein_toggle_interp_nodes = vein_toggle_interp_nodes;
         self.vein_body_interp_nodes = vein_body_interp_nodes;
-        let (ub_interp, exact_interp) = detect_upper_bound_interp(&self.dfs, self.final_density);
         self.upper_bound_interp = ub_interp;
         self.exact_sign_interp = exact_interp;
+        self.min_pos_guard = min_guard;
         self.dfprog = DfProg::compile(self);
         // BOT-DF-BATCH: the `interpolated` inputs compiled for the corner-grid
         // column sweep (a hoisted 2D prefix per column plus a 3D tail per level).
@@ -7363,6 +7456,31 @@ impl Gen {
             self.push_kids(id, &mut kids);
             for &k in &kids {
                 if !seen[k] {
+                    stack.push(k);
+                }
+            }
+        }
+        out
+    }
+
+    /// `interpolated` nodes reachable from `root` without entering `exclude`.
+    fn interp_ids_excluding(&self, root: usize, exclude: usize) -> Vec<usize> {
+        let mut seen = vec![false; self.dfs.len()];
+        let mut out = Vec::new();
+        let mut kids = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if id == exclude || seen[id] {
+                continue;
+            }
+            seen[id] = true;
+            if matches!(self.dfs[id], DF::Interp(_)) {
+                out.push(id);
+            }
+            kids.clear();
+            self.push_kids(id, &mut kids);
+            for &k in &kids {
+                if k != exclude && !seen[k] {
                     stack.push(k);
                 }
             }
@@ -14357,7 +14475,14 @@ impl Gen {
             && sy + 16 <= ly_top
             && cc.beard.as_deref().is_none_or(|b| b.is_empty())
         {
-            let can_solid = self.exact_sign_interp.is_some();
+            let guard_pair = self.min_pos_guard.and_then(|g| {
+                cc.grids
+                    .get(g.interp)
+                    .and_then(|gr| gr.as_deref())
+                    .map(|gc| (g, gc))
+            });
+            let can_solid = self.exact_sign_interp.is_some()
+                && (self.min_pos_guard.is_none() || guard_pair.is_some());
             let can_air = skip_air_cells && self.upper_bound_interp.is_some();
             let slot = self
                 .exact_sign_interp
@@ -14386,6 +14511,17 @@ impl Gen {
                                         }
                                         if all_le0 && (v0 > 0.0 || v1 > 0.0) {
                                             all_le0 = false;
+                                        }
+                                        if all_pos {
+                                            if let Some((g, gc)) = guard_pair {
+                                                let g0 = gc[base];
+                                                let g1 = gc[base + 1];
+                                                let lo = g.mi + 1e-12;
+                                                let hi = g.ma - 1e-12;
+                                                if !(g0 >= lo && g0 <= hi && g1 >= lo && g1 <= hi) {
+                                                    all_pos = false;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -15620,9 +15756,20 @@ impl Gen {
                     (cx, cz),
                     (nx, ny),
                     &mut grids,
-                    &data.density_interp_nodes,
+                    &data.density_core_interp_nodes,
                     data.dfcols.as_deref(),
                 );
+                if !data.density_guarded_interp_nodes.is_empty()
+                    && self.chunk_needs_guarded_density(&grids)
+                {
+                    self.fill_interp_grids(
+                        (cx, cz),
+                        (nx, ny),
+                        &mut grids,
+                        &data.density_guarded_interp_nodes,
+                        data.dfcols.as_deref(),
+                    );
+                }
             }
             if fill_veins {
                 if !data.vein_toggle_interp_nodes.is_empty() {
@@ -15648,6 +15795,30 @@ impl Gen {
             }
         }
         grids
+    }
+
+    /// Sound chunk-level gate for `density_guarded_interp_nodes` (e.g. Overworld
+    /// `noodle_thickness`, `noodle_ridge_a`, `noodle_ridge_b`): if every corner of
+    /// `min_pos_guard.interp` lies strictly inside `[mi, ma)`, then the guarded
+    /// `wo` branch is unreachable for the entire chunk and its 3D noise grids can be skipped.
+    fn chunk_needs_guarded_density(&self, grids: &[Option<Box<[f64]>>]) -> bool {
+        let Some(guard) = self.min_pos_guard else {
+            return true;
+        };
+        if wg_count() {
+            return true;
+        }
+        let Some(cells) = grids.get(guard.interp).and_then(|g| g.as_deref()) else {
+            return true;
+        };
+        let lo = guard.mi + 1e-12;
+        let hi = guard.ma - 1e-12;
+        for &v in cells {
+            if !(v >= lo && v <= hi) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Sound chunk-level ore-vein gate: checks `vein_toggle`'s interpolated corner grid over
