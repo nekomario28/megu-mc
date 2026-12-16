@@ -13244,16 +13244,14 @@ fn commit_populate(
     g.mark_pop_done(sx, sz);
     g.suppress_generated_ticks = g.restores_ticks_for((sx, sz));
     g.merge_shape_marks(direct_marks);
-    view.merge_feat_hm(&feat_hm);
-    g.merge_feat_hm(feat_hm);
+    g.merge_feat_hm_with_view(feat_hm, view);
     view.extend_mineshaft_spawners(&mineshaft_spawners);
     g.extend_mineshaft_spawners(mineshaft_spawners);
 
     let mut ctx = FC::new_commit(g, wr, shape_marks, payloads);
     promote_full_chunks(&mut ctx, sx, sz);
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
-    ctx.g.feat_write_flat_map(&ctx.wr);
-    view.apply_feat_wr(&ctx.wr);
+    ctx.g.feat_write_flat_map_with_view(&ctx.wr, view);
     ctx.g.stage_payloads((sx, sz), &mut staged_payloads);
     ctx.g.publish_pop_done(sx, sz);
     ctx.g.suppress_generated_ticks = false;

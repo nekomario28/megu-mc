@@ -3719,9 +3719,12 @@ struct AqCell12 {
     sy: i32,
     sz: i32,
     slot: usize,
+    last_y: i32,
+    last_z: i32,
     px: [i32; 12],
     py: [i32; 12],
     pz: [i32; 12],
+    eyz2: [i32; 12],
     idx: [usize; 12],
 }
 
@@ -3735,9 +3738,12 @@ impl AqCell12 {
             sy: 0,
             sz: 0,
             slot: 0,
+            last_y: i32::MIN,
+            last_z: i32::MIN,
             px: [0; 12],
             py: [0; 12],
             pz: [0; 12],
+            eyz2: [0; 12],
             idx: [0; 12],
         }
     }
@@ -17227,14 +17233,52 @@ impl Gen {
         }
     }
 
-    /// Merge a wave worker's feature-height maxima into the owner's. Max is associative, so
-    /// the order in which disjoint wave windows are merged cannot change the bound.
-    pub(crate) fn merge_feat_hm(&mut self, entries: CoordMap<(i32, i32), (i32, i32)>) {
-        for (key, (non_air, solid)) in entries {
-            let e = self.feat_hm.entry(key).or_insert((i32::MIN, i32::MIN));
-            e.0 = e.0.max(non_air);
-            e.1 = e.1.max(solid);
+    /// Merge a wave worker's feature-height maxima into both the owner and the
+    /// live `PopReadView` in a single pass with reusable chunk grouping buffers.
+    pub(crate) fn merge_feat_hm_with_view(
+        &mut self,
+        entries: CoordMap<(i32, i32), (i32, i32)>,
+        view: &PopReadView,
+    ) {
+        if entries.is_empty() {
+            return;
         }
+        thread_local! {
+            static HM_CHUNKS: std::cell::RefCell<Vec<((i32, i32), Vec<(usize, i32, i32)>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        HM_CHUNKS.with(|cell| {
+            let mut by_chunk = cell.borrow_mut();
+            for (_, list) in by_chunk.iter_mut() {
+                list.clear();
+            }
+            let mut used = 0usize;
+            for ((wx, wz), (non_air, solid)) in entries {
+                let e = self.feat_hm.entry((wx, wz)).or_insert((i32::MIN, i32::MIN));
+                e.0 = e.0.max(non_air);
+                e.1 = e.1.max(solid);
+                let ck = (wx >> 4, wz >> 4);
+                let off = ((wz & 15) as usize) * 16 + ((wx & 15) as usize);
+                if let Some((_, list)) = by_chunk[..used].iter_mut().find(|(k, _)| *k == ck) {
+                    list.push((off, non_air, solid));
+                } else if used < by_chunk.len() {
+                    by_chunk[used].0 = ck;
+                    by_chunk[used].1.push((off, non_air, solid));
+                    used += 1;
+                } else {
+                    by_chunk.push((ck, vec![(off, non_air, solid)]));
+                    used += 1;
+                }
+            }
+            for (ck, list) in &by_chunk[..used] {
+                let hm_lock = view.feat_hm_lock_or_create(*ck);
+                let mut arr = hm_lock.write().unwrap_or_else(|e| e.into_inner());
+                for &(off, non_air, solid) in list {
+                    arr[off] = arr[off].max(non_air);
+                    arr[256 + off] = arr[256 + off].max(solid);
+                }
+            }
+        });
     }
 
     /// Whether this owner suppresses generated ticks for a restored chunk; a wave worker
@@ -17461,19 +17505,15 @@ impl Gen {
         }
     }
 
-    pub(crate) fn feat_write_flat_map(
+    pub(crate) fn feat_write_flat_map_with_view(
         &mut self,
         wr: &crate::generation_context::FlatChunkWriteMap,
+        view: &PopReadView,
     ) {
         let min_y = self.world_min_y;
         let top = min_y + self.world_height;
         let gen_min_y = self.min_y;
-        let mut iter = wr.iter().peekable();
-        while let Some((&(x, y, z), &st)) = iter.next() {
-            if y < min_y || y >= top {
-                continue;
-            }
-            let key = (x >> 4, z >> 4);
+        wr.for_each_chunk_packed(min_y, top, gen_min_y, |key, pairs| {
             if !self.promoted_chunks.contains(&key) {
                 self.sky_light_sources.remove(&key);
             }
@@ -17481,22 +17521,15 @@ impl Gen {
                 self.feat_ord.push_back(key);
             }
             let bucket = std::sync::Arc::make_mut(self.feat_c.entry(key).or_default());
-            let k =
-                ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
-            bucket.insert(k, st);
-            while let Some(&(&(nx, ny, nz), &nst)) = iter.peek() {
-                if (nx >> 4, nz >> 4) != key {
-                    break;
-                }
-                iter.next();
-                if ny >= min_y && ny < top {
-                    let nk = ((ny - gen_min_y) as u32) << 8
-                        | (((nz & 15) as u32) << 4)
-                        | (nx & 15) as u32;
-                    bucket.insert(nk, nst);
-                }
+            bucket.reserve(pairs.len());
+            let vlock = view.feat_c_lock_or_create(key);
+            let mut vbucket = vlock.write().unwrap_or_else(|e| e.into_inner());
+            vbucket.reserve(pairs.len());
+            for &(k, st) in pairs {
+                bucket.insert(k, st);
+                vbucket.insert(k, st);
             }
-        }
+        });
     }
     pub(crate) fn stage_payloads(
         &mut self,
@@ -17673,8 +17706,6 @@ impl Gen {
             preset: self.preset,
             wseed: self.world_seed,
             min_y: self.min_y,
-            world_min_y: self.world_min_y,
-            world_height: self.world_height,
             restored_tick_sources: self.restored_tick_sources.clone(),
             pop_done_base: self.pop_done.clone(),
             terr_c: self.terr_c.clone(),
@@ -17715,8 +17746,6 @@ pub(crate) struct PopReadView {
     pub(crate) preset: NoisePreset,
     pub(crate) wseed: u64,
     min_y: i32,
-    world_min_y: i32,
-    world_height: i32,
     restored_tick_sources: HashSet<(i32, i32)>,
     pop_done_base: HashSet<(i32, i32)>,
     terr_c: CoordMap<(i32, i32, i32), std::sync::Arc<[u32; 4096]>>,
@@ -17873,94 +17902,42 @@ impl PopReadView {
             .contains(&key)
     }
 
-    /// Apply only the newly-committed writes from `wr` directly into the per-chunk
-    /// `RwLock<CoordMap>` buckets (zero full-bucket cloning).
-    pub(crate) fn apply_feat_wr(&self, wr: &crate::generation_context::FlatChunkWriteMap) {
-        let min_y = self.world_min_y;
-        let top = min_y + self.world_height;
-        let gen_min_y = self.min_y;
-        let mut iter = wr.iter().peekable();
-        while let Some((&(x, y, z), &st)) = iter.next() {
-            if y < min_y || y >= top {
-                continue;
-            }
-            let key = (x >> 4, z >> 4);
-            let shard = pop_view_shard(key.0, key.1);
-            let bucket_lock = {
-                let existing = self.feat_c[shard]
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
-                    .cloned();
-                match existing {
-                    Some(b) => b,
-                    None => {
-                        let mut m = self.feat_c[shard]
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
-                            std::sync::Arc::new(std::sync::RwLock::new(CoordMap::default()))
-                        }))
-                    }
-                }
-            };
-            let mut bucket = bucket_lock.write().unwrap_or_else(|e| e.into_inner());
-            let k = ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
-            bucket.insert(k, st);
-            while let Some(&(&(nx, ny, nz), &nst)) = iter.peek() {
-                if (nx >> 4, nz >> 4) != key {
-                    break;
-                }
-                iter.next();
-                if ny >= min_y && ny < top {
-                    let nk = ((ny - gen_min_y) as u32) << 8
-                        | (((nz & 15) as u32) << 4)
-                        | (nx & 15) as u32;
-                    bucket.insert(nk, nst);
-                }
+    pub(crate) fn feat_c_lock_or_create(&self, key: (i32, i32)) -> PopFeatBucketLock {
+        let shard = pop_view_shard(key.0, key.1);
+        let existing = self.feat_c[shard]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        match existing {
+            Some(b) => b,
+            None => {
+                let mut m = self.feat_c[shard]
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
+                    std::sync::Arc::new(std::sync::RwLock::new(CoordMap::default()))
+                }))
             }
         }
     }
 
-    pub(crate) fn merge_feat_hm(&self, entries: &CoordMap<(i32, i32), (i32, i32)>) {
-        if entries.is_empty() {
-            return;
-        }
-        // Group updates by chunk so each chunk's `RwLock` is locked once per commit.
-        let mut by_chunk: Vec<((i32, i32), Vec<(usize, i32, i32)>)> = Vec::with_capacity(9);
-        for (&(wx, wz), &(non_air, solid)) in entries {
-            let ck = (wx >> 4, wz >> 4);
-            let off = ((wz & 15) as usize) * 16 + ((wx & 15) as usize);
-            if let Some((_, list)) = by_chunk.iter_mut().find(|(k, _)| *k == ck) {
-                list.push((off, non_air, solid));
-            } else {
-                by_chunk.push((ck, vec![(off, non_air, solid)]));
-            }
-        }
-        for (ck, list) in by_chunk {
-            let shard = pop_view_shard(ck.0, ck.1);
-            let hm_lock = {
-                let existing = self.feat_hm[shard]
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&ck)
-                    .cloned();
-                match existing {
-                    Some(h) => h,
-                    None => {
-                        let mut m = self.feat_hm[shard]
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        std::sync::Arc::clone(m.entry(ck).or_insert_with(|| {
-                            std::sync::Arc::new(std::sync::RwLock::new(Box::new([i32::MIN; 512])))
-                        }))
-                    }
-                }
-            };
-            let mut arr = hm_lock.write().unwrap_or_else(|e| e.into_inner());
-            for (off, non_air, solid) in list {
-                arr[off] = arr[off].max(non_air);
-                arr[256 + off] = arr[256 + off].max(solid);
+    pub(crate) fn feat_hm_lock_or_create(&self, ck: (i32, i32)) -> PopFeatHmLock {
+        let shard = pop_view_shard(ck.0, ck.1);
+        let existing = self.feat_hm[shard]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ck)
+            .cloned();
+        match existing {
+            Some(h) => h,
+            None => {
+                let mut m = self.feat_hm[shard]
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::sync::Arc::clone(m.entry(ck).or_insert_with(|| {
+                    std::sync::Arc::new(std::sync::RwLock::new(Box::new([i32::MIN; 512])))
+                }))
             }
         }
     }
@@ -18802,34 +18779,54 @@ impl Gen {
             && self.aq_cell12.cx == cx
             && self.aq_cell12.cz == cz
         {
-            let slot = self.aq_cell12.slot;
-            let tick = self.aq_chunk_tick.wrapping_add(1);
-            self.aq_chunk_tick = tick;
-            self.aq_chunk_use[slot] = tick;
-            let mut near: AqNear = [((0, 0, 0), i64::MAX, 0); 3];
-            let px = &self.aq_cell12.px;
-            let py = &self.aq_cell12.py;
-            let pz = &self.aq_cell12.pz;
-            let idxs = &self.aq_cell12.idx;
+            let c12 = &mut self.aq_cell12;
+            let slot = c12.slot;
+            if c12.last_y != y || c12.last_z != z {
+                for i in 0..12 {
+                    let ey = c12.py[i] - y;
+                    let ez = c12.pz[i] - z;
+                    c12.eyz2[i] = ey * ey + ez * ez;
+                }
+                c12.last_y = y;
+                c12.last_z = z;
+            }
+            let px = &c12.px;
+            let eyz2 = &c12.eyz2;
+            let mut dists = [0i32; 12];
             for i in 0..12 {
                 let ex = px[i] - x;
-                let ey = py[i] - y;
-                let ez = pz[i] - z;
-                let h = (ex * ex + ey * ey + ez * ez) as i64;
-                if near[2].1 >= h {
-                    let p = ((px[i], py[i], pz[i]), h, idxs[i]);
-                    if near[0].1 >= h {
-                        near[2] = near[1];
-                        near[1] = near[0];
-                        near[0] = p;
-                    } else if near[1].1 >= h {
-                        near[2] = near[1];
-                        near[1] = p;
+                dists[i] = ex * ex + eyz2[i];
+            }
+            let (mut d0, mut d1, mut d2) = (i32::MAX, i32::MAX, i32::MAX);
+            let (mut i0, mut i1, mut i2) = (0usize, 0usize, 0usize);
+            for (i, &h) in dists.iter().enumerate() {
+                if d2 >= h {
+                    if d0 >= h {
+                        d2 = d1;
+                        i2 = i1;
+                        d1 = d0;
+                        i1 = i0;
+                        d0 = h;
+                        i0 = i;
+                    } else if d1 >= h {
+                        d2 = d1;
+                        i2 = i1;
+                        d1 = h;
+                        i1 = i;
                     } else {
-                        near[2] = p;
+                        d2 = h;
+                        i2 = i;
                     }
                 }
             }
+            let py = &c12.py;
+            let pz = &c12.pz;
+            let idxs = &c12.idx;
+            let near: AqNear = [
+                ((px[i0], py[i0], pz[i0]), d0 as i64, idxs[i0]),
+                ((px[i1], py[i1], pz[i1]), d1 as i64, idxs[i1]),
+                ((px[i2], py[i2], pz[i2]), d2 as i64, idxs[i2]),
+            ];
             return Some((near, slot));
         }
         let slot = self.aq_chunk_slot(cx, cz);
@@ -18838,12 +18835,14 @@ impl Gen {
         {
             return None;
         }
-        let mut near: AqNear = [((0, 0, 0), i64::MAX, 0); 3];
         let mut cpx = [0i32; 12];
         let mut cpy = [0i32; 12];
         let mut cpz = [0i32; 12];
+        let mut ceyz2 = [0i32; 12];
         let mut cidx = [0usize; 12];
         let mut n = 0usize;
+        let (mut d0, mut d1, mut d2) = (i32::MAX, i32::MAX, i32::MAX);
+        let (mut i0, mut i1, mut i2) = (0usize, 0usize, 0usize);
         for dx in 0..=1 {
             for dy in -1..=1 {
                 for dz in 0..=1 {
@@ -18854,25 +18853,37 @@ impl Gen {
                     cpy[n] = py;
                     cpz[n] = pz;
                     cidx[n] = idx;
-                    n += 1;
                     let (ex, ey, ez) = (px - x, py - y, pz - z);
-                    let h = ex as i64 * ex as i64 + ey as i64 * ey as i64 + ez as i64 * ez as i64;
-                    if near[2].1 >= h {
-                        let p = ((px, py, pz), h, idx);
-                        if near[0].1 >= h {
-                            near[2] = near[1];
-                            near[1] = near[0];
-                            near[0] = p;
-                        } else if near[1].1 >= h {
-                            near[2] = near[1];
-                            near[1] = p;
+                    let eyz2 = ey * ey + ez * ez;
+                    ceyz2[n] = eyz2;
+                    let h = ex * ex + eyz2;
+                    if d2 >= h {
+                        if d0 >= h {
+                            d2 = d1;
+                            i2 = i1;
+                            d1 = d0;
+                            i1 = i0;
+                            d0 = h;
+                            i0 = n;
+                        } else if d1 >= h {
+                            d2 = d1;
+                            i2 = i1;
+                            d1 = h;
+                            i1 = n;
                         } else {
-                            near[2] = p;
+                            d2 = h;
+                            i2 = n;
                         }
                     }
+                    n += 1;
                 }
             }
         }
+        let near: AqNear = [
+            ((cpx[i0], cpy[i0], cpz[i0]), d0 as i64, cidx[i0]),
+            ((cpx[i1], cpy[i1], cpz[i1]), d1 as i64, cidx[i1]),
+            ((cpx[i2], cpy[i2], cpz[i2]), d2 as i64, cidx[i2]),
+        ];
         self.aq_cell12 = AqCell12 {
             valid: true,
             cx,
@@ -18881,9 +18892,12 @@ impl Gen {
             sy,
             sz,
             slot,
+            last_y: y,
+            last_z: z,
             px: cpx,
             py: cpy,
             pz: cpz,
+            eyz2: ceyz2,
             idx: cidx,
         };
         Some((near, slot))

@@ -249,6 +249,118 @@ impl FlatChunkWriteMap {
         }
     }
 
+    /// Invoke `f((cx, cz), pairs)` once per touched chunk with packed
+    /// `(((y - gen_min_y) << 8) | ((z & 15) << 4) | (x & 15), state)` pairs for
+    /// all writes within `[min_y, top)`. Groups dense 3x3 window writes in a
+    /// single pass into reusable thread-local chunk buffers so callers do one
+    /// bucket lookup and one lock acquisition per chunk.
+    pub(crate) fn for_each_chunk_packed(
+        &self,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+        mut f: impl FnMut((i32, i32), &[(u32, u32)]),
+    ) {
+        thread_local! {
+            static CHUNK_BUFS: std::cell::RefCell<[Vec<(u32, u32)>; 9]> =
+                std::cell::RefCell::new(std::array::from_fn(|_| Vec::new()));
+            static OVERFLOW_BUFS: std::cell::RefCell<Vec<((i32, i32), Vec<(u32, u32)>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.view.get().is_none() {
+            if let Some((ax, az)) = self.anchor {
+                let dense_y_bounds = dimension_build_bounds(DimId::Overworld);
+                let base_sy = VerticalBand::section_index(dense_y_bounds.min_y);
+                let dense_min_y = dense_y_bounds.min_y;
+                let dense_top = dense_min_y + dense_y_bounds.height as i32;
+                CHUNK_BUFS.with(|cell| {
+                    let mut bufs = cell.borrow_mut();
+                    for b in bufs.iter_mut() {
+                        b.clear();
+                    }
+                    for &(x, y, z) in &self.order {
+                        if y < min_y || y >= top {
+                            continue;
+                        }
+                        if y >= dense_min_y && y < dense_top {
+                            let dx = (x >> 4) - ax;
+                            let dz = (z >> 4) - az;
+                            if (-1..=1).contains(&dx) && (-1..=1).contains(&dz) {
+                                let chunk = (dx + 1) as usize + (dz + 1) as usize * 3;
+                                let si = chunk * WR_Y_SECTIONS
+                                    + (VerticalBand::section_index(y) - base_sy) as usize;
+                                if let Some(sec) = &self.sections[si] {
+                                    let cell_idx = (((y - dense_min_y) as usize & 15) << 8)
+                                        | (((z & 15) as usize) << 4)
+                                        | (x & 15) as usize;
+                                    let st = sec[cell_idx];
+                                    if st != WR_EMPTY {
+                                        let k = ((y - gen_min_y) as u32) << 8
+                                            | (((z & 15) as u32) << 4)
+                                            | (x & 15) as u32;
+                                        bufs[chunk].push((k, st));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for chunk in 0..9usize {
+                        if !bufs[chunk].is_empty() {
+                            let dx = (chunk % 3) as i32 - 1;
+                            let dz = (chunk / 3) as i32 - 1;
+                            f((ax + dx, az + dz), &bufs[chunk]);
+                        }
+                    }
+                });
+                if !self.overflow.is_empty() {
+                    OVERFLOW_BUFS.with(|cell| {
+                        let mut ov = cell.borrow_mut();
+                        ov.clear();
+                        for (&(x, y, z), &st) in &self.overflow {
+                            if y < min_y || y >= top {
+                                continue;
+                            }
+                            let ck = (x >> 4, z >> 4);
+                            let k = ((y - gen_min_y) as u32) << 8
+                                | (((z & 15) as u32) << 4)
+                                | (x & 15) as u32;
+                            if let Some((_, list)) = ov.iter_mut().find(|(c, _)| *c == ck) {
+                                list.push((k, st));
+                            } else {
+                                ov.push((ck, vec![(k, st)]));
+                            }
+                        }
+                        for (ck, list) in ov.iter() {
+                            f(*ck, list);
+                        }
+                    });
+                }
+                return;
+            }
+        }
+        OVERFLOW_BUFS.with(|cell| {
+            let mut ov = cell.borrow_mut();
+            ov.clear();
+            for (&(x, y, z), &st) in self.iter() {
+                if y < min_y || y >= top {
+                    continue;
+                }
+                let ck = (x >> 4, z >> 4);
+                let k = ((y - gen_min_y) as u32) << 8
+                    | (((z & 15) as u32) << 4)
+                    | (x & 15) as u32;
+                if let Some((_, list)) = ov.iter_mut().find(|(c, _)| *c == ck) {
+                    list.push((k, st));
+                } else {
+                    ov.push((ck, vec![(k, st)]));
+                }
+            }
+            for (ck, list) in ov.iter() {
+                f(*ck, list);
+            }
+        });
+    }
+
     #[inline]
     pub(crate) fn get(&self, k: &(i32, i32, i32)) -> Option<&u32> {
         if let Some(view) = self.view.get() {
