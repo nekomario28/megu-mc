@@ -12586,7 +12586,7 @@ struct PopulateWorkerResult {
 /// promotion boundary (an owner-only operation, because it reads `pop_done`).
 fn populate_worker(
     scratch: &mut Gen,
-    owner: &Gen,
+    owner: &crate::worldgen::PopReadView,
     (sx, sz): (i32, i32),
     population_order: &HashMap<(i32, i32), usize>,
     index: usize,
@@ -12644,10 +12644,40 @@ fn populate_worker(
             }
         }
     }
-    let pop = pop_seed(owner.wseed(), sx * 16, sz * 16);
+    let pop = pop_seed(owner.wseed, sx * 16, sz * 16);
     let mut structures = References::collect(gen, sx, sz);
     gen.pop_active = Some((sx, sz));
-    let mut ctx = FC::new_worker(gen, owner, population_order, index);
+    // Pin the 3x3 chunk `feat_c` and `feat_hm` read guards once for the whole chunk.
+    // By the DAG spacing invariant (`|dx|<=2 && |dz|<=2`), no concurrent commit can
+    // write to any chunk in `(sx-1..=sx+1, sz-1..=sz+1)`, so these read guards are
+    // 100% uncontended and eliminate all per-cell locking and outer HashMap lookups.
+    let feat_locks: [Option<crate::worldgen::PopFeatBucketLock>; 9] = std::array::from_fn(|slot| {
+        let dx = (slot / 3) as i32 - 1;
+        let dz = (slot % 3) as i32 - 1;
+        owner.feat_c_lock(sx + dx, sz + dz)
+    });
+    let feat_guards: [Option<std::sync::RwLockReadGuard<'_, CoordMap<u32, u32>>>; 9] =
+        std::array::from_fn(|slot| {
+            feat_locks[slot]
+                .as_ref()
+                .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
+        });
+    let feat_snap: [Option<&CoordMap<u32, u32>>; 9] =
+        std::array::from_fn(|slot| feat_guards[slot].as_deref());
+    let hm_locks: [Option<crate::worldgen::PopFeatHmLock>; 9] = std::array::from_fn(|slot| {
+        let dx = (slot / 3) as i32 - 1;
+        let dz = (slot % 3) as i32 - 1;
+        owner.feat_hm_lock(sx + dx, sz + dz)
+    });
+    let hm_guards: [Option<std::sync::RwLockReadGuard<'_, Box<[i32; 512]>>>; 9] =
+        std::array::from_fn(|slot| {
+            hm_locks[slot]
+                .as_ref()
+                .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
+        });
+    let hm_snap: [Option<&[i32; 512]>; 9] =
+        std::array::from_fn(|slot| hm_guards[slot].as_deref().map(|b| b.as_ref()));
+    let mut ctx = FC::new_worker(gen, owner, feat_snap, hm_snap, population_order, index);
     LEAF_BITS.with(|c| {
         let mut c = c.borrow_mut();
         c.active = true;
@@ -12749,7 +12779,13 @@ struct TickBatch {
 
 /// The owner continuation of one worker result: land the worker's state, run the same
 /// promotion boundary as the serial arm, and flush the writes in the same order.
-fn commit_populate(g: &mut Gen, sx: i32, sz: i32, res: PopulateWorkerResult) -> TickBatch {
+fn commit_populate(
+    g: &mut Gen,
+    view: &crate::worldgen::PopReadView,
+    sx: i32,
+    sz: i32,
+    res: PopulateWorkerResult,
+) -> TickBatch {
     let PopulateWorkerResult {
         wr,
         shape_marks,
@@ -12765,18 +12801,23 @@ fn commit_populate(g: &mut Gen, sx: i32, sz: i32, res: PopulateWorkerResult) -> 
     // A3-a: install the worker's resident terrain answers (built columns, biome unions)
     // before the promotion pass, so `FC::cols_for` and any later-wave read answer from
     // the owner instead of rebuilding them.
+    view.install_cols(&cols);
     g.install_cols(cols);
+    view.merge_chunk_biomes(&chunk_biomes);
     g.merge_chunk_biomes(chunk_biomes);
     g.mark_pop_done(sx, sz);
     g.suppress_generated_ticks = g.restores_ticks_for((sx, sz));
     g.merge_shape_marks(direct_marks);
+    view.merge_feat_hm(&feat_hm);
     g.merge_feat_hm(feat_hm);
+    view.extend_mineshaft_spawners(&mineshaft_spawners);
     g.extend_mineshaft_spawners(mineshaft_spawners);
 
     let mut ctx = FC::new_commit(g, wr, shape_marks, payloads);
     promote_full_chunks(&mut ctx, sx, sz);
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
     ctx.g.feat_write_flat_map(&ctx.wr);
+    view.apply_feat_wr(&ctx.wr);
     ctx.g.stage_payloads((sx, sz), &mut staged_payloads);
     ctx.g.publish_pop_done(sx, sz);
     ctx.g.suppress_generated_ticks = false;
@@ -12833,29 +12874,28 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     let starts_round = g.starts_round;
     let resolver = g.beard_resolver();
     let workers = n.min(jobs.max(1));
-    // `shared` is how a worker reads the owner and how the owner still commits:
-    // a worker holds the read side for one chunk's whole placement — its
-    // predecessors are already committed, and a non-conflicting commit can
-    // never reach into its read window — while the owner takes the write side
-    // for one commit at a time. A queued writer could starve under a steady
-    // stream of new readers, so `commit_pending` keeps freshly queued chunks
-    // from joining the reader set until the write lands.
-    let shared = std::sync::RwLock::new(&mut *g);
-    let commit_pending = std::sync::atomic::AtomicBool::new(false);
+    let prof_on = crate::worldgen::m3_on();
+    let tv0 = if prof_on {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
+    // Lock-free / 64-shard read view of `g`: workers read immutable base caches
+    // and per-chunk sharded `feat_c`/`feat_hm` deltas without any global `RwLock`,
+    // while the owner retains exclusive `&mut Gen` access to commit immediately as
+    // each worker completes.
+    let view = g.pop_read_view();
+    let view_ns: u128 = tv0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
     let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<PopulateWorkerResult>)>();
     // The ready queue: the owner pushes chunks whose predecessors are all
     // committed; workers drain it on their own scratch generators.
     let queue = std::sync::Mutex::new(std::collections::VecDeque::<usize>::new());
     let queue_cv = std::sync::Condvar::new();
     let queue_closed = std::sync::atomic::AtomicBool::new(false);
-    let queued_count = std::sync::atomic::AtomicUsize::new(0);
     let mut ready: std::collections::VecDeque<usize> =
         (0..n).filter(|&i| dep_left[i] == 0).collect();
 
-    let prof_on = crate::worldgen::m3_on();
-    let w_lock_ns = std::sync::atomic::AtomicU64::new(0);
     let w_work_ns = std::sync::atomic::AtomicU64::new(0);
-    let mut c_wait_ns: u128 = 0;
     let mut c_commit_ns: u128 = 0;
     let mut c_batches: usize = 0;
     let mut c_chunks: usize = 0;
@@ -12867,11 +12907,8 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             let queue = &queue;
             let queue_cv = &queue_cv;
             let queue_closed = &queue_closed;
-            let queued_count = &queued_count;
-            let commit_pending = &commit_pending;
-            let shared = &shared;
+            let view = &view;
             let order = &order;
-            let w_lock_ns = &w_lock_ns;
             let w_work_ns = &w_work_ns;
             s.spawn(move || {
                 let _m3w = crate::worldgen::M3WorkerScope::enter();
@@ -12904,7 +12941,6 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(i) = q.pop_front() {
-                                queued_count.store(q.len(), std::sync::atomic::Ordering::Release);
                                 break Some(i);
                             }
                             if queue_closed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -12914,28 +12950,15 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                         }
                     };
                     let Some(i) = i else { break };
-                    let tw0 = if prof_on {
+                    let tw1 = if prof_on {
                         Some(std::time::Instant::now())
                     } else {
                         None
                     };
-                    while commit_pending.load(std::sync::atomic::Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
-                    let guard = shared.read().unwrap_or_else(|e| e.into_inner());
-                    let tw1 = tw0.map(|t| {
-                        let now = std::time::Instant::now();
-                        w_lock_ns.fetch_add(
-                            now.duration_since(t).as_nanos() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        now
-                    });
-                    let owner: &Gen = &guard;
                     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // Results are indexed by the chunk's place in `pending`, so a
                         // worker finishing early cannot change the commit order.
-                        populate_worker(&mut scratch, owner, pending[i], order, i)
+                        populate_worker(&mut scratch, view, pending[i], order, i)
                     }));
                     if let Some(t) = tw1 {
                         w_work_ns.fetch_add(
@@ -12943,16 +12966,12 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                             std::sync::atomic::Ordering::Relaxed,
                         );
                     }
-                    // Send before dropping `guard` so any owner waiting in `shared.write()`
-                    // immediately sees this completion in its post-lock `try_recv()` drain.
                     match out {
                         Ok(r) => {
                             let _ = rtx.send((i, Some(r)));
-                            drop(guard);
                         }
                         Err(payload) => {
                             let _ = rtx.send((i, None));
-                            drop(guard);
                             std::panic::resume_unwind(payload);
                         }
                     }
@@ -12964,14 +12983,11 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             });
         }
         // The owner event loop: every dispatched chunk already has all conflicting
-        // predecessors committed (`dep_left == 0`), so any arrived chunk is immediately
-        // pairwise non-conflicting and committable without head-of-line blocking on a
-        // slow straggler elsewhere in the grid. We defer `shared.write()` while the
-        // ready queue still keeps workers busy, then commit all arrived completions
-        // together in one lock acquisition.
+        // predecessors committed (`dep_left == 0`), and `PopReadView` is lock-free /
+        // sharded per chunk, so the owner commits each arrived chunk immediately
+        // without ever pausing running workers and unblocks dependents right away.
         let mut committed = 0usize;
-        let mut dispatched = 0usize;
-        let mut pending_commit: Vec<(usize, Option<PopulateWorkerResult>)> = Vec::with_capacity(32);
+        let mut arrived: Vec<(usize, Option<PopulateWorkerResult>)> = Vec::with_capacity(32);
         loop {
             if committed >= n {
                 break;
@@ -12982,8 +12998,6 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 while let Some(i) = ready.pop_front() {
                     q.push_back(i);
                 }
-                queued_count.store(q.len(), std::sync::atomic::Ordering::Release);
-                dispatched += pushed;
                 drop(q);
                 if pushed == 1 {
                     queue_cv.notify_one();
@@ -12992,74 +13006,35 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 }
             }
             let Ok((i, res)) = rrx.recv() else { break };
-            pending_commit.push((i, res));
-            dispatched = dispatched.saturating_sub(1);
+            arrived.push((i, res));
             while let Ok((j, rj)) = rrx.try_recv() {
-                pending_commit.push((j, rj));
-                dispatched = dispatched.saturating_sub(1);
+                arrived.push((j, rj));
             }
-            let should_commit = !pending_commit.is_empty()
-                && (committed + pending_commit.len() >= n
-                    || dispatched == 0
-                    || (queued_count.load(std::sync::atomic::Ordering::Acquire) == 0
-                        && dispatched <= (workers / 2).max(1))
-                    || pending_commit.len() >= 32);
-            if should_commit {
-                let any_res = pending_commit.iter().any(|(_, r)| r.is_some());
-                if any_res {
-                    let tc0 = if prof_on {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
-                    commit_pending.store(true, std::sync::atomic::Ordering::Release);
-                    {
-                        let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
-                        let tc1 = tc0.map(|t| {
-                            let now = std::time::Instant::now();
-                            c_wait_ns += now.duration_since(t).as_nanos();
-                            now
-                        });
-                        // Workers send before dropping `shared.read()`, so drain every
-                        // result that finished while we waited for the write lock.
-                        while let Ok((j, rj)) = rrx.try_recv() {
-                            pending_commit.push((j, rj));
-                            dispatched = dispatched.saturating_sub(1);
-                        }
-                        pending_commit.sort_unstable_by_key(|&(ci, _)| (levels[ci], ci));
-                        c_batches += 1;
-                        for &(ci, _) in &pending_commit {
-                            for &d in &dependents[ci] {
-                                dep_left[d] -= 1;
-                                if dep_left[d] == 0 {
-                                    ready.push_back(d);
-                                }
-                            }
-                        }
-                        for (ci, res) in pending_commit.drain(..) {
-                            committed += 1;
-                            if let Some(res) = res {
-                                let (sx, sz) = pending[ci];
-                                ticks[ci] = Some(commit_populate(&mut guard, sx, sz, res));
-                                c_chunks += 1;
-                            }
-                        }
-                        if let Some(t) = tc1 {
-                            c_commit_ns += t.elapsed().as_nanos();
-                        }
-                    }
-                    commit_pending.store(false, std::sync::atomic::Ordering::Release);
-                } else {
-                    for (ci, _) in pending_commit.drain(..) {
-                        committed += 1;
-                        for &d in &dependents[ci] {
-                            dep_left[d] -= 1;
-                            if dep_left[d] == 0 {
-                                ready.push_back(d);
-                            }
-                        }
+            if arrived.len() > 1 {
+                arrived.sort_unstable_by_key(|&(ci, _)| (levels[ci], ci));
+            }
+            let tc0 = if prof_on {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            c_batches += 1;
+            for (ci, res) in arrived.drain(..) {
+                committed += 1;
+                if let Some(res) = res {
+                    let (sx, sz) = pending[ci];
+                    ticks[ci] = Some(commit_populate(g, &view, sx, sz, res));
+                    c_chunks += 1;
+                }
+                for &d in &dependents[ci] {
+                    dep_left[d] -= 1;
+                    if dep_left[d] == 0 {
+                        ready.push_back(d);
                     }
                 }
+            }
+            if let Some(t) = tc0 {
+                c_commit_ns += t.elapsed().as_nanos();
             }
         }
         queue_closed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -13067,10 +13042,9 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     });
     if prof_on {
         eprintln!(
-            "[pop-par-prof] workers={workers} batches={c_batches}/{c_chunks} c_wait={:.1}ms c_commit={:.1}ms w_lock_cpu={:.1}ms w_work_cpu={:.1}ms",
-            c_wait_ns as f64 / 1e6,
+            "[pop-par-prof] workers={workers} batches={c_batches}/{c_chunks} c_view={:.1}ms c_commit={:.1}ms w_work_cpu={:.1}ms",
+            view_ns as f64 / 1e6,
             c_commit_ns as f64 / 1e6,
-            w_lock_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
             w_work_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
         );
     }

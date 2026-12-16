@@ -1251,6 +1251,82 @@ fn window_admitted_chunks(
     out
 }
 
+/// Union of `window_admitted_chunks` over a bounding box `[x0..=x1] x [z0..=z1]`,
+/// scanning each placement grid cell and ring candidate once instead of once per
+/// chunk in the batch.
+fn window_admitted_chunks_box(
+    d: &Defs,
+    g: &mut Gen,
+    sets: &[usize],
+    x0: i32,
+    x1: i32,
+    z0: i32,
+    z1: i32,
+) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    let seed = g.wseed();
+    let bx0 = x0 - 8;
+    let bx1 = x1 + 8;
+    let bz0 = z0 - 8;
+    let bz1 = z1 + 8;
+    let reach = 8i32.saturating_add(RING_RELOCATE_CHUNKS);
+    for &set in sets {
+        let salt = d.sets[set].placement.base().salt;
+        match &d.sets[set].placement {
+            PlacementDef::Spread {
+                spacing,
+                separation,
+                triangular,
+                ..
+            } => {
+                if *spacing <= 0 {
+                    continue;
+                }
+                let Some(spread) =
+                    mineshaft::spread_placement(*spacing, *separation, salt, *triangular)
+                else {
+                    continue;
+                };
+                let gx0 = bx0.div_euclid(*spacing);
+                let gx1 = bx1.div_euclid(*spacing);
+                let gz0 = bz0.div_euclid(*spacing);
+                let gz1 = bz1.div_euclid(*spacing);
+                for gx in gx0..=gx1 {
+                    for gz in gz0..=gz1 {
+                        let (x, z) = potential_chunk_from_cell(gx, gz, *spacing, spread, seed);
+                        if x < bx0 || x > bx1 || z < bz0 || z > bz1 {
+                            continue;
+                        }
+                        if set_admits(d, g, set, seed, x, z, 0) {
+                            out.push((x, z));
+                        }
+                    }
+                }
+            }
+            PlacementDef::Rings { .. } => {
+                let candidates = ring_candidates_cached(d, g, set);
+                for (i, &((cx, cz), _)) in candidates.iter().enumerate() {
+                    if cx < x0 - reach || cx > x1 + reach || cz < z0 - reach || cz > z1 + reach {
+                        continue;
+                    }
+                    let (rx, rz) = ring_chunk_i(d, g, set, i as i32);
+                    if rx >= bx0
+                        && rx <= bx1
+                        && rz >= bz0
+                        && rz <= bz1
+                        && set_admits(d, g, set, seed, rx, rz, 0)
+                    {
+                        out.push((rx, rz));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 // ---------------------------------------------------------------- starts
 
 pub(crate) enum StartPieces {
@@ -2175,6 +2251,99 @@ fn starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<Start>> {
 /// Pre-warm `starts_cached` across all `jobs` workers for every admitted chunk in the
 /// ±8 reference window of `pending` so `populate_parallel` workers never stall on a
 /// cold structure start inside the dependency-DAG critical path.
+pub(crate) fn prewarm_adapting_starts(
+    data: &std::sync::Arc<crate::worldgen::GenData>,
+    resolver: Option<crate::worldgen::BeardResolver>,
+    keys: &[(i32, i32)],
+    jobs: usize,
+    starts_round: Option<u64>,
+) {
+    if keys.is_empty() || jobs <= 1 {
+        return;
+    }
+    let Some(d) = defs() else {
+        return;
+    };
+    let mut x0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut z0 = i32::MAX;
+    let mut z1 = i32::MIN;
+    for &(cx, cz) in keys {
+        x0 = x0.min(cx);
+        x1 = x1.max(cx);
+        z0 = z0.min(cz);
+        z1 = z1.max(cz);
+    }
+    let mut probe = Gen::fresh_scratch(data.clone());
+    probe.starts_round = starts_round;
+    if let Some(resolver) = resolver {
+        probe.set_beard_resolver(resolver);
+    }
+    let active_adapting = preset_masks(d, &probe)
+        .map(|p| p.adapting_valid_sets.as_slice())
+        .unwrap_or(&d.adapting_sets);
+    let mut coords = window_admitted_chunks_box(d, &mut probe, active_adapting, x0, x1, z0, z1);
+    if coords.is_empty() {
+        return;
+    }
+    let seed = probe.wseed();
+    let preset = preset_tag(probe.preset);
+    let round = starts_round.and_then(round_cache);
+    let data_ptr = std::sync::Arc::as_ptr(data) as usize;
+    coords.retain(|&(cx, cz)| {
+        if let Some(ref cache) = round {
+            cache.adapting_starts.peek(&(seed, preset, cx, cz)).is_none()
+        } else {
+            fallback_adapting_starts()
+                .peek(&(data_ptr, seed, preset, cx, cz))
+                .is_none()
+        }
+    });
+    if coords.is_empty() {
+        return;
+    }
+    let workers = jobs.min(coords.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let coords_ref: &[(i32, i32)] = &coords;
+    crate::worldgen::bg_scope!(|s| {
+        for _ in 0..workers {
+            let data = data.clone();
+            let next_idx = &next_idx;
+            s.spawn(move || {
+                let _m3w = crate::worldgen::M3WorkerScope::enter();
+                let gen_seq = crate::current_gen_seq();
+                thread_local! {
+                    static ADAPTING_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let mut scratch = ADAPTING_WORKER_GEN.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    match slot.take() {
+                        Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
+                        _ => Gen::fresh_scratch(data.clone()),
+                    }
+                });
+                scratch.starts_round = starts_round;
+                if let Some(resolver) = resolver {
+                    scratch.set_beard_resolver(resolver);
+                }
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= coords_ref.len() {
+                        break;
+                    }
+                    let (cx, cz) = coords_ref[idx];
+                    let _ = adapting_starts_cached(&mut scratch, cx, cz);
+                }
+                ADAPTING_WORKER_GEN.with(|cell| {
+                    *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
+                });
+                crate::worldgen::m3_flush();
+            });
+        }
+    });
+}
+
 pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
     if pending.is_empty() || jobs <= 1 {
         return;
@@ -2185,12 +2354,17 @@ pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
     let active_sets = preset_masks(d, g)
         .map(|p| p.all_valid_sets.as_slice())
         .unwrap_or(&d.all_sets);
-    let mut coords: Vec<(i32, i32)> = Vec::new();
+    let mut x0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut z0 = i32::MAX;
+    let mut z1 = i32::MIN;
     for &(sx, sz) in pending {
-        coords.extend(window_admitted_chunks(d, g, active_sets, sx, sz));
+        x0 = x0.min(sx);
+        x1 = x1.max(sx);
+        z0 = z0.min(sz);
+        z1 = z1.max(sz);
     }
-    coords.sort_unstable();
-    coords.dedup();
+    let mut coords = window_admitted_chunks_box(d, g, active_sets, x0, x1, z0, z1);
     if coords.is_empty() {
         return;
     }

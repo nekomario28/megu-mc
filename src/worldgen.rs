@@ -3845,7 +3845,7 @@ pub struct Gen {
     /// `MEGU_M3_PROFILE`/`FEAT_PROFILE` is on.
     terr_pending: std::collections::BTreeSet<(i32, i32, i32)>,
     // feature layer: chunk -> {(y-min)<<8|z<<4|x -> state}
-    feat_c: CoordMap<(i32, i32), CoordMap<u32, u32>>,
+    feat_c: CoordMap<(i32, i32), std::sync::Arc<CoordMap<u32, u32>>>,
     /// Runtime-bound generation effects. The handle is shared with the save/tick
     /// boundary so a shutdown capture can drain completed payloads without waiting
     /// behind an in-progress feature pass on the generator lock.
@@ -16771,7 +16771,7 @@ impl Gen {
 
     #[inline]
     pub(crate) fn feat_c_bucket(&self, cx: i32, cz: i32) -> Option<&CoordMap<u32, u32>> {
-        self.feat_c.get(&(cx, cz))
+        self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
     }
 
     /// Every FEATURES-layer write this generator still holds for one chunk, decoded back to
@@ -16801,13 +16801,6 @@ impl Gen {
                     ((x, y, z), st)
                 })
             })
-    }
-
-    /// Read-only view of a resident column. A3-a wave workers use this to answer terrain
-    /// reads from the owner's already-built columns without rebuilding them on the owner or
-    /// taking a lock; the `Arc` is immutable.
-    pub(crate) fn col_c_get(&self, cx: i32, cz: i32) -> Option<std::sync::Arc<ChunkCols>> {
-        self.col_c.get(&(cx, cz)).cloned()
     }
 
     pub(crate) fn col_c_drain(&mut self) -> Vec<((i32, i32), std::sync::Arc<ChunkCols>)> {
@@ -17410,7 +17403,7 @@ impl Gen {
         if !self.feat_c.contains_key(&key) {
             self.feat_ord.push_back(key);
         }
-        self.feat_c.entry(key).or_default().insert(k, st);
+        std::sync::Arc::make_mut(self.feat_c.entry(key).or_default()).insert(k, st);
     }
 
     pub(crate) fn feat_write_carve_batch(&mut self, tx: i32, tz: i32, writes: &[(i32, i32, i32, u32)]) {
@@ -17429,7 +17422,7 @@ impl Gen {
             if !self.feat_c.contains_key(&key) {
                 self.feat_ord.push_back(key);
             }
-            let bucket = self.feat_c.entry(key).or_default();
+            let bucket = std::sync::Arc::make_mut(self.feat_c.entry(key).or_default());
             bucket.reserve(writes.len());
             for (idx, &(x, y, z, st)) in writes.iter().enumerate() {
                 if y < min_y || y >= top {
@@ -17469,7 +17462,7 @@ impl Gen {
             if !self.feat_c.contains_key(&key) {
                 self.feat_ord.push_back(key);
             }
-            let bucket = self.feat_c.entry(key).or_default();
+            let bucket = std::sync::Arc::make_mut(self.feat_c.entry(key).or_default());
             let k =
                 ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
             bucket.insert(k, st);
@@ -17618,7 +17611,379 @@ impl Gen {
     /// feature overrides for a whole chunk (populate flushes here)
     #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn feat_map(&self, cx: i32, cz: i32) -> Option<&CoordMap<u32, u32>> {
-        self.feat_c.get(&(cx, cz))
+        self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
+    }
+
+    /// Build a lock-free / sharded read view of this generator for `populate_parallel`
+    /// workers so the owner thread retains exclusive `&mut Gen` access for commits
+    /// without global `RwLock` stop-the-world stalls or `Arc::make_mut` bucket cloning.
+    pub(crate) fn pop_read_view(&self) -> PopReadView {
+        let feat_c = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
+        for (&(cx, cz), bucket) in &self.feat_c {
+            let shard = pop_view_shard(cx, cz);
+            if let Ok(mut m) = feat_c[shard].write() {
+                m.insert(
+                    (cx, cz),
+                    std::sync::Arc::new(std::sync::RwLock::new((**bucket).clone())),
+                );
+            }
+        }
+        let feat_hm = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
+        for (&(wx, wz), &(non_air, solid)) in &self.feat_hm {
+            let (cx, cz) = (wx >> 4, wz >> 4);
+            let shard = pop_view_shard(cx, cz);
+            if let Ok(mut m) = feat_hm[shard].write() {
+                let cell = m.entry((cx, cz)).or_insert_with(|| {
+                    std::sync::Arc::new(std::sync::RwLock::new(Box::new([i32::MIN; 512])))
+                });
+                if let Ok(mut arr) = cell.write() {
+                    let off = ((wz & 15) as usize) * 16 + ((wx & 15) as usize);
+                    arr[off] = arr[off].max(non_air);
+                    arr[256 + off] = arr[256 + off].max(solid);
+                }
+            }
+        }
+        let mut carve_wg: CoordMap<(i32, i32), std::sync::Arc<[i32; 512]>> =
+            CoordMap::with_capacity_and_hasher(self.carve_c.len(), Default::default());
+        for (&k, rec) in &self.carve_c {
+            if let Some(wg) = &rec.wg {
+                carve_wg.insert(k, std::sync::Arc::new(**wg));
+            }
+        }
+        let has_spawners = !self.pending_mineshaft_spawners.is_empty();
+        PopReadView {
+            preset: self.preset,
+            wseed: self.world_seed,
+            min_y: self.min_y,
+            world_min_y: self.world_min_y,
+            world_height: self.world_height,
+            restored_tick_sources: self.restored_tick_sources.clone(),
+            pop_done_base: self.pop_done.clone(),
+            terr_c: self.terr_c.clone(),
+            carve_wg,
+            col_c_base: self.col_c.clone(),
+            col_c_delta: std::sync::RwLock::new(CoordMap::default()),
+            col_c_has_delta: std::sync::atomic::AtomicBool::new(false),
+            biomes_base: self.chunk_biomes.clone(),
+            biomes_delta: std::sync::RwLock::new(CoordMap::default()),
+            biomes_has_delta: std::sync::atomic::AtomicBool::new(false),
+            feat_c,
+            feat_hm,
+            mineshaft_spawners: std::sync::RwLock::new(self.pending_mineshaft_spawners.clone()),
+            has_mineshaft_spawners: std::sync::atomic::AtomicBool::new(has_spawners),
+            generation_effects: std::sync::Arc::clone(&self.generation_effects),
+        }
+    }
+}
+
+const POP_VIEW_SHARDS: usize = 64;
+
+#[inline]
+fn pop_view_shard(cx: i32, cz: i32) -> usize {
+    let h = (cx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (cz as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 32)) as usize) & (POP_VIEW_SHARDS - 1)
+}
+
+pub(crate) type PopFeatBucketLock = std::sync::Arc<std::sync::RwLock<CoordMap<u32, u32>>>;
+pub(crate) type PopFeatHmLock = std::sync::Arc<std::sync::RwLock<Box<[i32; 512]>>>;
+
+/// Concurrent read-only view of the owner `Gen` during `populate_parallel`.
+/// Immutable caches (`terr_c`, `carve_wg`, `col_c_base`, `biomes_base`, `pop_done_base`)
+/// are read without any locks; per-chunk commit deltas (`feat_c`, `feat_hm`) live in
+/// per-chunk `RwLock` buckets that workers pin once for their 3x3 window (zero per-cell
+/// locking) and owners update in-place without cloning full chunk maps.
+pub(crate) struct PopReadView {
+    pub(crate) preset: NoisePreset,
+    pub(crate) wseed: u64,
+    min_y: i32,
+    world_min_y: i32,
+    world_height: i32,
+    restored_tick_sources: HashSet<(i32, i32)>,
+    pop_done_base: HashSet<(i32, i32)>,
+    terr_c: CoordMap<(i32, i32, i32), std::sync::Arc<[u32; 4096]>>,
+    carve_wg: CoordMap<(i32, i32), std::sync::Arc<[i32; 512]>>,
+    col_c_base: CoordMap<(i32, i32), std::sync::Arc<ChunkCols>>,
+    col_c_delta: std::sync::RwLock<CoordMap<(i32, i32), std::sync::Arc<ChunkCols>>>,
+    col_c_has_delta: std::sync::atomic::AtomicBool,
+    biomes_base: CoordMap<(i32, i32), std::sync::Arc<Vec<String>>>,
+    biomes_delta: std::sync::RwLock<CoordMap<(i32, i32), std::sync::Arc<Vec<String>>>>,
+    biomes_has_delta: std::sync::atomic::AtomicBool,
+    feat_c: [std::sync::RwLock<CoordMap<(i32, i32), PopFeatBucketLock>>; POP_VIEW_SHARDS],
+    feat_hm: [std::sync::RwLock<CoordMap<(i32, i32), PopFeatHmLock>>; POP_VIEW_SHARDS],
+    mineshaft_spawners: std::sync::RwLock<HashSet<(i32, i32, usize)>>,
+    has_mineshaft_spawners: std::sync::atomic::AtomicBool,
+    generation_effects: GenerationEffectsHandle,
+}
+
+impl PopReadView {
+    #[inline]
+    pub(crate) fn restores_ticks_for(&self, chunk: (i32, i32)) -> bool {
+        self.restored_tick_sources.contains(&chunk)
+    }
+
+    #[inline]
+    pub(crate) fn pop_done_contains(&self, chunk: &(i32, i32)) -> bool {
+        self.pop_done_base.contains(chunk)
+    }
+
+    #[inline]
+    pub(crate) fn prefetched_section(
+        &self,
+        cx: i32,
+        sy: i32,
+        cz: i32,
+    ) -> Option<std::sync::Arc<[u32; 4096]>> {
+        self.terr_c.get(&(cx, sy, cz)).cloned()
+    }
+
+    #[inline]
+    pub(crate) fn prefetched_cell(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let rows = self.terr_c.get(&(x >> 4, y & !15, z >> 4))?;
+        Some(rows[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize])
+    }
+
+    #[inline]
+    pub(crate) fn wg_after_carve_height(&self, ocean_floor: bool, x: i32, z: i32) -> Option<i32> {
+        let tops = self.carve_wg.get(&(x >> 4, z >> 4))?;
+        let base = if ocean_floor { 256 } else { 0 };
+        Some(tops[base + (z & 15) as usize * 16 + (x & 15) as usize])
+    }
+
+    #[inline]
+    pub(crate) fn col_c_get(&self, cx: i32, cz: i32) -> Option<std::sync::Arc<ChunkCols>> {
+        if let Some(c) = self.col_c_base.get(&(cx, cz)) {
+            return Some(std::sync::Arc::clone(c));
+        }
+        if self
+            .col_c_has_delta
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return self
+                .col_c_delta
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(cx, cz))
+                .cloned();
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn chunk_biome_set_readonly(
+        &self,
+        cx: i32,
+        cz: i32,
+    ) -> Option<std::sync::Arc<Vec<String>>> {
+        if let Some(b) = self.biomes_base.get(&(cx, cz)) {
+            return Some(std::sync::Arc::clone(b));
+        }
+        if self
+            .biomes_has_delta
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return self
+                .biomes_delta
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(cx, cz))
+                .cloned();
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn feat_c_lock(&self, cx: i32, cz: i32) -> Option<PopFeatBucketLock> {
+        let shard = pop_view_shard(cx, cz);
+        self.feat_c[shard]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(cx, cz))
+            .cloned()
+    }
+
+    #[inline]
+    pub(crate) fn feat_hm_lock(&self, cx: i32, cz: i32) -> Option<PopFeatHmLock> {
+        let shard = pop_view_shard(cx, cz);
+        self.feat_hm[shard]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(cx, cz))
+            .cloned()
+    }
+
+    #[inline]
+    pub(crate) fn feature_override(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let (cx, cz) = (x >> 4, z >> 4);
+        let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
+        let bucket = self.feat_c_lock(cx, cz)?;
+        let out = bucket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&k)
+            .copied();
+        out
+    }
+
+    #[inline]
+    pub(crate) fn feature_height(&self, x: i32, z: i32, solid: usize) -> i32 {
+        let Some(hm) = self.feat_hm_lock(x >> 4, z >> 4) else {
+            return i32::MIN;
+        };
+        let off = solid * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize);
+        let out = hm.read().unwrap_or_else(|e| e.into_inner())[off];
+        out
+    }
+
+    #[inline]
+    pub(crate) fn has_mineshaft_spawner(&self, key: (i32, i32, usize)) -> bool {
+        if self
+            .has_mineshaft_spawners
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .mineshaft_spawners
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&key)
+        {
+            return true;
+        }
+        self.generation_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mineshaft_spawners
+            .contains(&key)
+    }
+
+    /// Apply only the newly-committed writes from `wr` directly into the per-chunk
+    /// `RwLock<CoordMap>` buckets (zero full-bucket cloning).
+    pub(crate) fn apply_feat_wr(&self, wr: &crate::generation_context::FlatChunkWriteMap) {
+        let min_y = self.world_min_y;
+        let top = min_y + self.world_height;
+        let gen_min_y = self.min_y;
+        let mut iter = wr.iter().peekable();
+        while let Some((&(x, y, z), &st)) = iter.next() {
+            if y < min_y || y >= top {
+                continue;
+            }
+            let key = (x >> 4, z >> 4);
+            let shard = pop_view_shard(key.0, key.1);
+            let bucket_lock = {
+                let existing = self.feat_c[shard]
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned();
+                match existing {
+                    Some(b) => b,
+                    None => {
+                        let mut m = self.feat_c[shard]
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
+                            std::sync::Arc::new(std::sync::RwLock::new(CoordMap::default()))
+                        }))
+                    }
+                }
+            };
+            let mut bucket = bucket_lock.write().unwrap_or_else(|e| e.into_inner());
+            let k = ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
+            bucket.insert(k, st);
+            while let Some(&(&(nx, ny, nz), &nst)) = iter.peek() {
+                if (nx >> 4, nz >> 4) != key {
+                    break;
+                }
+                iter.next();
+                if ny >= min_y && ny < top {
+                    let nk = ((ny - gen_min_y) as u32) << 8
+                        | (((nz & 15) as u32) << 4)
+                        | (nx & 15) as u32;
+                    bucket.insert(nk, nst);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn merge_feat_hm(&self, entries: &CoordMap<(i32, i32), (i32, i32)>) {
+        if entries.is_empty() {
+            return;
+        }
+        // Group updates by chunk so each chunk's `RwLock` is locked once per commit.
+        let mut by_chunk: Vec<((i32, i32), Vec<(usize, i32, i32)>)> = Vec::with_capacity(9);
+        for (&(wx, wz), &(non_air, solid)) in entries {
+            let ck = (wx >> 4, wz >> 4);
+            let off = ((wz & 15) as usize) * 16 + ((wx & 15) as usize);
+            if let Some((_, list)) = by_chunk.iter_mut().find(|(k, _)| *k == ck) {
+                list.push((off, non_air, solid));
+            } else {
+                by_chunk.push((ck, vec![(off, non_air, solid)]));
+            }
+        }
+        for (ck, list) in by_chunk {
+            let shard = pop_view_shard(ck.0, ck.1);
+            let hm_lock = {
+                let existing = self.feat_hm[shard]
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&ck)
+                    .cloned();
+                match existing {
+                    Some(h) => h,
+                    None => {
+                        let mut m = self.feat_hm[shard]
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        std::sync::Arc::clone(m.entry(ck).or_insert_with(|| {
+                            std::sync::Arc::new(std::sync::RwLock::new(Box::new([i32::MIN; 512])))
+                        }))
+                    }
+                }
+            };
+            let mut arr = hm_lock.write().unwrap_or_else(|e| e.into_inner());
+            for (off, non_air, solid) in list {
+                arr[off] = arr[off].max(non_air);
+                arr[256 + off] = arr[256 + off].max(solid);
+            }
+        }
+    }
+
+    pub(crate) fn install_cols(&self, cols: &[((i32, i32), std::sync::Arc<ChunkCols>)]) {
+        if cols.is_empty() {
+            return;
+        }
+        let mut m = self.col_c_delta.write().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in cols {
+            m.entry(*k).or_insert_with(|| std::sync::Arc::clone(v));
+        }
+        self.col_c_has_delta
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn merge_chunk_biomes(&self, biomes: &[((i32, i32), std::sync::Arc<Vec<String>>)]) {
+        if biomes.is_empty() {
+            return;
+        }
+        let mut m = self
+            .biomes_delta
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (k, v) in biomes {
+            m.entry(*k).or_insert_with(|| std::sync::Arc::clone(v));
+        }
+        self.biomes_has_delta
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn extend_mineshaft_spawners(&self, keys: &HashSet<(i32, i32, usize)>) {
+        if keys.is_empty() {
+            return;
+        }
+        self.mineshaft_spawners
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(keys.iter().copied());
+        self.has_mineshaft_spawners
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -18970,7 +19335,7 @@ impl Gen {
             && self.pop_done.contains(&key)
             && self.feat_ord.len() <= FEATURE_BUCKET_BOUND
         {
-            return apply_feat_bucket(rows, self.feat_c.get(&key), first);
+            return apply_feat_bucket(rows, self.feat_c.get(&key).map(|b| b.as_ref()), first);
         }
         // The first `feat_state` call settles this chunk's population - its own pass
         // plus the 3x3 writers `populate_request_box` covers, or the whole
@@ -18991,7 +19356,7 @@ impl Gen {
                 break;
             }
         }
-        apply_feat_bucket(rows, self.feat_c.get(&key), first)
+        apply_feat_bucket(rows, self.feat_c.get(&key).map(|b| b.as_ref()), first)
     }
 
     /// [`terrain_section`] for one generator, without taking the registry's lock. The two
@@ -19138,7 +19503,7 @@ enum ColumnSectionKind {
     Deferred {
         gen_min_y: i32,
         base: Vec<(i32, std::sync::Arc<[u32; 4096]>)>,
-        bucket: Option<CoordMap<u32, u32>>,
+        bucket: Option<std::sync::Arc<CoordMap<u32, u32>>>,
     },
 }
 
@@ -19169,7 +19534,7 @@ impl ColumnSectionBatch {
                 base,
                 bucket,
             } => {
-                let bucket_ref = bucket.as_ref();
+                let bucket_ref = bucket.as_deref();
                 let mut out = Vec::with_capacity(base.len());
                 for (sy, arc) in base {
                     let first = ((sy - gen_min_y) as u32) << 8;

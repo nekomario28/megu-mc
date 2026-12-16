@@ -31676,6 +31676,7 @@ fn prefetch_terrain_group_dim(
     // comparison of the same thing.
     let jobs = workers.max(1);
     let resolver = worldgen::with_gen_dim(dim, |g| g.beard_resolver()).flatten();
+    feature::prewarm_adapting_starts(&data, resolver, news, jobs, round);
     let chunks = worldgen::prefetch_terrain_with_cols(&data, resolver, news, lo, hi, jobs, round);
     let _ = worldgen::with_gen_dim(dim, |g| g.install_prefetched(chunks));
 }

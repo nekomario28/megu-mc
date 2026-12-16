@@ -570,7 +570,12 @@ pub(crate) struct FC<'a> {
     /// across chunks (`feat_c`, `carve_c`, the feature heightmap and the built columns). The
     /// serial path has no owner. Every fallback here is read-only: a worker never mutates the
     /// owner, it only commits its own results when the wave ends.
-    owner: Option<&'a Gen>,
+    owner: Option<&'a crate::worldgen::PopReadView>,
+    /// Pinned 3x3-chunk read-only references into `owner.feat_c` and `owner.feat_hm`,
+    /// held for the duration of `populate_worker` (zero per-cell locking or outer
+    /// HashMap lookup; disjoint from concurrent commits by the DAG spacing invariant).
+    feat_snap: [Option<&'a CoordMap<u32, u32>>; 9],
+    feat_hm_snap: [Option<&'a [i32; 512]>; 9],
     /// Population indices before wave scheduling reorders independent chunks.
     worker_order: Option<PopulationOrder<'a>>,
     /// The feature-write layer: a dense 3x3-chunk window (see
@@ -639,6 +644,8 @@ impl<'a> FC<'a> {
         let mut ctx = FC {
             g,
             owner: None,
+            feat_snap: [None; 9],
+            feat_hm_snap: [None; 9],
             worker_order: None,
             wr: FlatChunkWriteMap::new(),
             shape_marks: Vec::new(),
@@ -670,16 +677,21 @@ impl<'a> FC<'a> {
         ctx
     }
 
-    /// A wave worker's context: its own scratch generator for writes, the owner for the
-    /// read-only cross-chunk state the placement loop needs.
+    /// A wave worker's context: its own scratch generator for writes, the owner's
+    /// concurrent `PopReadView` for read-only cross-chunk state, and pinned 3x3
+    /// references to `feat_c` and `feat_hm` for lock-free in-window reads.
     pub(crate) fn new_worker(
         g: &'a mut Gen,
-        owner: &'a Gen,
+        owner: &'a crate::worldgen::PopReadView,
+        feat_snap: [Option<&'a CoordMap<u32, u32>>; 9],
+        feat_hm_snap: [Option<&'a [i32; 512]>; 9],
         order: &'a HashMap<(i32, i32), usize>,
         index: usize,
     ) -> Self {
         let mut ctx = FC::new(g);
         ctx.owner = Some(owner);
+        ctx.feat_snap = feat_snap;
+        ctx.feat_hm_snap = feat_hm_snap;
         ctx.worker_order = Some((order, index));
         ctx
     }
@@ -703,9 +715,23 @@ impl<'a> FC<'a> {
     /// own `feat_c` is empty (it never calls `feat_write`), so in practice this is the owner's
     /// carve + earlier-chunk feature writes.
     fn feature_override(&self, x: i32, y: i32, z: i32) -> Option<u32> {
-        self.g
-            .feature_override(x, y, z)
-            .or_else(|| self.owner.and_then(|o| o.feature_override(x, y, z)))
+        if let Some(st) = self.g.feature_override(x, y, z) {
+            return Some(st);
+        }
+        let o = self.owner?;
+        if let Some((ax, az)) = self.pref_anchor {
+            let dx = (x >> 4) - ax + 1;
+            let dz = (z >> 4) - az + 1;
+            if (dx as usize) < 3 && (dz as usize) < 3 {
+                let slot = (dx as usize) * 3 + (dz as usize);
+                let bucket = self.feat_snap[slot]?;
+                let k = ((y - self.g.min_y) as u32) << 8
+                    | (((z & 15) as u32) << 4)
+                    | (x & 15) as u32;
+                return bucket.get(&k).copied();
+            }
+        }
+        o.feature_override(x, y, z)
     }
 
     pub(crate) fn has_mineshaft_spawner(&self, key: (i32, i32, usize)) -> bool {
@@ -726,10 +752,25 @@ impl<'a> FC<'a> {
     /// earlier writes. Wave windows are disjoint, so a column is at most in one of them.
     fn feature_height(&self, x: i32, z: i32, solid: usize) -> i32 {
         let own = self.g.feature_height(x, z, solid);
-        match self.owner {
-            Some(o) => own.max(o.feature_height(x, z, solid)),
-            None => own,
+        let Some(o) = self.owner else {
+            return own;
+        };
+        if let Some((ax, az)) = self.pref_anchor {
+            let dx = (x >> 4) - ax + 1;
+            let dz = (z >> 4) - az + 1;
+            if (dx as usize) < 3 && (dz as usize) < 3 {
+                let slot = (dx as usize) * 3 + (dz as usize);
+                let owner_h = match self.feat_hm_snap[slot] {
+                    Some(arr) => {
+                        let off = solid * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize);
+                        arr[off]
+                    }
+                    None => i32::MIN,
+                };
+                return own.max(owner_h);
+            }
         }
+        own.max(o.feature_height(x, z, solid))
     }
 
     fn prefetched_cell(&self, x: i32, y: i32, z: i32) -> Option<u32> {
@@ -1276,14 +1317,19 @@ impl<'a> FC<'a> {
             return self.block_light(x, y, z);
         }
         let active = self.g.pop_active;
-        let world = self.owner.unwrap_or(self.g);
         let completed = |chunk| {
             if let Some((order, index)) = self.worker_order {
                 if let Some(&previous) = order.get(&chunk) {
                     return previous < index;
                 }
             }
-            Some(chunk) != active && world.pop_done.contains(&chunk)
+            if Some(chunk) == active {
+                return false;
+            }
+            match self.owner {
+                Some(o) => o.pop_done_contains(&chunk),
+                None => self.g.pop_done.contains(&chunk),
+            }
         };
         let (cx, cz) = (x >> 4, z >> 4);
         for tx in cx - 2..=cx + 2 {
