@@ -13541,14 +13541,15 @@ pub(crate) fn prefetch_terrain_with_cols(
     }
     let started = std::time::Instant::now();
     let jobs = jobs.max(1).min(keys.len());
-    let per = keys.len().div_ceil(jobs).max(1);
     let data_key = std::sync::Arc::as_ptr(data) as usize;
     let res_key = resolver.map(|r| r as usize).unwrap_or(0);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut worker_outs: Vec<Vec<(usize, PrefetchedTerrain)>> = (0..jobs)
+        .map(|_| Vec::with_capacity(keys.len().div_ceil(jobs)))
+        .collect();
     bg_scope!(|s| {
-        for (i, oslice) in out.chunks_mut(per).enumerate() {
-            let start = i * per;
-            let end = (start + per).min(keys.len());
-            let kslice = &keys[start..end];
+        for out_vec in &mut worker_outs {
+            let next_idx = &next_idx;
             s.spawn(move || {
                 let _m3w = M3WorkerScope::enter();
                 thread_local! {
@@ -13569,17 +13570,25 @@ pub(crate) fn prefetch_terrain_with_cols(
                         }
                     }
                 });
-                for (&key, slot) in kslice.iter().zip(oslice.iter_mut()) {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= keys.len() {
+                        break;
+                    }
+                    let key = keys[idx];
                     let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         g.build_terrain_rows(key.0, key.1, lo, hi, None)
                     }));
                     match filled {
                         Ok(Some((cc, rows))) => {
-                            *slot = Some(PrefetchedTerrain {
-                                key,
-                                cols: cc,
-                                rows,
-                            })
+                            out_vec.push((
+                                idx,
+                                PrefetchedTerrain {
+                                    key,
+                                    cols: cc,
+                                    rows,
+                                },
+                            ));
                         }
                         Ok(None) => {}
                         Err(_) => {
@@ -13599,6 +13608,11 @@ pub(crate) fn prefetch_terrain_with_cols(
             });
         }
     });
+    for vec in worker_outs {
+        for (idx, item) in vec {
+            out[idx] = Some(item);
+        }
+    }
     if env_flag!("MEGU_GEN_TRACE") {
         let filled = out.iter().filter(|c| c.is_some()).count();
         eprintln!(
@@ -14163,29 +14177,24 @@ impl Gen {
             m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
             return Vec::new();
         }
-        if !aq_trace_enabled() && sy >= self.min_y && sy + 16 <= ly_top {
-            let max_surf = cc
-                .surf
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or((self.min_y - 1) as i16) as i32;
-            // The shortcut is a claim about the *aquifer*, not about the column: vanilla's
-            // `buildSurface` writes into the finished chunk after the fill, so a section
-            // wholly above `max_surf` can still hold the extensions' ice or roof pillar.
-            // Native seed 0 chunk (-178,175) is exactly that shape -- solid top 50, iceberg
-            // `packed_ice` to y 98 -- so the reach of the two extensions has to be part of
-            // the gate. The reach is asked *without* the material scan: building the scan
-            // here would evaluate it at `sy = min_y`, before any section of the chunk has
-            // been filled, and the scan is documented (`ChunkCols::surface_mats`) as the
-            // fill's first material read.
-            if sy > max_surf
-                && sy > self.max_extension_top(cc)
-                && self.aq_section_all_air(cx, sy, cz)
-            {
-                self.aq_sched = false;
-                m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-                return Vec::new();
+        let aq_trace = aq_trace_enabled();
+        let mut skip_air_cells = false;
+        if !aq_trace && sy >= self.min_y && sy + 16 <= ly_top && self.aq_section_all_air(cx, sy, cz)
+        {
+            let ext_top = self.max_extension_top(cc);
+            if sy > ext_top {
+                let max_surf = cc
+                    .surf
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or((self.min_y - 1) as i16) as i32;
+                if sy > max_surf {
+                    self.aq_sched = false;
+                    m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
+                    return Vec::new();
+                }
+                skip_air_cells = true;
             }
         }
         let mut marks: Vec<(u8, i32, i32, i32)> = Vec::new();
@@ -14218,10 +14227,14 @@ impl Gen {
                     let x = cx * 16 + lx;
                     let d = self.block_density_x8(cc, x, y, z);
                     for (k, &lane_v) in d.iter().enumerate() {
+                        if skip_air_cells && lane_v <= 0.0 {
+                            continue;
+                        }
                         let (state, marked) = self.terrain_cell_density_m(
                             cc,
                             &mut mats,
                             m3_read,
+                            aq_trace,
                             reg,
                             x + k as i32,
                             y,
@@ -14244,6 +14257,9 @@ impl Gen {
                     lx += DF8 as i32;
                 }
             }
+        }
+        if skip_air_cells {
+            self.aq_sched = false;
         }
         // `ChunkAccess.postProcessing` keeps the order the writers filed in, and the
         // promotion pass consumes a section's bucket in that order, so the intra-section
@@ -16236,6 +16252,7 @@ impl Gen {
             cc,
             &mut mats,
             m3_on() && m3_in_feature_read(),
+            aq_trace_enabled(),
             breg(),
             x,
             y,
@@ -16253,6 +16270,7 @@ impl Gen {
         cc: &'a ChunkCols,
         mats: &mut Option<&'a SurfaceMats>,
         m3_read: bool,
+        aq_trace_any: bool,
         reg: Option<&BReg>,
         x: i32,
         y: i32,
@@ -16286,7 +16304,7 @@ impl Gen {
             inc_if(m3_read, M3_FALLBACK_DEEP);
             return (st, 0);
         }
-        let aq = self.aq_state(x, y, z, d);
+        let aq = self.aq_state_fast(x, y, z, d, aq_trace_any, m3_read);
         let fill_mark = if self.aq_sched { MARK_FILL } else { 0 };
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
@@ -19662,6 +19680,25 @@ impl Gen {
     }
 
     pub(crate) fn aq_state(&mut self, x: i32, y: i32, z: i32, density: f64) -> Option<u32> {
+        self.aq_state_fast(
+            x,
+            y,
+            z,
+            density,
+            aq_trace_enabled(),
+            m3_on() && m3_in_feature_read(),
+        )
+    }
+
+    fn aq_state_fast(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        density: f64,
+        aq_trace_any: bool,
+        m3_read: bool,
+    ) -> Option<u32> {
         // M3 P1a M5: how many cells ask the aquifer at all. The count is the stage's share of
         // the 4096 cells a section fills; the aquifer's own cost sits behind it.
         m3_inc(M3_AQUIFER_CELLS);
@@ -19684,9 +19721,7 @@ impl Gen {
             g.aq_sched = false;
             return Some(g.aq_disabled(y));
         }
-        // One OnceLock load per cell, not one per return branch: tracing is almost
-        // always off, and this is the hottest function in the terrain fill.
-        let trace = aq_trace_at(x, z);
+        let trace = if aq_trace_any { aq_trace_at(x, z) } else { false };
         let water = g.aq.as_ref().unwrap().water;
         // One owner for the lava state: the generator resolves it once at load.
         let lava = g.lava_st;
@@ -19699,12 +19734,13 @@ impl Gen {
             }
             return Some(lava);
         }
-        g.aq_pos_trace(x, y, z);
+        if aq_trace_any {
+            g.aq_pos_trace(x, y, z);
+        }
         let (near, slot) = match g.aq_near3(x, y, z) {
             Some((near, slot)) => (near, Some(slot)),
             None => (g.aq_near3_uncached(x, y, z), None),
         };
-        let m3_read = m3_on() && m3_in_feature_read();
         // Distances come straight out of the nearest-three selection — no second
         // `(p - query)` recomputation, and no hash lookup for the levels: each
         // node's level lives at its own chunk-local flat index.

@@ -11572,11 +11572,386 @@ fn origin_carvers(g: &mut Gen, ox: i32, oz: i32) -> OriginCarvers {
 
 #[derive(Clone, Copy)]
 struct SpawnedCarver {
+    ox: i32,
+    oz: i32,
     biome: &'static str,
     name: &'static str,
     k: u16,
     def_idx: u16,
     r: Lcg,
+}
+
+#[derive(Clone, Copy)]
+struct TracedStep {
+    i: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    hr: f64,
+    vr: f64,
+}
+
+#[derive(Clone, Copy)]
+struct TracedRoom {
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    hr: f64,
+    vr: f64,
+    floor: f64,
+}
+
+struct TracedBranch {
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+    skip_subtree: usize,
+    branch_count: i32,
+    y_scale: f32,
+    floor: f64,
+    canyon_widths: Option<Vec<f32>>,
+    steps: Vec<TracedStep>,
+}
+
+#[derive(Clone, Copy)]
+enum TracedOp {
+    Room(u32),
+    BranchTree(u32, u32),
+}
+
+struct TracedCarver {
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+    rooms: Vec<TracedRoom>,
+    branches: Vec<TracedBranch>,
+    ops: Vec<TracedOp>,
+}
+
+impl TracedCarver {
+    fn empty() -> Self {
+        Self {
+            min_cx: i32::MAX,
+            max_cx: i32::MIN,
+            min_cz: i32::MAX,
+            max_cz: i32::MIN,
+            rooms: Vec::new(),
+            branches: Vec::new(),
+            ops: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn include_aabb(&mut self, min_cx: i32, max_cx: i32, min_cz: i32, max_cz: i32) {
+        if min_cx <= max_cx && min_cz <= max_cz {
+            self.min_cx = self.min_cx.min(min_cx);
+            self.max_cx = self.max_cx.max(max_cx);
+            self.min_cz = self.min_cz.min(min_cz);
+            self.max_cz = self.max_cz.max(max_cz);
+        }
+    }
+}
+
+#[inline]
+fn ellipsoid_chunk_aabb(x: f64, z: f64, hr: f64) -> (i32, i32, i32, i32) {
+    let reach = 16.0 + hr * 2.0;
+    let min_cx = ((x - reach - 8.0) / 16.0).floor() as i32 - 1;
+    let max_cx = ((x + reach - 8.0) / 16.0).ceil() as i32 + 1;
+    let min_cz = ((z - reach - 8.0) / 16.0).floor() as i32 - 1;
+    let max_cz = ((z + reach - 8.0) / 16.0).ceil() as i32 + 1;
+    (min_cx, max_cx, min_cz, max_cz)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn trace_cave_tunnel(
+    branches: &mut Vec<TracedBranch>,
+    seed: u64,
+    mut x: f64,
+    mut y: f64,
+    mut z: f64,
+    hrm: f64,
+    vrm: f64,
+    y_scale: f32,
+    mut yaw: f32,
+    mut pitch: f32,
+    branch_index: i32,
+    branch_count: i32,
+    ratio: f64,
+    floor: f64,
+) {
+    let my_idx = branches.len();
+    branches.push(TracedBranch {
+        min_cx: i32::MAX,
+        max_cx: i32::MIN,
+        min_cz: i32::MAX,
+        max_cz: i32::MIN,
+        skip_subtree: my_idx + 1,
+        branch_count,
+        y_scale,
+        floor,
+        canyon_widths: None,
+        steps: Vec::new(),
+    });
+    let mut r = Lcg::new(seed);
+    let split = r.next_bound(branch_count / 2) + branch_count / 4;
+    let flat = r.next_bound(6) == 0;
+    let mut pitch_drift = 0.0f32;
+    let mut yaw_drift = 0.0f32;
+    let mut steps = Vec::with_capacity(((branch_count - branch_index).max(0) as usize) * 3 / 4);
+    let (mut min_cx, mut max_cx, mut min_cz, mut max_cz) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for i in branch_index..branch_count {
+        let d0 = 1.5
+            + (mth_sin(std::f32::consts::PI * i as f32 / branch_count as f32) * y_scale) as f64;
+        let d1 = d0 * ratio;
+        let cp = mth_cos(pitch);
+        x += (mth_cos(yaw) * cp) as f64;
+        y += mth_sin(pitch) as f64;
+        z += (mth_sin(yaw) * cp) as f64;
+        pitch *= if flat { 0.92 } else { 0.7 };
+        pitch += pitch_drift * 0.1;
+        yaw += yaw_drift * 0.1;
+        pitch_drift *= 0.9;
+        yaw_drift *= 0.75;
+        pitch_drift += (r.next_f32() - r.next_f32()) * r.next_f32() * 2.0;
+        yaw_drift += (r.next_f32() - r.next_f32()) * r.next_f32() * 4.0;
+        if i == split && y_scale > 1.0 {
+            branches[my_idx].steps = steps;
+            let s1 = r.next_i64() as u64;
+            let sc1 = r.next_f32() * 0.5 + 0.5;
+            let c1_idx = branches.len();
+            trace_cave_tunnel(
+                branches,
+                s1,
+                x,
+                y,
+                z,
+                hrm,
+                vrm,
+                sc1,
+                yaw - std::f32::consts::FRAC_PI_2,
+                pitch / 3.0,
+                i,
+                branch_count,
+                1.0,
+                floor,
+            );
+            let s2 = r.next_i64() as u64;
+            let sc2 = r.next_f32() * 0.5 + 0.5;
+            let c2_idx = branches.len();
+            trace_cave_tunnel(
+                branches,
+                s2,
+                x,
+                y,
+                z,
+                hrm,
+                vrm,
+                sc2,
+                yaw + std::f32::consts::FRAC_PI_2,
+                pitch / 3.0,
+                i,
+                branch_count,
+                1.0,
+                floor,
+            );
+            for ci in [c1_idx, c2_idx] {
+                let cb = &branches[ci];
+                if cb.min_cx <= cb.max_cx && cb.min_cz <= cb.max_cz {
+                    min_cx = min_cx.min(cb.min_cx);
+                    max_cx = max_cx.max(cb.max_cx);
+                    min_cz = min_cz.min(cb.min_cz);
+                    max_cz = max_cz.max(cb.max_cz);
+                }
+            }
+            let end_idx = branches.len();
+            let b = &mut branches[my_idx];
+            b.min_cx = min_cx;
+            b.max_cx = max_cx;
+            b.min_cz = min_cz;
+            b.max_cz = max_cz;
+            b.skip_subtree = end_idx;
+            return;
+        } else if r.next_bound(4) != 0 {
+            let hr = d0 * hrm;
+            let vr = d1 * vrm;
+            let (a, b, c, d) = ellipsoid_chunk_aabb(x, z, hr);
+            min_cx = min_cx.min(a);
+            max_cx = max_cx.max(b);
+            min_cz = min_cz.min(c);
+            max_cz = max_cz.max(d);
+            steps.push(TracedStep { i, x, y, z, hr, vr });
+        }
+    }
+    let end_idx = branches.len();
+    let b = &mut branches[my_idx];
+    b.min_cx = min_cx;
+    b.max_cx = max_cx;
+    b.min_cz = min_cz;
+    b.max_cz = max_cz;
+    b.skip_subtree = end_idx;
+    b.steps = steps;
+}
+
+fn trace_spawned_carver(sc: &SpawnedCarver, min_y: i32, height: i32) -> TracedCarver {
+    let reg = creg();
+    let c = reg.defs[sc.def_idx as usize];
+    let mut r = sc.r;
+    let mut out = TracedCarver::empty();
+    match c.kind {
+        CKind::Cave | CKind::NetherCave => {
+            let inner = r.next_bound(if c.kind == CKind::NetherCave { 10 } else { 15 });
+            let mid = r.next_bound(inner + 1);
+            let tunnels = r.next_bound(mid + 1);
+            let ratio = if c.kind == CKind::NetherCave { 5.0 } else { 1.0 };
+            for _ in 0..tunnels {
+                let x = (sc.ox * 16 + r.next_bound(16)) as f64;
+                let y = c.y.sample(&mut r, min_y, height) as f64;
+                let z = (sc.oz * 16 + r.next_bound(16)) as f64;
+                let hrm = c.horiz.sample(&mut r) as f64;
+                let vrm = c.vert.sample(&mut r) as f64;
+                let floor = c.floor.sample(&mut r) as f64;
+                let mut branches = 1i32;
+                if r.next_bound(4) == 0 {
+                    let room_scale = c.y_scale.sample(&mut r) as f64;
+                    let thick = 1.0f32 + r.next_f32() * 6.0;
+                    let hr = 1.5 + (mth_sin(std::f32::consts::FRAC_PI_2) * thick) as f64;
+                    let vr = hr * room_scale;
+                    let rx = x + 1.0;
+                    let (a, b, cc_z, d) = ellipsoid_chunk_aabb(rx, z, hr);
+                    let ri = out.rooms.len() as u32;
+                    out.rooms.push(TracedRoom {
+                        min_cx: a,
+                        max_cx: b,
+                        min_cz: cc_z,
+                        max_cz: d,
+                        x: rx,
+                        y,
+                        z,
+                        hr,
+                        vr,
+                        floor,
+                    });
+                    out.include_aabb(a, b, cc_z, d);
+                    out.ops.push(TracedOp::Room(ri));
+                    branches += r.next_bound(4);
+                }
+                for _ in 0..branches {
+                    let yaw = r.next_f32() * TAU;
+                    let pitch = (r.next_f32() - 0.5) / 4.0;
+                    let y_scale = if c.kind == CKind::NetherCave {
+                        (r.next_f32() * 2.0 + r.next_f32()) * 2.0
+                    } else {
+                        cave_rng_y_scale(&mut r)
+                    };
+                    let count = CARVE_STEPS - r.next_bound(CARVE_STEPS / 4);
+                    let seed = r.next_i64() as u64;
+                    let start_bi = out.branches.len();
+                    trace_cave_tunnel(
+                        &mut out.branches,
+                        seed,
+                        x,
+                        y,
+                        z,
+                        hrm,
+                        vrm,
+                        y_scale,
+                        yaw,
+                        pitch,
+                        0,
+                        count,
+                        ratio,
+                        floor,
+                    );
+                    let end_bi = out.branches.len();
+                    if end_bi > start_bi {
+                        let root = &out.branches[start_bi];
+                        out.include_aabb(root.min_cx, root.max_cx, root.min_cz, root.max_cz);
+                        out.ops.push(TracedOp::BranchTree(start_bi as u32, end_bi as u32));
+                    }
+                }
+            }
+        }
+        CKind::Canyon => {
+            let Some(shape) = c.canyon else {
+                return out;
+            };
+            let mut x = (sc.ox * 16 + r.next_bound(16)) as f64;
+            let mut y = c.y.sample(&mut r, min_y, height) as f64;
+            let mut z = (sc.oz * 16 + r.next_bound(16)) as f64;
+            let mut yaw = r.next_f32() * TAU;
+            let mut pitch = c.rotation.sample(&mut r);
+            let y_scale = c.y_scale.sample(&mut r) as f64;
+            let thickness = shape.thickness.sample(&mut r);
+            let branch_count = (CARVE_STEPS as f32 * shape.distance.sample(&mut r)).trunc() as i32;
+            let seed = r.next_i64() as u64;
+            let mut cr = Lcg::new(seed);
+            let widths = canyon_widths(height as usize, shape.width_smoothness, &mut cr);
+            let mut yaw_drift = 0.0f32;
+            let mut pitch_drift = 0.0f32;
+            let mut steps = Vec::with_capacity((branch_count.max(0) as usize) * 3 / 4);
+            let (mut min_cx, mut max_cx, mut min_cz, mut max_cz) =
+                (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            for i in 0..branch_count {
+                let mut d0 = 1.5
+                    + (mth_sin(std::f32::consts::PI * i as f32 / branch_count as f32) * thickness)
+                        as f64;
+                let d1 = d0 * y_scale;
+                d0 *= shape.horizontal_radius.sample(&mut cr) as f64;
+                let d1 = canyon_y(shape, &mut cr, d1, branch_count as f32, i as f32);
+                let cp = mth_cos(pitch);
+                let sp = mth_sin(pitch);
+                x += (mth_cos(yaw) * cp) as f64;
+                y += sp as f64;
+                z += (mth_sin(yaw) * cp) as f64;
+                pitch *= 0.7;
+                pitch += pitch_drift * 0.05;
+                yaw += yaw_drift * 0.05;
+                pitch_drift *= 0.8;
+                yaw_drift *= 0.5;
+                pitch_drift += (cr.next_f32() - cr.next_f32()) * cr.next_f32() * 2.0;
+                yaw_drift += (cr.next_f32() - cr.next_f32()) * cr.next_f32() * 4.0;
+                if cr.next_bound(4) == 0 {
+                    continue;
+                }
+                let (a, b, cc_z, d) = ellipsoid_chunk_aabb(x, z, d0);
+                min_cx = min_cx.min(a);
+                max_cx = max_cx.max(b);
+                min_cz = min_cz.min(cc_z);
+                max_cz = max_cz.max(d);
+                steps.push(TracedStep {
+                    i,
+                    x,
+                    y,
+                    z,
+                    hr: d0,
+                    vr: d1,
+                });
+            }
+            let start_bi = out.branches.len();
+            out.branches.push(TracedBranch {
+                min_cx,
+                max_cx,
+                min_cz,
+                max_cz,
+                skip_subtree: start_bi + 1,
+                branch_count,
+                y_scale: thickness,
+                floor: 0.0,
+                canyon_widths: Some(widths),
+                steps,
+            });
+            out.include_aabb(min_cx, max_cx, min_cz, max_cz);
+            out.ops
+                .push(TracedOp::BranchTree(start_bi as u32, (start_bi + 1) as u32));
+        }
+    }
+    out
 }
 
 /// Resolved origin-carver lists shared read-only by every carve worker. Contiguous batches
@@ -11590,6 +11965,7 @@ struct OriginGrid {
     cells: Vec<OriginCarvers>,
     sparse: Option<CoordMap<(i32, i32), OriginCarvers>>,
     spawned: Vec<SpawnedCarver>,
+    traced: Vec<TracedCarver>,
     spawned_ranges: Vec<(u32, u16)>,
     spawned_sparse: Option<CoordMap<(i32, i32), (u32, u16)>>,
 }
@@ -11606,6 +11982,7 @@ impl OriginGrid {
                 cells: Vec::new(),
                 sparse: None,
                 spawned: Vec::new(),
+                traced: Vec::new(),
                 spawned_ranges: Vec::new(),
                 spawned_sparse: None,
             };
@@ -11631,6 +12008,7 @@ impl OriginGrid {
             },
             sparse: sparse.then(CoordMap::default),
             spawned: Vec::new(),
+            traced: Vec::new(),
             spawned_ranges: if sparse {
                 Vec::new()
             } else {
@@ -11663,7 +12041,7 @@ impl OriginGrid {
         }
     }
     #[inline]
-    fn spawned_at(&self, ox: i32, oz: i32) -> &[SpawnedCarver] {
+    fn spawned_range_at(&self, ox: i32, oz: i32) -> (usize, usize) {
         let range = if let Some(sparse) = &self.spawned_sparse {
             sparse.get(&(ox, oz)).copied().unwrap_or((0, 0))
         } else {
@@ -11671,13 +12049,19 @@ impl OriginGrid {
                 .map_or((0, 0), |i| self.spawned_ranges[i])
         };
         if range.1 == 0 {
-            return &[];
+            return (0, 0);
         }
         let start = range.0 as usize;
-        let end = start + range.1 as usize;
-        &self.spawned[start..end]
+        (start, start + range.1 as usize)
     }
-    fn build_spawned(&mut self, wseed: u64, only: Option<&str>) {
+    fn build_spawned(
+        &mut self,
+        wseed: u64,
+        only: Option<&str>,
+        min_y: i32,
+        height: i32,
+        jobs: usize,
+    ) {
         let reg = creg();
         let push_origin = |spawned: &mut Vec<SpawnedCarver>, ox: i32, oz: i32, origin: OriginCarvers| -> (u32, u16) {
             let Some((biome, list)) = origin else {
@@ -11699,6 +12083,8 @@ impl OriginGrid {
                     continue;
                 }
                 spawned.push(SpawnedCarver {
+                    ox,
+                    oz,
                     biome,
                     name: rc.name.as_str(),
                     k: k as u16,
@@ -11729,6 +12115,56 @@ impl OriginGrid {
                     self.spawned_ranges[base + iz] =
                         push_origin(&mut self.spawned, ox, oz, origin);
                 }
+            }
+        }
+        // Pre-trace each spawned cave/canyon trajectory once across the batch instead of
+        // re-simulating trig/RNG up to 289 times per target chunk.
+        let use_traced = !env_flag!("CV_TRACE")
+            && env_str!("CV_TUN").is_none()
+            && env_str!("CARVE_RNG").is_none();
+        if use_traced && !self.spawned.is_empty() {
+            let n = self.spawned.len();
+            if jobs > 1 && n >= 16 {
+                let spawned_ref: &[SpawnedCarver] = &self.spawned;
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let workers = jobs.min(n);
+                let mut worker_outs: Vec<Vec<(usize, TracedCarver)>> = (0..workers)
+                    .map(|_| Vec::with_capacity(n.div_ceil(workers)))
+                    .collect();
+                bg_scope!(|s| {
+                    for out_vec in &mut worker_outs {
+                        let next_idx = &next_idx;
+                        s.spawn(move || {
+                            loop {
+                                let idx =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= spawned_ref.len() {
+                                    break;
+                                }
+                                out_vec.push((
+                                    idx,
+                                    trace_spawned_carver(&spawned_ref[idx], min_y, height),
+                                ));
+                            }
+                        });
+                    }
+                });
+                let mut slots: Vec<Option<TracedCarver>> = (0..n).map(|_| None).collect();
+                for vec in worker_outs {
+                    for (idx, tc) in vec {
+                        slots[idx] = Some(tc);
+                    }
+                }
+                self.traced = slots
+                    .into_iter()
+                    .map(|o| o.unwrap_or_else(TracedCarver::empty))
+                    .collect();
+            } else {
+                self.traced = self
+                    .spawned
+                    .iter()
+                    .map(|sc| trace_spawned_carver(sc, min_y, height))
+                    .collect();
             }
         }
     }
@@ -11829,7 +12265,7 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
             }
         }
     });
-    grid.build_spawned(g.wseed(), env_str!("CARVE_ONLY"));
+    grid.build_spawned(g.wseed(), env_str!("CARVE_ONLY"), g.min_y, g.height, jobs);
     grid
 }
 
@@ -13143,28 +13579,42 @@ fn compute_carve_chunk(
     run.probe = probe_here;
     let mut starts = 0u32;
     if let Some(grid) = grid {
+        let use_traced = !grid.traced.is_empty() && carve_rng.is_none();
         for ox in tx - 8..=tx + 8 {
             for oz in tz - 8..=tz + 8 {
-                for &sc in grid.spawned_at(ox, oz) {
+                let (s0, s1) = grid.spawned_range_at(ox, oz);
+                for si in s0..s1 {
+                    let sc = &grid.spawned[si];
                     starts += 1;
                     let c = reg.defs[sc.def_idx as usize];
-                    let mut r = sc.r;
                     let k = sc.k as usize;
                     let name = sc.name;
                     let biome = sc.biome;
-                    if let Some(spec) = carve_rng {
-                        if spec == format!("{ox},{oz}") || spec == "all" {
-                            crate::generation_math::RNG_TRACE
-                                .store(400, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
                     if trace {
                         eprintln!("START target={tx},{tz} origin={ox},{oz} k={k} {name} ({biome})");
                     }
                     run.mark = None;
-                    match c.kind {
-                        CKind::Cave | CKind::NetherCave => run.cave(g, cc, c, &mut r, ox, oz),
-                        CKind::Canyon => run.canyon(g, cc, c, &mut r, ox, oz),
+                    if use_traced {
+                        let tc = &grid.traced[si];
+                        if tx >= tc.min_cx
+                            && tx <= tc.max_cx
+                            && tz >= tc.min_cz
+                            && tz <= tc.max_cz
+                        {
+                            run.replay_traced(g, cc, c, tc);
+                        }
+                    } else {
+                        let mut r = sc.r;
+                        if let Some(spec) = carve_rng {
+                            if spec == format!("{ox},{oz}") || spec == "all" {
+                                crate::generation_math::RNG_TRACE
+                                    .store(400, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        match c.kind {
+                            CKind::Cave | CKind::NetherCave => run.cave(g, cc, c, &mut r, ox, oz),
+                            CKind::Canyon => run.canyon(g, cc, c, &mut r, ox, oz),
+                        }
                     }
                     if let Some(spec) = carve_src {
                         if spec == "all" || here_str.is_some_and(|h| spec == h) {
@@ -13393,6 +13843,53 @@ fn wg_heightmaps_after_carve_run(
 }
 
 impl CarveRun<'_> {
+    fn replay_traced(&mut self, g: &mut Gen, cc: &ChunkCols, c: &CarverDef, tc: &TracedCarver) {
+        let tx = self.tx;
+        let tz = self.tz;
+        for &op in &tc.ops {
+            match op {
+                TracedOp::Room(ri) => {
+                    let rm = &tc.rooms[ri as usize];
+                    if tx >= rm.min_cx && tx <= rm.max_cx && tz >= rm.min_cz && tz <= rm.max_cz {
+                        self.floor = rm.floor;
+                        self.ellipsoid(g, cc, c, rm.x, rm.y, rm.z, rm.hr, rm.vr);
+                    }
+                }
+                TracedOp::BranchTree(start, end) => {
+                    let mut bi = start as usize;
+                    let end = end as usize;
+                    while bi < end {
+                        let br = &tc.branches[bi];
+                        if tx < br.min_cx || tx > br.max_cx || tz < br.min_cz || tz > br.max_cz {
+                            bi = br.skip_subtree;
+                            continue;
+                        }
+                        self.floor = br.floor;
+                        let mut aborted = false;
+                        if let Some(widths) = br.canyon_widths.as_deref() {
+                            for s in &br.steps {
+                                if !can_reach(tx, tz, s.x, s.z, s.i, br.branch_count, br.y_scale) {
+                                    aborted = true;
+                                    break;
+                                }
+                                self.canyon_ellipsoid(g, cc, c, s.x, s.y, s.z, s.hr, s.vr, widths);
+                            }
+                        } else {
+                            for s in &br.steps {
+                                if !can_reach(tx, tz, s.x, s.z, s.i, br.branch_count, br.y_scale) {
+                                    aborted = true;
+                                    break;
+                                }
+                                self.ellipsoid(g, cc, c, s.x, s.y, s.z, s.hr, s.vr);
+                            }
+                        }
+                        bi = if aborted { br.skip_subtree } else { bi + 1 };
+                    }
+                }
+            }
+        }
+    }
+
     /// `CaveWorldCarver.carve`.
     fn cave(&mut self, g: &mut Gen, cc: &ChunkCols, c: &CarverDef, r: &mut Lcg, ox: i32, oz: i32) {
         // nextInt(nextInt(nextInt(getRange()) + 1) + 1); getRange() is 15 here
