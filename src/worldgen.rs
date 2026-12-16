@@ -3233,6 +3233,24 @@ impl SC {
     }
 }
 
+/// Lazy `stone_depth_below` (`c.sdb`) tracker for `scan_surface_column_lazy`.
+/// Avoids scanning downward to `min_y` when no `CEILING` `StoneD` rule is evaluated,
+/// and stops as soon as `limit` solid blocks below `c.y` are confirmed.
+struct LazySdb<'a> {
+    cc: &'a ChunkCols,
+    lo: i32,
+    cells_above: &'a [SurfaceCell],
+    min_found: Option<i32>,
+    min_checked: i32,
+}
+
+#[derive(Clone, Copy)]
+enum AqSecUniform {
+    Unknown,
+    Mixed,
+    Uniform((i32, u8)),
+}
+
 // Per-chunk paletted section biome store (Vanilla `LevelChunkSection.biomes` equivalent).
 // Each Overworld chunk stores 24 sections of 4x4x4 quart cells; single-biome sections
 // take 16 bytes, so 2048 full chunks (~3.1M quarts) fit in ~1-2 MiB instead of the old
@@ -12129,7 +12147,60 @@ impl Gen {
         self.est_min((x & 15) as usize, (z & 15) as usize, h, run_depth, false)
     }
 
-    fn test_cond(&mut self, cid: usize, c: &mut SC, heightmap: &[i16; 256]) -> bool {
+    fn sdb_le_limit(&mut self, c: &SC, lz: &mut LazySdb<'_>, limit: i32) -> bool {
+        if limit <= 0 {
+            return false;
+        }
+        if let Some(m) = lz.min_found {
+            return c.y - m + 1 <= limit;
+        }
+        let min_y = self.min_y;
+        let target = (c.y - limit).max(min_y);
+        if lz.min_checked <= target {
+            if lz.min_checked == min_y {
+                lz.min_found = Some(min_y);
+                return c.y - min_y + 1 <= limit;
+            }
+            return false;
+        }
+        let above_lo = target.max(lz.lo);
+        if lz.min_checked > above_lo {
+            for sy in (above_lo..lz.min_checked).rev() {
+                if lz.cells_above[(sy - lz.lo) as usize] != SurfaceCell::Solid {
+                    let m = sy + 1;
+                    lz.min_found = Some(m);
+                    lz.min_checked = m;
+                    return c.y - m + 1 <= limit;
+                }
+            }
+            lz.min_checked = above_lo;
+        }
+        let mut sy = lz.min_checked - 1;
+        while sy >= target {
+            let d = self.block_density(lz.cc, c.x, sy, c.z);
+            if d <= 0.0 && self.surface_cell_density(d, c.x, sy, c.z) != SurfaceCell::Solid {
+                let m = sy + 1;
+                lz.min_found = Some(m);
+                lz.min_checked = m;
+                return c.y - m + 1 <= limit;
+            }
+            sy -= 1;
+        }
+        lz.min_checked = target;
+        if target == min_y {
+            lz.min_found = Some(min_y);
+            return c.y - min_y + 1 <= limit;
+        }
+        false
+    }
+
+    fn test_cond_sdb(
+        &mut self,
+        cid: usize,
+        c: &mut SC,
+        heightmap: &[i16; 256],
+        sdb_lazy: Option<&mut LazySdb<'_>>,
+    ) -> bool {
         let cd = self.conds[cid];
         match cd {
             Cond::False => false,
@@ -12213,7 +12284,7 @@ impl Gen {
                 c.steep = Some(s);
                 s
             }
-            Cond::Not(i) => !self.test_cond(i, c, heightmap),
+            Cond::Not(i) => !self.test_cond_sdb(i, c, heightmap, sdb_lazy),
             Cond::Hole => c.run_depth <= 0,
             Cond::Prelim => c.y >= c.est_min,
             Cond::StoneD {
@@ -12222,19 +12293,37 @@ impl Gen {
                 sec,
                 ceil,
             } => {
-                let sd = if ceil { c.sdb } else { c.sda };
                 let depth = if sdep { c.run_depth } else { 0 };
                 let range = if sec == 0 {
                     0
                 } else {
                     lmap(self.sec_depth(c), -1.0, 1.0, 0.0, sec as f64).trunc() as i32
                 };
-                sd <= 1 + off + depth + range
+                let limit = 1 + off + depth + range;
+                if ceil {
+                    if let Some(lz) = sdb_lazy {
+                        self.sdb_le_limit(c, lz, limit)
+                    } else {
+                        c.sdb <= limit
+                    }
+                } else {
+                    c.sda <= limit
+                }
             }
         }
     }
 
     fn eval_rule(&mut self, rid: usize, c: &mut SC, heightmap: &[i16; 256]) -> Option<u32> {
+        self.eval_rule_sdb(rid, c, heightmap, None)
+    }
+
+    fn eval_rule_sdb(
+        &mut self,
+        rid: usize,
+        c: &mut SC,
+        heightmap: &[i16; 256],
+        mut sdb_lazy: Option<&mut LazySdb<'_>>,
+    ) -> Option<u32> {
         match &self.rules[rid] {
             Rule::Block(st) => Some(*st),
             Rule::Bandlands => {
@@ -12251,7 +12340,9 @@ impl Gen {
                         unreachable!();
                     };
                     let sub = seq[i];
-                    if let Some(st) = self.eval_rule(sub, c, heightmap) {
+                    if let Some(st) =
+                        self.eval_rule_sdb(sub, c, heightmap, sdb_lazy.as_deref_mut())
+                    {
                         return Some(st);
                     }
                 }
@@ -12259,8 +12350,8 @@ impl Gen {
             }
             Rule::Cond(ci, ri) => {
                 let (ci, ri) = (*ci, *ri);
-                if self.test_cond(ci, c, heightmap) {
-                    self.eval_rule(ri, c, heightmap)
+                if self.test_cond_sdb(ci, c, heightmap, sdb_lazy.as_deref_mut()) {
+                    self.eval_rule_sdb(ri, c, heightmap, sdb_lazy)
                 } else {
                     None
                 }
@@ -14330,12 +14421,9 @@ impl Gen {
         self.beard_resolver
     }
 
-    fn aq_section_all_air(&mut self, cx: i32, sy: i32, cz: i32) -> bool {
+    fn aq_section_uniform(&mut self, cx: i32, sy: i32, cz: i32) -> AqSecUniform {
         if self.aq.is_none() {
-            return sy >= self.sea && sy >= -54;
-        }
-        if sy < self.sea || sy < -53 {
-            return false;
+            return AqSecUniform::Mixed;
         }
         let slot = self.aq_chunk_slot(cx, cz);
         let min_gx = lxz(cx * 16 - 5);
@@ -14347,7 +14435,7 @@ impl Gen {
         if !(self.aq_cache(slot).contains(min_gx, min_gy, min_gz)
             && self.aq_cache(slot).contains(max_gx, max_gy, max_gz))
         {
-            return false;
+            return AqSecUniform::Mixed;
         }
         let mut common: Option<(i32, u8)> = None;
         for gy in min_gy..=max_gy {
@@ -14356,18 +14444,31 @@ impl Gen {
                     let idx = self.aq_cache(slot).idx(gx, gy, gz);
                     let _ = self.aq_cell_rpos(slot, idx, gx, gy, gz);
                     let lvl = self.aq_cell_level(slot, idx, false);
-                    if sy < lvl.0 {
-                        return false;
-                    }
                     match common {
                         None => common = Some(lvl),
                         Some(prev) if prev == lvl => {}
-                        Some(_) => return false,
+                        Some(_) => return AqSecUniform::Mixed,
                     }
                 }
             }
         }
-        common.is_some()
+        match common {
+            Some(lvl) => AqSecUniform::Uniform(lvl),
+            None => AqSecUniform::Mixed,
+        }
+    }
+
+    fn aq_section_all_air(&mut self, cx: i32, sy: i32, cz: i32) -> bool {
+        if self.aq.is_none() {
+            return sy >= self.sea && sy >= -54;
+        }
+        if sy < self.sea || sy < -53 {
+            return false;
+        }
+        matches!(
+            self.aq_section_uniform(cx, sy, cz),
+            AqSecUniform::Uniform((lvl_y, _)) if sy >= lvl_y
+        )
     }
 
     /// The highest `y` either column extension can write in this chunk, or `i32::MIN` when
@@ -14416,8 +14517,21 @@ impl Gen {
         let mut skip_air_cells = false;
         let mut max_surf = i32::MAX;
         let mut strip_max = [i32::MAX; 32];
-        if !aq_trace && sy >= self.min_y && sy + 16 <= ly_top && self.aq_section_all_air(cx, sy, cz)
-        {
+        let mut aq_uniform = AqSecUniform::Unknown;
+        let in_y_window = sy >= self.min_y && sy + 16 <= ly_top;
+        let all_air = if !aq_trace && in_y_window {
+            if self.aq.is_none() {
+                sy >= self.sea && sy >= -54
+            } else if sy >= self.sea && sy >= -53 {
+                aq_uniform = self.aq_section_uniform(cx, sy, cz);
+                matches!(aq_uniform, AqSecUniform::Uniform((lvl_y, _)) if sy >= lvl_y)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if all_air {
             if !check_ext {
                 let mut m = self.min_y - 1;
                 for lz in 0..16usize {
@@ -14443,6 +14557,10 @@ impl Gen {
                 skip_air_cells = true;
             }
         }
+        let lava_cut = LAVA_FLOOR_Y.min(self.sea);
+        let has_aq = self.aq.is_some();
+        let water_st = self.aq.as_ref().map(|a| a.water).unwrap_or(self.def_fl);
+        let lava_st = self.lava_st;
         let check_vein = self.section_may_have_vein(cc, sy);
         let mut marks: Vec<(u8, i32, i32, i32)> = Vec::new();
         // M3 P4 / A2-c: the section's densities are asked for eight columns at a time
@@ -14641,6 +14759,37 @@ impl Gen {
                                 self.aq_sched = false;
                                 row[(lx + k as i32) as usize] = deep_st;
                                 continue;
+                            }
+                        }
+                        if lane_v <= 0.0 && !aq_trace && !check_ext && !m3_read && has_aq {
+                            if y < lava_cut {
+                                self.aq_sched = false;
+                                if lava_st != 0 && !reg.is_some_and(|r| r.is_air(lava_st)) {
+                                    row[(lx + k as i32) as usize] = lava_st;
+                                }
+                                continue;
+                            }
+                            if in_y_window {
+                                if matches!(aq_uniform, AqSecUniform::Unknown) {
+                                    aq_uniform = self.aq_section_uniform(cx, sy, cz);
+                                }
+                                if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = aq_uniform {
+                                    let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
+                                    if blk == 0 {
+                                        continue;
+                                    }
+                                    let st = if blk == 1 { water_st } else { lava_st };
+                                    if st != 0 && !reg.is_some_and(|r| r.is_air(st)) {
+                                        let cx_pos = x + k as i32;
+                                        let sched = self.aq_near2_diff_le44(cx_pos, y, z);
+                                        self.aq_sched = sched;
+                                        row[(lx + k as i32) as usize] = st;
+                                        if sched && terrain_mark(reg, MARK_FILL, st) != 0 {
+                                            marks.push((MARK_FILL, cx_pos, y, z));
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         let (state, marked) = self.terrain_cell_density_m(
@@ -16360,13 +16509,18 @@ impl Gen {
         cells_above: &[SurfaceCell],
         heightmap: &[i16; 256],
     ) -> Option<SurfMat> {
-        let min_y = self.min_y;
         let scan_top = lo + cells_above.len() as i32 - 1;
         if scan_top < est_min {
             return None;
         }
         let mut vals = vec![u16::MAX; (scan_top - est_min + 1) as usize];
-        let mut min = i32::MAX;
+        let mut lz = LazySdb {
+            cc,
+            lo,
+            cells_above,
+            min_found: None,
+            min_checked: i32::MAX,
+        };
         let mut sda = 0i32;
         let mut fluid = i32::MIN;
         for y in (est_min..=scan_top).rev() {
@@ -16380,45 +16534,28 @@ impl Gen {
                 SurfaceCell::Air => {
                     sda = 0;
                     fluid = i32::MIN;
+                    lz.min_found = None;
+                    lz.min_checked = i32::MAX;
                 }
                 SurfaceCell::Fluid => {
                     if fluid == i32::MIN {
                         fluid = y + 1;
                     }
+                    lz.min_found = None;
+                    lz.min_checked = i32::MAX;
                 }
                 SurfaceCell::Solid => {
-                    if min >= y {
-                        min = min_y;
-                        let mut found = false;
-                        if y > lo {
-                            for sy in (lo..y).rev() {
-                                if cells_above[(sy - lo) as usize] != SurfaceCell::Solid {
-                                    min = sy + 1;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !found {
-                            let below_top = y.min(lo);
-                            for sy in (min_y..below_top).rev() {
-                                let d = self.block_density(cc, c.x, sy, c.z);
-                                if d <= 0.0
-                                    && self.surface_cell_density(d, c.x, sy, c.z)
-                                        != SurfaceCell::Solid
-                                {
-                                    min = sy + 1;
-                                    break;
-                                }
-                            }
-                        }
+                    if lz.min_found.is_some_and(|m| m > y) {
+                        lz.min_found = None;
+                        lz.min_checked = y;
+                    } else if lz.min_checked > y {
+                        lz.min_checked = y;
                     }
                     sda += 1;
                     c.y = y;
                     c.sda = sda;
-                    c.sdb = y - min + 1;
                     c.fluid = fluid;
-                    if let Some(st) = self.eval_rule(root, c, heightmap) {
+                    if let Some(st) = self.eval_rule_sdb(root, c, heightmap, Some(&mut lz)) {
                         vals[(y - est_min) as usize] = st.min(u16::MAX as u32 - 1) as u16;
                     }
                 }
@@ -19705,6 +19842,52 @@ impl Gen {
             idx: cidx,
         };
         Some((near, slot))
+    }
+    /// Fast `aq_sched` check for a section whose aquifer levels are all identical:
+    /// `sim12 >= AQ_FLOWING_UPDATE_SIMULARITY` iff the two smallest squared distances
+    /// among the 12 candidate aquifer nodes satisfy `d1 - d0 <= 44`.
+    fn aq_near2_diff_le44(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
+        let (cx, cz) = (x >> 4, z >> 4);
+        if !(self.aq_cell12.valid
+            && self.aq_cell12.sx == sx
+            && self.aq_cell12.sy == sy
+            && self.aq_cell12.sz == sz
+            && self.aq_cell12.cx == cx
+            && self.aq_cell12.cz == cz)
+        {
+            if let Some((near, _)) = self.aq_near3(x, y, z) {
+                return near[1].1 - near[0].1 <= 44;
+            }
+            let near = self.aq_near3_uncached(x, y, z);
+            return near[1].1 - near[0].1 <= 44;
+        }
+        let c12 = &mut self.aq_cell12;
+        if c12.last_y != y || c12.last_z != z {
+            for i in 0..12 {
+                let ey = c12.py[i] - y;
+                let ez = c12.pz[i] - z;
+                c12.eyz2[i] = ey * ey + ez * ez;
+            }
+            c12.last_y = y;
+            c12.last_z = z;
+        }
+        let px = &c12.px;
+        let eyz2 = &c12.eyz2;
+        let (mut d0, mut d1) = (i32::MAX, i32::MAX);
+        for i in 0..12 {
+            let ex = px[i] - x;
+            let h = ex * ex + eyz2[i];
+            if h < d1 {
+                if h < d0 {
+                    d1 = d0;
+                    d0 = h;
+                } else {
+                    d1 = h;
+                }
+            }
+        }
+        d1 - d0 <= 44
     }
     /// Uncached selection for the out-of-window fallback: same 12 cells, same `>=`
     /// tie rule, but sample positions computed directly (the flat index is unused).
@@ -24473,7 +24656,7 @@ mod wg_tests {
             let cid = g.conds.len() - 1;
             let want = row.get("expected").unwrap().num() != 0.0;
             assert_eq!(
-                g.test_cond(cid, &mut c, &[0i16; 256]),
+                g.test_cond_sdb(cid, &mut c, &[0i16; 256], None),
                 want,
                 "{} {}",
                 row.get("id").unwrap().str(),
@@ -24499,14 +24682,14 @@ mod wg_tests {
         c.z = 5;
         let mut hm = [64i16; 256];
         hm[6 * 16 + 5] = 68;
-        assert!(g.test_cond(cid, &mut c, &hm), "z+1 slope");
+        assert!(g.test_cond_sdb(cid, &mut c, &hm, None), "z+1 slope");
         let mut c = SC::new();
         c.x = 5;
         c.z = 5;
         let mut hm = [64i16; 256];
         hm[6 * 16 + 5] = 67;
         assert!(
-            !g.test_cond(cid, &mut c, &hm),
+            !g.test_cond_sdb(cid, &mut c, &hm, None),
             "three-block slope is not steep"
         );
         let mut c = SC::new();
@@ -24514,11 +24697,11 @@ mod wg_tests {
         c.z = 5;
         let mut hm = [64i16; 256];
         hm[5 * 16 + 4] = 68;
-        assert!(g.test_cond(cid, &mut c, &hm), "x-1 slope");
+        assert!(g.test_cond_sdb(cid, &mut c, &hm, None), "x-1 slope");
         let mut c = SC::new();
         c.x = 5;
         c.z = 5;
-        assert!(!g.test_cond(cid, &mut c, &[64i16; 256]), "flat");
+        assert!(!g.test_cond_sdb(cid, &mut c, &[64i16; 256], None), "flat");
     }
 
     #[test]
@@ -24667,7 +24850,7 @@ mod wg_tests {
             );
             let mut c = SC::new();
             (c.x, c.y, c.z) = (x, y, z);
-            assert_eq!(g.test_cond(cid, &mut c, &[64; 256]), is_cold, "{id}");
+            assert_eq!(g.test_cond_sdb(cid, &mut c, &[64; 256], None), is_cold, "{id}");
             cold += usize::from(is_cold);
             checked += 1;
         }
