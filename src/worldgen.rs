@@ -4032,7 +4032,7 @@ pub struct Gen {
     /// higher layer pulls the work instead of being called from here.
     pub(crate) a3a_dispatch: Option<Vec<(i32, i32)>>,
     // per column: (highest non-air + 1, highest solid + 1) written by the feature layer
-    feat_hm: CoordMap<(i32, i32), (i32, i32)>,
+    feat_hm: CoordMap<(i32, i32), Box<[i32; 512]>>,
     // Each generator owns its pending ticks; only the active world's handles are published.
     generated_ticks: GeneratedTickQueues,
     /// The most precise `(id, reason)` a failed surface-rule parse recorded on
@@ -18113,12 +18113,19 @@ impl Gen {
     /// tally). `MEGU_HM_DUMP` used to print `max(top_oc, tally)` and that is exactly
     /// the bug this comment exists to stop: the printed answer was the bound.
     pub(crate) fn note_feature_write(&mut self, x: i32, y: i32, z: i32, solid: bool, air: bool) {
-        let e = self.feat_hm.entry((x, z)).or_insert((i32::MIN, i32::MIN));
+        if air && !solid {
+            return;
+        }
+        let arr = self
+            .feat_hm
+            .entry((x >> 4, z >> 4))
+            .or_insert_with(|| Box::new([i32::MIN; 512]));
+        let off = ((z & 15) as usize) * 16 + ((x & 15) as usize);
         if !air {
-            e.0 = e.0.max(y + 1);
+            arr[off] = arr[off].max(y + 1);
         }
         if solid {
-            e.1 = e.1.max(y + 1);
+            arr[256 + off] = arr[256 + off].max(y + 1);
         }
     }
 
@@ -18440,52 +18447,16 @@ impl Gen {
         }
     }
 
-    /// Merge a wave worker's feature-height maxima into both the owner and the
-    /// live `PopReadView` in a single pass with reusable chunk grouping buffers.
+    /// Merge a wave worker's chunk-array feature-height maxima directly into the live
+    /// `PopReadView` without duplicating entries in `self.feat_hm`.
     pub(crate) fn merge_feat_hm_with_view(
         &mut self,
-        entries: CoordMap<(i32, i32), (i32, i32)>,
+        entries: CoordMap<(i32, i32), Box<[i32; 512]>>,
         view: &PopReadView,
     ) {
-        if entries.is_empty() {
-            return;
+        for (ck, src) in entries {
+            view.merge_feat_hm_chunk(ck, src);
         }
-        thread_local! {
-            static HM_CHUNKS: std::cell::RefCell<Vec<((i32, i32), Vec<(usize, i32, i32)>)>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        HM_CHUNKS.with(|cell| {
-            let mut by_chunk = cell.borrow_mut();
-            for (_, list) in by_chunk.iter_mut() {
-                list.clear();
-            }
-            let mut used = 0usize;
-            for ((wx, wz), (non_air, solid)) in entries {
-                let e = self.feat_hm.entry((wx, wz)).or_insert((i32::MIN, i32::MIN));
-                e.0 = e.0.max(non_air);
-                e.1 = e.1.max(solid);
-                let ck = (wx >> 4, wz >> 4);
-                let off = ((wz & 15) as usize) * 16 + ((wx & 15) as usize);
-                if let Some((_, list)) = by_chunk[..used].iter_mut().find(|(k, _)| *k == ck) {
-                    list.push((off, non_air, solid));
-                } else if used < by_chunk.len() {
-                    by_chunk[used].0 = ck;
-                    by_chunk[used].1.push((off, non_air, solid));
-                    used += 1;
-                } else {
-                    by_chunk.push((ck, vec![(off, non_air, solid)]));
-                    used += 1;
-                }
-            }
-            for (ck, list) in &by_chunk[..used] {
-                let hm_lock = view.feat_hm_lock_or_create(*ck);
-                let mut arr = hm_lock.write().unwrap_or_else(|e| e.into_inner());
-                for &(off, non_air, solid) in list {
-                    arr[off] = arr[off].max(non_air);
-                    arr[256 + off] = arr[256 + off].max(solid);
-                }
-            }
-        });
     }
 
     /// Whether this owner suppresses generated ticks for a restored chunk; a wave worker
@@ -18495,7 +18466,7 @@ impl Gen {
     }
 
     /// Take a wave worker's feature-height maxima for the owner to merge at commit.
-    pub(crate) fn feat_hm_for_worker(&mut self) -> CoordMap<(i32, i32), (i32, i32)> {
+    pub(crate) fn feat_hm_for_worker(&mut self) -> CoordMap<(i32, i32), Box<[i32; 512]>> {
         std::mem::take(&mut self.feat_hm)
     }
 
@@ -18581,14 +18552,8 @@ impl Gen {
 
     /// Highest non-air (`0`) / solid (`1`) feature-written block + 1 in a column.
     pub(crate) fn feature_height(&self, x: i32, z: i32, solid: usize) -> i32 {
-        match self.feat_hm.get(&(x, z)) {
-            Some(e) => {
-                if solid == 0 {
-                    e.0
-                } else {
-                    e.1
-                }
-            }
+        match self.feat_hm.get(&(x >> 4, z >> 4)) {
+            Some(arr) => arr[solid * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize)],
             None => i32::MIN,
         }
     }
@@ -18885,18 +18850,13 @@ impl Gen {
             }
         }
         let feat_hm = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
-        for (&(wx, wz), &(non_air, solid)) in &self.feat_hm {
-            let (cx, cz) = (wx >> 4, wz >> 4);
+        for ((cx, cz), arr) in std::mem::take(&mut self.feat_hm) {
             let shard = pop_view_shard(cx, cz);
             if let Ok(mut m) = feat_hm[shard].write() {
-                let cell = m.entry((cx, cz)).or_insert_with(|| {
-                    std::sync::Arc::new(std::sync::RwLock::new(Box::new([i32::MIN; 512])))
-                });
-                if let Ok(mut arr) = cell.write() {
-                    let off = ((wz & 15) as usize) * 16 + ((wx & 15) as usize);
-                    arr[off] = arr[off].max(non_air);
-                    arr[256 + off] = arr[256 + off].max(solid);
-                }
+                m.insert(
+                    (cx, cz),
+                    std::sync::Arc::new(std::sync::RwLock::new(arr)),
+                );
             }
         }
         let mut carve_wg: CoordMap<(i32, i32), std::sync::Arc<[i32; 512]>> =
@@ -18929,9 +18889,9 @@ impl Gen {
         }
     }
 
-    /// Move all chunk feature buckets from a finished `PopReadView` back into `self.feat_c`
-    /// without cloning or rehashing.
-    pub(crate) fn restore_feat_c_from_view(&mut self, view: PopReadView) {
+    /// Move all chunk feature buckets and feature heightmaps from a finished `PopReadView`
+    /// back into `self.feat_c` and `self.feat_hm` without cloning or rehashing.
+    pub(crate) fn restore_from_pop_read_view(&mut self, view: PopReadView) {
         for shard in view.feat_c {
             let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
             self.feat_c.reserve(map.len());
@@ -18941,6 +18901,17 @@ impl Gen {
                     Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).clone(),
                 };
                 self.feat_c.insert(key, std::sync::Arc::new(bucket));
+            }
+        }
+        for shard in view.feat_hm {
+            let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+            self.feat_hm.reserve(map.len());
+            for (key, lock) in map {
+                let arr = match std::sync::Arc::try_unwrap(lock) {
+                    Ok(rw) => rw.into_inner().unwrap_or_else(|e| e.into_inner()),
+                    Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).clone(),
+                };
+                self.feat_hm.insert(key, arr);
             }
         }
     }
@@ -19146,7 +19117,7 @@ impl PopReadView {
         }
     }
 
-    pub(crate) fn feat_hm_lock_or_create(&self, ck: (i32, i32)) -> PopFeatHmLock {
+    pub(crate) fn merge_feat_hm_chunk(&self, ck: (i32, i32), src: Box<[i32; 512]>) {
         let shard = pop_view_shard(ck.0, ck.1);
         let existing = self.feat_hm[shard]
             .read()
@@ -19154,14 +19125,27 @@ impl PopReadView {
             .get(&ck)
             .cloned();
         match existing {
-            Some(h) => h,
+            Some(h) => {
+                let mut dst = h.write().unwrap_or_else(|e| e.into_inner());
+                for i in 0..512 {
+                    dst[i] = dst[i].max(src[i]);
+                }
+            }
             None => {
                 let mut m = self.feat_hm[shard]
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                std::sync::Arc::clone(m.entry(ck).or_insert_with(|| {
-                    std::sync::Arc::new(std::sync::RwLock::new(Box::new([i32::MIN; 512])))
-                }))
+                match m.entry(ck) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(std::sync::Arc::new(std::sync::RwLock::new(src)));
+                    }
+                    std::collections::hash_map::Entry::Occupied(o) => {
+                        let mut dst = o.get().write().unwrap_or_else(|e| e.into_inner());
+                        for i in 0..512 {
+                            dst[i] = dst[i].max(src[i]);
+                        }
+                    }
+                }
             }
         }
     }

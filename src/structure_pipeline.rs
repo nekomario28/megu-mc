@@ -2038,7 +2038,10 @@ fn merge_starts(mut parts: Vec<(usize, Start)>) -> Vec<Start> {
 }
 
 fn adapting_starts_uncached(d: &Defs, g: &mut Gen, cx: i32, cz: i32) -> Vec<(usize, Start)> {
-    starts_for_sets(d, g, &d.adapting_sets, cx, cz)
+    let active_adapting = preset_masks(d, g)
+        .map(|p| p.adapting_valid_sets.as_slice())
+        .unwrap_or(&d.adapting_sets);
+    starts_for_sets(d, g, active_adapting, cx, cz)
 }
 
 fn non_adapting_starts_uncached(d: &Defs, g: &mut Gen, cx: i32, cz: i32) -> Vec<(usize, Start)> {
@@ -2364,6 +2367,21 @@ pub(crate) fn cold_adapting_starts(
                 .is_none()
         }
     });
+    // Launch the adapting starts whose ±8 reference windows overlap the most chunks in
+    // `keys` first so the highest-impact starts begin at t=0 and maximize overlap.
+    if coords.len() > 1 {
+        coords.sort_unstable_by(|&(ax, az), &(bx, bz)| {
+            let ca = keys
+                .iter()
+                .filter(|&&(kx, kz)| (kx - ax).abs() <= 8 && (kz - az).abs() <= 8)
+                .count();
+            let cb = keys
+                .iter()
+                .filter(|&&(kx, kz)| (kx - bx).abs() <= 8 && (kz - bz).abs() <= 8)
+                .count();
+            cb.cmp(&ca).then_with(|| (ax, az).cmp(&(bx, bz)))
+        });
+    }
     coords
 }
 

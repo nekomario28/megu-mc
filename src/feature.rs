@@ -13004,7 +13004,7 @@ struct PopulateWorkerResult {
     direct_marks: WorkerDirectMarks,
     payloads: crate::generation_context::StagedPayloads,
     mineshaft_spawners: HashSet<(i32, i32, usize)>,
-    feat_hm: CoordMap<(i32, i32), (i32, i32)>,
+    feat_hm: CoordMap<(i32, i32), Box<[i32; 512]>>,
     leaves: Vec<GeneratedTick>,
     fluids: Vec<GeneratedTick>,
     /// The worker's resident terrain answers: the columns it built (`Gen::col_c`) and the
@@ -13488,7 +13488,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
         queue_closed.store(true, std::sync::atomic::Ordering::Relaxed);
         queue_cv.notify_all();
     });
-    g.restore_feat_c_from_view(view);
+    g.restore_from_pop_read_view(view);
     if prof_on {
         eprintln!(
             "[pop-par-prof] workers={workers} batches={c_batches}/{c_chunks} c_view={:.1}ms c_commit={:.1}ms w_work_cpu={:.1}ms",

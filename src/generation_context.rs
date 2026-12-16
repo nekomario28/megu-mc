@@ -873,6 +873,9 @@ impl<'a> FC<'a> {
     /// earlier writes. Wave windows are disjoint, so a column is at most in one of them.
     fn feature_height(&self, x: i32, z: i32, solid: usize) -> i32 {
         let own = self.g.feature_height(x, z, solid);
+        if let Some(v) = self.commit_view {
+            return own.max(v.feature_height(x, z, solid));
+        }
         let Some(o) = self.owner else {
             return own;
         };
