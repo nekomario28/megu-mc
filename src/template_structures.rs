@@ -5872,35 +5872,95 @@ pub(crate) mod generic_structures {
         )
     }
 
-    fn jigsaws_can_attach(parent: &BlockInfo, cand: &BlockInfo, reg: &BReg) -> bool {
-        let (p_front, p_top) = jigsaw_front_top(parent.state, reg);
-        let (c_front, c_top) = jigsaw_front_top(cand.state, reg);
-        if p_front != dir_opposite(c_front) {
-            return false;
+    /// Pre-parsed jigsaw block metadata cached once per `(template, rotation)`.
+    #[derive(Clone, Debug)]
+    struct CachedJigsaw {
+        pos: GPos,
+        front: &'static str,
+        top: &'static str,
+        has_nbt: bool,
+        name: Arc<str>,
+        target: Arc<str>,
+        pool: Arc<str>,
+        selection_priority: i32,
+        placement_priority: i32,
+        rollable: bool,
+    }
+
+    impl CachedJigsaw {
+        fn from_block(pos: GPos, state: u32, nbt: Option<&Tag>, reg: &BReg) -> Self {
+            let (front, top) = jigsaw_front_top(state, reg);
+            let has_nbt = nbt.is_some();
+            let (name, target, pool, selection_priority, placement_priority, rollable) =
+                if let Some(tag) = nbt {
+                    let name = nbt_str(tag, "name").map(|s| ns(&s)).unwrap_or_default();
+                    let target = nbt_str(tag, "target").map(|s| ns(&s)).unwrap_or_default();
+                    let pool = nbt_str(tag, "pool").unwrap_or_else(|| "minecraft:empty".to_owned());
+                    let selection_priority = nbt_int(tag, "selection_priority").unwrap_or(0);
+                    let placement_priority = nbt_int(tag, "placement_priority").unwrap_or(0);
+                    let rollable = match nbt_str(tag, "joint").as_deref() {
+                        Some("rollable") => true,
+                        Some("aligned") => false,
+                        _ => !dir_is_horizontal(front),
+                    };
+                    (
+                        Arc::<str>::from(name),
+                        Arc::<str>::from(target),
+                        Arc::<str>::from(pool),
+                        selection_priority,
+                        placement_priority,
+                        rollable,
+                    )
+                } else {
+                    (
+                        Arc::<str>::from(""),
+                        Arc::<str>::from(""),
+                        Arc::<str>::from("minecraft:empty"),
+                        0,
+                        0,
+                        !dir_is_horizontal(front),
+                    )
+                };
+            Self {
+                pos,
+                front,
+                top,
+                has_nbt,
+                name,
+                target,
+                pool,
+                selection_priority,
+                placement_priority,
+                rollable,
+            }
         }
-        let Some(p_nbt) = parent.nbt.as_ref() else {
-            return false;
-        };
-        let Some(c_nbt) = cand.nbt.as_ref() else {
-            return false;
-        };
-        let p_target = nbt_str(p_nbt, "target").map(|s| ns(&s)).unwrap_or_default();
-        let c_name = nbt_str(c_nbt, "name").map(|s| ns(&s)).unwrap_or_default();
-        if p_target != c_name {
-            return false;
+
+        fn translated(&self, offset: GPos) -> Self {
+            Self {
+                pos: (
+                    self.pos.0.wrapping_add(offset.0),
+                    self.pos.1.wrapping_add(offset.1),
+                    self.pos.2.wrapping_add(offset.2),
+                ),
+                front: self.front,
+                top: self.top,
+                has_nbt: self.has_nbt,
+                name: self.name.clone(),
+                target: self.target.clone(),
+                pool: self.pool.clone(),
+                selection_priority: self.selection_priority,
+                placement_priority: self.placement_priority,
+                rollable: self.rollable,
+            }
         }
-        let default_joint = if dir_is_horizontal(p_front) {
-            "aligned"
-        } else {
-            "rollable"
-        };
-        let joint = nbt_str(p_nbt, "joint").unwrap_or_else(|| default_joint.to_owned());
-        let rollable = match joint.as_str() {
-            "rollable" => true,
-            "aligned" => false,
-            _ => !dir_is_horizontal(p_front),
-        };
-        rollable || p_top == c_top
+    }
+
+    fn jigsaws_can_attach(parent: &CachedJigsaw, cand: &CachedJigsaw) -> bool {
+        parent.front == dir_opposite(cand.front)
+            && parent.has_nbt
+            && cand.has_nbt
+            && parent.target == cand.name
+            && (parent.rollable || parent.top == cand.top)
     }
 
     fn bb_contains_pos(bb: GBBox, p: GPos) -> bool {
@@ -6117,26 +6177,42 @@ pub(crate) mod generic_structures {
         }
     }
 
-    /// The template's jigsaw blocks rotated to `rot` at `(0,0,0)`, in palette
-    /// order. The expansion asks for this once per parent piece and per
-    /// candidate; the clone cost is bounded by the jigsaw-block count.
+    /// The template's pre-parsed jigsaw blocks rotated to `rot` at `(0,0,0)`,
+    /// cached once per `(template, rotation)` and shared via `Arc`.
     fn rotated_jigsaws(
         tpl: &Arc<Template>,
         rot: Rotation,
         reg: &BReg,
-    ) -> Vec<BlockInfo> {
-        match tpl.palettes.first() {
+    ) -> Vec<Arc<CachedJigsaw>> {
+        type RotatedJigsawCache =
+            HashMap<(usize, u8), (std::sync::Weak<Template>, Vec<Arc<CachedJigsaw>>)>;
+        thread_local! {
+            static ROTATED_JIGSAWS: std::cell::RefCell<RotatedJigsawCache> =
+                std::cell::RefCell::new(HashMap::new());
+        }
+        let key = (Arc::as_ptr(tpl) as usize, rot as u8);
+        if let Some((weak, list)) = ROTATED_JIGSAWS.with(|c| c.borrow().get(&key).cloned()) {
+            if weak.upgrade().is_some_and(|a| Arc::ptr_eq(&a, tpl)) {
+                return list;
+            }
+        }
+        let list: Vec<Arc<CachedJigsaw>> = match tpl.palettes.first() {
             None => Vec::new(),
             Some(pal) => pal
                 .iter()
                 .filter(|b| reg.name_of(b.state) == "minecraft:jigsaw")
-                .map(|b| BlockInfo {
-                    pos: transform_pos(b.pos, Mirror::None, rot, (0, 0, 0)),
-                    state: transform_state(b.state, rot, reg).unwrap_or(b.state),
-                    nbt: b.nbt.clone(),
+                .map(|b| {
+                    let tp = transform_pos(b.pos, Mirror::None, rot, (0, 0, 0));
+                    let state = transform_state(b.state, rot, reg).unwrap_or(b.state);
+                    Arc::new(CachedJigsaw::from_block(tp, state, b.nbt.as_ref(), reg))
                 })
                 .collect(),
-        }
+        };
+        ROTATED_JIGSAWS.with(|c| {
+            c.borrow_mut()
+                .insert(key, (Arc::downgrade(tpl), list.clone()))
+        });
+        list
     }
 
     fn element_shuffled_jigsaws<D: GenericJigsawRepo>(
@@ -6146,76 +6222,44 @@ pub(crate) mod generic_structures {
         rot: Rotation,
         rng: &mut Lcg,
         reg: &BReg,
-    ) -> Result<Vec<BlockInfo>, String> {
+    ) -> Result<Vec<Arc<CachedJigsaw>>, String> {
         match el {
             GenericPoolElement::Empty => Ok(Vec::new()),
             GenericPoolElement::Feature { .. } => {
                 // `FeaturePoolElement` contributes the bottom jigsaw, exactly as
                 // `JigsawPlacement` synthesizes it for the start delta.
-                let state = reg
+                if reg
                     .checked_state("minecraft:jigsaw", &[("orientation".into(), "down_south".into())])
-                    .ok_or("missing jigsaw down_south state")?;
-                let nbt = Tag::Compound(BTreeMap::from([
-                    (
-                        NbtString::text("name"),
-                        Tag::String(NbtString::text("minecraft:bottom")),
-                    ),
-                    (
-                        NbtString::text("final_state"),
-                        Tag::String(NbtString::text("minecraft:air")),
-                    ),
-                    (
-                        NbtString::text("pool"),
-                        Tag::String(NbtString::text("minecraft:empty")),
-                    ),
-                    (
-                        NbtString::text("target"),
-                        Tag::String(NbtString::text("minecraft:empty")),
-                    ),
-                    (
-                        NbtString::text("joint"),
-                        Tag::String(NbtString::text("rollable")),
-                    ),
-                ]));
-                Ok(vec![BlockInfo {
+                    .is_none()
+                {
+                    return Err("missing jigsaw down_south state".into());
+                }
+                Ok(vec![Arc::new(CachedJigsaw {
                     pos,
-                    state,
-                    nbt: Some(nbt),
-                }])
+                    front: "down",
+                    top: "south",
+                    has_nbt: true,
+                    name: Arc::from("minecraft:bottom"),
+                    target: Arc::from("minecraft:empty"),
+                    pool: Arc::from("minecraft:empty"),
+                    selection_priority: 0,
+                    placement_priority: 0,
+                    rollable: true,
+                })])
             }
             GenericPoolElement::Single { location, .. }
             | GenericPoolElement::LegacySingle { location, .. } => {
                 let tpl = repo.template(location, reg)?;
-                let mut list: Vec<BlockInfo> = if pos == (0, 0, 0) {
+                let mut list: Vec<Arc<CachedJigsaw>> = if pos == (0, 0, 0) {
                     rotated_jigsaws(&tpl, rot, reg)
                 } else {
                     rotated_jigsaws(&tpl, rot, reg)
-                        .into_iter()
-                        .map(|b| BlockInfo {
-                            pos: (
-                                b.pos.0.wrapping_add(pos.0),
-                                b.pos.1.wrapping_add(pos.1),
-                                b.pos.2.wrapping_add(pos.2),
-                            ),
-                            state: b.state,
-                            nbt: b.nbt.clone(),
-                        })
+                        .iter()
+                        .map(|b| Arc::new(b.translated(pos)))
                         .collect()
                 };
                 util_shuffle(&mut list, rng);
-                list.sort_by(|a, b| {
-                    let pa = a
-                        .nbt
-                        .as_ref()
-                        .and_then(|t| nbt_int(t, "selection_priority"))
-                        .unwrap_or(0);
-                    let pb = b
-                        .nbt
-                        .as_ref()
-                        .and_then(|t| nbt_int(t, "selection_priority"))
-                        .unwrap_or(0);
-                    pb.cmp(&pa)
-                });
+                list.sort_by(|a, b| b.selection_priority.cmp(&a.selection_priority));
                 Ok(list)
             }
             GenericPoolElement::List { elements, .. } => {
@@ -6228,12 +6272,17 @@ pub(crate) mod generic_structures {
         }
     }
 
-    fn pool_max_size<D: GenericJigsawRepo>(
+    fn pool_max_size_cached<D: GenericJigsawRepo>(
         repo: &mut D,
         pool_id: &str,
         reg: &BReg,
+        memo: &mut HashMap<String, i32>,
     ) -> Result<i32, String> {
+        if let Some(&cached) = memo.get(pool_id) {
+            return Ok(cached);
+        }
         let Some(pool) = repo.pool(pool_id).cloned() else {
+            memo.insert(pool_id.to_owned(), 0);
             return Ok(0);
         };
         let mut best = 0i32;
@@ -6244,6 +6293,7 @@ pub(crate) mod generic_structures {
             let bb = element_bb(repo, el, (0, 0, 0), Rotation::None, reg)?;
             best = best.max(bb_yspan(bb));
         }
+        memo.insert(pool_id.to_owned(), best);
         Ok(best)
     }
 
@@ -6258,6 +6308,7 @@ pub(crate) mod generic_structures {
         root_shape: GFreeShape,
         local_shapes: Vec<Option<GFreeShape>>,
         queue: GPriorityQueue<(usize, GShapeSlot, i32)>,
+        pool_max_memo: HashMap<String, i32>,
     }
 
     impl<D: GenericJigsawRepo, W: GenericJigsawWorld> GPlacer<'_, D, W> {
@@ -6291,19 +6342,14 @@ pub(crate) mod generic_structures {
             self.local_shapes.push(None);
 
             for p_jig in parent_jigsaws {
-                let (p_front, _) = jigsaw_front_top(p_jig.state, self.reg);
+                let p_front = p_jig.front;
                 let p_jig_pos = p_jig.pos;
                 let n = dir_normal(p_front);
                 let target_pos = (p_jig_pos.0 + n.0, p_jig_pos.1 + n.1, p_jig_pos.2 + n.2);
                 let parent_jig_rel_y = p_jig_pos.1 - parent_min_y;
                 let mut cached_hm_k: i32 = -1;
 
-                let raw_pool = p_jig
-                    .nbt
-                    .as_ref()
-                    .and_then(|t| nbt_str(t, "pool"))
-                    .unwrap_or_else(|| "minecraft:empty".to_owned());
-                let pool_id = self.pool_id(&raw_pool);
+                let pool_id = self.pool_id(&p_jig.pool);
                 let Some(pool) = self.repo.pool(&pool_id).cloned() else {
                     continue;
                 };
@@ -6325,11 +6371,7 @@ pub(crate) mod generic_structures {
                 }
                 candidates.extend(fallback.get_shuffled_templates(&mut self.gen_rng));
 
-                let placement_priority = p_jig
-                    .nbt
-                    .as_ref()
-                    .and_then(|t| nbt_int(t, "placement_priority"))
-                    .unwrap_or(0);
+                let placement_priority = p_jig.placement_priority;
 
                 'cand_loop: for cand_el in candidates {
                     if matches!(cand_el, GenericPoolElement::Empty) {
@@ -6351,56 +6393,76 @@ pub(crate) mod generic_structures {
                             &mut self.gen_rng,
                             self.reg,
                         )?;
-                        let cand_zero_bb =
-                            element_bb(&mut *self.repo, &cand_el, (0, 0, 0), cand_rot, self.reg)?;
-                        let expansion = if self.structure.use_expansion_hack
-                            && bb_yspan(cand_zero_bb) <= 16
-                        {
-                            let mut best = 0i32;
-                            for cj in &cand_jigs {
-                                let (cf, _) = jigsaw_front_top(cj.state, self.reg);
-                                let cn = dir_normal(cf);
-                                let adj = (cj.pos.0 + cn.0, cj.pos.1 + cn.1, cj.pos.2 + cn.2);
-                                if !bb_contains_pos(cand_zero_bb, adj) {
-                                    continue;
-                                }
-                                let cj_pool_id = self.pool_id(
-                                    &cj.nbt
-                                        .as_ref()
-                                        .and_then(|t| nbt_str(t, "pool"))
-                                        .unwrap_or_else(|| "minecraft:empty".to_owned()),
-                                );
-                                let s1 = pool_max_size(&mut *self.repo, &cj_pool_id, self.reg)?;
-                                let s2 = if let Some(p) = self.repo.pool(&cj_pool_id) {
-                                    let fb = p.fallback.clone();
-                                    pool_max_size(&mut *self.repo, &fb, self.reg)?
-                                } else {
-                                    0
-                                };
-                                best = best.max(s1.max(s2));
-                            }
-                            best
-                        } else {
-                            0
-                        };
+                        let mut cand_zero_bb_and_exp: Option<(GBBox, i32)> = None;
 
                         for cand_jig in &cand_jigs {
-                            if !jigsaws_can_attach(&p_jig, cand_jig, self.reg) {
+                            if !jigsaws_can_attach(&p_jig, cand_jig.as_ref()) {
                                 continue;
                             }
+                            let (cand_zero_bb, expansion) = match cand_zero_bb_and_exp {
+                                Some(cached) => cached,
+                                None => {
+                                    let cand_zero_bb = element_bb(
+                                        &mut *self.repo,
+                                        &cand_el,
+                                        (0, 0, 0),
+                                        cand_rot,
+                                        self.reg,
+                                    )?;
+                                    let expansion = if self.structure.use_expansion_hack
+                                        && bb_yspan(cand_zero_bb) <= 16
+                                    {
+                                        let mut best = 0i32;
+                                        for cj in &cand_jigs {
+                                            let cn = dir_normal(cj.front);
+                                            let adj = (
+                                                cj.pos.0 + cn.0,
+                                                cj.pos.1 + cn.1,
+                                                cj.pos.2 + cn.2,
+                                            );
+                                            if !bb_contains_pos(cand_zero_bb, adj) {
+                                                continue;
+                                            }
+                                            let cj_pool_id = self.pool_id(&cj.pool);
+                                            let s1 = pool_max_size_cached(
+                                                &mut *self.repo,
+                                                &cj_pool_id,
+                                                self.reg,
+                                                &mut self.pool_max_memo,
+                                            )?;
+                                            let s2 = if let Some(p) = self.repo.pool(&cj_pool_id) {
+                                                let fb = p.fallback.clone();
+                                                pool_max_size_cached(
+                                                    &mut *self.repo,
+                                                    &fb,
+                                                    self.reg,
+                                                    &mut self.pool_max_memo,
+                                                )?
+                                            } else {
+                                                0
+                                            };
+                                            best = best.max(s1.max(s2));
+                                        }
+                                        best
+                                    } else {
+                                        0
+                                    };
+                                    cand_zero_bb_and_exp = Some((cand_zero_bb, expansion));
+                                    (cand_zero_bb, expansion)
+                                }
+                            };
                             let cj_pos = cand_jig.pos;
                             let cand_offset = (
                                 target_pos.0 - cj_pos.0,
                                 target_pos.1 - cj_pos.1,
                                 target_pos.2 - cj_pos.2,
                             );
-                            let cand_bb_at_off = element_bb(
-                                &mut *self.repo,
-                                &cand_el,
-                                cand_offset,
-                                cand_rot,
-                                self.reg,
-                            )?;
+                            let cand_bb_at_off = gbb_move(
+                                cand_zero_bb,
+                                cand_offset.0,
+                                cand_offset.1,
+                                cand_offset.2,
+                            );
                             let cand_bb_min_y = cand_bb_at_off[1];
                             let cand_rigid = cand_el.projection() == GenericProjection::Rigid;
                             let cj_y = cj_pos.1;
@@ -6559,13 +6621,9 @@ pub(crate) mod generic_structures {
             )?;
             let mut found = None;
             for j in jigsaws {
-                if let Some(nbt) = &j.nbt {
-                    if nbt_str(nbt, "name").map(|s| ns(&s)).as_deref()
-                        == Some(jigsaw_name.as_str())
-                    {
-                        found = Some(j.pos);
-                        break;
-                    }
+                if j.has_nbt && !j.name.is_empty() && j.name.as_ref() == jigsaw_name.as_str() {
+                    found = Some(j.pos);
+                    break;
                 }
             }
             let found_pos = found.ok_or_else(|| format!("missing start_jigsaw_name: {jigsaw_name}"))?;
@@ -6642,6 +6700,7 @@ pub(crate) mod generic_structures {
             root_shape,
             local_shapes: Vec::new(),
             queue: GPriorityQueue::new(),
+            pool_max_memo: HashMap::new(),
         };
         placer.try_place_children(0, GShapeSlot::Root, 0)?;
         while let Some((piece_idx, slot, depth)) = placer.queue.pop() {

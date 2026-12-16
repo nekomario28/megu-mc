@@ -14116,10 +14116,14 @@ impl CarveRun<'_> {
         for lx in x0..=x1 {
             let bx = min_x + lx;
             let nx = (bx as f64 + 0.5 - x) / hr;
+            let nx2 = nx * nx;
+            if nx2 >= 1.0 {
+                continue;
+            }
             for lz in z0..=z1 {
                 let bz = min_z + lz;
                 let nz = (bz as f64 + 0.5 - z) / hr;
-                let nx2_nz2 = nx * nx + nz * nz;
+                let nx2_nz2 = nx2 + nz * nz;
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
@@ -14288,16 +14292,29 @@ impl CarveRun<'_> {
         for lx in x0..=x1 {
             let bx = min_x + lx;
             let nx = (bx as f64 + 0.5 - x) / hr;
+            let nx2 = nx * nx;
+            if nx2 >= 1.0 {
+                continue;
+            }
             for lz in z0..=z1 {
                 let bz = min_z + lz;
                 let nz = (bz as f64 + 0.5 - z) / hr;
-                let nx2_nz2 = nx * nx + nz * nz;
+                let nx2_nz2 = nx2 + nz * nz;
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
                 let mut reached_surface = false;
-                let mut yy = y1;
-                while yy > y0 {
+                let (col_y0, col_y1) = if vr > 0.0 {
+                    let max_ny = (1.0 - nx2_nz2).sqrt();
+                    (
+                        y0.max((y + 0.5 - max_ny * vr).floor() as i32 - 1),
+                        y1.min((y + 0.5 + max_ny * vr).floor() as i32 + 1),
+                    )
+                } else {
+                    (y0, y1)
+                };
+                let mut yy = col_y1;
+                while yy > col_y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
                     // `+ 0.5` the x and z coordinates use (carveEllipsoid's
                     // `i2d; ldc 0.5; dsub`). Using +0.5 lifts every ellipsoid by
@@ -14307,7 +14324,7 @@ impl CarveRun<'_> {
                     // mask already claimed is skipped unless `debug_mode` is on — vanilla's
                     // `if (mask.get(x,y,z) && !isDebug(config)) continue;`.
                     if ny > self.floor
-                        && nx * nx + ny * ny + nz * nz < 1.0
+                        && nx2_nz2 + ny * ny < 1.0
                         && (!self.mask_get(lx, yy, lz) || debug_on)
                     {
                         self.mask_set(lx, yy, lz);
@@ -14335,6 +14352,10 @@ impl CarveRun<'_> {
         reached_surface: &mut bool,
     ) -> bool {
         let cur = self.read(g, cc, x, y, z);
+        let debug = c.debug.states();
+        if cur == 0 && debug.is_none() {
+            return false;
+        }
         let br = match self.br {
             Some(br) => br,
             None => return false,
@@ -14348,7 +14369,6 @@ impl CarveRun<'_> {
             *reached_surface = true;
         }
         // `if (!canReplaceBlock(config, state) && !isDebug(config)) return false;`
-        let debug = c.debug.states();
         if debug.is_none() && !is_replaceable(c, br, cur) {
             return false;
         }

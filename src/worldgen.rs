@@ -12463,6 +12463,27 @@ pub(crate) struct SurfaceMats {
     /// range can skip every per-cell `mat_in` check.
     min_mat_y: i16,
     max_mat_y: i16,
+    /// Per-section bitmask (bit `(y - min_y) >> 4`) of 16-block sections that
+    /// contain at least one non-`u16::MAX` material override. Unlocks `deep_fast`
+    /// across underground sections sitting between bedrock and the surface.
+    sec_mat_mask: u64,
+}
+
+impl SurfaceMats {
+    #[inline]
+    fn section_has_mats(&self, sy: i32, min_y: i32) -> bool {
+        if sy + 15 < i32::from(self.min_mat_y) || sy > i32::from(self.max_mat_y) {
+            return false;
+        }
+        let rel = sy - min_y;
+        if rel >= 0 && (rel & 15) == 0 {
+            let si = (rel >> 4) as u32;
+            if si < 64 {
+                return (self.sec_mat_mask & (1u64 << si)) != 0;
+            }
+        }
+        true
+    }
 }
 
 /// Interior-mutable container for the lazy [`SurfaceMats`]. A finished column carries
@@ -14704,7 +14725,7 @@ impl Gen {
         let mut mats: Option<&SurfaceMats> = cc.mats.cell.get();
         let mut mats_checked = mats.is_some();
         let mut section_has_mats = mats
-            .map(|m| sy + 15 >= i32::from(m.min_mat_y) && sy <= i32::from(m.max_mat_y))
+            .map(|m| m.section_has_mats(sy, self.min_y))
             .unwrap_or(true);
         // Sound per-noise-strip sign classification from the corner grid (0=mixed,
         // 1=all corners > 1e-12 -> guaranteed solid, 2=all corners <= 0 -> guaranteed air).
@@ -14712,6 +14733,12 @@ impl Gen {
         // beardifier is active on this chunk.
         let mut strip_sign = [0u8; 16];
         let mut use_strip_sign = false;
+        let deep_lava_section = !skip_air_cells
+            && !aq_trace
+            && !check_ext
+            && !m3_read
+            && has_aq
+            && sy + 15 < lava_cut;
         let can_uniform_aq = !aq_trace && !check_ext && !m3_read && has_aq && in_y_window && sy >= -53;
         if can_uniform_aq
             && matches!(aq_uniform, AqSecUniform::Unknown)
@@ -14734,16 +14761,10 @@ impl Gen {
             });
             let can_solid = self.exact_sign_interp.is_some()
                 && (self.min_pos_guard.is_none() || guard_pair.is_some());
-            let deep_lava_section = !skip_air_cells
-                && !aq_trace
-                && !check_ext
-                && !m3_read
-                && has_aq
-                && sy + 15 < lava_cut;
             let uniform_aq_section = can_uniform_aq
                 && match aq_uniform {
                     AqSecUniform::Uniform(_) => true,
-                    AqSecUniform::MixedMaxY(max_lvl_y) => sy >= max_lvl_y.saturating_add(5),
+                    AqSecUniform::MixedMaxY(max_lvl_y) => sy + 15 >= max_lvl_y.saturating_add(5),
                     _ => false,
                 };
             let can_air = (skip_air_cells || deep_lava_section || uniform_aq_section)
@@ -14810,6 +14831,14 @@ impl Gen {
                 continue;
             }
             let uniform_deep = self.deep_state_uniform_for_y(y);
+            let sign2_air_only = skip_air_cells
+                || matches!(
+                    aq_uniform,
+                    AqSecUniform::MixedMaxY(max_lvl_y) if y >= max_lvl_y.saturating_add(5)
+                );
+            let sign2_can_skip = sign2_air_only
+                || (can_uniform_aq && matches!(aq_uniform, AqSecUniform::Uniform(_)))
+                || (deep_lava_section && y < lava_cut);
             let yi_rel = (ly as usize) >> 3;
             for lz in 0..16i32 {
                 let z = cz * 16 + lz;
@@ -14830,13 +14859,8 @@ impl Gen {
                     } else {
                         0
                     };
-                    if sign == 2 {
-                        if skip_air_cells
-                            || matches!(
-                                aq_uniform,
-                                AqSecUniform::MixedMaxY(max_lvl_y) if y >= max_lvl_y.saturating_add(5)
-                            )
-                        {
+                    if sign == 2 && sign2_can_skip {
+                        if sign2_air_only {
                             // already 0 (air)
                         } else if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = aq_uniform {
                             let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
@@ -14901,8 +14925,7 @@ impl Gen {
                             if !mats_checked {
                                 if let Some(m) = mats {
                                     mats_checked = true;
-                                    section_has_mats = sy + 15 >= i32::from(m.min_mat_y)
-                                        && sy <= i32::from(m.max_mat_y);
+                                    section_has_mats = m.section_has_mats(sy, self.min_y);
                                 }
                             }
                             row[(lx + k as i32) as usize] = state;
@@ -15035,8 +15058,7 @@ impl Gen {
                         if !mats_checked {
                             if let Some(m) = mats {
                                 mats_checked = true;
-                                section_has_mats = sy + 15 >= i32::from(m.min_mat_y)
-                                    && sy <= i32::from(m.max_mat_y);
+                                section_has_mats = m.section_has_mats(sy, self.min_y);
                             }
                         }
                         let lx = lx + k as i32;
@@ -16647,8 +16669,26 @@ impl Gen {
         // (preserving `cc.carve_sched` bit for bit).
         let mut sec_uniform = [AqSecUniform::Unknown; 32];
         let mut last_skipped: Option<(i32, i32, i32)> = None;
+        // `prelim_est` is constant across each 4x4 quart cell `(x >> 2, z >> 2)`, so
+        // precompute the 16 quart caps once per chunk instead of 256 per-column lookups.
+        let mut cap_q = [self.sea.min(top); 16];
+        if has_aq {
+            for qz in 0..4usize {
+                let wz_q = cz * 16 + (qz as i32) * 4;
+                for qx in 0..4usize {
+                    let wx_q = cx * 16 + (qx as i32) * 4;
+                    let prelim = self.prelim_est(wx_q, wz_q);
+                    cap_q[(qz << 2) | qx] = self
+                        .sea
+                        .max(prelim.saturating_add(8))
+                        .saturating_add(4)
+                        .min(top);
+                }
+            }
+        }
         for lz in 0..16usize {
             let wz = cz * 16 + lz as i32;
+            let qz_row = (lz >> 2) << 2;
             let mut xb = 0usize;
             while xb < 16 {
                 let wx = cx * 16 + xb as i32;
@@ -16662,15 +16702,7 @@ impl Gen {
                     let s = cc.surf[lz * 16 + xb + k] as i32;
                     sy[k] = s;
                     wt[k] = s;
-                    let c = if has_aq {
-                        let prelim = self.prelim_est(wx + k as i32, wz);
-                        self.sea
-                            .max(prelim.saturating_add(8))
-                            .saturating_add(4)
-                            .min(top)
-                    } else {
-                        self.sea.min(top)
-                    };
+                    let c = cap_q[qz_row | ((xb + k) >> 2)];
                     cap[k] = c;
                     if s < c {
                         live += 1;
@@ -16969,15 +17001,28 @@ impl Gen {
         }
         let mut min_mat_y = i16::MAX;
         let mut max_mat_y = i16::MIN;
+        let mut sec_mat_mask = 0u64;
         for m in mats.iter().flatten() {
             if !m.vals.is_empty() {
-                let lo = m.lo;
-                let hi = lo.saturating_add((m.vals.len() - 1) as i16);
-                if lo < min_mat_y {
-                    min_mat_y = lo;
-                }
-                if hi > max_mat_y {
-                    max_mat_y = hi;
+                let lo = i32::from(m.lo);
+                for (off, &v) in m.vals.iter().enumerate() {
+                    if v != u16::MAX {
+                        let y = lo + off as i32;
+                        let yi16 = y as i16;
+                        if yi16 < min_mat_y {
+                            min_mat_y = yi16;
+                        }
+                        if yi16 > max_mat_y {
+                            max_mat_y = yi16;
+                        }
+                        let rel = y - g.min_y;
+                        if rel >= 0 {
+                            let si = (rel >> 4) as u32;
+                            if si < 64 {
+                                sec_mat_mask |= 1u64 << si;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -16987,6 +17032,7 @@ impl Gen {
             ext_range,
             min_mat_y,
             max_mat_y,
+            sec_mat_mask,
         }
     }
 }
