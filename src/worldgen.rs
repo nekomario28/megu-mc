@@ -3813,6 +3813,9 @@ struct AqCell12 {
     slot: usize,
     last_y: i32,
     last_z: i32,
+    hits: u16,
+    uniform_checked: bool,
+    uniform_lvl: Option<(i32, u8)>,
     px: [i32; 12],
     py: [i32; 12],
     pz: [i32; 12],
@@ -3832,6 +3835,9 @@ impl AqCell12 {
             slot: 0,
             last_y: i32::MIN,
             last_z: i32::MIN,
+            hits: 0,
+            uniform_checked: false,
+            uniform_lvl: None,
             px: [0; 12],
             py: [0; 12],
             pz: [0; 12],
@@ -15619,6 +15625,7 @@ impl Gen {
         sc
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_ynoise_grid(
         &self,
         cells: &mut [f64],
@@ -15627,6 +15634,7 @@ impl Gen {
         nx: usize,
         ny: usize,
         kind: InterpKind,
+        borders: [Option<&[f64]>; 4],
     ) {
         let InterpKind::YNoise {
             y_grad,
@@ -15681,15 +15689,42 @@ impl Gen {
             v
         };
         let n_act = active_yi.len();
+        let last = nx - 1;
         for zi in 0..nx {
             let bz = (cz * 16 + (zi as i32) * self.noise_cell_w) as f64 * xzs;
             let vz8 = [bz; 8];
             let vz4 = [bz; 4];
             for xi in 0..nx {
+                let col_base = (zi * nx + xi) * ny;
+                if zi == 0 {
+                    if let Some(src) = borders[2] {
+                        let sbase = (last * nx + xi) * ny;
+                        cells[col_base..col_base + ny].copy_from_slice(&src[sbase..sbase + ny]);
+                        continue;
+                    }
+                } else if zi == last {
+                    if let Some(src) = borders[3] {
+                        let sbase = xi * ny;
+                        cells[col_base..col_base + ny].copy_from_slice(&src[sbase..sbase + ny]);
+                        continue;
+                    }
+                }
+                if xi == 0 {
+                    if let Some(src) = borders[0] {
+                        let sbase = (zi * nx + last) * ny;
+                        cells[col_base..col_base + ny].copy_from_slice(&src[sbase..sbase + ny]);
+                        continue;
+                    }
+                } else if xi == last {
+                    if let Some(src) = borders[1] {
+                        let sbase = (zi * nx) * ny;
+                        cells[col_base..col_base + ny].copy_from_slice(&src[sbase..sbase + ny]);
+                        continue;
+                    }
+                }
                 let bx = (cx * 16 + (xi as i32) * self.noise_cell_w) as f64 * xzs;
                 let vx8 = [bx; 8];
                 let vx4 = [bx; 4];
-                let col_base = (zi * nx + xi) * ny;
                 let mut i = 0usize;
                 while i + 8 <= n_act {
                     let vy8 = [
@@ -16037,6 +16072,38 @@ impl Gen {
         false
     }
 
+    fn peek_neighbor_cols(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        ny: usize,
+    ) -> Option<std::sync::Arc<ChunkCols>> {
+        let (cell_w, cell_h, min_y) = (self.noise_cell_w, self.noise_cell_h, self.min_y);
+        let ok = move |c: &std::sync::Arc<ChunkCols>| {
+            c.cell_w == cell_w && c.cell_h == cell_h && c.min_y == min_y && c.ny == ny
+        };
+        if let Some(c) = self.base_c.get(&(cx, cz)).or_else(|| self.col_c.get(&(cx, cz))) {
+            if ok(c) {
+                return Some(std::sync::Arc::clone(c));
+            }
+        }
+        let share = self.round_share()?;
+        let key = self.terrain_share_key(cx, cz);
+        share
+            .bases
+            .peek(&key)
+            .flatten()
+            .or_else(|| share.cols.peek(&key).flatten())
+            .or_else(|| {
+                let f = self.share_fallback(&share)?;
+                f.bases
+                    .peek(&key)
+                    .flatten()
+                    .or_else(|| f.cols.peek(&key).flatten())
+            })
+            .filter(ok)
+    }
+
     fn fill_interp_grids(
         &mut self,
         (cx, cz): (i32, i32),
@@ -16045,6 +16112,17 @@ impl Gen {
         nodes: &[(usize, InterpKind)],
         cols: Option<&DfCols>,
     ) {
+        let can_copy = nx >= 2 && (nx as i32 - 1) * self.noise_cell_w == 16 && !wg_count();
+        let neighbors: [Option<std::sync::Arc<ChunkCols>>; 4] = if can_copy {
+            [
+                self.peek_neighbor_cols(cx - 1, cz, ny),
+                self.peek_neighbor_cols(cx + 1, cz, ny),
+                self.peek_neighbor_cols(cx, cz - 1, ny),
+                self.peek_neighbor_cols(cx, cz + 1, ny),
+            ]
+        } else {
+            [None, None, None, None]
+        };
         let mut general = Vec::with_capacity(nodes.len());
         for &(iid, kind) in nodes {
             if grids[iid].is_some() {
@@ -16057,7 +16135,13 @@ impl Gen {
                 }
                 InterpKind::YNoise { .. } => {
                     let mut cells = vec![0.0; nx * nx * ny].into_boxed_slice();
-                    self.fill_ynoise_grid(&mut cells, cx, cz, nx, ny, kind);
+                    let borders: [Option<&[f64]>; 4] = std::array::from_fn(|dir| {
+                        neighbors[dir]
+                            .as_deref()
+                            .and_then(|c| c.grids.get(iid))
+                            .and_then(|g| g.as_deref())
+                    });
+                    self.fill_ynoise_grid(&mut cells, cx, cz, nx, ny, kind, borders);
                     grids[iid] = Some(cells);
                 }
             }
@@ -16073,8 +16157,41 @@ impl Gen {
                 .iter()
                 .map(|&(iid, _)| (iid, cols.prog(iid).unwrap()))
                 .collect();
+            let copy_ok: [bool; 4] = std::array::from_fn(|dir| {
+                neighbors[dir].as_deref().is_some_and(|c| {
+                    resolved
+                        .iter()
+                        .all(|&(iid, _)| c.grids.get(iid).is_some_and(|g| g.is_some()))
+                })
+            });
+            let last = nx - 1;
             for zi in 0..nx {
                 for xi in 0..nx {
+                    let copied = if zi == 0 && copy_ok[2] {
+                        Some((2usize, (last * nx + xi) * ny))
+                    } else if zi == last && copy_ok[3] {
+                        Some((3usize, xi * ny))
+                    } else if xi == 0 && copy_ok[0] {
+                        Some((0usize, (zi * nx + last) * ny))
+                    } else if xi == last && copy_ok[1] {
+                        Some((1usize, (zi * nx) * ny))
+                    } else {
+                        None
+                    };
+                    if let Some((dir, sbase)) = copied {
+                        if let Some(nb) = neighbors[dir].as_deref() {
+                            let dbase = (zi * nx + xi) * ny;
+                            for &(iid, _) in &resolved {
+                                if let (Some(dst), Some(src)) =
+                                    (grids[iid].as_deref_mut(), nb.grids[iid].as_deref())
+                                {
+                                    dst[dbase..dbase + ny]
+                                        .copy_from_slice(&src[sbase..sbase + ny]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let bx = cx * 16 + (xi as i32) * self.noise_cell_w;
                     let bz = cz * 16 + (zi as i32) * self.noise_cell_w;
                     cols.begin(self, bx, bz, &mut sc);
@@ -19835,6 +19952,9 @@ impl Gen {
             slot,
             last_y: y,
             last_z: z,
+            hits: 1,
+            uniform_checked: false,
+            uniform_lvl: None,
             px: cpx,
             py: cpy,
             pz: cpz,
@@ -19843,25 +19963,8 @@ impl Gen {
         };
         Some((near, slot))
     }
-    /// Fast `aq_sched` check for a section whose aquifer levels are all identical:
-    /// `sim12 >= AQ_FLOWING_UPDATE_SIMULARITY` iff the two smallest squared distances
-    /// among the 12 candidate aquifer nodes satisfy `d1 - d0 <= 44`.
-    fn aq_near2_diff_le44(&mut self, x: i32, y: i32, z: i32) -> bool {
-        let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
-        let (cx, cz) = (x >> 4, z >> 4);
-        if !(self.aq_cell12.valid
-            && self.aq_cell12.sx == sx
-            && self.aq_cell12.sy == sy
-            && self.aq_cell12.sz == sz
-            && self.aq_cell12.cx == cx
-            && self.aq_cell12.cz == cz)
-        {
-            if let Some((near, _)) = self.aq_near3(x, y, z) {
-                return near[1].1 - near[0].1 <= 44;
-            }
-            let near = self.aq_near3_uncached(x, y, z);
-            return near[1].1 - near[0].1 <= 44;
-        }
+    #[inline]
+    fn aq_near2_diff_le44_cached(&mut self, x: i32, y: i32, z: i32) -> bool {
         let c12 = &mut self.aq_cell12;
         if c12.last_y != y || c12.last_z != z {
             for i in 0..12 {
@@ -19888,6 +19991,27 @@ impl Gen {
             }
         }
         d1 - d0 <= 44
+    }
+    /// Fast `aq_sched` check for a section whose aquifer levels are all identical:
+    /// `sim12 >= AQ_FLOWING_UPDATE_SIMULARITY` iff the two smallest squared distances
+    /// among the 12 candidate aquifer nodes satisfy `d1 - d0 <= 44`.
+    fn aq_near2_diff_le44(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
+        let (cx, cz) = (x >> 4, z >> 4);
+        if !(self.aq_cell12.valid
+            && self.aq_cell12.sx == sx
+            && self.aq_cell12.sy == sy
+            && self.aq_cell12.sz == sz
+            && self.aq_cell12.cx == cx
+            && self.aq_cell12.cz == cz)
+        {
+            if let Some((near, _)) = self.aq_near3(x, y, z) {
+                return near[1].1 - near[0].1 <= 44;
+            }
+            let near = self.aq_near3_uncached(x, y, z);
+            return near[1].1 - near[0].1 <= 44;
+        }
+        self.aq_near2_diff_le44_cached(x, y, z)
     }
     /// Uncached selection for the out-of-window fallback: same 12 cells, same `>=`
     /// tie rule, but sample positions computed directly (the flat index is unused).
@@ -20737,6 +20861,42 @@ impl Gen {
         }
         if aq_trace_any {
             g.aq_pos_trace(x, y, z);
+        } else if !m3_read {
+            let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
+            let (cx, cz) = (x >> 4, z >> 4);
+            if g.aq_cell12.valid
+                && g.aq_cell12.sx == sx
+                && g.aq_cell12.sy == sy
+                && g.aq_cell12.sz == sz
+                && g.aq_cell12.cx == cx
+                && g.aq_cell12.cz == cz
+            {
+                let hits = g.aq_cell12.hits.saturating_add(1);
+                g.aq_cell12.hits = hits;
+                if !g.aq_cell12.uniform_checked && hits >= 2 {
+                    let slot = g.aq_cell12.slot;
+                    let idxs = g.aq_cell12.idx;
+                    let first = g.aq_cell_level(slot, idxs[0], false);
+                    let mut uniform = Some(first);
+                    for &idx in &idxs[1..] {
+                        if g.aq_cell_level(slot, idx, false) != first {
+                            uniform = None;
+                            break;
+                        }
+                    }
+                    g.aq_cell12.uniform_checked = true;
+                    g.aq_cell12.uniform_lvl = uniform;
+                }
+                if let Some((lvl_y, lvl_kind)) = g.aq_cell12.uniform_lvl {
+                    let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
+                    g.aq_sched = g.aq_near2_diff_le44_cached(x, y, z);
+                    return Some(match blk {
+                        1 => water,
+                        2 => lava,
+                        _ => 0,
+                    });
+                }
+            }
         }
         let (near, slot) = match g.aq_near3(x, y, z) {
             Some((near, slot)) => (near, Some(slot)),
