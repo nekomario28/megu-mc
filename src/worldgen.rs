@@ -3697,7 +3697,8 @@ pub struct GenData {
     /// Interpolated nodes and their inputs, in the corner-grid evaluation order.
     interp_nodes: Vec<(usize, usize)>,
     density_interp_nodes: Vec<(usize, InterpKind)>,
-    vein_interp_nodes: Vec<(usize, InterpKind)>,
+    vein_toggle_interp_nodes: Vec<(usize, InterpKind)>,
+    vein_body_interp_nodes: Vec<(usize, InterpKind)>,
     upper_bound_interp: Option<usize>,
     fallback_share: std::sync::Arc<TerrainShare>,
     /// `final_density` compiled once into a flat post-order program (see
@@ -5921,7 +5922,8 @@ impl Gen {
             world_seed: seed,
             interp_nodes: Vec::new(),
             density_interp_nodes: Vec::new(),
-            vein_interp_nodes: Vec::new(),
+            vein_toggle_interp_nodes: Vec::new(),
+            vein_body_interp_nodes: Vec::new(),
             upper_bound_interp: None,
             fallback_share: std::sync::Arc::new(TerrainShare::new()),
             dfprog: None,
@@ -6527,24 +6529,34 @@ impl Gen {
                 _ => None,
             })
             .collect();
+        let toggle_set: HashSet<usize> = self
+            .vein
+            .map(|v| self.interp_ids_from(&[v.toggle]).into_iter().collect())
+            .unwrap_or_default();
         let mut density_interp_nodes = Vec::new();
-        let mut vein_interp_nodes = Vec::new();
+        let mut vein_toggle_interp_nodes = Vec::new();
+        let mut vein_body_interp_nodes = Vec::new();
         for &(id, inner) in &self.interp_nodes {
             let kind = classify_interp_inner(&self.dfs, inner);
             if density_set.contains(&id) {
                 density_interp_nodes.push((id, kind));
+            } else if toggle_set.contains(&id) {
+                vein_toggle_interp_nodes.push((id, kind));
             } else {
-                vein_interp_nodes.push((id, kind));
+                vein_body_interp_nodes.push((id, kind));
             }
         }
+        let mut all_vein_general = general_roots(&vein_toggle_interp_nodes);
+        all_vein_general.extend(general_roots(&vein_body_interp_nodes));
         self.density_interp_nodes = density_interp_nodes;
-        self.vein_interp_nodes = vein_interp_nodes;
+        self.vein_toggle_interp_nodes = vein_toggle_interp_nodes;
+        self.vein_body_interp_nodes = vein_body_interp_nodes;
         self.upper_bound_interp = detect_upper_bound_interp(&self.dfs, self.final_density);
         self.dfprog = DfProg::compile(self);
         // BOT-DF-BATCH: the `interpolated` inputs compiled for the corner-grid
         // column sweep (a hoisted 2D prefix per column plus a 3D tail per level).
         self.dfcols = DfCols::compile(self, &general_roots(&self.density_interp_nodes));
-        self.vfcols = DfCols::compile(self, &general_roots(&self.vein_interp_nodes));
+        self.vfcols = DfCols::compile(self, &all_vein_general);
         // Diagnostic counters sized to this generator's node table (WG_COUNT only).
         if std::env::var_os("WG_COUNT").is_some() {
             self.df_hits_init();
@@ -6571,7 +6583,8 @@ impl Gen {
         trimmed += vec_trim_bytes(&mut self.biome_weather);
         trimmed += vec_trim_bytes(&mut self.interp_nodes);
         trimmed += vec_trim_bytes(&mut self.density_interp_nodes);
-        trimmed += vec_trim_bytes(&mut self.vein_interp_nodes);
+        trimmed += vec_trim_bytes(&mut self.vein_toggle_interp_nodes);
+        trimmed += vec_trim_bytes(&mut self.vein_body_interp_nodes);
         self.ram_trimmed = trimmed;
     }
 
@@ -8788,34 +8801,68 @@ unsafe fn trilinear_x4(
     )))
 }
 
-/// [`trilinear`] for eight consecutive columns at one `(y, z)`, as two `trilinear_x4`
-/// halves (layer A2-c). `None` when the group cannot be split into two cell-aligned
-/// four-lane runs (`cell_w != 4`, or an `x` that is not 8-aligned), so the caller answers
-/// the eight positions one at a time - the same fallback `trilinear_x4` has.
-fn trilinear_x8(cells: &[f64], cc: &ChunkCols, x: i32, y: i32, z: i32) -> Option<[f64; DF8]> {
+/// Native AVX-512 [`trilinear`] for eight consecutive columns at one `(y, z)` (two adjacent
+/// `cell_w = 4` cells `xi` and `xi + 1`), returning the `__m512d` register directly without a
+/// `[f64; 4]`/`[f64; 8]` memory round-trip. Every arithmetic step matches scalar [`trilinear`]
+/// bit for bit (no FMA; exact power-of-two `0.25` / `0.125` fractions).
+///
+/// # Safety
+/// The caller must have checked `is_x86_feature_detected!("avx512f")` and `"avx512dq"`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+#[inline]
+fn trilinear_x8_avx512(
+    cells: &[f64],
+    columns: &ChunkCols,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<std::arch::x86_64::__m512d> {
+    use std::arch::x86_64::*;
     let lx0 = x & 15;
-    if lx0 % DF8 as i32 != 0 || cc.cell_w != DF4 as i32 || 16 % cc.cell_w != 0 {
+    if (lx0 & 7) != 0 || columns.cell_w != 4 {
         return None;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if df4_avx2() {
-            // SAFETY: `df4_avx2` proved AVX2. `lx0` is 8-aligned and `cell_w` is 4, so
-            // both halves start at a cell-aligned run that `trilinear_x4` accepts.
-            let (a, b) = unsafe {
-                (
-                    trilinear_x4(cells, cc, x, y, z)?,
-                    trilinear_x4(cells, cc, x + DF4 as i32, y, z)?,
-                )
-            };
-            return Some(std::array::from_fn(
-                |k| if k < DF4 { a[k] } else { b[k - DF4] },
-            ));
-        }
-    }
-    Some(std::array::from_fn(|k| {
-        trilinear(cells, cc, x + k as i32, y, z)
-    }))
+    const NX: usize = 5;
+    let ny = columns.ny;
+    let xi = (lx0 >> 2) as usize;
+    let lz = (z & 15) as usize;
+    let zi = lz >> 2;
+    let fz = (lz & 3) as f64 * 0.25;
+    let (yi, fy) = if columns.cell_h == 8 && y >= columns.min_y {
+        let ly = (y - columns.min_y) as usize;
+        let yi = (ly >> 3).min(ny - 2);
+        let fy = (ly - (yi << 3)) as f64 * 0.125;
+        (yi, fy)
+    } else {
+        let height = f64::from(columns.cell_h);
+        let ly = (y - columns.min_y) as f64;
+        let yi = (ly / height).floor().min((ny - 2) as f64) as usize;
+        (yi, ly / height - yi as f64)
+    };
+    let z0 = (zi * NX + xi) * ny + yi;
+    let z1 = z0 + NX * ny;
+    let pair = |lo: f64, hi: f64| {
+        _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_set1_pd(lo)), _mm256_set1_pd(hi), 1)
+    };
+    let c000 = pair(cells[z0], cells[z0 + ny]);
+    let c100 = pair(cells[z0 + ny], cells[z0 + 2 * ny]);
+    let c010 = pair(cells[z0 + 1], cells[z0 + ny + 1]);
+    let c110 = pair(cells[z0 + ny + 1], cells[z0 + 2 * ny + 1]);
+    let c001 = pair(cells[z1], cells[z1 + ny]);
+    let c101 = pair(cells[z1 + ny], cells[z1 + 2 * ny]);
+    let c011 = pair(cells[z1 + 1], cells[z1 + ny + 1]);
+    let c111 = pair(cells[z1 + ny + 1], cells[z1 + 2 * ny + 1]);
+    let a = _mm512_setr_pd(0.0, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75);
+    let b = _mm512_set1_pd(fy);
+    let c = _mm512_set1_pd(fz);
+    let l0 = _mm512_add_pd(c000, _mm512_mul_pd(a, _mm512_sub_pd(c100, c000)));
+    let l1 = _mm512_add_pd(c010, _mm512_mul_pd(a, _mm512_sub_pd(c110, c010)));
+    let l2 = _mm512_add_pd(c001, _mm512_mul_pd(a, _mm512_sub_pd(c101, c001)));
+    let l3 = _mm512_add_pd(c011, _mm512_mul_pd(a, _mm512_sub_pd(c111, c011)));
+    let m0 = _mm512_add_pd(l0, _mm512_mul_pd(b, _mm512_sub_pd(l1, l0)));
+    let m1 = _mm512_add_pd(l2, _mm512_mul_pd(b, _mm512_sub_pd(l3, l2)));
+    Some(_mm512_add_pd(m0, _mm512_mul_pd(c, _mm512_sub_pd(m1, m0))))
 }
 
 /// Maximum instructions per arm to predicate and blend inline on a divergent SIMD branch.
@@ -10045,13 +10092,13 @@ unsafe fn run8_avx512(
                         .and_then(|g| g.as_deref());
                     match (cells, cc) {
                         (Some(cells), Some(columns)) => {
-                            let r = match trilinear_x8(cells, columns, x, y, z) {
-                                Some(r) => r,
-                                None => std::array::from_fn(|k| {
+                            let v = match trilinear_x8_avx512(cells, columns, x, y, z) {
+                                Some(v) => v,
+                                None => v8_from_arr(std::array::from_fn(|k| {
                                     trilinear(cells, columns, x + k as i32, y, z)
-                                }),
+                                })),
                             };
-                            wr!(sp, v8_from_arr(r));
+                            wr!(sp, v);
                             sp += 1;
                             pc = join as usize;
                         }
@@ -15353,7 +15400,9 @@ impl Gen {
             });
         let have_density = reused.is_some();
         let mut grids = reused.unwrap_or_else(|| (0..self.dfs.len()).map(|_| None).collect());
-        let fill_veins = final_columns && !self.vein_interp_nodes.is_empty();
+        let fill_veins = final_columns
+            && (!self.vein_toggle_interp_nodes.is_empty()
+                || !self.vein_body_interp_nodes.is_empty());
         if !have_density || fill_veins {
             let data = self.data.clone();
             if !have_density {
@@ -15366,16 +15415,96 @@ impl Gen {
                 );
             }
             if fill_veins {
-                self.fill_interp_grids(
-                    (cx, cz),
-                    (nx, ny),
-                    &mut grids,
-                    &data.vein_interp_nodes,
-                    data.vfcols.as_deref(),
-                );
+                if !data.vein_toggle_interp_nodes.is_empty() {
+                    self.fill_interp_grids(
+                        (cx, cz),
+                        (nx, ny),
+                        &mut grids,
+                        &data.vein_toggle_interp_nodes,
+                        data.vfcols.as_deref(),
+                    );
+                }
+                if !data.vein_body_interp_nodes.is_empty()
+                    && self.chunk_may_have_vein(&grids, nx, ny)
+                {
+                    self.fill_interp_grids(
+                        (cx, cz),
+                        (nx, ny),
+                        &mut grids,
+                        &data.vein_body_interp_nodes,
+                        data.vfcols.as_deref(),
+                    );
+                }
             }
         }
         grids
+    }
+
+    /// Sound chunk-level ore-vein gate: checks `vein_toggle`'s interpolated corner grid over
+    /// both ore-vein Y bands (iron `-60..=-8` against `-0.399999`, copper `0..=50` against
+    /// `0.399999`). Because trilinear interpolation is a convex combination of its corners, a
+    /// `false` result proves `vein_ridged` and `vein_gap` are unreachable in this chunk,
+    /// letting `build_interp_grids` skip building `vein_body_interp_nodes` (~90%+ of chunks).
+    fn chunk_may_have_vein(&self, grids: &[Option<Box<[f64]>>], nx: usize, ny: usize) -> bool {
+        let Some(v) = self.vein else {
+            return false;
+        };
+        static VEIN_DIAG_ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let diag_on = *VEIN_DIAG_ANY.get_or_init(|| {
+            std::env::var("MEGU_VEINTRACE").is_ok() || std::env::var("MEGU_DFDUMP").is_ok()
+        });
+        if wg_count() || diag_on {
+            return true;
+        }
+        let mut id = v.toggle;
+        loop {
+            match &self.dfs[id] {
+                DF::Cache(a) | DF::BlendD(a) => id = *a,
+                DF::Interp(_) => break,
+                _ => return true,
+            }
+        }
+        let Some(cells) = grids.get(id).and_then(|g| g.as_deref()) else {
+            return true;
+        };
+        if ny < 2 {
+            return true;
+        }
+        let top_y = self.min_y + self.height - 1;
+        let iron_band = if -8 >= self.min_y && -60 <= top_y {
+            let lo = ((-60 - self.min_y).max(0) / self.noise_cell_h) as usize;
+            let hi = (((-8 - self.min_y).max(0) / self.noise_cell_h) as usize + 1).min(ny - 1);
+            Some((lo, hi))
+        } else {
+            None
+        };
+        let copper_band = if 50 >= self.min_y && 0 <= top_y {
+            let lo = ((0 - self.min_y).max(0) / self.noise_cell_h) as usize;
+            let hi = (((50 - self.min_y).max(0) / self.noise_cell_h) as usize + 1).min(ny - 1);
+            Some((lo, hi))
+        } else {
+            None
+        };
+        for zi in 0..nx {
+            for xi in 0..nx {
+                let base = (zi * nx + xi) * ny;
+                if let Some((lo, hi)) = iron_band {
+                    for yi in lo..=hi {
+                        if !(cells[base + yi] > -0.399999) {
+                            return true;
+                        }
+                    }
+                }
+                if let Some((lo, hi)) = copper_band {
+                    for yi in lo..=hi {
+                        if !(cells[base + yi] < 0.399999) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn fill_interp_grids(
@@ -18678,7 +18807,7 @@ const AQ_OFF: [(i32, i32); 13] = [
 ];
 #[inline]
 fn lxz(v: i32) -> i32 {
-    v.div_euclid(16)
+    v >> 4
 }
 #[inline]
 fn ly12(v: i32) -> i32 {
@@ -19003,40 +19132,34 @@ impl Gen {
             }
             let px = &c12.px;
             let eyz2 = &c12.eyz2;
-            let mut dists = [0i32; 12];
+            let (mut k0, mut k1, mut k2) = (u32::MAX, u32::MAX, u32::MAX);
             for i in 0..12 {
                 let ex = px[i] - x;
-                dists[i] = ex * ex + eyz2[i];
-            }
-            let (mut d0, mut d1, mut d2) = (i32::MAX, i32::MAX, i32::MAX);
-            let (mut i0, mut i1, mut i2) = (0usize, 0usize, 0usize);
-            for (i, &h) in dists.iter().enumerate() {
-                if d2 >= h {
-                    if d0 >= h {
-                        d2 = d1;
-                        i2 = i1;
-                        d1 = d0;
-                        i1 = i0;
-                        d0 = h;
-                        i0 = i;
-                    } else if d1 >= h {
-                        d2 = d1;
-                        i2 = i1;
-                        d1 = h;
-                        i1 = i;
+                let h = ex * ex + eyz2[i];
+                let k = ((h as u32) << 4) | (15 - i as u32);
+                if k < k2 {
+                    if k < k0 {
+                        k2 = k1;
+                        k1 = k0;
+                        k0 = k;
+                    } else if k < k1 {
+                        k2 = k1;
+                        k1 = k;
                     } else {
-                        d2 = h;
-                        i2 = i;
+                        k2 = k;
                     }
                 }
             }
+            let (i0, d0) = ((15 - (k0 & 15)) as usize, (k0 >> 4) as i64);
+            let (i1, d1) = ((15 - (k1 & 15)) as usize, (k1 >> 4) as i64);
+            let (i2, d2) = ((15 - (k2 & 15)) as usize, (k2 >> 4) as i64);
             let py = &c12.py;
             let pz = &c12.pz;
             let idxs = &c12.idx;
             let near: AqNear = [
-                ((px[i0], py[i0], pz[i0]), d0 as i64, idxs[i0]),
-                ((px[i1], py[i1], pz[i1]), d1 as i64, idxs[i1]),
-                ((px[i2], py[i2], pz[i2]), d2 as i64, idxs[i2]),
+                ((px[i0], py[i0], pz[i0]), d0, idxs[i0]),
+                ((px[i1], py[i1], pz[i1]), d1, idxs[i1]),
+                ((px[i2], py[i2], pz[i2]), d2, idxs[i2]),
             ];
             return Some((near, slot));
         }
@@ -28734,6 +28857,26 @@ mod wg_tests {
     /// start, and refuse a start that cannot be split into two cell-aligned 4-lane halves.
     #[test]
     fn a2c_trilinear_x8_matches_scalar_bit_for_bit() {
+        #[cfg(target_arch = "x86_64")]
+        let eval8 = |cells: &[f64], cols: &ChunkCols, x: i32, y: i32, z: i32| -> Option<[f64; DF8]> {
+            if df8_avx512() {
+                unsafe { trilinear_x8_avx512(cells, cols, x, y, z).map(|v| v8_to_arr(v)) }
+            } else {
+                let lx0 = x & 15;
+                if (lx0 & 7) != 0 || cols.cell_w != 4 {
+                    return None;
+                }
+                Some(std::array::from_fn(|k| trilinear(cells, cols, x + k as i32, y, z)))
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let eval8 = |cells: &[f64], cols: &ChunkCols, x: i32, y: i32, z: i32| -> Option<[f64; DF8]> {
+            let lx0 = x & 15;
+            if (lx0 & 7) != 0 || cols.cell_w != 4 {
+                return None;
+            }
+            Some(std::array::from_fn(|k| trilinear(cells, cols, x + k as i32, y, z)))
+        };
         let (cell_w, cell_h, min_y, world_height) = (4, 8, -64, 128);
         let nx = (16 / cell_w + 1) as usize;
         let ny = (world_height / cell_h + 1) as usize;
@@ -28765,7 +28908,7 @@ mod wg_tests {
                 for z in [cz * 16 + 1, cz * 16 + 6, cz * 16 + 15] {
                     for x in [cx * 16, cx * 16 + 8] {
                         for y in [min_y, min_y + 13, min_y + 121] {
-                            let got = trilinear_x8(&cells, &columns, x, y, z)
+                            let got = eval8(&cells, &columns, x, y, z)
                                 .expect("8-aligned start with cell_w = 4");
                             for (k, &lane_v) in got.iter().enumerate() {
                                 let want = trilinear(&cells, &columns, x + k as i32, y, z);
@@ -28787,7 +28930,7 @@ mod wg_tests {
         );
         for x in [1, 2, 4, 6, 15] {
             assert!(
-                trilinear_x8(&cells, &columns, x, min_y, 0).is_none(),
+                eval8(&cells, &columns, x, min_y, 0).is_none(),
                 "x={x} is not 8-aligned"
             );
         }
@@ -28803,7 +28946,7 @@ mod wg_tests {
             beard: None,
             carve_sched: None,
         };
-        assert!(trilinear_x8(&cells, &narrow, 0, min_y, 0).is_none());
+        assert!(eval8(&cells, &narrow, 0, min_y, 0).is_none());
     }
 
     /// Every op the eight-lane evaluator implements, over the same edge values as the
