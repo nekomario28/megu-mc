@@ -3523,6 +3523,11 @@ fn beard_push_start(data: &mut BeardChunkData, d: &Defs, cx: i32, cz: i32, start
     if def.adjustment == BeardAdjustment::None {
         return;
     }
+    if !bb_close_to_chunk(&start.bbox, cx, cz, 12) {
+        return;
+    }
+    let trace_here = crate::trace_env::env_str!("BEARD_TRACE")
+        .is_some_and(|want| want == "all" || want == format!("{cx},{cz}"));
     let (x0, z0) = (cx << 4, cz << 4);
     // Vanilla filters per *piece* (`StructurePiece.isCloseToChunk(chunk, 12)`),
     // not per start: a start's union box may reach this chunk through a piece
@@ -3533,9 +3538,7 @@ fn beard_push_start(data: &mut BeardChunkData, d: &Defs, cx: i32, cz: i32, start
         }
         // The ids are only needed by `BEARD_TRACE`: a rigid box that the saved
         // reference chunk does not justify has to name the start that produced it.
-        if crate::trace_env::env_str!("BEARD_TRACE")
-            .is_some_and(|want| want == "all" || want == format!("{cx},{cz}"))
-        {
+        if trace_here {
             eprintln!(
                 "BEARDPIECE {cx},{cz} {} start={},{} bb={:?}",
                 start.structure, start.key.0, start.key.1, b

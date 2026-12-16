@@ -11660,11 +11660,11 @@ impl TracedCarver {
 
 #[inline]
 fn ellipsoid_chunk_aabb(x: f64, z: f64, hr: f64) -> (i32, i32, i32, i32) {
-    let reach = 16.0 + hr * 2.0;
-    let min_cx = ((x - reach - 8.0) / 16.0).floor() as i32 - 1;
-    let max_cx = ((x + reach - 8.0) / 16.0).ceil() as i32 + 1;
-    let min_cz = ((z - reach - 8.0) / 16.0).floor() as i32 - 1;
-    let max_cz = ((z + reach - 8.0) / 16.0).ceil() as i32 + 1;
+    let r = hr.max(0.0);
+    let min_cx = ((x - r).floor() as i32 - 1) >> 4;
+    let max_cx = ((x + r).floor() as i32 + 1) >> 4;
+    let min_cz = ((z - r).floor() as i32 - 1) >> 4;
+    let max_cz = ((z + r).floor() as i32 + 1) >> 4;
     (min_cx, max_cx, min_cz, max_cz)
 }
 
@@ -12519,6 +12519,9 @@ impl<'s> CarveRun<'s> {
                     CARVE_PREFETCH_READS.with(|c| c.set(c.get() + 1));
                     return st;
                 }
+                if y > cc.wtop((x & 15) as usize, (z & 15) as usize) {
+                    return 0;
+                }
             }
         }
         // Keep the flag across the fallback too: a `terrain_cell` call here stands in for
@@ -12783,13 +12786,12 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
     }
     // The commit order is the claim order, so the writes, the marks and the WG heightmaps
     // land exactly where the serial ring put them.
+    let mut pre_cols: Vec<((i32, i32), std::sync::Arc<ChunkCols>)> = Vec::with_capacity(claims.len());
     let mut pre_biomes: Vec<((i32, i32), std::sync::Arc<Vec<String>>)> = Vec::new();
     for (i, &(tx, tz)) in claims.iter().enumerate() {
         match results[i].take() {
             Some(CarveSlot::Carved(out, cc, biomes)) => {
-                // The worker built this chunk's columns; land them so the owner does not
-                // rebuild what the ring already has (a no-op if it holds them).
-                g.install_cols(vec![((tx, tz), cc)]);
+                pre_cols.push(((tx, tz), cc));
                 if let Some(b) = biomes {
                     pre_biomes.push(((tx, tz), b));
                 }
@@ -12799,6 +12801,11 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
             // A worker panicked: the claim is ours, so the chunk is carved here instead.
             None => carve_claimed(g, tx, tz),
         }
+    }
+    if !pre_cols.is_empty() {
+        // The workers built these chunks' columns; land them in one batch so the owner
+        // does not rebuild what the ring already has (a no-op if it holds them).
+        g.install_cols(pre_cols);
     }
     if !pre_biomes.is_empty() {
         g.merge_chunk_biomes(pre_biomes);
@@ -14090,11 +14097,21 @@ impl CarveRun<'_> {
         }
         let (min_x, min_z) = (self.tx * 16, self.tz * 16);
         let x0 = ((x - hr).floor() as i32 - min_x - 1).max(0);
-        let x1 = ((x + hr).floor() as i32 - min_x + 15).min(15);
+        let x1 = ((x + hr).floor() as i32 - min_x + 1).min(15);
+        if x0 > x1 {
+            return false;
+        }
+        let z0 = ((z - hr).floor() as i32 - min_z - 1).max(0);
+        let z1 = ((z + hr).floor() as i32 - min_z + 1).min(15);
+        if z0 > z1 {
+            return false;
+        }
         let y0 = ((y - vr).floor() as i32 - 1).max(self.min_y + 1);
         let y1 = ((y + vr).floor() as i32 + 1).min(self.min_y + self.height - 1 - 7);
-        let z0 = ((z - hr).floor() as i32 - min_z - 1).max(0);
-        let z1 = ((z + hr).floor() as i32 - min_z + 15).min(15);
+        if y0 >= y1 {
+            return false;
+        }
+        self.lava = c.lava.resolve(self.min_y, self.height);
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14247,12 +14264,26 @@ impl CarveRun<'_> {
         }
         let (min_x, min_z) = (self.tx * 16, self.tz * 16);
         let x0 = ((x - hr).floor() as i32 - min_x - 1).max(0);
-        let x1 = ((x + hr).floor() as i32 - min_x + 15).min(15);
-        let y0 = ((y - vr).floor() as i32 - 1).max(self.min_y + 1);
+        let x1 = ((x + hr).floor() as i32 - min_x + 1).min(15);
+        if x0 > x1 {
+            return false;
+        }
+        let z0 = ((z - hr).floor() as i32 - min_z - 1).max(0);
+        let z1 = ((z + hr).floor() as i32 - min_z + 1).min(15);
+        if z0 > z1 {
+            return false;
+        }
+        let mut y0 = ((y - vr).floor() as i32 - 1).max(self.min_y + 1);
+        if vr > 0.0 {
+            y0 = y0.max((y + 0.5 + self.floor * vr).floor() as i32 - 1);
+        }
         // fresh worlds have no below-zero retrogen, so the top stops 7 short
         let y1 = ((y + vr).floor() as i32 + 1).min(self.min_y + self.height - 1 - 7);
-        let z0 = ((z - hr).floor() as i32 - min_z - 1).max(0);
-        let z1 = ((z + hr).floor() as i32 - min_z + 15).min(15);
+        if y0 >= y1 {
+            return false;
+        }
+        self.lava = c.lava.resolve(self.min_y, self.height);
+        let debug_on = c.debug.on();
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14277,7 +14308,7 @@ impl CarveRun<'_> {
                     // `if (mask.get(x,y,z) && !isDebug(config)) continue;`.
                     if ny > self.floor
                         && nx * nx + ny * ny + nz * nz < 1.0
-                        && (!self.mask_get(lx, yy, lz) || c.debug.on())
+                        && (!self.mask_get(lx, yy, lz) || debug_on)
                     {
                         self.mask_set(lx, yy, lz);
                         carved |= self.carve_block(g, cc, c, bx, yy, bz, &mut reached_surface);
@@ -14303,10 +14334,6 @@ impl CarveRun<'_> {
         z: i32,
         reached_surface: &mut bool,
     ) -> bool {
-        // The ``read`` below needs the level up front for the prefetch gate (see
-        // `CarveRun::read`): the prefetched rows carry the state but not the aquifer's flag,
-        // so they can only answer above it.
-        self.lava = c.lava.resolve(self.min_y, self.height);
         let cur = self.read(g, cc, x, y, z);
         let br = match self.br {
             Some(br) => br,

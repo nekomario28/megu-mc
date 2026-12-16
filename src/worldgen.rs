@@ -16427,6 +16427,11 @@ impl Gen {
     fn fill_surface_heights(&mut self, cx: i32, cz: i32, cc: &mut ChunkCols) {
         let top = self.min_y + self.height - 1;
         let beard_top = beard_max_y(cc.beard.as_deref());
+        let ub_slot = self.upper_bound_interp;
+        let cell_w = cc.cell_w as usize;
+        let cell_h = cc.cell_h;
+        let nx = if cell_w > 0 { 16 / cell_w + 1 } else { 0 };
+        let ny = cc.ny;
         // M3 P4 / A2-c: eight columns of one `z` row per pass. Each lane keeps its own answer
         // - the first `y` from the top whose density is positive - so the searches share the
         // pass and the step down, and the lanes that have already found their surface are
@@ -16435,6 +16440,7 @@ impl Gen {
         // scan exactly the independent scans.
         for zi in 0..16usize {
             let wz = cz * 16 + zi as i32;
+            let z_cell = if nx >= 2 { (zi / cell_w).min(nx - 2) } else { 0 };
             let mut xb = 0usize;
             while xb < 16 {
                 let wx = cx * 16 + xb as i32;
@@ -16442,6 +16448,51 @@ impl Gen {
                 let mut live = DF8;
                 let mut yy = self.upper_bound_start_y(cc, xb, xb + DF8, zi, beard_top, top);
                 while yy >= self.min_y && live > 0 {
+                    // When entering the top of a noise cell above `beard_top`, if every
+                    // `upper_bound_interp` corner covering the still-live lanes is `<= 0.0`,
+                    // no live lane can have positive density anywhere in this `cell_h` band.
+                    if let Some(slot) = ub_slot {
+                        if cell_h > 1 && nx >= 2 && ny >= 2 {
+                            let rel_y = yy - self.min_y;
+                            if rel_y % cell_h == cell_h - 1 {
+                                let yi = (rel_y / cell_h) as usize;
+                                let cell_lo_y = self.min_y + (yi as i32) * cell_h;
+                                if yi + 1 < ny && cell_lo_y > beard_top {
+                                    if let Some(cells) =
+                                        cc.grids.get(slot).and_then(|g| g.as_deref())
+                                    {
+                                        let mut min_k = DF8;
+                                        let mut max_k = 0usize;
+                                        for (k, &s) in sy.iter().enumerate() {
+                                            if s == self.min_y - 1 {
+                                                if min_k == DF8 {
+                                                    min_k = k;
+                                                }
+                                                max_k = k;
+                                            }
+                                        }
+                                        let xi_lo = ((xb + min_k) / cell_w).min(nx - 2);
+                                        let xi_hi = ((xb + max_k) / cell_w).min(nx - 2);
+                                        let mut any_pos = false;
+                                        'ub_cell: for dz in 0..=1 {
+                                            let z_base = (z_cell + dz) * nx;
+                                            for xi in xi_lo..=(xi_hi + 1) {
+                                                let base = (z_base + xi) * ny + yi;
+                                                if cells[base] > 0.0 || cells[base + 1] > 0.0 {
+                                                    any_pos = true;
+                                                    break 'ub_cell;
+                                                }
+                                            }
+                                        }
+                                        if !any_pos {
+                                            yy = cell_lo_y - 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let d = self.block_density_x8(cc, wx, yy, wz);
                     for (k, lane) in d.iter().enumerate() {
                         if sy[k] == self.min_y - 1 && *lane > 0.0 {
