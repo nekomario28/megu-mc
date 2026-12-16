@@ -13258,10 +13258,15 @@ fn commit_populate(
     // The promotion pass scheduled on the owner; keep it with this chunk's placement ticks
     // instead of leaving it in the global queue, which is replayed later in caller order.
     let (promo_leaves, promo_fluids) = ctx.g.take_generated_ticks();
-    TickBatch {
-        leaves: [leaves, promo_leaves].concat(),
-        fluids: [fluids, promo_fluids].concat(),
+    let mut leaves = leaves;
+    let mut fluids = fluids;
+    if !promo_leaves.is_empty() {
+        leaves.extend(promo_leaves);
     }
+    if !promo_fluids.is_empty() {
+        fluids.extend(promo_fluids);
+    }
+    TickBatch { leaves, fluids }
 }
 
 /// Run the feature placement of a multi-chunk population as a dependency-DAG
@@ -13299,6 +13304,16 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             }
         }
     }
+    // Longest remaining dependency chain to a sink so workers always prioritize
+    // critical-path chunks and minimize overall DAG makespan.
+    let mut tail_depth = vec![0usize; n];
+    for i in (0..n).rev() {
+        let mut max_child = 0usize;
+        for &d in &dependents[i] {
+            max_child = max_child.max(tail_depth[d] + 1);
+        }
+        tail_depth[i] = max_child;
+    }
     let mut ticks: Vec<Option<TickBatch>> = (0..n).map(|_| None).collect();
     // Ticks filed by the pre-carve stay in front of the feature ticks, as they do in the
     // serial arm (CARVERS precede FEATURES for every chunk).
@@ -13322,12 +13337,13 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     let view_ns: u128 = tv0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
     let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<PopulateWorkerResult>)>();
     // The ready queue: the owner pushes chunks whose predecessors are all
-    // committed; workers drain it on their own scratch generators.
-    let queue = std::sync::Mutex::new(std::collections::VecDeque::<usize>::new());
+    // committed; workers drain the highest critical-path (`tail_depth`) chunk
+    // first on their own scratch generators.
+    let queue =
+        std::sync::Mutex::new(std::collections::BinaryHeap::<(usize, std::cmp::Reverse<usize>)>::new());
     let queue_cv = std::sync::Condvar::new();
     let queue_closed = std::sync::atomic::AtomicBool::new(false);
-    let mut ready: std::collections::VecDeque<usize> =
-        (0..n).filter(|&i| dep_left[i] == 0).collect();
+    let mut ready: Vec<usize> = (0..n).filter(|&i| dep_left[i] == 0).collect();
 
     let w_work_ns = std::sync::atomic::AtomicU64::new(0);
     let mut c_commit_ns: u128 = 0;
@@ -13374,7 +13390,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     let i = {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(i) = q.pop_front() {
+                            if let Some((_, std::cmp::Reverse(i))) = q.pop() {
                                 break Some(i);
                             }
                             if queue_closed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -13429,8 +13445,8 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             if !ready.is_empty() {
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                 let pushed = ready.len();
-                while let Some(i) = ready.pop_front() {
-                    q.push_back(i);
+                for i in ready.drain(..) {
+                    q.push((tail_depth[i], std::cmp::Reverse(i)));
                 }
                 drop(q);
                 if pushed == 1 {
@@ -13463,7 +13479,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 for &d in &dependents[ci] {
                     dep_left[d] -= 1;
                     if dep_left[d] == 0 {
-                        ready.push_back(d);
+                        ready.push(d);
                     }
                 }
             }
@@ -14810,18 +14826,6 @@ fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
                 continue;
             }
             ctx.set_pref_anchor(cx, cz);
-            if ctx.g.has_skylight() {
-                // `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`): `LIGHT` on `(cx, cz)` requires
-                // `INITIALIZE_LIGHT` (`ChunkSkyLightSources.fillFrom`, `eoo.a(duy)`) on its
-                // full 3x3, and later `ProtoChunk.setBlockState` (`dvs`) calls
-                // `ChunkSkyLightSources.update` (`eoo.a(dcc,III)`) on any overhanging writes
-                // until a chunk is promoted to `FULL`.
-                for ox in -1..=1 {
-                    for oz in -1..=1 {
-                        ctx.ensure_sky_light_sources(cx + ox, cz + oz);
-                    }
-                }
-            }
             // In vanilla 1.21.1 (`ChunkPyramid.GENERATION_PYRAMID`, `dvy.a`), `NOISE` and
             // `SURFACE` always precede `FULL` (`dvi.H`). Non-prefetched callers (e.g.
             // `--export-anvil-window`, `ensure_populated`) reach promotion before lazy section

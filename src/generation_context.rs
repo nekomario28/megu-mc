@@ -1215,6 +1215,20 @@ impl<'a> FC<'a> {
                 c & 0xFFFF_FFFF
             );
         }
+        // If post-processing (outside a FEATURES window) is about to change block opacity in an
+        // already-promoted chunk whose `ChunkSkyLightSources` has not been materialized yet,
+        // snapshot it right before the write so any later neighbour's promotion pass sees the
+        // exact pre-postprocess sky-light sources.
+        if self.g.pop_active.is_none()
+            && self.g.has_skylight()
+            && self.g.chunk_promoted(x >> 4, z >> 4)
+            && !self.g.has_sky_light_sources(x >> 4, z >> 4)
+        {
+            let old = self.get(x, y, z);
+            if breg().is_some_and(|r| r.opacity_of(old) != r.opacity_of(st)) {
+                self.ensure_sky_light_sources(x >> 4, z >> 4);
+            }
+        }
         self.wr.insert((x, y, z), st);
         // the heightmap lives on `Gen` so that a write for this chunk is visible to
         // the next chunk's placements too (vanilla updates the owning chunk's
@@ -1620,6 +1634,18 @@ impl<'a> FC<'a> {
             }
         }
         if needed {
+            if self.g.has_skylight() {
+                // `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`): `LIGHT` on `(cx, cz)` requires
+                // `INITIALIZE_LIGHT` (`ChunkSkyLightSources.fillFrom`, `eoo.a(duy)`) on its
+                // full 3x3. Materializing lazily here avoids scanning 256x9 columns on chunks
+                // with no `hasPostProcess` marks while preserving the exact pre-postprocess
+                // snapshot (paired with the opacity-change guard in `FC::set_impl`).
+                for ox in -1..=1 {
+                    for oz in -1..=1 {
+                        self.ensure_sky_light_sources(cx + ox, cz + oz);
+                    }
+                }
+            }
             let field = self.sample_block_light(cx, cz, reg);
             self.promo_light = Some(field);
         }
