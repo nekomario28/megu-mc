@@ -3795,7 +3795,7 @@ pub struct Gen {
     clim_c: CoordMap<(i32, i32), ([i64; 5], f64)>,
     clim_ord: std::collections::VecDeque<(i32, i32)>,
     // Paletted biome IDs by chunk section (`LevelChunkSection.biomes` equivalent).
-    sec_biomes: CoordMap<(i32, i32), Box<[SectionBiomePalette]>>,
+    sec_biomes: CoordMap<(i32, i32), std::sync::Arc<[SectionBiomePalette]>>,
     sec_biomes_ord: std::collections::VecDeque<(i32, i32)>,
     // Cached `biome_quart(qx, qy, qz, None)` answers (pure when `last` is None).
     bioq_none: CoordMap<(i32, i32, i32), u16>,
@@ -4668,6 +4668,10 @@ pub(crate) struct TerrainShare {
     /// surface rules ask for. Pure in the same key as the columns (its chunk fields carry
     /// the quart column), so the same share answers it.
     prelims: FlightCache<TerrainKey, i32>,
+    /// Per-chunk `fillBiomesFromNoise` section palettes: pure in `(chunk_key, seed, preset)`,
+    /// shared across prefetch workers, populate workers (3×3 neighborhood reads), and chunk
+    /// materialization so each chunk's 1536 R-tree biome lookups run once per round.
+    sec_biomes: FlightCache<TerrainKey, std::sync::Arc<[SectionBiomePalette]>>,
     base_surf: Mutex<HashMap<(u64, u8, i32, i32), i32>>,
 }
 
@@ -4682,6 +4686,7 @@ const SHARE_DOMAIN_BASES: u64 = 0x1_0000_0001;
 const SHARE_DOMAIN_BEARDS: u64 = 0x1_0000_0002;
 const SHARE_DOMAIN_COLS: u64 = 0x1_0000_0003;
 const SHARE_DOMAIN_PRELIMS: u64 = 0x1_0000_0004;
+const SHARE_DOMAIN_SEC_BIOMES: u64 = 0x1_0000_0005;
 
 /// `MEGU_NOFEAT=1` is the terrain-only switch: it skips the whole feature layer, and a
 /// structure-shaped terrain is part of that layer. Cached once per process (the flag cannot
@@ -4741,6 +4746,7 @@ impl TerrainShare {
             // A chunk's surface pass touches a 5x5 quart window; the bound keeps
             // the active neighborhood resident without holding thousands of stale entries.
             prelims: FlightCache::new(Some(prelim_cache_cap())),
+            sec_biomes: FlightCache::new(Some(sec_biome_chunks_cap())),
             base_surf: Mutex::new(HashMap::default()),
         }
     }
@@ -11755,6 +11761,48 @@ impl Gen {
             return secs[sec_idx].get(qx & 3, qy & 3, qz & 3);
         }
         let (qx0, qz0) = (qx & !3, qz & !3);
+        let num_secs = (((sec_max_qy - sec_min_qy) >> 2) + 1) as usize;
+        let arc: std::sync::Arc<[SectionBiomePalette]> = match self.round_share() {
+            Some(share) => {
+                let key = self.terrain_share_key(chunk_key.0, chunk_key.1);
+                if let Some(v) = share.sec_biomes.peek(&key).filter(|s| s.len() == num_secs) {
+                    v
+                } else if let Some(v) = self
+                    .share_fallback(&share)
+                    .and_then(|f| f.sec_biomes.peek(&key))
+                    .filter(|s| s.len() == num_secs)
+                {
+                    v
+                } else {
+                    let token = flight_token(SHARE_DOMAIN_SEC_BIOMES, &key);
+                    share.sec_biomes.get_or_build(key, token, || {
+                        self.build_section_biomes(qx0, qz0, sec_min_qy, sec_max_qy, num_secs)
+                    })
+                }
+            }
+            None => self.build_section_biomes(qx0, qz0, sec_min_qy, sec_max_qy, num_secs),
+        };
+        let result = arc[sec_idx].get(qx & 3, qy & 3, qz & 3);
+        if self.sec_biomes.insert(chunk_key, arc).is_none() {
+            self.sec_biomes_ord.push_back(chunk_key);
+        }
+        let chunk_limit = sec_biome_chunks_cap();
+        while self.sec_biomes_ord.len() > chunk_limit {
+            if let Some(old) = self.sec_biomes_ord.pop_front() {
+                self.sec_biomes.remove(&old);
+            }
+        }
+        result
+    }
+
+    fn build_section_biomes(
+        &mut self,
+        qx0: i32,
+        qz0: i32,
+        sec_min_qy: i32,
+        sec_max_qy: i32,
+        num_secs: usize,
+    ) -> std::sync::Arc<[SectionBiomePalette]> {
         let mut last = None;
         // `ChunkAccess.fillBiomesFromNoise` (`duy.a`) walks sections from
         // `minSection` to `maxSection`, calling `LevelChunkSection.fillBiomesFromNoise`
@@ -11763,7 +11811,6 @@ impl Gen {
         // same 16 `(qx, qz)` climate columns, so compute them once in `col4`.
         type ClimCol = Option<([i64; 5], f64)>;
         let mut col4: [[ClimCol; 4]; 4] = [[None; 4]; 4];
-        let num_secs = (((sec_max_qy - sec_min_qy) >> 2) + 1) as usize;
         let mut secs = Vec::with_capacity(num_secs);
         for qy0 in (sec_min_qy..=sec_max_qy).step_by(4) {
             let mut raw = [u16::MAX; 64];
@@ -11807,21 +11854,7 @@ impl Gen {
             }
             secs.push(SectionBiomePalette::from_cells(&raw));
         }
-        let result = secs[sec_idx].get(qx & 3, qy & 3, qz & 3);
-        if self
-            .sec_biomes
-            .insert(chunk_key, secs.into_boxed_slice())
-            .is_none()
-        {
-            self.sec_biomes_ord.push_back(chunk_key);
-        }
-        let chunk_limit = sec_biome_chunks_cap();
-        while self.sec_biomes_ord.len() > chunk_limit {
-            if let Some(old) = self.sec_biomes_ord.pop_front() {
-                self.sec_biomes.remove(&old);
-            }
-        }
-        result
+        std::sync::Arc::from(secs)
     }
 
     /// [`Gen::leaf_at`] without the per-cell memo: the biome leaf the quart at
@@ -17085,9 +17118,39 @@ impl Gen {
             .get(leaf as usize)
             .is_some_and(|weather| weather.cold(x, y, z))
     }
+    /// Whether a beardifier depth guard is currently active on `Gen`.
+    #[inline]
+    pub(crate) fn in_beard(&self) -> bool {
+        self.beard_depth > 0
+    }
+    /// Column top from an already-fetched `ChunkCols` (avoids re-looking up `cols` +
+    /// cloning `Arc<ChunkCols>` per heightmap query during FEATURES).
+    #[inline]
+    pub(crate) fn top_from_cols(
+        &mut self,
+        c: &ChunkCols,
+        cx: i32,
+        cz: i32,
+        x: i32,
+        z: i32,
+        oc: bool,
+    ) -> i32 {
+        let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
+        let mut top = if oc { c.surface(lx, lz) } else { c.wtop(lx, lz) } + 1;
+        if self.pop_active.is_some() {
+            if let Some(ext_top) = self.surface_ext_column_top(cx, cz, lx, lz, c) {
+                top = top.max(ext_top + 1);
+            }
+        }
+        top
+    }
     /// Feature/carver override already recorded for this cell, without populating.
     /// Features run after the carver pass and must see those air/fluid writes.
+    #[inline]
     pub(crate) fn feature_override(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        if self.feat_c.is_empty() {
+            return None;
+        }
         let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
         self.feat_c.get(&(x >> 4, z >> 4))?.get(&k).copied()
     }
@@ -24193,7 +24256,7 @@ mod wg_tests {
             let num_secs = ((((max_qy | 3) - (min_qy & !3)) >> 2) + 1) as usize;
             g.sec_biomes.insert(
                 (qx >> 2, qz >> 2),
-                vec![SectionBiomePalette::Single(0); num_secs].into_boxed_slice(),
+                std::sync::Arc::from(vec![SectionBiomePalette::Single(0); num_secs]),
             );
             let mut c = SC::new();
             (c.x, c.y, c.z) = (x, y, z);

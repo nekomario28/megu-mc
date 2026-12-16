@@ -1285,9 +1285,13 @@ impl<'a> FC<'a> {
         let mut y = from.min(self.g.world_min_y + self.g.world_height - 1);
         while y >= self.g.world_min_y {
             let st = if kind.is_wg() {
-                terrain
-                    .as_ref()
-                    .map_or(0, |c| self.g.terrain_cell(c, x, y, z))
+                if let Some(st) = self.prefetched_cell_flat(x, y, z) {
+                    st
+                } else {
+                    terrain
+                        .as_ref()
+                        .map_or(0, |c| self.g.terrain_cell(c, x, y, z))
+                }
             } else {
                 self.get(x, y, z)
             };
@@ -1365,10 +1369,25 @@ impl<'a> FC<'a> {
             kind,
             HeightmapKind::OceanFloor | HeightmapKind::OceanFloorWg
         );
-        let base = if oc {
-            self.g.top_oc(x, z)
+        let base = if self.g.in_beard() {
+            if oc {
+                self.g.top_oc(x, z)
+            } else {
+                self.g.top_ws(x, z)
+            }
         } else {
-            self.g.top_ws(x, z)
+            let (cx, cz) = (x >> 4, z >> 4);
+            if !matches!(&self.cc, Some((a, b, _)) if *a == cx && *b == cz) {
+                if let Some(c) = self.cols_for(cx, cz) {
+                    self.cc = Some((cx, cz, c));
+                }
+            }
+            match &self.cc {
+                Some((a, b, c)) if *a == cx && *b == cz => {
+                    self.g.top_from_cols(c, cx, cz, x, z, oc)
+                }
+                _ => self.g.min_y,
+            }
         };
         let mut start = base.max(self.g.sea + 1);
         if !kind.is_wg() {
