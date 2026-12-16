@@ -2386,8 +2386,13 @@ pub(crate) fn cold_adapting_starts(
 }
 
 /// Populate `adapting_starts_cached` for one chunk on a terrain prefetch worker.
+/// Runs inside `with_beard_scope` (`beard_depth > 0`) to match `resolve_beard_uncached`
+/// and Vanilla `getBaseHeight`, using lazy single-column heightmaps instead of building
+/// full 256-column `ChunkCols` or recursively resolving nested beards.
 pub(crate) fn warm_adapting_start(g: &mut Gen, cx: i32, cz: i32) {
-    let _ = adapting_starts_cached(g, cx, cz);
+    g.with_beard_scope(|g| {
+        let _ = adapting_starts_cached(g, cx, cz);
+    });
 }
 
 pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
