@@ -14711,7 +14711,14 @@ impl Gen {
             });
             let can_solid = self.exact_sign_interp.is_some()
                 && (self.min_pos_guard.is_none() || guard_pair.is_some());
-            let can_air = skip_air_cells && self.upper_bound_interp.is_some();
+            let deep_lava_section = !skip_air_cells
+                && !aq_trace
+                && !check_ext
+                && !m3_read
+                && has_aq
+                && sy + 15 < lava_cut;
+            let can_air = (skip_air_cells || deep_lava_section)
+                && self.upper_bound_interp.is_some();
             let slot = self
                 .exact_sign_interp
                 .or(if can_air { self.upper_bound_interp } else { None });
@@ -14795,10 +14802,16 @@ impl Gen {
                         0
                     };
                     if sign == 2 {
+                        if !skip_air_cells {
+                            self.aq_sched = false;
+                            if lava_st != 0 && !reg.is_some_and(|r| r.is_air(lava_st)) {
+                                row[lx as usize..lx as usize + DF8].fill(lava_st);
+                            }
+                        }
                         lx += DF8 as i32;
                         continue;
                     }
-                    let deep_fast = !section_has_mats && !check_vein && !m3_read && !skip_air_cells;
+                    let deep_fast = !section_has_mats && !check_vein && !m3_read;
                     if sign == 1 {
                         if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
                             self.aq_sched = false;

@@ -1031,9 +1031,15 @@ pub(crate) fn apply_shape_passes<W: TemplateWorld>(
             changed.push((q, next_outside));
         }
     }
+    let air = reg.state_of("minecraft:air", None);
     for &p in written {
         let current = world.get(p.0, p.1, p.2);
-        let updated = update_from_neighbour_shapes(reg, current, world, p);
+        let name = reg.name_of(current);
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        if is_static_shape_block(bare) {
+            continue;
+        }
+        let updated = update_from_neighbour_shapes(reg, current, air, world, p);
         if updated != current {
             world.set(p.0, p.1, p.2, updated);
             changed.push((p, updated));
@@ -2422,6 +2428,7 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
     // measurement would exercise.
     let states = crate::trace_env::env_flag!("POSTPROC_STATES");
     let ticker = global_fluid_ticker();
+    let air = reg.state_of("minecraft:air", None);
     for &pos in marks {
         let state = world.get(pos.0, pos.1, pos.2);
         if !states && state == 0 {
@@ -2451,11 +2458,16 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
         }
         // `!(state.getBlock() instanceof LiquidBlock)`: fluid blocks carry their own
         // level, and `updateShape` has nothing to say about them.
-        if matches!(reg.name_of(state), "minecraft:water" | "minecraft:lava") {
+        let name = reg.name_of(state);
+        if matches!(name, "minecraft:water" | "minecraft:lava") {
+            continue;
+        }
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        if is_static_shape_block(bare) {
             continue;
         }
         let updated = postprocess_bush_shape(reg, state, world, pos)
-            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, world, pos));
+            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, air, world, pos));
         if updated != state {
             if trace
                 .is_some_and(|want| want == "all" || want == format!("{},{}", pos.0 >> 4, pos.2 >> 4))
@@ -2465,7 +2477,7 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
                     pos.0,
                     pos.1,
                     pos.2,
-                    reg.name_of(state),
+                    name,
                     reg.name_of(updated),
                     world.raw_brightness(pos)
                 );
@@ -2475,6 +2487,63 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
         }
     }
     changed
+}
+
+/// Sound fast-skip for common terrain/structural blocks that have no `postprocess_bush_shape`
+/// or `update_shape` rules (skips 6 neighbour `world.get` + 6 `update_shape` calls per mark).
+#[inline]
+fn is_static_shape_block(bare: &str) -> bool {
+    matches!(
+        bare,
+        "air"
+            | "cave_air"
+            | "void_air"
+            | "stone"
+            | "deepslate"
+            | "dirt"
+            | "coarse_dirt"
+            | "rooted_dirt"
+            | "sand"
+            | "red_sand"
+            | "gravel"
+            | "granite"
+            | "diorite"
+            | "andesite"
+            | "tuff"
+            | "calcite"
+            | "clay"
+            | "bedrock"
+            | "cobblestone"
+            | "mossy_cobblestone"
+            | "netherrack"
+            | "soul_sand"
+            | "soul_soil"
+            | "basalt"
+            | "blackstone"
+            | "end_stone"
+            | "obsidian"
+            | "ice"
+            | "packed_ice"
+            | "blue_ice"
+            | "snow_block"
+            | "sandstone"
+            | "red_sandstone"
+            | "terracotta"
+            | "mud"
+            | "farmland"
+            | "dirt_path"
+            | "moss_block"
+            | "dripstone_block"
+            | "magma_block"
+            | "glowstone"
+    ) || bare.ends_with("_ore")
+        || bare.ends_with("_log")
+        || bare.ends_with("_wood")
+        || bare.ends_with("_planks")
+        || bare.ends_with("_leaves")
+        || bare.ends_with("_wool")
+        || bare.ends_with("_concrete")
+        || bare.ends_with("_terracotta")
 }
 
 /// `BushBlock.updateShape` (`dgh.a`) and `DoublePlantBlock.updateShape` (`dig.a`) for
@@ -2499,7 +2568,6 @@ fn postprocess_bush_shape<W: TemplateWorld>(
 ) -> Option<u32> {
     let name = reg.name_of(state);
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-    let air = reg.state_of("minecraft:air", None);
     let is_plain_bush = matches!(
         bare,
         "short_grass"
@@ -2530,146 +2598,177 @@ fn postprocess_bush_shape<W: TemplateWorld>(
     if is_plain_bush {
         let below = world.get(pos.0, pos.1 - 1, pos.2);
         let ok = reg.in_tag(below, "minecraft:dirt") || reg.name_of(below) == "minecraft:farmland";
-        return Some(if ok { state } else { air });
+        return Some(if ok {
+            state
+        } else {
+            reg.state_of("minecraft:air", None)
+        });
     }
     // `BushBlock` subclasses that override `mayPlaceOn`/`canSurvive` but keep
     // the `updateShape -> !canSurvive -> AIR` contract. Each arm names the
     // subclass's own substrate rule; `mushroom`s are the one family whose
     // survival also reads the promotion light engine (the arm in
     // `update_shape`).
-    let below = world.get(pos.0, pos.1.wrapping_sub(1), pos.2);
-    let below_name = reg.name_of(below);
-    let survives = if reg.in_tag(state, "minecraft:crops")
-        || matches!(
-            bare,
-            "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem"
-        )
-    {
-        // `CropBlock`/`StemBlock`/`AttachedStemBlock.canSurvive`:
-        // the `mayPlaceOn` set is FARMLAND only.
-        Some(below_name == "minecraft:farmland")
-    } else {
-        match bare {
-            // `NetherWartBlock.canSurvive` (`dlc.a`): SOUL_SAND only.
-            "nether_wart" => Some(below_name == "minecraft:soul_sand"),
-            // `DeadBushBlock.mayPlaceOn` (`dhr.a`): sand/red_sand, the `#terracotta`
-            // family, or plain dirt/podzol/mycelium - not grass or farmland.
-            "dead_bush" => Some(
-                matches!(
-                    below_name,
-                    "minecraft:sand"
-                        | "minecraft:red_sand"
-                        | "minecraft:dirt"
-                        | "minecraft:coarse_dirt"
-                        | "minecraft:podzol"
-                        | "minecraft:mycelium"
-                ) || reg.in_tag(below, "minecraft:terracotta"),
-            ),
-            // `WitherRoseBlock.mayPlaceOn` (`dom.a`): the bush default plus
-            // netherrack and the soul family.
-            "wither_rose" => Some(
-                reg.in_tag(below, "minecraft:dirt")
-                    || matches!(
+    let is_special_bush = matches!(
+        bare,
+        "pumpkin_stem"
+            | "melon_stem"
+            | "attached_pumpkin_stem"
+            | "attached_melon_stem"
+            | "nether_wart"
+            | "dead_bush"
+            | "wither_rose"
+            | "crimson_roots"
+            | "warped_roots"
+            | "nether_sprouts"
+            | "crimson_fungus"
+            | "warped_fungus"
+            | "azalea"
+            | "flowering_azalea"
+            | "big_dripleaf"
+            | "big_dripleaf_stem"
+            | "hanging_roots"
+            | "mangrove_propagule"
+            | "small_dripleaf"
+    ) || reg.in_tag(state, "minecraft:crops");
+    if is_special_bush {
+        let below = world.get(pos.0, pos.1.wrapping_sub(1), pos.2);
+        let below_name = reg.name_of(below);
+        let survives = if reg.in_tag(state, "minecraft:crops")
+            || matches!(
+                bare,
+                "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem"
+            ) {
+            // `CropBlock`/`StemBlock`/`AttachedStemBlock.canSurvive`:
+            // the `mayPlaceOn` set is FARMLAND only.
+            Some(below_name == "minecraft:farmland")
+        } else {
+            match bare {
+                // `NetherWartBlock.canSurvive` (`dlc.a`): SOUL_SAND only.
+                "nether_wart" => Some(below_name == "minecraft:soul_sand"),
+                // `DeadBushBlock.mayPlaceOn` (`dhr.a`): sand/red_sand, the `#terracotta`
+                // family, or plain dirt/podzol/mycelium - not grass or farmland.
+                "dead_bush" => Some(
+                    matches!(
                         below_name,
-                        "minecraft:farmland"
-                            | "minecraft:netherrack"
-                            | "minecraft:soul_sand"
-                            | "minecraft:soul_soil"
-                    ),
-            ),
-            // `RootsBlock`/`NetherSproutsBlock.mayPlaceOn` (`dmi.a`/`dkz.a`): the
-            // bush default plus `#nylium` and soul soil.
-            "crimson_roots" | "warped_roots" | "nether_sprouts" => Some(
-                reg.in_tag(below, "minecraft:nylium")
-                    || reg.in_tag(below, "minecraft:dirt")
-                    || matches!(below_name, "minecraft:soul_soil" | "minecraft:farmland"),
-            ),
-            // `FungusBlock.mayPlaceOn` (`diz.a`): the roots set plus mycelium.
-            "crimson_fungus" | "warped_fungus" => Some(
-                reg.in_tag(below, "minecraft:nylium")
-                    || reg.in_tag(below, "minecraft:dirt")
-                    || matches!(
-                        below_name,
-                        "minecraft:mycelium" | "minecraft:soul_soil" | "minecraft:farmland"
-                    ),
-            ),
-            // `AzaleaBlock.mayPlaceOn` (`cyg.a`): the bush default plus clay.
-            "azalea" | "flowering_azalea" => Some(
-                reg.in_tag(below, "minecraft:dirt")
-                    || matches!(below_name, "minecraft:farmland" | "minecraft:clay"),
-            ),
-            // `BigDripleafBlock.canSurvive` (`czk.a`): clay/moss or the bush
-            // default; the leaf also sits on its stem. `BigDripleafStemBlock`
-            // (`czl.a`) drops the stem limb.
-            "big_dripleaf" => Some(
-                reg.in_tag(below, "minecraft:dirt")
-                    || matches!(
-                        below_name,
-                        "minecraft:clay"
-                            | "minecraft:moss_block"
-                            | "minecraft:farmland"
-                            | "minecraft:big_dripleaf_stem"
-                    ),
-            ),
-            "big_dripleaf_stem" => Some(
-                reg.in_tag(below, "minecraft:dirt")
-                    || matches!(
-                        below_name,
-                        "minecraft:clay" | "minecraft:moss_block" | "minecraft:farmland"
-                    ),
-            ),
-            // `HangingRootsBlock.canSurvive` (`djx.a`): the support is the block
-            // ABOVE - a FULL sturdy DOWN face.
-            "hanging_roots" => {
-                let above = world.get(pos.0, pos.1.wrapping_add(1), pos.2);
-                Some(reg.is_face_sturdy(above, 0, Support::Full))
-            }
-            // `MangrovePropaguleBlock.canSurvive` (`dlh.a`): a hanging propagule
-            // holds onto a sturdy DOWN face or mangrove leaves above; a standing
-            // one takes the bush default plus clay.
-            "mangrove_propagule" => {
-                if reg.get_prop(state, "hanging").as_deref() == Some("true") {
+                        "minecraft:sand"
+                            | "minecraft:red_sand"
+                            | "minecraft:dirt"
+                            | "minecraft:coarse_dirt"
+                            | "minecraft:podzol"
+                            | "minecraft:mycelium"
+                    ) || reg.in_tag(below, "minecraft:terracotta"),
+                ),
+                // `WitherRoseBlock.mayPlaceOn` (`dom.a`): the bush default plus
+                // netherrack and the soul family.
+                "wither_rose" => Some(
+                    reg.in_tag(below, "minecraft:dirt")
+                        || matches!(
+                            below_name,
+                            "minecraft:farmland"
+                                | "minecraft:netherrack"
+                                | "minecraft:soul_sand"
+                                | "minecraft:soul_soil"
+                        ),
+                ),
+                // `RootsBlock`/`NetherSproutsBlock.mayPlaceOn` (`dmi.a`/`dkz.a`): the
+                // bush default plus `#nylium` and soul soil.
+                "crimson_roots" | "warped_roots" | "nether_sprouts" => Some(
+                    reg.in_tag(below, "minecraft:nylium")
+                        || reg.in_tag(below, "minecraft:dirt")
+                        || matches!(below_name, "minecraft:soul_soil" | "minecraft:farmland"),
+                ),
+                // `FungusBlock.mayPlaceOn` (`diz.a`): the roots set plus mycelium.
+                "crimson_fungus" | "warped_fungus" => Some(
+                    reg.in_tag(below, "minecraft:nylium")
+                        || reg.in_tag(below, "minecraft:dirt")
+                        || matches!(
+                            below_name,
+                            "minecraft:mycelium" | "minecraft:soul_soil" | "minecraft:farmland"
+                        ),
+                ),
+                // `AzaleaBlock.mayPlaceOn` (`cyg.a`): the bush default plus clay.
+                "azalea" | "flowering_azalea" => Some(
+                    reg.in_tag(below, "minecraft:dirt")
+                        || matches!(below_name, "minecraft:farmland" | "minecraft:clay"),
+                ),
+                // `BigDripleafBlock.canSurvive` (`czk.a`): clay/moss or the bush
+                // default; the leaf also sits on its stem. `BigDripleafStemBlock`
+                // (`czl.a`) drops the stem limb.
+                "big_dripleaf" => Some(
+                    reg.in_tag(below, "minecraft:dirt")
+                        || matches!(
+                            below_name,
+                            "minecraft:clay"
+                                | "minecraft:moss_block"
+                                | "minecraft:farmland"
+                                | "minecraft:big_dripleaf_stem"
+                        ),
+                ),
+                "big_dripleaf_stem" => Some(
+                    reg.in_tag(below, "minecraft:dirt")
+                        || matches!(
+                            below_name,
+                            "minecraft:clay" | "minecraft:moss_block" | "minecraft:farmland"
+                        ),
+                ),
+                // `HangingRootsBlock.canSurvive` (`djx.a`): the support is the block
+                // ABOVE - a FULL sturdy DOWN face.
+                "hanging_roots" => {
                     let above = world.get(pos.0, pos.1.wrapping_add(1), pos.2);
-                    Some(
-                        reg.is_face_sturdy(above, 0, Support::Full)
-                            || reg.name_of(above) == "minecraft:mangrove_leaves",
-                    )
-                } else {
-                    Some(
-                        reg.in_tag(below, "minecraft:dirt")
-                            || matches!(below_name, "minecraft:farmland" | "minecraft:clay"),
-                    )
+                    Some(reg.is_face_sturdy(above, 0, Support::Full))
                 }
-            }
-            // `SmallDripleafBlock` (`dnq.a`): a `DoublePlantBlock` - the lower half
-            // wants `#minecraft:small_dripleaf_placeable` (clay/moss) under any
-            // cell, or `#dirt`/farmland under a waterlogged one; the upper half
-            // wants its lower half.
-            "small_dripleaf" => {
-                let half = reg.get_prop(state, "half");
-                match half.as_deref() {
-                    Some("upper") => Some(
-                        below_name == "minecraft:small_dripleaf"
-                            && reg.get_prop(below, "half").as_deref() == Some("lower"),
-                    ),
-                    Some("lower") => {
-                        let wet =
-                            reg.get_prop(state, "waterlogged").as_deref() == Some("true");
+                // `MangrovePropaguleBlock.canSurvive` (`dlh.a`): a hanging propagule
+                // holds onto a sturdy DOWN face or mangrove leaves above; a standing
+                // one takes the bush default plus clay.
+                "mangrove_propagule" => {
+                    if reg.get_prop(state, "hanging").as_deref() == Some("true") {
+                        let above = world.get(pos.0, pos.1.wrapping_add(1), pos.2);
                         Some(
-                            reg.in_tag(below, "minecraft:small_dripleaf_placeable")
-                                || (wet
-                                    && (reg.in_tag(below, "minecraft:dirt")
-                                        || below_name == "minecraft:farmland")),
+                            reg.is_face_sturdy(above, 0, Support::Full)
+                                || reg.name_of(above) == "minecraft:mangrove_leaves",
+                        )
+                    } else {
+                        Some(
+                            reg.in_tag(below, "minecraft:dirt")
+                                || matches!(below_name, "minecraft:farmland" | "minecraft:clay"),
                         )
                     }
-                    _ => Some(false),
                 }
+                // `SmallDripleafBlock` (`dnq.a`): a `DoublePlantBlock` - the lower half
+                // wants `#minecraft:small_dripleaf_placeable` (clay/moss) under any
+                // cell, or `#dirt`/farmland under a waterlogged one; the upper half
+                // wants its lower half.
+                "small_dripleaf" => {
+                    let half = reg.get_prop(state, "half");
+                    match half.as_deref() {
+                        Some("upper") => Some(
+                            below_name == "minecraft:small_dripleaf"
+                                && reg.get_prop(below, "half").as_deref() == Some("lower"),
+                        ),
+                        Some("lower") => {
+                            let wet =
+                                reg.get_prop(state, "waterlogged").as_deref() == Some("true");
+                            Some(
+                                reg.in_tag(below, "minecraft:small_dripleaf_placeable")
+                                    || (wet
+                                        && (reg.in_tag(below, "minecraft:dirt")
+                                            || below_name == "minecraft:farmland")),
+                            )
+                        }
+                        _ => Some(false),
+                    }
+                }
+                _ => None,
             }
-            _ => None,
+        };
+        if let Some(ok) = survives {
+            return Some(if ok {
+                state
+            } else {
+                reg.state_of("minecraft:air", None)
+            });
         }
-    };
-    if let Some(ok) = survives {
-        return Some(if ok { state } else { air });
     }
     if matches!(
         bare,
@@ -2691,7 +2790,11 @@ fn postprocess_bush_shape<W: TemplateWorld>(
             }
             _ => false,
         };
-        return Some(if ok { state } else { air });
+        return Some(if ok {
+            state
+        } else {
+            reg.state_of("minecraft:air", None)
+        });
     }
     None
 }
@@ -2701,10 +2804,10 @@ fn postprocess_bush_shape<W: TemplateWorld>(
 fn update_from_neighbour_shapes<W: TemplateWorld>(
     reg: &BReg,
     state: u32,
+    air: u32,
     world: &mut W,
     pos: Pos,
 ) -> u32 {
-    let air = reg.state_of("minecraft:air", None);
     let mut current = state;
     for direction in [4u8, 5, 2, 3, 0, 1] {
         let (dx, dy, dz) = direction_delta(direction);
