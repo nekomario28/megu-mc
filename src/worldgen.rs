@@ -13864,6 +13864,8 @@ pub(crate) fn prefetch_terrain_with_cols(
     hi: i32,
     jobs: usize,
     starts_round: Option<u64>,
+    warm_coords: &[(i32, i32)],
+    warm_fn: Option<fn(&mut Gen, i32, i32)>,
 ) -> Vec<Option<PrefetchedTerrain>> {
     let mut out: Vec<Option<PrefetchedTerrain>> = keys.iter().map(|_| None).collect();
     if keys.is_empty() {
@@ -13873,12 +13875,41 @@ pub(crate) fn prefetch_terrain_with_cols(
     let jobs = jobs.max(1).min(keys.len());
     let data_key = std::sync::Arc::as_ptr(data) as usize;
     let res_key = resolver.map(|r| r as usize).unwrap_or(0);
+    // 3-phase checkerboard schedule so parallel workers maximize border & corner
+    // grid column reuse (`fill_interp_grids` / `fill_ynoise_grid`):
+    //   Phase 0: (cx&1==0, cz&1==0)
+    //   Phase 1: (cx&1==1, cz&1==1) -> copies all 4 diagonal corners from Phase 0
+    //   Phase 2: (cx&1)!=(cz&1)     -> copies all 4 cardinal borders (16/25 cols)
+    // When cold adapting starts are warmed concurrently (`warm_fn.is_some()`), chunks
+    // outside the ±8 reference window of every cold start run first so terrain workers
+    // overlap with slow structure starts instead of blocking on their single-flight lock.
+    let mut buckets: [Vec<usize>; 6] = std::array::from_fn(|_| Vec::new());
+    let has_warm = warm_fn.is_some() && !warm_coords.is_empty();
+    for (idx, &(cx, cz)) in keys.iter().enumerate() {
+        let phase = match (cx & 1, cz & 1) {
+            (0, 0) => 0usize,
+            (1, 1) => 1usize,
+            _ => 2usize,
+        };
+        let blocked = has_warm
+            && warm_coords
+                .iter()
+                .any(|&(wx, wz)| (cx - wx).abs() <= 8 && (cz - wz).abs() <= 8);
+        buckets[if blocked { 3 + phase } else { phase }].push(idx);
+    }
+    let mut schedule: Vec<usize> = Vec::with_capacity(keys.len());
+    for b in buckets {
+        schedule.extend(b);
+    }
+    let schedule_ref: &[usize] = &schedule;
+    let next_warm = std::sync::atomic::AtomicUsize::new(0);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let mut worker_outs: Vec<Vec<(usize, PrefetchedTerrain)>> = (0..jobs)
         .map(|_| Vec::with_capacity(keys.len().div_ceil(jobs)))
         .collect();
     bg_scope!(|s| {
         for out_vec in &mut worker_outs {
+            let next_warm = &next_warm;
             let next_idx = &next_idx;
             s.spawn(move || {
                 let _m3w = M3WorkerScope::enter();
@@ -13900,11 +13931,22 @@ pub(crate) fn prefetch_terrain_with_cols(
                         }
                     }
                 });
+                if let Some(wf) = warm_fn {
+                    loop {
+                        let widx = next_warm.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if widx >= warm_coords.len() {
+                            break;
+                        }
+                        let (wx, wz) = warm_coords[widx];
+                        wf(&mut g, wx, wz);
+                    }
+                }
                 loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= keys.len() {
+                    let sidx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sidx >= schedule_ref.len() {
                         break;
                     }
+                    let idx = schedule_ref[sidx];
                     let key = keys[idx];
                     let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         g.build_terrain_rows(key.0, key.1, lo, hi, None)
@@ -15635,6 +15677,7 @@ impl Gen {
         ny: usize,
         kind: InterpKind,
         borders: [Option<&[f64]>; 4],
+        corners: [Option<&[f64]>; 4],
     ) {
         let InterpKind::YNoise {
             y_grad,
@@ -15721,6 +15764,17 @@ impl Gen {
                         cells[col_base..col_base + ny].copy_from_slice(&src[sbase..sbase + ny]);
                         continue;
                     }
+                }
+                let diag = match (xi == 0, xi == last, zi == 0, zi == last) {
+                    (true, _, true, _) => corners[0].map(|s| (s, (last * nx + last) * ny)),
+                    (_, true, true, _) => corners[1].map(|s| (s, (last * nx) * ny)),
+                    (true, _, _, true) => corners[2].map(|s| (s, last * ny)),
+                    (_, true, _, true) => corners[3].map(|s| (s, 0)),
+                    _ => None,
+                };
+                if let Some((src, sbase)) = diag {
+                    cells[col_base..col_base + ny].copy_from_slice(&src[sbase..sbase + ny]);
+                    continue;
                 }
                 let bx = (cx * 16 + (xi as i32) * self.noise_cell_w) as f64 * xzs;
                 let vx8 = [bx; 8];
@@ -16123,6 +16177,32 @@ impl Gen {
         } else {
             [None, None, None, None]
         };
+        let diags: [Option<std::sync::Arc<ChunkCols>>; 4] = if can_copy {
+            [
+                if neighbors[0].is_none() && neighbors[2].is_none() {
+                    self.peek_neighbor_cols(cx - 1, cz - 1, ny)
+                } else {
+                    None
+                },
+                if neighbors[1].is_none() && neighbors[2].is_none() {
+                    self.peek_neighbor_cols(cx + 1, cz - 1, ny)
+                } else {
+                    None
+                },
+                if neighbors[0].is_none() && neighbors[3].is_none() {
+                    self.peek_neighbor_cols(cx - 1, cz + 1, ny)
+                } else {
+                    None
+                },
+                if neighbors[1].is_none() && neighbors[3].is_none() {
+                    self.peek_neighbor_cols(cx + 1, cz + 1, ny)
+                } else {
+                    None
+                },
+            ]
+        } else {
+            [None, None, None, None]
+        };
         let mut general = Vec::with_capacity(nodes.len());
         for &(iid, kind) in nodes {
             if grids[iid].is_some() {
@@ -16141,7 +16221,13 @@ impl Gen {
                             .and_then(|c| c.grids.get(iid))
                             .and_then(|g| g.as_deref())
                     });
-                    self.fill_ynoise_grid(&mut cells, cx, cz, nx, ny, kind, borders);
+                    let corners: [Option<&[f64]>; 4] = std::array::from_fn(|dir| {
+                        diags[dir]
+                            .as_deref()
+                            .and_then(|c| c.grids.get(iid))
+                            .and_then(|g| g.as_deref())
+                    });
+                    self.fill_ynoise_grid(&mut cells, cx, cz, nx, ny, kind, borders, corners);
                     grids[iid] = Some(cells);
                 }
             }
@@ -16164,22 +16250,42 @@ impl Gen {
                         .all(|&(iid, _)| c.grids.get(iid).is_some_and(|g| g.is_some()))
                 })
             });
+            let diag_ok: [bool; 4] = std::array::from_fn(|dir| {
+                diags[dir].as_deref().is_some_and(|c| {
+                    resolved
+                        .iter()
+                        .all(|&(iid, _)| c.grids.get(iid).is_some_and(|g| g.is_some()))
+                })
+            });
             let last = nx - 1;
             for zi in 0..nx {
                 for xi in 0..nx {
                     let copied = if zi == 0 && copy_ok[2] {
-                        Some((2usize, (last * nx + xi) * ny))
+                        Some((false, 2usize, (last * nx + xi) * ny))
                     } else if zi == last && copy_ok[3] {
-                        Some((3usize, xi * ny))
+                        Some((false, 3usize, xi * ny))
                     } else if xi == 0 && copy_ok[0] {
-                        Some((0usize, (zi * nx + last) * ny))
+                        Some((false, 0usize, (zi * nx + last) * ny))
                     } else if xi == last && copy_ok[1] {
-                        Some((1usize, (zi * nx) * ny))
+                        Some((false, 1usize, (zi * nx) * ny))
+                    } else if xi == 0 && zi == 0 && diag_ok[0] {
+                        Some((true, 0usize, (last * nx + last) * ny))
+                    } else if xi == last && zi == 0 && diag_ok[1] {
+                        Some((true, 1usize, (last * nx) * ny))
+                    } else if xi == 0 && zi == last && diag_ok[2] {
+                        Some((true, 2usize, last * ny))
+                    } else if xi == last && zi == last && diag_ok[3] {
+                        Some((true, 3usize, 0))
                     } else {
                         None
                     };
-                    if let Some((dir, sbase)) = copied {
-                        if let Some(nb) = neighbors[dir].as_deref() {
+                    if let Some((is_diag, dir, sbase)) = copied {
+                        let nb_opt = if is_diag {
+                            diags[dir].as_deref()
+                        } else {
+                            neighbors[dir].as_deref()
+                        };
+                        if let Some(nb) = nb_opt {
                             let dbase = (zi * nx + xi) * ny;
                             for &(iid, _) in &resolved {
                                 if let (Some(dst), Some(src)) =
@@ -17734,6 +17840,26 @@ impl Gen {
     }
     pub(crate) fn biome_leaf_of_name(&self, name: &str) -> Option<u16> {
         self.bleaf.get(name).copied()
+    }
+    /// Whether this generator uses the standard vanilla biome set for its preset
+    /// (no `fixed_biome` override and no datapack biome-region overlay).
+    pub(crate) fn has_vanilla_preset_biomes(&self) -> bool {
+        self.fixed_biome_leaf.is_none() && self.biome_regions.is_empty()
+    }
+    /// Whether `leaf` can be produced by `biome_quart` for this generator's dimension.
+    /// Excludes cross-dimension/datapack leaves appended to `bleaf` by
+    /// `register_datapack_biome_leaves` when no biome-region overlay can route to them.
+    pub(crate) fn biome_leaf_reachable(&self, leaf: u16) -> bool {
+        if !self.biome_regions.is_empty() {
+            return true;
+        }
+        if let Some(fixed) = self.fixed_biome_leaf {
+            return leaf == fixed;
+        }
+        if self.preset == NoisePreset::End {
+            return leaf < 5;
+        }
+        (leaf as usize) < self.leaf_ps.len()
     }
     pub(crate) fn biome_cold_at_leaf(&self, leaf: u16, x: i32, y: i32, z: i32) -> bool {
         self.biome_weather

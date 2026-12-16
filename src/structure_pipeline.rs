@@ -195,6 +195,9 @@ fn build_biome_mask(g: &Gen, names: &HashSet<String>) -> Option<u128> {
     let mut mask = 0u128;
     for name in names {
         if let Some(leaf) = g.biome_leaf_of_name(name) {
+            if !g.biome_leaf_reachable(leaf) {
+                continue;
+            }
             if usize::from(leaf) >= 128 {
                 return None;
             }
@@ -205,6 +208,9 @@ fn build_biome_mask(g: &Gen, names: &HashSet<String>) -> Option<u128> {
 }
 
 fn preset_masks<'a>(d: &'a Defs, g: &Gen) -> Option<&'a PresetMasks> {
+    if !g.has_vanilla_preset_biomes() {
+        return None;
+    }
     g.biome_name_of_leaf(0)?;
     let slot = &d.preset_masks[preset_tag(g.preset) as usize];
     Some(slot.get_or_init(|| {
@@ -1141,17 +1147,73 @@ fn placement_chunk_admits(d: &Defs, g: &mut Gen, set: usize, seed: u64, x: i32, 
     }
 }
 
-/// `isPlacementChunk` + `applyAdditionalChunkRestrictions`: the candidate test and the
-/// frequency reducer, before any exclusion zone.
-///
-/// The reducer is the base `StructurePlacement` field, and neither placement type
-/// overrides `applyAdditionalChunkRestrictions` (`javap ekl` and `javap ekm` declare only
-/// `isPlacementChunk`), so a `concentric_rings` set's `frequency` /
-/// `frequency_reduction_method` apply exactly as a `random_spread` one's do.
-fn placement_admits(d: &Defs, g: &mut Gen, set: usize, seed: u64, x: i32, z: i32) -> bool {
+/// Remainder of [`set_admits`] once `placement_chunk_admits(d, g, set, seed, x, z)` is
+/// already known to hold: checks the frequency reducer and any exclusion zone.
+fn set_admits_after_candidate(
+    d: &Defs,
+    g: &mut Gen,
+    set: usize,
+    seed: u64,
+    x: i32,
+    z: i32,
+    depth: u32,
+) -> bool {
     let base = d.sets[set].placement.base();
-    placement_chunk_admits(d, g, set, seed, x, z)
-        && mineshaft::frequency_allows(base.reducer, seed, base.salt, x, z, base.frequency)
+    if !mineshaft::frequency_allows(base.reducer, seed, base.salt, x, z, base.frequency) {
+        return false;
+    }
+    let Some((_, count)) = base.exclusion.as_ref() else {
+        return true;
+    };
+    let count = *count;
+    let Some(other) = d.set_meta[set].exclusion_idx else {
+        // A zone naming an unloaded set is dropped at load (`load_defs_from_files`), so
+        // this arm is the fail-closed reading of a load that should not have happened.
+        return false;
+    };
+    if depth + 1 > 2 {
+        return true;
+    }
+    // When the excluded set is a `random_spread` placement (e.g. `villages` for
+    // `pillager_outposts`), only the 1..=4 grid cells overlapping `[x-count..=x+count,
+    // z-count..=z+count]` can possibly pass `candidate_admits`, avoiding a `(2*count+1)^2`
+    // (441-chunk) scan.
+    if let PlacementDef::Spread {
+        spacing,
+        separation,
+        triangular,
+        ..
+    } = &d.sets[other].placement
+    {
+        if *spacing <= 0 {
+            return true;
+        }
+        let other_salt = d.sets[other].placement.base().salt;
+        let Some(spread) =
+            mineshaft::spread_placement(*spacing, *separation, other_salt, *triangular)
+        else {
+            return true;
+        };
+        let gx0 = (x - count).div_euclid(*spacing);
+        let gx1 = (x + count).div_euclid(*spacing);
+        let gz0 = (z - count).div_euclid(*spacing);
+        let gz1 = (z + count).div_euclid(*spacing);
+        for gx in gx0..=gx1 {
+            for gz in gz0..=gz1 {
+                let (ox, oz) = potential_chunk_from_cell(gx, gz, *spacing, spread, seed);
+                if (ox - x).abs() <= count
+                    && (oz - z).abs() <= count
+                    && set_admits_after_candidate(d, g, other, seed, ox, oz, depth + 1)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {
+        set_admits(d, g, other, seed, ox, oz, depth + 1)
+    })
 }
 
 /// `StructurePlacement.isStructureChunk` for one set, including the exclusion zone.
@@ -1164,21 +1226,10 @@ fn set_admits(d: &Defs, g: &mut Gen, set: usize, seed: u64, x: i32, z: i32, dept
         // chain is a data cycle, and refusing the level is the fail-closed read.
         return false;
     }
-    if !placement_admits(d, g, set, seed, x, z) {
+    if !placement_chunk_admits(d, g, set, seed, x, z) {
         return false;
     }
-    let Some((_, count)) = d.sets[set].placement.base().exclusion.as_ref() else {
-        return true;
-    };
-    let count = *count;
-    let Some(other) = d.set_meta[set].exclusion_idx else {
-        // A zone naming an unloaded set is dropped at load (`load_defs_from_files`), so
-        // this arm is the fail-closed reading of a load that should not have happened.
-        return false;
-    };
-    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {
-        set_admits(d, g, other, seed, ox, oz, depth + 1)
-    })
+    set_admits_after_candidate(d, g, set, seed, x, z, depth)
 }
 
 /// The chunks in the ±8 window of `(cx, cz)` admitted by any of `sets`, as a (possibly
@@ -1225,7 +1276,7 @@ fn window_admitted_chunks(
                         if (x - cx).abs() > 8 || (z - cz).abs() > 8 {
                             continue;
                         }
-                        if set_admits(d, g, set, seed, x, z, 0) {
+                        if set_admits_after_candidate(d, g, set, seed, x, z, 0) {
                             out.push((x, z));
                         }
                     }
@@ -1297,7 +1348,7 @@ fn window_admitted_chunks_box(
                         if x < bx0 || x > bx1 || z < bz0 || z > bz1 {
                             continue;
                         }
-                        if set_admits(d, g, set, seed, x, z, 0) {
+                        if set_admits_after_candidate(d, g, set, seed, x, z, 0) {
                             out.push((x, z));
                         }
                     }
@@ -2248,21 +2299,23 @@ fn starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<Start>> {
     fallback_starts().get_or_build(fkey, token, || std::sync::Arc::new(starts_uncached_reusing(g, cx, cz)))
 }
 
-/// Pre-warm `starts_cached` across all `jobs` workers for every admitted chunk in the
-/// ±8 reference window of `pending` so `populate_parallel` workers never stall on a
-/// cold structure start inside the dependency-DAG critical path.
-pub(crate) fn prewarm_adapting_starts(
+/// Collect the uncached adapting structure-start chunk coordinates in the ±8 reference
+/// window of `keys` (expanded by 1 chunk to cover `precarve_order`'s outer halo).
+///
+/// Returned coordinates are warmed concurrently with terrain generation inside
+/// `worldgen::prefetch_terrain_with_cols` without a barrier, so a single slow adapting
+/// start (e.g. a Trial Chamber or Village) overlaps with parallel terrain workers.
+pub(crate) fn cold_adapting_starts(
     data: &std::sync::Arc<crate::worldgen::GenData>,
     resolver: Option<crate::worldgen::BeardResolver>,
     keys: &[(i32, i32)],
-    jobs: usize,
     starts_round: Option<u64>,
-) {
-    if keys.is_empty() || jobs <= 1 {
-        return;
+) -> Vec<(i32, i32)> {
+    if keys.is_empty() {
+        return Vec::new();
     }
     let Some(d) = defs() else {
-        return;
+        return Vec::new();
     };
     let mut x0 = i32::MAX;
     let mut x1 = i32::MIN;
@@ -2282,9 +2335,21 @@ pub(crate) fn prewarm_adapting_starts(
     let active_adapting = preset_masks(d, &probe)
         .map(|p| p.adapting_valid_sets.as_slice())
         .unwrap_or(&d.adapting_sets);
-    let mut coords = window_admitted_chunks_box(d, &mut probe, active_adapting, x0, x1, z0, z1);
+    // Expand by 1 chunk around `keys` so `precarve_order`'s 1-chunk outer ring
+    // also hits warm `adapting_starts_cached` without worker condvar stalls.
+    let mut coords = window_admitted_chunks_box(
+        d,
+        &mut probe,
+        active_adapting,
+        x0.saturating_sub(1),
+        x1.saturating_add(1),
+        z0.saturating_sub(1),
+        z1.saturating_add(1),
+    );
+    coords.sort_unstable();
+    coords.dedup();
     if coords.is_empty() {
-        return;
+        return coords;
     }
     let seed = probe.wseed();
     let preset = preset_tag(probe.preset);
@@ -2299,49 +2364,12 @@ pub(crate) fn prewarm_adapting_starts(
                 .is_none()
         }
     });
-    if coords.is_empty() {
-        return;
-    }
-    let workers = jobs.min(coords.len());
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let coords_ref: &[(i32, i32)] = &coords;
-    crate::worldgen::bg_scope!(|s| {
-        for _ in 0..workers {
-            let data = data.clone();
-            let next_idx = &next_idx;
-            s.spawn(move || {
-                let _m3w = crate::worldgen::M3WorkerScope::enter();
-                let gen_seq = crate::current_gen_seq();
-                thread_local! {
-                    static ADAPTING_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
-                        const { std::cell::RefCell::new(None) };
-                }
-                let mut scratch = ADAPTING_WORKER_GEN.with(|cell| {
-                    let mut slot = cell.borrow_mut();
-                    match slot.take() {
-                        Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
-                        _ => Gen::fresh_scratch(data.clone()),
-                    }
-                });
-                scratch.starts_round = starts_round;
-                if let Some(resolver) = resolver {
-                    scratch.set_beard_resolver(resolver);
-                }
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= coords_ref.len() {
-                        break;
-                    }
-                    let (cx, cz) = coords_ref[idx];
-                    let _ = adapting_starts_cached(&mut scratch, cx, cz);
-                }
-                ADAPTING_WORKER_GEN.with(|cell| {
-                    *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
-                });
-                crate::worldgen::m3_flush();
-            });
-        }
-    });
+    coords
+}
+
+/// Populate `adapting_starts_cached` for one chunk on a terrain prefetch worker.
+pub(crate) fn warm_adapting_start(g: &mut Gen, cx: i32, cz: i32) {
+    let _ = adapting_starts_cached(g, cx, cz);
 }
 
 pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
