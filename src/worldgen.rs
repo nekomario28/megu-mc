@@ -3443,10 +3443,12 @@ fn general_roots(nodes: &[(usize, InterpKind)]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn detect_upper_bound_interp(dfs: &[DF], final_density: usize) -> Option<usize> {
-    let base = match dfs.get(final_density)? {
-        DF::Add(a, b) if matches!(dfs.get(*b), Some(DF::Beardifier)) => *a,
-        _ => return None,
+fn detect_upper_bound_interp(dfs: &[DF], final_density: usize) -> (Option<usize>, Option<usize>) {
+    let Some(base) = (match dfs.get(final_density) {
+        Some(DF::Add(a, b)) if matches!(dfs.get(*b), Some(DF::Beardifier)) => Some(*a),
+        _ => None,
+    }) else {
+        return (None, None);
     };
     let check_squeeze = |id: usize| -> Option<usize> {
         let mut cur = id;
@@ -3480,17 +3482,17 @@ fn detect_upper_bound_interp(dfs: &[DF], final_density: usize) -> Option<usize> 
         }
     };
     if let Some(id) = check_squeeze(base) {
-        return Some(id);
+        return (Some(id), Some(id));
     }
-    if let DF::Min(a, b) = dfs.get(base)? {
+    if let Some(DF::Min(a, b)) = dfs.get(base) {
         if let Some(id) = check_squeeze(*a) {
-            return Some(id);
+            return (Some(id), None);
         }
         if let Some(id) = check_squeeze(*b) {
-            return Some(id);
+            return (Some(id), None);
         }
     }
-    None
+    (None, None)
 }
 
 fn beard_max_y(beard: Option<&BeardChunkData>) -> i32 {
@@ -3700,6 +3702,10 @@ pub struct GenData {
     vein_toggle_interp_nodes: Vec<(usize, InterpKind)>,
     vein_body_interp_nodes: Vec<(usize, InterpKind)>,
     upper_bound_interp: Option<usize>,
+    /// Strictly `Add(Squeeze(Mul(c > 0, Interp(id))), Beardifier)` (no outer `Min`):
+    /// when `Beardifier == 0`, `final_density > 0 <=> interp > 0`, letting the section
+    /// fill prove all-solid 8-lane strips from the 12 surrounding corner values alone.
+    exact_sign_interp: Option<usize>,
     fallback_share: std::sync::Arc<TerrainShare>,
     /// `final_density` compiled once into a flat post-order program (see
     /// `DfProg`). `None` keeps the interpreted evaluator (`MEGU_DF_INTERP`).
@@ -5931,6 +5937,7 @@ impl Gen {
             vein_toggle_interp_nodes: Vec::new(),
             vein_body_interp_nodes: Vec::new(),
             upper_bound_interp: None,
+            exact_sign_interp: None,
             fallback_share: std::sync::Arc::new(TerrainShare::new()),
             dfprog: None,
             dfcols: None,
@@ -6557,7 +6564,9 @@ impl Gen {
         self.density_interp_nodes = density_interp_nodes;
         self.vein_toggle_interp_nodes = vein_toggle_interp_nodes;
         self.vein_body_interp_nodes = vein_body_interp_nodes;
-        self.upper_bound_interp = detect_upper_bound_interp(&self.dfs, self.final_density);
+        let (ub_interp, exact_interp) = detect_upper_bound_interp(&self.dfs, self.final_density);
+        self.upper_bound_interp = ub_interp;
+        self.exact_sign_interp = exact_interp;
         self.dfprog = DfProg::compile(self);
         // BOT-DF-BATCH: the `interpolated` inputs compiled for the corner-grid
         // column sweep (a hoisted 2D prefix per column plus a 3D tail per level).
@@ -11746,25 +11755,24 @@ impl Gen {
     /// (`leaf_at_pos`), `BiomeFilter` (`biome_blended`), network chunk serialization
     /// (`biome_section_dim`), and Anvil export (`anvil_export_biomes`) all read this
     /// chunk-filled container.
-    fn section_biome_leaf(&mut self, qx: i32, qy: i32, qz: i32) -> u16 {
-        if let Some(leaf) = self.fixed_biome_leaf {
-            return leaf;
+    fn chunk_section_biomes(
+        &mut self,
+        cx: i32,
+        cz: i32,
+    ) -> std::sync::Arc<[SectionBiomePalette]> {
+        let chunk_key = (cx, cz);
+        if let Some(secs) = self.sec_biomes.get(&chunk_key) {
+            return secs.clone();
         }
         let min_qy = self.world_min_y >> 2;
         let max_qy = (self.world_min_y + self.world_height - 1) >> 2;
-        let qy = qy.clamp(min_qy, max_qy);
         let sec_min_qy = min_qy & !3;
         let sec_max_qy = max_qy | 3;
-        let chunk_key = (qx >> 2, qz >> 2);
-        let sec_idx = ((qy - sec_min_qy) >> 2) as usize;
-        if let Some(secs) = self.sec_biomes.get(&chunk_key) {
-            return secs[sec_idx].get(qx & 3, qy & 3, qz & 3);
-        }
-        let (qx0, qz0) = (qx & !3, qz & !3);
+        let (qx0, qz0) = (cx << 2, cz << 2);
         let num_secs = (((sec_max_qy - sec_min_qy) >> 2) + 1) as usize;
         let arc: std::sync::Arc<[SectionBiomePalette]> = match self.round_share() {
             Some(share) => {
-                let key = self.terrain_share_key(chunk_key.0, chunk_key.1);
+                let key = self.terrain_share_key(cx, cz);
                 if let Some(v) = share.sec_biomes.peek(&key).filter(|s| s.len() == num_secs) {
                     v
                 } else if let Some(v) = self
@@ -11782,8 +11790,7 @@ impl Gen {
             }
             None => self.build_section_biomes(qx0, qz0, sec_min_qy, sec_max_qy, num_secs),
         };
-        let result = arc[sec_idx].get(qx & 3, qy & 3, qz & 3);
-        if self.sec_biomes.insert(chunk_key, arc).is_none() {
+        if self.sec_biomes.insert(chunk_key, arc.clone()).is_none() {
             self.sec_biomes_ord.push_back(chunk_key);
         }
         let chunk_limit = sec_biome_chunks_cap();
@@ -11792,7 +11799,24 @@ impl Gen {
                 self.sec_biomes.remove(&old);
             }
         }
-        result
+        arc
+    }
+
+    fn section_biome_leaf(&mut self, qx: i32, qy: i32, qz: i32) -> u16 {
+        if let Some(leaf) = self.fixed_biome_leaf {
+            return leaf;
+        }
+        let min_qy = self.world_min_y >> 2;
+        let max_qy = (self.world_min_y + self.world_height - 1) >> 2;
+        let qy = qy.clamp(min_qy, max_qy);
+        let sec_min_qy = min_qy & !3;
+        let sec_idx = ((qy - sec_min_qy) >> 2) as usize;
+        let chunk_key = (qx >> 2, qz >> 2);
+        if let Some(secs) = self.sec_biomes.get(&chunk_key) {
+            return secs[sec_idx].get(qx & 3, qy & 3, qz & 3);
+        }
+        let secs = self.chunk_section_biomes(chunk_key.0, chunk_key.1);
+        secs[sec_idx].get(qx & 3, qy & 3, qz & 3)
     }
 
     fn build_section_biomes(
@@ -12210,6 +12234,11 @@ pub(crate) struct SurfaceMats {
     /// aquifer answers before the surface stage is consulted. This bound keeps that
     /// extra question off every column and cell they did not touch.
     ext_range: [(i16, i16); 256],
+    /// Chunk-wide `[min, max]` Y span across all `Some(SurfMat)` columns
+    /// (`(i16::MAX, i16::MIN)` when empty). Sections completely outside this
+    /// range can skip every per-cell `mat_in` check.
+    min_mat_y: i16,
+    max_mat_y: i16,
 }
 
 /// Interior-mutable container for the lazy [`SurfaceMats`]. A finished column carries
@@ -14310,7 +14339,68 @@ impl Gen {
         // aquifer/density decision alone.
         let m3_read = m3_on() && m3_in_feature_read();
         let reg = breg();
-        let mut mats: Option<&SurfaceMats> = None;
+        let mut mats: Option<&SurfaceMats> = cc.mats.cell.get();
+        let mut mats_checked = mats.is_some();
+        let mut section_has_mats = mats
+            .map(|m| sy + 15 >= i32::from(m.min_mat_y) && sy <= i32::from(m.max_mat_y))
+            .unwrap_or(true);
+        // Sound per-noise-strip sign classification from the corner grid (0=mixed,
+        // 1=all corners > 1e-12 -> guaranteed solid, 2=all corners <= 0 -> guaranteed air).
+        // Indexed by `(yi_rel << 3) | (zi << 1) | half_x` for 4x8 noise cells when no
+        // beardifier is active on this chunk.
+        let mut strip_sign = [0u8; 16];
+        let mut use_strip_sign = false;
+        if !wg_count()
+            && cc.cell_w == 4
+            && cc.cell_h == 8
+            && sy >= self.min_y
+            && sy + 16 <= ly_top
+            && cc.beard.as_deref().is_none_or(|b| b.is_empty())
+        {
+            let can_solid = self.exact_sign_interp.is_some();
+            let can_air = skip_air_cells && self.upper_bound_interp.is_some();
+            let slot = self
+                .exact_sign_interp
+                .or(if can_air { self.upper_bound_interp } else { None });
+            if let Some(cells) = slot.and_then(|id| cc.grids.get(id)).and_then(|g| g.as_deref()) {
+                let nx = 5usize;
+                let ny = cc.ny;
+                let yi_base = ((sy - self.min_y) >> 3) as usize;
+                if yi_base + 2 < ny {
+                    use_strip_sign = true;
+                    for yi_rel in 0..2usize {
+                        let yi = yi_base + yi_rel;
+                        for zi in 0..4usize {
+                            for half_x in 0..2usize {
+                                let xi0 = half_x * 2;
+                                let mut all_pos = can_solid;
+                                let mut all_le0 = can_air;
+                                for dz in 0..=1usize {
+                                    let z_base = (zi + dz) * nx;
+                                    for xi in xi0..=(xi0 + 2) {
+                                        let base = (z_base + xi) * ny + yi;
+                                        let v0 = cells[base];
+                                        let v1 = cells[base + 1];
+                                        if all_pos && (!(v0 > 1e-12) || !(v1 > 1e-12)) {
+                                            all_pos = false;
+                                        }
+                                        if all_le0 && (v0 > 0.0 || v1 > 0.0) {
+                                            all_le0 = false;
+                                        }
+                                    }
+                                }
+                                let idx = (yi_rel << 3) | (zi << 1) | half_x;
+                                if all_pos {
+                                    strip_sign[idx] = 1;
+                                } else if all_le0 {
+                                    strip_sign[idx] = 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for ly in 0..16i32 {
             let y = sy + ly;
             if y < self.min_y || y >= ly_top {
@@ -14320,23 +14410,102 @@ impl Gen {
                 continue;
             }
             let uniform_deep = self.deep_state_uniform_for_y(y);
+            let yi_rel = (ly as usize) >> 3;
             for lz in 0..16i32 {
                 let z = cz * 16 + lz;
                 // A z-row's 16 cells are contiguous in the section array: write through
                 // the slice once per z rather than re-deriving `(ly|lz|lx)` per cell.
                 let row = &mut arr
                     [((ly << 8) | (lz << 4)) as usize..((ly << 8) | (lz << 4) | 15) as usize + 1];
+                let zi = (lz as usize) >> 2;
                 let mut lx = 0i32;
                 while lx < 16 {
-                    if skip_air_cells && y > strip_max[(lz as usize) * 2 + (lx as usize >> 3)] {
+                    let half_x = (lx as usize) >> 3;
+                    if skip_air_cells && y > strip_max[(lz as usize) * 2 + half_x] {
+                        lx += DF8 as i32;
+                        continue;
+                    }
+                    let sign = if use_strip_sign {
+                        strip_sign[(yi_rel << 3) | (zi << 1) | half_x]
+                    } else {
+                        0
+                    };
+                    if sign == 2 {
+                        lx += DF8 as i32;
+                        continue;
+                    }
+                    let deep_fast = !section_has_mats && !check_vein && !m3_read && !skip_air_cells;
+                    if sign == 1 {
+                        if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
+                            self.aq_sched = false;
+                            row[lx as usize..lx as usize + DF8].fill(deep_st);
+                            lx += DF8 as i32;
+                            continue;
+                        }
+                        let x = cx * 16 + lx;
+                        for k in 0..DF8 {
+                            let (state, marked) = self.terrain_cell_density_m(
+                                cc,
+                                &mut mats,
+                                m3_read,
+                                aq_trace,
+                                check_ext,
+                                check_vein,
+                                section_has_mats,
+                                uniform_deep,
+                                reg,
+                                x + k as i32,
+                                y,
+                                z,
+                                1.0,
+                            );
+                            if !mats_checked {
+                                if let Some(m) = mats {
+                                    mats_checked = true;
+                                    section_has_mats = sy + 15 >= i32::from(m.min_mat_y)
+                                        && sy <= i32::from(m.max_mat_y);
+                                }
+                            }
+                            row[(lx + k as i32) as usize] = state;
+                            if marked != 0 {
+                                for bit in [MARK_FILL, MARK_SURFACE] {
+                                    if marked & bit != 0 {
+                                        marks.push((bit, x + k as i32, y, z));
+                                    }
+                                }
+                            }
+                        }
                         lx += DF8 as i32;
                         continue;
                     }
                     let x = cx * 16 + lx;
                     let d = self.block_density_x8(cc, x, y, z);
+                    if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
+                        if d[0] > 0.0
+                            && d[1] > 0.0
+                            && d[2] > 0.0
+                            && d[3] > 0.0
+                            && d[4] > 0.0
+                            && d[5] > 0.0
+                            && d[6] > 0.0
+                            && d[7] > 0.0
+                        {
+                            self.aq_sched = false;
+                            row[lx as usize..lx as usize + DF8].fill(deep_st);
+                            lx += DF8 as i32;
+                            continue;
+                        }
+                    }
                     for (k, &lane_v) in d.iter().enumerate() {
                         if skip_air_cells && lane_v <= 0.0 {
                             continue;
+                        }
+                        if deep_fast && lane_v > 0.0 {
+                            if let Some(deep_st) = uniform_deep {
+                                self.aq_sched = false;
+                                row[(lx + k as i32) as usize] = deep_st;
+                                continue;
+                            }
                         }
                         let (state, marked) = self.terrain_cell_density_m(
                             cc,
@@ -14345,6 +14514,7 @@ impl Gen {
                             aq_trace,
                             check_ext,
                             check_vein,
+                            section_has_mats,
                             uniform_deep,
                             reg,
                             x + k as i32,
@@ -14352,6 +14522,13 @@ impl Gen {
                             z,
                             lane_v,
                         );
+                        if !mats_checked {
+                            if let Some(m) = mats {
+                                mats_checked = true;
+                                section_has_mats = sy + 15 >= i32::from(m.min_mat_y)
+                                    && sy <= i32::from(m.max_mat_y);
+                            }
+                        }
                         let lx = lx + k as i32;
                         row[lx as usize] = state;
                         // One entry per writer: vanilla preserves duplicates, and a cell the
@@ -15963,10 +16140,26 @@ impl Gen {
                 }
             }
         }
+        let mut min_mat_y = i16::MAX;
+        let mut max_mat_y = i16::MIN;
+        for m in mats.iter().flatten() {
+            if !m.vals.is_empty() {
+                let lo = m.lo;
+                let hi = lo.saturating_add((m.vals.len() - 1) as i16);
+                if lo < min_mat_y {
+                    min_mat_y = lo;
+                }
+                if hi > max_mat_y {
+                    max_mat_y = hi;
+                }
+            }
+        }
         SurfaceMats {
             mats,
             rd,
             ext_range,
+            min_mat_y,
+            max_mat_y,
         }
     }
 }
@@ -16567,6 +16760,7 @@ impl Gen {
             aq_trace_enabled(),
             true,
             true,
+            true,
             None,
             breg(),
             x,
@@ -16588,6 +16782,7 @@ impl Gen {
         aq_trace_any: bool,
         check_ext: bool,
         check_vein: bool,
+        check_mats: bool,
         uniform_deep: Option<u32>,
         reg: Option<&BReg>,
         x: i32,
@@ -16606,20 +16801,22 @@ impl Gen {
             // asked about (measured: `--worldgen-cell` reported `mark=true` for solid
             // `grass_block` surface cells).
             self.aq_sched = false;
-            if let Some(st) = mat_in(
-                mats.get_or_insert_with(|| cc.surface_mats(self)),
-                (x & 15) as usize,
-                (z & 15) as usize,
-                y,
-            ) {
-                let st = if st == u32::MAX { self.def_st } else { st };
-                let st = if check_vein {
-                    self.vein_override(cc, x, y, z, st)
-                } else {
-                    st
-                };
-                inc_if(m3_read, M3_FALLBACK_DENSITY);
-                return (st, terrain_mark(reg, 0, st));
+            if check_mats {
+                if let Some(st) = mat_in(
+                    mats.get_or_insert_with(|| cc.surface_mats(self)),
+                    (x & 15) as usize,
+                    (z & 15) as usize,
+                    y,
+                ) {
+                    let st = if st == u32::MAX { self.def_st } else { st };
+                    let st = if check_vein {
+                        self.vein_override(cc, x, y, z, st)
+                    } else {
+                        st
+                    };
+                    inc_if(m3_read, M3_FALLBACK_DENSITY);
+                    return (st, terrain_mark(reg, 0, st));
+                }
             }
             let st = match uniform_deep {
                 Some(st) => st,
@@ -16635,7 +16832,7 @@ impl Gen {
         }
         let aq = self.aq_state_fast(x, y, z, d, aq_trace_any, m3_read);
         let fill_mark = if self.aq_sched { MARK_FILL } else { 0 };
-        if check_ext || aq.is_none() {
+        if check_mats && (check_ext || aq.is_none()) {
             let lx = (x & 15) as usize;
             let lz = (z & 15) as usize;
             let m = mats.get_or_insert_with(|| cc.surface_mats(self));
@@ -17326,35 +17523,74 @@ impl Gen {
             return v.clone();
         }
         let mut seen: Vec<String> = vec![];
-        let mut seen_mask = 0u128;
-        let mut seen_extra: HashSet<u16> = HashSet::default();
-        let (qx0, qz0) = (cx * 4, cz * 4);
-        // The quart y index is the *block* y divided by four, so the sweep has to start at
-        // `min_y / 4` (-16 in the overworld), not at 0. Starting at 0 covered y = 0..383 and
-        // silently omitted every biome that lives only below y = 0: the chunk's biome set had
-        // no `deep_dark`, so `sculk_patch_deep_dark` and `sculk_vein` never ran for a deep-dark
-        // chunk (measured: 0 of the 397 sculk cells vanilla places), and the same hole applies
-        // to any cave biome confined to the negative range.
-        let qy_min = self.min_y / 4;
-        let qy_max = (self.min_y + self.height) / 4;
-        for qy in qy_min..qy_max {
-            for lx in 0..4 {
-                for lz in 0..4 {
-                    if let Some((_, leaf)) = self.biome_quart(qx0 + lx, qy, qz0 + lz, None) {
-                        let is_new = if leaf < 128 {
-                            let bit = 1u128 << leaf;
-                            if seen_mask & bit == 0 {
-                                seen_mask |= bit;
-                                true
-                            } else {
-                                false
+        if let Some(leaf) = self.fixed_biome_leaf {
+            if let Some(name) = self.biome_names.get(leaf as usize) {
+                seen.push(name.clone());
+            }
+        } else {
+            let mut seen_mask = 0u128;
+            let mut seen_extra: HashSet<u16> = HashSet::default();
+            let mut push_leaf = |names: &[String], leaf: u16| {
+                if leaf == u16::MAX {
+                    return;
+                }
+                let is_new = if leaf < 128 {
+                    let bit = 1u128 << leaf;
+                    if seen_mask & bit == 0 {
+                        seen_mask |= bit;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    seen_extra.insert(leaf)
+                };
+                if is_new {
+                    if let Some(name) = names.get(leaf as usize) {
+                        seen.push(name.clone());
+                    }
+                }
+            };
+            // Standard worlds without region overlays read directly from the
+            // chunk's shared `fillBiomesFromNoise` section palettes (`TerrainShare::sec_biomes`),
+            // matching vanilla `ChunkGenerator.applyBiomeDecoration` while avoiding
+            // 1,536 redundant R-tree + climate evaluations per chunk during pre-carve.
+            if self.biome_regions.is_empty()
+                && self.min_y == self.world_min_y
+                && self.height == self.world_height
+                && (self.min_y & 15) == 0
+                && (self.height & 15) == 0
+            {
+                let secs = self.chunk_section_biomes(cx, cz);
+                for sec in secs.iter() {
+                    match sec {
+                        SectionBiomePalette::Single(leaf) => push_leaf(&self.biome_names, *leaf),
+                        SectionBiomePalette::Paletted(_) => {
+                            for lqy in 0..4 {
+                                for lx in 0..4 {
+                                    for lz in 0..4 {
+                                        push_leaf(&self.biome_names, sec.get(lx, lqy, lz));
+                                    }
+                                }
                             }
-                        } else {
-                            seen_extra.insert(leaf)
-                        };
-                        if is_new {
-                            if let Some(name) = self.biome_names.get(leaf as usize) {
-                                seen.push(name.clone());
+                        }
+                    }
+                }
+            } else {
+                let (qx0, qz0) = (cx * 4, cz * 4);
+                // The quart y index is the *block* y divided by four, so the sweep has to start at
+                // `min_y / 4` (-16 in the overworld), not at 0. Starting at 0 covered y = 0..383 and
+                // silently omitted every biome that lives only below y = 0: the chunk's biome set had
+                // no `deep_dark`, so `sculk_patch_deep_dark` and `sculk_vein` never ran for a deep-dark
+                // chunk (measured: 0 of the 397 sculk cells vanilla places), and the same hole applies
+                // to any cave biome confined to the negative range.
+                let qy_min = self.min_y / 4;
+                let qy_max = (self.min_y + self.height) / 4;
+                for qy in qy_min..qy_max {
+                    for lx in 0..4 {
+                        for lz in 0..4 {
+                            if let Some((_, leaf)) = self.biome_quart(qx0 + lx, qy, qz0 + lz, None) {
+                                push_leaf(&self.biome_names, leaf);
                             }
                         }
                     }
