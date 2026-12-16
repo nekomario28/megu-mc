@@ -13904,6 +13904,16 @@ pub(crate) fn prefetch_terrain_with_cols(
     let schedule_ref: &[usize] = &schedule;
     let next_warm = std::sync::atomic::AtomicUsize::new(0);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let warm_done: Vec<std::sync::atomic::AtomicBool> = (0..warm_coords.len())
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+    let warm_remaining = std::sync::atomic::AtomicUsize::new(if has_warm {
+        warm_coords.len()
+    } else {
+        0
+    });
+    let deferred: std::sync::Mutex<std::collections::VecDeque<usize>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
     let mut worker_outs: Vec<Vec<(usize, PrefetchedTerrain)>> = (0..jobs)
         .map(|_| Vec::with_capacity(keys.len().div_ceil(jobs)))
         .collect();
@@ -13911,6 +13921,9 @@ pub(crate) fn prefetch_terrain_with_cols(
         for out_vec in &mut worker_outs {
             let next_warm = &next_warm;
             let next_idx = &next_idx;
+            let warm_done = &warm_done;
+            let warm_remaining = &warm_remaining;
+            let deferred = &deferred;
             s.spawn(move || {
                 let _m3w = M3WorkerScope::enter();
                 thread_local! {
@@ -13939,14 +13952,22 @@ pub(crate) fn prefetch_terrain_with_cols(
                         }
                         let (wx, wz) = warm_coords[widx];
                         wf(&mut g, wx, wz);
+                        warm_done[widx].store(true, std::sync::atomic::Ordering::Release);
+                        warm_remaining.fetch_sub(1, std::sync::atomic::Ordering::Release);
                     }
                 }
-                loop {
-                    let sidx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if sidx >= schedule_ref.len() {
-                        break;
+                let is_blocked_by_inflight = |key: (i32, i32)| -> bool {
+                    if warm_remaining.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        return false;
                     }
-                    let idx = schedule_ref[sidx];
+                    let (cx, cz) = key;
+                    warm_coords.iter().enumerate().any(|(wi, &(wx, wz))| {
+                        !warm_done[wi].load(std::sync::atomic::Ordering::Acquire)
+                            && (cx - wx).abs() <= 8
+                            && (cz - wz).abs() <= 8
+                    })
+                };
+                let mut run_chunk = |g: &mut Gen, idx: usize| {
                     let key = keys[idx];
                     let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         g.build_terrain_rows(key.0, key.1, lo, hi, None)
@@ -13964,13 +13985,50 @@ pub(crate) fn prefetch_terrain_with_cols(
                         }
                         Ok(None) => {}
                         Err(_) => {
-                            g = Gen::fresh_scratch(data.clone());
+                            *g = Gen::fresh_scratch(data.clone());
                             g.starts_round = starts_round;
                             if let Some(resolver) = resolver {
                                 g.set_beard_resolver(resolver);
                             }
                         }
                     }
+                };
+                loop {
+                    let sidx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sidx >= schedule_ref.len() {
+                        break;
+                    }
+                    let idx = schedule_ref[sidx];
+                    if is_blocked_by_inflight(keys[idx]) {
+                        deferred
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(idx);
+                        continue;
+                    }
+                    run_chunk(&mut g, idx);
+                }
+                loop {
+                    let next = {
+                        let mut q = deferred.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.is_empty() {
+                            None
+                        } else if warm_remaining.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                            let pos = q
+                                .iter()
+                                .position(|&idx| !is_blocked_by_inflight(keys[idx]));
+                            match pos {
+                                Some(p) => q.remove(p),
+                                None => q.pop_front(),
+                            }
+                        } else {
+                            q.pop_front()
+                        }
+                    };
+                    let Some(idx) = next else {
+                        break;
+                    };
+                    run_chunk(&mut g, idx);
                 }
                 g.clear_worker_transferred_caches();
                 TERRAIN_WORKER_GEN.with(|cell| {
@@ -18666,16 +18724,13 @@ impl Gen {
             if !self.promoted_chunks.contains(&key) {
                 self.sky_light_sources.remove(&key);
             }
-            if !self.feat_c.contains_key(&key) {
+            let (vlock, is_new) = view.feat_c_lock_or_create_marked(key);
+            if is_new {
                 self.feat_ord.push_back(key);
             }
-            let bucket = std::sync::Arc::make_mut(self.feat_c.entry(key).or_default());
-            bucket.reserve(pairs.len());
-            let vlock = view.feat_c_lock_or_create(key);
             let mut vbucket = vlock.write().unwrap_or_else(|e| e.into_inner());
             vbucket.reserve(pairs.len());
             for &(k, st) in pairs {
-                bucket.insert(k, st);
                 vbucket.insert(k, st);
             }
         });
@@ -18817,14 +18872,15 @@ impl Gen {
     /// Build a lock-free / sharded read view of this generator for `populate_parallel`
     /// workers so the owner thread retains exclusive `&mut Gen` access for commits
     /// without global `RwLock` stop-the-world stalls or `Arc::make_mut` bucket cloning.
-    pub(crate) fn pop_read_view(&self) -> PopReadView {
+    pub(crate) fn pop_read_view(&mut self) -> PopReadView {
         let feat_c = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
-        for (&(cx, cz), bucket) in &self.feat_c {
+        for ((cx, cz), bucket) in std::mem::take(&mut self.feat_c) {
             let shard = pop_view_shard(cx, cz);
+            let map = std::sync::Arc::try_unwrap(bucket).unwrap_or_else(|a| (*a).clone());
             if let Ok(mut m) = feat_c[shard].write() {
                 m.insert(
                     (cx, cz),
-                    std::sync::Arc::new(std::sync::RwLock::new((**bucket).clone())),
+                    std::sync::Arc::new(std::sync::RwLock::new(map)),
                 );
             }
         }
@@ -18870,6 +18926,22 @@ impl Gen {
             mineshaft_spawners: std::sync::RwLock::new(self.pending_mineshaft_spawners.clone()),
             has_mineshaft_spawners: std::sync::atomic::AtomicBool::new(has_spawners),
             generation_effects: std::sync::Arc::clone(&self.generation_effects),
+        }
+    }
+
+    /// Move all chunk feature buckets from a finished `PopReadView` back into `self.feat_c`
+    /// without cloning or rehashing.
+    pub(crate) fn restore_feat_c_from_view(&mut self, view: PopReadView) {
+        for shard in view.feat_c {
+            let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+            self.feat_c.reserve(map.len());
+            for (key, lock) in map {
+                let bucket = match std::sync::Arc::try_unwrap(lock) {
+                    Ok(rw) => rw.into_inner().unwrap_or_else(|e| e.into_inner()),
+                    Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).clone(),
+                };
+                self.feat_c.insert(key, std::sync::Arc::new(bucket));
+            }
         }
     }
 }
@@ -19051,7 +19123,7 @@ impl PopReadView {
             .contains(&key)
     }
 
-    pub(crate) fn feat_c_lock_or_create(&self, key: (i32, i32)) -> PopFeatBucketLock {
+    pub(crate) fn feat_c_lock_or_create_marked(&self, key: (i32, i32)) -> (PopFeatBucketLock, bool) {
         let shard = pop_view_shard(key.0, key.1);
         let existing = self.feat_c[shard]
             .read()
@@ -19059,14 +19131,17 @@ impl PopReadView {
             .get(&key)
             .cloned();
         match existing {
-            Some(b) => b,
+            Some(b) => (b, false),
             None => {
                 let mut m = self.feat_c[shard]
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
+                let mut is_new = false;
+                let lock = std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
+                    is_new = true;
                     std::sync::Arc::new(std::sync::RwLock::new(CoordMap::default()))
-                }))
+                }));
+                (lock, is_new)
             }
         }
     }

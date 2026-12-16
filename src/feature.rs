@@ -13246,7 +13246,7 @@ fn commit_populate(
     view.extend_mineshaft_spawners(&mineshaft_spawners);
     g.extend_mineshaft_spawners(mineshaft_spawners);
 
-    let mut ctx = FC::new_commit(g, wr, shape_marks, payloads);
+    let mut ctx = FC::new_commit(g, view, wr, shape_marks, payloads);
     promote_full_chunks(&mut ctx, sx, sz);
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
     ctx.g.feat_write_flat_map_with_view(&ctx.wr, view);
@@ -13488,6 +13488,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
         queue_closed.store(true, std::sync::atomic::Ordering::Relaxed);
         queue_cv.notify_all();
     });
+    g.restore_feat_c_from_view(view);
     if prof_on {
         eprintln!(
             "[pop-par-prof] workers={workers} batches={c_batches}/{c_chunks} c_view={:.1}ms c_commit={:.1}ms w_work_cpu={:.1}ms",

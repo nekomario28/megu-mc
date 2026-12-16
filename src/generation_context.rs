@@ -732,6 +732,9 @@ pub(crate) struct FC<'a> {
     /// anything, because `postProcessGeneration` writes with
     /// `UPDATE_INVISIBLE | UPDATE_KNOWN_SHAPE` (`20`) and does not relight the chunk.
     promo_light: Option<PromoLight>,
+    /// Live `PopReadView` holding `feat_c` during owner-side `commit_populate` so
+    /// promotion reads directly from `view` without duplicating every write into `g.feat_c`.
+    commit_view: Option<&'a crate::worldgen::PopReadView>,
     prof: bool,
     #[cfg(test)]
     pub(crate) test_no_terrain: bool,
@@ -771,6 +774,7 @@ impl<'a> FC<'a> {
             pref_state: Vec::new(),
             pref_secs: Vec::new(),
             promo_light: None,
+            commit_view: None,
             prof: crate::trace_env::env_flag!("FEAT_PROFILE"),
             #[cfg(test)]
             test_no_terrain: false,
@@ -812,11 +816,13 @@ impl<'a> FC<'a> {
     /// owner and the same promotion boundary as the serial arm runs here, in population order.
     pub(crate) fn new_commit(
         g: &'a mut Gen,
+        commit_view: &'a crate::worldgen::PopReadView,
         wr: FlatChunkWriteMap,
         shape_marks: Vec<(i32, i32, i32)>,
         payloads: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
     ) -> Self {
         let mut ctx = FC::new(g);
+        ctx.commit_view = Some(commit_view);
         ctx.wr = wr;
         ctx.shape_marks = shape_marks;
         ctx.payloads = payloads;
@@ -829,6 +835,9 @@ impl<'a> FC<'a> {
     fn feature_override(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         if let Some(st) = self.g.feature_override(x, y, z) {
             return Some(st);
+        }
+        if let Some(v) = self.commit_view {
+            return v.feature_override(x, y, z);
         }
         let o = self.owner?;
         if let Some((ax, az)) = self.pref_anchor {
@@ -1504,9 +1513,13 @@ impl<'a> FC<'a> {
             return;
         }
         if self.owner.is_none() {
-            if let Some(sources) =
-                Self::compute_sky_light_sources_readonly(self.g, &self.wr, cx, cz)
-            {
+            if let Some(sources) = Self::compute_sky_light_sources_readonly(
+                self.g,
+                self.commit_view,
+                &self.wr,
+                cx,
+                cz,
+            ) {
                 self.g.store_sky_light_sources(cx, cz, sources);
                 return;
             }
@@ -1539,6 +1552,7 @@ impl<'a> FC<'a> {
     /// section of `(cx, cz)` is already prefetched in `g.terr_c`.
     pub(crate) fn compute_sky_light_sources_readonly(
         g: &Gen,
+        commit_view: Option<&crate::worldgen::PopReadView>,
         wr: &FlatChunkWriteMap,
         cx: i32,
         cz: i32,
@@ -1567,7 +1581,18 @@ impl<'a> FC<'a> {
         // Upper bound of any write in `wr` targeting `(cx, cz)` in O(24).
         let wr_top_y = wr.chunk_max_y(cx, cz, min_y);
         let has_wr = wr_top_y >= min_y;
-        let feat_bucket = g.feat_c_bucket(cx, cz);
+        let view_feat_lock = commit_view.and_then(|v| v.feat_c_lock(cx, cz));
+        let view_feat_guard = view_feat_lock
+            .as_ref()
+            .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
+        let feat_bucket = match &view_feat_guard {
+            Some(guard) => Some(&**guard),
+            None => g.feat_c_bucket(cx, cz),
+        };
+        let view_hm_lock = commit_view.and_then(|v| v.feat_hm_lock(cx, cz));
+        let view_hm_guard = view_hm_lock
+            .as_ref()
+            .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
         let gen_min_y = g.min_y;
         let mut sources = Box::new([min_y as i16; 256]);
         for lz in 0..16i32 {
@@ -1575,7 +1600,10 @@ impl<'a> FC<'a> {
             let lz_bits = ((lz & 15) as u32) << 4;
             for lx in 0..16i32 {
                 let wx = cx * 16 + lx;
-                let fh = g.feature_height(wx, wz, 0) - 1;
+                let fh = match &view_hm_guard {
+                    Some(arr) => arr[(lz as usize) * 16 + lx as usize].saturating_sub(1),
+                    None => g.feature_height(wx, wz, 0).saturating_sub(1),
+                };
                 let mut yy = base_top_y.max(fh).max(wr_top_y).min(top);
                 let mut lowest = min_y;
                 let xz_bits = lz_bits | (lx & 15) as u32;
@@ -1707,15 +1735,40 @@ impl<'a> FC<'a> {
                 sources.push((pos, l));
             }
         }
+        let gen_min_y = self.g.min_y;
         for dx in -1..=1 {
             for dz in -1..=1 {
-                for (pos, st) in self.g.feature_bucket_writes(cx + dx, cz + dz) {
-                    if st == 0 {
-                        continue;
+                let ncx = cx + dx;
+                let ncz = cz + dz;
+                if let Some(v) = self.commit_view {
+                    if let Some(lock) = v.feat_c_lock(ncx, ncz) {
+                        let bucket = lock.read().unwrap_or_else(|e| e.into_inner());
+                        for (&k, &st) in bucket.iter() {
+                            if st == 0 {
+                                continue;
+                            }
+                            let l = reg.luminance_of(st);
+                            if l > 0 {
+                                let pos = (
+                                    ncx * 16 + (k & 15) as i32,
+                                    gen_min_y + (k >> 8) as i32,
+                                    ncz * 16 + ((k >> 4) & 15) as i32,
+                                );
+                                if can_reach_any(pos, l, targets) {
+                                    sources.push((pos, l));
+                                }
+                            }
+                        }
                     }
-                    let l = reg.luminance_of(st);
-                    if l > 0 && can_reach_any(pos, l, targets) {
-                        sources.push((pos, l));
+                } else {
+                    for (pos, st) in self.g.feature_bucket_writes(ncx, ncz) {
+                        if st == 0 {
+                            continue;
+                        }
+                        let l = reg.luminance_of(st);
+                        if l > 0 && can_reach_any(pos, l, targets) {
+                            sources.push((pos, l));
+                        }
                     }
                 }
             }
