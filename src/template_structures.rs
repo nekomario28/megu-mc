@@ -2428,7 +2428,7 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
     // measurement would exercise.
     let states = crate::trace_env::env_flag!("POSTPROC_STATES");
     let ticker = global_fluid_ticker();
-    let air = reg.state_of("minecraft:air", None);
+    let mut air: Option<u32> = None;
     for &pos in marks {
         let state = world.get(pos.0, pos.1, pos.2);
         if !states && state == 0 {
@@ -2466,8 +2466,9 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
         if is_static_shape_block(bare) {
             continue;
         }
+        let air_st = *air.get_or_insert_with(|| reg.state_of("minecraft:air", None));
         let updated = postprocess_bush_shape(reg, state, world, pos)
-            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, air, world, pos));
+            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, air_st, world, pos));
         if updated != state {
             if trace
                 .is_some_and(|want| want == "all" || want == format!("{},{}", pos.0 >> 4, pos.2 >> 4))

@@ -3806,6 +3806,9 @@ pub struct GenData {
     dfcols: Option<Box<DfCols>>,
     /// The same for the vein-path `interpolated` inputs (`vein_interp_nodes`).
     vfcols: Option<Box<DfCols>>,
+    /// The same for `prelim_df` (`initial_density_without_jaggedness`), so `prelim_est_eval`
+    /// scans 8 Y levels at once with a hoisted 2D prefix instead of scalar `eval_flat`.
+    pfcols: Option<Box<DfCols>>,
 }
 struct AqCell12 {
     valid: bool,
@@ -6045,6 +6048,7 @@ impl Gen {
             dfprog: None,
             dfcols: None,
             vfcols: None,
+            pfcols: None,
         }))
     }
 
@@ -6698,6 +6702,13 @@ impl Gen {
         // column sweep (a hoisted 2D prefix per column plus a 3D tail per level).
         self.dfcols = DfCols::compile(self, &general_roots(&self.density_interp_nodes));
         self.vfcols = DfCols::compile(self, &all_vein_general);
+        self.pfcols = self.prelim_df.and_then(|id| {
+            let density = match self.dfs.get(id) {
+                Some(DF::FindTopSurface { density, .. }) => *density,
+                _ => id,
+            };
+            DfCols::compile(self, &[(id, density)])
+        });
         // Diagnostic counters sized to this generator's node table (WG_COUNT only).
         if std::env::var_os("WG_COUNT").is_some() {
             self.df_hits_init();
@@ -12128,6 +12139,59 @@ impl Gen {
                     _ => (id, top, self.noise_cell_h.max(1), 0.390625),
                 };
                 let (ax, az) = (k.0 << 2, k.1 << 2);
+                if !wg_count() && !dfcol_flat() {
+                    let data = self.data.clone();
+                    if let Some(pfcols) = data.pfcols.as_deref() {
+                        if let Some(ops) = pfcols.prog(id) {
+                            let mut sc = self.take_dfcol_scratch(pfcols);
+                            pfcols.begin(self, ax, az, &mut sc);
+                            let mut y = start;
+                            let mut found = None;
+                            while y - (DF8 as i32 - 1) * step >= self.min_y {
+                                let base_y = y - (DF8 as i32 - 1) * step;
+                                let r = pfcols.eval_y8(ops, self, ax, base_y, step, az, &mut sc);
+                                for lane in (0..DF8).rev() {
+                                    if r[lane] > threshold {
+                                        found = Some(base_y + (lane as i32) * step);
+                                        break;
+                                    }
+                                }
+                                if found.is_some() {
+                                    break;
+                                }
+                                y -= (DF8 as i32) * step;
+                            }
+                            if found.is_none() {
+                                while y - (DF4 as i32 - 1) * step >= self.min_y {
+                                    let base_y = y - (DF4 as i32 - 1) * step;
+                                    let r =
+                                        pfcols.eval_y4(ops, self, ax, base_y, step, az, &mut sc);
+                                    for lane in (0..DF4).rev() {
+                                        if r[lane] > threshold {
+                                            found = Some(base_y + (lane as i32) * step);
+                                            break;
+                                        }
+                                    }
+                                    if found.is_some() {
+                                        break;
+                                    }
+                                    y -= (DF4 as i32) * step;
+                                }
+                            }
+                            if found.is_none() {
+                                while y >= self.min_y {
+                                    if pfcols.eval(ops, self, ax, y, az, &mut sc) > threshold {
+                                        found = Some(y);
+                                        break;
+                                    }
+                                    y -= step;
+                                }
+                            }
+                            self.dfcol_scratch = Some(sc);
+                            return found.unwrap_or(i32::MAX);
+                        }
+                    }
+                }
                 let mut levels = (self.min_y..=start).rev().step_by(step as usize);
                 let found = if wg_count() {
                     levels.find(|&y| {
@@ -19044,6 +19108,16 @@ impl Gen {
         match self.feat_hm.get(&(x >> 4, z >> 4)) {
             Some(arr) => arr[solid * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize)],
             None => i32::MIN,
+        }
+    }
+
+    /// Read-only peek of a cached `ChunkCols` when no surface extension can exceed `wtop`.
+    pub(crate) fn col_c_wtop_only(&self, cx: i32, cz: i32) -> Option<&ChunkCols> {
+        let cc = self.col_c.get(&(cx, cz))?;
+        if cc.mats.reach.get().copied() == Some(i16::MIN) {
+            Some(cc.as_ref())
+        } else {
+            None
         }
     }
 

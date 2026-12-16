@@ -1611,14 +1611,22 @@ impl<'a> FC<'a> {
             let sy = min_y + (si as i32) * 16;
             secs.push(g.prefetched_section(cx, sy, cz)?);
         }
-        // Highest section index containing any non-air prefetched cell.
-        let mut base_top_y = min_y - 1;
-        for si in (0..sec_count).rev() {
-            if secs[si].iter().any(|&v| v != 0) {
-                base_top_y = (min_y + (si as i32) * 16 + 15).min(top);
-                break;
+        // When `col_c` holds this chunk with no surface extensions (`reach == i16::MIN`),
+        // `cc.wtop(lx, lz)` is the exact per-column topmost non-air base block, avoiding
+        // both the 24x4096 chunk-wide section scan and per-column air scans from mountain tops.
+        let cc_wtop = g.col_c_wtop_only(cx, cz);
+        let base_top_y = if cc_wtop.is_some() {
+            min_y - 1
+        } else {
+            let mut bty = min_y - 1;
+            for si in (0..sec_count).rev() {
+                if secs[si].iter().any(|&v| v != 0) {
+                    bty = (min_y + (si as i32) * 16 + 15).min(top);
+                    break;
+                }
             }
-        }
+            bty
+        };
         // Per-column upper bound of writes in `wr` targeting `(cx, cz)` (`None` in O(24) when empty).
         let wr_col_tops = wr.chunk_col_max_y(cx, cz, min_y);
         let view_feat_lock = commit_view.and_then(|v| v.feat_c_lock(cx, cz));
@@ -1646,13 +1654,23 @@ impl<'a> FC<'a> {
                     None => g.feature_height(wx, wz, 0).saturating_sub(1),
                 };
                 let col_wr_top = wr_col_tops.map_or(min_y - 1, |t| t[col_idx]);
-                let mut yy = base_top_y.max(fh).max(col_wr_top).min(top);
+                let col_base_top = match cc_wtop {
+                    Some(cc) => cc.wtop(lx as usize, lz as usize),
+                    None => base_top_y,
+                };
+                let mut yy = col_base_top.max(fh).max(col_wr_top).min(top);
                 let mut lowest = min_y;
                 let xz_bits = lz_bits | (lx & 15) as u32;
                 let cell_xz = (lz << 4) | lx;
+                let mut cur_si = usize::MAX;
+                let mut cur_sec: &[u32; 4096] = &secs[0];
                 while yy >= min_y {
                     let si = ((yy - min_y) >> 4) as usize;
-                    let base_st = secs[si][(((yy & 15) << 8) | cell_xz) as usize];
+                    if si != cur_si {
+                        cur_si = si;
+                        cur_sec = &secs[si];
+                    }
+                    let base_st = cur_sec[(((yy & 15) << 8) | cell_xz) as usize];
                     let st = if yy <= col_wr_top {
                         if let Some(&s) = wr.get(&(wx, yy, wz)) {
                             s
