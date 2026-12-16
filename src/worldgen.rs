@@ -3247,6 +3247,10 @@ struct LazySdb<'a> {
 #[derive(Clone, Copy)]
 enum AqSecUniform {
     Unknown,
+    /// Mixed aquifer levels with known maximum `lvl_y` across all covering cells.
+    /// For any `y >= max_lvl_y + 5` (and `y >= -53`), `aq_state_fast` is guaranteed
+    /// to return `Some(0)` (air) with zero barrier-noise evaluation.
+    MixedMaxY(i32),
     Mixed,
     Uniform((i32, u8)),
 }
@@ -3816,6 +3820,7 @@ struct AqCell12 {
     hits: u16,
     uniform_checked: bool,
     uniform_lvl: Option<(i32, u8)>,
+    max_lvl_y: i32,
     px: [i32; 12],
     py: [i32; 12],
     pz: [i32; 12],
@@ -3838,6 +3843,7 @@ impl AqCell12 {
             hits: 0,
             uniform_checked: false,
             uniform_lvl: None,
+            max_lvl_y: i32::MAX,
             px: [0; 12],
             py: [0; 12],
             pz: [0; 12],
@@ -14548,23 +14554,30 @@ impl Gen {
             return AqSecUniform::Mixed;
         }
         let mut common: Option<(i32, u8)> = None;
+        let mut mixed = false;
+        let mut max_lvl_y = i32::MIN;
         for gy in min_gy..=max_gy {
             for gz in min_gz..=max_gz {
                 for gx in min_gx..=max_gx {
                     let idx = self.aq_cache(slot).idx(gx, gy, gz);
                     let _ = self.aq_cell_rpos(slot, idx, gx, gy, gz);
                     let lvl = self.aq_cell_level(slot, idx, false);
+                    max_lvl_y = max_lvl_y.max(lvl.0);
                     match common {
                         None => common = Some(lvl),
                         Some(prev) if prev == lvl => {}
-                        Some(_) => return AqSecUniform::Mixed,
+                        Some(_) => mixed = true,
                     }
                 }
             }
         }
-        match common {
-            Some(lvl) => AqSecUniform::Uniform(lvl),
-            None => AqSecUniform::Mixed,
+        if mixed {
+            AqSecUniform::MixedMaxY(max_lvl_y)
+        } else {
+            match common {
+                Some(lvl) => AqSecUniform::Uniform(lvl),
+                None => AqSecUniform::Mixed,
+            }
         }
     }
 
@@ -14621,7 +14634,11 @@ impl Gen {
                 sy >= self.sea && sy >= -54
             } else if sy >= self.sea && sy >= -53 {
                 aq_uniform = self.aq_section_uniform(cx, sy, cz);
-                matches!(aq_uniform, AqSecUniform::Uniform((lvl_y, _)) if sy >= lvl_y)
+                match aq_uniform {
+                    AqSecUniform::Uniform((lvl_y, _)) => sy >= lvl_y,
+                    AqSecUniform::MixedMaxY(max_lvl_y) => sy >= max_lvl_y.saturating_add(5),
+                    _ => false,
+                }
             } else {
                 false
             }
@@ -14723,7 +14740,12 @@ impl Gen {
                 && !m3_read
                 && has_aq
                 && sy + 15 < lava_cut;
-            let uniform_aq_section = can_uniform_aq && matches!(aq_uniform, AqSecUniform::Uniform(_));
+            let uniform_aq_section = can_uniform_aq
+                && match aq_uniform {
+                    AqSecUniform::Uniform(_) => true,
+                    AqSecUniform::MixedMaxY(max_lvl_y) => sy >= max_lvl_y.saturating_add(5),
+                    _ => false,
+                };
             let can_air = (skip_air_cells || deep_lava_section || uniform_aq_section)
                 && self.upper_bound_interp.is_some();
             let slot = self
@@ -14809,7 +14831,12 @@ impl Gen {
                         0
                     };
                     if sign == 2 {
-                        if skip_air_cells {
+                        if skip_air_cells
+                            || matches!(
+                                aq_uniform,
+                                AqSecUniform::MixedMaxY(max_lvl_y) if y >= max_lvl_y.saturating_add(5)
+                            )
+                        {
                             // already 0 (air)
                         } else if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = aq_uniform {
                             let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
@@ -14922,11 +14949,20 @@ impl Gen {
                             continue;
                         }
                         if can_uniform_aq {
-                            if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = aq_uniform {
-                                if Gen::lvl_block(lvl_y, lvl_kind, y) == 0 {
+                            match aq_uniform {
+                                AqSecUniform::Uniform((lvl_y, lvl_kind))
+                                    if Gen::lvl_block(lvl_y, lvl_kind, y) == 0 =>
+                                {
                                     lx += DF8 as i32;
                                     continue;
                                 }
+                                AqSecUniform::MixedMaxY(max_lvl_y)
+                                    if y >= max_lvl_y.saturating_add(5) =>
+                                {
+                                    lx += DF8 as i32;
+                                    continue;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -14952,6 +14988,11 @@ impl Gen {
                             if in_y_window {
                                 if matches!(aq_uniform, AqSecUniform::Unknown) {
                                     aq_uniform = self.aq_section_uniform(cx, sy, cz);
+                                }
+                                if let AqSecUniform::MixedMaxY(max_lvl_y) = aq_uniform {
+                                    if y >= max_lvl_y.saturating_add(5) {
+                                        continue;
+                                    }
                                 }
                                 if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = aq_uniform {
                                     let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
@@ -16653,43 +16694,74 @@ impl Gen {
                                         }
                                         other => other,
                                     };
-                                    if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = u {
-                                        if yy >= lvl_y {
-                                            let floor_y = sec_y.max(lvl_y);
-                                            let mut best_y = i32::MAX;
-                                            let mut best_k = 0usize;
-                                            for k in 0..DF8 {
-                                                if wt[k] == sy[k] {
-                                                    let lo_k = (sy[k] + 1).max(floor_y);
-                                                    let hi_k = cap[k].min(yy);
-                                                    if lo_k <= hi_k
-                                                        && (lo_k < best_y
-                                                            || (lo_k == best_y && k > best_k))
-                                                    {
-                                                        best_y = lo_k;
-                                                        best_k = k;
+                                    match u {
+                                        AqSecUniform::Uniform((lvl_y, lvl_kind)) => {
+                                            if yy >= lvl_y {
+                                                let floor_y = sec_y.max(lvl_y);
+                                                let mut best_y = i32::MAX;
+                                                let mut best_k = 0usize;
+                                                for k in 0..DF8 {
+                                                    if wt[k] == sy[k] {
+                                                        let lo_k = (sy[k] + 1).max(floor_y);
+                                                        let hi_k = cap[k].min(yy);
+                                                        if lo_k <= hi_k
+                                                            && (lo_k < best_y
+                                                                || (lo_k == best_y && k > best_k))
+                                                        {
+                                                            best_y = lo_k;
+                                                            best_k = k;
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            if best_y != i32::MAX {
-                                                last_skipped =
-                                                    Some((wx + best_k as i32, best_y, wz));
-                                            }
-                                            yy = floor_y - 1;
-                                            continue;
-                                        }
-                                        let blk = Gen::lvl_block(lvl_y, lvl_kind, yy);
-                                        if (blk == 1 && aq_water_st == water_st) || blk == 2 {
-                                            for k in 0..DF8 {
-                                                if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
-                                                    wt[k] = yy;
-                                                    live -= 1;
-                                                    last_skipped = Some((wx + k as i32, yy, wz));
+                                                if best_y != i32::MAX {
+                                                    last_skipped =
+                                                        Some((wx + best_k as i32, best_y, wz));
                                                 }
+                                                yy = floor_y - 1;
+                                                continue;
                                             }
-                                            yy -= 1;
-                                            continue;
+                                            let blk = Gen::lvl_block(lvl_y, lvl_kind, yy);
+                                            if (blk == 1 && aq_water_st == water_st) || blk == 2 {
+                                                for k in 0..DF8 {
+                                                    if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
+                                                        wt[k] = yy;
+                                                        live -= 1;
+                                                        last_skipped =
+                                                            Some((wx + k as i32, yy, wz));
+                                                    }
+                                                }
+                                                yy -= 1;
+                                                continue;
+                                            }
                                         }
+                                        AqSecUniform::MixedMaxY(max_lvl_y) => {
+                                            let air_floor = max_lvl_y.saturating_add(5);
+                                            if yy >= air_floor {
+                                                let floor_y = sec_y.max(air_floor);
+                                                let mut best_y = i32::MAX;
+                                                let mut best_k = 0usize;
+                                                for k in 0..DF8 {
+                                                    if wt[k] == sy[k] {
+                                                        let lo_k = (sy[k] + 1).max(floor_y);
+                                                        let hi_k = cap[k].min(yy);
+                                                        if lo_k <= hi_k
+                                                            && (lo_k < best_y
+                                                                || (lo_k == best_y && k > best_k))
+                                                        {
+                                                            best_y = lo_k;
+                                                            best_k = k;
+                                                        }
+                                                    }
+                                                }
+                                                if best_y != i32::MAX {
+                                                    last_skipped =
+                                                        Some((wx + best_k as i32, best_y, wz));
+                                                }
+                                                yy = floor_y - 1;
+                                                continue;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -20179,6 +20251,53 @@ impl Gen {
     /// (`dx 0..1`, `dy -1..1`, `dz 0..1`, `>=` inserts in front). `None` means the
     /// block is outside the generator's Y window, where the caller computes the
     /// same selection directly instead.
+    #[inline]
+    fn aq_near3_cached(&mut self, x: i32, y: i32, z: i32) -> (AqNear, usize) {
+        let c12 = &mut self.aq_cell12;
+        let slot = c12.slot;
+        if c12.last_y != y || c12.last_z != z {
+            for i in 0..12 {
+                let ey = c12.py[i] - y;
+                let ez = c12.pz[i] - z;
+                c12.eyz2[i] = ey * ey + ez * ez;
+            }
+            c12.last_y = y;
+            c12.last_z = z;
+        }
+        let px = &c12.px;
+        let eyz2 = &c12.eyz2;
+        let (mut k0, mut k1, mut k2) = (u32::MAX, u32::MAX, u32::MAX);
+        for i in 0..12 {
+            let ex = px[i] - x;
+            let h = ex * ex + eyz2[i];
+            let k = ((h as u32) << 4) | (15 - i as u32);
+            if k < k2 {
+                if k < k0 {
+                    k2 = k1;
+                    k1 = k0;
+                    k0 = k;
+                } else if k < k1 {
+                    k2 = k1;
+                    k1 = k;
+                } else {
+                    k2 = k;
+                }
+            }
+        }
+        let (i0, d0) = ((15 - (k0 & 15)) as usize, (k0 >> 4) as i64);
+        let (i1, d1) = ((15 - (k1 & 15)) as usize, (k1 >> 4) as i64);
+        let (i2, d2) = ((15 - (k2 & 15)) as usize, (k2 >> 4) as i64);
+        let py = &c12.py;
+        let pz = &c12.pz;
+        let idxs = &c12.idx;
+        let near: AqNear = [
+            ((px[i0], py[i0], pz[i0]), d0, idxs[i0]),
+            ((px[i1], py[i1], pz[i1]), d1, idxs[i1]),
+            ((px[i2], py[i2], pz[i2]), d2, idxs[i2]),
+        ];
+        (near, slot)
+    }
+
     fn aq_near3(&mut self, x: i32, y: i32, z: i32) -> Option<(AqNear, usize)> {
         let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
         let (cx, cz) = (x >> 4, z >> 4);
@@ -20189,49 +20308,7 @@ impl Gen {
             && self.aq_cell12.cx == cx
             && self.aq_cell12.cz == cz
         {
-            let c12 = &mut self.aq_cell12;
-            let slot = c12.slot;
-            if c12.last_y != y || c12.last_z != z {
-                for i in 0..12 {
-                    let ey = c12.py[i] - y;
-                    let ez = c12.pz[i] - z;
-                    c12.eyz2[i] = ey * ey + ez * ez;
-                }
-                c12.last_y = y;
-                c12.last_z = z;
-            }
-            let px = &c12.px;
-            let eyz2 = &c12.eyz2;
-            let (mut k0, mut k1, mut k2) = (u32::MAX, u32::MAX, u32::MAX);
-            for i in 0..12 {
-                let ex = px[i] - x;
-                let h = ex * ex + eyz2[i];
-                let k = ((h as u32) << 4) | (15 - i as u32);
-                if k < k2 {
-                    if k < k0 {
-                        k2 = k1;
-                        k1 = k0;
-                        k0 = k;
-                    } else if k < k1 {
-                        k2 = k1;
-                        k1 = k;
-                    } else {
-                        k2 = k;
-                    }
-                }
-            }
-            let (i0, d0) = ((15 - (k0 & 15)) as usize, (k0 >> 4) as i64);
-            let (i1, d1) = ((15 - (k1 & 15)) as usize, (k1 >> 4) as i64);
-            let (i2, d2) = ((15 - (k2 & 15)) as usize, (k2 >> 4) as i64);
-            let py = &c12.py;
-            let pz = &c12.pz;
-            let idxs = &c12.idx;
-            let near: AqNear = [
-                ((px[i0], py[i0], pz[i0]), d0, idxs[i0]),
-                ((px[i1], py[i1], pz[i1]), d1, idxs[i1]),
-                ((px[i2], py[i2], pz[i2]), d2, idxs[i2]),
-            ];
-            return Some((near, slot));
+            return Some(self.aq_near3_cached(x, y, z));
         }
         let slot = self.aq_chunk_slot(cx, cz);
         if !(self.aq_cache(slot).contains(sx, sy - 1, sz)
@@ -20301,6 +20378,7 @@ impl Gen {
             hits: 1,
             uniform_checked: false,
             uniform_lvl: None,
+            max_lvl_y: i32::MAX,
             px: cpx,
             py: cpy,
             pz: cpz,
@@ -21205,6 +21283,7 @@ impl Gen {
             }
             return Some(lava);
         }
+        let mut cell12_hit = false;
         if aq_trace_any {
             g.aq_pos_trace(x, y, z);
         } else if !m3_read {
@@ -21217,6 +21296,7 @@ impl Gen {
                 && g.aq_cell12.cx == cx
                 && g.aq_cell12.cz == cz
             {
+                cell12_hit = true;
                 let hits = g.aq_cell12.hits.saturating_add(1);
                 g.aq_cell12.hits = hits;
                 if !g.aq_cell12.uniform_checked && hits >= 2 {
@@ -21224,14 +21304,17 @@ impl Gen {
                     let idxs = g.aq_cell12.idx;
                     let first = g.aq_cell_level(slot, idxs[0], false);
                     let mut uniform = Some(first);
+                    let mut max_lvl_y = first.0;
                     for &idx in &idxs[1..] {
-                        if g.aq_cell_level(slot, idx, false) != first {
+                        let lvl = g.aq_cell_level(slot, idx, false);
+                        max_lvl_y = max_lvl_y.max(lvl.0);
+                        if lvl != first {
                             uniform = None;
-                            break;
                         }
                     }
                     g.aq_cell12.uniform_checked = true;
                     g.aq_cell12.uniform_lvl = uniform;
+                    g.aq_cell12.max_lvl_y = max_lvl_y;
                 }
                 if let Some((lvl_y, lvl_kind)) = g.aq_cell12.uniform_lvl {
                     let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
@@ -21242,11 +21325,20 @@ impl Gen {
                         _ => 0,
                     });
                 }
+                if g.aq_cell12.uniform_checked && y >= g.aq_cell12.max_lvl_y.saturating_add(5) {
+                    g.aq_sched = g.aq_near2_diff_le44_cached(x, y, z);
+                    return Some(0);
+                }
             }
         }
-        let (near, slot) = match g.aq_near3(x, y, z) {
-            Some((near, slot)) => (near, Some(slot)),
-            None => (g.aq_near3_uncached(x, y, z), None),
+        let (near, slot) = if cell12_hit {
+            let (near, slot) = g.aq_near3_cached(x, y, z);
+            (near, Some(slot))
+        } else {
+            match g.aq_near3(x, y, z) {
+                Some((near, slot)) => (near, Some(slot)),
+                None => (g.aq_near3_uncached(x, y, z), None),
+            }
         };
         // Distances come straight out of the nearest-three selection — no second
         // `(p - query)` recomputation, and no hash lookup for the levels: each
