@@ -882,14 +882,34 @@ impl Rasterizer {
     /// Clip a camera-space triangle against the near plane `z >= NEAR_Z` and
     /// rasterize the resulting polygon as a triangle fan.
     fn clipped_triangle(&mut self, tri: &[CamVertex; 3], translucent: bool, alpha: f32) {
-        let mut poly: Vec<CamVertex> = Vec::with_capacity(4);
+        let d0 = tri[0].pos[2] - NEAR_Z;
+        let d1 = tri[1].pos[2] - NEAR_Z;
+        let d2 = tri[2].pos[2] - NEAR_Z;
+        // Fast path: all 3 vertices are in front of the near plane (the common case).
+        if d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0 {
+            if tri[0].pos[2] > FAR_Z && tri[1].pos[2] > FAR_Z && tri[2].pos[2] > FAR_Z {
+                return;
+            }
+            self.triangle(tri, translucent, alpha);
+            return;
+        }
+        // All 3 vertices are behind the near plane.
+        if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
+            return;
+        }
+        // Clipping a triangle against one plane produces at most 4 vertices.
+        let mut poly = [tri[0]; 4];
+        let mut poly_len = 0usize;
+        let ds = [d0, d1, d2];
         for i in 0..3 {
+            let next = if i == 2 { 0 } else { i + 1 };
             let a = tri[i];
-            let b = tri[(i + 1) % 3];
-            let da = a.pos[2] - NEAR_Z;
-            let db = b.pos[2] - NEAR_Z;
+            let b = tri[next];
+            let da = ds[i];
+            let db = ds[next];
             if da >= 0.0 {
-                poly.push(a);
+                poly[poly_len] = a;
+                poly_len += 1;
             }
             if (da >= 0.0) != (db >= 0.0) {
                 let t = da / (da - db);
@@ -900,17 +920,18 @@ impl Rasterizer {
                 for c in 0..3 {
                     hit.color[c] += (b.color[c] - a.color[c]) * t as f32;
                 }
-                poly.push(hit);
+                poly[poly_len] = hit;
+                poly_len += 1;
             }
         }
-        if poly.len() < 3 {
+        if poly_len < 3 {
             return;
         }
         // Drop vertices still beyond the far plane when the whole polygon is.
-        if poly.iter().all(|v| v.pos[2] > FAR_Z) {
+        if poly[..poly_len].iter().all(|v| v.pos[2] > FAR_Z) {
             return;
         }
-        for fan in 1..poly.len() - 1 {
+        for fan in 1..poly_len - 1 {
             self.triangle(&[poly[0], poly[fan], poly[fan + 1]], translucent, alpha);
         }
     }

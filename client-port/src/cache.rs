@@ -434,14 +434,24 @@ fn build_section_mesh_with_blocks(
             SectionVisBits::ALL
         } else {
             let mut opaque = VoxelBitset4096::new();
-            let mut states = [0u16; 64];
+            let mut any_open = false;
+            let mut any_closed = false;
             for (w, chunk) in blocks.as_chunks::<64>().0.iter().enumerate() {
+                let mut m = 0u64;
                 for (i, &block) in chunk.iter().enumerate() {
-                    states[i] = u16::from(blocks_sight(block));
+                    m |= u64::from(blocks_sight(block)) << i;
                 }
-                opaque.set_word(w, megu_core::simd_voxel::build_non_air_bitmask_64(&states));
+                any_closed |= m != 0;
+                any_open |= m != u64::MAX;
+                opaque.set_word(w, m);
             }
-            compute_section_visibility(&opaque)
+            if !any_open {
+                SectionVisBits::EMPTY
+            } else if !any_closed {
+                SectionVisBits::ALL
+            } else {
+                compute_section_visibility(&opaque)
+            }
         };
 
         BUCKET_SCRATCH.with(|cell| {
