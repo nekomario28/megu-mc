@@ -15027,7 +15027,6 @@ fn promote_full_chunks_with_buf(
             if !ctx.g.mark_chunk_promoted(cx, cz) {
                 continue;
             }
-            ctx.set_pref_anchor(cx, cz);
             // In vanilla 1.21.1 (`ChunkPyramid.GENERATION_PYRAMID`, `dvy.a`), `NOISE` and
             // `SURFACE` always precede `FULL` (`dvi.H`). Non-prefetched callers (e.g.
             // `--export-anvil-window`, `ensure_populated`) reach promotion before lazy section
@@ -15038,6 +15037,7 @@ fn promote_full_chunks_with_buf(
             if marks.is_empty() {
                 continue;
             }
+            ctx.set_pref_anchor(cx, cz);
             // `MARK_TRACE=<cx>,<cz>|all`: the pass' input, one line per marked cell with the
             // writer that filed it. This is the port-side counterpart of the reference's
             // RUNTIME lines: the same window files 106 marks there, and the breakdown by

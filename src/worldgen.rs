@@ -16243,8 +16243,16 @@ impl Gen {
             return;
         };
         let noise = &self.noises[ni];
-        let mut active_yi: Vec<usize> = Vec::with_capacity(ny);
-        let mut active_y: Vec<f64> = Vec::with_capacity(ny);
+        let mut active_yi_arr = [0usize; 64];
+        let mut active_y_arr = [0.0f64; 64];
+        let mut active_yi_vec: Vec<usize> = Vec::new();
+        let mut active_y_vec: Vec<f64> = Vec::new();
+        let use_stack = ny <= 64;
+        let mut n_act = 0usize;
+        if !use_stack {
+            active_yi_vec.reserve(ny);
+            active_y_vec.reserve(ny);
+        }
         let mut out_val = 0.0;
         let has_range = y_grad.is_some();
         if let Some((fc, fv, tc, tv, mi, ma, ov)) = y_grad {
@@ -16255,21 +16263,45 @@ impl Gen {
                 let t = ((by as f64) - fc) / inv;
                 let v = fv + t.clamp(0.0, 1.0) * (tv - fv);
                 if v >= mi && v < ma {
-                    active_yi.push(yi);
-                    active_y.push((by as f64) * ys);
+                    let sy = (by as f64) * ys;
+                    if use_stack {
+                        active_yi_arr[n_act] = yi;
+                        active_y_arr[n_act] = sy;
+                    } else {
+                        active_yi_vec.push(yi);
+                        active_y_vec.push(sy);
+                    }
+                    n_act += 1;
                 }
             }
         } else {
             for yi in 0..ny {
                 let by = self.min_y + (yi as i32) * self.noise_cell_h;
-                active_yi.push(yi);
-                active_y.push((by as f64) * ys);
+                let sy = (by as f64) * ys;
+                if use_stack {
+                    active_yi_arr[n_act] = yi;
+                    active_y_arr[n_act] = sy;
+                } else {
+                    active_yi_vec.push(yi);
+                    active_y_vec.push(sy);
+                }
+                n_act += 1;
             }
         }
-        if has_range && active_yi.len() < ny {
+        let active_yi: &[usize] = if use_stack {
+            &active_yi_arr[..n_act]
+        } else {
+            &active_yi_vec
+        };
+        let active_y: &[f64] = if use_stack {
+            &active_y_arr[..n_act]
+        } else {
+            &active_y_vec
+        };
+        if has_range && n_act < ny {
             cells.fill(out_val);
         }
-        if active_yi.is_empty() {
+        if n_act == 0 {
             return;
         }
         let apply = |mut v: f64| -> f64 {
@@ -16283,7 +16315,6 @@ impl Gen {
             }
             v
         };
-        let n_act = active_yi.len();
         let last = nx - 1;
         for zi in 0..nx {
             let bz = (cz * 16 + (zi as i32) * self.noise_cell_w) as f64 * xzs;
@@ -16539,6 +16570,44 @@ impl Gen {
             && (!self.vein_toggle_interp_nodes.is_empty()
                 || !self.vein_body_interp_nodes.is_empty());
         if !have_density || fill_veins {
+            let can_copy =
+                nx >= 2 && (nx as i32 - 1) * self.noise_cell_w == 16 && !wg_count();
+            let neighbors: [Option<std::sync::Arc<ChunkCols>>; 4] = if can_copy {
+                [
+                    self.peek_neighbor_cols(cx - 1, cz, ny),
+                    self.peek_neighbor_cols(cx + 1, cz, ny),
+                    self.peek_neighbor_cols(cx, cz - 1, ny),
+                    self.peek_neighbor_cols(cx, cz + 1, ny),
+                ]
+            } else {
+                [None, None, None, None]
+            };
+            let diags: [Option<std::sync::Arc<ChunkCols>>; 4] = if can_copy {
+                [
+                    if neighbors[0].is_none() && neighbors[2].is_none() {
+                        self.peek_neighbor_cols(cx - 1, cz - 1, ny)
+                    } else {
+                        None
+                    },
+                    if neighbors[1].is_none() && neighbors[2].is_none() {
+                        self.peek_neighbor_cols(cx + 1, cz - 1, ny)
+                    } else {
+                        None
+                    },
+                    if neighbors[0].is_none() && neighbors[3].is_none() {
+                        self.peek_neighbor_cols(cx - 1, cz + 1, ny)
+                    } else {
+                        None
+                    },
+                    if neighbors[1].is_none() && neighbors[3].is_none() {
+                        self.peek_neighbor_cols(cx + 1, cz + 1, ny)
+                    } else {
+                        None
+                    },
+                ]
+            } else {
+                [None, None, None, None]
+            };
             let data = self.data.clone();
             if !have_density {
                 self.fill_interp_grids(
@@ -16547,6 +16616,8 @@ impl Gen {
                     &mut grids,
                     &data.density_core_interp_nodes,
                     data.dfcols.as_deref(),
+                    &neighbors,
+                    &diags,
                 );
                 if !data.density_guarded_interp_nodes.is_empty()
                     && self.chunk_needs_guarded_density(&grids)
@@ -16557,6 +16628,8 @@ impl Gen {
                         &mut grids,
                         &data.density_guarded_interp_nodes,
                         data.dfcols.as_deref(),
+                        &neighbors,
+                        &diags,
                     );
                 }
             }
@@ -16568,6 +16641,8 @@ impl Gen {
                         &mut grids,
                         &data.vein_toggle_interp_nodes,
                         data.vfcols.as_deref(),
+                        &neighbors,
+                        &diags,
                     );
                 }
                 if !data.vein_body_interp_nodes.is_empty()
@@ -16579,6 +16654,8 @@ impl Gen {
                         &mut grids,
                         &data.vein_body_interp_nodes,
                         data.vfcols.as_deref(),
+                        &neighbors,
+                        &diags,
                     );
                 }
             }
@@ -16709,6 +16786,7 @@ impl Gen {
             .filter(ok)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn fill_interp_grids(
         &mut self,
         (cx, cz): (i32, i32),
@@ -16716,44 +16794,9 @@ impl Gen {
         grids: &mut [Option<Box<[f64]>>],
         nodes: &[(usize, InterpKind)],
         cols: Option<&DfCols>,
+        neighbors: &[Option<std::sync::Arc<ChunkCols>>; 4],
+        diags: &[Option<std::sync::Arc<ChunkCols>>; 4],
     ) {
-        let can_copy = nx >= 2 && (nx as i32 - 1) * self.noise_cell_w == 16 && !wg_count();
-        let neighbors: [Option<std::sync::Arc<ChunkCols>>; 4] = if can_copy {
-            [
-                self.peek_neighbor_cols(cx - 1, cz, ny),
-                self.peek_neighbor_cols(cx + 1, cz, ny),
-                self.peek_neighbor_cols(cx, cz - 1, ny),
-                self.peek_neighbor_cols(cx, cz + 1, ny),
-            ]
-        } else {
-            [None, None, None, None]
-        };
-        let diags: [Option<std::sync::Arc<ChunkCols>>; 4] = if can_copy {
-            [
-                if neighbors[0].is_none() && neighbors[2].is_none() {
-                    self.peek_neighbor_cols(cx - 1, cz - 1, ny)
-                } else {
-                    None
-                },
-                if neighbors[1].is_none() && neighbors[2].is_none() {
-                    self.peek_neighbor_cols(cx + 1, cz - 1, ny)
-                } else {
-                    None
-                },
-                if neighbors[0].is_none() && neighbors[3].is_none() {
-                    self.peek_neighbor_cols(cx - 1, cz + 1, ny)
-                } else {
-                    None
-                },
-                if neighbors[1].is_none() && neighbors[3].is_none() {
-                    self.peek_neighbor_cols(cx + 1, cz + 1, ny)
-                } else {
-                    None
-                },
-            ]
-        } else {
-            [None, None, None, None]
-        };
         let mut general = Vec::with_capacity(nodes.len());
         for &(iid, kind) in nodes {
             if grids[iid].is_some() {
@@ -16970,11 +17013,38 @@ impl Gen {
                             }
                         }
                     }
-                    let d = self.block_density_x8(cc, wx, yy, wz);
-                    for (k, lane) in d.iter().enumerate() {
-                        if sy[k] == self.min_y - 1 && *lane > 0.0 {
-                            sy[k] = yy;
-                            live -= 1;
+                    let lo_live = sy[0] == self.min_y - 1
+                        || sy[1] == self.min_y - 1
+                        || sy[2] == self.min_y - 1
+                        || sy[3] == self.min_y - 1;
+                    let hi_live = sy[4] == self.min_y - 1
+                        || sy[5] == self.min_y - 1
+                        || sy[6] == self.min_y - 1
+                        || sy[7] == self.min_y - 1;
+                    if lo_live && hi_live {
+                        let d = self.block_density_x8(cc, wx, yy, wz);
+                        for (k, lane) in d.iter().enumerate() {
+                            if sy[k] == self.min_y - 1 && *lane > 0.0 {
+                                sy[k] = yy;
+                                live -= 1;
+                            }
+                        }
+                    } else if lo_live {
+                        let d4 = self.block_density_x4(cc, wx, yy, wz);
+                        for (k, lane) in d4.iter().enumerate() {
+                            if sy[k] == self.min_y - 1 && *lane > 0.0 {
+                                sy[k] = yy;
+                                live -= 1;
+                            }
+                        }
+                    } else {
+                        let d4 = self.block_density_x4(cc, wx + DF4 as i32, yy, wz);
+                        for (k, lane) in d4.iter().enumerate() {
+                            let idx = DF4 + k;
+                            if sy[idx] == self.min_y - 1 && *lane > 0.0 {
+                                sy[idx] = yy;
+                                live -= 1;
+                            }
                         }
                     }
                     yy -= 1;
@@ -17145,14 +17215,21 @@ impl Gen {
                                     }
                                 }
                             }
-                            let mut any_active = false;
-                            for k in 0..DF8 {
+                            let mut active_lo = false;
+                            let mut active_hi = false;
+                            for k in 0..DF4 {
                                 if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
-                                    any_active = true;
+                                    active_lo = true;
                                     break;
                                 }
                             }
-                            if any_active {
+                            for k in DF4..DF8 {
+                                if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
+                                    active_hi = true;
+                                    break;
+                                }
+                            }
+                            if active_lo && active_hi {
                                 let d = self.block_density_x8(cc, wx, yy, wz);
                                 for k in 0..DF8 {
                                     if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
@@ -17170,6 +17247,51 @@ impl Gen {
                                             || aq == Some(lava_st)
                                         {
                                             wt[k] = yy;
+                                            live -= 1;
+                                        }
+                                    }
+                                }
+                            } else if active_lo {
+                                let d4 = self.block_density_x4(cc, wx, yy, wz);
+                                for k in 0..DF4 {
+                                    if wt[k] == sy[k] && yy <= cap[k] && yy > sy[k] {
+                                        last_skipped = None;
+                                        let aq = self.aq_state_fast(
+                                            wx + k as i32,
+                                            yy,
+                                            wz,
+                                            d4[k],
+                                            aq_trace,
+                                            m3_read,
+                                        );
+                                        if aq.is_none()
+                                            || aq == Some(water_st)
+                                            || aq == Some(lava_st)
+                                        {
+                                            wt[k] = yy;
+                                            live -= 1;
+                                        }
+                                    }
+                                }
+                            } else if active_hi {
+                                let d4 = self.block_density_x4(cc, wx + DF4 as i32, yy, wz);
+                                for k in 0..DF4 {
+                                    let idx = DF4 + k;
+                                    if wt[idx] == sy[idx] && yy <= cap[idx] && yy > sy[idx] {
+                                        last_skipped = None;
+                                        let aq = self.aq_state_fast(
+                                            wx + idx as i32,
+                                            yy,
+                                            wz,
+                                            d4[k],
+                                            aq_trace,
+                                            m3_read,
+                                        );
+                                        if aq.is_none()
+                                            || aq == Some(water_st)
+                                            || aq == Some(lava_st)
+                                        {
+                                            wt[idx] = yy;
                                             live -= 1;
                                         }
                                     }
@@ -17326,7 +17448,8 @@ impl Gen {
                         let gx = cx * 16 + xb as i32;
                         let span = (max_top - min_lo + 1) as usize;
                         let mut last_yi = usize::MAX;
-                        let mut last_sign = 0u8;
+                        let mut last_s0 = 0u8;
+                        let mut last_s1 = 0u8;
                         for off in 0..span {
                             let y = min_lo + off as i32;
                             if let Some(scells) = sign_cells {
@@ -17334,86 +17457,136 @@ impl Gen {
                                     let yi = ((y - g.min_y) >> 3) as usize;
                                     if yi != last_yi {
                                         last_yi = yi;
-                                        last_sign = 0;
+                                        last_s0 = 0;
+                                        last_s1 = 0;
                                         if yi + 1 < ny {
                                             let xi0 = half_x * 2;
-                                            let mut all_pos = can_solid;
-                                            let mut all_le0 = can_air;
-                                            for dz in 0..=1usize {
-                                                let z_base = (zi + dz) * 5;
-                                                for xi in xi0..=(xi0 + 2) {
-                                                    let base = (z_base + xi) * ny + yi;
-                                                    let v0 = scells[base];
-                                                    let v1 = scells[base + 1];
-                                                    if all_pos && (!(v0 > 1e-12) || !(v1 > 1e-12)) {
-                                                        all_pos = false;
-                                                    }
-                                                    if all_le0 && (v0 > 0.0 || v1 > 0.0) {
-                                                        all_le0 = false;
-                                                    }
-                                                    if all_pos {
-                                                        if let Some((gr, gc)) = guard_pair {
-                                                            let g0 = gc[base];
-                                                            let g1 = gc[base + 1];
-                                                            let lo_g = gr.mi + 1e-12;
-                                                            let hi_g = gr.ma - 1e-12;
-                                                            if !(g0 >= lo_g
-                                                                && g0 <= hi_g
-                                                                && g1 >= lo_g
-                                                                && g1 <= hi_g)
-                                                            {
-                                                                all_pos = false;
+                                            for sub in 0..2usize {
+                                                let x_cell = xi0 + sub;
+                                                let mut all_pos = can_solid;
+                                                let mut all_le0 = can_air;
+                                                for dz in 0..=1usize {
+                                                    let z_base = (zi + dz) * 5;
+                                                    for dx in 0..=1usize {
+                                                        let base =
+                                                            (z_base + x_cell + dx) * ny + yi;
+                                                        let v0 = scells[base];
+                                                        let v1 = scells[base + 1];
+                                                        if all_pos
+                                                            && (!(v0 > 1e-12) || !(v1 > 1e-12))
+                                                        {
+                                                            all_pos = false;
+                                                        }
+                                                        if all_le0 && (v0 > 0.0 || v1 > 0.0) {
+                                                            all_le0 = false;
+                                                        }
+                                                        if all_pos {
+                                                            if let Some((gr, gc)) = guard_pair {
+                                                                let g0 = gc[base];
+                                                                let g1 = gc[base + 1];
+                                                                let lo_g = gr.mi + 1e-12;
+                                                                let hi_g = gr.ma - 1e-12;
+                                                                if !(g0 >= lo_g
+                                                                    && g0 <= hi_g
+                                                                    && g1 >= lo_g
+                                                                    && g1 <= hi_g)
+                                                                {
+                                                                    all_pos = false;
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
-                                            }
-                                            if all_pos {
-                                                last_sign = 1;
-                                            } else if all_le0 {
-                                                last_sign = 2;
+                                                let s = if all_pos {
+                                                    1
+                                                } else if all_le0 {
+                                                    2
+                                                } else {
+                                                    0
+                                                };
+                                                if sub == 0 {
+                                                    last_s0 = s;
+                                                } else {
+                                                    last_s1 = s;
+                                                }
                                             }
                                         }
                                     }
-                                    if last_sign == 1 {
+                                    if last_s0 == 1 && last_s1 == 1 {
                                         dbuf.push([1.0; DF8]);
                                         continue;
                                     }
-                                    if last_sign == 2 {
+                                    let air_skip_ok = if last_s0 == 2 || last_s1 == 2 {
                                         if y < lava_cut {
-                                            dbuf.push([0.0; DF8]);
-                                            continue;
-                                        }
-                                        let sec_y = y & !15;
-                                        let si = ((sec_y - g.min_y) >> 4) as usize;
-                                        let half = ((y & 15) >> 3) as usize;
-                                        let hi = (si << 1) | half;
-                                        if y >= -53
-                                            && hi < sec_uniform.len()
-                                            && sec_y + 15 <= top
-                                        {
-                                            let u = match sec_uniform[hi] {
-                                                AqSecUniform::Unknown => {
-                                                    let [u0, u1] =
-                                                        g.aq_section_uniform_halves(cx, sec_y, cz);
-                                                    sec_uniform[si << 1] = u0;
-                                                    sec_uniform[(si << 1) | 1] = u1;
-                                                    if half == 0 { u0 } else { u1 }
+                                            true
+                                        } else {
+                                            let sec_y = y & !15;
+                                            let si = ((sec_y - g.min_y) >> 4) as usize;
+                                            let half = ((y & 15) >> 3) as usize;
+                                            let hi = (si << 1) | half;
+                                            if y >= -53
+                                                && hi < sec_uniform.len()
+                                                && sec_y + 15 <= top
+                                            {
+                                                let u = match sec_uniform[hi] {
+                                                    AqSecUniform::Unknown => {
+                                                        let [u0, u1] = g.aq_section_uniform_halves(
+                                                            cx, sec_y, cz,
+                                                        );
+                                                        sec_uniform[si << 1] = u0;
+                                                        sec_uniform[(si << 1) | 1] = u1;
+                                                        if half == 0 { u0 } else { u1 }
+                                                    }
+                                                    other => other,
+                                                };
+                                                match u {
+                                                    AqSecUniform::Uniform(_) => true,
+                                                    AqSecUniform::MixedMaxY(max_lvl_y) => {
+                                                        y >= max_lvl_y.saturating_add(5)
+                                                    }
+                                                    _ => false,
                                                 }
-                                                other => other,
-                                            };
-                                            let uniform_ok = match u {
-                                                AqSecUniform::Uniform(_) => true,
-                                                AqSecUniform::MixedMaxY(max_lvl_y) => {
-                                                    y >= max_lvl_y.saturating_add(5)
-                                                }
-                                                _ => false,
-                                            };
-                                            if uniform_ok {
-                                                dbuf.push([0.0; DF8]);
-                                                continue;
+                                            } else {
+                                                false
                                             }
                                         }
+                                    } else {
+                                        false
+                                    };
+                                    let f0 = if last_s0 == 1 {
+                                        Some(1.0)
+                                    } else if last_s0 == 2 && air_skip_ok {
+                                        Some(0.0)
+                                    } else {
+                                        None
+                                    };
+                                    let f1 = if last_s1 == 1 {
+                                        Some(1.0)
+                                    } else if last_s1 == 2 && air_skip_ok {
+                                        Some(0.0)
+                                    } else {
+                                        None
+                                    };
+                                    match (f0, f1) {
+                                        (Some(v0), Some(v1)) => {
+                                            dbuf.push([v0, v0, v0, v0, v1, v1, v1, v1]);
+                                            continue;
+                                        }
+                                        (Some(v0), None) => {
+                                            let d4 = g.block_density_x4(cc, gx + DF4 as i32, y, z);
+                                            dbuf.push([
+                                                v0, v0, v0, v0, d4[0], d4[1], d4[2], d4[3],
+                                            ]);
+                                            continue;
+                                        }
+                                        (None, Some(v1)) => {
+                                            let d4 = g.block_density_x4(cc, gx, y, z);
+                                            dbuf.push([
+                                                d4[0], d4[1], d4[2], d4[3], v1, v1, v1, v1,
+                                            ]);
+                                            continue;
+                                        }
+                                        (None, None) => {}
                                     }
                                 }
                             }
@@ -19540,8 +19713,13 @@ impl Gen {
                 }
             }
             drop(vbucket);
-            for k in chunk_emitters {
-                self.record_feat_emitter(key, k);
+            if !chunk_emitters.is_empty() {
+                let vec = self.feat_emitters.entry(key).or_default();
+                for k in chunk_emitters {
+                    if !vec.contains(&k) {
+                        vec.push(k);
+                    }
+                }
             }
         });
     }
@@ -22006,13 +22184,15 @@ impl Gen {
             });
         }
         // water directly above a lava level stays water (vanilla schedules a tick)
-        let pb = g.aq_pick(y - 1);
-        if blk == 1 && Gen::lvl_block(pb.0, pb.1, y - 1) == 2 {
-            g.aq_sched = true;
-            if trace {
-                eprintln!("Aqd {x} {y} {z} d={density} lavaunder {blk} sim12={sim12:.4} l0={l2:?}");
+        if blk == 1 {
+            let pb = g.aq_pick(y - 1);
+            if Gen::lvl_block(pb.0, pb.1, y - 1) == 2 {
+                g.aq_sched = true;
+                if trace {
+                    eprintln!("Aqd {x} {y} {z} d={density} lavaunder {blk} sim12={sim12:.4} l0={l2:?}");
+                }
+                return Some(water);
             }
-            return Some(water);
         }
         let mut barrier = None;
         let l3 = g.aq_near_level(&near, 1, slot, m3_read);

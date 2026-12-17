@@ -1878,7 +1878,21 @@ impl<'a> FC<'a> {
                     continue;
                 }
                 if let Some(v) = self.commit_view {
-                    if let Some(lock) = v.feat_c_lock(ncx, ncz) {
+                    let lock_opt = if self.commit_feat_locks_valid
+                        && self.pref_anchor == Some((cx, cz))
+                    {
+                        self.commit_feat_locks[((dx + 1) * 3 + (dz + 1)) as usize].as_ref()
+                    } else {
+                        None
+                    };
+                    let owned_lock;
+                    let lock_ref = if let Some(l) = lock_opt {
+                        Some(l)
+                    } else {
+                        owned_lock = v.feat_c_lock(ncx, ncz);
+                        owned_lock.as_ref()
+                    };
+                    if let Some(lock) = lock_ref {
                         let bucket = lock.read().unwrap_or_else(|e| e.into_inner());
                         for &k in emitter_keys {
                             let Some(&st) = bucket.get(&k) else {
