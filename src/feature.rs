@@ -13032,20 +13032,48 @@ fn wave_conflict(a: (i32, i32), b: (i32, i32), spacing: i32) -> bool {
     (a.0 - b.0).abs() < spacing && (a.1 - b.1).abs() < spacing
 }
 
-/// Topological wave levels. If `j` precedes `i` in `pending` and their write windows overlap,
-/// `i` must be committed after `j`: `level[i] > level[j]`. Two chunks at one level therefore
-/// neither overlap nor violate the caller's dependency order, which is the checkerboard
-/// colouring generalised to an arbitrary `POP_ORDER`.
-fn wave_levels(pending: &[(i32, i32)], spacing: i32) -> Vec<usize> {
-    let mut levels = vec![0usize; pending.len()];
-    for i in 0..pending.len() {
-        for j in 0..i {
-            if wave_conflict(pending[i], pending[j], spacing) {
-                levels[i] = levels[i].max(levels[j] + 1);
+/// Topological wave levels and dependency DAG in one pass. If `j` precedes `i`
+/// in `pending` and their write windows overlap, `i` must be committed after `j`:
+/// `level[i] > level[j]`. Uses O(n * (2*spacing-1)^2) spatial-hash lookup via
+/// `order` for bounded spacing, with O(n^2) fallback otherwise.
+fn build_wave_dag(
+    pending: &[(i32, i32)],
+    spacing: i32,
+    order: &HashMap<(i32, i32), usize>,
+) -> (Vec<usize>, Vec<usize>, Vec<Vec<usize>>) {
+    let n = pending.len();
+    let mut levels = vec![0usize; n];
+    let mut dep_left = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+    if spacing > 0 && spacing <= 8 && n > 64 && order.len() == n {
+        let r = spacing - 1;
+        for (i, &(cx, cz)) in pending.iter().enumerate() {
+            let mut lvl = 0usize;
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if let Some(&j) = order.get(&(cx + dx, cz + dz)) {
+                        if j < i {
+                            lvl = lvl.max(levels[j] + 1);
+                            dep_left[i] += 1;
+                            dependents[j].push(i);
+                        }
+                    }
+                }
+            }
+            levels[i] = lvl;
+        }
+    } else {
+        for i in 0..n {
+            for j in 0..i {
+                if wave_conflict(pending[i], pending[j], spacing) {
+                    levels[i] = levels[i].max(levels[j] + 1);
+                    dep_left[i] += 1;
+                    dependents[j].push(i);
+                }
             }
         }
     }
-    levels
+    (levels, dep_left, dependents)
 }
 
 type WorkerCols = Vec<((i32, i32), std::sync::Arc<crate::worldgen::ChunkCols>)>;
@@ -13370,19 +13398,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     let order: HashMap<_, _> = pending.iter().copied().zip(0..).collect();
     let n = pending.len();
     let spacing = pop_wave_spacing();
-    let levels = wave_levels(pending, spacing);
-    // The DAG edges: `j -> i` when `j` is an earlier chunk whose write window
-    // overlaps `i`'s. `dep_left[i]` counts the predecessors not yet committed.
-    let mut dep_left = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
-    for i in 0..n {
-        for j in 0..i {
-            if wave_conflict(pending[i], pending[j], spacing) {
-                dep_left[i] += 1;
-                dependents[j].push(i);
-            }
-        }
-    }
+    let (levels, mut dep_left, dependents) = build_wave_dag(pending, spacing, &order);
     // Longest remaining dependency chain to a sink so workers always prioritize
     // critical-path chunks and minimize overall DAG makespan.
     let mut tail_depth = vec![0usize; n];

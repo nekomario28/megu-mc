@@ -546,19 +546,31 @@ impl PaletteIndices {
         }
     }
 
-    fn expand(&self, palette: &[Block]) -> Box<[Block; SECTION_CELLS]> {
+    fn expand_into(&self, palette: &[Block], out: &mut [Block; SECTION_CELLS]) {
         match self {
             Self::U4(bytes) => {
-                let mut out = Box::new([Block::AIR; SECTION_CELLS]);
                 for (byte_idx, &packed) in bytes.iter().enumerate() {
                     out[byte_idx * 2] = palette[(packed & 0x0f) as usize];
                     out[byte_idx * 2 + 1] = palette[(packed >> 4) as usize];
                 }
-                out
             }
-            Self::U8(bytes) => Box::new(std::array::from_fn(|i| palette[bytes[i] as usize])),
-            Self::U16(words) => Box::new(std::array::from_fn(|i| palette[words[i] as usize])),
+            Self::U8(bytes) => {
+                for (dst, &idx) in out.iter_mut().zip(bytes.iter()) {
+                    *dst = palette[idx as usize];
+                }
+            }
+            Self::U16(words) => {
+                for (dst, &idx) in out.iter_mut().zip(words.iter()) {
+                    *dst = palette[idx as usize];
+                }
+            }
         }
+    }
+
+    fn expand(&self, palette: &[Block]) -> Box<[Block; SECTION_CELLS]> {
+        let mut out = Box::new([Block::AIR; SECTION_CELLS]);
+        self.expand_into(palette, &mut out);
+        out
     }
 }
 
@@ -706,6 +718,15 @@ impl SectionBlocks {
             indices,
         };
         released
+    }
+
+    /// Expands the block storage into a caller-supplied dense array without allocating.
+    pub fn expand_into(&self, out: &mut [Block; SECTION_CELLS]) {
+        match self {
+            Self::Dense(dense) => out.copy_from_slice(&**dense),
+            Self::Uniform(block) => out.fill(*block),
+            Self::Palette { palette, indices } => indices.expand_into(palette, out),
+        }
     }
 
     /// Expands the block storage into a dense per-cell array.
@@ -856,6 +877,54 @@ impl CompressedSection {
     /// Replaces an expanded block array with compact palette storage.
     pub(crate) fn compact_dense_blocks(&mut self) -> usize {
         self.blocks.compact_dense()
+    }
+
+    /// Copies all 256 [`Sample`]s on `face` into `out` in `face.border_index` order,
+    /// hoisting block/light storage dispatch outside the per-cell loop.
+    pub fn copy_face_samples(&self, face: Direction, out: &mut [Sample; FACE_CELLS]) {
+        if let Some(sample) = self.uniform_sample() {
+            out.fill(sample);
+            return;
+        }
+        let bl = self.block_light.as_array();
+        let sl = self.sky_light.as_array();
+        let sample_at = |idx: usize| {
+            Sample::new(
+                self.blocks.cell(idx),
+                Light::new(nibble(bl, idx), nibble(sl, idx)),
+            )
+        };
+        match face {
+            Direction::Down | Direction::Up => {
+                let y = if face == Direction::Down { 0 } else { EDGE - 1 };
+                for z in 0..EDGE {
+                    let row_base = section_index(0, y, z);
+                    let out_base = z * EDGE;
+                    for x in 0..EDGE {
+                        out[out_base + x] = sample_at(row_base + x);
+                    }
+                }
+            }
+            Direction::North | Direction::South => {
+                let z = if face == Direction::North { 0 } else { EDGE - 1 };
+                for y in 0..EDGE {
+                    let row_base = section_index(0, y, z);
+                    let out_base = y * EDGE;
+                    for x in 0..EDGE {
+                        out[out_base + x] = sample_at(row_base + x);
+                    }
+                }
+            }
+            Direction::West | Direction::East => {
+                let x = if face == Direction::West { 0 } else { EDGE - 1 };
+                for z in 0..EDGE {
+                    let out_base = z * EDGE;
+                    for y in 0..EDGE {
+                        out[out_base + y] = sample_at(section_index(x, y, z));
+                    }
+                }
+            }
+        }
     }
 
     /// Reads a local cell, identical to [`Section::get`]. Panics when a

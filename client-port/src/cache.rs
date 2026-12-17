@@ -276,7 +276,7 @@ pub fn build_and_pack_section_mesh_with_baked_models(
 
 fn build_section_mesh(
     input: &SectionMeshInput,
-    mut unpacked: Option<&mut Vec<Quad>>,
+    unpacked: Option<&mut Vec<Quad>>,
     baked_cache: Option<(&mut BakedBlockStateCache, &mut Vec<BakedTerrainFace>)>,
 ) -> BuiltSectionMesh {
     let coord = input.coord;
@@ -344,20 +344,50 @@ fn build_section_mesh(
         }
     }
     let all_opaque_sight = center.blocks.all_blocks_cheap(blocks_sight);
-    // Compact and uniform centers materialize one array for this pass so
-    // `SectionView` keeps its flat-block layout, bit-identical to `build`.
-    let expanded;
-    let blocks: &[Block; SECTION_CELLS] = match &center.blocks {
-        SectionBlocks::Dense(dense) => dense,
-        SectionBlocks::Uniform(block) => {
-            expanded = Box::new([*block; SECTION_CELLS]);
-            &expanded
+    // Compact and uniform centers expand into a reusable thread-local 64 KB
+    // buffer so `SectionView` keeps its flat-block layout with zero per-section
+    // heap allocation, bit-identical to `build`.
+    if let SectionBlocks::Dense(dense) = &center.blocks {
+        build_section_mesh_with_blocks(
+            input,
+            center,
+            dense,
+            all_opaque_sight,
+            unpacked,
+            baked_cache,
+            out,
+        )
+    } else {
+        thread_local! {
+            static EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
+                std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
         }
-        blocks @ SectionBlocks::Palette { .. } => {
-            expanded = blocks.expand();
-            &expanded
-        }
-    };
+        EXPAND_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            center.blocks.expand_into(&mut scratch);
+            build_section_mesh_with_blocks(
+                input,
+                center,
+                &scratch,
+                all_opaque_sight,
+                unpacked,
+                baked_cache,
+                out,
+            )
+        })
+    }
+}
+
+fn build_section_mesh_with_blocks(
+    input: &SectionMeshInput,
+    center: &CompressedSection,
+    blocks: &[Block; SECTION_CELLS],
+    all_opaque_sight: bool,
+    mut unpacked: Option<&mut Vec<Quad>>,
+    baked_cache: Option<(&mut BakedBlockStateCache, &mut Vec<BakedTerrainFace>)>,
+    mut out: BuiltSectionMesh,
+) -> BuiltSectionMesh {
+    let coord = input.coord;
     let (borders, edges) = sample_neighbor_halo(coord, input.missing, |_, offset| {
         input.cell_at_offset(offset)
     });
@@ -528,28 +558,24 @@ fn sample_neighbor_halo<'a>(
         let direction = Direction::ALL
             .into_iter()
             .find(|&d| d.offset([0; 3]) == offset);
+        if let Some(direction) = direction {
+            section.copy_face_samples(direction.opposite(), &mut borders[direction as usize]);
+            continue;
+        }
         if let Some(sample) = section.uniform_sample() {
-            if let Some(direction) = direction {
-                borders[direction as usize].fill(sample);
-            } else {
-                for p in boundary(offset.map(|n| -n)) {
-                    let halo_pos =
-                        std::array::from_fn(|axis| p[axis] as i32 + offset[axis] * 16);
-                    if let Some(idx) = edge_corner_index(halo_pos) {
-                        edges[idx] = sample;
-                    }
+            for p in boundary(offset.map(|n| -n)) {
+                let halo_pos =
+                    std::array::from_fn(|axis| p[axis] as i32 + offset[axis] * 16);
+                if let Some(idx) = edge_corner_index(halo_pos) {
+                    edges[idx] = sample;
                 }
             }
             continue;
         }
         for p @ [x, y, z] in boundary(offset.map(|n| -n)) {
             let sample = section.get(x, y, z);
-            if let Some(direction) = direction {
-                borders[direction as usize][direction.border_index(p)] = sample;
-            } else {
-                let halo_pos = std::array::from_fn(|axis| p[axis] as i32 + offset[axis] * 16);
-                edges[edge_corner_index(halo_pos).expect("edge or corner")] = sample;
-            }
+            let halo_pos = std::array::from_fn(|axis| p[axis] as i32 + offset[axis] * 16);
+            edges[edge_corner_index(halo_pos).expect("edge or corner")] = sample;
         }
     }
     (borders, edges)
