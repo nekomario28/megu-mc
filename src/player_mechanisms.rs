@@ -6974,20 +6974,28 @@ pub(crate) fn clear_copper_on_lightning_strike(
     }
 }
 
+/// Allocation-free membership check for the 20 living coral block names.
+fn is_living_coral(block_name: &str) -> bool {
+    let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    if name.starts_with("dead_") {
+        return false;
+    }
+    let Some(rest) = ["tube", "brain", "bubble", "fire", "horn"]
+        .into_iter()
+        .find_map(|species| name.strip_prefix(species))
+    else {
+        return false;
+    };
+    matches!(rest, "_coral" | "_coral_block" | "_coral_fan" | "_coral_wall_fan")
+}
+
 /// The 20 living coral block names — five `tube`/`brain`/`bubble`/`fire`/
 /// `horn` species across the solid block, plant, fan and wall-fan families —
 /// map to their `dead_` twins. Anything else (including already-dead coral)
 /// is None.
 fn living_coral_dead_name(block_name: &str) -> Option<String> {
     let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
-    if name.starts_with("dead_") {
-        return None;
-    }
-    let rest = ["tube", "brain", "bubble", "fire", "horn"]
-        .into_iter()
-        .find_map(|species| name.strip_prefix(species))?;
-    matches!(rest, "_coral" | "_coral_block" | "_coral_fan" | "_coral_wall_fan")
-        .then(|| format!("dead_{name}"))
+    is_living_coral(name).then(|| format!("dead_{name}"))
 }
 
 /// `BaseCoralPlantTypeBlock.isInWater`: the cell is a water block or carries
@@ -7104,13 +7112,13 @@ pub(crate) fn player_mechanisms_random_block_tick(
             RandomBlockTickOutcome::NoChange
         });
     }
-    let reg = crate::block_registry::breg()?;
-    let st = block_at_cached_dim(dim, x, y, z);
-    let live_name = reg
-        .name_of(st)
-        .strip_prefix("minecraft:")
-        .unwrap_or_else(|| reg.name_of(st));
     if name.ends_with("_leaves") {
+        let reg = crate::block_registry::breg()?;
+        let st = block_at_cached_dim(dim, x, y, z);
+        let live_name = reg
+            .name_of(st)
+            .strip_prefix("minecraft:")
+            .unwrap_or_else(|| reg.name_of(st));
         if !live_name.ends_with("_leaves") {
             return Some(RandomBlockTickOutcome::NoChange);
         }
@@ -7122,7 +7130,13 @@ pub(crate) fn player_mechanisms_random_block_tick(
         let dropped_item = drops().lock().unwrap_or_else(|e| e.into_inner()).len() > drops_before;
         return Some(RandomBlockTickOutcome::LeafDecayed { dropped_item });
     }
-    if living_coral_dead_name(name).is_some() {
+    if is_living_coral(name) {
+        let reg = crate::block_registry::breg()?;
+        let st = block_at_cached_dim(dim, x, y, z);
+        let live_name = reg
+            .name_of(st)
+            .strip_prefix("minecraft:")
+            .unwrap_or_else(|| reg.name_of(st));
         let Some(dead_name) = living_coral_dead_name(live_name) else {
             return Some(RandomBlockTickOutcome::NoChange);
         };
@@ -7136,6 +7150,12 @@ pub(crate) fn player_mechanisms_random_block_tick(
         return Some(RandomBlockTickOutcome::CoralDied);
     }
     if copper_parse(name).is_some() {
+        let reg = crate::block_registry::breg()?;
+        let st = block_at_cached_dim(dim, x, y, z);
+        let live_name = reg
+            .name_of(st)
+            .strip_prefix("minecraft:")
+            .unwrap_or_else(|| reg.name_of(st));
         // The live state is authoritative for the write: parse its stage so a
         // stale `block_name` cannot rewind a more-oxidized block.
         let Some((family, stage, waxed)) = copper_parse(live_name) else {

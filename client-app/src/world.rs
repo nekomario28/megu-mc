@@ -194,6 +194,9 @@ pub struct BlockTable {
     /// Per-state registry name (`"minecraft:oak_planks"`) when the table was
     /// built from `block_states_1211.json`; empty in builtin fallback mode.
     state_names: Vec<String>,
+    /// Precomputed biome tint lane per vanilla state id, derived from
+    /// `state_names` and `visual_facts::active()` once at table construction.
+    biome_tint_kinds: Vec<Option<BiomeTintKind>>,
     biome_tints: BiomeTintResolver,
     /// Sparse registry for modded dynamic states. Dynamic ids start at
     /// `STATE_COUNT` (`26_684`) on the mod protocol, with Create-band rows
@@ -660,19 +663,31 @@ const RING_QUART_Y: usize = 4;
 pub struct BiomeTintRing {
     radius: i32,
     cells: Box<[[[u32; 3]; RING_CELLS]; RING_QUART_Y]>,
+    row_uniform: [Option<[u32; 3]>; RING_QUART_Y],
+    uniform: Option<[u32; 3]>,
 }
 
 impl BiomeTintRing {
     /// A ring whose every cell resolves through `biome_id`, for a section with
     /// no neighbour context and for unit tests.
     pub fn uniform(resolver: &BiomeTintResolver, biome_id: u32) -> Self {
-        Self::build(resolver, |_, _, _| Some(biome_id))
+        let color = Self::resolve_cell(resolver, biome_id);
+        Self {
+            radius: resolver.blend_radius().clamp(0, MAX_BIOME_BLEND_RADIUS),
+            cells: Box::new([[color; RING_CELLS]; RING_QUART_Y]),
+            row_uniform: [Some(color); RING_QUART_Y],
+            uniform: Some(color),
+        }
     }
 
     /// Ring built from one section's own quart cells, with out-of-section
     /// border clamped to the nearest cell — the same fail-closed fill the
     /// world uses for unloaded neighbours.
     pub fn from_section(resolver: &BiomeTintResolver, section: &StoredSection) -> Self {
+        let first = section.biomes[0];
+        if section.biomes[1..].iter().all(|&b| b == first) {
+            return Self::uniform(resolver, first);
+        }
         Self::build(resolver, |quart_y, qx, qz| {
             let lx = usize::try_from(qx.clamp(0, 3)).ok()?;
             let lz = usize::try_from(qz.clamp(0, 3)).ok()?;
@@ -685,39 +700,59 @@ impl BiomeTintRing {
         biome_of: impl Fn(usize, i32, i32) -> Option<u32>,
     ) -> Self {
         let mut ring = Self::new(resolver.blend_radius());
-        let mut resolved: Vec<(u32, [u32; 3])> = Vec::new();
+        let mut resolved_inline: [(u32, [u32; 3]); 16] = [(0, [0; 3]); 16];
+        let mut inline_len = 0usize;
+        let mut resolved_spill: Vec<(u32, [u32; 3])> = Vec::new();
         let pad = RING_PAD as i32;
         for quart_y in 0..RING_QUART_Y {
+            let row = &mut ring.cells[quart_y];
             for qz in -pad..(4 + pad) {
+                let row_off = ((qz + pad) as usize) * RING_SIDE;
                 for qx in -pad..(4 + pad) {
                     let Some(biome) = biome_of(quart_y, qx, qz) else {
                         continue;
                     };
-                    let color = match resolved.iter().find(|(id, _)| *id == biome) {
-                        Some(&(_, color)) => color,
-                        None => {
-                            let color = Self::resolve_cell(resolver, biome);
-                            resolved.push((biome, color));
-                            color
+                    let color = if let Some(&(_, color)) = resolved_inline[..inline_len]
+                        .iter()
+                        .find(|(id, _)| *id == biome)
+                    {
+                        color
+                    } else if let Some(&(_, color)) =
+                        resolved_spill.iter().find(|(id, _)| *id == biome)
+                    {
+                        color
+                    } else {
+                        let color = Self::resolve_cell(resolver, biome);
+                        if inline_len < resolved_inline.len() {
+                            resolved_inline[inline_len] = (biome, color);
+                            inline_len += 1;
+                        } else {
+                            resolved_spill.push((biome, color));
                         }
+                        color
                     };
-                    ring.set(quart_y, qx, qz, color);
+                    row[row_off + (qx + pad) as usize] = color;
                 }
             }
+            let first = row[0];
+            ring.row_uniform[quart_y] = row[1..].iter().all(|c| *c == first).then_some(first);
         }
+        ring.uniform = ring.row_uniform[0]
+            .filter(|&first| ring.row_uniform[1..].iter().all(|&r| r == Some(first)));
         ring
     }
 
     fn new(radius: i32) -> Self {
+        let default_color = [
+            biome_tint_default(BiomeTintKind::Grass),
+            biome_tint_default(BiomeTintKind::Foliage),
+            biome_tint_default(BiomeTintKind::Water),
+        ];
         Self {
             radius: radius.clamp(0, MAX_BIOME_BLEND_RADIUS),
-            cells: Box::new(
-                [[[
-                    biome_tint_default(BiomeTintKind::Grass),
-                    biome_tint_default(BiomeTintKind::Foliage),
-                    biome_tint_default(BiomeTintKind::Water),
-                ]; RING_CELLS]; RING_QUART_Y],
-            ),
+            cells: Box::new([[default_color; RING_CELLS]; RING_QUART_Y]),
+            row_uniform: [Some(default_color); RING_QUART_Y],
+            uniform: Some(default_color),
         }
     }
 
@@ -730,35 +765,25 @@ impl BiomeTintRing {
         .map(|kind| resolver.resolve(biome_id, kind, biome_tint_default(kind)))
     }
 
-    /// Ring slot for a quart-cell offset in `-RING_PAD..=(3 + RING_PAD)` on one XZ axis.
-    fn slot(quart: i32) -> usize {
-        usize::try_from(quart + RING_PAD as i32)
-            .unwrap_or(0)
-            .min(RING_SIDE - 1)
-    }
-
-    pub(crate) fn set(&mut self, quart_y: usize, qx: i32, qz: i32, color: [u32; 3]) {
-        self.cells[quart_y][Self::slot(qz) * RING_SIDE + Self::slot(qx)] = color;
-    }
-
     /// True when every cell resolves to the same colour, i.e. the tint does
     /// not vary with position and the uniform mesh collapse stays exact.
     pub fn is_uniform(&self) -> bool {
-        self.cells
-            .iter()
-            .flatten()
-            .all(|cell| *cell == self.cells[0][0])
+        self.uniform.is_some()
     }
 
     /// Vanilla `ClientLevel.calculateBlockTint` for one block cell: sum the
     /// `(2r+1)²` XZ samples per channel, then integer-divide by the count.
     pub fn blend(&self, kind: BiomeTintKind, lx: usize, ly: usize, lz: usize) -> u32 {
-        let row = &self.cells[(ly >> 2).min(RING_QUART_Y - 1)];
+        let qy = (ly >> 2).min(RING_QUART_Y - 1);
         let channel = match kind {
             BiomeTintKind::Grass => 0,
             BiomeTintKind::Foliage => 1,
             BiomeTintKind::Water => 2,
         };
+        if let Some(u) = self.row_uniform[qy] {
+            return u[channel] & 0x00ff_ffff;
+        }
+        let row = &self.cells[qy];
         if self.radius == 0 {
             let qx = (lx >> 2) + RING_PAD;
             let qz = (lz >> 2) + RING_PAD;
@@ -921,9 +946,30 @@ impl BlockTable {
                 Vec::new()
             };
         })?;
+        table.biome_tint_kinds = Self::build_biome_tint_kinds(&table.state_names);
         table.acoustic_lut =
             crate::spatial_audio::AcousticMaterialLut::from_state_names(&table.state_names);
         Ok(table)
+    }
+
+    fn build_biome_tint_kinds(state_names: &[String]) -> Vec<Option<BiomeTintKind>> {
+        if state_names.is_empty() {
+            return Vec::new();
+        }
+        let facts = visual_facts::active();
+        let mut out = Vec::with_capacity(state_names.len());
+        for name in state_names {
+            if name.is_empty() {
+                out.push(Some(BiomeTintKind::Grass));
+            } else {
+                let base = block_state_base_name(name).trim_start_matches("minecraft:");
+                out.push(match facts.and_then(|f| f.tint_source(base)) {
+                    Some(TintSource::Biome(kind)) => Some(biome_kind(kind)),
+                    _ => None,
+                });
+            }
+        }
+        out
     }
 
     pub fn builtin() -> Self {
@@ -953,6 +999,7 @@ impl BlockTable {
             fluid_cells,
             air_mask,
             state_names: Vec::new(),
+            biome_tint_kinds: Vec::new(),
             dynamic_states: BTreeMap::new(),
             dynamic_state_limit: 0,
             biome_tints: BiomeTintResolver::default(),
@@ -1032,6 +1079,7 @@ impl BlockTable {
             fluid_cells.push(cell);
         }
 
+        let biome_tint_kinds = Self::build_biome_tint_kinds(&owned_names);
         Ok(Self {
             mesh_blocks,
             shapes: parsed.shapes,
@@ -1040,6 +1088,7 @@ impl BlockTable {
             air_mask,
             acoustic_lut: crate::spatial_audio::AcousticMaterialLut::from_state_names(&owned_names),
             state_names: owned_names,
+            biome_tint_kinds,
             dynamic_states: BTreeMap::new(),
             dynamic_state_limit: 0,
             biome_tints: BiomeTintResolver::default(),
@@ -1083,25 +1132,30 @@ impl BlockTable {
 
     /// Light facts for one installed dynamic block state.
     pub fn dynamic_light_fact(&self, state_id: u32) -> Option<LightFact> {
+        if self.dynamic_states.is_empty() || state_id < STATE_COUNT {
+            return None;
+        }
         self.dynamic_states
             .get(&state_id)
             .map(DynamicBlockState::light_fact)
     }
 
     pub fn mesh_block(&self, state_id: u32) -> Block {
-        if let Some(dynamic) = self.dynamic_states.get(&state_id) {
-            if dynamic.opacity >= 15 {
-                return Block::opaque_cube(state_id);
+        if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
+            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
+                if dynamic.opacity >= 15 {
+                    return Block::opaque_cube(state_id);
+                }
+                return Block {
+                    state_id,
+                    flags: CUTOUT,
+                    occlusion: 0,
+                    fluid_kind: NO_FLUID,
+                    fluid_level: 0,
+                    tint: 0,
+                    fluid_tint: 0,
+                };
             }
-            return Block {
-                state_id,
-                flags: CUTOUT,
-                occlusion: 0,
-                fluid_kind: NO_FLUID,
-                fluid_level: 0,
-                tint: 0,
-                fluid_tint: 0,
-            };
         }
         self.mesh_blocks
             .get(state_id as usize)
@@ -1116,16 +1170,20 @@ impl BlockTable {
     /// builtin fallback table has no registry names, so an unnamed tinted state
     /// resolves as grass — its `TINTED` flag comes from the same family table.
     pub fn biome_tint_kind(&self, state_id: u32) -> Option<BiomeTintKind> {
-        let name = self
-            .state_name(state_id)
-            .map(|name| block_state_base_name(name).trim_start_matches("minecraft:"));
-        match name {
-            None => Some(BiomeTintKind::Grass),
-            Some(name) => match visual_facts::active().and_then(|facts| facts.tint_source(name)) {
-                Some(TintSource::Biome(kind)) => Some(biome_kind(kind)),
-                _ => None,
-            },
+        if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
+            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
+                let base =
+                    block_state_base_name(dynamic.name.as_str()).trim_start_matches("minecraft:");
+                return match visual_facts::active().and_then(|facts| facts.tint_source(base)) {
+                    Some(TintSource::Biome(kind)) => Some(biome_kind(kind)),
+                    _ => None,
+                };
+            }
         }
+        if let Some(&kind) = self.biome_tint_kinds.get(state_id as usize) {
+            return kind;
+        }
+        Some(BiomeTintKind::Grass)
     }
 
     /// Mesh block with the tint resolved for one biome id (vanilla's
@@ -1170,7 +1228,10 @@ impl BlockTable {
     }
 
     pub fn is_air(&self, state_id: u32) -> bool {
-        if self.dynamic_states.contains_key(&state_id) {
+        if !self.dynamic_states.is_empty()
+            && state_id >= STATE_COUNT
+            && self.dynamic_states.contains_key(&state_id)
+        {
             return false;
         }
         self.air_mask
@@ -1182,8 +1243,10 @@ impl BlockTable {
     /// Registry name for a block state (`"minecraft:oak_planks"`); `None`
     /// for out-of-range states or the builtin fallback table.
     pub fn state_name(&self, state_id: u32) -> Option<&str> {
-        if let Some(dynamic) = self.dynamic_states.get(&state_id) {
-            return Some(dynamic.name.as_str());
+        if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
+            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
+                return Some(dynamic.name.as_str());
+            }
         }
         self.state_names
             .get(state_id as usize)
@@ -1216,19 +1279,17 @@ impl BlockTable {
     }
 
     pub fn fluid_cell(&self, state_id: u32) -> FluidCell {
-        if self.dynamic_states.contains_key(&state_id) {
-            return FluidCell {
-                kind: None,
-                amount: 0,
-                falling: false,
-                blocks_motion: self.dynamic_states[&state_id].opacity != 0,
-                is_ice: false,
-                sturdy_faces: if self.dynamic_states[&state_id].opacity >= 15 {
-                    ALL_FACES
-                } else {
-                    0
-                },
-            };
+        if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
+            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
+                return FluidCell {
+                    kind: None,
+                    amount: 0,
+                    falling: false,
+                    blocks_motion: dynamic.opacity != 0,
+                    is_ice: false,
+                    sturdy_faces: if dynamic.opacity >= 15 { ALL_FACES } else { 0 },
+                };
+            }
         }
         self.fluid_cells
             .get(state_id as usize)
@@ -1244,15 +1305,17 @@ impl BlockTable {
         bz: i32,
         out: &mut Vec<Aabb>,
     ) {
-        if let Some(dynamic) = self.dynamic_states.get(&state_id) {
-            if dynamic.opacity != 0 {
-                let (ox, oy, oz) = (f64::from(bx), f64::from(by), f64::from(bz));
-                out.push(Aabb {
-                    min: [ox, oy, oz],
-                    max: [ox + 1.0, oy + 1.0, oz + 1.0],
-                });
+        if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
+            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
+                if dynamic.opacity != 0 {
+                    let (ox, oy, oz) = (f64::from(bx), f64::from(by), f64::from(bz));
+                    out.push(Aabb {
+                        min: [ox, oy, oz],
+                        max: [ox + 1.0, oy + 1.0, oz + 1.0],
+                    });
+                }
+                return;
             }
-            return;
         }
         let Some(indices) = self.collision_shapes.get(state_id as usize) else {
             return;
@@ -2272,11 +2335,24 @@ impl StoredSection {
             unpacked[index] = state;
         }
         let mut mesh_blocks = Box::new([Block::AIR; SECTION_CELLS]);
-        for (index, (dst, &sid)) in mesh_blocks.iter_mut().zip(unpacked.iter()).enumerate() {
-            let x = index % 16;
-            let z = (index / 16) % 16;
-            let y = index / 256;
-            *dst = blocks.mesh_block_with_tint(sid, tint, x, y, z);
+        if tint.is_uniform() {
+            let mut last_sid = unpacked[0];
+            let mut last_block = blocks.mesh_block_with_tint(last_sid, tint, 0, 0, 0);
+            mesh_blocks[0] = last_block;
+            for (dst, &sid) in mesh_blocks[1..].iter_mut().zip(unpacked[1..].iter()) {
+                if sid != last_sid {
+                    last_sid = sid;
+                    last_block = blocks.mesh_block_with_tint(sid, tint, 0, 0, 0);
+                }
+                *dst = last_block;
+            }
+        } else {
+            for (index, (dst, &sid)) in mesh_blocks.iter_mut().zip(unpacked.iter()).enumerate() {
+                let x = index & 15;
+                let z = (index >> 4) & 15;
+                let y = index >> 8;
+                *dst = blocks.mesh_block_with_tint(sid, tint, x, y, z);
+            }
         }
         Section {
             blocks: mesh_blocks,
@@ -2316,14 +2392,21 @@ impl StoredSection {
     }
 }
 
+#[inline]
+fn blocks_sight_local(block: Block) -> bool {
+    block.flags & OPAQUE != 0
+        && block.occlusion & ALL_FACES == ALL_FACES
+        && block.shape() == BlockShape::Cube
+}
+
 /// [`FaceVisibility::compute`] for a [`CompressedSection`] block array: a
 /// uniform section resolves in O(1) to `uniform_air`/`sealed_solid` without
-/// materializing the dense block array. `blocks_sight` mirrors the
+/// materializing the dense block array. `blocks_sight_local` mirrors the
 /// client-port predicate — only a full-occlusion opaque cube stops sight.
 fn face_visibility_of(blocks: &SectionBlocks) -> FaceVisibility {
     match blocks {
         SectionBlocks::Uniform(block) => {
-            if block.flags & OPAQUE != 0 && block.occlusion & ALL_FACES == ALL_FACES {
+            if blocks_sight_local(*block) {
                 FaceVisibility::sealed_solid()
             } else {
                 FaceVisibility::uniform_air()
@@ -2331,8 +2414,21 @@ fn face_visibility_of(blocks: &SectionBlocks) -> FaceVisibility {
         }
         SectionBlocks::Dense(dense) => FaceVisibility::compute(dense),
         SectionBlocks::Palette { .. } => {
-            let expanded = blocks.expand();
-            FaceVisibility::compute(&expanded)
+            if blocks.all_blocks_cheap(blocks_sight_local) {
+                return FaceVisibility::sealed_solid();
+            }
+            if blocks.all_blocks_cheap(|b| !blocks_sight_local(b)) {
+                return FaceVisibility::uniform_air();
+            }
+            thread_local! {
+                static VIS_EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
+                    std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
+            }
+            VIS_EXPAND_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                blocks.expand_into(&mut scratch);
+                FaceVisibility::compute(&scratch)
+            })
         }
     }
 }
@@ -2390,6 +2486,7 @@ impl MeshMetrics {
 #[derive(Clone, Copy, Debug)]
 struct SectionVisibility {
     faces: FaceVisibility,
+    vis_bits: SectionVisBits,
     renderable: bool,
 }
 
@@ -4300,6 +4397,8 @@ pub struct WorldState {
     /// Incremental light engine fed by local block edits; only present when
     /// the registry loaded and the dimension fits the engine window.
     light_engine: Option<LightEngine>,
+    /// Reusable chunk light-fact scratch buffer for [`Self::load_light_chunk`].
+    light_chunk_scratch: Vec<LightFact>,
     /// Set by [`Self::respawn`] when the `0x47` spawn info named a different
     /// dimension — Vanilla `handleRespawn` computes
     /// `flag = packet.dimension() != level.dimension()` and rebuilds the
@@ -4761,6 +4860,7 @@ impl WorldState {
             registry,
             state_count,
             light_engine,
+            light_chunk_scratch: Vec::new(),
             respawn_changed_dimension: false,
             light_engine_ingested: BTreeSet::new(),
             light_queue: CoalescedLightQueue::new(),
@@ -5313,43 +5413,63 @@ impl WorldState {
             return;
         };
         let cells_per_chunk = engine.cells_per_chunk();
-        let height_blocks = cells_per_chunk / 256;
         if col.sections.len() * SECTION_CELLS != cells_per_chunk {
             return;
         }
-        let mut cells = Vec::with_capacity(cells_per_chunk);
+        let cells = &mut self.light_chunk_scratch;
+        cells.clear();
+        if cells.capacity() < cells_per_chunk {
+            cells.reserve(cells_per_chunk - cells.len());
+        }
         let min_sy = self.dimension.min_section_y();
-        for y_off in 0..height_blocks {
-            let sy = y_off / 16;
-            let ly = y_off % 16;
-            let sec = &col.sections[sy];
-            let coord = SectionCoord(cx, min_sy + sy as i32, cz);
-            for lz in 0..16usize {
-                for lx in 0..16usize {
-                    let state = sec.state_at(
-                        section_index(lx, ly, lz),
-                        self.section_dynamic_states
-                            .get(&coord)
-                            .unwrap_or(&EMPTY_DYNAMIC_STATES),
-                    );
-                    let fact = self
-                        .blocks
-                        .dynamic_light_fact(state)
-                        .or_else(|| {
-                            registry
-                                .and_then(|registry| registry.facts(state).ok())
-                                .map(|fact| LightFact {
-                                    opacity: fact.opacity,
-                                    emission: fact.luminance,
-                                    occlusion: fact.face_occlusion,
-                                })
+        let fact_of = |state: u32| -> LightFact {
+            self.blocks
+                .dynamic_light_fact(state)
+                .or_else(|| {
+                    registry
+                        .and_then(|registry| registry.facts(state).ok())
+                        .map(|fact| LightFact {
+                            opacity: fact.opacity,
+                            emission: fact.luminance,
+                            occlusion: fact.face_occlusion,
                         })
-                        .unwrap_or_default();
-                    cells.push(fact);
+                })
+                .unwrap_or_default()
+        };
+        let mut unpacked = [0u32; SECTION_CELLS];
+        for (sy, sec) in col.sections.iter().enumerate() {
+            let coord = SectionCoord(cx, min_sy + sy as i32, cz);
+            let dynamic = if self.section_dynamic_states.is_empty() {
+                &EMPTY_DYNAMIC_STATES
+            } else {
+                self.section_dynamic_states
+                    .get(&coord)
+                    .unwrap_or(&EMPTY_DYNAMIC_STATES)
+            };
+            if dynamic.is_empty() {
+                if let Some(uniform_state) = sec.palette.uniform_state() {
+                    cells.resize(cells.len() + SECTION_CELLS, fact_of(uniform_state));
+                    continue;
                 }
             }
+            sec.palette.unpack_into(&mut unpacked);
+            for (&index, &state) in dynamic {
+                if index < SECTION_CELLS {
+                    unpacked[index] = state;
+                }
+            }
+            let mut last_state = unpacked[0];
+            let mut last_fact = fact_of(last_state);
+            cells.push(last_fact);
+            for &state in &unpacked[1..] {
+                if state != last_state {
+                    last_state = state;
+                    last_fact = fact_of(state);
+                }
+                cells.push(last_fact);
+            }
         }
-        let _ = engine.load_chunk(cx, cz, &cells);
+        let _ = engine.load_chunk(cx, cz, cells);
     }
 
     /// Enqueue one local block edit's light change into the tick-local
@@ -5690,11 +5810,16 @@ impl WorldState {
         } else {
             state_id.min(u32::try_from(self.state_count.saturating_sub(1)).unwrap_or(u32::MAX))
         };
-        let Some(previous) = self
+        let Some((previous, had_non_air)) = self
             .columns
             .get(&(cx, cz))
             .and_then(|col| col.sections.get(sec_idx))
-            .map(|sec| sec.state_at(cell_idx, self.dynamic_overlay(coord)))
+            .map(|sec| {
+                (
+                    sec.state_at(cell_idx, self.dynamic_overlay(coord)),
+                    sec.has_non_air,
+                )
+            })
         else {
             return Ok(());
         };
@@ -5704,56 +5829,86 @@ impl WorldState {
         if previous == clamped {
             return Ok(());
         }
+        let is_air = self.blocks.is_air(clamped);
+        let base_block = self.blocks.mesh_block(clamped);
+        let needs_tint =
+            (!had_non_air && !is_air) || (base_block.flags & (TINTED | FLUID_TINTED) != 0);
         // Resolved before the column borrow: the tint neighbourhood reads the
         // neighbouring columns and the cell's own section.
-        let tint = self.biome_tint_ring(coord);
-        let dynamic = self.section_dynamic_states.entry(coord).or_default();
-        let col = self
-            .columns
-            .get_mut(&(cx, cz))
-            .expect("column presence checked above");
-        let sec = col
-            .sections
-            .get_mut(sec_idx)
-            .expect("section presence checked above");
-        sec.set_state(cell_idx, clamped, dynamic)?;
+        let tint = needs_tint.then(|| self.biome_tint_ring(coord));
+        let mesh_block = match &tint {
+            Some(ring) if base_block.flags & (TINTED | FLUID_TINTED) != 0 => {
+                self.blocks.mesh_block_with_tint(clamped, ring, lx, ly, lz)
+            }
+            _ => base_block,
+        };
+        let has_dynamic_entry =
+            clamped >= 0x8000 || self.section_dynamic_states.contains_key(&coord);
+        let Some(col) = self.columns.get_mut(&(cx, cz)) else {
+            return Ok(());
+        };
+        let Some(sec) = col.sections.get_mut(sec_idx) else {
+            return Ok(());
+        };
+        if has_dynamic_entry {
+            let dynamic = self.section_dynamic_states.entry(coord).or_default();
+            sec.set_state(cell_idx, clamped, dynamic)?;
+            if dynamic.is_empty() {
+                self.section_dynamic_states.remove(&coord);
+            }
+        } else {
+            sec.palette
+                .set(cell_idx, clamped)
+                .map_err(|e| format!("PalettedSection::set failed: {e:?}"))?;
+        }
         // A same-base swap (a `facing` flip, a fluid level) keeps the block
         // entity; any other block change invalidates its cached NBT.
         if !self.blocks.state_name(previous).is_some_and(|name| {
-                self.blocks.state_name(clamped).is_some_and(|current| {
-                    block_state_base_name(name) == block_state_base_name(current)
-                })
+            self.blocks.state_name(clamped).is_some_and(|current| {
+                block_state_base_name(name) == block_state_base_name(current)
+            })
         }) {
             self.block_entities.remove(&pos);
             self.block_entity_visual_nbt.remove(&pos);
         }
 
-        let mesh_block = self.blocks.mesh_block_with_tint(clamped, &tint, lx, ly, lz);
         let light = Light::new(
             sec.block_light.nibble(cell_idx),
             sec.sky_light.nibble(cell_idx),
         );
 
-        if !self.blocks.is_air(clamped) {
-            if !sec.has_non_air {
-                sec.has_non_air = true;
-                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
+        if !is_air && !sec.has_non_air {
+            sec.has_non_air = true;
+            let dynamic = if self.section_dynamic_states.is_empty() {
+                &EMPTY_DYNAMIC_STATES
+            } else {
+                self.section_dynamic_states
+                    .get(&coord)
+                    .unwrap_or(&EMPTY_DYNAMIC_STATES)
+            };
+            if let Some(ring) = tint.as_ref() {
+                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, ring);
                 self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
                 self.mesh_cache.insert_compressed(coord, mesh_sec);
-            } else if self
-                .mesh_cache
-                .set_cell(coord, [lx, ly, lz], mesh_block, light)
-            {
-                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
-                self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
             }
-        } else if sec.has_non_air
-            && self
+        } else if sec.has_non_air {
+            let old_blocks_sight = self
+                .mesh_cache
+                .section(coord)
+                .map(|s| blocks_sight_local(s.blocks.cell(cell_idx)));
+            if self
                 .mesh_cache
                 .set_cell(coord, [lx, ly, lz], mesh_block, light)
-        {
-            let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
-            self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
+                && old_blocks_sight != Some(blocks_sight_local(mesh_block))
+            {
+                if let Some(vis) = self
+                    .mesh_cache
+                    .section(coord)
+                    .map(|mesh_sec| face_visibility_of(&mesh_sec.blocks))
+                {
+                    self.set_section_visibility(coord, vis, true);
+                }
+            }
         }
         self.queue_local_light_edit(x, y, z, clamped);
         Ok(())
@@ -5846,6 +6001,9 @@ impl WorldState {
     /// Sparse dynamic-state overlay for one section, or the shared empty
     /// map when the section holds only palette-representable states.
     fn dynamic_overlay(&self, coord: SectionCoord) -> &BTreeMap<usize, u32> {
+        if self.section_dynamic_states.is_empty() {
+            return &EMPTY_DYNAMIC_STATES;
+        }
         self.section_dynamic_states
             .get(&coord)
             .unwrap_or(&EMPTY_DYNAMIC_STATES)
@@ -5854,30 +6012,6 @@ impl WorldState {
     fn section_at(&self, coord: SectionCoord) -> Option<&StoredSection> {
         let index = usize::try_from(coord.1 - self.dimension.min_section_y()).ok()?;
         self.columns.get(&(coord.0, coord.2))?.sections.get(index)
-    }
-
-    /// Biome id of one quart cell relative to `coord`'s section, where `qx`
-    /// and `qz` may be `-1` or `4` to reach into the neighbouring column.
-    /// `local` overrides this section's own cells while a decoded section is
-    /// still outside `columns`.
-    fn biome_at_quart(
-        &self,
-        coord: SectionCoord,
-        qx: i32,
-        qz: i32,
-        qy: usize,
-        local: Option<&StoredSection>,
-    ) -> Option<u32> {
-        let cx = coord.0 + (qx >> 2);
-        let cz = coord.2 + (qz >> 2);
-        let lx = usize::try_from(qx.rem_euclid(4)).ok()?;
-        let lz = usize::try_from(qz.rem_euclid(4)).ok()?;
-        let section = if (cx, cz) == (coord.0, coord.2) {
-            local.or_else(|| self.section_at(coord))
-        } else {
-            self.section_at(SectionCoord(cx, coord.1, cz))
-        }?;
-        section.biomes.get(qy * 16 + lz * 4 + lx).copied()
     }
 
     /// Tint neighbourhood for one section: the section's own quart cells plus
@@ -5900,11 +6034,55 @@ impl WorldState {
         coord: SectionCoord,
         local: Option<&StoredSection>,
     ) -> BiomeTintRing {
+        let sec_idx = usize::try_from(coord.1 - self.dimension.min_section_y()).ok();
+        let mut grid: [Option<&[u32; 64]>; 9] = [None; 9];
+        if let Some(idx) = sec_idx {
+            for dz in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let slot = ((dz + 1) * 3 + (dx + 1)) as usize;
+                    grid[slot] = if dx == 0 && dz == 0 {
+                        local
+                            .or_else(|| {
+                                self.columns
+                                    .get(&(coord.0, coord.2))
+                                    .and_then(|c| c.sections.get(idx))
+                            })
+                            .map(|s| &s.biomes)
+                    } else {
+                        self.columns
+                            .get(&(coord.0 + dx, coord.2 + dz))
+                            .and_then(|c| c.sections.get(idx))
+                            .map(|s| &s.biomes)
+                    };
+                }
+            }
+        } else if let Some(loc) = local {
+            grid[4] = Some(&loc.biomes);
+        }
+        let center = grid[4];
+        if let Some(c) = center {
+            let b0 = c[0];
+            if c[1..].iter().all(|&b| b == b0)
+                && grid
+                    .iter()
+                    .all(|g| g.is_none_or(|b| b.iter().all(|&x| x == b0)))
+            {
+                return BiomeTintRing::uniform(self.blocks.biome_tint_resolver(), b0);
+            }
+        }
         BiomeTintRing::build(self.blocks.biome_tint_resolver(), |quart_y, qx, qz| {
-            self.biome_at_quart(coord, qx, qz, quart_y, local)
-                .or_else(|| {
-                    self.biome_at_quart(coord, qx.clamp(0, 3), qz.clamp(0, 3), quart_y, local)
-                })
+            let dx = qx >> 2;
+            let dz = qz >> 2;
+            let slot = ((dz + 1) * 3 + (dx + 1)) as usize;
+            if let Some(biomes) = grid.get(slot).copied().flatten() {
+                let lx = (qx & 3) as usize;
+                let lz = (qz & 3) as usize;
+                return Some(biomes[quart_y * 16 + lz * 4 + lx]);
+            }
+            let biomes = center?;
+            let lx = qx.clamp(0, 3) as usize;
+            let lz = qz.clamp(0, 3) as usize;
+            Some(biomes[quart_y * 16 + lz * 4 + lx])
         })
     }
 
@@ -5935,8 +6113,17 @@ impl WorldState {
         faces: FaceVisibility,
         renderable: bool,
     ) {
-        self.visibility
-            .insert(coord, SectionVisibility { faces, renderable });
+        let entry = SectionVisibility {
+            faces,
+            vis_bits: faces.to_vis_bits(),
+            renderable,
+        };
+        if self.visibility.get(&coord).is_some_and(|prev| {
+            prev.faces == entry.faces && prev.renderable == entry.renderable
+        }) {
+            return;
+        }
+        self.visibility.insert(coord, entry);
         self.visibility_revision = self.visibility_revision.wrapping_add(1);
     }
 
@@ -6188,29 +6375,25 @@ impl WorldState {
             sy: camera_section.1,
             cz: camera_section.2,
         };
-        // Node lookup mirrors the renderer's `meta` closure: portal bits
-        // from the graph plus the build-measured protrusion metadata —
-        // absent until a section's first mesh on both sides, so the two
-        // floods see identical inputs and produce identical reachability.
-        let mut nodes: HashMap<SectionCoord, (SectionRenderMetadata, bool)> =
-            HashMap::with_capacity(self.visibility.len());
-        for (&coord, &entry) in &self.visibility {
-            let mut meta = self.mesh_cache.render_meta(coord).unwrap_or_default();
-            meta.vis_bits = entry.faces.to_vis_bits();
-            nodes.insert(coord, (meta, entry.renderable));
-        }
+        // Node lookup mirrors the renderer's `meta` closure: cached portal bits
+        // from the visibility graph plus build-measured protrusion metadata —
+        // queried lazily so BFS never materializes an O(loaded_sections) map.
         let meta = |key: SectionKey| -> Option<SectionRenderMetadata> {
             let coord = SectionCoord(key.cx, key.sy, key.cz);
-            if key == camera_key {
-                let mut m = nodes.get(&coord).map(|(m, _)| *m).unwrap_or_default();
-                if !nodes.contains_key(&coord) {
-                    // The camera seed expands unconditionally — open air
-                    // when no graph covers it, like the renderer's seed.
-                    m.vis_bits = SectionVisBits::ALL;
-                }
+            if let Some(&entry) = self.visibility.get(&coord) {
+                let mut m = self.mesh_cache.render_meta(coord).unwrap_or_default();
+                m.vis_bits = entry.vis_bits;
                 return Some(m);
             }
-            nodes.get(&coord).map(|(m, _)| *m)
+            if key == camera_key {
+                // The camera seed expands unconditionally — open air
+                // when no graph covers it, like the renderer's seed.
+                return Some(SectionRenderMetadata {
+                    vis_bits: SectionVisBits::ALL,
+                    ..SectionRenderMetadata::default()
+                });
+            }
+            None
         };
         let mut scratch = BfsScratch::default();
         let mut reached = Vec::new();
@@ -6226,7 +6409,11 @@ impl WorldState {
             let coord = SectionCoord(key.cx, key.sy, key.cz);
             // An untracked camera seed counts as wanted — its section may
             // hold blocks the graph never recorded.
-            let renderable = nodes.get(&coord).map(|(_, renderable)| *renderable).unwrap_or(true);
+            let renderable = self
+                .visibility
+                .get(&coord)
+                .map(|entry| entry.renderable)
+                .unwrap_or(true);
             if !renderable {
                 continue;
             }
@@ -6401,10 +6588,12 @@ impl WorldState {
         let max_z = (sweep.max[2].floor() as i32).saturating_add(1);
 
         let mut shapes = Vec::new();
+        let mut cached = None;
         for bx in min_x..=max_x {
             for bz in min_z..=max_z {
                 for by in min_y..=max_y {
-                    if let Some(state) = self.get_block_state(bx, by, bz) {
+                    if let Some(state) = self.get_block_state_column_cached(bx, by, bz, &mut cached)
+                    {
                         if state != 0 {
                             self.blocks
                                 .push_collision_aabbs(state, bx, by, bz, &mut shapes);
@@ -8962,6 +9151,8 @@ mod tests {
         // 0/downfall 0 samples (255, 255).
         assert!(resolver.set_biome_climate(1, 1.0, 1.0));
         assert!(resolver.set_biome_climate(2, 0.0, 0.0));
+        let state_names = vec!["minecraft:short_grass".to_string()];
+        let biome_tint_kinds = BlockTable::build_biome_tint_kinds(&state_names);
         let blocks = BlockTable {
             mesh_blocks: vec![Block {
                 state_id: 0,
@@ -8973,7 +9164,8 @@ mod tests {
             collision_shapes: vec![vec![]],
             fluid_cells: vec![FluidCell::default()],
             air_mask: vec![false],
-            state_names: vec!["minecraft:short_grass".to_string()],
+            state_names,
+            biome_tint_kinds,
             biome_tints: resolver,
             dynamic_states: BTreeMap::new(),
             dynamic_state_limit: 0,

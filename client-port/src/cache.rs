@@ -178,6 +178,186 @@ fn block_render_traits(block: Block) -> BlockRenderTraits {
     }
 }
 
+/// Encoded trait flags for fast bulk occlusion-mask construction.
+#[inline]
+fn block_render_trait_flags(block: Block) -> u8 {
+    let traits = block_render_traits(block);
+    (u8::from(traits.is_strict_occluder()))
+        | (u8::from(traits.contains(BlockRenderTraits::NEIGHBOR_DEPENDENT_VISUAL)) << 1)
+        | (u8::from(traits.is_protruding_or_dynamic()) << 2)
+}
+
+/// Bulk-build a [`SectionOcclusionMask`] directly from [`SectionBlocks`]
+/// without sampling light arrays or repeating per-voxel bounds checks.
+fn build_occlusion_mask(blocks: &SectionBlocks) -> SectionOcclusionMask {
+    match blocks {
+        SectionBlocks::Uniform(block) => SectionOcclusionMask::filled(block_render_traits(*block)),
+        SectionBlocks::Dense(dense) => {
+            let mut strict = [0u64; 64];
+            let mut neighbor = [0u64; 64];
+            let mut protruding = [0u64; 64];
+            for word in 0..64 {
+                let base = word * 64;
+                let mut s = 0u64;
+                let mut n = 0u64;
+                let mut p = 0u64;
+                for bit in 0..64 {
+                    let f = block_render_trait_flags(dense[base + bit]);
+                    let m = 1u64 << bit;
+                    if f & 1 != 0 {
+                        s |= m;
+                    }
+                    if f & 2 != 0 {
+                        n |= m;
+                    }
+                    if f & 4 != 0 {
+                        p |= m;
+                    }
+                }
+                strict[word] = s;
+                neighbor[word] = n;
+                protruding[word] = p;
+            }
+            SectionOcclusionMask::from_trait_words(strict, neighbor, protruding)
+        }
+        SectionBlocks::Palette { palette, indices } => {
+            if palette.is_empty() {
+                return SectionOcclusionMask::new();
+            }
+            let first = block_render_trait_flags(palette[0]);
+            let mut flags_buf = [0u8; 256];
+            let mut flags_vec: Vec<u8> = Vec::new();
+            let flags: &[u8] = if palette.len() <= flags_buf.len() {
+                let mut all_same = true;
+                for (i, &block) in palette.iter().enumerate() {
+                    let f = block_render_trait_flags(block);
+                    flags_buf[i] = f;
+                    if f != first {
+                        all_same = false;
+                    }
+                }
+                if all_same {
+                    return SectionOcclusionMask::filled(block_render_traits(palette[0]));
+                }
+                &flags_buf[..palette.len()]
+            } else {
+                flags_vec.reserve(palette.len());
+                let mut all_same = true;
+                for &block in palette.iter() {
+                    let f = block_render_trait_flags(block);
+                    flags_vec.push(f);
+                    if f != first {
+                        all_same = false;
+                    }
+                }
+                if all_same {
+                    return SectionOcclusionMask::filled(block_render_traits(palette[0]));
+                }
+                &flags_vec
+            };
+            let mut strict = [0u64; 64];
+            let mut neighbor = [0u64; 64];
+            let mut protruding = [0u64; 64];
+            match indices {
+                crate::section::PaletteIndices::U4(bytes) => {
+                    for word in 0..64 {
+                        let byte_base = word * 32;
+                        let mut s = 0u64;
+                        let mut n = 0u64;
+                        let mut p = 0u64;
+                        for b in 0..32 {
+                            let packed = bytes[byte_base + b];
+                            let bit_lo = b * 2;
+                            let f0 = flags[(packed & 0x0f) as usize];
+                            if f0 != 0 {
+                                let m = 1u64 << bit_lo;
+                                if f0 & 1 != 0 {
+                                    s |= m;
+                                }
+                                if f0 & 2 != 0 {
+                                    n |= m;
+                                }
+                                if f0 & 4 != 0 {
+                                    p |= m;
+                                }
+                            }
+                            let f1 = flags[(packed >> 4) as usize];
+                            if f1 != 0 {
+                                let m = 1u64 << (bit_lo + 1);
+                                if f1 & 1 != 0 {
+                                    s |= m;
+                                }
+                                if f1 & 2 != 0 {
+                                    n |= m;
+                                }
+                                if f1 & 4 != 0 {
+                                    p |= m;
+                                }
+                            }
+                        }
+                        strict[word] = s;
+                        neighbor[word] = n;
+                        protruding[word] = p;
+                    }
+                }
+                crate::section::PaletteIndices::U8(bytes) => {
+                    for word in 0..64 {
+                        let base = word * 64;
+                        let mut s = 0u64;
+                        let mut n = 0u64;
+                        let mut p = 0u64;
+                        for bit in 0..64 {
+                            let f = flags[bytes[base + bit] as usize];
+                            if f != 0 {
+                                let m = 1u64 << bit;
+                                if f & 1 != 0 {
+                                    s |= m;
+                                }
+                                if f & 2 != 0 {
+                                    n |= m;
+                                }
+                                if f & 4 != 0 {
+                                    p |= m;
+                                }
+                            }
+                        }
+                        strict[word] = s;
+                        neighbor[word] = n;
+                        protruding[word] = p;
+                    }
+                }
+                crate::section::PaletteIndices::U16(words) => {
+                    for word in 0..64 {
+                        let base = word * 64;
+                        let mut s = 0u64;
+                        let mut n = 0u64;
+                        let mut p = 0u64;
+                        for bit in 0..64 {
+                            let f = flags[words[base + bit] as usize];
+                            if f != 0 {
+                                let m = 1u64 << bit;
+                                if f & 1 != 0 {
+                                    s |= m;
+                                }
+                                if f & 2 != 0 {
+                                    n |= m;
+                                }
+                                if f & 4 != 0 {
+                                    p |= m;
+                                }
+                            }
+                        }
+                        strict[word] = s;
+                        neighbor[word] = n;
+                        protruding[word] = p;
+                    }
+                }
+            }
+            SectionOcclusionMask::from_trait_words(strict, neighbor, protruding)
+        }
+    }
+}
+
 /// Result of [`build_and_pack_section_mesh`]: the fully packed, upload-ready
 /// mesh for one [`SectionMeshInput`]. `Send` so workers can hand it back
 /// through a channel. `Clone` backs the worker lane's content-hash dedupe:
@@ -952,34 +1132,34 @@ impl MeshCache {
         // run until it is dropped — field writes stay disjoint.
         self.dirty.insert(coord);
         self.subtile_masks.insert(coord, SubtileDiffMask::ALL);
+        let old_uniform = old.map_or_else(|| Some(self.missing.sample()), |s| s.uniform_sample());
+        let new_uniform = section.uniform_sample();
         for (neighbor, offset) in coord.neighbors() {
-            if self.sections.contains_key(&neighbor)
-                && boundary(offset).any(|[x, y, z]| {
-                    let before = old.map_or_else(|| self.missing.sample(), |s| s.get(x, y, z));
-                    before != section.get(x, y, z)
-                })
-            {
-                self.dirty.insert(neighbor);
-                self.subtile_masks.insert(neighbor, SubtileDiffMask::ALL);
-            }
-        }
-        // Render-trait occupancy for `set_cell`'s mutation classifier —
-        // the exact same per-cell predicate the mesher's occlusion pass
-        // uses, so an elide decision is sound by construction.
-        let mut occlusion = SectionOcclusionMask::new();
-        for y in 0..EDGE {
-            for z in 0..EDGE {
-                for x in 0..EDGE {
-                    occlusion.set_render_traits(
-                        x as u8,
-                        y as u8,
-                        z as u8,
-                        block_render_traits(section.get(x, y, z).block),
-                    );
+            if self.sections.contains_key(&neighbor) {
+                let changed = match (old_uniform, new_uniform) {
+                    (Some(before), Some(after)) => before != after,
+                    (Some(before), None) => boundary(offset)
+                        .any(|[x, y, z]| before != section.get(x, y, z)),
+                    (None, Some(after)) => {
+                        let Some(old_sec) = old else {
+                            continue;
+                        };
+                        boundary(offset).any(|[x, y, z]| old_sec.get(x, y, z) != after)
+                    }
+                    (None, None) => boundary(offset).any(|[x, y, z]| {
+                        let before = old.map_or_else(|| self.missing.sample(), |s| s.get(x, y, z));
+                        before != section.get(x, y, z)
+                    }),
+                };
+                if changed {
+                    self.dirty.insert(neighbor);
+                    self.subtile_masks.insert(neighbor, SubtileDiffMask::ALL);
                 }
             }
         }
-        self.occlusion.insert(coord, occlusion);
+        // Invalidate any stale occlusion mask; `set_cell` builds it lazily
+        // from the pre-mutation section only when a block-only edit arrives.
+        self.occlusion.remove(&coord);
         self.sections.insert(coord, Arc::new(section));
         true
     }
@@ -999,11 +1179,17 @@ impl MeshCache {
         if self.rebuilt_pending.remove(&coord) {
             self.rebuilt.retain(|&queued| queued != coord);
         }
+        let missing = self.missing.sample();
+        let old_uniform = old.uniform_sample();
         for (neighbor, offset) in coord.neighbors() {
-            if self.sections.contains_key(&neighbor)
-                && boundary(offset).any(|[x, y, z]| old.get(x, y, z) != self.missing.sample())
-            {
-                self.mark_dirty_full(neighbor);
+            if self.sections.contains_key(&neighbor) {
+                let changed = match old_uniform {
+                    Some(before) => before != missing,
+                    None => boundary(offset).any(|[x, y, z]| old.get(x, y, z) != missing),
+                };
+                if changed {
+                    self.mark_dirty_full(neighbor);
+                }
             }
         }
         true
@@ -1018,22 +1204,29 @@ impl MeshCache {
         block: Block,
         light: Light,
     ) -> bool {
+        if x >= EDGE || y >= EDGE || z >= EDGE {
+            return false;
+        }
         let Some(section) = self.sections.get_mut(&coord) else {
             return false;
         };
         let old_sample = section.get(x, y, z);
-        if !Arc::make_mut(section).set(x, y, z, block, light) {
+        if old_sample.block == block && old_sample.light == light {
             return false;
         }
         let new_traits = block_render_traits(block);
-        // Classify against the pre-mutation mask, then record the new
-        // traits. A light change is never elidable: the classifier only
-        // models block geometry. `Elide` means the emitted mesh is
-        // bit-identical, so no dirty marking is needed at all; every
-        // other decision falls through to the ordinary boundary-exact
-        // marking below, a superset of the classifier's face mask.
+        // Classify against the pre-mutation mask (built lazily from the
+        // pre-mutation section blocks on first block-only edit), then record
+        // the new traits. A light change is never elidable: the classifier
+        // only models block geometry. `Elide` means the emitted mesh is
+        // bit-identical, so no dirty marking is needed at all; every other
+        // decision falls through to the ordinary boundary-exact marking below,
+        // a superset of the classifier's face mask.
         let decision = if old_sample.light == light {
-            let mask = self.occlusion.entry(coord).or_default();
+            let mask = self
+                .occlusion
+                .entry(coord)
+                .or_insert_with(|| build_occlusion_mask(&section.blocks));
             let decision = SectionOcclusionMask::classify_section_mutation(
                 mask, x as u8, y as u8, z as u8, new_traits,
             );
@@ -1045,6 +1238,7 @@ impl MeshCache {
             }
             RemeshDecision::LocalSectionOnly
         };
+        Arc::make_mut(section).set(x, y, z, block, light);
         if decision == RemeshDecision::Elide {
             return true;
         }
@@ -1346,15 +1540,16 @@ impl MeshCache {
         self.upload_budget.begin_frame();
         let normal_byte_cap = self.upload_budget.max_upload_bytes_per_frame;
         let normal_work_cap = self.upload_budget.max_upload_work_us_per_frame;
-        let mut order: Vec<SectionCoord> = self.dirty.iter().copied().collect();
-        order.sort_by(|a, b| {
-            Self::queue_key(*a, camera, planes).cmp(&Self::queue_key(*b, camera, planes))
-        });
+        let mut order: Vec<((bool, u64), SectionCoord)> = self
+            .dirty
+            .iter()
+            .copied()
+            .filter(|&coord| self.wanted_admits(coord))
+            .map(|coord| (Self::queue_key(coord, camera, planes), coord))
+            .collect();
+        order.sort_unstable();
         let mut rebuilt = Vec::new();
-        for coord in order {
-            if !self.wanted_admits(coord) {
-                continue;
-            }
+        for (_, coord) in order {
             if rebuilt.len() >= limit || self.upload_budget.remaining_uploads() == 0 {
                 break;
             }
@@ -1412,16 +1607,17 @@ impl MeshCache {
         self.upload_budget.begin_frame();
         let normal_byte_cap = self.upload_budget.max_upload_bytes_per_frame;
         let normal_work_cap = self.upload_budget.max_upload_work_us_per_frame;
-        let mut order: Vec<SectionCoord> = self.dirty.iter().copied().collect();
-        order.sort_by(|a, b| {
-            Self::queue_key(*a, camera, planes).cmp(&Self::queue_key(*b, camera, planes))
-        });
+        let mut order: Vec<((bool, u64), SectionCoord)> = self
+            .dirty
+            .iter()
+            .copied()
+            .filter(|&coord| self.wanted_admits(coord))
+            .map(|coord| (Self::queue_key(coord, camera, planes), coord))
+            .collect();
+        order.sort_unstable();
         let mut rebuilt = Vec::new();
         let mut baked: Vec<(SectionCoord, Arc<Vec<BakedTerrainFace>>)> = Vec::new();
-        for coord in order {
-            if !self.wanted_admits(coord) {
-                continue;
-            }
+        for (_, coord) in order {
             if rebuilt.len() >= limit || self.upload_budget.remaining_uploads() == 0 {
                 break;
             }

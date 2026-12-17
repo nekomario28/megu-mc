@@ -3167,21 +3167,6 @@ enum Rule {
     },
 }
 
-// per-column surface-rule result: dense y->state map over [lo..lo+len)
-struct SurfMat {
-    lo: i16,
-    vals: Box<[u16]>, // u16::MAX = no override -> caller uses default
-}
-
-impl SurfMat {
-    fn new(lo: i32, vals: Box<[u16]>) -> Self {
-        Self {
-            lo: lo as i16,
-            vals,
-        }
-    }
-}
-
 /// One terrain cell as the surface scan sees it before the rule runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SurfaceCell {
@@ -8152,10 +8137,18 @@ enum Op {
         join: u32,
     },
     /// Evaluate a subtree with the interpreter (splines, `find_top_surface`,
-    /// `old_blended_noise`, `end_islands`). The memo handed over is empty: a
-    /// `cache` node outside this subtree needs none, and one inside it only ever
-    /// sees the single position being evaluated (see the section comment).
+    /// `end_islands`). The memo handed over is empty: a `cache` node outside
+    /// this subtree needs none, and one inside it only ever sees the single
+    /// position being evaluated (see the section comment).
     Call(u32),
+    /// Direct `old_blended_noise` evaluation (`DF::Blended` at `d.dfs[id]`):
+    /// skips `HashMap` memo construction and `eval_c` dispatch.
+    Blended(u32),
+    /// Peek the top slot and store it into fixed 3D CSE local `slot` (`< DF_LOCAL_SLOTS`).
+    /// Stack depth is unchanged.
+    StoreLocal(u16),
+    /// Push fixed 3D CSE local `slot` (`< DF_LOCAL_SLOTS`) onto the stack.
+    LoadLocal(u16),
     /// Peeks at the top slot and jumps when it is outside `[mi, ma)`; otherwise
     /// pops it. `range_choice`.
     BranchOut {
@@ -8243,6 +8236,9 @@ fn df_max(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Maximum number of lexically scoped 3D CSE local registers in compiled DF programs.
+const DF_LOCAL_SLOTS: usize = 8;
+
 /// A compiled `final_density` program.
 #[derive(Clone)]
 struct DfProg {
@@ -8283,6 +8279,7 @@ impl DfProg {
             consts: vec![None; n],
             consts_known: vec![false; n],
             col: None,
+            local_slots: Vec::new(),
         };
         c.emit(d.final_density);
         if c.ops.len() < 8 {
@@ -8339,7 +8336,8 @@ fn df_run(
     v2: &mut [f64],
     cm: Option<&mut FlatMemo>,
 ) -> f64 {
-    df_run_from(ops, g, cc, x, y, z, st, v2, cm, 0, 0)
+    let mut locals = [0.0f64; DF_LOCAL_SLOTS];
+    df_run_from(ops, g, cc, x, y, z, st, v2, cm, &mut locals, 0, 0)
 }
 
 /// Scalar stack-machine resume from `(sp, pc)` with `st[0..sp]` already populated.
@@ -8356,6 +8354,7 @@ fn df_run_from(
     st: &mut [f64],
     v2: &mut [f64],
     mut cm: Option<&mut FlatMemo>,
+    locals: &mut [f64; DF_LOCAL_SLOTS],
     mut sp: usize,
     mut pc: usize,
 ) -> f64 {
@@ -8403,7 +8402,7 @@ fn df_run_from(
                 }
                 Op::Squeeze => {
                     let v = st[sp - 1].clamp(-1.0, 1.0);
-                    un!(v / 2.0 - v * v * v / 24.0)
+                    un!(v * 0.5 - v * v * v / 24.0)
                 }
                 Op::Clamp { lo, hi } => un!(st[sp - 1].clamp(lo, hi)),
                 Op::Lerp => {
@@ -8487,6 +8486,26 @@ fn df_run_from(
                         let mut memo = HashMap::default();
                         g.eval_c(id as usize, x, y, z, &mut memo, cc)
                     };
+                    sp += 1;
+                    pc += 1;
+                }
+                Op::Blended(id) => {
+                    st[sp] = match &g.dfs[id as usize] {
+                        DF::Blended(noise) => noise.get(x, y, z),
+                        _ => {
+                            let mut memo = HashMap::default();
+                            g.eval_c(id as usize, x, y, z, &mut memo, cc)
+                        }
+                    };
+                    sp += 1;
+                    pc += 1;
+                }
+                Op::StoreLocal(slot) => {
+                    locals[slot as usize] = st[sp - 1];
+                    pc += 1;
+                }
+                Op::LoadLocal(slot) => {
+                    st[sp] = locals[slot as usize];
                     sp += 1;
                     pc += 1;
                 }
@@ -8630,6 +8649,7 @@ impl DfCols {
                 slot_of: vec![u32::MAX; n],
                 n2: 0,
             }),
+            local_slots: Vec::new(),
         };
         let mut pi_of = vec![u32::MAX; n];
         let mut progs = Vec::with_capacity(roots.len());
@@ -8638,9 +8658,12 @@ impl DfCols {
             c.emit(inner);
             c.ops.push(Op::Halt);
             c.depth = 0;
+            c.local_slots.clear();
             progs.push(std::mem::take(&mut c.ops).into_boxed_slice());
         }
-        let col = c.col.take().expect("column emission state");
+        let Some(col) = c.col.take() else {
+            return None;
+        };
         let mut ops2 = col.ops2;
         ops2.push(Op::Done);
         let n2 = col.n2 as usize;
@@ -9013,15 +9036,58 @@ unsafe fn trilinear_x4(
     if cell_w < DF4 as i32 || 16 % cell_w != 0 || lx0 % cell_w + DF4 as i32 > cell_w {
         return None;
     }
-    let nx = (16 / cell_w + 1) as usize;
-    let (width, height) = (f64::from(cell_w), f64::from(cell_h));
-    let lz = (z & 15) as f64;
-    let ly = (y - min_y) as f64;
-    let xi = (lx0 as f64 / width).floor().min((nx - 2) as f64) as usize;
-    let zi = (lz / width).floor().min((nx - 2) as f64) as usize;
-    let yi = (ly / height).floor().min((ny - 2) as f64) as usize;
-    let fz = lz / width - zi as f64;
-    let fy = ly / height - yi as f64;
+    let (nx, xi, zi, fz, a) = if cell_w == 4 {
+        let lz = (z & 15) as usize;
+        (
+            5usize,
+            (lx0 >> 2) as usize,
+            lz >> 2,
+            (lz & 3) as f64 * 0.25,
+            _mm256_setr_pd(0.0, 0.25, 0.5, 0.75),
+        )
+    } else if cell_w == 8 {
+        let lz = (z & 15) as usize;
+        let rx = (lx0 & 7) as f64;
+        (
+            3usize,
+            (lx0 >> 3) as usize,
+            lz >> 3,
+            (lz & 7) as f64 * 0.125,
+            _mm256_setr_pd(
+                rx * 0.125,
+                (rx + 1.0) * 0.125,
+                (rx + 2.0) * 0.125,
+                (rx + 3.0) * 0.125,
+            ),
+        )
+    } else {
+        let nx = (16 / cell_w + 1) as usize;
+        let width = f64::from(cell_w);
+        let lz = (z & 15) as f64;
+        let xi = (lx0 as f64 / width).floor().min((nx - 2) as f64) as usize;
+        let zi = (lz / width).floor().min((nx - 2) as f64) as usize;
+        let fz = lz / width - zi as f64;
+        let mut fx = [0.0f64; DF4];
+        for (k, f) in fx.iter_mut().enumerate() {
+            let lx = (((lx0 + k as i32) & 15) as f64) / width;
+            *f = lx - xi as f64;
+        }
+        (nx, xi, zi, fz, _mm256_setr_pd(fx[0], fx[1], fx[2], fx[3]))
+    };
+    let (yi, fy) = if cell_h == 8 && y >= min_y {
+        let ly = (y - min_y) as usize;
+        let yi = (ly >> 3).min(ny - 2);
+        (yi, (ly - (yi << 3)) as f64 * 0.125)
+    } else if cell_h == 4 && y >= min_y {
+        let ly = (y - min_y) as usize;
+        let yi = (ly >> 2).min(ny - 2);
+        (yi, (ly - (yi << 2)) as f64 * 0.25)
+    } else {
+        let height = f64::from(cell_h);
+        let ly = (y - min_y) as f64;
+        let yi = (ly / height).floor().min((ny - 2) as f64) as usize;
+        (yi, ly / height - yi as f64)
+    };
     let g = |xi: usize, yi: usize, zi: usize| cells[(zi * nx + xi) * ny + yi];
     let c000 = _mm256_set1_pd(g(xi, yi, zi));
     let c100 = _mm256_set1_pd(g(xi + 1, yi, zi));
@@ -9031,12 +9097,6 @@ unsafe fn trilinear_x4(
     let c101 = _mm256_set1_pd(g(xi + 1, yi, zi + 1));
     let c011 = _mm256_set1_pd(g(xi, yi + 1, zi + 1));
     let c111 = _mm256_set1_pd(g(xi + 1, yi + 1, zi + 1));
-    let mut fx = [0.0f64; DF4];
-    for (k, f) in fx.iter_mut().enumerate() {
-        let lx = (((lx0 + k as i32) & 15) as f64) / width;
-        *f = lx - xi as f64;
-    }
-    let a = _mm256_setr_pd(fx[0], fx[1], fx[2], fx[3]);
     let b = _mm256_set1_pd(fy);
     let c = _mm256_set1_pd(fz);
     let l0 = _mm256_add_pd(c000, _mm256_mul_pd(a, _mm256_sub_pd(c100, c000)));
@@ -9128,6 +9188,7 @@ fn df_pure_slice_valid(slice: &[Op], base_sp: usize, init_rel: usize) -> bool {
     for &op in slice {
         let (need, add): (usize, isize) = match op {
             Op::Push(_) | Op::Grad { .. } => (0, 1),
+            Op::LoadLocal(slot) if (slot as usize) < DF_LOCAL_SLOTS => (0, 1),
             Op::Neg
             | Op::Abs
             | Op::Sq
@@ -9208,6 +9269,7 @@ unsafe fn finish4_scalar_from(
     y: i32,
     z: i32,
     st: &[std::mem::MaybeUninit<std::arch::x86_64::__m256d>; DF4_SLOTS],
+    locals: &[std::arch::x86_64::__m256d; DF_LOCAL_SLOTS],
     sp: usize,
     taken_mask: i32,
     fall_pc: usize,
@@ -9219,6 +9281,13 @@ unsafe fn finish4_scalar_from(
         let vals = v4_to_arr(item.assume_init());
         for k in 0..DF4 {
             lane_st[k][slot] = vals[k];
+        }
+    }
+    let mut lane_locals = [[0.0f64; DF_LOCAL_SLOTS]; DF4];
+    for (slot, &val) in locals.iter().enumerate() {
+        let vals = v4_to_arr(val);
+        for k in 0..DF4 {
+            lane_locals[k][slot] = vals[k];
         }
     }
     let slots = prog.slots;
@@ -9239,6 +9308,7 @@ unsafe fn finish4_scalar_from(
             &mut lane_st[k][..slots],
             &mut [],
             None,
+            &mut lane_locals[k],
             sp,
             lane_pc,
         );
@@ -9265,10 +9335,12 @@ unsafe fn run4_avx2(
     y: i32,
     z: i32,
 ) -> Option<[f64; DF4]> {
+    use std::arch::x86_64::_mm256_setzero_pd;
     let st = [std::mem::MaybeUninit::uninit(); DF4_SLOTS];
+    let locals = [_mm256_setzero_pd(); DF_LOCAL_SLOTS];
     // SAFETY: `avx2` is enabled by this function's `target_feature`, `sp = 0` requires no
     // initialized slots, and the caller guaranteed `prog.slots <= DF4_SLOTS`.
-    run4_avx2_from(prog, g, cc, x, y, z, st, 0, 0)
+    run4_avx2_from(prog, g, cc, x, y, z, st, locals, 0, 0)
 }
 
 /// Four-lane AVX2 interpreter resuming from `(sp, pc)` with `st[0..sp]` already populated.
@@ -9290,6 +9362,7 @@ unsafe fn run4_avx2_from(
     y: i32,
     z: i32,
     mut st: [std::mem::MaybeUninit<std::arch::x86_64::__m256d>; DF4_SLOTS],
+    mut locals: [std::arch::x86_64::__m256d; DF_LOCAL_SLOTS],
     mut sp: usize,
     mut pc: usize,
 ) -> Option<[f64; DF4]> {
@@ -9440,7 +9513,7 @@ unsafe fn run4_avx2_from(
                             let a = rd!(psp - 1);
                             let v = clampv!(a, -1.0, 1.0);
                             let cube = _mm256_mul_pd(_mm256_mul_pd(v, v), v);
-                            let half = _mm256_div_pd(v, _mm256_set1_pd(2.0));
+                            let half = _mm256_mul_pd(v, _mm256_set1_pd(0.5));
                             let over = _mm256_div_pd(cube, _mm256_set1_pd(24.0));
                             wr!(psp - 1, _mm256_sub_pd(half, over));
                         }
@@ -9485,6 +9558,10 @@ unsafe fn run4_avx2_from(
                                     _mm256_mul_pd(t, _mm256_set1_pd(tv - fv))
                                 )
                             );
+                            psp += 1;
+                        }
+                        Op::LoadLocal(slot) => {
+                            wr!(psp, locals[slot as usize]);
                             psp += 1;
                         }
                         Op::Drop => {
@@ -9571,7 +9648,7 @@ unsafe fn run4_avx2_from(
                     let a = rd!(sp - 1);
                     let v = clampv!(a, -1.0, 1.0);
                     let cube = _mm256_mul_pd(_mm256_mul_pd(v, v), v);
-                    let half = _mm256_div_pd(v, _mm256_set1_pd(2.0));
+                    let half = _mm256_mul_pd(v, _mm256_set1_pd(0.5));
                     let over = _mm256_div_pd(cube, _mm256_set1_pd(24.0));
                     wr!(sp - 1, _mm256_sub_pd(half, over));
                     pc += 1;
@@ -9727,6 +9804,34 @@ unsafe fn run4_avx2_from(
                     sp += 1;
                     pc += 1;
                 }
+                Op::Blended(id) => {
+                    let mut r = [0.0f64; DF4];
+                    match &g.dfs[id as usize] {
+                        DF::Blended(noise) => {
+                            for (k, o) in r.iter_mut().enumerate() {
+                                *o = noise.get(x + k as i32, y, z);
+                            }
+                        }
+                        _ => {
+                            for (k, o) in r.iter_mut().enumerate() {
+                                let mut memo = HashMap::default();
+                                *o = g.eval_c(id as usize, x + k as i32, y, z, &mut memo, cc);
+                            }
+                        }
+                    }
+                    wr!(sp, v4_from_arr(r));
+                    sp += 1;
+                    pc += 1;
+                }
+                Op::StoreLocal(slot) => {
+                    locals[slot as usize] = rd!(sp - 1);
+                    pc += 1;
+                }
+                Op::LoadLocal(slot) => {
+                    wr!(sp, locals[slot as usize]);
+                    sp += 1;
+                    pc += 1;
+                }
                 Op::BranchOut { mi, ma, target } => {
                     // `t >= mi && t < ma` with ordered-quiet compares: NaN answers
                     // false in both, exactly as the scalar `&&` does.
@@ -9758,6 +9863,7 @@ unsafe fn run4_avx2_from(
                             y,
                             z,
                             &st,
+                            &locals,
                             sp,
                             taken_mask,
                             pc + 1,
@@ -9791,6 +9897,7 @@ unsafe fn run4_avx2_from(
                             y,
                             z,
                             &st,
+                            &locals,
                             sp,
                             mask,
                             pc + 1,
@@ -9825,6 +9932,7 @@ unsafe fn run4_avx2_from(
                             y,
                             z,
                             &st,
+                            &locals,
                             sp,
                             mask,
                             pc + 1,
@@ -9893,6 +10001,7 @@ unsafe fn run8_avx512(
         let zero = _mm512_setzero_pd();
         let negzero = _mm512_set1_pd(-0.0);
         let abs_mask = _mm512_castsi512_pd(_mm512_set1_epi64(0x7fff_ffff_ffff_ffffu64 as i64));
+        let mut locals = [zero; DF_LOCAL_SLOTS];
         let mut sp = 0usize;
         let mut pc = 0usize;
         /// Two lane operands through one floating-point instruction.
@@ -10036,7 +10145,7 @@ unsafe fn run8_avx512(
                             let a = rd!(psp - 1);
                             let v = clampv!(a, -1.0, 1.0);
                             let cube = _mm512_mul_pd(_mm512_mul_pd(v, v), v);
-                            let half = _mm512_div_pd(v, _mm512_set1_pd(2.0));
+                            let half = _mm512_mul_pd(v, _mm512_set1_pd(0.5));
                             let over = _mm512_div_pd(cube, _mm512_set1_pd(24.0));
                             wr!(psp - 1, _mm512_sub_pd(half, over));
                         }
@@ -10083,6 +10192,10 @@ unsafe fn run8_avx512(
                             );
                             psp += 1;
                         }
+                        Op::LoadLocal(slot) => {
+                            wr!(psp, locals[slot as usize]);
+                            psp += 1;
+                        }
                         Op::Drop => {
                             psp -= 1;
                         }
@@ -10112,13 +10225,20 @@ unsafe fn run8_avx512(
                     st_hi[slot] =
                         std::mem::MaybeUninit::new(v4_from_arr([a[4], a[5], a[6], a[7]]));
                 }
+                let mut loc_lo = [_mm256_setzero_pd(); DF_LOCAL_SLOTS];
+                let mut loc_hi = [_mm256_setzero_pd(); DF_LOCAL_SLOTS];
+                for slot in 0..DF_LOCAL_SLOTS {
+                    let a = v8_to_arr(locals[slot]);
+                    loc_lo[slot] = v4_from_arr([a[0], a[1], a[2], a[3]]);
+                    loc_hi[slot] = v4_from_arr([a[4], a[5], a[6], a[7]]);
+                }
                 let lo_mask = taken_mask & 0x0F;
                 let hi_mask = taken_mask >> 4;
                 let has_avx2 = df4_avx2();
                 let lo = if lo_mask == 0x0F && has_avx2 {
-                    run4_avx2_from(prog, g, cc, x, y, z, st_lo, sp, taken_pc)?
+                    run4_avx2_from(prog, g, cc, x, y, z, st_lo, loc_lo, sp, taken_pc)?
                 } else if lo_mask == 0x00 && has_avx2 {
-                    run4_avx2_from(prog, g, cc, x, y, z, st_lo, sp, fall_pc)?
+                    run4_avx2_from(prog, g, cc, x, y, z, st_lo, loc_lo, sp, fall_pc)?
                 } else {
                     finish4_scalar_from(
                         prog,
@@ -10128,6 +10248,7 @@ unsafe fn run8_avx512(
                         y,
                         z,
                         &st_lo,
+                        &loc_lo,
                         sp,
                         i32::from(lo_mask),
                         fall_pc,
@@ -10135,9 +10256,31 @@ unsafe fn run8_avx512(
                     )
                 };
                 let hi = if hi_mask == 0x0F && has_avx2 {
-                    run4_avx2_from(prog, g, cc, x + DF4 as i32, y, z, st_hi, sp, taken_pc)?
+                    run4_avx2_from(
+                        prog,
+                        g,
+                        cc,
+                        x + DF4 as i32,
+                        y,
+                        z,
+                        st_hi,
+                        loc_hi,
+                        sp,
+                        taken_pc,
+                    )?
                 } else if hi_mask == 0x00 && has_avx2 {
-                    run4_avx2_from(prog, g, cc, x + DF4 as i32, y, z, st_hi, sp, fall_pc)?
+                    run4_avx2_from(
+                        prog,
+                        g,
+                        cc,
+                        x + DF4 as i32,
+                        y,
+                        z,
+                        st_hi,
+                        loc_hi,
+                        sp,
+                        fall_pc,
+                    )?
                 } else {
                     finish4_scalar_from(
                         prog,
@@ -10147,6 +10290,7 @@ unsafe fn run8_avx512(
                         y,
                         z,
                         &st_hi,
+                        &loc_hi,
                         sp,
                         i32::from(hi_mask),
                         fall_pc,
@@ -10222,7 +10366,7 @@ unsafe fn run8_avx512(
                     let a = rd!(sp - 1);
                     let v = clampv!(a, -1.0, 1.0);
                     let cube = _mm512_mul_pd(_mm512_mul_pd(v, v), v);
-                    let half = _mm512_div_pd(v, _mm512_set1_pd(2.0));
+                    let half = _mm512_mul_pd(v, _mm512_set1_pd(0.5));
                     let over = _mm512_div_pd(cube, _mm512_set1_pd(24.0));
                     wr!(sp - 1, _mm512_sub_pd(half, over));
                     pc += 1;
@@ -10371,6 +10515,29 @@ unsafe fn run8_avx512(
                     sp += 1;
                     pc += 1;
                 }
+                Op::Blended(id) => {
+                    let r: [f64; DF8] = match &g.dfs[id as usize] {
+                        DF::Blended(noise) => {
+                            std::array::from_fn(|k| noise.get(x + k as i32, y, z))
+                        }
+                        _ => std::array::from_fn(|k| {
+                            let mut memo = HashMap::default();
+                            g.eval_c(id as usize, x + k as i32, y, z, &mut memo, cc)
+                        }),
+                    };
+                    wr!(sp, v8_from_arr(r));
+                    sp += 1;
+                    pc += 1;
+                }
+                Op::StoreLocal(slot) => {
+                    locals[slot as usize] = rd!(sp - 1);
+                    pc += 1;
+                }
+                Op::LoadLocal(slot) => {
+                    wr!(sp, locals[slot as usize]);
+                    sp += 1;
+                    pc += 1;
+                }
                 Op::BranchOut { mi, ma, target } => {
                     // `t >= mi && t < ma` with ordered-quiet compares, exactly as in
                     // `run4_avx2` and the scalar `run`: NaN answers false in both, so it
@@ -10507,6 +10674,7 @@ unsafe fn run4y_avx2(
         let yv = v4_from_arr(lane_y);
         let xf = x as f64;
         let zf = z as f64;
+        let mut locals = [_mm256_setzero_pd(); DF_LOCAL_SLOTS];
         let mut sp = 0usize;
         let mut pc = 0usize;
         /// Two lane operands through one floating-point instruction.
@@ -10550,7 +10718,7 @@ unsafe fn run4y_avx2(
                 let b = $b;
                 let r = _mm256_blendv_pd(b, a, _mm256_cmp_pd(a, b, _CMP_GT_OQ));
                 let r = _mm256_blendv_pd(r, _mm256_and_pd(a, b), _mm256_cmp_pd(a, b, _CMP_EQ_OQ));
-                let r = _mm256_blendv_pd(r, b, _mm256_cmp_pd(a, b, _CMP_UNORD_Q));
+                let r = _mm256_blendv_pd(r, a, _mm256_cmp_pd(b, b, _CMP_UNORD_Q));
                 _mm256_blendv_pd(r, b, _mm256_cmp_pd(a, a, _CMP_UNORD_Q))
             }};
         }
@@ -10637,7 +10805,7 @@ unsafe fn run4y_avx2(
                     let a = rd!(sp - 1);
                     let v = clampv!(a, -1.0, 1.0);
                     let cube = _mm256_mul_pd(_mm256_mul_pd(v, v), v);
-                    let half = _mm256_div_pd(v, _mm256_set1_pd(2.0));
+                    let half = _mm256_mul_pd(v, _mm256_set1_pd(0.5));
                     let over = _mm256_div_pd(cube, _mm256_set1_pd(24.0));
                     wr!(sp - 1, _mm256_sub_pd(half, over));
                     pc += 1;
@@ -10778,6 +10946,41 @@ unsafe fn run4y_avx2(
                     sp += 1;
                     pc += 1;
                 }
+                Op::Blended(id) => {
+                    let mut r = [0.0f64; DF4];
+                    match &g.dfs[id as usize] {
+                        DF::Blended(noise) => {
+                            for (k, o) in r.iter_mut().enumerate() {
+                                *o = noise.get(x, y0 + (k as i32) * ystep, z);
+                            }
+                        }
+                        _ => {
+                            for (k, o) in r.iter_mut().enumerate() {
+                                let mut memo = HashMap::default();
+                                *o = g.eval_c(
+                                    id as usize,
+                                    x,
+                                    y0 + (k as i32) * ystep,
+                                    z,
+                                    &mut memo,
+                                    cc,
+                                );
+                            }
+                        }
+                    }
+                    wr!(sp, v4_from_arr(r));
+                    sp += 1;
+                    pc += 1;
+                }
+                Op::StoreLocal(slot) => {
+                    locals[slot as usize] = rd!(sp - 1);
+                    pc += 1;
+                }
+                Op::LoadLocal(slot) => {
+                    wr!(sp, locals[slot as usize]);
+                    sp += 1;
+                    pc += 1;
+                }
                 Op::BranchOut { mi, ma, target } => {
                     // `t >= mi && t < ma` with ordered-quiet compares: NaN answers
                     // false in both, exactly as the scalar `&&` does.
@@ -10887,6 +11090,7 @@ unsafe fn run8y_avx512(
         let zero = _mm512_setzero_pd();
         let negzero = _mm512_set1_pd(-0.0);
         let abs_mask = _mm512_castsi512_pd(_mm512_set1_epi64(0x7fff_ffff_ffff_ffffu64 as i64));
+        let mut locals = [zero; DF_LOCAL_SLOTS];
         let mut sp = 0usize;
         let mut pc = 0usize;
         /// Two lane operands through one floating-point instruction.
@@ -11022,7 +11226,7 @@ unsafe fn run8y_avx512(
                     let a = rd!(sp - 1);
                     let v = clampv!(a, -1.0, 1.0);
                     let cube = _mm512_mul_pd(_mm512_mul_pd(v, v), v);
-                    let half = _mm512_div_pd(v, _mm512_set1_pd(2.0));
+                    let half = _mm512_mul_pd(v, _mm512_set1_pd(0.5));
                     let over = _mm512_div_pd(cube, _mm512_set1_pd(24.0));
                     wr!(sp - 1, _mm512_sub_pd(half, over));
                     pc += 1;
@@ -11160,6 +11364,29 @@ unsafe fn run8y_avx512(
                     sp += 1;
                     pc += 1;
                 }
+                Op::Blended(id) => {
+                    let r: [f64; DF8] = match &g.dfs[id as usize] {
+                        DF::Blended(noise) => {
+                            std::array::from_fn(|k| noise.get(x, y0 + (k as i32) * ystep, z))
+                        }
+                        _ => std::array::from_fn(|k| {
+                            let mut memo = HashMap::default();
+                            g.eval_c(id as usize, x, y0 + (k as i32) * ystep, z, &mut memo, cc)
+                        }),
+                    };
+                    wr!(sp, v8_from_arr(r));
+                    sp += 1;
+                    pc += 1;
+                }
+                Op::StoreLocal(slot) => {
+                    locals[slot as usize] = rd!(sp - 1);
+                    pc += 1;
+                }
+                Op::LoadLocal(slot) => {
+                    wr!(sp, locals[slot as usize]);
+                    sp += 1;
+                    pc += 1;
+                }
                 Op::BranchOut { mi, ma, target } => {
                     // `t >= mi && t < ma` with ordered-quiet compares, exactly as in
                     // `run4y_avx2` and the scalar `run`: NaN answers false in both, so
@@ -11235,6 +11462,8 @@ struct DfCompiler<'a> {
     /// main stream pushes its slot (`Op::Push2`) — the same separation
     /// `FlatCornerMemo`'s `val_2d`/`cur_2d` generations perform at runtime.
     col: Option<ColEmit>,
+    /// Active lexically scoped 3D CSE bindings `(stripped_node_id, local_slot)`.
+    local_slots: Vec<(usize, u16)>,
 }
 
 /// `DfCols` emission: the hoisted 2D prefix and the node-to-slot map.
@@ -11296,7 +11525,7 @@ impl<'a> DfCompiler<'a> {
                 .map(|v| if v > 0.0 { v } else { v * 0.25 }),
             DF::Squeeze(a) => self.const_value(*a).map(|v| {
                 let v = v.clamp(-1.0, 1.0);
-                v / 2.0 - v * v * v / 24.0
+                v * 0.5 - v * v * v / 24.0
             }),
             DF::Clamp { i, lo, hi } => self.const_value(*i).map(|v| v.clamp(*lo, *hi)),
             DF::Lerp { a, f, s } => match (
@@ -11315,11 +11544,91 @@ impl<'a> DfCompiler<'a> {
         v
     }
 
+    fn strip_cache(&self, mut id: usize) -> usize {
+        while let DF::Cache(inner) | DF::BlendD(inner) = self.d.dfs[id] {
+            id = inner;
+        }
+        id
+    }
+
+    fn subtree_uses_node(&self, root: usize, target: usize) -> bool {
+        let mut seen = vec![false; self.d.dfs.len()];
+        let mut stack = vec![root];
+        while let Some(raw) = stack.pop() {
+            let id = self.strip_cache(raw);
+            if id == target {
+                return true;
+            }
+            if seen[id] {
+                continue;
+            }
+            seen[id] = true;
+            match &self.d.dfs[id] {
+                DF::Add(a, b)
+                | DF::Sub(a, b)
+                | DF::Mul(a, b)
+                | DF::Min(a, b)
+                | DF::Max(a, b)
+                | DF::Div(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                DF::Neg(a)
+                | DF::Abs(a)
+                | DF::Sq(a)
+                | DF::Cube(a)
+                | DF::HNeg(a)
+                | DF::QNeg(a)
+                | DF::Squeeze(a)
+                | DF::Clamp { i: a, .. }
+                | DF::Interp(a)
+                | DF::WeirdScaledSampler { input: a, .. } => stack.push(*a),
+                DF::Lerp { a, f, s } => {
+                    stack.push(*a);
+                    stack.push(*f);
+                    stack.push(*s);
+                }
+                DF::Noise { sx, sy, sz, .. } => {
+                    stack.push(*sx);
+                    stack.push(*sy);
+                    stack.push(*sz);
+                }
+                DF::RangeChoice { i, wr, wo, .. } => {
+                    stack.push(*i);
+                    stack.push(*wr);
+                    stack.push(*wo);
+                }
+                DF::IntervalSelect { i, fns, .. } => {
+                    stack.push(*i);
+                    stack.extend(fns.iter().copied());
+                }
+                DF::Cache(a) | DF::BlendD(a) => stack.push(*a),
+                DF::C(_)
+                | DF::Zero
+                | DF::Grad { .. }
+                | DF::ShiftA(_)
+                | DF::ShiftB(_)
+                | DF::Beardifier
+                | DF::Spline(_)
+                | DF::FindTopSurface { .. }
+                | DF::Blended(_)
+                | DF::EndIslands(_) => {}
+            }
+        }
+        false
+    }
+
     /// Emit one node. On entry the stack holds `depth` values; on exit it holds
     /// `depth + 1` with the node's value on top.
     fn emit(&mut self, id: usize) {
         if let Some(v) = self.const_value(id) {
             self.ops.push(Op::Push(v));
+            self.stack_push(1);
+            return;
+        }
+        let key = self.strip_cache(id);
+        if let Some(&(_, slot)) = self.local_slots.iter().rev().find(|&&(k, _)| k == key) {
+            self.ops.push(Op::LoadLocal(slot));
             self.stack_push(1);
             return;
         }
@@ -11414,6 +11723,18 @@ impl<'a> DfCompiler<'a> {
             }
             DF::RangeChoice { i, mi, ma, wr, wo } => {
                 self.emit(*i);
+                let key = self.strip_cache(*i);
+                let bind_local = self.local_slots.len() < DF_LOCAL_SLOTS
+                    && self.const_value(key).is_none()
+                    && !(self.col.is_some()
+                        && self.d.is_2d.get(key).copied().unwrap_or(false))
+                    && !self.local_slots.iter().any(|&(k, _)| k == key)
+                    && (self.subtree_uses_node(*wr, key) || self.subtree_uses_node(*wo, key));
+                if bind_local {
+                    let slot = self.local_slots.len() as u16;
+                    self.ops.push(Op::StoreLocal(slot));
+                    self.local_slots.push((key, slot));
+                }
                 self.stack_pop(1);
                 let at = self.ops.len();
                 self.ops.push(Op::BranchOut {
@@ -11433,11 +11754,18 @@ impl<'a> DfCompiler<'a> {
                 self.emit(*wo);
                 let end = self.ops.len() as u32;
                 self.ops[to_end] = Op::Jump(end);
+                if bind_local {
+                    self.local_slots.pop();
+                }
             }
             DF::IntervalSelect { i, th, fns } => self.emit_interval_select(*i, th, fns),
+            DF::Blended(_) => {
+                self.ops.push(Op::Blended(id as u32));
+                self.stack_push(1);
+            }
             // Cold or non-f64 subtrees (see the section comment): keep the
             // interpreter for them.
-            DF::Spline(_) | DF::FindTopSurface { .. } | DF::Blended(_) | DF::EndIslands(_) => {
+            DF::Spline(_) | DF::FindTopSurface { .. } | DF::EndIslands(_) => {
                 self.ops.push(Op::Call(id as u32));
                 self.stack_push(1);
             }
@@ -11510,31 +11838,32 @@ impl<'a> DfCompiler<'a> {
     /// same node reuses its slot, matching `FlatCornerMemo`'s one-per-column
     /// `val_2d` write.
     fn emit_hoisted(&mut self, id: usize) {
-        let existing = self.col.as_ref().unwrap().slot_of[id];
+        let Some(mut col) = self.col.take() else {
+            return;
+        };
+        let existing = col.slot_of[id];
         if existing != u32::MAX {
+            self.col = Some(col);
             self.ops.push(Op::Push2(existing));
             self.stack_push(1);
             return;
         }
-        let k = {
-            let col = self.col.as_mut().unwrap();
-            let k = col.n2;
-            col.n2 += 1;
-            col.slot_of[id] = k;
-            k
-        };
+        let k = col.n2;
+        col.n2 += 1;
+        col.slot_of[id] = k;
         // `self.ops` IS `ops2` while the subtree emits, so every jump target it
         // resolves lands in the list the prefix interpreter walks. `col` is
-        // dropped for the duration, so a nested is_2d node inside the subtree
+        // removed for the duration, so a nested is_2d node inside the subtree
         // emits inline rather than taking a second slot for the same column's
         // work.
-        let mut col = self.col.take().unwrap();
         std::mem::swap(&mut self.ops, &mut col.ops2);
+        let saved_locals = std::mem::take(&mut self.local_slots);
         let depth = self.depth;
         self.depth = 0;
         self.emit(id);
         self.ops.push(Op::Store2(k));
         self.depth = depth;
+        self.local_slots = saved_locals;
         std::mem::swap(&mut self.ops, &mut col.ops2);
         self.col = Some(col);
         self.ops.push(Op::Push2(k));
@@ -12608,7 +12937,10 @@ pub(crate) struct ChunkCols {
 /// `run_depth` the deep rules read. Split out so a neighbour column that is only used as a
 /// heightmap source pays none of this cost.
 pub(crate) struct SurfaceMats {
-    mats: Vec<Option<SurfMat>>,
+    /// Contiguous slab of all 256 columns' surface-rule outputs (`u16::MAX` = no override).
+    vals: Box<[u16]>,
+    /// Per-column `(lo, offset, len)` window into `vals` (`len == 0` = no window).
+    cols: [(i16, u32, u16); 256],
     rd: [i16; 256],
     /// Per column, the `[low, high]` range the two extensions wrote, `(i16::MAX,
     /// i16::MIN)` for a column they left alone. The fill asks the surface window for a
@@ -12616,7 +12948,7 @@ pub(crate) struct SurfaceMats {
     /// aquifer answers before the surface stage is consulted. This bound keeps that
     /// extra question off every column and cell they did not touch.
     ext_range: [(i16, i16); 256],
-    /// Chunk-wide `[min, max]` Y span across all `Some(SurfMat)` columns
+    /// Chunk-wide `[min, max]` Y span across all non-empty surface-material overrides
     /// (`(i16::MAX, i16::MIN)` when empty). Sections completely outside this
     /// range can skip every per-cell `mat_in` check.
     min_mat_y: i16,
@@ -12628,6 +12960,16 @@ pub(crate) struct SurfaceMats {
 }
 
 impl SurfaceMats {
+    #[inline]
+    fn col_slice(&self, lx: usize, lz: usize) -> Option<(i16, &[u16])> {
+        let (lo, off, len) = self.cols[lz * 16 + lx];
+        if len == 0 {
+            return None;
+        }
+        let start = off as usize;
+        Some((lo, &self.vals[start..start + len as usize]))
+    }
+
     #[inline]
     fn section_has_mats(&self, sy: i32, min_y: i32) -> bool {
         if sy + 15 < i32::from(self.min_mat_y) || sy > i32::from(self.max_mat_y) {
@@ -12695,8 +13037,8 @@ impl SurfMatsCell {
     }
 }
 
-impl FromIterator<Option<SurfMat>> for SurfMatsCell {
-    fn from_iter<T: IntoIterator<Item = Option<SurfMat>>>(_iter: T) -> Self {
+impl FromIterator<Option<()>> for SurfMatsCell {
+    fn from_iter<T: IntoIterator<Item = Option<()>>>(_iter: T) -> Self {
         // A synthetic column built by a test has no owning chunk; its (unused) material
         // answer is the empty eager default, computed with the test's own generator.
         Self::new(0, 0)
@@ -17574,21 +17916,26 @@ impl Gen {
         // vanilla surface material rules: per-column top-down scan over the
         // surface window [est_min .. max(surf, sea)] tracking vanilla's
         // stone_depth_above/below and fluid_height.
-        let mut mats: Vec<Option<SurfMat>> = (0..256).map(|_| None).collect();
+        let mut cols = [(0i16, 0u32, 0u16); 256];
         let mut rd = [0i16; 256];
         let mut ext_range = [(i16::MAX, i16::MIN); 256];
+        let mut min_mat_y = i16::MAX;
+        let mut max_mat_y = i16::MIN;
+        let mut sec_mat_mask = 0u64;
+        let mut vals_boxed: Box<[u16]> = Box::new([]);
         if let Some(root) = g.surface_rule {
             thread_local! {
                 static SURF_MAT_SCRATCH: std::cell::RefCell<
-                    Option<(SC, Vec<[f64; DF8]>, Vec<SurfaceCell>)>,
+                    Option<(SC, Vec<[f64; DF8]>, Vec<SurfaceCell>, Vec<u16>)>,
                 > = const { std::cell::RefCell::new(None) };
             }
-            let (mut c, mut dbuf, mut cells) = SURF_MAT_SCRATCH
+            let (mut c, mut dbuf, mut cells, mut slab) = SURF_MAT_SCRATCH
                 .with(|cell| cell.borrow_mut().take())
-                .unwrap_or_else(|| (SC::new(), Vec::new(), Vec::new()));
+                .unwrap_or_else(|| (SC::new(), Vec::new(), Vec::new(), Vec::new()));
             c.reset(g.conds.len());
             dbuf.clear();
             cells.clear();
+            slab.clear();
             let is_nether = g.preset == NoisePreset::Nether;
             let h = g.prelim_corners(cx, cz, is_nether);
             // Batch the densities in row order; the columns are still walked one
@@ -17609,6 +17956,7 @@ impl Gen {
             let reg = breg();
             let has_aq = g.aq.is_some();
             let aq_trace = aq_trace_enabled();
+            let no_count = !wg_count();
             let water_st = g.aq.as_ref().map(|a| a.water).unwrap_or(g.def_fl);
             let lava_st = g.lava_st;
             let lava_cut = LAVA_FLOOR_Y.min(g.sea);
@@ -17618,7 +17966,7 @@ impl Gen {
             let lava_is_air = lava_st == 0 || reg.is_some_and(|r| r.is_air(lava_st));
             let lava_is_fluid = g.is_fluid_state(lava_st);
             let mut sec_uniform = [AqSecUniform::Unknown; 64];
-            let can_strip = !wg_count()
+            let can_strip = no_count
                 && cc.cell_w == 4
                 && cc.cell_h == 8
                 && cc.beard.as_deref().is_none_or(|b| b.is_empty());
@@ -17655,6 +18003,9 @@ impl Gen {
                     let half_x = xb >> 3;
                     let mut min_lo = i32::MAX;
                     let mut max_top = i32::MIN;
+                    let mut min_lo_h = [i32::MAX; 2];
+                    let mut max_top_h = [i32::MIN; 2];
+                    let mut max_surf_h = [i32::MIN; 2];
                     for k in 0..DF8 {
                         let lx = xb + k;
                         let x = cx * 16 + lx as i32;
@@ -17688,6 +18039,17 @@ impl Gen {
                             if scan_top > max_top {
                                 max_top = scan_top;
                             }
+                            let h_idx = k >> 2;
+                            if lo < min_lo_h[h_idx] {
+                                min_lo_h[h_idx] = lo;
+                            }
+                            if scan_top > max_top_h[h_idx] {
+                                max_top_h[h_idx] = scan_top;
+                            }
+                            let surf_k = i32::from(cc.surf[lz * 16 + lx]);
+                            if surf_k > max_surf_h[h_idx] {
+                                max_surf_h[h_idx] = surf_k;
+                            }
                         }
                     }
                     dbuf.clear();
@@ -17699,6 +18061,20 @@ impl Gen {
                         let mut last_s1 = 0u8;
                         for off in 0..span {
                             let y = min_lo + off as i32;
+                            let inactive0 = no_count && (y < min_lo_h[0] || y > max_top_h[0]);
+                            let inactive1 = no_count && (y < min_lo_h[1] || y > max_top_h[1]);
+                            if inactive0 && inactive1 {
+                                dbuf.push([0.0; DF8]);
+                                continue;
+                            }
+                            let mut f0: Option<f64> = if inactive0 { Some(0.0) } else { None };
+                            let mut f1: Option<f64> = if inactive1 { Some(0.0) } else { None };
+                            let above_surf0 =
+                                no_count && f0.is_none() && !aq_trace && has_aq && y > max_surf_h[0];
+                            let above_surf1 =
+                                no_count && f1.is_none() && !aq_trace && has_aq && y > max_surf_h[1];
+                            let mut s0 = 0u8;
+                            let mut s1 = 0u8;
                             if let Some(scells) = sign_cells {
                                 if y >= g.min_y && y <= top {
                                     let yi = ((y - g.min_y) >> 3) as usize;
@@ -17759,83 +18135,77 @@ impl Gen {
                                             }
                                         }
                                     }
-                                    if last_s0 == 1 && last_s1 == 1 {
-                                        dbuf.push([1.0; DF8]);
-                                        continue;
-                                    }
-                                    let air_skip_ok = if last_s0 == 2 || last_s1 == 2 {
-                                        if y < lava_cut {
-                                            true
-                                        } else {
-                                            let sec_y = y & !15;
-                                            let si = ((sec_y - g.min_y) >> 4) as usize;
-                                            let half = ((y & 15) >> 3) as usize;
-                                            let hi = (si << 1) | half;
-                                            if y >= -53
-                                                && hi < sec_uniform.len()
-                                                && sec_y + 15 <= top
-                                            {
-                                                let u = match sec_uniform[hi] {
-                                                    AqSecUniform::Unknown => {
-                                                        let [u0, u1] = g.aq_section_uniform_halves(
-                                                            cx, sec_y, cz,
-                                                        );
-                                                        sec_uniform[si << 1] = u0;
-                                                        sec_uniform[(si << 1) | 1] = u1;
-                                                        if half == 0 { u0 } else { u1 }
-                                                    }
-                                                    other => other,
-                                                };
-                                                match u {
-                                                    AqSecUniform::Uniform(_) => true,
-                                                    AqSecUniform::MixedMaxY(max_lvl_y) => {
-                                                        y >= max_lvl_y.saturating_add(5)
-                                                    }
-                                                    _ => false,
-                                                }
-                                            } else {
-                                                false
+                                    s0 = last_s0;
+                                    s1 = last_s1;
+                                }
+                            }
+                            if f0.is_none() && s0 == 1 {
+                                f0 = Some(1.0);
+                            }
+                            if f1.is_none() && s1 == 1 {
+                                f1 = Some(1.0);
+                            }
+                            let need_air0 = f0.is_none() && (s0 == 2 || above_surf0);
+                            let need_air1 = f1.is_none() && (s1 == 2 || above_surf1);
+                            if need_air0 || need_air1 {
+                                let air_skip_ok = if y < lava_cut {
+                                    true
+                                } else {
+                                    let sec_y = y & !15;
+                                    let si = ((sec_y - g.min_y) >> 4) as usize;
+                                    let half = ((y & 15) >> 3) as usize;
+                                    let hi = (si << 1) | half;
+                                    if y >= -53
+                                        && y >= g.min_y
+                                        && hi < sec_uniform.len()
+                                        && sec_y + 15 <= top
+                                    {
+                                        let u = match sec_uniform[hi] {
+                                            AqSecUniform::Unknown => {
+                                                let [u0, u1] =
+                                                    g.aq_section_uniform_halves(cx, sec_y, cz);
+                                                sec_uniform[si << 1] = u0;
+                                                sec_uniform[(si << 1) | 1] = u1;
+                                                if half == 0 { u0 } else { u1 }
                                             }
+                                            other => other,
+                                        };
+                                        match u {
+                                            AqSecUniform::Uniform(_) => true,
+                                            AqSecUniform::MixedMaxY(max_lvl_y) => {
+                                                y >= max_lvl_y.saturating_add(5)
+                                            }
+                                            _ => false,
                                         }
                                     } else {
                                         false
-                                    };
-                                    let f0 = if last_s0 == 1 {
-                                        Some(1.0)
-                                    } else if last_s0 == 2 && air_skip_ok {
-                                        Some(0.0)
-                                    } else {
-                                        None
-                                    };
-                                    let f1 = if last_s1 == 1 {
-                                        Some(1.0)
-                                    } else if last_s1 == 2 && air_skip_ok {
-                                        Some(0.0)
-                                    } else {
-                                        None
-                                    };
-                                    match (f0, f1) {
-                                        (Some(v0), Some(v1)) => {
-                                            dbuf.push([v0, v0, v0, v0, v1, v1, v1, v1]);
-                                            continue;
-                                        }
-                                        (Some(v0), None) => {
-                                            let d4 = g.block_density_x4(cc, gx + DF4 as i32, y, z);
-                                            dbuf.push([
-                                                v0, v0, v0, v0, d4[0], d4[1], d4[2], d4[3],
-                                            ]);
-                                            continue;
-                                        }
-                                        (None, Some(v1)) => {
-                                            let d4 = g.block_density_x4(cc, gx, y, z);
-                                            dbuf.push([
-                                                d4[0], d4[1], d4[2], d4[3], v1, v1, v1, v1,
-                                            ]);
-                                            continue;
-                                        }
-                                        (None, None) => {}
+                                    }
+                                };
+                                if air_skip_ok {
+                                    if need_air0 {
+                                        f0 = Some(0.0);
+                                    }
+                                    if need_air1 {
+                                        f1 = Some(0.0);
                                     }
                                 }
+                            }
+                            match (f0, f1) {
+                                (Some(v0), Some(v1)) => {
+                                    dbuf.push([v0, v0, v0, v0, v1, v1, v1, v1]);
+                                    continue;
+                                }
+                                (Some(v0), None) => {
+                                    let d4 = g.block_density_x4(cc, gx + DF4 as i32, y, z);
+                                    dbuf.push([v0, v0, v0, v0, d4[0], d4[1], d4[2], d4[3]]);
+                                    continue;
+                                }
+                                (None, Some(v1)) => {
+                                    let d4 = g.block_density_x4(cc, gx, y, z);
+                                    dbuf.push([d4[0], d4[1], d4[2], d4[3], v1, v1, v1, v1]);
+                                    continue;
+                                }
+                                (None, None) => {}
                             }
                             dbuf.push(g.block_density_x8(cc, gx, y, z));
                         }
@@ -17938,16 +18308,18 @@ impl Gen {
                                 ext_range_lane = Some((low, top));
                             }
                         }
-                        let mut column = g.scan_surface_column_lazy(
-                            cc, root, &mut c, est_min, lo, &cells, &cc.wtop,
+                        let col_desc = g.scan_surface_column_lazy_into(
+                            cc, root, &mut c, est_min, lo, &cells, &cc.wtop, &mut slab,
                         );
                         // `frozenOceanExtension` runs after it, on the painted column.
-                        if let (Some(ic), Some(m)) = (icebergs[k].as_mut(), column.as_mut()) {
+                        if let (Some(ic), Some((_, off, len))) = (icebergs[k].as_mut(), col_desc) {
+                            let start = off as usize;
+                            let end = start + len as usize;
                             let mut col = WindowColumn {
                                 lo,
                                 vals_lo: est_min,
                                 cells: &cells,
-                                vals: &mut m.vals,
+                                vals: &mut slab[start..end],
                                 def_st: g.def_st,
                                 def_fl: g.def_fl,
                             };
@@ -17959,44 +18331,42 @@ impl Gen {
                         if let Some((low, high)) = ext_range_lane {
                             ext_range[lz * 16 + lx] = (low as i16, high as i16);
                         }
-                        mats[lz * 16 + lx] = column;
+                        if let Some((col_lo, off, len)) = col_desc {
+                            cols[lz * 16 + lx] = (col_lo, off, len);
+                            let start = off as usize;
+                            let base_y = i32::from(col_lo);
+                            for (i, &v) in slab[start..start + len as usize].iter().enumerate() {
+                                if v != u16::MAX {
+                                    let y = base_y + i as i32;
+                                    let yi16 = y as i16;
+                                    if yi16 < min_mat_y {
+                                        min_mat_y = yi16;
+                                    }
+                                    if yi16 > max_mat_y {
+                                        max_mat_y = yi16;
+                                    }
+                                    let rel = y - g.min_y;
+                                    if rel >= 0 {
+                                        let si = (rel >> 4) as u32;
+                                        if si < 64 {
+                                            sec_mat_mask |= 1u64 << si;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     xb += DF8;
                 }
             }
+            vals_boxed = slab.as_slice().into();
             SURF_MAT_SCRATCH.with(|cell| {
-                *cell.borrow_mut() = Some((c, dbuf, cells));
+                *cell.borrow_mut() = Some((c, dbuf, cells, slab));
             });
         }
-        let mut min_mat_y = i16::MAX;
-        let mut max_mat_y = i16::MIN;
-        let mut sec_mat_mask = 0u64;
-        for m in mats.iter().flatten() {
-            if !m.vals.is_empty() {
-                let lo = i32::from(m.lo);
-                for (off, &v) in m.vals.iter().enumerate() {
-                    if v != u16::MAX {
-                        let y = lo + off as i32;
-                        let yi16 = y as i16;
-                        if yi16 < min_mat_y {
-                            min_mat_y = yi16;
-                        }
-                        if yi16 > max_mat_y {
-                            max_mat_y = yi16;
-                        }
-                        let rel = y - g.min_y;
-                        if rel >= 0 {
-                            let si = (rel >> 4) as u32;
-                            if si < 64 {
-                                sec_mat_mask |= 1u64 << si;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         SurfaceMats {
-            mats,
+            vals: vals_boxed,
+            cols,
             rd,
             ext_range,
             min_mat_y,
@@ -18021,7 +18391,7 @@ impl Gen {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_surface_column_lazy(
+    fn scan_surface_column_lazy_into(
         &mut self,
         cc: &ChunkCols,
         root: usize,
@@ -18030,12 +18400,15 @@ impl Gen {
         lo: i32,
         cells_above: &[SurfaceCell],
         heightmap: &[i16; 256],
-    ) -> Option<SurfMat> {
+        slab: &mut Vec<u16>,
+    ) -> Option<(i16, u32, u16)> {
         let scan_top = lo + cells_above.len() as i32 - 1;
         if scan_top < est_min {
             return None;
         }
-        let mut vals = vec![u16::MAX; (scan_top - est_min + 1) as usize];
+        let len = (scan_top - est_min + 1) as usize;
+        let off = slab.len();
+        slab.resize(off + len, u16::MAX);
         let mut lz = LazySdb {
             cc,
             lo,
@@ -18078,12 +18451,12 @@ impl Gen {
                     c.sda = sda;
                     c.fluid = fluid;
                     if let Some(st) = self.eval_rule_sdb(root, c, heightmap, Some(&mut lz)) {
-                        vals[(y - est_min) as usize] = st.min(u16::MAX as u32 - 1) as u16;
+                        slab[off + (y - est_min) as usize] = st.min(u16::MAX as u32 - 1) as u16;
                     }
                 }
             }
         }
-        Some(SurfMat::new(est_min, vals.into_boxed_slice()))
+        Some((est_min as i16, off as u32, len as u16))
     }
 
     /// The top-down surface scan, separated from terrain sampling so a synthetic
@@ -18097,7 +18470,7 @@ impl Gen {
         est_min: i32,
         cells: &[SurfaceCell],
         heightmap: &[i16; 256],
-    ) -> Option<SurfMat> {
+    ) -> Option<(i16, Box<[u16]>)> {
         let min_y = self.min_y;
         let scan_top = min_y + cells.len() as i32 - 1;
         if scan_top < est_min {
@@ -18139,7 +18512,7 @@ impl Gen {
                 }
             }
         }
-        Some(SurfMat::new(est_min, vals.into_boxed_slice()))
+        Some((est_min as i16, vals.into_boxed_slice()))
     }
 
     /// Full block decision (feature layer, material window, aquifer, deep rules)
@@ -20567,29 +20940,62 @@ impl ChunkCols {
 /// `None` = outside the scanned window -> caller runs deep_state.
 #[inline]
 fn mat_in(mats: &SurfaceMats, lx: usize, lz: usize, y: i32) -> Option<u32> {
-    let m = mats.mats[lz * 16 + lx].as_ref()?;
-    let i = y - m.lo as i32;
-    if i < 0 || i as usize >= m.vals.len() {
+    let (lo, vals) = mats.col_slice(lx, lz)?;
+    let i = y - lo as i32;
+    if i < 0 || i as usize >= vals.len() {
         return None;
     }
-    let v = m.vals[i as usize];
+    let v = vals[i as usize];
     Some(if v == u16::MAX { u32::MAX } else { v as u32 })
 }
 
 #[inline]
 fn trilinear(cells: &[f64], columns: &ChunkCols, x: i32, y: i32, z: i32) -> f64 {
     let (ny, min_y) = (columns.ny, columns.min_y);
-    let nx = (16 / columns.cell_w + 1) as usize;
-    let (width, height) = (f64::from(columns.cell_w), f64::from(columns.cell_h));
-    let lx = (x & 15) as f64;
-    let lz = (z & 15) as f64;
-    let ly = (y - min_y) as f64;
-    let xi = (lx / width).floor().min((nx - 2) as f64) as usize;
-    let zi = (lz / width).floor().min((nx - 2) as f64) as usize;
-    let yi = (ly / height).floor().min((ny - 2) as f64) as usize;
-    let fx = lx / width - xi as f64;
-    let fz = lz / width - zi as f64;
-    let fy = ly / height - yi as f64;
+    let (cell_w, cell_h) = (columns.cell_w, columns.cell_h);
+    let (nx, xi, zi, fx, fz) = if cell_w == 4 {
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        (
+            5usize,
+            lx >> 2,
+            lz >> 2,
+            (lx & 3) as f64 * 0.25,
+            (lz & 3) as f64 * 0.25,
+        )
+    } else if cell_w == 8 {
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        (
+            3usize,
+            lx >> 3,
+            lz >> 3,
+            (lx & 7) as f64 * 0.125,
+            (lz & 7) as f64 * 0.125,
+        )
+    } else {
+        let nx = (16 / cell_w + 1) as usize;
+        let width = f64::from(cell_w);
+        let lx = (x & 15) as f64;
+        let lz = (z & 15) as f64;
+        let xi = (lx / width).floor().min((nx - 2) as f64) as usize;
+        let zi = (lz / width).floor().min((nx - 2) as f64) as usize;
+        (nx, xi, zi, lx / width - xi as f64, lz / width - zi as f64)
+    };
+    let (yi, fy) = if cell_h == 8 && y >= min_y {
+        let ly = (y - min_y) as usize;
+        let yi = (ly >> 3).min(ny - 2);
+        (yi, (ly - (yi << 3)) as f64 * 0.125)
+    } else if cell_h == 4 && y >= min_y {
+        let ly = (y - min_y) as usize;
+        let yi = (ly >> 2).min(ny - 2);
+        (yi, (ly - (yi << 2)) as f64 * 0.25)
+    } else {
+        let height = f64::from(cell_h);
+        let ly = (y - min_y) as f64;
+        let yi = (ly / height).floor().min((ny - 2) as f64) as usize;
+        (yi, ly / height - yi as f64)
+    };
     let g = |xi: usize, yi: usize, zi: usize| cells[(zi * nx + xi) * ny + yi];
     let c000 = g(xi, yi, zi);
     let c100 = g(xi + 1, yi, zi);
@@ -25667,16 +26073,17 @@ mod wg_tests {
                 assert_eq!(vector.surf, scalar.surf, "{preset:?} surf at ({cx},{cz})");
                 assert_eq!(vector.wtop, scalar.wtop, "{preset:?} wtop at ({cx},{cz})");
                 assert_eq!(&vector_sm.rd, &scalar_sm.rd, "{preset:?} rd at ({cx},{cz})");
-                for (i, (a, b)) in vector_sm.mats.iter().zip(scalar_sm.mats.iter()).enumerate() {
-                    match (a, b) {
+                for i in 0..256usize {
+                    let (lx, lz) = (i & 15, i >> 4);
+                    match (vector_sm.col_slice(lx, lz), scalar_sm.col_slice(lx, lz)) {
                         (None, None) => {}
-                        (Some(a), Some(b)) => {
-                            assert_eq!(a.lo, b.lo, "{preset:?} mat window at column {i}");
+                        (Some((a_lo, a_vals)), Some((b_lo, b_vals))) => {
+                            assert_eq!(a_lo, b_lo, "{preset:?} mat window at column {i}");
                             assert_eq!(
-                                a.vals, b.vals,
+                                a_vals, b_vals,
                                 "{preset:?} surface material at column {i} of ({cx},{cz})"
                             );
-                            compared += a.vals.len();
+                            compared += a_vals.len();
                         }
                         _ => panic!("{preset:?} column {i}: one arm produced a window and the other did not"),
                     }
@@ -25911,15 +26318,14 @@ mod wg_tests {
                 .iter()
                 .map(|v| v.num() as i32)
                 .collect();
-            let mat = g
+            let (mat_lo, mat_vals) = g
                 .scan_surface_column(rid, &mut c, g.min_y, &cells, &[0i16; 256])
                 .expect("surface column");
-            let got: Vec<i32> = mat
-                .vals
+            let got: Vec<i32> = mat_vals
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| **v != u16::MAX)
-                .map(|(i, _)| mat.lo as i32 + i as i32)
+                .map(|(i, _)| mat_lo as i32 + i as i32)
                 .collect();
             assert_eq!(got, want, "scan offset {offset} column {x},{z} top {top}");
             let _ = cid;
@@ -26076,10 +26482,10 @@ mod wg_tests {
         let mut windows = 0usize;
         for lz in 0..16usize {
             for lx in 0..16usize {
-                if let Some(m) = scan.mats[lz * 16 + lx].as_ref() {
+                if let Some((m_lo, _)) = scan.col_slice(lx, lz) {
                     let est_min = g.prelim_min(cx * 16 + lx as i32, cz * 16 + lz as i32);
                     assert_eq!(
-                        i32::from(m.lo),
+                        i32::from(m_lo),
                         est_min,
                         "column ({lx},{lz}) of chunk ({cx},{cz}): the material window must \
                          start at the column's getMinSurfaceLevel"
@@ -26886,9 +27292,9 @@ mod wg_tests {
         let mut nmat = 0;
         for lz in 0..16 {
             for lx in 0..16 {
-                if let Some(m) = &cc.surface_mats(g).mats[lz * 16 + lx] {
+                if let Some((_, m_vals)) = cc.surface_mats(g).col_slice(lx, lz) {
                     nmat += 1;
-                    for &v in m.vals.iter() {
+                    for &v in m_vals.iter() {
                         *kinds.entry(v as u32).or_default() += 1;
                     }
                 }
@@ -26912,8 +27318,8 @@ mod wg_tests {
         let mut kinds: HashMap<u32, u32> = HashMap::default();
         for lz in 0..16 {
             for lx in 0..16 {
-                if let Some(m) = &cc.surface_mats(g).mats[lz * 16 + lx] {
-                    for &v in m.vals.iter() {
+                if let Some((_, m_vals)) = cc.surface_mats(g).col_slice(lx, lz) {
+                    for &v in m_vals.iter() {
                         *kinds.entry(v as u32).or_default() += 1;
                     }
                 }
@@ -32022,13 +32428,13 @@ mod wg_tests {
         // The eager body and the lazy cell must agree field for field.
         let eager = g.build_surface_mats(cx, cz, &cc);
         let lazy = cc.surface_mats(&mut g);
-        assert_eq!(lazy.mats.len(), eager.mats.len());
-        for (i, (a, b)) in lazy.mats.iter().zip(eager.mats.iter()).enumerate() {
-            match (a, b) {
+        for i in 0..256usize {
+            let (lx, lz) = (i & 15, i >> 4);
+            match (lazy.col_slice(lx, lz), eager.col_slice(lx, lz)) {
                 (None, None) => {}
-                (Some(a), Some(b)) => {
-                    assert_eq!(a.lo, b.lo, "material window at column {i}");
-                    assert_eq!(a.vals, b.vals, "material result at column {i}");
+                (Some((a_lo, a_vals)), Some((b_lo, b_vals))) => {
+                    assert_eq!(a_lo, b_lo, "material window at column {i}");
+                    assert_eq!(a_vals, b_vals, "material result at column {i}");
                 }
                 _ => panic!("column {i}: one arm produced a window and the other did not"),
             }
@@ -32442,10 +32848,10 @@ mod wg_terrain_fix_tests {
         c.run_depth = 0;
         c.sec_ok = true;
         c.est_min = min_y;
-        let mat = g
+        let (_mat_lo, mat_vals) = g
             .scan_surface_column(root, &mut c, min_y, &cells, &[0i16; 256])
             .expect("surface column");
-        assert!(mat.vals.iter().all(|v| *v != u16::MAX));
+        assert!(mat_vals.iter().all(|v| *v != u16::MAX));
         // The scan runs top-down, so the context still holds the bottom cell's answer.
         assert_eq!(
             c.sdb,
@@ -33717,12 +34123,12 @@ mod worldgen_test_support {
         for &s in &sm.rd {
             mix(&mut h, s as u64);
         }
-        for m in &sm.mats {
-            match m {
+        for i in 0..256usize {
+            match sm.col_slice(i & 15, i >> 4) {
                 None => mix(&mut h, u64::MAX),
-                Some(m) => {
-                    mix(&mut h, m.lo as u64);
-                    for v in &m.vals {
+                Some((m_lo, m_vals)) => {
+                    mix(&mut h, m_lo as u64);
+                    for v in m_vals {
                         mix(&mut h, *v as u64);
                     }
                 }

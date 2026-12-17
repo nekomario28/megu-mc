@@ -17180,8 +17180,8 @@ fn ticked_chunks() -> Vec<(i32, i32)> {
 /// Sections a random tick may land in for this chunk: the ones it has edits in, plus the
 /// band around its surface, which is where placed blocks sit. Uses published `SECTION_STORE`
 /// columns directly when available so the 20 TPS tick thread never stalls on `worldgen::chunk_cols`.
-fn ticked_sections(dim: DimId, cx: i32, cz: i32) -> Vec<i32> {
-    let mut out: Vec<i32> = Vec::new();
+fn ticked_sections_into(dim: DimId, cx: i32, cz: i32, out: &mut Vec<i32>) {
+    out.clear();
     if let Some(c) = world().read(&(dim, cx, cz)).get(&(dim, cx, cz)) {
         for idx in c.keys() {
             out.push(((*idx >> 8) as i32 + dim.min_y()) >> 4);
@@ -17209,7 +17209,6 @@ fn ticked_sections(dim: DimId, cx: i32, cz: i32) -> Vec<i32> {
     }
     out.sort_unstable();
     out.dedup();
-    out
 }
 
 fn random_tick_y(dim: DimId, section_y: i32, offset: u32) -> Option<i32> {
@@ -17391,12 +17390,15 @@ fn random_tick_pass() {
     // Only random-tick chunks that are already materialized in `SECTION_STORE` or carry
     // player/world edits in `WORLD` (when worldgen is enabled), matching Vanilla's invariant
     // that random ticks never synchronously generate unloaded frontier chunks on the tick thread.
+    let stone_state = reg.default_state(1);
+    let mut sections: Vec<i32> = Vec::with_capacity(8);
     let quiescent_chunks = quiescent_random_tick_chunks_cached();
     for &(dim, cx, cz) in quiescent_chunks.iter() {
         if !chunk_is_materialized_for_tick(dim, cx, cz) {
             continue;
         }
-        for sy in ticked_sections(dim, cx, cz) {
+        ticked_sections_into(dim, cx, cz, &mut sections);
+        for &sy in &sections {
             for _ in 0..speed {
                 let x = cx * 16 + world_rng::next_below(16) as i32;
                 let Some(y) = random_tick_y(dim, sy, world_rng::next_below(16)) else {
@@ -17404,6 +17406,11 @@ fn random_tick_pass() {
                 };
                 let z = cz * 16 + world_rng::next_below(16) as i32;
                 let state = block_at_cached_dim(dim, x, y, z);
+                // Air is most of the volume and stone is most of the rest; neither
+                // has a random tick in player mechanisms or the core block table.
+                if reg.is_air(state) || state == stone_state {
+                    continue;
+                }
                 let block_name = reg.name_of(state);
                 if player_mechanism_random_tick(dim, x, y, z, block_name) {
                     // This dispatcher owns leaves as well as copper, coral,

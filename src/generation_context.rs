@@ -1179,6 +1179,14 @@ impl<'a> FC<'a> {
         if let Some(st) = self.feature_override(x, y, z) {
             return st;
         }
+        if let Some(Some(st)) = self.prefetched_cell_flat(x, y, z) {
+            return st;
+        }
+        if let Some(&s) = self.rc.get(&(x, y, z)) {
+            // M3 P1a M3: answered from this pass' own terrain read-through cache.
+            crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
+            return s;
+        }
         #[cfg(test)]
         if self.test_default_air {
             return 0;
@@ -1188,14 +1196,6 @@ impl<'a> FC<'a> {
             !self.test_no_terrain,
             "unprovided scripted world input at {x},{y},{z}"
         );
-        if let Some(Some(st)) = self.prefetched_cell_flat(x, y, z) {
-            return st;
-        }
-        if let Some(&s) = self.rc.get(&(x, y, z)) {
-            // M3 P1a M3: answered from this pass' own terrain read-through cache.
-            crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
-            return s;
-        }
         let t0 = if self.prof {
             Some(std::time::Instant::now())
         } else {

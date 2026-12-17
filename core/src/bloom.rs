@@ -198,6 +198,25 @@ impl VoxelBitset4096 {
         }
     }
 
+    /// All-ones set (every voxel `0..4096` marked present).
+    pub const fn all_set() -> Self {
+        Self {
+            summary: u64::MAX,
+            words: [u64::MAX; 64],
+        }
+    }
+
+    /// Construct from 64 packed voxel words, deriving the summary word once.
+    pub fn from_words(words: [u64; 64]) -> Self {
+        let mut summary = 0u64;
+        for (w, &word) in words.iter().enumerate() {
+            if word != 0 {
+                summary |= 1u64 << w;
+            }
+        }
+        Self { summary, words }
+    }
+
     /// Set voxel `idx` (`0..4096`, conventionally `y<<8 | z<<4 | x`).
     /// Out-of-range indices are ignored.
     #[inline]

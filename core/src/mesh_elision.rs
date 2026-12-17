@@ -217,6 +217,47 @@ impl SectionOcclusionMask {
         }
     }
 
+    /// O(1) section mask where every cell holds the same certified render traits.
+    #[must_use]
+    pub fn filled(traits: BlockRenderTraits) -> Self {
+        Self {
+            strict_occluders: if traits.is_strict_occluder() {
+                VoxelBitset4096::all_set()
+            } else {
+                VoxelBitset4096::new()
+            },
+            neighbor_sensitive: if traits.contains(BlockRenderTraits::NEIGHBOR_DEPENDENT_VISUAL) {
+                VoxelBitset4096::all_set()
+            } else {
+                VoxelBitset4096::new()
+            },
+            protruding_or_dynamic: if traits.is_protruding_or_dynamic() {
+                VoxelBitset4096::all_set()
+            } else {
+                VoxelBitset4096::new()
+            },
+            check_26_neighbors: false,
+            protrusion_radius_cells: 1,
+        }
+    }
+
+    /// Bulk-construct a section mask from pre-packed 64-voxel bitset words
+    /// indexed by `(y << 8) | (z << 4) | x`.
+    #[must_use]
+    pub fn from_trait_words(
+        strict_occluders: [u64; 64],
+        neighbor_sensitive: [u64; 64],
+        protruding_or_dynamic: [u64; 64],
+    ) -> Self {
+        Self {
+            strict_occluders: VoxelBitset4096::from_words(strict_occluders),
+            neighbor_sensitive: VoxelBitset4096::from_words(neighbor_sensitive),
+            protruding_or_dynamic: VoxelBitset4096::from_words(protruding_or_dynamic),
+            check_26_neighbors: false,
+            protrusion_radius_cells: 1,
+        }
+    }
+
     /// Compatibility setter for simple opaque occupancy. `opaque = true` certifies
     /// a vanilla-style full opaque cube; use [`Self::set_render_traits`] whenever
     /// modded render traits are known.
