@@ -292,6 +292,21 @@ fn build_section_mesh(
     let Some(center) = input.cells[0].as_deref() else {
         return out;
     };
+    // O(1) fast path for uniform non-renderable (air/void) sections: zero 64 KB
+    // expansion, zero neighbor halo reads, zero meshing, and zero 4096-cell BFS.
+    if let SectionBlocks::Uniform(block) = center.blocks {
+        if !block.renderable() {
+            if let Some((_, baked_out)) = baked_cache {
+                baked_out.clear();
+            }
+            out.render_meta = SectionRenderMetadata::new(SectionVisBits::ALL);
+            return out;
+        }
+    }
+    let uniform_opaque_sight = matches!(
+        center.blocks,
+        SectionBlocks::Uniform(block) if blocks_sight(block)
+    );
     // Compact and uniform centers materialize one array for this pass so
     // `SectionView` keeps its flat-block layout, bit-identical to `build`.
     let expanded;
@@ -335,13 +350,17 @@ fn build_section_mesh(
     // Strict-occluder occupancy feeds the portal connectivity the render_cs
     // BFS consumes. `out.occluder_quads` stays empty on the hot meshing path
     // because no production render pass consumes CPU `GreedyQuad` occluders.
-    let mut opaque = VoxelBitset4096::new();
-    for (index, &block) in blocks.iter().enumerate() {
-        if blocks_sight(block) {
-            opaque.set(index as u16);
+    let vis_bits = if uniform_opaque_sight {
+        SectionVisBits::EMPTY
+    } else {
+        let mut opaque = VoxelBitset4096::new();
+        for (index, &block) in blocks.iter().enumerate() {
+            if blocks_sight(block) {
+                opaque.set(index as u16);
+            }
         }
-    }
-    let vis_bits = compute_section_visibility(&opaque);
+        compute_section_visibility(&opaque)
+    };
 
     let mut buckets: SixAxisBuckets<Quad> = SixAxisBuckets::new();
     for quad in &quads {

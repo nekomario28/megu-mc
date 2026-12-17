@@ -3090,8 +3090,16 @@ pub fn mesh_section_with_baked_models(
 ) -> (Vec<Quad>, Vec<BakedTerrainFace>) {
     let mut replaced = [0; FACE_CELLS];
     let mut baked = Vec::new();
+    let mut last_greedy_cube: Option<u32> = None;
     for (index, block) in view.blocks.iter().copied().enumerate() {
         if block.flags & CUBE_FLAGS == 0 {
+            continue;
+        }
+        let is_plain_opaque_cube = block.flags & (OPAQUE | CUTOUT | TRANSLUCENT | TINTED)
+            == OPAQUE
+            && block.occlusion & ALL_FACES == ALL_FACES
+            && block.shape() == BlockShape::Cube;
+        if is_plain_opaque_cube && last_greedy_cube == Some(block.state_id) {
             continue;
         }
         let [x, y, z] = [index % EDGE, index / FACE_CELLS, (index / EDGE) % EDGE];
@@ -3101,6 +3109,9 @@ pub fn mesh_section_with_baked_models(
             .baked_faces_for_terrain(block, world_pos)
             .map(Iterator::peekable)
         else {
+            if is_plain_opaque_cube {
+                last_greedy_cube = Some(block.state_id);
+            }
             continue;
         };
         // The jar model owns this cell, even when it draws nothing. Vanilla's

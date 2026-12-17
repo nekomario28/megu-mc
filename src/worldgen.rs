@@ -21085,23 +21085,19 @@ impl Gen {
         }
         let px = &c12.px;
         let eyz2 = &c12.eyz2;
-        let (mut k0, mut k1, mut k2) = (u32::MAX, u32::MAX, u32::MAX);
+        let mut ks = [0u32; 12];
         for i in 0..12 {
             let ex = px[i] - x;
             let h = ex * ex + eyz2[i];
-            let k = ((h as u32) << 4) | (15 - i as u32);
-            if k < k2 {
-                if k < k0 {
-                    k2 = k1;
-                    k1 = k0;
-                    k0 = k;
-                } else if k < k1 {
-                    k2 = k1;
-                    k1 = k;
-                } else {
-                    k2 = k;
-                }
-            }
+            ks[i] = ((h as u32) << 4) | (15 - i as u32);
+        }
+        let (mut k0, mut k1, mut k2) = (u32::MAX, u32::MAX, u32::MAX);
+        for &k in &ks {
+            let gt0 = k.max(k0);
+            k0 = k.min(k0);
+            let gt1 = gt0.max(k1);
+            k1 = gt0.min(k1);
+            k2 = k2.min(gt1);
         }
         let (i0, d0) = ((15 - (k0 & 15)) as usize, (k0 >> 4) as i64);
         let (i1, d1) = ((15 - (k1 & 15)) as usize, (k1 >> 4) as i64);
@@ -21220,18 +21216,16 @@ impl Gen {
         }
         let px = &c12.px;
         let eyz2 = &c12.eyz2;
-        let (mut d0, mut d1) = (i32::MAX, i32::MAX);
+        let mut hs = [0i32; 12];
         for i in 0..12 {
             let ex = px[i] - x;
-            let h = ex * ex + eyz2[i];
-            if h < d1 {
-                if h < d0 {
-                    d1 = d0;
-                    d0 = h;
-                } else {
-                    d1 = h;
-                }
-            }
+            hs[i] = ex * ex + eyz2[i];
+        }
+        let (mut d0, mut d1) = (i32::MAX, i32::MAX);
+        for &h in &hs {
+            let gt0 = h.max(d0);
+            d0 = h.min(d0);
+            d1 = d1.min(gt0);
         }
         d1 - d0 <= 44
     }
@@ -22214,6 +22208,16 @@ impl Gen {
             }
             return None;
         }
+        // Since `d0 <= d1 <= d2`, `d2 - d1 >= 25` implies both `sim13 <= 0.0` and
+        // `sim23 <= 0.0`, so neither pair blend can run and `near[2]`'s level is unused.
+        if !trace && !m3_read && d2 - d1 >= 25 {
+            g.aq_sched = true;
+            return Some(match blk {
+                1 => water,
+                2 => lava,
+                _ => 0,
+            });
+        }
         let l4 = g.aq_near_level(&near, 2, slot, m3_read);
         if l2 == l3 && l3 == l4 {
             // c13 and c23 are provably 0.0 as well: every blend is a no-op and the
@@ -22230,7 +22234,7 @@ impl Gen {
             });
         }
         let sim13 = 1.0 - (d2 - d0).abs() as f64 / 25.0;
-        if sim13 > 0.0 {
+        if sim13 > 0.0 && l2 != l4 {
             c13 = g.aq_calc_density(x, y, z, l2, l4, &mut barrier);
             let b13 = sim12 * sim13 * c13;
             if density + b13 > 0.0 {
@@ -22242,7 +22246,7 @@ impl Gen {
             }
         }
         let sim23 = 1.0 - (d2 - d1).abs() as f64 / 25.0;
-        if sim23 > 0.0 {
+        if sim23 > 0.0 && l3 != l4 {
             c23 = g.aq_calc_density(x, y, z, l3, l4, &mut barrier);
             let b23 = sim12 * sim23 * c23;
             if density + b23 > 0.0 {

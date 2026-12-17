@@ -14229,7 +14229,10 @@ impl CarveRun<'_> {
             return false;
         }
         self.lava = c.lava.resolve(self.min_y, self.height);
-        let clamp_top = !self.probe && !c.debug.on() && !self.trace && self.ext_top != i32::MAX;
+        let debug_on = c.debug.on();
+        let repl_bits = self.br.map(|br| replaceable_bits(c, br));
+        let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
+        let vr_pos = vr > 0.0;
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14245,28 +14248,55 @@ impl CarveRun<'_> {
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
-                let mut yy = if clamp_top {
-                    y1.min(cc.wtop(lx as usize, lz as usize).max(self.ext_top))
+                // `canyon_widths` produces `f * f >= 1.0` for every height (and fallback is `1.0`),
+                // so `nx2_nz2 * w + ny^2 / 6.0 >= nx2_nz2 + ny^2 / 6.0`. When `vr > 0.0` and
+                // `6.0 * (1.0 - nx2_nz2) < 1.0`, tighten `[col_y0, col_y1]` to the outer ring.
+                let (col_y0, mut yy) = if vr_pos && 6.0 * (1.0 - nx2_nz2) < 1.0 {
+                    let max_ny = (6.0 * (1.0 - nx2_nz2)).sqrt();
+                    (
+                        y0.max((y + 0.5 - max_ny * vr).floor() as i32 - 1),
+                        y1.min((y + 0.5 + max_ny * vr).floor() as i32 + 1),
+                    )
                 } else {
-                    y1
+                    (y0, y1)
                 };
-                if yy <= y0 {
+                if clamp_top {
+                    yy = yy.min(cc.wtop(lx as usize, lz as usize).max(self.ext_top));
+                }
+                if yy <= col_y0 {
                     continue;
                 }
                 let mut reached_surface = false;
-                while yy > y0 {
+                while yy > col_y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
                     // `+ 0.5` the x and z coordinates use (carveEllipsoid's
                     // `i2d; ldc 0.5; dsub`). Using +0.5 lifts every ellipsoid by
                     // one cell at its top edge.
                     let ny = (yy as f64 - 0.5 - y) / vr;
+                    let ny2_div6 = ny * ny / 6.0;
+                    if nx2_nz2 + ny2_div6 >= 1.0 {
+                        if vr_pos && ny < 0.0 {
+                            break;
+                        }
+                        yy -= 1;
+                        continue;
+                    }
                     let w = widths
                         .get((yy - self.min_y - 1) as usize)
                         .copied()
                         .unwrap_or(1.0) as f64;
-                    if nx2_nz2 * w + ny * ny / 6.0 < 1.0 && !self.mask_get(lx, yy, lz) {
+                    if nx2_nz2 * w + ny2_div6 < 1.0 && !self.mask_get(lx, yy, lz) {
                         self.mask_set(lx, yy, lz);
-                        carved |= self.carve_block(g, cc, c, bx, yy, bz, &mut reached_surface);
+                        carved |= self.carve_block(
+                            g,
+                            cc,
+                            c,
+                            repl_bits,
+                            bx,
+                            yy,
+                            bz,
+                            &mut reached_surface,
+                        );
                     }
                     yy -= 1;
                 }
@@ -14413,6 +14443,7 @@ impl CarveRun<'_> {
         }
         self.lava = c.lava.resolve(self.min_y, self.height);
         let debug_on = c.debug.on();
+        let repl_bits = self.br.map(|br| replaceable_bits(c, br));
         let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
         let mut carved = false;
         for lx in x0..=x1 {
@@ -14469,7 +14500,16 @@ impl CarveRun<'_> {
                         && (!self.mask_get(lx, yy, lz) || debug_on)
                     {
                         self.mask_set(lx, yy, lz);
-                        carved |= self.carve_block(g, cc, c, bx, yy, bz, &mut reached_surface);
+                        carved |= self.carve_block(
+                            g,
+                            cc,
+                            c,
+                            repl_bits,
+                            bx,
+                            yy,
+                            bz,
+                            &mut reached_surface,
+                        );
                     }
                     yy -= 1;
                 }
@@ -14487,6 +14527,7 @@ impl CarveRun<'_> {
         g: &mut Gen,
         cc: &ChunkCols,
         c: &CarverDef,
+        repl_bits: Option<&[u64]>,
         x: i32,
         y: i32,
         z: i32,
@@ -14510,7 +14551,16 @@ impl CarveRun<'_> {
             *reached_surface = true;
         }
         // `if (!canReplaceBlock(config, state) && !isDebug(config)) return false;`
-        if debug.is_none() && !is_replaceable(c, br, cur) {
+        let replaceable = if let Some(bits) = repl_bits {
+            if (cur as usize) < CARVE_STATE_CAP {
+                bits[cur as usize >> 6] >> (cur & 63) & 1 != 0
+            } else {
+                br.in_tag(cur, &c.replaceable)
+            }
+        } else {
+            is_replaceable(c, br, cur)
+        };
+        if debug.is_none() && !replaceable {
             return false;
         }
         let lava_level = self.lava;
