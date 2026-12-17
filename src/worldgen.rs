@@ -3231,6 +3231,23 @@ impl SC {
     fn clear_nt(&mut self) {
         self.nt.fill(0);
     }
+    fn reset(&mut self, conds_len: usize) {
+        self.x = 0;
+        self.y = 0;
+        self.z = 0;
+        self.run_depth = 0;
+        self.sec = 0.0;
+        self.sec_ok = false;
+        self.steep = None;
+        self.sda = 0;
+        self.sdb = 0;
+        self.fluid = i32::MIN;
+        self.est_min = i32::MAX;
+        self.biome = None;
+        self.nt.clear();
+        self.nt.resize(conds_len, 0);
+        self.memo.clear();
+    }
 }
 
 /// Lazy `stone_depth_below` (`c.sdb`) tracker for `scan_surface_column_lazy`.
@@ -17386,17 +17403,24 @@ impl Gen {
         let mut rd = [0i16; 256];
         let mut ext_range = [(i16::MAX, i16::MIN); 256];
         if let Some(root) = g.surface_rule {
-            let mut c = SC::new();
-            c.nt.resize(g.conds.len(), 0);
+            thread_local! {
+                static SURF_MAT_SCRATCH: std::cell::RefCell<
+                    Option<(SC, Vec<[f64; DF8]>, Vec<SurfaceCell>)>,
+                > = const { std::cell::RefCell::new(None) };
+            }
+            let (mut c, mut dbuf, mut cells) = SURF_MAT_SCRATCH
+                .with(|cell| cell.borrow_mut().take())
+                .unwrap_or_else(|| (SC::new(), Vec::new(), Vec::new()));
+            c.reset(g.conds.len());
+            dbuf.clear();
+            cells.clear();
             let is_nether = g.preset == NoisePreset::Nether;
             let h = g.prelim_corners(cx, cz, is_nether);
             // Batch the densities in row order; the columns are still walked one
             // at a time, in the order they were walked before, so the aquifer, the surface
             // predicates and the per-column caches see exactly the sequence they saw.
-            let mut dbuf: Vec<[f64; DF8]> = Vec::new();
             // A2-a: one reusable buffer for the 256 per-column surface-cell scans; the
             // previous `collect()` allocated a fresh Vec for every column.
-            let mut cells: Vec<SurfaceCell> = Vec::new();
             let mut rds = [0i32; DF8];
             let mut est_mins = [0i32; DF8];
             let mut scan_tops = [0i32; DF8];
@@ -17754,6 +17778,9 @@ impl Gen {
                     xb += DF8;
                 }
             }
+            SURF_MAT_SCRATCH.with(|cell| {
+                *cell.borrow_mut() = Some((c, dbuf, cells));
+            });
         }
         let mut min_mat_y = i16::MAX;
         let mut max_mat_y = i16::MIN;

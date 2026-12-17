@@ -604,16 +604,22 @@ fn sample_neighbor_halo<'a>(
 /// Serializes one block into the fingerprint word stream as
 /// `(state_id, tint, fluid_tint, packed flags)` — every field the mesher
 /// can branch on, including the block-entity/fluid flag bits.
-fn fingerprint_push_block(words: &mut Vec<u32>, block: Block) {
-    words.push(block.state_id);
-    words.push(block.tint);
-    words.push(block.fluid_tint);
-    words.push(
+#[inline(always)]
+fn fingerprint_block_words(block: Block) -> [u32; 4] {
+    [
+        block.state_id,
+        block.tint,
+        block.fluid_tint,
         u32::from(block.flags)
             | u32::from(block.occlusion) << 8
             | u32::from(block.fluid_kind) << 16
             | u32::from(block.fluid_level) << 24,
-    );
+    ]
+}
+
+#[inline(always)]
+fn fingerprint_push_block(words: &mut Vec<u32>, block: Block) {
+    words.extend_from_slice(&fingerprint_block_words(block));
 }
 
 /// Fills `words`/`bytes` with the exact mesher preimage for `coord`: the
@@ -636,8 +642,35 @@ fn fill_fingerprint_streams<'a>(
     let Some(stored) = center else {
         return;
     };
-    for index in 0..SECTION_CELLS {
-        fingerprint_push_block(words, stored.blocks.cell(index));
+    const TOTAL_BLOCKS: usize = SECTION_CELLS + 6 * FACE_CELLS + EDGE_CORNER_CELLS;
+    const TOTAL_BYTES: usize = SECTION_CELLS * 2 + 6 * FACE_CELLS + EDGE_CORNER_CELLS;
+    words.reserve(TOTAL_BLOCKS * 4 + 8);
+    bytes.reserve(TOTAL_BYTES);
+    match &stored.blocks {
+        SectionBlocks::Uniform(block) => {
+            let packed = fingerprint_block_words(*block);
+            for _ in 0..SECTION_CELLS {
+                words.extend_from_slice(&packed);
+            }
+        }
+        SectionBlocks::Dense(dense) => {
+            for &block in dense.iter() {
+                fingerprint_push_block(words, block);
+            }
+        }
+        SectionBlocks::Palette { .. } => {
+            thread_local! {
+                static FP_EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
+                    std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
+            }
+            FP_EXPAND_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                stored.blocks.expand_into(&mut scratch);
+                for &block in scratch.iter() {
+                    fingerprint_push_block(words, block);
+                }
+            });
+        }
     }
     bytes.extend_from_slice(stored.block_light.as_array());
     bytes.extend_from_slice(stored.sky_light.as_array());
@@ -654,22 +687,28 @@ fn fill_fingerprint_streams<'a>(
     }
 }
 
+thread_local! {
+    static INPUT_FP_SCRATCH: std::cell::RefCell<(Vec<u32>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Fingerprint of a [`SectionMeshInput`]'s mesher inputs — the identical
 /// stream [`MeshCache::mesh_fingerprint`] serializes, computed over the
 /// lock-free snapshot so off-thread lanes can key their own content-hash
 /// dedupe without a [`MeshCache`].
 pub fn section_mesh_input_fingerprint(input: &SectionMeshInput) -> SectionContentFingerprint {
-    let mut words = Vec::new();
-    let mut bytes = Vec::new();
-    fill_fingerprint_streams(
-        input.coord,
-        input.missing,
-        input.cells[0].as_deref(),
-        |_, offset| input.cell_at_offset(offset),
-        &mut words,
-        &mut bytes,
-    );
-    compute_section_fingerprint(&words, &bytes)
+    INPUT_FP_SCRATCH.with(|cell| {
+        let (words, bytes) = &mut *cell.borrow_mut();
+        fill_fingerprint_streams(
+            input.coord,
+            input.missing,
+            input.cells[0].as_deref(),
+            |_, offset| input.cell_at_offset(offset),
+            words,
+            bytes,
+        );
+        compute_section_fingerprint(words, bytes)
+    })
 }
 
 /// [`section_mesh_input_fingerprint`] with `key` appended to the word
@@ -680,18 +719,19 @@ pub fn section_mesh_input_fingerprint_with_key(
     input: &SectionMeshInput,
     key: &[u32],
 ) -> SectionContentFingerprint {
-    let mut words = Vec::new();
-    let mut bytes = Vec::new();
-    fill_fingerprint_streams(
-        input.coord,
-        input.missing,
-        input.cells[0].as_deref(),
-        |_, offset| input.cell_at_offset(offset),
-        &mut words,
-        &mut bytes,
-    );
-    words.extend_from_slice(key);
-    compute_section_fingerprint(&words, &bytes)
+    INPUT_FP_SCRATCH.with(|cell| {
+        let (words, bytes) = &mut *cell.borrow_mut();
+        fill_fingerprint_streams(
+            input.coord,
+            input.missing,
+            input.cells[0].as_deref(),
+            |_, offset| input.cell_at_offset(offset),
+            words,
+            bytes,
+        );
+        words.extend_from_slice(key);
+        compute_section_fingerprint(words, bytes)
+    })
 }
 
 /// Suffix words for the worker lane's baked fingerprint: the same
