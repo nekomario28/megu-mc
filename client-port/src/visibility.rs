@@ -205,14 +205,10 @@ impl FaceVisibility {
             for (i, &block) in chunk.iter().enumerate() {
                 states[i] = u16::from(blocks_sight(block));
             }
-            let mut m = megu_core::simd_voxel::build_non_air_bitmask_64(&states);
+            let m = megu_core::simd_voxel::build_non_air_bitmask_64(&states);
             any_closed |= m != 0;
             any_open |= m != u64::MAX;
-            while m != 0 {
-                let bit = m.trailing_zeros() as usize;
-                opaque.set((w * 64 + bit) as u16);
-                m &= m - 1;
-            }
+            opaque.set_word(w, m);
         }
         if !any_open {
             return Self::NONE;

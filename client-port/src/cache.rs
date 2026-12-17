@@ -419,57 +419,68 @@ fn build_section_mesh_with_blocks(
     // because no production render pass consumes CPU `GreedyQuad` occluders.
     let vis_bits = if all_opaque_sight {
         SectionVisBits::EMPTY
+    } else if center.blocks.all_blocks_cheap(|b| !blocks_sight(b)) {
+        SectionVisBits::ALL
     } else {
         let mut opaque = VoxelBitset4096::new();
-        for (index, &block) in blocks.iter().enumerate() {
-            if blocks_sight(block) {
-                opaque.set(index as u16);
+        let mut states = [0u16; 64];
+        for (w, chunk) in blocks.as_chunks::<64>().0.iter().enumerate() {
+            for (i, &block) in chunk.iter().enumerate() {
+                states[i] = u16::from(blocks_sight(block));
             }
+            opaque.set_word(w, megu_core::simd_voxel::build_non_air_bitmask_64(&states));
         }
         compute_section_visibility(&opaque)
     };
 
-    let mut buckets: SixAxisBuckets<Quad> = SixAxisBuckets::new();
-    for quad in &quads {
-        out.visibility_mask |= quad.direction.bit();
-        if let Some(out) = unpacked.as_deref_mut() {
-            if quad.needs_unpacked_terrain() {
-                out.push(*quad);
-                continue;
+    thread_local! {
+        static BUCKET_SCRATCH: std::cell::RefCell<SixAxisBuckets<Quad>> =
+            std::cell::RefCell::new(SixAxisBuckets::new());
+    }
+    BUCKET_SCRATCH.with(|cell| {
+        let mut buckets = cell.borrow_mut();
+        buckets.clear();
+        for quad in &quads {
+            out.visibility_mask |= quad.direction.bit();
+            if let Some(out) = unpacked.as_deref_mut() {
+                if quad.needs_unpacked_terrain() {
+                    out.push(*quad);
+                    continue;
+                }
+            }
+            if is_translucent(quad) {
+                out.translucent_quads.push(*quad);
+            } else {
+                let bucket =
+                    if DirectionBuckets::index_of(quad.direction) == DIRECTION_BUCKET_UNASSIGNED {
+                        DrawBucket::UnculledCustom
+                    } else {
+                        DrawBucket::Face(direction_face_dir(quad.direction))
+                    };
+                buckets.push(bucket, *quad);
             }
         }
-        if is_translucent(quad) {
-            out.translucent_quads.push(*quad);
-        } else {
-            let bucket =
-                if DirectionBuckets::index_of(quad.direction) == DIRECTION_BUCKET_UNASSIGNED {
-                    DrawBucket::UnculledCustom
-                } else {
-                    DrawBucket::Face(direction_face_dir(quad.direction))
-                };
-            buckets.push(bucket, *quad);
+        buckets.bake();
+        out.opaque_packed = Vec::with_capacity(buckets.len() * 4);
+        // The packed stream keeps `DirectionBuckets::group`'s Direction
+        // order bit-for-bit — `SixAxisBuckets` supplies the ranges, the
+        // `FaceDir`→`Direction` permutation orders the emission.
+        let items = buckets.items();
+        let mut next = 0u32;
+        for direction in Direction::ALL {
+            let range = buckets.range(direction_face_dir(direction));
+            for quad in &items[range.offset as usize..(range.offset + range.count) as usize] {
+                push_normalized_packed_quad(quad, &mut out.opaque_packed);
+            }
+            out.opaque_bucket_ranges[direction as usize] = (next, range.count * 4);
+            next += range.count * 4;
         }
-    }
-    buckets.bake();
-    out.opaque_packed = Vec::with_capacity(buckets.len() * 4);
-    // The packed stream keeps `DirectionBuckets::group`'s Direction
-    // order bit-for-bit — `SixAxisBuckets` supplies the ranges, the
-    // `FaceDir`→`Direction` permutation orders the emission.
-    let items = buckets.items();
-    let mut next = 0u32;
-    for direction in Direction::ALL {
-        let range = buckets.range(direction_face_dir(direction));
-        for quad in &items[range.offset as usize..(range.offset + range.count) as usize] {
+        let custom = buckets.custom_range();
+        for quad in &items[custom.offset as usize..(custom.offset + custom.count) as usize] {
             push_normalized_packed_quad(quad, &mut out.opaque_packed);
         }
-        out.opaque_bucket_ranges[direction as usize] = (next, range.count * 4);
-        next += range.count * 4;
-    }
-    let custom = buckets.custom_range();
-    for quad in &items[custom.offset as usize..(custom.offset + custom.count) as usize] {
-        push_normalized_packed_quad(quad, &mut out.opaque_packed);
-    }
-    out.opaque_bucket_ranges[DIRECTION_BUCKET_UNASSIGNED] = (next, custom.count * 4);
+        out.opaque_bucket_ranges[DIRECTION_BUCKET_UNASSIGNED] = (next, custom.count * 4);
+    });
     out.render_meta = render_meta_for_geometry(&quads, baked_geometry);
     out.render_meta.vis_bits = vis_bits;
     out

@@ -12756,7 +12756,8 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                     if let Some(resolver) = owner.beard_resolver() {
                         gen.set_beard_resolver(resolver);
                     }
-                    let mut carve_scratch = CarveScratch::new();
+                    let mut carve_scratch =
+                        CARVE_SCRATCH.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), CarveScratch::new()));
                     loop {
                         let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= claims_ref.len() {
@@ -12819,6 +12820,9 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                     }
                     CARVE_WORKER_GEN.with(|cell| {
                         *cell.borrow_mut() = Some((data_ptr, gen_seq, gen));
+                    });
+                    CARVE_SCRATCH.with(|cell| {
+                        *cell.borrow_mut() = carve_scratch;
                     });
                     // The meter is per thread: without this the workers' counts die with
                     // them and the report under-counts exactly the stage being measured.

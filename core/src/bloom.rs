@@ -210,6 +210,17 @@ impl VoxelBitset4096 {
         self.summary |= 1u64 << w;
     }
 
+    /// OR a 64-voxel mask directly into word `w` (`0..64`), updating the
+    /// summary bit once. Out-of-range word indices are ignored.
+    #[inline]
+    pub fn set_word(&mut self, w: usize, mask: u64) {
+        if w >= 64 || mask == 0 {
+            return;
+        }
+        self.words[w] |= mask;
+        self.summary |= 1u64 << w;
+    }
+
     /// Clear voxel `idx`.
     #[inline]
     pub fn clear(&mut self, idx: u16) {
