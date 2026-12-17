@@ -1698,6 +1698,9 @@ impl MeshCache {
         }
         self.sort_origin = Some(camera);
         let mut changed = Vec::new();
+        let mut keys = Vec::new();
+        let mut slots = Vec::new();
+        let mut quads = Vec::new();
         for (&coord, mesh) in self.meshes.iter_mut() {
             if self.dirty.contains(&coord) {
                 continue;
@@ -1709,9 +1712,9 @@ impl MeshCache {
             ];
             // Translucent quads in mesh order: `slots` are their positions
             // inside `mesh`, `keys`/`quads` the sorter's input records.
-            let mut keys = Vec::new();
-            let mut slots = Vec::new();
-            let mut quads = Vec::new();
+            keys.clear();
+            slots.clear();
+            quads.clear();
             for (slot, quad) in mesh.quads.iter().enumerate() {
                 if !is_translucent(quad) {
                     continue;

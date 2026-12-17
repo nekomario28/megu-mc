@@ -683,19 +683,70 @@ impl SectionBlocks {
             return 0;
         };
         let released = std::mem::size_of_val(&**dense);
-        let mut palette = Vec::new();
-        let mut lookup = std::collections::HashMap::new();
+        let mut palette = Vec::with_capacity(16);
         let mut raw_indices = [0u16; SECTION_CELLS];
-        for (index, &block) in dense.iter().enumerate() {
-            let id = if let Some(&id) = lookup.get(&block) {
-                id
-            } else {
-                let id = u16::try_from(palette.len()).expect("a section has at most 4096 cells");
+        // Fast path: 1-entry run-length cache + linear scan while palette <= 16
+        // (covers >95% of Minecraft sections with zero HashMap allocation or hashing).
+        // Spills to a reusable thread-local HashMap only when distinct blocks exceed 16.
+        let mut last_block = dense[0];
+        let mut last_id = 0u16;
+        palette.push(last_block);
+        raw_indices[0] = 0;
+
+        let mut split_at = SECTION_CELLS;
+        for index in 1..SECTION_CELLS {
+            let block = dense[index];
+            if block == last_block {
+                raw_indices[index] = last_id;
+                continue;
+            }
+            if let Some(pos) = palette.iter().position(|&b| b == block) {
+                let id = pos as u16;
+                last_block = block;
+                last_id = id;
+                raw_indices[index] = id;
+            } else if palette.len() < 16 {
+                let id = palette.len() as u16;
                 palette.push(block);
-                lookup.insert(block, id);
-                id
-            };
-            raw_indices[index] = id;
+                last_block = block;
+                last_id = id;
+                raw_indices[index] = id;
+            } else {
+                split_at = index;
+                break;
+            }
+        }
+
+        if split_at < SECTION_CELLS {
+            thread_local! {
+                static COMPACT_LOOKUP: std::cell::RefCell<std::collections::HashMap<Block, u16>> =
+                    std::cell::RefCell::new(std::collections::HashMap::new());
+            }
+            COMPACT_LOOKUP.with(|cell| {
+                let mut lookup = cell.borrow_mut();
+                lookup.clear();
+                for (id, &block) in palette.iter().enumerate() {
+                    lookup.insert(block, id as u16);
+                }
+                for index in split_at..SECTION_CELLS {
+                    let block = dense[index];
+                    let id = if block == last_block {
+                        last_id
+                    } else if let Some(&id) = lookup.get(&block) {
+                        last_block = block;
+                        last_id = id;
+                        id
+                    } else {
+                        let id = palette.len() as u16;
+                        palette.push(block);
+                        lookup.insert(block, id);
+                        last_block = block;
+                        last_id = id;
+                        id
+                    };
+                    raw_indices[index] = id;
+                }
+            });
         }
         if palette.len() == 1 {
             *self = Self::Uniform(palette[0]);

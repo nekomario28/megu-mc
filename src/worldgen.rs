@@ -15440,13 +15440,15 @@ impl Gen {
         // Sorting here rather than at the consumer keeps the ordering decision next to the
         // two loops that produce it.
         // Each key includes the writer and all three coordinates, so there are no ties.
-        marks.sort_unstable_by_key(|&(kind, x, y, z)| {
-            if kind & MARK_FILL != 0 {
-                (0u8, (x >> 2), (z >> 2), -y, (x & 3), (z & 3))
-            } else {
-                (1, x, z, -y, 0, 0)
-            }
-        });
+        if marks.len() > 1 {
+            marks.sort_unstable_by_key(|&(kind, x, y, z)| {
+                if kind & MARK_FILL != 0 {
+                    (0u8, (x >> 2), (z >> 2), -y, (x & 3), (z & 3))
+                } else {
+                    (1, x, z, -y, 0, 0)
+                }
+            });
+        }
         m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
         marks
     }
@@ -15474,8 +15476,11 @@ impl Gen {
         let mut sy = lo;
         while sy <= hi {
             let mut arr = std::sync::Arc::new([0; 4096]);
-            let marks =
-                self.base_section_rows(&cc, cx, sy, cz, std::sync::Arc::get_mut(&mut arr).unwrap());
+            let marks = if let Some(dst) = std::sync::Arc::get_mut(&mut arr) {
+                self.base_section_rows(&cc, cx, sy, cz, dst)
+            } else {
+                Vec::new()
+            };
             rows.push(BaseRow {
                 key: (cx, sy, cz),
                 arr,
