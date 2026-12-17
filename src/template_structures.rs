@@ -2410,10 +2410,11 @@ pub(crate) fn holds_fluid(reg: &BReg, state: u32) -> bool {
 /// unchanged, and a scheduled tick is not a state change.
 ///
 /// Returns the number of cells the pass rewrote.
-pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
+pub(crate) fn postprocess_shape_marks_with_states<W: TemplateWorld>(
     world: &mut W,
     reg: &BReg,
     marks: &[Pos],
+    initial_states: &[u32],
 ) -> usize {
     let mut changed = 0;
     // `POSTPROC_TRACE=<cx>,<cz>` (or `all`): every cell this pass rewrites, with the raw
@@ -2429,8 +2430,14 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
     let states = crate::trace_env::env_flag!("POSTPROC_STATES");
     let ticker = global_fluid_ticker();
     let mut air: Option<u32> = None;
-    for &pos in marks {
-        let state = world.get(pos.0, pos.1, pos.2);
+    let use_initial = initial_states.len() == marks.len();
+    let mut mutated = false;
+    for (idx, &pos) in marks.iter().enumerate() {
+        let state = if use_initial && !mutated {
+            initial_states[idx]
+        } else {
+            world.get(pos.0, pos.1, pos.2)
+        };
         if !states && state == 0 {
             continue;
         }
@@ -2454,6 +2461,7 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
         if reg.fluid_name(state) != "minecraft:empty" {
             if let Some(tick) = ticker {
                 tick(world, pos);
+                mutated = true;
             }
         }
         // `!(state.getBlock() instanceof LiquidBlock)`: fluid blocks carry their own
@@ -2484,6 +2492,7 @@ pub(crate) fn postprocess_shape_marks<W: TemplateWorld>(
                 );
             }
             world.set(pos.0, pos.1, pos.2, updated);
+            mutated = true;
             changed += 1;
         }
     }
@@ -7623,7 +7632,7 @@ mod template_structures_tests {
         );
         world.set(0, -30, 0, lichen);
 
-        assert_eq!(postprocess_shape_marks(&mut world, reg, &[(0, -30, 0)]), 1);
+        assert_eq!(postprocess_shape_marks_with_states(&mut world, reg, &[(0, -30, 0)], &[]), 1);
         let after = world.get(0, -30, 0);
         assert_eq!(
             reg.get_prop(after, "east").as_deref(),
@@ -7679,7 +7688,7 @@ mod template_structures_tests {
             }
         }
         register_fluid_ticker(spread_south);
-        let changed = postprocess_shape_marks(&mut world, reg, &[(0, -30, -1)]);
+        let changed = postprocess_shape_marks_with_states(&mut world, reg, &[(0, -30, -1)], &[]);
         // The housekeeping ticker back: a later test must not inherit this stand-in.
         *GLOBAL_FLUID_TICKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
@@ -7781,7 +7790,7 @@ mod template_structures_tests {
             world.set(support.0, support.1, support.2, air);
             let block = reg.with_prop(reg.state_of(name, None), face, "true");
             world.set(pos.0, pos.1, pos.2, block);
-            assert_eq!(postprocess_shape_marks(&mut world, reg, &[pos]), 1);
+            assert_eq!(postprocess_shape_marks_with_states(&mut world, reg, &[pos], &[]), 1);
             assert_eq!(world.get(pos.0, pos.1, pos.2), air, "{name}");
         }
     }
@@ -7810,7 +7819,8 @@ mod template_structures_tests {
         world.set(0, 70, 0, fence);
         world.set(4, 70, 4, water);
 
-        let changed = postprocess_shape_marks(&mut world, reg, &[(0, 70, 0), (4, 70, 4)]);
+        let changed =
+            postprocess_shape_marks_with_states(&mut world, reg, &[(0, 70, 0), (4, 70, 4)], &[]);
         assert_eq!(changed, 1);
         let after = world.get(0, 70, 0);
         assert_eq!(reg.get_prop(after, "west").as_deref(), Some("true"));
@@ -7853,7 +7863,8 @@ mod template_structures_tests {
                 world.light = light;
                 world.set(0, -31, 0, reg.state_of(support, None));
                 world.set(0, -30, 0, reg.state_of(mushroom, None));
-                let changed = postprocess_shape_marks(&mut world, reg, &[(0, -30, 0)]);
+                let changed =
+                    postprocess_shape_marks_with_states(&mut world, reg, &[(0, -30, 0)], &[]);
                 assert_eq!(
                     world.get(0, -30, 0) == air,
                     removed,
@@ -7881,7 +7892,7 @@ mod template_structures_tests {
         let magma = reg.state_of("minecraft:magma_block", None);
         world.set(0, -30, 0, magma);
         world.set(0, -29, 0, reg.state_of("minecraft:water", None));
-        assert_eq!(postprocess_shape_marks(&mut world, reg, &[(0, -30, 0)]), 0);
+        assert_eq!(postprocess_shape_marks_with_states(&mut world, reg, &[(0, -30, 0)], &[]), 0);
         assert_eq!(world.get(0, -30, 0), magma);
     }
 
@@ -8748,7 +8759,7 @@ mod template_structures_tests {
 
         ctx.set(5, 70, 5, reg.state_of("minecraft:air", None));
         let marks = std::mem::take(&mut ctx.shape_marks);
-        postprocess_shape_marks(&mut ctx, reg, &marks);
+        postprocess_shape_marks_with_states(&mut ctx, reg, &marks, &[]);
         assert_eq!(
             reg.get_prop(ctx.get(4, 70, 5), "east").as_deref(),
             Some("false"),
@@ -8828,7 +8839,7 @@ mod template_structures_tests {
             (6, 70, 0),
             (6, 71, 0),
         ];
-        postprocess_shape_marks(&mut ctx, reg, &marks);
+        postprocess_shape_marks_with_states(&mut ctx, reg, &marks, &[]);
 
         let air = reg.state_of("minecraft:air", None);
         assert_eq!(ctx.get(0, 70, 0), air, "fern over dirt_path must be removed");

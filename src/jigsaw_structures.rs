@@ -4704,7 +4704,7 @@ pub(crate) mod jigsaw_structures {
 
         // At chunk promotion, SHAPE_CHECK_BLOCKS connects the earlier fence to the new wall.
         let marks = std::mem::take(&mut ctx.shape_marks);
-        crate::structure_template::postprocess_shape_marks(&mut ctx, reg, &marks);
+        crate::structure_template::postprocess_shape_marks_with_states(&mut ctx, reg, &marks, &[]);
         let after = ctx.get(0, 70, 0);
         assert_eq!(reg.name_of(after), "minecraft:oak_fence");
         assert_eq!(
@@ -4963,7 +4963,7 @@ pub(crate) mod jigsaw_structures {
             ctx.shape_marks
         );
         let marks = std::mem::take(&mut ctx.shape_marks);
-        crate::structure_template::postprocess_shape_marks(&mut ctx, reg, &marks);
+        crate::structure_template::postprocess_shape_marks_with_states(&mut ctx, reg, &marks, &[]);
         assert_eq!(
             reg.get_prop(ctx.get(0, 70, 0), "west").as_deref(),
             Some("false"),

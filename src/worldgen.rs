@@ -7450,7 +7450,6 @@ impl Gen {
     /// blocks at a time. A generator that kept the interpreter
     /// (`MEGU_DF_INTERP=1`) answers the four positions through it, so the A/B switch
     /// keeps meaning what it meant.
-    #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn block_density_x4(&self, cc: &ChunkCols, x: i32, y: i32, z: i32) -> [f64; DF4] {
         if let Some(prog) = self.dfprog.as_ref() {
             return prog.eval_x4(self, Some(cc), x, y, z);
@@ -14690,50 +14689,6 @@ impl Gen {
         })
     }
 
-    fn aq_section_uniform(&mut self, cx: i32, sy: i32, cz: i32) -> AqSecUniform {
-        if self.aq.is_none() {
-            return AqSecUniform::Mixed;
-        }
-        let slot = self.aq_chunk_slot(cx, cz);
-        let min_gx = lxz(cx * 16 - 5);
-        let max_gx = lxz(cx * 16 + 15 - 5) + 1;
-        let min_gz = lxz(cz * 16 - 5);
-        let max_gz = lxz(cz * 16 + 15 - 5) + 1;
-        let min_gy = ly12(sy + 1) - 1;
-        let max_gy = ly12(sy + 16) + 1;
-        if !(self.aq_cache(slot).contains(min_gx, min_gy, min_gz)
-            && self.aq_cache(slot).contains(max_gx, max_gy, max_gz))
-        {
-            return AqSecUniform::Mixed;
-        }
-        let mut common: Option<(i32, u8)> = None;
-        let mut mixed = false;
-        let mut max_lvl_y = i32::MIN;
-        for gy in min_gy..=max_gy {
-            for gz in min_gz..=max_gz {
-                for gx in min_gx..=max_gx {
-                    let idx = self.aq_cache(slot).idx(gx, gy, gz);
-                    let _ = self.aq_cell_rpos(slot, idx, gx, gy, gz);
-                    let lvl = self.aq_cell_level(slot, idx, false);
-                    max_lvl_y = max_lvl_y.max(lvl.0);
-                    match common {
-                        None => common = Some(lvl),
-                        Some(prev) if prev == lvl => {}
-                        Some(_) => mixed = true,
-                    }
-                }
-            }
-        }
-        if mixed {
-            AqSecUniform::MixedMaxY(max_lvl_y)
-        } else {
-            match common {
-                Some(lvl) => AqSecUniform::Uniform(lvl),
-                None => AqSecUniform::Mixed,
-            }
-        }
-    }
-
     /// The highest `y` either column extension can write in this chunk, or `i32::MIN` when
     /// this preset carries neither.
     ///
@@ -14860,12 +14815,12 @@ impl Gen {
         let mut section_has_mats = mats
             .map(|m| m.section_has_mats(sy, self.min_y))
             .unwrap_or(true);
-        // Sound per-noise-strip sign classification from the corner grid (0=mixed,
-        // 1=all corners > 1e-12 -> guaranteed solid, 2=all corners <= 0 -> guaranteed air).
-        // Indexed by `(yi_rel << 3) | (zi << 1) | half_x` for 4x8 noise cells when no
+        // Sound per-noise-cell sign classification from the corner grid (0=mixed,
+        // 1=all 8 corners > 1e-12 -> guaranteed solid, 2=all 8 corners <= 0 -> guaranteed air).
+        // Indexed by `(yi_rel << 4) | (zi << 2) | xi` for 4x8x4 noise cells when no
         // beardifier is active on this chunk.
-        let mut strip_sign = [0u8; 16];
-        let mut use_strip_sign = false;
+        let mut cell_sign = [0u8; 32];
+        let mut use_cell_sign = false;
         let has_deep_lava = !skip_air_cells
             && !aq_trace
             && !check_ext
@@ -14919,18 +14874,17 @@ impl Gen {
                 let ny = cc.ny;
                 let yi_base = ((sy - self.min_y) >> 3) as usize;
                 if yi_base + 2 < ny {
-                    use_strip_sign = true;
+                    use_cell_sign = true;
                     for yi_rel in 0..2usize {
                         let yi = yi_base + yi_rel;
                         for zi in 0..4usize {
-                            for half_x in 0..2usize {
-                                let xi0 = half_x * 2;
+                            for xi in 0..4usize {
                                 let mut all_pos = can_solid;
                                 let mut all_le0 = can_air;
                                 for dz in 0..=1usize {
                                     let z_base = (zi + dz) * nx;
-                                    for xi in xi0..=(xi0 + 2) {
-                                        let base = (z_base + xi) * ny + yi;
+                                    for dx in 0..=1usize {
+                                        let base = (z_base + xi + dx) * ny + yi;
                                         let v0 = cells[base];
                                         let v1 = cells[base + 1];
                                         if all_pos && (!(v0 > 1e-12) || !(v1 > 1e-12)) {
@@ -14952,11 +14906,11 @@ impl Gen {
                                         }
                                     }
                                 }
-                                let idx = (yi_rel << 3) | (zi << 1) | half_x;
+                                let idx = (yi_rel << 4) | (zi << 2) | xi;
                                 if all_pos {
-                                    strip_sign[idx] = 1;
+                                    cell_sign[idx] = 1;
                                 } else if all_le0 {
-                                    strip_sign[idx] = 2;
+                                    cell_sign[idx] = 2;
                                 }
                             }
                         }
@@ -14964,8 +14918,8 @@ impl Gen {
                 }
             }
         }
-        if use_strip_sign && in_y_window {
-            if strip_sign.iter().all(|&s| s == 2) {
+        if use_cell_sign && in_y_window {
+            if cell_sign.iter().all(|&s| s == 2) {
                 let all_air_sec = skip_air_cells
                     || (can_uniform_aq
                         && sy >= -53
@@ -14986,7 +14940,7 @@ impl Gen {
                     m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
                     return Vec::new();
                 }
-            } else if !check_vein && !m3_read && strip_sign.iter().all(|&s| s == 1) {
+            } else if !check_vein && !m3_read && cell_sign.iter().all(|&s| s == 1) {
                 if let Some(deep_st) = self.deep_state_uniform_for_section(sy) {
                     if !mats_checked {
                         let m = cc.surface_mats(self);
@@ -15042,12 +14996,13 @@ impl Gen {
                         lx += DF8 as i32;
                         continue;
                     }
-                    let sign = if use_strip_sign {
-                        strip_sign[(yi_rel << 3) | (zi << 1) | half_x]
+                    let (s0, s1) = if use_cell_sign {
+                        let base_idx = (yi_rel << 4) | (zi << 2) | (half_x << 1);
+                        (cell_sign[base_idx], cell_sign[base_idx + 1])
                     } else {
-                        0
+                        (0, 0)
                     };
-                    if sign == 2 && sign2_can_skip {
+                    if s0 == 2 && s1 == 2 && sign2_can_skip {
                         if sign2_air_only {
                             // already 0 (air)
                         } else if y_uniform_aq {
@@ -15087,7 +15042,7 @@ impl Gen {
                         lx += DF8 as i32;
                         continue;
                     }
-                    if sign == 1 {
+                    if s0 == 1 && s1 == 1 {
                         if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
                             self.aq_sched = false;
                             row[lx as usize..lx as usize + DF8].fill(deep_st);
@@ -15123,6 +15078,206 @@ impl Gen {
                                 for bit in [MARK_FILL, MARK_SURFACE] {
                                     if marked & bit != 0 {
                                         marks.push((bit, x + k as i32, y, z));
+                                    }
+                                }
+                            }
+                        }
+                        lx += DF8 as i32;
+                        continue;
+                    }
+                    let s0_fast = s0 == 1 || (s0 == 2 && sign2_can_skip);
+                    let s1_fast = s1 == 1 || (s1 == 2 && sign2_can_skip);
+                    if s0_fast || s1_fast {
+                        for sub in 0..2usize {
+                            let sub_lx = lx + (sub as i32) * (DF4 as i32);
+                            let s = if sub == 0 { s0 } else { s1 };
+                            if s == 2 && sign2_can_skip {
+                                if sign2_air_only {
+                                    // already 0 (air)
+                                } else if y_uniform_aq {
+                                    if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = aq_u {
+                                        let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
+                                        if blk != 0 {
+                                            let (st, st_solid, fill_mark) = if blk == 1 {
+                                                (water_st, water_solid, water_fill_mark)
+                                            } else {
+                                                (lava_st, lava_solid, lava_fill_mark)
+                                            };
+                                            if st_solid {
+                                                row[sub_lx as usize..sub_lx as usize + DF4]
+                                                    .fill(st);
+                                                let x = cx * 16 + sub_lx;
+                                                if fill_mark != 0 {
+                                                    for k in 0..DF4 {
+                                                        let cx_pos = x + k as i32;
+                                                        let sched =
+                                                            self.aq_near2_diff_le44(cx_pos, y, z);
+                                                        self.aq_sched = sched;
+                                                        if sched {
+                                                            marks.push((MARK_FILL, cx_pos, y, z));
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.aq_sched = self.aq_near2_diff_le44(
+                                                        x + (DF4 as i32 - 1),
+                                                        y,
+                                                        z,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.aq_sched = false;
+                                    if lava_solid {
+                                        row[sub_lx as usize..sub_lx as usize + DF4].fill(lava_st);
+                                    }
+                                }
+                                continue;
+                            }
+                            if s == 1 {
+                                if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
+                                    self.aq_sched = false;
+                                    row[sub_lx as usize..sub_lx as usize + DF4].fill(deep_st);
+                                    continue;
+                                }
+                                let x = cx * 16 + sub_lx;
+                                for k in 0..DF4 {
+                                    let (state, marked) = self.terrain_cell_density_m(
+                                        cc,
+                                        &mut mats,
+                                        m3_read,
+                                        aq_trace,
+                                        check_ext,
+                                        check_vein,
+                                        section_has_mats,
+                                        uniform_deep,
+                                        reg,
+                                        x + k as i32,
+                                        y,
+                                        z,
+                                        1.0,
+                                    );
+                                    if !mats_checked {
+                                        if let Some(m) = mats {
+                                            mats_checked = true;
+                                            section_has_mats = m.section_has_mats(sy, self.min_y);
+                                            deep_fast =
+                                                !section_has_mats && !check_vein && !m3_read;
+                                        }
+                                    }
+                                    row[(sub_lx + k as i32) as usize] = state;
+                                    if marked != 0 {
+                                        for bit in [MARK_FILL, MARK_SURFACE] {
+                                            if marked & bit != 0 {
+                                                marks.push((bit, x + k as i32, y, z));
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let x = cx * 16 + sub_lx;
+                            let d4 = self.block_density_x4(cc, x, y, z);
+                            if let (true, Some(deep_st)) = (deep_fast, uniform_deep) {
+                                if d4[0] > 0.0 && d4[1] > 0.0 && d4[2] > 0.0 && d4[3] > 0.0 {
+                                    self.aq_sched = false;
+                                    row[sub_lx as usize..sub_lx as usize + DF4].fill(deep_st);
+                                    continue;
+                                }
+                            }
+                            if d4[0] <= 0.0 && d4[1] <= 0.0 && d4[2] <= 0.0 && d4[3] <= 0.0 {
+                                if sign2_air_only {
+                                    continue;
+                                }
+                                if has_deep_lava && y < lava_cut {
+                                    self.aq_sched = false;
+                                    if lava_solid {
+                                        row[sub_lx as usize..sub_lx as usize + DF4].fill(lava_st);
+                                    }
+                                    continue;
+                                }
+                            }
+                            for (k, &lane_v) in d4.iter().enumerate() {
+                                if skip_air_cells && lane_v <= 0.0 {
+                                    continue;
+                                }
+                                if deep_fast && lane_v > 0.0 {
+                                    if let Some(deep_st) = uniform_deep {
+                                        self.aq_sched = false;
+                                        row[(sub_lx + k as i32) as usize] = deep_st;
+                                        continue;
+                                    }
+                                }
+                                if lane_v <= 0.0 && !aq_trace && !check_ext && !m3_read && has_aq {
+                                    if y < lava_cut {
+                                        self.aq_sched = false;
+                                        if lava_solid {
+                                            row[(sub_lx + k as i32) as usize] = lava_st;
+                                        }
+                                        continue;
+                                    }
+                                    if in_y_window && y >= -53 {
+                                        if matches!(aq_uniform[0], AqSecUniform::Unknown) {
+                                            aq_uniform = self.aq_section_uniform_halves(cx, sy, cz);
+                                        }
+                                        let cur_aq_u = aq_uniform[yi_rel];
+                                        if let AqSecUniform::MixedMaxY(max_lvl_y) = cur_aq_u {
+                                            if y >= max_lvl_y.saturating_add(5) {
+                                                continue;
+                                            }
+                                        }
+                                        if let AqSecUniform::Uniform((lvl_y, lvl_kind)) = cur_aq_u {
+                                            let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
+                                            if blk == 0 {
+                                                continue;
+                                            }
+                                            let (st, st_solid, fill_mark) = if blk == 1 {
+                                                (water_st, water_solid, water_fill_mark)
+                                            } else {
+                                                (lava_st, lava_solid, lava_fill_mark)
+                                            };
+                                            if st_solid {
+                                                let cx_pos = x + k as i32;
+                                                let sched = self.aq_near2_diff_le44(cx_pos, y, z);
+                                                self.aq_sched = sched;
+                                                row[(sub_lx + k as i32) as usize] = st;
+                                                if sched && fill_mark != 0 {
+                                                    marks.push((MARK_FILL, cx_pos, y, z));
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let (state, marked) = self.terrain_cell_density_m(
+                                    cc,
+                                    &mut mats,
+                                    m3_read,
+                                    aq_trace,
+                                    check_ext,
+                                    check_vein,
+                                    section_has_mats,
+                                    uniform_deep,
+                                    reg,
+                                    x + k as i32,
+                                    y,
+                                    z,
+                                    lane_v,
+                                );
+                                if !mats_checked {
+                                    if let Some(m) = mats {
+                                        mats_checked = true;
+                                        section_has_mats = m.section_has_mats(sy, self.min_y);
+                                        deep_fast = !section_has_mats && !check_vein && !m3_read;
+                                    }
+                                }
+                                row[(sub_lx + k as i32) as usize] = state;
+                                if marked != 0 {
+                                    for bit in [MARK_FILL, MARK_SURFACE] {
+                                        if marked & bit != 0 {
+                                            marks.push((bit, x + k as i32, y, z));
+                                        }
                                     }
                                 }
                             }
@@ -16855,7 +17010,7 @@ impl Gen {
         // calling `block_density_x8` or `aq_state_fast`. Replay only the very last skipped
         // cell at the end if no later real aquifer call overwrote `self.aq_sched`
         // (preserving `cc.carve_sched` bit for bit).
-        let mut sec_uniform = [AqSecUniform::Unknown; 32];
+        let mut sec_uniform = [AqSecUniform::Unknown; 64];
         let mut last_skipped: Option<(i32, i32, i32)> = None;
         // `prelim_est` is constant across each 4x4 quart cell `(x >> 2, z >> 2)`, so
         // precompute the 16 quart caps once per chunk instead of 256 per-column lookups.
@@ -16905,19 +17060,24 @@ impl Gen {
                             if !aq_trace && yy >= self.min_y {
                                 let sec_y = yy & !15;
                                 let si = ((sec_y - self.min_y) >> 4) as usize;
-                                if sec_y >= -53 && si < sec_uniform.len() && sec_y + 15 <= top {
-                                    let u = match sec_uniform[si] {
+                                let half = ((yy & 15) >> 3) as usize;
+                                let hi = (si << 1) | half;
+                                let half_y = sec_y + (half as i32) * 8;
+                                if yy >= -53 && hi < sec_uniform.len() && sec_y + 15 <= top {
+                                    let u = match sec_uniform[hi] {
                                         AqSecUniform::Unknown => {
-                                            let v = self.aq_section_uniform(cx, sec_y, cz);
-                                            sec_uniform[si] = v;
-                                            v
+                                            let [u0, u1] =
+                                                self.aq_section_uniform_halves(cx, sec_y, cz);
+                                            sec_uniform[si << 1] = u0;
+                                            sec_uniform[(si << 1) | 1] = u1;
+                                            if half == 0 { u0 } else { u1 }
                                         }
                                         other => other,
                                     };
                                     match u {
                                         AqSecUniform::Uniform((lvl_y, lvl_kind)) => {
                                             if yy >= lvl_y {
-                                                let floor_y = sec_y.max(lvl_y);
+                                                let floor_y = half_y.max(-53).max(lvl_y);
                                                 let mut best_y = i32::MAX;
                                                 let mut best_k = 0usize;
                                                 for k in 0..DF8 {
@@ -16957,7 +17117,7 @@ impl Gen {
                                         AqSecUniform::MixedMaxY(max_lvl_y) => {
                                             let air_floor = max_lvl_y.saturating_add(5);
                                             if yy >= air_floor {
-                                                let floor_y = sec_y.max(air_floor);
+                                                let floor_y = half_y.max(-53).max(air_floor);
                                                 let mut best_y = i32::MAX;
                                                 let mut best_k = 0usize;
                                                 for k in 0..DF8 {
@@ -17099,7 +17259,7 @@ impl Gen {
             let water_is_fluid = g.is_fluid_state(water_st);
             let lava_is_air = lava_st == 0 || reg.is_some_and(|r| r.is_air(lava_st));
             let lava_is_fluid = g.is_fluid_state(lava_st);
-            let mut sec_uniform = [AqSecUniform::Unknown; 32];
+            let mut sec_uniform = [AqSecUniform::Unknown; 64];
             let can_strip = !wg_count()
                 && cc.cell_w == 4
                 && cc.cell_h == 8
@@ -17226,15 +17386,19 @@ impl Gen {
                                         }
                                         let sec_y = y & !15;
                                         let si = ((sec_y - g.min_y) >> 4) as usize;
-                                        if sec_y >= -53
-                                            && si < sec_uniform.len()
+                                        let half = ((y & 15) >> 3) as usize;
+                                        let hi = (si << 1) | half;
+                                        if y >= -53
+                                            && hi < sec_uniform.len()
                                             && sec_y + 15 <= top
                                         {
-                                            let u = match sec_uniform[si] {
+                                            let u = match sec_uniform[hi] {
                                                 AqSecUniform::Unknown => {
-                                                    let v = g.aq_section_uniform(cx, sec_y, cz);
-                                                    sec_uniform[si] = v;
-                                                    v
+                                                    let [u0, u1] =
+                                                        g.aq_section_uniform_halves(cx, sec_y, cz);
+                                                    sec_uniform[si << 1] = u0;
+                                                    sec_uniform[(si << 1) | 1] = u1;
+                                                    if half == 0 { u0 } else { u1 }
                                                 }
                                                 other => other,
                                             };
@@ -17291,16 +17455,20 @@ impl Gen {
                                 }
                                 let sec_y = y & !15;
                                 let si = ((sec_y - g.min_y) >> 4) as usize;
-                                if sec_y >= -53
+                                let half = ((y & 15) >> 3) as usize;
+                                let hi = (si << 1) | half;
+                                if y >= -53
                                     && y >= g.min_y
-                                    && si < sec_uniform.len()
+                                    && hi < sec_uniform.len()
                                     && sec_y + 15 <= top
                                 {
-                                    let u = match sec_uniform[si] {
+                                    let u = match sec_uniform[hi] {
                                         AqSecUniform::Unknown => {
-                                            let v = g.aq_section_uniform(cx, sec_y, cz);
-                                            sec_uniform[si] = v;
-                                            v
+                                            let [u0, u1] =
+                                                g.aq_section_uniform_halves(cx, sec_y, cz);
+                                            sec_uniform[si << 1] = u0;
+                                            sec_uniform[(si << 1) | 1] = u1;
+                                            if half == 0 { u0 } else { u1 }
                                         }
                                         other => other,
                                     };

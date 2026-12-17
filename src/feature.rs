@@ -12770,7 +12770,11 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                             } else {
                                 None
                             };
-                            match owner.cached_cols(tx, tz).or_else(|| gen.cols(tx, tz)) {
+                            let (cc_opt, cc_built) = match owner.cached_cols(tx, tz) {
+                                Some(cc) => (Some(cc), false),
+                                None => (gen.cols(tx, tz), true),
+                            };
+                            match cc_opt {
                                 Some(cc) => {
                                     let out = compute_carve_chunk(
                                         &mut gen,
@@ -12781,7 +12785,8 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                                         tz,
                                         &mut carve_scratch,
                                     );
-                                    Some((out, cc, biomes))
+                                    let new_cc = if cc_built { Some(cc) } else { None };
+                                    Some((out, new_cc, biomes))
                                 }
                                 // No columns for this chunk: the serial body returns before
                                 // claiming it, and a carve of it writes nothing either way.
@@ -12829,12 +12834,14 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
     }
     // The commit order is the claim order, so the writes, the marks and the WG heightmaps
     // land exactly where the serial ring put them.
-    let mut pre_cols: Vec<((i32, i32), std::sync::Arc<ChunkCols>)> = Vec::with_capacity(claims.len());
+    let mut pre_cols: Vec<((i32, i32), std::sync::Arc<ChunkCols>)> = Vec::new();
     let mut pre_biomes: Vec<((i32, i32), std::sync::Arc<Vec<String>>)> = Vec::new();
     for (i, &(tx, tz)) in claims.iter().enumerate() {
         match results[i].take() {
             Some(CarveSlot::Carved(out, cc, biomes)) => {
-                pre_cols.push(((tx, tz), cc));
+                if let Some(c) = cc {
+                    pre_cols.push(((tx, tz), c));
+                }
                 if let Some(b) = biomes {
                     pre_biomes.push(((tx, tz), b));
                 }
@@ -12859,7 +12866,7 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
 enum CarveSlot {
     Carved(
         CarveOutput,
-        std::sync::Arc<ChunkCols>,
+        Option<std::sync::Arc<ChunkCols>>,
         Option<std::sync::Arc<Vec<String>>>,
     ),
     NoColumns,
@@ -13269,6 +13276,9 @@ fn commit_populate(
     sx: i32,
     sz: i32,
     res: PopulateWorkerResult,
+    pref_state: &mut Vec<u8>,
+    pref_secs: &mut Vec<Option<std::sync::Arc<[u32; 4096]>>>,
+    mark_states: &mut Vec<u32>,
 ) -> TickBatch {
     let PopulateWorkerResult {
         wr,
@@ -13306,8 +13316,16 @@ fn commit_populate(
         g.extend_mineshaft_spawners(mineshaft_spawners);
     }
 
-    let mut ctx = FC::new_commit(g, view, wr, shape_marks, payloads);
-    promote_full_chunks(&mut ctx, sx, sz);
+    let mut ctx = FC::new_commit(
+        g,
+        view,
+        wr,
+        shape_marks,
+        payloads,
+        std::mem::take(pref_state),
+        std::mem::take(pref_secs),
+    );
+    promote_full_chunks_with_buf(&mut ctx, sx, sz, mark_states);
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
     ctx.g.feat_write_flat_map_with_view(&ctx.wr, view);
     ctx.g.stage_payloads((sx, sz), &mut staged_payloads);
@@ -13316,6 +13334,9 @@ fn commit_populate(
     // The promotion pass scheduled on the owner; keep it with this chunk's placement ticks
     // instead of leaving it in the global queue, which is replayed later in caller order.
     let (promo_leaves, promo_fluids) = ctx.g.take_generated_ticks();
+    let (ps, psec) = ctx.take_pref_scratch();
+    *pref_state = ps;
+    *pref_secs = psec;
     let mut leaves = leaves;
     let mut fluids = fluids;
     if !promo_leaves.is_empty() {
@@ -13496,6 +13517,9 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
         // without ever pausing running workers and unblocks dependents right away.
         let mut committed = 0usize;
         let mut arrived: Vec<(usize, Option<PopulateWorkerResult>)> = Vec::with_capacity(32);
+        let mut commit_pref_state: Vec<u8> = Vec::new();
+        let mut commit_pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>> = Vec::new();
+        let mut commit_mark_states: Vec<u32> = Vec::new();
         loop {
             if committed >= n {
                 break;
@@ -13532,7 +13556,16 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 committed += 1;
                 if let Some(res) = res {
                     let (sx, sz) = pending[ci];
-                    ticks[ci] = Some(commit_populate(g, &view, sx, sz, res));
+                    ticks[ci] = Some(commit_populate(
+                        g,
+                        &view,
+                        sx,
+                        sz,
+                        res,
+                        &mut commit_pref_state,
+                        &mut commit_pref_secs,
+                        &mut commit_mark_states,
+                    ));
                     c_chunks += 1;
                 }
                 for &d in &dependents[ci] {
@@ -14413,12 +14446,21 @@ impl CarveRun<'_> {
                 }
                 let mut reached_surface = false;
                 let mut yy = col_y1;
+                let vr_pos = vr > 0.0;
                 while yy > col_y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
                     // `+ 0.5` the x and z coordinates use (carveEllipsoid's
                     // `i2d; ldc 0.5; dsub`). Using +0.5 lifts every ellipsoid by
                     // one cell at its top edge.
                     let ny = (yy as f64 - 0.5 - y) / vr;
+                    if vr_pos {
+                        if ny <= self.floor {
+                            break;
+                        }
+                        if ny < 0.0 && nx2_nz2 + ny * ny >= 1.0 {
+                            break;
+                        }
+                    }
                     // `skip`: at or below the floor level, or outside the sphere. A cell the
                     // mask already claimed is skipped unless `debug_mode` is on — vanilla's
                     // `if (mask.get(x,y,z) && !isDebug(config)) continue;`.
@@ -14949,6 +14991,16 @@ fn mark_above_for_post_processing(ctx: &mut FC<'_>, reg: &BReg, x: i32, y: i32, 
 }
 
 fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
+    let mut mark_states = Vec::new();
+    promote_full_chunks_with_buf(ctx, sx, sz, &mut mark_states);
+}
+
+fn promote_full_chunks_with_buf(
+    ctx: &mut FC<'_>,
+    sx: i32,
+    sz: i32,
+    mark_states: &mut Vec<u32>,
+) {
     let trace_marks = crate::trace_env::env_str!("MARK_TRACE").is_some();
     for (x, y, z) in std::mem::take(&mut ctx.shape_marks) {
         if trace_marks {
@@ -15008,8 +15060,13 @@ fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
             marks.sort_by_key(|&(_, y, _)| (y - min_y) >> 4);
             // The chunk is FULL here, i.e. `INITIALIZE_LIGHT`/`LIGHT` have run in vanilla: sample
             // the light the shape rules read before the pass rewrites anything.
-            ctx.begin_promotion_pass(cx, cz, &marks);
-            crate::structure_template::postprocess_shape_marks(ctx, reg, &marks);
+            ctx.begin_promotion_pass(cx, cz, &marks, mark_states);
+            crate::structure_template::postprocess_shape_marks_with_states(
+                ctx,
+                reg,
+                &marks,
+                mark_states,
+            );
             // The consumed bucket goes back to the generator's pool so the next
             // chunk that files marks reuses the allocation.
             ctx.g.recycle_mark_bucket(marks);

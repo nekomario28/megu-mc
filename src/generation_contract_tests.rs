@@ -8440,7 +8440,8 @@ fn the_promotion_light_sample_is_taken_once_and_only_inside_the_pass() {
         "outside the boundary there is no lit engine to read"
     );
     let marks = [(0, y, 0)];
-    ctx.begin_promotion_pass(0, 0, &marks);
+    let mut mark_states = Vec::new();
+    ctx.begin_promotion_pass(0, 0, &marks, &mut mark_states);
     assert_eq!(
         ctx.raw_brightness(0, y, 0),
         Some(13),

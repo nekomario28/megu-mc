@@ -864,12 +864,29 @@ impl<'a> FC<'a> {
         wr: FlatChunkWriteMap,
         shape_marks: Vec<(i32, i32, i32)>,
         payloads: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
+        pref_state: Vec<u8>,
+        pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>>,
     ) -> Self {
         let mut ctx = FC::new_with_wr(g, wr);
         ctx.commit_view = Some(commit_view);
         ctx.shape_marks = shape_marks;
         ctx.payloads = payloads;
+        ctx.pref_state = pref_state;
+        ctx.pref_secs = pref_secs;
         ctx
+    }
+
+    pub(crate) fn take_pref_scratch(
+        &mut self,
+    ) -> (Vec<u8>, Vec<Option<std::sync::Arc<[u32; 4096]>>>) {
+        self.pref_state.fill(0);
+        for s in &mut self.pref_secs {
+            *s = None;
+        }
+        (
+            std::mem::take(&mut self.pref_state),
+            std::mem::take(&mut self.pref_secs),
+        )
     }
 
     /// `feature_override` through the worker's own layer first, then the owner's. A worker's
@@ -1171,11 +1188,9 @@ impl<'a> FC<'a> {
             !self.test_no_terrain,
             "unprovided scripted world input at {x},{y},{z}"
         );
-        let flat_confirmed_miss = match self.prefetched_cell_flat(x, y, z) {
-            Some(Some(st)) => return st,
-            Some(None) => true,
-            None => false,
-        };
+        if let Some(Some(st)) = self.prefetched_cell_flat(x, y, z) {
+            return st;
+        }
         if let Some(&s) = self.rc.get(&(x, y, z)) {
             // M3 P1a M3: answered from this pass' own terrain read-through cache.
             crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
@@ -1195,7 +1210,7 @@ impl<'a> FC<'a> {
         // misses are attributed to the feature layer's cold reads.
         let st = {
             let _read = crate::worldgen::M3FeatureRead::enter();
-            let fall = if !flat_confirmed_miss {
+            let fall = if self.pref_anchor.is_none() {
                 self.prefetched_cell(x, y, z)
             } else {
                 None
@@ -1778,12 +1793,22 @@ impl<'a> FC<'a> {
     ///
     /// Only sampled when a mark is itself a `hasPostProcess` block: nothing else in the pass
     /// reads light, and the flood must not be paid by every chunk that only carries a fence.
-    pub(crate) fn begin_promotion_pass(&mut self, cx: i32, cz: i32, marks: &[(i32, i32, i32)]) {
+    pub(crate) fn begin_promotion_pass(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        marks: &[(i32, i32, i32)],
+        initial_states: &mut Vec<u32>,
+    ) {
         self.promo_light = None;
+        initial_states.clear();
         let Some(reg) = breg() else { return };
+        initial_states.reserve(marks.len());
         let mut targets: Vec<(i32, i32, i32)> = Vec::new();
         for &(x, y, z) in marks {
-            if reg.has_post_process(self.get(x, y, z)) {
+            let st = self.get(x, y, z);
+            initial_states.push(st);
+            if st != 0 && reg.has_post_process(st) {
                 targets.push((x, y, z));
             }
         }
