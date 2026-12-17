@@ -3111,10 +3111,15 @@ impl References {
                 .wrapping_add(index as u64)
                 .wrapping_add(10_000u64.wrapping_mul(step as u64));
             let mut random = crate::generation_math::Xor::seed_worldgen(seed);
-            crate::generation_math::XTRACE_FEAT.store(
-                ((index as i64) << 32) | step as i64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if crate::trace_env::env_str!("FEATURE_CELL_TRACE").is_some()
+                || crate::trace_env::env_str!("FEATURE_WRITE_TRACE").is_some()
+                || crate::trace_env::env_str!("FSEED_ARM").is_some()
+            {
+                crate::generation_math::XTRACE_FEAT.store(
+                    ((index as i64) << 32) | step as i64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let mut mined = false;
             for (item_step, item_id, starts) in self.items.iter_mut() {
                 if *item_step != step || item_id != id {

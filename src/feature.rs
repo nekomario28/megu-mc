@@ -14822,10 +14822,13 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
     if env_str!("FEATURE_ATTEMPT_TRACE").is_some() {
         eprintln!("SPASS {sx} {sz}");
     }
-    crate::generation_math::CUR_POP_CHUNK.store(
-        ((sx as i64) << 32) | (sz as i64 & 0xFFFF_FFFF),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let write_trace = env_str!("FEATURE_WRITE_TRACE").is_some();
+    if write_trace {
+        crate::generation_math::CUR_POP_CHUNK.store(
+            ((sx as i64) << 32) | (sz as i64 & 0xFFFF_FFFF),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     // The write window this pass owns: `WorldGenRegion`'s `blockStateWriteRadius` is 1
     // chunk at the FEATURES step. See `Gen::feature_write_allowed` for the refusal and
     // for the chunk-level half of vanilla's rule that is deliberately not modelled.
@@ -14854,6 +14857,16 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
     let fseed_arm = env_str!("FSEED_ARM");
     let fseed_trace = env_str!("FSEED_TRACE");
     let cell_trace = env_str!("FEATURE_CELL_TRACE").is_some();
+    let xtrace_feat_active = cell_trace || write_trace || fseed_arm.is_some();
+    let cur_feat_active = env_str!("INSQ_TRACE").is_some()
+        || env_str!("BIOMEF_TRACE").is_some()
+        || env_str!("BLOCKPRED_TRACE").is_some()
+        || env_str!("ORE_TRACE").is_some()
+        || env_str!("TREE_TRACE").is_some()
+        || env_flag!("DISK_TRACE")
+        || env_str!("PATCH_TRACE").is_some()
+        || env_str!("VEG_COL_TRACE").is_some()
+        || env_str!("VEG_TRACE").is_some();
     // M3 P1a M5: the decoration steps only, without the carver stage above or the promotion
     // and write-out below. Load-dependent by construction (it is a stopwatch), which is why
     // the P1a conclusion rests on the M1-M4 counts and this only splits the remainder.
@@ -14908,14 +14921,18 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
             let deco = pop
                 .wrapping_add(*gi as u64)
                 .wrapping_add(10_000u64.wrapping_mul(step as u64));
-            CUR_FEAT.store(
-                ((*gi as i64) << 32) | step as i64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            crate::generation_math::XTRACE_FEAT.store(
-                ((*gi as i64) << 32) | step as i64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if cur_feat_active {
+                CUR_FEAT.store(
+                    ((*gi as i64) << 32) | step as i64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            if xtrace_feat_active {
+                crate::generation_math::XTRACE_FEAT.store(
+                    ((*gi as i64) << 32) | step as i64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             // feature placement re-seeds the chunk's `WorldgenRandom` (legacy draw semantics)
             rng.reseed_worldgen(deco);
             if let Some(spec) = fseed_arm {

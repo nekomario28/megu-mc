@@ -22,9 +22,10 @@ use crate::vanilla_block_models::BakedBlockStateCache;
 use crate::visibility::{blocks_sight, direction_face_dir};
 use crate::{
     edge_corner_index, mesh_section, mesh_section_with_baked_models, BakedTerrainFace, Block,
-    CompressedSection, Direction, DirectionBuckets, Light, MissingNeighbor, Quad, Sample, Section,
-    SectionBlocks, SectionView, DIRECTION_BUCKETS, DIRECTION_BUCKET_UNASSIGNED, EDGE,
-    EDGE_CORNER_CELLS, FACE_CELLS, NO_FLUID, SECTION_CELLS,
+    BlockShape, CompressedSection, Direction, DirectionBuckets, Light, MissingNeighbor, Quad,
+    Sample, Section, SectionBlocks, SectionView, ALL_FACES, CUTOUT, DIRECTION_BUCKETS,
+    DIRECTION_BUCKET_UNASSIGNED, EDGE, EDGE_CORNER_CELLS, FACE_CELLS, NO_FLUID, OPAQUE,
+    SECTION_CELLS, TINTED, TRANSLUCENT,
 };
 
 /// Signed section coordinates in one world/dimension, measured in 16-block units.
@@ -292,8 +293,13 @@ fn build_section_mesh(
     let Some(center) = input.cells[0].as_deref() else {
         return out;
     };
-    // O(1) fast path for uniform non-renderable (air/void) sections: zero 64 KB
-    // expansion, zero neighbor halo reads, zero meshing, and zero 4096-cell BFS.
+    // O(1) fast paths for uniform sections:
+    // 1. Non-renderable (air/void): zero 64 KB expansion, zero halo reads, zero meshing,
+    //    and zero 4096-cell BFS.
+    // 2. Sealed uniform plain-opaque cube (e.g., underground stone/deepslate/bedrock
+    //    whose 6 cardinal neighbors all occlude the facing boundary): emits 0 quads and
+    //    SectionVisBits::EMPTY without allocating, sampling the 26-neighbor halo, or meshing.
+    let mut baked_cache = baked_cache;
     if let SectionBlocks::Uniform(block) = center.blocks {
         if !block.renderable() {
             if let Some((_, baked_out)) = baked_cache {
@@ -301,6 +307,38 @@ fn build_section_mesh(
             }
             out.render_meta = SectionRenderMetadata::new(SectionVisBits::ALL);
             return out;
+        }
+        let plain_sealed_cube = blocks_sight(block)
+            && block.flags & (OPAQUE | CUTOUT | TRANSLUCENT | TINTED) == OPAQUE
+            && block.occlusion & ALL_FACES == ALL_FACES
+            && block.shape() == BlockShape::Cube
+            && block.fluid() == NO_FLUID;
+        if plain_sealed_cube {
+            let all_six_sealed = Direction::ALL.into_iter().all(|dir| {
+                let opp = dir.opposite();
+                match input.cell_at_offset(dir.offset([0; 3])) {
+                    Some(neighbor) => neighbor.face_occludes(opp),
+                    None => input.missing.sample().block.occludes(opp),
+                }
+            });
+            if all_six_sealed {
+                let uses_baked = if let Some((cache, _)) = baked_cache.as_mut() {
+                    let world_origin = [
+                        coord.0.saturating_mul(EDGE as i32),
+                        coord.1.saturating_mul(EDGE as i32),
+                        coord.2.saturating_mul(EDGE as i32),
+                    ];
+                    cache.baked_faces_for_terrain(block, world_origin).is_some()
+                } else {
+                    false
+                };
+                if !uses_baked {
+                    if let Some((_, baked_out)) = baked_cache {
+                        baked_out.clear();
+                    }
+                    return out;
+                }
+            }
         }
     }
     let uniform_opaque_sight = matches!(
@@ -491,6 +529,20 @@ fn sample_neighbor_halo<'a>(
         let direction = Direction::ALL
             .into_iter()
             .find(|&d| d.offset([0; 3]) == offset);
+        if let Some(sample) = section.uniform_sample() {
+            if let Some(direction) = direction {
+                borders[direction as usize].fill(sample);
+            } else {
+                for p in boundary(offset.map(|n| -n)) {
+                    let halo_pos =
+                        std::array::from_fn(|axis| p[axis] as i32 + offset[axis] * 16);
+                    if let Some(idx) = edge_corner_index(halo_pos) {
+                        edges[idx] = sample;
+                    }
+                }
+            }
+            continue;
+        }
         for p @ [x, y, z] in boundary(offset.map(|n| -n)) {
             let sample = section.get(x, y, z);
             if let Some(direction) = direction {

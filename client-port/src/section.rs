@@ -390,6 +390,14 @@ impl CompactLight {
         matches!(self, Self::Uniform(_))
     }
 
+    /// The single light level (`0..=15`) when stored in the zero-heap `Uniform` form.
+    pub const fn uniform_level(&self) -> Option<u8> {
+        match self {
+            Self::Uniform(level) => Some(*level & 0x0f),
+            Self::Dense(_) => None,
+        }
+    }
+
     /// Heap bytes held by this light plane (`0` when uniform, `2048` when dense).
     pub fn heap_bytes(&self) -> usize {
         match self {
@@ -755,6 +763,59 @@ impl CompressedSection {
     /// Whether the block storage is the zero-heap `Uniform` form.
     pub fn is_uniform(&self) -> bool {
         self.blocks.is_uniform()
+    }
+
+    /// The single repeated [`Sample`] when block, block-light, and sky-light
+    /// planes are all in their zero-heap `Uniform` form.
+    pub fn uniform_sample(&self) -> Option<Sample> {
+        Some(Sample::new(
+            self.blocks.uniform_block()?,
+            Light::new(
+                self.block_light.uniform_level()?,
+                self.sky_light.uniform_level()?,
+            ),
+        ))
+    }
+
+    /// Whether every cell on `face` of this section occludes outward in `face`.
+    /// O(1) for uniform sections; exits on the first non-occluding boundary cell otherwise.
+    pub fn face_occludes(&self, face: Direction) -> bool {
+        if let SectionBlocks::Uniform(block) = self.blocks {
+            return block.occludes(face);
+        }
+        match face {
+            Direction::Down | Direction::Up => {
+                let y = if face == Direction::Down { 0 } else { EDGE - 1 };
+                for z in 0..EDGE {
+                    for x in 0..EDGE {
+                        if !self.blocks.cell(section_index(x, y, z)).occludes(face) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Direction::North | Direction::South => {
+                let z = if face == Direction::North { 0 } else { EDGE - 1 };
+                for y in 0..EDGE {
+                    for x in 0..EDGE {
+                        if !self.blocks.cell(section_index(x, y, z)).occludes(face) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Direction::West | Direction::East => {
+                let x = if face == Direction::West { 0 } else { EDGE - 1 };
+                for y in 0..EDGE {
+                    for z in 0..EDGE {
+                        if !self.blocks.cell(section_index(x, y, z)).occludes(face) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Heap bytes held by the block storage (`0` when uniform).

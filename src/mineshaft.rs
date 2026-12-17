@@ -538,10 +538,15 @@ impl References {
                 .wrapping_add(e.slot as u64)
                 .wrapping_add(10_000u64.wrapping_mul(step as u64));
             let mut random = Xor::seed_worldgen(seed);
-            crate::generation_math::XTRACE_FEAT.store(
-                ((e.slot as i64) << 32) | step as i64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if crate::trace_env::env_str!("FEATURE_CELL_TRACE").is_some()
+                || crate::trace_env::env_str!("FEATURE_WRITE_TRACE").is_some()
+                || crate::trace_env::env_str!("FSEED_ARM").is_some()
+            {
+                crate::generation_math::XTRACE_FEAT.store(
+                    ((e.slot as i64) << 32) | step as i64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             for (key, start) in self.starts.iter_mut().filter(|(_, s)| s.entry == entry) {
                 let sx = *key as i32;
                 let sz = (*key >> 32) as i32;

@@ -16966,7 +16966,9 @@ impl Gen {
                 let wx = cx * 16 + xb as i32;
                 let mut sy = [self.min_y - 1; DF8];
                 let mut live = DF8;
-                let mut yy = self.upper_bound_start_y(cc, xb, xb + DF8, zi, beard_top, top);
+                let yy_lo = self.upper_bound_start_y(cc, xb, xb + DF4, zi, beard_top, top);
+                let yy_hi = self.upper_bound_start_y(cc, xb + DF4, xb + DF8, zi, beard_top, top);
+                let mut yy = yy_lo.max(yy_hi);
                 while yy >= self.min_y && live > 0 {
                     // When entering the top of a noise cell above `beard_top`, if every
                     // `upper_bound_interp` corner covering the still-live lanes is `<= 0.0`,
@@ -17013,14 +17015,16 @@ impl Gen {
                             }
                         }
                     }
-                    let lo_live = sy[0] == self.min_y - 1
+                    let lo_rem = sy[0] == self.min_y - 1
                         || sy[1] == self.min_y - 1
                         || sy[2] == self.min_y - 1
                         || sy[3] == self.min_y - 1;
-                    let hi_live = sy[4] == self.min_y - 1
+                    let hi_rem = sy[4] == self.min_y - 1
                         || sy[5] == self.min_y - 1
                         || sy[6] == self.min_y - 1
                         || sy[7] == self.min_y - 1;
+                    let lo_live = lo_rem && yy <= yy_lo;
+                    let hi_live = hi_rem && yy <= yy_hi;
                     if lo_live && hi_live {
                         let d = self.block_density_x8(cc, wx, yy, wz);
                         for (k, lane) in d.iter().enumerate() {
@@ -17037,7 +17041,7 @@ impl Gen {
                                 live -= 1;
                             }
                         }
-                    } else {
+                    } else if hi_live {
                         let d4 = self.block_density_x4(cc, wx + DF4 as i32, yy, wz);
                         for (k, lane) in d4.iter().enumerate() {
                             let idx = DF4 + k;
@@ -17046,6 +17050,11 @@ impl Gen {
                                 live -= 1;
                             }
                         }
+                    } else {
+                        let next_lo = if lo_rem { yy_lo } else { self.min_y - 1 };
+                        let next_hi = if hi_rem { yy_hi } else { self.min_y - 1 };
+                        yy = next_lo.max(next_hi);
+                        continue;
                     }
                     yy -= 1;
                 }
