@@ -10629,19 +10629,15 @@ unsafe fn run4y_avx2(
                 }
                 Op::ShiftA(ni) => {
                     let noise = &g.noises[ni as usize];
-                    let nx = [xf * 0.25; DF4];
-                    let nz = [zf * 0.25; DF4];
-                    let r = noise.get_4(nx, [0.0; DF4], nz).map(|v| v * 4.0);
-                    wr!(sp, v4_from_arr(r));
+                    let v = noise.get(xf * 0.25, 0.0, zf * 0.25) * 4.0;
+                    wr!(sp, _mm256_set1_pd(v));
                     sp += 1;
                     pc += 1;
                 }
                 Op::ShiftB(ni) => {
                     let noise = &g.noises[ni as usize];
-                    let nx = [zf * 0.25; DF4];
-                    let ny = [xf * 0.25; DF4];
-                    let r = noise.get_4(nx, ny, [0.0; DF4]).map(|v| v * 4.0);
-                    wr!(sp, v4_from_arr(r));
+                    let v = noise.get(zf * 0.25, xf * 0.25, 0.0) * 4.0;
+                    wr!(sp, _mm256_set1_pd(v));
                     sp += 1;
                     pc += 1;
                 }
@@ -11013,19 +11009,15 @@ unsafe fn run8y_avx512(
                 }
                 Op::ShiftA(ni) => {
                     let noise = &g.noises[ni as usize];
-                    let nx = [xf * 0.25; DF8];
-                    let nz = [zf * 0.25; DF8];
-                    let r = noise.get_8(nx, [0.0; DF8], nz).map(|v| v * 4.0);
-                    wr!(sp, v8_from_arr(r));
+                    let v = noise.get(xf * 0.25, 0.0, zf * 0.25) * 4.0;
+                    wr!(sp, _mm512_set1_pd(v));
                     sp += 1;
                     pc += 1;
                 }
                 Op::ShiftB(ni) => {
                     let noise = &g.noises[ni as usize];
-                    let nx = [zf * 0.25; DF8];
-                    let ny = [xf * 0.25; DF8];
-                    let r = noise.get_8(nx, ny, [0.0; DF8]).map(|v| v * 4.0);
-                    wr!(sp, v8_from_arr(r));
+                    let v = noise.get(zf * 0.25, xf * 0.25, 0.0) * 4.0;
+                    wr!(sp, _mm512_set1_pd(v));
                     sp += 1;
                     pc += 1;
                 }
@@ -16797,7 +16789,10 @@ impl Gen {
         neighbors: &[Option<std::sync::Arc<ChunkCols>>; 4],
         diags: &[Option<std::sync::Arc<ChunkCols>>; 4],
     ) {
-        let mut general = Vec::with_capacity(nodes.len());
+        const INTERP_STACK: usize = 16;
+        let mut general_stack = [(0usize, 0usize); INTERP_STACK];
+        let mut general_len = 0usize;
+        let mut general_heap = Vec::new();
         for &(iid, kind) in nodes {
             if grids[iid].is_some() {
                 continue;
@@ -16805,7 +16800,16 @@ impl Gen {
             match kind {
                 InterpKind::General(inner) => {
                     grids[iid] = Some(vec![0.0; nx * nx * ny].into_boxed_slice());
-                    general.push((iid, inner));
+                    if general_heap.is_empty() && general_len < INTERP_STACK {
+                        general_stack[general_len] = (iid, inner);
+                        general_len += 1;
+                    } else {
+                        if general_heap.is_empty() {
+                            general_heap.reserve(nodes.len());
+                            general_heap.extend_from_slice(&general_stack[..general_len]);
+                        }
+                        general_heap.push((iid, inner));
+                    }
                 }
                 InterpKind::YNoise { .. } => {
                     let mut cells = vec![0.0; nx * nx * ny].into_boxed_slice();
@@ -16826,6 +16830,11 @@ impl Gen {
                 }
             }
         }
+        let general: &[(usize, usize)] = if general_heap.is_empty() {
+            &general_stack[..general_len]
+        } else {
+            &general_heap
+        };
         if general.is_empty() {
             return;
         }
@@ -16833,10 +16842,25 @@ impl Gen {
             let mut sc = self.take_dfcol_scratch(cols);
             // Resolve each grid's program once, then run the 2D prefix once per
             // column and the 3D tail for each level of every grid.
-            let resolved: Vec<_> = general
-                .iter()
-                .map(|&(iid, _)| (iid, cols.prog(iid).unwrap()))
-                .collect();
+            let mut resolved_stack: [(usize, &[Op]); INTERP_STACK] = [(0, &[]); INTERP_STACK];
+            let mut resolved_len = 0usize;
+            let mut resolved_heap = Vec::new();
+            let resolved: &[(usize, &[Op])] = if general.len() <= INTERP_STACK {
+                for &(iid, _) in general {
+                    if let Some(ops) = cols.prog(iid) {
+                        resolved_stack[resolved_len] = (iid, ops);
+                        resolved_len += 1;
+                    }
+                }
+                &resolved_stack[..resolved_len]
+            } else {
+                resolved_heap.extend(
+                    general
+                        .iter()
+                        .filter_map(|&(iid, _)| cols.prog(iid).map(|ops| (iid, ops))),
+                );
+                &resolved_heap
+            };
             let copy_ok: [bool; 4] = std::array::from_fn(|dir| {
                 neighbors[dir].as_deref().is_some_and(|c| {
                     resolved
@@ -16881,7 +16905,7 @@ impl Gen {
                         };
                         if let Some(nb) = nb_opt {
                             let dbase = (zi * nx + xi) * ny;
-                            for &(iid, _) in &resolved {
+                            for &(iid, _) in resolved {
                                 if let (Some(dst), Some(src)) =
                                     (grids[iid].as_deref_mut(), nb.grids[iid].as_deref())
                                 {
@@ -16895,7 +16919,7 @@ impl Gen {
                     let bx = cx * 16 + (xi as i32) * self.noise_cell_w;
                     let bz = cz * 16 + (zi as i32) * self.noise_cell_w;
                     cols.begin(self, bx, bz, &mut sc);
-                    for &(iid, ops) in &resolved {
+                    for &(iid, ops) in resolved {
                         let cells = grids[iid].as_mut().unwrap();
                         let base = (zi * nx + xi) * ny;
                         let mut yi = 0usize;
@@ -16933,7 +16957,7 @@ impl Gen {
                     for yi in 0..ny {
                         flat.next_3d();
                         let by = self.min_y + (yi as i32) * self.noise_cell_h;
-                        for &(iid, inner) in &general {
+                        for &(iid, inner) in general {
                             grids[iid].as_mut().unwrap()[(zi * nx + xi) * ny + yi] =
                                 self.eval_flat(inner, bx, by, bz, &mut flat);
                         }

@@ -595,6 +595,16 @@ impl SectionBlocks {
         }
     }
 
+    /// Cheap O(1)/O(palette_len) universal predicate check over `Uniform` and
+    /// `Palette` storage. Returns `false` for `Dense` without scanning 4,096 cells.
+    pub fn all_blocks_cheap(&self, mut pred: impl FnMut(Block) -> bool) -> bool {
+        match self {
+            Self::Uniform(block) => pred(*block),
+            Self::Palette { palette, .. } => palette.iter().copied().all(&mut pred),
+            Self::Dense(_) => false,
+        }
+    }
+
     /// Heap bytes held by the block storage: `0` for `Uniform`, the palette +
     /// compact index buffer for `Palette`, and the full expanded array for
     /// `Dense`.
@@ -778,10 +788,20 @@ impl CompressedSection {
     }
 
     /// Whether every cell on `face` of this section occludes outward in `face`.
-    /// O(1) for uniform sections; exits on the first non-occluding boundary cell otherwise.
+    /// O(1) for uniform sections, O(palette_len) when all palette entries agree,
+    /// and early-exits on the first non-occluding boundary cell otherwise.
     pub fn face_occludes(&self, face: Direction) -> bool {
-        if let SectionBlocks::Uniform(block) = self.blocks {
-            return block.occludes(face);
+        match &self.blocks {
+            SectionBlocks::Uniform(block) => return block.occludes(face),
+            SectionBlocks::Palette { palette, .. } => {
+                if palette.iter().all(|b| b.occludes(face)) {
+                    return true;
+                }
+                if palette.iter().all(|b| !b.occludes(face)) {
+                    return false;
+                }
+            }
+            SectionBlocks::Dense(_) => {}
         }
         match face {
             Direction::Down | Direction::Up => {

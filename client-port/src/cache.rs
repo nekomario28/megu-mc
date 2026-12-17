@@ -293,58 +293,57 @@ fn build_section_mesh(
     let Some(center) = input.cells[0].as_deref() else {
         return out;
     };
-    // O(1) fast paths for uniform sections:
-    // 1. Non-renderable (air/void): zero 64 KB expansion, zero halo reads, zero meshing,
-    //    and zero 4096-cell BFS.
-    // 2. Sealed uniform plain-opaque cube (e.g., underground stone/deepslate/bedrock
-    //    whose 6 cardinal neighbors all occlude the facing boundary): emits 0 quads and
-    //    SectionVisBits::EMPTY without allocating, sampling the 26-neighbor halo, or meshing.
+    // Fast O(1) / O(palette_len) paths for Uniform and Palette sections:
+    // 1. All non-renderable (air / cave_air / void_air): zero 64 KB expansion,
+    //    zero halo reads, zero meshing, and zero 4096-cell BFS.
+    // 2. All plain-opaque full cubes (e.g., underground stone/deepslate/ores/granite
+    //    whose 6 cardinal neighbors all occlude the facing boundary): emits 0 quads
+    //    and SectionVisBits::EMPTY without expanding, sampling halo, or meshing.
     let mut baked_cache = baked_cache;
-    if let SectionBlocks::Uniform(block) = center.blocks {
-        if !block.renderable() {
-            if let Some((_, baked_out)) = baked_cache {
-                baked_out.clear();
-            }
-            out.render_meta = SectionRenderMetadata::new(SectionVisBits::ALL);
-            return out;
+    if center.blocks.all_blocks_cheap(|b| !b.renderable()) {
+        if let Some((_, baked_out)) = baked_cache {
+            baked_out.clear();
         }
-        let plain_sealed_cube = blocks_sight(block)
+        out.render_meta = SectionRenderMetadata::new(SectionVisBits::ALL);
+        return out;
+    }
+    let is_plain_sealed_cube = |block: Block| {
+        blocks_sight(block)
             && block.flags & (OPAQUE | CUTOUT | TRANSLUCENT | TINTED) == OPAQUE
             && block.occlusion & ALL_FACES == ALL_FACES
             && block.shape() == BlockShape::Cube
-            && block.fluid() == NO_FLUID;
-        if plain_sealed_cube {
-            let all_six_sealed = Direction::ALL.into_iter().all(|dir| {
-                let opp = dir.opposite();
-                match input.cell_at_offset(dir.offset([0; 3])) {
-                    Some(neighbor) => neighbor.face_occludes(opp),
-                    None => input.missing.sample().block.occludes(opp),
+            && block.fluid() == NO_FLUID
+    };
+    if center.blocks.all_blocks_cheap(is_plain_sealed_cube) {
+        let all_six_sealed = Direction::ALL.into_iter().all(|dir| {
+            let opp = dir.opposite();
+            match input.cell_at_offset(dir.offset([0; 3])) {
+                Some(neighbor) => neighbor.face_occludes(opp),
+                None => input.missing.sample().block.occludes(opp),
+            }
+        });
+        if all_six_sealed {
+            let uses_baked = if let Some((cache, _)) = baked_cache.as_mut() {
+                let world_origin = [
+                    coord.0.saturating_mul(EDGE as i32),
+                    coord.1.saturating_mul(EDGE as i32),
+                    coord.2.saturating_mul(EDGE as i32),
+                ];
+                !center
+                    .blocks
+                    .all_blocks_cheap(|b| cache.baked_faces_for_terrain(b, world_origin).is_none())
+            } else {
+                false
+            };
+            if !uses_baked {
+                if let Some((_, baked_out)) = baked_cache {
+                    baked_out.clear();
                 }
-            });
-            if all_six_sealed {
-                let uses_baked = if let Some((cache, _)) = baked_cache.as_mut() {
-                    let world_origin = [
-                        coord.0.saturating_mul(EDGE as i32),
-                        coord.1.saturating_mul(EDGE as i32),
-                        coord.2.saturating_mul(EDGE as i32),
-                    ];
-                    cache.baked_faces_for_terrain(block, world_origin).is_some()
-                } else {
-                    false
-                };
-                if !uses_baked {
-                    if let Some((_, baked_out)) = baked_cache {
-                        baked_out.clear();
-                    }
-                    return out;
-                }
+                return out;
             }
         }
     }
-    let uniform_opaque_sight = matches!(
-        center.blocks,
-        SectionBlocks::Uniform(block) if blocks_sight(block)
-    );
+    let all_opaque_sight = center.blocks.all_blocks_cheap(blocks_sight);
     // Compact and uniform centers materialize one array for this pass so
     // `SectionView` keeps its flat-block layout, bit-identical to `build`.
     let expanded;
@@ -388,7 +387,7 @@ fn build_section_mesh(
     // Strict-occluder occupancy feeds the portal connectivity the render_cs
     // BFS consumes. `out.occluder_quads` stays empty on the hot meshing path
     // because no production render pass consumes CPU `GreedyQuad` occluders.
-    let vis_bits = if uniform_opaque_sight {
+    let vis_bits = if all_opaque_sight {
         SectionVisBits::EMPTY
     } else {
         let mut opaque = VoxelBitset4096::new();
