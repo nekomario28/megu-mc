@@ -6,7 +6,7 @@
 //! camera, shades with face normal + AO + sky/block light and a deterministic
 //! block-ID color palette, then alpha-blends translucent quads back-to-front.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,55 @@ const LAYER_FLUID: u32 = 3;
 
 const FLUID_WATER: u32 = 1;
 const FLUID_LAVA: u32 = 2;
+
+thread_local! {
+    // Per-thread multi-draw staging buffers. `build_multidraw_into` recycles its
+    // `draws` pool through `MultidrawScratch::begin`, so keeping one scratch per
+    // thread lets a steady-state frame assemble its commands without rebuilding
+    // those buffers from empty.
+    static MULTIDRAW_SCRATCH: RefCell<MultidrawScratch> =
+        RefCell::new(MultidrawScratch::new());
+    // Per-thread drawn-slab identities for the frame in flight, sorted and
+    // deduplicated once by `take_drawn_slabs`'s caller. The buffer outlives the
+    // frame, so its capacity is reused instead of re-allocating a `HashSet` for
+    // every frame.
+    static DRAWN_SLABS: RefCell<Vec<DrawnSlab>> = RefCell::new(Vec::new());
+}
+
+/// One drawn section's uploaded slab: `(region origin, vertex offset, index
+/// offset)`, the identity a multi-draw submission is counted against.
+type DrawnSlab = ([i32; 3], u32, u32);
+
+/// Run `f` on the per-thread multi-draw scratch, falling back to a fresh scratch
+/// when the thread-local is already borrowed (a nested render on this thread).
+fn with_multidraw_scratch<R>(f: impl FnOnce(&mut MultidrawScratch) -> R) -> R {
+    MULTIDRAW_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => f(&mut scratch),
+        Err(_) => f(&mut MultidrawScratch::new()),
+    })
+}
+
+/// Take this thread's drawn-slab list for one frame, or an empty list when the
+/// thread-local is already borrowed or torn down. [`recycle_drawn_slabs`]
+/// returns the buffer so its capacity survives into the next frame.
+fn take_drawn_slabs() -> Vec<DrawnSlab> {
+    DRAWN_SLABS
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut slabs) => std::mem::take(&mut *slabs),
+            Err(_) => Vec::new(),
+        })
+        .unwrap_or_default()
+}
+
+/// Return a finished frame's drawn-slab list to the thread-local, cleared.
+fn recycle_drawn_slabs(mut slabs: Vec<DrawnSlab>) {
+    slabs.clear();
+    let _ = DRAWN_SLABS.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = slabs;
+        }
+    });
+}
 
 /// Everything [`render_frame_with_config`] honors from `ClientSettings`.
 /// FOV, smooth lighting and the draw-distance cap take effect in this
@@ -1632,7 +1681,9 @@ fn render_frame_impl(
     // hardware Early-Z hierarchies) reject the overdraw behind them before
     // shading it. Depth-tested output is identical to unsorted order.
     let mut visible_order: Vec<SectionCoord> = cull.visible;
-    visible_order.sort_unstable_by_key(|coord| {
+    // Cached keys: the camera distance of each visible section is computed once,
+    // not once per comparison across the sort.
+    visible_order.sort_by_cached_key(|coord| {
         let min = [
             coord.0 as f32 * 16.0,
             coord.1 as f32 * 16.0,
@@ -1647,12 +1698,12 @@ fn render_frame_impl(
     });
     // Translucent draw list: (squared camera distance, coord, bucket draw mask).
     let mut translucent_sections: Vec<(f64, SectionCoord, u8)> = Vec::new();
-    // Multi-draw accounting: flat set of drawn-section slab identities
+    // Multi-draw accounting: flat list of drawn-section slab identities
     // `(region_origin, vertex_offset, index_offset)` so MultiDraw submissions
     // are only counted when they contain at least one drawn section's draw
-    // without allocating a nested HashSet per visible region.
-    let mut drawn_slabs: HashSet<([i32; 3], u32, u32)> =
-        HashSet::with_capacity(visible_order.len());
+    // without allocating a nested set per visible region. The per-thread list is
+    // sorted and deduplicated once, after the draw loop.
+    let mut drawn_slabs: Vec<DrawnSlab> = take_drawn_slabs();
 
     // Hi-Z depth prepass: rasterize opaque geometry depth-only, build the
     // max-depth pyramid, then re-run the shading pass with every section's
@@ -1748,7 +1799,7 @@ fn render_frame_impl(
             .region(coord)
             .and_then(|region| region.slab(coord))
         {
-            drawn_slabs.insert((
+            drawn_slabs.push((
                 RenderRegions::origin_of(coord),
                 slab.vertex_offset,
                 slab.index_offset,
@@ -1857,19 +1908,27 @@ fn render_frame_impl(
     // front-to-back for Early-Z; a submission counts only when at least one
     // of its indirect draws belongs to a section drawn this frame — culled
     // sections never reach the GPU.
-    let mut multidraw_scratch = MultidrawScratch::new();
-    world
-        .render_regions()
-        .build_multidraw_into(eye32, DrawOrder::FrontToBack, &mut multidraw_scratch);
-    raster.stats.region_draw_calls = multidraw_scratch
-        .commands()
-        .iter()
-        .filter(|cmd| {
-            cmd.draws.iter().any(|d| {
-                drawn_slabs.contains(&(cmd.region, d.base_vertex as u32, d.first_index))
+    drawn_slabs.sort_unstable();
+    drawn_slabs.dedup();
+    raster.stats.region_draw_calls = with_multidraw_scratch(|multidraw_scratch| {
+        world.render_regions().build_multidraw_into(
+            eye32,
+            DrawOrder::FrontToBack,
+            multidraw_scratch,
+        );
+        multidraw_scratch
+            .commands()
+            .iter()
+            .filter(|cmd| {
+                cmd.draws.iter().any(|d| {
+                    drawn_slabs
+                        .binary_search(&(cmd.region, d.base_vertex as u32, d.first_index))
+                        .is_ok()
+                })
             })
-        })
-        .count() as u64;
+            .count() as u64
+    });
+    recycle_drawn_slabs(drawn_slabs);
 
     raster.stats.render_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(RenderedFrame {

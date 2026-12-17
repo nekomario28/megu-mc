@@ -3003,13 +3003,14 @@ fn baked_face_lighting(
     let non_cubic = !spans_face;
     let front = direction.offset(local);
     let front_sample = view.sample(front);
-    let own = view.sample(local);
     // Vanilla's flat light: the cell in front of an on-plane face, otherwise
-    // the block's own cell.
-    let flat_light = if on_plane {
-        front_sample.light
-    } else {
-        own.light
+    // the block's own cell. The own cell is also the AO brightness base below,
+    // so it is sampled once and only when one of the two paths reads it: an
+    // on-plane face that takes the flat path never needs it.
+    let own = if on_plane { None } else { Some(view.sample(local)) };
+    let flat_light = match own {
+        Some(own) => own.light,
+        None => front_sample.light,
     };
     if !ao_enabled(true, light_emission, ambient_occlusion) {
         return BakedFaceLighting {
@@ -3018,7 +3019,11 @@ fn baked_face_lighting(
         };
     }
 
+    // `own` is `Some` exactly when the AO base is the block's own cell.
     let base = if on_plane { front } else { local };
+    let base_sample = own.unwrap_or(front_sample);
+    let front_occ = encode_occ(front_sample.block);
+    let base_occ = encode_occ(base_sample.block);
     let mut step_u = [0; 3];
     step_u[u_axis] = 1;
     let mut step_v = [0; 3];
@@ -3057,14 +3062,14 @@ fn baked_face_lighting(
             // centre light reads the face-front cell when `bits.get(0)`
             // (`on_plane`) or `!frontState.isSolidRender(...)`, otherwise the
             // block's own cell; the brightness term always reads `base`.
-            light: if on_plane || !view_blocking_of(encode_occ(front_sample.block)) {
+            light: if on_plane || !view_blocking_of(front_occ) {
                 front_sample.light
             } else {
-                own.light
+                base_sample.light
             },
-            collision_full: is_full_cube(view.sample(base).block),
-            view_blocking: view_blocking_of(encode_occ(view.sample(base).block)),
-            light_block: light_block_of(encode_occ(view.sample(base).block)),
+            collision_full: is_full_cube(base_sample.block),
+            view_blocking: view_blocking_of(base_occ),
+            light_block: light_block_of(base_occ),
         },
     );
     let corners = face_corners(&samples);

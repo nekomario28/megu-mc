@@ -273,21 +273,39 @@ struct CachedState {
     origin: Option<BakedBlockStateMesh>,
 }
 
+/// Inline slots for the per-block selector resolution in [`CachedState::faces_at`].
+/// Vanilla multipart blockstates resolve a handful of groups per state at most,
+/// so the common case stays heap-free; a custom pack with more groups spills the
+/// remaining selections into one `Vec` instead of failing or truncating.
+const INLINE_SELECTED_GROUPS: usize = 8;
+
 impl CachedState {
     fn faces_at(&self, pos: [i32; 3]) -> Option<impl Iterator<Item = (&BakedModelQuad, bool)>> {
-        if self.groups.iter().any(|group| group.at(pos).is_none()) {
-            return None;
+        // One `position_hash` + `partition_point` per group per block: the
+        // selection is resolved once here and reused by both the
+        // `ambientocclusion` read and every emitted quad. The three former
+        // consumers (the "any group failed" gate, the flag read and the
+        // returned iterator) each re-resolved every selector.
+        let mut inline: [Option<&BakedModel>; INLINE_SELECTED_GROUPS] =
+            [None; INLINE_SELECTED_GROUPS];
+        let mut spilled: Vec<&BakedModel> = Vec::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            // A group whose chosen variant failed to bake makes the whole state
+            // unbakeable, which is the gate the former `.any(...)` performed.
+            let model = group.at(pos)?;
+            match inline.get_mut(index) {
+                Some(slot) => *slot = Some(model),
+                None => spilled.push(model),
+            }
         }
-        let first_ambient_occlusion = self
-            .groups
-            .iter()
-            .filter_map(|group| group.at(pos))
-            .next()
-            .is_some_and(|model| model.ambient_occlusion);
+        // Vanilla reads `ambientocclusion` off each selected model; every
+        // consumer here shares the first one's value.
+        let first_ambient_occlusion = inline[0].is_some_and(|model| model.ambient_occlusion);
         Some(
-            self.groups
-                .iter()
-                .filter_map(move |group| group.at(pos))
+            inline
+                .into_iter()
+                .flatten()
+                .chain(spilled)
                 .flat_map(move |model| {
                     model
                         .quads
@@ -377,64 +395,43 @@ impl BakedBlockStateCache {
     }
 
     fn cached_state(&mut self, state_id: u32) -> Option<&CachedState> {
-        if self.baked.contains_key(&state_id) {
-            self.stats.baked_hits += 1;
-            return self.baked.get(&state_id).and_then(Option::as_ref);
-        }
-        let result = usize::try_from(state_id)
-            .ok()
-            .and_then(|index| self.state_names.get(index))
-            .and_then(|state| self.catalog.bake_state(state, &mut self.variants))
-            .map(|groups| {
-                let origin = self.summarize_origin(state_id, &groups);
-                CachedState { groups, origin }
-            });
-        if let Some(mesh) = result.as_ref().and_then(|state| state.origin.as_ref()) {
-            if mesh.is_full_opaque_cube {
-                self.stats.full_cube_fast_paths += 1;
+        // Split field borrows so the hit path is one SipHash probe: the former
+        // `contains_key` + `get` pair hashed the same key on every meshed cell.
+        let Self {
+            catalog,
+            state_names,
+            baked,
+            variants,
+            greedy_material_check,
+            stats,
+        } = self;
+        // Single-probe entry lookup: avoids hashing `state_id` twice on hits
+        // (`contains_key` + `get`) and on misses (`get` + `insert` + `get`).
+        match baked.entry(state_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                stats.baked_hits += 1;
+                entry.into_mut().as_ref()
             }
-        } else {
-            self.stats.baked_misses += 1;
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let result = usize::try_from(state_id)
+                    .ok()
+                    .and_then(|index| state_names.get(index))
+                    .and_then(|state| catalog.bake_state(state, variants))
+                    .map(|groups| {
+                        let origin =
+                            summarize_origin(state_id, &groups, greedy_material_check.as_deref());
+                        CachedState { groups, origin }
+                    });
+                if let Some(mesh) = result.as_ref().and_then(|state| state.origin.as_ref()) {
+                    if mesh.is_full_opaque_cube {
+                        stats.full_cube_fast_paths += 1;
+                    }
+                } else {
+                    stats.baked_misses += 1;
+                }
+                slot.insert(result).as_ref()
+            }
         }
-        self.baked.insert(state_id, result);
-        self.baked.get(&state_id).and_then(Option::as_ref)
-    }
-
-    fn summarize_origin(
-        &self,
-        state_id: u32,
-        groups: &[BakedVariantGroup],
-    ) -> Option<BakedBlockStateMesh> {
-        let mut quads = Vec::new();
-        for group in groups {
-            quads.extend_from_slice(&group.at([0; 3])?.quads);
-        }
-        let first = quads.first()?;
-        let uses_tint = quads.iter().any(|quad| quad.tintindex >= 0);
-        let is_full_opaque_cube = self.greedy_material_check.as_ref().is_some_and(|check| {
-            !uses_tint
-                && groups.len() == 1
-                && groups[0].choices.len() == 1
-                && groups[0]
-                    .at([0; 3])
-                    .is_some_and(|model| model.ambient_occlusion)
-                && is_full_unit_cube(&quads)
-                && quads
-                    .iter()
-                    .all(|quad| quad.texture == first.texture && check(state_id, quad))
-        });
-        let textures = quads
-            .iter()
-            .map(|quad| quad.texture.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        Some(BakedBlockStateMesh {
-            quads,
-            is_full_opaque_cube,
-            uses_tint,
-            textures,
-        })
     }
 
     /// Return the origin mesh for previews and existing state-id callers.
@@ -485,6 +482,47 @@ impl BakedBlockStateCache {
     pub fn stats(&self) -> BakedModelCacheStats {
         self.stats
     }
+}
+
+/// Origin mesh summary for one baked state: the geometry selected at block
+/// `[0; 3]`, its tint usage, and whether the greedy terrain stream may take it.
+/// Lives outside `BakedBlockStateCache` so `cached_state` can hold split field
+/// borrows while summarizing.
+fn summarize_origin(
+    state_id: u32,
+    groups: &[BakedVariantGroup],
+    greedy_material_check: Option<&GreedyMaterialCheck>,
+) -> Option<BakedBlockStateMesh> {
+    let mut quads = Vec::new();
+    for group in groups {
+        quads.extend_from_slice(&group.at([0; 3])?.quads);
+    }
+    let first = quads.first()?;
+    let uses_tint = quads.iter().any(|quad| quad.tintindex >= 0);
+    let is_full_opaque_cube = greedy_material_check.is_some_and(|check| {
+        !uses_tint
+            && groups.len() == 1
+            && groups[0].choices.len() == 1
+            && groups[0]
+                .at([0; 3])
+                .is_some_and(|model| model.ambient_occlusion)
+            && is_full_unit_cube(&quads)
+            && quads
+                .iter()
+                .all(|quad| quad.texture == first.texture && check(state_id, quad))
+    });
+    let textures = quads
+        .iter()
+        .map(|quad| quad.texture.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Some(BakedBlockStateMesh {
+        quads,
+        is_full_opaque_cube,
+        uses_tint,
+        textures,
+    })
 }
 
 fn is_full_unit_cube(quads: &[BakedModelQuad]) -> bool {

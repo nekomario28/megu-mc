@@ -2,8 +2,7 @@
 //! Live Protocol 767 world cache, block-state classification, `client-port`
 //! greedy meshing + vertex packing + translucent sorting, and collision lookup.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
@@ -13,9 +12,7 @@ use megu_core::render_cs::{
     bfs_visible_sections, BfsScratch, SectionRenderMetadata, SectionVisBits,
 };
 
-use megu_client_mesh::ffi::{
-    ABI_OK, PackedVertex, megu_client_mesh_pack_vertices, megu_client_mesh_sort_translucent,
-};
+use megu_client_mesh::ffi::{PackedVertex, pack_vertices_into, sort_translucent_into};
 use megu_client_mesh::vanilla_block_models::{BakedBlockStateCache, VanillaBlockModelCatalog};
 use megu_client_mesh::{
     ALL_FACES, BakedTerrainFace, Block, BlockShape, CUTOUT, CompactLight,
@@ -50,97 +47,50 @@ use crate::visual_facts::{self, TintSource};
 pub type BlockAtlasSpriteLookup = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync>;
 
 // ---------------------------------------------------------------------------
-// Safe Rust wrappers over client-port vertex packing and translucent sorting
+// Vertex packing and translucent sorting
 // ---------------------------------------------------------------------------
 
+/// Pack four 16-byte vertices per quad, corner order preserved.
+///
+/// Delegates to the in-crate packer, which applies the same validation and the
+/// same vertex layout as the C ABI entry point in a single pass. The former
+/// query-call-then-fill pair validated every quad twice per section rebuild.
 pub fn pack_vertices(quads: &[Quad]) -> Result<Vec<PackedVertex>, i32> {
-    if quads.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut required = 0usize;
-    let query = unsafe {
-        megu_client_mesh_pack_vertices(
-            quads.as_ptr(),
-            quads.len(),
-            std::ptr::null_mut(),
-            0,
-            &mut required,
-        )
-    };
-    if query != ABI_OK {
-        return Err(query);
-    }
-    let mut out = vec![PackedVertex::default(); required];
-    let mut written = 0usize;
-    let status = unsafe {
-        megu_client_mesh_pack_vertices(
-            quads.as_ptr(),
-            quads.len(),
-            out.as_mut_ptr(),
-            out.len(),
-            &mut written,
-        )
-    };
-    if status != ABI_OK {
-        return Err(status);
-    }
-    out.truncate(written);
+    let mut out = Vec::with_capacity(quads.len().saturating_mul(4));
+    pack_vertices_into(quads, &mut out)?;
     Ok(out)
 }
 
-fn packed_vertices_digest(vertices: &[PackedVertex]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for vertex in vertices {
-        vertex.position.hash(&mut hasher);
-        vertex.state_id.hash(&mut hasher);
-        vertex.attributes.hash(&mut hasher);
-        vertex.tint.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
+/// Order translucent quad indices back-to-front from `camera`.
+///
+/// Same single-pass rationale as [`pack_vertices`]: one walk of `quads`
+/// validates, keys and sorts, instead of a counting query followed by a fill.
 pub fn sort_translucent(quads: &[Quad], camera: [f32; 3]) -> Result<Vec<u32>, i32> {
-    if quads.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut required = 0usize;
-    let query = unsafe {
-        megu_client_mesh_sort_translucent(
-            quads.as_ptr(),
-            quads.len(),
-            camera[0],
-            camera[1],
-            camera[2],
-            std::ptr::null_mut(),
-            0,
-            &mut required,
-        )
-    };
-    if query != ABI_OK {
-        return Err(query);
-    }
-    if required == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = vec![0u32; required];
-    let mut written = 0usize;
-    let status = unsafe {
-        megu_client_mesh_sort_translucent(
-            quads.as_ptr(),
-            quads.len(),
-            camera[0],
-            camera[1],
-            camera[2],
-            out.as_mut_ptr(),
-            out.len(),
-            &mut written,
-        )
-    };
-    if status != ABI_OK {
-        return Err(status);
-    }
-    out.truncate(written);
+    let mut out = Vec::new();
+    sort_translucent_into(quads, camera, &mut out)?;
     Ok(out)
+}
+
+/// Order-sensitive 64-bit fingerprint of one section's packed vertices.
+///
+/// `client-gpu` compares it to detect changed section payloads, so it must be
+/// deterministic across runs, threads and replicas, and it must move when any
+/// byte of the buffer moves. Folding each vertex's four `u32` lanes into two
+/// `u64` words and mixing them with one rotate-multiply step per word does that
+/// without hashing 16 bytes at a time through SipHash, and the length finalizer
+/// keeps a buffer from colliding with a prefix of a longer one. This is a
+/// change detector, not a cryptographic digest.
+pub fn packed_vertices_digest(vertices: &[PackedVertex]) -> u64 {
+    // `0x9E3779B97F4A7C15`: the odd 64-bit golden-ratio mix word.
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut digest = 0u64;
+    for vertex in vertices {
+        let low = (u64::from(vertex.position) << 32) | u64::from(vertex.state_id);
+        let high = (u64::from(vertex.attributes) << 32) | u64::from(vertex.tint);
+        digest = (digest.rotate_left(5) ^ low).wrapping_mul(MIX);
+        digest = (digest.rotate_left(5) ^ high).wrapping_mul(MIX);
+    }
+    (digest ^ vertices.len() as u64).wrapping_mul(MIX)
 }
 
 // ---------------------------------------------------------------------------
@@ -4445,7 +4395,13 @@ pub struct WorldState {
     /// Shaped non-cube terrain quads whose fractional coordinates/extents
     /// cannot be encoded by the integer-grid `PackedVertex` C ABI.
     unpacked_terrain: CoordMap<SectionCoord, Vec<Quad>>,
-    packed_meshes: HashMap<SectionCoord, Vec<PackedVertex>>,
+    /// Reusable direction-bucket regrouping buffer for
+    /// [`Self::derive_section_artifacts`]: the grouped quad list is otherwise
+    /// allocated and freed on every section rebuild.
+    mesh_group_scratch: Vec<Quad>,
+    /// Packed 16-byte terrain vertices per section, hashed through the shared
+    /// deterministic coordinate hasher like the other per-section artifacts.
+    packed_meshes: CoordMap<SectionCoord, Vec<PackedVertex>>,
     packed_mesh_digests: CoordMap<SectionCoord, u64>,
     /// Monotonic per-section mesh-content revision, bumped on every mesh
     /// rebuild or translucent re-sort so `client-gpu` detects changes with
@@ -4872,7 +4828,8 @@ impl WorldState {
             baked_catalog_epoch: 0,
             baked_terrain: CoordMap::default(),
             unpacked_terrain: CoordMap::default(),
-            packed_meshes: HashMap::new(),
+            mesh_group_scratch: Vec::new(),
+            packed_meshes: CoordMap::default(),
             packed_mesh_digests: CoordMap::default(),
             section_mesh_revisions: CoordMap::default(),
             next_mesh_revision: 1,
@@ -5917,11 +5874,13 @@ impl WorldState {
     pub fn unload_chunk(&mut self, cx: i32, cz: i32) {
         if let Some(col) = self.columns.remove(&(cx, cz)) {
             let min_sy = self.dimension.min_section_y();
+            // `remove_section_mesh` subtracts each section's quad, vertex and
+            // translucent totals as it drops the artifacts, so unloading a
+            // column no longer rescans every loaded section.
             for idx in 0..col.sections.len() {
                 self.remove_section_mesh(SectionCoord(cx, min_sy + idx as i32, cz));
             }
             self.chunks_unloaded += 1;
-            self.recompute_live_totals();
         }
         self.forget_chunk(cx, cz);
     }
@@ -6091,12 +6050,10 @@ impl WorldState {
         self.section_dynamic_states.remove(&coord);
         self.baked_terrain.remove(&coord);
         self.unpacked_terrain.remove(&coord);
-        self.packed_meshes.remove(&coord);
+        self.drop_live_totals(coord);
         self.packed_mesh_digests.remove(&coord);
         self.section_mesh_revisions.remove(&coord);
-        self.translucent_orders.remove(&coord);
         self.released_translucent_slots.remove(&coord);
-        self.quad_counts.remove(&coord);
         self.direction_buckets.remove(&coord);
         if self.visibility.remove(&coord).is_some() {
             self.visibility_revision = self.visibility_revision.wrapping_add(1);
@@ -6118,12 +6075,20 @@ impl WorldState {
             vis_bits: faces.to_vis_bits(),
             renderable,
         };
-        if self.visibility.get(&coord).is_some_and(|prev| {
-            prev.faces == entry.faces && prev.renderable == entry.renderable
-        }) {
-            return;
+        // One probe: the former `get` + `insert` hashed the section key twice
+        // for every loaded section.
+        match self.visibility.entry(coord) {
+            Entry::Occupied(mut occupied) => {
+                let previous = occupied.get();
+                if previous.faces == entry.faces && previous.renderable == entry.renderable {
+                    return;
+                }
+                *occupied.get_mut() = entry;
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(entry);
+            }
         }
-        self.visibility.insert(coord, entry);
         self.visibility_revision = self.visibility_revision.wrapping_add(1);
     }
 
@@ -6199,10 +6164,11 @@ impl WorldState {
         refresh.extend(resorted);
 
         if !refresh.is_empty() {
+            // `derive_section_artifacts` maintains `metrics` per section, so a
+            // rebuild batch needs no scan over every loaded section.
             for coord in refresh {
                 self.derive_section_artifacts(coord, camera)?;
             }
-            self.recompute_live_totals();
         }
         Ok(rebuilt_count)
     }
@@ -6233,14 +6199,17 @@ impl WorldState {
         }
         self.released_translucent_slots.remove(&coord);
 
-        let (grouped, buckets, unpacked) = {
+        // The grouped list is section-scoped, so it borrows the world's reusable
+        // buffer instead of allocating and freeing a `Vec<Quad>` per rebuild.
+        let mut grouped = std::mem::take(&mut self.mesh_group_scratch);
+        grouped.clear();
+        let mut unpacked = Vec::new();
+        let buckets = {
             let quads = self.mesh_cache.mesh(coord).unwrap_or(&[]);
             if !quads.iter().any(Quad::needs_unpacked_terrain) {
-                let (grouped, buckets) = DirectionBuckets::group(quads);
-                (grouped, buckets, Vec::new())
+                DirectionBuckets::group_into(quads, &mut grouped)
             } else {
                 let mut packable = Vec::with_capacity(quads.len());
-                let mut unpacked = Vec::new();
                 for &quad in quads {
                     // `Quad::needs_unpacked_terrain` owns both halves of this
                     // split: shaped geometry the integer grid cannot place, and
@@ -6254,8 +6223,7 @@ impl WorldState {
                         packable.push(quad);
                     }
                 }
-                let (grouped, buckets) = DirectionBuckets::group(&packable);
-                (grouped, buckets, unpacked)
+                DirectionBuckets::group_into(&packable, &mut grouped)
             }
         };
         if unpacked.is_empty() {
@@ -6263,18 +6231,19 @@ impl WorldState {
         } else {
             self.unpacked_terrain.insert(coord, unpacked);
         }
-        self.quad_counts.insert(coord, grouped.len());
+        self.set_quad_count(coord, grouped.len());
         self.direction_buckets.insert(coord, buckets);
         self.render_regions.upload(coord, &grouped);
 
         let t_pack = Instant::now();
-        let packed = pack_vertices(&grouped)
+        let mut packed = Vec::with_capacity(grouped.len().saturating_mul(4));
+        pack_vertices_into(&grouped, &mut packed)
             .map_err(|code| format!("pack_vertices failed with ABI code {code}"))?;
         self.metrics.total_pack_us += t_pack.elapsed().as_micros() as u64;
         debug_assert_eq!(packed.len(), grouped.len() * 4);
         self.packed_mesh_digests
             .insert(coord, packed_vertices_digest(&packed));
-        self.packed_meshes.insert(coord, packed);
+        self.set_packed_mesh(coord, packed);
 
         let local_cam = [
             camera[0] - (coord.0 * 16) as f32,
@@ -6282,10 +6251,12 @@ impl WorldState {
             camera[2] - (coord.2 * 16) as f32,
         ];
         let t_sort = Instant::now();
-        let order = sort_translucent(&grouped, local_cam)
+        let mut order = Vec::new();
+        sort_translucent_into(&grouped, local_cam, &mut order)
             .map_err(|code| format!("sort_translucent failed with ABI code {code}"))?;
         self.metrics.total_sort_us += t_sort.elapsed().as_micros() as u64;
-        self.translucent_orders.insert(coord, order);
+        self.set_translucent_order(coord, order);
+        self.mesh_group_scratch = grouped;
         Ok(())
     }
 
@@ -6312,7 +6283,7 @@ impl WorldState {
                     .unwrap_or(u32::MAX)
             })
             .collect();
-        self.translucent_orders.insert(coord, order);
+        self.set_translucent_order(coord, order);
     }
 
     /// Visibility-graph nodes for `GraphCuller::search`: every loaded
@@ -6561,8 +6532,7 @@ impl WorldState {
         let packed_bytes = if self.mesh_cache.released_mesh_meta(coord).is_some() {
             self.packed_mesh_digests.remove(&coord);
             self.render_regions.remove(coord);
-            self.packed_meshes
-                .remove(&coord)
+            self.take_packed_mesh(coord)
                 .map_or(0, |verts| verts.len() * std::mem::size_of::<PackedVertex>())
         } else {
             0
@@ -6570,10 +6540,72 @@ impl WorldState {
         quad_bytes + packed_bytes
     }
 
+    /// Full rescan of the live renderer totals from the per-section maps.
+    ///
+    /// Every other site maintains the totals incrementally through
+    /// [`Self::set_quad_count`], [`Self::set_packed_mesh`],
+    /// [`Self::set_translucent_order`] and [`Self::drop_live_totals`], so this
+    /// stays the reset-time authority (and the invariant the incremental paths
+    /// are tested against) rather than a per-unload cost.
     fn recompute_live_totals(&mut self) {
         self.metrics.total_quads = self.quad_counts.values().sum();
         self.metrics.packed_vertices = self.packed_meshes.values().map(Vec::len).sum();
         self.metrics.translucent_quads = self.translucent_orders.values().map(Vec::len).sum();
+    }
+
+    /// Store `coord`'s grouped quad count, keeping `metrics.total_quads` exact.
+    fn set_quad_count(&mut self, coord: SectionCoord, count: usize) {
+        if let Some(previous) = self.quad_counts.insert(coord, count) {
+            self.metrics.total_quads = self.metrics.total_quads.saturating_sub(previous);
+        }
+        self.metrics.total_quads += count;
+    }
+
+    /// Store `coord`'s packed vertex buffer, keeping `metrics.packed_vertices`
+    /// exact.
+    fn set_packed_mesh(&mut self, coord: SectionCoord, packed: Vec<PackedVertex>) {
+        let vertices = packed.len();
+        let metrics = &mut self.metrics;
+        if let Some(previous) = self.packed_meshes.insert(coord, packed) {
+            metrics.packed_vertices = metrics.packed_vertices.saturating_sub(previous.len());
+        }
+        metrics.packed_vertices += vertices;
+    }
+
+    /// Remove and return `coord`'s packed vertex buffer, keeping
+    /// `metrics.packed_vertices` exact.
+    fn take_packed_mesh(&mut self, coord: SectionCoord) -> Option<Vec<PackedVertex>> {
+        let packed = self.packed_meshes.remove(&coord)?;
+        self.metrics.packed_vertices = self.metrics.packed_vertices.saturating_sub(packed.len());
+        Some(packed)
+    }
+
+    /// Store `coord`'s translucent draw order, keeping
+    /// `metrics.translucent_quads` exact.
+    fn set_translucent_order(&mut self, coord: SectionCoord, order: Vec<u32>) {
+        let quads = order.len();
+        let metrics = &mut self.metrics;
+        if let Some(previous) = self.translucent_orders.insert(coord, order) {
+            metrics.translucent_quads = metrics.translucent_quads.saturating_sub(previous.len());
+        }
+        metrics.translucent_quads += quads;
+    }
+
+    /// Drop every live-total contribution `coord` owns: its grouped quad count,
+    /// its packed vertices and its translucent order. Used by
+    /// [`Self::remove_section_mesh`], which is the single removal path for a
+    /// section's artifacts.
+    fn drop_live_totals(&mut self, coord: SectionCoord) {
+        let metrics = &mut self.metrics;
+        if let Some(quads) = self.quad_counts.remove(&coord) {
+            metrics.total_quads = metrics.total_quads.saturating_sub(quads);
+        }
+        if let Some(packed) = self.packed_meshes.remove(&coord) {
+            metrics.packed_vertices = metrics.packed_vertices.saturating_sub(packed.len());
+        }
+        if let Some(order) = self.translucent_orders.remove(&coord) {
+            metrics.translucent_quads = metrics.translucent_quads.saturating_sub(order.len());
+        }
     }
 
     pub fn collect_collision_aabbs(&self, sweep: Aabb) -> Vec<Aabb> {
@@ -9541,6 +9573,152 @@ mod tests {
         assert_eq!(world.get_block_state(0, -64, 0), Some(2));
         assert_eq!(world.get_block_state(1, -64, 0), Some(1));
     }
+    /// `packed_vertices_digest` is the mesh-change detector `client-gpu`
+    /// compares: the same buffer must always fold to the same word, the buffer
+    /// length must participate, and a single flipped bit in any lane of any
+    /// vertex must move the result.
+    #[test]
+    fn packed_vertex_digest_is_deterministic_and_single_byte_sensitive() {
+        let base: Vec<PackedVertex> = (0u32..8)
+            .map(|lane| PackedVertex {
+                position: 0x0102_0304_u32 ^ lane,
+                state_id: 0x0506_0708_u32 ^ lane.rotate_left(7),
+                attributes: 0x090a_0b0c_u32 ^ lane.rotate_left(13),
+                tint: 0x0d0e_0f10_u32 ^ lane.rotate_left(19),
+            })
+            .collect();
+        let digest = packed_vertices_digest(&base);
+        assert_eq!(digest, packed_vertices_digest(&base.clone()));
+        assert_ne!(
+            digest,
+            packed_vertices_digest(&base[..base.len() - 1]),
+            "the length finalizer must separate a truncated buffer"
+        );
+        for index in 0..base.len() {
+            for shift in [0u32, 8, 16, 24] {
+                for lane in 0..4 {
+                    let mut mutated = base.clone();
+                    let vertex = &mut mutated[index];
+                    let field = match lane {
+                        0 => &mut vertex.position,
+                        1 => &mut vertex.state_id,
+                        2 => &mut vertex.attributes,
+                        _ => &mut vertex.tint,
+                    };
+                    *field ^= 1 << shift;
+                    assert_ne!(
+                        digest,
+                        packed_vertices_digest(&mutated),
+                        "flipping bit {shift} of lane {lane} of vertex {index} must move the digest"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The live `metrics` totals are maintained per section now, so they must
+    /// agree with a full rescan after a rebuild, a released-section re-sort, a
+    /// release and an unload — the paths that used to call
+    /// `recompute_live_totals` for the whole world.
+    #[test]
+    fn mesh_metrics_match_a_full_recompute_across_rebuild_release_and_unload() {
+        use crate::protocol::DecodedSection;
+
+        fn assert_matches_recompute(world: &mut WorldState) {
+            let incremental = world.metrics;
+            world.recompute_live_totals();
+            assert_eq!(
+                incremental.total_quads, world.metrics.total_quads,
+                "total_quads"
+            );
+            assert_eq!(
+                incremental.packed_vertices, world.metrics.packed_vertices,
+                "packed_vertices"
+            );
+            assert_eq!(
+                incremental.translucent_quads, world.metrics.translucent_quads,
+                "translucent_quads"
+            );
+        }
+
+        fn load_column(world: &mut WorldState) {
+            world
+                .apply_chunk(DecodedChunk {
+                    cx: 0,
+                    cz: 0,
+                    sections: (0..4)
+                        .map(|_| {
+                            let mut states = Box::new([1; SECTION_CELLS]);
+                            // Water at the top of every section: hidden under
+                            // the section above, so only the topmost one shows a
+                            // face — enough to keep the translucent order
+                            // populated without shaping the rest.
+                            states[15 << 8] = 80;
+                            DecodedSection {
+                                non_air: SECTION_CELLS as i16,
+                                states,
+                                biomes: [0; 64],
+                            }
+                        })
+                        .collect(),
+                    block_entities: Vec::new(),
+                    light: DecodedLightData {
+                        sky_mask: Vec::new(),
+                        block_mask: Vec::new(),
+                        empty_sky_mask: Vec::new(),
+                        empty_block_mask: Vec::new(),
+                        sky_arrays: Vec::new(),
+                        block_arrays: Vec::new(),
+                    },
+                })
+                .unwrap();
+        }
+
+        let mut world = WorldState::new(
+            DimensionMeta {
+                name: "minecraft:overworld".to_string(),
+                min_y: 0,
+                height: 64,
+                has_skylight: true,
+            },
+            BlockTable::builtin(),
+        );
+        let camera = [8.0, 8.0, 8.0];
+        load_column(&mut world);
+        world.rebuild_dirty_bounded(usize::MAX, camera).unwrap();
+        assert!(world.metrics.total_quads > 0);
+        assert!(world.metrics.packed_vertices > 0);
+        assert!(world.metrics.translucent_quads > 0);
+        assert_matches_recompute(&mut world);
+
+        // Releasing the VRAM-uploaded section drops only its packed vertex copy.
+        // The topmost section is the one whose water survives the mesh, so it
+        // also owns the kept translucent quads the re-sort below rewrites.
+        let released = SectionCoord(0, 3, 0);
+        assert!(world.release_uploaded_section_cpu_copies(released) > 0);
+        assert_matches_recompute(&mut world);
+
+        // The released section's camera-driven re-sort replaces its stored order
+        // rather than adding a second one.
+        world
+            .derive_section_artifacts(released, [40.0, 8.0, 8.0])
+            .unwrap();
+        assert_matches_recompute(&mut world);
+
+        // Unloading the column removes every section's contribution.
+        world.unload_chunk(0, 0);
+        assert_eq!(world.metrics.total_quads, 0);
+        assert_eq!(world.metrics.packed_vertices, 0);
+        assert_eq!(world.metrics.translucent_quads, 0);
+        assert_matches_recompute(&mut world);
+
+        // A re-loaded column contributes again from zero.
+        load_column(&mut world);
+        world.rebuild_dirty_bounded(usize::MAX, camera).unwrap();
+        assert!(world.metrics.packed_vertices > 0);
+        assert_matches_recompute(&mut world);
+    }
+
     #[test]
     fn dynamic_mod_states_keep_full_u32_identity_and_sparse_light_facts() {
         let dynamic_id = 1_000_042;

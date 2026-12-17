@@ -272,6 +272,82 @@ unsafe fn validate_quad_enums(quad: *const Quad) -> bool {
     direction <= Direction::East as u8 && layer <= Layer::Fluid as u8
 }
 
+/// Pack four vertices per input quad into `out`, replacing its contents.
+///
+/// Safe in-crate counterpart of [`megu_client_mesh_pack_vertices`] for Rust
+/// callers that own their output buffer: the same `is_packable` validation and
+/// the same `pack_quad` layout, but in one pass — the C ABI needs a query call
+/// plus a fill call to size a caller-allocated buffer, and re-validating every
+/// quad on the second call made that pair cost two validation passes. `Err`
+/// carries the status the C entry point reports for the same input.
+pub fn pack_vertices_into(quads: &[Quad], out: &mut Vec<PackedVertex>) -> Result<(), i32> {
+    out.clear();
+    if !quads.iter().all(is_packable) {
+        return Err(ABI_INVALID_ARGUMENT);
+    }
+    out.reserve(quads.len().saturating_mul(4));
+    for quad in quads {
+        out.extend_from_slice(&pack_quad(quad));
+    }
+    Ok(())
+}
+
+/// Collect translucent quad indices back-to-front into `out`, replacing its
+/// contents.
+///
+/// Safe in-crate counterpart of [`megu_client_mesh_sort_translucent`]: the same
+/// finiteness validation, the same `depth_key` ordering and the same quad-index
+/// tie-break, in one pass over `quads` instead of a counting query plus a sorting
+/// fill. The order buffer comes from the shared mesher scratch, so a call
+/// allocates only `out`.
+pub fn sort_translucent_into(
+    quads: &[Quad],
+    camera: [f32; 3],
+    out: &mut Vec<u32>,
+) -> Result<(), i32> {
+    out.clear();
+    if u32::try_from(quads.len()).is_err() || !camera.into_iter().all(f32::is_finite) {
+        return Err(ABI_INVALID_ARGUMENT);
+    }
+    let status = with_scratch(|scratch| {
+        let mut order = std::mem::take(&mut scratch.sort_buf);
+        order.clear();
+        let mut status = ABI_OK;
+        for (index, quad) in quads.iter().enumerate() {
+            if !is_translucent(quad) {
+                continue;
+            }
+            if quad
+                .positions
+                .iter()
+                .any(|pos| !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite())
+            {
+                status = ABI_INVALID_ARGUMENT;
+                break;
+            }
+            order.push((depth_key(quad, camera), index as u32));
+        }
+        if status == ABI_OK {
+            // Every position and camera component above is finite, so the depth
+            // keys have a total order and the equality fallback is unreachable;
+            // it exists so this path never panics on an exotic float input.
+            order.sort_unstable_by(|(left, i), (right, j)| {
+                right
+                    .partial_cmp(left)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(i.cmp(j))
+            });
+            out.extend(order.iter().map(|&(_, index)| index));
+        }
+        scratch.sort_buf = order;
+        status
+    });
+    if status != ABI_OK {
+        return Err(status);
+    }
+    Ok(())
+}
+
 /// Pack four vertices per input quad directly into a caller-owned buffer.
 ///
 /// # Safety

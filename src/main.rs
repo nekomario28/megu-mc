@@ -10387,6 +10387,28 @@ fn prepare_live_mob_dimension(
     stage.grid = Some(grid);
 }
 
+thread_local! {
+    /// Reused `e:<eid>` map key for the per-mob hot lookups. The registries are
+    /// keyed by `String`, so `format!` per lookup is a heap allocation per mob
+    /// per registry per tick; the key is rebuilt in place instead.
+    static ENTITY_KEY: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Run `f` with this thread's reusable `e:<eid>` key. The key is only valid
+/// inside `f`, and `f` must not re-enter: the buffer is borrowed for the call.
+fn with_entity_key<R>(eid: i32, f: impl FnOnce(&str) -> R) -> R {
+    // `std::fmt::Write`, not the `std::io::Write` this file imports at the top.
+    use std::fmt::Write as _;
+    ENTITY_KEY.with(|cell| {
+        let mut key = cell.borrow_mut();
+        key.clear();
+        // Writing an integer into a `String` cannot fail.
+        let _ = write!(key, "e:{eid}");
+        f(&key)
+    })
+}
+
 /// Phase 2 of `mob_tick` for one dimension: `pushEntities` and the untouched
 /// serial mob loop. Every mutation, broadcast and RNG draw in the tick's mob
 /// phase happens here, in `DimId::all_registered()` order — the prepare pass
@@ -10459,17 +10481,22 @@ fn commit_live_mob_dimension(
     let mut breed_scratch = SpatialScratch::default();
     let breed_cands = &mut *breed_cands;
     let world = LiveWorldPathAdapter::new(dim, reg);
+    // Dense eid → snapshot index for this dimension pass: the melee victim
+    // lookup below used to rescan the whole snapshot per attacker.
+    let mut by_eid: HashMap<i32, usize> = HashMap::with_capacity(mobs_snap.len());
+    for (idx, mob) in mobs_snap.iter().enumerate() {
+        by_eid.entry(mob.eid).or_insert(idx);
+    }
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
         if dead_by_cramming[mob_idx] {
             continue;
         }
         // Check `NoAI`/`Invulnerable` before acquiring `m.pos` so lock order stays flat.
-        let (is_no_ai, is_invulnerable) = {
-            let key = format!("e:{}", m.eid);
+        let (is_no_ai, is_invulnerable) = with_entity_key(m.eid, |key| {
             data_entity_extras()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
+                .get(key)
                 .map_or((false, false), |tag| {
                     (
                         tag.get("NoAI").and_then(data_nbt_f64).is_some_and(|v| v != 0.0),
@@ -10478,7 +10505,7 @@ fn commit_live_mob_dimension(
                             .is_some_and(|v| v != 0.0),
                     )
                 })
-        };
+        });
         // Vanilla 1.21.1 `Zombie.aiStep`/`AbstractSkeleton.aiStep`: `NoAI:1b`
         // suppresses `serverAiStep` goals, NOT `aiStep` daylight sun-burning;
         // only `Invulnerable`, helmet, shade, water/rain, or fire resistance do.
@@ -10908,18 +10935,20 @@ fn commit_live_mob_dimension(
             let cap = server_ticks(140) as u32;
             let cur = match map.get(&m.eid).copied() {
                 Some(v) => v,
-                None => data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&format!("e:{}", m.eid))
-                    .and_then(|t| t.get("TicksFrozen"))
-                    .and_then(|t| match t {
-                        ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
-                        ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
-                        _ => None,
-                    })
-                    .unwrap_or(0)
-                    .min(cap),
+                None => with_entity_key(m.eid, |key| {
+                    data_entity_extras()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(key)
+                        .and_then(|t| t.get("TicksFrozen"))
+                        .and_then(|t| match t {
+                            ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                            ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                        .min(cap)
+                }),
             };
             let next = if in_powder_snow && !freeze_immune {
                 (cur + 1).min(cap)
@@ -11391,44 +11420,45 @@ fn commit_live_mob_dimension(
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
-                let attr_key = format!("e:{}", m.eid);
-                let has_attack_damage = attrs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&attr_key)
-                    .and_then(|map| map.get("generic.attack_damage"))
-                    .is_some();
-                let dmg = if has_attack_damage {
-                    attr_effective_of(&attr_key, "generic.attack_damage") as f32
-                } else {
-                    3.0
-                };
+                let dmg = with_entity_key(m.eid, |key| {
+                    let has_attack_damage = attrs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(key)
+                        .and_then(|map| map.get("generic.attack_damage"))
+                        .is_some();
+                    if has_attack_damage {
+                        attr_effective_of(key, "generic.attack_damage") as f32
+                    } else {
+                        3.0
+                    }
+                });
                 live_mob_melee(m, player.client, pos, dmg, 0.35);
             }
         } else if let Some(victim_eid) = result.attack_target {
-            if let Some(victim) = mobs_snap.iter().find(|other| {
-                other.eid == victim_eid
-                    && other.dim == dim
-                    && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
-            }) {
-                let attr_key = format!("e:{}", m.eid);
-                let has_attack_damage = attrs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&attr_key)
-                    .and_then(|map| map.get("generic.attack_damage"))
-                    .is_some();
-                let dmg = if has_attack_damage {
-                    attr_effective_of(&attr_key, "generic.attack_damage") as f32
-                } else if etype_is(m.etype, "iron_golem") {
-                    15.0
-                } else if etype_is(m.etype, "wolf") {
-                    4.0
-                } else if etype_is(m.etype, "fox") {
-                    2.0
-                } else {
-                    3.0
-                };
+            let victim = by_eid.get(&victim_eid).map(|&idx| &mobs_snap[idx]).filter(|other| {
+                other.dim == dim && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+            });
+            if let Some(victim) = victim {
+                let dmg = with_entity_key(m.eid, |key| {
+                    let has_attack_damage = attrs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(key)
+                        .and_then(|map| map.get("generic.attack_damage"))
+                        .is_some();
+                    if has_attack_damage {
+                        attr_effective_of(key, "generic.attack_damage") as f32
+                    } else if etype_is(m.etype, "iron_golem") {
+                        15.0
+                    } else if etype_is(m.etype, "wolf") {
+                        4.0
+                    } else if etype_is(m.etype, "fox") {
+                        2.0
+                    } else {
+                        3.0
+                    }
+                });
                 if etype_is(m.etype, "iron_golem") {
                     // Vanilla IronGolem.doHurtTarget: broadcast entity event 4
                     // (arm swing) and fling target upward.
@@ -15544,8 +15574,10 @@ fn refresh_hidden_neighbors_dim(dim: DimId, x: i32, y: i32, z: i32) {
 /// forceload change can never collide into a skipped rebuild.
 #[derive(Clone, PartialEq, Eq)]
 struct HotSig {
-    forced: HashSet<(i32, i32)>,
-    centers: HashSet<(i32, i32)>,
+    /// Sorted forceloaded chunks the last rebuild used.
+    forced: Vec<(i32, i32)>,
+    /// Sorted, deduped observer chunk centres it used.
+    centers: Vec<(i32, i32)>,
     warm_radius: i32,
 }
 
@@ -15575,26 +15607,85 @@ fn region() -> &'static Mutex<Region> {
 fn region_guard() -> TimedGuard<std::sync::MutexGuard<'static, Region>> {
     timed_region()
 }
-fn scheduled_tick_chunks() -> HashSet<(i32, i32)> {
+fn scheduled_tick_chunks() -> Arc<HashSet<(i32, i32)>> {
     let __t = tickprof::enabled().then(std::time::Instant::now);
-    let mut chunks = region_guard().hot.clone();
+    let (chunks, forced_n) = scheduled_tick_chunks_cached();
     if let Some(t) = __t {
+        // Both stages now resolve together behind the cache, so the clone and
+        // the expansion share one measurement instead of splitting a single
+        // cached lookup between two counters.
         tickprof::add("sched/hot_clone", t.elapsed());
         tickprof::HOT_N.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        tickprof::FORCED_N.fetch_add(forced_n as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    let __tf = tickprof::enabled().then(std::time::Instant::now);
-    let forced: Vec<(i32, i32)> = forceloaded()
+    chunks
+}
+
+/// One tick's answer for `scheduled_tick_chunks`, with the reads it was built
+/// from. A tick asks three times — the block prelude, the block drain, the
+/// fluid drain — and answering from scratch each time cloned the hot region
+/// and probed six sharded `SECTION_STORE` maps per chunk, twice over.
+struct ScheduledChunkCache {
+    /// The game tick the answer belongs to: chunk eligibility is recomputed
+    /// once a tick even when nothing else moved, because terrain published
+    /// mid-tick is exactly what the later passes are allowed to see.
+    tick: u64,
+    /// `Region::hot` content the answer was built from. Compared by value, not
+    /// by a counter, so a fixture that writes the set directly still
+    /// invalidates the entry.
+    hot: HashSet<(i32, i32)>,
+    /// Sorted forceloaded snapshot, same contract as `hot`.
+    forced: Vec<(i32, i32)>,
+    section_epoch: u64,
+    overlay_epoch: u64,
+    generation: u64,
+    /// `worldgen::enabled()` as it was. It gates the published-neighbour
+    /// filter below and only changes once, when the generator comes up.
+    worldgen_ready: bool,
+    chunks: Arc<HashSet<(i32, i32)>>,
+}
+
+fn scheduled_tick_chunk_cache() -> &'static Mutex<Option<ScheduledChunkCache>> {
+    static CACHE: OnceLock<Mutex<Option<ScheduledChunkCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn scheduled_tick_chunks_cached() -> (Arc<HashSet<(i32, i32)>>, usize) {
+    let tick = TICK_IDX.load(Ordering::Relaxed);
+    let section_epoch = SECTION_PUBLISH_EPOCH.load(Ordering::Relaxed);
+    let overlay_epoch = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Relaxed);
+    let generation = current_gen_seq();
+    let worldgen_ready = worldgen::enabled();
+    let mut forced: Vec<(i32, i32)> = forceloaded()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
         .collect();
-    for chunk in &forced {
-        extend_chunk_square(&mut chunks, *chunk, 1);
+    forced.sort_unstable();
+    let forced_n = forced.len();
+    let mut cache = scheduled_tick_chunk_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    {
+        let region = region_guard();
+        if let Some(entry) = cache.as_ref() {
+            if entry.tick == tick
+                && entry.section_epoch == section_epoch
+                && entry.overlay_epoch == overlay_epoch
+                && entry.generation == generation
+                && entry.worldgen_ready == worldgen_ready
+                && entry.forced == forced
+                && entry.hot == region.hot
+            {
+                return (Arc::clone(&entry.chunks), forced_n);
+            }
+        }
     }
-    if let Some(t) = __tf {
-        tickprof::add("sched/forceload_expand", t.elapsed());
-        tickprof::FORCED_N.fetch_add(forced.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let hot = region_guard().hot.clone();
+    let mut chunks = hot.clone();
+    for &chunk in &forced {
+        extend_chunk_square(&mut chunks, chunk, 1);
     }
     if worldgen::enabled() {
         // Vanilla `LevelTicks` only ticks chunks at `BLOCK_TICKING` (`ChunkLevel <= 32`),
@@ -15622,7 +15713,18 @@ fn scheduled_tick_chunks() -> HashSet<(i32, i32)> {
                 && chunk_published(cx, cz + 1)
         });
     }
-    chunks
+    let chunks = Arc::new(chunks);
+    *cache = Some(ScheduledChunkCache {
+        tick,
+        hot,
+        forced,
+        section_epoch,
+        overlay_epoch,
+        generation,
+        worldgen_ready,
+        chunks: Arc::clone(&chunks),
+    });
+    (chunks, forced_n)
 }
 fn extend_chunk_square(chunks: &mut HashSet<(i32, i32)>, (cx, cz): (i32, i32), radius: i32) {
     for dx in -radius..=radius {
@@ -15636,34 +15738,46 @@ fn extend_chunk_square(chunks: &mut HashSet<(i32, i32)>, (cx, cz): (i32, i32), r
 /// match and this counter does not move.
 static HOT_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// `refresh_hot` scratch: the sorted forceloaded snapshot and the sorted,
+    /// deduped observer chunk centres its signature is made of. Reused so the
+    /// idle tick's signature check — the overwhelmingly common case — neither
+    /// allocates nor builds a temporary set.
+    static HOT_SIG_SCRATCH: std::cell::RefCell<(Vec<(i32, i32)>, Vec<(i32, i32)>)> =
+        std::cell::RefCell::new((Vec::new(), Vec::new()));
+}
+
 fn refresh_hot() {
+    let (mut forced, mut centers) =
+        HOT_SIG_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    forced.clear();
+    centers.clear();
     // collect without holding the hot lock: is_hot callers may hold pos
     // locks, so hot must never block on pos underneath itself.
-    let forced_set: HashSet<(i32, i32)> = forceloaded()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .copied()
-        .collect();
-    // `h` becomes `hot` after the centre expansions; the signature needs the
-    // forceloaded set as it was before that dilation.
-    let mut h = forced_set.clone();
-    let forced: Vec<_> = forced_set.iter().copied().collect();
-    let mut centers = HashSet::new();
+    forced.extend(
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied(),
+    );
+    forced.sort_unstable();
     for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        centers.insert((
+        centers.push((
             (p.0.floor() as i32).div_euclid(16),
             (p.2.floor() as i32).div_euclid(16),
         ));
     }
     for a in actors().lock().unwrap_or_else(|e| e.into_inner()).values() {
         let p = *a.pos.lock().unwrap_or_else(|e| e.into_inner());
-        centers.insert((
+        centers.push((
             (p.0.floor() as i32).div_euclid(16),
             (p.2.floor() as i32).div_euclid(16),
         ));
     }
+    centers.sort_unstable();
+    centers.dedup();
     // The smoother thins the serviced window under real overload:
     // `chunk_send_scale` shrinks the warm ring toward the hot core and
     // `extra_view_trim` takes another ring off the edge. At `FULL` this is
@@ -15676,18 +15790,26 @@ fn refresh_hot() {
     // nobody moved across a chunk boundary, no chunk was forceloaded or
     // released, and the load budget did not move the warm ring. Skip the
     // rebuild — the membership answers are already the ones it would give.
-    {
+    // The signature is the inputs themselves, compared by value, so a player
+    // crossing a chunk boundary or a forceload change can never collide into a
+    // skipped rebuild.
+    let idle = {
         let r = region().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sig) = &r.sig {
-            if sig.warm_radius == warm_radius && sig.centers == centers && sig.forced == forced_set
-            {
-                return;
-            }
-        }
+        r.sig.as_ref().is_some_and(|sig| {
+            sig.warm_radius == warm_radius && sig.centers == centers && sig.forced == forced
+        })
+    };
+    if idle {
+        HOT_SIG_SCRATCH.with(|cell| *cell.borrow_mut() = (forced, centers));
+        return;
     }
     let warm_cells = ((2 * warm_radius + 1) * (2 * warm_radius + 1)) as usize;
     let skirt = warm_radius - 5;
     let skirt_cells = ((2 * skirt + 1) * (2 * skirt + 1)) as usize;
+    // `h` becomes `hot`: the forceloaded chunks as scheduled, plus every
+    // observer's radius-5 core. The signature above is built from the
+    // forceloaded list before this dilation.
+    let mut h: HashSet<(i32, i32)> = forced.iter().copied().collect();
     for &center in &centers {
         extend_chunk_square(&mut h, center, 5);
     }
@@ -15700,7 +15822,7 @@ fn refresh_hot() {
     let mut w;
     if centers.len().saturating_mul(warm_cells) < h.len().saturating_mul(skirt_cells) {
         w = HashSet::new();
-        for center in forced {
+        for &center in &forced {
             extend_chunk_square(&mut w, center, 3);
         }
         for &center in &centers {
@@ -15708,7 +15830,7 @@ fn refresh_hot() {
         }
     } else {
         w = h.clone();
-        for center in forced {
+        for &center in &forced {
             extend_chunk_square(&mut w, center, 3);
         }
         for &center in &h {
@@ -15719,8 +15841,8 @@ fn refresh_hot() {
     r.hot = h;
     let previous_warm = std::mem::replace(&mut r.warm, w);
     r.sig = Some(HotSig {
-        forced: forced_set,
-        centers,
+        forced: forced.clone(),
+        centers: centers.clone(),
         warm_radius,
     });
     // Chunk membership transitions drive the lazy catch-up surface:
@@ -15732,6 +15854,7 @@ fn refresh_hot() {
     let returned_warm: HashSet<(i32, i32)> =
         r.warm.difference(&previous_warm).copied().collect();
     drop(r);
+    HOT_SIG_SCRATCH.with(|cell| *cell.borrow_mut() = (forced, centers));
     HOT_REBUILDS.fetch_add(1, Ordering::Relaxed);
     live_catchup_on_region_change(&left_warm, &returned_warm, TICK_IDX.load(Ordering::Relaxed));
 }
@@ -15954,8 +16077,9 @@ fn read_states_batched(positions: &[(i32, i32, i32)]) -> Vec<u32> {
 }
 
 /// Read the cells the next scheduled-block pass is expected to need *before*
-/// entering `SAVE_LOCK`. The queue is cloned, so this changes no persistent
-/// state. The pass below uses these states only when the persisted-world epoch
+/// entering `SAVE_LOCK`. Only the positions are read here — the queue is
+/// peeked, so this changes no persistent state and copies no pending tick.
+/// The pass below uses these states only when the persisted-world epoch
 /// is unchanged after the lock is acquired — proving no committed block write
 /// could have raced the read — and otherwise falls back to the original
 /// in-transaction batch. Without this split a leaf-tick burst at a generated-
@@ -15972,7 +16096,10 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
     let generated = worldgen::peek_generated_leaf_ticks();
     let has_generated = !generated.is_empty();
-    let mut preview = {
+    // Anything due at all? Answered under the queue lock and released again
+    // before the eligible set is derived: that set reads the region, and the
+    // queue lock is never held across a region acquisition.
+    {
         let guard = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
         if !has_generated && !guard.has_any_due(now) {
             return ScheduledBlockReadPrelude {
@@ -15981,31 +16108,52 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
                 none_due: true,
             };
         }
-        guard.clone()
-    };
-    if has_generated {
-        preview.unpack_generated(generated, now);
     }
-    // Resolve eligible chunks lazily: when the queue is empty `collect`
-    // short-circuits in O(1) without ever invoking the predicate.
-    let eligible: std::cell::OnceCell<HashSet<(i32, i32)>> = std::cell::OnceCell::new();
-    let due = preview.collect(now, 65_536, |chunk| {
-        eligible
-            .get_or_init(scheduled_tick_chunks)
-            .contains(&chunk)
-    });
-    if due.is_empty() {
+    let eligible = scheduled_tick_chunks();
+    let due = block_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek_due(now, 65_536, |chunk| eligible.contains(&chunk));
+    if due.is_empty() && !has_generated {
         return ScheduledBlockReadPrelude {
             epoch,
             states: HashMap::new(),
-            none_due: !has_generated,
+            none_due: true,
         };
     }
     const STRIDE: usize = 7;
-    let mut positions: Vec<(i32, i32, i32)> = Vec::with_capacity(due.len() * STRIDE);
+    // Same per-pass tick budget the drain itself uses, so a leaf-tick burst
+    // pre-reads exactly the cells that pass will run instead of the whole
+    // backlog.
+    const DUE_CAP: usize = 65_536;
+    let mut budget = DUE_CAP;
+    let mut positions: Vec<(i32, i32, i32)> =
+        Vec::with_capacity(DUE_CAP.min(due.len() + generated.len()) * STRIDE);
     for tick in &due {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
         let (x, y, z) = tick.pos;
         positions.push(tick.pos);
+        for (dx, dy, dz) in LEAF_NEIGHBORS {
+            positions.push((x + dx, y + dy, z + dz));
+        }
+    }
+    // Generated leaf/fluid ticks join the live queue at the same game time at
+    // zero delay and normal priority, so every one of them is due this pass:
+    // their cells are read here too, without unpacking them into a copy of the
+    // queue first. The drain below only delivers them from chunks the region
+    // makes eligible, so only those are read.
+    for &((x, y, z), _) in &generated {
+        if budget == 0 {
+            break;
+        }
+        if !eligible.contains(&(x >> 4, z >> 4)) {
+            continue;
+        }
+        budget -= 1;
+        positions.push((x, y, z));
         for (dx, dy, dz) in LEAF_NEIGHBORS {
             positions.push((x + dx, y + dy, z + dz));
         }
@@ -17177,20 +17325,21 @@ fn ticked_chunks() -> Vec<(i32, i32)> {
     cached.2.clone()
 }
 
-/// Sections a random tick may land in for this chunk: the ones it has edits in, plus the
-/// band around its surface, which is where placed blocks sit. Uses published `SECTION_STORE`
-/// columns directly when available so the 20 TPS tick thread never stalls on `worldgen::chunk_cols`.
-fn ticked_sections_into(dim: DimId, cx: i32, cz: i32, out: &mut Vec<i32>) {
-    out.clear();
-    if let Some(c) = world().read(&(dim, cx, cz)).get(&(dim, cx, cz)) {
-        for idx in c.keys() {
-            out.push(((*idx >> 8) as i32 + dim.min_y()) >> 4);
-        }
-    }
-    let surface_sy = {
-        let store = section_store();
-        let key = (dim, cx, cz);
-        store.map.read(&key).get(&key).map(|col| {
+/// One sharded `SECTION_STORE` probe per random-tick chunk, answering both
+/// questions the random-tick loop needs from it: whether the chunk is
+/// materialized for ticking at all (vanilla `LevelChunk` with a published
+/// column), and the highest section of that column that holds any non-air
+/// block. `None` means "not materialized"; `Some(None)` means materialized but
+/// with no readable column, which is the `worldgen`-off height fallback.
+///
+/// The guard is dropped before returning: the caller mutates blocks, and
+/// `store_patch` takes the same shard's write lock on that path.
+fn materialized_surface_section(dim: DimId, cx: i32, cz: i32) -> Option<Option<i32>> {
+    let key = (dim, cx, cz);
+    let store = section_store();
+    let surface = {
+        let map = store.map.read(&key);
+        map.get(&key).map(|col| {
             col.iter()
                 .enumerate()
                 .rev()
@@ -17199,16 +17348,48 @@ fn ticked_sections_into(dim: DimId, cx: i32, cz: i32, out: &mut Vec<i32>) {
                 .unwrap_or(0)
         })
     };
-    if let Some(sy) = surface_sy {
+    if surface.is_some() {
+        return Some(surface);
+    }
+    // No published column: the chunk is still tickable when there is no
+    // terrain generator to wait on, and then the band comes from the height
+    // map below.
+    if !worldgen::enabled() || worldgen::world_is_flat() || worldgen::world_is_debug() {
+        return Some(None);
+    }
+    None
+}
+
+/// Sections a random tick may land in for this chunk: the ones it has edits in, plus the
+/// band around its surface, which is where placed blocks sit. Uses published `SECTION_STORE`
+/// columns directly when available so the 20 TPS tick thread never stalls on `worldgen::chunk_cols`.
+fn ticked_sections_into(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    surface_section: Option<i32>,
+    out: &mut Vec<i32>,
+) {
+    out.clear();
+    if let Some(c) = world().read(&(dim, cx, cz)).get(&(dim, cx, cz)) {
+        for idx in c.keys() {
+            out.push(((*idx >> 8) as i32 + dim.min_y()) >> 4);
+        }
+    }
+    if let Some(sy) = surface_section {
         out.push(sy - 1);
         out.push(sy);
-    } else if !worldgen::enabled() {
+    } else {
         let surface = height_at_dim(dim, cx * 16 + 8, cz * 16 + 8);
         out.push((surface - 16) >> 4);
         out.push((surface + 4) >> 4);
     }
-    out.sort_unstable();
-    out.dedup();
+    // The surface band is pushed in order and is never a duplicate of itself,
+    // so only an overlay-edited column can add unordered or repeated sections.
+    if out.len() > 2 {
+        out.sort_unstable();
+        out.dedup();
+    }
 }
 
 fn random_tick_y(dim: DimId, section_y: i32, offset: u32) -> Option<i32> {
@@ -17394,10 +17575,12 @@ fn random_tick_pass() {
     let mut sections: Vec<i32> = Vec::with_capacity(8);
     let quiescent_chunks = quiescent_random_tick_chunks_cached();
     for &(dim, cx, cz) in quiescent_chunks.iter() {
-        if !chunk_is_materialized_for_tick(dim, cx, cz) {
+        // One `SECTION_STORE` probe answers both the materialized gate and the
+        // surface band, and is released before this chunk mutates any block.
+        let Some(surface_section) = materialized_surface_section(dim, cx, cz) else {
             continue;
-        }
-        ticked_sections_into(dim, cx, cz, &mut sections);
+        };
+        ticked_sections_into(dim, cx, cz, surface_section, &mut sections);
         for &sy in &sections {
             for _ in 0..speed {
                 let x = cx * 16 + world_rng::next_below(16) as i32;
@@ -27264,6 +27447,7 @@ impl SectionStore {
     fn clear(&self) {
         self.map.clear();
         self.order.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Remove a column from the map and its slot in the eviction order.
@@ -27273,6 +27457,7 @@ impl SectionStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k| k != key);
+        SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
         self.map.remove(key)
     }
 
@@ -27285,6 +27470,7 @@ impl SectionStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(key);
+        SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -27341,6 +27527,12 @@ fn section_store_cap() -> usize {
     }
 }
 
+/// Advances whenever `SECTION_STORE` may hold a different set of columns —
+/// `publish_section` inserting or evicting one, or a generator change clearing
+/// the store. Readers that cache a chunk set derived from the store compare it
+/// instead of re-probing six sharded maps per chunk.
+static SECTION_PUBLISH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<PalettedSection>) {
     let Some(idx) = section_index_dim(dim, sy) else {
         return;
@@ -27370,6 +27562,8 @@ fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<Pa
             store.map.write(&old).remove(&old);
         }
     }
+    drop(order);
+    SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
 const PUBLISHED_EMITTERS_CAP: usize = 4096;

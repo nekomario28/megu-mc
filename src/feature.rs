@@ -14006,7 +14006,7 @@ fn wg_heightmaps_after_carve_run(
         for (lx, &ct) in carve_row.iter().enumerate() {
             let (wx, wz) = (tx * 16 + lx as i32, tz * 16 + lz as i32);
             let ext_top = if has_ext {
-                g.surface_ext_column_top(tx, tz, lx, lz, cc)
+                g.surface_ext_column_top(lx, lz, cc)
                     .unwrap_or(i32::MIN)
             } else {
                 i32::MIN
@@ -15091,6 +15091,9 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
         feat_t0,
     );
     promote_full_chunks(&mut ctx, sx, sz);
+    // The pass' reads are over, so the pinned `feat_c` buckets go before the flush: the
+    // flush mutates those buckets in place and must not see a second reference.
+    ctx.release_feat_pins();
     // Taken before the writes because `ctx` borrows the generator; the containers ride
     // the same population and move into the runtime store as soon as the lock is released.
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);

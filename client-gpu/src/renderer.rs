@@ -3526,19 +3526,11 @@ pub fn external_section_valid(world: &WorldState, coord: SectionCoord) -> bool {
     world.mesh_cache.section(coord).is_some()
 }
 
-/// Content digest of an externally-produced packed stream — the same
-/// `DefaultHasher` field order `WorldState`'s `packed_vertices_digest`
-/// uses, so identical payloads hash identically regardless of producer.
+/// Content digest of an externally-produced packed stream — delegates to
+/// [`megu_client::world::packed_vertices_digest`] so identical payloads hash
+/// identically regardless of producer.
 pub fn external_packed_digest(vertices: &[PackedVertex]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for vertex in vertices {
-        vertex.position.hash(&mut hasher);
-        vertex.state_id.hash(&mut hasher);
-        vertex.attributes.hash(&mut hasher);
-        vertex.tint.hash(&mut hasher);
-    }
-    hasher.finish()
+    megu_client::world::packed_vertices_digest(vertices)
 }
 
 /// Digest of a translucent order stream — the same `DefaultHasher`

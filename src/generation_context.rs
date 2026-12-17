@@ -705,6 +705,33 @@ impl std::ops::DerefMut for FlatChunkWriteMap {
     }
 }
 
+/// Packed `(x, y, z)` key for the [`FC`] read-through cache (`fc.rc`), or `None` for a
+/// position outside the range the three fields cover.
+///
+/// The cache is probed for every block a feature reads, and a `(i32, i32, i32)` key makes
+/// the hasher fold three words per probe and the entry carry twelve bytes; one `u64` makes
+/// it one word. The fields are exact over every coordinate the game can ask about:
+/// Minecraft's world border is `±30,000,000` (26 signed bits, kept as `±2^25` here) and the
+/// build window is `-2048..2047` in `y` (12 bits), for `26 + 26 + 12 = 64`. A position
+/// outside that range is *not* cached, which changes no answer: the cache is a pure
+/// speed-up, so the read simply computes again.
+#[inline]
+fn rc_key(x: i32, y: i32, z: i32) -> Option<u64> {
+    const LIMIT: i64 = 1 << 25;
+    let yi = i64::from(y) + 2048;
+    if !(-LIMIT..LIMIT).contains(&i64::from(x))
+        || !(-LIMIT..LIMIT).contains(&i64::from(z))
+        || !(0..4096).contains(&yi)
+    {
+        return None;
+    }
+    Some(
+        (i64::from(x) + LIMIT) as u64
+            | (((i64::from(z) + LIMIT) as u64) << 26)
+            | ((yi as u64) << 52),
+    )
+}
+
 pub(crate) struct FC<'a> {
     pub(crate) g: &'a mut Gen,
     /// A3-a wave workers borrow the owner read-only for the state a feature placement reads
@@ -736,7 +763,7 @@ pub(crate) struct FC<'a> {
     /// writer) and `WorldGenRegion.setBlock`'s own `hasPostProcess` gate
     /// (`BReg::has_post_process`, filed by [`FC::set`]). The sets are disjoint.
     pub(crate) shape_marks: Vec<(i32, i32, i32)>,
-    rc: CoordMap<(i32, i32, i32), u32>, // terrain read-through cache
+    rc: CoordMap<u64, u32>, // terrain read-through cache (`rc_key`)
     /// Frozen pre-CARVERS `*_WG` heightmaps, memoized per column. Feature writes
     /// do not invalidate this terrain-only view. Live (non-WG) variants are never
     /// cached: they follow carver and feature writes.
@@ -768,6 +795,11 @@ pub(crate) struct FC<'a> {
     /// avoiding per-cell shard RwLock + outer HashMap + Arc::clone during promotion.
     commit_feat_locks: [Option<crate::worldgen::PopFeatBucketLock>; 9],
     commit_feat_locks_valid: bool,
+    /// Pinned 3x3 `g.feat_c` buckets for the serial path, anchored on `pref_anchor`, and
+    /// the [`Gen::feat_c_gen`] they were taken at. `None` for the generation means the
+    /// next in-window read re-pins; see [`FC::feature_override`].
+    feat_pin: [Option<std::sync::Arc<CoordMap<u32, u32>>>; 9],
+    feat_pin_gen: Option<u64>,
     br: Option<&'static BReg>,
     write_trace_any: bool,
     prof: bool,
@@ -820,6 +852,8 @@ impl<'a> FC<'a> {
             commit_view: None,
             commit_feat_locks: std::array::from_fn(|_| None),
             commit_feat_locks_valid: false,
+            feat_pin: std::array::from_fn(|_| None),
+            feat_pin_gen: None,
             br: breg(),
             write_trace_any: crate::trace_env::env_str!("FEATURE_CELL_TRACE").is_some()
                 || crate::trace_env::env_str!("FEATURE_WRITE_TRACE").is_some(),
@@ -892,7 +926,29 @@ impl<'a> FC<'a> {
     /// `feature_override` through the worker's own layer first, then the owner's. A worker's
     /// own `feat_c` is empty (it never calls `feat_write`), so in practice this is the owner's
     /// carve + earlier-chunk feature writes.
-    fn feature_override(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+    fn feature_override(&mut self, x: i32, y: i32, z: i32) -> Option<u32> {
+        // Serial path only: `g.feat_c` is then the whole feature layer, and the anchor
+        // covers the FEATURES step's 1-chunk write radius, so the 3x3 pins answer every
+        // in-window cell from one bucket probe instead of the outer chunk hash + the
+        // bucket hash. `g.feat_c_gen` proves the pins still describe `g.feat_c`; a write
+        // that lands mid-pass (promotion flushes at the end of the pass) refreshes them.
+        if self.owner.is_none() && self.commit_view.is_none() {
+            if let Some((ax, az)) = self.pref_anchor {
+                let dx = (x >> 4) - ax + 1;
+                let dz = (z >> 4) - az + 1;
+                if (dx as usize) < 3 && (dz as usize) < 3 {
+                    if self.feat_pin_gen != Some(self.g.feat_c_gen()) {
+                        self.refresh_feat_pin(ax, az);
+                    }
+                    return match &self.feat_pin[(dx as usize) * 3 + (dz as usize)] {
+                        Some(bucket) => bucket
+                            .get(&Self::feat_cell_key(x, y, z, self.g.min_y))
+                            .copied(),
+                        None => None,
+                    };
+                }
+            }
+        }
         if let Some(st) = self.g.feature_override(x, y, z) {
             return Some(st);
         }
@@ -927,6 +983,36 @@ impl<'a> FC<'a> {
             }
         }
         o.feature_override(x, y, z)
+    }
+
+    /// `feat_c`'s bucket key of one cell: `(y - min_y) << 8 | (z & 15) << 4 | (x & 15)`.
+    #[inline]
+    fn feat_cell_key(x: i32, y: i32, z: i32, min_y: i32) -> u32 {
+        ((y - min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32
+    }
+
+    /// Re-pin the 3x3 `g.feat_c` buckets around `(ax, az)`.
+    ///
+    /// The pins are the *same* `Arc`s `g.feat_c` holds, so an in-window probe reads the
+    /// authoritative bucket. Every `feat_c` mutation bumps [`Gen::feat_c_gen`], and a
+    /// bump makes the next read re-pin, so a bucket created or rewritten mid-pass can
+    /// never be missed. [`FC::release_feat_pins`] drops them before a promotion flush, so
+    /// the flush's `Arc::make_mut` still sees the only reference.
+    fn refresh_feat_pin(&mut self, ax: i32, az: i32) {
+        for dx in 0..3i32 {
+            for dz in 0..3i32 {
+                let bucket = self.g.feat_c_arc(ax + dx - 1, az + dz - 1);
+                self.feat_pin[(dx * 3 + dz) as usize] = bucket;
+            }
+        }
+        self.feat_pin_gen = Some(self.g.feat_c_gen());
+    }
+
+    /// Drop the pinned buckets, so a following flush into `g.feat_c` does not have to
+    /// clone the inner map of every bucket this pass happened to read.
+    pub(crate) fn release_feat_pins(&mut self) {
+        self.feat_pin = std::array::from_fn(|_| None);
+        self.feat_pin_gen = None;
     }
 
     pub(crate) fn has_mineshaft_spawner(&self, key: (i32, i32, usize)) -> bool {
@@ -989,6 +1075,8 @@ impl<'a> FC<'a> {
         for s in &mut self.pref_secs {
             *s = None;
         }
+        // A different window is a different set of buckets.
+        self.release_feat_pins();
         if let Some(v) = self.commit_view {
             for dx in 0..3usize {
                 for dz in 0..3usize {
@@ -1182,7 +1270,7 @@ impl<'a> FC<'a> {
         if let Some(Some(st)) = self.prefetched_cell_flat(x, y, z) {
             return st;
         }
-        if let Some(&s) = self.rc.get(&(x, y, z)) {
+        if let Some(s) = rc_key(x, y, z).and_then(|k| self.rc.get(&k).copied()) {
             // M3 P1a M3: answered from this pass' own terrain read-through cache.
             crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
             return s;
@@ -1236,7 +1324,9 @@ impl<'a> FC<'a> {
             READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             READ_N.fetch_add(1, Ordering::Relaxed);
         }
-        self.rc.insert((x, y, z), st);
+        if let Some(k) = rc_key(x, y, z) {
+            self.rc.insert(k, st);
+        }
         st
     }
     /// `FC::get` with the provenance of the answer: `wr` (a feature write), `rc` (a cached
@@ -1249,7 +1339,7 @@ impl<'a> FC<'a> {
     pub(crate) fn get_src(&mut self, x: i32, y: i32, z: i32) -> (u32, &'static str) {
         let tag = if self.wr.contains_key(&(x, y, z)) {
             "wr"
-        } else if self.rc.contains_key(&(x, y, z)) {
+        } else if rc_key(x, y, z).is_some_and(|k| self.rc.contains_key(&k)) {
             "rc"
         } else if self.feature_override(x, y, z).is_some() {
             "ovr"
@@ -1447,7 +1537,9 @@ impl<'a> FC<'a> {
     /// Initial scripted cells use the existing read-through cache, below writes.
     #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn test_base_cell(&mut self, pos: (i32, i32, i32), state: u32) {
-        self.rc.insert(pos, state);
+        if let Some(k) = rc_key(pos.0, pos.1, pos.2) {
+            self.rc.insert(k, state);
+        }
     }
     /// Frozen stage inputs for scripted native-oracle worlds. No live-map override.
     #[cfg(all(test, megu_vanilla_data))]
@@ -1466,12 +1558,21 @@ impl<'a> FC<'a> {
     fn heightmap_uncached(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
         #[cfg(test)]
         if self.test_default_air {
+            // `rc` keys pack `x` into bits 0..26, `z` into 26..52 and `y + 2048` into
+            // 52..64 (`rc_key`), so a column is the key with the `y` field cleared.
+            const COLUMN_MASK: u64 = (1 << 52) - 1;
+            let column = rc_key(x, 0, z).map(|k| k & COLUMN_MASK);
             let start = self
                 .rc
                 .keys()
-                .chain(self.wr.keys())
-                .filter(|&&(kx, _, kz)| kx == x && kz == z)
-                .map(|&(_, ky, _)| ky)
+                .filter(|&&k| Some(k & COLUMN_MASK) == column)
+                .map(|&k| (k >> 52) as i32 - 2048)
+                .chain(
+                    self.wr
+                        .keys()
+                        .filter(|&&(kx, _, kz)| kx == x && kz == z)
+                        .map(|&(_, ky, _)| ky),
+                )
                 .max()
                 .unwrap_or(self.g.min_y - 1);
             return self.heightmap_above(x, z, start, kind);
@@ -1494,9 +1595,7 @@ impl<'a> FC<'a> {
                 }
             }
             match &self.cc {
-                Some((a, b, c)) if *a == cx && *b == cz => {
-                    self.g.top_from_cols(c, cx, cz, x, z, oc)
-                }
+                Some((a, b, c)) if *a == cx && *b == cz => self.g.top_from_cols(c, x, z, oc),
                 _ => self.g.min_y,
             }
         };

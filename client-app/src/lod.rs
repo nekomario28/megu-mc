@@ -4,9 +4,10 @@
 //! LRU/farthest-first eviction under a strict byte budget, and the opt-in
 //! `megu:lod_v1` wire codec.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use megu_client_mesh::{summarize_column, LodCell, SectionView, LOD_COARSE, LOD_FINE};
+use megu_core::coords::CoordMap;
 use megu_core::lz4::{compress_block, decompress_block};
 
 /// Distance tier for one chunk column, measured in Chebyshev chunk units
@@ -118,6 +119,10 @@ struct LodEntry {
     compressed_cells: Vec<u8>,
     uncompressed_bytes: usize,
     last_tick: u64,
+    /// Tier this column was last drawn at, or `None` before its first
+    /// [`LodManager::active_lod_columns`] call. Kept with the entry so the tier
+    /// pass walks one map instead of probing a second one per column.
+    last_tier: Option<LodTier>,
 }
 
 fn entry_bytes(entry: &LodEntry) -> usize {
@@ -355,8 +360,7 @@ pub fn compute_cell_skirts(cells: &[LodCell], edge: usize) -> Vec<LodSkirtDepth>
 /// memory budget. Single-threaded; no interior locking.
 pub struct LodManager {
     config: LodConfig,
-    entries: HashMap<(i32, i32), LodEntry>,
-    last_tiers: HashMap<(i32, i32), LodTier>,
+    entries: CoordMap<(i32, i32), LodEntry>,
     memory_bytes: usize,
     evictions: u64,
     tick: u64,
@@ -376,8 +380,7 @@ impl LodManager {
         );
         Self {
             config,
-            entries: HashMap::new(),
-            last_tiers: HashMap::new(),
+            entries: CoordMap::default(),
             memory_bytes: 0,
             evictions: 0,
             tick: 0,
@@ -459,10 +462,14 @@ impl LodManager {
         summarize_column(views, LOD_FINE, &mut cells);
         let mut encoded = [0u8; LOD_FINE * LOD_FINE * LOD_V1_CELL_BYTES];
         encode_cells_into(&cells, &mut encoded);
+        // A refresh of an already-stored column keeps its hysteresis input, so a
+        // re-insert never resets the deadband by one frame.
+        let last_tier = self.entries.get(&(cx, cz)).and_then(|old| old.last_tier);
         let entry = LodEntry {
             compressed_cells: compress_block(&encoded),
             uncompressed_bytes: encoded.len(),
             last_tick: tick,
+            last_tier,
         };
         let added_bytes = entry_bytes(&entry);
         if let Some(old) = self.entries.insert((cx, cz), entry) {
@@ -479,7 +486,6 @@ impl LodManager {
         match self.entries.remove(&(cx, cz)) {
             Some(entry) => {
                 self.memory_bytes -= entry_bytes(&entry);
-                self.last_tiers.remove(&(cx, cz));
                 true
             }
             None => false,
@@ -530,7 +536,10 @@ impl LodManager {
         loaded_full: &HashSet<(i32, i32)>,
     ) -> Vec<LodDrawColumn> {
         let mut out = self.collect_active_lod_columns(camera, loaded_full);
-        out.sort_by_key(|c| (chebyshev(camera, c.cx, c.cz), c.cx, c.cz));
+        // Cached keys: each column's Chebyshev distance is computed once instead
+        // of once per comparison. The key ends in the column coordinates, which
+        // are unique, so the order is fully determined.
+        out.sort_by_cached_key(|c| (chebyshev(camera, c.cx, c.cz), c.cx, c.cz));
         out
     }
 
@@ -583,27 +592,23 @@ impl LodManager {
         self.skipped_full_detail = 0;
         let mut out = Vec::with_capacity(self.entries.len());
         let config = &self.config;
-        let last_tiers = &mut self.last_tiers;
-        for &(cx, cz) in self.entries.keys() {
+        // One pass over the entries: the previous tier lives on the entry, so
+        // the hysteresis read and write stay on the same map slot.
+        for (&(cx, cz), entry) in self.entries.iter_mut() {
             let distance = chebyshev(camera, cx, cz);
             let raw_tier = Self::tier_for_distance(config, distance);
-            let tier = Self::tier_with_hysteresis_at(
-                config,
-                last_tiers.get(&(cx, cz)).copied(),
-                distance,
-                raw_tier,
-            );
+            let tier = Self::tier_with_hysteresis_at(config, entry.last_tier, distance, raw_tier);
             match tier {
                 LodTier::Culled => {
-                    last_tiers.insert((cx, cz), LodTier::Culled);
+                    entry.last_tier = Some(LodTier::Culled);
                 }
                 LodTier::FullDetail => {
                     if loaded_full.contains(&(cx, cz)) {
                         self.skipped_full_detail += 1;
-                        last_tiers.insert((cx, cz), LodTier::FullDetail);
+                        entry.last_tier = Some(LodTier::FullDetail);
                     } else {
                         self.fine_drawn += 1;
-                        last_tiers.insert((cx, cz), LodTier::Fine);
+                        entry.last_tier = Some(LodTier::Fine);
                         out.push(LodDrawColumn {
                             cx,
                             cz,
@@ -613,7 +618,7 @@ impl LodManager {
                 }
                 LodTier::Fine => {
                     self.fine_drawn += 1;
-                    last_tiers.insert((cx, cz), LodTier::Fine);
+                    entry.last_tier = Some(LodTier::Fine);
                     out.push(LodDrawColumn {
                         cx,
                         cz,
@@ -622,7 +627,7 @@ impl LodManager {
                 }
                 LodTier::Coarse => {
                     self.coarse_drawn += 1;
-                    last_tiers.insert((cx, cz), LodTier::Coarse);
+                    entry.last_tier = Some(LodTier::Coarse);
                     out.push(LodDrawColumn {
                         cx,
                         cz,
@@ -682,27 +687,31 @@ impl LodManager {
     /// `max_memory_bytes`. The camera position used for "farthest" is the
     /// last one passed to [`LodManager::active_lod_columns`].
     fn evict_over_budget(&mut self) {
-        while self.memory_bytes > self.config.max_memory_bytes {
-            let mut victim: Option<((i32, i32), i64, u64)> = None;
-            for (&key, entry) in &self.entries {
-                let distance = chebyshev(self.camera, key.0, key.1);
-                let better = match victim {
-                    None => true,
-                    Some((_, best_distance, best_tick)) => {
-                        distance > best_distance
-                            || (distance == best_distance && entry.last_tick < best_tick)
-                    }
-                };
-                if better {
-                    victim = Some((key, distance, entry.last_tick));
-                }
-            }
-            let Some((key, _, _)) = victim else {
+        if self.memory_bytes <= self.config.max_memory_bytes {
+            return;
+        }
+        // Rank every column once — the previous loop rescanned the whole map per
+        // evicted column — then drop victims in priority order until the budget
+        // holds. Farthest first, then the oldest insert tick; the key comparison
+        // only makes the order total, and the key of an equal-priority victim
+        // was previously whatever the map iteration happened to yield first.
+        let mut victims: Vec<((i32, i32), i64, u64)> = self
+            .entries
+            .iter()
+            .map(|(&key, entry)| (key, chebyshev(self.camera, key.0, key.1), entry.last_tick))
+            .collect();
+        victims.sort_unstable_by(|(a_key, a_distance, a_tick), (b_key, b_distance, b_tick)| {
+            b_distance
+                .cmp(a_distance)
+                .then(a_tick.cmp(b_tick))
+                .then(a_key.cmp(b_key))
+        });
+        for (key, _, _) in victims {
+            if self.memory_bytes <= self.config.max_memory_bytes {
                 break;
-            };
+            }
             if let Some(entry) = self.entries.remove(&key) {
                 self.memory_bytes -= entry_bytes(&entry);
-                self.last_tiers.remove(&key);
                 self.evictions += 1;
             }
         }
@@ -794,6 +803,7 @@ pub fn decode_lod_v1(frame: &[u8]) -> Result<LodFrame, LodError> {
 mod tests {
     use super::*;
     use megu_client_mesh::{Block, Light, Section};
+    use std::collections::HashMap;
 
     fn column_with_top(state_id: u32, y: usize) -> Section {
         let mut section = Section::filled(Block::AIR, Light::new(0, 15));

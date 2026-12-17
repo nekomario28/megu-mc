@@ -12638,8 +12638,16 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     let player = (x, z);
     let allow_generate =
         !client.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0;
-    let ready_frames =
-        warm_chunk_frames(client, dim, window, occluded, allow_generate, (x - lx, z - lz));
+    let mut window_unsent: HashSet<(i32, i32)> = HashSet::new();
+    let ready_frames = warm_chunk_frames(
+        client,
+        dim,
+        window,
+        occluded,
+        allow_generate,
+        (x - lx, z - lz),
+        &mut window_unsent,
+    );
     // `seen` precedes `ack` here for the same reason `switch_client_dimension`
     // takes it first: entity pairing inside the batch mutates `seen`, and the
     // interest sweep holds `seen → chunks`.
@@ -12674,6 +12682,7 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
         player,
         view,
         &ready_frames,
+        &window_unsent,
     );
     let __t2 = __t.elapsed();
     if conn_prof() && __t2 > Duration::from_millis(50) {
@@ -12713,13 +12722,17 @@ fn warm_chunk_frames(
     occluded: bool,
     allow_generate: bool,
     vel: (f64, f64),
+    // Filled with the window's unsent chunks for the send pass that follows, so
+    // the window is scanned once per player per tick instead of once here and
+    // again under the sender locks.
+    in_window: &mut HashSet<(i32, i32)>,
 ) -> HashMap<(i32, i32), Arc<[u8]>> {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     // `sent` is sampled and released before `gen`/`chunk_warm` are taken: the
     // send pass holds `chunks → gen`, so nesting them here in the other order
     // could deadlock a tick-side warm against a connection-side send.
     let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
-    let mut in_window: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    in_window.clear();
     let mut warm: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     for c in window.unsent(&sent) {
         in_window.insert(c);
@@ -13264,7 +13277,15 @@ mod chunk_warm_eviction_tests {
         // recheck tombstone, not retire the column. Emitters stay recorded:
         // the column is gen-covered while its frame is only *currently*
         // cached, which is exactly what the old gate mistook for resolved.
-        warm_chunk_frames(&client, dim, window, false, true, (0.0, 0.0));
+        warm_chunk_frames(
+            &client,
+            dim,
+            window,
+            false,
+            true,
+            (0.0, 0.0),
+            &mut std::collections::HashSet::new(),
+        );
         {
             let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
             let entry = warm
@@ -13329,7 +13350,15 @@ mod chunk_warm_eviction_tests {
         // gen-skip defeated. The neighbours re-arm alongside; only the
         // target's resolution is asserted.
         TICK_IDX.fetch_add(WARM_RETRY_TICKS + 1, Ordering::Relaxed);
-        warm_chunk_frames(&client, dim, window, false, true, (0.0, 0.0));
+        warm_chunk_frames(
+            &client,
+            dim,
+            window,
+            false,
+            true,
+            (0.0, 0.0),
+            &mut std::collections::HashSet::new(),
+        );
         let ticket = {
             let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
             warm.get(&target)
@@ -13348,7 +13377,15 @@ mod chunk_warm_eviction_tests {
         // The next pass harvests the ticket and re-verifies: the frame is
         // back in the shared cache, so the sender's cache-only resolve hits
         // — the column is no longer pending forever.
-        warm_chunk_frames(&client, dim, window, false, true, (0.0, 0.0));
+        warm_chunk_frames(
+            &client,
+            dim,
+            window,
+            false,
+            true,
+            (0.0, 0.0),
+            &mut std::collections::HashSet::new(),
+        );
         {
             let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
@@ -13393,6 +13430,11 @@ fn chunk_send_pass_locked(
     player: (f64, f64),
     view: i32,
     ready_frames: &HashMap<(i32, i32), Arc<[u8]>>,
+    // The window's unsent chunks as `warm_chunk_frames` resolved them this
+    // tick. Only `sent` can change between that read and this pass, and it only
+    // grows (the unloads below drop chunks the window does not contain), so
+    // membership is re-checked against `sent` rather than rescanning the box.
+    window_unsent: &HashSet<(i32, i32)>,
 ) -> bool {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let compression = sock.with(|s| socket_compression(s));
@@ -13437,8 +13479,10 @@ fn chunk_send_pass_locked(
     // Feed `pendingChunks`: vanilla's ChunkMap marks a chunk when it reaches
     // FULL; here the equivalent is light-final — every emitter the frame's
     // light fallback can read is already recorded in `gen`, so the bytes it
-    // sends need no relight (F7).
-    for c in window.unsent(sent) {
+    // sends need no relight (F7). The window was already scanned for exactly
+    // this set; `retain_pending` below drops any chunk that went out between
+    // that scan and this pass.
+    for &c in window_unsent {
         if ack.pending_contains(c) {
             continue;
         }
@@ -13536,7 +13580,7 @@ fn chunk_send_pass_locked(
             ack.sent_batch(Instant::now(), delivered);
         }
     }
-    ack.has_pending() || window.unsent(sent).next().is_some()
+    ack.has_pending() || window_unsent.iter().any(|c| !sent.contains(c))
 }
 
 /// F7 gate: a chunk may enter `pendingChunks` only when the light its frame

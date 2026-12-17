@@ -2281,13 +2281,8 @@ impl BeardChunkData {
         let mut lo = i32::MAX;
         let mut hi = i32::MIN;
         for r in &self.rigids {
-            let ground = r.min[1] + r.ground_level_delta;
-            let (r_lo, r_hi) = match r.adjustment {
-                BeardAdjustment::None => continue,
-                BeardAdjustment::Bury => (ground - 11, ground + 11),
-                BeardAdjustment::BeardThin => (ground - 12, ground + 11),
-                BeardAdjustment::BeardBox => (ground - 11, r.max[1] + 11),
-                BeardAdjustment::Encapsulate => (r.min[1] - 11, r.max[1] + 11),
+            let Some((r_lo, r_hi)) = rigid_y_bounds(r) else {
+                continue;
             };
             lo = lo.min(r_lo);
             hi = hi.max(r_hi);
@@ -2297,6 +2292,30 @@ impl BeardChunkData {
             hi = hi.max(j.source_ground_y + 11);
         }
         (lo, hi)
+    }
+}
+
+/// Inclusive `[y_lo, y_hi]` span outside which one rigid contributes exactly `+0.0`,
+/// or `None` for a rigid that never contributes.
+///
+/// One owner for the per-rigid vertical reach: [`BeardChunkData::y_bounds`] gates the
+/// section and lane fast paths on it and [`BeardPlan`] prunes the inner beardifier loop
+/// with it, so the two can never disagree about which cells a rigid reaches.
+///
+/// Both bounds are exact for the kernel arms: `beard_contribution_with_kernel` reads
+/// `iy = boxed + 12`, which is in range only for `boxed ∈ [-12, 11]`, and `boxed` is
+/// `y - ground` (`BeardThin`) or `max(ground - y, y - max[1], 0)` (`BeardBox`, and
+/// `max(min[1] - y, y - max[1], 0)` for `Encapsulate`). The `Bury` arm is the
+/// `clampedMap(length(dx, boxed/2, dz), 0, 6, 1, 0)` one, `+0.0` once
+/// `|boxed| >= 12`.
+fn rigid_y_bounds(r: &BeardRigid) -> Option<(i32, i32)> {
+    let ground = r.min[1] + r.ground_level_delta;
+    match r.adjustment {
+        BeardAdjustment::None => None,
+        BeardAdjustment::Bury => Some((ground - 11, ground + 11)),
+        BeardAdjustment::BeardThin => Some((ground - 12, ground + 11)),
+        BeardAdjustment::BeardBox => Some((ground - 11, r.max[1] + 11)),
+        BeardAdjustment::Encapsulate => Some((r.min[1] - 11, r.max[1] + 11)),
     }
 }
 
@@ -2422,6 +2441,223 @@ pub(crate) fn compute_beardifier(data: &BeardChunkData, x: i32, y: i32, z: i32) 
         };
     }
     for junction in &data.junctions {
+        let q = x - junction.source_x;
+        let r = y - junction.source_ground_y;
+        let s = z - junction.source_z;
+        density += beard_contribution_with_kernel(kernel_table, q, r, s, r) * 0.4;
+    }
+    density
+}
+
+/// One column's share of a [`BeardPlan`]: a rigid that can still contribute there, with
+/// the two distances that depend on the column folded in.
+#[derive(Clone, Copy)]
+struct BeardPlanEntry {
+    /// Index into the chunk's `BeardChunkData::rigids`, which is also the index into
+    /// [`BeardPlan::aux`]. Entries are pushed in ascending rigid order, so a column's run
+    /// keeps the summation order of `compute_beardifier`.
+    rigid: u32,
+    /// `max(rigid.min[0] - x, x - rigid.max[0], 0)` for the column's `x`.
+    dx: i32,
+    /// `max(rigid.min[2] - z, z - rigid.max[2], 0)` for the column's `z`.
+    dz: i32,
+}
+
+/// The column-independent half of one rigid's evaluation.
+#[derive(Clone, Copy)]
+struct BeardRigidAux {
+    adjustment: BeardAdjustment,
+    /// `rigid.min[1] + ground_level_delta`: the plane the kernel's `dy` is measured from.
+    ground: i32,
+    /// `rigid.min[1]` and `rigid.max[1]`, the box bounds `BeardBox`/`Encapsulate` clamp to.
+    min_y: i32,
+    max_y: i32,
+    /// See [`rigid_y_bounds`].
+    y_lo: i32,
+    y_hi: i32,
+}
+
+/// One chunk's beardifier: vanilla's `Beardifier` input plus the per-column plan derived
+/// from it. Both halves are immutable once built, so the chunk's `beard_c` entry, the
+/// round share and every `ChunkCols` that reads the chunk can hold the same `Arc`.
+pub(crate) struct Beardifier {
+    data: BeardChunkData,
+    plan: BeardPlan,
+}
+
+impl Beardifier {
+    fn new(data: BeardChunkData, cx: i32, cz: i32) -> Self {
+        let plan = BeardPlan::build(&data, cx, cz);
+        Self { data, plan }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub(crate) fn y_bounds(&self) -> (i32, i32) {
+        self.data.y_bounds()
+    }
+}
+
+/// `Beardifier.compute` precomputed per chunk column.
+///
+/// `compute_beardifier` derives, for *every* block, each rigid's horizontal distance and
+/// vertical box term, then evaluates the kernel for the ones that survive. All but the
+/// per-`y` half of that is constant down a column, so this evaluates it once per chunk
+/// instead:
+///
+/// * `entries` is one flat list grouped per column by `span`, holding each surviving
+///   rigid's `(index, dx, dz)` in ascending rigid order — the reference's summation order,
+///   so the accumulator sequence is unchanged.
+/// * `aux` keeps the vertical half per rigid, including the exact `[y_lo, y_hi]` reach
+///   shared with `BeardChunkData::y_bounds`; the inner loop rejects the cells above and
+///   below a rigid (the large majority) before touching the kernel table.
+///
+/// Parity rests on the plan dropping only rigid/column pairs whose contribution is
+/// `+0.0` for *every* `y`:
+///
+/// * `BeardThin`, `BeardBox` and `Encapsulate` reach the kernel through
+///   `beard_contribution_with_kernel`, whose `ix = dx + 12` / `iz = dz + 12` lookup is in
+///   range only for `dx, dz < 12` (`dx, dz >= 0` by construction, and out of range
+///   returns the literal `0.0`).
+/// * `Bury` reads `beard_burying_value(dx, boxed/2, dz)`, which returns the literal `0.0`
+///   once `dx*dx + (boxed/2)^2 + dz*dz >= 36`; `dx >= 6 || dz >= 6` already forces that
+///   for every `boxed`, and the integer sum is exact, so the test cannot round.
+/// * `None` is `0.0` at every `y`.
+///
+/// A skipped `+0.0` cannot change a bit of the sum: the accumulator starts at `+0.0`, and
+/// IEEE-754 addition over `{+0.0, -0.0}` keeps it `+0.0` (`+0.0 + -0.0` is `+0.0`), so no
+/// surviving term can make the result `-0.0` — the value either function returns for a
+/// zero total has the same `to_bits()`.
+pub(crate) struct BeardPlan {
+    origin_x: i32,
+    origin_z: i32,
+    /// `(start, len)` into `entries`, indexed by `(z & 15) * 16 + (x & 15)`.
+    span: [(u32, u32); 256],
+    entries: Box<[BeardPlanEntry]>,
+    aux: Box<[BeardRigidAux]>,
+}
+
+impl BeardPlan {
+    fn build(data: &BeardChunkData, cx: i32, cz: i32) -> Self {
+        let origin_x = cx * 16;
+        let origin_z = cz * 16;
+        let mut span = [(0u32, 0u32); 256];
+        let mut entries: Vec<BeardPlanEntry> = Vec::new();
+        let aux: Box<[BeardRigidAux]> = data
+            .rigids
+            .iter()
+            .map(|r| {
+                let ground = r.min[1] + r.ground_level_delta;
+                let (y_lo, y_hi) = rigid_y_bounds(r).unwrap_or((i32::MAX, i32::MIN));
+                BeardRigidAux {
+                    adjustment: r.adjustment,
+                    ground,
+                    min_y: r.min[1],
+                    max_y: r.max[1],
+                    y_lo,
+                    y_hi,
+                }
+            })
+            .collect();
+        if data.is_empty() {
+            return Self {
+                origin_x,
+                origin_z,
+                span,
+                entries: entries.into_boxed_slice(),
+                aux,
+            };
+        }
+        for lz in 0..16usize {
+            let z = origin_z + lz as i32;
+            for lx in 0..16usize {
+                let x = origin_x + lx as i32;
+                let start = entries.len();
+                for (rigid, r) in data.rigids.iter().enumerate() {
+                    let dx = (r.min[0] - x).max(x - r.max[0]).max(0);
+                    let dz = (r.min[2] - z).max(z - r.max[2]).max(0);
+                    let active = match r.adjustment {
+                        BeardAdjustment::None => false,
+                        BeardAdjustment::Bury => dx < 6 && dz < 6,
+                        BeardAdjustment::BeardThin
+                        | BeardAdjustment::BeardBox
+                        | BeardAdjustment::Encapsulate => dx < 12 && dz < 12,
+                    };
+                    if active {
+                        entries.push(BeardPlanEntry {
+                            rigid: rigid as u32,
+                            dx,
+                            dz,
+                        });
+                    }
+                }
+                span[lz * 16 + lx] = (start as u32, (entries.len() - start) as u32);
+            }
+        }
+        Self {
+            origin_x,
+            origin_z,
+            span,
+            entries: entries.into_boxed_slice(),
+            aux,
+        }
+    }
+}
+
+/// [`compute_beardifier`] through the chunk's [`BeardPlan`]: the same value, bit for bit,
+/// with the column-constant half evaluated once per chunk instead of once per block.
+pub(crate) fn compute_beardifier_planned(beard: &Beardifier, x: i32, y: i32, z: i32) -> f64 {
+    let plan = &beard.plan;
+    let lx = x.wrapping_sub(plan.origin_x);
+    let lz = z.wrapping_sub(plan.origin_z);
+    // A column outside the chunk the plan was built for is not representable in it. No
+    // caller does that (the marker is only evaluated for the chunk's own cells), but the
+    // reference answer is one call away, so the fast path never has to be approximate.
+    if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
+        return compute_beardifier(&beard.data, x, y, z);
+    }
+    let kernel_table = beard_kernel();
+    let (start, len) = plan.span[(lz * 16 + lx) as usize];
+    let mut density = 0.0f64;
+    for entry in &plan.entries[start as usize..start as usize + len as usize] {
+        let aux = &plan.aux[entry.rigid as usize];
+        if y < aux.y_lo || y > aux.y_hi {
+            continue;
+        }
+        let (dx, dz, ground) = (entry.dx, entry.dz, aux.ground);
+        let dy = y - ground;
+        // The `None` arms are unreachable (the plan stores no `None` rigid) but are spelled
+        // exactly as the reference spells them, so an entry that somehow carried one would
+        // still add the same `+0.0` in the same position.
+        let boxed = match aux.adjustment {
+            BeardAdjustment::None => 0,
+            BeardAdjustment::Bury | BeardAdjustment::BeardThin => dy,
+            BeardAdjustment::BeardBox => (ground - y).max(y - aux.max_y).max(0),
+            BeardAdjustment::Encapsulate => (aux.min_y - y).max(y - aux.max_y).max(0),
+        };
+        density += match aux.adjustment {
+            BeardAdjustment::None => 0.0,
+            BeardAdjustment::Bury => {
+                beard_burying_value(f64::from(dx), f64::from(boxed) / 2.0, f64::from(dz))
+            }
+            BeardAdjustment::BeardThin | BeardAdjustment::BeardBox => {
+                beard_contribution_with_kernel(kernel_table, dx, boxed, dz, dy) * 0.8
+            }
+            BeardAdjustment::Encapsulate => {
+                beard_burying_value(
+                    f64::from(dx) / 2.0,
+                    f64::from(boxed) / 2.0,
+                    f64::from(dz) / 2.0,
+                ) * 0.8
+            }
+        };
+    }
+    // Junctions stay in their original order and are not planned: their reach is a
+    // diagonal window that the kernel's own index test already folds, and a chunk rarely
+    // carries more than a handful.
+    for junction in &beard.data.junctions {
         let q = x - junction.source_x;
         let r = y - junction.source_ground_y;
         let s = z - junction.source_z;
@@ -3626,7 +3862,7 @@ fn detect_upper_bound_interp(
     (None, None, None)
 }
 
-fn beard_max_y(beard: Option<&BeardChunkData>) -> i32 {
+fn beard_max_y(beard: Option<&Beardifier>) -> i32 {
     let Some(b) = beard else {
         return i32::MIN;
     };
@@ -3634,13 +3870,13 @@ fn beard_max_y(beard: Option<&BeardChunkData>) -> i32 {
         return i32::MIN;
     }
     let mut hi = i32::MIN;
-    for r in &b.rigids {
+    for r in &b.data.rigids {
         let top = r.max[1].max(r.min[1] + r.ground_level_delta) + 12;
         if top > hi {
             hi = top;
         }
     }
-    for j in &b.junctions {
+    for j in &b.data.junctions {
         let top = j.source_ground_y + 12;
         if top > hi {
             hi = top;
@@ -3988,7 +4224,7 @@ pub struct Gen {
     base_ord: std::collections::VecDeque<(i32, i32)>,
     /// Per-chunk beardifier input, keyed like `col_c`. Pure in (seed, cx, cz): the
     /// resolver reads structure starts, which are functions of the seed only.
-    beard_c: CoordMap<(i32, i32), std::sync::Arc<BeardChunkData>>,
+    beard_c: CoordMap<(i32, i32), std::sync::Arc<Beardifier>>,
     beard_ord: std::collections::VecDeque<(i32, i32)>,
     /// Per-generator resolver override (tests); the world registers a global one.
     beard_resolver: Option<BeardResolver>,
@@ -4012,6 +4248,11 @@ pub struct Gen {
     terr_pending: std::collections::BTreeSet<(i32, i32, i32)>,
     // feature layer: chunk -> {(y-min)<<8|z<<4|x -> state}
     feat_c: CoordMap<(i32, i32), std::sync::Arc<CoordMap<u32, u32>>>,
+    /// Generation counter of [`Gen::feat_c`]: bumped by every mutation of it. A reader
+    /// that pins the 3x3 buckets of a pass (`FC::feat_pin`) compares this to know the pins
+    /// are still the current ones, which is what lets the in-window read skip the outer
+    /// hash probe without ever seeing a stale bucket.
+    feat_gen: u64,
     /// Runtime-bound generation effects. The handle is shared with the save/tick
     /// boundary so a shutdown capture can drain completed payloads without waiting
     /// behind an in-progress feature pass on the generator lock.
@@ -4827,7 +5068,7 @@ pub(crate) struct TerrainShare {
     /// (and a pure one), so the share publishes it like any other instead of making every
     /// waiter recompute the same absence.
     bases: FlightCache<TerrainKey, Option<std::sync::Arc<ChunkCols>>>,
-    beards: FlightCache<TerrainKey, Option<std::sync::Arc<BeardChunkData>>>,
+    beards: FlightCache<TerrainKey, Option<std::sync::Arc<Beardifier>>>,
     cols: FlightCache<TerrainKey, Option<std::sync::Arc<ChunkCols>>>,
     /// `prelim_est_raw` per quart column: the preliminary surface level a column build's
     /// surface rules ask for. Pure in the same key as the columns (its chunk fields carry
@@ -7657,7 +7898,7 @@ impl Gen {
             // and `getBaseHeight`/preliminary-surface queries) the marker itself is
             // what vanilla evaluates, and it is zero.
             DF::Beardifier => match cc.and_then(|cc| cc.beard.as_deref()) {
-                Some(beard) => compute_beardifier(beard, x, y, z),
+                Some(beard) => compute_beardifier_planned(beard, x, y, z),
                 None => 0.0,
             },
             DF::Add(a, b) => {
@@ -8459,7 +8700,7 @@ fn df_run_from(
                 }
                 Op::Beardifier => {
                     st[sp] = match cc.and_then(|cc| cc.beard.as_deref()) {
-                        Some(beard) => compute_beardifier(beard, x, y, z),
+                        Some(beard) => compute_beardifier_planned(beard, x, y, z),
                         None => 0.0,
                     };
                     sp += 1;
@@ -9760,7 +10001,7 @@ unsafe fn run4_avx2_from(
                         Some(beard) => {
                             let mut r = [0.0f64; DF4];
                             for (k, o) in r.iter_mut().enumerate() {
-                                *o = compute_beardifier(beard, x + k as i32, y, z);
+                                *o = compute_beardifier_planned(beard, x + k as i32, y, z);
                             }
                             wr!(sp, v4_from_arr(r));
                         }
@@ -10476,7 +10717,7 @@ unsafe fn run8_avx512(
                         None => wr!(sp, _mm512_setzero_pd()),
                         Some(beard) => {
                             let r: [f64; DF8] = std::array::from_fn(|k| {
-                                compute_beardifier(beard, x + k as i32, y, z)
+                                compute_beardifier_planned(beard, x + k as i32, y, z)
                             });
                             wr!(sp, v8_from_arr(r));
                         }
@@ -10911,7 +11152,12 @@ unsafe fn run4y_avx2(
                         Some(beard) => {
                             let mut r = [0.0f64; DF4];
                             for (k, o) in r.iter_mut().enumerate() {
-                                *o = compute_beardifier(beard, x, y0 + (k as i32) * ystep, z);
+                                *o = compute_beardifier_planned(
+                                    beard,
+                                    x,
+                                    y0 + (k as i32) * ystep,
+                                    z,
+                                );
                             }
                             wr!(sp, v4_from_arr(r));
                         }
@@ -11331,7 +11577,7 @@ unsafe fn run8y_avx512(
                         None => wr!(sp, _mm512_setzero_pd()),
                         Some(beard) => {
                             let r: [f64; DF8] = std::array::from_fn(|k| {
-                                compute_beardifier(beard, x, y0 + (k as i32) * ystep, z)
+                                compute_beardifier_planned(beard, x, y0 + (k as i32) * ystep, z)
                             });
                             wr!(sp, v8_from_arr(r));
                         }
@@ -12142,8 +12388,8 @@ impl Gen {
     ///
     /// Both are noise plus one biome lookup at `(x, WORLD_SURFACE_WG + 1, z)`, and
     /// `buildSurface` takes them before the scan adds anything to the column, so the answer
-    /// is a pure column fact. That is what lets the empty-section gate ask for the reach
-    /// without the scan: `build_surface_mats` and `surface_ext_reach` both come through
+    /// isn't a pure column fact. That is what lets the empty-section gate ask for the reach
+    /// without the scan: `build_surface_mats` and `surface_ext_cells` both come through
     /// here, so there is one owner for "does this column get an extension, and how high".
     ///
     /// `est_min` is the column's `getMinSurfaceLevel`; the material scan already holds it
@@ -12205,70 +12451,75 @@ impl Gen {
         }
     }
 
-    /// The highest `y` either column extension can write in this chunk, `i16::MIN` when
-    /// neither can.
+    /// Every column-extension fact of one chunk, computed once per chunk.
     ///
-    /// Only the reach is derived here, from the same per-column decision the material scan
-    /// makes (`column_ext`), so the gate is exact for both writers: the badlands roof is the
-    /// top of the range `badlands_prefill` fills, and the iceberg's is its `start`. The scan
-    /// itself is not run — `SurfaceMats` is the fill's first material read, and a per-section
-    /// gate may not move it ahead of the fill.
-    fn surface_ext_reach(&mut self, cx: i32, cz: i32, cc: &ChunkCols) -> i16 {
+    /// `SurfaceSystem.buildSurface` decides the `erodedBadlandsExtension` pillar roof and
+    /// the `frozenOceanExtension` iceberg per column, from noise plus one biome lookup at
+    /// `(x, WORLD_SURFACE_WG + 1, z)`, inside the `[est_min, scan_top]` window that
+    /// `run_depth` feeds. All of it is a pure column fact, and three readers need it (the
+    /// empty-section reach gate, the per-column extension top and the material scan
+    /// itself), so the chunk computes it here instead of once per reader. The scan is not
+    /// run: `SurfaceMats` is the fill's first material read, and a per-section gate may
+    /// not move it ahead of the fill.
+    fn surface_ext_cells(&mut self, cx: i32, cz: i32, cc: &ChunkCols) -> ExtCells {
         let e = self.ext;
         if self.surface_rule.is_none()
             || (e.eroded_badlands.is_none()
                 && e.frozen_ocean.is_none()
                 && e.deep_frozen_ocean.is_none())
         {
-            return i16::MIN;
+            // No gate can fire, so neither `run_depth` nor an extension noise is worth
+            // sampling: the material scan asks for its own table when it needs one.
+            return ExtCells {
+                reach: i16::MIN,
+                tops: vec![None; 256].into_boxed_slice(),
+            };
         }
         let mut reach = i32::MIN;
         let is_nether = self.preset == NoisePreset::Nether;
         let h = self.prelim_corners(cx, cz, is_nether);
+        let run_depths = cc.mats.run_depths(self);
+        let mut tops: Vec<Option<i32>> = Vec::with_capacity(256);
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
                 // The same two inputs `build_surface_mats` feeds the scan, so the guard
                 // inside `column_ext` decides the same columns.
-                let run_depth = self.run_depth(x, z);
-                let est_min = self.est_min(lx, lz, h, run_depth, is_nether);
+                let est_min = self.est_min(lx, lz, h, run_depths[lz * 16 + lx], is_nether);
                 let ce = self.column_ext(cc, x, z, lz, lx, est_min);
-                if let Some(hi) = ce.roof.max(ce.ice.map(|ic| ic.start)) {
+                let top = ce.roof.max(ce.ice.map(|ic| ic.start));
+                if let Some(hi) = top {
                     reach = reach.max(hi);
                 }
+                tops.push(top);
             }
         }
         // The sentinel has to survive the `i16` narrowing: `i32::MIN as i16` is `0`, which
         // would read as a reach at the bottom of the level instead of "no extension".
-        reach.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        ExtCells {
+            reach: reach.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            tops: tops.into_boxed_slice(),
+        }
     }
 
     /// Highest `y` a surface extension (`frozenOceanExtension` iceberg or
-    /// `erodedBadlandsExtension` pillar) can place in column `(x, z)`, or
-    /// `None` when the chunk has no extension reach or this column carries no
-    /// extension.
+    /// `erodedBadlandsExtension` pillar) can place in column `(lx, lz)` of `cc`, or
+    /// `None` when this column carries no extension.
     ///
-    /// Fast-path gated on `cc.mats.ext_reach` (`OnceLock<i16>`), so chunks
-    /// outside `frozen_ocean`, `deep_frozen_ocean`, and `eroded_badlands`
-    /// return `None` in one cached load with zero extra noise work.
+    /// Fast-path gated on `cc.mats.ext_cells`, so chunks outside `frozen_ocean`,
+    /// `deep_frozen_ocean`, and `eroded_badlands` return `None` in one cached load with
+    /// zero extra noise work.
     pub(crate) fn surface_ext_column_top(
         &mut self,
-        cx: i32,
-        cz: i32,
         lx: usize,
         lz: usize,
         cc: &ChunkCols,
     ) -> Option<i32> {
-        if cc.mats.ext_reach(self, cc) <= i32::from(i16::MIN) {
+        let cells = cc.mats.ext_cells(self, cc);
+        if cells.reach <= i16::MIN {
             return None;
         }
-        let is_nether = self.preset == NoisePreset::Nether;
-        let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-        let h = self.prelim_corners(cx, cz, is_nether);
-        let run_depth = self.run_depth(x, z);
-        let est_min = self.est_min(lx, lz, h, run_depth, is_nether);
-        let ce = self.column_ext(cc, x, z, lz, lx, est_min);
-        ce.roof.max(ce.ice.map(|ic| ic.start))
+        cells.tops[(lz & 15) * 16 + (lx & 15)]
     }
 
     /// `SurfaceRules.Context.getMinSurfaceLevel`'s four corner heights
@@ -12918,7 +13169,7 @@ pub(crate) struct ChunkCols {
     /// `NoiseChunk.fillFromNoise` applies `Beardifier` before
     /// `SurfaceSystem.buildSurface`). `None` during nested structure-heightmap
     /// queries (`beard_depth > 0`) and for chunks with no structures.
-    beard: Option<std::sync::Arc<BeardChunkData>>,
+    beard: Option<std::sync::Arc<Beardifier>>,
     /// Exact vertical `(min_y, max_y)` reach of `beard`, or `(i32::MAX, i32::MIN)` when
     /// absent/empty. Sections and lanes strictly outside this range see zero beardifier
     /// contribution and keep full fast-paths.
@@ -12986,6 +13237,17 @@ impl SurfaceMats {
     }
 }
 
+/// Per-column surface-extension decisions of one chunk (see
+/// [`Gen::surface_ext_cells`]): the reach the empty-section gate reads and, per column,
+/// the top each extension writes to.
+struct ExtCells {
+    /// Highest `y` either extension can place in this chunk, `i16::MIN` when neither can.
+    reach: i16,
+    /// `(z & 15) * 16 + (x & 15)` → `max(pillar roof, iceberg start)`, `None` for a
+    /// column neither writer touches.
+    tops: Box<[Option<i32>]>,
+}
+
 /// Interior-mutable container for the lazy [`SurfaceMats`]. A finished column carries
 /// `grids`/`surf`/`wtop`/`beard` already, so the reading generator can reproduce the exact
 /// density/aquifer/surface-rule answers the old eager in-pipeline scan produced. `OnceLock`
@@ -12993,11 +13255,15 @@ impl SurfaceMats {
 /// materials exactly once across threads.
 struct SurfMatsCell {
     cell: std::sync::OnceLock<SurfaceMats>,
-    /// The extension reach of the same columns, `i16::MIN` for "neither extension can
+    /// The extension decisions of the same columns, `i16::MIN` for "neither extension can
     /// write here". A second lazy cell rather than a field of [`SurfaceMats`]: the
     /// empty-section shortcut needs the reach alone, and the reach is a pure column
     /// answer (noise, one biome lookup, `WORLD_SURFACE_WG`) while the scan is not.
-    reach: std::sync::OnceLock<i16>,
+    ext: std::sync::OnceLock<ExtCells>,
+    /// `surfaceDepth` (`run_depth`) per column. Pure per column and read by three
+    /// callers, so it gets its own cell: the extension pass and the per-column extension
+    /// top both need it, and neither may force the material scan to get it.
+    rd: std::sync::OnceLock<Box<[i32]>>,
     base_surf: [std::sync::atomic::AtomicI16; 256],
     base_wtop: [std::sync::atomic::AtomicI16; 256],
     cx: i32,
@@ -13008,7 +13274,8 @@ impl SurfMatsCell {
     fn new(cx: i32, cz: i32) -> Self {
         Self {
             cell: std::sync::OnceLock::new(),
-            reach: std::sync::OnceLock::new(),
+            ext: std::sync::OnceLock::new(),
+            rd: std::sync::OnceLock::new(),
             base_surf: std::array::from_fn(|_| std::sync::atomic::AtomicI16::new(i16::MIN)),
             base_wtop: std::array::from_fn(|_| std::sync::atomic::AtomicI16::new(i16::MIN)),
             cx,
@@ -13025,15 +13292,38 @@ impl SurfMatsCell {
             .get_or_init(|| g.build_surface_mats(self.cx, self.cz, cc))
     }
 
-    /// The extension reach, computed on first ask with the reading generator for the same
-    /// reason as `get_or_compute`: the preliminary-surface memo it warms is the one the
-    /// scan reuses when the first material read finally happens.
+    /// Per-column `run_depth` of this chunk, computed on first ask.
+    ///
+    /// `run_depth` is one 3D noise sample plus one positional RNG draw per column, and
+    /// three readers need the table (the material scan's deep rules, the extension reach
+    /// and the per-column extension top), so a chunk pays it once per generator instead
+    /// of once per reader. The answer is pure in `(seed, preset, chunk, column)`:
+    /// `Gen::run_depth` forks `factory` at the column and reads one noise, so hoisting it
+    /// reorders no draw.
+    fn run_depths(&self, g: &mut Gen) -> &[i32] {
+        self.rd.get_or_init(|| {
+            let (cx, cz) = (self.cx, self.cz);
+            let mut v = Vec::with_capacity(256);
+            for lz in 0..16i32 {
+                for lx in 0..16i32 {
+                    v.push(g.run_depth(cx * 16 + lx, cz * 16 + lz));
+                }
+            }
+            v.into_boxed_slice()
+        })
+    }
+
+    /// The extension decisions, computed on first ask with the reading generator for the
+    /// same reason as `get_or_compute`: the preliminary-surface memo it warms is the one
+    /// the scan reuses when the first material read finally happens.
+    fn ext_cells(&self, g: &mut Gen, cc: &ChunkCols) -> &ExtCells {
+        self.ext
+            .get_or_init(|| g.surface_ext_cells(self.cx, self.cz, cc))
+    }
+
+    /// The extension reach (`i32::MIN` when neither writer touches the chunk).
     fn ext_reach(&self, g: &mut Gen, cc: &ChunkCols) -> i32 {
-        i32::from(
-            *self
-                .reach
-                .get_or_init(|| g.surface_ext_reach(self.cx, self.cz, cc)),
-        )
+        i32::from(self.ext_cells(g, cc).reach)
     }
 }
 
@@ -14972,6 +15262,7 @@ impl Gen {
             terr_ord: std::collections::VecDeque::new(),
             terr_pending: std::collections::BTreeSet::new(),
             feat_c: HashMap::default(),
+            feat_gen: 0,
             generation_effects: GenerationEffectsHandle::default(),
             pending_mineshaft_spawners: HashSet::new(),
             feat_ord: std::collections::VecDeque::new(),
@@ -15090,8 +15381,8 @@ impl Gen {
             for gz in min_gz..=max_gz {
                 for gx in min_gx..=max_gx {
                     let idx = self.aq_cache(slot).idx(gx, gy, gz);
-                    let _ = self.aq_cell_rpos(slot, idx, gx, gy, gz);
-                    let lvl = self.aq_cell_level(slot, idx, false);
+                    let sample = self.aq_cell_rpos(slot, idx, gx, gy, gz);
+                    let lvl = self.aq_cell_level(slot, idx, sample, false);
                     if in0 {
                         max_lvl_y[0] = max_lvl_y[0].max(lvl.0);
                         match common[0] {
@@ -15128,7 +15419,7 @@ impl Gen {
     ///
     /// `frozenOceanExtension` and `erodedBadlandsExtension` are the only writers that put a
     /// block *above* the column's density top: the iceberg's `start` (up to `sea + e^2 * 1.2`)
-    /// and the badlands roof pillar. [`Gen::surface_ext_reach`] answers that reach from the
+    /// and the badlands roof pillar. [`Gen::surface_ext_cells`] answers that reach from the
     /// same per-column decisions `build_surface_mats` makes, without running its scan: this
     /// is asked from the per-section gate, and the scan is the fill's *first material read*
     /// (`ChunkCols::surface_mats`), not a column fact a gate may build.
@@ -16212,11 +16503,16 @@ impl Gen {
     /// `None` while another resolution is in progress: a structure's own heightmap
     /// query must describe the terrain without that structure, which is exactly why
     /// vanilla's `getBaseHeight` samples the BeardifierMarker and not the start.
+    ///
+    /// The answer carries the chunk's [`BeardPlan`] as well as vanilla's `Beardifier`
+    /// input: the plan is a pure function of that input and the chunk origin, so building
+    /// it here makes it exactly once per chunk — including across workers, which read the
+    /// same planned `Arc` from the round share.
     pub(crate) fn resolve_beard(
         &mut self,
         cx: i32,
         cz: i32,
-    ) -> Option<std::sync::Arc<BeardChunkData>> {
+    ) -> Option<std::sync::Arc<Beardifier>> {
         if let Some(v) = self.beard_c.get(&(cx, cz)) {
             return Some(v.clone());
         }
@@ -16288,7 +16584,7 @@ impl Gen {
         cx: i32,
         cz: i32,
         resolver: BeardResolver,
-    ) -> Option<std::sync::Arc<BeardChunkData>> {
+    ) -> Option<std::sync::Arc<Beardifier>> {
         if self.beard_depth > 0 {
             return None;
         }
@@ -16303,7 +16599,7 @@ impl Gen {
         m3_elapsed(M3_BEARD_NS, M3_BEARD_N, t0);
         m3_inc_split(M3_BEARD_RESOLVED_OWNER, M3_BEARD_RESOLVED_WORKER);
         self.beard_depth -= 1;
-        Some(std::sync::Arc::new(data))
+        Some(std::sync::Arc::new(Beardifier::new(data, cx, cz)))
     }
 
     /// This generator's round-scoped terrain share, or the per-world fallback share when no
@@ -17001,7 +17297,7 @@ impl Gen {
         };
         let beard_y_bounds = beard
             .as_deref()
-            .map_or((i32::MAX, i32::MIN), BeardChunkData::y_bounds);
+            .map_or((i32::MAX, i32::MIN), Beardifier::y_bounds);
         let mut cc = ChunkCols {
             grids,
             surf: [0i16; 256],
@@ -17993,8 +18289,12 @@ impl Gen {
                 None
             };
             let ny = cc.ny;
-            let no_ext = cc.mats.reach.get().copied() == Some(i16::MIN)
+            let no_ext = cc.mats.ext.get().is_some_and(|e| e.reach == i16::MIN)
                 && g.min_y > i32::from(i16::MIN);
+            // `surfaceDepth` is a pure per-column answer the extension pass and the
+            // per-column extension top ask for as well, so the columns own one table
+            // instead of three scans recomputing it.
+            let run_depths = cc.mats.run_depths(g);
             for lz in 0..16usize {
                 let z = cz * 16 + lz as i32;
                 let zi = lz >> 2;
@@ -18009,14 +18309,14 @@ impl Gen {
                     for k in 0..DF8 {
                         let lx = xb + k;
                         let x = cx * 16 + lx as i32;
-                        let rdv = g.run_depth(x, z);
+                        let rdv = run_depths[lz * 16 + lx];
                         rds[k] = rdv;
                         rd[lz * 16 + lx] = rdv as i16;
                         let est_min = g.est_min(lx, lz, h, rdv, is_nether);
                         est_mins[k] = est_min;
                         // The two extensions are decided exactly as `buildSurface` decides
                         // them, by the function the section gate also asks, so the reach and
-                        // the window cannot drift apart. When `cc.mats.reach` already proved
+                        // the window cannot drift apart. When `cc.mats.ext` already proved
                         // no column in this chunk has an extension, skip the 256 biome lookups.
                         let ext = if no_ext {
                             ColExt {
@@ -19475,7 +19775,7 @@ impl Gen {
                 // features scan down from the true iceberg/pillar top instead of stopping
                 // at `sea + 1`, while keeping pre-surface structure starts unchanged.
                 if self.pop_active.is_some() {
-                    if let Some(ext_top) = self.surface_ext_column_top(cx, cz, lx, lz, &c) {
+                    if let Some(ext_top) = self.surface_ext_column_top(lx, lz, &c) {
                         top = top.max(ext_top + 1);
                     }
                 }
@@ -19501,7 +19801,7 @@ impl Gen {
             Some(c) => {
                 let mut top = c.surface(lx, lz) + 1;
                 if self.pop_active.is_some() {
-                    if let Some(ext_top) = self.surface_ext_column_top(cx, cz, lx, lz, &c) {
+                    if let Some(ext_top) = self.surface_ext_column_top(lx, lz, &c) {
                         top = top.max(ext_top + 1);
                     }
                 }
@@ -19557,8 +19857,6 @@ impl Gen {
     pub(crate) fn top_from_cols(
         &mut self,
         c: &ChunkCols,
-        cx: i32,
-        cz: i32,
         x: i32,
         z: i32,
         oc: bool,
@@ -19566,7 +19864,7 @@ impl Gen {
         let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
         let mut top = if oc { c.surface(lx, lz) } else { c.wtop(lx, lz) } + 1;
         if self.pop_active.is_some() {
-            if let Some(ext_top) = self.surface_ext_column_top(cx, cz, lx, lz, c) {
+            if let Some(ext_top) = self.surface_ext_column_top(lx, lz, c) {
                 top = top.max(ext_top + 1);
             }
         }
@@ -19586,6 +19884,30 @@ impl Gen {
     #[inline]
     pub(crate) fn feat_c_bucket(&self, cx: i32, cz: i32) -> Option<&CoordMap<u32, u32>> {
         self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
+    }
+
+    /// One chunk's feature bucket as a shareable handle, for a reader that pins it across
+    /// a pass (`FC::feat_pin`) and proves the pin current with [`Gen::feat_c_gen`].
+    #[inline]
+    pub(crate) fn feat_c_arc(
+        &self,
+        cx: i32,
+        cz: i32,
+    ) -> Option<std::sync::Arc<CoordMap<u32, u32>>> {
+        self.feat_c.get(&(cx, cz)).cloned()
+    }
+
+    /// The generation of [`Gen::feat_c`]: changes on every mutation of it.
+    #[inline]
+    pub(crate) fn feat_c_gen(&self) -> u64 {
+        self.feat_gen
+    }
+
+    /// Mark [`Gen::feat_c`] as changed. Every mutation path calls this, so a pinned bucket
+    /// can never be mistaken for a current one.
+    #[inline]
+    fn feat_c_dirty(&mut self) {
+        self.feat_gen = self.feat_gen.wrapping_add(1);
     }
 
     pub(crate) fn col_c_drain(&mut self) -> Vec<((i32, i32), std::sync::Arc<ChunkCols>)> {
@@ -19674,6 +19996,7 @@ impl Gen {
     }
 
     fn forget_feature_bucket(&mut self, key: (i32, i32)) {
+        self.feat_c_dirty();
         self.feat_c.remove(&key);
         self.feat_emitters.remove(&key);
         self.pop_done.remove(&key);
@@ -20167,7 +20490,7 @@ impl Gen {
     /// Read-only peek of a cached `ChunkCols` when no surface extension can exceed `wtop`.
     pub(crate) fn col_c_wtop_only(&self, cx: i32, cz: i32) -> Option<&ChunkCols> {
         let cc = self.col_c.get(&(cx, cz))?;
-        if cc.mats.reach.get().copied() == Some(i16::MIN) {
+        if cc.mats.ext.get().is_some_and(|e| e.reach == i16::MIN) {
             Some(cc.as_ref())
         } else {
             None
@@ -20253,6 +20576,7 @@ impl Gen {
         if !self.feat_c.contains_key(&key) {
             self.feat_ord.push_back(key);
         }
+        self.feat_c_dirty();
         std::sync::Arc::make_mut(self.feat_c.entry(key).or_default()).insert(k, st);
         if st != 0 && breg().is_some_and(|r| r.luminance_of(st) > 0) {
             self.record_feat_emitter(key, k);
@@ -20270,6 +20594,7 @@ impl Gen {
         let reg = breg();
         let mut emitters: Vec<u32> = Vec::new();
         let mut fallback_from = writes.len();
+        self.feat_c_dirty();
         {
             if !self.promoted_chunks.contains(&key) {
                 self.sky_light_sources.remove(&key);
@@ -20312,6 +20637,7 @@ impl Gen {
         let top = min_y + self.world_height;
         let gen_min_y = self.min_y;
         let reg = breg();
+        self.feat_c_dirty();
         wr.for_each_chunk_packed(min_y, top, gen_min_y, |key, pairs| {
             if !self.promoted_chunks.contains(&key) {
                 self.sky_light_sources.remove(&key);
@@ -20532,6 +20858,7 @@ impl Gen {
     /// without global `RwLock` stop-the-world stalls or `Arc::make_mut` bucket cloning.
     pub(crate) fn pop_read_view(&mut self) -> PopReadView {
         let feat_c = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
+        self.feat_c_dirty();
         for ((cx, cz), bucket) in std::mem::take(&mut self.feat_c) {
             let shard = pop_view_shard(cx, cz);
             let map = std::sync::Arc::try_unwrap(bucket).unwrap_or_else(|a| (*a).clone());
@@ -20585,6 +20912,7 @@ impl Gen {
     /// Move all chunk feature buckets and feature heightmaps from a finished `PopReadView`
     /// back into `self.feat_c` and `self.feat_hm` without cloning or rehashing.
     pub(crate) fn restore_from_pop_read_view(&mut self, view: PopReadView) {
+        self.feat_c_dirty();
         for shard in view.feat_c {
             let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
             self.feat_c.reserve(map.len());
@@ -21490,9 +21818,15 @@ const AQ_CHUNK_SLOTS: usize = 16;
 /// `aq_rpos(gx,gy,gz)` returns `(gx*16 + r_x, gy*12 + r_y, gz*16 + r_z)` with
 /// `r_x, r_z < 16` and `r_y < 12`, so `rx.div_euclid(16) == gx` (likewise Y/Z):
 /// the fluid level of a cell's own sample position belongs at that cell's flat
-/// index. Both arrays are therefore indexed by the same cell index, populated
+/// index. All arrays are therefore indexed by the same cell index, populated
 /// lazily: sparse neighbour probes do not pay for all 315 sample positions, while
 /// a dense fill pays one bounds check and a direct array index per cell.
+///
+/// The arrays are struct-of-arrays with a per-cell *generation stamp* instead of
+/// `Option`s: a fill reads thousands of cells per chunk and `reset` used to clear
+/// ~315 `Option`s (two 16-byte entries each) on every chunk switch just to say the
+/// answers were stale. `reset` now bumps [`AqChunkCache::cur_stamp`], which evicts the
+/// whole grid in O(1), and a cell counts as filled exactly when its stamp matches.
 struct AqChunkCache {
     cx: i32,
     cz: i32,
@@ -21503,9 +21837,17 @@ struct AqChunkCache {
     ny: usize,
     nz: usize,
     /// `aq_rpos` for each cell, filled on first probe.
-    rpos: Vec<Option<(i32, i32, i32)>>,
+    rpos_x: Vec<i32>,
+    rpos_y: Vec<i32>,
+    rpos_z: Vec<i32>,
+    rpos_stamp: Vec<u32>,
     /// `aq_fluid_level_at` for the same cell's sample position, filled on first read.
-    levels: Vec<Option<(i32, u8)>>,
+    lvl_y: Vec<i32>,
+    lvl_kind: Vec<u8>,
+    lvl_stamp: Vec<u32>,
+    /// The generation every stamp is compared against: a cell is filled iff its stamp
+    /// equals this. Starts at 1, so a zero-initialized stamp never reads as current.
+    cur_stamp: u32,
 }
 
 impl AqChunkCache {
@@ -21529,8 +21871,14 @@ impl AqChunkCache {
             nx,
             ny,
             nz,
-            rpos: vec![None; n],
-            levels: vec![None; n],
+            rpos_x: vec![0; n],
+            rpos_y: vec![0; n],
+            rpos_z: vec![0; n],
+            rpos_stamp: vec![0; n],
+            lvl_y: vec![0; n],
+            lvl_kind: vec![0; n],
+            lvl_stamp: vec![0; n],
+            cur_stamp: 1,
         }
     }
 
@@ -21553,10 +21901,62 @@ impl AqChunkCache {
         self.nx = nx;
         self.ny = ny;
         self.nz = nz;
-        self.rpos.clear();
-        self.rpos.resize(n, None);
-        self.levels.clear();
-        self.levels.resize(n, None);
+        // One world window per generator means the geometry never changes in practice;
+        // the resize keeps a generator that *does* change it honest.
+        if self.rpos_stamp.len() != n {
+            self.rpos_x.clear();
+            self.rpos_x.resize(n, 0);
+            self.rpos_y.clear();
+            self.rpos_y.resize(n, 0);
+            self.rpos_z.clear();
+            self.rpos_z.resize(n, 0);
+            self.rpos_stamp.clear();
+            self.rpos_stamp.resize(n, 0);
+            self.lvl_y.clear();
+            self.lvl_y.resize(n, 0);
+            self.lvl_kind.clear();
+            self.lvl_kind.resize(n, 0);
+            self.lvl_stamp.clear();
+            self.lvl_stamp.resize(n, 0);
+        }
+        // The new generation evicts every cell. The bump wraps once in 4 billion chunk
+        // visits; only then are the stamps re-based, because a stale stamp must never
+        // read as current (`cur_stamp` restarts at 1, above the freshly cleared 0).
+        if self.cur_stamp == u32::MAX {
+            self.rpos_stamp.fill(0);
+            self.lvl_stamp.fill(0);
+            self.cur_stamp = 1;
+        } else {
+            self.cur_stamp += 1;
+        }
+    }
+
+    /// The cell's cached sample position, `None` when this generation has not probed it.
+    #[inline]
+    fn rpos(&self, idx: usize) -> Option<(i32, i32, i32)> {
+        (self.rpos_stamp[idx] == self.cur_stamp)
+            .then(|| (self.rpos_x[idx], self.rpos_y[idx], self.rpos_z[idx]))
+    }
+
+    #[inline]
+    fn set_rpos(&mut self, idx: usize, p: (i32, i32, i32)) {
+        self.rpos_x[idx] = p.0;
+        self.rpos_y[idx] = p.1;
+        self.rpos_z[idx] = p.2;
+        self.rpos_stamp[idx] = self.cur_stamp;
+    }
+
+    /// The cell's cached fluid level, `None` when this generation has not read it.
+    #[inline]
+    fn level(&self, idx: usize) -> Option<(i32, u8)> {
+        (self.lvl_stamp[idx] == self.cur_stamp).then(|| (self.lvl_y[idx], self.lvl_kind[idx]))
+    }
+
+    #[inline]
+    fn set_level(&mut self, idx: usize, v: (i32, u8)) {
+        self.lvl_y[idx] = v.0;
+        self.lvl_kind[idx] = v.1;
+        self.lvl_stamp[idx] = self.cur_stamp;
     }
 
     #[inline]
@@ -21729,25 +22129,39 @@ impl Gen {
         gy: i32,
         gz: i32,
     ) -> (i32, i32, i32) {
-        if let Some(p) = self.aq_cache(slot).rpos[idx] {
+        if let Some(p) = self.aq_cache(slot).rpos(idx) {
             return p;
         }
         let p = self.aq_rpos(gx, gy, gz);
-        self.aq_cache_mut(slot).rpos[idx] = Some(p);
+        self.aq_cache_mut(slot).set_rpos(idx, p);
         p
     }
     /// Fluid level at a cell's own sample position, stored at that cell's flat
     /// index. Keeps the M3 feature-read HIT/MISS counters on the same path as the
     /// hash cache it replaces.
-    fn aq_cell_level(&mut self, slot: usize, idx: usize, m3_read: bool) -> (i32, u8) {
-        if let Some(v) = self.aq_cache(slot).levels[idx] {
+    ///
+    /// `sample` is the cell's sample position, which every caller already holds from
+    /// [`Gen::aq_cell_rpos`]; it answers the level read if a generation bump has evicted
+    /// the position (the level is a pure function of it, so the answer cannot differ).
+    fn aq_cell_level(
+        &mut self,
+        slot: usize,
+        idx: usize,
+        sample: (i32, i32, i32),
+        m3_read: bool,
+    ) -> (i32, u8) {
+        if let Some(v) = self.aq_cache(slot).level(idx) {
             inc_if(m3_read, M3_AQLV_HIT);
             return v;
         }
         inc_if(m3_read, M3_AQLV_MISS);
-        let (rx, ry, rz) = self.aq_cache(slot).rpos[idx].expect("aq_cell_rpos fills before level");
+        let (rx, ry, rz) = self.aq_cache(slot).rpos(idx).unwrap_or(sample);
         let v = self.aq_fluid_level_at(rx, ry, rz);
-        self.aq_cache_mut(slot).levels[idx] = Some(v);
+        let c = self.aq_cache_mut(slot);
+        if c.rpos(idx).is_none() {
+            c.set_rpos(idx, (rx, ry, rz));
+        }
+        c.set_level(idx, v);
         v
     }
     /// Level for one of the three nearest nodes; `None` is the out-of-Y-window
@@ -21761,7 +22175,7 @@ impl Gen {
     ) -> (i32, u8) {
         let (p, _, idx) = near[i];
         match slot {
-            Some(slot) => self.aq_cell_level(slot, idx, m3_read),
+            Some(slot) => self.aq_cell_level(slot, idx, p, m3_read),
             None => {
                 inc_if(m3_read, M3_AQLV_MISS);
                 self.aq_fluid_level_at(p.0, p.1, p.2)
@@ -22848,20 +23262,33 @@ impl Gen {
                 if !g.aq_cell12[c12_idx].uniform_checked && hits >= 2 {
                     let slot = g.aq_cell12[c12_idx].slot;
                     let idxs = g.aq_cell12[c12_idx].idx;
-                    let first = g.aq_cell_level(slot, idxs[0], false);
-                    let mut uniform = Some(first);
-                    let mut max_lvl_y = first.0;
-                    for &idx in &idxs[1..] {
-                        let lvl = g.aq_cell_level(slot, idx, false);
-                        max_lvl_y = max_lvl_y.max(lvl.0);
-                        if lvl != first {
-                            uniform = None;
+                    // The `aq_near3` fill that created this entry probed all 12 cells, so
+                    // their sample positions are in the grid of this same generation. The
+                    // uniformity answer is only a cache, so a cell whose position is gone
+                    // leaves the check for the next hit instead of guessing.
+                    if let Some(sample) = g.aq_cache(slot).rpos(idxs[0]) {
+                        let first = g.aq_cell_level(slot, idxs[0], sample, false);
+                        let mut uniform = Some(first);
+                        let mut max_lvl_y = first.0;
+                        let mut complete = true;
+                        for &idx in &idxs[1..] {
+                            let Some(sample) = g.aq_cache(slot).rpos(idx) else {
+                                complete = false;
+                                break;
+                            };
+                            let lvl = g.aq_cell_level(slot, idx, sample, false);
+                            max_lvl_y = max_lvl_y.max(lvl.0);
+                            if lvl != first {
+                                uniform = None;
+                            }
+                        }
+                        if complete {
+                            let c12m = &mut g.aq_cell12[c12_idx];
+                            c12m.uniform_checked = true;
+                            c12m.uniform_lvl = uniform;
+                            c12m.max_lvl_y = max_lvl_y;
                         }
                     }
-                    let c12m = &mut g.aq_cell12[c12_idx];
-                    c12m.uniform_checked = true;
-                    c12m.uniform_lvl = uniform;
-                    c12m.max_lvl_y = max_lvl_y;
                 }
                 if let Some((lvl_y, lvl_kind)) = g.aq_cell12[c12_idx].uniform_lvl {
                     let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
@@ -30292,6 +30719,137 @@ mod wg_tests {
     }
 
     #[test]
+    fn beardifier_plan_matches_reference_bit_for_bit() {
+        // Every `BeardAdjustment` kind is present, one rigid per kind, positioned so the
+        // plan's horizontal pruning fires inside the chunk (`dx`/`dz` past the kernel
+        // radius at the far columns, `dx*dx + dz*dz >= 36` only in the corners for `Bury`)
+        // and so `BeardBox`/`Encapsulate` read both of their box bounds.
+        let (cx, cz) = (2i32, -3i32);
+        let (ox, oz) = (cx * 16, cz * 16);
+        let data = BeardChunkData {
+            rigids: vec![
+                BeardRigid {
+                    min: [ox + 4, 40, oz + 4],
+                    max: [ox + 11, 52, oz + 11],
+                    adjustment: BeardAdjustment::BeardThin,
+                    ground_level_delta: 0,
+                },
+                BeardRigid {
+                    min: [ox - 2, 70, oz + 6],
+                    max: [ox + 3, 74, oz + 10],
+                    adjustment: BeardAdjustment::BeardBox,
+                    ground_level_delta: -3,
+                },
+                BeardRigid {
+                    min: [ox + 7, 20, oz + 8],
+                    max: [ox + 8, 30, oz + 9],
+                    adjustment: BeardAdjustment::Bury,
+                    ground_level_delta: 2,
+                },
+                BeardRigid {
+                    min: [ox - 9, 90, oz - 9],
+                    max: [ox + 24, 120, oz + 24],
+                    adjustment: BeardAdjustment::Encapsulate,
+                    ground_level_delta: 0,
+                },
+                BeardRigid {
+                    min: [ox + 1, 10, oz + 1],
+                    max: [ox + 2, 11, oz + 2],
+                    adjustment: BeardAdjustment::None,
+                    ground_level_delta: 0,
+                },
+            ],
+            junctions: vec![
+                BeardJunction {
+                    source_x: ox + 3,
+                    source_ground_y: 63,
+                    source_z: oz + 5,
+                    delta_y: 2,
+                    rigid: true,
+                },
+                BeardJunction {
+                    source_x: ox + 13,
+                    source_ground_y: 30,
+                    source_z: oz + 2,
+                    delta_y: -1,
+                    rigid: false,
+                },
+                BeardJunction {
+                    source_x: ox - 4,
+                    source_ground_y: 100,
+                    source_z: oz + 20,
+                    delta_y: 0,
+                    rigid: false,
+                },
+            ],
+        };
+        let planned = Beardifier::new(data.clone(), cx, cz);
+        let (lo, hi) = data.y_bounds();
+        let mut nonzero = 0usize;
+        for lz in 0..16i32 {
+            for lx in 0..16i32 {
+                let (x, z) = (ox + lx, oz + lz);
+                // Two cells above and below the horizontal span of every rigid and
+                // junction, so the plan's `y` pruning is exercised on both edges.
+                for y in (lo - 13)..=(hi + 13) {
+                    let want = compute_beardifier(&data, x, y, z);
+                    let got = compute_beardifier_planned(&planned, x, y, z);
+                    assert_eq!(
+                        want.to_bits(),
+                        got.to_bits(),
+                        "planned beardifier moved a bit at ({x}, {y}, {z}): {want} vs {got}"
+                    );
+                    if got != 0.0 {
+                        nonzero += 1;
+                    }
+                }
+            }
+        }
+        assert!(nonzero > 0, "the fixture must actually beardify the chunk");
+
+        // Each non-`None` rigid has to reach at least one cell, or the fixture would not
+        // be testing the pruning it exists for.
+        for (i, rigid) in data.rigids.iter().enumerate() {
+            if rigid.adjustment == BeardAdjustment::None {
+                continue;
+            }
+            let mut without = data.clone();
+            without.rigids.remove(i);
+            let mut contributes = false;
+            'scan: for lz in 0..16i32 {
+                for lx in 0..16i32 {
+                    let (x, z) = (ox + lx, oz + lz);
+                    for y in lo..=hi {
+                        if compute_beardifier(&data, x, y, z).to_bits()
+                            != compute_beardifier(&without, x, y, z).to_bits()
+                        {
+                            contributes = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            assert!(
+                contributes,
+                "rigid {i} ({:?}) contributes nothing; the fixture is not exercising it",
+                rigid.adjustment
+            );
+        }
+
+        // A column outside the chunk the plan was built for still answers like the
+        // reference: that arm exists so the fast path never has to be approximate.
+        for (x, z) in [(ox - 1, oz + 5), (ox + 16, oz + 5), (ox + 5, oz - 7)] {
+            for y in [lo - 1, lo, 64, hi, hi + 1] {
+                assert_eq!(
+                    compute_beardifier(&data, x, y, z).to_bits(),
+                    compute_beardifier_planned(&planned, x, y, z).to_bits(),
+                    "out-of-chunk column ({x}, {y}, {z})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn beardifier_applies_before_surface_rules() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -31350,11 +31908,30 @@ mod wg_tests {
             assert_eq!(c.cx, cx);
             assert_eq!(c.cz, cz);
             assert_eq!(
-                c.rpos.len(),
+                c.rpos_stamp.len(),
                 c.nx * c.ny * c.nz,
                 "positions and levels share one flat index space"
             );
-            assert_eq!(c.levels.len(), c.rpos.len());
+            assert_eq!(c.rpos_x.len(), c.rpos_stamp.len());
+            assert_eq!(c.rpos_y.len(), c.rpos_stamp.len());
+            assert_eq!(c.rpos_z.len(), c.rpos_stamp.len());
+            assert_eq!(c.lvl_y.len(), c.rpos_stamp.len());
+            assert_eq!(c.lvl_kind.len(), c.rpos_stamp.len());
+            assert_eq!(c.lvl_stamp.len(), c.rpos_stamp.len());
+            // A brand-new grid has no filled cell, and every fill is stamped with the
+            // generation the `reset` that opened it left behind.
+            assert_eq!(c.cur_stamp, 1);
+            assert!((0..c.rpos_stamp.len()).all(|i| c.rpos(i).is_none() && c.level(i).is_none()));
+            let mut c = c;
+            let idx = c.idx(c.min_gx, c.min_gy, c.min_gz);
+            c.set_rpos(idx, (1, 2, 3));
+            c.set_level(idx, (4, 5));
+            assert_eq!(c.rpos(idx), Some((1, 2, 3)));
+            assert_eq!(c.level(idx), Some((4, 5)));
+            c.reset(cx, cz, min_y, height);
+            assert_eq!(c.cur_stamp, 2);
+            assert!(c.rpos(idx).is_none(), "reset evicts the whole grid");
+            assert!(c.level(idx).is_none(), "reset evicts the whole grid");
             // All 12 cells of every corner block and of the boundary-offset blocks
             // live in this chunk's grid, at distinct indices.
             for lx in [0, 5, 15] {

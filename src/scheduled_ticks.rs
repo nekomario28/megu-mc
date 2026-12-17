@@ -1114,6 +1114,79 @@ mod tests {
         assert!(!queue.has_pending_matching(|_| true));
     }
 
+    /// `peek_due` must be `collect` without the drain: same ticks, same order,
+    /// same cap spillover, same eligibility gate — and it must leave the queue
+    /// exactly as it found it. The workload puts several ticks of mixed
+    /// priorities in one chunk, mixes due and future deadlines across chunks,
+    /// and sweeps `limit` so both the mid-chunk cut and the empty answer are
+    /// exercised.
+    #[test]
+    fn peek_due_matches_collect_without_draining() {
+        let mut order = 0i64;
+        let mut queue = ScheduledTicks::new();
+        // Six chunks: (0,0) and (2,0) are cold in the eligible runs, the rest
+        // carry 4 ticks each at three priorities and staggered deadlines.
+        for (ci, (x, z)) in [(0i32, 0i32), (16, 0), (32, 0), (0, 16), (16, 16), (48, -16)]
+            .into_iter()
+            .enumerate()
+        {
+            for i in 0..4i64 {
+                assert!(queue.schedule(ScheduledTick {
+                    pos: (x + i as i32, 64 + ci as i32, z + i as i32),
+                    block: 1 + i as u32,
+                    due: 10 + i * 2,
+                    priority: (i as i8) - 1,
+                    sub_order: order,
+                }));
+                order += 1;
+            }
+        }
+        // A second wave in the same chunks, so several chunks hold more than
+        // one due tick and the merge has to interleave per-chunk heads.
+        for (x, z) in [(1i32, 1i32), (17, 1), (33, 1)] {
+            assert!(queue.schedule(ScheduledTick {
+                pos: (x, 70, z),
+                block: 9,
+                due: 11,
+                priority: 0,
+                sub_order: order,
+            }));
+            order += 1;
+        }
+        // Chunks the safe region never contains must keep their ticks.
+        let cold = HashSet::from([(0, 0), (2, 0)]);
+        for limit in [0usize, 1, 2, 5, 9, 64] {
+            for now in [9i64, 10, 11, 13, 15, 16, 40] {
+                let peeked = queue.peek_due(now, limit, |c| !cold.contains(&c));
+                let mut drained = queue.clone();
+                let collected = drained.collect(now, limit, |c| !cold.contains(&c));
+                assert_eq!(
+                    peeked, collected,
+                    "peek diverged from collect at now {now} limit {limit}"
+                );
+                assert!(
+                    peeked.iter().all(|t| t.due <= now),
+                    "peek delivered a tick before its due at now {now}"
+                );
+                assert!(
+                    peeked.iter().all(|t| !cold.contains(&(t.pos.0 >> 4, t.pos.2 >> 4))),
+                    "peek delivered an ineligible chunk at now {now}"
+                );
+                assert_eq!(
+                    queue.peek_due(now, limit, |c| !cold.contains(&c)),
+                    peeked,
+                    "peek drained the queue at now {now} limit {limit}"
+                );
+            }
+        }
+        // Nothing was consumed: the full drain still sees every accepted tick,
+        // including the ones a cold region was holding back.
+        assert_eq!(
+            queue.peek_due(40, 64, |_| true).len(),
+            queue.collect(40, 64, |_| true).len()
+        );
+    }
+
     /// Cross-check the heap/table emulation against a naive reference merge
     /// on randomized workloads: globally unique sub-orders make the
     /// reference order fully determined, so any divergence in per-chunk
@@ -1355,6 +1428,80 @@ pub(crate) struct ScheduledTicks {
     next: NextChunks,
 }
 
+/// Scratch for `peek_due`: the deadline-table copy `take_ready` walks, the
+/// container order it produces, and one sorted head order per visited chunk.
+/// It is taken out of the thread-local for the walk (so a nested peek still
+/// sees an empty scratch) and put back when the drain returns.
+#[derive(Default)]
+struct PeekScratch {
+    /// Copy of `NextChunks::slots`: the removal walk mutates it, so `peek_due`
+    /// reproduces `collect`'s container order without touching the queue.
+    slots: Vec<Option<(u64, i64)>>,
+    /// `arena` window of each container.
+    starts: Vec<usize>,
+    lens: Vec<usize>,
+    /// Ticks already yielded from each container.
+    cursor: Vec<usize>,
+    /// Each visited chunk's heap contents sorted by `full_order` — exactly the
+    /// stream `collect` pops that chunk's heap in.
+    arena: Vec<ScheduledTick>,
+    /// Container heap of container indices, ordered by each chunk's next tick.
+    heap: Vec<u32>,
+}
+
+impl PeekScratch {
+    fn reset(&mut self, next: &NextChunks) {
+        self.slots.clear();
+        self.slots.extend_from_slice(&next.slots);
+        self.starts.clear();
+        self.lens.clear();
+        self.cursor.clear();
+        self.arena.clear();
+        self.heap.clear();
+    }
+}
+
+thread_local! {
+    static PEEK_SCRATCH: std::cell::RefCell<PeekScratch> =
+        std::cell::RefCell::new(PeekScratch::default());
+}
+
+/// Retained-capacity bound for the peek arena: a one-off wide peek shrinks back
+/// instead of pinning peak memory for the process lifetime.
+const PEEK_ARENA_KEEP_TICKS: usize = 256 * 1024 / std::mem::size_of::<ScheduledTick>();
+
+/// The next tick a peeked container would yield, `None` once it is exhausted —
+/// the read-only form of `chunk.heap.first()`.
+fn peek_head(
+    arena: &[ScheduledTick],
+    starts: &[usize],
+    lens: &[usize],
+    cursor: &[usize],
+    index: u32,
+) -> Option<ScheduledTick> {
+    let at = cursor[index as usize];
+    (at < lens[index as usize]).then(|| arena[starts[index as usize] + at])
+}
+
+/// `within_chunk_head` over peeked containers: the same comparison, applied to
+/// each chunk's next unconsumed tick instead of a live heap head.
+fn peek_within(
+    a: &u32,
+    b: &u32,
+    arena: &[ScheduledTick],
+    starts: &[usize],
+    lens: &[usize],
+    cursor: &[usize],
+) -> Ordering {
+    match (
+        peek_head(arena, starts, lens, cursor, *a),
+        peek_head(arena, starts, lens, cursor, *b),
+    ) {
+        (Some(x), Some(y)) => within_tick(&x, &y),
+        _ => Ordering::Equal,
+    }
+}
+
 impl ScheduledTicks {
     pub(crate) fn new() -> Self {
         Self {
@@ -1577,6 +1724,118 @@ impl ScheduledTicks {
             .slots
             .iter()
             .any(|slot| slot.is_some_and(|(_, due)| due <= now))
+    }
+
+    /// Read-only twin of `collect`: the ticks `collect(now, limit, eligible)`
+    /// would return — same set, same order — without draining a single heap or
+    /// touching the deadline table. `scheduled_block_tick_prelude` only needs
+    /// the positions of the next drain, and asking through a whole-queue clone
+    /// copied every pending tick and the `waiting` set to answer it.
+    ///
+    /// The container order `collect` pushes is not just "every ready chunk":
+    /// `take_ready` removes as it scans, and a removal shifts entries across
+    /// the table, so the order is a property of the fastutil layout. The walk
+    /// therefore runs on a scratch copy of the table (`NextChunks::take_ready`
+    /// itself) rather than re-derived, and each visited chunk's own pop order
+    /// is its head sorted by `full_order` — the order a heap of that shape
+    /// drains in.
+    pub(crate) fn peek_due<F>(&self, now: i64, limit: usize, mut eligible: F) -> Vec<ScheduledTick>
+    where
+        F: FnMut((i32, i32)) -> bool,
+    {
+        if limit == 0 || self.next.len == 0 {
+            return Vec::new();
+        }
+        let mut scratch = PEEK_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        scratch.reset(&self.next);
+        let result = {
+            let PeekScratch {
+                slots,
+                starts,
+                lens,
+                cursor,
+                arena,
+                heap,
+            } = &mut scratch;
+            let mut containers = NextChunks {
+                slots: std::mem::take(slots),
+                zero: self.next.zero,
+                len: self.next.len,
+            };
+            containers.take_ready(|key, due| {
+                let chunk = chunk_from_key(key);
+                if due > now || !eligible(chunk) {
+                    return false;
+                }
+                let Some(entry) = self.chunks.get(&chunk) else {
+                    return false;
+                };
+                if entry.heap.is_empty() {
+                    return false;
+                }
+                let start = arena.len();
+                arena.extend_from_slice(&entry.heap);
+                arena[start..].sort_unstable_by(full_order);
+                let index = starts.len() as u32;
+                starts.push(start);
+                lens.push(entry.heap.len());
+                cursor.push(0);
+                heap_push(heap, index, |a, b| {
+                    peek_within(a, b, &arena[..], &starts[..], &lens[..], &cursor[..])
+                });
+                true
+            });
+            // Merge exactly as `collect` does, over each chunk's sorted head
+            // order instead of a mutated heap.
+            let mut result = Vec::with_capacity(heap.len().min(limit));
+            while result.len() < limit && !heap.is_empty() {
+                let Some(top) = heap_pop(heap, |a, b| {
+                    peek_within(a, b, &arena[..], &starts[..], &lens[..], &cursor[..])
+                }) else {
+                    break;
+                };
+                let Some(first) =
+                    peek_head(&arena[..], &starts[..], &lens[..], &cursor[..], top)
+                else {
+                    continue;
+                };
+                result.push(first);
+                cursor[top as usize] += 1;
+                let other = heap.first().and_then(|&next| {
+                    peek_head(&arena[..], &starts[..], &lens[..], &cursor[..], next)
+                });
+                while result.len() < limit {
+                    let Some(tick) =
+                        peek_head(&arena[..], &starts[..], &lens[..], &cursor[..], top)
+                    else {
+                        break;
+                    };
+                    if tick.due > now
+                        || other.is_some_and(|x| within_tick(&tick, &x) == Ordering::Greater)
+                    {
+                        break;
+                    }
+                    result.push(tick);
+                    cursor[top as usize] += 1;
+                }
+                if let Some(tick) =
+                    peek_head(&arena[..], &starts[..], &lens[..], &cursor[..], top)
+                {
+                    if tick.due <= now && result.len() < limit {
+                        heap_push(heap, top, |a, b| {
+                            peek_within(a, b, &arena[..], &starts[..], &lens[..], &cursor[..])
+                        });
+                    }
+                }
+            }
+            *slots = containers.slots;
+            if arena.capacity() > PEEK_ARENA_KEEP_TICKS {
+                arena.shrink_to(PEEK_ARENA_KEEP_TICKS);
+            }
+            result
+        };
+        PEEK_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
+        result
     }
 
     /// Collects before running callbacks; newly scheduled ticks cannot join the
