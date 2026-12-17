@@ -400,89 +400,98 @@ fn build_section_mesh_with_blocks(
         missing: input.missing,
     };
     let mut baked_geometry = None;
-    let quads = if let Some((cache, baked_out)) = baked_cache {
-        let world_origin = [
-            coord.0.saturating_mul(EDGE as i32),
-            coord.1.saturating_mul(EDGE as i32),
-            coord.2.saturating_mul(EDGE as i32),
-        ];
-        let (legacy, baked) = mesh_section_with_baked_models(&view, world_origin, cache);
-        baked_geometry = Some(scan_baked_render_geometry(&baked));
-        *baked_out = baked;
-        legacy
-    } else {
-        mesh_section(&view)
-    };
-
-    // Strict-occluder occupancy feeds the portal connectivity the render_cs
-    // BFS consumes. `out.occluder_quads` stays empty on the hot meshing path
-    // because no production render pass consumes CPU `GreedyQuad` occluders.
-    let vis_bits = if all_opaque_sight {
-        SectionVisBits::EMPTY
-    } else if center.blocks.all_blocks_cheap(|b| !blocks_sight(b)) {
-        SectionVisBits::ALL
-    } else {
-        let mut opaque = VoxelBitset4096::new();
-        let mut states = [0u16; 64];
-        for (w, chunk) in blocks.as_chunks::<64>().0.iter().enumerate() {
-            for (i, &block) in chunk.iter().enumerate() {
-                states[i] = u16::from(blocks_sight(block));
-            }
-            opaque.set_word(w, megu_core::simd_voxel::build_non_air_bitmask_64(&states));
-        }
-        compute_section_visibility(&opaque)
-    };
-
     thread_local! {
+        static QUAD_SCRATCH: std::cell::RefCell<Vec<Quad>> = const { std::cell::RefCell::new(Vec::new()) };
         static BUCKET_SCRATCH: std::cell::RefCell<SixAxisBuckets<Quad>> =
             std::cell::RefCell::new(SixAxisBuckets::new());
     }
-    BUCKET_SCRATCH.with(|cell| {
-        let mut buckets = cell.borrow_mut();
-        buckets.clear();
-        for quad in &quads {
-            out.visibility_mask |= quad.direction.bit();
-            if let Some(out) = unpacked.as_deref_mut() {
-                if quad.needs_unpacked_terrain() {
-                    out.push(*quad);
-                    continue;
+    QUAD_SCRATCH.with(|qcell| {
+        let mut quads = qcell.borrow_mut();
+        if let Some((cache, baked_out)) = baked_cache {
+            let world_origin = [
+                coord.0.saturating_mul(EDGE as i32),
+                coord.1.saturating_mul(EDGE as i32),
+                coord.2.saturating_mul(EDGE as i32),
+            ];
+            crate::mesh::mesh_section_with_baked_models_into(
+                &view,
+                world_origin,
+                cache,
+                &mut quads,
+                baked_out,
+            );
+            baked_geometry = Some(scan_baked_render_geometry(baked_out));
+        } else {
+            crate::mesh::mesh_section_into(&view, &mut quads);
+        }
+
+        // Strict-occluder occupancy feeds the portal connectivity the render_cs
+        // BFS consumes. `out.occluder_quads` stays empty on the hot meshing path
+        // because no production render pass consumes CPU `GreedyQuad` occluders.
+        let vis_bits = if all_opaque_sight {
+            SectionVisBits::EMPTY
+        } else if center.blocks.all_blocks_cheap(|b| !blocks_sight(b)) {
+            SectionVisBits::ALL
+        } else {
+            let mut opaque = VoxelBitset4096::new();
+            let mut states = [0u16; 64];
+            for (w, chunk) in blocks.as_chunks::<64>().0.iter().enumerate() {
+                for (i, &block) in chunk.iter().enumerate() {
+                    states[i] = u16::from(blocks_sight(block));
+                }
+                opaque.set_word(w, megu_core::simd_voxel::build_non_air_bitmask_64(&states));
+            }
+            compute_section_visibility(&opaque)
+        };
+
+        BUCKET_SCRATCH.with(|cell| {
+            let mut buckets = cell.borrow_mut();
+            buckets.clear();
+            for quad in &*quads {
+                out.visibility_mask |= quad.direction.bit();
+                if let Some(out) = unpacked.as_deref_mut() {
+                    if quad.needs_unpacked_terrain() {
+                        out.push(*quad);
+                        continue;
+                    }
+                }
+                if is_translucent(quad) {
+                    out.translucent_quads.push(*quad);
+                } else {
+                    let bucket =
+                        if DirectionBuckets::index_of(quad.direction) == DIRECTION_BUCKET_UNASSIGNED
+                        {
+                            DrawBucket::UnculledCustom
+                        } else {
+                            DrawBucket::Face(direction_face_dir(quad.direction))
+                        };
+                    buckets.push(bucket, *quad);
                 }
             }
-            if is_translucent(quad) {
-                out.translucent_quads.push(*quad);
-            } else {
-                let bucket =
-                    if DirectionBuckets::index_of(quad.direction) == DIRECTION_BUCKET_UNASSIGNED {
-                        DrawBucket::UnculledCustom
-                    } else {
-                        DrawBucket::Face(direction_face_dir(quad.direction))
-                    };
-                buckets.push(bucket, *quad);
+            buckets.bake();
+            out.opaque_packed = Vec::with_capacity(buckets.len() * 4);
+            // The packed stream keeps `DirectionBuckets::group`'s Direction
+            // order bit-for-bit — `SixAxisBuckets` supplies the ranges, the
+            // `FaceDir`→`Direction` permutation orders the emission.
+            let items = buckets.items();
+            let mut next = 0u32;
+            for direction in Direction::ALL {
+                let range = buckets.range(direction_face_dir(direction));
+                for quad in &items[range.offset as usize..(range.offset + range.count) as usize] {
+                    push_normalized_packed_quad(quad, &mut out.opaque_packed);
+                }
+                out.opaque_bucket_ranges[direction as usize] = (next, range.count * 4);
+                next += range.count * 4;
             }
-        }
-        buckets.bake();
-        out.opaque_packed = Vec::with_capacity(buckets.len() * 4);
-        // The packed stream keeps `DirectionBuckets::group`'s Direction
-        // order bit-for-bit — `SixAxisBuckets` supplies the ranges, the
-        // `FaceDir`→`Direction` permutation orders the emission.
-        let items = buckets.items();
-        let mut next = 0u32;
-        for direction in Direction::ALL {
-            let range = buckets.range(direction_face_dir(direction));
-            for quad in &items[range.offset as usize..(range.offset + range.count) as usize] {
+            let custom = buckets.custom_range();
+            for quad in &items[custom.offset as usize..(custom.offset + custom.count) as usize] {
                 push_normalized_packed_quad(quad, &mut out.opaque_packed);
             }
-            out.opaque_bucket_ranges[direction as usize] = (next, range.count * 4);
-            next += range.count * 4;
-        }
-        let custom = buckets.custom_range();
-        for quad in &items[custom.offset as usize..(custom.offset + custom.count) as usize] {
-            push_normalized_packed_quad(quad, &mut out.opaque_packed);
-        }
-        out.opaque_bucket_ranges[DIRECTION_BUCKET_UNASSIGNED] = (next, custom.count * 4);
+            out.opaque_bucket_ranges[DIRECTION_BUCKET_UNASSIGNED] = (next, custom.count * 4);
+        });
+        out.render_meta = render_meta_for_geometry(&quads, baked_geometry);
+        out.render_meta.vis_bits = vis_bits;
     });
-    out.render_meta = render_meta_for_geometry(&quads, baked_geometry);
-    out.render_meta.vis_bits = vis_bits;
     out
 }
 

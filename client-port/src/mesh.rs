@@ -2853,14 +2853,22 @@ fn mesh_section_with_replaced_solids<S: QuadSink>(
     mesh_loaded_section(view.blocks, &borders, scan, scratch, y_offset, quads);
 }
 
+/// Mesh the current section into a caller-owned buffer, reusing its allocation
+/// across sections while producing the exact same quad stream as
+/// [`mesh_section`].
+pub(crate) fn mesh_section_into(view: &SectionView<'_>, out: &mut Vec<Quad>) {
+    out.clear();
+    with_scratch(|scratch| {
+        mesh_section_with_scratch(view, scratch, 0.0, out);
+    });
+}
+
 /// Mesh the current section, including shaped blocks, greedy cube faces and
 /// fluids, in stable order.
 pub fn mesh_section(view: &SectionView<'_>) -> Vec<Quad> {
-    with_scratch(|scratch| {
-        let mut quads = Vec::new();
-        mesh_section_with_scratch(view, scratch, 0.0, &mut quads);
-        quads
-    })
+    let mut quads = Vec::new();
+    mesh_section_into(view, &mut quads);
+    quads
 }
 
 /// A section-local model face carrying its baked material, UVs, normal and
@@ -3082,15 +3090,20 @@ fn baked_face_lighting(
 /// them. The first stream holds certified greedy cubes, fallback geometry
 /// and fluids. The second holds model faces with their original texture
 /// and tint index.
-/// `world_origin` is the section's minimum block coordinate.
-pub fn mesh_section_with_baked_models(
+/// Mesh a section with baked block models into caller-owned buffers so hot
+/// callers can reuse the legacy `Vec<Quad>` allocation across sections.
+pub(crate) fn mesh_section_with_baked_models_into(
     view: &SectionView<'_>,
     world_origin: [i32; 3],
     cache: &mut BakedBlockStateCache,
-) -> (Vec<Quad>, Vec<BakedTerrainFace>) {
+    legacy_out: &mut Vec<Quad>,
+    baked_out: &mut Vec<BakedTerrainFace>,
+) {
+    legacy_out.clear();
+    baked_out.clear();
     let mut replaced = [0; FACE_CELLS];
-    let mut baked = Vec::new();
-    let mut last_greedy_cube: Option<u32> = None;
+    let mut greedy_cache = [u32::MAX; 4];
+    let mut greedy_cursor = 0usize;
     for (index, block) in view.blocks.iter().copied().enumerate() {
         if block.flags & CUBE_FLAGS == 0 {
             continue;
@@ -3099,7 +3112,10 @@ pub fn mesh_section_with_baked_models(
             == OPAQUE
             && block.occlusion & ALL_FACES == ALL_FACES
             && block.shape() == BlockShape::Cube;
-        if is_plain_opaque_cube && last_greedy_cube == Some(block.state_id) {
+        if is_plain_opaque_cube
+            && block.state_id != u32::MAX
+            && greedy_cache.contains(&block.state_id)
+        {
             continue;
         }
         let [x, y, z] = [index % EDGE, index / FACE_CELLS, (index / EDGE) % EDGE];
@@ -3109,8 +3125,9 @@ pub fn mesh_section_with_baked_models(
             .baked_faces_for_terrain(block, world_pos)
             .map(Iterator::peekable)
         else {
-            if is_plain_opaque_cube {
-                last_greedy_cube = Some(block.state_id);
+            if is_plain_opaque_cube && block.state_id != u32::MAX {
+                greedy_cache[greedy_cursor & 3] = block.state_id;
+                greedy_cursor = greedy_cursor.wrapping_add(1);
             }
             continue;
         };
@@ -3160,7 +3177,7 @@ pub fn mesh_section_with_baked_models(
             }
             let biome_tint =
                 (quad.tintindex >= 0 && block.flags & TINTED != 0).then_some(block.tint);
-            baked.push(BakedTerrainFace {
+            baked_out.push(BakedTerrainFace {
                 quad,
                 state_id: block.state_id,
                 layer: solid_layer(block),
@@ -3172,11 +3189,20 @@ pub fn mesh_section_with_baked_models(
         }
     }
     let replaced = replaced.iter().any(|&row| row != 0).then_some(&replaced);
-    let legacy = with_scratch(|scratch| {
-        let mut quads = Vec::new();
-        mesh_section_with_replaced_solids(view, scratch, 0.0, replaced, &mut quads);
-        quads
+    with_scratch(|scratch| {
+        mesh_section_with_replaced_solids(view, scratch, 0.0, replaced, legacy_out);
     });
+}
+
+/// `world_origin` is the section's minimum block coordinate.
+pub fn mesh_section_with_baked_models(
+    view: &SectionView<'_>,
+    world_origin: [i32; 3],
+    cache: &mut BakedBlockStateCache,
+) -> (Vec<Quad>, Vec<BakedTerrainFace>) {
+    let mut legacy = Vec::new();
+    let mut baked = Vec::new();
+    mesh_section_with_baked_models_into(view, world_origin, cache, &mut legacy, &mut baked);
     (legacy, baked)
 }
 

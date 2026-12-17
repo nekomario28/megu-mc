@@ -16920,7 +16920,9 @@ impl Gen {
                     let bz = cz * 16 + (zi as i32) * self.noise_cell_w;
                     cols.begin(self, bx, bz, &mut sc);
                     for &(iid, ops) in resolved {
-                        let cells = grids[iid].as_mut().unwrap();
+                        let Some(cells) = grids[iid].as_deref_mut() else {
+                            continue;
+                        };
                         let base = (zi * nx + xi) * ny;
                         let mut yi = 0usize;
                         // Four (or eight) levels of the tail at a
@@ -16958,8 +16960,10 @@ impl Gen {
                         flat.next_3d();
                         let by = self.min_y + (yi as i32) * self.noise_cell_h;
                         for &(iid, inner) in general {
-                            grids[iid].as_mut().unwrap()[(zi * nx + xi) * ny + yi] =
-                                self.eval_flat(inner, bx, by, bz, &mut flat);
+                            if let Some(cells) = grids[iid].as_deref_mut() {
+                                cells[(zi * nx + xi) * ny + yi] =
+                                    self.eval_flat(inner, bx, by, bz, &mut flat);
+                            }
                         }
                     }
                 }
