@@ -3727,17 +3727,54 @@ pub(crate) fn spc_trace_take() -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[inline]
+fn spc_trace_active() -> bool {
+    env_flag!("SPC_CURSOR_TRACE") || SPC_TRACE_SINK.with(|s| s.borrow().is_some())
+}
+
+fn spc_trace_cell() -> Option<(i32, i32, i32)> {
+    static CELL: std::sync::OnceLock<Option<(i32, i32, i32)>> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        let raw = env_str!("SPC_TRACE_CELL")?;
+        let mut it = raw.split(',');
+        let x = it.next()?.parse().ok()?;
+        let y = it.next()?.parse().ok()?;
+        let z = it.next()?.parse().ok()?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some((x, y, z))
+    })
+}
+
 /// One `SCURSOR` line: identical to the reference agent's `SculkLog.cursor` output.
-fn spc_trace(line: String) {
+fn spc_trace_str(line: &str) {
     let collected = SPC_TRACE_SINK.with(|s| match s.borrow_mut().as_mut() {
         Some(lines) => {
-            lines.push(line.clone());
+            lines.push(line.to_owned());
             true
         }
         None => false,
     });
-    if !collected && std::env::var("SPC_CURSOR_TRACE").is_ok() {
+    if !collected && env_flag!("SPC_CURSOR_TRACE") {
         eprintln!("{line}");
+    }
+}
+
+#[inline]
+fn spc_trace_with(make: impl FnOnce() -> String) {
+    if spc_trace_active() {
+        let line = make();
+        let collected = SPC_TRACE_SINK.with(|s| match s.borrow_mut().as_mut() {
+            Some(lines) => {
+                lines.push(line.clone());
+                true
+            }
+            None => false,
+        });
+        if !collected && env_flag!("SPC_CURSOR_TRACE") {
+            eprintln!("{line}");
+        }
     }
 }
 
@@ -3835,21 +3872,22 @@ impl SculkSpreader {
             r.set(v + 1);
             v
         });
-        let traced = std::env::var("SPC_CURSOR_TRACE").is_ok()
-            || SPC_TRACE_SINK.with(|s| s.borrow().is_some());
+        let traced = spc_trace_active();
         let mut kept = Vec::with_capacity(self.cursors.len());
         for (idx, mut cursor) in std::mem::take(&mut self.cursors).into_iter().enumerate() {
             if traced {
-                spc_trace(format!(
-                    "SCURSOR r={round} i={idx} {} {} {} {} {} {} {}",
-                    cursor.pos.0,
-                    cursor.pos.1,
-                    cursor.pos.2,
-                    cursor.charge,
-                    cursor.decay_delay,
-                    cursor.update_delay,
-                    cursor.facings.map_or(-1, |m| m as i32)
-                ));
+                spc_trace_with(|| {
+                    format!(
+                        "SCURSOR r={round} i={idx} {} {} {} {} {} {} {}",
+                        cursor.pos.0,
+                        cursor.pos.1,
+                        cursor.pos.2,
+                        cursor.charge,
+                        cursor.decay_delay,
+                        cursor.update_delay,
+                        cursor.facings.map_or(-1, |m| m as i32)
+                    )
+                });
             }
             spc_cursor_update(ctx, rng, &mut cursor, origin, spread_only);
             if cursor.charge > 0 {
@@ -3932,7 +3970,9 @@ fn spc_spread_one(
             // The native label `one-charge-sculk` hooks `SculkBlock.attemptUseCharge`, so it belongs
             // inside this arm - not at the function entry, where it would also count the vein and
             // default paths (that mistiming is why the first count came out 5485 against 6316).
-            spc_trace("SCMARK one-charge-sculk".to_string());
+            if spc_trace_active() {
+                spc_trace_str("SCMARK one-charge-sculk");
+            }
             if cursor.charge == 0 || rng.next_bound(SPC_DECAY_RATE) != 0 {
                 return cursor.charge;
             }
@@ -3961,7 +4001,9 @@ fn spc_spread_one(
         SpcKind::Vein => {
             // `one-charge-vein` hooks `SculkVeinBlock.attemptUseCharge`; `convert` hooks
             // `SculkVeinBlock.attemptPlaceSculk`, which is what `spc_vein_convert` implements.
-            spc_trace("SCMARK one-charge-vein".to_string());
+            if spc_trace_active() {
+                spc_trace_str("SCMARK one-charge-vein");
+            }
             if spread_only && spc_vein_convert(ctx, reg, rng, cursor.pos) {
                 return cursor.charge - 1;
             }
@@ -4112,9 +4154,7 @@ fn spc_attempt_spread_vein(ctx: &mut FC, reg: &BReg, cursor: &SpcCursor) -> bool
 /// identical-looking implementations part, and *which* call site produced it says which
 /// predicate to read next.
 fn spc_set(ctx: &mut FC, p: (i32, i32, i32), st: u32, tag: &str) {
-    let all = std::env::var("SPC_TRACE_ALL").is_ok();
-    if all || std::env::var("SPC_TRACE_CELL").as_deref() == Ok(&format!("{},{},{}", p.0, p.1, p.2))
-    {
+    if env_flag!("SPC_TRACE_ALL") || spc_trace_cell() == Some(p) {
         eprintln!("SPCSET {} {} {} state={} at={tag}", p.0, p.1, p.2, st);
     }
     if !ctx.out_of_h(p.1) {
@@ -4139,7 +4179,7 @@ fn spc_spread_all(
 ) -> bool {
     // `SSPREADALL types=<n>` hooks MultifaceSpreader.spreadAll at entry.
     // n counts spread types (same-position, same-plane, wrap-around), not directions.
-    spc_trace(format!("SSPREADALL types={}", types.len()));
+    spc_trace_with(|| format!("SSPREADALL types={}", types.len()));
     let mut any = false;
     let is_vein = spc_kind(reg, state) == SpcKind::Vein;
     for from in 0..6u8 {
@@ -4187,8 +4227,7 @@ fn spc_spread(
                 to ^ 1,
             ),
         };
-        let watch = std::env::var("SPC_TRACE_CELL").as_deref()
-            == Ok(&format!("{},{},{}", target.0, target.1, target.2));
+        let watch = spc_trace_cell() == Some(target);
         let ok = spc_can_spread(ctx, reg, pos, target, face);
         if watch {
             eprintln!(
@@ -4313,7 +4352,9 @@ fn spc_vein_attempt_spread(
     mask: u8,
 ) -> bool {
     // SculkVeinBlock.regrow: this path already existed, but was missing its native marker.
-    spc_trace("SCMARK attempt-vein".to_string());
+    if spc_trace_active() {
+        spc_trace_str("SCMARK attempt-vein");
+    }
     let mut vein = reg.state_of(SPC_VEIN, None);
     let mut any = false;
     for d in 0..6u8 {
@@ -4343,10 +4384,12 @@ fn spc_vein_attempt_spread(
 /// veins around the new sculk cell and let veins spread from it.
 fn spc_vein_convert(ctx: &mut FC, reg: &BReg, rng: &mut Xor, pos: (i32, i32, i32)) -> bool {
     // The native label `convert` hooks `SculkVeinBlock.attemptPlaceSculk`, which is this function.
-    spc_trace("SCMARK convert".to_string());
+    if spc_trace_active() {
+        spc_trace_str("SCMARK convert");
+    }
     let state = ctx.get(pos.0, pos.1, pos.2);
     // `Direction.allShuffled(random)` — this one *does* draw (five nextInt for six directions)
-    let mut dirs: Vec<u8> = (0..6u8).collect();
+    let mut dirs = [0u8, 1, 2, 3, 4, 5];
     feature_util_shuffle(&mut dirs, rng);
     for d in dirs {
         if !spc_has_face(reg, state, d) {
@@ -4454,18 +4497,31 @@ fn face_sturdy(reg: &BReg, st: u32, dir: u8, support: Support) -> bool {
 /// `betweenClosed(-1,-1,-1, 1,1,1)` yields `(-1,-1,-1) (0,-1,-1) (1,-1,-1) (-1,0,-1) ...` —
 /// **x varies fastest**, then y, then z. The port iterated x outermost, which is why its first
 /// divergent cursor picked a different neighbour while every earlier write matched exactly.
-fn spc_offsets() -> Vec<(i32, i32, i32)> {
-    let mut out = Vec::with_capacity(18);
-    for z in -1i32..=1 {
-        for y in -1i32..=1 {
-            for x in -1i32..=1 {
+const SPC_OFFSETS: [(i32, i32, i32); 18] = {
+    let mut out = [(0i32, 0i32, 0i32); 18];
+    let mut idx = 0usize;
+    let mut z = -1i32;
+    while z <= 1 {
+        let mut y = -1i32;
+        while y <= 1 {
+            let mut x = -1i32;
+            while x <= 1 {
                 if (x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0) {
-                    out.push((x, y, z));
+                    out[idx] = (x, y, z);
+                    idx += 1;
                 }
+                x += 1;
             }
+            y += 1;
         }
+        z += 1;
     }
     out
+};
+
+#[inline]
+fn spc_offsets() -> [(i32, i32, i32); 18] {
+    SPC_OFFSETS
 }
 
 /// `ChargeCursor.findNextSculk` (`dmu$a.a(dcx,jd,ayw)`): the 18 face/edge neighbours in shuffled
@@ -4709,7 +4765,7 @@ fn gen_sculk_patch(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32), c: &SculkP
     // `SculkPatchFeature.place`): the trace of a run is split by patch via these, because
     // captures order patches differently and number rounds globally. Logged at entry, before
     // `canSpreadFrom`, exactly like the agent's hook.
-    spc_trace(format!("SPATCH {} {} {}", pos.0, pos.1, pos.2));
+    spc_trace_with(|| format!("SPATCH {} {} {}", pos.0, pos.1, pos.2));
     let Some(reg) = breg() else { return };
     if !spc_can_spread_from(ctx, reg, pos) {
         return;
@@ -5502,7 +5558,6 @@ fn gen_geode(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), g: &GeodeCfg)
         eprintln!("GEODE {} {} {}", origin.0, origin.1, origin.2);
     }
     let points_n = g.distribution_points.get(rng);
-    let noise = crate::generation_math::normal_new_l(ctx.g.wseed(), -4, &[1.0]);
     let d0 = points_n as f64 / g.outer_wall_distance.max_inclusive() as f64;
     let d1 = 1.0 / g.layers[0].sqrt();
     let d2 = 1.0 / (g.layers[1] + d0).sqrt();
@@ -5532,8 +5587,10 @@ fn gen_geode(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), g: &GeodeCfg)
         }
         points.push((p, g.point_offset.get(rng)));
     }
+    let noise = crate::generation_math::normal_new_l(ctx.g.wseed(), -4, &[1.0]);
 
-    let mut crack_points: Vec<(i32, i32, i32)> = Vec::new();
+    let mut crack_points = [(0i32, 0i32, 0i32); 3];
+    let mut crack_len = 0usize;
     if has_crack {
         let ext = points_n * 2 + 1;
         let offsets = match rng.next_bound(4) {
@@ -5542,9 +5599,10 @@ fn gen_geode(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), g: &GeodeCfg)
             2 => [(ext, 7, ext), (ext, 5, ext), (ext, 1, ext)],
             _ => [(0, 7, 0), (0, 5, 0), (0, 1, 0)],
         };
-        for (a, b, c) in offsets {
-            crack_points.push((origin.0 + a, origin.1 + b, origin.2 + c));
+        for (i, (a, b, c)) in offsets.into_iter().enumerate() {
+            crack_points[i] = (origin.0 + a, origin.1 + b, origin.2 + c);
         }
+        crack_len = 3;
     }
 
     let dist_sqr = |p: (i32, i32, i32), q: (i32, i32, i32)| {
@@ -5565,14 +5623,19 @@ fn gen_geode(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), g: &GeodeCfg)
                 for (p, off) in points.iter() {
                     d6 += 1.0 / (dist_sqr(at, *p) + *off as f64).sqrt() + noise_v;
                 }
-                let mut d7 = 0.0;
-                for cp in crack_points.iter() {
-                    d7 += 1.0 / (dist_sqr(at, *cp) + g.crack_offset as f64).sqrt() + noise_v;
-                }
                 if d6 < d4 {
                     continue;
                 }
-                if has_crack && d7 >= d5 && d6 < d1 {
+                let cracked = if has_crack && d6 < d1 {
+                    let mut d7 = 0.0;
+                    for cp in &crack_points[..crack_len] {
+                        d7 += 1.0 / (dist_sqr(at, *cp) + g.crack_offset as f64).sqrt() + noise_v;
+                    }
+                    d7 >= d5
+                } else {
+                    false
+                };
+                if cracked {
                     let st = g.filling.get(ctx, rng, x, y, z);
                     safe_feature_set(ctx, at, st, &g.cannot_replace);
                     for (dx, dy, dz) in [
@@ -15031,9 +15094,8 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
     // Taken before the writes because `ctx` borrows the generator; the containers ride
     // the same population and move into the runtime store as soon as the lock is released.
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
-    for ((x, y, z), st) in std::mem::take(&mut ctx.wr) {
-        g.feat_write(x, y, z, st);
-    }
+    let wr = std::mem::take(&mut ctx.wr);
+    g.feat_write_flat_map(&wr);
     g.stage_payloads((sx, sz), &mut staged_payloads);
     LEAF_BITS.with(|c| c.borrow_mut().active = false);
 }

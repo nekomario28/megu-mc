@@ -2277,8 +2277,7 @@ pub(crate) fn mth_hash(seed: i64, value: i64) -> i64 {
 /// The per-axis jitter the fiddled distance is built from:
 /// `((Math.floorMod(s >> 24, 1024) / 1024.0) - 0.5) * 0.9`.
 fn fiddle_raw(s: i64) -> f64 {
-    let m = (s >> 24) % 1024;
-    let m = if m < 0 { m + 1024 } else { m };
+    let m = (s >> 24) & 1023;
     (m as f64 / 1024.0 - 0.5) * 0.9
 }
 

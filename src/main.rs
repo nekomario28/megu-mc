@@ -5194,17 +5194,50 @@ fn fluid_spread_dir_mask(
         water_intoable(st) || fluid_cell_level(reg, st, fluid_name).is_some()
     }
 
+    // Stack-allocated 9x9 memo covering `dx, dz in -4..=4` (sufficient for both
+    // water `max_depth = 4` and lava `max_depth = 2/4`): 0 = unvisited,
+    // 1 = blocked, 2 = passable (no hole below), 3 = passable with hole below.
+    let mut cache = [0u8; 81];
+    let probe = |cache: &mut [u8; 81], nx: i32, nz: i32| -> u8 {
+        let ox = nx - x;
+        let oz = nz - z;
+        if (-4..=4).contains(&ox) && (-4..=4).contains(&oz) {
+            let idx = ((oz + 4) * 9 + (ox + 4)) as usize;
+            let cached = cache[idx];
+            if cached != 0 {
+                return cached;
+            }
+            let nst = read_block(nx, y, nz);
+            let val = if !is_passable(reg, fluid_name, nst) {
+                1
+            } else if is_hole(reg, fluid_name, read_block(nx, y - 1, nz)) {
+                3
+            } else {
+                2
+            };
+            cache[idx] = val;
+            val
+        } else {
+            let nst = read_block(nx, y, nz);
+            if !is_passable(reg, fluid_name, nst) {
+                1
+            } else if is_hole(reg, fluid_name, read_block(nx, y - 1, nz)) {
+                3
+            } else {
+                2
+            }
+        }
+    };
+
     #[allow(clippy::too_many_arguments)]
     fn slope_dist(
-        reg: &BReg,
-        fluid_name: &str,
+        probe: &impl Fn(&mut [u8; 81], i32, i32) -> u8,
+        cache: &mut [u8; 81],
         x: i32,
-        y: i32,
         z: i32,
         depth: u8,
-        max_depth: u8,
+        limit: u8,
         came_from: usize,
-        read_block: &impl Fn(i32, i32, i32) -> u32,
     ) -> u8 {
         let mut best = 255u8;
         for (i, &(dx, dz)) in DIRS.iter().enumerate() {
@@ -5213,25 +5246,16 @@ fn fluid_spread_dir_mask(
             }
             let nx = x + dx;
             let nz = z + dz;
-            let nst = read_block(nx, y, nz);
-            if !is_passable(reg, fluid_name, nst) {
+            let state = probe(cache, nx, nz);
+            if state == 1 {
                 continue;
             }
-            if is_hole(reg, fluid_name, read_block(nx, y - 1, nz)) {
+            if state == 3 {
                 return depth;
             }
-            if depth < max_depth {
-                let d = slope_dist(
-                    reg,
-                    fluid_name,
-                    nx,
-                    y,
-                    nz,
-                    depth + 1,
-                    max_depth,
-                    OPP[i],
-                    read_block,
-                );
+            let child_limit = limit.min(best.saturating_sub(1));
+            if depth < child_limit {
+                let d = slope_dist(probe, cache, nx, nz, depth + 1, child_limit, OPP[i]);
                 if d < best {
                     best = d;
                 }
@@ -5245,14 +5269,17 @@ fn fluid_spread_dir_mask(
     for (i, &(dx, dz)) in DIRS.iter().enumerate() {
         let nx = x + dx;
         let nz = z + dz;
-        let nst = read_block(nx, y, nz);
-        if !is_passable(reg, fluid_name, nst) {
+        let state = probe(&mut cache, nx, nz);
+        if state == 1 {
             continue;
         }
-        let d = if is_hole(reg, fluid_name, read_block(nx, y - 1, nz)) {
+        let d = if state == 3 {
             0
+        } else if min_dist == 0 {
+            255
         } else {
-            slope_dist(reg, fluid_name, nx, y, nz, 1, max_depth, OPP[i], read_block)
+            let limit = min_dist.min(max_depth);
+            slope_dist(&probe, &mut cache, nx, nz, 1, limit, OPP[i])
         };
         dists[i] = d;
         if d < min_dist {
@@ -15945,7 +15972,17 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
     let generated = worldgen::peek_generated_leaf_ticks();
     let has_generated = !generated.is_empty();
-    let mut preview = block_ticks().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut preview = {
+        let guard = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+        if !has_generated && !guard.has_any_due(now) {
+            return ScheduledBlockReadPrelude {
+                epoch,
+                states: HashMap::new(),
+                none_due: true,
+            };
+        }
+        guard.clone()
+    };
     if has_generated {
         preview.unpack_generated(generated, now);
     }

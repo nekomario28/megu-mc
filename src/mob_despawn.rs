@@ -373,11 +373,17 @@ pub(crate) fn mob_fire_and_persistence_tick_step(
     tick: u64,
     mob_wet: impl Fn(&Mob) -> bool,
 ) -> MobFireAndPersistenceTickOutcome {
-    let fire_damaged = mobs
-        .iter()
-        .filter(|mob| tick_mob_fire(mob.eid, tick, mob_fire_immune(mob.etype), mob_wet(mob)))
-        .map(|mob| mob.eid)
-        .collect();
+    let fire_damaged = if has_burning_mobs() {
+        mobs.iter()
+            .filter(|mob| {
+                is_mob_on_fire(mob.eid)
+                    && tick_mob_fire(mob.eid, tick, mob_fire_immune(mob.etype), mob_wet(mob))
+            })
+            .map(|mob| mob.eid)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (pickups, johnny_targets) =
         tick_mob_persistence_and_easter_egg_ai(mobs, dropped_items);
     MobFireAndPersistenceTickOutcome {

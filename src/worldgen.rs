@@ -2273,6 +2273,31 @@ impl BeardChunkData {
     pub(crate) fn is_empty(&self) -> bool {
         self.rigids.is_empty() && self.junctions.is_empty()
     }
+
+    /// Exact inclusive `[min_y, max_y]` span outside which `compute_beardifier`
+    /// is guaranteed to evaluate to `+0.0`. Returns `(i32::MAX, i32::MIN)` when
+    /// no active rigid or junction contributes.
+    pub(crate) fn y_bounds(&self) -> (i32, i32) {
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        for r in &self.rigids {
+            let ground = r.min[1] + r.ground_level_delta;
+            let (r_lo, r_hi) = match r.adjustment {
+                BeardAdjustment::None => continue,
+                BeardAdjustment::Bury => (ground - 11, ground + 11),
+                BeardAdjustment::BeardThin => (ground - 12, ground + 11),
+                BeardAdjustment::BeardBox => (ground - 11, r.max[1] + 11),
+                BeardAdjustment::Encapsulate => (r.min[1] - 11, r.max[1] + 11),
+            };
+            lo = lo.min(r_lo);
+            hi = hi.max(r_hi);
+        }
+        for j in &self.junctions {
+            lo = lo.min(j.source_ground_y - 12);
+            hi = hi.max(j.source_ground_y + 11);
+        }
+        (lo, hi)
+    }
 }
 
 /// `Beardifier.BEARD_KERNEL_RADIUS`.
@@ -2322,7 +2347,14 @@ fn fast_inv_sqrt(d: f64) -> f64 {
 
 /// `Beardifier.a(int, int, int, int)`: the exp kernel times the ground-plane term.
 /// `ground_level_delta` is the y distance whose half-plane the kernel is centred on.
-fn beard_contribution(x: i32, y: i32, z: i32, ground_level_delta: i32) -> f64 {
+#[inline]
+fn beard_contribution_with_kernel(
+    kernel_table: &[f32],
+    x: i32,
+    y: i32,
+    z: i32,
+    ground_level_delta: i32,
+) -> f64 {
     let (ix, iy, iz) = (x + 12, y + 12, z + 12);
     if !(0..BEARD_KERNEL_SIZE as i32).contains(&ix)
         || !(0..BEARD_KERNEL_SIZE as i32).contains(&iy)
@@ -2334,17 +2366,22 @@ fn beard_contribution(x: i32, y: i32, z: i32, ground_level_delta: i32) -> f64 {
     let (xs, zs) = (f64::from(x), f64::from(z));
     let squared = xs * xs + d * d + zs * zs;
     let f = -d * fast_inv_sqrt(squared / 2.0) / 2.0;
-    let kernel = beard_kernel()[iz as usize * 576 + ix as usize * 24 + iy as usize];
+    let kernel = kernel_table[iz as usize * 576 + ix as usize * 24 + iy as usize];
     f * f64::from(kernel)
 }
 
 /// `Beardifier.a(double, double, double)` — `clampedMap(length(x, y, z), 0, 6, 1, 0)`.
+#[inline]
 fn beard_burying_value(x: f64, y: f64, z: f64) -> f64 {
-    let len = (x * x + y * y + z * z).sqrt();
-    clamped_map(len, 0.0, 6.0, 1.0, 0.0)
+    let sq = x * x + y * y + z * z;
+    if sq >= 36.0 {
+        return 0.0;
+    }
+    clamped_map(sq.sqrt(), 0.0, 6.0, 1.0, 0.0)
 }
 
 /// `Mth.clampedMap(value, min, max, newMin, newMax)`.
+#[inline]
 fn clamped_map(value: f64, min: f64, max: f64, new_min: f64, new_max: f64) -> f64 {
     let delta = (value - min) / (max - min);
     let t = delta.clamp(0.0, 1.0);
@@ -2355,6 +2392,7 @@ fn clamped_map(value: f64, min: f64, max: f64, new_min: f64, new_max: f64) -> f6
 /// the terrain density at one block position.
 pub(crate) fn compute_beardifier(data: &BeardChunkData, x: i32, y: i32, z: i32) -> f64 {
     let mut density = 0.0f64;
+    let kernel_table = beard_kernel();
     for rigid in &data.rigids {
         let dx = (rigid.min[0] - x).max(x - rigid.max[0]).max(0);
         let dz = (rigid.min[2] - z).max(z - rigid.max[2]).max(0);
@@ -2372,7 +2410,7 @@ pub(crate) fn compute_beardifier(data: &BeardChunkData, x: i32, y: i32, z: i32) 
                 beard_burying_value(f64::from(dx), f64::from(boxed) / 2.0, f64::from(dz))
             }
             BeardAdjustment::BeardThin | BeardAdjustment::BeardBox => {
-                beard_contribution(dx, boxed, dz, dy) * 0.8
+                beard_contribution_with_kernel(kernel_table, dx, boxed, dz, dy) * 0.8
             }
             BeardAdjustment::Encapsulate => {
                 beard_burying_value(
@@ -2387,7 +2425,7 @@ pub(crate) fn compute_beardifier(data: &BeardChunkData, x: i32, y: i32, z: i32) 
         let q = x - junction.source_x;
         let r = y - junction.source_ground_y;
         let s = z - junction.source_z;
-        density += beard_contribution(q, r, s, r) * 0.4;
+        density += beard_contribution_with_kernel(kernel_table, q, r, s, r) * 0.4;
     }
     density
 }
@@ -3205,6 +3243,8 @@ struct SC {
     fluid: i32,
     est_min: i32,
     biome: Option<((i32, i32, i32), u16)>,
+    /// Per-column memo for 2D `Rule::Bandlands` band offset: `(x, z, off)`.
+    band_off: Option<(i32, i32, i32)>,
     nt: Vec<u8>, // per-column memo for 2d noise_threshold (0=unset, 1=false, 2=true)
     memo: FlatMemo,
 }
@@ -3223,6 +3263,7 @@ impl SC {
             fluid: i32::MIN,
             est_min: i32::MAX,
             biome: None,
+            band_off: None,
             nt: Vec::new(),
             memo: HashMap::default(),
         }
@@ -3244,6 +3285,7 @@ impl SC {
         self.fluid = i32::MIN;
         self.est_min = i32::MAX;
         self.biome = None;
+        self.band_off = None;
         self.nt.clear();
         self.nt.resize(conds_len, 0);
         self.memo.clear();
@@ -3797,6 +3839,12 @@ pub struct GenData {
     // resolved once from the caller's state lookup; a generation module must not
     // reach the crate root for a block state (see tools/layers_check.sh).
     bedrock_st: u32,
+    /// Shared read-only `[u32; 4096]` slabs for uniform sections (`def_st`, `lava_st`,
+    /// and the primary deep-gradient state such as `deepslate`), avoiding 16 KiB alloc +
+    /// memset on every uniform underground/lava section.
+    uniform_def: std::sync::OnceLock<std::sync::Arc<[u32; 4096]>>,
+    uniform_lava: std::sync::OnceLock<std::sync::Arc<[u32; 4096]>>,
+    uniform_deep_extra: std::sync::OnceLock<(u32, std::sync::Arc<[u32; 4096]>)>,
     // aquifer (vanilla NoiseBasedAquifer): DF ids + fluid states + caches
     aq: Option<Aqd>,
     world_seed: u64,
@@ -3908,7 +3956,10 @@ pub struct Gen {
     aq_chunk: [Option<AqChunkCache>; AQ_CHUNK_SLOTS],
     aq_chunk_use: [u64; AQ_CHUNK_SLOTS],
     aq_chunk_tick: u64,
-    aq_cell12: AqCell12,
+    /// 2-slot parity-indexed `(sx & 1)` aquifer 12-cell cache: a chunk's `lx = 0..16`
+    /// spans two adjacent `sx` cells (`cx - 1` and `cx`), so indexing by `sx & 1` keeps
+    /// both hot across `lz` rows instead of thrashing 512x per section.
+    aq_cell12: [AqCell12; 2],
     prelim_c: CoordMap<(i32, i32), i32>,
     /// per chunk: the distinct biomes of its section palettes, i.e. what vanilla's
     /// `applyBiomeDecoration` unions over the 3x3 before deciding which features run
@@ -6049,6 +6100,9 @@ impl Gen {
             def_fl: 0,
             lava_st: res("minecraft:lava").unwrap_or(0),
             bedrock_st: res("minecraft:bedrock").unwrap_or(1),
+            uniform_def: std::sync::OnceLock::new(),
+            uniform_lava: std::sync::OnceLock::new(),
+            uniform_deep_extra: std::sync::OnceLock::new(),
             aq: None,
             vein: None,
             is_2d: Vec::new(),
@@ -9617,19 +9671,22 @@ unsafe fn run4_avx2_from(
                     pc += 1;
                 }
                 Op::Beardifier => {
-                    let beard = cc.and_then(|cc| cc.beard.as_deref());
-                    // The common case is no beardifier at all (or an empty one): the
-                    // marker evaluates to zero at every lane, so push one vector rather
-                    // than four scalar `compute_beardifier` calls.
-                    if beard.is_none_or(|b| b.is_empty()) {
-                        wr!(sp, _mm256_setzero_pd());
-                    } else {
-                        let beard = beard.unwrap();
-                        let mut r = [0.0f64; DF4];
-                        for (k, o) in r.iter_mut().enumerate() {
-                            *o = compute_beardifier(beard, x + k as i32, y, z);
+                    let beard = cc
+                        .filter(|c| !c.beard_disjoint_y(y, y))
+                        .and_then(|c| c.beard.as_deref())
+                        .filter(|b| !b.is_empty());
+                    // The common case is no beardifier at all (or y outside its vertical
+                    // reach): the marker evaluates to zero at every lane, so push one
+                    // vector rather than four scalar `compute_beardifier` calls.
+                    match beard {
+                        None => wr!(sp, _mm256_setzero_pd()),
+                        Some(beard) => {
+                            let mut r = [0.0f64; DF4];
+                            for (k, o) in r.iter_mut().enumerate() {
+                                *o = compute_beardifier(beard, x + k as i32, y, z);
+                            }
+                            wr!(sp, v4_from_arr(r));
                         }
-                        wr!(sp, v4_from_arr(r));
                     }
                     sp += 1;
                     pc += 1;
@@ -10264,17 +10321,21 @@ unsafe fn run8_avx512(
                     pc += 1;
                 }
                 Op::Beardifier => {
-                    let beard = cc.and_then(|cc| cc.beard.as_deref());
-                    // The common case is no beardifier at all (or an empty one): the
-                    // marker evaluates to zero at every lane, so push one vector rather
-                    // than eight scalar `compute_beardifier` calls.
-                    if beard.is_none_or(|b| b.is_empty()) {
-                        wr!(sp, _mm512_setzero_pd());
-                    } else {
-                        let beard = beard.unwrap();
-                        let r: [f64; DF8] =
-                            std::array::from_fn(|k| compute_beardifier(beard, x + k as i32, y, z));
-                        wr!(sp, v8_from_arr(r));
+                    let beard = cc
+                        .filter(|c| !c.beard_disjoint_y(y, y))
+                        .and_then(|c| c.beard.as_deref())
+                        .filter(|b| !b.is_empty());
+                    // The common case is no beardifier at all (or y outside its vertical
+                    // reach): the marker evaluates to zero at every lane, so push one
+                    // vector rather than eight scalar `compute_beardifier` calls.
+                    match beard {
+                        None => wr!(sp, _mm512_setzero_pd()),
+                        Some(beard) => {
+                            let r: [f64; DF8] = std::array::from_fn(|k| {
+                                compute_beardifier(beard, x + k as i32, y, z)
+                            });
+                            wr!(sp, v8_from_arr(r));
+                        }
                     }
                     sp += 1;
                     pc += 1;
@@ -10671,16 +10732,21 @@ unsafe fn run4y_avx2(
                     pc += 1;
                 }
                 Op::Beardifier => {
-                    let beard = cc.and_then(|cc| cc.beard.as_deref());
-                    if beard.is_none_or(|b| b.is_empty()) {
-                        wr!(sp, _mm256_setzero_pd());
-                    } else {
-                        let beard = beard.unwrap();
-                        let mut r = [0.0f64; DF4];
-                        for (k, o) in r.iter_mut().enumerate() {
-                            *o = compute_beardifier(beard, x, y0 + (k as i32) * ystep, z);
+                    let y_end = y0 + (DF4 as i32 - 1) * ystep;
+                    let (y_lo, y_hi) = (y0.min(y_end), y0.max(y_end));
+                    let beard = cc
+                        .filter(|c| !c.beard_disjoint_y(y_lo, y_hi))
+                        .and_then(|c| c.beard.as_deref())
+                        .filter(|b| !b.is_empty());
+                    match beard {
+                        None => wr!(sp, _mm256_setzero_pd()),
+                        Some(beard) => {
+                            let mut r = [0.0f64; DF4];
+                            for (k, o) in r.iter_mut().enumerate() {
+                                *o = compute_beardifier(beard, x, y0 + (k as i32) * ystep, z);
+                            }
+                            wr!(sp, v4_from_arr(r));
                         }
-                        wr!(sp, v4_from_arr(r));
                     }
                     sp += 1;
                     pc += 1;
@@ -11051,15 +11117,20 @@ unsafe fn run8y_avx512(
                     pc += 1;
                 }
                 Op::Beardifier => {
-                    let beard = cc.and_then(|cc| cc.beard.as_deref());
-                    if beard.is_none_or(|b| b.is_empty()) {
-                        wr!(sp, _mm512_setzero_pd());
-                    } else {
-                        let beard = beard.unwrap();
-                        let r: [f64; DF8] = std::array::from_fn(|k| {
-                            compute_beardifier(beard, x, y0 + (k as i32) * ystep, z)
-                        });
-                        wr!(sp, v8_from_arr(r));
+                    let y_end = y0 + (DF8 as i32 - 1) * ystep;
+                    let (y_lo, y_hi) = (y0.min(y_end), y0.max(y_end));
+                    let beard = cc
+                        .filter(|c| !c.beard_disjoint_y(y_lo, y_hi))
+                        .and_then(|c| c.beard.as_deref())
+                        .filter(|b| !b.is_empty());
+                    match beard {
+                        None => wr!(sp, _mm512_setzero_pd()),
+                        Some(beard) => {
+                            let r: [f64; DF8] = std::array::from_fn(|k| {
+                                compute_beardifier(beard, x, y0 + (k as i32) * ystep, z)
+                            });
+                            wr!(sp, v8_from_arr(r));
+                        }
                     }
                     sp += 1;
                     pc += 1;
@@ -12419,7 +12490,15 @@ impl Gen {
             Rule::Bandlands => {
                 let bands = self.bands.as_ref()?;
                 let ni = self.band_off_ni?;
-                let off = (self.noises[ni].get(c.x as f64, 0.0, c.z as f64) * 4.0).round() as i32;
+                let off = match c.band_off {
+                    Some((bx, bz, off)) if bx == c.x && bz == c.z => off,
+                    _ => {
+                        let off =
+                            (self.noises[ni].get(c.x as f64, 0.0, c.z as f64) * 4.0).round() as i32;
+                        c.band_off = Some((c.x, c.z, off));
+                        off
+                    }
+                };
                 Some(bands[((c.y + off).rem_euclid(192)) as usize])
             }
             Rule::Seq(v) => {
@@ -12511,6 +12590,10 @@ pub(crate) struct ChunkCols {
     /// `SurfaceSystem.buildSurface`). `None` during nested structure-heightmap
     /// queries (`beard_depth > 0`) and for chunks with no structures.
     beard: Option<std::sync::Arc<BeardChunkData>>,
+    /// Exact vertical `(min_y, max_y)` reach of `beard`, or `(i32::MAX, i32::MIN)` when
+    /// absent/empty. Sections and lanes strictly outside this range see zero beardifier
+    /// contribution and keep full fast-paths.
+    beard_y_bounds: (i32, i32),
     /// The `aq_sched` flag this chunk's build left, when the build asked the aquifer at
     /// all — the state vanilla's per-chunk `Aquifer` is in when `applyCarvers` starts on
     /// the same `NoiseChunk` that `fillFromNoise` filled. Columns served from a share did
@@ -14518,7 +14601,7 @@ impl Gen {
             aq_chunk: std::array::from_fn(|_| None),
             aq_chunk_use: [0; AQ_CHUNK_SLOTS],
             aq_chunk_tick: 0,
-            aq_cell12: AqCell12::empty(),
+            aq_cell12: [AqCell12::empty(), AqCell12::empty()],
             prelim_c: HashMap::default(),
             chunk_biomes: HashMap::default(),
             chunk_biomes_ord: std::collections::VecDeque::new(),
@@ -14717,17 +14800,81 @@ impl Gen {
         }
         cc.ext_reach(self)
     }
+}
+
+fn uniform_air_section() -> std::sync::Arc<[u32; 4096]> {
+    static AIR: std::sync::OnceLock<std::sync::Arc<[u32; 4096]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(AIR.get_or_init(|| std::sync::Arc::new([0u32; 4096])))
+}
+
+impl GenData {
+    fn uniform_section_arc(&self, st: u32) -> std::sync::Arc<[u32; 4096]> {
+        if st == 0 {
+            return uniform_air_section();
+        }
+        if st == self.def_st {
+            return std::sync::Arc::clone(
+                self.uniform_def
+                    .get_or_init(|| std::sync::Arc::new([st; 4096])),
+            );
+        }
+        if st == self.lava_st {
+            return std::sync::Arc::clone(
+                self.uniform_lava
+                    .get_or_init(|| std::sync::Arc::new([st; 4096])),
+            );
+        }
+        let (cached_st, cached_arc) = self
+            .uniform_deep_extra
+            .get_or_init(|| (st, std::sync::Arc::new([st; 4096])));
+        if *cached_st == st {
+            std::sync::Arc::clone(cached_arc)
+        } else {
+            std::sync::Arc::new([st; 4096])
+        }
+    }
+}
+
+impl ChunkCols {
+    #[inline]
+    fn beard_disjoint_y(&self, lo: i32, hi: i32) -> bool {
+        hi < self.beard_y_bounds.0 || lo > self.beard_y_bounds.1
+    }
+}
+
+impl Gen {
+    fn chunk_surf_bounds(&mut self, cc: &ChunkCols) -> (i32, i32, [i32; 32]) {
+        let ext_top = self.max_extension_top(cc);
+        let mut strip_max = [self.min_y - 1; 32];
+        let mut max_surf = self.min_y - 1;
+        for lz in 0..16usize {
+            let row_base = lz * 16;
+            let mut m0 = self.min_y - 1;
+            for lx in 0..8usize {
+                m0 = m0.max(cc.surf[row_base + lx] as i32);
+            }
+            let mut m1 = self.min_y - 1;
+            for lx in 8..16usize {
+                m1 = m1.max(cc.surf[row_base + lx] as i32);
+            }
+            strip_max[lz * 2] = m0;
+            strip_max[lz * 2 + 1] = m1;
+            max_surf = max_surf.max(m0).max(m1);
+        }
+        (ext_top, max_surf, strip_max)
+    }
 
     /// Base (feature-free) rows for one section: the terrain half of `block_state_at`,
-    /// with the columns already fetched.
-    fn base_section_rows(
+    /// with the columns already fetched. Uniform all-air / all-lava / all-deep sections
+    /// return a shared read-only `Arc<[u32; 4096]>` without allocating 16 KiB.
+    fn base_section_rows_arc(
         &mut self,
         cc: &ChunkCols,
         cx: i32,
         sy: i32,
         cz: i32,
-        arr: &mut [u32; 4096],
-    ) -> Vec<(u8, i32, i32, i32)> {
+        chunk_surf: Option<(i32, i32, &[i32; 32])>,
+    ) -> (std::sync::Arc<[u32; 4096]>, Vec<(u8, i32, i32, i32)>) {
         // M3 P1a M4/M5: which thread filled this section, and what the fill cost. A worker
         // and the owner run this same function, so the split is decided by the thread the
         // caller marked (`m3_set_worker`), not by looking at the generator.
@@ -14736,10 +14883,13 @@ impl Gen {
         let ly_top = self.min_y + self.height;
         if sy + 15 < self.min_y || sy >= ly_top {
             m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-            return Vec::new();
+            return (uniform_air_section(), Vec::new());
         }
         let aq_trace = aq_trace_enabled();
-        let ext_top = self.max_extension_top(cc);
+        let ext_top = match chunk_surf {
+            Some((et, _, _)) => et,
+            None => self.max_extension_top(cc),
+        };
         let check_ext = sy <= ext_top;
         let mut skip_air_cells = false;
         let mut max_surf = i32::MAX;
@@ -14751,7 +14901,7 @@ impl Gen {
             AqSecUniform::MixedMaxY(max_lvl_y) => hy >= max_lvl_y.saturating_add(5),
             _ => false,
         };
-        let all_air = if !aq_trace && in_y_window {
+        let all_air = if !check_ext && !aq_trace && in_y_window {
             if self.aq.is_none() {
                 sy >= self.sea && sy >= -54
             } else if sy >= self.sea && sy >= -53 {
@@ -14764,7 +14914,10 @@ impl Gen {
             false
         };
         if all_air {
-            if !check_ext {
+            if let Some((_, ms, sm)) = chunk_surf {
+                max_surf = ms;
+                strip_max = *sm;
+            } else {
                 let mut m = self.min_y - 1;
                 for lz in 0..16usize {
                     let row_base = lz * 16;
@@ -14781,13 +14934,13 @@ impl Gen {
                     m = m.max(m0).max(m1);
                 }
                 max_surf = m;
-                if sy > max_surf {
-                    self.aq_sched = false;
-                    m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-                    return Vec::new();
-                }
-                skip_air_cells = true;
             }
+            if sy > max_surf {
+                self.aq_sched = false;
+                m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
+                return (uniform_air_section(), Vec::new());
+            }
+            skip_air_cells = true;
         }
         let lava_cut = LAVA_FLOOR_Y.min(self.sea);
         let has_aq = self.aq.is_some();
@@ -14827,7 +14980,7 @@ impl Gen {
         // Sound per-noise-cell sign classification from the corner grid (0=mixed,
         // 1=all 8 corners > 1e-12 -> guaranteed solid, 2=all 8 corners <= 0 -> guaranteed air).
         // Indexed by `(yi_rel << 4) | (zi << 2) | xi` for 4x8x4 noise cells when no
-        // beardifier is active on this chunk.
+        // beardifier overlaps this section's Y span.
         let mut cell_sign = [0u8; 32];
         let mut use_cell_sign = false;
         let has_deep_lava = !skip_air_cells
@@ -14850,7 +15003,7 @@ impl Gen {
             && cc.cell_h == 8
             && sy >= self.min_y
             && sy + 16 <= ly_top
-            && cc.beard.as_deref().is_none_or(|b| b.is_empty())
+            && cc.beard_disjoint_y(sy, sy + 15)
         {
             let guard_pair = self.min_pos_guard.and_then(|g| {
                 cc.grids
@@ -14939,15 +15092,17 @@ impl Gen {
                         self.aq_sched = false;
                     }
                     m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-                    return Vec::new();
+                    return (uniform_air_section(), Vec::new());
                 }
                 if all_deep_lava {
                     self.aq_sched = false;
-                    if lava_solid {
-                        arr.fill(lava_st);
-                    }
+                    let arc = if lava_solid {
+                        self.uniform_section_arc(lava_st)
+                    } else {
+                        uniform_air_section()
+                    };
                     m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-                    return Vec::new();
+                    return (arc, Vec::new());
                 }
             } else if !check_vein && !m3_read && cell_sign.iter().all(|&s| s == 1) {
                 if let Some(deep_st) = self.deep_state_uniform_for_section(sy) {
@@ -14959,13 +15114,18 @@ impl Gen {
                     }
                     if !section_has_mats {
                         self.aq_sched = false;
-                        arr.fill(deep_st);
+                        let arc = self.uniform_section_arc(deep_st);
                         m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-                        return Vec::new();
+                        return (arc, Vec::new());
                     }
                 }
             }
         }
+        let mut owned_arc = std::sync::Arc::new([0u32; 4096]);
+        let Some(arr) = std::sync::Arc::get_mut(&mut owned_arc) else {
+            m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
+            return (owned_arc, Vec::new());
+        };
         let mut deep_fast = !section_has_mats && !check_vein && !m3_read;
         for ly in 0..16i32 {
             let y = sy + ly;
@@ -15450,7 +15610,7 @@ impl Gen {
             });
         }
         m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
-        marks
+        (owned_arc, marks)
     }
 
     /// Fill every section of `[lo, hi]` for one chunk on this (scratch) generator.
@@ -15473,14 +15633,18 @@ impl Gen {
         } else {
             0
         });
+        let ly_top = self.min_y + self.height;
+        let chunk_surf = if lo <= hi && hi + 15 >= self.min_y && lo < ly_top {
+            Some(self.chunk_surf_bounds(&cc))
+        } else {
+            None
+        };
+        let chunk_surf_ref = chunk_surf
+            .as_ref()
+            .map(|(et, ms, sm)| (*et, *ms, sm));
         let mut sy = lo;
         while sy <= hi {
-            let mut arr = std::sync::Arc::new([0; 4096]);
-            let marks = if let Some(dst) = std::sync::Arc::get_mut(&mut arr) {
-                self.base_section_rows(&cc, cx, sy, cz, dst)
-            } else {
-                Vec::new()
-            };
+            let (arr, marks) = self.base_section_rows_arc(&cc, cx, sy, cz, chunk_surf_ref);
             rows.push(BaseRow {
                 key: (cx, sy, cz),
                 arr,
@@ -15590,19 +15754,20 @@ impl Gen {
         let Some(cc) = self.cols(cx, cz) else {
             return;
         };
+        let (et, ms, sm) = self.chunk_surf_bounds(&cc);
+        let chunk_surf_ref = Some((et, ms, &sm));
         let mut rows = Vec::new();
         let mut new_marks: Vec<(u8, i32, i32, i32)> = Vec::new();
         let mut sy = self.min_y;
         while sy < top {
             let key = (cx, sy, cz);
             if !self.terrain_marked.contains(&key) {
-                let mut buf = Box::new([0u32; 4096]);
-                let marks = self.base_section_rows(&cc, cx, sy, cz, &mut buf);
+                let (arr, marks) = self.base_section_rows_arc(&cc, cx, sy, cz, chunk_surf_ref);
                 self.terrain_marked.insert(key);
                 new_marks.extend_from_slice(&marks);
                 rows.push(BaseRow {
                     key,
-                    arr: std::sync::Arc::from(buf),
+                    arr,
                     marks: Vec::new(),
                 });
             }
@@ -16022,6 +16187,7 @@ impl Gen {
                     mats: SurfMatsCell::new(0, 0),
                     wtop: [0i16; 256],
                     beard: None,
+                    beard_y_bounds: (i32::MAX, i32::MIN),
                     carve_sched: None,
                 },
                 memos: Box::new(std::array::from_fn(|_| FlatCornerMemo::new(dfs_len))),
@@ -16491,6 +16657,9 @@ impl Gen {
         } else {
             None
         };
+        let beard_y_bounds = beard
+            .as_deref()
+            .map_or((i32::MAX, i32::MIN), BeardChunkData::y_bounds);
         let mut cc = ChunkCols {
             grids,
             surf: [0i16; 256],
@@ -16501,6 +16670,7 @@ impl Gen {
             mats: SurfMatsCell::new(cx, cz),
             wtop: [0i16; 256],
             beard,
+            beard_y_bounds,
             carve_sched: None,
         };
         // A base column is the noise answer only: vanilla's `getBaseColumn` runs neither
@@ -17475,6 +17645,8 @@ impl Gen {
                 None
             };
             let ny = cc.ny;
+            let no_ext = cc.mats.reach.get().copied() == Some(i16::MIN)
+                && g.min_y > i32::from(i16::MIN);
             for lz in 0..16usize {
                 let z = cz * 16 + lz as i32;
                 let zi = lz >> 2;
@@ -17493,8 +17665,17 @@ impl Gen {
                         est_mins[k] = est_min;
                         // The two extensions are decided exactly as `buildSurface` decides
                         // them, by the function the section gate also asks, so the reach and
-                        // the window cannot drift apart.
-                        let ext = g.column_ext(cc, x, z, lz, lx, est_min);
+                        // the window cannot drift apart. When `cc.mats.reach` already proved
+                        // no column in this chunk has an extension, skip the 256 biome lookups.
+                        let ext = if no_ext {
+                            ColExt {
+                                scan_top: (cc.wtop[lz * 16 + lx] as i32).max(g.sea).min(top),
+                                roof: None,
+                                ice: None,
+                            }
+                        } else {
+                            g.column_ext(cc, x, z, lz, lx, est_min)
+                        };
                         roofs[k] = ext.roof;
                         icebergs[k] = ext.ice;
                         let scan_top = ext.scan_top;
@@ -18658,6 +18839,7 @@ impl Gen {
                 mats: SurfMatsCell::new(cx, cz),
                 wtop: [0i16; 256],
                 beard: None,
+                beard_y_bounds: (i32::MAX, i32::MIN),
                 carve_sched: None,
             })
         });
@@ -19747,6 +19929,49 @@ impl Gen {
         for &(x, y, z, st) in &writes[fallback_from..] {
             self.feat_write(x, y, z, st);
         }
+    }
+
+    pub(crate) fn feat_write_flat_map(
+        &mut self,
+        wr: &crate::generation_context::FlatChunkWriteMap,
+    ) {
+        let min_y = self.world_min_y;
+        let top = min_y + self.world_height;
+        let gen_min_y = self.min_y;
+        let reg = breg();
+        wr.for_each_chunk_packed(min_y, top, gen_min_y, |key, pairs| {
+            if !self.promoted_chunks.contains(&key) {
+                self.sky_light_sources.remove(&key);
+            }
+            if !self.feat_c.contains_key(&key) {
+                self.feat_ord.push_back(key);
+            }
+            let mut chunk_emitters: Vec<u32> = Vec::new();
+            {
+                let bucket = std::sync::Arc::make_mut(self.feat_c.entry(key).or_default());
+                bucket.reserve(pairs.len());
+                if let Some(r) = reg {
+                    for &(k, st) in pairs {
+                        bucket.insert(k, st);
+                        if st != 0 && r.luminance_of(st) > 0 {
+                            chunk_emitters.push(k);
+                        }
+                    }
+                } else {
+                    for &(k, st) in pairs {
+                        bucket.insert(k, st);
+                    }
+                }
+            }
+            if !chunk_emitters.is_empty() {
+                let vec = self.feat_emitters.entry(key).or_default();
+                for k in chunk_emitters {
+                    if !vec.contains(&k) {
+                        vec.push(k);
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) fn feat_write_flat_map_with_view(
@@ -21076,8 +21301,10 @@ impl Gen {
                 victim = i;
             }
         }
-        if self.aq_cell12.valid && self.aq_cell12.slot == victim {
-            self.aq_cell12.valid = false;
+        for c12 in &mut self.aq_cell12 {
+            if c12.valid && c12.slot == victim {
+                c12.valid = false;
+            }
         }
         let (min_y, height) = (self.data.min_y, self.data.height);
         match &mut self.aq_chunk[victim] {
@@ -21140,8 +21367,8 @@ impl Gen {
     /// block is outside the generator's Y window, where the caller computes the
     /// same selection directly instead.
     #[inline]
-    fn aq_near3_cached(&mut self, x: i32, y: i32, z: i32) -> (AqNear, usize) {
-        let c12 = &mut self.aq_cell12;
+    fn aq_near3_cached(&mut self, c12_idx: usize, x: i32, y: i32, z: i32) -> (AqNear, usize) {
+        let c12 = &mut self.aq_cell12[c12_idx];
         let slot = c12.slot;
         if c12.last_y != y || c12.last_z != z {
             for i in 0..12 {
@@ -21185,14 +21412,16 @@ impl Gen {
     fn aq_near3(&mut self, x: i32, y: i32, z: i32) -> Option<(AqNear, usize)> {
         let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
         let (cx, cz) = (x >> 4, z >> 4);
-        if self.aq_cell12.valid
-            && self.aq_cell12.sx == sx
-            && self.aq_cell12.sy == sy
-            && self.aq_cell12.sz == sz
-            && self.aq_cell12.cx == cx
-            && self.aq_cell12.cz == cz
+        let c12_idx = (sx & 1) as usize;
+        let c12 = &self.aq_cell12[c12_idx];
+        if c12.valid
+            && c12.sx == sx
+            && c12.sy == sy
+            && c12.sz == sz
+            && c12.cx == cx
+            && c12.cz == cz
         {
-            return Some(self.aq_near3_cached(x, y, z));
+            return Some(self.aq_near3_cached(c12_idx, x, y, z));
         }
         let slot = self.aq_chunk_slot(cx, cz);
         if !(self.aq_cache(slot).contains(sx, sy - 1, sz)
@@ -21249,7 +21478,7 @@ impl Gen {
             ((cpx[i1], cpy[i1], cpz[i1]), d1 as i64, cidx[i1]),
             ((cpx[i2], cpy[i2], cpz[i2]), d2 as i64, cidx[i2]),
         ];
-        self.aq_cell12 = AqCell12 {
+        self.aq_cell12[c12_idx] = AqCell12 {
             valid: true,
             cx,
             cz,
@@ -21272,8 +21501,8 @@ impl Gen {
         Some((near, slot))
     }
     #[inline]
-    fn aq_near2_diff_le44_cached(&mut self, x: i32, y: i32, z: i32) -> bool {
-        let c12 = &mut self.aq_cell12;
+    fn aq_near2_diff_le44_cached(&mut self, c12_idx: usize, x: i32, y: i32, z: i32) -> bool {
+        let c12 = &mut self.aq_cell12[c12_idx];
         if c12.last_y != y || c12.last_z != z {
             for i in 0..12 {
                 let ey = c12.py[i] - y;
@@ -21304,12 +21533,14 @@ impl Gen {
     fn aq_near2_diff_le44(&mut self, x: i32, y: i32, z: i32) -> bool {
         let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
         let (cx, cz) = (x >> 4, z >> 4);
-        if !(self.aq_cell12.valid
-            && self.aq_cell12.sx == sx
-            && self.aq_cell12.sy == sy
-            && self.aq_cell12.sz == sz
-            && self.aq_cell12.cx == cx
-            && self.aq_cell12.cz == cz)
+        let c12_idx = (sx & 1) as usize;
+        let c12 = &self.aq_cell12[c12_idx];
+        if !(c12.valid
+            && c12.sx == sx
+            && c12.sy == sy
+            && c12.sz == sz
+            && c12.cx == cx
+            && c12.cz == cz)
         {
             if let Some((near, _)) = self.aq_near3(x, y, z) {
                 return near[1].1 - near[0].1 <= 44;
@@ -21317,7 +21548,7 @@ impl Gen {
             let near = self.aq_near3_uncached(x, y, z);
             return near[1].1 - near[0].1 <= 44;
         }
-        self.aq_near2_diff_le44_cached(x, y, z)
+        self.aq_near2_diff_le44_cached(c12_idx, x, y, z)
     }
     /// Uncached selection for the out-of-window fallback: same 12 cells, same `>=`
     /// tie rule, but sample positions computed directly (the flat index is unused).
@@ -21763,16 +21994,14 @@ impl Gen {
                 // M4: the owner filled a section the store did not have. At `jobs=1` a prefetch
                 // round always installs, so this counts genuinely-missed sections only.
                 m3_inc(M3_TERR_MISS);
-                let arr = match self.cols(cx, cz) {
+                match self.cols(cx, cz) {
                     Some(cc) => {
-                        let mut arr = Box::new([0; 4096]);
-                        let marks = self.base_section_rows(&cc, cx, sy, cz, &mut arr);
+                        let (arc, marks) = self.base_section_rows_arc(&cc, cx, sy, cz, None);
                         self.file_terrain_marks(&(cx, sy, cz), &marks);
-                        arr
+                        TerrainSectionRows::Shared(arc)
                     }
-                    None => Box::new([0u32; 4096]),
-                };
-                TerrainSectionRows::Owned(arr)
+                    None => TerrainSectionRows::Shared(uniform_air_section()),
+                }
             }
         };
         // Once population is settled, reading the section neither dispatches nor
@@ -21856,11 +22085,8 @@ impl Gen {
         let cols = self.col_c.get(&(cx, cz)).cloned();
         let feature_heights = if self.pop_done.contains(&(cx, cz)) && self.chunk_promoted(cx, cz) {
             let mut fh = [i32::MIN; 256];
-            for lz in 0..16usize {
-                for lx in 0..16usize {
-                    let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-                    fh[(lz << 4) | lx] = self.feature_height(x, z, 0);
-                }
+            if let Some(arr) = self.feat_hm.get(&(cx, cz)) {
+                fh.copy_from_slice(&arr[..256]);
             }
             Some(fh)
         } else {
@@ -21983,13 +22209,43 @@ impl ColumnSectionBatch {
                 base,
                 bucket,
             } => {
-                let bucket_ref = bucket.as_deref();
-                let mut out = Vec::with_capacity(base.len());
-                for (sy, arc) in base {
-                    let first = ((sy - gen_min_y) as u32) << 8;
-                    let rows =
-                        apply_feat_bucket(TerrainSectionRows::Shared(arc), bucket_ref, first);
-                    out.push((sy, rows));
+                let mut out: Vec<(i32, TerrainSectionRows)> = base
+                    .into_iter()
+                    .map(|(sy, arc)| (sy, TerrainSectionRows::Shared(arc)))
+                    .collect();
+                if let Some(bucket) = bucket.as_deref().filter(|b| !b.is_empty()) {
+                    let contiguous = !out.is_empty()
+                        && out
+                            .windows(2)
+                            .all(|w| w[1].0 == w[0].0.wrapping_add(16));
+                    if contiguous {
+                        let base_first = ((out[0].0 - gen_min_y) as u32) << 8;
+                        let n_secs = out.len();
+                        for (&k, &st) in bucket {
+                            let rel = k.wrapping_sub(base_first) as usize;
+                            let sec_idx = rel >> 12;
+                            if sec_idx < n_secs {
+                                let cell_idx = rel & 4095;
+                                let entry = &mut out[sec_idx].1;
+                                if let TerrainSectionRows::Shared(arc) = entry {
+                                    let owned = Box::new(*arc.as_ref());
+                                    *entry = TerrainSectionRows::Owned(owned);
+                                }
+                                if let TerrainSectionRows::Owned(arr) = entry {
+                                    arr[cell_idx] = st;
+                                }
+                            }
+                        }
+                    } else {
+                        for (sy, rows) in &mut out {
+                            let first = ((*sy - gen_min_y) as u32) << 8;
+                            let taken = std::mem::replace(
+                                rows,
+                                TerrainSectionRows::Shared(uniform_air_section()),
+                            );
+                            *rows = apply_feat_bucket(taken, Some(bucket), first);
+                        }
+                    }
                 }
                 out
             }
@@ -22165,25 +22421,27 @@ impl Gen {
             }
             return Some(lava);
         }
-        let mut cell12_hit = false;
+        let mut cell12_hit_idx: Option<usize> = None;
         if aq_trace_any {
             g.aq_pos_trace(x, y, z);
         } else if !m3_read {
             let (sx, sy, sz) = (lxz(x - 5), ly12(y + 1), lxz(z - 5));
             let (cx, cz) = (x >> 4, z >> 4);
-            if g.aq_cell12.valid
-                && g.aq_cell12.sx == sx
-                && g.aq_cell12.sy == sy
-                && g.aq_cell12.sz == sz
-                && g.aq_cell12.cx == cx
-                && g.aq_cell12.cz == cz
+            let c12_idx = (sx & 1) as usize;
+            let c12 = &g.aq_cell12[c12_idx];
+            if c12.valid
+                && c12.sx == sx
+                && c12.sy == sy
+                && c12.sz == sz
+                && c12.cx == cx
+                && c12.cz == cz
             {
-                cell12_hit = true;
-                let hits = g.aq_cell12.hits.saturating_add(1);
-                g.aq_cell12.hits = hits;
-                if !g.aq_cell12.uniform_checked && hits >= 2 {
-                    let slot = g.aq_cell12.slot;
-                    let idxs = g.aq_cell12.idx;
+                cell12_hit_idx = Some(c12_idx);
+                let hits = g.aq_cell12[c12_idx].hits.saturating_add(1);
+                g.aq_cell12[c12_idx].hits = hits;
+                if !g.aq_cell12[c12_idx].uniform_checked && hits >= 2 {
+                    let slot = g.aq_cell12[c12_idx].slot;
+                    let idxs = g.aq_cell12[c12_idx].idx;
                     let first = g.aq_cell_level(slot, idxs[0], false);
                     let mut uniform = Some(first);
                     let mut max_lvl_y = first.0;
@@ -22194,27 +22452,30 @@ impl Gen {
                             uniform = None;
                         }
                     }
-                    g.aq_cell12.uniform_checked = true;
-                    g.aq_cell12.uniform_lvl = uniform;
-                    g.aq_cell12.max_lvl_y = max_lvl_y;
+                    let c12m = &mut g.aq_cell12[c12_idx];
+                    c12m.uniform_checked = true;
+                    c12m.uniform_lvl = uniform;
+                    c12m.max_lvl_y = max_lvl_y;
                 }
-                if let Some((lvl_y, lvl_kind)) = g.aq_cell12.uniform_lvl {
+                if let Some((lvl_y, lvl_kind)) = g.aq_cell12[c12_idx].uniform_lvl {
                     let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
-                    g.aq_sched = g.aq_near2_diff_le44_cached(x, y, z);
+                    g.aq_sched = g.aq_near2_diff_le44_cached(c12_idx, x, y, z);
                     return Some(match blk {
                         1 => water,
                         2 => lava,
                         _ => 0,
                     });
                 }
-                if g.aq_cell12.uniform_checked && y >= g.aq_cell12.max_lvl_y.saturating_add(5) {
-                    g.aq_sched = g.aq_near2_diff_le44_cached(x, y, z);
+                if g.aq_cell12[c12_idx].uniform_checked
+                    && y >= g.aq_cell12[c12_idx].max_lvl_y.saturating_add(5)
+                {
+                    g.aq_sched = g.aq_near2_diff_le44_cached(c12_idx, x, y, z);
                     return Some(0);
                 }
             }
         }
-        let (near, slot) = if cell12_hit {
-            let (near, slot) = g.aq_near3_cached(x, y, z);
+        let (near, slot) = if let Some(c12_idx) = cell12_hit_idx {
+            let (near, slot) = g.aq_near3_cached(c12_idx, x, y, z);
             (near, Some(slot))
         } else {
             match g.aq_near3(x, y, z) {
@@ -22752,7 +23013,7 @@ fn fallback_climate_tree(
             off6_sq: 0,
         });
     }
-    (names, ids, leaf_ps, BT { nodes })
+    (names, ids, leaf_ps, BT::from_nodes(nodes))
 }
 
 #[derive(Debug, Clone)]
@@ -22769,6 +23030,48 @@ struct BTNode {
 #[derive(Debug, Clone)]
 struct BT {
     nodes: Vec<BTNode>,
+    /// Exact component-wise union bounding box of every leaf in `nodes`: gives a
+    /// sound lower bound `floor_d` for any query so sky/out-of-range incumbents
+    /// short-circuit without walking the tree.
+    root_bounds: BTNode,
+}
+
+impl BT {
+    fn from_nodes(nodes: Vec<BTNode>) -> Self {
+        let mut lo = [i32::MAX; 7];
+        let mut hi = [i32::MIN; 7];
+        let mut any_leaf = false;
+        for n in &nodes {
+            if n.child_len == 0 {
+                any_leaf = true;
+                for d in 0..7 {
+                    lo[d] = lo[d].min(n.bounds[d][0]);
+                    hi[d] = hi[d].max(n.bounds[d][1]);
+                }
+            }
+        }
+        let bounds = if any_leaf {
+            std::array::from_fn(|d| [lo[d], hi[d]])
+        } else {
+            [[0, 0]; 7]
+        };
+        let dd = if 0 < bounds[6][0] as i64 {
+            bounds[6][0] as i64
+        } else if 0 > bounds[6][1] as i64 {
+            -(bounds[6][1] as i64)
+        } else {
+            0
+        };
+        Self {
+            nodes,
+            root_bounds: BTNode {
+                bounds,
+                child_start: 0,
+                child_len: 0,
+                off6_sq: dd * dd,
+            },
+        }
+    }
 }
 
 enum RawBT {
@@ -22913,7 +23216,7 @@ fn bt_parse(
         }
     }
     flatten(&root, &mut nodes);
-    Some(BT { nodes })
+    Some(BT::from_nodes(nodes))
 }
 
 #[inline(always)]
@@ -22989,7 +23292,11 @@ impl BT {
         if self.nodes.is_empty() || best.0 == 0 {
             return None;
         }
-        self.search_node(0, t, best)
+        let floor_d = self.root_bounds.dist_bounded(t, best.0);
+        if floor_d >= best.0 {
+            return None;
+        }
+        self.search_node(0, t, best, floor_d)
     }
 
     fn search_node(
@@ -22997,6 +23304,7 @@ impl BT {
         idx: usize,
         t: &[i64; 7],
         best: &mut (i64, u16),
+        floor_d: i64,
     ) -> Option<&[[i32; 2]; 7]> {
         let node = &self.nodes[idx];
         if node.child_len == 0 {
@@ -23019,12 +23327,12 @@ impl BT {
                 if child.child_len == 0 {
                     *best = (d, child.child_start as u16);
                     selected = Some(&child.bounds);
-                    if d == 0 {
+                    if d <= floor_d {
                         return selected;
                     }
                 } else {
-                    selected = self.search_node(ci, t, best).or(selected);
-                    if best.0 == 0 {
+                    selected = self.search_node(ci, t, best, floor_d).or(selected);
+                    if best.0 <= floor_d {
                         return selected;
                     }
                 }
@@ -23242,6 +23550,9 @@ impl Gen {
             }
             off = match self.depth_split {
                 Some((_, _, _, _, oid)) => self.eval_flat(oid, bx, 0, bz, &mut flat),
+                None if self.is_2d.get(cl[4]).copied().unwrap_or(false) => {
+                    self.eval_flat(cl[4], bx, 0, bz, &mut flat)
+                }
                 None => 0.0,
             };
             self.corner_memo = Some(flat);
@@ -23249,8 +23560,9 @@ impl Gen {
         self.clim_c.insert((qx, qz), (t, off));
         self.clim_ord.push_back((qx, qz));
         if self.clim_ord.len() > 16384 {
-            let old = self.clim_ord.pop_front().unwrap();
-            self.clim_c.remove(&old);
+            if let Some(old) = self.clim_ord.pop_front() {
+                self.clim_c.remove(&old);
+            }
         }
         Some((t, off))
     }
@@ -23277,6 +23589,11 @@ impl Gen {
                 let y = (qy << 2) as f64;
                 let tt = ((y - fc) / (tc - fc)).clamp(0.0, 1.0);
                 quantize_coord(fv + tt * (tv - fv) + off)
+            }
+            None if !wg_count()
+                && self.is_2d.get(self.climate?[4]).copied().unwrap_or(false) =>
+            {
+                quantize_coord(off)
             }
             None => quantize_coord(self.eval(
                 self.climate?[4],
@@ -24004,6 +24321,7 @@ mod wg_tests {
                 mats: (0..256).map(|_| None).collect(),
                 wtop: [0; 256],
                 beard: None,
+                beard_y_bounds: (i32::MAX, i32::MIN),
                 carve_sched: None,
             };
             let (cx, cz) = (-2, 3);
@@ -25407,8 +25725,7 @@ mod wg_tests {
         let cc = g.cols(cx, cz).expect("columns");
         let mut marks_seen = 0usize;
         for sy in [-64, 0, 48, 96, 240, 304] {
-            let mut arr = Box::new([0; 4096]);
-            let marks = g.base_section_rows(&cc, cx, sy, cz, &mut arr);
+            let (arr, marks) = g.base_section_rows_arc(&cc, cx, sy, cz, None);
             let mut want = Box::new([0u32; 4096]);
             let mut want_marks: Vec<(u8, i32, i32, i32)> = Vec::new();
             for ly in 0..16i32 {
@@ -25695,8 +26012,7 @@ mod wg_tests {
         let mut above = 0usize;
         let mut compared = 0usize;
         for sy in [first, first + 16] {
-            let mut arr = Box::new([0u32; 4096]);
-            g.base_section_rows(&cc, cx, sy, cz, &mut arr);
+            let (arr, _) = g.base_section_rows_arc(&cc, cx, sy, cz, None);
             for ly in 0..16i32 {
                 let y = sy + ly;
                 for lz in 0..16i32 {
@@ -31035,6 +31351,7 @@ mod wg_tests {
             mats: (0..256).map(|_| None).collect(),
             wtop: [0; 256],
             beard: None,
+            beard_y_bounds: (i32::MAX, i32::MIN),
             carve_sched: None,
         };
         // Distinct corner values with signed zeros and subnormals, so a wrong corner load
@@ -31089,6 +31406,7 @@ mod wg_tests {
             mats: (0..256).map(|_| None).collect(),
             wtop: [0; 256],
             beard: None,
+            beard_y_bounds: (i32::MAX, i32::MIN),
             carve_sched: None,
         };
         assert!(eval8(&cells, &narrow, 0, min_y, 0).is_none());

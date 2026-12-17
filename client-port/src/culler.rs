@@ -196,15 +196,14 @@ impl GraphCuller {
                 }
                 (*graph, *entry)
             };
-            let mut out = 0;
+            if graph.through == 0 {
+                continue;
+            }
+            let mut out = 0u8;
             for entry in Direction::ALL {
-                if entry_mask & entry.bit() == 0 {
-                    continue;
-                }
-                for exit in Direction::ALL {
-                    if exit != entry && graph.can_reach(entry, exit) {
-                        out |= exit.bit();
-                    }
+                let bit = entry.bit();
+                if entry_mask & bit != 0 {
+                    out |= ((graph.through >> (entry as usize * 6)) as u8) & ALL_FACES & !bit;
                 }
             }
             if coord != self.camera {

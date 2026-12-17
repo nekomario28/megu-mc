@@ -1747,6 +1747,14 @@ fn extinguish_mob_fire(eid: i32) {
         sync_entity_fire_flag(eid, false);
     }
 }
+pub(crate) fn has_burning_mobs() -> bool {
+    !lk(mob_fire_ticks()).is_empty()
+}
+
+pub(crate) fn is_mob_on_fire(eid: i32) -> bool {
+    lk(mob_fire_ticks()).contains_key(&eid)
+}
+
 /// One server tick of burning on the map store: decrements cleanly, pays
 /// `1.0` HP every `MOB_BURN_TICK_GT` game ticks, never damages a fire-immune
 /// mob, and goes out in water or rain. Returns the fire damage for the tick.

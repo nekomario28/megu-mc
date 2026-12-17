@@ -486,6 +486,10 @@ pub(crate) fn unpack_light_row(
     }
     let bl = load_u64_le(block_light.get(src_byte_offset..), 0);
     let sl = load_u64_le(sky_light.get(src_byte_offset..), 0);
+    if (bl | sl) == 0 {
+        dst[..16].fill(0);
+        return;
+    }
     let lo = (bl & 0x0f0f_0f0f_0f0f_0f0f) | ((sl & 0x0f0f_0f0f_0f0f_0f0f) << 4);
     let hi = ((bl >> 4) & 0x0f0f_0f0f_0f0f_0f0f) | (sl & 0xf0f0_f0f0_f0f0_f0f0);
     let out_lo = spread_bytes4(lo as u32) | (spread_bytes4(hi as u32) << 8);
@@ -1252,45 +1256,9 @@ const fn light_block_of(occ: u8) -> u8 {
 /// along the face normal is not `isViewBlocking && getLightBlock() != 0`.
 ///
 /// Vanilla asks that cell two blocks out from the block being meshed — one
-/// plane beyond this file's `(EDGE + 2)^3` pad, which carries a single halo
-/// plane per axis. Inside the halo the pad answers; outside it the section's
-/// declared missing-neighbour sample does, which is the same policy every other
-/// out-of-pad read here uses and covers exactly the outermost slice of each
-/// direction.
 #[inline(always)]
-fn face_gate_bits(occ: &[u8; PAD_CELLS], missing_occ: u8, p: [i32; 3], direction: Direction) -> u8 {
-    let axis = direction.axis();
-    let (u_axis, v_axis) = direction.tangents();
-    let normal = direction.step();
-    let sides = [(u_axis, -1), (u_axis, 1), (v_axis, -1), (v_axis, 1)];
-    let mut gate = 0u8;
-    for (side, &(tangent_axis, tangent_step)) in sides.iter().enumerate() {
-        let mut cell = p;
-        cell[axis] += 2 * normal;
-        cell[tangent_axis] += tangent_step;
-        let occ_byte = padded_occ(occ, cell).unwrap_or(missing_occ);
-        let open = crate::ambient_occlusion::gate_open(
-            view_blocking_of(occ_byte),
-            light_block_of(occ_byte),
-        );
-        gate |= u8::from(open) << side;
-    }
-    gate
-}
-
-/// The padded occupancy byte at a section-local cell, when that cell lies
-/// inside the pad's single halo plane (`-1..=EDGE`).
-#[inline(always)]
-fn padded_occ(occ: &[u8; PAD_CELLS], p: [i32; 3]) -> Option<u8> {
-    let mut pad = [0usize; 3];
-    for (axis, coordinate) in p.into_iter().enumerate() {
-        let padded = coordinate + 1;
-        if padded < 0 || padded >= PAD_EDGE as i32 {
-            return None;
-        }
-        pad[axis] = padded as usize;
-    }
-    Some(occ[pad_index(pad[0], pad[1], pad[2])])
+fn occ_gate_open(occ_byte: u8) -> bool {
+    crate::ambient_occlusion::gate_open(view_blocking_of(occ_byte), light_block_of(occ_byte))
 }
 
 /// The pad strides one face cell's shading walk needs: the outward step into
@@ -1305,11 +1273,13 @@ struct PadStrides {
 }
 
 /// SAFETY invariant for callers: `pad_idx` must address an interior cell with
-/// padded coordinates `(px, py, pz)` each in `1..=16`, and `gate` must be the
-/// four [`face_gate_bits`] of that face cell.
+/// padded coordinates `(px, py, pz)` each in `1..=16`; when `!on_border`, the
+/// slice along `step` must not lie on the outermost face so
+/// `pad_idx + 2 * step ± u/v` stays within `0..PAD_CELLS`. When `on_border` is
+/// true, `fallback_gate` supplies the four diagonal-gate bits directly.
 // SAFETY: every `get_unchecked` below reads one of the nine stride-derived
-// neighbour indices of an interior padded cell, which the caller contract
-// bounds to `0..PAD_CELLS`.
+// neighbour indices of an interior padded cell (and, when `!on_border`, the
+// four gate cells one further step along `step`), all bounded to `0..PAD_CELLS`.
 #[inline(always)]
 unsafe fn shade_fast(
     occ: &[u8; PAD_CELLS],
@@ -1317,7 +1287,8 @@ unsafe fn shade_fast(
     pad_idx: usize,
     strides: PadStrides,
     opp_bit: u8,
-    gate: u8,
+    on_border: bool,
+    fallback_gate: u8,
 ) -> u64 {
     let out = pad_idx.wrapping_add_signed(strides.step);
     let i_mu = out.wrapping_add_signed(-strides.u);
@@ -1388,6 +1359,21 @@ unsafe fn shade_fast(
             | u8::from((o6 & CUBE_BIT) != 0) << 6
             | u8::from((o7 & CUBE_BIT) != 0) << 7;
         let centre_full = u8::from((*occ.get_unchecked(out) & CUBE_BIT) != 0);
+
+        // Resolve diagonal gates only after the flat fast path misses.
+        let gate = if on_border {
+            fallback_gate
+        } else {
+            let out2 = out.wrapping_add_signed(strides.step);
+            let g0 = *occ.get_unchecked(out2.wrapping_add_signed(-strides.u));
+            let g1 = *occ.get_unchecked(out2.wrapping_add_signed(strides.u));
+            let g2 = *occ.get_unchecked(out2.wrapping_add_signed(-strides.v));
+            let g3 = *occ.get_unchecked(out2.wrapping_add_signed(strides.v));
+            u8::from(occ_gate_open(g0))
+                | (u8::from(occ_gate_open(g1)) << 1)
+                | (u8::from(occ_gate_open(g2)) << 2)
+                | (u8::from(occ_gate_open(g3)) << 3)
+        };
 
         // Vanilla's five-level corner: the two sides, the gated diagonal and
         // the centre. A closed gate drops the diagonal and reads side sample 0
@@ -1799,9 +1785,14 @@ fn cell_shade_bits<B: BorderStates>(
     if culled_by_same_state(ctx, geom, cell, slice, direction) {
         return None;
     }
-    let p = position(slice, cell.u, cell.v, direction);
-    let gate = face_gate_bits(cell.occ, ctx.missing_occ, p, direction);
-    // SAFETY: cell.pad_idx is an interior padded cell (1..=16)^3.
+    let missing_gate = if occ_gate_open(ctx.missing_occ) {
+        0b1111
+    } else {
+        0
+    };
+    // SAFETY: cell.pad_idx is an interior padded cell (1..=16)^3, and when
+    // `!geom.on_border` the cell two steps along `geom.pad_step` plus ±u/±v
+    // stays inside the `(EDGE + 2)^3` single-halo pad.
     Some(unsafe {
         shade_fast(
             cell.occ,
@@ -1813,7 +1804,8 @@ fn cell_shade_bits<B: BorderStates>(
                 v: geom.pad_v,
             },
             geom.opp_bit,
-            gate,
+            geom.on_border,
+            missing_gate,
         )
     })
 }
@@ -2462,6 +2454,8 @@ impl FluidCell {
         y_offset: f32,
         down_faces: &mut [Option<FlatFluidFace>; FACE_CELLS],
         up_faces: &mut [Option<FlatFluidFace>; FACE_CELLS],
+        has_down: &mut bool,
+        has_up: &mut bool,
         quads: &mut S,
     ) {
         let x = self.p[0] as usize;
@@ -2493,8 +2487,10 @@ impl FluidCell {
                 };
                 if direction == Direction::Down {
                     down_faces[z * EDGE + x] = Some(face);
+                    *has_down = true;
                 } else {
                     up_faces[x * EDGE + z] = Some(face);
+                    *has_up = true;
                 }
                 continue;
             }
@@ -2547,9 +2543,17 @@ fn mesh_fluids_fast<S: QuadSink>(
     let mut down_faces: [Option<FlatFluidFace>; FACE_CELLS] = [None; FACE_CELLS];
     let mut up_faces: [Option<FlatFluidFace>; FACE_CELLS] = [None; FACE_CELLS];
     for y in 0..EDGE {
+        let row_y = y * EDGE;
+        if scratch.fluid_rows[row_y..row_y + EDGE]
+            .iter()
+            .all(|&m| m == 0)
+        {
+            continue;
+        }
         let pad_y = (y + 1) * PAD_SLICE;
         let sec_y = y * FACE_CELLS;
-        let row_y = y * EDGE;
+        let mut has_down = false;
+        let mut has_up = false;
         for z in 0..EDGE {
             let mut fm = scratch.fluid_rows[row_y + z];
             if fm == 0 {
@@ -2601,11 +2605,23 @@ fn mesh_fluids_fast<S: QuadSink>(
                     });
 
                 let cell = FluidCell { block, pad_idx, kind, h, flow, flat_top, vis_mask, p, yf, tint, flags };
-                cell.emit(light, y_offset, &mut down_faces, &mut up_faces, quads);
+                cell.emit(
+                    light,
+                    y_offset,
+                    &mut down_faces,
+                    &mut up_faces,
+                    &mut has_down,
+                    &mut has_up,
+                    quads,
+                );
             }
         }
-        merge_flat_fluid_faces(&mut down_faces, Direction::Down, y, y_offset, quads);
-        merge_flat_fluid_faces(&mut up_faces, Direction::Up, y, y_offset, quads);
+        if has_down {
+            merge_flat_fluid_faces(&mut down_faces, Direction::Down, y, y_offset, quads);
+        }
+        if has_up {
+            merge_flat_fluid_faces(&mut up_faces, Direction::Up, y, y_offset, quads);
+        }
     }
 }
 
@@ -3280,14 +3296,26 @@ impl DirectionBuckets {
         for quad in quads {
             count[Self::index_of(quad.direction)] += 1;
         }
-        let buckets = Self::laid_out(count, out.len() as u32);
-        for bucket in 0..DIRECTION_BUCKETS {
-            out.extend(
-                quads
-                    .iter()
-                    .filter(|quad| Self::index_of(quad.direction) == bucket)
-                    .copied(),
-            );
+        let base = out.len();
+        let buckets = Self::laid_out(count, base as u32);
+        if quads.is_empty() {
+            return buckets;
+        }
+        // Single-bucket fast path (common on flat terrain/floor sections): one
+        // contiguous memcpy with no scatter pass.
+        if count.iter().filter(|&&c| c != 0).count() == 1 {
+            out.extend_from_slice(quads);
+            return buckets;
+        }
+        // Stable counting-sort scatter: 1 read pass over `quads` instead of
+        // scanning the entire slice 7 separate times.
+        out.resize(base + quads.len(), quads[0]);
+        let mut cursor = buckets.offset;
+        for &quad in quads {
+            let bucket = Self::index_of(quad.direction);
+            let idx = cursor[bucket] as usize;
+            cursor[bucket] += 1;
+            out[idx] = quad;
         }
         buckets
     }
@@ -3527,7 +3555,7 @@ mod tests {
         // inside the padded arrays.
         unsafe {
             (
-                shade_fast(&occ, &light, pad_idx, strides, opp_bit, gate),
+                shade_fast(&occ, &light, pad_idx, strides, opp_bit, true, gate),
                 shade_ref(&occ, &light, pad_idx, strides, opp_bit, gate),
             )
         }

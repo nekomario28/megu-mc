@@ -124,15 +124,14 @@ fn entry_bytes(entry: &LodEntry) -> usize {
     std::mem::size_of::<LodEntry>() + entry.compressed_cells.capacity()
 }
 
-fn encode_cells(cells: &[LodCell]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(cells.len() * 11);
-    for cell in cells {
-        bytes.extend_from_slice(&cell.state_id.to_le_bytes());
-        bytes.extend_from_slice(&cell.tint.to_le_bytes());
-        bytes.extend_from_slice(&cell.top_y.to_le_bytes());
-        bytes.push(cell.light);
+fn encode_cells_into(cells: &[LodCell], out: &mut [u8]) {
+    debug_assert_eq!(out.len(), cells.len() * LOD_V1_CELL_BYTES);
+    for (cell, dst) in cells.iter().zip(out.chunks_exact_mut(LOD_V1_CELL_BYTES)) {
+        dst[0..4].copy_from_slice(&cell.state_id.to_le_bytes());
+        dst[4..8].copy_from_slice(&cell.tint.to_le_bytes());
+        dst[8..10].copy_from_slice(&cell.top_y.to_le_bytes());
+        dst[10] = cell.light;
     }
-    bytes
 }
 
 fn decode_cells(bytes: &[u8]) -> Vec<LodCell> {
@@ -219,18 +218,20 @@ pub fn coarse_cells_faithful(fine: &[LodCell]) -> [LodCell; LOD_COARSE * LOD_COA
                     cells[bz * foot + bx] = fine[(cz * foot + bz) * LOD_FINE + cx * foot + bx];
                 }
             }
-            let mut heights: Vec<i16> = cells
-                .iter()
-                .copied()
-                .filter(|cell| !cell.is_empty())
-                .map(|cell| cell.top_y)
-                .collect();
-            if heights.is_empty() {
+            let mut heights = [0i16; 16];
+            let mut height_len = 0usize;
+            for &cell in &cells {
+                if !cell.is_empty() {
+                    heights[height_len] = cell.top_y;
+                    height_len += 1;
+                }
+            }
+            if height_len == 0 {
                 out[cz * LOD_COARSE + cx] = LodCell::EMPTY;
                 continue;
             }
-            heights.sort_unstable();
-            let median = heights[heights.len() / 2];
+            heights[..height_len].sort_unstable();
+            let median = heights[height_len / 2];
             let best = cells
                 .iter()
                 .copied()
@@ -443,16 +444,7 @@ impl LodManager {
     }
 
     fn tier_at(&self, camera: (i32, i32), cx: i32, cz: i32) -> LodTier {
-        let distance = chebyshev(camera, cx, cz);
-        if distance <= i64::from(self.config.full_detail_radius) {
-            LodTier::FullDetail
-        } else if distance <= i64::from(self.config.fine_lod_radius) {
-            LodTier::Fine
-        } else if distance <= i64::from(self.config.coarse_lod_radius) {
-            LodTier::Coarse
-        } else {
-            LodTier::Culled
-        }
+        Self::tier_for_distance(&self.config, chebyshev(camera, cx, cz))
     }
 
     /// Summarize `views` (bottom to top `SectionView`s of one chunk column)
@@ -463,18 +455,20 @@ impl LodManager {
     pub fn insert_column(&mut self, cx: i32, cz: i32, views: &[SectionView<'_>]) -> bool {
         self.tick += 1;
         let tick = self.tick;
-        let mut cells = vec![LodCell::EMPTY; LOD_FINE * LOD_FINE];
+        let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
         summarize_column(views, LOD_FINE, &mut cells);
-        let encoded = encode_cells(&cells);
+        let mut encoded = [0u8; LOD_FINE * LOD_FINE * LOD_V1_CELL_BYTES];
+        encode_cells_into(&cells, &mut encoded);
         let entry = LodEntry {
             compressed_cells: compress_block(&encoded),
             uncompressed_bytes: encoded.len(),
             last_tick: tick,
         };
+        let added_bytes = entry_bytes(&entry);
         if let Some(old) = self.entries.insert((cx, cz), entry) {
             self.memory_bytes -= entry_bytes(&old);
         }
-        self.memory_bytes += entry_bytes(self.entries.get(&(cx, cz)).expect("inserted entry"));
+        self.memory_bytes += added_bytes;
         self.evict_over_budget();
         self.entries.contains_key(&(cx, cz))
     }
@@ -560,10 +554,14 @@ impl LodManager {
         let in_forward_cone = |column: &LodDrawColumn| {
             let dx = f64::from(column.cx) - f64::from(camera.0);
             let dz = f64::from(column.cz) - f64::from(camera.1);
-            let len = dx.hypot(dz);
-            len > 0.0 && (dx * dir.0 + dz * dir.1) / len >= 0.5
+            let len_sq = dx * dx + dz * dz;
+            if len_sq <= 0.0 {
+                return false;
+            }
+            let dot = dx * dir.0 + dz * dir.1;
+            dot > 0.0 && dot * dot >= 0.25 * len_sq
         };
-        out.sort_by_key(|c| {
+        out.sort_by_cached_key(|c| {
             (
                 !in_forward_cone(c),
                 chebyshev(camera, c.cx, c.cz),
@@ -583,22 +581,29 @@ impl LodManager {
         self.fine_drawn = 0;
         self.coarse_drawn = 0;
         self.skipped_full_detail = 0;
-        let mut out = Vec::new();
-        let keys: Vec<(i32, i32)> = self.entries.keys().copied().collect();
-        for (cx, cz) in keys {
-            let raw_tier = self.tier_at(camera, cx, cz);
-            let tier = self.tier_with_hysteresis(camera, cx, cz, raw_tier);
+        let mut out = Vec::with_capacity(self.entries.len());
+        let config = &self.config;
+        let last_tiers = &mut self.last_tiers;
+        for &(cx, cz) in self.entries.keys() {
+            let distance = chebyshev(camera, cx, cz);
+            let raw_tier = Self::tier_for_distance(config, distance);
+            let tier = Self::tier_with_hysteresis_at(
+                config,
+                last_tiers.get(&(cx, cz)).copied(),
+                distance,
+                raw_tier,
+            );
             match tier {
                 LodTier::Culled => {
-                    self.last_tiers.insert((cx, cz), LodTier::Culled);
+                    last_tiers.insert((cx, cz), LodTier::Culled);
                 }
                 LodTier::FullDetail => {
                     if loaded_full.contains(&(cx, cz)) {
                         self.skipped_full_detail += 1;
-                        self.last_tiers.insert((cx, cz), LodTier::FullDetail);
+                        last_tiers.insert((cx, cz), LodTier::FullDetail);
                     } else {
                         self.fine_drawn += 1;
-                        self.last_tiers.insert((cx, cz), LodTier::Fine);
+                        last_tiers.insert((cx, cz), LodTier::Fine);
                         out.push(LodDrawColumn {
                             cx,
                             cz,
@@ -608,7 +613,7 @@ impl LodManager {
                 }
                 LodTier::Fine => {
                     self.fine_drawn += 1;
-                    self.last_tiers.insert((cx, cz), LodTier::Fine);
+                    last_tiers.insert((cx, cz), LodTier::Fine);
                     out.push(LodDrawColumn {
                         cx,
                         cz,
@@ -617,7 +622,7 @@ impl LodManager {
                 }
                 LodTier::Coarse => {
                     self.coarse_drawn += 1;
-                    self.last_tiers.insert((cx, cz), LodTier::Coarse);
+                    last_tiers.insert((cx, cz), LodTier::Coarse);
                     out.push(LodDrawColumn {
                         cx,
                         cz,
@@ -629,15 +634,31 @@ impl LodManager {
         out
     }
 
-    fn tier_with_hysteresis(&self, camera: (i32, i32), cx: i32, cz: i32, raw: LodTier) -> LodTier {
-        let Some(previous) = self.last_tiers.get(&(cx, cz)).copied() else {
+    fn tier_for_distance(config: &LodConfig, distance: i64) -> LodTier {
+        if distance <= i64::from(config.full_detail_radius) {
+            LodTier::FullDetail
+        } else if distance <= i64::from(config.fine_lod_radius) {
+            LodTier::Fine
+        } else if distance <= i64::from(config.coarse_lod_radius) {
+            LodTier::Coarse
+        } else {
+            LodTier::Culled
+        }
+    }
+
+    fn tier_with_hysteresis_at(
+        config: &LodConfig,
+        previous: Option<LodTier>,
+        distance: i64,
+        raw: LodTier,
+    ) -> LodTier {
+        let Some(previous) = previous else {
             return raw;
         };
-        let distance = chebyshev(camera, cx, cz);
-        let hysteresis = i64::from(self.config.transition_hysteresis_chunks.max(0));
-        let full = i64::from(self.config.full_detail_radius);
-        let fine = i64::from(self.config.fine_lod_radius);
-        let coarse = i64::from(self.config.coarse_lod_radius);
+        let hysteresis = i64::from(config.transition_hysteresis_chunks.max(0));
+        let full = i64::from(config.full_detail_radius);
+        let fine = i64::from(config.fine_lod_radius);
+        let coarse = i64::from(config.coarse_lod_radius);
         match (previous, raw) {
             // Crossing outward is delayed until the camera clears the old
             // radius plus the margin; crossing inward is delayed until it
@@ -750,24 +771,16 @@ pub fn decode_lod_v1(frame: &[u8]) -> Result<LodFrame, LodError> {
     if frame.len() > expected {
         return Err(LodError::TrailingBytes);
     }
-    let cx = i32::from_le_bytes(frame[8..12].try_into().expect("header cx"));
-    let cz = i32::from_le_bytes(frame[12..16].try_into().expect("header cz"));
+    let cx = i32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+    let cz = i32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
     let mut cells = Vec::with_capacity(count);
-    let mut cursor = LOD_V1_HEADER;
-    for _ in 0..count {
+    for chunk in frame[LOD_V1_HEADER..].chunks_exact(LOD_V1_CELL_BYTES) {
         let mut cell = LodCell::EMPTY;
-        cell.state_id =
-            u32::from_le_bytes(frame[cursor..cursor + 4].try_into().expect("cell state_id"));
-        cell.tint =
-            u32::from_le_bytes(frame[cursor + 4..cursor + 8].try_into().expect("cell tint"));
-        cell.top_y = i16::from_le_bytes(
-            frame[cursor + 8..cursor + 10]
-                .try_into()
-                .expect("cell top_y"),
-        );
-        cell.light = frame[cursor + 10];
+        cell.state_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        cell.tint = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        cell.top_y = i16::from_le_bytes([chunk[8], chunk[9]]);
+        cell.light = chunk[10];
         cells.push(cell);
-        cursor += LOD_V1_CELL_BYTES;
     }
     Ok(LodFrame {
         cx,

@@ -753,20 +753,21 @@ impl Rasterizer {
         let (w, h) = (width as usize, height as usize);
         let mut rgb = vec![0u8; w * h * 3];
         // Sky gradient: deep blue at the top horizon to pale at the bottom.
+        let inv_h = 1.0 / h.saturating_sub(1).max(1) as f64;
         for y in 0..h {
-            let t = y as f64 / h.saturating_sub(1).max(1) as f64;
+            let t = y as f64 * inv_h;
             let top = [86.0f64, 132.0, 214.0];
             let bottom = [168.0f64, 205.0, 240.0];
-            let c = [
-                top[0] + (bottom[0] - top[0]) * t,
-                top[1] + (bottom[1] - top[1]) * t,
-                top[2] + (bottom[2] - top[2]) * t,
+            let row_rgb = [
+                (top[0] + (bottom[0] - top[0]) * t) as u8,
+                (top[1] + (bottom[1] - top[1]) * t) as u8,
+                (top[2] + (bottom[2] - top[2]) * t) as u8,
             ];
-            for x in 0..w {
-                let i = (y * w + x) * 3;
-                rgb[i] = c[0] as u8;
-                rgb[i + 1] = c[1] as u8;
-                rgb[i + 2] = c[2] as u8;
+            let row_start = y * w * 3;
+            for px in rgb[row_start..row_start + w * 3].chunks_exact_mut(3) {
+                px[0] = row_rgb[0];
+                px[1] = row_rgb[1];
+                px[2] = row_rgb[2];
             }
         }
         Self {
@@ -827,16 +828,48 @@ impl Rasterizer {
         self.stats.triangles_drawn += 1;
 
         let inv = [1.0 / p[0].z, 1.0 / p[1].z, 1.0 / p[2].z];
+        let inv_area = 1.0 / area;
+        let a0 = (p[1].y - p[2].y) * inv_area;
+        let b0 = (p[2].x - p[1].x) * inv_area;
+        let a1 = (p[2].y - p[0].y) * inv_area;
+        let b1 = (p[0].x - p[2].x) * inv_area;
+        let c0 = [
+            f64::from(p[0].color[0]) * inv[0],
+            f64::from(p[0].color[1]) * inv[0],
+            f64::from(p[0].color[2]) * inv[0],
+        ];
+        let c1 = [
+            f64::from(p[1].color[0]) * inv[1],
+            f64::from(p[1].color[1]) * inv[1],
+            f64::from(p[1].color[2]) * inv[1],
+        ];
+        let c2 = [
+            f64::from(p[2].color[0]) * inv[2],
+            f64::from(p[2].color[1]) * inv[2],
+            f64::from(p[2].color[2]) * inv[2],
+        ];
+        let inv_alpha = 1.0 - alpha;
+        let p2x = p[2].x;
+        let p2y = p[2].y;
+        let width = self.width;
+        let depth_only = self.depth_only;
         for py in y0..y1 {
-            let fy = py as f64 + 0.5;
+            let dy = (py as f64 + 0.5) - p2y;
+            let row_w0 = b0 * dy;
+            let row_w1 = b1 * dy;
+            let row_idx = py * width;
             for px in x0..x1 {
-                let fx = px as f64 + 0.5;
-                let w0 =
-                    ((p[1].y - p[2].y) * (fx - p[2].x) + (p[2].x - p[1].x) * (fy - p[2].y)) / area;
-                let w1 =
-                    ((p[2].y - p[0].y) * (fx - p[2].x) + (p[0].x - p[2].x) * (fy - p[2].y)) / area;
+                let dx = (px as f64 + 0.5) - p2x;
+                let w0 = a0 * dx + row_w0;
+                if w0 < 0.0 {
+                    continue;
+                }
+                let w1 = a1 * dx + row_w1;
+                if w1 < 0.0 {
+                    continue;
+                }
                 let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                if w2 < 0.0 {
                     continue;
                 }
                 let iz = w0 * inv[0] + w1 * inv[1] + w2 * inv[2];
@@ -844,29 +877,26 @@ impl Rasterizer {
                     continue;
                 }
                 let depth = 1.0 / iz;
-                let idx = py * self.width + px;
-                if depth >= self.depth[idx] as f64 {
+                let idx = row_idx + px;
+                if depth >= f64::from(self.depth[idx]) {
                     continue;
                 }
-                if self.depth_only {
+                if depth_only {
                     self.depth[idx] = depth as f32;
                     continue;
                 }
-                let wsum = iz;
-                let shade = |c: usize| {
-                    (w0 * p[0].color[c] as f64 * inv[0]
-                        + w1 * p[1].color[c] as f64 * inv[1]
-                        + w2 * p[2].color[c] as f64 * inv[2])
-                        / wsum
-                };
                 let dst = idx * 3;
-                let s = [shade(0), shade(1), shade(2)];
+                let s = [
+                    (w0 * c0[0] + w1 * c1[0] + w2 * c2[0]) * depth,
+                    (w0 * c0[1] + w1 * c1[1] + w2 * c2[1]) * depth,
+                    (w0 * c0[2] + w1 * c1[2] + w2 * c2[2]) * depth,
+                ];
                 if translucent {
                     for (channel, &sv) in s.iter().enumerate() {
                         let src = sv.clamp(0.0, 1.0) * 255.0;
                         let d = f64::from(self.rgb[dst + channel]);
                         self.rgb[dst + channel] =
-                            (src * alpha + d * (1.0 - alpha)).clamp(0.0, 255.0) as u8;
+                            (src * alpha + d * inv_alpha).clamp(0.0, 255.0) as u8;
                     }
                 } else {
                     for (channel, &sv) in s.iter().enumerate() {
@@ -1029,8 +1059,27 @@ fn decode_vertex(pv: &PackedVertex, origin: [f64; 3], smooth_lighting: bool) -> 
     }
 }
 
-fn is_translucent_quad(v: &CamVertex) -> bool {
-    v.layer == LAYER_TRANSLUCENT || (v.layer == LAYER_FLUID && v.fluid_kind == FLUID_WATER)
+#[inline(always)]
+fn packed_is_translucent(pv: &PackedVertex) -> bool {
+    let attr = pv.attributes;
+    let layer = (attr >> ATTR_LAYER_SHIFT) & 0x3;
+    let fluid_kind = (attr >> ATTR_FLUID_KIND_SHIFT) & 0x3;
+    layer == LAYER_TRANSLUCENT || (layer == LAYER_FLUID && fluid_kind == FLUID_WATER)
+}
+
+#[inline(always)]
+fn decode_vertex_depth_only(pv: &PackedVertex, origin: [f64; 3]) -> CamVertex {
+    let attr = pv.attributes;
+    let lx = f64::from(pv.position & 0x1f);
+    let lz = f64::from((pv.position >> 5) & 0x1f);
+    let ly = f64::from(pv.position >> 10) / 1024.0;
+    CamVertex {
+        pos: [origin[0] + lx, origin[1] + ly, origin[2] + lz],
+        color: [0.0; 3],
+        layer: (attr >> ATTR_LAYER_SHIFT) & 0x3,
+        fluid_kind: (attr >> ATTR_FLUID_KIND_SHIFT) & 0x3,
+        diagonal: attr & ATTR_DIAGONAL_BIT != 0,
+    }
 }
 
 fn translucent_alpha(v: &CamVertex) -> f32 {
@@ -1241,23 +1290,28 @@ fn rasterize_section_opaque(
         if count_stats {
             raster.stats.buckets_drawn += 1;
         }
+        let depth_only = raster.depth_only;
         for qi in offset..offset + count {
             let quad = &packed[qi * 4..qi * 4 + 4];
-            let mut verts = [CamVertex::default(); 4];
-            let mut any_translucent = false;
-            for (i, pv) in quad.iter().enumerate() {
-                verts[i] = decode_vertex(pv, origin, config.smooth_lighting);
-                any_translucent |= is_translucent_quad(&verts[i]);
-            }
-            // All four vertices of a quad share layer/fluid/diagonal.
-            if any_translucent {
+            // Check translucency directly from packed attributes before decoding
+            // vertex positions, palette HSV, and lighting.
+            if quad.iter().any(packed_is_translucent) {
                 section_has_translucent = true;
                 continue;
             }
-            let diagonal = verts[0].diagonal;
-            for vtx in verts.iter_mut() {
-                vtx.pos = to_camera(vtx.pos);
+            let mut verts = [CamVertex::default(); 4];
+            if depth_only {
+                for (i, pv) in quad.iter().enumerate() {
+                    verts[i] = decode_vertex_depth_only(pv, origin);
+                    verts[i].pos = to_camera(verts[i].pos);
+                }
+            } else {
+                for (i, pv) in quad.iter().enumerate() {
+                    verts[i] = decode_vertex(pv, origin, config.smooth_lighting);
+                    verts[i].pos = to_camera(verts[i].pos);
+                }
             }
+            let diagonal = verts[0].diagonal;
             let tris: [[usize; 3]; 2] = if diagonal {
                 [[0, 1, 3], [1, 2, 3]]
             } else {
@@ -1775,17 +1829,15 @@ fn render_frame_impl(
             if draw_mask & (1 << direction) == 0 {
                 continue;
             }
+            if !packed_is_translucent(&quad[0]) {
+                continue;
+            }
             let mut verts = [CamVertex::default(); 4];
             for (i, pv) in quad.iter().enumerate() {
                 verts[i] = decode_vertex(pv, origin, config.smooth_lighting);
-            }
-            if !is_translucent_quad(&verts[0]) {
-                continue;
+                verts[i].pos = to_camera(verts[i].pos);
             }
             let alpha = translucent_alpha(&verts[0]);
-            for vtx in verts.iter_mut() {
-                vtx.pos = to_camera(vtx.pos);
-            }
             let tris: [[usize; 3]; 2] = if verts[0].diagonal {
                 [[0, 1, 3], [1, 2, 3]]
             } else {
@@ -2437,10 +2489,8 @@ fn png_chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(tag);
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&megu_core::hash::crc32_ieee(&crc_input).to_be_bytes());
+    let crc = megu_core::hash::crc32_ieee(&out[4..]);
+    out.extend_from_slice(&crc.to_be_bytes());
     out
 }
 

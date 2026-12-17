@@ -62,39 +62,46 @@ pub fn summarize_column(views: &[SectionView<'_>], edge: usize, out: &mut [LodCe
     assert!(out.len() >= edge * edge);
     let mut tops = [LodCell::EMPTY; FACE_CELLS];
     let mut found = [0u64; FACE_CELLS / 64];
-    for (si, view) in views.iter().enumerate().rev() {
-        if found.iter().all(|&word| word == u64::MAX) {
-            break;
-        }
-        for z in 0..EDGE {
-            for x in 0..EDGE {
-                let col = z * EDGE + x;
-                if found[col / 64] >> (col % 64) & 1 != 0 {
+    let mut remaining = FACE_CELLS;
+    'sections: for (si, view) in views.iter().enumerate().rev() {
+        for y in (0..EDGE).rev() {
+            let slice_base = y * FACE_CELLS;
+            let top_y = (si * EDGE + y).min(i16::MAX as usize) as i16;
+            for (w_idx, word) in found.iter_mut().enumerate() {
+                if *word == u64::MAX {
                     continue;
                 }
-                let mut cell = LodCell::EMPTY;
-                for y in (0..EDGE).rev() {
-                    let index = y * FACE_CELLS + col;
+                let mut open = !*word;
+                let col_base = w_idx * 64;
+                while open != 0 {
+                    let bit = open.trailing_zeros() as usize;
+                    open &= open - 1;
+                    let col = col_base + bit;
+                    let index = slice_base + col;
                     let block = view.blocks[index];
                     if block.renderable() {
-                        cell = LodCell {
+                        let x = col & (EDGE - 1);
+                        let z = col >> 4;
+                        tops[col] = LodCell {
                             state_id: block.state_id,
                             tint: lod_tint(block),
-                            top_y: (si * EDGE + y).min(i16::MAX as usize) as i16,
+                            top_y,
                             light: view.sample_local(x, y, z).light.0,
                             reserved: [0; 5],
                         };
-                        break;
+                        *word |= 1u64 << bit;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break 'sections;
+                        }
                     }
-                }
-                tops[col] = cell;
-                // Only a found top marks the column done; empty columns keep
-                // scanning deeper sections.
-                if !cell.is_empty() {
-                    found[col / 64] |= 1 << (col % 64);
                 }
             }
         }
+    }
+    if edge == LOD_FINE {
+        out[..FACE_CELLS].copy_from_slice(&tops);
+        return;
     }
     let foot = EDGE / edge;
     for cz in 0..edge {

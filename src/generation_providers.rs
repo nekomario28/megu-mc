@@ -1064,8 +1064,24 @@ pub(crate) fn is_dirtish(reg: &BReg, st: u32) -> bool {
     ) || reg.in_tag(st, "minecraft:dirt")
 }
 pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z: i32) -> bool {
+    match name {
+        "minecraft:hanging_roots" | "minecraft:cave_vines" | "minecraft:cave_vines_plant" => {
+            let above = ctx.get(x, y + 1, z);
+            return reg.side_solid(above, 0)
+                || matches!(
+                    reg.name_of(above),
+                    "minecraft:cave_vines"
+                        | "minecraft:cave_vines_plant"
+                        | "minecraft:hanging_roots"
+                        | "minecraft:azalea_leaves"
+                );
+        }
+        "minecraft:spore_blossom" => {
+            return reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, ctx.get(x, y, z));
+        }
+        _ => {}
+    }
     let below = ctx.get(x, y - 1, z);
-    let at = ctx.get(x, y, z);
     match name {
         // `RootsBlock` (`dmk`) and `NetherSproutsBlock` (`dld`) override the same
         // `mayPlaceOn`: `state.is(BLOCK_TAGS.NYLIUM) || state.is(SOUL_SOIL) ||
@@ -1187,20 +1203,20 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
                     ))
         }
         "minecraft:seagrass" | "minecraft:tall_seagrass" => {
-            is_water_st(reg, at)
+            is_water_st(reg, ctx.get(x, y, z))
                 && (reg.side_solid(below, 1) || reg.name_of(below) == "minecraft:magma_block")
         }
         // WaterlilyBlock.mayPlaceOn checks the source-water fluid type or an
         // IceBlock instance. Frosted ice extends IceBlock. Packed and blue ice do not.
         "minecraft:lily_pad" => {
-            !has_fluid_state(reg, at)
+            !has_fluid_state(reg, ctx.get(x, y, z))
                 && (reg.fluid_name(below) == "minecraft:water"
                     || matches!(
                         reg.name_of(below),
                         "minecraft:ice" | "minecraft:frosted_ice"
                     ))
         }
-        "minecraft:sea_pickle" => is_water_st(reg, at) && reg.is_solid(below),
+        "minecraft:sea_pickle" => is_water_st(reg, ctx.get(x, y, z)) && reg.is_solid(below),
         // `SmallDripleafBlock.canSurvive` (`dne.a(dtc,dcz,jd)`), measured against the pinned
         // jar by running the native `BlockState.canSurvive` itself: the support is either a
         // `#minecraft:small_dripleaf_placeable` block (clay, moss_block) under *any* cell, or
@@ -1210,9 +1226,9 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
         // not. Measured cells: (69,-7,-493)+(69,-6,-493) were the missing pair.
         "minecraft:small_dripleaf" => {
             reg.in_tag(below, "minecraft:small_dripleaf_placeable")
-                || (is_water_st(reg, at)
-                    && (reg.in_tag(below, "minecraft:dirt")
-                        || reg.name_of(below) == "minecraft:farmland"))
+                || ((reg.in_tag(below, "minecraft:dirt")
+                    || reg.name_of(below) == "minecraft:farmland")
+                    && is_water_st(reg, ctx.get(x, y, z)))
         }
         // `BigDripleafBlock.canSurvive` (`dfv.a` @16-52): `below.is(this) ||
         // below.is(Blocks.BIG_DRIPLEAF_STEM) || below.is(BlockTags.BIG_DRIPLEAF_PLACEABLE)`,
@@ -1229,17 +1245,6 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
             bn == "minecraft:big_dripleaf"
                 || bn == "minecraft:big_dripleaf_stem"
                 || reg.in_tag(below, "minecraft:big_dripleaf_placeable")
-        }
-        "minecraft:hanging_roots" | "minecraft:cave_vines" | "minecraft:cave_vines_plant" => {
-            let above = ctx.get(x, y + 1, z);
-            reg.side_solid(above, 0)
-                || matches!(
-                    reg.name_of(above),
-                    "minecraft:cave_vines"
-                        | "minecraft:cave_vines_plant"
-                        | "minecraft:hanging_roots"
-                        | "minecraft:azalea_leaves"
-                )
         }
         // `MangrovePropaguleBlock.canSurvive` (`dkt.a` @0-31): when `hanging=false`
         // (the `trees_mangrove` placement filter state), delegates to
@@ -1281,14 +1286,6 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
         // (soul sand, soul soil). `patch_soul_fire`'s own predicate already requires
         // soul soil, so this is the second half of the same rule.
         "minecraft:soul_fire" => reg.in_tag(below, "minecraft:soul_fire_base_blocks"),
-        // `SporeBlossomBlock.canSurvive` (`dnp.a(dtc,dcz,jd)`): `Block.canSupportCenter(
-        // level, pos.above(), DOWN) && !level.isWaterAt(pos)` - it hangs from a ceiling, so the
-        // support is the block *above* and its DOWN face. Without an arm the family default
-        // asked for dirt *below*, which air never satisfies: native had 7 spore blossoms in the
-        // taiga 3x3 and the port had none.
-        "minecraft:spore_blossom" => {
-            reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, at)
-        }
         // `DeadBushBlock.mayPlaceOn` (`dhx.b(dtc,dcc,jd)` @0-7) is one tag test and no
         // family super: `state.is(BlockTags.DEAD_BUSH_MAY_PLACE_ON)`, which the pinned
         // `tags/block/dead_bush_may_place_on.json` expands to `#minecraft:sand` +

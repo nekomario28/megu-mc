@@ -1132,6 +1132,9 @@ impl SectionView<'_> {
     }
 
     pub fn sample(&self, p: [i32; 3]) -> Sample {
+        if ((p[0] | p[1] | p[2]) as u32) < EDGE as u32 {
+            return self.sample_local(p[0] as usize, p[1] as usize, p[2] as usize);
+        }
         let mut outside = None;
         let mut local = [0; 3];
         for (axis, coordinate) in p.into_iter().enumerate() {

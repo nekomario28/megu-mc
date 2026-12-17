@@ -1563,6 +1563,22 @@ impl ScheduledTicks {
         true
     }
 
+    /// O(1) idle-tick check: `true` iff at least one chunk has a scheduled tick
+    /// whose deadline is `<= now`. Lets `scheduled_block_tick_prelude` avoid
+    /// cloning the entire queue when nothing is due.
+    pub(crate) fn has_any_due(&self, now: i64) -> bool {
+        if self.next.len == 0 {
+            return false;
+        }
+        if self.next.zero.is_some_and(|due| due <= now) {
+            return true;
+        }
+        self.next
+            .slots
+            .iter()
+            .any(|slot| slot.is_some_and(|(_, due)| due <= now))
+    }
+
     /// Collects before running callbacks; newly scheduled ticks cannot join the
     /// current collection. Ineligible chunks keep their original deadlines.
     pub(crate) fn collect(

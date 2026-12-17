@@ -972,6 +972,9 @@ pub fn dispatch_entity_inside_block(
     let Some(st) = block_at_loaded_dim(dim, bx, by, bz) else {
         return false;
     };
+    if reg.is_air(st) {
+        return false;
+    }
     let name = reg.name_of(st);
     if name == "minecraft:lily_pad" && waterlily_breaks_on_entity(entity_id) {
         let air = reg.state_of("minecraft:air", None);
@@ -981,15 +984,16 @@ pub fn dispatch_entity_inside_block(
         }
         return false;
     }
-    let is_wooden_button = reg.in_tag(st, "minecraft:wooden_buttons");
-    let already_powered = reg.get_prop(st, "powered").as_deref() == Some("true");
-    if button_pressed_by_entity(is_wooden_button, entity_id, already_powered) {
-        let next = reg.with_prop(st, "powered", "true");
-        if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
-            note_block_update_dim(dim, bx, by, bz, next);
-            return true;
+    if reg.in_tag(st, "minecraft:wooden_buttons") {
+        let already_powered = reg.get_prop(st, "powered").as_deref() == Some("true");
+        if button_pressed_by_entity(true, entity_id, already_powered) {
+            let next = reg.with_prop(st, "powered", "true");
+            if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
+                note_block_update_dim(dim, bx, by, bz, next);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
     let is_crop = reg.in_tag(st, "minecraft:crops") || name == "minecraft:pitcher_crop";
     let mob_griefing = GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0;

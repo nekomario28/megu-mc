@@ -507,6 +507,7 @@ fn weird_sampler_uses_the_callers_interpolation_context() {
         mats: (0..256).map(|_| None).collect(),
         wtop: [0; 256],
         beard: None,
+        beard_y_bounds: (i32::MAX, i32::MIN),
         carve_sched: None,
     };
     cc.grids[interp] = Some(vec![1.0; 5 * 5 * 2].into_boxed_slice());
