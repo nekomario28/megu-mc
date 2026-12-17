@@ -14949,9 +14949,12 @@ fn mark_above_for_post_processing(ctx: &mut FC<'_>, reg: &BReg, x: i32, y: i32, 
 }
 
 fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
+    let trace_marks = crate::trace_env::env_str!("MARK_TRACE").is_some();
     for (x, y, z) in std::mem::take(&mut ctx.shape_marks) {
-        ctx.g
-            .note_mark_source(x, y, z, crate::worldgen::MarkSrc::Write);
+        if trace_marks {
+            ctx.g
+                .note_mark_source(x, y, z, crate::worldgen::MarkSrc::Write);
+        }
         ctx.g.store_shape_mark(x, y, z);
     }
     ctx.g.pop_active = None;

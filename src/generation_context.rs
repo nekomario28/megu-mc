@@ -764,6 +764,10 @@ pub(crate) struct FC<'a> {
     /// Live `PopReadView` holding `feat_c` during owner-side `commit_populate` so
     /// promotion reads directly from `view` without duplicating every write into `g.feat_c`.
     commit_view: Option<&'a crate::worldgen::PopReadView>,
+    /// Pinned 3x3 chunk bucket locks from `commit_view` anchored on `pref_anchor`,
+    /// avoiding per-cell shard RwLock + outer HashMap + Arc::clone during promotion.
+    commit_feat_locks: [Option<crate::worldgen::PopFeatBucketLock>; 9],
+    commit_feat_locks_valid: bool,
     br: Option<&'static BReg>,
     write_trace_any: bool,
     prof: bool,
@@ -780,6 +784,14 @@ pub(crate) struct FC<'a> {
 }
 impl<'a> FC<'a> {
     pub(crate) fn new(g: &'a mut Gen) -> Self {
+        let mut ctx = Self::new_with_wr(g, FlatChunkWriteMap::new());
+        if let Some((ax, az)) = ctx.pref_anchor {
+            ctx.wr.anchor_window(ax, az);
+        }
+        ctx
+    }
+
+    fn new_with_wr(g: &'a mut Gen, wr: FlatChunkWriteMap) -> Self {
         // The 3x3 window `feature_write_allowed` enforces is centred on the
         // chunk being populated; anchoring the write buffer on it puts every
         // legal write on the flat path. Outside a FEATURES pass (tests, dump
@@ -787,13 +799,13 @@ impl<'a> FC<'a> {
         let anchor = g.pop_active;
         let pref_min_y = g.world_min_y;
         let pref_secs_y = ((g.world_height + 15) / 16).max(1) as usize;
-        let mut ctx = FC {
+        FC {
             g,
             owner: None,
             feat_snap: [None; 9],
             feat_hm_snap: [None; 9],
             worker_order: None,
-            wr: FlatChunkWriteMap::new(),
+            wr,
             shape_marks: Vec::new(),
             rc: CoordMap::default(),
             hmwg: CoordMap::default(),
@@ -806,6 +818,8 @@ impl<'a> FC<'a> {
             pref_secs: Vec::new(),
             promo_light: None,
             commit_view: None,
+            commit_feat_locks: std::array::from_fn(|_| None),
+            commit_feat_locks_valid: false,
             br: breg(),
             write_trace_any: crate::trace_env::env_str!("FEATURE_CELL_TRACE").is_some()
                 || crate::trace_env::env_str!("FEATURE_WRITE_TRACE").is_some(),
@@ -820,11 +834,7 @@ impl<'a> FC<'a> {
             test_block_light: 0,
             #[cfg(test)]
             test_writes: None,
-        };
-        if let Some((ax, az)) = anchor {
-            ctx.wr.anchor_window(ax, az);
         }
-        ctx
     }
 
     /// A wave worker's context: its own scratch generator for writes, the owner's
@@ -855,9 +865,8 @@ impl<'a> FC<'a> {
         shape_marks: Vec<(i32, i32, i32)>,
         payloads: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
     ) -> Self {
-        let mut ctx = FC::new(g);
+        let mut ctx = FC::new_with_wr(g, wr);
         ctx.commit_view = Some(commit_view);
-        ctx.wr = wr;
         ctx.shape_marks = shape_marks;
         ctx.payloads = payloads;
         ctx
@@ -871,6 +880,20 @@ impl<'a> FC<'a> {
             return Some(st);
         }
         if let Some(v) = self.commit_view {
+            if self.commit_feat_locks_valid {
+                if let Some((ax, az)) = self.pref_anchor {
+                    let dx = (x >> 4) - ax + 1;
+                    let dz = (z >> 4) - az + 1;
+                    if (dx as usize) < 3 && (dz as usize) < 3 {
+                        let lock =
+                            self.commit_feat_locks[(dx as usize) * 3 + (dz as usize)].as_ref()?;
+                        let k = ((y - self.g.min_y) as u32) << 8
+                            | (((z & 15) as u32) << 4)
+                            | (x & 15) as u32;
+                        return lock.read().unwrap_or_else(|e| e.into_inner()).get(&k).copied();
+                    }
+                }
+            }
             return v.feature_override(x, y, z);
         }
         let o = self.owner?;
@@ -939,7 +962,9 @@ impl<'a> FC<'a> {
     }
 
     pub(crate) fn set_pref_anchor(&mut self, cx: i32, cz: i32) {
-        if self.pref_anchor == Some((cx, cz)) {
+        if self.pref_anchor == Some((cx, cz))
+            && (self.commit_view.is_none() || self.commit_feat_locks_valid)
+        {
             return;
         }
         self.pref_anchor = Some((cx, cz));
@@ -947,10 +972,25 @@ impl<'a> FC<'a> {
         for s in &mut self.pref_secs {
             *s = None;
         }
+        if let Some(v) = self.commit_view {
+            for dx in 0..3usize {
+                for dz in 0..3usize {
+                    self.commit_feat_locks[dx * 3 + dz] =
+                        v.feat_c_lock(cx + dx as i32 - 1, cz + dz as i32 - 1);
+                }
+            }
+            self.commit_feat_locks_valid = true;
+        } else {
+            self.commit_feat_locks_valid = false;
+        }
     }
 
+    /// Look up `(x, y, z)` in the 3x3-chunk flat `terr_c` cache.
+    /// Returns `Some(Some(st))` on hit, `Some(None)` when the in-window section was
+    /// already confirmed absent in `terr_c`, and `None` when outside the 3x3 window
+    /// (so callers can still probe `prefetched_cell` directly).
     #[inline]
-    fn prefetched_cell_flat(&mut self, x: i32, y: i32, z: i32) -> Option<u32> {
+    fn prefetched_cell_flat(&mut self, x: i32, y: i32, z: i32) -> Option<Option<u32>> {
         let (ax, az) = self.pref_anchor?;
         let dx = (x >> 4) - ax + 1;
         let dz = (z >> 4) - az + 1;
@@ -982,18 +1022,20 @@ impl<'a> FC<'a> {
                 self.pref_state[slot] = 1;
                 let cell = sec[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
                 self.pref_secs[slot] = Some(sec);
-                return Some(cell);
+                return Some(Some(cell));
             } else {
                 self.pref_state[slot] = 2;
-                return None;
+                return Some(None);
             }
         }
         if state == 1 {
             if let Some(sec) = &self.pref_secs[slot] {
-                return Some(sec[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize]);
+                return Some(Some(
+                    sec[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize],
+                ));
             }
         }
-        None
+        Some(None)
     }
 
     /// Columns for a terrain read: the owner's resident columns first (A3-a leaves them
@@ -1129,9 +1171,11 @@ impl<'a> FC<'a> {
             !self.test_no_terrain,
             "unprovided scripted world input at {x},{y},{z}"
         );
-        if let Some(st) = self.prefetched_cell_flat(x, y, z) {
-            return st;
-        }
+        let flat_confirmed_miss = match self.prefetched_cell_flat(x, y, z) {
+            Some(Some(st)) => return st,
+            Some(None) => true,
+            None => false,
+        };
         if let Some(&s) = self.rc.get(&(x, y, z)) {
             // M3 P1a M3: answered from this pass' own terrain read-through cache.
             crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
@@ -1151,7 +1195,7 @@ impl<'a> FC<'a> {
         // misses are attributed to the feature layer's cold reads.
         let st = {
             let _read = crate::worldgen::M3FeatureRead::enter();
-            let fall = if self.pref_anchor.is_none() {
+            let fall = if !flat_confirmed_miss {
                 self.prefetched_cell(x, y, z)
             } else {
                 None
@@ -1335,12 +1379,14 @@ impl<'a> FC<'a> {
         let mut y = from.min(self.g.world_min_y + self.g.world_height - 1);
         while y >= self.g.world_min_y {
             let st = if kind.is_wg() {
-                if let Some(st) = self.prefetched_cell_flat(x, y, z) {
-                    st
-                } else {
-                    terrain
+                match self.prefetched_cell_flat(x, y, z) {
+                    Some(Some(st)) => st,
+                    None => self
+                        .prefetched_cell(x, y, z)
+                        .unwrap_or_else(|| terrain.as_ref().map_or(0, |c| self.g.terrain_cell(c, x, y, z))),
+                    Some(None) => terrain
                         .as_ref()
-                        .map_or(0, |c| self.g.terrain_cell(c, x, y, z))
+                        .map_or(0, |c| self.g.terrain_cell(c, x, y, z)),
                 }
             } else {
                 self.get(x, y, z)
