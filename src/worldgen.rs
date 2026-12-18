@@ -20662,48 +20662,30 @@ impl Gen {
         });
     }
 
-    pub(crate) fn feat_write_flat_map_with_view(
-        &mut self,
-        wr: &crate::generation_context::FlatChunkWriteMap,
-        view: &PopReadView,
-    ) {
-        let min_y = self.world_min_y;
-        let top = min_y + self.world_height;
-        let gen_min_y = self.min_y;
-        let reg = breg();
-        wr.for_each_chunk_packed(min_y, top, gen_min_y, |key, pairs| {
+    /// The owner half of one chunk's write flush: the bookkeeping a flush leaves on the
+    /// owner itself. The cell inserts are the flush job's own work
+    /// ([`PopReadView::feat_write_flat_map`]), so this keeps only the state that needs
+    /// exclusive `&mut Gen`. It runs when the flush reports back, i.e. before the chunk's
+    /// dependents are released — the same point in the commit the in-line flush held.
+    pub(crate) fn apply_pop_flush(&mut self, chunks: &[PopFlushChunk]) {
+        for chunk in chunks {
+            let key = chunk.key;
             if !self.promoted_chunks.contains(&key) {
                 self.sky_light_sources.remove(&key);
             }
-            let (vlock, is_new) = view.feat_c_lock_or_create_marked(key);
-            if is_new {
+            if chunk.is_new {
                 self.feat_ord.push_back(key);
             }
-            let mut vbucket = vlock.write().unwrap_or_else(|e| e.into_inner());
-            vbucket.reserve(pairs.len());
-            let mut chunk_emitters: Vec<u32> = Vec::new();
-            if let Some(r) = reg {
-                for &(k, st) in pairs {
-                    vbucket.insert(k, st);
-                    if st != 0 && r.luminance_of(st) > 0 {
-                        chunk_emitters.push(k);
-                    }
-                }
-            } else {
-                for &(k, st) in pairs {
-                    vbucket.insert(k, st);
+            if chunk.emitters.is_empty() {
+                continue;
+            }
+            let vec = self.feat_emitters.entry(key).or_default();
+            for &k in &chunk.emitters {
+                if !vec.contains(&k) {
+                    vec.push(k);
                 }
             }
-            drop(vbucket);
-            if !chunk_emitters.is_empty() {
-                let vec = self.feat_emitters.entry(key).or_default();
-                for k in chunk_emitters {
-                    if !vec.contains(&k) {
-                        vec.push(k);
-                    }
-                }
-            }
-        });
+        }
     }
     pub(crate) fn stage_payloads(
         &mut self,
@@ -20939,6 +20921,18 @@ fn pop_view_shard(cx: i32, cz: i32) -> usize {
 pub(crate) type PopFeatBucketLock = std::sync::Arc<std::sync::RwLock<CoordMap<u32, u32>>>;
 pub(crate) type PopFeatHmLock = std::sync::Arc<std::sync::RwLock<Box<[i32; 512]>>>;
 
+/// One target chunk a flush job wrote, plus the owner-side bookkeeping only `Gen` can file
+/// (`feat_ord`, `sky_light_sources`, `feat_emitters`). The cells themselves already landed
+/// in the sharded `feat_c` bucket on the worker, which is what keeps the insert cost off
+/// the owner's commit loop.
+pub(crate) struct PopFlushChunk {
+    key: (i32, i32),
+    /// The view had no bucket for this chunk before the flush (`feat_ord` enrolment).
+    is_new: bool,
+    /// Cells whose written state emits light, in write order.
+    emitters: Vec<u32>,
+}
+
 /// Concurrent read-only view of the owner `Gen` during `populate_parallel`.
 /// Immutable caches (`terr_c`, `carve_wg`, `col_c_base`, `biomes_base`, `pop_done_base`)
 /// are read without any locks; per-chunk commit deltas (`feat_c`, `feat_hm`) live in
@@ -21125,6 +21119,52 @@ impl PopReadView {
                 (lock, is_new)
             }
         }
+    }
+
+    /// The worker half of a chunk's write flush: apply `wr`'s cells to the sharded
+    /// `feat_c` buckets and report the owner bookkeeping they imply.
+    ///
+    /// `wr` only holds writes inside its chunk's `POP_WRITE_RADIUS` box, and two live jobs
+    /// — flush or placement — are always at least `pop_wave_spacing()` chunks apart, because
+    /// a chunk's dependents are only released once its own flush has reported back. So no
+    /// two live jobs can reach the same bucket, and no running placement can read one this
+    /// flush writes: the buckets a worker reads are its own 3x3, which the invariant keeps
+    /// clear of every other live job's 3x3.
+    pub(crate) fn feat_write_flat_map(
+        &self,
+        wr: &crate::generation_context::FlatChunkWriteMap,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+    ) -> Vec<PopFlushChunk> {
+        let reg = breg();
+        let mut out: Vec<PopFlushChunk> = Vec::new();
+        wr.for_each_chunk_packed(min_y, top, gen_min_y, |key, pairs| {
+            let (bucket_lock, is_new) = self.feat_c_lock_or_create_marked(key);
+            let mut emitters: Vec<u32> = Vec::new();
+            {
+                let mut bucket = bucket_lock.write().unwrap_or_else(|e| e.into_inner());
+                bucket.reserve(pairs.len());
+                if let Some(r) = reg {
+                    for &(k, st) in pairs {
+                        bucket.insert(k, st);
+                        if st != 0 && r.luminance_of(st) > 0 {
+                            emitters.push(k);
+                        }
+                    }
+                } else {
+                    for &(k, st) in pairs {
+                        bucket.insert(k, st);
+                    }
+                }
+            }
+            out.push(PopFlushChunk {
+                key,
+                is_new,
+                emitters,
+            });
+        });
+        out
     }
 
     pub(crate) fn merge_feat_hm_chunk(&self, ck: (i32, i32), src: Box<[i32; 512]>) {

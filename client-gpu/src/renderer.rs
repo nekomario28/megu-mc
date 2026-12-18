@@ -115,6 +115,7 @@ use crate::subworld_render::{
     DEBUG_LINE_VERTEX_LAYOUT, DEBUG_LINE_WGSL, DRAW_UNIFORM_STRIDE, LIT_VERTEX_LAYOUT,
     PARTICLE_BILLBOARD_CORNERS, PARTICLE_BILLBOARD_INDICES, PARTICLE_INSTANCE_LAYOUT,
     PARTICLE_QUAD_LAYOUT, PART_INSTANCE_LAYOUT, PORTAL_CLIP_DISABLED,
+    SHAPED_CUTOUT_MIPPED_BIT, SHAPED_SPRITE_INDEX_MASK,
 };
 use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::vanilla_world_assets::{
@@ -3165,6 +3166,7 @@ fn append_baked_face(
     sprites: &mut SpriteLookup<'_>,
     uv_shrink: f32,
     constant_ambient_light: bool,
+    cutout_mipped: &[bool],
 ) {
     let translucent = face.layer == Layer::Translucent;
     let normal = face.quad.normal;
@@ -3181,6 +3183,16 @@ fn append_baked_face(
     let sprite = sprites
         .resolve(face.quad.texture_id, &face.quad.texture)
         .unwrap_or(u32::MAX);
+    // Vanilla `ItemBlockRenderTypes` decides the alpha test from the block
+    // state, never from the sprite, so the bit travels with this vertex's
+    // atlas index into the shaped fragment's threshold select.
+    let sprite = shaped_atlas_index(
+        sprite,
+        cutout_mipped
+            .get(face.state_id as usize)
+            .copied()
+            .unwrap_or(false),
+    );
     let base = (if translucent {
         geometry.translucent_vertices.len()
     } else {
@@ -3242,8 +3254,30 @@ const CUTOUT_MIPPED_FACE: u32 = 1 << 30;
 const SPRITE_INDEX_MASK: u32 = CUTOUT_MIPPED_FACE - 1;
 const NO_FACE_SPRITE: u32 = SPRITE_INDEX_MASK;
 
+/// Compose one shaped-terrain vertex's `atlas_index`: the atlas sprite index
+/// plus vanilla `ItemBlockRenderTypes`' `RenderType.cutoutMipped()` answer for
+/// the block state.
+///
+/// The vertex's flags byte is spent on the raw `(block, sky)` light nibbles in
+/// this lane, so the render type rides above the sprite index
+/// ([`SHAPED_CUTOUT_MIPPED_BIT`]) and the shaped fragment selects the `0.5`
+/// cutoff from it. Both shaped sources — baked-model faces and the packed face
+/// word's leftover quads — compose the index here, so the two can never
+/// disagree. The untextured sentinel is `u32::MAX`, whose shaped sample is
+/// opaque white, so the cutoff cannot discard it: the shared bit is inert
+/// there.
+fn shaped_atlas_index(sprite: u32, cutout_mipped: bool) -> u32 {
+    if cutout_mipped {
+        sprite | SHAPED_CUTOUT_MIPPED_BIT
+    } else {
+        sprite & SHAPED_SPRITE_INDEX_MASK
+    }
+}
+
 /// Upload one baked face through a sprite table holding a single
 /// `texture -> index` entry: the shaped-terrain path without a GPU atlas.
+/// `cutout_mipped` is the renderer's per-state vanilla
+/// `ItemBlockRenderTypes` table (empty = every state `cutout`).
 #[cfg(test)]
 fn append_face_with_sprite(
     geometry: &mut ShapedTerrainGeometry,
@@ -3251,6 +3285,7 @@ fn append_face_with_sprite(
     index: u32,
     uv_shrink: f32,
     constant_ambient_light: bool,
+    cutout_mipped: &[bool],
 ) {
     let mut indices = HashMap::new();
     indices.insert(face.quad.texture.to_string(), index);
@@ -3265,6 +3300,7 @@ fn append_face_with_sprite(
         &mut sprites,
         uv_shrink,
         constant_ambient_light,
+        cutout_mipped,
     );
 }
 
@@ -3373,7 +3409,7 @@ mod baked_face_sprite_tests {
         (Arc::<str>::from("block/dirt"), 4, 9),
     ] {
         let face = sprite_test_face(texture, texture_id);
-        append_baked_face(&mut geometry, &face, &mut sprites, 0.0, false);
+        append_baked_face(&mut geometry, &face, &mut sprites, 0.0, false, &[]);
         assert_eq!(
             geometry.opaque_vertices.last().map(|v| v.atlas_index),
             Some(expected),
@@ -3417,7 +3453,7 @@ mod baked_face_sprite_tests {
     };
     let uvs_for = |uv_shrink: f32| {
         let mut geometry = ShapedTerrainGeometry::default();
-        append_face_with_sprite(&mut geometry, &face, 0, uv_shrink, false);
+        append_face_with_sprite(&mut geometry, &face, 0, uv_shrink, false, &[]);
         geometry
             .opaque_vertices
             .iter()
@@ -3484,7 +3520,7 @@ mod baked_face_sprite_tests {
         ambient_occlusion: true,
     };
     let mut geometry = ShapedTerrainGeometry::default();
-    append_face_with_sprite(&mut geometry, &face, 3, 0.0, false);
+    append_face_with_sprite(&mut geometry, &face, 3, 0.0, false, &[]);
     let vertices = &geometry.opaque_vertices;
     assert_eq!(vertices.len(), 4);
     assert_eq!(
@@ -3504,6 +3540,121 @@ mod baked_face_sprite_tests {
         vertices.iter().map(|v| v.packed_albedo).collect();
     assert_eq!(packed.len(), 4);
 }
+}
+
+/// Vanilla `ItemBlockRenderTypes.getChunkRenderType`'s two cutout alpha
+/// tests, carried per baked face into the shaped vertex's atlas index —
+/// `rendertype_cutout` (`0.1`) for a plant/model block and
+/// `rendertype_cutout_mipped` (`0.5`) for a block the render-type facts
+/// resolve to `ChunkRenderLayer::CutoutMipped`. The flags byte of
+/// `TerrainVertex` is fully spent on the raw `(block, sky)` light nibbles in
+/// this lane, so the decision rides above the sprite index instead of being
+/// collapsed into one hardcoded threshold.
+#[cfg(test)]
+mod shaped_face_cutout_mipped_tests {
+    use super::*;
+
+    /// One up-facing full-block face owned by `state_id`.
+    fn baked_face(state_id: u32) -> BakedTerrainFace {
+        BakedTerrainFace {
+            quad: megu_client_mesh::BakedModelQuad {
+                positions: [
+                    [0.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                normal: [0.0, 1.0, 0.0],
+                texture: Arc::from("minecraft:block/oak_leaves"),
+                texture_id: 0,
+                uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
+                cullface: Some(Direction::Up),
+                tintindex: -1,
+                shade: true,
+            },
+            state_id,
+            layer: Layer::Opaque,
+            light: [megu_client_mesh::Light::new(15, 15); 4],
+            ao: [megu_client_mesh::AO_LEVEL_OPEN; 4],
+            biome_tint: None,
+            ambient_occlusion: true,
+        }
+    }
+
+    fn atlas_indices(face: &BakedTerrainFace, cutout_mipped: &[bool]) -> Vec<u32> {
+        let mut geometry = ShapedTerrainGeometry::default();
+        append_face_with_sprite(&mut geometry, face, 9, 0.0, false, cutout_mipped);
+        geometry
+            .opaque_vertices
+            .iter()
+            .map(|vertex| vertex.atlas_index)
+            .collect()
+    }
+
+    #[test]
+    fn shaped_faces_carry_the_states_cutout_mipped_veto_into_the_vertex() {
+        // State 1 is a `LeavesBlock`: `visual_facts` reports
+        // `CutoutMipped`, `live_session` sets `FACE_CUTOUT_MIPPED`, and this
+        // table is the shaped path's copy of that answer.
+        let leaves = baked_face(1);
+        let mipped = atlas_indices(&leaves, &[false, true]);
+        assert!(
+            mipped.iter().all(|index| index & SHAPED_CUTOUT_MIPPED_BIT != 0),
+            "a cutoutMipped baked face must ask the fragment for the 0.5 test: {mipped:?}"
+        );
+        assert!(
+            mipped
+                .iter()
+                .all(|index| index & SHAPED_SPRITE_INDEX_MASK == 9),
+            "the sprite index itself must survive under the flag: {mipped:?}"
+        );
+
+        // A `cutout` block keeps vanilla's 0.1 test, and so does a state the
+        // table does not know (`&[]` — the renderer before any atlas/state
+        // table install), which is the same answer `HandleMissing` gives.
+        let plant = baked_face(0);
+        for cutout_mipped in [&[false, false][..], &[][..]] {
+            let plain = atlas_indices(&plant, cutout_mipped);
+            assert!(
+                plain.iter().all(|index| index & SHAPED_CUTOUT_MIPPED_BIT == 0),
+                "a cutout baked face must keep the 0.1 test: {plain:?}"
+            );
+            assert!(plain.iter().all(|index| index & SHAPED_SPRITE_INDEX_MASK == 9));
+        }
+    }
+
+    /// The packed face table already answers the same question for the quads
+    /// the greedy stream cannot carry, so both shaped sources agree: bit 30 of
+    /// the material word is the shaped vertex's
+    /// [`SHAPED_CUTOUT_MIPPED_BIT`], and the sprite index survives under it.
+    #[test]
+    fn unpacked_quads_carry_the_same_render_type_bit() {
+        for (material, cutout_mipped) in [
+            (5u32, false),
+            (CUTOUT_MIPPED_FACE | 5, true),
+            (UNTINTED_FACE | 7, false),
+        ] {
+            let index = shaped_atlas_index(
+                material & SPRITE_INDEX_MASK,
+                material & CUTOUT_MIPPED_FACE != 0,
+            );
+            assert_eq!(
+                index & SHAPED_CUTOUT_MIPPED_BIT != 0,
+                cutout_mipped,
+                "material word {material:#x}"
+            );
+            assert_eq!(index & SHAPED_SPRITE_INDEX_MASK, material & SPRITE_INDEX_MASK);
+        }
+        // The untextured sentinel keeps every sprite bit set, so it stays past
+        // the shaped sampler's table whichever way the flag lands and the
+        // threshold can never discard its opaque white answer.
+        for cutout_mipped in [false, true] {
+            assert_eq!(
+                shaped_atlas_index(u32::MAX, cutout_mipped) & SHAPED_SPRITE_INDEX_MASK,
+                SHAPED_SPRITE_INDEX_MASK
+            );
+        }
+    }
 }
 
 /// Vanilla tints only the `UP` face of a grass block; the sides and bottom
@@ -3553,12 +3704,16 @@ fn append_unpacked_quad(
     } else {
         [1.0, 1.0, 1.0]
     };
+    // The face table already answered vanilla `ItemBlockRenderTypes` for
+    // this state (bit 30 of the material word), so the shaped fragment's
+    // alpha-test select reads the same decision the packed path uses.
     let sprite = material & SPRITE_INDEX_MASK;
     let sprite = if sprite == NO_FACE_SPRITE {
         u32::MAX
     } else {
         sprite
     };
+    let sprite = shaped_atlas_index(sprite, material & CUTOUT_MIPPED_FACE != 0);
     let base = (if translucent {
         geometry.translucent_vertices.len()
     } else {
@@ -3873,6 +4028,97 @@ struct ArenaDrawRecord {
     end: u32,
 }
 
+/// Floor for a [`RegionArena`]'s first vertex-buffer allocation.
+///
+/// The topology budget's `arena_slab_bytes` is the *growth increment* that
+/// keeps a dense region's reallocations amortized; it was never meant to be
+/// the reservation for a region holding one or two sections. Reserving a whole
+/// slab up front cost 32 MiB (discrete) / 8 MiB (UMA) of VRAM per sparse
+/// region, so the first allocation ramps geometrically from here.
+const ARENA_VERTEX_GROWTH_FLOOR_BYTES: usize = 256 * 1024;
+
+/// Next vertex-buffer size for a [`RegionArena`] holding `needed_bytes` of
+/// compact vertices, given the topology's slab increment.
+///
+/// Below one slab the arena doubles from [`ARENA_VERTEX_GROWTH_FLOOR_BYTES`], so
+/// an empty or sparse region reserves KiBs instead of a slab and a dense region
+/// reaches the slab in the same O(log n) reallocations; at and above the slab
+/// it steps in whole slabs, which is exactly what a fully packed region needs
+/// (each step amortizes the preserved-prefix copy). The result is always at
+/// least `needed_bytes`, so no caller can under-allocate.
+fn arena_vertex_capacity_bytes(needed_bytes: usize, slab_bytes: usize) -> usize {
+    let slab = slab_bytes.max(64);
+    if needed_bytes > slab {
+        return needed_bytes.next_multiple_of(slab);
+    }
+    let floor = ARENA_VERTEX_GROWTH_FLOOR_BYTES.min(slab);
+    needed_bytes.max(floor).next_power_of_two().min(slab)
+}
+
+#[cfg(test)]
+mod arena_vertex_growth_tests {
+    use super::{arena_vertex_capacity_bytes, ARENA_VERTEX_GROWTH_FLOOR_BYTES};
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+
+    /// A sparse region must not reserve the topology's slab: the first
+    /// allocations are KiBs, doubling until one slab, then in whole slabs.
+    #[test]
+    fn sparse_regions_ramp_geometrically_and_dense_ones_step_by_slab() {
+        let slab = 32 * MIB;
+        let floor = ARENA_VERTEX_GROWTH_FLOOR_BYTES;
+        assert_eq!(floor, 256 * KIB);
+        // One section's worth of vertices, and the smallest payload, both land
+        // on the floor — 1/128 of a discrete slab, 1/32 of a UMA one.
+        for needed in [0, 12, 48 * KIB] {
+            assert_eq!(arena_vertex_capacity_bytes(needed, slab), floor);
+        }
+        // Doubling below the slab: each step still halves the copy cost.
+        for (needed, want) in [
+            (300 * KIB, 512 * KIB),
+            (512 * KIB + 1, MIB),
+            (3 * MIB, 4 * MIB),
+            (17 * MIB, slab),
+            (slab, slab),
+        ] {
+            assert_eq!(arena_vertex_capacity_bytes(needed, slab), want, "{needed}");
+        }
+        // At and past one slab the increment is the slab itself, so a dense
+        // region reallocates at most once per slab of new geometry.
+        for needed in [slab + 1, 40 * MIB, 63 * MIB] {
+            let cap = arena_vertex_capacity_bytes(needed, slab);
+            assert_eq!(cap % slab, 0, "{needed} -> {cap}");
+            assert_eq!(cap, needed.next_multiple_of(slab));
+        }
+    }
+
+    /// Every topology row keeps its own increment, and no answer is ever below
+    /// the request (an under-sized buffer would truncate a staged write).
+    #[test]
+    fn every_slab_increment_is_respected_and_never_under_allocates() {
+        for (slab, floor) in [
+            (32 * MIB, 256 * KIB),
+            (8 * MIB, 256 * KIB),
+            (4 * MIB, 256 * KIB),
+            // A degraded budget below the floor must clamp, not overflow it.
+            (128 * KIB, 128 * KIB),
+            (64, 64),
+        ] {
+            assert_eq!(
+                arena_vertex_capacity_bytes(0, slab),
+                floor,
+                "slab {slab} must open at its own floor"
+            );
+            for needed in [1, 4096, 200 * KIB, MIB, slab / 2 + 1, slab, slab * 3 + 7] {
+                let cap = arena_vertex_capacity_bytes(needed, slab);
+                assert!(cap >= needed, "slab {slab} needed {needed} got {cap}");
+                assert!(cap.is_multiple_of(4), "slab {slab} needed {needed} got {cap}");
+            }
+        }
+    }
+}
+
 /// Shared vertex arena over one 8x4x8-section region (the
 /// [`RenderRegions`] grid): 12-byte `CompactVoxelVertex` streams upload
 /// into one vertex buffer through the persistent [`UploadStagingRing`] as
@@ -4162,8 +4408,10 @@ impl RegionArena {
     /// (`dma_remaining` is shared across all arenas so the per-frame cap
     /// is global). When the arena outgrows its buffer the committed slab
     /// is preserved by a `copy_buffer_to_buffer` in the caller's encoder —
-    /// the CPU copies are long gone — and the buffer grows in
-    /// `slab_vertex_bytes` granularity so reallocations amortize.
+    /// the CPU copies are long gone — and the buffer grows geometrically up
+    /// to one `slab_vertex_bytes` increment, then in whole slabs
+    /// ([`arena_vertex_capacity_bytes`]), so sparse regions no longer reserve
+    /// a full slab and dense ones still amortize the copy.
     /// Returns `(staged partial writes, buffers replaced)` — a replaced
     /// vertex buffer invalidates recorded `RenderBundle`s referencing it.
     fn flush_gpu(
@@ -4182,10 +4430,8 @@ impl RegionArena {
             let needed = self.vertex_high_water as usize;
             if needed > self.vertex_capacity {
                 let live_bytes = u64::from(self.flushed_vertex_len) * stride;
-                let slab = slab_vertex_bytes.max(64);
-                let cap_bytes = (needed * REGION_VERTEX_BYTES)
-                    .max(slab)
-                    .next_multiple_of(slab);
+                let cap_bytes =
+                    arena_vertex_capacity_bytes(needed * REGION_VERTEX_BYTES, slab_vertex_bytes);
                 self.vertex_capacity = cap_bytes / REGION_VERTEX_BYTES;
                 let new_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("region-arena-vertices"),
@@ -5680,6 +5926,17 @@ pub struct GpuRenderer {
     /// [`Self::upload_lit_terrain`] call (the decoded-vertex stream is for
     /// explicit lit uploads, not the packed section path).
     lit_terrain: Option<LitTerrainGpu>,
+    /// Grow-only staged vertex buffer behind [`Self::lit_terrain`].
+    /// `upload_lit_terrain` runs on every shadow-active frame that has entity
+    /// or BER geometry, so a fresh `create_buffer` per frame would churn two
+    /// VRAM allocations every frame; the payload is overwritten in place with
+    /// `queue.write_buffer` and the buffer is recreated only on geometric
+    /// growth. Capacity is an element count ([`TerrainVertex`] records).
+    lit_terrain_vb: Option<wgpu::Buffer>,
+    lit_terrain_vb_cap: usize,
+    /// Index-buffer twin of [`Self::lit_terrain_vb`] (`u32` element count).
+    lit_terrain_ib: Option<wgpu::Buffer>,
+    lit_terrain_ib_cap: usize,
     /// Vanilla 3-D entity nameplates staged for the frame
     /// (`EntityRenderer.renderNameTag`), already in world-space billboard
     /// triangles by [`nameplate_quads`].
@@ -10520,12 +10777,22 @@ fn particle_instancing_supported(device: &wgpu::Device) -> bool {
 /// terrain's opaque/cutout entry point. The explicit atlas UV path already
 /// reads texel alpha; transparent leaf/plant texels must not rasterize as
 /// black opaque fragments.
+///
+/// The discard threshold is vanilla `ItemBlockRenderTypes`' answer for the
+/// block state, carried in [`SHAPED_CUTOUT_MIPPED_BIT`] of the vertex's
+/// atlas index: `rendertype_cutout` discards `alpha < 0.1` and
+/// `rendertype_cutout_mipped` discards `alpha < 0.5`. Entity/BER geometry and
+/// the translucent BER lane keep their own `0.1` sites in
+/// `COMPOSITE_LIT_WGSL`, so a shaped section's leaves and a shaped section's
+/// plants stop sharing one threshold.
 fn shaped_cutout_lit_wgsl(source: &str) -> String {
     const FRAGMENT_ANCHOR: &str = "@fragment\nfn lit_fs";
     const TEXEL: &str = "var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);";
     const SURFACE: &str = "let surface = in.albedo * texel.rgb;";
     const ALPHA_SAMPLE: &str = r#"
-fn shaped_atlas_sample(sprite_id: u32, uv: vec2<f32>) -> vec4<f32> {
+fn shaped_atlas_sample(sprite: u32, uv: vec2<f32>) -> vec4<f32> {
+    // Bit 31 is the render type, not part of the sprite index.
+    let sprite_id = sprite & 0x7fffffffu;
     if sprite_id >= arrayLength(&atlas_rects.rects) {
         return vec4<f32>(1.0);
     }
@@ -10568,7 +10835,7 @@ fn shaped_atlas_sample(sprite_id: u32, uv: vec2<f32>) -> vec4<f32> {
     );
     shaped.replacen(
         SURFACE,
-        "if texel.a < 0.1 {\n            discard;\n        }\n    let surface = in.albedo * texel.rgb;",
+        "if texel.a < select(0.1, 0.5, (in.atlas_index & 0x80000000u) != 0u) {\n            discard;\n        }\n    let surface = in.albedo * texel.rgb;",
         1,
     )
 }
@@ -10586,6 +10853,10 @@ mod shaped_cutout_wgsl_tests {
                 "alpha-aware sampler missing (f16={shader_f16})"
             );
             assert!(
+                shaped.contains("let sprite_id = sprite & 0x7fffffffu;"),
+                "the sampler must mask the render-type bit off the sprite index (f16={shader_f16})"
+            );
+            assert!(
                 shaped.contains("var texel = shaped_atlas_sample(in.atlas_index, in.uv);"),
                 "fragment does not use alpha-aware sampler (f16={shader_f16})"
             );
@@ -10594,13 +10865,20 @@ mod shaped_cutout_wgsl_tests {
                     .contains("var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);"),
                 "alpha-dropping texel assignment survived (f16={shader_f16})"
             );
+            // Vanilla has two cutout thresholds and
+            // `ItemBlockRenderTypes.getChunkRenderType` picks between them
+            // per block state; the splice reads that bit instead of
+            // collapsing every shaped face onto `rendertype_cutout`.
             assert!(
-                shaped.contains("if texel.a < 0.1"),
-                "cutout discard missing (f16={shader_f16})"
+                shaped.contains(
+                    "if texel.a < select(0.1, 0.5, (in.atlas_index & 0x80000000u) != 0u) {"
+                ),
+                "the shaped discard must select the vanilla cutout threshold from \
+                 the render-type bit (f16={shader_f16})"
             );
             assert!(
-                !shaped.contains("if texel.a < 0.5"),
-                "cutout threshold drifted from vanilla rendertype_cutout (f16={shader_f16})"
+                shaped.contains("if texel.a < 0.1 {"),
+                "the BER/entity lanes keep vanilla rendertype_cutout's 0.1 (f16={shader_f16})"
             );
         }
     }
@@ -10860,6 +11138,12 @@ struct AtlasGpu {
     /// CPU copy of the state→sprite table for explicit shaped-terrain
     /// fallback quads (the GPU storage buffer remains the packed path's copy).
     state_sprite_indices: Vec<u32>,
+    /// Per-state vanilla `ItemBlockRenderTypes` answer `RenderType.cutoutMipped()`
+    /// — one entry per state id, filled from the same flags word that sets
+    /// [`FACE_CUTOUT_MIPPED`] on the packed face table. Shaped terrain reads it
+    /// for the baked-model faces the greedy stream does not carry, so leaves
+    /// alpha-test at vanilla's `0.5` on every terrain path.
+    state_cutout_mipped: Vec<bool>,
     sprite_indices: HashMap<String, u32>,
     /// Whole-strip tile rect per sprite index — the base each animated
     /// frame window is cut from.
@@ -11479,8 +11763,10 @@ struct WaterGpu {
 struct LitTerrainGpu {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    /// Index count of the frame's staged payload (`0` = nothing drawn). The
+    /// vertices/indices themselves live in the renderer's grow-only
+    /// `lit_terrain_vb`/`lit_terrain_ib`, so dropping this entry keeps their
+    /// capacity for the next frame.
     index_count: u32,
     /// `GpuRenderer::shadow_gpu_epoch` the group-0 bind group was built
     /// against — rebuilt when the shadow depth texture is recreated.
@@ -14461,6 +14747,7 @@ impl GpuRenderer {
             rects: rects_buffer,
             state_sprites,
             state_sprite_indices: Vec::new(),
+            state_cutout_mipped: Vec::new(),
             sprite_indices,
             tiles,
             animated: Vec::new(),
@@ -14507,7 +14794,9 @@ impl GpuRenderer {
             return Err("block state texture table exceeds GPU storage buffer limit".into());
         }
         let mut states = vec![NO_FACE_SPRITE; words as usize];
+        let mut cutout_mipped = vec![false; max_id as usize + 1];
         for &(id, sprites, flags) in assignments {
+            cutout_mipped[id as usize] = flags & FACE_CUTOUT_MIPPED != 0;
             for (direction, sprite) in Direction::ALL.into_iter().zip(sprites) {
                 let index = id as usize * Direction::ALL.len() + direction as usize;
                 let sprite = match sprite {
@@ -14529,6 +14818,7 @@ impl GpuRenderer {
             .queue
             .write_buffer(&state_sprites, 0, bytemuck::cast_slice(&states));
         self.composite.atlas.state_sprite_indices = states;
+        self.composite.atlas.state_cutout_mipped = cutout_mipped;
         self.composite.atlas.state_sprites = state_sprites;
         self.composite.env_bg = self
             .composite
@@ -15606,6 +15896,10 @@ impl GpuRenderer {
             water: None,
             water_depth_tint: [1.0, 1.0, 1.0, 0.0],
             lit_terrain: None,
+            lit_terrain_vb: None,
+            lit_terrain_vb_cap: 0,
+            lit_terrain_ib: None,
+            lit_terrain_ib_cap: 0,
             entity_nameplates: Vec::new(),
             nameplate_gpu: None,
             shadow_gpu_epoch: 0,
@@ -17250,6 +17544,7 @@ impl GpuRenderer {
             rects: atlas_rects,
             state_sprites,
             state_sprite_indices: Vec::new(),
+            state_cutout_mipped: Vec::new(),
             sprite_indices: HashMap::new(),
             tiles: Vec::new(),
             animated: Vec::new(),
@@ -18027,6 +18322,9 @@ impl GpuRenderer {
         let atlas = &mut self.composite.atlas;
         let sprite_indices = &atlas.sprite_indices;
         let state_sprites = &atlas.state_sprite_indices;
+        // `ItemBlockRenderTypes`' per-state cutout-mipped answer, the same
+        // table the packed face word sets `CUTOUT_MIPPED_FACE` from.
+        let state_cutout_mipped = &atlas.state_cutout_mipped;
         let uv_shrink = atlas.uv_shrink;
         let mut sprites = SpriteLookup {
             indices: sprite_indices,
@@ -18041,6 +18339,7 @@ impl GpuRenderer {
                         &mut sprites,
                         uv_shrink,
                         constant_ambient_light,
+                        state_cutout_mipped,
                     );
                 }
             }
@@ -18068,6 +18367,7 @@ impl GpuRenderer {
                         &mut sprites,
                         uv_shrink,
                         constant_ambient_light,
+                        state_cutout_mipped,
                     );
                 }
             }
@@ -23444,20 +23744,12 @@ impl GpuRenderer {
         );
         // Pending uploads may all be admitted by this frame's drain inside
         // `encode_composed_world`, so reserve draw slots for them too.
-        // A bucketed section submits up to `DIRECTION_BUCKETS` opaque
-        // draws on the fallback path (arena records merge into fewer).
         // Portal destination passes re-run this same estimate per gate —
         // `scratch.draws` is cleared and the draw UBO rewritten per
         // composed call, so one frame's worth covers every pass.
-        let draws = (self.live_sections.len() + self.pending_uploads.len())
-            * (DIRECTION_BUCKETS + 1)
-            // scene + translucent + one GPU-indirect arena slot
-            + 3
-            + self.subworld_gpu.entry_count()
-            + self.shaped_terrain_gpu.entry_count()
-            + self.subworld_gpu.batch_count()
-            + usize::from(self.entity_ber.is_some())
-            + self.particle_draw_slots();
+        let draws = self.composited_draw_reservation(
+            self.gpu_indirect_enabled && self.indirect_execution_supported,
+        );
         self.ensure_draw_capacity(draws.max(8));
         // Vanilla clears the world pass with `setupColor`'s fog colour at
         // alpha 0 (`RenderSystem.clear(16640)` runs right after the fog
@@ -24661,6 +24953,56 @@ impl GpuRenderer {
         self.write_lights_ubo_dedup(&packed);
     }
 
+    /// Live sections whose opaque stream is resident in a [`RegionArena`].
+    ///
+    /// O(#regions), not O(#sections): an arena slot is created and retired
+    /// together with its section's residency, so the sum is the resident
+    /// subset of `live_sections` — the quantity both the draw-uniform
+    /// reservation and the fallback-walk skip need every composed pass.
+    fn arena_resident_section_count(&self) -> usize {
+        self.region_arenas
+            .values()
+            .map(|arena| arena.slots.len())
+            .sum()
+    }
+
+    /// Upper bound on one composed pass's dynamic-offset draw records.
+    ///
+    /// On the GPU-indirect path every arena-resident section is drawn from a
+    /// single uniform record (`record_indirect_terrain` binds one record for
+    /// the whole indirect submission and only swaps group 0 per run), so only
+    /// the sections that are *not* arena-resident can pay the per-direction
+    /// bucket draws — reserving `DIRECTION_BUCKETS` records for all of them
+    /// was 8x the uniform VRAM a fully arena-resident world needs. The CPU
+    /// path keeps the full bucket reservation because `encode_opaque_terrain`
+    /// draws arena runs and per-section buckets from the same pool.
+    ///
+    /// `ensure_draw_capacity` adds 50% headroom on top and is re-evaluated
+    /// before every composed pass, so a mid-frame residency change (which
+    /// only ever *adds* fallback sections between two reservations) cannot
+    /// overflow the pool.
+    fn composited_draw_reservation(&self, use_indirect: bool) -> usize {
+        let live = self.live_sections.len();
+        let pending = self.pending_uploads.len();
+        let bucket_sections = if use_indirect {
+            live.saturating_sub(self.arena_resident_section_count()) + pending
+        } else {
+            live + pending
+        };
+        // Scene + the GPU-indirect submission record + one translucent draw
+        // per live/pending section (translucent geometry is always
+        // per-section); the same `3` the previous estimate reserved.
+        bucket_sections * DIRECTION_BUCKETS
+            + live
+            + pending
+            + 3
+            + self.subworld_gpu.entry_count()
+            + self.shaped_terrain_gpu.entry_count()
+            + self.subworld_gpu.batch_count()
+            + usize::from(self.entity_ber.is_some())
+            + self.particle_draw_slots()
+    }
+
     /// Grow the dynamic-offset draw-uniform pool past `needed` records
     /// (rebuilds the buffer + bind group; steady frames never hit this).
     fn ensure_draw_capacity(&mut self, needed: usize) {
@@ -25124,17 +25466,66 @@ impl GpuRenderer {
             self.lit_terrain = Some(LitTerrainGpu {
                 pipeline,
                 bind_group,
-                vertices: self.empty_vertex_buffer.clone(),
-                indices: self.empty_index_buffer.clone(),
                 index_count: 0,
                 shadow_epoch: self.shadow_gpu_epoch,
             });
         }
-        let lit = self.lit_terrain.as_mut().expect("created");
-        lit.vertices = typed_vertex_buffer(device, &self.ctx.queue, "lit-terrain-verts", vertices);
-        lit.indices = index_buffer(device, &self.ctx.queue, "lit-terrain-indices", indices);
-        lit.index_count = indices.len() as u32;
+        let index_count = self.stage_lit_terrain_geometry(vertices, indices);
+        if let Some(lit) = self.lit_terrain.as_mut() {
+            lit.index_count = index_count;
+        }
         Ok(())
+    }
+
+    /// Overwrite the receiver's grow-only vertex/index staging with
+    /// `vertices`/`indices` and return the draw's index count.
+    ///
+    /// Entity and BER geometry is re-staged every shadow-active frame, so the
+    /// payload goes into the retained buffers through `queue.write_buffer` and
+    /// they are recreated only when it outgrows the capacity — a scene that
+    /// keeps its entity budget steady allocates zero buffers per frame. Growth
+    /// doubles from the current capacity (and from one frame's payload on the
+    /// first upload), so a growing scene reallocates O(log n) times.
+    fn stage_lit_terrain_geometry(&mut self, vertices: &[LitTerrainVertex], indices: &[u32]) -> u32 {
+        if self.lit_terrain_vb.is_none() || self.lit_terrain_vb_cap < vertices.len() {
+            let capacity = vertices.len().max(self.lit_terrain_vb_cap * 2).max(64);
+            self.lit_terrain_vb = Some(
+                self.ctx
+                    .device
+                    .create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("lit-terrain-verts"),
+                        size: (capacity * std::mem::size_of::<LitTerrainVertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+            );
+            self.lit_terrain_vb_cap = capacity;
+        }
+        if self.lit_terrain_ib.is_none() || self.lit_terrain_ib_cap < indices.len() {
+            let capacity = indices.len().max(self.lit_terrain_ib_cap * 2).max(96);
+            self.lit_terrain_ib = Some(
+                self.ctx
+                    .device
+                    .create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("lit-terrain-indices"),
+                        size: (capacity * std::mem::size_of::<u32>()) as u64,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+            );
+            self.lit_terrain_ib_cap = capacity;
+        }
+        if let (Some(vertex_buffer), Some(index_buffer)) =
+            (self.lit_terrain_vb.as_ref(), self.lit_terrain_ib.as_ref())
+        {
+            self.ctx
+                .queue
+                .write_buffer(vertex_buffer, 0, bytemuck::cast_slice(vertices));
+            self.ctx
+                .queue
+                .write_buffer(index_buffer, 0, bytemuck::cast_slice(indices));
+        }
+        indices.len() as u32
     }
 
     /// Encode the whole world pass (terrain + sub-worlds + instanced parts)
@@ -25444,6 +25835,11 @@ impl GpuRenderer {
         let scene = self.scene.as_ref();
         let live_sections = &self.live_sections;
         let region_arenas = &self.region_arenas;
+        // O(#regions): the resident subset of `live_sections`, used both to
+        // gate the per-section fallback walk and (indirect) to know how many
+        // sections still need bucket draws.
+        let arena_resident_sections: usize =
+            region_arenas.values().map(|arena| arena.slots.len()).sum();
         let shared_index = &self.shared_quad_index_buffer;
         let culled_sections = &self.cull_result;
         let camera_position = target.camera_position;
@@ -25604,8 +26000,18 @@ impl GpuRenderer {
             // Restore the per-section pipeline for the fallback path.
             pass.set_pipeline(opaque_pipeline);
         }
+        // Steady frame with every live section arena-resident: the walk
+        // below would visit each section only to reject it on `arena`, so the
+        // O(N) scan is skipped outright. The resident count is O(#regions) and
+        // the arena's slots are the resident subset of `live_sections`, so
+        // equality is the exact "all resident" test.
+        let fallback_sections = if arena_resident_sections == live_sections.len() {
+            None
+        } else {
+            Some(live_sections.iter())
+        };
         let mut per_section_index_bound = false;
-        for (coord, section) in live_sections.iter() {
+        for (coord, section) in fallback_sections.into_iter().flatten() {
             if section.arena.is_some()
                 || culled_sections.contains(coord)
                 || section.opaque_index_total == 0
@@ -25775,11 +26181,18 @@ impl GpuRenderer {
         // the attribute word (the packed section path stays on the
         // atlas composite pipelines).
         if let Some(lit) = &self.lit_terrain {
-            if lit.index_count > 0 {
+            // The staging buffers are retained on the renderer, so an entry
+            // with a staged count always has both handles.
+            let staged = self
+                .lit_terrain_vb
+                .as_ref()
+                .zip(self.lit_terrain_ib.as_ref())
+                .filter(|_| lit.index_count > 0);
+            if let Some((vertices, indices)) = staged {
                 pass.set_pipeline(&lit.pipeline);
                 pass.set_bind_group(0, &lit.bind_group, &[]);
-                pass.set_vertex_buffer(0, lit.vertices.slice(..));
-                pass.set_index_buffer(lit.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..lit.index_count, 0, 0..1);
             }
         }
@@ -26674,17 +27087,13 @@ impl GpuRenderer {
             frame.world_time_ticks,
         );
         self.write_env_uniforms(frame);
-        // Worst case: `DIRECTION_BUCKETS` opaque buckets + one translucent
-        // draw per live section + pending uploads admitted by this frame's
-        // drain + scene + subworlds + batches.
-        let draw_count = (self.live_sections.len() + self.pending_uploads.len())
-            * (DIRECTION_BUCKETS + 1)
-            // scene + translucent + one GPU-indirect arena slot
-            + 3
-            + self.subworld_gpu.entry_count()
-            + self.subworld_gpu.batch_count()
-            + usize::from(self.entity_ber.is_some())
-            + self.particle_draw_slots();
+        // Worst case on the path this frame will take: `DIRECTION_BUCKETS`
+        // opaque buckets per non-arena-resident section, one translucent draw
+        // per live section, pending uploads admitted by this frame's drain,
+        // plus the scene/sub-world/batch records.
+        let draw_count = self.composited_draw_reservation(
+            self.gpu_indirect_enabled && self.indirect_execution_supported,
+        );
         self.ensure_draw_capacity(draw_count.max(8));
 
         // The world pass renders into the scaled target (or straight into

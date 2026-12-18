@@ -147,6 +147,23 @@ impl TerrainVertex {
     }
 }
 
+/// Shaped-terrain `atlas_index` flag selecting vanilla
+/// `RenderType.cutoutMipped()`'s `0.5` alpha test instead of
+/// `RenderType.cutout()`'s `0.1`.
+///
+/// The vertex record has no spare flags bit in that lane — the shaped
+/// terrain upload spends `packed_albedo`'s whole flags byte on the raw
+/// `(block, sky)` light nibbles — so the render type rides above the
+/// sprite index, which never reaches this bit (see
+/// [`SHAPED_SPRITE_INDEX_MASK`]). `ItemBlockRenderTypes` resolves the bit
+/// per block state, data-driven, and the shaped fragment selects the
+/// threshold from it exactly like `cutout_mipped.fsh`.
+pub const SHAPED_CUTOUT_MIPPED_BIT: u32 = 1 << 31;
+
+/// Mask separating the shaped-terrain sprite index from
+/// [`SHAPED_CUTOUT_MIPPED_BIT`].
+pub const SHAPED_SPRITE_INDEX_MASK: u32 = SHAPED_CUTOUT_MIPPED_BIT - 1;
+
 /// Vanilla `Direction` face-diffuse table in the atlas face-slot order
 /// (Down, Up, North, South, West, East): `{0.5, 1.0, 0.8, 0.8, 0.6, 0.6}`.
 /// The composed-terrain WGSL mirrors it as `FACE_SHADE` (guarded by

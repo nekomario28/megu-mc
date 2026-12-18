@@ -290,7 +290,7 @@ pub struct IncrementalLighting {
     min_y: i32,
     height: i32,
     has_skylight: bool,
-    chunks: LightingHashMap<Chunk, LightingChunk>,
+    chunks: ChunkSlab,
     // Buffers reused across edits.
     snap: SnapLog,
     scratch: Scratch,
@@ -363,6 +363,131 @@ impl Eq for Stamps {}
 const SECTION_CELLS: usize = 4096;
 /// Nibble-packed bytes in one 16x16x16 chunk section (2 cells per byte).
 const SECTION_NIBBLE_BYTES: usize = SECTION_CELLS / 2;
+
+/// One 16x16x16 section of a chunk's block plane. `Uniform` keeps a flat
+/// section (all air, solid stone, one repeated slab) at 0 heap bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LightSectionPlane {
+    Uniform(LightBlock),
+    Dense(Box<[LightBlock; SECTION_CELLS]>),
+}
+
+/// The caller's direct-build form of one chunk: one [`LightSectionPlane`] per
+/// 16-block section, in `min_y..min_y + height` order, section-local index
+/// `(dy << 8) | (dz << 4) | dx` — the same flat order `LightingChunk` stores.
+///
+/// This replaces the 98,304-cell `Vec<LightBlock>` staging plane the live-light
+/// pass used to build and then classify again: the world layer fills sections
+/// straight from the palette or terrain rows it already holds, and
+/// `LightingChunk::from_planes` classifies each section exactly once. A
+/// `Single` palette section costs one `light_properties` call and no scan at
+/// all; a mixed section is mapped in one pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ChunkLightInput {
+    sections: Vec<LightSectionPlane>,
+}
+
+impl ChunkLightInput {
+    pub fn with_capacity(sections: usize) -> Self {
+        Self {
+            sections: Vec::with_capacity(sections),
+        }
+    }
+
+    /// A section whose 4096 cells all hold `block`.
+    pub fn push_uniform(&mut self, block: LightBlock) {
+        self.sections.push(LightSectionPlane::Uniform(block));
+    }
+
+    /// A section whose cells are already mapped; `from_planes` re-compacts it
+    /// if every cell agrees.
+    pub fn push_dense(&mut self, cells: Box<[LightBlock; SECTION_CELLS]>) {
+        self.sections.push(LightSectionPlane::Dense(cells));
+    }
+
+    /// Map one section's block states through `properties`, resolving each
+    /// distinct state once. A section of one repeated state costs a compare walk
+    /// and a single lookup; the rest are mapped in one pass — cells arrive in
+    /// y/z/x order, so a state is only resolved when its run changes — and
+    /// collapse back to uniform when every cell agrees.
+    pub fn push_states(
+        &mut self,
+        states: &[u32; SECTION_CELLS],
+        mut properties: impl FnMut(u32) -> LightBlock,
+    ) {
+        let first_state = states[0];
+        if states[1..].iter().all(|&state| state == first_state) {
+            self.push_uniform(properties(first_state));
+            return;
+        }
+        let first = properties(first_state);
+        let mut last_state = first_state;
+        let mut last_block = first;
+        let mut uniform = true;
+        let mut cells = Box::new([first; SECTION_CELLS]);
+        for (cell, &state) in cells.iter_mut().zip(states.iter()).skip(1) {
+            if state != last_state {
+                last_state = state;
+                last_block = properties(state);
+            }
+            uniform &= last_block == first;
+            *cell = last_block;
+        }
+        if uniform {
+            self.push_uniform(first);
+        } else {
+            self.push_dense(cells);
+        }
+    }
+
+    /// Overwrite one cell by flat chunk index `(dy << 8) | (dz << 4) | dx`,
+    /// promoting that one section to dense only when the value actually
+    /// differs — the live overlay's sparse edits land here.
+    pub fn set(&mut self, index: usize, block: LightBlock) {
+        let section = index >> 12;
+        let local = index & (SECTION_CELLS - 1);
+        if let Some(cells) = self.dense_section(section) {
+            cells[local] = block;
+            return;
+        }
+        let current = match &self.sections[section] {
+            LightSectionPlane::Uniform(current) => *current,
+            LightSectionPlane::Dense(_) => return,
+        };
+        if current == block {
+            return;
+        }
+        let mut cells = Box::new([current; SECTION_CELLS]);
+        cells[local] = block;
+        self.sections[section] = LightSectionPlane::Dense(cells);
+    }
+
+    fn dense_section(&mut self, section: usize) -> Option<&mut Box<[LightBlock; SECTION_CELLS]>> {
+        match &mut self.sections[section] {
+            LightSectionPlane::Dense(cells) => Some(cells),
+            LightSectionPlane::Uniform(_) => None,
+        }
+    }
+
+    /// Section a flat `Vec<LightBlock>` in the same order. The `Vec<LightBlock>`
+    /// entry points (`from_chunks`, `insert_chunks_incremental`, `add_chunks`)
+    /// and the tests use this; the live path builds planes directly.
+    fn from_flat(height: i32, blocks: Vec<LightBlock>) -> Self {
+        assert_eq!(blocks.len(), height as usize * 256);
+        let mut input = Self::with_capacity((height / 16) as usize);
+        for cells in blocks.chunks_exact(SECTION_CELLS) {
+            let first = cells[0];
+            if cells[1..].iter().all(|&block| block == first) {
+                input.push_uniform(first);
+            } else {
+                let mut dense = Box::new([first; SECTION_CELLS]);
+                dense.as_mut_slice().copy_from_slice(cells);
+                input.push_dense(dense);
+            }
+        }
+        input
+    }
+}
 
 /// One 16x16x16 section of a 1-byte-per-cell plane (`states`, `occlusion_idx`,
 /// or `light_nibbles`). Uniform sections (open sky, solid deep stone, dark
@@ -631,11 +756,26 @@ struct LightingChunk {
 }
 
 impl LightingChunk {
+    /// The `Vec<LightBlock>` entry point: sections a flat plane, then builds the
+    /// stored planes from it. The live path skips the flat plane entirely
+    /// (`from_planes` with the world's own palette/terrain rows).
     fn new(min_y: i32, height: i32, blocks: Vec<LightBlock>) -> Self {
+        Self::from_planes(min_y, height, ChunkLightInput::from_flat(height, blocks))
+    }
+
+    /// Build the stored planes directly from one already-sectioned plane per
+    /// section. A uniform section is O(1) and never touches 4096 cells; a dense
+    /// one is classified in ONE pass here — states and occlusion palette in the
+    /// same walk — and lands back on `Uniform` when it turns out flat.
+    ///
+    /// Byte-identical to the flat staging pass (`new`) over the equivalent
+    /// cells, including the occlusion palette's insertion order, which is what
+    /// keeps `occlusion_idx`/`occlusions` equal cell for cell.
+    fn from_planes(min_y: i32, height: i32, input: ChunkLightInput) -> Self {
         assert!(height > 0 && height % 16 == 0);
-        let len = height as usize * 256;
-        assert_eq!(blocks.len(), len);
         let num_sections = (height / 16) as usize;
+        assert_eq!(input.sections.len(), num_sections);
+        let len = height as usize * 256;
         let mut chunk = Self {
             states: SectionBytePlane::from_sections(Vec::with_capacity(num_sections)),
             occlusion_idx: SectionBytePlane::from_sections(Vec::with_capacity(num_sections)),
@@ -649,52 +789,25 @@ impl LightingChunk {
         };
         let mut states_sections = Vec::with_capacity(num_sections);
         let mut occ_sections = Vec::with_capacity(num_sections);
-        for sec in 0..num_sections {
+        for (sec, plane) in input.sections.into_iter().enumerate() {
             let base = sec << 12;
-            let slice = &blocks[base..base + SECTION_CELLS];
-            let first = slice[0];
-            let first_pe = first.opacity | (first.emission << 4);
-            if slice[1..].iter().all(|&b| b == first) {
-                states_sections.push(ByteSection::Uniform(first_pe));
-                let slot = chunk.occlusion_slot(base, first.occlusion);
-                if slot == u8::MAX {
-                    for local in 1..SECTION_CELLS {
-                        chunk
-                            .occlusions_wide
-                            .insert((base + local) as u32, first.occlusion);
-                    }
+            match plane {
+                LightSectionPlane::Uniform(block) => {
+                    chunk.push_uniform_section(
+                        base,
+                        block,
+                        &mut states_sections,
+                        &mut occ_sections,
+                    );
                 }
-                occ_sections.push(ByteSection::Uniform(slot));
-                continue;
-            }
-            if slice[1..]
-                .iter()
-                .all(|b| (b.opacity | (b.emission << 4)) == first_pe)
-            {
-                states_sections.push(ByteSection::Uniform(first_pe));
-            } else {
-                let mut arr = Box::new([0u8; SECTION_CELLS]);
-                for (dst, block) in arr.iter_mut().zip(slice) {
-                    *dst = block.opacity | (block.emission << 4);
+                LightSectionPlane::Dense(cells) => {
+                    chunk.push_section(
+                        base,
+                        cells.as_slice(),
+                        &mut states_sections,
+                        &mut occ_sections,
+                    );
                 }
-                states_sections.push(ByteSection::Dense(arr));
-            }
-            if slice[1..].iter().all(|b| b.occlusion == first.occlusion) {
-                let slot = chunk.occlusion_slot(base, first.occlusion);
-                if slot == u8::MAX {
-                    for local in 1..SECTION_CELLS {
-                        chunk
-                            .occlusions_wide
-                            .insert((base + local) as u32, first.occlusion);
-                    }
-                }
-                occ_sections.push(ByteSection::Uniform(slot));
-            } else {
-                let mut arr = Box::new([0u8; SECTION_CELLS]);
-                for (local, block) in slice.iter().enumerate() {
-                    arr[local] = chunk.occlusion_slot(base + local, block.occlusion);
-                }
-                occ_sections.push(ByteSection::Dense(arr));
             }
         }
         chunk.states = SectionBytePlane::from_sections(states_sections);
@@ -702,6 +815,71 @@ impl LightingChunk {
         debug_assert_eq!(chunk.states.len(), len);
         debug_assert_eq!(chunk.light_nibbles.len(), len);
         chunk
+    }
+
+    /// A section whose 4096 cells all hold `block`: one states byte, one
+    /// occlusion palette slot.
+    fn push_uniform_section(
+        &mut self,
+        base: usize,
+        block: LightBlock,
+        states_sections: &mut Vec<ByteSection>,
+        occ_sections: &mut Vec<ByteSection>,
+    ) {
+        states_sections.push(ByteSection::Uniform(block.opacity | (block.emission << 4)));
+        let slot = self.occlusion_slot(base, block.occlusion);
+        if slot == u8::MAX {
+            for local in 1..SECTION_CELLS {
+                self.occlusions_wide
+                    .insert((base + local) as u32, block.occlusion);
+            }
+        }
+        occ_sections.push(ByteSection::Uniform(slot));
+    }
+
+    /// One section of `SECTION_CELLS` cells: states and occlusion plane,
+    /// each `Uniform` when the section is flat in that dimension.
+    fn push_section(
+        &mut self,
+        base: usize,
+        slice: &[LightBlock],
+        states_sections: &mut Vec<ByteSection>,
+        occ_sections: &mut Vec<ByteSection>,
+    ) {
+        let first = slice[0];
+        if slice[1..].iter().all(|&b| b == first) {
+            self.push_uniform_section(base, first, states_sections, occ_sections);
+            return;
+        }
+        let first_pe = first.opacity | (first.emission << 4);
+        if slice[1..]
+            .iter()
+            .all(|b| (b.opacity | (b.emission << 4)) == first_pe)
+        {
+            states_sections.push(ByteSection::Uniform(first_pe));
+        } else {
+            let mut arr = Box::new([0u8; SECTION_CELLS]);
+            for (dst, block) in arr.iter_mut().zip(slice) {
+                *dst = block.opacity | (block.emission << 4);
+            }
+            states_sections.push(ByteSection::Dense(arr));
+        }
+        if slice[1..].iter().all(|b| b.occlusion == first.occlusion) {
+            let slot = self.occlusion_slot(base, first.occlusion);
+            if slot == u8::MAX {
+                for local in 1..SECTION_CELLS {
+                    self.occlusions_wide
+                        .insert((base + local) as u32, first.occlusion);
+                }
+            }
+            occ_sections.push(ByteSection::Uniform(slot));
+        } else {
+            let mut arr = Box::new([0u8; SECTION_CELLS]);
+            for (local, block) in slice.iter().enumerate() {
+                arr[local] = self.occlusion_slot(base + local, block.occlusion);
+            }
+            occ_sections.push(ByteSection::Dense(arr));
+        }
     }
 
     /// The palette slot for `occlusion`, interning new shapes up to the u8
@@ -943,6 +1121,217 @@ impl LightingChunk {
     }
 }
 
+/// Chunk storage for the window: a dense slot vector plus a key index.
+///
+/// Every popped BFS cell steps through six faces, and hashing the neighbor's
+/// chunk coordinate on each step was the dominant cost of settling a window.
+/// Each slot instead carries a `[u32; 6]` face table in `Face::ALL` order —
+/// the neighbor's slot, `ChunkSlab::NONE` when that face leaves the window —
+/// so a cross-section step is one indexed load. A chunk column owns its whole
+/// vertical extent, so `Down`/`Up` always resolve to the chunk itself.
+///
+/// Links are reciprocal and maintained on insert/remove, which is what lets a
+/// removal unlink its neighbors without probing for their coordinates.
+#[derive(Clone, Debug, Default)]
+struct ChunkSlab {
+    slots: Vec<Option<ChunkSlot>>,
+    index: LightingHashMap<Chunk, u32>,
+    free: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct ChunkSlot {
+    key: Chunk,
+    chunk: LightingChunk,
+    links: [u32; 6],
+}
+
+impl ChunkSlab {
+    /// Face-table sentinel: no chunk beyond this face.
+    const NONE: u32 = u32::MAX;
+
+    fn get(&self, key: &Chunk) -> Option<&LightingChunk> {
+        let slot = *self.index.get(key)?;
+        self.slots.get(slot as usize)?.as_ref().map(|slot| &slot.chunk)
+    }
+
+    fn get_mut(&mut self, key: &Chunk) -> Option<&mut LightingChunk> {
+        let slot = *self.index.get(key)?;
+        self.slots
+            .get_mut(slot as usize)?
+            .as_mut()
+            .map(|slot| &mut slot.chunk)
+    }
+
+    fn contains_key(&self, key: &Chunk) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut LightingChunk> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut())
+            .map(|slot| &mut slot.chunk)
+    }
+
+    fn slot_of(&self, key: Chunk) -> Option<u32> {
+        self.index.get(&key).copied()
+    }
+
+    fn slot_mut(&mut self, slot: u32) -> Option<&mut ChunkSlot> {
+        self.slots.get_mut(slot as usize)?.as_mut()
+    }
+
+    fn chunk(&self, slot: u32) -> Option<&LightingChunk> {
+        self.slots
+            .get(slot as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| &slot.chunk)
+    }
+
+    fn chunk_mut(&mut self, slot: u32) -> Option<&mut LightingChunk> {
+        self.slot_mut(slot).map(|slot| &mut slot.chunk)
+    }
+
+    fn links(&self, slot: u32) -> [u32; 6] {
+        self.slots
+            .get(slot as usize)
+            .and_then(|slot| slot.as_ref())
+            .map_or([Self::NONE; 6], |slot| slot.links)
+    }
+
+    fn insert(&mut self, key: Chunk, chunk: LightingChunk) {
+        if let Some(slot) = self.slot_of(key) {
+            if let Some(existing) = self.slot_mut(slot) {
+                existing.chunk = chunk;
+            }
+            return;
+        }
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.slots[slot as usize] = Some(ChunkSlot {
+                    key,
+                    chunk,
+                    links: [Self::NONE; 6],
+                });
+                slot
+            }
+            None => {
+                self.slots.push(Some(ChunkSlot {
+                    key,
+                    chunk,
+                    links: [Self::NONE; 6],
+                }));
+                (self.slots.len() - 1) as u32
+            }
+        };
+        self.index.insert(key, slot);
+        for face in [Face::West, Face::East, Face::North, Face::South] {
+            let (dx, _, dz) = face.offset();
+            let Some(neighbor) = self.slot_of((key.0 + dx, key.1 + dz)) else {
+                continue;
+            };
+            if let Some(added) = self.slot_mut(slot) {
+                added.links[face as usize] = neighbor;
+            }
+            if let Some(other) = self.slot_mut(neighbor) {
+                other.links[face.opposite() as usize] = slot;
+            }
+        }
+        if let Some(added) = self.slot_mut(slot) {
+            added.links[Face::Down as usize] = slot;
+            added.links[Face::Up as usize] = slot;
+        }
+    }
+
+    fn remove(&mut self, key: &Chunk) -> Option<LightingChunk> {
+        let slot = self.index.remove(key)?;
+        let removed = self.slots.get_mut(slot as usize)?.take()?;
+        for other in removed.links {
+            if other == Self::NONE || other == slot {
+                continue;
+            }
+            if let Some(neighbor) = self.slot_mut(other) {
+                for link in neighbor.links.iter_mut() {
+                    if *link == slot {
+                        *link = Self::NONE;
+                    }
+                }
+            }
+        }
+        self.free.push(slot);
+        Some(removed.chunk)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Chunk, &LightingChunk) -> bool) {
+        let mut unloaded: Vec<Chunk> = Vec::new();
+        for slot in self.slots.iter().flatten() {
+            if !keep(&slot.key, &slot.chunk) {
+                unloaded.push(slot.key);
+            }
+        }
+        for key in unloaded {
+            self.remove(&key);
+        }
+    }
+}
+
+struct ChunkSlabIter<'a> {
+    slots: std::slice::Iter<'a, Option<ChunkSlot>>,
+}
+
+impl<'a> Iterator for ChunkSlabIter<'a> {
+    type Item = (&'a Chunk, &'a LightingChunk);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for slot in self.slots.by_ref() {
+            if let Some(slot) = slot {
+                return Some((&slot.key, &slot.chunk));
+            }
+        }
+        None
+    }
+}
+
+impl<'a> IntoIterator for &'a ChunkSlab {
+    type Item = (&'a Chunk, &'a LightingChunk);
+    type IntoIter = ChunkSlabIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        ChunkSlabIter {
+            slots: self.slots.iter(),
+        }
+    }
+}
+
+struct ChunkSlabIterMut<'a> {
+    slots: std::slice::IterMut<'a, Option<ChunkSlot>>,
+}
+
+impl<'a> Iterator for ChunkSlabIterMut<'a> {
+    type Item = (&'a Chunk, &'a mut LightingChunk);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for slot in self.slots.by_ref() {
+            if let Some(slot) = slot {
+                return Some((&slot.key, &mut slot.chunk));
+            }
+        }
+        None
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ChunkSlab {
+    type Item = (&'a Chunk, &'a mut LightingChunk);
+    type IntoIter = ChunkSlabIterMut<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        ChunkSlabIterMut {
+            slots: self.slots.iter_mut(),
+        }
+    }
+}
+
 impl IncrementalLighting {
     #[cfg(test)]
     pub fn new(min_y: i32, height: i32) -> Self {
@@ -951,22 +1340,45 @@ impl IncrementalLighting {
 
     /// Initialize together so a neighbor can contribute light without a
     /// complete rebuild for every added chunk. Cells are ordered y, z, x.
+    ///
+    /// `chunks` carries one [`ChunkLightInput`] per chunk — the direct
+    /// per-section planes the live path builds from its palette/terrain rows.
+    pub fn from_planes(
+        min_y: i32,
+        height: i32,
+        has_skylight: bool,
+        chunks: impl IntoIterator<Item = (Chunk, ChunkLightInput)>,
+    ) -> Self {
+        let mut slab = ChunkSlab::default();
+        for (key, input) in chunks {
+            slab.insert(key, LightingChunk::from_planes(min_y, height, input));
+        }
+        Self::assemble(min_y, height, has_skylight, slab)
+    }
+
+    /// Flat-plane form of [`Self::from_planes`]: each chunk arrives as a
+    /// `height * 256` `Vec<LightBlock>`.
     pub fn from_chunks(
         min_y: i32,
         height: i32,
         has_skylight: bool,
         chunks: impl IntoIterator<Item = (Chunk, Vec<LightBlock>)>,
     ) -> Self {
+        let mut slab = ChunkSlab::default();
+        for (key, blocks) in chunks {
+            slab.insert(key, LightingChunk::new(min_y, height, blocks));
+        }
+        Self::assemble(min_y, height, has_skylight, slab)
+    }
+
+    fn assemble(min_y: i32, height: i32, has_skylight: bool, chunks: ChunkSlab) -> Self {
         assert!(min_y % 16 == 0 && height > 0 && height % 16 == 0);
         assert!(height / 16 + 2 <= 64, "section masks must fit in u64");
         let mut engine = Self {
             min_y,
             height,
             has_skylight,
-            chunks: chunks
-                .into_iter()
-                .map(|(key, blocks)| (key, LightingChunk::new(min_y, height, blocks)))
-                .collect(),
+            chunks,
             snap: SnapLog::default(),
             scratch: Scratch::default(),
         };
@@ -1031,34 +1443,48 @@ impl IncrementalLighting {
             snap,
             ..
         } = self;
+        let (min_y, height) = (*min_y, *height);
         while let Some((p, level)) = queue.pop_front() {
             if level <= 1 {
                 continue;
             }
-            let Some(index) = Self::flat(*min_y, *height, p) else {
+            let Some(index) = Self::flat(min_y, height, p) else {
                 continue;
             };
-            let Some(chunk) = chunks.get(&p.chunk()) else {
+            let p_chunk = p.chunk();
+            let Some(slot) = chunks.slot_of(p_chunk) else {
                 continue;
             };
-            if chunk.light_at(kind, index) != level {
-                continue;
-            }
-            let from = chunk.light_block(index);
+            // One load per boundary face instead of one hash probe: the face
+            // table was linked when the chunk entered the window, while steps
+            // that stay inside `p_chunk` target `slot` directly.
+            let links = chunks.links(slot);
+            let from = match chunks.chunk(slot) {
+                Some(chunk) if chunk.light_at(kind, index) == level => chunk.light_block(index),
+                _ => continue,
+            };
             for (face, next) in p.adjacent() {
-                let Some(index) = Self::flat(*min_y, *height, next) else {
-                    continue;
-                };
-                let key = next.chunk();
-                let Some(chunk) = chunks.get_mut(&key) else {
+                let Some(index) = Self::flat(min_y, height, next) else {
                     continue;
                 };
                 if patch.is_some_and(|set| !set.contains(&next)) {
                     continue;
                 }
+                let next_chunk = next.chunk();
+                let target = if next_chunk == p_chunk {
+                    slot
+                } else {
+                    links[face as usize]
+                };
+                if target == ChunkSlab::NONE {
+                    continue;
+                }
+                let Some(chunk) = chunks.chunk_mut(target) else {
+                    continue;
+                };
                 let candidate = from.transmitted(face, chunk.light_block(index), level);
                 if candidate > chunk.light_at(kind, index) {
-                    chunk.store(kind, index, candidate, key, snap);
+                    chunk.store(kind, index, candidate, next_chunk, snap);
                     queue.push_back((next, candidate));
                 }
             }
@@ -1136,16 +1562,16 @@ impl IncrementalLighting {
     /// boundary. Propagation is monotone and adding chunks only adds light
     /// paths, so the seed superset converges to the union's fixpoint — pinned
     /// cell-for-cell by `perf_light_incremental_insert_matches_full_from_chunks`.
-    pub fn insert_chunks_incremental(&mut self, new_chunks: Vec<(Chunk, Vec<LightBlock>)>) {
+    pub fn insert_planes_incremental(&mut self, new_chunks: Vec<(Chunk, ChunkLightInput)>) {
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.queue.clear();
         scratch.frontier.clear();
         let mut inserted: Vec<Chunk> = Vec::with_capacity(new_chunks.len());
-        for (key @ (cx, cz), blocks) in new_chunks {
+        for (key @ (cx, cz), input) in new_chunks {
             if self.chunks.contains_key(&key) {
                 continue;
             }
-            let mut chunk = LightingChunk::new(self.min_y, self.height, blocks);
+            let mut chunk = LightingChunk::from_planes(self.min_y, self.height, input);
             if self.has_skylight {
                 for i in 0..256 {
                     Self::refresh_column(self.min_y, self.height, &mut chunk, i, &mut |_| {});
@@ -1236,6 +1662,17 @@ impl IncrementalLighting {
             }
         }
         self.stash_scratch(scratch);
+    }
+
+    /// Flat-plane form of [`Self::insert_planes_incremental`].
+    pub fn insert_chunks_incremental(&mut self, new_chunks: Vec<(Chunk, Vec<LightBlock>)>) {
+        let height = self.height;
+        self.insert_planes_incremental(
+            new_chunks
+                .into_iter()
+                .map(|(key, blocks)| (key, ChunkLightInput::from_flat(height, blocks)))
+                .collect(),
+        );
     }
 
     /// Drop chunks from the window and settle the border ring that lost their
@@ -1354,11 +1791,23 @@ impl IncrementalLighting {
     /// missing chunks' terrain has to be snapshotted. `rebuild` runs over the
     /// union either way — extra chunks only add accurate propagation context.
     pub fn add_chunks(&mut self, chunks: impl IntoIterator<Item = (Chunk, Vec<LightBlock>)>) {
+        let height = self.height;
+        self.add_planes(
+            chunks
+                .into_iter()
+                .map(|(key, blocks)| (key, ChunkLightInput::from_flat(height, blocks))),
+        );
+    }
+
+    /// Plane form of [`Self::add_chunks`].
+    pub fn add_planes(&mut self, chunks: impl IntoIterator<Item = (Chunk, ChunkLightInput)>) {
         let mut added = false;
-        for ((cx, cz), blocks) in chunks {
+        for ((cx, cz), input) in chunks {
             if !self.chunks.contains_key(&(cx, cz)) {
-                self.chunks
-                    .insert((cx, cz), LightingChunk::new(self.min_y, self.height, blocks));
+                self.chunks.insert(
+                    (cx, cz),
+                    LightingChunk::from_planes(self.min_y, self.height, input),
+                );
                 added = true;
             }
         }
@@ -1698,10 +2147,9 @@ mod incremental_lighting_tests {
         pub fn edit(&mut self, p: Position, block: LightBlock) -> Option<LightUpdate> {
             self.cell(p)?;
             let (cx, cz) = p.chunk();
-            let targets: Vec<_> = self
-                .chunks
-                .keys()
-                .copied()
+            let targets: Vec<_> = (&self.chunks)
+                .into_iter()
+                .map(|(key, _)| *key)
                 .filter(|(x, z)| (x - cx).abs() <= 1 && (z - cz).abs() <= 1)
                 .collect();
             Some(self.edit_batch([(p, block)], targets))
@@ -1743,11 +2191,19 @@ mod incremental_lighting_tests {
         assert_eq!(engine.level(kind, at), expected, "light {kind:?} at {at:?}");
     }
 
+    /// The loaded chunk at `key`; panics with the key when the window lost it.
+    fn loaded_chunk(engine: &IncrementalLighting, key: Chunk) -> &LightingChunk {
+        match engine.chunks.get(&key) {
+            Some(chunk) => chunk,
+            None => panic!("chunk {key:?} is not in the light window"),
+        }
+    }
+
     fn assert_matches_full_rebuild(engine: &IncrementalLighting) {
         let mut oracle = engine.clone();
         oracle.rebuild();
         for (key, chunk) in &engine.chunks {
-            let rebuilt = &oracle.chunks[key];
+            let rebuilt = loaded_chunk(&oracle, *key);
             assert!(
                 chunk.light_nibbles == rebuilt.light_nibbles,
                 "incremental light diverged in {key:?}"
@@ -2405,9 +2861,9 @@ mod incremental_lighting_tests {
         }
         let assert_window_matches = |engine: &IncrementalLighting,
                                      oracle: &IncrementalLighting| {
-            assert_eq!(engine.chunks.len(), oracle.chunks.len());
+            assert_eq!((&engine.chunks).into_iter().count(), (&oracle.chunks).into_iter().count());
             for (key, chunk) in &engine.chunks {
-                let rebuilt = &oracle.chunks[key];
+                let rebuilt = loaded_chunk(oracle, *key);
                 assert!(
                     chunk.light_nibbles == rebuilt.light_nibbles,
                     "incremental light diverged in {key:?}"
@@ -2570,7 +3026,7 @@ mod incremental_lighting_tests {
         }
 
         let mut engine = IncrementalLighting::from_chunks(min_y, height, true, [((0, 0), blocks)]);
-        let heap = engine.chunks[&(0, 0)].heap_bytes();
+        let heap = loaded_chunk(&engine, (0, 0)).heap_bytes();
         // Flat layout was ~340 KiB; section-compressed Overworld column with 1
         // surface section + 1 cave section stays well under 32 KiB (~91% less).
         assert!(
@@ -2588,14 +3044,130 @@ mod incremental_lighting_tests {
         // it compacts all planes in that section back to Uniform.
         let sky_pos = p(8, 200, 8);
         engine.edit(sky_pos, TORCH).unwrap();
-        let heap_lit = engine.chunks[&(0, 0)].heap_bytes();
+        let heap_lit = loaded_chunk(&engine, (0, 0)).heap_bytes();
         assert!(heap_lit > heap);
         engine.edit(sky_pos, AIR).unwrap();
-        let heap_after = engine.chunks[&(0, 0)].heap_bytes();
+        let heap_after = loaded_chunk(&engine, (0, 0)).heap_bytes();
         assert_eq!(
             heap_after, heap,
             "section should compact back to Uniform after removing temporary torch"
         );
+        assert_matches_full_rebuild(&engine);
+    }
+
+    /// M51 WAVE1: the direct per-section builder — `ChunkLightInput` filled
+    /// from a palette plus `LightingChunk::from_planes` — must land exactly
+    /// where the removed 98,304-cell `Vec<LightBlock>` staging pass did: the
+    /// same section decomposition and the same settled sky and block light, on
+    /// uniform, paletted and overlay-edited chunks alike.
+    ///
+    /// The palette maps distinct states to distinct `LightBlock`s, which is what
+    /// `light_properties` does for distinct states in the live path; with that
+    /// identity "every palette entry agrees" (the builder's uniform test) and
+    /// "every cell agrees" (the staging pass's) are the same predicate, so the
+    /// planes must agree structurally, not merely produce equal light.
+    #[test]
+    fn direct_section_planes_match_flat_staging_build() {
+        const HEIGHT: i32 = 64;
+        const SECTIONS: usize = HEIGHT as usize / 16;
+        let palette = [
+            AIR,
+            STONE,
+            COVER,
+            TORCH,
+            LANTERN,
+            LightBlock::new(2, 0),
+            slab(Half::Bottom),
+            slab(Half::Top),
+        ];
+        let mut state = 0x51c3_a11du32;
+        let mut rng = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let mut flat_world: Vec<(Chunk, Vec<LightBlock>)> = Vec::new();
+        let mut plane_world: Vec<(Chunk, ChunkLightInput)> = Vec::new();
+        for cx in 0..3 {
+            for cz in 0..3 {
+                let mut cells = vec![AIR; HEIGHT as usize * 256];
+                let mut states = vec![0u32; HEIGHT as usize * 256];
+                for i in 0..256usize {
+                    // A floor of solid or light-blocking cover below a sparse
+                    // roof of emitters and half slabs: both kinds cross the
+                    // chunk and section seams, and every section mixes states.
+                    let floor = 4 + (rng() % 28) as usize;
+                    let ground = 1 + (rng() % 2) as u32;
+                    for y in 0..floor {
+                        states[y * 256 + i] = ground;
+                        cells[y * 256 + i] = palette[ground as usize];
+                    }
+                    let top = match rng() % 6 {
+                        0 => 3,
+                        1 => 4,
+                        2 => 6,
+                        3 => 7,
+                        _ => 0,
+                    };
+                    if top != 0 {
+                        states[floor * 256 + i] = top;
+                        cells[floor * 256 + i] = palette[top as usize];
+                    }
+                }
+                let mut input = ChunkLightInput::with_capacity(SECTIONS);
+                let mut section_states = [0u32; SECTION_CELLS];
+                for sec in 0..SECTIONS {
+                    let base = sec * SECTION_CELLS;
+                    section_states
+                        .copy_from_slice(&states[base..base + SECTION_CELLS]);
+                    input.push_states(&section_states, |state| palette[state as usize]);
+                }
+                // A live overlay edit on half the chunks: it must promote only
+                // the section it lands in, and the staging pass must classify
+                // the same cells into the same plane. The identical second
+                // write must leave the plane exactly as the first one left it.
+                if (cx + cz) % 2 == 0 {
+                    let dy = 8 + (rng() % (HEIGHT as u32 - 8)) as usize;
+                    let column = (rng() % 256) as usize;
+                    let state = 1 + (rng() % 5) as u32;
+                    let index = (dy << 8) | column;
+                    input.set(index, palette[state as usize]);
+                    cells[index] = palette[state as usize];
+                    input.set(index, palette[state as usize]);
+                }
+                assert_eq!(
+                    input,
+                    ChunkLightInput::from_flat(HEIGHT, cells.clone()),
+                    "chunk ({cx}, {cz}) section decomposition diverged from the flat staging pass"
+                );
+                plane_world.push(((cx, cz), input));
+                flat_world.push(((cx, cz), cells));
+            }
+        }
+
+        let oracle = IncrementalLighting::from_chunks(0, HEIGHT, true, flat_world);
+        let engine = IncrementalLighting::from_planes(0, HEIGHT, true, plane_world);
+        assert_eq!(
+            (&engine.chunks).into_iter().count(),
+            (&oracle.chunks).into_iter().count()
+        );
+        for (key, chunk) in &engine.chunks {
+            let staged = loaded_chunk(&oracle, *key);
+            assert!(
+                chunk.states == staged.states,
+                "states plane diverged in {key:?}"
+            );
+            assert!(
+                chunk.occlusion_idx == staged.occlusion_idx,
+                "occlusion plane diverged in {key:?}"
+            );
+            for kind in [LightKind::Sky, LightKind::Block] {
+                assert_eq!(
+                    engine.sections(*key, kind),
+                    oracle.sections(*key, kind),
+                    "{kind:?} sections diverged in {key:?}"
+                );
+            }
+        }
         assert_matches_full_rebuild(&engine);
     }
 }

@@ -783,3 +783,155 @@ fn catalog_bakes_carry_dense_shared_texture_ids() {
         assert!(std::sync::Arc::ptr_eq(&first.texture, &second.texture));
     }
 }
+
+/// Vanilla `assets/minecraft/models/block/cube_column.json` — the shape every
+/// log, pillar, bone block and basalt ships — reproduced verbatim apart from
+/// the concrete textures: one `[0,0,0]..[16,16,16]` element whose `±Y` faces
+/// take `#end` and whose four sides take `#side`, with no `uv` or `rotation`
+/// override, so `FaceBakery` bakes vanilla's `default_uv` orientation.
+fn cube_column_model(end: &str, side: &str) -> String {
+    format!(
+        r##"{{"textures":{{"end":"{end}","side":"{side}"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"down":{{"texture":"#end","cullface":"down"}},"up":{{"texture":"#end","cullface":"up"}},"north":{{"texture":"#side","cullface":"north"}},"east":{{"texture":"#side","cullface":"east"}},"south":{{"texture":"#side","cullface":"south"}},"west":{{"texture":"#side","cullface":"west"}}}}}}]}}"##
+    )
+}
+
+/// Vanilla `assets/minecraft/models/block/cube_bottom_top.json` (furnace,
+/// pumpkin, hay block, ...): `#bottom` on `-Y`, `#top` on `+Y`, `#side`
+/// elsewhere — three distinct sprites on one unit cube.
+fn cube_bottom_top_model(bottom: &str, top: &str, side: &str) -> String {
+    format!(
+        r##"{{"textures":{{"bottom":"{bottom}","top":"{top}","side":"{side}"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"down":{{"texture":"#bottom","cullface":"down"}},"up":{{"texture":"#top","cullface":"up"}},"north":{{"texture":"#side","cullface":"north"}},"east":{{"texture":"#side","cullface":"east"}},"south":{{"texture":"#side","cullface":"south"}},"west":{{"texture":"#side","cullface":"west"}}}}}}]}}"##
+    )
+}
+
+/// A `cube_column` whose north face overrides its UV — the only difference
+/// from [`cube_column_model`] — so the greedy admission must answer purely on
+/// UV orientation.
+fn cube_column_with_north_face(end: &str, side: &str, north_face: &str) -> String {
+    format!(
+        r##"{{"textures":{{"end":"{end}","side":"{side}"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"down":{{"texture":"#end","cullface":"down"}},"up":{{"texture":"#end","cullface":"up"}},"north":{{{north_face}}},"east":{{"texture":"#side","cullface":"east"}},"south":{{"texture":"#side","cullface":"south"}},"west":{{"texture":"#side","cullface":"west"}}}}}}]}}"##
+    )
+}
+
+/// A full cube whose six faces carry six *different* sprites is still the unit
+/// cube in vanilla's canonical UV orientation, so it must merge — the merged
+/// stream resolves one atlas sprite per `(state, Direction)` from the same
+/// model, which is exactly `ItemBlockRenderTypes`' per-face sprite choice.
+/// A face whose UV rectangle is mirrored, rotated or sub-region stays baked:
+/// the binary stream derives its UVs from the vertex position, so admitting it
+/// would rotate or mirror the sprite on screen.
+#[test]
+fn multi_texture_full_cubes_merge_only_with_canonical_uv_orientation() {
+    let layers = vec![vec![
+        entry(
+            "assets/minecraft/blockstates/oak_log.json",
+            r##"{"variants":{"axis=y":{"model":"minecraft:block/oak_log"},"axis=x":{"model":"minecraft:block/oak_log"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/furnace.json",
+            r##"{"variants":{"":{"model":"minecraft:block/furnace"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/log.json",
+            r##"{"variants":{"":{"model":"minecraft:block/log"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/mirrored_log.json",
+            r##"{"variants":{"":{"model":"minecraft:block/mirrored_log"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/rotated_log.json",
+            r##"{"variants":{"":{"model":"minecraft:block/rotated_log"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/oak_log.json",
+            &cube_column_model("minecraft:block/oak_log_top", "minecraft:block/oak_log"),
+        ),
+        entry(
+            "assets/minecraft/models/block/furnace.json",
+            &cube_bottom_top_model(
+                "minecraft:block/furnace_top",
+                "minecraft:block/furnace_top",
+                "minecraft:block/furnace_side",
+            ),
+        ),
+        entry(
+            "assets/minecraft/models/block/log.json",
+            &cube_column_model("minecraft:block/oak_log_top", "minecraft:block/oak_log"),
+        ),
+        // `[16,0,0,16]` is a legal vanilla UV rectangle, but it mirrors the
+        // face: the sprite's U axis runs the other way.
+        entry(
+            "assets/minecraft/models/block/mirrored_log.json",
+            &cube_column_with_north_face(
+                "minecraft:block/oak_log_top",
+                "minecraft:block/oak_log",
+                r##""texture":"#side","cullface":"north","uv":[16,0,0,16]"##,
+            ),
+        ),
+        // A 90° face rotation turns the sprite a quarter turn.
+        entry(
+            "assets/minecraft/models/block/rotated_log.json",
+            &cube_column_with_north_face(
+                "minecraft:block/oak_log_top",
+                "minecraft:block/oak_log",
+                r##""texture":"#side","cullface":"north","rotation":90"##,
+            ),
+        ),
+    ]];
+    let states: Vec<String> = vec![
+        "minecraft:oak_log[axis=y]".into(),
+        "minecraft:furnace".into(),
+        "minecraft:log".into(),
+        "minecraft:mirrored_log".into(),
+        "minecraft:rotated_log".into(),
+    ];
+    // The material check is the sprite/alpha gate; geometry and UV orientation
+    // are the only things this test varies, so it always certifies.
+    let mut cache =
+        BakedBlockStateCache::new_with_greedy_material_check(VanillaBlockModelCatalog::new(layers), states, |_, _| true);
+
+    // `get_or_bake` hands out a borrow, so read each state's answer out
+    // before the next bake.
+    let (merges, textures) = {
+        let log = cache.get_or_bake(0).expect("oak_log bakes");
+        (log.is_full_opaque_cube, log.textures.clone())
+    };
+    assert!(
+        merges,
+        "vanilla cube_column is the unit cube in canonical 0-degree UVs on all six faces"
+    );
+    assert_eq!(
+        textures,
+        vec![
+            "minecraft:block/oak_log".to_owned(),
+            "minecraft:block/oak_log_top".to_owned(),
+        ],
+        "end and side are distinct sprites on one merged cube"
+    );
+
+    assert!(
+        cache.get_or_bake(1).expect("furnace bakes").is_full_opaque_cube,
+        "cube_bottom_top keeps canonical UVs on its three textured face groups"
+    );
+    assert_eq!(cache.get_or_bake(1).expect("furnace bakes").textures.len(), 2);
+    assert!(
+        cache.get_or_bake(2).expect("log bakes").is_full_opaque_cube,
+        "a cube_column without any face override must still merge"
+    );
+    assert!(
+        !cache
+            .get_or_bake(3)
+            .expect("mirrored log bakes")
+            .is_full_opaque_cube,
+        "a mirrored UV rectangle must stay on the baked face path"
+    );
+    assert!(
+        !cache
+            .get_or_bake(4)
+            .expect("rotated log bakes")
+            .is_full_opaque_cube,
+        "a 90-degree face rotation must stay on the baked face path"
+    );
+    assert_eq!(cache.stats().full_cube_fast_paths, 3);
+}

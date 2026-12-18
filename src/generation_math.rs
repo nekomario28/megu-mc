@@ -2016,9 +2016,94 @@ impl BlendedNoise {
         (out, freqs, freq)
     }
 
+    /// Four octaves at once, with no `unsafe`: the same per-lane expression sequence as
+    /// `sample_8_avx512` (no FMA, no reassociation, `A * B` and `A + B` exactly where the
+    /// scalar `smooth`/`lerp3` put them), written over `[f64; 4]` so LLVM vectorises the
+    /// smooth+lerp stage to `__m128d` pairs on SSE2, one `__m256d` on AVX2 and two
+    /// `float64x2_t` on ARM64 NEON. The returned values are bit-identical to the scalar
+    /// `layer.get_smeared(...)` of the same four octaves, so the caller's ascending
+    /// `value += vals[k] / freqs[k]` summation cannot move either.
+    fn sample_4_portable(
+        layers: &[Perlin],
+        x: f64,
+        y: f64,
+        z: f64,
+        smear: f64,
+        mut freq: f64,
+    ) -> ([f64; 4], [f64; 4], f64) {
+        let mut freqs = [0.0f64; 4];
+        // The lerp weights (`smooth(rx)`, `smooth(ory)`, `smooth(rz)`) and the eight corner
+        // gradients, one lane per octave. `ry_s` is the pre-fudge lane: `get_smeared` weights
+        // the y lerp by `ry` while the gradients step from `ry - fudge`.
+        let mut rx_s = [0.0f64; 4];
+        let mut ry_s = [0.0f64; 4];
+        let mut rz_s = [0.0f64; 4];
+        let mut d0 = [0.0f64; 4];
+        let mut d1 = [0.0f64; 4];
+        let mut d2 = [0.0f64; 4];
+        let mut d3 = [0.0f64; 4];
+        let mut d4 = [0.0f64; 4];
+        let mut d5 = [0.0f64; 4];
+        let mut d6 = [0.0f64; 4];
+        let mut d7 = [0.0f64; 4];
+        for k in 0..4usize {
+            let layer = &layers[k];
+            let f = freq;
+            freqs[k] = f;
+            freq /= 2.0;
+            let sx = x * f;
+            let oy = y * f;
+            let sz = z * f;
+            let fudge_y_scale = smear * f;
+            let wx = wrap(sx) + layer.xo;
+            let wy = wrap(oy) + layer.yo;
+            let wz = wrap(sz) + layer.zo;
+            let px = wx.floor() as i32;
+            let py = wy.floor() as i32;
+            let pz = wz.floor() as i32;
+            let rx = wx - px as f64;
+            let ory = wy - py as f64;
+            let rz = wz - pz as f64;
+            rx_s[k] = smooth(rx);
+            ry_s[k] = smooth(ory);
+            rz_s[k] = smooth(rz);
+            let lim = if oy >= 0.0 && oy < ory { oy } else { ory };
+            let fudge = (lim / fudge_y_scale + 1.0e-7).floor() * fudge_y_scale;
+            let dy = ory - fudge;
+            let dx1 = rx - 1.0;
+            let dy1 = dy - 1.0;
+            let dz1 = rz - 1.0;
+            let x0 = layer.perm(px);
+            let x1 = layer.perm(px + 1);
+            let xy00 = layer.perm(x0 + py);
+            let xy01 = layer.perm(x0 + py + 1);
+            let xy10 = layer.perm(x1 + py);
+            let xy11 = layer.perm(x1 + py + 1);
+            d0[k] = Perlin::grad_dot(layer.perm(xy00 + pz), rx, dy, rz);
+            d1[k] = Perlin::grad_dot(layer.perm(xy10 + pz), dx1, dy, rz);
+            d2[k] = Perlin::grad_dot(layer.perm(xy01 + pz), rx, dy1, rz);
+            d3[k] = Perlin::grad_dot(layer.perm(xy11 + pz), dx1, dy1, rz);
+            d4[k] = Perlin::grad_dot(layer.perm(xy00 + pz + 1), rx, dy, dz1);
+            d5[k] = Perlin::grad_dot(layer.perm(xy10 + pz + 1), dx1, dy, dz1);
+            d6[k] = Perlin::grad_dot(layer.perm(xy01 + pz + 1), rx, dy1, dz1);
+            d7[k] = Perlin::grad_dot(layer.perm(xy11 + pz + 1), dx1, dy1, dz1);
+        }
+        // Seven lerp stages per lane, contiguous across `k`: the shape the loop vectoriser
+        // turns into packed doubles. `lerp3` is the scalar helper the whole port is pinned
+        // against, so the lane values stay bit-identical by construction.
+        let mut out = [0.0f64; 4];
+        for k in 0..4usize {
+            out[k] = lerp3(
+                rx_s[k], ry_s[k], rz_s[k], d0[k], d1[k], d2[k], d3[k], d4[k], d5[k], d6[k], d7[k],
+            );
+        }
+        (out, freqs, freq)
+    }
+
     fn sample(layers: &[Perlin], x: f64, y: f64, z: f64, smear: f64) -> f64 {
         let mut value = 0.0;
         let mut frequency = 1.0;
+        let mut i = 0usize;
         #[cfg(target_arch = "x86_64")]
         {
             static AVX512: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2028,7 +2113,6 @@ impl BlendedNoise {
                         && std::arch::is_x86_feature_detected!("avx512dq")
                 })
             {
-                let mut i = 0usize;
                 while i + 8 <= layers.len() {
                     // SAFETY: AVX-512F+DQ detected at runtime above.
                     let (vals, freqs, next_freq) = unsafe {
@@ -2040,19 +2124,20 @@ impl BlendedNoise {
                     frequency = next_freq;
                     i += 8;
                 }
-                for layer in &layers[i..] {
-                    value += layer.get_smeared(
-                        x * frequency,
-                        y * frequency,
-                        z * frequency,
-                        smear * frequency,
-                    ) / frequency;
-                    frequency /= 2.0;
-                }
-                return value;
             }
         }
-        for layer in layers {
+        // The portable fast path: four octaves at a time wherever AVX-512 is absent (or
+        // left a sub-8 remainder). Same lanes, same ascending summation order.
+        while i + 4 <= layers.len() {
+            let (vals, freqs, next_freq) =
+                Self::sample_4_portable(&layers[i..i + 4], x, y, z, smear, frequency);
+            for k in 0..4 {
+                value += vals[k] / freqs[k];
+            }
+            frequency = next_freq;
+            i += 4;
+        }
+        for layer in &layers[i..] {
             value += layer.get_smeared(
                 x * frequency,
                 y * frequency,
@@ -2239,6 +2324,71 @@ mod tests {
         let v = 1.570_796_4_f32; // pi/2 as the carver spells it
         assert_eq!(mth_sin(v), 1.0);
         assert!((mth_cos(v)).abs() < 1e-6);
+    }
+
+    /// `sample_4_portable` is the octave path on every CPU without AVX-512 (SSE2, AVX2,
+    /// ARM64 NEON), so its four lanes have to equal the scalar `get_smeared` of the same
+    /// octaves bit-for-bit, and the packed `value += vals[k] / freqs[k]` summation has to
+    /// equal the scalar loop's. Coordinates cover zero, both signs, fractions, the edge of
+    /// `wrap`'s rounding window, and values far past it.
+    #[test]
+    fn sample_4_portable_matches_the_scalar_octave_loop_bit_for_bit() {
+        let noise = BlendedNoise::legacy(4242, 0.25, 0.25, 80.0, 160.0, 8.0);
+        let smear = noise.ym * noise.smear / noise.yf;
+        let scalar = |layers: &[Perlin], x: f64, y: f64, z: f64| {
+            let mut value = 0.0;
+            let mut frequency = 1.0;
+            for layer in layers {
+                value += layer.get_smeared(
+                    x * frequency,
+                    y * frequency,
+                    z * frequency,
+                    smear * frequency,
+                ) / frequency;
+                frequency /= 2.0;
+            }
+            value
+        };
+        for &(x, y, z) in &[
+            (0.0f64, 0.0f64, 0.0f64),
+            (0.5, -0.25, 123.456),
+            (-987.654, 3.5, -0.0625),
+            (1.0e7, -1.0e7, 33_554_432.5),
+            (3.0e9, -3.0e9, 1.0e-9),
+            (-64.0, 320.0, 1.9e15),
+        ] {
+            let (vals, freqs, next_freq) =
+                BlendedNoise::sample_4_portable(&noise.min, x, y, z, smear, 1.0);
+            for k in 0..4usize {
+                let want = noise.min[k].get_smeared(
+                    x * freqs[k],
+                    y * freqs[k],
+                    z * freqs[k],
+                    smear * freqs[k],
+                );
+                assert_eq!(
+                    vals[k].to_bits(),
+                    want.to_bits(),
+                    "4-wide lane {k} at ({x},{y},{z})"
+                );
+            }
+            // Four halvings of the starting frequency, as the scalar loop would have made.
+            assert_eq!(
+                next_freq.to_bits(),
+                0.0625f64.to_bits(),
+                "octave frequency after one 4-wide batch"
+            );
+            // The whole stack: `sample` takes the AVX-512 arm where the CPU has it and the
+            // 4-wide arm otherwise, and both must land on the scalar summation's bits.
+            for layers in [&noise.main, &noise.min, &noise.max] {
+                assert_eq!(
+                    BlendedNoise::sample(layers, x, y, z, smear).to_bits(),
+                    scalar(layers, x, y, z).to_bits(),
+                    "stack of {} layers at ({x},{y},{z})",
+                    layers.len()
+                );
+            }
+        }
     }
 }
 

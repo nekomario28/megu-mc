@@ -31326,7 +31326,7 @@ fn pre_edit_light_chunk(
     reg: &BReg,
     props: &mut HashMap<u32, LightBlock>,
     previous: &HashMap<Position, LightBlock>,
-) -> Vec<LightBlock> {
+) -> ChunkLightInput {
     let overlay = world()
         .read(&(dim, cx, cz))
         .get(&(dim, cx, cz))
@@ -31334,7 +31334,24 @@ fn pre_edit_light_chunk(
         .unwrap_or_default();
     let min_y = dim.min_y();
     let max_y = min_y + dim.height();
-    let mut blocks = Vec::with_capacity(dim.height() as usize * 256);
+    // Sections land in `min_y..max_y` order, each built as one plane: the
+    // engine's section decomposition (`LightSectionPlane`) is what the light
+    // chunk stores, so the flat `height * 256` staging plane this used to fill
+    // — 98,304 `LightBlock`s, ~768 KiB, every cell mapped through `props` and
+    // then walked a second time by `LightingChunk` — never exists.
+    let mut input = ChunkLightInput::with_capacity((dim.height() / 16) as usize);
+    // `props` caches the state -> `LightBlock` mapping across chunks in one
+    // pass; the palette and terrain arms below resolve each distinct state
+    // through it exactly once per section.
+    fn cached(
+        reg: &BReg,
+        props: &mut HashMap<u32, LightBlock>,
+        state: u32,
+    ) -> LightBlock {
+        *props
+            .entry(state)
+            .or_insert_with(|| light_properties(reg, state))
+    }
     // The fake-terrain shortcut is only for a world with no generator at all;
     // a flat/debug overworld preset answers through `terrain_section_dim` like
     // a custom Flat dimension does.
@@ -31350,77 +31367,70 @@ fn pre_edit_light_chunk(
         if let Some(section) = stored_section(dim, cx, cz, sy) {
             match &section.states {
                 SectionPalette::Single(st) => {
-                    let lb = *props
-                        .entry(*st)
-                        .or_insert_with(|| light_properties(reg, *st));
-                    blocks.resize(blocks.len() + 4096, lb);
+                    // Vanilla-uniform section: one `light_properties` call, no
+                    // 4096-cell scan at all.
+                    input.push_uniform(cached(reg, props, *st));
                 }
                 SectionPalette::Indirect {
                     bits,
                     entries,
                     words,
                 } => {
+                    // Map the palette once. When every entry agrees the section
+                    // is uniform whatever the indices say, so the cells are
+                    // never unpacked; otherwise the indices expand straight into
+                    // a dense plane.
                     let mut pal_lb = [LightBlock::new(0, 0); 256];
                     for (slot, &st) in pal_lb.iter_mut().zip(entries.iter()) {
-                        *slot = *props
-                            .entry(st)
-                            .or_insert_with(|| light_properties(reg, st));
+                        *slot = cached(reg, props, st);
                     }
-                    let mut indices = [0u16; 4096];
-                    megu_core::bits::unpack_to_u16(words, *bits, 4096, &mut indices);
-                    blocks.extend(indices.iter().map(|&idx| pal_lb[idx as usize]));
+                    let first = pal_lb[0];
+                    if pal_lb.iter().take(entries.len()).all(|&lb| lb == first) {
+                        input.push_uniform(first);
+                    } else {
+                        let mut indices = [0u16; SECTION_CELLS];
+                        megu_core::bits::unpack_to_u16(words, *bits, SECTION_CELLS, &mut indices);
+                        let mut cells = Box::new([first; SECTION_CELLS]);
+                        for (cell, &idx) in cells.iter_mut().zip(indices.iter()) {
+                            *cell = pal_lb[idx as usize];
+                        }
+                        input.push_dense(cells);
+                    }
                 }
                 SectionPalette::Direct { .. } => {
-                    let mut rows = [0u32; 4096];
+                    // No local palette: decode the 15-bit cells into the stack
+                    // rows, then let `push_states` resolve each run of equal
+                    // states through the cache.
+                    let mut rows = [0u32; SECTION_CELLS];
                     section.unpack_into(&mut rows);
-                    for state in rows {
-                        blocks.push(
-                            *props
-                                .entry(state)
-                                .or_insert_with(|| light_properties(reg, state)),
-                        );
-                    }
+                    input.push_states(&rows, |state| cached(reg, props, state));
                 }
             }
         } else if let Some(heights) = &flat_heights {
-            for i in 0..4096usize {
+            let mut rows = [0u32; SECTION_CELLS];
+            for (i, state) in rows.iter_mut().enumerate() {
                 let x = cx * 16 + (i & 15) as i32;
                 let z = cz * 16 + ((i >> 4) & 15) as i32;
-                let state = column_state(x, sy + (i >> 8) as i32, z, heights[i & 255]);
-                blocks.push(
-                    *props
-                        .entry(state)
-                        .or_insert_with(|| light_properties(reg, state)),
-                );
+                *state = column_state(x, sy + (i >> 8) as i32, z, heights[i & 255]);
             }
+            input.push_states(&rows, |state| cached(reg, props, state));
         } else if let Some(terrain) =
             worldgen::terrain_section_dim(dim, cx, sy, cz, feature::populate)
         {
-            // `iter()` rather than `*terrain`: the rows are either an owned box
-            // or a shared cached `Arc`, and iterating borrows them instead of
-            // copying 16 KiB onto the stack.
-            for &state in terrain.iter() {
-                blocks.push(
-                    *props
-                        .entry(state)
-                        .or_insert_with(|| light_properties(reg, state)),
-                );
-            }
+            // `&terrain` rather than a copy: the rows are either an owned box or
+            // a shared cached `Arc`, and `push_states` reads them in place.
+            input.push_states(&terrain, |state| cached(reg, props, state));
         } else {
-            let air = *props
-                .entry(0)
-                .or_insert_with(|| light_properties(reg, 0));
-            blocks.resize(blocks.len() + 4096, air);
+            input.push_uniform(cached(reg, props, 0));
         }
     }
-    // Apply live edits sparsely instead of probing `overlay` for all 98,304 cells.
+    // Apply live edits sparsely instead of probing `overlay` for all 98,304
+    // cells; `set` promotes only the section an edit actually changes.
     for (&local, &state) in &overlay {
         let y = MIN_Y + (local >> 8) as i32;
         if (min_y..max_y).contains(&y) {
             let idx = ((y - min_y) as usize) << 8 | (local & 0xff) as usize;
-            blocks[idx] = *props
-                .entry(state)
-                .or_insert_with(|| light_properties(reg, state));
+            input.set(idx, cached(reg, props, state));
         }
     }
     for (pos, old) in previous {
@@ -31428,10 +31438,10 @@ fn pre_edit_light_chunk(
             let i = ((pos.y - min_y) as usize) << 8
                 | ((pos.z & 15) as usize) << 4
                 | (pos.x & 15) as usize;
-            blocks[i] = *old;
+            input.set(i, *old);
         }
     }
-    blocks
+    input
 }
 
 /// Per-dimension live light engine, persisted across `apply_queued_light_updates`
@@ -31442,8 +31452,8 @@ fn pre_edit_light_chunk(
 /// `assert_matches_full_rebuild` test oracle pins incremental==rebuild), so
 /// keeping it across calls reduces the steady-state cost to the edits
 /// themselves. Chunks the window needs but the engine has never seen are
-/// inserted incrementally (`insert_chunks_incremental`, pinned cell-for-cell
-/// against `from_chunks` by `perf_light_incremental_insert_matches_full_from_chunks`)
+/// inserted incrementally (`insert_planes_incremental`, pinned cell-for-cell
+/// against `from_planes` by `perf_light_incremental_insert_matches_full_from_chunks`)
 /// instead of forcing a rebuild — a missing neighbour used to discard the
 /// whole engine every other tick whenever two chunks alternated in and out of
 /// the halo. A full rebuild still happens only when a fresh build could
@@ -31546,14 +31556,18 @@ fn light_pass_once() {
     let generation = current_gen_seq();
     let mut props = HashMap::new();
     let mut plans: Vec<LightPassPlan> = Vec::new();
-    let mut terrain: HashMap<DimChunkKey, (u64, Vec<LightBlock>)> = HashMap::new();
+    let mut terrain: HashMap<DimChunkKey, (u64, ChunkLightInput)> = HashMap::new();
     let mut snapshots: Vec<Vec<(Chunk, [u64; 9])>> = Vec::new();
     // Terrain reads are too heavy for `SAVE_LOCK` (~98k cells per chunk), so
     // they run unlocked against the chunk-version counter instead: a write
     // landing mid-read bumps the chunk's version (`bump_world_epoch_dim`),
     // which the short verification hold then catches. Entries that survive a
-    // retry keep their snapshot when the version still matches. After bounded
-    // retries the read falls back to a single locked pass, as before.
+    // retry keep their snapshot when the version still matches, so a retry
+    // re-reads only the chunks that actually moved; the plan metadata it
+    // re-derives (`targets`, `neighbors`, `old`/`new`) is a handful of chunk
+    // keys and block positions, and re-planning is what folds in the edits that
+    // arrived mid-read. After bounded retries the read falls back to a single
+    // locked pass, as before.
     for attempt in 0.. {
         plans.clear();
         {
@@ -31647,8 +31661,8 @@ fn light_pass_once() {
                 {
                     continue;
                 }
-                let blocks = pre_edit_light_chunk(plan.dim, chunk, reg, &mut props, &plan.old);
-                terrain.insert((plan.dim, cx, cz), (version, blocks));
+                let input = pre_edit_light_chunk(plan.dim, chunk, reg, &mut props, &plan.old);
+                terrain.insert((plan.dim, cx, cz), (version, input));
             }
         }
         let consistent = with_save_guard(|| {
@@ -31691,9 +31705,8 @@ fn light_pass_once() {
                 for &chunk @ (cx, cz) in &plan.needed {
                     with_save_guard(|| {
                         let version = chunk_version_dim(plan.dim, cx, cz);
-                        let blocks =
-                            pre_edit_light_chunk(plan.dim, chunk, reg, &mut props, &plan.old);
-                        terrain.insert((plan.dim, cx, cz), (version, blocks));
+                        let input = pre_edit_light_chunk(plan.dim, chunk, reg, &mut props, &plan.old);
+                        terrain.insert((plan.dim, cx, cz), (version, input));
                     });
                     // A bare unlock re-acquires almost immediately on this
                     // thread; the tiny sleep is what actually lets a queued
@@ -31740,7 +31753,7 @@ fn light_pass_once() {
             new,
             ..
         } = plan;
-        let mut terrain_for = |chunks: &HashSet<Chunk>| -> Vec<(Chunk, Vec<LightBlock>)> {
+        let mut terrain_for = |chunks: &HashSet<Chunk>| -> Vec<(Chunk, ChunkLightInput)> {
             chunks
                 .iter()
                 .filter_map(|&(cx, cz)| {
@@ -31754,7 +31767,7 @@ fn light_pass_once() {
             generation,
             chunks: HashSet::new(),
             order: VecDeque::new(),
-            engine: IncrementalLighting::from_chunks(
+            engine: IncrementalLighting::from_planes(
                 dim.min_y(),
                 dim.height(),
                 worldgen::has_skylight(dim),
@@ -31762,7 +31775,7 @@ fn light_pass_once() {
             ),
         });
         if full {
-            entry.engine = IncrementalLighting::from_chunks(
+            entry.engine = IncrementalLighting::from_planes(
                 dim.min_y(),
                 dim.height(),
                 worldgen::has_skylight(dim),
@@ -31778,7 +31791,7 @@ fn light_pass_once() {
                     entry.order.push_back(*key);
                 }
             }
-            entry.engine.insert_chunks_incremental(inserted);
+            entry.engine.insert_planes_incremental(inserted);
         }
         // Past the cap, evict the oldest chunks outside this tick's window and
         // relight only the rings they leave — never the whole engine.
@@ -36373,6 +36386,19 @@ fn install_panic_hook() {
     }));
 }
 
+/// `--wg-dump`'s `mat` stage: one section's cells as little-endian `u32`, in
+/// place. `dst` holds exactly `SECTION_CELLS * 4` bytes.
+///
+/// `to_le_bytes` keeps the dump byte-identical on any host endianness, and
+/// writing through `chunks_exact_mut(4)` is one fixed-width store per cell with
+/// no per-cell length check, no temporary `Vec` and no `unsafe` — `bytemuck` is
+/// a `client-gpu` dependency, not one of the server crate's.
+fn write_le_rows(dst: &mut [u8], rows: &[u32; SECTION_CELLS]) {
+    for (cell, value) in dst.chunks_exact_mut(4).zip(rows) {
+        cell.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 fn main() {
     install_panic_hook();
     crate::pack_source::register_vanilla_jar_data_provider(vanilla_jar_worldgen_files);
@@ -37020,6 +37046,12 @@ fn main() {
             let keys: Vec<(i32, i32)> = (0..n)
                 .flat_map(|dz| (0..n).map(move |dx| (ox + dx, oz + dz)))
                 .collect();
+            // `keys.chunks(group_size)` needs a non-zero size: both arms are
+            // bounded below by `terrain_group(..) = (workers * 2).max(1) >= 1`,
+            // and the parallel arm's own `dump_workers * 20` (>= 20) is only
+            // clamped up from there. The cap of 512 chunks bounds one parallel
+            // arm's `out` tail at 512 * sections * 16 KiB, which is why the
+            // group size, not the worker count, decides that peak.
             let group_size = if dump_workers > 1 {
                 (dump_workers * 20).clamp(terrain_group(dump_workers), 512)
             } else {
@@ -37091,11 +37123,7 @@ fn main() {
                                         let mut off = 0usize;
                                         for (_sy, rows) in rows_list {
                                             let sec_dst = &mut chunk_dst[off..off + 4096 * 4];
-                                            for (d, v) in
-                                                sec_dst.chunks_exact_mut(4).zip(rows.iter())
-                                            {
-                                                d.copy_from_slice(&v.to_le_bytes());
-                                            }
+                                            write_le_rows(sec_dst, &rows);
                                             off += 4096 * 4;
                                         }
                                     }
@@ -37107,9 +37135,9 @@ fn main() {
                     for batch in batches {
                         let (rows_list, _, _) = batch.into_parts();
                         for (_sy, rows) in rows_list {
-                            for v in rows.iter() {
-                                out.extend_from_slice(&v.to_le_bytes());
-                            }
+                            let base = out.len();
+                            out.resize(base + SECTION_CELLS * 4, 0);
+                            write_le_rows(&mut out[base..], &rows);
                         }
                     }
                 }

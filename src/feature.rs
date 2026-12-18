@@ -13398,7 +13398,7 @@ struct TickBatch {
 }
 
 /// The owner continuation of one worker result: land the worker's state, run the same
-/// promotion boundary as the serial arm, and flush the writes in the same order.
+/// promotion boundary as the serial arm, and hand its final write map back for the flush.
 fn commit_populate(
     g: &mut Gen,
     view: &crate::worldgen::PopReadView,
@@ -13408,7 +13408,7 @@ fn commit_populate(
     pref_state: &mut Vec<u8>,
     pref_secs: &mut Vec<Option<std::sync::Arc<[u32; 4096]>>>,
     mark_states: &mut Vec<u32>,
-) -> TickBatch {
+) -> CommitOutput {
     let PopulateWorkerResult {
         wr,
         shape_marks,
@@ -13455,9 +13455,11 @@ fn commit_populate(
         std::mem::take(pref_secs),
     );
     promote_full_chunks_with_buf(&mut ctx, sx, sz, mark_states);
-    let mut staged_payloads = std::mem::take(&mut ctx.payloads);
-    ctx.g.feat_write_flat_map_with_view(&ctx.wr, view);
-    ctx.g.stage_payloads((sx, sz), &mut staged_payloads);
+    let staged_payloads = std::mem::take(&mut ctx.payloads);
+    // The cells are not applied here: `populate_parallel` hands the map to a flush job, so
+    // the per-cell `feat_c` inserts run on a worker rather than on the commit loop. Marks,
+    // promotion, payloads and ticks are already in the order the serial arm files them.
+    let wr = std::mem::take(&mut ctx.wr);
     ctx.g.publish_pop_done(sx, sz);
     ctx.g.suppress_generated_ticks = false;
     // The promotion pass scheduled on the owner; keep it with this chunk's placement ticks
@@ -13474,7 +13476,128 @@ fn commit_populate(
     if !promo_fluids.is_empty() {
         fluids.extend(promo_fluids);
     }
-    TickBatch { leaves, fluids }
+    CommitOutput {
+        ticks: TickBatch { leaves, fluids },
+        payloads: staged_payloads,
+        wr,
+    }
+}
+
+/// What an owner commit hands back to the wave loop: the chunk's ticks and staged
+/// payloads (replayed in caller order after the wave completes) and the final write
+/// map (placement + promotion) whose cells a flush job installs.
+struct CommitOutput {
+    ticks: TickBatch,
+    payloads: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
+    wr: crate::generation_context::FlatChunkWriteMap,
+}
+
+/// One unit of work for a wave worker. A placement's `prio` is the chunk's remaining
+/// dependency depth, so the heap always takes the pass gating the most work.
+enum PoolJob {
+    /// A chunk's feature placement on a scratch generator.
+    Place { prio: usize, index: usize },
+    /// Install a committed chunk's final write map into the shared view. It runs after the
+    /// chunk's promotion pass, which still reads the map, and it is what releases the
+    /// chunk's dependents — so every conflicting successor waits for the cells to land.
+    Flush {
+        index: usize,
+        wr: Box<crate::generation_context::FlatChunkWriteMap>,
+    },
+}
+
+impl PoolJob {
+    /// The heap key: max `prio`, then the caller's order. A flush always outranks a
+    /// placement: it is a single insert pass, and every dependent of its chunk waits on it.
+    fn key(&self) -> (usize, u8, std::cmp::Reverse<usize>) {
+        match self {
+            PoolJob::Place { prio, index } => (*prio, 0, std::cmp::Reverse(*index)),
+            PoolJob::Flush { index, .. } => (usize::MAX, 1, std::cmp::Reverse(*index)),
+        }
+    }
+}
+
+impl PartialEq for PoolJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for PoolJob {}
+
+impl PartialOrd for PoolJob {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PoolJob {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+/// What a wave worker reports back to the owner.
+enum PoolMsg {
+    /// A placement job's result (`None` when the worker unwound).
+    Placed(usize, Option<PopulateWorkerResult>),
+    /// A flush job's owner-side bookkeeping.
+    Flushed(usize, Vec<crate::worldgen::PopFlushChunk>),
+}
+
+impl PoolMsg {
+    fn index(&self) -> usize {
+        match self {
+            PoolMsg::Placed(i, _) | PoolMsg::Flushed(i, _) => *i,
+        }
+    }
+}
+
+type PopQueue = std::sync::Mutex<std::collections::BinaryHeap<PoolJob>>;
+
+/// Hand the owner's newly runnable chunks and just-committed flush jobs to the pool.
+fn dispatch_jobs(
+    queue: &PopQueue,
+    queue_cv: &std::sync::Condvar,
+    ready: &mut Vec<usize>,
+    flushes: &mut Vec<PoolJob>,
+    tail_depth: &[usize],
+) {
+    if ready.is_empty() && flushes.is_empty() {
+        return;
+    }
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let pushed = ready.len() + flushes.len();
+    for i in ready.drain(..) {
+        q.push(PoolJob::Place {
+            prio: tail_depth[i],
+            index: i,
+        });
+    }
+    for job in flushes.drain(..) {
+        q.push(job);
+    }
+    drop(q);
+    if pushed == 1 {
+        queue_cv.notify_one();
+    } else {
+        queue_cv.notify_all();
+    }
+}
+
+/// Release a fully committed and flushed chunk's dependents.
+fn release_dependents(
+    ci: usize,
+    dependents: &[Vec<usize>],
+    dep_left: &mut [usize],
+    ready: &mut Vec<usize>,
+) {
+    for &d in &dependents[ci] {
+        dep_left[d] -= 1;
+        if dep_left[d] == 0 {
+            ready.push(d);
+        }
+    }
 }
 
 /// Run the feature placement of a multi-chunk population as a dependency-DAG
@@ -13493,6 +13616,12 @@ fn commit_populate(
 /// `k+1`'s — and a chunk is only dispatched after all its conflicting
 /// predecessors are committed. Both rules together make the output
 /// bit-identical to the serial arm; only the idle time between waves is gone.
+///
+/// A commit does not insert its own cells any more: it hands its final write
+/// map to a flush job on the pool, and only releases its dependents once that
+/// job reports back. The cells therefore still land in the same order — a
+/// conflicting successor cannot start before them — while the inserts that used
+/// to serialize the commit loop run beside the next chunk's promotion.
 pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> usize {
     // Feature-time lighting sees the caller's order even when distant chunks
     // run ahead of one another.
@@ -13511,6 +13640,8 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
         tail_depth[i] = max_child;
     }
     let mut ticks: Vec<Option<TickBatch>> = (0..n).map(|_| None).collect();
+    let mut payloads: Vec<Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>> =
+        (0..n).map(|_| Vec::new()).collect();
     // Ticks filed by the pre-carve stay in front of the feature ticks, as they do in the
     // serial arm (CARVERS precede FEATURES for every chunk).
     let (pre_leaves, pre_fluids) = g.take_generated_ticks();
@@ -13531,15 +13662,20 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     // each worker completes.
     let view = g.pop_read_view();
     let view_ns: u128 = tv0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
-    let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<PopulateWorkerResult>)>();
+    // The flush jobs' view window: the same one the owner's in-line flush used.
+    let flush_min_y = g.world_min_y;
+    let flush_top = flush_min_y + g.world_height;
+    let flush_gen_min_y = g.min_y;
+    let (rtx, rrx) = std::sync::mpsc::channel::<PoolMsg>();
     // The ready queue: the owner pushes chunks whose predecessors are all
-    // committed; workers drain the highest critical-path (`tail_depth`) chunk
-    // first on their own scratch generators.
-    let queue =
-        std::sync::Mutex::new(std::collections::BinaryHeap::<(usize, std::cmp::Reverse<usize>)>::new());
+    // committed, plus one flush job per commit; workers drain the highest
+    // critical-path (`tail_depth`) job first.
+    let queue: PopQueue = std::sync::Mutex::new(std::collections::BinaryHeap::new());
     let queue_cv = std::sync::Condvar::new();
     let queue_closed = std::sync::atomic::AtomicBool::new(false);
     let mut ready: Vec<usize> = (0..n).filter(|&i| dep_left[i] == 0).collect();
+    // Commits whose write map is waiting for a flush job, in commit order.
+    let mut flushes: Vec<PoolJob> = Vec::new();
 
     let w_work_ns = std::sync::atomic::AtomicU64::new(0);
     let mut c_commit_ns: u128 = 0;
@@ -13583,11 +13719,11 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     scratch.set_beard_resolver(resolver);
                 }
                 loop {
-                    let i = {
+                    let job = {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some((_, std::cmp::Reverse(i))) = q.pop() {
-                                break Some(i);
+                            if let Some(job) = q.pop() {
+                                break Some(job);
                             }
                             if queue_closed.load(std::sync::atomic::Ordering::Relaxed) {
                                 break None;
@@ -13595,11 +13731,33 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                             q = queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let Some(i) = i else { break };
+                    let Some(job) = job else { break };
                     let tw1 = if prof_on {
                         Some(std::time::Instant::now())
                     } else {
                         None
+                    };
+                    let i = match job {
+                        // The flush half of a commit: the chunk's cells land here, off the
+                        // owner's commit loop, and the owner only files the bookkeeping.
+                        PoolJob::Flush { index, wr } => {
+                            let chunks = view.feat_write_flat_map(
+                                &wr,
+                                flush_min_y,
+                                flush_top,
+                                flush_gen_min_y,
+                            );
+                            drop(wr);
+                            if let Some(t) = tw1 {
+                                w_work_ns.fetch_add(
+                                    t.elapsed().as_nanos() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                            let _ = rtx.send(PoolMsg::Flushed(index, chunks));
+                            continue;
+                        }
+                        PoolJob::Place { index, .. } => index,
                     };
                     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // Results are indexed by the chunk's place in `pending`, so a
@@ -13614,10 +13772,10 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     }
                     match out {
                         Ok(r) => {
-                            let _ = rtx.send((i, Some(r)));
+                            let _ = rtx.send(PoolMsg::Placed(i, Some(r)));
                         }
                         Err(payload) => {
-                            let _ = rtx.send((i, None));
+                            let _ = rtx.send(PoolMsg::Placed(i, None));
                             std::panic::resume_unwind(payload);
                         }
                     }
@@ -13629,38 +13787,30 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             });
         }
         // The owner event loop: every dispatched chunk already has all conflicting
-        // predecessors committed (`dep_left == 0`), and `PopReadView` is lock-free /
-        // sharded per chunk, so the owner commits each arrived chunk immediately
-        // without ever pausing running workers and unblocks dependents right away.
-        let mut committed = 0usize;
-        let mut arrived: Vec<(usize, Option<PopulateWorkerResult>)> = Vec::with_capacity(32);
+        // predecessors committed and flushed (`dep_left == 0`), and `PopReadView` is
+        // sharded per chunk, so the owner commits each arrived chunk immediately without
+        // ever pausing running workers. The chunk's cell inserts are not its work any more:
+        // each commit hands its write map to a flush job and releases its dependents only
+        // once that job has reported back, which keeps the (level, index) last-writer-wins
+        // order on every contested cell — two chunks live at once are always at least
+        // `pop_wave_spacing()` apart, so their 3x3 write boxes cannot even meet.
+        let mut released = 0usize;
+        let mut arrived: Vec<PoolMsg> = Vec::with_capacity(32);
         let mut commit_pref_state: Vec<u8> = Vec::new();
         let mut commit_pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>> = Vec::new();
         let mut commit_mark_states: Vec<u32> = Vec::new();
         loop {
-            if committed >= n {
+            if released >= n {
                 break;
             }
-            if !ready.is_empty() {
-                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                let pushed = ready.len();
-                for i in ready.drain(..) {
-                    q.push((tail_depth[i], std::cmp::Reverse(i)));
-                }
-                drop(q);
-                if pushed == 1 {
-                    queue_cv.notify_one();
-                } else {
-                    queue_cv.notify_all();
-                }
-            }
-            let Ok((i, res)) = rrx.recv() else { break };
-            arrived.push((i, res));
-            while let Ok((j, rj)) = rrx.try_recv() {
-                arrived.push((j, rj));
+            dispatch_jobs(&queue, &queue_cv, &mut ready, &mut flushes, &tail_depth);
+            let Ok(msg) = rrx.recv() else { break };
+            arrived.push(msg);
+            while let Ok(m) = rrx.try_recv() {
+                arrived.push(m);
             }
             if arrived.len() > 1 {
-                arrived.sort_unstable_by_key(|&(ci, _)| (levels[ci], ci));
+                arrived.sort_unstable_by_key(|m| (levels[m.index()], m.index()));
             }
             let tc0 = if prof_on {
                 Some(std::time::Instant::now())
@@ -13669,42 +13819,44 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             };
             c_batches += 1;
             let batch_len = arrived.len();
-            for (idx_in_batch, (ci, res)) in arrived.drain(..).enumerate() {
-                committed += 1;
-                if let Some(res) = res {
-                    let (sx, sz) = pending[ci];
-                    ticks[ci] = Some(commit_populate(
-                        g,
-                        &view,
-                        sx,
-                        sz,
-                        res,
-                        &mut commit_pref_state,
-                        &mut commit_pref_secs,
-                        &mut commit_mark_states,
-                    ));
-                    c_chunks += 1;
-                }
-                for &d in &dependents[ci] {
-                    dep_left[d] -= 1;
-                    if dep_left[d] == 0 {
-                        ready.push(d);
+            for (idx_in_batch, msg) in arrived.drain(..).enumerate() {
+                let ci = msg.index();
+                match msg {
+                    PoolMsg::Placed(_, None) => {
+                        // The worker unwound; release the chunk so the pool stays live.
+                        released += 1;
+                        release_dependents(ci, &dependents, &mut dep_left, &mut ready);
+                    }
+                    PoolMsg::Placed(_, Some(res)) => {
+                        let (sx, sz) = pending[ci];
+                        let out = commit_populate(
+                            g,
+                            &view,
+                            sx,
+                            sz,
+                            res,
+                            &mut commit_pref_state,
+                            &mut commit_pref_secs,
+                            &mut commit_mark_states,
+                        );
+                        ticks[ci] = Some(out.ticks);
+                        payloads[ci] = out.payloads;
+                        c_chunks += 1;
+                        flushes.push(PoolJob::Flush {
+                            index: ci,
+                            wr: Box::new(out.wr),
+                        });
+                    }
+                    PoolMsg::Flushed(_, chunks) => {
+                        g.apply_pop_flush(&chunks);
+                        released += 1;
+                        release_dependents(ci, &dependents, &mut dep_left, &mut ready);
                     }
                 }
-                // Wake idle workers immediately when a multi-chunk commit batch unblocks
-                // dependents before moving on to the next commit in the batch.
-                if idx_in_batch + 1 < batch_len && !ready.is_empty() {
-                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let pushed = ready.len();
-                    for i in ready.drain(..) {
-                        q.push((tail_depth[i], std::cmp::Reverse(i)));
-                    }
-                    drop(q);
-                    if pushed == 1 {
-                        queue_cv.notify_one();
-                    } else {
-                        queue_cv.notify_all();
-                    }
+                // Wake idle workers immediately when a multi-chunk batch unblocks
+                // dependents or queues a flush before the next commit in the batch.
+                if idx_in_batch + 1 < batch_len {
+                    dispatch_jobs(&queue, &queue_cv, &mut ready, &mut flushes, &tail_depth);
                 }
             }
             if let Some(t) = tc0 {
@@ -13723,12 +13875,15 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             w_work_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
         );
     }
-    // Replay every tick queue in the caller's order. The commit order can
-    // differ from `order` for independent chunks; the tick queue is the one
-    // global observable where that difference would be visible.
+    // Replay every tick queue and staged-payload batch in the caller's order.
+    // The commit order can differ from `order` for independent chunks; both
+    // queues are global observables where that difference would be visible.
     g.append_generated_ticks(pre_leaves, pre_fluids);
-    for batch in ticks.into_iter().flatten() {
-        g.append_generated_ticks(batch.leaves, batch.fluids);
+    for ((&(sx, sz), batch), mut staged) in pending.iter().zip(ticks).zip(payloads) {
+        if let Some(batch) = batch {
+            g.append_generated_ticks(batch.leaves, batch.fluids);
+        }
+        g.stage_payloads((sx, sz), &mut staged);
     }
     n
 }
@@ -16255,6 +16410,31 @@ mod a3a_tests {
                     assert_same(&a, &b, &format!("{preset:?} seed={seed} jobs={jobs}"));
                 }
             }
+        }
+    }
+
+    /// M51: the 8x8 window at both ends of the job range. It is the widest window whose
+    /// chunks still share one dependency DAG, so it puts several waves in flight at once and
+    /// exercises the flush-job invariant — two jobs alive together are always
+    /// `pop_wave_spacing()` apart, so their 3x3 write boxes cannot meet, and a conflicting
+    /// successor only starts once its predecessor's cells have landed.
+    #[test]
+    fn populate_parallel_8x8_matches_serial_bit_for_bit() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let _guard = lock_gen_for_tests();
+        let order = window(8);
+        let mut a = Gen::load_preset(4242, crate::name_to_state, NoisePreset::Overworld)
+            .expect("serial gen");
+        serial(&mut a, &order);
+        let a = state(&mut a, 0, 0, 8);
+        for jobs in [1usize, 14] {
+            let mut b = Gen::load_preset(4242, crate::name_to_state, NoisePreset::Overworld)
+                .expect("parallel gen");
+            parallel(&mut b, &order, jobs);
+            let b = state(&mut b, 0, 0, 8);
+            assert_same(&a, &b, &format!("8x8 jobs={jobs}"));
         }
     }
 

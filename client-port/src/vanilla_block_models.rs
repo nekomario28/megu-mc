@@ -258,6 +258,11 @@ fn asset_entry_id(entry: &str) -> Option<(AssetKind, String)> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakedBlockStateMesh {
     pub quads: Vec<BakedModelQuad>,
+    /// The state is a unit cube whose six faces sit in the binary greedy
+    /// stream's canonical UV orientation and are untinted, so section meshing
+    /// may emit it as packed quads instead of baked faces. Its six faces may
+    /// carry distinct textures (`cube_column`, `cube_bottom_top`, furniture,
+    /// ...): the merged stream resolves one sprite per `(state, Direction)`.
     pub is_full_opaque_cube: bool,
     pub uses_tint: bool,
     pub textures: Vec<String>,
@@ -500,6 +505,15 @@ impl BakedBlockStateCache {
 /// `[0; 3]`, its tint usage, and whether the greedy terrain stream may take it.
 /// Lives outside `BakedBlockStateCache` so `cached_state` can hold split field
 /// borrows while summarizing.
+///
+/// A full cube of unit geometry is greedy-mergeable whatever its *textures*
+/// are: the merged stream resolves one atlas sprite per `(state, Direction)`
+/// from the same baked model (`block_face_sprites` in `live_session`), so a
+/// `cube_column`, `cube_bottom_top`, `cube_oriented` or furniture cube keeps one
+/// sprite per face exactly like vanilla's per-face `TextureAtlasSprite`. What
+/// the binary merge cannot express is a face whose UV *orientation* differs
+/// from the canonical per-direction mapping — see [`is_full_unit_cube`] — or a
+/// biome tint, which has no per-face lane in the packed stream.
 fn summarize_origin(
     state_id: u32,
     groups: &[BakedVariantGroup],
@@ -509,7 +523,6 @@ fn summarize_origin(
     for group in groups {
         quads.extend_from_slice(&group.at([0; 3])?.quads);
     }
-    let first = quads.first()?;
     let uses_tint = quads.iter().any(|quad| quad.tintindex >= 0);
     let is_full_opaque_cube = greedy_material_check.is_some_and(|check| {
         !uses_tint
@@ -519,9 +532,7 @@ fn summarize_origin(
                 .at([0; 3])
                 .is_some_and(|model| model.ambient_occlusion)
             && is_full_unit_cube(&quads)
-            && quads
-                .iter()
-                .all(|quad| quad.texture == first.texture && check(state_id, quad))
+            && quads.iter().all(|quad| check(state_id, quad))
     });
     let textures = quads
         .iter()
@@ -537,6 +548,49 @@ fn summarize_origin(
     })
 }
 
+/// Model units per block, the scale `BakedModelQuad` positions and UVs are in.
+const MODEL_UNITS_PER_BLOCK: f32 = 16.0;
+
+/// Tolerance for "this is the unit cube's corner / the canonical UV".
+const CANONICAL_EPSILON: f32 = 1.0e-4;
+
+/// The `(u, v)` a face corner samples, in sprite tiles (`0.0..=1.0` across one
+/// block face), as the binary greedy stream derives it from the corner's
+/// block-local position.
+///
+/// This is the port of `tiled_uv` in the composite terrain module, unwrapped
+/// onto `0..1` per cell (the shader samples `fract(uv)`, so a `-x` axis is the
+/// same image as `1 - x`). It is also exactly what vanilla's `FaceBakery`
+/// produces for a full cube whose faces carry no `uv`/`rotation` override:
+/// `default_uv(direction, [0,0,0], [16,16,16])` is the full `[0,16]` rectangle
+/// on every face, and `FACE_CORNERS` + `VANILLA_UV_SLOTS` then assign
+/// `(u, v) = (x, 1 - z)` on `down`, `(x, z)` on `up`, `(1 - x, 1 - y)` on
+/// `north`, `(x, 1 - y)` on `south`, `(z, 1 - y)` on `west` and
+/// `(1 - z, 1 - y)` on `east`. Matching the two is the *only* condition under
+/// which a merged face reproduces the authored sprite exactly, so a model whose
+/// UVs disagree stays on the baked 152-byte-per-face path.
+fn greedy_face_uv(direction: Direction, position: [f32; 3]) -> [f32; 2] {
+    let [x, y, z] = position;
+    match direction {
+        Direction::Down => [x, 1.0 - z],
+        Direction::Up => [x, z],
+        Direction::North => [1.0 - x, 1.0 - y],
+        Direction::South => [x, 1.0 - y],
+        Direction::West => [z, 1.0 - y],
+        Direction::East => [1.0 - z, 1.0 - y],
+    }
+}
+
+/// True when the six quads are the unit cube's six faces, in canonical UV
+/// orientation, unsplit by element bounds.
+///
+/// Geometry alone is not enough for the binary greedy stream: it derives a
+/// face's UVs from the vertex position, so a face baked with an explicit UV
+/// rectangle, a `rotation`, or a `uvlock`ed blockstate rotation whose texture
+/// does not land on the canonical orientation would merge into rotated or
+/// mirrored sprites. The per-corner `(position -> uv)` comparison below admits
+/// only the canonical mapping and rejects everything else, UV rotation
+/// included.
 fn is_full_unit_cube(quads: &[BakedModelQuad]) -> bool {
     if quads.len() != 6 {
         return false;
@@ -574,20 +628,32 @@ fn is_full_unit_cube(quads: &[BakedModelQuad]) -> bool {
         faces[face] = true;
         let mut corners = 0;
         let (u, v) = direction.tangents();
-        for position in quad.positions {
-            if (position[axis] - if sign { 1.0 } else { 0.0 }).abs() > 0.0001 {
+        for (corner, position) in quad.positions.iter().enumerate() {
+            if (position[axis] - if sign { 1.0 } else { 0.0 }).abs() > CANONICAL_EPSILON {
                 return false;
             }
             let u = position[u];
             let v = position[v];
-            if (u - u.round()).abs() > 0.0001
-                || (v - v.round()).abs() > 0.0001
-                || !(-0.0001..=1.0001).contains(&u)
-                || !(-0.0001..=1.0001).contains(&v)
+            if (u - u.round()).abs() > CANONICAL_EPSILON
+                || (v - v.round()).abs() > CANONICAL_EPSILON
+                || !(-CANONICAL_EPSILON..=1.0 + CANONICAL_EPSILON).contains(&u)
+                || !(-CANONICAL_EPSILON..=1.0 + CANONICAL_EPSILON).contains(&v)
             {
                 return false;
             }
             corners |= 1 << (u.round() as u8 + 2 * v.round() as u8);
+            // The face must sample the sprite the greedy stream would: same
+            // corner -> same texel, on the same axis orientation.
+            let expected = greedy_face_uv(direction, *position);
+            let baked = [
+                quad.uv[corner][0] / MODEL_UNITS_PER_BLOCK,
+                quad.uv[corner][1] / MODEL_UNITS_PER_BLOCK,
+            ];
+            if (baked[0] - expected[0]).abs() > CANONICAL_EPSILON
+                || (baked[1] - expected[1]).abs() > CANONICAL_EPSILON
+            {
+                return false;
+            }
         }
         if corners != 0b1111 {
             return false;
