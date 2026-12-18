@@ -767,13 +767,14 @@ pub(crate) type EntityIntMap<V> =
 pub(crate) type EntityIntSet =
     std::collections::HashSet<i32, std::hash::BuildHasherDefault<EntityIntHasher>>;
 
-// Four mob tables still run the default hasher, and not because they were
-// missed: `sheared()`, `sitting_cats()`, `live_mob_states()` and
-// `mob_last_hurt_amount()` are parked and restored by fixtures that `mem::take`
-// them into a concretely typed field — `WorldOwnedEntityState` in `save_v2.rs`,
-// `BotNet2World` in `play_protocol.rs`, `OwnerWorld` in `explode_owner_tests.rs`,
-// and one local fixture map in this file. Widening the alias reaches those
-// types too, so each of them needs the fixture and the table change at once.
+// Every per-entity side table runs the hasher above. `sheared()`,
+// `sitting_cats()`, `live_mob_states()` and `mob_last_hurt_amount()` were the
+// last four on SipHash, held back only by the fixtures that `mem::take` them
+// into a concretely typed field — `WorldOwnedEntityState` in `save_v2.rs`,
+// `DimWorld` in `combat_and_health.rs`, `BotNet2World` in `play_protocol.rs` and
+// `OwnerWorld` in `explode_owner_tests.rs`. Those fields carry the alias now, so
+// parking and restoring a table moves the same map, not a copy into a
+// differently-hashed one.
 
 /// Reclaim the backing store of a per-tick accretion Vec after a sweep left
 /// it nearly empty: a one-time spike would otherwise pin its peak capacity
@@ -783,13 +784,13 @@ fn shrink_if_sparse<T>(v: &mut Vec<T>) {
         v.shrink_to(v.len().max(64));
     }
 }
-static SHEARED: OnceLock<Mutex<std::collections::HashSet<i32>>> = OnceLock::new();
-fn sheared() -> &'static Mutex<std::collections::HashSet<i32>> {
-    SHEARED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+static SHEARED: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
+fn sheared() -> &'static Mutex<EntityIntSet> {
+    SHEARED.get_or_init(Mutex::default)
 }
-static SITTING_CATS: OnceLock<Mutex<std::collections::HashSet<i32>>> = OnceLock::new();
-fn sitting_cats() -> &'static Mutex<std::collections::HashSet<i32>> {
-    SITTING_CATS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+static SITTING_CATS: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
+fn sitting_cats() -> &'static Mutex<EntityIntSet> {
+    SITTING_CATS.get_or_init(Mutex::default)
 }
 fn surface_y(x: i32, z: i32) -> f64 {
     world_surface_dim(DimId::Overworld, x, z) as f64 + 1.0
@@ -5517,8 +5518,8 @@ impl LiveMobState {
     }
 }
 
-fn live_mob_states() -> &'static Mutex<HashMap<i32, LiveMobState>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, LiveMobState>>> = OnceLock::new();
+fn live_mob_states() -> &'static Mutex<EntityIntMap<LiveMobState>> {
+    static STATES: OnceLock<Mutex<EntityIntMap<LiveMobState>>> = OnceLock::new();
     STATES.get_or_init(Mutex::default)
 }
 
@@ -20522,7 +20523,7 @@ fn set_block_if_inner_dim_opts(
             breg().is_none_or(|r| light_properties(r, old) != light_properties(r, st));
         let surface_changed = world_surface_counts(old) != world_surface_counts(st);
         bump_world_epoch_dim_opts(dim, x, z, light_changed || surface_changed);
-        if dim == DimId::Overworld && std::env::var_os("MEGU_CHUNK_PROF").is_some() {
+        if dim == DimId::Overworld && chunk_prof_enabled() {
             static N2: AtomicU64 = AtomicU64::new(0);
             let n = N2.fetch_add(1, Ordering::Relaxed);
             if n.is_multiple_of(32) {
@@ -28827,7 +28828,7 @@ fn bump_world_epoch_dim(dim: DimId, x: i32, z: i32) {
 
 fn bump_world_epoch_dim_opts(dim: DimId, x: i32, z: i32, blocking_changed: bool) {
     let seq = CHUNK_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    if std::env::var_os("MEGU_CHUNK_PROF").is_some() {
+    if chunk_prof_enabled() {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         if n.is_multiple_of(64) {

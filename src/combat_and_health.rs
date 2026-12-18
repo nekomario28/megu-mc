@@ -4980,9 +4980,9 @@ fn projectile_segment_hits(
 /// only `hurt_at`) is adopted into the tick window on the next tick.
 const MOB_HURT_WINDOW_GT: u64 = 10;
 
-static MOB_LAST_HURT_AMOUNT: OnceLock<Mutex<HashMap<i32, f32>>> = OnceLock::new();
-fn mob_last_hurt_amount() -> &'static Mutex<HashMap<i32, f32>> {
-    MOB_LAST_HURT_AMOUNT.get_or_init(|| Mutex::new(HashMap::new()))
+static MOB_LAST_HURT_AMOUNT: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
+fn mob_last_hurt_amount() -> &'static Mutex<EntityIntMap<f32>> {
+    MOB_LAST_HURT_AMOUNT.get_or_init(Mutex::default)
 }
 static MOB_EFFECTS: OnceLock<Mutex<EntityIntMap<Vec<Eff>>>> = OnceLock::new();
 fn mob_effects() -> &'static Mutex<EntityIntMap<Vec<Eff>>> {
@@ -5005,7 +5005,7 @@ const MAX_MOB_EFFECTS_ENTRIES: usize = MAX_ALL_MOB_DESPAWN_ENTRIES;
 /// Enforce [`MAX_MOB_LAST_HURT_ENTRIES`] after the live-id retain sweep.
 /// HashMap iteration order is arbitrary; any excess row is re-seeded on the
 /// evicted mob's next hurt.
-fn bound_mob_last_hurt_amount(map: &mut HashMap<i32, f32>) {
+fn bound_mob_last_hurt_amount(map: &mut EntityIntMap<f32>) {
     while map.len() > MAX_MOB_LAST_HURT_ENTRIES {
         let Some(eid) = map.keys().next().copied() else {
             break;
@@ -14145,7 +14145,7 @@ mod dim_entity_tests {
     pub(super) struct DimWorld {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         mobs: Vec<Arc<Mob>>,
-        live_mob_states: HashMap<i32, LiveMobState>,
+        live_mob_states: EntityIntMap<LiveMobState>,
         arrows: Vec<Arrow>,
         primed: Vec<Primed>,
         fireworks: Vec<Firework>,
@@ -14162,7 +14162,7 @@ mod dim_entity_tests {
         mob_loot: u8,
         scheduled: scheduled_ticks::ScheduledTicks,
         fire_ticks: EntityIntMap<u32>,
-        sheared: HashSet<i32>,
+        sheared: EntityIntSet,
         loot_hits: HashMap<i32, MobLootHit>,
         tick: u64,
         thundering: u64,
@@ -16253,7 +16253,7 @@ mod fix_p0_trident_tests {
 
         let _guard = crate::world_guard();
 
-        let mut hurt_amount: HashMap<i32, f32> = HashMap::new();
+        let mut hurt_amount: EntityIntMap<f32> = EntityIntMap::default();
         for eid in 0..(MAX_MOB_LAST_HURT_ENTRIES as i32 + 8) {
             hurt_amount.insert(eid, 1.0);
         }

@@ -32,7 +32,13 @@ use megu_core::dye_and_items::DyeColor;
 /// Drop arbitrary excess rows from one eid-keyed store. `HashMap` order is
 /// unspecified, so which row goes is not a promise; any of them re-seeds on its
 /// next write.
-fn evict_excess_entity_map<V>(map: &mut HashMap<i32, V>, max: usize) {
+///
+/// Generic over the hasher so the sweep below can trim an [`EntityIntMap`] and
+/// the plain-`HashMap` eid stores of other lanes alike.
+fn evict_excess_entity_map<V, S: std::hash::BuildHasher>(
+    map: &mut std::collections::HashMap<i32, V, S>,
+    max: usize,
+) {
     while map.len() > max {
         let Some(eid) = map.keys().next().copied() else {
             break;
@@ -42,7 +48,10 @@ fn evict_excess_entity_map<V>(map: &mut HashMap<i32, V>, max: usize) {
 }
 
 /// The [`HashSet`] half of [`evict_excess_entity_map`].
-fn evict_excess_entity_ids(set: &mut HashSet<i32>, max: usize) {
+fn evict_excess_entity_ids<S: std::hash::BuildHasher>(
+    set: &mut std::collections::HashSet<i32, S>,
+    max: usize,
+) {
     while set.len() > max {
         let Some(eid) = set.iter().next().copied() else {
             break;
@@ -93,16 +102,16 @@ struct MobMetaRolls {
 /// an evicted roll re-derives from `roll_mob_meta` on that mob's next read.
 const MAX_SPAWN_ROLL_ROWS: usize = 65_536;
 
-fn mob_meta_rolls() -> &'static Mutex<HashMap<i32, MobMetaRolls>> {
-    static ROLLS: OnceLock<Mutex<HashMap<i32, MobMetaRolls>>> = OnceLock::new();
+fn mob_meta_rolls() -> &'static Mutex<EntityIntMap<MobMetaRolls>> {
+    static ROLLS: OnceLock<Mutex<EntityIntMap<MobMetaRolls>>> = OnceLock::new();
     ROLLS.get_or_init(Mutex::default)
 }
 
 /// Registry id of the painting a placed `Mob` carries. `place_painting`
 /// chooses the variant before `insert_live_mob_entity` allocates the eid, so
 /// the id is recorded against the eid there.
-fn painting_variant_rolls() -> &'static Mutex<HashMap<i32, u32>> {
-    static ROLLS: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
+fn painting_variant_rolls() -> &'static Mutex<EntityIntMap<u32>> {
+    static ROLLS: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
     ROLLS.get_or_init(Mutex::default)
 }
 
@@ -111,8 +120,8 @@ fn painting_variant_rolls() -> &'static Mutex<HashMap<i32, u32>> {
 /// the always-on types set it, and later pickup/conversion paths can mutate it.
 /// It is deliberately separate from [`MobMetaRolls`], whose entries are variant
 /// rolls rather than mutable living-entity state.
-fn mob_can_pick_up_loot_rolls() -> &'static Mutex<HashMap<i32, bool>> {
-    static ROLLS: OnceLock<Mutex<HashMap<i32, bool>>> = OnceLock::new();
+fn mob_can_pick_up_loot_rolls() -> &'static Mutex<EntityIntMap<bool>> {
+    static ROLLS: OnceLock<Mutex<EntityIntMap<bool>>> = OnceLock::new();
     ROLLS.get_or_init(Mutex::default)
 }
 
@@ -391,16 +400,16 @@ const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
 /// `MushroomCow` brown-variant eids. Vanilla stores the variant on
 /// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
 /// brown arrives only through `MushroomCow.thunderHit` or breeding.
-fn mooshroom_brown() -> &'static Mutex<HashSet<i32>> {
-    static BROWN: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+fn mooshroom_brown() -> &'static Mutex<EntityIntSet> {
+    static BROWN: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
     BROWN.get_or_init(Mutex::default)
 }
 
 /// The lightning-bolt entity id that last toggled each mooshroom — vanilla's
 /// `MushroomCow.ch` (`lastLightningBoltUUID`): the same bolt cannot toggle a
 /// mooshroom twice.
-fn mooshroom_last_bolt() -> &'static Mutex<HashMap<i32, i32>> {
-    static LAST: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+fn mooshroom_last_bolt() -> &'static Mutex<EntityIntMap<i32>> {
+    static LAST: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
     LAST.get_or_init(Mutex::default)
 }
 
@@ -444,8 +453,8 @@ const MAX_BOGGED_SHEARED_ROWS: usize = 65_536;
 /// pinned jar defines the accessor with `EntityDataSerializers.BOOLEAN`.
 const META_INDEX_BOGGED_SHEARED: u8 = 16;
 
-fn bogged_sheared() -> &'static Mutex<HashSet<i32>> {
-    static SHEARED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+fn bogged_sheared() -> &'static Mutex<EntityIntSet> {
+    static SHEARED: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
     SHEARED.get_or_init(Mutex::default)
 }
 
@@ -510,8 +519,8 @@ const MAX_CREEPER_IGNITED_ROWS: usize = 65_536;
 /// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
 /// irrevocable until the fuse resolves, so this is a set, not a flag that
 /// ticks back down.
-fn creeper_ignited() -> &'static Mutex<HashSet<i32>> {
-    static IGNITED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+fn creeper_ignited() -> &'static Mutex<EntityIntSet> {
+    static IGNITED: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
     IGNITED.get_or_init(Mutex::default)
 }
 
@@ -534,8 +543,8 @@ pub(crate) fn ignite_creeper(eid: i32) {
 
 /// Per-creeper `Fuse` NBT override in game ticks (`Creeper.maxSwell`, default
 /// `CREEPER_IGNITE_GT = 30`). Bounded to `MAX_CREEPER_IGNITED_ROWS`.
-fn creeper_fuse_limits() -> &'static Mutex<HashMap<i32, u64>> {
-    static FUSE_LIMITS: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
+fn creeper_fuse_limits() -> &'static Mutex<EntityIntMap<u64>> {
+    static FUSE_LIMITS: OnceLock<Mutex<EntityIntMap<u64>>> = OnceLock::new();
     FUSE_LIMITS.get_or_init(Mutex::default)
 }
 
@@ -569,25 +578,25 @@ type VillagerDataKey = (i32, i32, i32);
 /// Last `VillagerDataKey` sent for each villager eid — the spawn emission and
 /// every change broadcast update it, so the dirty check in `live_villager_tick`
 /// compares against what watchers hold.
-fn villager_meta_sent() -> &'static Mutex<HashMap<i32, VillagerDataKey>> {
-    static SENT: OnceLock<Mutex<HashMap<i32, VillagerDataKey>>> = OnceLock::new();
+fn villager_meta_sent() -> &'static Mutex<EntityIntMap<VillagerDataKey>> {
+    static SENT: OnceLock<Mutex<EntityIntMap<VillagerDataKey>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
 
 /// Last `DATA_PEEK` byte sent for each shulker eid.
-fn shulker_peek_sent() -> &'static Mutex<HashMap<i32, u8>> {
-    static SENT: OnceLock<Mutex<HashMap<i32, u8>>> = OnceLock::new();
+fn shulker_peek_sent() -> &'static Mutex<EntityIntMap<u8>> {
+    static SENT: OnceLock<Mutex<EntityIntMap<u8>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
 
-fn armadillo_state_sent() -> &'static Mutex<HashMap<i32, u8>> {
-    static SENT: OnceLock<Mutex<HashMap<i32, u8>>> = OnceLock::new();
+fn armadillo_state_sent() -> &'static Mutex<EntityIntMap<u8>> {
+    static SENT: OnceLock<Mutex<EntityIntMap<u8>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
 
 /// Last `(DATA_ID_MOVING, DATA_ID_ATTACK_TARGET)` pair sent per guardian eid.
-fn guardian_meta_sent() -> &'static Mutex<HashMap<i32, (bool, i32)>> {
-    static SENT: OnceLock<Mutex<HashMap<i32, (bool, i32)>>> = OnceLock::new();
+fn guardian_meta_sent() -> &'static Mutex<EntityIntMap<(bool, i32)>> {
+    static SENT: OnceLock<Mutex<EntityIntMap<(bool, i32)>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
 
@@ -597,8 +606,8 @@ fn guardian_meta_sent() -> &'static Mutex<HashMap<i32, (bool, i32)>> {
 const MAX_META_SENT_ROWS: usize = 65_536;
 
 /// Last `DATA_SWELL_DIR` int sent per creeper eid.
-fn creeper_swell_sent() -> &'static Mutex<HashMap<i32, i32>> {
-    static SENT: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+fn creeper_swell_sent() -> &'static Mutex<EntityIntMap<i32>> {
+    static SENT: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
 

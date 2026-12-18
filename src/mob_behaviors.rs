@@ -5264,9 +5264,9 @@ const ANIMAL_BREED_COOLDOWN_TICKS: i32 = 6_000;
 /// pairing the live AI allows.
 const ANIMAL_BREED_BABY_RADIUS_SQ: f64 = 6.0 * 6.0;
 
-fn live_animal_breed_states() -> &'static Mutex<HashMap<i32, AnimalBreedState>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, AnimalBreedState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+fn live_animal_breed_states() -> &'static Mutex<EntityIntMap<AnimalBreedState>> {
+    static STATES: OnceLock<Mutex<EntityIntMap<AnimalBreedState>>> = OnceLock::new();
+    STATES.get_or_init(Mutex::default)
 }
 
 #[derive(Default)]
@@ -5401,9 +5401,9 @@ const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
 
 /// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
 /// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
-fn live_frog_pregnancies() -> &'static Mutex<HashSet<i32>> {
-    static PREGNANT: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    PREGNANT.get_or_init(|| Mutex::new(HashSet::new()))
+fn live_frog_pregnancies() -> &'static Mutex<EntityIntSet> {
+    static PREGNANT: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
+    PREGNANT.get_or_init(Mutex::default)
 }
 
 /// `TryLaySpawnOnWaterNearLand` (`byh`): a pregnant frog out of water and on
@@ -5473,9 +5473,9 @@ struct TurtleEggState {
 /// missed.
 const MAX_TURTLE_NEST_ROWS: usize = 65_536;
 
-fn live_turtle_nests() -> &'static Mutex<HashMap<i32, TurtleEggState>> {
-    static NESTS: OnceLock<Mutex<HashMap<i32, TurtleEggState>>> = OnceLock::new();
-    NESTS.get_or_init(|| Mutex::new(HashMap::new()))
+fn live_turtle_nests() -> &'static Mutex<EntityIntMap<TurtleEggState>> {
+    static NESTS: OnceLock<Mutex<EntityIntMap<TurtleEggState>>> = OnceLock::new();
+    NESTS.get_or_init(Mutex::default)
 }
 
 /// `Turtle.finalizeSpawn`'s `setHomePos(blockPosition())` — recorded when the
@@ -5600,14 +5600,14 @@ struct ZombieDrownState {
 
 const MAX_MOB_CONVERSION_STATES: usize = 8192;
 
-fn live_zombie_drown_states() -> &'static Mutex<HashMap<i32, ZombieDrownState>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, ZombieDrownState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+fn live_zombie_drown_states() -> &'static Mutex<EntityIntMap<ZombieDrownState>> {
+    static STATES: OnceLock<Mutex<EntityIntMap<ZombieDrownState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(EntityIntMap::with_capacity_and_hasher(64, Default::default())))
 }
 
-fn live_skeleton_stray_states() -> &'static Mutex<HashMap<i32, u32>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+fn live_skeleton_stray_states() -> &'static Mutex<EntityIntMap<u32>> {
+    static STATES: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(EntityIntMap::with_capacity_and_hasher(64, Default::default())))
 }
 
 pub(crate) fn set_zombie_drown_conversion_ticks(eid: i32, ticks: u32) {

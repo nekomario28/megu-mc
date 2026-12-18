@@ -7477,11 +7477,11 @@ struct WorldOwnedEntityState {
     // stale rows from a previous world would otherwise outlive the load.
     drop_dims: HashMap<i32, DimId>,
     entity_dims: HashMap<i32, DimId>,
-    sheared: HashSet<i32>,
+    sheared: EntityIntSet,
     tags: HashMap<String, HashSet<String>>,
     attributes: HashMap<String, HashMap<String, f64>>,
-    mob_states: HashMap<i32, LiveMobState>,
-    sitting_cats: HashSet<i32>,
+    mob_states: EntityIntMap<LiveMobState>,
+    sitting_cats: EntityIntSet,
     villagers: HashMap<i32, Villager>,
     saved_raids: Vec<(DimId, Raid)>,
     live_raid_mobs: HashMap<i32, (DimId, BlockPos, RaidRaiderId)>,
@@ -9932,6 +9932,7 @@ fn read_block_entities_body(
 fn restore_saved_block_entities(entries: Option<Vec<(DimBlockPos, u32, nbt::Tag)>>) {
     let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     store.entries.clear();
+    store.chunk_index.clear();
     let (Some(reg), Some(entries)) = (breg(), entries) else {
         return;
     };
@@ -9945,9 +9946,7 @@ fn restore_saved_block_entities(entries: Option<Vec<(DimBlockPos, u32, nbt::Tag)
         let Some(block) = reg.block_id_of(state) else {
             continue;
         };
-        store
-            .entries
-            .insert(key, (block, LiveBlockEntity::load(reg, state, id, &tag)));
+        store.insert_entry(key, (block, LiveBlockEntity::load(reg, state, id, &tag)));
     }
 }
 
@@ -11620,7 +11619,7 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
             .filter(|&(d, x, _, z)| d == dim && in_chunk(x, z))
             .collect();
         for key in keys {
-            if let Some(entry) = store.entries.remove(&key) {
+            if let Some(entry) = store.remove_entry(key) {
                 archive.live_entities.push((key, entry));
             }
         }
@@ -11954,7 +11953,7 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for (pos, entry) in archive.live_entities {
-                store.entries.insert(pos, entry);
+                store.insert_entry(pos, entry);
             }
         }
         for (pos, tag) in archive.anvil_records {
@@ -13065,7 +13064,7 @@ mod raid_save_regression_tests {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         clients: Vec<Arc<Client>>,
         mob_list: Vec<Arc<Mob>>,
-        mob_states: HashMap<i32, LiveMobState>,
+        mob_states: EntityIntMap<LiveMobState>,
         raids: Vec<(DimId, Raid)>,
         raiders: HashMap<i32, (DimId, BlockPos, RaidRaiderId)>,
         captains: HashMap<i32, (DimId, BlockPos)>,

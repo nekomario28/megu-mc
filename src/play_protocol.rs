@@ -2464,7 +2464,7 @@ struct Client {
     pearl_cd: Mutex<Instant>,
     xp: Mutex<i64>,
     skin: Mutex<Option<(String, String)>>, // textures (value, signature) resolved from Mojang
-    seen: Mutex<HashSet<i32>>,             // entity ids currently spawned for this client
+    seen: Mutex<EntityIntSet>,             // entity ids currently spawned for this client
     chunks: Mutex<HashSet<(i32, i32)>>,    // chunks the client currently holds
     chunk_ack: Mutex<ChunkFeedback>,       // chunk batch pacing: the client's requested rate
     gen_sources: Mutex<GenSources>, // generated light emitters per held chunk, for the light pass
@@ -4850,9 +4850,9 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
 /// Per-player `CombatTracker` mirrors — `(first damage, last damage)` keyed by
 /// player eid. Vanilla opens the combat window on the first accepted hit and
 /// closes it 100 ticks (5 seconds) after the most recent one.
-fn combat_sessions() -> &'static Mutex<HashMap<i32, (Instant, Instant)>> {
-    static COMBAT: OnceLock<Mutex<HashMap<i32, (Instant, Instant)>>> = OnceLock::new();
-    COMBAT.get_or_init(|| Mutex::new(HashMap::new()))
+fn combat_sessions() -> &'static Mutex<EntityIntMap<(Instant, Instant)>> {
+    static COMBAT: OnceLock<Mutex<EntityIntMap<(Instant, Instant)>>> = OnceLock::new();
+    COMBAT.get_or_init(Mutex::default)
 }
 
 /// `CombatTracker.recordDamage`: the first hit opens the victim's combat
@@ -4879,9 +4879,9 @@ fn combat_note_damage(victim: &Client) {
 /// airborne, non-falling ticks per player eid, plus the last sampled `y` so
 /// the per-tick `dy` is the same measurement Vanilla takes per move packet.
 /// Entries are swept with the client list so a disconnect frees its row.
-fn floating_ticks() -> &'static Mutex<HashMap<i32, (u32, f64)>> {
-    static FLOATING: OnceLock<Mutex<HashMap<i32, (u32, f64)>>> = OnceLock::new();
-    FLOATING.get_or_init(|| Mutex::new(HashMap::new()))
+fn floating_ticks() -> &'static Mutex<EntityIntMap<(u32, f64)>> {
+    static FLOATING: OnceLock<Mutex<EntityIntMap<(u32, f64)>>> = OnceLock::new();
+    FLOATING.get_or_init(Mutex::default)
 }
 
 /// `allow-flight` (`MEGU_ALLOW_FLIGHT`, Vanilla `allow-flight`): `false`
@@ -9538,6 +9538,17 @@ struct ChunkFramePlan {
     entities: Vec<ChunkBlockEntity>,
 }
 
+/// `MEGU_CHUNK_PROF` gates the chunk-cache and chunk-epoch trace lines.
+///
+/// Those lines sit on the per-frame chunk path and on `bump_world_epoch_dim`,
+/// which every block write reaches — `std::env::var_os` there takes the process
+/// environment lock (a glibc `__environ` read) on each lookup. Nothing sets the
+/// variable at run time, so it is resolved once for the process.
+fn chunk_prof_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MEGU_CHUNK_PROF").is_some())
+}
+
 /// The live block-entity slice a `0x27` frame splices in, with the anti-xray
 /// filters the send path applies — buried entity NBT (chests, barrels,
 /// suspicious sand/gravel LootTableSeed, vaults) stays hidden until exposed,
@@ -9545,6 +9556,12 @@ struct ChunkFramePlan {
 /// spliced bytes and their fingerprint are deterministic across readers.
 fn chunk_frame_entities(dim: DimId, cx: i32, cz: i32, occluded: bool) -> Vec<ChunkBlockEntity> {
     let mut entities = live_chunk_block_entities(dim, cx, cz);
+    // Nothing to filter, sort or fingerprint, and the occlusion ceiling below is
+    // a 256-cell surface scan. Most chunks carry no block entities at all, so
+    // this is the common exit.
+    if entities.is_empty() {
+        return entities;
+    }
     if anti_xray_enabled() {
         entities.retain(|&((x, y, z), _, _)| block_exposed_dim(dim, x, y, z));
     }
@@ -9589,7 +9606,7 @@ fn chunk_frame_lookup(
         .unwrap_or_else(|e| e.into_inner())
         .frame(generation, key, revision, compression)
     {
-        if std::env::var_os("MEGU_CHUNK_PROF").is_some() {
+        if chunk_prof_enabled() {
             static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             eprintln!("[chunk-cache] hit cx={cx} cz={cz} total={}", HITS.fetch_add(1, Ordering::Relaxed) + 1);
         }
@@ -9598,7 +9615,7 @@ fn chunk_frame_lookup(
         gen.insert((cx, cz), emitters);
         return ChunkFrameLookup::Hit(frame);
     }
-    if std::env::var_os("MEGU_CHUNK_PROF").is_some() {
+    if chunk_prof_enabled() {
         static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         eprintln!(
             "[chunk-cache] miss cx={cx} cz={cz} occ={occluded} rev={revision} sig={} vers={:?} ents={} genfill={} total={}",
@@ -9641,7 +9658,7 @@ fn build_chunk_frame_inline(
     // connection threads and workers never stall behind zlib on the cache mutex.
     let frame = connection_limits::ChunkPacketCache::frame_uncached(&packet, compression);
     if !still_current {
-        if std::env::var_os("MEGU_CHUNK_PROF").is_some() {
+        if chunk_prof_enabled() {
             static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             eprintln!("[chunk-cache] stale cx={cx} cz={cz} rev={} total={}", plan.revision, STALE.fetch_add(1, Ordering::Relaxed) + 1);
         }
@@ -12239,36 +12256,60 @@ fn live_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEnti
         let Some(reg) = crate::block_registry::breg() else {
             return Vec::new();
         };
-        let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         store.discover(reg);
-        store
-            .entries
-            .iter()
-            .filter(|(&(edim, x, _, z), _)| edim == dim && x >> 4 == cx && z >> 4 == cz)
-            .filter_map(|(&(edim, x, y, z), &(block, ref entity))| {
-                // The entry only reaches the client while the block it
-                // describes is still in place.
-                let state = block_at_loaded_dim(edim, x, y, z).unwrap_or(0);
-                if reg.block_id_of(state) != Some(block) {
-                    return None;
-                }
-                if block_entity_fully_buried(edim, x, y, z) {
-                    return None;
-                }
-                let id = live_block_entity_id(reg.name_of(state))?;
-                let wire_id = live_block_entity_wire_id(id)?;
-                let Tag::Compound(fields) = entity.to_nbt() else {
-                    return None;
-                };
-                let mut fields = block_entity_client_fields(fields);
-                for (field, value) in [("x", x), ("y", y), ("z", z)] {
-                    block_entity_put(&mut fields, field, Tag::Int(value));
-                }
-                block_entity_put(&mut fields, "id", block_entity_string(id));
-                let nbt = crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok()?;
-                Some(((x, y, z), wire_id, nbt))
-            })
-            .collect()
+        // Vanilla owner: `LevelChunk.getBlockEntities` returns the block
+        // entities of the one chunk asked for. Megu owner:
+        // `LiveBlockEntityStore::chunk_index`, which `insert_entry`,
+        // `remove_entry` and `discover` keep in step with `entries` for exactly
+        // this query — `entries_in_chunk` in `menus_and_items.rs` is the same
+        // lookup, but it is `#[cfg(test)]`, so its production callers were never
+        // threaded here and the `0x27` path still walked the whole world map.
+        // Every indexed position is re-read from `entries` below, so a bucket
+        // that lags can only omit a cell, never invent one, which is the
+        // invariant the accessor documents.
+        //
+        // A chunk with no block entities — the overwhelming majority — now costs
+        // one hash lookup and allocates nothing.
+        let Some(positions) = store.chunk_index.get(&(dim, cx, cz)) else {
+            return Vec::new();
+        };
+        let mut entities: Vec<ChunkBlockEntity> = Vec::with_capacity(positions.len());
+        for &(x, y, z) in positions {
+            let Some(&(block, ref entity)) = store.entries.get(&(dim, x, y, z)) else {
+                continue;
+            };
+            // The entry only reaches the client while the block it describes is
+            // still in place.
+            let state = block_at_loaded_dim(dim, x, y, z).unwrap_or(0);
+            if reg.block_id_of(state) != Some(block) {
+                continue;
+            }
+            if block_entity_fully_buried(dim, x, y, z) {
+                continue;
+            }
+            let Some(id) = live_block_entity_id(reg.name_of(state)) else {
+                continue;
+            };
+            let Some(wire_id) = live_block_entity_wire_id(id) else {
+                continue;
+            };
+            let Tag::Compound(fields) = entity.to_nbt() else {
+                continue;
+            };
+            let mut fields = block_entity_client_fields(fields);
+            for (field, value) in [("x", x), ("y", y), ("z", z)] {
+                block_entity_put(&mut fields, field, Tag::Int(value));
+            }
+            block_entity_put(&mut fields, "id", block_entity_string(id));
+            let Some(nbt) = crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok() else {
+                continue;
+            };
+            entities.push(((x, y, z), wire_id, nbt));
+        }
+        entities
     })
 }
 
@@ -13419,7 +13460,7 @@ mod chunk_warm_eviction_tests {
 fn chunk_send_pass_locked(
     client: &Client,
     sock: &mut ChunkSock<'_>,
-    seen: &mut HashSet<i32>,
+    seen: &mut EntityIntSet,
     ack: &mut ChunkFeedback,
     sent: &mut HashSet<(i32, i32)>,
     gen: &mut GenSources,
@@ -13642,7 +13683,7 @@ struct InterestSnapshot {
 #[allow(clippy::too_many_arguments)]
 fn pair_chunk_entities(
     client: &Client,
-    seen: &mut HashSet<i32>,
+    seen: &mut EntityIntSet,
     sock: &mut ChunkSock<'_>,
     dim: DimId,
     cx: i32,
@@ -18279,9 +18320,9 @@ const MAX_WATER_TOUCH_ROWS: usize = 65_536;
 
 type WaterTouchState = (bool, f64, f64, f64);
 
-fn water_touch_states() -> &'static Mutex<HashMap<i32, WaterTouchState>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, WaterTouchState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+fn water_touch_states() -> &'static Mutex<EntityIntMap<WaterTouchState>> {
+    static STATES: OnceLock<Mutex<EntityIntMap<WaterTouchState>>> = OnceLock::new();
+    STATES.get_or_init(Mutex::default)
 }
 
 fn drop_player_items_on_death(player: &Client) {
@@ -31994,7 +32035,7 @@ mod p5c_live_tests {
             pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),
-            seen: Mutex::new(HashSet::new()),
+            seen: Mutex::new(EntityIntSet::default()),
             chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),
@@ -36207,7 +36248,7 @@ mod p8a_parity_protocol_tests {
             pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),
-            seen: Mutex::new(HashSet::new()),
+            seen: Mutex::new(EntityIntSet::default()),
             chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),
@@ -36552,7 +36593,7 @@ mod bot_net2_tests {
     struct BotNet2World {
         clients: Vec<Arc<Client>>,
         mobs: Vec<Arc<Mob>>,
-        states: HashMap<i32, LiveMobState>,
+        states: EntityIntMap<LiveMobState>,
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         region: Region,
         forced: HashSet<(i32, i32)>,
@@ -36871,7 +36912,7 @@ mod parity_58_c2s_tests {
             pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),
-            seen: Mutex::new(HashSet::new()),
+            seen: Mutex::new(EntityIntSet::default()),
             chunks: Mutex::new(HashSet::from([(0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),

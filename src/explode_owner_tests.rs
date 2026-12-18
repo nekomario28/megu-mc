@@ -18,7 +18,7 @@ use super::*;
         queue: std::collections::VecDeque<MegaBlastJob>,
         clients: Vec<Arc<Client>>,
         mobs: Vec<Arc<Mob>>,
-        hurt_amounts: HashMap<i32, f32>,
+        hurt_amounts: EntityIntMap<f32>,
         extras: HashMap<String, ExecTag>,
         rng: u64,
         tile_drops: u8,

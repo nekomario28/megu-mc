@@ -11666,7 +11666,7 @@ fn world_mechanism_test_client(name: &str, eid: i32, uuid: [u8; 16], game_mode: 
         pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         xp: Mutex::new(0),
         skin: Mutex::new(None),
-        seen: Mutex::new(HashSet::new()),
+        seen: Mutex::new(EntityIntSet::default()),
         chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
         chunk_ack: Mutex::new(ChunkFeedback::new(1)),
         gen_sources: Mutex::new(GenSources::default()),

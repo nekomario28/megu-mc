@@ -2542,7 +2542,7 @@ mod mod_offload_bridge_tests {
             pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),
-            seen: Mutex::new(HashSet::new()),
+            seen: Mutex::new(EntityIntSet::default()),
             chunks: Mutex::new(HashSet::new()),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),

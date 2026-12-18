@@ -12818,3 +12818,334 @@ mod m53_mob_tick_perf_tests {
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
     }
 }
+
+/// M54-C: the last SipHash entity tables, and the chunk-frame entity lookup.
+///
+/// Two exactness properties the perf work cannot be allowed to break: every
+/// entity side table answers the whole `i32` id space (a packet may name a
+/// negative id, and a long-lived world reaches `i32::MAX`) with its eviction
+/// bounds intact, and `chunk_frame_entities` splices exactly the block entities
+/// of the chunk asked for — none from the global map, none from a neighbour.
+mod m54_entity_proto_perf_tests {
+    use super::*;
+
+    /// Entity ids the table must keep apart: `next_eid` hands out dense positive
+    /// ids, but `-1`/`-2_147_483_648` are reachable from a packet field and
+    /// `i32::MAX` from a long session, and a hasher that aliases any pair of
+    /// them would hand one mob another's state.
+    const PROBE_EIDS: [i32; 6] = [-1, i32::MIN, 0, 1, 9_001, i32::MAX];
+
+    /// Park one shared eid map for the duration of a test and put it back on
+    /// `Drop`, so a failed assertion cannot leak a row into the next test.
+    struct ParkedMap<V: 'static> {
+        table: &'static Mutex<EntityIntMap<V>>,
+        saved: EntityIntMap<V>,
+    }
+
+    impl<V: 'static> ParkedMap<V> {
+        fn take(table: &'static Mutex<EntityIntMap<V>>) -> Self {
+            let saved = std::mem::take(&mut *table.lock().unwrap_or_else(|e| e.into_inner()));
+            Self { table, saved }
+        }
+    }
+
+    impl<V: 'static> std::ops::Drop for ParkedMap<V> {
+        fn drop(&mut self) {
+            *self.table.lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.saved);
+        }
+    }
+
+    /// The [`EntityIntSet`] half of [`ParkedMap`].
+    struct ParkedSet {
+        table: &'static Mutex<EntityIntSet>,
+        saved: EntityIntSet,
+    }
+
+    impl ParkedSet {
+        fn take(table: &'static Mutex<EntityIntSet>) -> Self {
+            let saved = std::mem::take(&mut *table.lock().unwrap_or_else(|e| e.into_inner()));
+            Self { table, saved }
+        }
+    }
+
+    impl std::ops::Drop for ParkedSet {
+        fn drop(&mut self) {
+            *self.table.lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.saved);
+        }
+    }
+
+    /// Every probe id inserts, reads back, and removes, and the table is empty
+    /// again — the round trip a per-tick lookup does.
+    fn roundtrip_map<V>(table: &Mutex<EntityIntMap<V>>, make: impl Fn(i32) -> V) {
+        let mut rows = table.lock().unwrap_or_else(|e| e.into_inner());
+        for eid in PROBE_EIDS {
+            assert!(
+                rows.insert(eid, make(eid)).is_none(),
+                "each probe id occupies its own row"
+            );
+        }
+        assert_eq!(rows.len(), PROBE_EIDS.len(), "no two probe ids collide");
+        for eid in PROBE_EIDS {
+            assert!(rows.contains_key(&eid), "id {eid} reads back");
+        }
+        for eid in PROBE_EIDS {
+            assert!(rows.remove(&eid).is_some(), "id {eid} removes");
+        }
+        assert!(rows.is_empty(), "the table drains");
+    }
+
+    fn roundtrip_set(table: &Mutex<EntityIntSet>) {
+        let mut rows = table.lock().unwrap_or_else(|e| e.into_inner());
+        for eid in PROBE_EIDS {
+            assert!(rows.insert(eid), "each probe id is inserted once");
+        }
+        assert_eq!(rows.len(), PROBE_EIDS.len(), "no two probe ids collide");
+        for eid in PROBE_EIDS {
+            assert!(rows.contains(&eid), "id {eid} reads back");
+        }
+        for eid in PROBE_EIDS {
+            assert!(rows.remove(&eid), "id {eid} removes");
+        }
+        assert!(rows.is_empty(), "the set drains");
+    }
+
+    /// The four tables M53-B left on the default hasher, plus every eid store in
+    /// `entity_synched_data.rs` and `mob_behaviors.rs`, answer the full id space.
+    #[test]
+    fn every_entity_side_table_roundtrips_the_whole_entity_id_space() {
+        let _guard = world_guard();
+
+        // The four former SipHash tables, parked by the same fixture fields the
+        // save/live paths use.
+        let _sheared = ParkedSet::take(sheared());
+        let _sitting = ParkedSet::take(sitting_cats());
+        let _states = ParkedMap::take(live_mob_states());
+        let _hurt = ParkedMap::take(mob_last_hurt_amount());
+
+        // `entity_synched_data.rs` spawn rolls and change-event ledgers.
+        let _rolls = ParkedMap::take(mob_meta_rolls());
+        let _paintings = ParkedMap::take(painting_variant_rolls());
+        let _pickup = ParkedMap::take(mob_can_pick_up_loot_rolls());
+        let _brown = ParkedSet::take(mooshroom_brown());
+        let _bolt = ParkedMap::take(mooshroom_last_bolt());
+        let _bogged = ParkedSet::take(bogged_sheared());
+        let _ignited = ParkedSet::take(creeper_ignited());
+        let _fuse = ParkedMap::take(creeper_fuse_limits());
+        let _villager = ParkedMap::take(villager_meta_sent());
+        let _shulker = ParkedMap::take(shulker_peek_sent());
+        let _armadillo = ParkedMap::take(armadillo_state_sent());
+        let _guardian = ParkedMap::take(guardian_meta_sent());
+        let _swell = ParkedMap::take(creeper_swell_sent());
+
+        // The breeding and conversion lanes.
+        let _breed = ParkedMap::take(live_animal_breed_states());
+        let _pregnant = ParkedSet::take(live_frog_pregnancies());
+        let _nests = ParkedMap::take(live_turtle_nests());
+        let _drown = ParkedMap::take(live_zombie_drown_states());
+        let _stray = ParkedMap::take(live_skeleton_stray_states());
+
+        // The per-player combat ledgers and the water-touch overlay.
+        let _combat = ParkedMap::take(combat_sessions());
+        let _floating = ParkedMap::take(floating_ticks());
+        let _touches = ParkedMap::take(water_touch_states());
+
+        roundtrip_set(sheared());
+        roundtrip_set(sitting_cats());
+        roundtrip_map(live_mob_states(), |_| LiveMobState::new(0));
+        roundtrip_map(mob_last_hurt_amount(), |_| 1.0f32);
+
+        roundtrip_map(mob_meta_rolls(), |_| MobMetaRolls::default());
+        roundtrip_map(painting_variant_rolls(), |eid| eid as u32);
+        roundtrip_map(mob_can_pick_up_loot_rolls(), |_| true);
+        roundtrip_set(mooshroom_brown());
+        roundtrip_map(mooshroom_last_bolt(), |eid| eid);
+        roundtrip_set(bogged_sheared());
+        roundtrip_set(creeper_ignited());
+        roundtrip_map(creeper_fuse_limits(), |eid| eid as u64);
+        roundtrip_map(villager_meta_sent(), |eid| (eid, eid, eid));
+        roundtrip_map(shulker_peek_sent(), |eid| eid as u8);
+        roundtrip_map(armadillo_state_sent(), |eid| eid as u8);
+        roundtrip_map(guardian_meta_sent(), |eid| (eid < 0, eid));
+        roundtrip_map(creeper_swell_sent(), |eid| eid);
+
+        roundtrip_map(live_animal_breed_states(), |_| AnimalBreedState::default());
+        roundtrip_set(live_frog_pregnancies());
+        roundtrip_map(live_turtle_nests(), |_| TurtleEggState::default());
+        roundtrip_map(live_zombie_drown_states(), |_| ZombieDrownState {
+            submerged: 0,
+            converting: 0,
+        });
+        roundtrip_map(live_skeleton_stray_states(), |eid| eid as u32);
+
+        let now = std::time::Instant::now();
+        roundtrip_map(combat_sessions(), |_| (now, now));
+        roundtrip_map(floating_ticks(), |_| (0u32, 0.0f64));
+        roundtrip_map(water_touch_states(), |_| (false, 0.0f64, 0.0f64, 0.0f64));
+    }
+
+    /// `MAX_MOB_LAST_HURT_ENTRIES` still holds the table to its ceiling, and a
+    /// table at or under it is left alone — including the negative and maximum
+    /// ids, which an eviction must never treat as out of range.
+    #[test]
+    fn mob_last_hurt_amount_keeps_its_ceiling_on_the_entity_int_map() {
+        let _guard = world_guard();
+        let mut rows: EntityIntMap<f32> = EntityIntMap::default();
+        for eid in 0..(MAX_MOB_LAST_HURT_ENTRIES as i32 + 8) {
+            rows.insert(eid, 1.0);
+        }
+        rows.insert(-1, 2.0);
+        rows.insert(i32::MAX, 3.0);
+        bound_mob_last_hurt_amount(&mut rows);
+        assert_eq!(
+            rows.len(),
+            MAX_MOB_LAST_HURT_ENTRIES,
+            "the ceiling trims the table back to exactly its bound"
+        );
+
+        // At the ceiling the helper is a no-op, so a live row survives a sweep.
+        let mut small: EntityIntMap<f32> = EntityIntMap::default();
+        for eid in [-1, 0, 4_242, i32::MAX] {
+            small.insert(eid, 2.5);
+        }
+        bound_mob_last_hurt_amount(&mut small);
+        assert_eq!(small.len(), 4, "a table under the ceiling keeps every row");
+        assert_eq!(small.get(&-1).copied(), Some(2.5), "a negative id is kept");
+        assert_eq!(small.get(&i32::MAX).copied(), Some(2.5), "the maximum id is kept");
+    }
+
+    /// The eviction helpers the sweep uses accept both hashers, so the eid
+    /// stores other lanes still keep on the default hasher trim the same way.
+    #[test]
+    fn the_eviction_helpers_accept_both_hashers() {
+        let mut int_map: EntityIntMap<u8> = EntityIntMap::default();
+        for eid in 0..8 {
+            int_map.insert(eid, 1);
+        }
+        evict_excess_entity_map(&mut int_map, 4);
+        assert_eq!(int_map.len(), 4, "an EntityIntMap trims to the ceiling");
+
+        let mut int_set: EntityIntSet = EntityIntSet::default();
+        for eid in 0..8 {
+            int_set.insert(eid);
+        }
+        evict_excess_entity_ids(&mut int_set, 4);
+        assert_eq!(int_set.len(), 4, "an EntityIntSet trims to the ceiling");
+
+        let mut plain: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        for eid in 0..8 {
+            plain.insert(eid);
+        }
+        evict_excess_entity_ids(&mut plain, 4);
+        assert_eq!(plain.len(), 4, "a default-hasher set still trims");
+    }
+
+    /// `chunk_frame_entities` is exact: nothing for a chunk with no block
+    /// entities, exactly the one block entity for a populated chunk, and nothing
+    /// from the neighbouring chunk either way.
+    #[test]
+    fn chunk_frame_entities_is_exact_for_empty_and_populated_chunks() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let air = name_to_state("air").expect("air state id");
+        // A family `LiveBlockEntity` materializes — a chest is deliberately not
+        // one (`chests()` owns container state), so it would never be spliced.
+        assert!(
+            live_block_entity_id("minecraft:campfire").is_some(),
+            "the campfire family is the one this fixture relies on"
+        );
+        let campfire = name_to_state("campfire").expect("campfire state id");
+        let (x, y, z) = (23, 70, 23);
+        let (dim, cx, cz) = (DimId::Overworld, x >> 4, z >> 4);
+
+        // A chunk no write ever put a block entity in answers empty, on both the
+        // exposed and the occluded lane — the common case, and the one the
+        // indexed lookup returns without touching the world map.
+        assert!(
+            chunk_frame_entities(DimId::Overworld, 996, 996, false).is_empty(),
+            "a chunk with no block entities carries none"
+        );
+        assert!(
+            chunk_frame_entities(DimId::Overworld, 996, 996, true).is_empty(),
+            "the occluded lane is empty for the same chunk"
+        );
+
+        // One campfire with six air neighbours: exposed, unburied, and the whole
+        // block-entity population of `(cx, cz)`.
+        let writes: [((i32, i32, i32), u32); 7] = [
+            ((x, y, z), campfire),
+            ((x + 1, y, z), air),
+            ((x - 1, y, z), air),
+            ((x, y + 1, z), air),
+            ((x, y - 1, z), air),
+            ((x, y, z + 1), air),
+            ((x, y, z - 1), air),
+        ];
+        let mut saved: [((i32, i32, i32), u32); 7] = [((0, 0, 0), 0); 7];
+        for (slot, &((px, py, pz), new)) in writes.iter().enumerate() {
+            let old = block_at(px, py, pz);
+            saved[slot] = ((px, py, pz), old);
+            set_block(px, py, pz, new);
+            live_block_changed(dim, RsPos(px, py, pz), old, new);
+        }
+
+        let frame = chunk_frame_entities(dim, cx, cz, false);
+        let at_cell: Vec<&ChunkBlockEntity> =
+            frame.iter().filter(|(pos, _, _)| *pos == (x, y, z)).collect();
+        assert_eq!(
+            at_cell.len(),
+            1,
+            "the campfire is spliced into its chunk once"
+        );
+        assert!(
+            !at_cell[0].2.is_empty(),
+            "the spliced entry carries network NBT"
+        );
+
+        // The bucket the production query now reads agrees with the frame.
+        let indexed = live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries_in_chunk(dim, cx, cz);
+        assert!(
+            indexed.contains(&(dim, x, y, z)),
+            "the chunk index holds the cell the frame splices"
+        );
+
+        // The campfire is next door, not in the neighbouring chunk.
+        let neighbour = chunk_frame_entities(dim, cx + 1, cz, false);
+        assert!(
+            neighbour.iter().all(|(pos, _, _)| *pos != (x, y, z)),
+            "a chunk never splices its neighbour's block entities"
+        );
+
+        for (&((px, py, pz), new), ((_, _, _), old)) in writes.iter().zip(saved) {
+            set_block(px, py, pz, old);
+            live_block_changed(dim, RsPos(px, py, pz), new, old);
+        }
+    }
+
+    /// The revision `chunk_frame_lookup` derives is a function of the world
+    /// state alone: two probes of an unchanged chunk agree, whether the cache
+    /// answers both from the store or neither.
+    #[test]
+    fn chunk_frame_lookup_revision_is_stable_for_an_unchanged_chunk() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let (dim, cx, cz) = (DimId::Overworld, 998, 998);
+        let mut gen: GenSources = HashMap::new();
+        let first = chunk_frame_lookup(None, &mut gen, dim, cx, cz, false);
+        let second = chunk_frame_lookup(None, &mut gen, dim, cx, cz, false);
+        match (first, second) {
+            (ChunkFrameLookup::Miss(a), ChunkFrameLookup::Miss(b)) => assert_eq!(
+                a.revision, b.revision,
+                "an unchanged chunk must derive the same revision twice"
+            ),
+            (ChunkFrameLookup::Hit(a), ChunkFrameLookup::Hit(b)) => {
+                assert_eq!(a, b, "a cached frame is byte-stable while nothing changes")
+            }
+            _ => panic!("an unchanged world must not change the lookup outcome"),
+        }
+    }
+}

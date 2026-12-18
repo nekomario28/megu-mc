@@ -163,7 +163,7 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         pearl_cd: Mutex::new(past),
         xp: Mutex::new(0),
         skin: Mutex::new(None),
-        seen: Mutex::new(HashSet::new()),
+        seen: Mutex::new(EntityIntSet::default()),
         chunks: Mutex::new(HashSet::new()),
         gen_sources: Mutex::new(HashMap::new()),
         gm: Mutex::new(0),

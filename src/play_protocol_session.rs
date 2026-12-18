@@ -1654,7 +1654,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         absorb: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.absorption)),
         pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        seen: Mutex::new(HashSet::new()),
+        seen: Mutex::new(EntityIntSet::default()),
         chunks: Mutex::new(sent),
         chunk_ack: Mutex::new(chunk_ack),
         gen_sources: Mutex::new(gen),
