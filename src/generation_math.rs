@@ -798,23 +798,55 @@ impl Perlin {
         let mut d5 = [0.0f64; 4];
         let mut d6 = [0.0f64; 4];
         let mut d7 = [0.0f64; 4];
-        for k in 0..4 {
-            let (px, py, pz) = (ix[k], iy[k], iz[k]);
-            let (dx, dy, dz) = (rx[k], ry[k], rz[k]);
-            let x0 = self.perm(px);
-            let x1 = self.perm(px + 1);
-            let xy00 = self.perm(x0 + py);
-            let xy01 = self.perm(x0 + py + 1);
-            let xy10 = self.perm(x1 + py);
-            let xy11 = self.perm(x1 + py + 1);
-            d0[k] = Self::grad_dot(self.perm(xy00 + pz), dx, dy, dz);
-            d1[k] = Self::grad_dot(self.perm(xy10 + pz), dx - 1.0, dy, dz);
-            d2[k] = Self::grad_dot(self.perm(xy01 + pz), dx, dy - 1.0, dz);
-            d3[k] = Self::grad_dot(self.perm(xy11 + pz), dx - 1.0, dy - 1.0, dz);
-            d4[k] = Self::grad_dot(self.perm(xy00 + pz + 1), dx, dy, dz - 1.0);
-            d5[k] = Self::grad_dot(self.perm(xy10 + pz + 1), dx - 1.0, dy, dz - 1.0);
-            d6[k] = Self::grad_dot(self.perm(xy01 + pz + 1), dx, dy - 1.0, dz - 1.0);
-            d7[k] = Self::grad_dot(self.perm(xy11 + pz + 1), dx - 1.0, dy - 1.0, dz - 1.0);
+        if x_same && z_same {
+            // The climate/surface batches step along y, so four lanes share `x` and `z` and
+            // only `y` differs: `perm(px)`/`perm(px+1)` and the four `z`-independent gradient
+            // terms are per-octave constants here. Same lookups, same order, same values as
+            // the general loop below - only hoisted out of the lane loop, exactly as
+            // `get_8_avx512` already does for its eight lanes.
+            let x0 = self.perm(ix[0]);
+            let x1 = self.perm(ix[0] + 1);
+            let pz = iz[0];
+            let dx = rx[0];
+            let dx1 = dx - 1.0;
+            let dz = rz[0];
+            let dz1 = dz - 1.0;
+            for k in 0..4 {
+                let py = iy[k];
+                let dy = ry[k];
+                let dy1 = dy - 1.0;
+                let xy00 = self.perm(x0 + py);
+                let xy01 = self.perm(x0 + py + 1);
+                let xy10 = self.perm(x1 + py);
+                let xy11 = self.perm(x1 + py + 1);
+                d0[k] = Self::grad_dot(self.perm(xy00 + pz), dx, dy, dz);
+                d1[k] = Self::grad_dot(self.perm(xy10 + pz), dx1, dy, dz);
+                d2[k] = Self::grad_dot(self.perm(xy01 + pz), dx, dy1, dz);
+                d3[k] = Self::grad_dot(self.perm(xy11 + pz), dx1, dy1, dz);
+                d4[k] = Self::grad_dot(self.perm(xy00 + pz + 1), dx, dy, dz1);
+                d5[k] = Self::grad_dot(self.perm(xy10 + pz + 1), dx1, dy, dz1);
+                d6[k] = Self::grad_dot(self.perm(xy01 + pz + 1), dx, dy1, dz1);
+                d7[k] = Self::grad_dot(self.perm(xy11 + pz + 1), dx1, dy1, dz1);
+            }
+        } else {
+            for k in 0..4 {
+                let (px, py, pz) = (ix[k], iy[k], iz[k]);
+                let (dx, dy, dz) = (rx[k], ry[k], rz[k]);
+                let x0 = self.perm(px);
+                let x1 = self.perm(px + 1);
+                let xy00 = self.perm(x0 + py);
+                let xy01 = self.perm(x0 + py + 1);
+                let xy10 = self.perm(x1 + py);
+                let xy11 = self.perm(x1 + py + 1);
+                d0[k] = Self::grad_dot(self.perm(xy00 + pz), dx, dy, dz);
+                d1[k] = Self::grad_dot(self.perm(xy10 + pz), dx - 1.0, dy, dz);
+                d2[k] = Self::grad_dot(self.perm(xy01 + pz), dx, dy - 1.0, dz);
+                d3[k] = Self::grad_dot(self.perm(xy11 + pz), dx - 1.0, dy - 1.0, dz);
+                d4[k] = Self::grad_dot(self.perm(xy00 + pz + 1), dx, dy, dz - 1.0);
+                d5[k] = Self::grad_dot(self.perm(xy10 + pz + 1), dx - 1.0, dy, dz - 1.0);
+                d6[k] = Self::grad_dot(self.perm(xy01 + pz + 1), dx, dy - 1.0, dz - 1.0);
+                d7[k] = Self::grad_dot(self.perm(xy11 + pz + 1), dx - 1.0, dy - 1.0, dz - 1.0);
+            }
         }
         let v0 = _mm256_loadu_pd(d0.as_ptr());
         let v1 = _mm256_loadu_pd(d1.as_ptr());
@@ -2018,11 +2050,12 @@ impl BlendedNoise {
 
     /// Four octaves at once, with no `unsafe`: the same per-lane expression sequence as
     /// `sample_8_avx512` (no FMA, no reassociation, `A * B` and `A + B` exactly where the
-    /// scalar `smooth`/`lerp3` put them), written over `[f64; 4]` so LLVM vectorises the
-    /// smooth+lerp stage to `__m128d` pairs on SSE2, one `__m256d` on AVX2 and two
-    /// `float64x2_t` on ARM64 NEON. The returned values are bit-identical to the scalar
-    /// `layer.get_smeared(...)` of the same four octaves, so the caller's ascending
-    /// `value += vals[k] / freqs[k]` summation cannot move either.
+    /// scalar `smooth`/`lerp3` put them), written as two stages over `[f64; 4]` - a scalar
+    /// gather stage and a branchless `smooth`+`lerp3` stage - so LLVM vectorises the second
+    /// stage to `__m128d` pairs on SSE2, one `__m256d` on AVX2 and two `float64x2_t` on ARM64
+    /// NEON. The returned values are bit-identical to the scalar `layer.get_smeared(...)` of
+    /// the same four octaves, so the caller's ascending `value += vals[k] / freqs[k]`
+    /// summation cannot move either.
     fn sample_4_portable(
         layers: &[Perlin],
         x: f64,
@@ -2032,12 +2065,14 @@ impl BlendedNoise {
         mut freq: f64,
     ) -> ([f64; 4], [f64; 4], f64) {
         let mut freqs = [0.0f64; 4];
-        // The lerp weights (`smooth(rx)`, `smooth(ory)`, `smooth(rz)`) and the eight corner
-        // gradients, one lane per octave. `ry_s` is the pre-fudge lane: `get_smeared` weights
-        // the y lerp by `ry` while the gradients step from `ry - fudge`.
-        let mut rx_s = [0.0f64; 4];
-        let mut ry_s = [0.0f64; 4];
-        let mut rz_s = [0.0f64; 4];
+        // Stage 1 is the scalar, branchy half: the wrap/floor split, the permutation gathers
+        // and the eight gradient dots of each octave. `rx`/`ory`/`rz` are stored **raw** - no
+        // `smooth` is applied here - so this loop carries no floating-point polynomial for a
+        // later stage to reorder, and the polynomial stage below runs with no gather, branch
+        // or option check in its body.
+        let mut rx = [0.0f64; 4];
+        let mut ory = [0.0f64; 4];
+        let mut rz = [0.0f64; 4];
         let mut d0 = [0.0f64; 4];
         let mut d1 = [0.0f64; 4];
         let mut d2 = [0.0f64; 4];
@@ -2061,40 +2096,50 @@ impl BlendedNoise {
             let px = wx.floor() as i32;
             let py = wy.floor() as i32;
             let pz = wz.floor() as i32;
-            let rx = wx - px as f64;
-            let ory = wy - py as f64;
-            let rz = wz - pz as f64;
-            rx_s[k] = smooth(rx);
-            ry_s[k] = smooth(ory);
-            rz_s[k] = smooth(rz);
-            let lim = if oy >= 0.0 && oy < ory { oy } else { ory };
+            rx[k] = wx - px as f64;
+            ory[k] = wy - py as f64;
+            rz[k] = wz - pz as f64;
+            // `ory` is the pre-fudge lane: `get_smeared` weights the y lerp by `ry` while the
+            // gradients step from `ry - fudge`.
+            let dx = rx[k];
+            let oy_frac = ory[k];
+            let dz = rz[k];
+            let lim = if oy >= 0.0 && oy < oy_frac { oy } else { oy_frac };
             let fudge = (lim / fudge_y_scale + 1.0e-7).floor() * fudge_y_scale;
-            let dy = ory - fudge;
-            let dx1 = rx - 1.0;
+            let dy = oy_frac - fudge;
+            let dx1 = dx - 1.0;
             let dy1 = dy - 1.0;
-            let dz1 = rz - 1.0;
+            let dz1 = dz - 1.0;
             let x0 = layer.perm(px);
             let x1 = layer.perm(px + 1);
             let xy00 = layer.perm(x0 + py);
             let xy01 = layer.perm(x0 + py + 1);
             let xy10 = layer.perm(x1 + py);
             let xy11 = layer.perm(x1 + py + 1);
-            d0[k] = Perlin::grad_dot(layer.perm(xy00 + pz), rx, dy, rz);
-            d1[k] = Perlin::grad_dot(layer.perm(xy10 + pz), dx1, dy, rz);
-            d2[k] = Perlin::grad_dot(layer.perm(xy01 + pz), rx, dy1, rz);
-            d3[k] = Perlin::grad_dot(layer.perm(xy11 + pz), dx1, dy1, rz);
-            d4[k] = Perlin::grad_dot(layer.perm(xy00 + pz + 1), rx, dy, dz1);
+            d0[k] = Perlin::grad_dot(layer.perm(xy00 + pz), dx, dy, dz);
+            d1[k] = Perlin::grad_dot(layer.perm(xy10 + pz), dx1, dy, dz);
+            d2[k] = Perlin::grad_dot(layer.perm(xy01 + pz), dx, dy1, dz);
+            d3[k] = Perlin::grad_dot(layer.perm(xy11 + pz), dx1, dy1, dz);
+            d4[k] = Perlin::grad_dot(layer.perm(xy00 + pz + 1), dx, dy, dz1);
             d5[k] = Perlin::grad_dot(layer.perm(xy10 + pz + 1), dx1, dy, dz1);
-            d6[k] = Perlin::grad_dot(layer.perm(xy01 + pz + 1), rx, dy1, dz1);
+            d6[k] = Perlin::grad_dot(layer.perm(xy01 + pz + 1), dx, dy1, dz1);
             d7[k] = Perlin::grad_dot(layer.perm(xy11 + pz + 1), dx1, dy1, dz1);
         }
-        // Seven lerp stages per lane, contiguous across `k`: the shape the loop vectoriser
-        // turns into packed doubles. `lerp3` is the scalar helper the whole port is pinned
-        // against, so the lane values stay bit-identical by construction.
+        // Stage 2 is branchless and four-wide: `smooth` on the three axes and `lerp3`'s seven
+        // stages for the four octaves, with nothing but arithmetic in the loop body, so LLVM
+        // keeps the lanes in packed doubles (`__m128d` pairs on SSE2, one `__m256d` on AVX2,
+        // `float64x2_t` pairs on ARM64 NEON) - the same shape `sample_8_avx512` gives its
+        // eight lanes explicitly. `lerp3` and `smooth` are the scalar helpers the whole port
+        // is pinned against, so the lane values stay bit-identical by construction: the y
+        // weight is `smooth(ory)` (pre-fudge, as `Perlin::sample_lerp` takes it), the
+        // gradients already carry `ry - fudge`.
         let mut out = [0.0f64; 4];
         for k in 0..4usize {
+            let a = smooth(rx[k]);
+            let b = smooth(ory[k]);
+            let c = smooth(rz[k]);
             out[k] = lerp3(
-                rx_s[k], ry_s[k], rz_s[k], d0[k], d1[k], d2[k], d3[k], d4[k], d5[k], d6[k], d7[k],
+                a, b, c, d0[k], d1[k], d2[k], d3[k], d4[k], d5[k], d6[k], d7[k],
             );
         }
         (out, freqs, freq)
@@ -2387,6 +2432,218 @@ mod tests {
                     "stack of {} layers at ({x},{y},{z})",
                     layers.len()
                 );
+            }
+        }
+    }
+}
+
+/// Bit-exactness pins for the wide kernels, in the **default** test build: each one compares
+/// a vectorised arm against the scalar expression it is required to reproduce, so it needs no
+/// vanilla fixture and fails if a later change lets the two drift by one rounding.
+///
+/// Covered: `Perlin::get_4`/`get_8` (column lanes, general lanes, and the `-0.0` /
+/// near-integer / past-`wrap` coordinates), `Normal::eval_x4_uncached`/
+/// `eval_x8_uncached`/`get_4`/`get_8` on both encodings (1.21.1
+/// `firstOctave`+amplitudes, and the converted per-octave-normalized form), and
+/// `BlendedNoise::sample`'s 4-wide and 8-wide octave stages across `smear`/`y_scale`
+/// configurations.
+#[cfg(test)]
+mod wide_kernel_bits {
+    use super::*;
+
+    /// Lanes that exercise the branchy parts: both signs, `-0.0`, fractions, a value just
+    /// under an integer, and magnitudes past `wrap`'s 2^25 rounding window (where `wrap`
+    /// subtracts a rounded multiple instead of returning the input).
+    const LANE_X: [f64; 4] = [0.0, -0.0, 0.5, 1.999_999_9];
+    const LANE_Y: [f64; 4] = [-0.0, 0.25, -2.0, 1234.567_8];
+    const LANE_Z: [f64; 4] = [-3.0, 0.75, -0.0, 33_554_433.25];
+
+    fn lanes8() -> ([f64; 8], [f64; 8], [f64; 8]) {
+        let mut x = [0.0f64; 8];
+        let mut y = [0.0f64; 8];
+        let mut z = [0.0f64; 8];
+        for k in 0..8usize {
+            x[k] = if k < 4 {
+                LANE_X[k]
+            } else {
+                -LANE_X[k - 4] * 3.0
+            };
+            y[k] = LANE_Y[k % 4] * 1.5 - (k as f64);
+            z[k] = LANE_Z[(k * 3) % 4];
+        }
+        (x, y, z)
+    }
+
+    #[test]
+    fn perlin_wide_arms_match_the_scalar_sample() {
+        let p = Perlin::new(&mut Xor::seed(0x5EED_1234));
+        // Column shape: four different `y` on one `(x, z)`. This is the shape the climate and
+        // surface batches sample in, and the one `get_4_avx2`/`get_8_avx512` specialise
+        // (`x_same && z_same`).
+        let col = p.get_4([LANE_X[0]; 4], LANE_Y, [LANE_Z[1]; 4]);
+        for k in 0..4usize {
+            assert_eq!(
+                col[k].to_bits(),
+                p.get(LANE_X[0], LANE_Y[k], LANE_Z[1]).to_bits(),
+                "column lane {k}"
+            );
+        }
+        // General shape: every lane its own cell.
+        let gen = p.get_4(LANE_X, LANE_Y, LANE_Z);
+        for k in 0..4usize {
+            assert_eq!(
+                gen[k].to_bits(),
+                p.get(LANE_X[k], LANE_Y[k], LANE_Z[k]).to_bits(),
+                "general lane {k}"
+            );
+        }
+        // Eight lanes: the AVX-512 kernel where the host has it, two `get_4` calls where not.
+        let (x8, y8, z8) = lanes8();
+        let eight = p.get_8(x8, y8, z8);
+        for k in 0..8usize {
+            assert_eq!(
+                eight[k].to_bits(),
+                p.get(x8[k], y8[k], z8[k]).to_bits(),
+                "eight lane {k}"
+            );
+        }
+        // The same-x/same-z eight-lane arm.
+        let col8 = p.get_8(
+            [LANE_X[0]; 8],
+            [-0.0, 0.125, 0.25, 0.5, 1.0, -1.0, 7.5, 64.0],
+            [LANE_Z[1]; 8],
+        );
+        for k in 0..8usize {
+            let y = [-0.0, 0.125, 0.25, 0.5, 1.0, -1.0, 7.5, 64.0][k];
+            assert_eq!(
+                col8[k].to_bits(),
+                p.get(LANE_X[0], y, LANE_Z[1]).to_bits(),
+                "column-eight lane {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_wide_arms_match_the_scalar_value() {
+        // Both encodings of the same vanilla construction: `normal_new_amps` keeps the
+        // per-octave weights separate (1.21.1 `firstOctave` + amplitudes), `normal_new` folds
+        // the normalization into each octave. A zero amplitude in the middle exercises the
+        // dense-active-octave packing on the native side.
+        let mut r = Xor::seed(4242);
+        let native = normal_new_amps(&mut r, -7, &[1.0, 0.5, 1.0, 0.0, 0.75]);
+        let converted = normal_new(&mut r, -7, 1.0, &[1.0, 1.0, 0.5, 1.0]);
+        let (x8, y8, z8) = lanes8();
+        for noise in [&native, &converted] {
+            let four = noise.eval_x4_uncached(LANE_X, LANE_Y, LANE_Z);
+            for k in 0..4usize {
+                assert_eq!(
+                    four[k].to_bits(),
+                    noise.get_uncached(LANE_X[k], LANE_Y[k], LANE_Z[k]).to_bits(),
+                    "eval_x4 lane {k}"
+                );
+                assert_eq!(
+                    noise.get_4(LANE_X, LANE_Y, LANE_Z)[k].to_bits(),
+                    noise.get_uncached(LANE_X[k], LANE_Y[k], LANE_Z[k]).to_bits(),
+                    "get_4 lane {k}"
+                );
+            }
+            let eight = noise.eval_x8_uncached(x8, y8, z8);
+            let cached8 = noise.get_8(x8, y8, z8);
+            for k in 0..8usize {
+                let want = noise.get_uncached(x8[k], y8[k], z8[k]).to_bits();
+                assert_eq!(eight[k].to_bits(), want, "eval_x8 lane {k}");
+                assert_eq!(cached8[k].to_bits(), want, "get_8 lane {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn blended_noise_wide_octaves_match_the_scalar_loop() {
+        // `xzs`/`ys`/`xzf`/`yf`/`smear` from the vanilla presets' `old_blended_noise`
+        // dimensions, plus a stretched `y_scale` and a larger smear. `y_scale` scales both
+        // the y coordinate and the fudge step, so it changes the `ry - fudge` lane, not just
+        // the input.
+        let configs = [
+            (0.25f64, 0.25f64, 80.0f64, 160.0f64, 4.0f64),
+            (0.25, 0.375, 80.0, 60.0, 8.0),
+            (0.25, 0.125, 80.0, 160.0, 8.0),
+            (1.0, 2.0, 20.0, 40.0, 0.5),
+        ];
+        let coords = [
+            (0.0f64, 0.0f64, -0.0f64),
+            (0.5, -0.25, 123.456),
+            (-987.654, 3.5, -0.0625),
+            (1.0e7, -1.0e7, 33_554_432.5),
+            (-64.0, 320.0, 1.9e15),
+        ];
+        for (i, &(xzs, ys, xzf, yf, smear)) in configs.iter().enumerate() {
+            let noise = BlendedNoise::legacy(4242 + i as u64, xzs, ys, xzf, yf, smear);
+            let outer_smear = noise.ym * noise.smear;
+            // Each stack with the coordinate scale and fudge step `BlendedNoise::get` hands
+            // it: `main` is sampled through `xzf`/`yf`, `min`/`max` at the unscaled
+            // `xzm`/`ym` range.
+            let stacks = [
+                (&noise.main, noise.xzf, noise.yf, outer_smear / noise.yf),
+                (&noise.min, 1.0, 1.0, outer_smear),
+                (&noise.max, 1.0, 1.0, outer_smear),
+            ];
+            for &(x, y, z) in &coords {
+                for (layers, xz_scale, y_scale, stack_smear) in stacks {
+                    let (x, y, z) = (x / xz_scale, y / y_scale, z / xz_scale);
+                    let scalar = || {
+                        let mut value = 0.0;
+                        let mut frequency = 1.0;
+                        for layer in layers {
+                            value += layer.get_smeared(
+                                x * frequency,
+                                y * frequency,
+                                z * frequency,
+                                stack_smear * frequency,
+                            ) / frequency;
+                            frequency /= 2.0;
+                        }
+                        value
+                    };
+                    // The stage in isolation, one four-octave batch at a time, at the
+                    // frequency the previous batch left for it.
+                    let mut freq = 1.0;
+                    let mut j = 0usize;
+                    while j + 4 <= layers.len() {
+                        let (vals, freqs, next) = BlendedNoise::sample_4_portable(
+                            &layers[j..j + 4],
+                            x,
+                            y,
+                            z,
+                            stack_smear,
+                            freq,
+                        );
+                        for k in 0..4usize {
+                            let want = layers[j + k].get_smeared(
+                                x * freqs[k],
+                                y * freqs[k],
+                                z * freqs[k],
+                                stack_smear * freqs[k],
+                            );
+                            assert_eq!(
+                                vals[k].to_bits(),
+                                want.to_bits(),
+                                "config {i} stack {} lane {k} at ({x},{y},{z})",
+                                layers.len()
+                            );
+                        }
+                        freq = next;
+                        j += 4;
+                    }
+                    // The whole stack, through whatever arm the CPU selects
+                    // (`sample_8_avx512` where AVX-512F+DQ exist, `sample_4_portable`
+                    // otherwise), against the scalar recurrence.
+                    assert_eq!(
+                        BlendedNoise::sample(layers, x, y, z, stack_smear).to_bits(),
+                        scalar().to_bits(),
+                        "config {i} stack of {} layers at ({x},{y},{z})",
+                        layers.len()
+                    );
+                }
             }
         }
     }

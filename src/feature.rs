@@ -13553,12 +13553,26 @@ impl PoolMsg {
     }
 }
 
-type PopQueue = std::sync::Mutex<std::collections::BinaryHeap<PoolJob>>;
+/// The pool's job heap plus the count of workers parked on the queue's condvar.
+///
+/// The parked count is what turns a wake-up into a work item. A worker increments it under
+/// the queue mutex immediately before `Condvar::wait` (which releases the same mutex
+/// atomically), so the owner can read an exact number of sleepers and wake exactly that many
+/// — one notification per queued job, not one broadcast per job that wakes the whole pool to
+/// find one item. A worker that is not parked never needs waking: it re-locks the queue at
+/// the top of its loop after finishing a job, so anything left in the heap is picked up there.
+struct PopQueueState {
+    heap: std::collections::BinaryHeap<PoolJob>,
+    parked: usize,
+}
+
+type PopQueue = std::sync::Mutex<PopQueueState>;
+type PopQueueCv = std::sync::Condvar;
 
 /// Hand the owner's newly runnable chunks and just-committed flush jobs to the pool.
 fn dispatch_jobs(
     queue: &PopQueue,
-    queue_cv: &std::sync::Condvar,
+    queue_cv: &PopQueueCv,
     ready: &mut Vec<usize>,
     flushes: &mut Vec<PoolJob>,
     tail_depth: &[usize],
@@ -13566,22 +13580,25 @@ fn dispatch_jobs(
     if ready.is_empty() && flushes.is_empty() {
         return;
     }
-    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-    let pushed = ready.len() + flushes.len();
-    for i in ready.drain(..) {
-        q.push(PoolJob::Place {
-            prio: tail_depth[i],
-            index: i,
-        });
-    }
-    for job in flushes.drain(..) {
-        q.push(job);
-    }
-    drop(q);
-    if pushed == 1 {
+    let wake = {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let pushed = ready.len() + flushes.len();
+        for i in ready.drain(..) {
+            q.heap.push(PoolJob::Place {
+                prio: tail_depth[i],
+                index: i,
+            });
+        }
+        for job in flushes.drain(..) {
+            q.heap.push(job);
+        }
+        pushed.min(q.parked)
+    };
+    // Notified after the lock is released, so a woken worker never immediately contends with
+    // the owner for the mutex it just held. Extra jobs beyond the parked count stay in the
+    // heap for the next worker to finish its current job.
+    for _ in 0..wake {
         queue_cv.notify_one();
-    } else {
-        queue_cv.notify_all();
     }
 }
 
@@ -13670,8 +13687,11 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     // The ready queue: the owner pushes chunks whose predecessors are all
     // committed, plus one flush job per commit; workers drain the highest
     // critical-path (`tail_depth`) job first.
-    let queue: PopQueue = std::sync::Mutex::new(std::collections::BinaryHeap::new());
-    let queue_cv = std::sync::Condvar::new();
+    let queue: PopQueue = std::sync::Mutex::new(PopQueueState {
+        heap: std::collections::BinaryHeap::new(),
+        parked: 0,
+    });
+    let queue_cv = PopQueueCv::new();
     let queue_closed = std::sync::atomic::AtomicBool::new(false);
     let mut ready: Vec<usize> = (0..n).filter(|&i| dep_left[i] == 0).collect();
     // Commits whose write map is waiting for a flush job, in commit order.
@@ -13722,13 +13742,17 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     let job = {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = q.pop() {
+                            if let Some(job) = q.heap.pop() {
                                 break Some(job);
                             }
                             if queue_closed.load(std::sync::atomic::Ordering::Relaxed) {
                                 break None;
                             }
+                            // Park under the same mutex `Condvar::wait` releases, so the
+                            // owner's `parked` read is exact and one push wakes one waiter.
+                            q.parked += 1;
                             q = queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            q.parked -= 1;
                         }
                     };
                     let Some(job) = job else { break };
