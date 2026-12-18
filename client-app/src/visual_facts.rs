@@ -113,6 +113,23 @@ pub enum BiomeTint {
     Water,
 }
 
+/// The stem lambda `BlockColors.createDefault()` registers for `melon_stem`
+/// and `pumpkin_stem`, as `0xRRGGBB`.
+///
+/// The gradient is the vanilla formula (`red = age * 32`, `green = 255 - age *
+/// 8`, `blue = age * 4`), not a table: `StemBlock.AGE` is an integer property
+/// limited to `0..=7`, and its endpoint is the colour the jar hands
+/// `attached_pumpkin_stem` as a constant (`0xE0C71C`), which a caller can use
+/// to check the two agree. The clamp is the property's own range, so a state
+/// outside it cannot exist in vanilla and the arithmetic never underflows.
+pub fn stem_age_tint(age: u8) -> u32 {
+    let age = u32::from(age.min(7));
+    let red = age * 32;
+    let green = 255 - age * 8;
+    let blue = age * 4;
+    (red << 16) | (green << 8) | blue
+}
+
 /// How one registered block tint resolves, derived from the provider's kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TintSource {
@@ -123,7 +140,10 @@ pub enum TintSource {
     /// `RedStoneWireBlock.getColorForPower(state.getValue(POWER))`; the caller
     /// reads the `power` property and [`VisualFacts::wire_color`].
     RedstonePower,
-    /// A shape this slice cannot express (stem age gradient, unclassified).
+    /// `StemBlock.AGE` through [`stem_age_tint`]; the caller reads the `age`
+    /// property.
+    StemAge,
+    /// A shape this slice cannot express (an unclassified lambda).
     Unsupported,
 }
 
@@ -183,6 +203,9 @@ impl TintProvider {
         let has = |kind: TintKind| self.kinds.contains(&kind);
         if has(TintKind::RedstonePower) {
             return TintSource::RedstonePower;
+        }
+        if has(TintKind::StemAge) {
+            return TintSource::StemAge;
         }
         if has(TintKind::Grass) || has(TintKind::GrassConstant) {
             return TintSource::Biome(BiomeTint::Grass);
@@ -2863,11 +2886,24 @@ mod tests {
         );
         assert_eq!(
             facts.tint_source("test_stem"),
-            Some(TintSource::Unsupported)
+            Some(TintSource::StemAge)
         );
         assert_eq!(facts.tint_source("stone"), None);
         let petals = facts.tint_provider("test_petals").expect("registered");
         assert!(petals.tint_index_gated && petals.returns_missing);
+    }
+
+    /// The stem gradient is the vanilla formula, so its endpoint has to land on
+    /// the constant the jar registers for the attached stems: age `7` is
+    /// `0xE0C71C`, the same colour `attached_pumpkin_stem` returns outright.
+    #[test]
+    fn stem_age_tint_is_the_vanilla_gradient() {
+        assert_eq!(stem_age_tint(0), 0x00_ff00);
+        assert_eq!(stem_age_tint(3), 0x60_e70c);
+        assert_eq!(stem_age_tint(7), 0xe0_c71c);
+        // `StemBlock.AGE` is `0..=7`, so the clamp is the property's own range
+        // rather than a policy choice.
+        assert_eq!(stem_age_tint(u8::MAX), stem_age_tint(7));
     }
 
     #[test]

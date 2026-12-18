@@ -12877,17 +12877,6 @@ impl Gen {
         }
     }
 
-    /// Vanilla's preliminary surface level for one column: the bilinear
-    /// interpolation of the four corner heights, plus the surface noise, minus
-    /// the 8 block window (`SurfaceRules.Context`'s preliminary surface level).
-    /// `above_preliminary_surface` is `y >= this`.
-    pub(crate) fn prelim_min(&mut self, x: i32, z: i32) -> i32 {
-        let (cx, cz) = (x >> 4, z >> 4);
-        let h = self.prelim_corners(cx, cz, false);
-        let run_depth = self.run_depth(x, z);
-        self.est_min((x & 15) as usize, (z & 15) as usize, h, run_depth, false)
-    }
-
     fn sdb_le_limit(&mut self, c: &SC, lz: &mut LazySdb<'_>, limit: i32) -> bool {
         if limit <= 0 {
             return false;
@@ -21644,28 +21633,33 @@ impl Gen {
     /// single position: the surface rule evaluated with one block of stone above
     /// and below, and the fluid height the carved state implies. A carver calls
     /// this to restore the top material under a cave mouth it opened.
+    ///
+    /// `cc` is the chunk being carved, which the caller already holds: the carver only ever
+    /// aims inside it, so `cols(x >> 4, z >> 4)` would answer with this same column set, and
+    /// that chunk's `surfaceDepth` memo already holds this column's `run_depth` — the noise
+    /// sample `prelim_min` would repeat per restored cell.
     pub(crate) fn top_material_at(
         &mut self,
+        cc: &ChunkCols,
         x: i32,
         y: i32,
         z: i32,
         is_fluid: bool,
     ) -> Option<u32> {
         let root = self.surface_rule?;
-        // Vanilla's `topMaterial` never asks the aquifer, but this `cols` lookup can build
-        // columns on a cold generator — or answer from a share on one that did not — and the
-        // `aq_sched` flag it would leave is this generator's own history leaking into the
-        // carve's mark gate. Keep the flag across the lookup either way.
+        // Vanilla's `topMaterial` never asks the aquifer, but filling these two memos can —
+        // and the `aq_sched` flag that would leave is this generator's own history leaking
+        // into the carve's mark gate. Keep the flag across the lookups either way.
         let sched = self.aq_sched;
-        let cc = self.cols(x >> 4, z >> 4);
+        let h = self.prelim_corners(x >> 4, z >> 4, false);
+        let rd = cc.mats.run_depths(self)[(z & 15) as usize * 16 + (x & 15) as usize];
         self.aq_sched = sched;
-        let cc = cc?;
         let mut c = SC::new();
         c.x = x;
         c.z = z;
         c.y = y;
-        c.run_depth = self.run_depth(x, z);
-        c.est_min = self.prelim_min(x, z);
+        c.run_depth = rd;
+        c.est_min = self.est_min((x & 15) as usize, (z & 15) as usize, h, rd, false);
         c.sda = 1;
         c.sdb = 1;
         c.fluid = if is_fluid { y + 1 } else { i32::MIN };
@@ -24828,6 +24822,19 @@ pub(crate) fn lock_gen_for_tests() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(all(test, megu_vanilla_data))]
 mod wg_tests {
     use super::*;
+
+    impl Gen {
+        /// Vanilla's preliminary surface level for one column: the bilinear
+        /// interpolation of the four corner heights, plus the surface noise, minus
+        /// the 8 block window (`SurfaceRules.Context`'s preliminary surface level).
+        /// `above_preliminary_surface` is `y >= this`.
+        fn prelim_min(&mut self, x: i32, z: i32) -> i32 {
+            let (cx, cz) = (x >> 4, z >> 4);
+            let h = self.prelim_corners(cx, cz, false);
+            let run_depth = self.run_depth(x, z);
+            self.est_min((x & 15) as usize, (z & 15) as usize, h, run_depth, false)
+        }
+    }
 
     /// The test cache around [`Gen::load_preset`] exists because a build is
     /// expensive, and it may only remember builds that succeeded. A build that

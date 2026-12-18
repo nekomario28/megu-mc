@@ -1517,10 +1517,19 @@ fn fluid_block_and_cell(sid: u32, level: u8, water: bool) -> (Block, FluidCell) 
 /// `BlockColors.createDefault()` in [`crate::visual_facts`]; nothing here lists
 /// a block. `biome_tint_default` stays the no-climate answer for the three
 /// colormap lanes, exactly like `mesh_block_for_biome` already used.
-fn tint_values(source: TintSource) -> (u32, bool) {
+fn tint_values(source: TintSource, state_name: &str) -> (u32, bool) {
     match source {
         TintSource::Biome(kind) => (biome_tint_default(biome_kind(kind)), true),
         TintSource::Constant(rgb) => (rgb, false),
+        // `StemBlock.AGE` through the vanilla gradient. A state without the
+        // property (coarse tables only) stays untinted for the same reason the
+        // wire arm does: borrowing age 0 would invent a growth stage.
+        TintSource::StemAge => (
+            state_property(state_name, "age")
+                .and_then(|value| value.parse::<u8>().ok())
+                .map_or(0, visual_facts::stem_age_tint),
+            false,
+        ),
         TintSource::RedstonePower | TintSource::Unsupported => (0, false),
     }
 }
@@ -1547,7 +1556,8 @@ fn state_property<'a>(state_name: &'a str, key: &str) -> Option<&'a str> {
 /// Per-state tint plus whether the biome colormap may override it. The
 /// `BlockColors` registration behind every block, and the wire power colours,
 /// come from [`crate::visual_facts`]; the power gradient is the artifact's 16
-/// entries rather than a second copy of `RedStoneWireBlock`'s formula.
+/// entries rather than a second copy of `RedStoneWireBlock`'s formula, and the
+/// stem gradient is [`visual_facts::stem_age_tint`] over `StemBlock.AGE`.
 fn state_tint(short: &str, state_name: &str) -> (u32, bool) {
     let Some(facts) = visual_facts::active() else {
         return (0, false);
@@ -1556,7 +1566,7 @@ fn state_tint(short: &str, state_name: &str) -> (u32, bool) {
         return (0, false);
     };
     if source != TintSource::RedstonePower {
-        return tint_values(source);
+        return tint_values(source, state_name);
     }
     // A state without the property (coarse tables only) stays untinted rather
     // than borrowing another power's colour.
@@ -10495,8 +10505,79 @@ mod tests {
             (0xe0c71c, false),
             "the jar tints both attached stem families"
         );
-        assert_eq!(state_tint("melon_stem", ""), (0, false), "stem age is not carried yet");
+        assert_eq!(
+            state_tint("melon_stem", ""),
+            (0, false),
+            "a coarse name carries no `age` property"
+        );
         assert_eq!(state_tint("oak_planks", ""), (0, false));
+    }
+
+    /// `BlockColors.createDefault()`'s stem lambda reads `StemBlock.AGE` and
+    /// answers the vanilla gradient. The age-7 endpoint is the same colour the
+    /// jar registers for `attached_pumpkin_stem` as a constant, so the formula
+    /// and the artifact have to agree.
+    #[test]
+    fn stem_states_take_the_vanilla_age_gradient() {
+        if crate::visual_facts::active().is_none() {
+            return;
+        }
+        assert_eq!(
+            state_tint("pumpkin_stem", "minecraft:pumpkin_stem[age=0]"),
+            (0x00ff00, false)
+        );
+        assert_eq!(
+            state_tint("pumpkin_stem", "minecraft:pumpkin_stem[age=7]"),
+            (0xe0c71c, false)
+        );
+        assert_eq!(
+            state_tint("melon_stem", "minecraft:melon_stem[age=3]"),
+            (0x60e70c, false)
+        );
+        assert_eq!(
+            state_tint("attached_pumpkin_stem", ""),
+            (visual_facts::stem_age_tint(7), false),
+            "the attached stem constant is the gradient's endpoint"
+        );
+        assert_eq!(
+            state_tint("pumpkin_stem", ""),
+            (0, false),
+            "a coarse name carries no `age` property"
+        );
+    }
+
+    /// The same gradient through the pinned asset pair: every `pumpkin_stem`
+    /// and `melon_stem` state carries `age` in its canonical name, classifies
+    /// as tinted, and quotes the formula's colour for that age.
+    #[test]
+    fn pinned_asset_stem_states_take_the_age_gradient() {
+        let Some(dir) = kernel_asset_dirs().into_iter().find(|dir| {
+            dir.join("block_states_1211.json").is_file() && dir.join("blocks_1211.json").is_file()
+        }) else {
+            return;
+        };
+        let table = BlockTable::from_json_file(&dir.join("block_states_1211.json"))
+            .expect("pinned asset pair must load");
+        for family in ["minecraft:pumpkin_stem[", "minecraft:melon_stem["] {
+            let mut seen = [false; 8];
+            for id in 0..table.state_count() as u32 {
+                let Some(name) = table.state_name(id) else {
+                    continue;
+                };
+                if !name.starts_with(family) {
+                    continue;
+                }
+                let age = state_property(name, "age")
+                    .expect("the age property is declared")
+                    .parse::<u8>()
+                    .expect("age is an integer property");
+                let block = table.mesh_block(id);
+                assert_eq!(block.tint, visual_facts::stem_age_tint(age), "{name}");
+                assert_ne!(block.flags & TINTED, 0, "{name}");
+                seen[usize::from(age)] = true;
+            }
+            assert!(seen.iter().all(|&hit| hit), "all 8 ages of {family} classify");
+        }
     }
 }
 

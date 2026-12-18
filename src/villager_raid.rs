@@ -4790,22 +4790,35 @@ fn live_utility_mob_tick(tick: u64) {
         } else if Some(mob.etype) == allay_type {
             // Vanilla `Allay.tick`: once ticked with `duplicationCooldown <= 0`,
             // `DATA_CAN_DUPLICATE` becomes true (`CanDuplicate: 1b`).
-            let key = format!("e:{}", mob.eid);
             let mut extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
-            let cd = extras
-                .get(&key)
-                .and_then(|t| t.get("DuplicationCooldown"))
-                .and_then(data_nbt_f64)
-                .map_or(0i64, |v| v as i64);
+            let cd = with_entity_key(mob.eid, |key| {
+                extras
+                    .get(key)
+                    .and_then(|t| t.get("DuplicationCooldown"))
+                    .and_then(data_nbt_f64)
+                    .map_or(0i64, |v| v as i64)
+            });
             if cd <= 0 {
-                let root = extras
-                    .entry(key)
-                    .or_insert_with(|| ExecTag::Compound(Default::default()));
-                if let ExecTag::Compound(fields) = root {
+                // The allay's `/data` root exists once anything touches it, so
+                // the steady state rewrites the flag in place.
+                let in_place = with_entity_key(mob.eid, |key| match extras.get_mut(key) {
+                    Some(ExecTag::Compound(fields)) => {
+                        fields.insert(
+                            crate::nbt::NbtString::text("CanDuplicate"),
+                            ExecTag::Byte(1),
+                        );
+                        true
+                    }
+                    Some(_) => true,
+                    None => false,
+                });
+                if !in_place {
+                    let mut fields = std::collections::BTreeMap::new();
                     fields.insert(
                         crate::nbt::NbtString::text("CanDuplicate"),
                         ExecTag::Byte(1),
                     );
+                    extras.insert(format!("e:{}", mob.eid), ExecTag::Compound(fields));
                 }
             }
         } else if let Some(kind) = equine_kind_of(mob.etype) {

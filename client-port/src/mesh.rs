@@ -301,6 +301,11 @@ pub(crate) struct MesherScratch {
     pub(crate) occ: Box<[u8; PAD_CELLS]>,
     pub(crate) light: Box<[u8; PAD_CELLS]>,
     pub(crate) fluid: Box<[u8; PAD_CELLS]>,
+    /// The three `AmbientOcclusionFace` predicates of every padded cell, packed
+    /// as [`AO_FLAG_COLLISION_FULL`] and friends. Filled in the same passes that
+    /// fill `occ` and `light`, so a consumer reads one byte per cell instead of
+    /// re-deriving the predicates from a `Block`.
+    ao_flags: Box<[u8; PAD_CELLS]>,
     /// Occupancy byte of the section's declared missing-neighbour cell. The AO
     /// gate reads one plane beyond the pad's single halo, so that plane answers
     /// with this sample — the same policy every other out-of-pad read uses.
@@ -319,6 +324,7 @@ impl MesherScratch {
             occ: Box::new([0; PAD_CELLS]),
             light: Box::new([0; PAD_CELLS]),
             fluid: Box::new([0; PAD_CELLS]),
+            ao_flags: Box::new([0; PAD_CELLS]),
             occ_missing: 0,
             cube_rows: [0; FACE_CELLS],
             fluid_rows: [0; FACE_CELLS],
@@ -364,6 +370,73 @@ pub(crate) fn encode_occ(block: Block) -> u8 {
         0
     };
     occ | (block.flags & SAME_STATE_CULL) | cube
+}
+
+/// `BlockStateBase.isCollisionShapeFullBlock` for one padded cell: the
+/// brightness term of `AmbientOcclusionFace.calculate` reads it.
+const AO_FLAG_COLLISION_FULL: u8 = 1 << 0;
+/// `BlockStateBase.isViewBlocking` for one padded cell.
+const AO_FLAG_VIEW_BLOCKING: u8 = 1 << 1;
+/// `BlockStateBase.getLightBlock() != 0` for one padded cell.
+const AO_FLAG_LIGHT_BLOCKING: u8 = 1 << 2;
+
+/// The two `AmbientOcclusionFace` predicates [`crate::ambient_occlusion::gate_open`]
+/// joins, from a cell that is already classified.
+///
+/// `light_block` and `view_blocking` move together today: [`encode_occ`] zeroes
+/// the per-face mask unless the cell is an opaque cube, so
+/// `light_block_of(occ) != 0` holds exactly when `view_blocking_of(occ)` does
+/// (see both functions). They stay separate bits because they are separate
+/// predicates in vanilla, and because the packed byte is the one place a
+/// future divergence would have to land.
+#[inline(always)]
+const fn ao_flags_of(collision_full: bool, view_blocking: bool) -> u8 {
+    let mut flags = 0;
+    if collision_full {
+        flags |= AO_FLAG_COLLISION_FULL;
+    }
+    if view_blocking {
+        flags |= AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING;
+    }
+    flags
+}
+
+/// The AO classification of one block, through the same predicates
+/// `baked_face_lighting` used to ask of every sample directly.
+#[inline(always)]
+fn classify_ao(block: Block) -> u8 {
+    ao_flags_of(is_full_cube(block), view_blocking_of(encode_occ(block)))
+}
+
+/// The AO classification of the declared missing-neighbour cell, from the same
+/// encoded occupancy byte [`missing_encoded`] produces for it.
+///
+/// The missing policy has exactly two shapes — air and an opaque full cube —
+/// and [`classify_ao`] of those two blocks is what this reads back out of the
+/// byte they encode to, so the shell fill does not need a second copy of the
+/// policy. `missing_ao_flags_agree_with_the_direct_predicates` pins that.
+#[inline(always)]
+const fn ao_flags_of_missing(miss_occ: u8) -> u8 {
+    if miss_occ & ALL_FACES == ALL_FACES {
+        AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING
+    } else {
+        0
+    }
+}
+
+/// One `AmbientOcclusionFace` sample from a pre-classified padded cell.
+#[inline(always)]
+fn ao_cell(light: u8, flags: u8) -> AoCell {
+    AoCell {
+        light: Light(light),
+        collision_full: flags & AO_FLAG_COLLISION_FULL != 0,
+        view_blocking: flags & AO_FLAG_VIEW_BLOCKING != 0,
+        light_block: if flags & AO_FLAG_LIGHT_BLOCKING != 0 {
+            15
+        } else {
+            0
+        },
+    }
 }
 
 #[inline(always)]
@@ -741,6 +814,10 @@ fn load_interior_uniform(
         rows.fill(mask);
     }
 
+    // One repeated byte covers the whole interior, so the AO pad stays total on
+    // the paths below that skip the occ and light fills.
+    fill_pad_interior(&mut scratch.ao_flags, classify_ao(block));
+
     if !any_cube && !any_fluid {
         return InteriorScan::new(any_cube, any_fluid, any_shape, any_same_state_cull, any_partial_occ, Some(block));
     }
@@ -780,9 +857,9 @@ struct InteriorRow {
     any_same_state_cull: bool,
 }
 
-/// Classifies one 16-cell interior row into `occ_dst` and returns its strip
-/// masks. This is the per-cell hot loop of [`load_interior`].
-fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8]) -> InteriorRow {
+/// Classifies one 16-cell interior row into `occ_dst`/`flags_dst` and returns
+/// its strip masks. This is the per-cell hot loop of [`load_interior`].
+fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8], flags_dst: &mut [u8]) -> InteriorRow {
     let mut row = InteriorRow::default();
     for (x, &b) in row_blocks.iter().enumerate() {
         let is_shape = b.shape() != BlockShape::Cube;
@@ -796,8 +873,15 @@ fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8]) -> InteriorRow {
             row.cube_m |= bit;
             row.occ_all_m |= bit;
             occ_dst[x] = ALL_FACES | CUBE_BIT;
+            // A full opaque cube with no fluid is collision-full, view
+            // blocking and opaque to light at once, which is what
+            // [`classify_ao`] answers for it without the per-cell derivation.
+            flags_dst[x] = AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING;
         } else if b.flags == 0 && b.fluid_kind == NO_FLUID {
             occ_dst[x] = 0;
+            // Nothing renders, so no predicate holds: the same answer
+            // [`classify_ao`] gives `Block::AIR`.
+            flags_dst[x] = 0;
         } else {
             let bit = 1u16 << x;
             let occ = if !is_shape && b.flags & OPAQUE != 0 {
@@ -821,6 +905,7 @@ fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8]) -> InteriorRow {
                 row.fluid_m |= bit;
             }
             occ_dst[x] = occ | (b.flags & SAME_STATE_CULL) | if is_cube { CUBE_BIT } else { 0 };
+            flags_dst[x] = ao_flags_of(is_full_cube(b), occ != 0);
         }
     }
     row
@@ -866,8 +951,9 @@ pub(crate) fn load_interior(
             let pad_base = pad_y + (z + 1) * PAD_EDGE + 1;
             let row_blocks = &blocks[sec_base..sec_base + EDGE];
             let occ_dst = &mut scratch.occ[pad_base..pad_base + EDGE];
+            let flags_dst = &mut scratch.ao_flags[pad_base..pad_base + EDGE];
 
-            let row = scan_interior_row(row_blocks, occ_dst);
+            let row = scan_interior_row(row_blocks, occ_dst, flags_dst);
             any_shape |= row.any_shape;
             any_same_state_cull |= row.any_same_state_cull;
 
@@ -935,6 +1021,7 @@ pub(crate) fn load_interior(
 fn store_sample(scratch: &mut MesherScratch, idx: usize, sample: Sample, load_fluid: bool) {
     scratch.occ[idx] = encode_occ(sample.block);
     scratch.light[idx] = sample.light.0;
+    scratch.ao_flags[idx] = classify_ao(sample.block);
     if load_fluid {
         scratch.fluid[idx] = encode_fluid(sample.block);
     }
@@ -954,6 +1041,7 @@ fn fill_missing_cells(
 ) {
     scratch.occ[dst..dst + len].fill(miss_occ);
     scratch.light[dst..dst + len].fill(miss_light);
+    scratch.ao_flags[dst..dst + len].fill(ao_flags_of_missing(miss_occ));
     if load_fluid {
         scratch.fluid[dst..dst + len].fill(miss_fluid);
     }
@@ -971,6 +1059,7 @@ fn store_missing(
 ) {
     scratch.occ[idx] = miss_occ;
     scratch.light[idx] = miss_light;
+    scratch.ao_flags[idx] = ao_flags_of_missing(miss_occ);
     if load_fluid {
         scratch.fluid[idx] = miss_fluid;
     }
@@ -1099,6 +1188,33 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
             fill_halo_missing(miss_occ, miss_light, miss_fluid, load_fluid, scratch);
         }
     }
+}
+
+/// The pad prologue: the interior cells, then the border/halo shell.
+///
+/// The greedy pass needs the shell only when it will draw a cube or fluid face,
+/// so it asks for the interior alone and keeps its early-out for a section that
+/// draws neither. The baked face walk reads every cell of the pad — its AO
+/// samples sit one step off the block, so a face on the section edge reads the
+/// halo — and it also needs the interior light rows that [`load_interior`]
+/// skips for a section with no cube and no fluid, so it asks for both.
+fn load_pad(
+    view: &SectionView<'_>,
+    scratch: &mut MesherScratch,
+    for_baked_faces: bool,
+) -> InteriorScan {
+    let scan = load_interior(view.blocks, view.block_light, view.sky_light, scratch);
+    if !for_baked_faces {
+        if scan.any_cube || scan.any_fluid {
+            load_section_shell(view, scan.any_fluid, scratch);
+        }
+        return scan;
+    }
+    if !scan.any_cube && !scan.any_fluid {
+        fill_light_rows(view.block_light, view.sky_light, scratch);
+    }
+    load_section_shell(view, scan.any_fluid, scratch);
+    scan
 }
 
 pub(crate) fn fill_halo_missing(
@@ -2850,7 +2966,21 @@ fn mesh_section_with_replaced_solids<S: QuadSink>(
     ) {
         return;
     }
-    let mut scan = load_interior(view.blocks, view.block_light, view.sky_light, scratch);
+    let scan = load_pad(view, scratch, false);
+    finish_mesh_section(view, scratch, scan, y_offset, replaced_solids, quads);
+}
+
+/// The tail both section entry points share: hand the greedy cube rows the jar
+/// models own over to the baked faces, draw the shaped blocks, then run the
+/// greedy cube and fluid pass over the already-loaded pad.
+fn finish_mesh_section<S: QuadSink>(
+    view: &SectionView<'_>,
+    scratch: &mut MesherScratch,
+    mut scan: InteriorScan,
+    y_offset: f32,
+    replaced_solids: Option<&[u16; FACE_CELLS]>,
+    quads: &mut S,
+) {
     if let Some(replaced) = replaced_solids {
         for (cubes, replaced) in scratch.cube_rows.iter_mut().zip(replaced) {
             *cubes &= !replaced;
@@ -2864,7 +2994,6 @@ fn mesh_section_with_replaced_solids<S: QuadSink>(
     if !scan.any_cube && !scan.any_fluid {
         return;
     }
-    load_section_shell(view, scan.any_fluid, scratch);
     let borders = SectionViewBorders(view);
     mesh_loaded_section(view.blocks, &borders, scan, scratch, y_offset, quads);
 }
@@ -2963,8 +3092,60 @@ const fn block_light_emission(_block: Block) -> u8 {
 /// (`ambientocclusion: false`, Vanilla's `renderModelFaceFlat`) keeps one light
 /// for every corner and no AO shade, which is what the pre-AO code did
 /// unconditionally.
+/// The pad cells one baked face's AO walk reads: the light byte and the
+/// pre-classified AO flags of every padded cell, plus the missing-neighbour
+/// policy for the gate plane one step beyond the pad's single halo.
+struct AoPad<'a> {
+    light: &'a [u8; PAD_CELLS],
+    flags: &'a [u8; PAD_CELLS],
+    missing_light: u8,
+    missing_flags: u8,
+}
+
+impl<'a> AoPad<'a> {
+    fn new(scratch: &'a MesherScratch, missing: MissingNeighbor) -> Self {
+        let (_, missing_light, _) = missing_encoded(missing);
+        Self {
+            light: &scratch.light,
+            flags: &scratch.ao_flags,
+            missing_light,
+            missing_flags: classify_ao(missing.sample().block),
+        }
+    }
+
+    /// `(light byte, AO flags)` of one section-local cell.
+    ///
+    /// A cell one step outside the section on one axis is the pad's halo, which
+    /// [`load_section_shell`] filled exactly as [`SectionView::sample`] answers
+    /// for it. The AO gate reads one further step along the face normal, past
+    /// the single halo, where the missing-neighbour policy decides — the same
+    /// policy `view.sample` applies to every position further out.
+    #[inline(always)]
+    fn at(&self, p: [i32; 3]) -> (u8, u8) {
+        match pad_cell(p) {
+            Some(idx) => (self.light[idx], self.flags[idx]),
+            None => (self.missing_light, self.missing_flags),
+        }
+    }
+}
+
+/// Padded index of a section-local coordinate inside the single halo
+/// (`-1..=16` on every axis), `None` outside it.
+#[inline(always)]
+fn pad_cell(p: [i32; 3]) -> Option<usize> {
+    let mut padded = [0usize; 3];
+    for (axis, coordinate) in p.into_iter().enumerate() {
+        let shifted = coordinate + 1;
+        if !(0..PAD_EDGE as i32).contains(&shifted) {
+            return None;
+        }
+        padded[axis] = shifted as usize;
+    }
+    Some(pad_index(padded[0], padded[1], padded[2]))
+}
+
 fn baked_face_lighting(
-    view: &SectionView<'_>,
+    pad: &AoPad<'_>,
     quad: &BakedModelQuad,
     local: [i32; 3],
     ambient_occlusion: bool,
@@ -3002,16 +3183,16 @@ fn baked_face_lighting(
     let spans_face = min_u < 1.0e-4 && max_u > 0.9999 && min_v < 1.0e-4 && max_v > 0.9999;
     let non_cubic = !spans_face;
     let front = direction.offset(local);
-    let front_sample = view.sample(front);
+    let front_cell = pad.at(front);
     // Vanilla's flat light: the cell in front of an on-plane face, otherwise
     // the block's own cell. The own cell is also the AO brightness base below,
-    // so it is sampled once and only when one of the two paths reads it: an
-    // on-plane face that takes the flat path never needs it.
-    let own = if on_plane { None } else { Some(view.sample(local)) };
-    let flat_light = match own {
-        Some(own) => own.light,
-        None => front_sample.light,
-    };
+    // so it is read once and only when one of the two paths needs it: an
+    // on-plane face that takes the flat path never does.
+    let own = if on_plane { None } else { Some(pad.at(local)) };
+    let flat_light = Light(match own {
+        Some(own) => own.0,
+        None => front_cell.0,
+    });
     if !ao_enabled(true, light_emission, ambient_occlusion) {
         return BakedFaceLighting {
             light: [flat_light; 4],
@@ -3021,9 +3202,7 @@ fn baked_face_lighting(
 
     // `own` is `Some` exactly when the AO base is the block's own cell.
     let base = if on_plane { front } else { local };
-    let base_sample = own.unwrap_or(front_sample);
-    let front_occ = encode_occ(front_sample.block);
-    let base_occ = encode_occ(base_sample.block);
+    let base_cell = own.unwrap_or(front_cell);
     let mut step_u = [0; 3];
     step_u[u_axis] = 1;
     let mut step_v = [0; 3];
@@ -3035,42 +3214,32 @@ fn baked_face_lighting(
             base[2] + su * step_u[2] + sv * step_v[2],
         ]
     };
-    // The three predicates stay apart: `collision_full` is
-    // `isCollisionShapeFullBlock` (the brightness term), `view_blocking` and
-    // `light_block` compose into the diagonal gate only.
+    // The three predicates stay apart in the pre-classified byte:
+    // `AO_FLAG_COLLISION_FULL` is `isCollisionShapeFullBlock` (the brightness
+    // term), and the view-blocking and light-blocking bits compose the diagonal
+    // gate only.
     let cell = |p: [i32; 3]| {
-        let sample = view.sample(p);
-        let occ = encode_occ(sample.block);
-        AoCell {
-            light: sample.light,
-            collision_full: is_full_cube(sample.block),
-            view_blocking: view_blocking_of(occ),
-            light_block: light_block_of(occ),
-        }
+        let (light, flags) = pad.at(p);
+        ao_cell(light, flags)
     };
     const SIDES: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
     const DIAGONALS: [(i32, i32); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+    // Vanilla `ModelBlockRenderer$AmbientOcclusionFace` (`gfv$b`): centre light
+    // reads the face-front cell when `bits.get(0)` (`on_plane`) or
+    // `!frontState.isSolidRender(...)`, otherwise the block's own cell; the
+    // brightness term always reads `base`.
+    let mut centre = ao_cell(base_cell.0, base_cell.1);
+    if on_plane || front_cell.1 & AO_FLAG_VIEW_BLOCKING == 0 {
+        centre.light = Light(front_cell.0);
+    }
     let samples = face_samples(
         SIDES.map(|(su, sv)| cell(at(su, sv))),
         DIAGONALS.map(|(su, sv)| cell(at(su, sv))),
         // Each gate is the cell one step beyond its side along the face
         // normal. At a section edge that cell is outside the halo and the
-        // missing-neighbour sample decides, exactly as it does for the samples.
+        // missing-neighbour policy decides, exactly as it does for the samples.
         SIDES.map(|(su, sv)| cell(direction.offset(at(su, sv)))),
-        AoCell {
-            // Vanilla `ModelBlockRenderer$AmbientOcclusionFace` (`gfv$b`):
-            // centre light reads the face-front cell when `bits.get(0)`
-            // (`on_plane`) or `!frontState.isSolidRender(...)`, otherwise the
-            // block's own cell; the brightness term always reads `base`.
-            light: if on_plane || !view_blocking_of(front_occ) {
-                front_sample.light
-            } else {
-                base_sample.light
-            },
-            collision_full: is_full_cube(base_sample.block),
-            view_blocking: view_blocking_of(base_occ),
-            light_block: light_block_of(base_occ),
-        },
+        centre,
     );
     let corners = face_corners(&samples);
     let mut lighting = BakedFaceLighting {
@@ -3125,93 +3294,106 @@ pub(crate) fn mesh_section_with_baked_models_into(
     let mut replaced = [0; FACE_CELLS];
     let mut greedy_cache = [u32::MAX; 4];
     let mut greedy_cursor = 0usize;
-    for (index, block) in view.blocks.iter().copied().enumerate() {
-        if block.flags & CUBE_FLAGS == 0 {
-            continue;
-        }
-        let is_plain_opaque_cube = block.flags & (OPAQUE | CUTOUT | TRANSLUCENT | TINTED)
-            == OPAQUE
-            && block.occlusion & ALL_FACES == ALL_FACES
-            && block.shape() == BlockShape::Cube;
-        if is_plain_opaque_cube
-            && block.state_id != u32::MAX
-            && greedy_cache.contains(&block.state_id)
-        {
-            continue;
-        }
-        let [x, y, z] = [index % EDGE, index / FACE_CELLS, (index / EDGE) % EDGE];
-        let local = [x as i32, y as i32, z as i32];
-        let world_pos = std::array::from_fn(|axis| world_origin[axis].saturating_add(local[axis]));
-        let Some(mut quads) = cache
-            .baked_faces_for_terrain(block, world_pos)
-            .map(Iterator::peekable)
-        else {
-            if is_plain_opaque_cube && block.state_id != u32::MAX {
-                greedy_cache[greedy_cursor & 3] = block.state_id;
-                greedy_cursor = greedy_cursor.wrapping_add(1);
-            }
-            continue;
-        };
-        // The jar model owns this cell, even when it draws nothing. Vanilla's
-        // `block/chest`, sign, banner, bed, skull, shulker-box, conduit and
-        // decorated-pot models carry no `elements` because their block-entity
-        // renderer (BER) draws them and the block state is effectively
-        // invisible to the chunk mesher. Masking the cell here is what stops
-        // the procedural fallback from emitting a second cube over the BER
-        // mesh — a suppression set, not a draw order.
-        //
-        // A fluid cell whose model is element-less (`block/water`,
-        // `block/lava`) is exempt: its surface belongs to the fluid path
-        // (`fluid_rows`), which this mask must not disturb. A fluid *inside* a
-        // shaped block (waterlogged slabs and stairs) keeps the mask, because
-        // that block's own model owns the solid geometry.
-        let has_faces = quads.peek().is_some();
-        if has_faces || block.fluid() == NO_FLUID {
-            replaced[y * EDGE + z] |= 1 << x;
-        }
-        if !has_faces {
-            continue;
-        }
-        for (quad, ambient_occlusion) in quads {
-            if quad.cullface.is_some_and(|direction| {
-                let neighbor = view.sample(direction.offset(local)).block;
-                neighbor.occludes(direction.opposite())
-                    || (block.flags & neighbor.flags & SAME_STATE_CULL != 0
-                        && block.state_id == neighbor.state_id)
-            }) {
+    with_scratch(|scratch| {
+        // The AO walk reads the same pre-classified pad the greedy pass reads,
+        // so the pad loads once per section — on the first face that survives
+        // culling — and the greedy pass reuses it instead of reloading. A
+        // section whose every model face is culled or masked never loads it.
+        let mut pad: Option<InteriorScan> = None;
+        for (index, block) in view.blocks.iter().copied().enumerate() {
+            if block.flags & CUBE_FLAGS == 0 {
                 continue;
             }
-            // Lighting reads block-local positions, so it runs before the
-            // section offset lands.
-            let lighting = baked_face_lighting(
-                view,
-                quad,
-                local,
-                ambient_occlusion,
-                block_light_emission(block),
-            );
-            let mut quad = quad.clone();
-            for point in &mut quad.positions {
-                for (coordinate, offset) in point.iter_mut().zip(local) {
-                    *coordinate += offset as f32;
-                }
+            let is_plain_opaque_cube = block.flags & (OPAQUE | CUTOUT | TRANSLUCENT | TINTED)
+                == OPAQUE
+                && block.occlusion & ALL_FACES == ALL_FACES
+                && block.shape() == BlockShape::Cube;
+            if is_plain_opaque_cube
+                && block.state_id != u32::MAX
+                && greedy_cache.contains(&block.state_id)
+            {
+                continue;
             }
-            let biome_tint =
-                (quad.tintindex >= 0 && block.flags & TINTED != 0).then_some(block.tint);
-            baked_out.push(BakedTerrainFace {
-                quad,
-                state_id: block.state_id,
-                layer: solid_layer(block),
-                light: lighting.light,
-                ao: lighting.ao,
-                biome_tint,
-                ambient_occlusion,
-            });
+            let [x, y, z] = [index % EDGE, index / FACE_CELLS, (index / EDGE) % EDGE];
+            let local = [x as i32, y as i32, z as i32];
+            let world_pos =
+                std::array::from_fn(|axis| world_origin[axis].saturating_add(local[axis]));
+            let Some(mut quads) = cache
+                .baked_faces_for_terrain(block, world_pos)
+                .map(Iterator::peekable)
+            else {
+                if is_plain_opaque_cube && block.state_id != u32::MAX {
+                    greedy_cache[greedy_cursor & 3] = block.state_id;
+                    greedy_cursor = greedy_cursor.wrapping_add(1);
+                }
+                continue;
+            };
+            // The jar model owns this cell, even when it draws nothing. Vanilla's
+            // `block/chest`, sign, banner, bed, skull, shulker-box, conduit and
+            // decorated-pot models carry no `elements` because their block-entity
+            // renderer (BER) draws them and the block state is effectively
+            // invisible to the chunk mesher. Masking the cell here is what stops
+            // the procedural fallback from emitting a second cube over the BER
+            // mesh — a suppression set, not a draw order.
+            //
+            // A fluid cell whose model is element-less (`block/water`,
+            // `block/lava`) is exempt: its surface belongs to the fluid path
+            // (`fluid_rows`), which this mask must not disturb. A fluid *inside*
+            // a shaped block (waterlogged slabs and stairs) keeps the mask,
+            // because that block's own model owns the solid geometry.
+            let has_faces = quads.peek().is_some();
+            if has_faces || block.fluid() == NO_FLUID {
+                replaced[y * EDGE + z] |= 1 << x;
+            }
+            if !has_faces {
+                continue;
+            }
+            for (quad, ambient_occlusion) in quads {
+                if quad.cullface.is_some_and(|direction| {
+                    let neighbor = view.sample(direction.offset(local)).block;
+                    neighbor.occludes(direction.opposite())
+                        || (block.flags & neighbor.flags & SAME_STATE_CULL != 0
+                            && block.state_id == neighbor.state_id)
+                }) {
+                    continue;
+                }
+                if pad.is_none() {
+                    pad = Some(load_pad(view, scratch, true));
+                }
+                let cells = AoPad::new(scratch, view.missing);
+                // Lighting reads block-local positions, so it runs before the
+                // section offset lands.
+                let lighting = baked_face_lighting(
+                    &cells,
+                    quad,
+                    local,
+                    ambient_occlusion,
+                    block_light_emission(block),
+                );
+                let mut quad = quad.clone();
+                for point in &mut quad.positions {
+                    for (coordinate, offset) in point.iter_mut().zip(local) {
+                        *coordinate += offset as f32;
+                    }
+                }
+                let biome_tint =
+                    (quad.tintindex >= 0 && block.flags & TINTED != 0).then_some(block.tint);
+                baked_out.push(BakedTerrainFace {
+                    quad,
+                    state_id: block.state_id,
+                    layer: solid_layer(block),
+                    light: lighting.light,
+                    ao: lighting.ao,
+                    biome_tint,
+                    ambient_occlusion,
+                });
+            }
         }
-    }
-    let replaced = replaced.iter().any(|&row| row != 0).then_some(&replaced);
-    with_scratch(|scratch| {
-        mesh_section_with_replaced_solids(view, scratch, 0.0, replaced, legacy_out);
+        let replaced = replaced.iter().any(|&row| row != 0).then_some(&replaced);
+        match pad {
+            Some(scan) => finish_mesh_section(view, scratch, scan, 0.0, replaced, legacy_out),
+            None => mesh_section_with_replaced_solids(view, scratch, 0.0, replaced, legacy_out),
+        }
     });
 }
 
@@ -3329,6 +3511,164 @@ impl DirectionBuckets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The anchor cells the AO pad has to classify: air, a full opaque cube, a
+    /// waterlogged solid, a slab, a stair, glass and leaves. Each is built from
+    /// the mesher's own flag, shape and fluid encoding, so the test covers the
+    /// predicates rather than a block-name table.
+    ///
+    /// The eighth entry is the emissive case: `Block` carries no light-emission
+    /// field yet (see `block_light_emission`), so an emissive block is
+    /// indistinguishable from its geometry class and the pad must not invent a
+    /// class for it.
+    fn ao_anchor_blocks() -> [Block; 8] {
+        const STONE: Block = Block::opaque_cube(2);
+        [
+            Block::AIR,
+            STONE,
+            Block {
+                state_id: 3,
+                flags: CUTOUT | WATERLOGGED,
+                ..Block::AIR
+            },
+            Block {
+                state_id: 4,
+                flags: CUTOUT,
+                ..Block::AIR
+            }
+            .with_shape(BlockShape::SlabBottom),
+            Block {
+                state_id: 5,
+                flags: CUTOUT,
+                ..Block::AIR
+            }
+            .with_shape(BlockShape::Stair),
+            Block {
+                state_id: 6,
+                flags: TRANSLUCENT | SAME_STATE_CULL,
+                ..STONE
+            },
+            Block {
+                state_id: 7,
+                flags: CUTOUT,
+                ..STONE
+            },
+            Block::opaque_cube(8),
+        ]
+    }
+
+    /// The pre-classified byte carries exactly the three predicates
+    /// `baked_face_lighting` used to ask of every sample.
+    #[test]
+    fn ao_flags_match_the_direct_predicates_for_every_anchor_block() {
+        for block in ao_anchor_blocks() {
+            let flags = classify_ao(block);
+            let occ = encode_occ(block);
+            let collision_full = is_full_cube(block);
+            let view_blocking = view_blocking_of(occ);
+            let light_block = light_block_of(occ) != 0;
+            assert_eq!(flags & AO_FLAG_COLLISION_FULL != 0, collision_full, "{block:?}");
+            assert_eq!(flags & AO_FLAG_VIEW_BLOCKING != 0, view_blocking, "{block:?}");
+            assert_eq!(flags & AO_FLAG_LIGHT_BLOCKING != 0, light_block, "{block:?}");
+            // `encode_occ` zeroes the per-face mask for anything that is not an
+            // opaque cube, so the two gate predicates cannot disagree today.
+            assert_eq!(view_blocking, light_block, "{block:?}");
+        }
+        // The anchors have to reach different classes, or the test above would
+        // pass for a classifier that answers one constant.
+        let air = classify_ao(Block::AIR);
+        let opaque = classify_ao(Block::opaque_cube(1));
+        let glass = classify_ao(ao_anchor_blocks()[5]);
+        assert_eq!(air, 0);
+        assert_eq!(
+            opaque,
+            AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING
+        );
+        // Glass darkens the brightness term but never closes the gate — the one
+        // split `ambient_occlusion::gate_open` exists to keep.
+        assert_eq!(glass, AO_FLAG_COLLISION_FULL);
+    }
+
+    /// The shell fill derives the missing cell's class from the occupancy byte
+    /// [`missing_encoded`] produces; that derivation must equal the direct
+    /// classification of the block the policy stands for.
+    #[test]
+    fn missing_ao_flags_agree_with_the_direct_predicates() {
+        for missing in [MissingNeighbor::Air, MissingNeighbor::Opaque] {
+            let (miss_occ, _, _) = missing_encoded(missing);
+            assert_eq!(
+                ao_flags_of_missing(miss_occ),
+                classify_ao(missing.sample().block),
+                "{missing:?}"
+            );
+        }
+        assert_eq!(ao_flags_of_missing(missing_encoded(MissingNeighbor::Air).0), 0);
+        assert_eq!(
+            ao_flags_of_missing(missing_encoded(MissingNeighbor::Opaque).0),
+            AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING
+        );
+    }
+
+    /// The pad answers, bit for bit, what the direct `view.sample` path
+    /// answered: same packed light and same AO class for every cell the baked
+    /// walk can read — the interior, the halo, and the gate plane beyond the
+    /// halo where the missing-neighbour policy decides.
+    ///
+    /// That is the whole lighting input: `baked_face_lighting` is a pure
+    /// function of one `(light, flags)` pair per cell it visits, so equal cells
+    /// give equal per-corner light and AO levels.
+    #[test]
+    fn pre_classified_pad_reproduces_the_direct_ao_cells() {
+        const ANCHORS: [(usize, usize, usize); 8] = [
+            (8, 8, 8),
+            (5, 8, 8),
+            (8, 5, 8),
+            (8, 8, 5),
+            (11, 8, 8),
+            (8, 11, 8),
+            (8, 8, 11),
+            (2, 2, 2),
+        ];
+        let mut blocks = [Block::AIR; SECTION_CELLS];
+        for ((x, y, z), block) in ANCHORS.into_iter().zip(ao_anchor_blocks()) {
+            blocks[y * FACE_CELLS + z * EDGE + x] = block;
+        }
+        // Non-uniform nibbles: the pad owns the packed-light decode, so the
+        // test has to compare real light words rather than an all-zero section.
+        let mut block_light = [0u8; LIGHT_BYTES];
+        for (i, byte) in block_light.iter_mut().enumerate() {
+            *byte = (i * 7) as u8;
+        }
+        let mut sky_light = [0u8; LIGHT_BYTES];
+        for (i, byte) in sky_light.iter_mut().enumerate() {
+            *byte = (i * 13 + 5) as u8;
+        }
+        let view = SectionView {
+            blocks: &blocks,
+            block_light: &block_light,
+            sky_light: &sky_light,
+            borders: [None; 6],
+            edges_and_corners: None,
+            missing: MissingNeighbor::Air,
+        };
+        let mut scratch = MesherScratch::new();
+        load_pad(&view, &mut scratch, true);
+        let pad = AoPad::new(&scratch, view.missing);
+        let edge = EDGE as i32;
+        for px in -3..=edge + 2 {
+            for py in -3..=edge + 2 {
+                for pz in -3..=edge + 2 {
+                    let p = [px, py, pz];
+                    let sample = view.sample(p);
+                    assert_eq!(
+                        pad.at(p),
+                        (sample.light.0, classify_ao(sample.block)),
+                        "cell {p:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn direction_strides_match_canonical_offsets() {

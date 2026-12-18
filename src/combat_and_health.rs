@@ -2444,14 +2444,24 @@ fn combat2_state_tick() {
         }
     }
     {
-        let live_mobs: HashSet<i32> = lk(mobs()).iter().map(|mob| mob.eid).collect();
-        let mut last_hurt = lk(mob_last_hurt_amount());
-        last_hurt.retain(|eid, _| live_mobs.contains(eid));
-        bound_mob_last_hurt_amount(&mut last_hurt);
-        drop(last_hurt);
-        let mut effects = lk(mob_effects());
-        effects.retain(|eid, _| live_mobs.contains(eid));
-        bound_mob_effects(&mut effects);
+        // Both prune targets are usually empty on an idle server, and building
+        // the live-mob set is O(live mobs) per tick. Read the two tables first,
+        // one guard at a time, and skip the scan when neither can drop a row.
+        let prune_last_hurt = !lk(mob_last_hurt_amount()).is_empty();
+        let prune_effects = !lk(mob_effects()).is_empty();
+        if prune_last_hurt || prune_effects {
+            let live_mobs: HashSet<i32> = lk(mobs()).iter().map(|mob| mob.eid).collect();
+            if prune_last_hurt {
+                let mut last_hurt = lk(mob_last_hurt_amount());
+                last_hurt.retain(|eid, _| live_mobs.contains(eid));
+                bound_mob_last_hurt_amount(&mut last_hurt);
+            }
+            if prune_effects {
+                let mut effects = lk(mob_effects());
+                effects.retain(|eid, _| live_mobs.contains(eid));
+                bound_mob_effects(&mut effects);
+            }
+        }
     }
     tick_mob_effects_step();
     spin_attack_step();
@@ -2607,40 +2617,50 @@ fn fireworks_step() {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (eid, dim, x, y, z) in summoned_rockets {
-            let key = format!("e:{eid}");
-            let cur_life = extras
-                .get(&key)
-                .and_then(|t| t.get("Life"))
-                .and_then(data_nbt_f64)
-                .map_or(0i32, |v| v as i32);
-            let lifetime = extras
-                .get(&key)
-                .and_then(|t| t.get("LifeTime"))
-                .and_then(data_nbt_f64)
-                .map_or(0i32, |v| v as i32);
+            let (cur_life, lifetime) = with_entity_key(eid, |key| {
+                (
+                    extras
+                        .get(key)
+                        .and_then(|t| t.get("Life"))
+                        .and_then(data_nbt_f64)
+                        .map_or(0i32, |v| v as i32),
+                    extras
+                        .get(key)
+                        .and_then(|t| t.get("LifeTime"))
+                        .and_then(data_nbt_f64)
+                        .map_or(0i32, |v| v as i32),
+                )
+            });
             // Vanilla `FireworkRocketEntity.tick` checks `life > lifetime` BEFORE
             // incrementing `life`, so a freshly summoned rocket (`Life: 0, LifeTime: 0`)
             // survives its first tick and explodes on the second.
             if cur_life > lifetime {
-                extras.remove(&key);
+                with_entity_key(eid, |key| extras.remove(key));
                 summoned_expired.push((eid, dim, x, y, z));
             } else {
                 let next_life = cur_life.saturating_add(1);
-                let root = extras
-                    .entry(key)
-                    .or_insert_with(|| ExecTag::Compound(Default::default()));
-                if let ExecTag::Compound(fields) = root {
+                // The record exists from the summon onward, so the steady state
+                // updates it in place instead of paying an owned key for `entry`.
+                let in_place = with_entity_key(eid, |key| match extras.get_mut(key) {
+                    Some(ExecTag::Compound(fields)) => {
+                        fields
+                            .insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(next_life));
+                        true
+                    }
+                    Some(_) => true,
+                    None => false,
+                });
+                if !in_place {
+                    let mut fields = std::collections::BTreeMap::new();
                     fields.insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(next_life));
+                    extras.insert(format!("e:{eid}"), ExecTag::Compound(fields));
                 }
             }
         }
     }
     for (eid, dim, x, y, z) in summoned_expired {
         let _ = remove_live_mob(eid);
-        tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&format!("e:{eid}"));
+        with_entity_key(eid, |key| tags().lock().unwrap_or_else(|e| e.into_inner()).remove(key));
         firework_explode(dim, x, y, z, 0, -1);
         broadcast_seen_destroy(eid);
     }
@@ -3886,17 +3906,19 @@ fn kill_mob_with_credit(
         .unwrap_or_else(|e| e.into_inner())
         .get(&deid)
         .is_some_and(|&age| age < 0)
-        || data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&format!("e:{deid}"))
-            .is_some_and(|tag| {
-                tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
-                    || tag
-                        .get("IsBaby")
-                        .and_then(data_nbt_f64)
-                        .is_some_and(|b| b != 0.0)
-            });
+        || with_entity_key(deid, |key| {
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .is_some_and(|tag| {
+                    tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
+                        || tag
+                            .get("IsBaby")
+                            .and_then(data_nbt_f64)
+                            .is_some_and(|b| b != 0.0)
+                })
+        });
     let was_saddled = saddled_mobs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5212,33 +5234,35 @@ fn mob_natural_armor(etype: i64) -> f64 {
 /// Resolve the four armor slots through the same item rows and explicit
 /// `attribute_modifiers` codec players use.
 fn mob_armor_values(mob: &Mob) -> (f64, f64) {
-    let key = format!("e:{}", mob.eid);
-    let has_armor_attr = lk(attrs())
-        .get(&key)
-        .is_some_and(|m| m.contains_key("generic.armor"))
-        || attr_modifiers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .is_some_and(|m| m.contains_key("generic.armor"));
-    let base_armor = if has_armor_attr {
-        attr_effective_of(&key, "generic.armor")
-    } else {
-        mob_natural_armor(mob.etype)
-    };
-    let has_tough_attr = lk(attrs())
-        .get(&key)
-        .is_some_and(|m| m.contains_key("generic.armor_toughness"))
-        || attr_modifiers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .is_some_and(|m| m.contains_key("generic.armor_toughness"));
-    let base_toughness = if has_tough_attr {
-        attr_effective_of(&key, "generic.armor_toughness")
-    } else {
-        0.0
-    };
+    let (base_armor, base_toughness) = with_entity_key(mob.eid, |key| {
+        let has_armor_attr = lk(attrs())
+            .get(key)
+            .is_some_and(|m| m.contains_key("generic.armor"))
+            || attr_modifiers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .is_some_and(|m| m.contains_key("generic.armor"));
+        let base_armor = if has_armor_attr {
+            attr_effective_of(key, "generic.armor")
+        } else {
+            mob_natural_armor(mob.etype)
+        };
+        let has_tough_attr = lk(attrs())
+            .get(key)
+            .is_some_and(|m| m.contains_key("generic.armor_toughness"))
+            || attr_modifiers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .is_some_and(|m| m.contains_key("generic.armor_toughness"));
+        let base_toughness = if has_tough_attr {
+            attr_effective_of(key, "generic.armor_toughness")
+        } else {
+            0.0
+        };
+        (base_armor, base_toughness)
+    });
     let equipment = lk(mob_equipment());
     let Some(eq) = equipment.get(&mob.eid) else {
         return (base_armor, base_toughness);
@@ -6012,14 +6036,16 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
                 _ => None,
             })
             .unwrap_or_else(|| {
-                data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&format!("e:{}", m.eid))
-                    .and_then(|tag| tag.get("Peek"))
-                    .and_then(data_nbt_f64)
-                    .unwrap_or(0.0)
-                    <= 0.0
+                with_entity_key(m.eid, |key| {
+                    data_entity_extras()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(key)
+                        .and_then(|tag| tag.get("Peek"))
+                        .and_then(data_nbt_f64)
+                        .unwrap_or(0.0)
+                        <= 0.0
+                })
             });
         if closed {
             return ArrowStrike::Failed;
@@ -6076,8 +6102,10 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     // marks velocity dirty (`S2C_SET_ENTITY_MOTION` / `0x5a`), except Endermen
     // which return early before knockback/post-hit hooks.
     if !is_enderman {
-        let kb_res = attr_of(&format!("e:{}", m.eid), "generic.knockback_resistance")
-            .clamp(0.0, 1.0);
+        let kb_res = with_entity_key(m.eid, |key| {
+            attr_of(key, "generic.knockback_resistance")
+        })
+        .clamp(0.0, 1.0);
         let kb_scale = (1.0 - kb_res).max(0.0);
         if kb_scale > 0.0 {
             let horiz = a.dx.hypot(a.dz);
@@ -8314,15 +8342,16 @@ fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
 /// same key. `Creeper.thunderHit` writes it through [`creeper_set_powered`]
 /// on a lightning strike; `/data` can also set it directly.
 fn creeper_powered(eid: i32) -> bool {
-    let extras = data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    matches!(
-        extras
-            .get(&format!("e:{eid}"))
-            .and_then(|root| root.get("powered")),
-        Some(ExecTag::Byte(v)) if *v != 0
-    )
+    with_entity_key(eid, |key| {
+        matches!(
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .and_then(|root| root.get("powered")),
+            Some(ExecTag::Byte(v)) if *v != 0
+        )
+    })
 }
 
 /// `Creeper.thunderHit`'s `setPowered(true)`: write the same `powered` byte
@@ -9785,13 +9814,15 @@ pub(crate) fn apply_mob_damage(
     // Vanilla `Entity.isInvulnerableTo`: `Invulnerable:1b` blocks all damage
     // except `#minecraft:bypasses_invulnerability` (e.g. `out_of_world`, `generic_kill`).
     if !damage_source_flags(source).bypasses_invulnerability {
-        let invuln = data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&format!("e:{}", mob.eid))
-            .and_then(|tag| tag.get("Invulnerable"))
-            .and_then(data_nbt_f64)
-            .is_some_and(|v| v != 0.0);
+        let invuln = with_entity_key(mob.eid, |key| {
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .and_then(|tag| tag.get("Invulnerable"))
+                .and_then(data_nbt_f64)
+                .is_some_and(|v| v != 0.0)
+        });
         if invuln {
             return None;
         }

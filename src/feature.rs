@@ -8413,12 +8413,20 @@ fn cel_find_y(ctx: &mut FC<'_>, reg: &BReg, x: i32, top: i32, z: i32, layer: i32
 struct OreScratch {
     ds: Vec<f64>,
     bits: Vec<u64>,
+    /// `((yy + 0.5 - cy) / d)^2` and `((zz + 0.5 - cz) / d)^2` for the vein node being
+    /// carved. Both normalised axes are invariant in the other two, so the ellipsoid tests
+    /// in `gen_vein_impl` read these instead of dividing once per visited cell: the same
+    /// quotients, computed once per node over that node's own clipped y/z window.
+    uy2: Vec<f64>,
+    uz2: Vec<f64>,
 }
 
 thread_local! {
     static ORE_SCRATCH: std::cell::RefCell<OreScratch> = const { std::cell::RefCell::new(OreScratch {
         ds: Vec::new(),
         bits: Vec::new(),
+        uy2: Vec::new(),
+        uz2: Vec::new(),
     }) };
 }
 
@@ -8488,9 +8496,14 @@ fn gen_vein_impl<T>(
     let ds_len = (j * 4) as usize;
     let bsz = (hs.max(1) * vs.max(1) * hs.max(1)) as usize;
     let words = bsz.div_ceil(64);
-    let (mut ds, mut bits) = ORE_SCRATCH.with(|s| {
+    let (mut ds, mut bits, mut uy2, mut uz2) = ORE_SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        (std::mem::take(&mut s.ds), std::mem::take(&mut s.bits))
+        (
+            std::mem::take(&mut s.ds),
+            std::mem::take(&mut s.bits),
+            std::mem::take(&mut s.uy2),
+            std::mem::take(&mut s.uz2),
+        )
     });
     ds.resize(ds_len, 0.0);
     bits.resize(words, 0u64);
@@ -8554,15 +8567,28 @@ fn gen_vein_impl<T>(
         if y0 > y1 {
             continue;
         }
+        // The two normalised axes this node's ellipsoid tests ask for, computed once for the
+        // window the loops below walk. `uy2` / `uz2` hold exactly the quotients the per-cell
+        // form evaluated — same numerator, same divisor — so every comparison reads the same
+        // bits and only the division stops repeating.
+        uy2.clear();
+        uy2.extend((y0..=y1).map(|yy| {
+            let uy = (yy as f64 + 0.5 - cy) / d;
+            uy * uy
+        }));
+        uz2.clear();
+        uz2.extend((z0..=z1).map(|zz| {
+            let uz = (zz as f64 + 0.5 - cz) / d;
+            uz * uz
+        }));
         for xx in x0..=x1 {
             let ux = (xx as f64 + 0.5 - cx) / d;
             let ux2 = ux * ux;
             if ux2 >= 1.0 {
                 continue;
             }
-            for yy in y0..=y1 {
-                let uy = (yy as f64 + 0.5 - cy) / d;
-                let uxy2 = ux2 + uy * uy;
+            for (yy, uy2v) in (y0..=y1).zip(uy2.iter().copied()) {
+                let uxy2 = ux2 + uy2v;
                 if uxy2 >= 1.0 {
                     continue;
                 }
@@ -8570,9 +8596,8 @@ fn gen_vein_impl<T>(
                     continue;
                 }
                 let base = (xx - xb) + (yy - yb) * hs;
-                for zz in z0..=z1 {
-                    let uz = (zz as f64 + 0.5 - cz) / d;
-                    if uxy2 + uz * uz >= 1.0 {
+                for (zz, uz2v) in (z0..=z1).zip(uz2.iter().copied()) {
+                    if uxy2 + uz2v >= 1.0 {
                         continue;
                     }
                     let bi = (base + (zz - zb) * hs_vs) as usize;
@@ -8608,6 +8633,8 @@ fn gen_vein_impl<T>(
         let mut s = s.borrow_mut();
         s.ds = ds;
         s.bits = bits;
+        s.uy2 = uy2;
+        s.uz2 = uz2;
     });
 }
 
@@ -12435,6 +12462,23 @@ fn carve_static_ids(br: Option<&'static BReg>) -> CarveStaticIds {
     }
 }
 
+/// Per-ellipsoid scratch for the two `carveEllipsoid` bodies: the normalised y of every cell
+/// in the ellipsoid's own y window, plus (for the canyon profile) its `ny * ny / 6.0` term.
+/// Both are invariant in `(lx, lz)`, so one table per ellipsoid replaces the division the
+/// innermost loop would otherwise repeat for every visited cell. Each entry is the same
+/// quotient the per-cell form computed — same numerator, same divisor, same evaluation order
+/// — so every comparison downstream reads the same bits and only the repeat count changes.
+#[derive(Default)]
+struct CarveNyScratch {
+    ny: Vec<f64>,
+    ny2_div6: Vec<f64>,
+}
+
+thread_local! {
+    static CARVE_NY: std::cell::RefCell<CarveNyScratch> =
+        std::cell::RefCell::new(CarveNyScratch::default());
+}
+
 thread_local! {
     /// The owner's scratch buffer for the serial carve paths (`apply_carvers`, `carve_claimed`).
     static CARVE_SCRATCH: std::cell::RefCell<CarveScratch> =
@@ -12557,16 +12601,6 @@ impl<'s> CarveRun<'s> {
             return None;
         }
         Some(self.idx(lx, y, lz))
-    }
-    #[inline]
-    fn mask_get(&self, lx: i32, y: i32, lz: i32) -> bool {
-        let i = self.idx(lx, y, lz);
-        self.scratch.mask[i >> 6] >> (i & 63) & 1 != 0
-    }
-    #[inline]
-    fn mask_set(&mut self, lx: i32, y: i32, lz: i32) {
-        let i = self.idx(lx, y, lz);
-        self.scratch.mask[i >> 6] |= 1 << (i & 63);
     }
     /// The cell this run has written, if it has: the fold (`& 15`) is inside [`CarveRun::idx`].
     #[inline]
@@ -14316,6 +14350,21 @@ impl CarveRun<'_> {
         let repl_bits = self.br.map(|br| replaceable_bits(c, br));
         let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
         let vr_pos = vr > 0.0;
+        // `ny` and its `ny * ny / 6.0` profile depend only on `yy`, `y` and `vr`, so the whole
+        // ellipsoid shares one table: every `yy` the per-column loops below can reach lies in
+        // `[y0, y1]` (`col_y0` is `y0.max(..)` and the top is `y1.min(..)`, and `clamp_top`
+        // only lowers it).
+        let (mut ny_tab, mut ny2_div6_tab) = CARVE_NY.with(|s| {
+            let mut s = s.borrow_mut();
+            (std::mem::take(&mut s.ny), std::mem::take(&mut s.ny2_div6))
+        });
+        ny_tab.clear();
+        ny2_div6_tab.clear();
+        for yy in y0..=y1 {
+            let ny = (yy as f64 - 0.5 - y) / vr;
+            ny_tab.push(ny);
+            ny2_div6_tab.push(ny * ny / 6.0);
+        }
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14331,6 +14380,13 @@ impl CarveRun<'_> {
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
+                // The mask packs `((y - min_y) << 8) | ((lz & 15) << 4) | (lx & 15)`, so a
+                // column's bit position is constant down the y loop and its word advances by
+                // exactly four. Hoisting both out of the loop leaves the same mask words and
+                // the same bits as `mask_get` / `mask_set` computed per cell.
+                let col_part = (lz << 4) | lx;
+                let mask_bit = 1u64 << (col_part & 63);
+                let mask_word = (col_part >> 6) as usize;
                 // `canyon_widths` produces `f * f >= 1.0` for every height (and fallback is `1.0`),
                 // so `nx2_nz2 * w + ny^2 / 6.0 >= nx2_nz2 + ny^2 / 6.0`. When `vr > 0.0` and
                 // `6.0 * (1.0 - nx2_nz2) < 1.0`, tighten `[col_y0, col_y1]` to the outer ring.
@@ -14355,8 +14411,9 @@ impl CarveRun<'_> {
                     // `+ 0.5` the x and z coordinates use (carveEllipsoid's
                     // `i2d; ldc 0.5; dsub`). Using +0.5 lifts every ellipsoid by
                     // one cell at its top edge.
-                    let ny = (yy as f64 - 0.5 - y) / vr;
-                    let ny2_div6 = ny * ny / 6.0;
+                    let nyi = (yy - y0) as usize;
+                    let ny = ny_tab[nyi];
+                    let ny2_div6 = ny2_div6_tab[nyi];
                     if nx2_nz2 + ny2_div6 >= 1.0 {
                         if vr_pos && ny < 0.0 {
                             break;
@@ -14368,23 +14425,31 @@ impl CarveRun<'_> {
                         .get((yy - self.min_y - 1) as usize)
                         .copied()
                         .unwrap_or(1.0) as f64;
-                    if nx2_nz2 * w + ny2_div6 < 1.0 && !self.mask_get(lx, yy, lz) {
-                        self.mask_set(lx, yy, lz);
-                        carved |= self.carve_block(
-                            g,
-                            cc,
-                            c,
-                            repl_bits,
-                            bx,
-                            yy,
-                            bz,
-                            &mut reached_surface,
-                        );
+                    if nx2_nz2 * w + ny2_div6 < 1.0 {
+                        let wi = (((yy - self.min_y) << 2) as usize) + mask_word;
+                        if (self.scratch.mask[wi] & mask_bit) == 0 {
+                            self.scratch.mask[wi] |= mask_bit;
+                            carved |= self.carve_block(
+                                g,
+                                cc,
+                                c,
+                                repl_bits,
+                                bx,
+                                yy,
+                                bz,
+                                &mut reached_surface,
+                            );
+                        }
                     }
                     yy -= 1;
                 }
             }
         }
+        CARVE_NY.with(|s| {
+            let mut s = s.borrow_mut();
+            s.ny = ny_tab;
+            s.ny2_div6 = ny2_div6_tab;
+        });
         carved
     }
 
@@ -14528,6 +14593,15 @@ impl CarveRun<'_> {
         let debug_on = c.debug.on();
         let repl_bits = self.br.map(|br| replaceable_bits(c, br));
         let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
+        // `ny` depends only on `yy`, `y` and `vr`, so the whole ellipsoid shares one table:
+        // every `yy` the per-column loops below can reach lies in `[y0, y1]` (`col_y0` is
+        // `y0.max(..)` and `col_y1` is `y1.min(..)`, and `clamp_top` only lowers it).
+        let mut ny_tab = CARVE_NY.with(|s| {
+            let mut s = s.borrow_mut();
+            std::mem::take(&mut s.ny)
+        });
+        ny_tab.clear();
+        ny_tab.extend((y0..=y1).map(|yy| (yy as f64 - 0.5 - y) / vr));
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14543,6 +14617,13 @@ impl CarveRun<'_> {
                 if nx2_nz2 >= 1.0 {
                     continue;
                 }
+                // The mask packs `((y - min_y) << 8) | ((lz & 15) << 4) | (lx & 15)`, so a
+                // column's bit position is constant down the y loop and its word advances by
+                // exactly four. Hoisting both out of the loop leaves the same mask words and
+                // the same bits as `mask_get` / `mask_set` computed per cell.
+                let col_part = (lz << 4) | lx;
+                let mask_bit = 1u64 << (col_part & 63);
+                let mask_word = (col_part >> 6) as usize;
                 let (col_y0, mut col_y1) = if vr > 0.0 {
                     let max_ny = (1.0 - nx2_nz2).sqrt();
                     (
@@ -14566,7 +14647,7 @@ impl CarveRun<'_> {
                     // `+ 0.5` the x and z coordinates use (carveEllipsoid's
                     // `i2d; ldc 0.5; dsub`). Using +0.5 lifts every ellipsoid by
                     // one cell at its top edge.
-                    let ny = (yy as f64 - 0.5 - y) / vr;
+                    let ny = ny_tab[(yy - y0) as usize];
                     if vr_pos {
                         if ny <= self.floor {
                             break;
@@ -14578,26 +14659,30 @@ impl CarveRun<'_> {
                     // `skip`: at or below the floor level, or outside the sphere. A cell the
                     // mask already claimed is skipped unless `debug_mode` is on — vanilla's
                     // `if (mask.get(x,y,z) && !isDebug(config)) continue;`.
-                    if ny > self.floor
-                        && nx2_nz2 + ny * ny < 1.0
-                        && (!self.mask_get(lx, yy, lz) || debug_on)
-                    {
-                        self.mask_set(lx, yy, lz);
-                        carved |= self.carve_block(
-                            g,
-                            cc,
-                            c,
-                            repl_bits,
-                            bx,
-                            yy,
-                            bz,
-                            &mut reached_surface,
-                        );
+                    if ny > self.floor && nx2_nz2 + ny * ny < 1.0 {
+                        let wi = (((yy - self.min_y) << 2) as usize) + mask_word;
+                        if (self.scratch.mask[wi] & mask_bit) == 0 || debug_on {
+                            self.scratch.mask[wi] |= mask_bit;
+                            carved |= self.carve_block(
+                                g,
+                                cc,
+                                c,
+                                repl_bits,
+                                bx,
+                                yy,
+                                bz,
+                                &mut reached_surface,
+                            );
+                        }
                     }
                     yy -= 1;
                 }
             }
         }
+        CARVE_NY.with(|s| {
+            let mut s = s.borrow_mut();
+            s.ny = ny_tab;
+        });
         carved
     }
 
@@ -14701,7 +14786,7 @@ impl CarveRun<'_> {
             && block_of(br, self.read(g, cc, x, y - 1, z)) == self.dirt_block
         {
             let fluid = g.is_fluid_state(st);
-            if let Some(top) = g.top_material_at(x, y - 1, z, fluid) {
+            if let Some(top) = g.top_material_at(cc, x, y - 1, z, fluid) {
                 self.put(x, y - 1, z, top);
                 // Second site: the restored top material is marked when its own fluid state is
                 // non-empty (no aquifer gate — vanilla asks the restored state only).

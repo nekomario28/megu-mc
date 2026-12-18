@@ -2194,11 +2194,13 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     } else {
         None
     };
-    let extras = data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&format!("e:{old_eid}"))
-        .cloned();
+    let extras = with_entity_key(old_eid, |key| {
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    });
     let persistent = rules.persistence_required
         && mob_persistence_flags()
             .lock()
@@ -2289,10 +2291,12 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&old_eid);
-    data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&format!("e:{old_eid}"));
+    with_entity_key(old_eid, |key| {
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    });
     true
 }
 
@@ -5762,15 +5766,16 @@ fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
-    let tag_key = format!("e:{eid}");
-    data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&tag_key);
-    tags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&tag_key);
+    with_entity_key(eid, |key| {
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        tags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    });
     clear_mob_persistence_state(eid);
     mob_sound_state()
         .lock()
@@ -6796,16 +6801,18 @@ mod rabbit_jump_power_tests {
 }
 
 fn mob_has_no_gravity(eid: i32) -> bool {
-    data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&format!("e:{eid}"))
-        .and_then(|t| t.get("NoGravity"))
-        .is_some_and(|t| match t {
-            ExecTag::Byte(b) => *b != 0,
-            ExecTag::Int(i) => *i != 0,
-            _ => false,
-        })
+    with_entity_key(eid, |key| {
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|t| t.get("NoGravity"))
+            .is_some_and(|t| match t {
+                ExecTag::Byte(b) => *b != 0,
+                ExecTag::Int(i) => *i != 0,
+                _ => false,
+            })
+    })
 }
 
 fn live_mob_move(
@@ -8690,16 +8697,15 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         let Some(kind) = equine_kind_of(mob.etype).filter(|k| k.can_carry_chest()) else {
             return false;
         };
-        let extra_tamed = {
-            let key = format!("e:{target}");
+        let extra_tamed = with_entity_key(target, |key| {
             data_entity_extras()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
+                .get(key)
                 .and_then(|tag| tag.get("Tame"))
                 .and_then(data_nbt_f64)
                 .is_some_and(|v| v != 0.0)
-        };
+        });
         let equipped = {
             let mut states = live_native_utility_states()
                 .lock()
@@ -8773,16 +8779,15 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let is_camel = spec_name == "minecraft:camel";
-    let extra_tamed = {
-        let key = format!("e:{target}");
+    let extra_tamed = with_entity_key(target, |key| {
         data_entity_extras()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(key)
             .and_then(|tag| tag.get("Tame"))
             .and_then(data_nbt_f64)
             .is_some_and(|v| v != 0.0)
-    };
+    });
     let equine_tamed = live_native_utility_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -10388,25 +10393,41 @@ fn prepare_live_mob_dimension(
 }
 
 thread_local! {
-    /// Reused `e:<eid>` map key for the per-mob hot lookups. The registries are
-    /// keyed by `String`, so `format!` per lookup is a heap allocation per mob
-    /// per registry per tick; the key is rebuilt in place instead.
+    /// Reused `<prefix>:<eid>` map key for the per-entity hot lookups. The
+    /// registries are keyed by `String`, so `format!` per lookup is a heap
+    /// allocation per entity per registry per tick; the key is rebuilt in place
+    /// instead.
     static ENTITY_KEY: std::cell::RefCell<String> =
         const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Run `f` with this thread's reusable `e:<eid>` key. The key is only valid
-/// inside `f`, and `f` must not re-enter: the buffer is borrowed for the call.
-fn with_entity_key<R>(eid: i32, f: impl FnOnce(&str) -> R) -> R {
+/// Run `f` with this thread's reusable `<prefix>:<eid>` map key.
+///
+/// The key is only valid inside `f`. A re-entrant call — a helper reached from
+/// inside `f` that also needs an entity key — cannot share the buffer, so it
+/// falls back to a one-off `String`. The borrow is `try_borrow_mut`, never
+/// `borrow_mut`, so nesting degrades to the allocation this helper exists to
+/// avoid instead of panicking on the `RefCell`.
+pub(crate) fn with_prefixed_entity_key<R>(prefix: char, eid: i32, f: impl FnOnce(&str) -> R) -> R {
     // `std::fmt::Write`, not the `std::io::Write` this file imports at the top.
     use std::fmt::Write as _;
-    ENTITY_KEY.with(|cell| {
-        let mut key = cell.borrow_mut();
-        key.clear();
-        // Writing an integer into a `String` cannot fail.
-        let _ = write!(key, "e:{eid}");
-        f(&key)
+    ENTITY_KEY.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut key) => {
+            key.clear();
+            // Writing a `char` and an integer into a `String` cannot fail.
+            let _ = write!(key, "{prefix}:{eid}");
+            f(&key)
+        }
+        // The buffer is already borrowed further up this thread's stack.
+        Err(_) => f(&format!("{prefix}:{eid}")),
     })
+}
+
+/// Run `f` with this thread's reusable `e:<eid>` map key: the shape every
+/// entity-side registry (`data_entity_extras`, `tags`, `attrs`,
+/// `attr_modifiers`) is keyed by.
+pub(crate) fn with_entity_key<R>(eid: i32, f: impl FnOnce(&str) -> R) -> R {
+    with_prefixed_entity_key('e', eid, f)
 }
 
 /// The per-mob registry facts the serial mob loop needs, snapshotted once per
@@ -25073,6 +25094,21 @@ fn falling_land_state(reg: &BReg, place_state: u32, current: u32) -> u32 {
     place_state
 }
 
+/// `FallingBlockEntity`'s `HurtEntities` flag: the `/data` byte vanilla reads
+/// from the entity's saved NBT before an anvil impact lands.
+fn falling_block_hurts_entities(eid: i32) -> bool {
+    with_entity_key(eid, |key| {
+        matches!(
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .and_then(|root| root.get("HurtEntities")),
+            Some(ExecTag::Byte(v)) if *v != 0
+        )
+    })
+}
+
 fn falling_tick() {
     let (active, processed) = begin_falling_tick();
     if active.is_empty() {
@@ -25107,9 +25143,8 @@ fn falling_tick() {
                 let extras = data_entity_extras()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                extras
-                    .get(&format!("o:{}", f.eid))
-                    .or_else(|| extras.get(&format!("e:{}", f.eid)))
+                with_prefixed_entity_key('o', f.eid, |key| extras.get(key))
+                    .or_else(|| with_entity_key(f.eid, |key| extras.get(key)))
                     .and_then(|t| t.get("NoGravity"))
                     .and_then(data_nbt_f64)
                     .is_some_and(|v| v != 0.0)
@@ -25225,14 +25260,7 @@ fn falling_tick() {
                             "falling_stalactite",
                         ));
                     }
-                } else if matches!(
-                    data_entity_extras()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&format!("e:{}", fa.eid))
-                        .and_then(|root| root.get("HurtEntities")),
-                    Some(ExecTag::Byte(v)) if *v != 0
-                ) {
+                } else if falling_block_hurts_entities(fa.eid) {
                     let fall_dist = (start_y - top as f64).max(0.0);
                     let steps = (fall_dist - 1.0).ceil() as i32;
                     if steps > 0 {

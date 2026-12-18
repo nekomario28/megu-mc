@@ -4482,12 +4482,14 @@ fn live_bee_has_nectar(eid: i32) -> bool {
     if in_exec {
         return true;
     }
-    data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&format!("e:{eid}"))
-        .and_then(|tag| tag.get("HasNectar"))
-        .is_some_and(tag_truthy)
+    with_entity_key(eid, |key| {
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|tag| tag.get("HasNectar"))
+            .is_some_and(tag_truthy)
+    })
 }
 
 fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bool) -> bool {
@@ -8513,6 +8515,12 @@ fn tick_sculk_catalyst_block_entities(
             }
             spread_origins.extend(outcome.spread_targets);
         }
+    }
+    if bloom_updates.is_empty() && spread_origins.is_empty() {
+        // No catalyst in this dimension ticked a bloom or a spread, so the
+        // registry reads below would only re-resolve `minecraft:sculk` for
+        // nothing on every pass.
+        return;
     }
     let Some(reg) = reg else {
         return;
