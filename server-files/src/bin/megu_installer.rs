@@ -25,100 +25,46 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const HELP: &str = "megu-installer — install Megu like the Fabric/NeoForge installers\n\
+const HELP: &str = "megu-installer — Megu installer for Minecraft 1.21.1\n\
 \n\
 USAGE:\n\
-    megu-installer [client|gui|prism|server|portable|uninstall]\n\
-                   [--mode client|server|portable] [--dir <dir>]\n\
-                   [--minecraft-dir <dir>] [--mc-version 1.21.1|26.3]\n\
-                   [--client-bin <path>] [--client-sha256 <hex>] [--bootstrap-jar <jar>]\n\
-                   [--server-bin <path>] [--no-profile] [--json]\n\
-                   [--accept-eula] [--no-runtime-data] [--non-interactive] [--interactive]\n\
-    megu-installer --help\n\
-    megu-installer --version\n\
+    megu-installer [client|gui|prism|server|portable|uninstall] [options]\n\
+    megu-installer --help | --version\n\
 \n\
 COMMANDS:\n\
-    client      Install into the Official Launcher (the default when no\n\
-                command is given): writes versions/megu-<mc>/megu-<mc>.json,\n\
-                stages the bootstrapper library, and registers a\n\
-                \"Megu (<mc>)\" profile in launcher_profiles.json (plus the\n\
-                Windows Store profile file when present, with a .bak backup).\n\
-    gui         Open the native graphical installer dialog (Official Launcher,\n\
-                Prism Launcher, Dedicated Server, or Uninstall).\n\
-    prism       Create a Megu-<mc> Prism Launcher instance: instance.cfg,\n\
-                mmc-pack.json, the standard .minecraft client folders, an\n\
-                optional bootstrapper patch, and an optional native\n\
-                WrapperCommand pin.\n\
-    server      Initialize a dedicated server directory: standard layout,\n\
-                eula.txt with eula=false (the EULA is never auto-accepted),\n\
-                server.properties starter (an existing file is preserved),\n\
-                run.sh / run.bat / start.sh / start.bat launch scripts.\n\
-    portable    Stage megu, megu-client-gpu, megu-installer and an optional\n\
-                megu-bootstrapper.jar into a single user-chosen directory.\n\
-    uninstall   Remove the megu-<mc> version directory and its launcher\n\
-                profile entries; every other profile is preserved.\n\
+    client      Install into the Official Launcher (default)\n\
+    gui         Open the graphical installer dialog\n\
+    prism       Create a Megu-1.21.1 Prism Launcher instance\n\
+    server      Initialize a dedicated server directory (eula.txt starts false)\n\
+    portable    Stage Megu binaries into a single folder\n\
+    uninstall   Remove the Megu 1.21.1 profile from the Official Launcher\n\
 \n\
-INTERACTIVE MODE:\n\
-    Running `megu-installer` with no arguments (or `megu-installer\n\
-    --interactive`) on a terminal opens a NeoForge/Paper-style selector:\n\
-    Install Client, Install Server (with a native OS folder picker —\n\
-    zenity/kdialog, osascript or the Windows folder dialog — and a terminal\n\
-    fallback), or Portable. Headless scripts should always pass an explicit\n\
-    mode plus --non-interactive.\n\
-\n\
-INTEGRATED SINGLEPLAYER RUNTIME DATA:\n\
-    config_packets.bin, the canonical physical block-state asset and the\n\
-    vanilla datapack are required by default. If they are missing the\n\
-    installer fails closed instead of creating a half-working profile.\n\
-    Generation is opt-in through --accept-eula plus a user-supplied or\n\
-    Mojang-downloaded pinned 1.21.1 server jar. It uses Python 3 and Java 21\n\
-    locally; --no-runtime-data is the explicit multiplayer-only escape.\n\
-    The client graphics/world facts artifacts are generated on a\n\
-    best-effort basis from the pinned official client jar and mappings\n\
-    (found locally or downloaded with --download-vanilla-server); when the\n\
-    inputs are unavailable the install still succeeds and the client\n\
-    degrades observably instead of failing.\n\
+INTERACTIVE & RUNTIME DATA:\n\
+    Running with no arguments opens the GUI (or terminal selector on headless\n\
+    terminals). Full client/server installs require --accept-eula plus\n\
+    --download-vanilla-server (or --vanilla-server-jar <path>) to generate\n\
+    local 1.21.1 runtime data; pass --no-runtime-data for multiplayer-only.\n\
 \n\
 OPTIONS:\n\
-    --minecraft-dir <dir>  Minecraft directory (default: the OS-standard one)\n\
-    --instances-dir <dir>  Prism instances directory (default: OS-standard)\n\
-    --dir <dir>            Target directory: the dedicated-server folder for\n\
-                           server, the staging folder for portable, and an\n\
-                           alias for --minecraft-dir for client\n\
-    --mode <mode>          Headless install selector: client, server or\n\
-                           portable (equivalent to the subcommand)\n\
-    --client|--server|--portable\n\
-                           Shorthand for --mode <name>\n\
-    --non-interactive      Require an explicit mode/dir; never prompt\n\
-    --interactive          Force the terminal install selector (lone flag)\n\
-    --mc-version <id>      1.21.1 or 26.3 (default: 1.21.1)\n\
-    --bootstrap-jar <jar>  Stage a megu-bootstrapper.jar under libraries/\n\
-    --client-bin <path>    Pin a native client binary (SHA-256 is computed\n\
-                           automatically and written into the profile)\n\
-    --client-sha256 <hex>  Expected SHA-256 of --client-bin (64 hex digits)\n\
-    --server-bin <path>    Stage a native server binary as megu/megu.exe\n\
-                           (server/portable only)\n\
-    --vanilla-server-jar <path>\n\
-                           Use your official 1.21.1 server jar to generate\n\
-                           integrated-singleplayer runtime data\n\
-    --vanilla-client-jar <path>\n\
-                           Use your official 1.21.1 client jar for the\n\
-                           client graphics/world facts artifacts; when omitted\n\
-                           the installer probes the usual launcher locations\n\
-    --download-vanilla-server\n\
-                           Download that jar from Mojang's pinned object URL\n\
-                           when no user-supplied/cached copy is available;\n\
-                           also permits pinned CC0 mapping downloads needed\n\
-                           for physical block-state generation, plus the pinned\n\
-                           client jar and client mappings for the facts\n\
-                           artifacts\n\
-    --accept-eula          You accept https://aka.ms/MinecraftEULA and allow\n\
-                           one local offline vanilla-server run to capture\n\
-                           registry data (never implied or automatic)\n\
-    --no-runtime-data      Explicitly install without integrated-singleplayer\n\
-                           runtime data (multiplayer-only; not the default)\n\
-    --no-profile           Skip launcher_profiles.json edits\n\
-    --json                 Print the report as JSON instead of text\n";
+    --minecraft-dir <dir>        Minecraft directory (default: OS standard)\n\
+    --instances-dir <dir>        Prism instances directory (default: OS standard)\n\
+    --dir <dir>                  Target folder (server, portable, or client alias)\n\
+    --mode <mode>                Select mode: client, server, or portable\n\
+    --client|--server|--portable Shorthand for --mode <name>\n\
+    --mc-version 1.21.1          Minecraft version (1.21.1 only)\n\
+    --accept-eula                Accept https://aka.ms/MinecraftEULA for local data capture\n\
+    --download-vanilla-server    Download pinned official 1.21.1 jar & mappings\n\
+    --vanilla-server-jar <path>  Use a local official 1.21.1 server jar\n\
+    --vanilla-client-jar <path>  Use a local official 1.21.1 client jar\n\
+    --no-runtime-data            Multiplayer-only install (skip singleplayer data)\n\
+    --client-bin <path>          Pin a native client binary\n\
+    --client-sha256 <hex>        Expected SHA-256 of --client-bin (64 hex digits)\n\
+    --bootstrap-jar <jar>        Stage megu-bootstrapper.jar under libraries/\n\
+    --server-bin <path>          Stage a native server binary (server/portable only)\n\
+    --no-profile                 Skip launcher_profiles.json edits\n\
+    --non-interactive            Never prompt; require explicit mode/dir\n\
+    --interactive                Force the terminal selector\n\
+    --json                       Print install report as JSON\n";
 
 const VERSION: &str = concat!("megu-installer ", env!("CARGO_PKG_VERSION"));
 
@@ -190,6 +136,15 @@ struct Cli {
     json: bool,
     non_interactive: bool,
     interactive: bool,
+}
+
+fn parse_installer_mc_version(value: &str) -> Result<TargetVersion, String> {
+    match TargetVersion::parse(value) {
+        Some(TargetVersion::V1_21_1) => Ok(TargetVersion::V1_21_1),
+        _ => Err(format!(
+            "unsupported --mc-version: {value} (megu-installer installs Minecraft 1.21.1 only)"
+        )),
+    }
 }
 
 fn path_value(flag: &str, value: &str) -> Result<PathBuf, String> {
@@ -304,8 +259,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                         );
                     }
                     "--mc-version" => {
-                        cli.mc_version = TargetVersion::parse(value)
-                            .ok_or_else(|| format!("unsupported --mc-version: {value}"))?;
+                        cli.mc_version = parse_installer_mc_version(value)?;
                     }
                     "--mode" => {
                         mode_override = Some(
@@ -4267,6 +4221,115 @@ fn move_directory_no_replace(source: &Path, target: &Path) -> io::Result<()> {
     std::fs::remove_dir_all(source)
 }
 
+fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(from)? {
+        meta if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(unsafe_runtime_path(from));
+        }
+        _ => {}
+    }
+    match std::fs::symlink_metadata(to) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(unsafe_runtime_path(to));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return move_file_no_replace(from, to);
+        }
+        Err(err) => return Err(err),
+    }
+    let parent = to.parent().ok_or_else(|| unsafe_runtime_path(to))?;
+    let name = to
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| unsafe_runtime_path(to))?;
+    let tmp = parent.join(format!(".{name}.megu-tmp-{}", std::process::id()));
+    let mut input = std::fs::File::open(from)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    if let Err(err) = io::copy(&mut input, &mut output) {
+        drop(output);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(output);
+    match std::fs::symlink_metadata(to) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(unsafe_runtime_path(to));
+        }
+        Ok(_) | Err(_) => {}
+    }
+    if let Err(err) = std::fs::rename(&tmp, to) {
+        // On Windows `rename` fails when the destination exists; remove the
+        // verified regular file and retry once.
+        let retried = if cfg!(windows) {
+            match std::fs::symlink_metadata(to) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    std::fs::remove_file(to).and_then(|()| std::fs::rename(&tmp, to))
+                }
+                _ => Err(err),
+            }
+        } else {
+            Err(err)
+        };
+        if let Err(err) = retried {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    std::fs::remove_file(from)
+}
+
+fn replace_directory_atomic(source: &Path, target: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(source)? {
+        meta if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(unsafe_runtime_path(source));
+        }
+        _ => {}
+    }
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(unsafe_runtime_path(target));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return move_directory_no_replace(source, target);
+        }
+        Err(err) => return Err(err),
+    }
+    let parent = target.parent().ok_or_else(|| unsafe_runtime_path(target))?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| unsafe_runtime_path(target))?;
+    let staged = parent.join(format!(".{name}.megu-new-{}", std::process::id()));
+    let backup = parent.join(format!(".{name}.megu-old-{}", std::process::id()));
+    if std::fs::symlink_metadata(&staged).is_ok() {
+        return Err(unsafe_runtime_path(&staged));
+    }
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return Err(unsafe_runtime_path(&backup));
+    }
+    if let Err(err) = move_directory_no_replace(source, &staged) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(target, &backup) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staged, target) {
+        let _ = std::fs::rename(&backup, target);
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
+
 fn move_runtime_output(stage: &Path, root: &Path) -> io::Result<()> {
     let runtime_cache = root.join("megu-runtime");
     let _lock = RuntimeOutputLock::acquire(&runtime_cache)?;
@@ -4278,12 +4341,6 @@ fn move_runtime_output(stage: &Path, root: &Path) -> io::Result<()> {
             return Err(invalid_runtime(format!(
                 "generator did not produce required runtime-data path {}",
                 from_rel
-            )));
-        }
-        if std::fs::symlink_metadata(&to).is_ok() {
-            return Err(invalid_runtime(format!(
-                "refusing to overwrite existing runtime-data path {}",
-                to.display()
             )));
         }
         if let Some(parent) = to.parent() {
@@ -4298,13 +4355,13 @@ fn move_runtime_output(stage: &Path, root: &Path) -> io::Result<()> {
         }
         // Parent creation can be concurrent with another writer even when that
         // writer does not cooperate with the lock, so re-lstat this output path
-        // immediately before the no-replace creation.
+        // immediately before replacing or creating the installer-owned target.
         validate_existing_components_below_root(root, to_rel)?;
         let meta = std::fs::symlink_metadata(&from)?;
         if meta.is_dir() {
-            move_directory_no_replace(&from, &to)?;
+            replace_directory_atomic(&from, &to)?;
         } else if meta.is_file() {
-            move_file_no_replace(&from, &to)?;
+            replace_file_atomic(&from, &to)?;
         } else {
             return Err(unsafe_runtime_path(&from));
         }
@@ -4436,16 +4493,16 @@ fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
         ensure_client_facts(cli, root);
         return Ok(false);
     }
-    if runtime_data_partially_present(root) {
-        return Err(invalid_runtime(format!(
-            "integrated-singleplayer runtime data at {} is incomplete (missing {}). Refusing to overwrite or silently continue from a half-install; remove/repair that data explicitly or rerun with --no-runtime-data for multiplayer-only",
-            root.display(),
-            missing.join(", ")
-        )));
-    }
     if !cli.accept_eula {
+        if runtime_data_partially_present(root) {
+            return Err(invalid_runtime(format!(
+                "integrated-singleplayer runtime data at {} is incomplete (missing {}). Rerun with --accept-eula --download-vanilla-server (or --vanilla-server-jar <1.21.1-server.jar>) to repair/upgrade, or pass --no-runtime-data for multiplayer-only",
+                root.display(),
+                missing.join(", ")
+            )));
+        }
         return Err(invalid_runtime(format!(
-            "integrated-singleplayer runtime data is missing ({}). Refusing a silent half-install. Rerun with --accept-eula plus --vanilla-server-jar <official-1.21.1-server.jar> (or --download-vanilla-server), or explicitly choose --no-runtime-data for multiplayer-only",
+            "integrated-singleplayer runtime data is missing ({}). Rerun with --accept-eula --download-vanilla-server (or --vanilla-server-jar <1.21.1-server.jar>), or pass --no-runtime-data for multiplayer-only",
             missing.join(", ")
         )));
     }
@@ -4789,12 +4846,12 @@ fn prompt_line(prompt: &str) -> io::Result<String> {
     Ok(line.trim().to_owned())
 }
 
-fn prompt_yes_no(prompt: &str) -> io::Result<bool> {
+fn prompt_yes_no_default_yes(prompt: &str) -> io::Result<bool> {
     loop {
-        let answer = prompt_line(&format!("{prompt} [y/N]: "))?;
+        let answer = prompt_line(&format!("{prompt} [Y/n]: "))?;
         match answer.to_ascii_lowercase().as_str() {
-            "" | "n" | "no" => return Ok(false),
-            "y" | "yes" => return Ok(true),
+            "" | "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
             _ => println!("Please answer y or n."),
         }
     }
@@ -4861,10 +4918,10 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
         interactive: false,
     };
     loop {
-        println!("Megu installer — what would you like to do?");
-        println!("  1) Install Client   (Official Launcher profile)");
-        println!("  2) Install Server   (dedicated server folder)");
-        println!("  3) Portable         (binaries into a folder you choose)");
+        println!("Megu Installer (Minecraft 1.21.1)");
+        println!("  1) Install client    (Official Launcher)");
+        println!("  2) Install server    (Dedicated server folder)");
+        println!("  3) Portable bundle   (Single folder)");
         println!("  q) Quit");
         let choice = match prompt_line("Choice [1/2/3/q]: ") {
             Ok(line) => line,
@@ -4875,21 +4932,27 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
             "1" | "client" => {
                 let detected = installer::detect_minecraft_dir()
                     .unwrap_or_else(|_| PathBuf::from(".minecraft"));
-                let dir = prompt_directory("Minecraft directory", &detected)
-                    .map_err(|err| format!("cannot pick directory: {err}"))?;
+                let dir = prompt_directory("Minecraft folder", &detected)
+                    .map_err(|err| format!("cannot pick folder: {err}"))?;
+                let accept = prompt_yes_no_default_yes(
+                    "Full install (Singleplayer + Multiplayer)? Accepts Minecraft EULA and downloads 1.21.1 data",
+                )
+                .map_err(|err| format!("cannot read EULA answer: {err}"))?;
                 // Accepting the detected default keeps auto-discovery and
                 // the release-bundle auto-fetch enabled.
                 if dir != detected {
                     cli.minecraft_dir = Some(dir);
                 }
                 cli.command = Command::Client;
+                cli.accept_eula = accept;
+                cli.download_vanilla_server = accept;
+                cli.no_runtime_data = !accept;
             }
             "2" | "server" => {
-                let dir = prompt_directory("Server directory", &default_server_dir())
-                    .map_err(|err| format!("cannot pick directory: {err}"))?;
-                let accept = prompt_yes_no(
-                    "Accept the Minecraft EULA and allow Megu to download the \
-                     pinned official server jar and generate runtime data?",
+                let dir = prompt_directory("Server folder", &default_server_dir())
+                    .map_err(|err| format!("cannot pick folder: {err}"))?;
+                let accept = prompt_yes_no_default_yes(
+                    "Accept Minecraft EULA and download official 1.21.1 server data?",
                 )
                 .map_err(|err| format!("cannot read EULA answer: {err}"))?;
                 cli.command = Command::Server;
@@ -4899,18 +4962,43 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
                 cli.no_runtime_data = !accept;
             }
             "3" | "portable" => {
-                let dir = prompt_directory("Portable directory", &default_portable_dir())
-                    .map_err(|err| format!("cannot pick directory: {err}"))?;
+                let dir = prompt_directory("Portable folder", &default_portable_dir())
+                    .map_err(|err| format!("cannot pick folder: {err}"))?;
                 cli.command = Command::Portable;
                 cli.dir = Some(dir);
             }
             "q" | "quit" | "" => return Ok(None),
             other => {
-                println!("Unknown choice {other:?}; pick 1, 2, 3 or q.");
+                println!("Unknown choice {other:?}; pick 1, 2, 3, or q.");
                 continue;
             }
         }
         return Ok(Some(cli));
+    }
+}
+
+fn finish_gui_run(cli: &Cli) -> ExitCode {
+    match run(cli) {
+        Ok(()) => {
+            let msg = match cli.command {
+                Command::Uninstall => format!(
+                    "Uninstalled Megu for Minecraft {}.",
+                    cli.mc_version.id()
+                ),
+                _ => format!(
+                    "Installed Megu ({}) for Minecraft {}.",
+                    cli.command.name(),
+                    cli.mc_version.id()
+                ),
+            };
+            show_gui_message("Megu Installer", &msg, false);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            show_gui_message("Megu Installer — Error", &format!("Install failed:\n\n{err}"), true);
+            eprintln!("megu-installer: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -4920,26 +5008,7 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
 fn run_empty_args() -> ExitCode {
     if should_autolaunch_gui() {
         match launch_gui_dialog() {
-            Ok(Some(cli)) => match run(&cli) {
-                Ok(()) => {
-                    show_gui_message(
-                        "Megu Installer",
-                        &format!(
-                            "Successfully executed '{}' for Minecraft {}.",
-                            cli.command.name(),
-                            cli.mc_version.id()
-                        ),
-                        false,
-                    );
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    let msg = format!("Installation failed: {err}");
-                    show_gui_message("Megu Installer — Error", &msg, true);
-                    eprintln!("megu-installer: {err}");
-                    return ExitCode::FAILURE;
-                }
-            },
+            Ok(Some(cli)) => return finish_gui_run(&cli),
             Ok(None) => return ExitCode::SUCCESS,
             Err(_) => {
                 // No GUI toolkit: fall through to the terminal selector.
@@ -5138,8 +5207,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
     let mode = parts.next().unwrap_or("client").trim();
     let ver_str = parts.next().unwrap_or("1.21.1").trim();
     let target_dir = parts.next().unwrap_or("").trim();
-    let mc_version = TargetVersion::parse(ver_str)
-        .ok_or_else(|| format!("unsupported --mc-version: {ver_str}"))?;
+    let mc_version = parse_installer_mc_version(ver_str)?;
     let path_opt = if target_dir.is_empty() {
         None
     } else {
@@ -5257,18 +5325,58 @@ from tkinter import ttk, filedialog
 
 mc_dir, prism_dir, srv_dir, portable_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 root = tk.Tk()
-root.title("Megu Installer")
-root.geometry("540x430")
+root.title("Megu Installer — Minecraft 1.21.1")
+root.geometry("500x410")
 root.resizable(False, False)
 
 pad = {"padx": 14, "pady": 6}
-ttk.Label(root, text="Megu — Native Rust + wgpu Installer", font=("Sans", 12, "bold")).pack(anchor="w", padx=14, pady=(14, 2))
-ttk.Label(root, text="Choose Client, Prism, Server, or Portable (NeoForge-style selector)").pack(anchor="w", padx=14, pady=(0, 6))
+ttk.Label(root, text="Megu Installer", font=("Sans", 13, "bold")).pack(anchor="w", padx=14, pady=(14, 0))
+ttk.Label(root, text="Minecraft 1.21.1").pack(anchor="w", padx=14, pady=(0, 6))
 
 mode_var = tk.StringVar(value="client")
-ver_var = tk.StringVar(value="1.21.1")
 dir_var = tk.StringVar(value=mc_dir)
-runtime_var = tk.StringVar(value="mp")
+runtime_var = tk.StringVar(value="1")
+
+modes = [
+    ("Install client (Official Launcher)", "client"),
+    ("Install client (Prism Launcher)", "prism"),
+    ("Install server", "server"),
+    ("Portable bundle", "portable"),
+    ("Uninstall", "uninstall"),
+]
+frame_m = ttk.LabelFrame(root, text="Install Mode", padding=(10, 6))
+frame_m.pack(fill="x", **pad)
+mode_buttons = []
+for label, val in modes:
+    rb = ttk.Radiobutton(frame_m, text=label, variable=mode_var, value=val)
+    rb.pack(anchor="w", pady=1)
+    mode_buttons.append(rb)
+
+frame_d = ttk.LabelFrame(root, text="Install Folder", padding=(10, 6))
+frame_d.pack(fill="x", **pad)
+ttk.Entry(frame_d, textvariable=dir_var, width=44).pack(side="left", fill="x", expand=True)
+def browse():
+    p = filedialog.askdirectory(initialdir=dir_var.get() or ".")
+    if p:
+        dir_var.set(p)
+ttk.Button(frame_d, text="Browse...", command=browse).pack(side="left", padx=(6, 0))
+
+frame_r = ttk.LabelFrame(root, text="Singleplayer & EULA", padding=(10, 6))
+frame_r.pack(fill="x", **pad)
+rb_full = ttk.Radiobutton(
+    frame_r,
+    text="Full install — Singleplayer + Multiplayer (accepts Minecraft EULA)",
+    variable=runtime_var,
+    value="1",
+)
+rb_full.pack(anchor="w", pady=1)
+rb_mp = ttk.Radiobutton(
+    frame_r,
+    text="Multiplayer only (skips singleplayer data)",
+    variable=runtime_var,
+    value="mp",
+)
+rb_mp.pack(anchor="w", pady=1)
 
 def on_mode_change():
     m = mode_var.get()
@@ -5280,51 +5388,18 @@ def on_mode_change():
         dir_var.set(srv_dir)
     elif m == "portable":
         dir_var.set(portable_dir)
+    state = "disabled" if m in ("portable", "uninstall") else "normal"
+    rb_full.configure(state=state)
+    rb_mp.configure(state=state)
 
-modes = [
-    ("Install Client — Official Launcher (Recommended)", "client"),
-    ("Install Client — Prism Launcher Instance", "prism"),
-    ("Install Server — Dedicated Server Folder", "server"),
-    ("Portable Bundle — Stage into One Folder", "portable"),
-    ("Uninstall from Official Launcher", "uninstall"),
-]
-frame_m = ttk.LabelFrame(root, text="Install Mode", padding=(10, 6))
-frame_m.pack(fill="x", **pad)
-for label, val in modes:
-    ttk.Radiobutton(frame_m, text=label, variable=mode_var, value=val, command=on_mode_change).pack(anchor="w", pady=1)
-
-frame_v = ttk.Frame(root)
-frame_v.pack(fill="x", **pad)
-ttk.Label(frame_v, text="Minecraft version:").pack(side="left")
-ttk.Combobox(frame_v, textvariable=ver_var, values=("1.21.1", "26.3"), state="readonly", width=10).pack(side="left", padx=8)
-
-frame_d = ttk.Frame(root)
-frame_d.pack(fill="x", **pad)
-ttk.Entry(frame_d, textvariable=dir_var, width=48).pack(side="left", fill="x", expand=True)
-def browse():
-    p = filedialog.askdirectory(initialdir=dir_var.get() or ".")
-    if p:
-        dir_var.set(p)
-ttk.Button(frame_d, text="Browse...", command=browse).pack(side="left", padx=(6, 0))
-
-frame_r = ttk.LabelFrame(root, text="Runtime Data & Minecraft EULA", padding=(10, 6))
-frame_r.pack(fill="x", **pad)
-ttk.Radiobutton(
-    frame_r,
-    text="Multiplayer-only (skip singleplayer runtime data, no EULA needed)",
-    variable=runtime_var,
-    value="mp",
-).pack(anchor="w", pady=1)
-ttk.Radiobutton(
-    frame_r,
-    text="Full Singleplayer + Server — I accept the Minecraft EULA & download 1.21.1 data",
-    variable=runtime_var,
-    value="1",
-).pack(anchor="w", pady=1)
+for rb in mode_buttons:
+    rb.configure(command=on_mode_change)
 
 result = ["CANCEL"]
 def do_ok():
-    result[0] = f"{mode_var.get()}|{ver_var.get()}|{dir_var.get()}|{runtime_var.get()}"
+    m = mode_var.get()
+    rt = "mp" if m in ("portable", "uninstall") else runtime_var.get()
+    result[0] = f"{m}|1.21.1|{dir_var.get()}|{rt}"
     root.destroy()
 def do_cancel():
     root.destroy()
@@ -5342,129 +5417,126 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $mcDir = $args[0]; $prismDir = $args[1]; $srvDir = $args[2]; $portableDir = $args[3]
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Megu Installer"
-$form.Size = New-Object System.Drawing.Size(540, 445)
+$form.Text = "Megu Installer — Minecraft 1.21.1"
+$form.Size = New-Object System.Drawing.Size(510, 425)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 
 $lbl = New-Object System.Windows.Forms.Label
-$lbl.Text = "Megu — Native Rust + wgpu Installer"
-$lbl.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
-$lbl.Location = New-Object System.Drawing.Point(16, 14)
+$lbl.Text = "Megu Installer"
+$lbl.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+$lbl.Location = New-Object System.Drawing.Point(16, 12)
 $lbl.AutoSize = $true
 $form.Controls.Add($lbl)
 
+$lblSub = New-Object System.Windows.Forms.Label
+$lblSub.Text = "Minecraft 1.21.1"
+$lblSub.Location = New-Object System.Drawing.Point(18, 36)
+$lblSub.AutoSize = $true
+$form.Controls.Add($lblSub)
+
 $grpMode = New-Object System.Windows.Forms.GroupBox
 $grpMode.Text = "Install Mode"
-$grpMode.Location = New-Object System.Drawing.Point(16, 44)
-$grpMode.Size = New-Object System.Drawing.Size(492, 148)
+$grpMode.Location = New-Object System.Drawing.Point(16, 58)
+$grpMode.Size = New-Object System.Drawing.Size(462, 146)
 $form.Controls.Add($grpMode)
 
 $rbClient = New-Object System.Windows.Forms.RadioButton
-$rbClient.Text = "Install Client — Official Launcher (Recommended)"
+$rbClient.Text = "Install client (Official Launcher)"
 $rbClient.Location = New-Object System.Drawing.Point(12, 20)
 $rbClient.AutoSize = $true; $rbClient.Checked = $true
 $grpMode.Controls.Add($rbClient)
 
 $rbPrism = New-Object System.Windows.Forms.RadioButton
-$rbPrism.Text = "Install Client — Prism Launcher Instance"
+$rbPrism.Text = "Install client (Prism Launcher)"
 $rbPrism.Location = New-Object System.Drawing.Point(12, 44)
 $rbPrism.AutoSize = $true
 $grpMode.Controls.Add($rbPrism)
 
 $rbServer = New-Object System.Windows.Forms.RadioButton
-$rbServer.Text = "Install Server — Dedicated Server Folder"
+$rbServer.Text = "Install server"
 $rbServer.Location = New-Object System.Drawing.Point(12, 68)
 $rbServer.AutoSize = $true
 $grpMode.Controls.Add($rbServer)
 
 $rbPortable = New-Object System.Windows.Forms.RadioButton
-$rbPortable.Text = "Portable Bundle — Stage into One Folder"
+$rbPortable.Text = "Portable bundle"
 $rbPortable.Location = New-Object System.Drawing.Point(12, 92)
 $rbPortable.AutoSize = $true
 $grpMode.Controls.Add($rbPortable)
 
 $rbUninstall = New-Object System.Windows.Forms.RadioButton
-$rbUninstall.Text = "Uninstall from Official Launcher"
+$rbUninstall.Text = "Uninstall"
 $rbUninstall.Location = New-Object System.Drawing.Point(12, 116)
 $rbUninstall.AutoSize = $true
 $grpMode.Controls.Add($rbUninstall)
 
-$lblVer = New-Object System.Windows.Forms.Label
-$lblVer.Text = "Minecraft version:"
-$lblVer.Location = New-Object System.Drawing.Point(18, 204)
-$lblVer.AutoSize = $true
-$form.Controls.Add($lblVer)
-
-$cmbVer = New-Object System.Windows.Forms.ComboBox
-$cmbVer.Location = New-Object System.Drawing.Point(145, 200)
-$cmbVer.Width = 100
-$cmbVer.DropDownStyle = "DropDownList"
-[void]$cmbVer.Items.Add("1.21.1")
-[void]$cmbVer.Items.Add("26.3")
-$cmbVer.SelectedIndex = 0
-$form.Controls.Add($cmbVer)
+$grpDir = New-Object System.Windows.Forms.GroupBox
+$grpDir.Text = "Install Folder"
+$grpDir.Location = New-Object System.Drawing.Point(16, 210)
+$grpDir.Size = New-Object System.Drawing.Size(462, 54)
+$form.Controls.Add($grpDir)
 
 $txtDir = New-Object System.Windows.Forms.TextBox
-$txtDir.Location = New-Object System.Drawing.Point(18, 236)
-$txtDir.Width = 398
+$txtDir.Location = New-Object System.Drawing.Point(12, 22)
+$txtDir.Width = 352
 $txtDir.Text = $mcDir
-$form.Controls.Add($txtDir)
-
-$rbClient.Add_CheckedChanged({ if ($rbClient.Checked) { $txtDir.Text = $mcDir } })
-$rbUninstall.Add_CheckedChanged({ if ($rbUninstall.Checked) { $txtDir.Text = $mcDir } })
-$rbPrism.Add_CheckedChanged({ if ($rbPrism.Checked) { $txtDir.Text = $prismDir } })
-$rbServer.Add_CheckedChanged({ if ($rbServer.Checked) { $txtDir.Text = $srvDir } })
-$rbPortable.Add_CheckedChanged({ if ($rbPortable.Checked) { $txtDir.Text = $portableDir } })
+$grpDir.Controls.Add($txtDir)
 
 $btnBrowse = New-Object System.Windows.Forms.Button
 $btnBrowse.Text = "Browse..."
-$btnBrowse.Location = New-Object System.Drawing.Point(424, 234)
-$btnBrowse.Width = 84
+$btnBrowse.Location = New-Object System.Drawing.Point(370, 20)
+$btnBrowse.Width = 80
 $btnBrowse.Add_Click({
     $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
     $fbd.SelectedPath = $txtDir.Text
     if ($fbd.ShowDialog() -eq "OK") { $txtDir.Text = $fbd.SelectedPath }
 })
-$form.Controls.Add($btnBrowse)
+$grpDir.Controls.Add($btnBrowse)
 
 $grpRuntime = New-Object System.Windows.Forms.GroupBox
-$grpRuntime.Text = "Runtime Data & Minecraft EULA"
+$grpRuntime.Text = "Singleplayer & EULA"
 $grpRuntime.Location = New-Object System.Drawing.Point(16, 270)
-$grpRuntime.Size = New-Object System.Drawing.Size(492, 78)
+$grpRuntime.Size = New-Object System.Drawing.Size(462, 74)
 $form.Controls.Add($grpRuntime)
 
+$rbFull = New-Object System.Windows.Forms.RadioButton
+$rbFull.Text = "Full install — Singleplayer + Multiplayer (accepts Minecraft EULA)"
+$rbFull.Location = New-Object System.Drawing.Point(12, 20)
+$rbFull.AutoSize = $true; $rbFull.Checked = $true
+$grpRuntime.Controls.Add($rbFull)
+
 $rbMp = New-Object System.Windows.Forms.RadioButton
-$rbMp.Text = "Multiplayer-only (skip singleplayer runtime data, no EULA needed)"
-$rbMp.Location = New-Object System.Drawing.Point(12, 20)
-$rbMp.AutoSize = $true; $rbMp.Checked = $true
+$rbMp.Text = "Multiplayer only (skips singleplayer data)"
+$rbMp.Location = New-Object System.Drawing.Point(12, 44)
+$rbMp.AutoSize = $true
 $grpRuntime.Controls.Add($rbMp)
 
-$rbFull = New-Object System.Windows.Forms.RadioButton
-$rbFull.Text = "Full Singleplayer + Server — accept Minecraft EULA & download 1.21.1 data"
-$rbFull.Location = New-Object System.Drawing.Point(12, 46)
-$rbFull.AutoSize = $true
-$grpRuntime.Controls.Add($rbFull)
+$rbClient.Add_CheckedChanged({ if ($rbClient.Checked) { $txtDir.Text = $mcDir; $grpRuntime.Enabled = $true } })
+$rbUninstall.Add_CheckedChanged({ if ($rbUninstall.Checked) { $txtDir.Text = $mcDir; $grpRuntime.Enabled = $false } })
+$rbPrism.Add_CheckedChanged({ if ($rbPrism.Checked) { $txtDir.Text = $prismDir; $grpRuntime.Enabled = $true } })
+$rbServer.Add_CheckedChanged({ if ($rbServer.Checked) { $txtDir.Text = $srvDir; $grpRuntime.Enabled = $true } })
+$rbPortable.Add_CheckedChanged({ if ($rbPortable.Checked) { $txtDir.Text = $portableDir; $grpRuntime.Enabled = $false } })
 
 $btnOk = New-Object System.Windows.Forms.Button
 $btnOk.Text = "Install"
-$btnOk.Location = New-Object System.Drawing.Point(332, 362)
+$btnOk.Location = New-Object System.Drawing.Point(306, 352)
 $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
 $form.AcceptButton = $btnOk
 $form.Controls.Add($btnOk)
 
 $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = "Cancel"
-$btnCancel.Location = New-Object System.Drawing.Point(424, 362)
+$btnCancel.Location = New-Object System.Drawing.Point(398, 352)
 $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 $form.CancelButton = $btnCancel
 $form.Controls.Add($btnCancel)
 
 if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     $m = if ($rbPrism.Checked) { "prism" } elseif ($rbServer.Checked) { "server" } elseif ($rbPortable.Checked) { "portable" } elseif ($rbUninstall.Checked) { "uninstall" } else { "client" }
-    $rt = if ($rbFull.Checked) { "1" } else { "mp" }
-    Write-Output "$m|$($cmbVer.SelectedItem)|$($txtDir.Text)|$rt"
+    $rt = if ($m -eq "portable" -or $m -eq "uninstall") { "mp" } elseif ($rbFull.Checked) { "1" } else { "mp" }
+    Write-Output "$m|1.21.1|$($txtDir.Text)|$rt"
 } else {
     Write-Output "CANCEL"
 }
@@ -5482,29 +5554,29 @@ fn launch_linux_native_gui(
         .args([
             "--list",
             "--radiolist",
-            "--title=Megu Installer",
-            "--text=Select install mode (Minecraft 1.21.1):",
-            "--width=520",
-            "--height=300",
+            "--title=Megu Installer — Minecraft 1.21.1",
+            "--text=Select install mode:",
+            "--width=460",
+            "--height=280",
             "--column=Pick",
             "--column=Mode",
             "--column=Description",
             "--print-column=2",
             "TRUE",
             "client",
-            "Install Client — Official Launcher (Recommended)",
+            "Install client (Official Launcher)",
             "FALSE",
             "prism",
-            "Install Client — Prism Launcher Instance",
+            "Install client (Prism Launcher)",
             "FALSE",
             "server",
-            "Install Server — Dedicated Server Folder",
+            "Install server",
             "FALSE",
             "portable",
-            "Portable Bundle — Stage into One Folder",
+            "Portable bundle",
             "FALSE",
             "uninstall",
-            "Uninstall from Official Launcher",
+            "Uninstall",
         ])
         .output()
     {
@@ -5521,7 +5593,7 @@ fn launch_linux_native_gui(
             "portable" => portable_dir,
             _ => mc_dir,
         };
-        let picked_dir = native_pick_directory("Select target folder", Path::new(default_dir))
+        let picked_dir = native_pick_directory("Select install folder", Path::new(default_dir))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| default_dir.to_string());
         let rt = if mode == "portable" || mode == "uninstall" {
@@ -5530,20 +5602,20 @@ fn launch_linux_native_gui(
             .args([
                 "--list",
                 "--radiolist",
-                "--title=Megu Installer — Runtime Data",
-                "--text=Choose runtime data mode:",
+                "--title=Megu Installer — Singleplayer & EULA",
+                "--text=Choose install scope:",
                 "--width=560",
-                "--height=220",
+                "--height=210",
                 "--column=Pick",
                 "--column=Choice",
                 "--column=Description",
                 "--print-column=2",
                 "TRUE",
-                "mp",
-                "Multiplayer-only (skip runtime data, no EULA needed)",
-                "FALSE",
                 "1",
-                "Full Singleplayer + Server (accept Minecraft EULA & download 1.21.1 data)",
+                "Full install — Singleplayer + Multiplayer (accepts Minecraft EULA)",
+                "FALSE",
+                "mp",
+                "Multiplayer only (skips singleplayer data)",
             ])
             .output()
         {
@@ -5551,9 +5623,9 @@ fn launch_linux_native_gui(
                 return Some(Ok(None));
             }
             let s = String::from_utf8_lossy(&rt_out.stdout).trim().to_string();
-            if s.is_empty() { "mp".to_string() } else { s }
+            if s.is_empty() { "1".to_string() } else { s }
         } else {
-            "mp".to_string()
+            "1".to_string()
         };
         return Some(parse_gui_selection(&format!("{mode}|1.21.1|{picked_dir}|{rt}")));
     }
@@ -5562,23 +5634,23 @@ fn launch_linux_native_gui(
     if let Ok(mode_out) = std::process::Command::new("kdialog")
         .args([
             "--title",
-            "Megu Installer",
+            "Megu Installer — Minecraft 1.21.1",
             "--radiolist",
-            "Select install mode (Minecraft 1.21.1):",
+            "Select install mode:",
             "client",
-            "Install Client — Official Launcher (Recommended)",
+            "Install client (Official Launcher)",
             "on",
             "prism",
-            "Install Client — Prism Launcher Instance",
+            "Install client (Prism Launcher)",
             "off",
             "server",
-            "Install Server — Dedicated Server Folder",
+            "Install server",
             "off",
             "portable",
-            "Portable Bundle — Stage into One Folder",
+            "Portable bundle",
             "off",
             "uninstall",
-            "Uninstall from Official Launcher",
+            "Uninstall",
             "off",
         ])
         .output()
@@ -5596,7 +5668,7 @@ fn launch_linux_native_gui(
             "portable" => portable_dir,
             _ => mc_dir,
         };
-        let picked_dir = native_pick_directory("Select target folder", Path::new(default_dir))
+        let picked_dir = native_pick_directory("Select install folder", Path::new(default_dir))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| default_dir.to_string());
         let rt = if mode == "portable" || mode == "uninstall" {
@@ -5604,14 +5676,14 @@ fn launch_linux_native_gui(
         } else if let Ok(rt_out) = std::process::Command::new("kdialog")
             .args([
                 "--title",
-                "Megu Installer — Runtime Data",
+                "Megu Installer — Singleplayer & EULA",
                 "--radiolist",
-                "Choose runtime data mode:",
-                "mp",
-                "Multiplayer-only (skip runtime data, no EULA needed)",
-                "on",
+                "Choose install scope:",
                 "1",
-                "Full Singleplayer + Server (accept Minecraft EULA & download 1.21.1 data)",
+                "Full install — Singleplayer + Multiplayer (accepts Minecraft EULA)",
+                "on",
+                "mp",
+                "Multiplayer only (skips singleplayer data)",
                 "off",
             ])
             .output()
@@ -5620,9 +5692,9 @@ fn launch_linux_native_gui(
                 return Some(Ok(None));
             }
             let s = String::from_utf8_lossy(&rt_out.stdout).trim().to_string();
-            if s.is_empty() { "mp".to_string() } else { s }
+            if s.is_empty() { "1".to_string() } else { s }
         } else {
-            "mp".to_string()
+            "1".to_string()
         };
         return Some(parse_gui_selection(&format!("{mode}|1.21.1|{picked_dir}|{rt}")));
     }
@@ -5636,7 +5708,7 @@ fn launch_macos_native_gui(
     srv_dir: &str,
     portable_dir: &str,
 ) -> Option<Result<Option<Cli>, String>> {
-    let mode_script = r#"choose from list {"client — Official Launcher", "prism — Prism Launcher", "server — Dedicated Server", "portable — Single Folder", "uninstall — Remove Profile"} with title "Megu Installer" with prompt "Select install mode (Minecraft 1.21.1):" default items {"client — Official Launcher"}"#;
+    let mode_script = r#"choose from list {"client — Install client (Official Launcher)", "prism — Install client (Prism Launcher)", "server — Install server", "portable — Portable bundle", "uninstall — Uninstall"} with title "Megu Installer — Minecraft 1.21.1" with prompt "Select install mode:" default items {"client — Install client (Official Launcher)"}"#;
     let out = std::process::Command::new("osascript")
         .args(["-e", mode_script])
         .output()
@@ -5655,13 +5727,13 @@ fn launch_macos_native_gui(
         "portable" => portable_dir,
         _ => mc_dir,
     };
-    let picked_dir = native_pick_directory("Select target folder", Path::new(default_dir))
+    let picked_dir = native_pick_directory("Select install folder", Path::new(default_dir))
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| default_dir.to_string());
     let rt = if mode == "portable" || mode == "uninstall" {
         "mp"
     } else {
-        let rt_script = r#"choose from list {"mp — Multiplayer-only (no EULA needed)", "1 — Full Singleplayer + Server (accept Minecraft EULA & download 1.21.1 data)"} with title "Megu Installer" with prompt "Choose runtime data mode:" default items {"mp — Multiplayer-only (no EULA needed)"}"#;
+        let rt_script = r#"choose from list {"1 — Full install: Singleplayer + Multiplayer (accepts Minecraft EULA)", "mp — Multiplayer only (skips singleplayer data)"} with title "Megu Installer" with prompt "Choose install scope:" default items {"1 — Full install: Singleplayer + Multiplayer (accepts Minecraft EULA)"}"#;
         match std::process::Command::new("osascript")
             .args(["-e", rt_script])
             .output()
@@ -5671,9 +5743,9 @@ fn launch_macos_native_gui(
                 if s == "false" || s.is_empty() {
                     return Some(Ok(None));
                 }
-                if s.starts_with("1 ") { "1" } else { "mp" }
+                if s.starts_with("mp") { "mp" } else { "1" }
             }
-            _ => "mp",
+            _ => "1",
         }
     };
     Some(parse_gui_selection(&format!("{mode}|1.21.1|{picked_dir}|{rt}")))
@@ -5825,33 +5897,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(args.as_slice(), [flag] if flag == "gui" || flag == "--gui") {
-        match launch_gui_dialog() {
-            Ok(Some(cli)) => match run(&cli) {
-                Ok(()) => {
-                    show_gui_message(
-                        "Megu Installer",
-                        &format!(
-                            "Successfully executed '{}' for Minecraft {}.",
-                            cli.command.name(),
-                            cli.mc_version.id()
-                        ),
-                        false,
-                    );
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    let msg = format!("Installation failed: {err}");
-                    show_gui_message("Megu Installer — Error", &msg, true);
-                    eprintln!("megu-installer: {err}");
-                    return ExitCode::FAILURE;
-                }
-            },
-            Ok(None) => return ExitCode::SUCCESS,
+        return match launch_gui_dialog() {
+            Ok(Some(cli)) => finish_gui_run(&cli),
+            Ok(None) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("megu-installer: {err}");
-                return ExitCode::FAILURE;
+                ExitCode::FAILURE
             }
-        }
+        };
     }
     if args.is_empty() {
         return run_empty_args();
@@ -6042,9 +6095,13 @@ mod tests {
         assert!(parse(&args(&["client", "--no-profile", "--no-profile"])).is_err());
         assert!(parse(&args(&["--client-sha256", "nothex"])).is_err());
         assert!(parse(&args(&["uninstall", "--instances-dir", "x"])).is_err());
-        let cli = parse(&args(&["prism", "--mc-version", "26.3", "--json"])).unwrap();
+        let err_263 = parse(&args(&["prism", "--mc-version", "26.3", "--json"]))
+            .err()
+            .expect("26.3 must be rejected by megu-installer");
+        assert!(err_263.contains("1.21.1 only"), "{err_263}");
+        let cli = parse(&args(&["prism", "--mc-version", "1.21.1", "--json"])).unwrap();
         assert_eq!(cli.command, Command::Prism);
-        assert_eq!(cli.mc_version, TargetVersion::V26_3);
+        assert_eq!(cli.mc_version, TargetVersion::V1_21_1);
         assert!(cli.json);
         // No subcommand at all means the Official Launcher lane.
         let cli = parse(&args(&["--json"])).unwrap();
@@ -6060,12 +6117,13 @@ mod tests {
         assert_eq!(g.command, Command::Client);
         assert_eq!(g.mc_version, TargetVersion::V1_21_1);
         assert_eq!(g.minecraft_dir, Some(PathBuf::from("/tmp/mc")));
-        let g2 = parse_gui_selection("server|26.3|/tmp/srv")
+        let g2 = parse_gui_selection("server|1.21.1|/tmp/srv")
             .unwrap()
             .unwrap();
         assert_eq!(g2.command, Command::Server);
-        assert_eq!(g2.mc_version, TargetVersion::V26_3);
+        assert_eq!(g2.mc_version, TargetVersion::V1_21_1);
         assert_eq!(g2.dir, Some(PathBuf::from("/tmp/srv")));
+        assert!(parse_gui_selection("server|26.3|/tmp/srv").is_err());
     }
 
     #[test]
@@ -7173,27 +7231,44 @@ mod tests {
     }
 
     #[test]
-    fn runtime_data_partial_install_is_not_overwritten_or_silently_reused() {
+    fn runtime_data_partial_install_fails_closed_without_eula_and_repairs_with_eula() {
         let root = scratch_dir("partial");
         std::fs::create_dir_all(root.join("datapacks/vanilla/data/minecraft")).unwrap();
-        let cli = parse_cli(&[
+        let cli = parse_cli(&["client", "--minecraft-dir", root.to_str().unwrap()]);
+        let err = ensure_runtime_data(&cli, &root)
+            .expect_err("partial data without --accept-eula must fail closed");
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        assert!(!root.join("megu-runtime").exists());
+
+        // With explicit --accept-eula (e.g. upgrading an older beta install or
+        // clicking Full Install in the GUI), the installer proceeds into
+        // generation instead of dead-ending on the partial-data guard.
+        let missing_jar = root.join("nonexistent-server.jar");
+        let repair_cli = parse_cli(&[
             "client",
             "--minecraft-dir",
             root.to_str().unwrap(),
             "--accept-eula",
+            "--vanilla-server-jar",
+            missing_jar.to_str().unwrap(),
         ]);
-        let err = ensure_runtime_data(&cli, &root).expect_err("partial data must fail closed");
-        assert!(err.to_string().contains("incomplete"), "{err}");
-        assert!(!root.join("megu-runtime").exists());
+        let err = ensure_runtime_data(&repair_cli, &root)
+            .expect_err("missing jar should fail inside jar acquisition, not the partial guard");
+        assert!(
+            !err.to_string().contains("incomplete"),
+            "explicit --accept-eula must enter repair/upgrade instead of refusing partial data: {err}"
+        );
     }
 
     #[test]
-    fn runtime_output_move_is_ordered_and_refuses_existing_targets() {
+    fn runtime_output_move_upgrades_existing_targets_atomically_and_preserves_user_files() {
         let base = scratch_dir("move");
         let stage = base.join("stage");
         let root = base.join("root");
         write_minimal_runtime_tree(&stage);
         std::fs::create_dir_all(root.join("megu-runtime")).unwrap();
+        std::fs::create_dir_all(root.join("assets/objects")).unwrap();
+        std::fs::write(root.join("assets/objects/vanilla-keep"), b"keep").unwrap();
         move_runtime_output(&stage, &root).unwrap();
         assert!(root.join("config_packets.bin").is_file());
         assert!(root.join("assets/block_states_1211.json").is_file());
@@ -7203,9 +7278,54 @@ mod tests {
         assert!(root.join("datapacks/vanilla/data/minecraft").is_dir());
         assert!(!stage.join("datapacks/vanilla").exists());
 
+        // Simulate upgrading an older beta install (partial runtime assets +
+        // older datapacks/vanilla) by removing the 6 newly added facts files
+        // and running move_runtime_output again.
+        for rel in [
+            "assets/item_facts_1211.json",
+            "assets/potion_facts_1211.json",
+            "assets/sound_facts_1211.json",
+            "assets/block_behaviour_facts_1211.json",
+            "assets/block_entity_facts_1211.json",
+            "assets/villager_type_facts_1211.json",
+        ] {
+            std::fs::remove_file(root.join(rel)).unwrap();
+        }
         write_minimal_runtime_tree(&stage);
-        let err = move_runtime_output(&stage, &root).expect_err("existing target must win");
-        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        move_runtime_output(&stage, &root).unwrap();
+        assert!(missing_runtime_data(&root).is_empty());
+        assert_eq!(
+            std::fs::read(root.join("assets/objects/vanilla-keep")).unwrap(),
+            b"keep"
+        );
+
+        // Mismatched file type (directory where a file belongs) must still fail closed.
+        std::fs::remove_file(root.join("assets/item_facts_1211.json")).unwrap();
+        std::fs::create_dir(root.join("assets/item_facts_1211.json")).unwrap();
+        write_minimal_runtime_tree(&stage);
+        let err = move_runtime_output(&stage, &root)
+            .expect_err("directory at a file target must fail closed");
+        assert!(err.to_string().contains("unsafe or incompatible"), "{err}");
+    }
+
+    #[test]
+    fn gui_scripts_target_1211_only_and_default_to_full_client_install() {
+        for (name, script) in [
+            ("tkinter", TKINTER_GUI_SCRIPT),
+            ("powershell", POWERSHELL_GUI_SCRIPT),
+        ] {
+            assert!(
+                !script.contains("26.3"),
+                "{name} GUI script must not offer 26.3"
+            );
+            assert!(
+                script.contains("1.21.1"),
+                "{name} GUI script must target 1.21.1"
+            );
+        }
+        assert!(TKINTER_GUI_SCRIPT.contains("runtime_var = tk.StringVar(value=\"1\")"));
+        assert!(POWERSHELL_GUI_SCRIPT.contains("$rbFull.Checked = $true"));
+        assert!(!POWERSHELL_GUI_SCRIPT.contains("$rbMp.Checked = $true"));
     }
 
     #[cfg(unix)]
@@ -7223,6 +7343,42 @@ mod tests {
         let err = move_runtime_output(&stage, &root).expect_err("symlinked parent must fail");
         assert!(err.to_string().contains("unsafe or incompatible"), "{err}");
         assert!(!outside.join("blocks_1211.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_output_upgrade_rejects_symlinked_file_and_directory_targets() {
+        let base = scratch_dir("upgrade-symlink-target");
+        let stage = base.join("stage");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("victim.json");
+        std::fs::write(&outside_file, b"untouched").unwrap();
+
+        write_minimal_runtime_tree(&stage);
+        std::fs::create_dir_all(root.join("megu-runtime")).unwrap();
+        move_runtime_output(&stage, &root).unwrap();
+
+        // Symlinked file target must fail closed without touching the outside file.
+        std::fs::remove_file(root.join("assets/item_facts_1211.json")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, root.join("assets/item_facts_1211.json"))
+            .unwrap();
+        write_minimal_runtime_tree(&stage);
+        let err = move_runtime_output(&stage, &root)
+            .expect_err("symlinked file target must fail closed");
+        assert!(err.to_string().contains("unsafe or incompatible"), "{err}");
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
+
+        // Symlinked directory target must fail closed without touching the outside dir.
+        std::fs::remove_file(root.join("assets/item_facts_1211.json")).unwrap();
+        std::fs::remove_dir_all(root.join("datapacks/vanilla")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("datapacks/vanilla")).unwrap();
+        write_minimal_runtime_tree(&stage);
+        let err = move_runtime_output(&stage, &root)
+            .expect_err("symlinked directory target must fail closed");
+        assert!(err.to_string().contains("unsafe or incompatible"), "{err}");
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
     }
 
     #[test]
