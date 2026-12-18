@@ -2519,59 +2519,529 @@ impl MissingDependencyConsentWorker {
 }
 
 /// Delayed asset bootstrap: resolving the per-version metadata URL is itself
-/// network I/O, so a daemon thread performs manifest -> version JSON first
-/// and only then starts `vanilla_bootstrap`'s bounded asset worker.
+/// network I/O, so the disk lane's resolver thread performs manifest -> version
+/// JSON first and only then starts `vanilla_bootstrap`'s bounded asset worker.
+/// [`DeferredBootstrapStage`] holds whichever stage is current, so `progress()`
+/// reads the download worker directly instead of polling it in a spin loop.
 struct DeferredVanillaAssetsBootstrap {
-    shared: Arc<Mutex<crate::vanilla_bootstrap::AssetBootstrapProgress>>,
+    stage: Arc<Mutex<DeferredBootstrapStage>>,
+}
+
+/// Resolver-stage progress plus, once the resolver got there, the download
+/// worker handle whose own state carries `Downloading`/`Ready`/`Failed`.
+struct DeferredBootstrapStage {
+    progress: crate::vanilla_bootstrap::AssetBootstrapProgress,
+    inner: Option<crate::vanilla_bootstrap::VanillaAssetsBootstrap>,
 }
 
 impl DeferredVanillaAssetsBootstrap {
-    fn progress(&self) -> crate::vanilla_bootstrap::AssetBootstrapProgress {
-        self.shared
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
+    /// A handle whose resolver job has not been queued yet.
+    fn begin() -> Self {
+        Self {
+            stage: Arc::new(Mutex::new(DeferredBootstrapStage {
+                progress: crate::vanilla_bootstrap::AssetBootstrapProgress::FetchingIndex,
+                inner: None,
+            })),
+        }
     }
 
-    fn spawn(version_id: &str, paths: crate::live_session::SessionPaths) -> Option<Self> {
-        if version_id.is_empty()
-            || version_id.len() > 64
-            || !version_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return None;
+    fn stage(&self) -> Arc<Mutex<DeferredBootstrapStage>> {
+        Arc::clone(&self.stage)
+    }
+
+    fn progress(&self) -> crate::vanilla_bootstrap::AssetBootstrapProgress {
+        // Lock order is always stage -> download worker; the worker only ever
+        // publishes into its own state, so this nesting cannot deadlock.
+        let guard = self.stage.lock().unwrap_or_else(|err| err.into_inner());
+        match guard.inner.as_ref() {
+            Some(inner) => inner.progress(),
+            None => guard.progress.clone(),
         }
-        let shared = Arc::new(Mutex::new(
-            crate::vanilla_bootstrap::AssetBootstrapProgress::FetchingIndex,
-        ));
-        let worker_shared = Arc::clone(&shared);
-        let version = version_id.to_owned();
-        thread::Builder::new()
-            .name("megu-vanilla-assets-resolve".to_owned())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    deferred_assets_bootstrap_run(&version, &paths, &worker_shared)
-                }));
-                if outcome.is_err() {
-                    set_deferred_asset_progress(
-                        &worker_shared,
-                        crate::vanilla_bootstrap::AssetBootstrapProgress::Failed(
-                            "asset metadata resolver crashed".into(),
-                        ),
-                    );
-                }
-            })
-            .ok()?;
-        Some(Self { shared })
     }
 }
 
 fn set_deferred_asset_progress(
-    shared: &Mutex<crate::vanilla_bootstrap::AssetBootstrapProgress>,
+    stage: &Mutex<DeferredBootstrapStage>,
     progress: crate::vanilla_bootstrap::AssetBootstrapProgress,
 ) {
-    *shared.lock().unwrap_or_else(|err| err.into_inner()) = progress;
+    let mut guard = stage.lock().unwrap_or_else(|err| err.into_inner());
+    guard.progress = progress;
+}
+
+/// `1.21.1`-style version directory slug: letters, digits, `.`, `_` and `-`,
+/// bounded — the resolver joins it into `<gameDir>/versions/<id>/`.
+fn valid_version_slug(version_id: &str) -> bool {
+    !version_id.is_empty()
+        && version_id.len() <= 64
+        && version_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Resolver thread body for one deferred asset bootstrap attempt. Every step is
+/// off the frame thread: the version JSON comes from the installed launcher
+/// profile when present, else the Mojang manifest chain.
+fn spawn_deferred_asset_resolver(
+    version_id: String,
+    paths: crate::live_session::SessionPaths,
+    stage: Arc<Mutex<DeferredBootstrapStage>>,
+) {
+    let worker_stage = Arc::clone(&stage);
+    let spawned = thread::Builder::new()
+        .name("megu-vanilla-assets-resolve".to_owned())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                deferred_assets_bootstrap_run(&version_id, &paths, &worker_stage)
+            }));
+            if outcome.is_err() {
+                set_deferred_asset_progress(
+                    &worker_stage,
+                    crate::vanilla_bootstrap::AssetBootstrapProgress::Failed(
+                        "asset metadata resolver crashed".into(),
+                    ),
+                );
+            }
+        })
+        .is_ok();
+    if !spawned {
+        set_deferred_asset_progress(
+            &stage,
+            crate::vanilla_bootstrap::AssetBootstrapProgress::Failed(
+                "asset metadata resolver thread could not start".into(),
+            ),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background disk lane
+//
+// Every filesystem action a frame or input handler reaches — `options.txt`
+// read-merge-write, Mod Manager staging, world/shader/replay listings, the mods
+// folder, invite entropy, the deferred asset resolver — posts a [`DiskJob`]
+// here instead of running on the winit thread. One named worker performs the
+// jobs in submission order (two writers of `options.txt` can never interleave),
+// and every completion comes back as a [`DiskReport`] that `poll_disk_lane`
+// drains without blocking, which is where the error/status banners the
+// synchronous code used to show are still raised.
+// ---------------------------------------------------------------------------
+
+/// A message the UI thread hands the background disk worker.
+enum DiskJob {
+    /// Read-merge-write `options.txt` on the worker: only it knows the file's
+    /// current text, so unrelated keys survive exactly as they did inline.
+    MergeOptionsTxt {
+        path: std::path::PathBuf,
+        tmp: std::path::PathBuf,
+        merge: OptionsTxtMerge,
+        /// Status-line prefix for a failed write; `None` keeps the silent
+        /// contract of the plamo-translation auto-enable path.
+        label: Option<&'static str>,
+    },
+    /// Materialise a folder and hand it to the desktop opener.
+    OpenFolder { dir: std::path::PathBuf },
+    /// `<gameDir>/saves/` folder names for the Singleplayer screen.
+    ScanWorlds { saves: std::path::PathBuf },
+    /// `<gameDir>/shaderpacks/` entries for the shader screen.
+    ScanShaderPacks { root: std::path::PathBuf },
+    /// Transactional Mod Manager apply: stage a generation, resolve jars from
+    /// the editable mods folder and publish it.
+    StageModProfile(Box<ModProfileStageRequest>),
+    /// Next free `replay-<n>.megu-replay` index in the replay folder.
+    NextReplayIndex { dir: std::path::PathBuf },
+    /// Friend-host session entropy — one secret per invite.
+    DrawHostSecrets { count: usize },
+    /// Resolve version metadata and start the vanilla asset download worker.
+    ResolveVanillaAssets {
+        version_id: String,
+        paths: crate::live_session::SessionPaths,
+        stage: Arc<Mutex<DeferredBootstrapStage>>,
+    },
+}
+
+/// Which `options.txt` merge the worker performs.
+enum OptionsTxtMerge {
+    /// `resourcePacks:` — the stack the resource-pack screen owns.
+    ResourcePacks(Vec<String>),
+    /// The vanilla options sub-screens' `Options` fields (boxed: the settings
+    /// bag dwarfs the resource-pack list).
+    VanillaOptions(Box<UiSettings>),
+}
+
+/// What the disk worker reports back to the UI thread.
+enum DiskReport {
+    /// `options.txt` settled; `status` is the write outcome the inline code
+    /// used to return to its caller.
+    OptionsTxt {
+        status: Result<(), String>,
+        label: Option<&'static str>,
+    },
+    Worlds(Vec<String>),
+    ShaderPacks(Vec<megu_ui::shader_screen::ShaderPackScreenDefinition>),
+    /// Result of the Mod Manager "open mods folder" action.
+    FolderOpened(Result<(), String>),
+    ModProfileStaged(Result<crate::mod_profile_tx::ProfileActivationDiff, String>),
+    ReplayIndex {
+        dir: std::path::PathBuf,
+        next: u64,
+    },
+    HostSecrets(Vec<[u8; 16]>),
+    /// A job panicked: the lane stays alive and the failure is visible.
+    Crashed(&'static str),
+}
+
+impl DiskJob {
+    /// Short label for the status line when the lane loses a job to a panic.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::MergeOptionsTxt { .. } => "options.txt",
+            Self::OpenFolder { .. } => "Open mods folder",
+            Self::ScanWorlds { .. } => "World list",
+            Self::ScanShaderPacks { .. } => "Shader packs",
+            Self::StageModProfile(_) => "Mod profile apply",
+            Self::NextReplayIndex { .. } => "Replay save",
+            Self::DrawHostSecrets { .. } => "Invite",
+            Self::ResolveVanillaAssets { .. } => "Vanilla assets",
+        }
+    }
+}
+
+/// The UI thread's end of the disk lane.
+struct DiskLane {
+    jobs: mpsc::Sender<DiskJob>,
+    reports: mpsc::Receiver<DiskReport>,
+}
+
+impl DiskLane {
+    /// Start the worker. `None` when the OS refuses the thread; callers surface
+    /// that as a status line instead of silently dropping the work.
+    fn start() -> Option<Self> {
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (reports_tx, reports) = mpsc::channel();
+        thread::Builder::new()
+            .name("megu-disk-io".to_owned())
+            .spawn(move || disk_lane_worker(jobs_rx, reports_tx))
+            .ok()?;
+        Some(Self { jobs, reports })
+    }
+
+    /// Queue a job; `false` once the worker thread is gone.
+    fn post(&self, job: DiskJob) -> bool {
+        self.jobs.send(job).is_ok()
+    }
+}
+
+/// Drain jobs one at a time in submission order so a `resourcePacks:` write and
+/// a Mod Manager publish can never interleave. A panicking job is reported and
+/// the lane keeps serving the rest of the queue.
+fn disk_lane_worker(jobs: mpsc::Receiver<DiskJob>, reports: mpsc::Sender<DiskReport>) {
+    for job in jobs {
+        let label = job.label();
+        let completed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_disk_job(job)));
+        let report = match completed {
+            Ok(Some(report)) => report,
+            Ok(None) => continue,
+            Err(_) => DiskReport::Crashed(label),
+        };
+        if reports.send(report).is_err() {
+            break;
+        }
+    }
+}
+
+fn run_disk_job(job: DiskJob) -> Option<DiskReport> {
+    match job {
+        DiskJob::MergeOptionsTxt {
+            path,
+            tmp,
+            merge,
+            label,
+        } => {
+            let old = std::fs::read_to_string(&path).unwrap_or_default();
+            let body = match &merge {
+                OptionsTxtMerge::ResourcePacks(selection) => {
+                    merge_resource_pack_stack(&old, selection)
+                }
+                OptionsTxtMerge::VanillaOptions(settings) => {
+                    let Some(body) = merge_vanilla_options(&old, settings) else {
+                        return Some(DiskReport::OptionsTxt {
+                            status: Ok(()),
+                            label,
+                        });
+                    };
+                    body
+                }
+            };
+            let status = std::fs::write(&tmp, body.as_bytes())
+                .map_err(|e| format!("write {}: {e}", tmp.display()))
+                .and_then(|()| {
+                    std::fs::rename(&tmp, &path)
+                        .map_err(|e| format!("replace {}: {e}", path.display()))
+                });
+            Some(DiskReport::OptionsTxt { status, label })
+        }
+        DiskJob::OpenFolder { dir } => {
+            let status = std::fs::create_dir_all(&dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| open_url(&dir.display().to_string()));
+            Some(DiskReport::FolderOpened(status))
+        }
+        DiskJob::ScanWorlds { saves } => Some(DiskReport::Worlds(list_saved_worlds_at(&saves))),
+        DiskJob::ScanShaderPacks { root } => {
+            Some(DiskReport::ShaderPacks(scan_shader_packs(&root)))
+        }
+        DiskJob::StageModProfile(request) => Some(DiskReport::ModProfileStaged(
+            stage_user_edit_generation(&request),
+        )),
+        DiskJob::NextReplayIndex { dir } => Some(DiskReport::ReplayIndex {
+            next: next_replay_index(&dir),
+            dir,
+        }),
+        DiskJob::DrawHostSecrets { count } => Some(DiskReport::HostSecrets(
+            (0..count).map(|_| host_secret_bytes()).collect(),
+        )),
+        DiskJob::ResolveVanillaAssets {
+            version_id,
+            paths,
+            stage,
+        } => {
+            // The resolver owns its own thread: the manifest fetch is network
+            // I/O and must not hold the lane's job order for seconds.
+            spawn_deferred_asset_resolver(version_id, paths, stage);
+            None
+        }
+    }
+}
+
+/// One Mod Manager row as the staging pass sees it.
+struct ModEntrySnapshot {
+    mod_id: String,
+    version: String,
+    enabled: bool,
+}
+
+/// Everything the transactional Mod Manager apply needs, snapshotted so the
+/// staging pass runs on the disk lane without a `&GpuApp`.
+struct ModProfileStageRequest {
+    profile_root: std::path::PathBuf,
+    mods_root: std::path::PathBuf,
+    enabled_ids: Vec<String>,
+    disabled_ids: Vec<String>,
+    entries: Vec<ModEntrySnapshot>,
+}
+
+fn normalized_mod_lookup_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_mod_jar(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+}
+
+/// Resolve `mod_id` to a jar in the editable mods folder or the active
+/// generation directory — two `read_dir` scans, so disk lane only.
+fn find_mod_jar_in_roots(
+    mods_root: &std::path::Path,
+    profile_root: &std::path::Path,
+    mod_id: &str,
+) -> Option<std::path::PathBuf> {
+    let wanted = normalized_mod_lookup_key(mod_id);
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut jars = Vec::new();
+    if let Ok(read) = std::fs::read_dir(mods_root) {
+        jars.extend(
+            read.flatten()
+                .map(|entry| entry.path())
+                .filter(|path| is_mod_jar(path)),
+        );
+    }
+    if let Some(active) = crate::mod_profile_tx::ModProfileStore::open(profile_root)
+        .ok()
+        .and_then(|store| store.active_generation_dir().ok().flatten())
+    {
+        if let Ok(read) = std::fs::read_dir(active) {
+            jars.extend(
+                read.flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| is_mod_jar(path)),
+            );
+        }
+    }
+    jars.sort();
+    jars.truncate(512);
+    let mut fallback = None;
+    for jar in jars {
+        let Some(stem) = jar.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let key = normalized_mod_lookup_key(stem);
+        if key == wanted {
+            return Some(jar);
+        }
+        if fallback.is_none() && (key.starts_with(&wanted) || wanted.starts_with(&key)) {
+            fallback = Some(jar);
+        }
+    }
+    fallback
+}
+
+/// Stage one user-edit generation from the snapshot: carry over the enabled
+/// jars of the active generation, resolve re-enabled/bootstrap jars from the
+/// editable mods folder, then publish. Disk lane only.
+fn stage_user_edit_generation(
+    request: &ModProfileStageRequest,
+) -> Result<crate::mod_profile_tx::ProfileActivationDiff, String> {
+    let store = crate::mod_profile_tx::ModProfileStore::open(&request.profile_root)?;
+    let mut staged = store.stage_generation(crate::mod_profile_tx::SOURCE_USER_EDIT)?;
+    let mut entries = Vec::new();
+    let disabled: std::collections::BTreeSet<&str> =
+        request.disabled_ids.iter().map(String::as_str).collect();
+    let mut present = std::collections::BTreeSet::new();
+    if let Some(active_id) = store.active_generation_id()? {
+        let active = store.manifest(&active_id)?;
+        let active_dir = store.generations_root().join(active_id);
+        for entry in active.mods {
+            if disabled.contains(entry.mod_id.as_str()) {
+                continue;
+            }
+            let source = active_dir.join(&entry.filename);
+            let target = staged.generation_dir.join(&entry.filename);
+            std::fs::copy(&source, &target)
+                .map_err(|e| format!("copy {} into staged generation: {e}", source.display()))?;
+            present.insert(entry.mod_id.clone());
+            entries.push(entry);
+        }
+    }
+    // Bootstrap mode (no prior transactional generation) and explicit
+    // re-enable both resolve jars from the editable mods directory. A jar
+    // that cannot be attributed to a requested mod is skipped fail-closed
+    // rather than being smuggled into the signed manifest.
+    let bootstrap_ids: Vec<String> = if entries.is_empty() {
+        request
+            .entries
+            .iter()
+            .filter(|entry| entry.enabled && !disabled.contains(entry.mod_id.as_str()))
+            .map(|entry| entry.mod_id.clone())
+            .collect()
+    } else {
+        request.enabled_ids.clone()
+    };
+    for mod_id in bootstrap_ids {
+        if present.contains(&mod_id) || disabled.contains(mod_id.as_str()) {
+            continue;
+        }
+        let Some(source) =
+            find_mod_jar_in_roots(&request.mods_root, &request.profile_root, &mod_id)
+        else {
+            continue;
+        };
+        let Some(filename) = source.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        crate::mod_profile_tx::validate_member_filename(filename)?;
+        let bytes =
+            std::fs::read(&source).map_err(|e| format!("read {}: {e}", source.display()))?;
+        if bytes.len() as u64 > crate::mod_profile_tx::MAX_JAR_BYTES {
+            return Err(format!("{} exceeds the mod jar size cap", source.display()));
+        }
+        let target = staged.generation_dir.join(filename);
+        std::fs::write(&target, &bytes).map_err(|e| format!("stage {}: {e}", target.display()))?;
+        let version = request
+            .entries
+            .iter()
+            .find(|entry| entry.mod_id == mod_id)
+            .map(|entry| entry.version.clone())
+            .unwrap_or_else(|| "unknown".into());
+        present.insert(mod_id.clone());
+        entries.push(crate::mod_profile_tx::GenerationModEntry {
+            mod_id: mod_id.clone(),
+            version,
+            filename: filename.to_owned(),
+            sha512: crate::mod_profile_tx::hash_bytes_sha512_hex(&bytes),
+            sha256: Some(megu_core::crypto::sha256_hex(&bytes)),
+            source_reason: crate::mod_profile_tx::SOURCE_USER_EDIT.into(),
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+            requested_by: vec![mod_id],
+        });
+    }
+    if entries.is_empty() {
+        return Err("mod profile edit would leave an empty/unresolved generation".into());
+    }
+    store.publish_staged_generation(
+        &mut staged,
+        crate::mod_profile_tx::SOURCE_USER_EDIT,
+        entries,
+    )
+}
+
+/// Entries the shader screen lists under `<gameDir>/shaderpacks/`: every
+/// directory plus `.zip`/`.jar` files, titled by file stem and sorted
+/// case-insensitively. Disk lane only.
+fn scan_shader_packs(
+    root: &std::path::Path,
+) -> Vec<megu_ui::shader_screen::ShaderPackScreenDefinition> {
+    let mut packs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return packs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() && !path.is_dir() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        if path.is_file() && !matches!(extension.to_ascii_lowercase().as_str(), "zip" | "jar") {
+            continue;
+        }
+        let id = path.to_string_lossy().into_owned();
+        let title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Shader Pack")
+            .to_owned();
+        packs.push(megu_ui::shader_screen::ShaderPackScreenDefinition {
+            id,
+            title,
+            ..Default::default()
+        });
+    }
+    packs.sort_by_key(|pack| pack.title.to_lowercase());
+    packs
+}
+
+/// Highest existing `replay-<n>.megu-replay` index plus one (`0` when the
+/// folder is missing or holds none). Disk lane only.
+fn next_replay_index(replay_dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(replay_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("replay-"))
+                .and_then(|name| name.strip_suffix(".megu-replay"))
+                .and_then(|number| number.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
 }
 
 fn mojang_metadata_url_allowed(url: &str) -> bool {
@@ -2658,7 +3128,7 @@ fn local_version_json_url(
 fn deferred_assets_bootstrap_run(
     version_id: &str,
     paths: &crate::live_session::SessionPaths,
-    shared: &Mutex<crate::vanilla_bootstrap::AssetBootstrapProgress>,
+    stage: &Mutex<DeferredBootstrapStage>,
 ) {
     let resolved = match local_version_json_url(paths, version_id) {
         Some(Ok((index_id, version_url))) => Ok((index_id, version_url)),
@@ -2681,7 +3151,7 @@ fn deferred_assets_bootstrap_run(
         Ok(resolved) => resolved,
         Err(err) => {
             set_deferred_asset_progress(
-                shared,
+                stage,
                 crate::vanilla_bootstrap::AssetBootstrapProgress::Failed(err),
             );
             return;
@@ -2700,7 +3170,7 @@ fn deferred_assets_bootstrap_run(
             Ok(url) => url,
             Err(err) => {
                 set_deferred_asset_progress(
-                    shared,
+                    stage,
                     crate::vanilla_bootstrap::AssetBootstrapProgress::Failed(err),
                 );
                 return;
@@ -2716,22 +3186,17 @@ fn deferred_assets_bootstrap_run(
         crate::vanilla_bootstrap::AssetTierFilter::All,
     ) else {
         set_deferred_asset_progress(
-            shared,
+            stage,
             crate::vanilla_bootstrap::AssetBootstrapProgress::Failed(
                 "asset bootstrap endpoints failed validation".into(),
             ),
         );
         return;
     };
-    loop {
-        let progress = inner.progress();
-        let terminal = progress.is_terminal();
-        set_deferred_asset_progress(shared, progress);
-        if terminal {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    // The download worker publishes its own progress; `progress()` reads it
+    // through this handle, so this thread neither waits nor spins.
+    let mut guard = stage.lock().unwrap_or_else(|err| err.into_inner());
+    guard.inner = Some(inner);
 }
 
 /// Which text-editing surface owns typing, and therefore the
@@ -2996,6 +3461,12 @@ pub struct GpuApp {
     last_mod_sync_root_fp: Option<u64>,
     /// Asset-store bootstrap for cache-only vanilla installs (P1.1).
     vanilla_assets_bootstrap: Option<DeferredVanillaAssetsBootstrap>,
+    /// Single serialized background lane for every frame-reachable filesystem
+    /// action (see [`DiskJob`]); `None` only when its thread could not start.
+    disk_lane: Option<DiskLane>,
+    /// A replay save is waiting on the lane's index scan — a second request in
+    /// that window would pick the same `replay-<n>` name.
+    pending_replay_save: bool,
     /// True after a cache-only asset bootstrap has been requested once.
     vanilla_assets_bootstrap_attempted: bool,
     last_server_address: Option<String>,
@@ -4043,6 +4514,12 @@ pub(crate) fn configured_resource_pack_stack(game_dir: &std::path::Path) -> Vec<
     let Ok(text) = std::fs::read_to_string(game_dir.join("options.txt")) else {
         return Vec::new();
     };
+    resource_pack_stack_from_options_txt(&text)
+}
+
+/// Decode the `resourcePacks:` line of one `options.txt` body — the parser
+/// behind the startup seed of the client-owned resource-pack stack.
+fn resource_pack_stack_from_options_txt(text: &str) -> Vec<String> {
     let Some(value) = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("resourcePacks:"))
@@ -4109,15 +4586,10 @@ fn resource_pack_option_json(selection: &[String]) -> String {
     format!("[{entries}]")
 }
 
-/// Persist the resource-pack stack atomically while preserving every other
-/// `options.txt` key. This is small, synchronous user configuration rather
-/// than frame-path I/O.
-pub(crate) fn persist_resource_pack_stack(
-    game_dir: &std::path::Path,
-    selection: &[String],
-) -> Result<(), String> {
-    let path = game_dir.join("options.txt");
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+/// Build the `options.txt` body that carries `selection` in `resourcePacks:`
+/// while preserving every other key of `old`. Pure: the disk lane owns the
+/// file read and the atomic tmp+rename write.
+fn merge_resource_pack_stack(old: &str, selection: &[String]) -> String {
     let replacement = format!("resourcePacks:{}", resource_pack_option_json(selection));
     let mut replaced = false;
     let mut lines = Vec::new();
@@ -4136,28 +4608,16 @@ pub(crate) fn persist_resource_pack_stack(
     }
     let mut body = lines.join("\n");
     body.push('\n');
-    let tmp = game_dir.join(".options.txt.megu-tmp");
-    std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
+    body
 }
 
-/// Persist the vanilla options sub-screens' `Options` fields into
-/// `options.txt` atomically — `client-ui`'s codec owns the key set and
-/// value formats, so a vanilla file round-trips byte-for-byte on the
-/// keys it shares and every unrelated key survives untouched.
-pub(crate) fn persist_vanilla_options(
-    game_dir: &std::path::Path,
-    settings: &UiSettings,
-) -> Result<(), String> {
-    let path = game_dir.join("options.txt");
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let body = settings.merge_options_txt(&old);
-    if body == old {
-        return Ok(());
-    }
-    let tmp = game_dir.join(".options.txt.megu-tmp");
-    std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
+/// Merge the vanilla options sub-screens' `Options` fields into `old` —
+/// `client-ui`'s codec owns the key set and value formats, so a vanilla file
+/// round-trips byte-for-byte on the keys it shares and every unrelated key
+/// survives untouched. `None` when the file already holds exactly that body.
+fn merge_vanilla_options(old: &str, settings: &UiSettings) -> Option<String> {
+    let body = settings.merge_options_txt(old);
+    (body != old).then_some(body)
 }
 
 impl GpuApp {
@@ -4404,6 +4864,8 @@ impl GpuApp {
             active_singleplayer_world,
             last_mod_sync_root_fp: None,
             vanilla_assets_bootstrap: None,
+            disk_lane: DiskLane::start(),
+            pending_replay_save: false,
             vanilla_assets_bootstrap_attempted: false,
             last_server_address: None,
             recipe_ingest: crate::recipe_ingest::IngestReport::default(),
@@ -4554,7 +5016,10 @@ impl GpuApp {
         app.ui.sync_keybind_rows();
         app.register_loaded_mod_keybinds();
         app.refresh_plamo_panel_status();
-        app.refresh_singleplayer_worlds();
+        // Prime the Singleplayer list before the first frame; every later
+        // refresh re-scans `<gameDir>/saves/` on the disk lane.
+        let boot_worlds = list_saved_worlds(app.config.game_dir.as_deref());
+        app.apply_saved_worlds(boot_worlds);
         // Quick-play boots straight into a hosted world — only that path
         // loads FRL3 state eagerly so a persisted share mode re-arms
         // before any screen opens. A plain boot must not mint
@@ -4700,31 +5165,17 @@ impl GpuApp {
         }
     }
 
+    /// `true` when the official built-in pack `id` is active in the resource
+    /// pack stack. The client-owned stack in memory — seeded from `options.txt`
+    /// at boot and rewritten by every selection change — is the single owner of
+    /// that line, so this gate never re-reads a file the client itself writes.
     fn configured_builtin_pack_enabled(&self, id: &str) -> bool {
-        let Some(game_dir) = self.session_paths.game_dir.as_deref() else {
-            return false;
-        };
-        let Ok(text) = std::fs::read_to_string(game_dir.join("options.txt")) else {
-            return false;
-        };
-        let Some(value) = text
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("resourcePacks:"))
-        else {
-            return false;
-        };
-        let Ok(parsed) = megu_core::json::parse_json(value) else {
-            return false;
-        };
-        let megu_core::json::JsonValue::Array(entries) = parsed else {
-            return false;
-        };
         let namespaced = format!("minecraft:{id}");
-        let zipped = format!("file/{id}.zip");
-        entries
-            .iter()
-            .filter_map(|entry| entry.as_str())
-            .any(|entry| entry == id || entry == namespaced || entry == zipped)
+        let zipped = format!("{id}.zip");
+        self.resource_pack_selection.iter().any(|entry| {
+            let bare = entry.strip_prefix("file/").unwrap_or(entry);
+            bare == id || bare == namespaced || bare == zipped
+        })
     }
 
     pub fn sync_official_builtin_pack_menu_entries(&mut self) -> usize {
@@ -5426,10 +5877,19 @@ impl GpuApp {
         let Some(version_id) = jar_version_ids(&self.session_paths).last().cloned() else {
             return;
         };
+        if !valid_version_slug(&version_id) {
+            return;
+        }
         self.vanilla_assets_bootstrap_attempted = true;
-        if let Some(handle) =
-            DeferredVanillaAssetsBootstrap::spawn(&version_id, self.session_paths.clone())
-        {
+        // Metadata resolution is a file read plus network fetches: the lane owns
+        // it, and `poll_vanilla_assets_bootstrap` reads the stage it publishes.
+        let handle = DeferredVanillaAssetsBootstrap::begin();
+        let job = DiskJob::ResolveVanillaAssets {
+            version_id,
+            paths: self.session_paths.clone(),
+            stage: handle.stage(),
+        };
+        if self.post_disk_job(job) {
             self.vanilla_assets_bootstrap = Some(handle);
         }
     }
@@ -6631,11 +7091,10 @@ impl GpuApp {
                 self.reload_locale_assets_if_changed();
                 // The vanilla options sub-screens write back through
                 // `options.txt`'s own keys, preserving every key this
-                // client does not own.
-                if let Some(game_dir) = self.session_paths.game_dir.as_deref() {
-                    if let Err(err) = persist_vanilla_options(game_dir, &settings) {
-                        self.status_line(format!("options.txt: {err}"));
-                    }
+                // client does not own. The lane does the read-merge-write.
+                if let Some(game_dir) = self.session_paths.game_dir.clone() {
+                    let merge = OptionsTxtMerge::VanillaOptions(Box::new(settings));
+                    self.persist_options_txt(&game_dir, merge, Some("options.txt"));
                 }
                 self.settings_save_guard.mark_dirty();
                 if let Err(err) = self
@@ -6728,12 +7187,11 @@ impl GpuApp {
                     self.status_line(format!("Join with code: {err}"));
                 }
             }
-            UiAction::GenerateInvite => match self.generate_invite() {
-                Ok(()) => {
-                    self.status_line(format!("Invite ready: {}", self.ui.invite_display()));
-                }
-                Err(err) => self.status_line(format!("Invite: {err}")),
-            },
+            UiAction::GenerateInvite => {
+                // `/dev/urandom` is a file read: the lane draws the session
+                // secret and `finish_invite_request` registers the code.
+                self.post_disk_job(DiskJob::DrawHostSecrets { count: 1 });
+            }
             UiAction::CopyInvite(code) => {
                 // The code stays visible on the Friends screen; the
                 // status line says which store actually holds it (a
@@ -7239,154 +7697,38 @@ impl GpuApp {
         self.register_loaded_mod_keybinds();
     }
 
-    fn normalized_mod_lookup_key(value: &str) -> String {
-        value
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric())
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect()
-    }
-
-    fn find_mod_jar_for_id(&self, mod_id: &str) -> Option<std::path::PathBuf> {
-        let wanted = Self::normalized_mod_lookup_key(mod_id);
-        if wanted.is_empty() {
-            return None;
-        }
-        let mut jars = Vec::new();
-        if let Ok(read) = std::fs::read_dir(self.mods_root()) {
-            jars.extend(read.flatten().map(|entry| entry.path()).filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-            }));
-        }
-        if let Some(active) = crate::mod_profile_tx::ModProfileStore::open(self.mod_profile_root())
-            .ok()
-            .and_then(|store| store.active_generation_dir().ok().flatten())
-        {
-            if let Ok(read) = std::fs::read_dir(active) {
-                jars.extend(read.flatten().map(|entry| entry.path()).filter(|path| {
-                    path.is_file()
-                        && path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-                }));
-            }
-        }
-        jars.sort();
-        jars.truncate(512);
-        let mut fallback = None;
-        for jar in jars {
-            let Some(stem) = jar.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let key = Self::normalized_mod_lookup_key(stem);
-            if key == wanted {
-                return Some(jar);
-            }
-            if fallback.is_none() && (key.starts_with(&wanted) || wanted.starts_with(&key)) {
-                fallback = Some(jar);
-            }
-        }
-        fallback
-    }
-
-    fn stage_user_edit_generation(
-        &self,
-        enabled_ids: &[String],
-        disabled_ids: &[String],
-    ) -> Result<crate::mod_profile_tx::ProfileActivationDiff, String> {
-        let store = crate::mod_profile_tx::ModProfileStore::open(self.mod_profile_root())?;
-        let mut staged = store.stage_generation(crate::mod_profile_tx::SOURCE_USER_EDIT)?;
-        let mut entries = Vec::new();
-        let disabled: std::collections::BTreeSet<&str> =
-            disabled_ids.iter().map(String::as_str).collect();
-        let mut present = std::collections::BTreeSet::new();
-        if let Some(active_id) = store.active_generation_id()? {
-            let active = store.manifest(&active_id)?;
-            let active_dir = store.generations_root().join(active_id);
-            for entry in active.mods {
-                if disabled.contains(entry.mod_id.as_str()) {
-                    continue;
-                }
-                let source = active_dir.join(&entry.filename);
-                let target = staged.generation_dir.join(&entry.filename);
-                std::fs::copy(&source, &target).map_err(|e| {
-                    format!("copy {} into staged generation: {e}", source.display())
-                })?;
-                present.insert(entry.mod_id.clone());
-                entries.push(entry);
-            }
-        }
-        // Bootstrap mode (no prior transactional generation) and explicit
-        // re-enable both resolve jars from the editable mods directory. A jar
-        // that cannot be attributed to a requested mod is skipped fail-closed
-        // rather than being smuggled into the signed manifest.
-        let bootstrap_ids: Vec<String> = if entries.is_empty() {
-            self.ui
-                .mod_manager
-                .entries
-                .iter()
-                .filter(|entry| entry.enabled && !disabled.contains(entry.mod_id.as_str()))
-                .map(|entry| entry.mod_id.clone())
-                .collect()
-        } else {
-            enabled_ids.to_vec()
-        };
-        for mod_id in bootstrap_ids {
-            if present.contains(&mod_id) || disabled.contains(mod_id.as_str()) {
-                continue;
-            }
-            let Some(source) = self.find_mod_jar_for_id(&mod_id) else {
-                continue;
-            };
-            let Some(filename) = source.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            crate::mod_profile_tx::validate_member_filename(filename)?;
-            let bytes =
-                std::fs::read(&source).map_err(|e| format!("read {}: {e}", source.display()))?;
-            if bytes.len() as u64 > crate::mod_profile_tx::MAX_JAR_BYTES {
-                return Err(format!("{} exceeds the mod jar size cap", source.display()));
-            }
-            let target = staged.generation_dir.join(filename);
-            std::fs::write(&target, &bytes)
-                .map_err(|e| format!("stage {}: {e}", target.display()))?;
-            let version = self
+    /// Queue the transactional Mod Manager apply. Generation staging, jar
+    /// resolution and the publish all run on the disk lane; the diff, toast and
+    /// in-process reload land in `apply_mod_profile_stage` when the report
+    /// arrives, so a click never parks the frame on mod-sized file copies.
+    fn apply_mod_manager_changes(&mut self, enabled_ids: &[String], disabled_ids: &[String]) {
+        self.prime_soft_reload_baseline();
+        let request = ModProfileStageRequest {
+            profile_root: self.mod_profile_root(),
+            mods_root: self.mods_root(),
+            enabled_ids: enabled_ids.to_vec(),
+            disabled_ids: disabled_ids.to_vec(),
+            entries: self
                 .ui
                 .mod_manager
                 .entries
                 .iter()
-                .find(|entry| entry.mod_id == mod_id)
-                .map(|entry| entry.version.clone())
-                .unwrap_or_else(|| "unknown".into());
-            present.insert(mod_id.clone());
-            entries.push(crate::mod_profile_tx::GenerationModEntry {
-                mod_id: mod_id.clone(),
-                version,
-                filename: filename.to_owned(),
-                sha512: crate::mod_profile_tx::hash_bytes_sha512_hex(&bytes),
-                sha256: Some(megu_core::crypto::sha256_hex(&bytes)),
-                source_reason: crate::mod_profile_tx::SOURCE_USER_EDIT.into(),
-                modrinth_project_id: None,
-                modrinth_version_id: None,
-                requested_by: vec![mod_id],
-            });
-        }
-        if entries.is_empty() {
-            return Err("mod profile edit would leave an empty/unresolved generation".into());
-        }
-        store.publish_staged_generation(
-            &mut staged,
-            crate::mod_profile_tx::SOURCE_USER_EDIT,
-            entries,
-        )
+                .map(|entry| ModEntrySnapshot {
+                    mod_id: entry.mod_id.clone(),
+                    version: entry.version.clone(),
+                    enabled: entry.enabled,
+                })
+                .collect(),
+        };
+        self.post_disk_job(DiskJob::StageModProfile(Box::new(request)));
     }
 
-    fn apply_mod_manager_changes(&mut self, enabled_ids: &[String], disabled_ids: &[String]) {
-        self.prime_soft_reload_baseline();
-        match self.stage_user_edit_generation(enabled_ids, disabled_ids) {
+    /// Land a staged generation reported by the disk lane.
+    fn apply_mod_profile_stage(
+        &mut self,
+        result: Result<crate::mod_profile_tx::ProfileActivationDiff, String>,
+    ) {
+        match result {
             Ok(diff) => {
                 if let Ok(store) =
                     crate::mod_profile_tx::ModProfileStore::open(self.mod_profile_root())
@@ -7691,10 +8033,9 @@ impl GpuApp {
             &mut self.resource_pack_selection,
             enabled,
         );
-        if let Some(game_dir) = self.session_paths.game_dir.as_deref() {
-            if let Err(err) = persist_resource_pack_stack(game_dir, &self.resource_pack_selection) {
-                self.status_line(format!("Resource pack setting save: {err}"));
-            }
+        if let Some(game_dir) = self.session_paths.game_dir.clone() {
+            let merge = OptionsTxtMerge::ResourcePacks(self.resource_pack_selection.clone());
+            self.persist_options_txt(&game_dir, merge, Some("Resource pack setting save"));
         }
         self.refresh_plamo_panel_status();
         self.soft_reload_in_process(if enabled {
@@ -7707,6 +8048,76 @@ impl GpuApp {
     fn prime_soft_reload_baseline(&mut self) {
         if self.soft_reload_asset_baseline.is_none() {
             self.soft_reload_asset_baseline = Some(self.scan_soft_reload_assets());
+        }
+    }
+
+    /// Queue a disk job. A lane whose worker could not start (or already died)
+    /// reports itself on the status line instead of dropping user work silently.
+    fn post_disk_job(&mut self, job: DiskJob) -> bool {
+        let label = job.label();
+        if self.disk_lane.as_ref().is_some_and(|lane| lane.post(job)) {
+            return true;
+        }
+        self.status_line(format!("{label}: background disk lane is unavailable"));
+        false
+    }
+
+    /// Queue the atomic `options.txt` rewrite for the fields this client owns.
+    /// The read-merge-write happens on the lane; `label` picks the status-line
+    /// prefix a failure reports to (`None` keeps a previously silent caller
+    /// silent).
+    fn persist_options_txt(
+        &mut self,
+        game_dir: &std::path::Path,
+        merge: OptionsTxtMerge,
+        label: Option<&'static str>,
+    ) {
+        self.post_disk_job(DiskJob::MergeOptionsTxt {
+            path: game_dir.join("options.txt"),
+            tmp: game_dir.join(".options.txt.megu-tmp"),
+            merge,
+            label,
+        });
+    }
+
+    /// Drain completed disk jobs. Called from `about_to_wait`, never from frame
+    /// work, and never blocks: `try_recv` returns as soon as the queue is empty.
+    fn poll_disk_lane(&mut self) {
+        let mut reports = Vec::new();
+        if let Some(lane) = self.disk_lane.as_ref() {
+            while let Ok(report) = lane.reports.try_recv() {
+                reports.push(report);
+            }
+        }
+        for report in reports {
+            self.apply_disk_report(report);
+        }
+    }
+
+    fn apply_disk_report(&mut self, report: DiskReport) {
+        match report {
+            DiskReport::OptionsTxt { status, label } => {
+                if let (Err(err), Some(label)) = (status, label) {
+                    self.status_line(format!("{label}: {err}"));
+                }
+            }
+            DiskReport::Worlds(worlds) => self.apply_saved_worlds(worlds),
+            DiskReport::ShaderPacks(packs) => {
+                if self.shader_options_open {
+                    self.apply_shader_pack_scan(packs);
+                }
+            }
+            DiskReport::FolderOpened(status) => {
+                if let Err(err) = status {
+                    self.status_line(format!("Open mods folder: {err}"));
+                }
+            }
+            DiskReport::ModProfileStaged(result) => self.apply_mod_profile_stage(result),
+            DiskReport::ReplayIndex { dir, next } => self.write_instant_replay(&dir, next),
+            DiskReport::HostSecrets(secrets) => self.finish_invite_request(&secrets),
+            DiskReport::Crashed(label) => {
+                self.status_line(format!("{label}: background disk job crashed"));
+            }
         }
     }
 
@@ -7835,9 +8246,10 @@ impl GpuApp {
                         &mut self.resource_pack_selection,
                         true,
                     );
-                    if let Some(game_dir) = self.session_paths.game_dir.as_deref() {
-                        let _ =
-                            persist_resource_pack_stack(game_dir, &self.resource_pack_selection);
+                    if let Some(game_dir) = self.session_paths.game_dir.clone() {
+                        let merge =
+                            OptionsTxtMerge::ResourcePacks(self.resource_pack_selection.clone());
+                        self.persist_options_txt(&game_dir, merge, None);
                     }
                 }
                 self.refresh_plamo_panel_status();
@@ -7948,12 +8360,10 @@ impl GpuApp {
                 }
             }
             Action::OpenModsFolder => {
+                // Creating the folder and handing it to the desktop opener are
+                // both blocking syscalls; the lane reports a failure back.
                 let dir = self.mods_root();
-                if let Err(err) = std::fs::create_dir_all(&dir) {
-                    self.status_line(format!("Open mods folder: {err}"));
-                } else if let Err(err) = open_url(&dir.display().to_string()) {
-                    self.status_line(format!("Open mods folder: {err}"));
-                }
+                self.post_disk_job(DiskJob::OpenFolder { dir });
             }
             Action::OpenUrl(url) => {
                 if let Err(err) = open_url(url) {
@@ -7991,42 +8401,27 @@ impl GpuApp {
     }
 
     fn open_shader_options(&mut self) {
+        // Pack discovery is a directory scan: the screen opens now and fills
+        // from the lane report in `apply_shader_pack_scan`, keeping any list it
+        // was already showing until the fresh snapshot lands.
         let root = self
             .session_paths
             .game_dir
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("shaderpacks");
-        let mut packs = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() && !path.is_dir() {
-                    continue;
-                }
-                let extension = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or_default();
-                if path.is_file()
-                    && !matches!(extension.to_ascii_lowercase().as_str(), "zip" | "jar")
-                {
-                    continue;
-                }
-                let id = path.to_string_lossy().into_owned();
-                let title = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("Shader Pack")
-                    .to_owned();
-                packs.push(megu_ui::shader_screen::ShaderPackScreenDefinition {
-                    id,
-                    title,
-                    ..Default::default()
-                });
-            }
-        }
-        packs.sort_by_key(|pack| pack.title.to_lowercase());
+        self.post_disk_job(DiskJob::ScanShaderPacks { root });
+        self.shader_options_open = true;
+        self.clear_gameplay_controls();
+        self.set_cursor_grab(false);
+    }
+
+    /// Fill the shader screen from a completed pack scan, restoring the
+    /// persisted selection like the inline scan did.
+    fn apply_shader_pack_scan(
+        &mut self,
+        packs: Vec<megu_ui::shader_screen::ShaderPackScreenDefinition>,
+    ) {
         self.ui.shader_packs = megu_ui::shader_screen::ShaderPackScreenState::new(packs);
         if let Some(selected) = self.persisted_settings.shader_pack.as_deref() {
             if let Some(index) = self
@@ -8039,9 +8434,6 @@ impl GpuApp {
                 self.ui.shader_packs.selected_pack = Some(index);
             }
         }
-        self.shader_options_open = true;
-        self.clear_gameplay_controls();
-        self.set_cursor_grab(false);
     }
 
     fn apply_shader_screen_selection(
@@ -9717,11 +10109,6 @@ impl GpuApp {
     }
 
     fn save_instant_replay(&mut self) {
-        let game_dir = self
-            .session_paths
-            .game_dir
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("."));
         let Some(live) = self.live.as_ref() else {
             self.status_line("No live session is available to save a replay");
             return;
@@ -9730,23 +10117,34 @@ impl GpuApp {
             self.status_line("No replay packets have been captured in this session");
             return;
         }
-        let replay_dir = game_dir.join("replays");
-        let next = std::fs::read_dir(&replay_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|name| name.strip_prefix("replay-"))
-                    .and_then(|name| name.strip_suffix(".megu-replay"))
-                    .and_then(|number| number.parse::<u64>().ok())
-            })
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        if self.pending_replay_save {
+            self.status_line("Replay save is already in progress");
+            return;
+        }
+        // The folder scan picks the file name, so it runs on the disk lane; the
+        // write itself lands from `write_instant_replay` when the index arrives.
+        let replay_dir = self
+            .session_paths
+            .game_dir
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("replays");
+        if self.post_disk_job(DiskJob::NextReplayIndex { dir: replay_dir }) {
+            self.pending_replay_save = true;
+        }
+    }
+
+    /// Write the 60-second replay into the index the lane reserved.
+    fn write_instant_replay(&mut self, replay_dir: &std::path::Path, next: u64) {
+        self.pending_replay_save = false;
+        let Some(live) = self.live.as_ref() else {
+            self.status_line("No live session is available to save a replay");
+            return;
+        };
+        if live.replay_ring.frames().is_empty() {
+            self.status_line("No replay packets have been captured in this session");
+            return;
+        }
         let path = replay_dir.join(format!("replay-{next}.megu-replay"));
         match live.replay_ring.save_to_file(
             &path,
@@ -9941,11 +10339,18 @@ impl GpuApp {
         }
     }
 
-    /// Refresh the Singleplayer screen's world list from
-    /// `<gameDir>/saves/` (`.` when `--gameDir` is unset), sorted
-    /// deterministically.
+    /// Re-scan `<gameDir>/saves/` (`.` when `--gameDir` is unset) for the
+    /// Singleplayer screen. The scan runs on the disk lane and
+    /// [`GpuApp::apply_saved_worlds`] lands its sorted snapshot, so opening the
+    /// screen or renaming a world never blocks on `read_dir`.
     fn refresh_singleplayer_worlds(&mut self) {
-        self.ui.singleplayer.worlds = list_saved_worlds(self.config.game_dir.as_deref());
+        let saves = self.saves_dir();
+        self.post_disk_job(DiskJob::ScanWorlds { saves });
+    }
+
+    /// Land a completed world-list snapshot, keeping the selection in range.
+    fn apply_saved_worlds(&mut self, worlds: Vec<String>) {
+        self.ui.singleplayer.worlds = worlds;
         if self
             .ui
             .singleplayer
@@ -10003,6 +10408,13 @@ impl GpuApp {
         }
         std::fs::rename(&old_path, &new_path)
             .map_err(|e| format!("failed to rename {old_clean:?} to {new_clean:?}: {e}"))?;
+        // Reflect the rename immediately — a lane rescan confirms it later.
+        self.ui
+            .singleplayer
+            .worlds
+            .retain(|world| world != old_clean);
+        self.ui.singleplayer.worlds.push(new_clean.to_owned());
+        self.ui.singleplayer.worlds.sort();
         self.refresh_singleplayer_worlds();
         self.status_line(format!("Renamed world {old_clean} to {new_clean}"));
         Ok(())
@@ -10018,6 +10430,8 @@ impl GpuApp {
         }
         std::fs::remove_dir_all(&target)
             .map_err(|e| format!("failed to delete world {clean:?}: {e}"))?;
+        // Reflect the delete immediately — a lane rescan confirms it later.
+        self.ui.singleplayer.worlds.retain(|world| world != clean);
         self.refresh_singleplayer_worlds();
         self.status_line(format!("Deleted world {clean}"));
         Ok(())
@@ -10150,8 +10564,10 @@ impl GpuApp {
     }
 
     /// Host side of "Play with Friends": register a live invite code on
-    /// the relay while the integrated world is running.
-    fn generate_invite(&mut self) -> Result<(), String> {
+    /// the relay while the integrated world is running. The session secret
+    /// comes from the disk lane (`DrawHostSecrets`), because `/dev/urandom` is
+    /// a file read that has no business on the frame thread.
+    fn generate_invite(&mut self, secret: [u8; 16]) -> Result<(), String> {
         if self.singleplayer_server.is_none() {
             return Err("friend invites need a hosted world — start singleplayer first".to_owned());
         }
@@ -10166,19 +10582,25 @@ impl GpuApp {
             .quick_play_singleplayer
             .clone()
             .unwrap_or_else(|| "New World".to_owned());
-        let session = FriendHostSession::register(
-            &relay,
-            protocol,
-            &world,
-            8,
-            host_secret_bytes(),
-            FRIEND_TIMEOUT,
-        )?;
+        let session =
+            FriendHostSession::register(&relay, protocol, &world, 8, secret, FRIEND_TIMEOUT)?;
         let code = session.invite_code();
         let value = invite_code_value(&code);
         self.friend_host = Some(session);
         self.ui.active_invite = Some(value);
         Ok(())
+    }
+
+    /// Finish a queued invite once the lane hands back the session secret.
+    fn finish_invite_request(&mut self, secrets: &[[u8; 16]]) {
+        let Some(secret) = secrets.first().copied() else {
+            self.status_line("Invite: entropy request returned no bytes");
+            return;
+        };
+        match self.generate_invite(secret) {
+            Ok(()) => self.status_line(format!("Invite ready: {}", self.ui.invite_display())),
+            Err(err) => self.status_line(format!("Invite: {err}")),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -18150,6 +18572,9 @@ impl ApplicationHandler for GpuApp {
             return;
         }
         self.poll_mod_sync_worker();
+        // Completed background disk work (settings/options writes, folder and
+        // mod-profile jobs, directory listings) lands here, off the frame path.
+        self.poll_disk_lane();
         // Vanilla-JAR bootstrap poll is cheap and non-blocking; it runs
         // even while occluded so a download finishing in the background
         // still lands `Ready` and re-arms asset discovery.
@@ -18330,7 +18755,13 @@ fn list_saved_worlds(game_dir: Option<&std::path::Path>) -> Vec<String> {
     let saves = game_dir
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("saves");
-    let mut worlds: Vec<String> = match std::fs::read_dir(&saves) {
+    list_saved_worlds_at(&saves)
+}
+
+/// The scan behind [`list_saved_worlds`], taking the `saves/` path directly so
+/// the disk lane can run it for one snapshot per refresh.
+fn list_saved_worlds_at(saves: &std::path::Path) -> Vec<String> {
+    let mut worlds: Vec<String> = match std::fs::read_dir(saves) {
         Ok(entries) => entries
             .filter_map(|entry| entry.ok())
             .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))

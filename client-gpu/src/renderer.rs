@@ -56,7 +56,7 @@ use megu_client_mesh::{
     is_megu_wgsl_pack, BackendResolution, GpuCapabilities, GpuShaderCaps, MeguWgslPack, PassKind,
     PipelineStage, RenderBackendPreference, ShaderPackSource,
 };
-use megu_core::coords::{DimIndex, SectionKey};
+use megu_core::coords::{CoordMap, CoordSet, DimIndex, SectionKey};
 use megu_core::hash::{
     Fnv1a64, FNV1A64_OFFSET_BASIS as FNV1A_OFFSET, FNV1A64_PRIME as FNV1A_PRIME,
 };
@@ -3683,16 +3683,23 @@ pub fn external_packed_digest(vertices: &[PackedVertex]) -> u64 {
     megu_client::world::packed_vertices_digest(vertices)
 }
 
-/// Digest of a translucent order stream — the same `DefaultHasher`
-/// discipline [`external_packed_digest`] uses, so resident order state
-/// lives as `digest + len` once the CPU copy is released post-upload.
+/// Order-sensitive 64-bit fingerprint of one section's translucent index
+/// order — the exact rotate-multiply word mix
+/// [`megu_client::world::packed_vertices_digest`] folds packed vertices
+/// with, applied one `u32` index at a time and finalized with the length.
+/// Resident order state lives as `digest + len` once the CPU copy is
+/// released post-upload, so this runs once per upload/re-sort over the
+/// whole index stream: a multiply per index instead of a SipHash round
+/// per four bytes. Deterministic across runs, threads and replicas, and
+/// any moved index moves the digest.
 pub fn translucent_order_digest(order: &[u32]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // `0x9E3779B97F4A7C15`: the odd 64-bit golden-ratio mix word.
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut digest = 0u64;
     for index in order {
-        index.hash(&mut hasher);
+        digest = (digest.rotate_left(5) ^ u64::from(*index)).wrapping_mul(MIX);
     }
-    hasher.finish()
+    (digest ^ order.len() as u64).wrapping_mul(MIX)
 }
 
 /// Retained translucent+water quads in packed order plus each quad's
@@ -4593,7 +4600,7 @@ fn section_draw_mask(coord: SectionCoord, camera: [f32; 3], protrusion_blocks: u
 /// The `protrusion_blocks` a section declared at mesh build, or `0` when no
 /// [`SectionRenderMetadata`] is mirrored for `coord`.
 fn section_protrusion(
-    meta: &HashMap<SectionCoord, SectionRenderMetadata>,
+    meta: &CoordMap<SectionCoord, SectionRenderMetadata>,
     coord: SectionCoord,
 ) -> u8 {
     meta.get(&coord).map_or(0, |m| m.effective_protrusion())
@@ -4671,7 +4678,7 @@ pub struct CullVerdicts {
     bits: Vec<u64>,
     /// SoA slot per packed coord — only `cull_live_sections` writes it,
     /// always in step with `cull_soa.coords`.
-    index_of: HashMap<SectionCoord, u32>,
+    index_of: CoordMap<SectionCoord, u32>,
     /// Popcount of `bits` — the old `HashSet::len` answer, bit-exact.
     len: usize,
 }
@@ -4766,8 +4773,8 @@ fn emitted_section_count(
     bucket_records: &[Vec<ArenaDrawRecord>; DIRECTION_BUCKETS],
     culled_sections: &CullVerdicts,
     camera_position: [f32; 3],
-    render_meta: &HashMap<SectionCoord, SectionRenderMetadata>,
-    scratch: &mut HashSet<SectionCoord>,
+    render_meta: &CoordMap<SectionCoord, SectionRenderMetadata>,
+    scratch: &mut CoordSet<SectionCoord>,
 ) -> usize {
     scratch.clear();
     for (bucket, records) in bucket_records.iter().enumerate() {
@@ -5194,7 +5201,7 @@ pub struct GpuRenderer {
     /// the single producer both the frame UBO and the sky dome read.
     frame_sky: Option<crate::atmosphere::VanillaSkyState>,
     scene: Option<TerrainBuffers>,
-    live_sections: HashMap<SectionCoord, LiveTerrainSection>,
+    live_sections: CoordMap<SectionCoord, LiveTerrainSection>,
     /// Resident sections carrying decoded water geometry — incremented
     /// on install, decremented on every remove/retain drop, so the
     /// composed pass's "any water?" question is O(1) instead of an
@@ -5217,6 +5224,11 @@ pub struct GpuRenderer {
     /// ordering — refilled in two passes instead of `partition` +
     /// `chain` allocating a pair of vectors per drain.
     upload_drain_scratch: Vec<SectionCoord>,
+    /// Retained coord list for the camera-driven translucent-order sweep —
+    /// the stale residents collected in one pass, then re-walked outside
+    /// the `live_sections` borrow. Keeps its capacity across frames, so a
+    /// continuous camera pan allocates nothing on the streaming path.
+    order_sweep_scratch: Vec<SectionCoord>,
     /// Per-frame admission controller for live-section GPU uploads, seeded
     /// from the adaptive compute strategy in [`Self::new`] and replaceable
     /// via [`Self::apply_compute_strategy`]/[`Self::set_upload_budget`].
@@ -5234,12 +5246,12 @@ pub struct GpuRenderer {
     /// Worker-produced official baked-model face sidecars mirrored beside
     /// `external_sections`; keyed by section and shared by `Arc`, so delta
     /// sync stays cheap and uploads are revision-gated.
-    external_baked_sections: HashMap<SectionCoord, Arc<[BakedTerrainFace]>>,
+    external_baked_sections: CoordMap<SectionCoord, Arc<[BakedTerrainFace]>>,
     /// Worker-produced fallback quads the packed format cannot carry (a
     /// plant's crossing diagonal planes above all), mirrored on the same delta
     /// stream as the baked faces so the external lane draws exactly the shaped
     /// geometry the worker built.
-    external_unpacked_sections: HashMap<SectionCoord, Arc<[Quad]>>,
+    external_unpacked_sections: CoordMap<SectionCoord, Arc<[Quad]>>,
     /// CPU-side shaped-terrain draw entries, one opaque/cutout and one
     /// translucent entry per section when replacement geometry exists.
     shaped_terrain_bank: SubWorldRenderBank,
@@ -5250,7 +5262,7 @@ pub struct GpuRenderer {
     /// `(mesh/content revision, atlas epoch, constantAmbientLight)` per
     /// section currently mirrored in `shaped_terrain_bank`; equality skips
     /// all conversion work.
-    shaped_terrain_revisions: HashMap<SectionCoord, (u64, u64, bool)>,
+    shaped_terrain_revisions: CoordMap<SectionCoord, (u64, u64, bool)>,
     /// Cumulative shaped-terrain vertex uploads admitted through the
     /// revision-gated lane (test/telemetry surface).
     pub shaped_terrain_uploads: u64,
@@ -5279,7 +5291,7 @@ pub struct GpuRenderer {
     /// [`Self::update_live_terrain`] pass; feeds the composed frame's
     /// zero-alloc [`bfs_visible_sections`] portal flood. Empty until the
     /// first terrain sync.
-    section_graphs: HashMap<SectionCoord, SectionGraph>,
+    section_graphs: CoordMap<SectionCoord, SectionGraph>,
     /// Per-section render descriptors mirrored on the same events as
     /// `section_graphs`: `has_protruding_bounds`/`max_protrusion_blocks`
     /// (measured at mesh build) drive the BFS protrusion scan and the
@@ -5287,7 +5299,7 @@ pub struct GpuRenderer {
     /// their custom-bucket geometry unconditionally drawn. `vis_bits`
     /// here is unused — portal connectivity always comes from
     /// `section_graphs`.
-    section_render_meta: HashMap<SectionCoord, SectionRenderMetadata>,
+    section_render_meta: CoordMap<SectionCoord, SectionRenderMetadata>,
     /// Reusable BFS state for [`bfs_visible_sections`] — `clear` keeps
     /// the queue/map allocations, so steady frames perform zero heap
     /// traffic in the portal flood.
@@ -5498,7 +5510,7 @@ pub struct GpuRenderer {
     /// Worker-built geometry for uploads still pending admission, keyed
     /// by section; stale entries (superseded packed payloads) are dropped
     /// at drain time.
-    completed_geometry: HashMap<SectionCoord, CompletedSectionGeometry>,
+    completed_geometry: CoordMap<SectionCoord, CompletedSectionGeometry>,
     /// Rendered-frame intervals (ms) feeding [`ChunkUploadBudget::adapt`].
     upload_frame_ms: VecDeque<f64>,
     /// Instant of the previous rendered frame for interval measurement.
@@ -5936,6 +5948,11 @@ pub struct GpuRenderer {
     /// Terrain-sheet quads in the CPU quad stream — always the leading run,
     /// mirroring the instanced partition.
     particle_terrain_quads: usize,
+    /// Retained billboard expansion for [`Self::set_particle_world`]'s
+    /// non-instanced branch: the world's particles are expanded into quads
+    /// through the same `append_particle_world_billboards` producer as the
+    /// public quad API, without a fresh `Vec` per frame.
+    particle_world_quad_scratch: Vec<VanillaParticleQuad>,
     destroy_stage_textures: Vec<wgpu::Texture>,
     world_env_textures: BTreeMap<VanillaEnvTexture, wgpu::Texture>,
     world_overlay_textures: BTreeMap<VanillaMiscOverlay, wgpu::Texture>,
@@ -12604,7 +12621,7 @@ fn record_shadow_cascade<'a>(
     scene: Option<(&'a TerrainBuffers, u32)>,
     section_offsets: &[(SectionCoord, u32)],
     cutout_sections: &[SectionCoord],
-    live_sections: &'a HashMap<SectionCoord, LiveTerrainSection>,
+    live_sections: &'a CoordMap<SectionCoord, LiveTerrainSection>,
     region_offsets: &[([i32; 3], u32)],
     region_arenas: &'a BTreeMap<[i32; 3], RegionArena>,
     shared_index: &'a wgpu::Buffer,
@@ -13775,7 +13792,7 @@ struct ComposedDrawScratch {
     draws: Vec<CompositeDrawUniforms>,
     /// Distance bits and origin, with origin as the tie-breaker.
     region_order: Vec<(u32, [i32; 3])>,
-    arena_emitted: HashSet<SectionCoord>,
+    arena_emitted: CoordSet<SectionCoord>,
 }
 
 struct ComposedWorldTarget<'a> {
@@ -15415,20 +15432,21 @@ impl GpuRenderer {
             portal_targets: Vec::new(),
             frame_sky: None,
             scene: None,
-            live_sections: HashMap::new(),
+            live_sections: CoordMap::default(),
             water_sections: 0,
             upload_p95_scratch: Vec::new(),
             last_upload_frame_p95_us: 0.0,
             pipeline_cache_save_at: std::time::Instant::now(),
             upload_drain_scratch: Vec::new(),
+            order_sweep_scratch: Vec::new(),
             upload_budget,
             pending_uploads: BTreeMap::new(),
             external_sections: BTreeMap::new(),
-            external_baked_sections: HashMap::new(),
-            external_unpacked_sections: HashMap::new(),
+            external_baked_sections: CoordMap::default(),
+            external_unpacked_sections: CoordMap::default(),
             shaped_terrain_bank: SubWorldRenderBank::new(),
             shaped_terrain_gpu: SubWorldGpuCache::new(),
-            shaped_terrain_revisions: HashMap::new(),
+            shaped_terrain_revisions: CoordMap::default(),
             shaped_terrain_uploads: 0,
             external_sections_rev: None,
             external_section_full_syncs: 0,
@@ -15437,8 +15455,8 @@ impl GpuRenderer {
             hiz_splat_scratch: Vec::new(),
             mesh_result_scratch: Vec::new(),
             hiz_splat_recycled: 0,
-            section_graphs: HashMap::new(),
-            section_render_meta: HashMap::new(),
+            section_graphs: CoordMap::default(),
+            section_render_meta: CoordMap::default(),
             bfs_scratch: BfsScratch::default(),
             bfs_out: Vec::new(),
             cull_flood_key: None,
@@ -15502,7 +15520,7 @@ impl GpuRenderer {
             empty_vertex_buffer,
             empty_index_buffer,
             mesh_pool: MeshJobPool::new(mesh_worker_threads),
-            completed_geometry: HashMap::new(),
+            completed_geometry: CoordMap::default(),
             upload_frame_ms: VecDeque::new(),
             last_render_instant: None,
             mesh_worker_threads,
@@ -15708,6 +15726,7 @@ impl GpuRenderer {
             particle_terrain_env_bg,
             particle_terrain_instances: 0,
             particle_instance_terrain: Vec::with_capacity(MAX_DYNAMIC_QUADS),
+            particle_world_quad_scratch: Vec::new(),
             particle_terrain_quads: 0,
             destroy_stage_textures: Vec::new(),
             world_env_textures: BTreeMap::new(),
@@ -16771,9 +16790,11 @@ impl GpuRenderer {
             }
             self.stage_billboard_scratch();
         } else {
-            let mut quads = Vec::with_capacity(world.len());
+            let mut quads = std::mem::take(&mut self.particle_world_quad_scratch);
+            quads.clear();
             self.append_particle_world_billboards(world, camera_right, camera_up, &mut quads);
             self.set_particle_billboards(&quads);
+            self.particle_world_quad_scratch = quads;
         }
     }
 
@@ -18154,10 +18175,15 @@ impl GpuRenderer {
             // First attach: the delta stream predates this renderer —
             // mirror the map wholesale and discard pending events.
             self.external_sections.clone_from(&live.external_sections);
+            self.external_baked_sections.clear();
             self.external_baked_sections
-                .clone_from(&live.baked_sections);
-            self.external_unpacked_sections
-                .clone_from(&live.unpacked_sections);
+                .extend(live.baked_sections.iter().map(|(&k, v)| (k, Arc::clone(v))));
+            self.external_unpacked_sections.clear();
+            self.external_unpacked_sections.extend(
+                live.unpacked_sections
+                    .iter()
+                    .map(|(&k, v)| (k, Arc::clone(v))),
+            );
             live.discard_external_sections_delta();
             self.external_section_full_syncs += 1;
         } else if let Some(delta) = live.take_external_sections_delta() {
@@ -18479,7 +18505,8 @@ impl GpuRenderer {
         // translucent/water buffers in place instead of re-uploading the
         // whole section.
         if order_sweep {
-            let mut stale: Vec<SectionCoord> = Vec::new();
+            let mut stale = std::mem::take(&mut self.order_sweep_scratch);
+            stale.clear();
             for (coord, section) in self.live_sections.iter() {
                 if dirty.contains(coord) || self.external_sections.contains_key(coord) {
                     continue;
@@ -18491,7 +18518,7 @@ impl GpuRenderer {
                     stale.push(*coord);
                 }
             }
-            for coord in stale {
+            for coord in stale.drain(..) {
                 let order = world.translucent_order(coord).unwrap_or(&[]);
                 if self.refresh_resident_translucent_order(coord, order) {
                     continue;
@@ -18526,6 +18553,7 @@ impl GpuRenderer {
                 scheduled +=
                     usize::from(self.queue_live_section_upload(world, coord, packed, order));
             }
+            self.order_sweep_scratch = stale;
         }
         if !dirty.is_empty() || removed_any {
             let grace = self.transfer_budget.idle_slab_reclaim_frames;
@@ -27653,7 +27681,7 @@ mod tests {
         verdicts.len = 1;
 
         // Scalar replay of the pre-fix per-record dedup.
-        let empty_meta = HashMap::new();
+        let empty_meta = CoordMap::default();
         let mut reference = HashSet::new();
         for (bucket, records) in bucket_records.iter().enumerate() {
             for record in records {
@@ -27667,7 +27695,7 @@ mod tests {
             }
         }
 
-        let mut scratch = HashSet::new();
+        let mut scratch = CoordSet::default();
         // Frame 1 warms the scratch's capacity (may allocate once).
         let first = emitted_section_count(
             &bucket_records,

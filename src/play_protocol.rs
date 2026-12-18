@@ -4325,9 +4325,15 @@ impl SpawnDescriptor {
 /// membership. `order` is the entity indices sorted by `(dim, cx, cz)` and
 /// `ranges` maps each distinct cell to its slice inside `order`, so building the
 /// index allocates two containers rather than a `Vec` per occupied chunk.
+///
+/// `ranges` is a [`megu_core::coords::CoordMap`]: it is probed once per chunk a
+/// player is sent (from the chunk sender's `ServerEntity.sendPairingData`
+/// pairing) and once per held chunk in the interest sweep, so the
+/// `(dim, cx, cz)` cell hashes through the zero-seed rotate-multiply mixer
+/// instead of SipHash.
 struct InterestChunkIndex {
     order: Vec<usize>,
-    ranges: HashMap<(DimId, i32, i32), (usize, usize)>,
+    ranges: megu_core::coords::CoordMap<(DimId, i32, i32), (usize, usize)>,
 }
 
 impl InterestChunkIndex {
@@ -4337,7 +4343,7 @@ impl InterestChunkIndex {
             let entity = &entities[index];
             (entity.dim, entity.cx, entity.cz)
         });
-        let mut ranges = HashMap::new();
+        let mut ranges = megu_core::coords::CoordMap::default();
         let mut start = 0usize;
         while start < order.len() {
             let first = &entities[order[start]];
@@ -7394,14 +7400,7 @@ pub(crate) fn sync_world_event(dim: DimId, x: i32, y: i32, z: i32, event: i32, d
     // integer coordinates (`BlockPos.getX()` widened to double), not the cell
     // centre a sound packet would use.
     let p = level_event_packet(event, x, y, z, data, false);
-    broadcast_near(
-        dim,
-        f64::from(x),
-        f64::from(y),
-        f64::from(z),
-        -1,
-        move |_| (0x28, p.clone()),
-    );
+    broadcast_near_packet(dim, f64::from(x), f64::from(y), f64::from(z), -1, 0x28, &p);
 }
 
 /// The `SoundType` facts for the block a state id names, from the pinned
@@ -12638,7 +12637,8 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     let player = (x, z);
     let allow_generate =
         !client.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0;
-    let mut window_unsent: HashSet<(i32, i32)> = HashSet::new();
+    let mut window_unsent: megu_core::coords::CoordSet<(i32, i32)> =
+        megu_core::coords::CoordSet::default();
     let ready_frames = warm_chunk_frames(
         client,
         dim,
@@ -12724,16 +12724,18 @@ fn warm_chunk_frames(
     vel: (f64, f64),
     // Filled with the window's unsent chunks for the send pass that follows, so
     // the window is scanned once per player per tick instead of once here and
-    // again under the sender locks.
-    in_window: &mut HashSet<(i32, i32)>,
-) -> HashMap<(i32, i32), Arc<[u8]>> {
+    // again under the sender locks. A [`CoordSet`](megu_core::coords::CoordSet):
+    // the chunk cell is a coordinate key probed once per window chunk per tick.
+    in_window: &mut megu_core::coords::CoordSet<(i32, i32)>,
+) -> megu_core::coords::CoordMap<(i32, i32), Arc<[u8]>> {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     // `sent` is sampled and released before `gen`/`chunk_warm` are taken: the
     // send pass holds `chunks → gen`, so nesting them here in the other order
     // could deadlock a tick-side warm against a connection-side send.
     let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
     in_window.clear();
-    let mut warm: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    let mut warm: megu_core::coords::CoordSet<(i32, i32)> =
+        megu_core::coords::CoordSet::default();
     for c in window.unsent(&sent) {
         in_window.insert(c);
         // The halo is the 3x3 emitter neighbourhood `block_light_sections_dim`
@@ -12806,7 +12808,7 @@ fn warm_chunk_frames(
         chunk_frame_pool().prune_cancelled();
     }
     if warm.is_empty() {
-        return HashMap::new();
+        return megu_core::coords::CoordMap::default();
     }
     // Shift prefetch priority ahead of a fast-moving player (elytra / flight)
     // so `stream_gen` and `chunk_frame_pool` focus on the forward corridor
@@ -12823,11 +12825,13 @@ fn warm_chunk_frames(
     };
     let anchor_x4 = i64::from(window.center.0) * 4 + lead_x4;
     let anchor_z4 = i64::from(window.center.1) * 4 + lead_z4;
-    let mut warm_ordered: Vec<(i32, i32)> = warm.into_iter().collect();
-    warm_ordered.sort_by_key(|&(cx, cz)| {
-        let has_ready = warm_state
-            .get(&(cx, cz))
-            .is_some_and(|e| e.ready.is_some());
+    // Key each column exactly once — the readiness probe is a `chunk_warm`
+    // lookup, so a `sort_by_key` would re-probe it on every comparison
+    // (`O(n log n)` hash lookups per player per tick during a join or a
+    // flight). The tuple key is total, so an unstable sort orders identically.
+    let mut warm_ordered: Vec<(i32, i32)> = warm.iter().copied().collect();
+    warm_ordered.sort_by_cached_key(|&(cx, cz)| {
+        let has_ready = warm_state.get(&(cx, cz)).is_some_and(|e| e.ready.is_some());
         let dx = i64::from(cx) * 4 - anchor_x4;
         let dz = i64::from(cz) * 4 - anchor_z4;
         (has_ready, dx * dx + dz * dz, cx, cz)
@@ -12895,7 +12899,7 @@ fn warm_chunk_frames(
         }
         false
     };
-    for (cx, cz) in warm_ordered {
+    for &(cx, cz) in &warm_ordered {
         if stream_emitters_mode {
             if !in_window.contains(&(cx, cz)) {
                 if gen.contains_key(&(cx, cz)) {
@@ -13284,7 +13288,7 @@ mod chunk_warm_eviction_tests {
             false,
             true,
             (0.0, 0.0),
-            &mut std::collections::HashSet::new(),
+            &mut megu_core::coords::CoordSet::default(),
         );
         {
             let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
@@ -13357,7 +13361,7 @@ mod chunk_warm_eviction_tests {
             false,
             true,
             (0.0, 0.0),
-            &mut std::collections::HashSet::new(),
+            &mut megu_core::coords::CoordSet::default(),
         );
         let ticket = {
             let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
@@ -13384,7 +13388,7 @@ mod chunk_warm_eviction_tests {
             false,
             true,
             (0.0, 0.0),
-            &mut std::collections::HashSet::new(),
+            &mut megu_core::coords::CoordSet::default(),
         );
         {
             let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
@@ -13429,12 +13433,12 @@ fn chunk_send_pass_locked(
     // `seen → ack → chunks → gen`.
     player: (f64, f64),
     view: i32,
-    ready_frames: &HashMap<(i32, i32), Arc<[u8]>>,
+    ready_frames: &megu_core::coords::CoordMap<(i32, i32), Arc<[u8]>>,
     // The window's unsent chunks as `warm_chunk_frames` resolved them this
     // tick. Only `sent` can change between that read and this pass, and it only
     // grows (the unloads below drop chunks the window does not contain), so
     // membership is re-checked against `sent` rather than rescanning the box.
-    window_unsent: &HashSet<(i32, i32)>,
+    window_unsent: &megu_core::coords::CoordSet<(i32, i32)>,
 ) -> bool {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let compression = sock.with(|s| socket_compression(s));
@@ -17098,9 +17102,8 @@ fn tick_eyes_of_ender() {
         }
         e.y += 0.15;
         let (ax, ay, az, eid) = (e.x, e.y, e.z, e.eid);
-        broadcast_seen(eid, |_c| {
-            (0x70, entity_teleport(eid, ax, ay, az, 0.0, 0.0, true))
-        });
+        let teleport = entity_teleport(eid, ax, ay, az, 0.0, 0.0, true);
+        broadcast_seen_packet(eid, 0x70, &teleport);
         true
     });
     drop(ey);
@@ -17243,9 +17246,8 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
                 .unwrap_or_else(|e| e.into_inner())
                 .registry
                 .register_rider(v, [ex, ey, ez]);
-            broadcast_seen(v, |_c| {
-                (0x70, entity_teleport(v, ex, ey, ez, yaw, pitch, true))
-            });
+            let rider_teleport = entity_teleport(v, ex, ey, ez, yaw, pitch, true);
+            broadcast_seen_packet(v, 0x70, &rider_teleport);
         }
     }
     // A rider re-seats on the moved vehicle's attachment offset; anyone else
@@ -23577,7 +23579,7 @@ fn play_c2s_world_interaction_inner(
                                 if let Ok(mut w) = me.sock.lock() {
                                     let _ = send_packet(&mut w, 0x5a, pkt.clone());
                                 }
-                                broadcast_seen_ex(me.eid, me.eid, |_c| (0x5a, pkt.clone()));
+                                broadcast_seen_ex_packet(me.eid, me.eid, 0x5a, &pkt);
                                 riptide_spin().lock().unwrap_or_else(|e| e.into_inner()).insert(
                                     me.eid,
                                     TICK_IDX.load(Ordering::Relaxed)
@@ -23597,7 +23599,7 @@ fn play_c2s_world_interaction_inner(
                                     1.0,
                                     1.0,
                                 );
-                                broadcast_seen(me.eid, |_c| (0x68, snd.clone()));
+                                broadcast_seen_packet(me.eid, 0x68, &snd);
                                 if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
                                     damage_inv_slot(&me, hs);
                                     inventory_slot_resync(&me, hs);
@@ -27011,7 +27013,7 @@ fn sync_mob_main_hand(target: i32, spec_name: &str, stack: Stack) {
         eq.set(EquipmentSlot::MainHand, stack);
         encode_set_equipment(target, eq)
     };
-    broadcast_seen(target, move |_| (0x5b, packet.clone()));
+    broadcast_seen_packet(target, 0x5b, &packet);
 }
 
 fn sync_allay_equipment(target: i32, stack: Stack) {
@@ -27087,7 +27089,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             consume_held_one(me, slot);
             broadcast_entity_sound(target, "minecraft:entity.iron_golem.repair", 6);
             let meta = mob_health_metadata(target, hp_after);
-            broadcast_seen(target, move |_| (0x58, meta.clone()));
+            broadcast_seen_packet(target, 0x58, &meta);
         }
         MobInteractOutcome::SnowGolemSheared => {
             if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
@@ -27104,7 +27106,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
                     MetaValue::Byte(0),
                 )],
             );
-            broadcast_seen(target, move |_| (0x58, meta.clone()));
+            broadcast_seen_packet(target, 0x58, &meta);
         }
         MobInteractOutcome::AllayItemGiven => {
             let sample = held
@@ -27643,9 +27645,8 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     None,
                     None,
                 );
-                broadcast_seen(target, move |_| {
-                    (0x5b, wolf_body_armor_packet(target, &(0, 0, Vec::new())))
-                });
+                let stripped = wolf_body_armor_packet(target, &(0, 0, Vec::new()));
+                broadcast_seen_packet(target, 0x5b, &stripped);
                 broadcast_entity_sound(
                     target,
                     "minecraft:item.armor.unequip_wolf",
@@ -27684,12 +27685,12 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
     match effect {
         Some(PetInteract::Collar { etype, color }) => {
             let meta = pet_collar_metadata(target, etype, color);
-            broadcast_seen(target, move |_| (0x58, meta.clone()));
+            broadcast_seen_packet(target, 0x58, &meta);
         }
         Some(PetInteract::ParrotFed { tamed_now, sitting }) => {
             let flags = u8::from(sitting) | (u8::from(tamed_now) << 2);
             let meta = tamable_flags_metadata(target, flags);
-            broadcast_seen(target, move |_| (0x58, meta.clone()));
+            broadcast_seen_packet(target, 0x58, &meta);
             let mut packet = target.to_be_bytes().to_vec();
             packet.push(if tamed_now {
                 PARROT_TAMED_EVENT
@@ -27701,7 +27702,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         Some(PetInteract::Sitting(sitting)) => {
             let flags = u8::from(sitting) | 4;
             let meta = tamable_flags_metadata(target, flags);
-            broadcast_seen(target, move |_| (0x58, meta.clone()));
+            broadcast_seen_packet(target, 0x58, &meta);
         }
         Some(PetInteract::WolfArmored) => {
             let stack = wolf_body_armor()
@@ -27710,7 +27711,8 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                 .get(&target)
                 .cloned()
                 .unwrap_or((0, 0, Vec::new()));
-            broadcast_seen(target, move |_| (0x5b, wolf_body_armor_packet(target, &stack)));
+            let armored = wolf_body_armor_packet(target, &stack);
+            broadcast_seen_packet(target, 0x5b, &armored);
         }
         None => {}
     }

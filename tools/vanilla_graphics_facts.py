@@ -55,6 +55,12 @@ graphics lanes need, so production Rust never carries a hand-written table:
                        that item's own `SpawnEggItem` construction carries. Vanilla's
                        item tint is a registry, so the id list is content and never
                        retyped by a consumer
+  block_render_types   `ItemBlockRenderTypes`: which chunk pass every block and fluid
+                       renders through (`TYPE_BY_BLOCK`/`TYPE_BY_FLUID`), the
+                       `LeavesBlock` rule that answers `cutout_mipped` for fancy
+                       graphics and `solid` otherwise, the default pass, and the
+                       LeavesBlock family itself, which is a class fact rather than
+                       a `*_leaves` naming convention
 
 Two derivation tiers, both reproducible from pinned inputs:
 
@@ -94,6 +100,11 @@ ASSET = ROOT / "assets/vanilla_graphics_facts_1211.json"
 PIN = ROOT / "tools/vanilla_graphics_facts.pin.json"
 BLOCKS_JSON = ROOT / "assets/blocks_1211.json"
 EXTRACTOR = "tools/vanilla_graphics_facts.py"
+# The reader's epoch. It moves when a section's *shape* changes, because the
+# Rust side reads a fixed epoch and the installer's header gate pins it too.
+# `block_render_types` is additive: a document without it still parses and the
+# reader reports the gap (`block_render_types_present`), so the epoch stays 4
+# rather than making every consumer of the epoch refuse the same artifact.
 EXTRACTOR_VERSION = 4
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
@@ -135,6 +146,13 @@ OBF = {
     "FastColor$ARGB32": "axy$b",
     "GrassColorReloadListener": "grf",
     "FoliageColorReloadListener": "gre",
+    "ItemBlockRenderTypes": "geu",
+    "RenderType": "gfh",
+    "Block": "dfy",
+    "BlockState": "dtc",
+    "Fluid": "epd",
+    "Fluids": "epf",
+    "LeavesBlock": "dki",
 }
 
 DEFAULT_JAR = Path(os.environ.get(
@@ -2235,6 +2253,492 @@ def collect_model_refs(node, out):
             collect_model_refs(value, out)
 
 
+# --- block render types ----------------------------------------------------
+
+# The chunk passes `ItemBlockRenderTypes` can answer with. `RenderType.cutout()`
+# is `return CUTOUT`, so the constant's own mapped name lowercased *is* the
+# layer name; this tuple is the artifact schema's closed vocabulary (the Rust
+# reader's enum), not a list of blocks.
+CHUNK_RENDER_LAYERS = ("solid", "cutout_mipped", "cutout", "translucent", "tripwire")
+
+# JVMS 4.1 constant-pool tag -> payload size after the tag byte. Long and double
+# take two pool slots, which the reader below accounts for.
+CONSTANT_POOL_SIZES = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4,
+                       12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+CLASS_MAGIC = b"\xca\xfe\xba\xbe"
+# `ItemBlockRenderTypes.getChunkRenderType(BlockState)`, as the jar compiles it:
+# the `LeavesBlock` test, its two arms, then the `TYPE_BY_BLOCK` lookup and the
+# default. Any other shape fails the reader instead of picking a plausible arm.
+CHUNK_RENDER_TYPE_OPS = (
+    "aload_0", "invokevirtual", "astore_1", "aload_1", "instanceof", "ifeq",
+    "getstatic", "ifeq", "invokestatic", "goto", "invokestatic", "areturn",
+    "getstatic", "aload_1", "invokeinterface", "checkcast", "astore_2", "aload_2",
+    "ifnull", "aload_2", "areturn", "invokestatic", "areturn")
+
+# `net.minecraft.references.Blocks`: the six `ResourceKey<Block>`s whose ids
+# `Blocks.<clinit>` cannot spell itself (pumpkin/melon and their stems are
+# registered through these because other block constructors need them first), so
+# the id of such an entry comes from the key it registers with.
+REFERENCE_BLOCKS = "akh"
+
+
+def local_index(opcode, operand):
+    """`aload_2` -> 2, `aload 5` -> 5."""
+    suffix = opcode.split("_", 1)[1] if "_" in opcode else (operand.split() or ["?"])[0]
+    if not re.fullmatch(r"\d+", suffix):
+        fail(f"unreadable local variable reference: {opcode} {operand}")
+    return int(suffix)
+
+
+def javap_type(name):
+    """`dnm` -> `Ldnm;`, `int` -> `I`, `dnm[]` -> `[Ldnm;` (javap prints obf names)."""
+    if name.endswith("..."):
+        name = name[:-3] + "[]"
+    if name.endswith("[]"):
+        return "[" + javap_type(name[:-2])
+    if name in PRIMITIVES:
+        return PRIMITIVES[name]
+    return "L" + name + ";"
+
+
+def javap_descriptor(signature):
+    """`private static dfy a(dnm)` -> `(Ldnm;)Ldfy;`.
+
+    `Bytecode.text` prints parameters in source form, while a call site in the
+    disassembly names its exact descriptor, so `Blocks`' overloaded helpers can
+    only be resolved by rebuilding the descriptor from the declaration.
+    """
+    head, _, params = signature.partition("(")
+    name = head.split()[-1] if head.split() else ""
+    returns = head[:len(head) - len(name)].strip() if name else head.strip()
+    params = params.rstrip(")")
+    pieces = "".join(javap_type(param) for param in split_params(params))
+    return "(" + pieces + ")" + javap_type(returns.split()[-1])
+
+
+def class_superclass(jar, obf):
+    """The `super_class` name of one jar class, read from its class file.
+
+    `javap` prints the same header (`class_chain` uses it for items), but the
+    leaves rule needs the chain of every class `Blocks.<clinit>` constructs, and
+    one `javap` per class would be a subprocess each. JVMS 4.1 fixes this layout,
+    so the header is read directly and an unexpected tag fails closed.
+    """
+    member = obf + ".class"
+    if not jar.has(member):
+        # A JDK superclass (`java/lang/Record`): never a vanilla block.
+        return None
+    payload = jar.read(member)
+    if payload[:4] != CLASS_MAGIC:
+        fail(f"jar member {member} is not a class file")
+    count = struct.unpack(">H", payload[8:10])[0]
+    cursor = 10
+    utf8 = {}
+    class_names = {}
+    index = 1
+    while index < count:
+        tag = payload[cursor]
+        if tag == 1:
+            length = struct.unpack(">H", payload[cursor + 1:cursor + 3])[0]
+            utf8[index] = payload[cursor + 3:cursor + 3 + length].decode("utf-8", "replace")
+            cursor += 3 + length
+        elif tag in CONSTANT_POOL_SIZES:
+            if tag == 7:
+                class_names[index] = struct.unpack(">H", payload[cursor + 1:cursor + 3])[0]
+            cursor += 1 + CONSTANT_POOL_SIZES[tag]
+            if tag in (5, 6):
+                index += 1
+        else:
+            fail(f"{member} has constant pool tag {tag}, which is not JVMS 4.1")
+        index += 1
+    super_index = struct.unpack(">H", payload[cursor + 4:cursor + 6])[0]
+    if super_index == 0:
+        return None
+    name_index = class_names.get(super_index)
+    if name_index is None:
+        fail(f"{member} names superclass #{super_index}, which is not a Class entry")
+    parent = utf8.get(name_index)
+    if parent is None:
+        fail(f"{member} superclass #{name_index} is not in the constant pool")
+    return parent
+
+
+def descends_from(jar, obf, ancestor, cache):
+    """Whether one class's own superclass chain reaches `ancestor`."""
+    chain = []
+    current = obf
+    while True:
+        if current in cache:
+            answer = cache[current]
+            break
+        if current in chain:
+            fail(f"{obf} has a cyclic superclass chain at {current}")
+        chain.append(current)
+        if current == ancestor:
+            answer = True
+            break
+        parent = class_superclass(jar, current)
+        if parent is None:
+            answer = False
+            break
+        current = parent
+    for link in chain:
+        cache[link] = answer
+    return answer
+
+
+def render_type_layer(bytecode, mappings, factory, cache):
+    """The pass one no-arg `RenderType` factory answers with.
+
+    `RenderType.cutoutMipped()` is literally `return CUTOUT_MIPPED`, so the
+    constant the factory reads is the answer and the mapping names it; nothing
+    here assumes which obf letter means which pass.
+    """
+    if factory in cache:
+        return cache[factory]
+    render_type = OBF["RenderType"]
+    body = bytecode.method(render_type, factory, "()")
+    if opcodes(body) != ["getstatic", "areturn"]:
+        fail(f"RenderType.{factory} is not `return CONSTANT`: {opcodes(body)}")
+    ref = field_ref(body[0][1], render_type)
+    if ref is None or ref[0] != render_type:
+        fail(f"RenderType.{factory} returns an unresolved field: {body[0][1]}")
+    layer = mappings.named_field(render_type, ref[1]).lower()
+    if layer not in CHUNK_RENDER_LAYERS:
+        fail(f"RenderType.{factory} answers {layer}, which the artifact schema "
+             f"cannot express ({', '.join(CHUNK_RENDER_LAYERS)})")
+    cache[factory] = layer
+    return layer
+
+
+def render_type_maps(bytecode, mappings):
+    """`ItemBlockRenderTypes.<clinit>` -> {`TYPE_BY_*`: filler method name}.
+
+    Both maps are `Maps.newHashMap()` filled by one bootstrapped
+    `Consumer`, so the filler of each map is the lambda its `putstatic` follows.
+    """
+    owner = OBF["ItemBlockRenderTypes"]
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        fail("ItemBlockRenderTypes has no static initializer")
+    lambdas = bootstrap_lambdas(bytecode.verbose(owner))
+    maps = {}
+    target = None
+    for opcode, operand in body:
+        if opcode == "invokedynamic":
+            match = re.search(r"InvokeDynamic #(\d+)", operand)
+            if match is None or "accept" not in operand:
+                fail(f"ItemBlockRenderTypes initializer bootstraps {operand}")
+            target = lambdas.get(int(match.group(1)))
+            if target is None:
+                fail(f"bootstrap #{match.group(1)} has no static lambda")
+            continue
+        if opcode != "putstatic":
+            continue
+        field = field_ref(operand, owner)
+        if field is None or field[0] != owner or target is None:
+            fail(f"ItemBlockRenderTypes stores {operand} outside a bootstrapped map")
+        maps[mappings.named_field(owner, field[1])] = target
+        target = None
+    if sorted(maps) != ["TYPE_BY_BLOCK", "TYPE_BY_FLUID"]:
+        fail(f"ItemBlockRenderTypes initializer builds {sorted(maps)}")
+    return maps
+
+
+# `method_ref` resolves owners `field_ref` can also see; a filler's map call is
+# `java/util/HashMap.put`, whose owner is a JDK class with slashes.
+CALL_MEMBER = re.compile(r"// (?:Interface)?Method (?:[\w$/]+\.)?([\w$]+):")
+
+
+def render_type_pairs(bytecode, mappings, filler, key_owner, key_base, layer_cache):
+    """`[(key field obf, layer)]` for every `put` one map filler makes.
+
+    The filler is straight-line: a factory result stored into a local, then
+    `map, getstatic <key>, aload <local>, put`. The key field's owner and class
+    are checked, so a filler that starts reading another registry fails instead
+    of producing a table of the wrong ids. The declared type is the concrete
+    class (`Fluids.WATER` is a `FlowingFluid`), so the check is ancestry, not
+    equality.
+    """
+    owner = OBF["ItemBlockRenderTypes"]
+    render_type = OBF["RenderType"]
+    hierarchy = {}
+    body = bytecode.method(owner, filler, "(java.util.HashMap)")
+    allowed = {"aload", "aload_0", "aload_1", "aload_2", "aload_3", "astore", "astore_0",
+               "astore_1", "astore_2", "astore_3", "getstatic", "invokestatic",
+               "invokeinterface", "invokevirtual", "pop", "return"}
+    layers = {}
+    pending_layer = None
+    pending_key = None
+    loaded = None
+    pairs = []
+    for opcode, operand in body:
+        if opcode not in allowed:
+            fail(f"ItemBlockRenderTypes.{filler} carries an unmodelled {opcode}: {operand}")
+        if opcode == "invokestatic":
+            ref = method_ref(operand, owner)
+            if ref is None or ref[0] != render_type or ref[2] != f"()L{render_type};":
+                fail(f"ItemBlockRenderTypes.{filler} calls {operand}")
+            pending_layer = render_type_layer(bytecode, mappings, ref[1], layer_cache)
+        elif opcode.startswith("astore"):
+            if pending_layer is None:
+                fail(f"ItemBlockRenderTypes.{filler} stores an unclassified pass: {operand}")
+            layers[local_index(opcode, operand)] = pending_layer
+            pending_layer = None
+        elif opcode.startswith("aload"):
+            loaded = local_index(opcode, operand)
+        elif opcode == "getstatic":
+            ref = field_ref(operand, owner)
+            declared = field_type(operand) or ""
+            if (ref is None or ref[0] != key_owner
+                    or not declared.startswith("L") or declared == "L;"
+                    or not descends_from(bytecode.jar, declared[1:-1], key_base, hierarchy)):
+                fail(f"ItemBlockRenderTypes.{filler} keys the map with {operand}")
+            pending_key = ref[1]
+        elif opcode in ("invokeinterface", "invokevirtual"):
+            call = CALL_MEMBER.search(operand)
+            if call is None or call.group(1) != "put":
+                fail(f"ItemBlockRenderTypes.{filler} calls {operand}")
+            if pending_key is None or loaded not in layers:
+                fail(f"ItemBlockRenderTypes.{filler} puts an unclassified entry")
+            pairs.append((pending_key, layers[loaded]))
+            pending_key = None
+        elif opcode in ("pop", "return"):
+            continue
+        else:
+            fail(f"ItemBlockRenderTypes.{filler} carries an unmodelled {opcode}: {operand}")
+    if not pairs:
+        fail(f"ItemBlockRenderTypes.{filler} filled no entries")
+    return pairs
+
+
+def chunk_render_type_rule(bytecode, mappings, layer_cache):
+    """`getChunkRenderType`: the leaves rule, the default pass, the leaves class."""
+    owner = OBF["ItemBlockRenderTypes"]
+    body = bytecode.method(owner, mappings.descriptor_obf(
+        owner, "getChunkRenderType",
+        f"(L{OBF['BlockState']};)L{OBF['RenderType']};"), f"({OBF['BlockState']})")
+    if opcodes(body) != list(CHUNK_RENDER_TYPE_OPS):
+        fail(f"getChunkRenderType is no longer the modelled shape: {opcodes(body)}")
+    leaves = class_ref(body[4][1])
+    named_leaves = mappings.named_class(leaves or "")
+    if named_leaves != "net.minecraft.world.level.block.LeavesBlock":
+        fail(f"getChunkRenderType tests {leaves} ({named_leaves}), not LeavesBlock")
+    flag = field_ref(body[6][1], owner)
+    if flag is None or mappings.named_field(owner, flag[1]) != "renderCutout":
+        fail(f"getChunkRenderType reads {body[6][1]}, not the renderCutout flag")
+    key = field_ref(body[12][1], owner)
+    if key is None or mappings.named_field(owner, key[1]) != "TYPE_BY_BLOCK":
+        fail(f"getChunkRenderType looks up {body[12][1]}, not TYPE_BY_BLOCK")
+    passes = []
+    for index in (8, 10, 21):
+        ref = method_ref(body[index][1], owner)
+        if ref is None or ref[0] != OBF["RenderType"] or ref[2] != f"()L{OBF['RenderType']};":
+            fail(f"getChunkRenderType answers with {body[index][1]}")
+        passes.append(render_type_layer(bytecode, mappings, ref[1], layer_cache))
+    fancy, fast, default = passes
+    return {"fancy": fancy, "fast": fast}, default
+
+
+def reference_block_names(bytecode, mappings):
+    """`net.minecraft.references.Blocks` -> {`ResourceKey` field: block id}."""
+    named = mappings.named_class(REFERENCE_BLOCKS)
+    if named != "net.minecraft.references.Blocks":
+        fail(f"mappings resolve {REFERENCE_BLOCKS} to {named!r}, expected "
+             "net.minecraft.references.Blocks")
+    body = bytecode.methods(REFERENCE_BLOCKS).get("static {}")
+    if body is None:
+        fail("net.minecraft.references.Blocks has no static initializer")
+    names = {}
+    pending = None
+    for opcode, operand in body:
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string" and re.fullmatch(r"[a-z0-9_]+", value or ""):
+                pending = value
+        elif opcode == "putstatic":
+            ref = field_ref(operand, REFERENCE_BLOCKS)
+            if ref is None or ref[0] != REFERENCE_BLOCKS or pending is None:
+                fail(f"net.minecraft.references.Blocks stores {operand} without a name")
+            names[ref[1]] = pending
+            pending = None
+    if not names:
+        fail("net.minecraft.references.Blocks yielded no block ids")
+    return names
+
+
+def block_class_sets(bytecode, mappings):
+    """`[{field, name, classes}]` for every `Blocks.<clinit>` registration.
+
+    `Blocks` registers each block as `register(name, <value>)`, and the value is
+    either constructed in the initializer itself or by one of the class's own
+    private helpers (`createLeavesBlock(SoundType)` builds the nine common
+    leaves), so the classes are collected over the helper call graph. Calls are
+    resolved by their javap descriptor because `Blocks` overloads its helpers.
+
+    `name` is the string the registration carries, which is the registry id —
+    `POTTED_AZALEA` registers as `potted_azalea_bush`, so the field name is not
+    the id and is never used as one here.
+    """
+    owner = OBF["Blocks"]
+    methods = bytecode.methods(owner)
+    descriptor = {signature: javap_descriptor(signature) for signature in methods}
+    by_descriptor = {}
+    for signature, desc in descriptor.items():
+        key = (signature.split("(")[0].split()[-1], desc)
+        if key in by_descriptor:
+            fail(f"Blocks declares {key[0]}{desc} twice")
+        by_descriptor[key] = signature
+
+    constructed = {}
+    callees = {}
+    for signature, body in methods.items():
+        built = []
+        pending = None
+        called = set()
+        for opcode, operand in body:
+            if opcode == "new":
+                pending = class_ref(operand)
+            elif opcode == "invokespecial":
+                ref = constructor_ref(operand, owner)
+                if ref is not None and pending is not None and ref[0] == pending:
+                    built.append(pending)
+                    pending = None
+            elif opcode == "invokestatic":
+                ref = method_ref(operand, owner)
+                if ref is not None and ref[0] == owner:
+                    target = by_descriptor.get((ref[1], ref[2]))
+                    if target is not None:
+                        called.add(target)
+        constructed[signature] = set(built)
+        callees[signature] = called
+    # A helper that builds a block class through another helper still answers
+    # with that class, so the sets are closed over `Blocks`' own call graph.
+    reached = {signature: set(classes) for signature, classes in constructed.items()}
+    changed = True
+    while changed:
+        changed = False
+        for signature, called in callees.items():
+            for callee in called:
+                extra = reached[callee] - reached[signature]
+                if extra:
+                    reached[signature] |= extra
+                    changed = True
+
+    entries = []
+    name = None
+    key = None
+    local = set()
+    helpers = set()
+    references = reference_block_names(bytecode, mappings)
+    for opcode, operand in methods["static {}"]:
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string" and re.fullmatch(r"[a-z0-9_]+", value or ""):
+                name = value
+        elif opcode == "new":
+            local.add(class_ref(operand))
+        elif opcode == "getstatic":
+            ref = field_ref(operand, owner)
+            if ref is not None and ref[0] == REFERENCE_BLOCKS:
+                key = ref[1]
+        elif opcode == "invokestatic":
+            ref = method_ref(operand, owner)
+            if ref is not None and ref[0] == owner:
+                helpers.add(by_descriptor.get((ref[1], ref[2])))
+        elif opcode == "putstatic":
+            ref = field_ref(operand, owner)
+            if ref is None or ref[0] != owner or field_type(operand) != f"L{OBF['Block']};":
+                continue
+            classes = set(local)
+            for helper in helpers:
+                if helper is not None:
+                    classes |= reached[helper]
+            if name is None and key is not None:
+                name = references.get(key)
+            entries.append({"field": ref[1], "name": name,
+                            "classes": sorted(classes)})
+            name, key, local, helpers = None, None, set(), set()
+    if not entries:
+        fail("Blocks initializer yielded no registry entries")
+    return entries
+
+
+def leaves_blocks(entries, jar, registry):
+    """Every registry block whose own class is a `LeavesBlock` subclass.
+
+    `getChunkRenderType` tests `block instanceof LeavesBlock`, so the set is a
+    class fact, not a naming convention: `blocks_1211.json` carries ids and
+    shapes only, and `azalea_leaves`/`cherry_leaves`/`mangrove_leaves` do not
+    share a name pattern with the rest of the family.
+    """
+    cache = {}
+    found = []
+    for entry in entries:
+        if not any(descends_from(jar, obf, OBF["LeavesBlock"], cache) for obf in entry["classes"]):
+            continue
+        if entry["name"] is None:
+            fail(f"LeavesBlock {entry['field']} is registered without a registry name")
+        if entry["name"] not in registry:
+            fail(f"LeavesBlock {entry['name']} is not in the pinned block registry")
+        found.append(entry["name"])
+    if not found:
+        fail("Blocks initializer yielded no LeavesBlock")
+    return sorted(set(found))
+
+
+def block_render_types(bytecode, mappings, registry):
+    """The jar's `ItemBlockRenderTypes`: which pass each block renders through."""
+    owner = OBF["ItemBlockRenderTypes"]
+    layer_cache = {}
+    fillers = render_type_maps(bytecode, mappings)
+    leaves_rule, default = chunk_render_type_rule(bytecode, mappings, layer_cache)
+    entries = block_class_sets(bytecode, mappings)
+    names = {}
+    for entry in entries:
+        if entry["name"] is not None:
+            names[entry["field"]] = entry["name"]
+    by_block = {}
+    seen = {}
+    for field, layer in render_type_pairs(bytecode, mappings, fillers["TYPE_BY_BLOCK"],
+                                          OBF["Blocks"], OBF["Block"], layer_cache):
+        name = names.get(field)
+        if name is None:
+            fail(f"ItemBlockRenderTypes names Blocks.{field}, which registers no id")
+        if name not in registry:
+            fail(f"ItemBlockRenderTypes names a block the registry lacks: {name}")
+        if name in seen:
+            fail(f"ItemBlockRenderTypes lists {name} as both {seen[name]} and {layer}")
+        seen[name] = layer
+        by_block.setdefault(layer, []).append(name)
+    fluids = {}
+    for field, layer in render_type_pairs(bytecode, mappings, fillers["TYPE_BY_FLUID"],
+                                          OBF["Fluids"], OBF["Fluid"], layer_cache):
+        name = mappings.named_field(OBF["Fluids"], field).lower()
+        if name in fluids:
+            fail(f"ItemBlockRenderTypes lists fluid {name} twice")
+        fluids[name] = layer
+    leaves = leaves_blocks(entries, bytecode.jar, registry)
+    for name in leaves:
+        if seen.get(name, leaves_rule["fancy"]) != leaves_rule["fancy"]:
+            fail(f"LeavesBlock {name} is listed as {seen[name]} but the leaves rule "
+                 f"answers {leaves_rule['fancy']}")
+    return {
+        "by_block": {layer: sorted(names) for layer, names in by_block.items()},
+        "default": default,
+        "fluid_render_types": fluids,
+        "leaves_blocks": leaves,
+        "leaves_rule": leaves_rule,
+        "source": (
+            f"bytecode: {owner} (ItemBlockRenderTypes) TYPE_BY_BLOCK/TYPE_BY_FLUID "
+            f"filled by the bootstrapped lambdas of its static initializer, each pass "
+            f"resolved through RenderType's `return CONSTANT` factory; the "
+            f"{OBF['LeavesBlock']} (LeavesBlock) rule and the default pass from "
+            f"getChunkRenderType's own arms; LeavesBlock membership from the class "
+            f"each Blocks.<clinit> entry constructs over Blocks' helper call graph"),
+    }
+
+
 # --- assembly --------------------------------------------------------------
 
 DERIVATION = {
@@ -2273,13 +2777,18 @@ DERIVATION = {
                 "serialized names; FireworkParticles$1.<clinit>'s $SwitchMap case per "
                 "shape; FireworkParticles$Starter.tick's per-case createParticle* "
                 "arguments; and Starter.<clinit>'s static double[][] star/creeper outlines",
+    "block_render_types": "bytecode: ItemBlockRenderTypes.<clinit>'s bootstrapped "
+                          "TYPE_BY_BLOCK/TYPE_BY_FLUID fillers, each RenderType factory's "
+                          "own `return CONSTANT`, getChunkRenderType's LeavesBlock rule and "
+                          "default arm, and the class each Blocks.<clinit> entry constructs",
 }
 
 
 # Sections that need the bytecode tier and therefore the pinned mappings input.
 BYTECODE_SECTIONS = ("mob_effects", "dyes", "dyed_entity_textures",
                      "redstone_wire_tint", "block_tint_providers", "block_tint_models",
-                     "item_use", "model_materials", "firework", "item_color_providers")
+                     "item_use", "model_materials", "firework", "item_color_providers",
+                     "block_render_types")
 
 
 def block_registry_names():
@@ -2567,9 +3076,11 @@ def build(jar_path, mappings_path):
             "icons, dye order, dyed entity textures, the redstone wire power tint, "
             "BlockColors registrations, per-block model tintindex data, the per-item "
             "use duration and use animation the hand reads, the enchantment "
-            "effects that rewrite the crossbow charge time, and the ModelBakery "
+            "effects that rewrite the crossbow charge time, the ModelBakery "
             "static Material sheets the client's own renderers sample outside the "
-            "model pipeline. `derivation` names the "
+            "model pipeline, and `ItemBlockRenderTypes`: which chunk pass every "
+            "block and fluid renders through, the `LeavesBlock` rule, and the "
+            "LeavesBlock family itself. `derivation` names the "
             "tier of every section: `resource` reads jar members only, `bytecode` "
             "disassembles the jar's classes with javap and resolves them through the "
             "pinned official mappings. Nothing here is copied from another "
@@ -2655,6 +3166,7 @@ def bytecode_sections(jar, payload, mappings, work):
         {name for _field, name, _class, _food in item_classes(bytecode) if name})
     facts["model_materials"] = model_materials(bytecode, mappings)
     facts["firework"] = {"shapes": firework_shapes(bytecode, mappings)}
+    facts["block_render_types"] = block_render_types(bytecode, mappings, registry)
     return facts
 
 
@@ -2785,6 +3297,36 @@ def validate(facts):
     for required in ("dyed", "potion", "map", "firework", "spawn_egg", "block_tint"):
         if required not in kinds:
             fail(f"artifact item colour providers miss the {required} registration")
+    render = facts["block_render_types"]
+    by_block = render["by_block"]
+    # The schema's vocabulary first, so a hand edit is named for what it is.
+    for name in (render["default"], render["leaves_rule"]["fancy"],
+                 render["leaves_rule"]["fast"], *render["fluid_render_types"].values(),
+                 *by_block):
+        if name not in CHUNK_RENDER_LAYERS:
+            fail(f"artifact block_render_types names {name}, which the reader cannot read")
+    if render["leaves_rule"]["fancy"] == render["leaves_rule"]["fast"]:
+        fail("artifact leaves rule answers the same pass for fancy and fast")
+    for layer in CHUNK_RENDER_LAYERS:
+        if layer == render["default"]:
+            continue
+        if not by_block.get(layer):
+            fail(f"artifact block_render_types carries no {layer} block")
+    if not render["fluid_render_types"]:
+        fail("artifact block_render_types carries no fluid pass")
+    if not render["leaves_blocks"]:
+        fail("artifact block_render_types carries no LeavesBlock")
+    listed = set()
+    for layer, names in by_block.items():
+        if names != sorted(set(names)):
+            fail(f"artifact block_render_types.{layer} is unsorted or repeated")
+        if listed & set(names):
+            fail(f"artifact block_render_types.{layer} repeats another pass's block")
+        listed |= set(names)
+    for name in render["leaves_blocks"]:
+        for layer, names in by_block.items():
+            if name in names and layer != render["leaves_rule"]["fancy"]:
+                fail(f"artifact LeavesBlock {name} is listed as {layer}")
     return facts
 
 

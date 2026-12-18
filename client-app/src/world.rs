@@ -40,7 +40,7 @@ use crate::protocol::{
     bitset_get, decode_boss_bar_action, decode_entity_metadata, decode_paletted_container,
     decode_particle_options, visual_level_event,
 };
-use crate::visual_facts::{self, TintSource};
+use crate::visual_facts::{self, ChunkRenderLayer, TintSource};
 
 /// Texture-name to block-atlas sprite lookup used to certify when a baked
 /// full-cube model is compatible with the existing greedy terrain stream.
@@ -1601,13 +1601,17 @@ fn classify_parsed_state(
     }
     let has_collision = !collision_shapes.is_empty();
     let is_ice = short == "ice" || short == "packed_ice" || short == "blue_ice";
-    let is_translucent = short.contains("stained_glass")
-        || short == "ice"
-        || short == "frosted_ice"
-        || short == "slime_block"
-        || short == "honey_block"
-        || short == "tinted_glass"
-        || short == "nether_portal";
+    // Which chunk pass vanilla renders this block through
+    // (`ItemBlockRenderTypes.getChunkRenderType`), from the pinned graphics
+    // facts. `None` means this artifact carries no `block_render_types`: the
+    // loader reports that once at install time and the cell keeps the mesher's
+    // own pass rules, exactly as it already renders untinted without
+    // `block_tint_providers`. There is no name-based stand-in here, because a
+    // Rust copy of vanilla's table is the defect this section removes.
+    let facts = visual_facts::active();
+    let layer = facts.and_then(|facts| facts.block_render_layer(short));
+    let is_leaves = facts.is_some_and(|facts| facts.is_leaves_block(short));
+    let is_translucent = layer == Some(ChunkRenderLayer::Translucent);
     let (tint, _) = state_tint(short, state_name);
     let tint_flag = if tint != 0 { TINTED } else { 0 };
     // `flag & FLAG_FLUID` is Vanilla's `BlockState.getFluidState()` being
@@ -1623,6 +1627,12 @@ fn classify_parsed_state(
         (0, 0)
     };
 
+    // A full cube whose model vanilla draws through the cutout pass (glass) is
+    // not an opaque cube: its sheet carries alpha the solid pass would print.
+    // `cutout_mipped` full cubes (grass_block) stay opaque — their model is
+    // opaque and the pass only widens the alpha threshold of the overlay quads.
+    let full_cube = full_sides == ALL_FACES && flag & FLAG_SOLID != 0;
+    let occludes = layer != Some(ChunkRenderLayer::Cutout) && !is_leaves;
     let block = if is_translucent {
         Block {
             state_id: sid,
@@ -1633,7 +1643,7 @@ fn classify_parsed_state(
             fluid_level: 0,
             fluid_tint,
         }
-    } else if full_sides == ALL_FACES && flag & FLAG_SOLID != 0 && !short.contains("glass") {
+    } else if full_cube && occludes {
         Block {
             state_id: sid,
             tint,
@@ -1648,7 +1658,7 @@ fn classify_parsed_state(
             state_id: sid,
             tint,
             flags: CUTOUT | tint_flag | fluid_flags,
-            occlusion: if short.contains("glass") || short.ends_with("_leaves") {
+            occlusion: if layer == Some(ChunkRenderLayer::Cutout) || is_leaves {
                 0
             } else {
                 full_sides
@@ -1744,27 +1754,29 @@ pub fn block_state_base_name(name: &str) -> &str {
     name.split_once('[').map_or(name, |(base, _)| base)
 }
 
-/// Vanilla `ItemBlockRenderTypes.getChunkRenderType` resolves a chunk block to
-/// `RenderType.cutoutMipped()` **only** for a `LeavesBlock` subclass; every
-/// other cutout block falls through `TYPE_BY_BLOCK` to `RenderType.cutout()`
-/// (or to `solid`). The two render types differ in exactly one place, the
-/// fragment alpha test: `rendertype_cutout.fsh` discards `alpha < 0.1` while
-/// `rendertype_cutout_mipped.fsh` discards `alpha < 0.5`, so a mip-diluted leaf
-/// texel between the two thresholds is erased by vanilla and kept by the plain
-/// cutout rule.
+/// Vanilla `ItemBlockRenderTypes.getChunkRenderType` answers
+/// `RenderType.cutoutMipped()` for two reasons, and both are the pinned
+/// artifact's: a block `TYPE_BY_BLOCK` lists under `cutout_mipped` (`grass_block`,
+/// `iron_bars`, `glass_pane`, `hopper`, `chain`, `mangrove_roots`,
+/// `tripwire_hook`), or a `LeavesBlock` subclass while fancy graphics is on.
+/// Every other cutout block falls through to `RenderType.cutout()` (or to
+/// `solid`). The two passes differ in exactly one place, the fragment alpha
+/// test: `rendertype_cutout.fsh` discards `alpha < 0.1` while
+/// `rendertype_cutout_mipped.fsh` discards `alpha < 0.5`, so a mip-diluted texel
+/// between the two thresholds is erased by vanilla and kept by the plain cutout
+/// rule.
 ///
-/// Bytecode of the reference jar (`geu.a(BlockState)`): `block instanceof dki`
-/// (`LeavesBlock`) -> `gfh.d()` (`cutout_mipped`) unless the static-only flag
-/// is set; and no `TYPE_BY_BLOCK` entry maps a block to `gfh.d()`, so the
-/// family really is leaves alone.
-///
-/// Matching on the block id mirrors the other name-keyed classifications in
-/// this module: vanilla's leaves are `*_leaves`, and a modded `LeavesBlock`
-/// subclass follows the same naming convention.
+/// Membership is data, not a name shape: `azalea_leaves`, `cherry_leaves` and
+/// `mangrove_leaves` are `LeavesBlock` subclasses too, and `blocks_1211.json`
+/// cannot tell them from a plant, so the family comes from the jar's class
+/// hierarchy through [`crate::visual_facts::VisualFacts::is_leaves_block`].
+/// Without the artifact the answer is `false` for every block — the reported
+/// no-fact path, not a `*_leaves` guess.
 pub fn is_cutout_mipped_block(name: &str) -> bool {
     let path = block_state_base_name(name);
-    let path = path.rsplit_once(':').map_or(path, |(_, path)| path);
-    path == "leaves" || path.ends_with("_leaves")
+    visual_facts::active()
+        .and_then(|facts| facts.block_render_layer(path))
+        == Some(ChunkRenderLayer::CutoutMipped)
 }
 
 fn canonical_state_name(block_name: &str) -> String {
@@ -8356,35 +8368,58 @@ pub fn evaluate_entity_easter_egg(
 mod tests {
     use super::*;
 
-    /// Audit TF-1: vanilla resolves `cutoutMipped` from `LeavesBlock` alone
-    /// (`geu.a(BlockState)`), so only `*_leaves` blocks take the 0.5 alpha
-    /// test. Plants, crops, glass panes and torches keep `cutout`'s 0.1 —
-    /// a blanket "every cutout is 0.5" change would erase their soft edges.
+    /// Audit TF-1 corrected: `getChunkRenderType` answers `cutout_mipped` from
+    /// the artifact's `TYPE_BY_BLOCK` table *and* from the `LeavesBlock` rule,
+    /// so the family is not the `*_leaves` name shape. A block the jar does not
+    /// list answers `solid`, which is why a modded leaf id can no longer take
+    /// the 0.5 alpha test by looking like vanilla's.
     #[test]
-    fn cutout_mipped_is_the_leaves_family_only() {
+    fn cutout_mipped_follows_the_extracted_render_types() {
+        let Some(facts) = graphics_facts() else {
+            return;
+        };
+        assert!(facts.block_render_types_present());
         for leaves in [
             "minecraft:oak_leaves",
             "minecraft:birch_leaves",
             "minecraft:azalea_leaves",
             "minecraft:flowering_azalea_leaves",
+            "minecraft:mangrove_leaves",
             "minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]",
-            "biomesoplenty:maple_leaves",
         ] {
             assert!(is_cutout_mipped_block(leaves), "{leaves} is a LeavesBlock");
+            assert!(facts.is_leaves_block(block_state_base_name(leaves)));
+        }
+        // `TYPE_BY_BLOCK` lists these under `cutoutMipped` as well; the old
+        // leaves-only rule missed every one of them.
+        for mipped in [
+            "minecraft:grass_block",
+            "minecraft:iron_bars",
+            "minecraft:glass_pane",
+            "minecraft:hopper",
+            "minecraft:chain",
+            "minecraft:mangrove_roots",
+            "minecraft:tripwire_hook",
+        ] {
+            assert!(
+                is_cutout_mipped_block(mipped),
+                "{mipped} is a TYPE_BY_BLOCK cutoutMipped entry"
+            );
+            assert!(!facts.is_leaves_block(mipped));
         }
         for cutout in [
-            "minecraft:grass_block",
             "minecraft:short_grass",
             "minecraft:wheat[age=7]",
             "minecraft:torch",
-            "minecraft:glass_pane",
+            "minecraft:glass",
             "minecraft:oak_door",
             "minecraft:vine",
-            "minecraft:mangrove_roots",
+            "minecraft:stone",
+            "biomesoplenty:maple_leaves",
         ] {
             assert!(
                 !is_cutout_mipped_block(cutout),
-                "{cutout} renders with vanilla cutout, not cutoutMipped"
+                "{cutout} renders with vanilla cutout or solid, not cutoutMipped"
             );
         }
     }
@@ -8746,6 +8781,135 @@ mod tests {
         assert_eq!(plains_tint(405), 0);
         assert_eq!(table.mesh_block_for_biome(80, 39).fluid_tint, 0x3f76e4);
         assert_eq!(table.mesh_block_for_biome(80, 53).fluid_tint, 0x617b64);
+    }
+
+    /// The chunk pass decides the mesh flags, not a list in this file: a
+    /// `cutout` full cube (glass) must not occlude, a `translucent` block takes
+    /// the blended layer, and `grass_block` keeps occluding because its own
+    /// model is opaque even though vanilla draws it through `cutoutMipped`.
+    #[test]
+    fn mesh_flags_follow_the_extracted_chunk_pass() {
+        let Some(facts) = graphics_facts() else {
+            return;
+        };
+        assert_eq!(
+            facts.block_render_layer("minecraft:stone"),
+            Some(ChunkRenderLayer::Solid)
+        );
+        assert_eq!(
+            facts.block_render_layer("glass"),
+            Some(ChunkRenderLayer::Cutout)
+        );
+        assert_eq!(
+            facts.block_render_layer("minecraft:grass_block"),
+            Some(ChunkRenderLayer::CutoutMipped)
+        );
+        // The row the hand-written translucent list missed entirely.
+        assert_eq!(
+            facts.block_render_layer("bubble_column"),
+            Some(ChunkRenderLayer::Translucent)
+        );
+        // `stone` is in no table, so vanilla answers the extracted default.
+        assert_eq!(facts.block_render_types().layer("stone"), None);
+        assert_eq!(
+            facts.block_render_types().default_layer(),
+            ChunkRenderLayer::Solid
+        );
+        assert!(facts.block_render_layer("megu:not_a_block").is_some());
+
+        let table = chunk_pass_table();
+        let index = |name: &str| chunk_pass_state(&table, name);
+        let mesh = |state: u32| table.mesh_block(state);
+
+        let stone = mesh(index("minecraft:stone"));
+        assert_ne!(stone.flags & OPAQUE, 0);
+        assert_eq!(stone.occlusion & ALL_FACES, ALL_FACES);
+
+        // Glass is a full cube with a cutout sheet, so it neither takes the
+        // solid pass nor occludes its neighbours.
+        let glass = mesh(index("minecraft:glass"));
+        assert_ne!(glass.flags & CUTOUT, 0);
+        assert_eq!(glass.occlusion & ALL_FACES, 0);
+
+        let grass = mesh(index("minecraft:grass_block"));
+        assert_ne!(grass.flags & OPAQUE, 0);
+        assert_eq!(grass.occlusion & ALL_FACES, ALL_FACES);
+
+        for (name, pass) in [
+            ("minecraft:ice", ChunkRenderLayer::Translucent),
+            ("minecraft:slime_block", ChunkRenderLayer::Translucent),
+            ("minecraft:bubble_column", ChunkRenderLayer::Translucent),
+        ] {
+            assert_eq!(facts.block_render_layer(name), Some(pass), "{name}");
+            let cell = mesh(index(name));
+            assert_ne!(cell.flags & TRANSLUCENT, 0, "{name}");
+            assert_eq!(cell.occlusion & ALL_FACES, 0, "{name}");
+        }
+
+        let leaves = mesh(index("minecraft:oak_leaves"));
+        assert_ne!(leaves.flags & CUTOUT, 0);
+        assert_eq!(leaves.occlusion & ALL_FACES, 0);
+        assert!(facts.is_leaves_block("minecraft:oak_leaves"));
+
+        let grass_plant = mesh(index("minecraft:short_grass"));
+        assert_ne!(grass_plant.flags & CUTOUT, 0);
+        // `tripwire` answers its own pass; this client has no separate tripwire
+        // layer, and the block's own model is empty, so it stays cutout.
+        assert_eq!(
+            facts.block_render_layer("tripwire"),
+            Some(ChunkRenderLayer::Tripwire)
+        );
+        assert_ne!(mesh(index("minecraft:tripwire")).flags & CUTOUT, 0);
+    }
+
+    /// The state id whose canonical name is exactly `name`, for the fixture
+    /// [`chunk_pass_table`] builds. `survival_wiring_tests` has its own
+    /// `state_named` over its own table, and a sibling module's items are not
+    /// in scope here.
+    fn chunk_pass_state(table: &BlockTable, name: &str) -> u32 {
+        (0..table.state_count() as u32)
+            .find(|state| table.state_name(*state) == Some(name))
+            .unwrap_or_else(|| panic!("{name} is not in the chunk-pass fixture"))
+    }
+
+    /// The `block_states_1211.json` side of [`mesh_flags_follow_the_extracted_chunk_pass`]:
+    /// one row per block under test, with the `flags`/`full_sides` the real table
+    /// carries for it (glass and grass are full cubes; leaves and the plants are
+    /// not).
+    fn chunk_pass_table() -> BlockTable {
+        // (name, flags, full_sides, collides) — `FLAG_AIR`, `FLAG_SOLID` and
+        // `FLAG_FLUID` are this module's bits; the blocks below carry no others.
+        let rows: [(&str, u8, u8, bool); 10] = [
+            ("minecraft:air", FLAG_AIR, 0, false),
+            ("minecraft:stone", FLAG_SOLID, ALL_FACES, true),
+            ("minecraft:glass", FLAG_SOLID, ALL_FACES, true),
+            ("minecraft:ice", FLAG_SOLID, ALL_FACES, true),
+            ("minecraft:grass_block", FLAG_SOLID, ALL_FACES, true),
+            ("minecraft:slime_block", FLAG_SOLID, ALL_FACES, true),
+            ("minecraft:bubble_column", FLAG_FLUID, 0, false),
+            ("minecraft:oak_leaves", FLAG_SOLID | FLAG_FLUID, 0, true),
+            ("minecraft:short_grass", 0, 0, false),
+            ("minecraft:tripwire", 0, 0, false),
+        ];
+        let mut blocks = Vec::new();
+        let mut flags = Vec::new();
+        let mut full_sides = Vec::new();
+        let mut collision = Vec::new();
+        for (state, (name, flag, sides, collides)) in rows.iter().enumerate() {
+            blocks.push(format!("[\"{name}\",{state},1]"));
+            flags.push(flag.to_string());
+            full_sides.push(sides.to_string());
+            collision.push(if *collides { "[0]" } else { "[]" }.to_owned());
+        }
+        let states = format!(
+            "{{\"blocks\":[{}],\"flags\":[{}],\"full_sides\":[{}],\"shapes\":[{{\"min\":[0,0,0],\"max\":[1,1,1]}}],\"collision_shapes\":[{}]}}",
+            blocks.join(","),
+            flags.join(","),
+            full_sides.join(","),
+            collision.join(",")
+        );
+        BlockTable::from_json_bytes_with_registry(states.as_bytes(), None)
+            .expect("the chunk-pass fixture must load")
     }
 
     #[test]

@@ -29,6 +29,10 @@
 //! - `firework` — `FireworkExplosion$Shape` ids/names and the per-shape
 //!   `createParticle*` arguments the starter dispatches, including the star and
 //!   creeper outline tables
+//! - `block_render_types` — `ItemBlockRenderTypes`: which chunk pass every block
+//!   and fluid renders through, the `LeavesBlock` rule (`cutout_mipped` when
+//!   fancy graphics is on, `solid` when it is off), and the LeavesBlock family,
+//!   which is a class fact of the jar rather than a `*_leaves` name convention
 //!
 //! A consumer that cannot read a fact renders the documented no-fact path
 //! (untinted, unnamed, no icon). There is no approximate stand-in: the whole
@@ -61,6 +65,11 @@ pub const CLIENT_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
 /// Generator epoch this reader understands. The extractor bumps it when a
 /// section's shape changes, so an artifact from another epoch fails closed
 /// instead of being misread.
+///
+/// `block_render_types` stayed inside this epoch because it is additive: an
+/// artifact without it still parses, and [`VisualFacts::block_render_types_present`]
+/// reports the gap. Bumping would make every reader of the epoch — including
+/// the installer's header gate — refuse a document that is otherwise complete.
 pub const SUPPORTED_EXTRACTOR_VERSION: u64 = 4;
 /// The enchantment effect component that rewrites the crossbow charge time.
 const CROSSBOW_CHARGE_EFFECT: &str = "minecraft:crossbow_charge_time";
@@ -372,6 +381,147 @@ impl ItemColorProviders {
     }
 }
 
+/// One chunk pass `ItemBlockRenderTypes.getChunkRenderType` can answer with.
+///
+/// The variants are the `RenderType` constants the jar's chunk path returns,
+/// named the way the artifact spells them (`CUTOUT_MIPPED` -> `cutout_mipped`).
+/// The set is closed on purpose: a pass the extractor starts emitting has to be
+/// handled here, instead of quietly rendering as something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkRenderLayer {
+    /// `RenderType.solid()`: no alpha test.
+    Solid,
+    /// `RenderType.cutoutMipped()`: the 0.5 alpha test on dilated mips.
+    CutoutMipped,
+    /// `RenderType.cutout()`: the 0.1 alpha test.
+    Cutout,
+    /// `RenderType.translucent()`: blended, drawn after the opaque passes.
+    Translucent,
+    /// `RenderType.tripwire()`: the tripwire block's own pass, a translucent
+    /// sheet with the mipmapped block sheet. The mesh has no separate tripwire
+    /// layer and `tripwire`'s own model is empty (its geometry is a block
+    /// entity), so a consumer maps it to the cutout family and draws nothing.
+    Tripwire,
+}
+
+impl ChunkRenderLayer {
+    /// The name the artifact spells this pass with.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::CutoutMipped => "cutout_mipped",
+            Self::Cutout => "cutout",
+            Self::Translucent => "translucent",
+            Self::Tripwire => "tripwire",
+        }
+    }
+
+    /// Parse the artifact's pass name, refusing anything this reader cannot
+    /// render rather than reading it as solid.
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Solid,
+            Self::CutoutMipped,
+            Self::Cutout,
+            Self::Translucent,
+            Self::Tripwire,
+        ]
+        .into_iter()
+        .find(|layer| layer.as_str() == name)
+    }
+}
+
+/// `block_render_types`: the chunk pass every vanilla block and fluid renders
+/// through, as `ItemBlockRenderTypes` states it.
+///
+/// Vanilla owns this in the client's own registry: `TYPE_BY_BLOCK` is content
+/// (309 blocks), `TYPE_BY_FLUID` is two, the `LeavesBlock` rule is a class test
+/// with a fancy/fast answer, and everything else falls through to `solid`. A
+/// Java-free client cannot execute `getChunkRenderType`, so this indexes what
+/// the generator read out of the pinned jar; no block id appears in this file,
+/// and a block the table does not describe answers the extracted default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockRenderTypes {
+    by_block: BTreeMap<String, ChunkRenderLayer>,
+    fluids: BTreeMap<String, ChunkRenderLayer>,
+    leaves: BTreeSet<String>,
+    leaves_fancy: ChunkRenderLayer,
+    leaves_fast: ChunkRenderLayer,
+    default: ChunkRenderLayer,
+}
+
+impl BlockRenderTypes {
+    /// The pass vanilla answers for one block, or `None` when this document
+    /// carries no `TYPE_BY_BLOCK` row for it.
+    ///
+    /// `block` may be spelled `"glass"` or `"minecraft:glass"`; a property list
+    /// (`"oak_leaves[distance=7,…]"`) has to be stripped by the caller, because
+    /// the base name is what the registry keys on.
+    pub fn layer(&self, block: &str) -> Option<ChunkRenderLayer> {
+        self.by_block.get(short_id(block)).copied()
+    }
+
+    /// `getChunkRenderType(block)`: the `LeavesBlock` rule first, then
+    /// `TYPE_BY_BLOCK`, then the extracted default.
+    ///
+    /// The rule's fancy arm is the one this client renders (`renderCutout` is
+    /// on, which is vanilla's own default); [`leaves_rule`](Self::leaves_rule)
+    /// carries the fast answer for a caller that models the setting.
+    pub fn chunk_layer(&self, block: &str) -> ChunkRenderLayer {
+        if self.is_leaves(block) {
+            return self.leaves_fancy;
+        }
+        self.layer(block).unwrap_or(self.default)
+    }
+
+    /// `block instanceof LeavesBlock`.
+    pub fn is_leaves(&self, block: &str) -> bool {
+        self.leaves.contains(short_id(block))
+    }
+
+    /// `TYPE_BY_FLUID`: the pass a fluid's own surface renders through.
+    pub fn fluid_layer(&self, fluid: &str) -> Option<ChunkRenderLayer> {
+        self.fluids.get(short_id(fluid)).copied()
+    }
+
+    /// The `LeavesBlock` family, in id order.
+    pub fn leaves_blocks(&self) -> &BTreeSet<String> {
+        &self.leaves
+    }
+
+    /// `(fancy, fast)`: what the leaves rule answers for each graphics mode.
+    pub fn leaves_rule(&self) -> (ChunkRenderLayer, ChunkRenderLayer) {
+        (self.leaves_fancy, self.leaves_fast)
+    }
+
+    /// The pass vanilla answers for a block it does not list.
+    pub fn default_layer(&self) -> ChunkRenderLayer {
+        self.default
+    }
+
+    /// Every `TYPE_BY_BLOCK` row, in block id order.
+    pub fn blocks(&self) -> impl Iterator<Item = (&str, ChunkRenderLayer)> + '_ {
+        self.by_block
+            .iter()
+            .map(|(block, layer)| (block.as_str(), *layer))
+    }
+
+    /// Number of `TYPE_BY_BLOCK` rows.
+    pub fn len(&self) -> usize {
+        self.by_block.len()
+    }
+
+    /// `true` when the document lists no block.
+    pub fn is_empty(&self) -> bool {
+        self.by_block.is_empty()
+    }
+}
+
+/// `"minecraft:glass"` -> `"glass"`; the artifact keys on registry paths.
+fn short_id(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
 /// Vanilla's three `MobEffectCategory` constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectCategory {
@@ -675,6 +825,11 @@ pub struct VisualFacts {
     model_materials: BTreeMap<String, ModelMaterial>,
     atlases: BTreeMap<String, AtlasFacts>,
     firework: FireworkFacts,
+    block_render_types: BlockRenderTypes,
+    /// `false` for an artifact generated before `block_render_types` existed:
+    /// the table is empty and every consumer renders the documented no-fact
+    /// path instead of inventing a pass.
+    block_render_types_present: bool,
 }
 
 impl VisualFacts {
@@ -797,6 +952,34 @@ impl VisualFacts {
             }
             None => (ItemColorProviders::default(), false),
         };
+        // `block_render_types` is additive in the same way: an artifact written
+        // before the section existed still parses, and the presence flag makes
+        // the gap observable instead of rendering every block as a solid cube.
+        let (block_render_types, block_render_types_present) = match root.get("block_render_types") {
+            Some(value) => {
+                let named = derivation.iter().any(|(name, tier)| {
+                    name == "block_render_types"
+                        && tier.as_str().is_some_and(|text| !text.is_empty())
+                });
+                if !named {
+                    return Err(FactsError::new(
+                        "section block_render_types names no derivation",
+                    ));
+                }
+                (parse_block_render_types(value)?, true)
+            }
+            None => (
+                BlockRenderTypes {
+                    by_block: BTreeMap::new(),
+                    fluids: BTreeMap::new(),
+                    leaves: BTreeSet::new(),
+                    leaves_fancy: ChunkRenderLayer::Solid,
+                    leaves_fast: ChunkRenderLayer::Solid,
+                    default: ChunkRenderLayer::Solid,
+                },
+                false,
+            ),
+        };
         Ok(Self {
             source,
             dyes,
@@ -813,6 +996,8 @@ impl VisualFacts {
             model_materials,
             atlases,
             firework,
+            block_render_types,
+            block_render_types_present,
         })
     }
 
@@ -983,6 +1168,37 @@ impl VisualFacts {
     /// the icon path counts it in its resolution report.
     pub fn item_color_providers_present(&self) -> bool {
         self.item_colors_present
+    }
+
+    /// Every `ItemBlockRenderTypes` fact the artifact carries.
+    pub fn block_render_types(&self) -> &BlockRenderTypes {
+        &self.block_render_types
+    }
+
+    /// `false` when the artifact predates `block_render_types`.
+    ///
+    /// The table is empty then, and [`block_render_layer`](Self::block_render_layer)
+    /// answers `None` so a consumer renders the documented no-fact path instead
+    /// of calling every block solid.
+    pub fn block_render_types_present(&self) -> bool {
+        self.block_render_types_present
+    }
+
+    /// `ItemBlockRenderTypes.getChunkRenderType(state.getBlock())`: which chunk
+    /// pass one block renders through.
+    ///
+    /// `block_name` may be `"glass"` or `"minecraft:glass"`; a property-complete
+    /// state name has to be reduced to its block first
+    /// ([`crate::world::block_state_base_name`]). `None` means this artifact
+    /// carries no `block_render_types` section — never "vanilla lists nothing".
+    pub fn block_render_layer(&self, block_name: &str) -> Option<ChunkRenderLayer> {
+        self.block_render_types_present
+            .then(|| self.block_render_types.chunk_layer(block_name))
+    }
+
+    /// `block instanceof LeavesBlock`, from the jar's own class hierarchy.
+    pub fn is_leaves_block(&self, block_name: &str) -> bool {
+        self.block_render_types.is_leaves(block_name)
     }
 
     /// One atlas's resolved sources, by atlas name (`paintings`, `gui`,
@@ -1474,6 +1690,114 @@ fn argb_color(text: &str, what: &str) -> Result<u32, FactsError> {
         .map_err(|_| FactsError::new(format!("{what} {text:?} is not hexadecimal")))
 }
 
+fn parse_block_render_types(section: &JsonValue) -> Result<BlockRenderTypes, FactsError> {
+    let layer = |root: &JsonValue, key: &str, what: &str| -> Result<ChunkRenderLayer, FactsError> {
+        let name = root
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| FactsError::new(format!("block_render_types: {what} is not a string")))?;
+        ChunkRenderLayer::parse(name).ok_or_else(|| {
+            FactsError::new(format!(
+                "block_render_types: {what} is {name:?}, which is not a chunk pass"
+            ))
+        })
+    };
+    let by_block = section
+        .get("by_block")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| FactsError::new("block_render_types: no by_block map"))?;
+    let mut blocks = BTreeMap::new();
+    for (pass, names) in by_block {
+        let pass = ChunkRenderLayer::parse(pass).ok_or_else(|| {
+            FactsError::new(format!("block_render_types: {pass:?} is not a chunk pass"))
+        })?;
+        for name in names
+            .as_array()
+            .ok_or_else(|| FactsError::new("block_render_types: a pass is not an array"))?
+        {
+            let name = name
+                .as_str()
+                .ok_or_else(|| FactsError::new("block_render_types: a block is not a string"))?;
+            if name.is_empty() || name.contains(':') {
+                return Err(FactsError::new(format!(
+                    "block_render_types: {name:?} is not a registry path"
+                )));
+            }
+            if blocks.insert(name.to_owned(), pass).is_some() {
+                return Err(FactsError::new(format!(
+                    "block_render_types: {name} is listed twice"
+                )));
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return Err(FactsError::new("block_render_types: lists no block"));
+    }
+    let default = layer(section, "default", "the default pass")?;
+    let rule = section
+        .get("leaves_rule")
+        .ok_or_else(|| FactsError::new("block_render_types: no leaves_rule"))?;
+    let leaves_fancy = layer(rule, "fancy", "leaves_rule.fancy")?;
+    let leaves_fast = layer(rule, "fast", "leaves_rule.fast")?;
+    let mut leaves = BTreeSet::new();
+    for name in section
+        .get("leaves_blocks")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("block_render_types: no leaves_blocks array"))?
+    {
+        let name = name
+            .as_str()
+            .ok_or_else(|| FactsError::new("block_render_types: a LeavesBlock is not a string"))?;
+        if !leaves.insert(name.to_owned()) {
+            return Err(FactsError::new(format!(
+                "block_render_types: {name} is a LeavesBlock twice"
+            )));
+        }
+    }
+    if leaves.is_empty() {
+        return Err(FactsError::new("block_render_types: lists no LeavesBlock"));
+    }
+    let mut fluids = BTreeMap::new();
+    for (fluid, pass) in section
+        .get("fluid_render_types")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| FactsError::new("block_render_types: no fluid_render_types map"))?
+    {
+        let pass = pass.as_str().ok_or_else(|| {
+            FactsError::new(format!("block_render_types: fluid {fluid} has no pass"))
+        })?;
+        let pass = ChunkRenderLayer::parse(pass).ok_or_else(|| {
+            FactsError::new(format!("block_render_types: fluid {fluid} pass {pass:?} is not a chunk pass"))
+        })?;
+        fluids.insert(fluid.clone(), pass);
+    }
+    if fluids.is_empty() {
+        return Err(FactsError::new("block_render_types: lists no fluid pass"));
+    }
+    // The rule and the table are two halves of the same fact, so a document
+    // whose `TYPE_BY_BLOCK` row disagrees with the leaves arm is refused here.
+    for name in &leaves {
+        if let Some(pass) = blocks.get(name) {
+            if *pass != leaves_fancy {
+                return Err(FactsError::new(format!(
+                    "block_render_types: LeavesBlock {name} is listed as {} but the \
+                     leaves rule answers {}",
+                    pass.as_str(),
+                    leaves_fancy.as_str()
+                )));
+            }
+        }
+    }
+    Ok(BlockRenderTypes {
+        by_block: blocks,
+        fluids,
+        leaves,
+        leaves_fancy,
+        leaves_fast,
+        default,
+    })
+}
+
 fn parse_item_colors(section: &JsonValue) -> Result<ItemColorProviders, FactsError> {
     let rows = section
         .as_array()
@@ -1834,6 +2158,13 @@ fn install(extra: &[PathBuf]) -> &'static Slot {
                             "item_color_providers is absent from this artifact; item icons \
                              render untinted until it is regenerated with \
                              tools/vanilla_graphics_facts.py --write",
+                        );
+                    }
+                    if !facts.block_render_types_present() {
+                        report(
+                            "block_render_types is absent from this artifact; chunk sections \
+                             fall back to the mesher's own pass rules until it is regenerated \
+                             with tools/vanilla_graphics_facts.py --write",
                         );
                     }
                     Slot::Loaded(Box::leak(Box::new(facts)))
@@ -2587,6 +2918,27 @@ pub(crate) mod test_fixture {
             "base": -0.25, "per_level_above_first": -0.25, "max_level": 3}
          ]"#;
 
+    /// `block_render_types`, spelled the way the extractor emits it.
+    ///
+    /// Every id is a sentinel: a consumer that kept a hand-written translucent
+    /// list cannot produce `sentry_glass` on the cutout pass or `sentry_ice` on
+    /// the translucent one, so a test that asserts them is asserting the data
+    /// path. One row per pass keeps `ChunkRenderLayer` a closed vocabulary.
+    const BLOCK_RENDER_TYPES: &str = r#",
+         "block_render_types": {
+           "by_block": {
+             "cutout": ["sentry_glass", "sentry_bars"],
+             "cutout_mipped": ["sentry_mipped", "sentry_leaves"],
+             "translucent": ["sentry_ice"],
+             "tripwire": ["sentry_tripwire"]
+           },
+           "default": "solid",
+           "fluid_render_types": {"sentry_water": "translucent"},
+           "leaves_blocks": ["sentry_leaves"],
+           "leaves_rule": {"fancy": "cutout_mipped", "fast": "solid"},
+           "source": "sentry: ItemBlockRenderTypes"
+         }"#;
+
     /// The smallest document the reader accepts, mirroring the extractor's
     /// shape.
     ///
@@ -2630,7 +2982,8 @@ pub(crate) mod test_fixture {
          \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
          \"crossbow_charge_enchantments\":\"resource\",\
          \"model_materials\":\"bytecode\",\"firework\":\"bytecode\",\
-         \"item_color_providers\":\"bytecode: ItemColors.createDefault()\"}},\
+         \"item_color_providers\":\"bytecode: ItemColors.createDefault()\",
+         \"block_render_types\":\"bytecode: ItemBlockRenderTypes\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
@@ -2643,14 +2996,15 @@ pub(crate) mod test_fixture {
          {{\"blocks\":[\"test_lily\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF71C35C\",\"#FF208030\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_wire\"],\"kinds\":[\"redstone_power\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_petals\"],\"kinds\":[\"grass\",\"tint_index_negative\"],\"constants\":[],\"tint_index_gate\":true,\"returns_missing\":true}},\
-         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]{item_use_sections}{item_color_section}}}",
+         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]{item_use_sections}{item_color_section}{block_render_types}}}",
         dyes.join(","),
         effects.join(","),
         beds.join(","),
         shulkers.join(","),
         wire.join(","),
         item_use_sections = ITEM_USE_SECTIONS,
-        item_color_section = ITEM_COLOR_SECTION
+        item_color_section = ITEM_COLOR_SECTION,
+        block_render_types = BLOCK_RENDER_TYPES
     )
     }
 }
@@ -2755,6 +3109,191 @@ mod tests {
         assert!(facts.item_color_providers().is_empty());
         assert_eq!(facts.item_colors().item_count(), 0);
         assert!(facts.item_color_provider("minecraft:sentry_leather").is_none());
+    }
+
+    /// `block_render_types` is the jar's `ItemBlockRenderTypes`, so the sentinel
+    /// passes can only come from the document.
+    #[test]
+    fn block_render_types_read_the_artifact() {
+        let facts = parsed();
+        assert!(facts.block_render_types_present());
+        assert_eq!(
+            facts.block_render_layer("minecraft:sentry_glass"),
+            Some(ChunkRenderLayer::Cutout)
+        );
+        // The same answer for a registry path without its namespace.
+        assert_eq!(
+            facts.block_render_layer("sentry_glass"),
+            Some(ChunkRenderLayer::Cutout)
+        );
+        assert_eq!(
+            facts.block_render_layer("sentry_ice"),
+            Some(ChunkRenderLayer::Translucent)
+        );
+        assert_eq!(
+            facts.block_render_layer("sentry_tripwire"),
+            Some(ChunkRenderLayer::Tripwire)
+        );
+        // A block in no table answers the extracted default pass, which is what
+        // vanilla's `getOrDefault(block, solid)` does.
+        assert_eq!(
+            facts.block_render_layer("minecraft:sentry_stone"),
+            Some(ChunkRenderLayer::Solid)
+        );
+        // The leaves rule is a class test that runs before the table.
+        assert!(facts.is_leaves_block("sentry_leaves"));
+        assert!(facts.is_leaves_block("minecraft:sentry_leaves"));
+        assert_eq!(
+            facts.block_render_layer("sentry_leaves"),
+            Some(ChunkRenderLayer::CutoutMipped)
+        );
+        assert!(!facts.is_leaves_block("sentry_glass"));
+
+        let table = facts.block_render_types();
+        assert_eq!(table.len(), 6);
+        assert_eq!(table.blocks().count(), 6);
+        assert_eq!(table.default_layer(), ChunkRenderLayer::Solid);
+        assert_eq!(
+            table.leaves_rule(),
+            (ChunkRenderLayer::CutoutMipped, ChunkRenderLayer::Solid)
+        );
+        assert_eq!(table.leaves_blocks().len(), 1);
+        assert_eq!(
+            table.fluid_layer("minecraft:sentry_water"),
+            Some(ChunkRenderLayer::Translucent)
+        );
+        // Every pass the artifact names has a reader variant.
+        for layer in [ChunkRenderLayer::Solid, ChunkRenderLayer::CutoutMipped,
+                      ChunkRenderLayer::Cutout, ChunkRenderLayer::Translucent,
+                      ChunkRenderLayer::Tripwire] {
+            assert_eq!(ChunkRenderLayer::parse(layer.as_str()), Some(layer));
+        }
+        assert_eq!(ChunkRenderLayer::parse("glowing"), None);
+    }
+
+    /// An artifact generated before the section existed still loads, and the gap
+    /// is observable: `block_render_types_present` is what a consumer reports.
+    #[test]
+    fn an_artifact_without_block_render_types_reports_the_gap() {
+        let text = artifact().replace(
+            r#""block_render_types": {"#,
+            r#""block_render_types_unused": {"#,
+        );
+        assert_ne!(text, artifact(), "the fixture carries the section");
+        let facts = VisualFacts::parse(&text, Path::new("x")).expect("still readable");
+        assert!(!facts.block_render_types_present());
+        assert!(facts.block_render_types().is_empty());
+        assert!(facts.block_render_layer("sentry_glass").is_none());
+        assert!(!facts.is_leaves_block("sentry_leaves"));
+    }
+
+    /// A malformed section is refused, not skipped: a silently dropped row is a
+    /// block that renders through the wrong pass and looks vanilla.
+    #[test]
+    fn malformed_block_render_types_are_refused() {
+        let cases = [
+            // An unknown pass is a schema change, not a default.
+            (r#""tripwire": ["sentry_tripwire"]"#, r#""glowing": ["sentry_tripwire"]"#),
+            // The same block on two passes means the extractor emitted two answers.
+            (r#""translucent": ["sentry_ice"]"#, r#""translucent": ["sentry_glass"]"#),
+            // The leaves rule and the table are one fact; a document whose arms
+            // disagree cannot be rendered consistently.
+            (r#""fancy": "cutout_mipped""#, r#""fancy": "translucent""#),
+            // Every field the reader needs is required.
+            (r#""default": "solid","#, r#""default_unused": "solid","#),
+            (r#""default": "solid""#, r#""default": "glow""#),
+            (r#""leaves_blocks": ["sentry_leaves"]"#, r#""leaves_blocks": []"#),
+            // The table keys on registry paths, not namespaced ids.
+            (r#""translucent": ["sentry_ice"]"#, r#""translucent": ["minecraft:sentry_ice"]"#),
+            // The section is provenance-checked like the rest of the document.
+            (
+                r#""block_render_types":"bytecode: ItemBlockRenderTypes""#,
+                r#""block_render_types_unused":"bytecode""#,
+            ),
+        ];
+        for (from, to) in cases {
+            let text = artifact().replace(from, to);
+            assert_ne!(text, artifact(), "{from} is not in the fixture");
+            assert!(
+                VisualFacts::parse(&text, Path::new("x")).is_err(),
+                "a malformed block_render_types section must be refused: {from} -> {to}"
+            );
+        }
+    }
+
+    /// The generated artifact is a local output, so a checkout without it prints
+    /// why the artifact-driven assertion skips instead of passing it silently.
+    fn generated_artifact() -> Option<String> {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/")).join(ARTIFACT);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skip: {} is not generated", path.display());
+                None
+            }
+            Err(error) => panic!("cannot read {}: {error}", path.display()),
+        }
+    }
+
+    /// The 1.21.1 `ItemBlockRenderTypes`, block by block: the passes the old
+    /// `*_leaves` and `contains("glass")` heuristics could not answer.
+    #[test]
+    fn block_render_types_artifact_carries_the_vanilla_passes() {
+        let Some(text) = generated_artifact() else {
+            return;
+        };
+        let facts =
+            VisualFacts::parse(&text, Path::new(ARTIFACT)).expect("the generated facts must parse");
+        assert!(facts.block_render_types_present());
+        for (block, pass) in [
+            ("stone", ChunkRenderLayer::Solid),
+            ("grass_block", ChunkRenderLayer::CutoutMipped),
+            ("oak_leaves", ChunkRenderLayer::CutoutMipped),
+            // `TYPE_BY_BLOCK` lists these under `cutoutMipped`; the old
+            // leaves-only rule missed every one of them.
+            ("iron_bars", ChunkRenderLayer::CutoutMipped),
+            ("glass_pane", ChunkRenderLayer::CutoutMipped),
+            ("hopper", ChunkRenderLayer::CutoutMipped),
+            ("glass", ChunkRenderLayer::Cutout),
+            ("oak_sapling", ChunkRenderLayer::Cutout),
+            ("lily_pad", ChunkRenderLayer::Cutout),
+            ("vine", ChunkRenderLayer::Cutout),
+            ("ice", ChunkRenderLayer::Translucent),
+            ("slime_block", ChunkRenderLayer::Translucent),
+            ("honey_block", ChunkRenderLayer::Translucent),
+            ("white_stained_glass", ChunkRenderLayer::Translucent),
+            ("tinted_glass", ChunkRenderLayer::Translucent),
+            ("nether_portal", ChunkRenderLayer::Translucent),
+            ("bubble_column", ChunkRenderLayer::Translucent),
+            ("tripwire", ChunkRenderLayer::Tripwire),
+        ] {
+            assert_eq!(facts.block_render_layer(block), Some(pass), "{block}");
+            assert_eq!(
+                facts.block_render_layer(&format!("minecraft:{block}")),
+                Some(pass),
+                "minecraft:{block}"
+            );
+        }
+        assert_eq!(facts.block_render_types().default_layer(), ChunkRenderLayer::Solid);
+        assert_eq!(
+            facts.block_render_types().fluid_layer("water"),
+            Some(ChunkRenderLayer::Translucent)
+        );
+        assert_eq!(
+            facts.block_render_types().leaves_rule(),
+            (ChunkRenderLayer::CutoutMipped, ChunkRenderLayer::Solid)
+        );
+        // The LeavesBlock family is a class fact, so it is not the `*_leaves`
+        // name shape: `azalea_leaves` and `mangrove_leaves` are members, and
+        // `potted_azalea_bush` is not.
+        let leaves = facts.block_render_types().leaves_blocks();
+        assert_eq!(leaves.len(), 10);
+        for leaf in ["azalea_leaves", "cherry_leaves", "mangrove_leaves", "oak_leaves"] {
+            assert!(facts.is_leaves_block(leaf), "{leaf}");
+        }
+        assert!(!facts.is_leaves_block("potted_azalea_bush"));
+        // 252 cutout + 17 cutout_mipped + 39 translucent + 1 tripwire.
+        assert_eq!(facts.block_render_types().len(), 309);
     }
 
     /// A malformed row is refused, not skipped: a silently dropped registration

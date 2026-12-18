@@ -32,7 +32,8 @@
 //!   `block_at_cached`/`stored_state` readers answer without the generator lock.
 
 use crate::worldgen::{self, DimId, Gen, PrefetchedTerrain};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use megu_core::coords::CoordMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -169,7 +170,12 @@ impl Drop for Ticket {
 /// workers sleep on `work_cv` for `pending`, the committer sleeps on
 /// `commit_cv` for the next-in-sequence entry of `prepared`.
 struct QueueState<P> {
-    tickets: HashMap<GenKey, Arc<TicketInner>>,
+    /// Ticket per `(dim, cx, cz)`, keyed through [`CoordMap`]: the request path
+    /// probes this table once per streamed chunk under the queue lock, so the
+    /// coordinate keys hash with the zero-seed rotate-multiply mixer instead of
+    /// SipHash — and the same key hashes the same on every run and every
+    /// replica, which is what the ordered-commit determinism contract wants.
+    tickets: CoordMap<GenKey, Arc<TicketInner>>,
     /// Insertion order for eviction of *resolved* tickets under cap pressure;
     /// unresolved tickets are never evicted (their waiters must not hang).
     ticket_order: VecDeque<(u64, GenKey)>,
@@ -258,7 +264,7 @@ impl<J: StreamJob> Queue<J> {
             shared: Arc::new(QueueShared {
                 job,
                 inner: Mutex::new(QueueState {
-                    tickets: HashMap::new(),
+                    tickets: CoordMap::default(),
                     ticket_order: VecDeque::new(),
                     pending: VecDeque::new(),
                     prepared: BTreeMap::new(),
