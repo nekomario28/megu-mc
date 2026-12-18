@@ -281,7 +281,7 @@ fn shaped_module_pulls_sections_by_instance_index_with_two_storage_bindings() {
         // add, which would put its world position (fog, lights, shadows) at
         // the local coordinate.
         assert!(
-            source.contains("if (meta.alpha_pad.y > 0.5) {")
+            source.contains("if (sec_meta.alpha_pad.y > 0.5) {")
                 && source.contains("clip = draw.mvp * local;")
                 && source.contains("world = (draw.model * local).xyz;"),
             "{label}: the non-translation fallback must keep the model transform"
@@ -324,11 +324,11 @@ fn chunk_fade_and_section_alpha_travel_as_flat_varyings() {
         "the final alpha must keep the uniform, section and per-vertex factors"
     );
     assert!(
-        source.contains("out.fade = meta.origin_fade.w;"),
+        source.contains("out.fade = sec_meta.origin_fade.w;"),
         "the baked stage must refill the fade from the section metadata"
     );
     assert!(
-        source.contains("out.alpha_scale = meta.alpha_pad.x;"),
+        source.contains("out.alpha_scale = sec_meta.alpha_pad.x;"),
         "the baked stage must refill the section alpha from the metadata"
     );
 }
@@ -409,13 +409,17 @@ fn stair_block() -> Block {
     .with_shape(BlockShape::Stair)
 }
 
-/// One stair per section, at the same in-section offset, so the batched
-/// sections differ only by origin — exactly the state the per-section meta
-/// record has to carry.
+/// A 4x4 patch of stairs per section at the same in-section offset, so each
+/// batched section differs only by origin and projects well above a handful
+/// of pixels at the 96x96 offscreen test viewport.
 fn stair_section(offset: usize) -> Section {
     let light = Light::new(0, 15);
     let mut section = Section::filled(Block::AIR, light);
-    section.set(2 + offset, 2, 2, stair_block(), light);
+    for dz in 0..4 {
+        for dx in 0..4 {
+            section.set(2 + offset + dx, 2, 2 + dz, stair_block(), light);
+        }
+    }
     section
 }
 
@@ -557,10 +561,12 @@ fn gpu_batches_multiple_baked_sections_through_the_indirect_path() {
         );
     }
     assert!(renderer.update_live_terrain(&world) > 0);
-    let shaped_entries = renderer.shaped_terrain_gpu_entry_count();
-    assert!(shaped_entries >= coords.len());
-
     let batched = render_frame(&mut renderer, &camera, 2);
+    let shaped_entries = renderer.shaped_terrain_gpu_entry_count();
+    assert!(
+        shaped_entries >= coords.len(),
+        "every staged stair section must sync into the packed arena, got {shaped_entries}"
+    );
     let changed = changed_pixels(&baseline, &batched);
     assert!(
         changed > 16,

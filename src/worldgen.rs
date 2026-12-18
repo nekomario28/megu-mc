@@ -14802,11 +14802,11 @@ pub(crate) fn prefetch_terrain_with_cols(
                         }
                     }
                 };
-                // Deferrals stay in a worker-local list and reach the shared queue once, at
-                // the end of the claim loop. While the adapting-start warm set is in flight
-                // most claims are blocked, so taking the shared mutex per blocked chunk made
-                // this queue a serialization point for every terrain worker; the merge below
-                // keeps the tail's work sharing without paying it per claim.
+                // Coalesce consecutive blocked claims into a worker-local batch and
+                // publish it before entering `run_chunk` (and once on loop exit), so
+                // a run of blocked claims takes the shared mutex once instead of per
+                // chunk, while idle workers never see an empty `deferred` queue and
+                // exit early while another worker is busy inside `run_chunk`.
                 let mut deferred_local: Vec<usize> = Vec::new();
                 loop {
                     let sidx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14817,6 +14817,12 @@ pub(crate) fn prefetch_terrain_with_cols(
                     if is_blocked_by_inflight(keys[idx]) {
                         deferred_local.push(idx);
                         continue;
+                    }
+                    if !deferred_local.is_empty() {
+                        deferred
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(deferred_local.drain(..));
                     }
                     run_chunk(&mut g, idx);
                 }

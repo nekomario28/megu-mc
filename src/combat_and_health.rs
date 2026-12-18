@@ -16260,7 +16260,7 @@ mod fix_p0_trident_tests {
         bound_mob_last_hurt_amount(&mut hurt_amount);
         assert_eq!(hurt_amount.len(), MAX_MOB_LAST_HURT_ENTRIES);
 
-        let mut effects: HashMap<i32, Vec<Eff>> = HashMap::new();
+        let mut effects: EntityIntMap<Vec<Eff>> = EntityIntMap::default();
         for eid in 0..(MAX_MOB_EFFECTS_ENTRIES as i32 + 4) {
             effects.insert(
                 eid,

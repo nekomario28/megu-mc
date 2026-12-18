@@ -10903,7 +10903,7 @@ fn baked_quad_vs(
     @builtin(vertex_index) vertex_index: u32,
     @builtin(instance_index) instance_index: u32,
 ) -> LitFragment {
-    let meta = baked_sections[instance_index];
+    let sec_meta = baked_sections[instance_index];
     let base = (vertex_index / 6u) * BAKED_QUAD_WORDS;
     let corner = BAKED_QUAD_CORNERS[vertex_index % 6u];
     let position = baked_quad_position(base, corner);
@@ -10911,7 +10911,7 @@ fn baked_quad_vs(
     let local = vec4<f32>(position, 1.0);
     var world: vec3<f32>;
     var clip: vec4<f32>;
-    if (meta.alpha_pad.y > 0.5) {
+    if (sec_meta.alpha_pad.y > 0.5) {
         // Not a pure translation: the section kept its own model matrix, so
         // this is the legacy per-section transform unchanged — `mvp` is
         // `view_proj * model` and the vertex goes through it exactly once.
@@ -10919,7 +10919,7 @@ fn baked_quad_vs(
         world = (draw.model * local).xyz;
     } else {
         // Pure translation: one add, and `mvp` is the shared `view_proj`.
-        world = meta.origin_fade.xyz + position;
+        world = sec_meta.origin_fade.xyz + position;
         clip = draw.mvp * vec4<f32>(world, 1.0);
     }
     var out = lit_emit(
@@ -10938,8 +10938,8 @@ fn baked_quad_vs(
     // The batch shares one draw uniform, so the per-section fade and global
     // alpha ride the varyings `lit_fs` already applies, exactly where
     // `draw.params.x`/`draw.params.y` supplied them for a per-section draw.
-    out.fade = meta.origin_fade.w;
-    out.alpha_scale = meta.alpha_pad.x;
+    out.fade = sec_meta.origin_fade.w;
+    out.alpha_scale = sec_meta.alpha_pad.x;
     return out;
 }
 "#;

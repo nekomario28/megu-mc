@@ -7790,7 +7790,8 @@ impl LiveSession {
                 .as_mut()
                 .expect("worker pool initialized above");
             if workers.try_submit(MeshJob::SectionMesh { input }) {
-                debug_assert_eq!(self.section_mesh_lane.note_submitted(coord), revision);
+                let recorded = self.section_mesh_lane.note_submitted(coord);
+                debug_assert_eq!(recorded, revision);
                 // The snapshot now owns this content epoch: lift the coord
                 // out of the inline rebuild queue so the next poll's
                 // budgeted drain cannot publish the same content first and
