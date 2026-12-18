@@ -2369,20 +2369,37 @@ pub(crate) fn cold_adapting_starts(
     });
     // Launch the adapting starts whose ±8 reference windows overlap the most chunks in
     // `keys` first so the highest-impact starts begin at t=0 and maximize overlap.
-    if coords.len() > 1 {
-        coords.sort_unstable_by(|&(ax, az), &(bx, bz)| {
-            let ca = keys
+    rank_cold_starts_by_overlap(&mut coords, keys);
+    coords
+}
+
+/// Order cold starts by how many chunks of `keys` their ±8 reference window covers, most first,
+/// ties broken by `(x, z)` ascending — the order `prefetch_terrain_with_cols` runs after its
+/// unblocked schedule, so the highest-impact start is claimed first.
+///
+/// The count is computed once per coordinate. Ranking it inside the comparator re-ran two
+/// O(|keys|) scans for every one of the O(C log C) comparisons, i.e. O(C log C * |keys|) on a
+/// call whose box is already 324 chunks wide against 256 keys.
+fn rank_cold_starts_by_overlap(coords: &mut [(i32, i32)], keys: &[(i32, i32)]) {
+    if coords.len() < 2 {
+        return;
+    }
+    let mut scored: Vec<(usize, (i32, i32))> = coords
+        .iter()
+        .map(|&(ax, az)| {
+            let hits = keys
                 .iter()
                 .filter(|&&(kx, kz)| (kx - ax).abs() <= 8 && (kz - az).abs() <= 8)
                 .count();
-            let cb = keys
-                .iter()
-                .filter(|&&(kx, kz)| (kx - bx).abs() <= 8 && (kz - bz).abs() <= 8)
-                .count();
-            cb.cmp(&ca).then_with(|| (ax, az).cmp(&(bx, bz)))
-        });
+            (hits, (ax, az))
+        })
+        .collect();
+    // `(x, z)` is unique after the dedupe above, so this total order is the same one the
+    // descending-count/ascending-coordinate comparator produced, comparison for comparison.
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (slot, (_, coord)) in coords.iter_mut().zip(scored) {
+        *slot = coord;
     }
-    coords
 }
 
 /// Populate `adapting_starts_cached` for one chunk on a terrain prefetch worker.
@@ -2395,12 +2412,56 @@ pub(crate) fn warm_adapting_start(g: &mut Gen, cx: i32, cz: i32) {
     });
 }
 
-pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
-    if pending.is_empty() || jobs <= 1 {
-        return;
+/// The cold structure starts one populate batch has to warm, and everything a worker needs to
+/// compute them: the batch's generator data, its round token, and the owner's beard resolver.
+///
+/// The vanilla owner is `ChunkGenerator.createStructures` asking `StructureSet` placement for
+/// every nearby chunk; the port's owner is [`starts_cached`], and a start it has not answered
+/// yet is what a feature pass would otherwise compute *inside* the serial placement loop, one
+/// 70–95 ms Trial Chamber or Village at a time. Collecting the coordinates on the owner first
+/// lets [`crate::feature::precarve_order`] claim them in the same work queue as its carver
+/// tasks, so a slow start runs at `t = 0` on a worker while every other worker carves.
+pub(crate) struct ColdStarts {
+    coords: Vec<(i32, i32)>,
+    data: std::sync::Arc<crate::worldgen::GenData>,
+    starts_round: Option<u64>,
+    resolver: Option<crate::worldgen::BeardResolver>,
+}
+
+impl ColdStarts {
+    /// No cold work: the shape a batch below the wave threshold or a serial run hands to
+    /// [`crate::feature::carve_batch`]. The `Arc` clone is the only cost.
+    pub(crate) fn empty(data: &std::sync::Arc<crate::worldgen::GenData>) -> Self {
+        ColdStarts {
+            coords: Vec::new(),
+            data: data.clone(),
+            starts_round: None,
+            resolver: None,
+        }
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.coords.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.coords.len()
+    }
+
+    pub(crate) fn coord(&self, idx: usize) -> (i32, i32) {
+        self.coords[idx]
+    }
+}
+
+/// The owning generator's cold structure starts for `pending`, ordered so the highest-impact
+/// start is claimed first, with everything a worker needs to warm one.
+///
+/// Runs on the owner before any worker is spawned: `window_admitted_chunks_box` resolves the
+/// placement grids, which is owner-side state (round caches, scratch scratch) and cheap
+/// compared with the starts themselves.
+pub(crate) fn collect_cold_starts(g: &mut Gen, pending: &[(i32, i32)]) -> ColdStarts {
     let Some(d) = defs() else {
-        return;
+        return ColdStarts::empty(&g.data);
     };
     let active_sets = preset_masks(d, g)
         .map(|p| p.all_valid_sets.as_slice())
@@ -2417,7 +2478,7 @@ pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
     }
     let mut coords = window_admitted_chunks_box(d, g, active_sets, x0, x1, z0, z1);
     if coords.is_empty() {
-        return;
+        return ColdStarts::empty(&g.data);
     }
     let seed = g.wseed();
     let preset = preset_tag(g.preset);
@@ -2432,52 +2493,66 @@ pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
                 .is_none()
         }
     });
-    if coords.is_empty() {
-        return;
+    rank_cold_starts_by_overlap(&mut coords, pending);
+    ColdStarts {
+        coords,
+        data: g.data.clone(),
+        starts_round: g.starts_round,
+        resolver: g.beard_resolver(),
     }
-    let data = g.data.clone();
-    let starts_round = g.starts_round;
-    let resolver = g.beard_resolver();
-    let workers = jobs.min(coords.len());
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let coords_ref: &[(i32, i32)] = &coords;
-    crate::worldgen::bg_scope!(|s| {
-        for _ in 0..workers {
-            let data = data.clone();
-            let next_idx = &next_idx;
-            s.spawn(move || {
-                let _m3w = crate::worldgen::M3WorkerScope::enter();
-                let gen_seq = crate::current_gen_seq();
-                thread_local! {
-                    static STARTS_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
-                        const { std::cell::RefCell::new(None) };
-                }
-                let mut scratch = STARTS_WORKER_GEN.with(|cell| {
-                    let mut slot = cell.borrow_mut();
-                    match slot.take() {
-                        Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
-                        _ => Gen::fresh_scratch(data.clone()),
-                    }
-                });
-                scratch.starts_round = starts_round;
-                if let Some(resolver) = resolver {
-                    scratch.set_beard_resolver(resolver);
-                }
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= coords_ref.len() {
-                        break;
-                    }
-                    let (cx, cz) = coords_ref[idx];
-                    let _ = starts_cached(&mut scratch, cx, cz);
-                }
-                STARTS_WORKER_GEN.with(|cell| {
-                    *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
-                });
-                crate::worldgen::m3_flush();
-            });
+}
+
+/// One worker thread's parked scratch generator for [`ColdStarts`] warming.
+///
+/// The generator is the same thread-local slot the standalone starts pass used, so a worker
+/// that warms starts in one batch keeps its caches for the next; it is only reused when the
+/// data pointer and generation sequence still match, or a stale scratch would answer from
+/// another level's caches.
+pub(crate) struct ColdStartsWorker {
+    gen: Gen,
+    data_ptr: usize,
+    gen_seq: u64,
+}
+
+thread_local! {
+    static STARTS_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ColdStartsWorker {
+    pub(crate) fn begin(starts: &ColdStarts) -> Self {
+        let data_ptr = std::sync::Arc::as_ptr(&starts.data) as usize;
+        let gen_seq = crate::current_gen_seq();
+        let mut scratch = STARTS_WORKER_GEN.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            match slot.take() {
+                Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
+                _ => Gen::fresh_scratch(starts.data.clone()),
+            }
+        });
+        scratch.starts_round = starts.starts_round;
+        if let Some(resolver) = starts.resolver {
+            scratch.set_beard_resolver(resolver);
         }
-    });
+        ColdStartsWorker {
+            gen: scratch,
+            data_ptr,
+            gen_seq,
+        }
+    }
+
+    /// Warm one claimed coordinate: `createStructures` for that chunk, off the owner's thread.
+    pub(crate) fn warm(&mut self, starts: &ColdStarts, idx: usize) {
+        let (cx, cz) = starts.coord(idx);
+        let _ = starts_cached(&mut self.gen, cx, cz);
+    }
+
+    /// Hand the scratch generator back to this thread's slot.
+    pub(crate) fn end(self) {
+        STARTS_WORKER_GEN.with(|cell| {
+            *cell.borrow_mut() = Some((self.data_ptr, self.gen_seq, self.gen));
+        });
+    }
 }
 
 /// `(seed, preset, structure idx, start chunk)` — the vanilla slot a start's mutated piece
@@ -6887,5 +6962,102 @@ mod spawn_override_tests {
         let igloo = &d.structures["minecraft:igloo"];
         assert_eq!((igloo.step, igloo.slot), (4, 3));
         assert_eq!(d.structures["minecraft:fortress"].spawn_overrides.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cold_starts_rank_tests {
+    use super::rank_cold_starts_by_overlap;
+
+    /// The overlap count the ranking files, spelled out per coordinate.
+    fn overlap(keys: &[(i32, i32)], at: (i32, i32)) -> usize {
+        keys.iter()
+            .filter(|&&(kx, kz)| (kx - at.0).abs() <= 8 && (kz - at.1).abs() <= 8)
+            .count()
+    }
+
+    /// The one-pass ranking must produce the order the comparator form produced: descending
+    /// overlap, ties broken by `(x, z)` ascending. This is the order
+    /// `prefetch_terrain_with_cols` claims its deferred chunks in, so a difference here is a
+    /// different schedule; the count itself is what decides which slow start runs first.
+    #[test]
+    fn ranking_matches_the_comparator_form_it_replaced() {
+        let keys: Vec<(i32, i32)> = (0..6).flat_map(|x| (0..6).map(move |z| (x, z))).collect();
+        let mut base: Vec<(i32, i32)> = (-10..15).flat_map(|x| (-10..15).map(move |z| (x, z))).collect();
+        base.sort_unstable();
+        base.dedup();
+
+        // The form this replaced: two O(|keys|) scans per comparison.
+        let mut reference = base.clone();
+        reference.sort_unstable_by(|&(ax, az), &(bx, bz)| {
+            let ca = keys
+                .iter()
+                .filter(|&&(kx, kz)| (kx - ax).abs() <= 8 && (kz - az).abs() <= 8)
+                .count();
+            let cb = keys
+                .iter()
+                .filter(|&&(kx, kz)| (kx - bx).abs() <= 8 && (kz - bz).abs() <= 8)
+                .count();
+            cb.cmp(&ca).then_with(|| (ax, az).cmp(&(bx, bz)))
+        });
+
+        let mut got = base.clone();
+        rank_cold_starts_by_overlap(&mut got, &keys);
+        assert_eq!(
+            got, reference,
+            "the ranked order must match the comparator form"
+        );
+
+        // Negative control: the fixture is not already in the ranked order, so the comparison
+        // above pins the ranking and not a sorted input.
+        let mut by_coord = base.clone();
+        by_coord.sort_unstable();
+        assert_ne!(
+            reference, by_coord,
+            "the fixture must carry more than one overlap class, or ranking pins nothing"
+        );
+        assert_eq!(
+            overlap(&keys, reference[0]),
+            reference
+                .iter()
+                .map(|&c| overlap(&keys, c))
+                .max()
+                .expect("non-empty"),
+            "the first coordinate must be a maximum-overlap one"
+        );
+        assert!(
+            overlap(&keys, reference[0]) > overlap(&keys, *reference.last().expect("non-empty")),
+            "the last coordinate must be a minimum-overlap one"
+        );
+        // Ties are broken by `(x, z)` ascending, so the list is ascending inside each class.
+        for pair in reference.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (oa, ob) = (overlap(&keys, a), overlap(&keys, b));
+            assert!(oa >= ob, "overlap must not increase down the list");
+            if oa == ob {
+                assert!(a < b, "equal-overlap coordinates must stay ascending");
+            }
+        }
+    }
+
+    /// Degenerate inputs: one coordinate, no coordinates, and a key set that is empty (every
+    /// overlap count is 0, so the ascending tie-break is the whole order).
+    #[test]
+    fn degenerate_inputs_keep_the_ascending_tie_break() {
+        let mut one = vec![(7, -3)];
+        rank_cold_starts_by_overlap(&mut one, &[(0, 0), (1, 1)]);
+        assert_eq!(one, vec![(7, -3)]);
+
+        let mut none: Vec<(i32, i32)> = Vec::new();
+        rank_cold_starts_by_overlap(&mut none, &[(0, 0)]);
+        assert!(none.is_empty());
+
+        let mut coords = vec![(3, -4), (-2, 0), (0, 1)];
+        rank_cold_starts_by_overlap(&mut coords, &[]);
+        assert_eq!(
+            coords,
+            vec![(-2, 0), (0, 1), (3, -4)],
+            "no keys means no overlap, so the ascending tie-break alone decides the order"
+        );
     }
 }

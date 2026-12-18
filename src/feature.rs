@@ -12757,7 +12757,7 @@ fn carve_ring_with(g: &mut Gen, sx: i32, sz: i32, jobs: usize) {
         }
         return;
     }
-    carve_batch(g, &order, jobs);
+    carve_batch(g, &order, jobs, None);
 }
 
 /// `true` when a carver diagnostic that prints per-carver or per-cell lines is on.
@@ -12782,15 +12782,28 @@ fn carver_diag_env() -> bool {
 /// on the owner in claim order. Nothing a carve reads is another chunk's carve output —
 /// `carve_state`, `top_material_at` and `terrain_cell` read `data`, `starts_round` and the beard
 /// resolver, never `feat_c` — so the split cannot change the answer, only its schedule.
-pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
+///
+/// `starts` (only the first part of one `precarve_order` carries it) adds the batch's cold
+/// structure starts to the same scope. Warm starts and carves share the queue because neither
+/// reads what the other writes — `starts_cached` reads `data`, `starts_round` and the beard
+/// resolver and writes only the start caches, while the carver reads the prefetched base terrain
+/// and writes only `feat_c` / `carve_wg`. Returns the cold starts' CPU time across the workers,
+/// which is what `[pop-prof]` reports as `prewarm_starts`.
+pub(crate) fn carve_batch(
+    g: &mut Gen,
+    order: &[(i32, i32)],
+    jobs: usize,
+    starts: Option<&ColdStarts>,
+) -> u64 {
+    let starts = starts.filter(|s| !s.is_empty());
     // The same gates `apply_carvers_body` applies, once for the whole batch: a run that skips
     // carvers or has no carver registry must not claim anything.
     if env_flag!("MEGU_NOCARVE") {
-        return;
+        return warm_cold_starts(jobs, starts);
     }
     let reg = creg();
     if reg.defs.is_empty() || reg.biome.is_empty() || breg().is_none() {
-        return;
+        return warm_cold_starts(jobs, starts);
     }
     // Claim first, and claim *only*: the columns a carve needs are most of the stage's cost,
     // so building them here would leave the arm serial. Each worker builds its own chunk's
@@ -12808,14 +12821,14 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
         for (tx, tz) in claims {
             carve_claimed(g, tx, tz);
         }
-        return;
+        return warm_cold_starts(jobs, starts);
     }
     // Resolve every origin the batch will read once, up front, then share the answer. Workers no
     // longer recompute 289 `biome_name_at` calls each on a cold thread-local cache.
     let grid = build_origin_grid(g, &claims, jobs);
-    let jobs = jobs.min(claims.len());
+    let jobs = jobs.min(claims.len().max(starts.map_or(0, ColdStarts::len)));
     let mut results: Vec<Option<CarveSlot>> = claims.iter().map(|_| None).collect();
-    {
+    let cold_starts_cpu_ns = {
         // `Gen` is `Sync` and a worker only *reads* the owner's prefetched base rows: the
         // landed row is the state `terrain_cell` would compute, and nothing a worker writes
         // reaches the owner until the commit below.
@@ -12825,12 +12838,16 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
         let grid_ref: &OriginGrid = &grid;
         let claims_ref: &[(i32, i32)] = &claims;
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let next_start = std::sync::atomic::AtomicUsize::new(0);
+        let starts_cpu_ns = std::sync::atomic::AtomicU64::new(0);
         let mut worker_outs: Vec<Vec<(usize, CarveSlot)>> = (0..jobs)
             .map(|_| Vec::with_capacity(claims.len().div_ceil(jobs)))
             .collect();
         bg_scope!(|s| {
             for out_vec in &mut worker_outs {
                 let next_idx = &next_idx;
+                let next_start = &next_start;
+                let starts_cpu_ns = &starts_cpu_ns;
                 s.spawn(move || {
                     #[cfg(test)]
                     CARVE_RING_WORKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12855,9 +12872,27 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                     }
                     let mut carve_scratch =
                         CARVE_SCRATCH.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), CarveScratch::new()));
+                    // Cold structure starts share this queue with the carvers. Claiming one
+                    // *before* the first carver claim is the whole point of the fusion: a
+                    // 70-95 ms Village / Trial Chamber / Stronghold start then runs from t = 0
+                    // on this worker while every other worker carves, and the remaining (cheap)
+                    // coordinates are picked up one per carver claim so both queues drain
+                    // together. `ColdStartsWorker` is created only when there is cold work, so
+                    // a warm batch does not pay for a second scratch generator.
+                    let mut starts_worker = starts.map(ColdStartsWorker::begin);
+                    let mut starts_ns = 0u64;
+                    if let (Some(cold), Some(w)) = (starts, starts_worker.as_mut()) {
+                        starts_ns += claim_cold_start(next_start, cold, w).unwrap_or(0);
+                    }
                     loop {
                         let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= claims_ref.len() {
+                            // Carvers drained: mop up whatever starts are left.
+                            if let (Some(cold), Some(w)) = (starts, starts_worker.as_mut()) {
+                                while let Some(ns) = claim_cold_start(next_start, cold, w) {
+                                    starts_ns += ns;
+                                }
+                            }
                             break;
                         }
                         let (tx, tz) = claims_ref[idx];
@@ -12914,6 +12949,15 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                                 carve_scratch = CarveScratch::new();
                             }
                         }
+                        // One cold start per carver claim: the two queues drain together
+                        // instead of the starts pass finishing before the first carve starts.
+                        if let (Some(cold), Some(w)) = (starts, starts_worker.as_mut()) {
+                            starts_ns += claim_cold_start(next_start, cold, w).unwrap_or(0);
+                        }
+                    }
+                    starts_cpu_ns.fetch_add(starts_ns, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(w) = starts_worker {
+                        w.end();
                     }
                     CARVE_WORKER_GEN.with(|cell| {
                         *cell.borrow_mut() = Some((data_ptr, gen_seq, gen));
@@ -12932,7 +12976,8 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                 results[idx] = Some(slot);
             }
         }
-    }
+        starts_cpu_ns.into_inner()
+    };
     // The commit order is the claim order, so the writes, the marks and the WG heightmaps
     // land exactly where the serial ring put them.
     let mut pre_cols: Vec<((i32, i32), std::sync::Arc<ChunkCols>)> = Vec::new();
@@ -12961,6 +13006,61 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
     if !pre_biomes.is_empty() {
         g.merge_chunk_biomes(pre_biomes);
     }
+    cold_starts_cpu_ns
+}
+
+/// Claim one cold structure start for this worker, returning the CPU time it took.
+///
+/// `None` means the queue is empty — either there was no cold work in this batch or every
+/// coordinate has been claimed. The claim is a single relaxed increment, so the "is anything
+/// left" test costs one atomic once the queue is drained.
+fn claim_cold_start(
+    next: &std::sync::atomic::AtomicUsize,
+    cold: &ColdStarts,
+    worker: &mut ColdStartsWorker,
+) -> Option<u64> {
+    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if idx >= cold.len() {
+        return None;
+    }
+    let t0 = std::time::Instant::now();
+    worker.warm(cold, idx);
+    Some(t0.elapsed().as_nanos() as u64)
+}
+
+/// Warm a batch's cold starts on their own background scope, returning the CPU time it took.
+///
+/// This is [`carve_batch`]'s fallback arm: it runs only when there is no carver work to hide
+/// the starts behind (carvers disabled, no carver registry, or a single claim to commit on the
+/// owner). Nothing else computes them ahead of the serial feature loop, so skipping them here
+/// would move the same work into `populate_parallel`'s critical path.
+fn warm_cold_starts(jobs: usize, starts: Option<&ColdStarts>) -> u64 {
+    let Some(starts) = starts else {
+        return 0;
+    };
+    let workers = jobs.max(1).min(starts.len());
+    let next_start = std::sync::atomic::AtomicUsize::new(0);
+    let starts_cpu_ns = std::sync::atomic::AtomicU64::new(0);
+    bg_scope!(|s| {
+        for _ in 0..workers {
+            let next_start = &next_start;
+            let starts_cpu_ns = &starts_cpu_ns;
+            s.spawn(move || {
+                // M3 P1a M1/M4: everything this thread does is off-owner work.
+                let _m3w = crate::worldgen::M3WorkerScope::enter();
+                let mut worker = ColdStartsWorker::begin(starts);
+                let mut starts_ns = 0u64;
+                while let Some(ns) = claim_cold_start(next_start, starts, &mut worker) {
+                    starts_ns += ns;
+                }
+                starts_cpu_ns.fetch_add(starts_ns, std::sync::atomic::Ordering::Relaxed);
+                worker.end();
+                // The meter is per thread: without this the workers' counts die with them.
+                crate::worldgen::m3_flush();
+            });
+        }
+    });
+    starts_cpu_ns.into_inner()
 }
 
 /// What a worker left in its slot: the carve, or the chunk it could not build columns for.
@@ -13022,13 +13122,45 @@ fn populate_diag_env() -> bool {
         || SPC_TRACE_SINK.with(|s| s.borrow().is_some())
 }
 
-/// Pre-carve the union of every pending chunk's 3x3 before any feature runs.
+/// What one [`precarve_order`] call moved off the serial path, for `[pop-prof]`.
+pub(crate) struct PrecarveStats {
+    /// Cold structure starts the batch warmed (0 below the wave threshold).
+    pub cold_starts: usize,
+    /// Those starts' CPU time across the workers, which overlaps the carve pass.
+    pub starts_cpu_ns: u64,
+}
+
+/// Pre-carve the union of every pending chunk's 3x3 before any feature runs, warming the
+/// batch's cold structure starts in the same work queue.
 ///
 /// Serial `populate_body` carves `(sx,sz)` and its ring before `(sx,sz)`'s features, so a
 /// feature may read a neighbour's carved air. The batch leaves those claims and writes on the
 /// owner first, which makes every later `carve_ring` a no-op (`begin_carve` returns false) and
 /// removes the 49+ tiny per-chunk scopes the old loop spawned.
-pub(crate) fn precarve_order(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
+///
+/// The cold starts used to be a separate `prewarm_starts` scope that finished *before* the
+/// first carver ran, so its whole cost was added to the stage: measured on the 16x16 dump,
+/// `prewarm_starts` was 81-118 ms of a 210-626 ms populate, one batch of it 95.9 ms — a single
+/// Village / Trial Chamber / Stronghold start on the critical path. Both halves are pure reads
+/// of `data` + `starts_round` + the prefetched base terrain and write disjoint stores, so they
+/// run in one queue: the slow start is claimed at `t = 0` while every other worker carves.
+pub(crate) fn precarve_order(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> PrecarveStats {
+    // Cold starts are collected before any worker exists: they are owner-side placement-grid
+    // work, and a coordinate is only cold if the owner's cache has not answered it yet. Below
+    // the wave threshold the batch keeps the old shape (no warming): its starts are answered by
+    // the first feature pass that asks, which is what the serial arm does.
+    let cold = if pending.len() >= 4 && jobs > 1 {
+        collect_cold_starts(g, pending)
+    } else {
+        ColdStarts::empty(&g.data)
+    };
+    let mut stats = PrecarveStats {
+        cold_starts: cold.len(),
+        starts_cpu_ns: 0,
+    };
+    // The starts belong to the populate, not to a 450-chunk part: only the first part carries
+    // them, so a multi-part order warms every coordinate exactly once.
+    let mut first_part = true;
     // The order list and dedupe set are rebuilt identically for every populate;
     // the parked buffers carry the allocation across calls (cleared before use).
     let (mut order, mut seen) = PRECARVE_SCRATCH.with(|s| {
@@ -13073,7 +13205,13 @@ pub(crate) fn precarve_order(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
     // unnecessary `carve_batch` / `OriginGrid` barriers.
     const PER_CALL: usize = 450;
     for part in order.chunks(PER_CALL) {
-        carve_batch(g, part, jobs);
+        let part_starts = if first_part && !cold.is_empty() {
+            Some(&cold)
+        } else {
+            None
+        };
+        stats.starts_cpu_ns += carve_batch(g, part, jobs, part_starts);
+        first_part = false;
     }
     PRECARVE_SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
@@ -13088,6 +13226,7 @@ pub(crate) fn precarve_order(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
         s.0 = order;
         s.1 = seen;
     });
+    stats
 }
 
 type PrecarveScratch = (Vec<(i32, i32)>, CoordSet<(i32, i32)>);
@@ -15083,19 +15222,21 @@ pub(crate) fn populate(g: &mut Gen, sx: i32, sz: i32) {
             } else {
                 None
             };
-            precarve_order(g, &pending, jobs);
+            let stats = precarve_order(g, &pending, jobs);
             let t1 = t0.map(|_| std::time::Instant::now());
             if pending.len() >= 4 {
-                prewarm_starts(g, &pending, jobs);
-                let t2 = t0.map(|_| std::time::Instant::now());
                 let _ = populate_parallel(g, &pending, jobs);
-                if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+                if let (Some(t0), Some(t1)) = (t0, t1) {
+                    // `precarve` is now the wall time of the fused stage, and
+                    // `prewarm_starts` is the cold-start *CPU* time that ran inside it
+                    // (across the workers, so it can exceed the wall time).
                     eprintln!(
-                        "[pop-prof] n={} precarve={:.1}ms prewarm_starts={:.1}ms pop_parallel={:.1}ms",
+                        "[pop-prof] n={} precarve={:.1}ms prewarm_starts={:.1}ms/{} overlaps precarve pop_parallel={:.1}ms",
                         pending.len(),
                         t1.duration_since(t0).as_secs_f64() * 1e3,
-                        t2.duration_since(t1).as_secs_f64() * 1e3,
-                        t2.elapsed().as_secs_f64() * 1e3,
+                        stats.starts_cpu_ns as f64 / 1e6,
+                        stats.cold_starts,
+                        t1.elapsed().as_secs_f64() * 1e3,
                     );
                 }
                 return;
@@ -16040,7 +16181,7 @@ mod carver_parity_tests {
             apply_carvers(&mut serial, tx, tz);
         }
         let mut par = Gen::load(0, crate::name_to_state).expect("datapack");
-        super::carve_batch(&mut par, &coords, 4);
+        super::carve_batch(&mut par, &coords, 4, None);
 
         let a: Vec<_> = coords
             .iter()
@@ -16435,6 +16576,51 @@ mod a3a_tests {
                 }
             }
         }
+    }
+
+    /// The fused pre-carve must warm exactly the cold starts it collected, and leave the owner
+    /// in the serial arm's state.
+    ///
+    /// Two claims, and they can regress independently: the *coverage* half (every coordinate the
+    /// cold scan collected was claimed by the fused queue, so no start falls back into the serial
+    /// feature loop) and the *bytes* half (sharing one work queue with the carvers moved no
+    /// write, no mark and no WG top). Coverage is checked before `populate_parallel` runs,
+    /// because populating the chunks warms the same cache lazily and would hide a start the
+    /// fused stage never claimed.
+    #[test]
+    fn fused_precarve_warms_every_cold_start_it_collects() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let _guard = lock_gen_for_tests();
+        let order = window(5);
+        // Use a dedicated seed so sibling tests that warm `4242` in the same
+        // process cannot pre-warm the fallback starts cache ahead of this test.
+        const FUSED_SEED: u64 = 54_4242;
+        let mut b = Gen::load_preset(FUSED_SEED, crate::name_to_state, NoisePreset::Overworld)
+            .expect("parallel gen");
+        let cold = super::collect_cold_starts(&mut b, &order);
+        assert!(
+            !cold.is_empty(),
+            "the fixture must have cold starts, or this test pins nothing"
+        );
+        let stats = super::precarve_order(&mut b, &order, 5);
+        assert_eq!(
+            stats.cold_starts,
+            cold.len(),
+            "the fused stage must claim the coordinates the cold scan collected"
+        );
+        assert!(
+            super::collect_cold_starts(&mut b, &order).is_empty(),
+            "every collected coordinate must be warm after the fused pre-carve"
+        );
+        let _ = super::populate_parallel(&mut b, &order, 5);
+        let b = state(&mut b, 0, 0, 5);
+        let mut a = Gen::load_preset(FUSED_SEED, crate::name_to_state, NoisePreset::Overworld)
+            .expect("serial gen");
+        serial(&mut a, &order);
+        let a = state(&mut a, 0, 0, 5);
+        assert_same(&a, &b, "fused pre-carve + cold starts, jobs=5");
     }
 
     /// M51: the 8x8 window at both ends of the job range. It is the widest window whose
