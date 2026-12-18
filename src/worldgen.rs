@@ -22635,7 +22635,7 @@ pub fn terrain_section(
     sy: i32,
     cz: i32,
     populate: impl FnMut(&mut Gen, i32, i32),
-) -> Option<Box<[u32; 4096]>> {
+) -> Option<TerrainSectionRows> {
     terrain_section_dim(active_dim(), cx, sy, cz, populate)
 }
 
@@ -22655,6 +22655,17 @@ impl std::ops::Deref for TerrainSectionRows {
         match self {
             Self::Shared(arc) => arc.as_ref(),
             Self::Owned(boxed) => boxed.as_ref(),
+        }
+    }
+}
+
+impl TerrainSectionRows {
+    /// The rows as an owned `Box`, copying a shared `Arc` only for a caller that needs
+    /// to mutate them; a `Shared` row stays zero-copy everywhere else.
+    pub fn into_box(self) -> Box<[u32; 4096]> {
+        match self {
+            Self::Owned(boxed) => boxed,
+            Self::Shared(arc) => Box::new(*arc.as_ref()),
         }
     }
 }
@@ -22728,13 +22739,13 @@ pub fn terrain_section_dim(
     sy: i32,
     cz: i32,
     populate: impl FnMut(&mut Gen, i32, i32),
-) -> Option<Box<[u32; 4096]>> {
+) -> Option<TerrainSectionRows> {
     if let Some(section) = custom_terrain_section(dimension, cx, sy, cz) {
-        return Some(section);
+        return Some(TerrainSectionRows::Owned(section));
     }
     ensure_dim_generator(dimension);
     let mut gg = gen_lock_dim(dimension);
-    gg.as_mut()?.terrain_section_at(cx, sy, cz, populate).into()
+    Some(gg.as_mut()?.terrain_section_at(cx, sy, cz, populate))
 }
 
 /// Batch [`terrain_section_dim`] for an entire chunk column `min_y..top` (step 16),
@@ -22859,18 +22870,17 @@ impl Gen {
 
     /// [`terrain_section`] for one generator, without taking the registry's lock. The two
     /// halves are described there; this is the same body so a test can compare a prefetched
-    /// arm and a serial arm on two independent generators.
+    /// arm and a serial arm on two independent generators. The rows come back as
+    /// [`TerrainSectionRows`] so a section no feature overrides borrows the generator's own
+    /// cached `Arc` instead of copying it into a fresh `Box`.
     pub(crate) fn terrain_section_at(
         &mut self,
         cx: i32,
         sy: i32,
         cz: i32,
         mut populate: impl FnMut(&mut Gen, i32, i32),
-    ) -> Box<[u32; 4096]> {
-        match self.terrain_section_rows_at(cx, sy, cz, &mut populate) {
-            TerrainSectionRows::Owned(arr) => arr,
-            TerrainSectionRows::Shared(arc) => Box::new(*arc.as_ref()),
-        }
+    ) -> TerrainSectionRows {
+        self.terrain_section_rows_at(cx, sy, cz, &mut populate)
     }
 
     /// Batch [`terrain_section_rows_at`] across an entire chunk column `min_y..top` (step 16)
@@ -29707,6 +29717,51 @@ mod wg_tests {
         }
     }
 
+    /// M48: a section the prefetch store already holds must be *borrowed*, not copied.
+    ///
+    /// `terrain_section_at` used to answer with `Box::new(*arc.as_ref())` — a 16 KiB copy
+    /// per section on the streaming path — while the store's own `Arc` sat right beside it.
+    /// The rows now come back as [`TerrainSectionRows`], so a section no feature override
+    /// lands in is the store's allocation pointer for pointer, and only a section whose
+    /// rows an override actually rewrites is materialized.
+    #[test]
+    fn a_cached_section_is_borrowed_instead_of_copied() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let local = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
+            .expect("generator for the fixture seed");
+        let data = std::sync::Arc::clone(&local.data);
+        let keys = [(0, 0)];
+        let lo = min_y();
+        let hi = min_y() + (max_y() + 1 - min_y()) / 16 * 16 - 16;
+        let cols = prefetch_cols_with(&data, None, &keys, 2, None);
+        let prefetched = prefetch_terrain(&data, None, &keys, &cols, lo, hi, 2, None);
+        let mut g = Gen::fresh_scratch(data);
+        g.install_prefetched(prefetched);
+        let mut shared = 0usize;
+        let mut sy = lo;
+        while sy <= hi {
+            let key = (0, sy, 0);
+            let cached = g.terr_c.get(&key).cloned();
+            let rows = g.terrain_section_at(0, sy, 0, crate::feature::populate);
+            if let (TerrainSectionRows::Shared(arc), Some(cached)) = (&rows, cached) {
+                assert!(
+                    std::sync::Arc::ptr_eq(arc, &cached),
+                    "section {sy}: a shared row must be the store's own allocation"
+                );
+                shared += 1;
+            }
+            sy += 16;
+        }
+        assert!(
+            shared > 0,
+            "the prefetched store holds every section of this column, so at least one row \
+             must have been borrowed instead of copied"
+        );
+    }
+
     /// M3 Slice P1b (`specs/chunk-parallelism`): opening a round's shared terrain caches changes
     /// no byte.
     ///
@@ -29979,7 +30034,7 @@ mod wg_tests {
         let prefetched = prefetch_terrain(&data, None, &keys, &cols, lo, hi, 2, None);
         // The serial reference: no store at all, every section filled inline.
         let mut reference = Gen::fresh_scratch(data.clone());
-        let mut want: Vec<Box<[u32; 4096]>> = Vec::new();
+        let mut want: Vec<TerrainSectionRows> = Vec::new();
         for &(cx, cz) in &keys {
             let mut sy = lo;
             while sy <= hi {

@@ -1251,7 +1251,8 @@ fn full_uv_quad(texture: &str) -> BakedModelQuad {
     BakedModelQuad {
         positions: [[0.0; 3]; 4],
         normal: [0.0, 1.0, 0.0],
-        texture: texture.to_string(),
+        texture: std::sync::Arc::from(texture),
+        texture_id: 0,
         uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
         cullface: None,
         tintindex: -1,

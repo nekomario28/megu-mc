@@ -858,13 +858,13 @@ impl CompiledAssetBundle {
     /// normalized atlas UVs. Fails closed when the texture is not packed.
     fn atlas_baked_quad(&self, quad: &BakedModelQuad) -> Result<AtlasBakedQuad, AssetPipelineError> {
         let tile = self.atlas.tile_rect(&quad.texture).ok_or_else(|| {
-            AssetPipelineError::Atlas(AtlasError::TextureNotInAtlas(quad.texture.clone()))
+            AssetPipelineError::Atlas(AtlasError::TextureNotInAtlas(quad.texture.to_string()))
         })?;
         let uv = remap_baked_quad_uvs(&self.atlas, quad).map_err(AssetPipelineError::Atlas)?;
         Ok(AtlasBakedQuad {
             positions: quad.positions,
             normal: quad.normal,
-            texture: quad.texture.clone(),
+            texture: quad.texture.to_string(),
             uv,
             tile,
             cullface: quad.cullface,

@@ -127,7 +127,7 @@ pub use mesh::{
 pub use model_baker::{
     bake_model, resolve_item_override, Axis, BakedModel, BakedModelQuad, ElementFace,
     ElementRotation, ItemModelOverride, JsonError, ModelElement, ModelError, RawModelJson,
-    ResourcePackModelStack, MAX_ELEMENTS_PER_MODEL, MAX_JSON_DEPTH, MAX_MODEL_COORD,
+    ResourcePackModelStack, TextureIdTable, MAX_ELEMENTS_PER_MODEL, MAX_JSON_DEPTH, MAX_MODEL_COORD,
     MAX_PARENT_DEPTH, MIN_MODEL_COORD, MODEL_UNITS_PER_BLOCK,
 };
 pub use region::{

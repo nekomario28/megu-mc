@@ -1964,7 +1964,7 @@ fn remap_quad_uvs(
     half_texel_inset: bool,
 ) -> Result<[[f32; 2]; 4], AtlasError> {
     let placement = find_placement(atlas, &quad.texture)
-        .ok_or_else(|| AtlasError::TextureNotInAtlas(quad.texture.clone()))?;
+        .ok_or_else(|| AtlasError::TextureNotInAtlas(quad.texture.to_string()))?;
     let mut rect = atlas.placement_uv_rect(placement);
     if half_texel_inset {
         // Pull each edge in by half a texel so bilinear samples land on

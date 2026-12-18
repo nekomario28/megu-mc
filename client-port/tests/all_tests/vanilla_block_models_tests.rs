@@ -66,7 +66,7 @@ fn variants_match_property_subsets_and_bake_parent_and_rotations() {
     );
     let mesh = cache.get_or_bake(0).unwrap();
     assert_eq!(mesh.quads.len(), 1);
-    assert_eq!(mesh.quads[0].texture, "minecraft:block/oak_stairs");
+    assert_eq!(&*mesh.quads[0].texture, "minecraft:block/oak_stairs");
     assert!(!mesh.is_full_opaque_cube);
     assert!(
         mesh.quads[0]
@@ -194,7 +194,7 @@ fn state_cache_retains_hits_and_misses_and_classifies_full_cubes() {
     assert!(!unclassified.get_or_bake(0).unwrap().is_full_opaque_cube);
     let mut cache =
         BakedBlockStateCache::new_with_greedy_material_check(catalog, states, |state, quad| {
-            state == 0 && quad.texture == "minecraft:block/stone"
+            state == 0 && &*quad.texture == "minecraft:block/stone"
         });
     assert!(cache.get_or_bake(0).unwrap().is_full_opaque_cube);
     assert!(cache.get_or_bake(0).unwrap().is_full_opaque_cube);
@@ -264,13 +264,13 @@ fn section_bakes_position_weighted_faces_and_preserves_water_and_face_tint() {
         assert_eq!(baked[0].ao, [megu_client_mesh::AO_LEVEL_OPEN; 4]);
         assert!(baked[0].ambient_occlusion);
         assert_eq!(baked[0].biome_tint, Some(block.tint));
-        assert_eq!(baked[0].quad.texture, "minecraft:block/grass");
+        assert_eq!(&*baked[0].quad.texture, "minecraft:block/grass");
         directions.insert(baked[0].quad.cullface.unwrap());
         assert_eq!(baked[1].biome_tint, None);
         // Multipart ambient occlusion follows the first matching selector's
         // model rather than varying per concatenated part.
         assert!(baked[1].ambient_occlusion);
-        assert_eq!(baked[1].quad.texture, "minecraft:block/dirt");
+        assert_eq!(&*baked[1].quad.texture, "minecraft:block/dirt");
         assert!(baked[1].quad.positions.iter().all(|point| point[1] == 4.5));
     }
     assert_eq!(directions.len(), 2);
@@ -340,7 +340,7 @@ fn single_state_bake_reports_missing_states_and_selector_positions() {
         .bake_state_quads_at("minecraft:oak_fence[north=true,east=false]", [0; 3])
         .expect("multipart bake");
     assert_eq!(single.len(), 1);
-    assert_eq!(single[0].texture, "minecraft:block/north");
+    assert_eq!(&*single[0].texture, "minecraft:block/north");
 }
 
 /// A bottom slab whose `up` face is the only quad, plus the catalog state that
@@ -726,4 +726,60 @@ fn element_less_jar_model_masks_the_cell_so_the_ber_owns_it() {
         "an unresolvable state still falls back to its certified cube"
     );
     assert!(baked.is_empty());
+}
+
+/// Every quad a catalog bakes carries the catalog's dense interned texture id:
+/// one id and one shared `Arc<str>` allocation per sprite, `1..=len()`, and the
+/// same answer on every bake of the same catalog — the property the renderer's
+/// sprite-index cache indexes with.
+#[test]
+fn catalog_bakes_carry_dense_shared_texture_ids() {
+    let layers = vec![vec![
+        entry(
+            "assets/minecraft/blockstates/twin.json",
+            r##"{"variants":{"":{"model":"minecraft:block/twin"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/twin.json",
+            r##"{"textures":{"a":"minecraft:block/alpha","b":"minecraft:block/beta"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#a"},"down":{"texture":"#a"},"north":{"texture":"#b"}}}]}"##,
+        ),
+    ]];
+    let catalog = VanillaBlockModelCatalog::new(layers);
+    let ids = catalog.texture_ids();
+    assert_eq!(
+        ids.len(),
+        2,
+        "both `textures` values are interned, the `#alias` references are not"
+    );
+    let quads = catalog
+        .bake_state_quads_at("minecraft:twin", [0; 3])
+        .expect("twin bakes");
+    assert_eq!(quads.len(), 3);
+    for quad in &quads {
+        assert!(
+            (1..=ids.len() as u32).contains(&quad.texture_id),
+            "{} carries an id outside 1..={}",
+            quad.texture,
+            ids.len()
+        );
+        let (id, shared) = ids.get(&*quad.texture).expect("baked texture is interned");
+        assert_eq!(id, quad.texture_id, "{} id disagrees with the table", quad.texture);
+        assert_eq!(
+            &**shared, &*quad.texture,
+            "the table hands out the same name it interned"
+        );
+    }
+    // The two faces sharing `#a` share one allocation and one id.
+    assert_eq!(quads[0].texture_id, quads[1].texture_id);
+    assert!(std::sync::Arc::ptr_eq(&quads[0].texture, &quads[1].texture));
+    assert_ne!(quads[2].texture_id, quads[0].texture_id);
+
+    // Re-baking the same catalog is idempotent: same ids, same allocations.
+    let again = catalog
+        .bake_state_quads_at("minecraft:twin", [0; 3])
+        .expect("twin bakes twice");
+    for (first, second) in quads.iter().zip(&again) {
+        assert_eq!(first.texture_id, second.texture_id);
+        assert!(std::sync::Arc::ptr_eq(&first.texture, &second.texture));
+    }
 }

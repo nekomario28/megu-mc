@@ -4926,7 +4926,7 @@ impl WorldState {
             BakedBlockStateCache::new_shared_with_greedy_material_check(
                 Arc::clone(&catalog),
                 Arc::from(self.blocks.state_names()),
-                move |_state_id, quad| lookup(quad.texture.as_str()).is_some(),
+                move |_state_id, quad| lookup(&*quad.texture).is_some(),
             ),
         );
         self.block_model_catalog = Some(catalog);

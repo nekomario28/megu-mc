@@ -61,7 +61,8 @@ fn axis_quad(normal: [f32; 3], positions: [[f32; 3]; 4]) -> BakedModelQuad {
     BakedModelQuad {
         positions,
         normal,
-        texture: "minecraft:block/stone".to_string(),
+        texture: std::sync::Arc::from("minecraft:block/stone"),
+        texture_id: 0,
         // Deliberately not the decal layout: the overlay must ignore these.
         uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
         cullface: None,
@@ -411,7 +412,7 @@ fn model_uvs_are_discarded_in_favour_of_the_projection() {
     let mut first = axis_quad([0.0, 1.0, 0.0], positions);
     let mut second = axis_quad([0.0, 1.0, 0.0], positions);
     second.uv = [[3.0, 7.0], [9.0, 1.0], [5.0, 5.0], [2.0, 8.0]];
-    second.texture = "minecraft:block/dirt".to_string();
+    second.texture = std::sync::Arc::from("minecraft:block/dirt");
     first.tintindex = 2;
     assert_eq!(
         crack_quad_from_model(&first),

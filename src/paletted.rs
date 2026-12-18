@@ -734,7 +734,7 @@ pub(crate) fn run_paletted_bench() {
         ("end", worldgen::NoisePreset::End, 10i32, 16usize),             // 100 * 16 = 1,600
     ];
 
-    let mut sections_raw: Vec<Box<[u32; 4096]>> = Vec::with_capacity(11_000);
+    let mut sections_raw: Vec<worldgen::TerrainSectionRows> = Vec::with_capacity(11_000);
     let mut sections_packed: Vec<PalettedSection> = Vec::with_capacity(11_000);
     let mut ow_bytes = 0usize;
     let mut ow_sections = 0usize;
@@ -1252,7 +1252,7 @@ mod paletted_tests {
             ("nether", worldgen::NoisePreset::Nether, 3i32, 16usize),
             ("end", worldgen::NoisePreset::End, 3i32, 16usize),
         ];
-        let mut raws: Vec<Box<[u32; 4096]>> = Vec::new();
+        let mut raws: Vec<worldgen::TerrainSectionRows> = Vec::new();
         let mut packed: Vec<PalettedSection> = Vec::new();
         let mut secs_per_chunk = 0usize;
         let mut wire = Vec::with_capacity(16384);

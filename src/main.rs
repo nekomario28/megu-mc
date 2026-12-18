@@ -10409,6 +10409,163 @@ fn with_entity_key<R>(eid: i32, f: impl FnOnce(&str) -> R) -> R {
     })
 }
 
+/// The per-mob registry facts the serial mob loop needs, snapshotted once per
+/// dimension pass by [`fill_mob_tick_facts`].
+///
+/// Only facts that hold for a *live* mob across one pass are cached here.
+/// `live_mob_states()` is deliberately absent: the pet sitting flag is read both
+/// before and after the mob's own AI step in the same iteration, and the
+/// armadillo state another mob's iteration can roll is read cross-mob for the
+/// `scared` perception flag, so both stay live.
+#[derive(Clone, Copy, Default)]
+struct MobTickFacts {
+    no_ai: bool,
+    invulnerable: bool,
+    has_helmet: bool,
+    wears_leather: bool,
+    /// `generic.attack_damage` has a row in `attrs()` for this mob. The value
+    /// itself folds command modifiers and live effects, so it is resolved at
+    /// the attack site — and only when this flag is set, which keeps the
+    /// common no-row mob lock-free.
+    attack_damage_row: bool,
+    /// The mob's persisted `TicksFrozen`, in server ticks and capped like the
+    /// live counter. Only seeds that counter on its first miss.
+    ticks_frozen: u32,
+}
+
+thread_local! {
+    /// Reusable [`MobTickFacts`] buffer, one entry per snapshot mob.
+    static MOB_TICK_FACTS: std::cell::RefCell<Vec<MobTickFacts>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// This dimension pass's [`MobTickFacts`], taken from the TLS buffer and handed
+/// back on drop so its allocation survives across dimensions and ticks.
+struct MobTickFactsBuf(Vec<MobTickFacts>);
+
+impl MobTickFactsBuf {
+    fn acquire(mobs_snap: &[Arc<Mob>]) -> Self {
+        let mut facts = MOB_TICK_FACTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        facts.clear();
+        facts.resize(mobs_snap.len(), MobTickFacts::default());
+        fill_mob_tick_facts(mobs_snap, &mut facts);
+        Self(facts)
+    }
+
+    /// The facts of snapshot mob `idx`; one entry exists per mob in `mobs_snap`.
+    fn at(&self, idx: usize) -> MobTickFacts {
+        self.0[idx]
+    }
+}
+
+impl std::ops::Drop for MobTickFactsBuf {
+    fn drop(&mut self) {
+        MOB_TICK_FACTS.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// Fill `out[i]` with the registry facts of `mobs_snap[i]`, taking each registry
+/// lock once for the whole snapshot instead of once per mob per fact.
+///
+/// Coherence with the mob loop — every write the loop can reach:
+/// - `retire_mob_side_tables` removes this eid's `data_entity_extras` and
+///   `mob_equipment` rows, and only ever for a mob the same iteration killed
+///   (`remove_live_mob`, `convert_live_mob`). A killed mob reads nothing: the
+///   `hp <= 0` gate right after the facts are copied out returns first.
+/// - `convert_live_mob` also retires those rows for the *converted* mob, which
+///   is still live, but `apply_live_mob_effects` answers `ConvertEntity` with
+///   `continue` before `is_no_ai`/`attack_damage_row` are consulted again, and
+///   `has_helmet`/`wears_leather` are read before the effect step runs at all.
+/// - `attrs` rows are never retired inside a tick (only spawn, `/attribute`,
+///   NBT and chunk save/unload touch them), so the attack-damage presence test
+///   is pass-stable.
+/// Nothing else in the loop equips, un-NPCs or re-attributes a live mob, let
+/// alone another mob's. Entries are keyed by snapshot index, so the by-eid
+/// lookups happen here exactly once instead of per read site.
+fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
+    if mobs_snap.is_empty() {
+        return;
+    }
+    let extras = data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !extras.is_empty() {
+        let cap = server_ticks(140) as u32;
+        for (facts, mob) in out.iter_mut().zip(mobs_snap) {
+            with_entity_key(mob.eid, |key| {
+                let Some(tag) = extras.get(key) else {
+                    return;
+                };
+                facts.no_ai = tag
+                    .get("NoAI")
+                    .and_then(data_nbt_f64)
+                    .is_some_and(|v| v != 0.0);
+                facts.invulnerable = tag
+                    .get("Invulnerable")
+                    .and_then(data_nbt_f64)
+                    .is_some_and(|v| v != 0.0);
+                facts.ticks_frozen = tag
+                    .get("TicksFrozen")
+                    .and_then(|t| match t {
+                        ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                        ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+                    .min(cap);
+            });
+        }
+    }
+    drop(extras);
+    let equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+    if !equipment.is_empty() {
+        for (facts, mob) in out.iter_mut().zip(mobs_snap) {
+            let Some(eq) = equipment.get(&mob.eid) else {
+                continue;
+            };
+            facts.has_helmet = eq.get(EquipmentSlot::Head).1 > 0;
+            // Powder snow freeze damage for mobs; the vanilla
+            // `freeze_immune_entity_types` tag (polar bear, snow golem, stray,
+            // wither) and any worn leather armor (`#minecraft:freeze_immune_wearables`)
+            // are exempt.
+            facts.wears_leather = [
+                EquipmentSlot::Head,
+                EquipmentSlot::Chest,
+                EquipmentSlot::Legs,
+                EquipmentSlot::Feet,
+                EquipmentSlot::Body,
+            ]
+            .into_iter()
+            .any(|slot| {
+                let st = eq.get(slot);
+                st.1 > 0
+                    && item_to_name(st.0).is_some_and(|n| {
+                        matches!(
+                            n,
+                            "leather_helmet"
+                                | "leather_chestplate"
+                                | "leather_leggings"
+                                | "leather_boots"
+                                | "leather_horse_armor"
+                        )
+                    })
+            });
+        }
+    }
+    drop(equipment);
+    let attr_rows = attrs().lock().unwrap_or_else(|e| e.into_inner());
+    if !attr_rows.is_empty() {
+        for (facts, mob) in out.iter_mut().zip(mobs_snap) {
+            facts.attack_damage_row = with_entity_key(mob.eid, |key| {
+                attr_rows
+                    .get(key)
+                    .and_then(|map| map.get("generic.attack_damage"))
+                    .is_some()
+            });
+        }
+    }
+}
+
 /// Phase 2 of `mob_tick` for one dimension: `pushEntities` and the untouched
 /// serial mob loop. Every mutation, broadcast and RNG draw in the tick's mob
 /// phase happens here, in `DimId::all_registered()` order — the prepare pass
@@ -10487,34 +10644,25 @@ fn commit_live_mob_dimension(
     for (idx, mob) in mobs_snap.iter().enumerate() {
         by_eid.entry(mob.eid).or_insert(idx);
     }
+    // One registry snapshot for the whole pass: every `NoAI`/`Invulnerable`/
+    // helmet/leather/attack-damage row the loop reads is resolved here instead
+    // of one lock and one `e:<eid>` lookup per mob per fact.
+    let facts = MobTickFactsBuf::acquire(mobs_snap);
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
         if dead_by_cramming[mob_idx] {
             continue;
         }
-        // Check `NoAI`/`Invulnerable` before acquiring `m.pos` so lock order stays flat.
-        let (is_no_ai, is_invulnerable) = with_entity_key(m.eid, |key| {
-            data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(key)
-                .map_or((false, false), |tag| {
-                    (
-                        tag.get("NoAI").and_then(data_nbt_f64).is_some_and(|v| v != 0.0),
-                        tag.get("Invulnerable")
-                            .and_then(data_nbt_f64)
-                            .is_some_and(|v| v != 0.0),
-                    )
-                })
-        });
+        // `NoAI`/`Invulnerable` and the worn-gear answers come from this
+        // dimension pass's facts pre-pass, so the prologue and the rest of the
+        // iteration take no `data_entity_extras`/`mob_equipment`/`attrs` lock
+        // and `m.pos` stays acquired in the same flat lock order as before.
+        let mf = facts.at(mob_idx);
+        let (is_no_ai, is_invulnerable) = (mf.no_ai, mf.invulnerable);
         // Vanilla 1.21.1 `Zombie.aiStep`/`AbstractSkeleton.aiStep`: `NoAI:1b`
         // suppresses `serverAiStep` goals, NOT `aiStep` daylight sun-burning;
         // only `Invulnerable`, helmet, shade, water/rain, or fire resistance do.
         let skip_sun_burn = is_invulnerable;
-        let has_helmet = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&m.eid)
-            .is_some_and(|eq| eq.get(EquipmentSlot::Head).1 > 0);
+        let has_helmet = mf.has_helmet;
         let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             let (mx, my, mz, ..) = *mp;
@@ -10598,9 +10746,8 @@ fn commit_live_mob_dimension(
                         *mp = (tx, ty, tz, yaw, pitch);
                         drop(mp);
                         m.vel.lock().unwrap_or_else(|e| e.into_inner()).fill(0.0);
-                        broadcast_seen(m.eid, |_| {
-                            (0x70, entity_teleport(m.eid, tx, ty, tz, yaw, pitch, true))
-                        });
+                        let teleport_pkt = entity_teleport(m.eid, tx, ty, tz, yaw, pitch, true);
+                        broadcast_seen_packet(m.eid, 0x70, &teleport_pkt);
                         continue;
                     }
                 }
@@ -10637,9 +10784,8 @@ fn commit_live_mob_dimension(
                 if travel.moved != [0.0; 3] {
                     let (x, y, z, yaw, pitch) = *mp;
                     let grounded = mob_has_support_dim(dim, m.etype, x, y, z);
-                    broadcast_seen(m.eid, |_| {
-                        (0x70, entity_teleport(m.eid, x, y, z, yaw, pitch, grounded))
-                    });
+                    let teleport_pkt = entity_teleport(m.eid, x, y, z, yaw, pitch, grounded);
+                    broadcast_seen_packet(m.eid, 0x70, &teleport_pkt);
                 }
             }
         } else {
@@ -10673,9 +10819,8 @@ fn commit_live_mob_dimension(
                 if moved {
                     let (x, y, z, yaw, pitch) = *mp;
                     let grounded = mob_has_support_dim(dim, m.etype, x, y, z);
-                    broadcast_seen(m.eid, |_| {
-                        (0x70, entity_teleport(m.eid, x, y, z, yaw, pitch, grounded))
-                    });
+                    let teleport_pkt = entity_teleport(m.eid, x, y, z, yaw, pitch, grounded);
+                    broadcast_seen_packet(m.eid, 0x70, &teleport_pkt);
                 }
             } else {
                 let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
@@ -10890,35 +11035,8 @@ fn commit_live_mob_dimension(
         // Powder snow freeze damage for mobs; the vanilla
         // `freeze_immune_entity_types` tag (polar bear, snow golem, stray,
         // wither) and any worn leather armor (`#minecraft:freeze_immune_wearables`)
-        // are exempt.
-        let wears_leather = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&m.eid)
-            .is_some_and(|eq| {
-                [
-                    EquipmentSlot::Head,
-                    EquipmentSlot::Chest,
-                    EquipmentSlot::Legs,
-                    EquipmentSlot::Feet,
-                    EquipmentSlot::Body,
-                ]
-                .into_iter()
-                .any(|slot| {
-                    let st = eq.get(slot);
-                    st.1 > 0
-                        && item_to_name(st.0).is_some_and(|n| {
-                            matches!(
-                                n,
-                                "leather_helmet"
-                                    | "leather_chestplate"
-                                    | "leather_leggings"
-                                    | "leather_boots"
-                                    | "leather_horse_armor"
-                            )
-                        })
-                })
-            });
+        // are exempt, both from the facts pre-pass.
+        let wears_leather = mf.wears_leather;
         let freeze_immune =
             etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"]) || wears_leather;
         let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
@@ -10935,20 +11053,7 @@ fn commit_live_mob_dimension(
             let cap = server_ticks(140) as u32;
             let cur = match map.get(&m.eid).copied() {
                 Some(v) => v,
-                None => with_entity_key(m.eid, |key| {
-                    data_entity_extras()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(key)
-                        .and_then(|t| t.get("TicksFrozen"))
-                        .and_then(|t| match t {
-                            ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
-                            ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
-                            _ => None,
-                        })
-                        .unwrap_or(0)
-                        .min(cap)
-                }),
+                None => mf.ticks_frozen.min(cap),
             };
             let next = if in_powder_snow && !freeze_immune {
                 (cur + 1).min(cap)
@@ -11180,12 +11285,8 @@ fn commit_live_mob_dimension(
         };
         if grew_up {
             let eid = m.eid;
-            broadcast_seen(eid, move |_| {
-                (
-                    0x58,
-                    live_mob_metadata(eid, MOB_BABY_META_INDEX, MOB_BABY_META_KIND, 0),
-                )
-            });
+            let baby_meta = live_mob_metadata(eid, MOB_BABY_META_INDEX, MOB_BABY_META_KIND, 0);
+            broadcast_seen_packet(eid, 0x58, &baby_meta);
             // `Turtle.ageBoundaryReached` (`cgf.k()`): `super` first, then
             // `if (!isBaby() && doMobLoot) spawnAtLocation(TURTLE_SCUTE, 1)`.
             // The age only reaches 0 through this pass, so the turtle is an
@@ -11420,19 +11521,13 @@ fn commit_live_mob_dimension(
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
-                let dmg = with_entity_key(m.eid, |key| {
-                    let has_attack_damage = attrs()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(key)
-                        .and_then(|map| map.get("generic.attack_damage"))
-                        .is_some();
-                    if has_attack_damage {
+                let dmg = if mf.attack_damage_row {
+                    with_entity_key(m.eid, |key| {
                         attr_effective_of(key, "generic.attack_damage") as f32
-                    } else {
-                        3.0
-                    }
-                });
+                    })
+                } else {
+                    3.0
+                };
                 live_mob_melee(m, player.client, pos, dmg, 0.35);
             }
         } else if let Some(victim_eid) = result.attack_target {
@@ -11440,32 +11535,26 @@ fn commit_live_mob_dimension(
                 other.dim == dim && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
             });
             if let Some(victim) = victim {
-                let dmg = with_entity_key(m.eid, |key| {
-                    let has_attack_damage = attrs()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(key)
-                        .and_then(|map| map.get("generic.attack_damage"))
-                        .is_some();
-                    if has_attack_damage {
+                let dmg = if mf.attack_damage_row {
+                    with_entity_key(m.eid, |key| {
                         attr_effective_of(key, "generic.attack_damage") as f32
-                    } else if etype_is(m.etype, "iron_golem") {
-                        15.0
-                    } else if etype_is(m.etype, "wolf") {
-                        4.0
-                    } else if etype_is(m.etype, "fox") {
-                        2.0
-                    } else {
-                        3.0
-                    }
-                });
+                    })
+                } else if etype_is(m.etype, "iron_golem") {
+                    15.0
+                } else if etype_is(m.etype, "wolf") {
+                    4.0
+                } else if etype_is(m.etype, "fox") {
+                    2.0
+                } else {
+                    3.0
+                };
                 if etype_is(m.etype, "iron_golem") {
                     // Vanilla IronGolem.doHurtTarget: broadcast entity event 4
                     // (arm swing) and fling target upward.
                     let mut ev = Vec::with_capacity(5);
                     ev.extend_from_slice(&m.eid.to_be_bytes());
                     ev.push(4);
-                    broadcast_seen(m.eid, |_| (0x1f, ev.clone()));
+                    broadcast_seen_packet(m.eid, 0x1f, &ev);
                 }
                 let _ = apply_mob_damage_mitigated(
                     victim,
@@ -22471,9 +22560,15 @@ fn drain_piston_pass_outputs(
             write_pos(&mut p, x, y, z);
             p.extend_from_slice(&(st as i32).to_be_bytes());
             p.push(0);
-            broadcast_near(dim, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, -1, |_c| {
-                (0x28, p.clone())
-            });
+            broadcast_near_packet(
+                dim,
+                f64::from(x) + 0.5,
+                f64::from(y) + 0.5,
+                f64::from(z) + 0.5,
+                -1,
+                0x28,
+                &p,
+            );
         }
         if let Some(stacks) = block_loot_drop_stacks(st, None, Some((dim, x, y, z))) {
             for stack in stacks {
@@ -31273,7 +31368,10 @@ fn pre_edit_light_chunk(
         } else if let Some(terrain) =
             worldgen::terrain_section_dim(dim, cx, sy, cz, feature::populate)
         {
-            for state in *terrain {
+            // `iter()` rather than `*terrain`: the rows are either an owned box
+            // or a shared cached `Arc`, and iterating borrows them instead of
+            // copying 16 KiB onto the stack.
+            for &state in terrain.iter() {
                 blocks.push(
                     *props
                         .entry(state)

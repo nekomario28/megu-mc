@@ -362,7 +362,8 @@ fn cube_face(normal: [f32; 3], positions: [[f32; 3]; 4]) -> BakedModelQuad {
     BakedModelQuad {
         positions,
         normal,
-        texture: String::new(),
+        texture: Arc::from(""),
+        texture_id: 0,
         uv: [[0.0; 2]; 4],
         cullface: None,
         tintindex: -1,

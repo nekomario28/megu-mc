@@ -241,7 +241,7 @@ fn jar_cross_model_bakes_the_vanilla_inset_planes() {
         assert_eq!(mesh.quads.len(), 4, "two planes, both faces");
         assert!(!mesh.uses_tint, "plain flowers carry no tint index");
         for quad in &mesh.quads {
-            assert_eq!(quad.texture, texture);
+            assert_eq!(&*quad.texture, texture);
             assert_eq!(quad.tintindex, -1);
             assert!(!quad.shade, "cross.json sets shade:false");
             assert!(quad.cullface.is_none(), "cross faces never cull");
@@ -295,7 +295,7 @@ fn jar_tinted_cross_family_keeps_tintindex_zero_and_its_own_sprite() {
         assert_eq!(mesh.quads.len(), 4);
         assert!(mesh.uses_tint);
         for quad in &mesh.quads {
-            assert_eq!(quad.texture, texture);
+            assert_eq!(&*quad.texture, texture);
             assert_eq!(quad.tintindex, 0, "tinted_cross marks both faces");
             assert!(!quad.shade);
             assert_vanilla_cross_inset(&quad.positions);
@@ -311,7 +311,7 @@ fn jar_crop_model_bakes_four_planes_at_the_vanilla_offsets() {
     assert!(!mesh.uses_tint, "wheat is not a tinted crop");
     let mut planes = [0usize; 4];
     for quad in &mesh.quads {
-        assert_eq!(quad.texture, "minecraft:block/wheat_stage0");
+        assert_eq!(&*quad.texture, "minecraft:block/wheat_stage0");
         assert!(!quad.shade);
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
@@ -350,12 +350,12 @@ fn jar_flowerbed_keeps_petals_untinted_and_stems_at_tintindex_one() {
     let petals: Vec<_> = mesh
         .quads
         .iter()
-        .filter(|quad| quad.texture == "minecraft:block/pink_petals")
+        .filter(|quad| &*quad.texture == "minecraft:block/pink_petals")
         .collect();
     let stems: Vec<_> = mesh
         .quads
         .iter()
-        .filter(|quad| quad.texture == "minecraft:block/pink_petals_stem")
+        .filter(|quad| &*quad.texture == "minecraft:block/pink_petals_stem")
         .collect();
     assert_eq!(petals.len(), 2, "up and down petal faces");
     assert_eq!(stems.len(), 2, "east and west stem faces");
@@ -412,7 +412,7 @@ fn section_meshing_replaces_cross_plants_with_the_official_model() {
     assert!(
         dandelion
             .iter()
-            .all(|face| face.quad.texture == "minecraft:block/dandelion"
+            .all(|face| &*face.quad.texture == "minecraft:block/dandelion"
                 && !face.ambient_occlusion
                 && face.biome_tint.is_none()),
         "flowerbed/cross models are AO-free and carry no biome tint"

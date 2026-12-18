@@ -86,7 +86,7 @@ fn higher_priority_pack_overlays_base_model() {
         baked
             .quads
             .iter()
-            .filter(|q| q.texture == "mypack:block/frame")
+            .filter(|q| &*q.texture == "mypack:block/frame")
             .count(),
         1
     );
@@ -94,7 +94,7 @@ fn higher_priority_pack_overlays_base_model() {
         baked
             .quads
             .iter()
-            .filter(|q| q.texture == "mypack:block/glass")
+            .filter(|q| &*q.texture == "mypack:block/glass")
             .count(),
         6
     );
@@ -146,7 +146,7 @@ fn parent_chain_merges_textures_and_inherits_elements() {
         baked
             .quads
             .iter()
-            .all(|q| q.texture == "minecraft:block/stone")
+            .all(|q| &*q.texture == "minecraft:block/stone")
     );
     // ambientocclusion came from the root, the only model defining it.
     assert!(!baked.ambient_occlusion);

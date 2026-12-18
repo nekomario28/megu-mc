@@ -468,12 +468,12 @@ fn multipart_bake_concatenates_matching_parts() {
     let north = bake_blockstate(&stack, &def, &props(&[("facing", "north")]), [0, 0, 0]).unwrap();
     // north_part contributes 1 quad, base contributes 1 -> 2 total.
     assert_eq!(north.quads.len(), 2);
-    assert_eq!(north.quads[0].texture, "pack:block/n");
-    assert_eq!(north.quads[1].texture, "pack:block/b");
+    assert_eq!(&*north.quads[0].texture, "pack:block/n");
+    assert_eq!(&*north.quads[1].texture, "pack:block/b");
 
     let south = bake_blockstate(&stack, &def, &props(&[("facing", "south")]), [0, 0, 0]).unwrap();
     assert_eq!(south.quads.len(), 1);
-    assert_eq!(south.quads[0].texture, "pack:block/b");
+    assert_eq!(&*south.quads[0].texture, "pack:block/b");
 }
 
 #[test]

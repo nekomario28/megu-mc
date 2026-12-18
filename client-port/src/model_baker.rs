@@ -25,9 +25,10 @@
 //! No Mojang or third-party texture data is referenced or bundled anywhere in
 //! this file: texture *identifiers* pass through opaquely.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use megu_core::json::{JsonLimits, JsonValue};
 
@@ -645,6 +646,78 @@ fn normalize_location(raw: &str) -> String {
     }
 }
 
+/// Dense, interned texture ids for one [`ResourcePackModelStack`].
+///
+/// A bake resolves at most a few thousand distinct texture ids, and the
+/// mesher/renderer copy them per emitted face, so the table owns exactly one
+/// `Arc<str>` per id and hands out that allocation plus a dense `u32`:
+/// cloning a [`BakedModelQuad`] is then a refcount bump.
+///
+/// The table is filled from the same parsed documents the bake reads. That
+/// covers every id `resolve_texture` can return: a non-`#` face reference
+/// resolves to its own literal, and an `#alias` resolves to a literal
+/// `textures` value, so the two scans below are the complete set (alias
+/// entries are skipped because resolution never returns one).
+#[derive(Clone, Debug, Default)]
+pub struct TextureIdTable {
+    /// One shared allocation per id, so a quad clone is a refcount bump.
+    ids: HashMap<Arc<str>, u32>,
+}
+
+impl TextureIdTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of interned texture ids; the valid ids are `1..=len()`.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Dense id for `name`, assigning the next one on first sight.
+    pub fn intern(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.ids.get(name) {
+            return id;
+        }
+        // The document budget bounds the id count orders of magnitude below
+        // `u32::MAX`, so the next id is always representable.
+        let id = self.ids.len() as u32 + 1;
+        self.ids.insert(Arc::from(name), id);
+        id
+    }
+
+    /// The interned allocation and dense id for `name`, or `None` when no
+    /// document in the stack declares it.
+    pub fn get(&self, name: &str) -> Option<(u32, &Arc<str>)> {
+        self.ids
+            .get_key_value(name)
+            .map(|(shared, &id)| (id, shared))
+    }
+
+    /// Interns every texture id one model document can resolve to: its
+    /// `textures` values in key order, then its element face references in
+    /// element and `Direction` order, both skipping `#alias` entries (resolution
+    /// walks those but never returns one).
+    fn intern_model(&mut self, model: &RawModelJson) {
+        for value in model.textures.values() {
+            if !value.starts_with('#') {
+                self.intern(value);
+            }
+        }
+        for element in model.elements.iter().flatten() {
+            for face in element.faces.iter().flatten() {
+                if !face.texture.starts_with('#') {
+                    self.intern(&face.texture);
+                }
+            }
+        }
+    }
+}
+
 /// Ordered resource packs: index 0 is the lowest priority, the last pack
 /// pushed is the highest. For each `ResourceLocation` the highest pack that
 /// defines the model wins (a user's 3D pack overlays the vanilla base); the
@@ -652,6 +725,8 @@ fn normalize_location(raw: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct ResourcePackModelStack {
     packs: Vec<BTreeMap<String, RawModelJson>>,
+    /// Interned texture ids for every id this stack's documents declare.
+    textures: TextureIdTable,
 }
 
 impl ResourcePackModelStack {
@@ -659,10 +734,24 @@ impl ResourcePackModelStack {
         Self::default()
     }
 
+    /// The interned texture ids every bake of this stack shares.
+    pub fn texture_ids(&self) -> &TextureIdTable {
+        &self.textures
+    }
+
     /// Pushes one pack. Later pushes have higher priority. Model ids are
     /// normalised on the way in so `block/cube` and `minecraft:block/cube`
     /// name the same location.
+    ///
+    /// Every texture id the pack's documents declare is interned here, walking
+    /// the pack's models in id order, each model's `textures` map in key order
+    /// and then each element's non-`#alias` face references in element/
+    /// `Direction` order, so the ids are dense and reproducible for a given pack
+    /// set.
     pub fn push_pack(&mut self, models: BTreeMap<String, RawModelJson>) {
+        for model in models.values() {
+            self.textures.intern_model(model);
+        }
         let normalized = models
             .into_iter()
             .map(|(id, model)| (normalize_location(&id), model))
@@ -795,11 +884,21 @@ struct ResolvedModel<'a> {
 /// rotated face normal, resolved texture id, four UVs in vanilla `0..16`
 /// texture units (with in-face `rotation` applied), the blockstate-rotated
 /// `cullface` direction, `tintindex`, and the element `shade` flag.
+///
+/// `texture` is the interned shared name and `texture_id` its dense id from
+/// [`TextureIdTable`]: every quad baked from the same
+/// [`ResourcePackModelStack`] carries the *same* allocation and the *same*
+/// number for one sprite, so cloning a quad into a mesh face is one atomic
+/// count bump instead of a copy, and the renderer can index a per-texture
+/// cache with a plain `u32` instead of hashing the name. `texture_id == 0`
+/// marks a quad that never met a stack table (hand-built geometry), which is
+/// still resolved by name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakedModelQuad {
     pub positions: [[f32; 3]; 4],
     pub normal: [f32; 3],
-    pub texture: String,
+    pub texture: Arc<str>,
+    pub texture_id: u32,
     pub uv: [[f32; 2]; 4],
     pub cullface: Option<Direction>,
     pub tintindex: i32,
@@ -1237,8 +1336,15 @@ pub fn bake_model_with_uvlock(
             let Some(face) = &element.faces[direction as usize] else {
                 continue;
             };
-            let texture =
-                ResourcePackModelStack::resolve_texture(&resolved.textures, &face.texture)?;
+            let name = ResourcePackModelStack::resolve_texture(&resolved.textures, &face.texture)?;
+            // The stack interned every id `resolve_texture` can return, so the
+            // shared allocation and its dense id are the normal path; a name
+            // no document declares stays uninterned (`texture_id == 0`) and the
+            // renderer resolves it through the atlas by name.
+            let (texture, texture_id) = match stack.texture_ids().get(&name) {
+                Some((id, shared)) => (Arc::clone(shared), id),
+                None => (Arc::<str>::from(name), 0),
+            };
             let mut uv_rect = face
                 .uv
                 .unwrap_or_else(|| default_uv(direction, element.from, element.to));
@@ -1305,6 +1411,7 @@ pub fn bake_model_with_uvlock(
                 positions,
                 normal,
                 texture,
+                texture_id,
                 uv: uvs,
                 cullface,
                 tintindex: face.tintindex,

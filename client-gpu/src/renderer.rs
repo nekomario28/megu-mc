@@ -3162,7 +3162,7 @@ impl ShapedTerrainGeometry {
 fn append_baked_face(
     geometry: &mut ShapedTerrainGeometry,
     face: &BakedTerrainFace,
-    atlas_index: impl Fn(&str) -> Option<u32>,
+    sprites: &mut SpriteLookup<'_>,
     uv_shrink: f32,
     constant_ambient_light: bool,
 ) {
@@ -3176,7 +3176,11 @@ fn append_baked_face(
         .biome_tint
         .map(registry_tint_linear)
         .unwrap_or([1.0, 1.0, 1.0]);
-    let sprite = atlas_index(face.quad.texture.as_str()).unwrap_or(u32::MAX);
+    // One array load for an interned texture; only the first sight of each
+    // `texture_id` pays a sprite-name lookup.
+    let sprite = sprites
+        .resolve(face.quad.texture_id, &face.quad.texture)
+        .unwrap_or(u32::MAX);
     let base = (if translucent {
         geometry.translucent_vertices.len()
     } else {
@@ -3238,12 +3242,156 @@ const CUTOUT_MIPPED_FACE: u32 = 1 << 30;
 const SPRITE_INDEX_MASK: u32 = CUTOUT_MIPPED_FACE - 1;
 const NO_FACE_SPRITE: u32 = SPRITE_INDEX_MASK;
 
-/// Vanilla `FaceBakery.bakeQuad`'s UV inset for a full-sprite face of `atlas_side`
-/// texels: every corner is lerped toward the face centre by
-/// `TextureAtlasSprite.uvShrinkRatio()` = `4 / atlasSide`. Audit TM-3.
+/// Upload one baked face through a sprite table holding a single
+/// `texture -> index` entry: the shaped-terrain path without a GPU atlas.
 #[cfg(test)]
-#[test]
-fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
+fn append_face_with_sprite(
+    geometry: &mut ShapedTerrainGeometry,
+    face: &BakedTerrainFace,
+    index: u32,
+    uv_shrink: f32,
+    constant_ambient_light: bool,
+) {
+    let mut indices = HashMap::new();
+    indices.insert(face.quad.texture.to_string(), index);
+    let mut cache = SpriteIndexCache::default();
+    let mut sprites = SpriteLookup {
+        indices: &indices,
+        cache: &mut cache,
+    };
+    append_baked_face(
+        geometry,
+        face,
+        &mut sprites,
+        uv_shrink,
+        constant_ambient_light,
+    );
+}
+
+#[cfg(test)]
+mod baked_face_sprite_tests {
+    use super::*;
+
+    /// The dense interned-id slots must answer exactly what [`sprite_index_of`]
+    /// answers for the same table — exact name, `namespace:path` split,
+    /// `minecraft:`-prefixed guess, unknown sprite and the uninterned `0` — and
+    /// answer from the slot afterwards.
+    #[test]
+    fn sprite_cache_matches_direct_lookup_for_every_interned_texture() {
+    let mut indices = HashMap::new();
+    indices.insert("minecraft:block/stone".to_string(), 7u32);
+    indices.insert("block/dirt".to_string(), 11u32);
+    indices.insert("block/casing".to_string(), 13u32);
+    // `(texture_id, interned name)`: every lookup shape `sprite_index_of`
+    // implements, including ids the atlas cannot answer, plus the uninterned
+    // id `0` that never gets a slot.
+    let faces = [
+        (1u32, Arc::<str>::from("minecraft:block/stone")),
+        (2, Arc::from("block/stone")),
+        (3, Arc::from("block/dirt")),
+        (4, Arc::from("create:block/casing")),
+        (5, Arc::from("minecraft:block/not_in_atlas")),
+        (0, Arc::from("minecraft:block/stone")),
+        (0, Arc::from("create:block/casing")),
+    ];
+    let mut cache = SpriteIndexCache::default();
+    for pass in 0..2 {
+        for (texture_id, name) in &faces {
+            assert_eq!(
+                cache.resolve(&indices, *texture_id, name),
+                sprite_index_of(&indices, name),
+                "{name} via texture id {texture_id} (pass {pass})"
+            );
+        }
+    }
+    assert_eq!(
+        cache.slots.len(),
+        5,
+        "one slot per interned id; uninterned quads never allocate one"
+    );
+    // A slot answers only for the allocation it was filled from, so an id that
+    // a different model stack numbered differently re-resolves instead of
+    // sampling the previous catalog's sprite.
+    let renumbered: Arc<str> = Arc::from("minecraft:block/stone");
+    assert_eq!(
+        cache.resolve(&indices, 5, &renumbered),
+        sprite_index_of(&indices, "minecraft:block/stone"),
+        "id 5 now names a sprite the atlas carries"
+    );
+}
+
+    /// One up-facing full-block face carrying `texture` under `texture_id`: the
+    /// smallest shape the shaped-terrain upload consumes.
+    fn sprite_test_face(texture: Arc<str>, texture_id: u32) -> BakedTerrainFace {
+    BakedTerrainFace {
+        quad: megu_client_mesh::BakedModelQuad {
+            positions: [
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            normal: [0.0, 1.0, 0.0],
+            texture,
+            texture_id,
+            uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
+            cullface: None,
+            tintindex: -1,
+            shade: true,
+        },
+        state_id: 1,
+        layer: Layer::Opaque,
+        light: [megu_client_mesh::Light::new(15, 15); 4],
+        ao: [megu_client_mesh::AO_LEVEL_OPEN; 4],
+        biome_tint: None,
+        ambient_occlusion: true,
+    }
+}
+
+    /// A face carrying an interned id uploads the sprite index that id resolves to,
+    /// and repeats reuse the slot: the section upload path, not just the cache. A
+    /// second catalog's allocation for the same id re-resolves instead of reusing
+    /// the slot.
+    #[test]
+    fn interned_texture_id_lands_the_same_atlas_sprite_as_the_name_lookup() {
+    let stone: Arc<str> = Arc::from("block/stone");
+    let mut indices = HashMap::new();
+    indices.insert("minecraft:block/stone".to_string(), 5u32);
+    indices.insert("block/dirt".to_string(), 9u32);
+    let mut cache = SpriteIndexCache::default();
+    let mut sprites = SpriteLookup {
+        indices: &indices,
+        cache: &mut cache,
+    };
+    let mut geometry = ShapedTerrainGeometry::default();
+    for (texture, texture_id, expected) in [
+        (Arc::clone(&stone), 3u32, 5u32),
+        // Same id, same allocation: the slot answers without a name lookup.
+        (Arc::clone(&stone), 3, 5),
+        // Same id, different catalog, different allocation: re-resolved.
+        (Arc::<str>::from("block/stone"), 3, 5),
+        (Arc::<str>::from("block/dirt"), 4, 9),
+    ] {
+        let face = sprite_test_face(texture, texture_id);
+        append_baked_face(&mut geometry, &face, &mut sprites, 0.0, false);
+        assert_eq!(
+            geometry.opaque_vertices.last().map(|v| v.atlas_index),
+            Some(expected),
+            "texture id {texture_id} must land its atlas sprite"
+        );
+    }
+    assert_eq!(
+        cache.slots.len(),
+        4,
+        "slots follow the interned ids, not the face count"
+    );
+}
+
+    /// Vanilla `FaceBakery.bakeQuad`'s UV inset for a full-sprite face of `atlas_side`
+    /// texels: every corner is lerped toward the face centre by
+    /// `TextureAtlasSprite.uvShrinkRatio()` = `4 / atlasSide`. Audit TM-3.
+    #[test]
+    fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
     let face = BakedTerrainFace {
         quad: megu_client_mesh::BakedModelQuad {
             positions: [
@@ -3253,7 +3401,8 @@ fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
                 [0.0, 0.0, 1.0],
             ],
             normal: [0.0, 1.0, 0.0],
-            texture: "minecraft:block/stone".to_string(),
+            texture: Arc::from("minecraft:block/stone"),
+            texture_id: 0,
             uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
             cullface: None,
             tintindex: -1,
@@ -3268,7 +3417,7 @@ fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
     };
     let uvs_for = |uv_shrink: f32| {
         let mut geometry = ShapedTerrainGeometry::default();
-        append_baked_face(&mut geometry, &face, |_| Some(0), uv_shrink, false);
+        append_face_with_sprite(&mut geometry, &face, 0, uv_shrink, false);
         geometry
             .opaque_vertices
             .iter()
@@ -3299,14 +3448,13 @@ fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
     assert!(edge > 0.0 && edge < 1.0 / 16.0);
 }
 
-/// Audits TM-2/LGHT-1: a baked face whose four corners differ keeps four
-/// different lights and four different AO brightnesses all the way into the
-/// vertex record the shader consumes — the light in the flags byte, the
-/// brightness in the albedo (Vanilla `putBulkData` multiplies the shade into
-/// the per-vertex colour).
-#[cfg(test)]
-#[test]
-fn baked_face_packs_per_corner_light_and_ao_into_each_vertex() {
+    /// Audits TM-2/LGHT-1: a baked face whose four corners differ keeps four
+    /// different lights and four different AO brightnesses all the way into the
+    /// vertex record the shader consumes — the light in the flags byte, the
+    /// brightness in the albedo (Vanilla `putBulkData` multiplies the shade into
+    /// the per-vertex colour).
+    #[test]
+    fn baked_face_packs_per_corner_light_and_ao_into_each_vertex() {
     let face = BakedTerrainFace {
         quad: megu_client_mesh::BakedModelQuad {
             positions: [
@@ -3316,7 +3464,8 @@ fn baked_face_packs_per_corner_light_and_ao_into_each_vertex() {
                 [0.0, 1.0, 0.0],
             ],
             normal: [0.0, 1.0, 0.0],
-            texture: "minecraft:block/oak_planks".to_string(),
+            texture: Arc::from("minecraft:block/oak_planks"),
+            texture_id: 0,
             uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
             cullface: None,
             tintindex: -1,
@@ -3335,7 +3484,7 @@ fn baked_face_packs_per_corner_light_and_ao_into_each_vertex() {
         ambient_occlusion: true,
     };
     let mut geometry = ShapedTerrainGeometry::default();
-    append_baked_face(&mut geometry, &face, |_| Some(3), 0.0, false);
+    append_face_with_sprite(&mut geometry, &face, 3, 0.0, false);
     let vertices = &geometry.opaque_vertices;
     assert_eq!(vertices.len(), 4);
     assert_eq!(
@@ -3354,6 +3503,7 @@ fn baked_face_packs_per_corner_light_and_ao_into_each_vertex() {
     let packed: std::collections::BTreeSet<u32> =
         vertices.iter().map(|v| v.packed_albedo).collect();
     assert_eq!(packed.len(), 4);
+}
 }
 
 /// Vanilla tints only the `UP` face of a grass block; the sides and bottom
@@ -10706,6 +10856,94 @@ struct AtlasGpu {
     /// Vanilla `TextureAtlasSprite.uvShrinkRatio()`: `4 / max(atlasW, atlasH)`.
     /// Zero when no atlas is uploaded, which disables the bake-time UV inset.
     uv_shrink: f32,
+    /// Dense `texture_id -> sprite index` memo for this sprite table. Owned by
+    /// the atlas itself, so a replacement atlas can never be answered from
+    /// slots resolved against the previous one: the asset bundle that assigns
+    /// the ids is the one that re-packs and re-uploads the atlas, so ids and
+    /// slots are replaced together.
+    ///
+    /// The slots are only valid while `sprite_indices` holds still: it is
+    /// written exactly once, when this struct is built, and every later writer
+    /// (`set_block_state_face_sprites`, `set_atlas_animations`) only reads it.
+    /// An in-place insertion here would leave filled slots stale with no signal.
+    sprite_cache: SpriteIndexCache,
+}
+
+/// Dense `texture_id -> atlas sprite index` memo for the shaped-terrain upload.
+///
+/// `BakedModelQuad::texture_id` is assigned per sprite by the model catalog, so
+/// one slot per id answers every section of the scene. A slot is written once
+/// per `(id, interned allocation)` with the same answer [`sprite_index_of`]
+/// gives: an atlas index, or `None` for a baked texture the atlas does not carry
+/// (which keeps the `NO_FACE_SPRITE` fallback). Quads with `texture_id == 0` were
+/// built without a catalog table and always take the name lookup.
+#[derive(Debug, Default)]
+struct SpriteIndexCache {
+    slots: Vec<SpriteSlot>,
+}
+
+/// One cached answer for an interned texture id.
+#[derive(Debug)]
+enum SpriteSlot {
+    /// No answer yet for this id in the current atlas.
+    Unresolved,
+    Resolved {
+        /// The exact interned allocation the answer belongs to. Ids are only
+        /// dense *within one catalog*, so a slot filled by one model stack must
+        /// not answer an id another stack numbered: comparing the allocation
+        /// keeps the memo a pure cache — a re-numbered id re-resolves instead of
+        /// sampling the previous catalog's sprite.
+        name: Arc<str>,
+        index: Option<u32>,
+    },
+}
+
+impl SpriteIndexCache {
+    /// Atlas sprite index for one baked face's interned texture id, resolving
+    /// the name only the first time this id is seen with this allocation.
+    fn resolve(
+        &mut self,
+        indices: &HashMap<String, u32>,
+        texture_id: u32,
+        name: &Arc<str>,
+    ) -> Option<u32> {
+        if texture_id == 0 {
+            return sprite_index_of(indices, name);
+        }
+        let slot = texture_id as usize - 1;
+        if self.slots.len() <= slot {
+            self.slots.resize_with(slot + 1, || SpriteSlot::Unresolved);
+        }
+        if let SpriteSlot::Resolved {
+            name: cached,
+            index,
+        } = &self.slots[slot]
+        {
+            if Arc::ptr_eq(cached, name) {
+                return *index;
+            }
+        }
+        let index = sprite_index_of(indices, name);
+        self.slots[slot] = SpriteSlot::Resolved {
+            name: Arc::clone(name),
+            index,
+        };
+        index
+    }
+}
+
+/// The sprite table one baked-face upload resolves against, paired with the
+/// dense interned-id memo that indexes it. Built from an [`AtlasGpu`]'s split
+/// field borrows so the cache is always used with the table it belongs to.
+struct SpriteLookup<'a> {
+    indices: &'a HashMap<String, u32>,
+    cache: &'a mut SpriteIndexCache,
+}
+
+impl SpriteLookup<'_> {
+    fn resolve(&mut self, texture_id: u32, name: &Arc<str>) -> Option<u32> {
+        self.cache.resolve(self.indices, texture_id, name)
+    }
 }
 
 /// One atlas sprite with a playback table — the unit
@@ -10774,9 +11012,9 @@ fn cutout_mipped_material_bit_stays_outside_the_sprite_index() {
 }
 
 /// Sprite-index resolution shared by `atlas_sprite_index`,
-/// `set_block_state_sprites` and `set_atlas_animations`, mirroring
-/// `PackedAtlas::tile_rect`'s lookup: exact name, then the path part of a
-/// `namespace:path` id, then a `minecraft:`-prefixed guess.
+/// `set_block_state_sprites`, `set_atlas_animations` and the shaped-terrain
+/// sprite cache, mirroring `PackedAtlas::tile_rect`'s lookup: exact name, then
+/// the path part of a `namespace:path` id, then a `minecraft:`-prefixed guess.
 fn sprite_index_of(indices: &HashMap<String, u32>, name: &str) -> Option<u32> {
     if let Some(&index) = indices.get(name) {
         return Some(index);
@@ -14211,6 +14449,7 @@ impl GpuRenderer {
             animated: Vec::new(),
             anim_tick: None,
             uv_shrink: 4.0 / atlas.width.max(atlas.height) as f32,
+            sprite_cache: SpriteIndexCache::default(),
         };
         let bind_group = gpu_atlas.bind_group(device, &self.composite);
         self.composite.atlas = gpu_atlas;
@@ -16995,6 +17234,7 @@ impl GpuRenderer {
             animated: Vec::new(),
             anim_tick: None,
             uv_shrink: 0.0,
+            sprite_cache: SpriteIndexCache::default(),
         };
         let lightmap_texture = create_linear_data_texture(
             device,
@@ -17760,16 +18000,24 @@ impl GpuRenderer {
 
         let constant_ambient_light = key.2;
         let mut geometry = ShapedTerrainGeometry::default();
-        let sprite_indices = &self.composite.atlas.sprite_indices;
-        let state_sprites = &self.composite.atlas.state_sprite_indices;
-        let uv_shrink = self.composite.atlas.uv_shrink;
+        // Split borrows: the sprite table is read while its own dense
+        // interned-id memo is written, so no other table can be paired with
+        // this cache.
+        let atlas = &mut self.composite.atlas;
+        let sprite_indices = &atlas.sprite_indices;
+        let state_sprites = &atlas.state_sprite_indices;
+        let uv_shrink = atlas.uv_shrink;
+        let mut sprites = SpriteLookup {
+            indices: sprite_indices,
+            cache: &mut atlas.sprite_cache,
+        };
         if use_external {
             if let Some(faces) = self.external_baked_sections.get(&coord).cloned() {
                 for face in faces.iter() {
                     append_baked_face(
                         &mut geometry,
                         face,
-                        |texture| sprite_index_of(sprite_indices, texture),
+                        &mut sprites,
                         uv_shrink,
                         constant_ambient_light,
                     );
@@ -17796,7 +18044,7 @@ impl GpuRenderer {
                     append_baked_face(
                         &mut geometry,
                         face,
-                        |texture| sprite_index_of(sprite_indices, texture),
+                        &mut sprites,
                         uv_shrink,
                         constant_ambient_light,
                     );

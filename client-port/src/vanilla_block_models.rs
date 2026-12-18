@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::model_baker::blockstate::{self, BlockStateDef, VariantGroups};
 use crate::model_baker::{
-    BakedModel, BakedModelQuad, ModelError, RawModelJson, ResourcePackModelStack,
+    BakedModel, BakedModelQuad, ModelError, RawModelJson, ResourcePackModelStack, TextureIdTable,
     bake_model_with_uvlock,
 };
 use crate::{ALL_FACES, Block, BlockShape, CUTOUT, Direction, OPAQUE, TINTED, TRANSLUCENT};
@@ -156,6 +156,17 @@ impl VanillaBlockModelCatalog {
         self.loaded_models
     }
 
+    /// The texture interner every quad baked by this catalog shares.
+    ///
+    /// The ids live with the parsed documents they index (the
+    /// [`ResourcePackModelStack`] this catalog owns), so a bake cannot produce a
+    /// quad whose `texture_id` names a different sprite than its `texture`
+    /// string: ids are `1..=len()` for the whole catalog and always travel with
+    /// their interned name.
+    pub fn texture_ids(&self) -> &TextureIdTable {
+        self.models.texture_ids()
+    }
+
     fn bake_state(
         &self,
         state: &str,
@@ -202,7 +213,8 @@ impl VanillaBlockModelCatalog {
     /// per targeted position, so a [`BakedBlockStateCache`] and its whole
     /// state-name table would cost more than the single bake. Multipart
     /// selectors resolve through the same per-selector salt and file order as
-    /// that cache.
+    /// that cache. Every returned quad carries its interned `texture_id` (see
+    /// [`Self::texture_ids`]).
     pub fn bake_state_quads_at(
         &self,
         state: &str,
@@ -513,7 +525,7 @@ fn summarize_origin(
     });
     let textures = quads
         .iter()
-        .map(|quad| quad.texture.clone())
+        .map(|quad| quad.texture.to_string())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();

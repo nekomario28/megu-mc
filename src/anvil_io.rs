@@ -5032,11 +5032,13 @@ fn anvil_export_sections(
     let mut sections = Vec::new();
     for sec in 0..worldgen::height_dim(dim) / 16 {
         let sy = min_y + sec * 16;
-        let mut cells = Box::new([0u32; 4096]);
-        if let Some(base) = worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate)
-        {
-            cells = base;
-        }
+        // The overlay edits below are the only writer, and `AnvilSection` owns its cells,
+        // so this is the one seam that takes a shared generator section by value.
+        let mut cells =
+            match worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate) {
+                Some(base) => base.into_box(),
+                None => Box::new([0u32; 4096]),
+            };
         for ly in 0..16i32 {
             for lz in 0..16i32 {
                 for lx in 0..16i32 {
@@ -5830,8 +5832,10 @@ fn anvil_append_fresh_block_entities(
 // `saveAdditional` writes and lands it at the position worldgen staged it.
 
 /// One chunk's block cells per section index (`0` is `min_y`'s section): what a leaf
-/// tick reads a neighbouring cell out of.
-type AnvilLeafChunk = Vec<Option<Box<[u32; 4096]>>>;
+/// tick reads a neighbouring cell out of. The rows stay [`worldgen::TerrainSectionRows`],
+/// so a chunk generated only to answer that read borrows the generator's cached section
+/// instead of copying every one of its 16 KiB.
+type AnvilLeafChunk = Vec<Option<worldgen::TerrainSectionRows>>;
 
 /// The block cells one chunk outside the exported window answers, generated on the
 /// dimension's own window.

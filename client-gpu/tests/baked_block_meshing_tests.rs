@@ -321,7 +321,7 @@ fn world_state_emits_baked_stair_and_fence_geometry_when_catalog_is_attached() {
     assert!(
         baked
             .iter()
-            .all(|face| face.quad.texture == "minecraft:block/oak_planks"),
+            .all(|face| &*face.quad.texture == "minecraft:block/oak_planks"),
         "baked faces resolve the model texture reference"
     );
     assert!(
@@ -416,7 +416,7 @@ fn mesh_pool_emits_baked_stair_and_fence_geometry_when_catalog_is_attached() {
     assert!(
         baked
             .iter()
-            .all(|face| face.quad.texture == "minecraft:block/oak_planks"),
+            .all(|face| &*face.quad.texture == "minecraft:block/oak_planks"),
         "baked faces resolve the model texture reference"
     );
     assert!(
@@ -452,7 +452,7 @@ fn mesh_pool_draws_cross_plants_from_the_official_cross_model() {
     assert!(
         faces
             .iter()
-            .all(|face| face.quad.texture == "minecraft:block/poppy"),
+            .all(|face| &*face.quad.texture == "minecraft:block/poppy"),
         "baked faces resolve the flower's `cross` texture"
     );
     assert!(

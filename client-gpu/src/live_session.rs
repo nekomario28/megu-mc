@@ -2419,8 +2419,8 @@ fn block_face_sprites(
                 });
                 if let Some(direction) = direction {
                     let face = &mut faces[direction as usize];
-                    if face.is_none() && has_sprite(&quad.texture) {
-                        *face = Some(quad.texture);
+                    if face.is_none() && has_sprite(&*quad.texture) {
+                        *face = Some(quad.texture.to_string());
                     }
                 }
             }
@@ -20719,7 +20719,7 @@ mod tests {
             );
             let texture = format!("minecraft:block/{flower}");
             assert!(
-                quads.iter().all(|quad| quad.texture == texture),
+                quads.iter().all(|quad| &*quad.texture == texture.as_str()),
                 "{state} must resolve its own sprite"
             );
             assert!(
@@ -20759,7 +20759,7 @@ mod tests {
         assert!(
             wheat
                 .iter()
-                .all(|quad| quad.texture == "minecraft:block/wheat_stage0"),
+                .all(|quad| &*quad.texture == "minecraft:block/wheat_stage0"),
             "wheat resolves its own stage sprite"
         );
         assert!(
@@ -20791,14 +20791,15 @@ mod tests {
         assert!(
             petals
                 .iter()
-                .any(|quad| quad.texture == "minecraft:block/pink_petals_stem"
+                .any(|quad| &*quad.texture == "minecraft:block/pink_petals_stem"
                     && quad.tintindex == 1),
             "the flowerbed stem keeps tint index 1"
         );
         assert!(
             petals
                 .iter()
-                .any(|quad| quad.texture == "minecraft:block/pink_petals" && quad.tintindex == -1),
+                .any(|quad| &*quad.texture == "minecraft:block/pink_petals"
+                    && quad.tintindex == -1),
             "the petals stay untinted"
         );
     }
