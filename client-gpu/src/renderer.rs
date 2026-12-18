@@ -109,10 +109,10 @@ use crate::post_chain::{
     PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
 };
 use crate::subworld_render::{
-    lit_wgsl, pack_particle_billboard, CompositeDrawUniforms, CompositeEnvUniforms,
-    DebugLineVertex, ParticleBillboardPack, ParticleInstance, ShapedPackedGpu,
-    SubWorldGpuCache, SubWorldRenderBank, SubWorldRenderEntry, SubWorldTransform, SubworldOwner,
-    TerrainVertex, VfxLightsGpu,
+    lit_wgsl, pack_particle_billboard, BakedBatchPlan, BakedSectionDraw, CompositeDrawUniforms,
+    CompositeEnvUniforms, DebugLineVertex, ParticleBillboardPack, ParticleInstance,
+    ShapedPackedGpu, SubWorldGpuCache, SubWorldRenderBank, SubWorldRenderEntry, SubWorldTransform,
+    SubworldOwner, TerrainVertex, VfxLightsGpu, BAKED_SECTION_META_BYTES,
     COMPOSITE_TERRAIN_WGSL,
     DEBUG_LINE_VERTEX_LAYOUT, DEBUG_LINE_WGSL, DRAW_UNIFORM_STRIDE, LIT_VERTEX_LAYOUT,
     PARTICLE_BILLBOARD_CORNERS, PARTICLE_BILLBOARD_INDICES, PARTICLE_INSTANCE_LAYOUT,
@@ -980,15 +980,20 @@ pub fn negotiated_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 
 /// Optional device features the renderer opportunistically requests:
 /// `SHADER_F16` (the `enable f16;` fragment variants selected by
-/// [`terrain_wgsl`]/[`sky_wgsl`]), `SUBGROUP` (subgroup-op shaders), and
+/// [`terrain_wgsl`]/[`sky_wgsl`]), `SUBGROUP` (subgroup-op shaders),
 /// `PIPELINE_CACHE` (the disk-backed [`wgpu::PipelineCache`] persisted by
-/// [`crate::pipeline_cache_store::PipelineCacheStore`]). The result is
-/// `supported` intersected with that set — a bit the adapter does not
-/// advertise is never requested, so `request_device` stays infallible on
-/// adapters lacking any of them.
+/// [`crate::pipeline_cache_store::PipelineCacheStore`]), and
+/// `INDIRECT_FIRST_INSTANCE` (non-zero `first_instance` in indirect draw args,
+/// which is how the baked-quad batch selects a section's metadata record).
+/// The result is `supported` intersected with that set — a bit the adapter
+/// does not advertise is never requested, so `request_device` stays infallible
+/// on adapters lacking any of them.
 pub fn optional_device_features(supported: wgpu::Features) -> wgpu::Features {
     supported
-        & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP | wgpu::Features::PIPELINE_CACHE)
+        & (wgpu::Features::SHADER_F16
+            | wgpu::Features::SUBGROUP
+            | wgpu::Features::PIPELINE_CACHE
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE)
 }
 
 /// Depth-store policy for the final world pass. Tile-based deferred
@@ -5107,35 +5112,42 @@ fn push_aux_lit_draw(draws: &mut Vec<CompositeDrawUniforms>, view_proj: &Mat4) -
     offset
 }
 
-/// Append the per-draw uniform for one packed baked-quad section. Positions
-/// come from the group-3 arena, so the draw has no vertex buffer; `params.w`
-/// carries the section's first record index, which `baked_quad_vs` adds to
-/// `vertex_index / 6`. `params.w` is otherwise unused by every other lit and
-/// terrain draw, so the lane is free.
+/// What one baked-quad phase actually submitted, folded into the renderer's
+/// telemetry counters by the caller (the recording phase only borrows `&self`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BakedBatchCounts {
+    /// `multi_draw_indirect` calls issued.
+    mdi_draws: u64,
+    /// Sections submitted through the indirect args buffer.
+    batched_sections: u64,
+    /// Sections submitted one `draw()` at a time out of the staged batch.
+    direct_draws: u64,
+}
+
+/// Append the per-draw uniform for a baked-quad submission. Positions come
+/// from the group-3 arena, so the draw has no vertex buffer; `model` is the
+/// section transform for the rare section whose placement is not a pure
+/// translation, and the identity for the batched fast path (where the section
+/// origin arrives through the group-3 metadata instead). Fade and global alpha
+/// always come from that metadata, so both stay at their neutral `1.0` here —
+/// `params.w` is unused by the lane.
 fn push_baked_quad_draw(
     draws: &mut Vec<CompositeDrawUniforms>,
     view_proj: &Mat4,
     model: Mat4,
-    fade: f32,
-    alpha: f32,
-    first_quad: u32,
 ) -> u32 {
-    let offset = push_lit_draw(
+    push_lit_draw(
         draws,
         view_proj,
         model,
-        fade,
-        alpha,
+        1.0,
+        1.0,
         0,
         0.0,
         // Shaped terrain always shades through the raw per-vertex light map.
         true,
         PORTAL_CLIP_DISABLED,
-    );
-    if let Some(draw) = draws.last_mut() {
-        draw.params[3] = first_quad as f32;
-    }
-    offset
+    )
 }
 
 /// Append the per-draw uniform for the translucent BER lane
@@ -5547,6 +5559,32 @@ pub struct GpuRenderer {
     /// evicting the other). One vertex-pulled baked-quad arena: no
     /// per-section vertex buffer and no index buffer at all.
     shaped_terrain_gpu: ShapedPackedGpu,
+    /// Retained staging list of this frame's visible baked sections, handed to
+    /// [`ShapedPackedGpu::prepare_draw_batches`] before the world pass opens
+    /// and read back by the recording phase for any matrix fallback.
+    baked_section_scratch: Vec<BakedSectionDraw>,
+    /// What the last prepare staged: the two indirect runs and the alpha
+    /// run's byte offset.
+    baked_batch_plan: BakedBatchPlan,
+    /// Whether this device can submit the batched baked sections as indirect
+    /// draws with a per-section `first_instance` — the adapter must report
+    /// `INDIRECT_EXECUTION` and grant `INDIRECT_FIRST_INSTANCE`. Without both,
+    /// the same staged batches are submitted one tight `draw()` loop, which
+    /// still costs no per-section bind group and no per-section uniform.
+    baked_mdi_supported: bool,
+    /// Sections drawn by [`Self::baked_batch_plan`]'s matrix fallback last
+    /// time it was prepared — reserved draw slots only (vanilla never has
+    /// any: every shaped section is a pure translation).
+    baked_matrix_fallbacks: usize,
+    /// `multi_draw_indirect` calls the baked-quad batches issued, cumulative
+    /// (telemetry/test surface).
+    pub baked_mdi_draws: u64,
+    /// Sections submitted through the indirect args buffer, cumulative.
+    pub baked_mdi_sections_submitted: u64,
+    /// Sections submitted one `draw()` at a time out of the same staged batch
+    /// (adapter without indirect multi-draw, or a section whose transform needs
+    /// its own matrix), cumulative.
+    pub baked_direct_batched_draws: u64,
     /// `(mesh/content revision, atlas epoch, constantAmbientLight)` per
     /// section currently mirrored in `shaped_terrain_bank`; equality skips
     /// all conversion work.
@@ -10829,26 +10867,65 @@ fn particle_instancing_supported(device: &wgpu::Device) -> bool {
 /// The shaped-terrain `@vertex` entry point that pulls one packed baked-quad
 /// corner out of the group-3 arena.
 ///
-/// `draw.params.w` is the section's first record: `vertex_index / 6` steps
-/// records and `BAKED_QUAD_CORNERS` reproduces the legacy
-/// `[0, 1, 2, 0, 2, 3]` index buffer, so the six rasterised corners are the
-/// two triangles the per-section index buffer used to spell out. Everything
+/// `@builtin(vertex_index)` already includes the draw's `first_vertex`, and
+/// every section's indirect args set it to `first_quad * 6`, so
+/// `vertex_index / 6` is the section's first record plus the local record
+/// offset, and `BAKED_QUAD_CORNERS` reproduces the legacy `[0, 1, 2, 0, 2, 3]`
+/// index buffer: the six rasterised corners are the two triangles the
+/// per-section index buffer used to spell out.
+///
+/// `@builtin(instance_index)` selects the section's [`BakedSectionGpuMeta`]
+/// record (the indirect args pin `first_instance` to the slot), which is where
+/// the per-section state that used to reach the pass through a dynamic-offset
+/// `draw_ubo` entry now lives: the world origin, the chunk fade and the global
+/// alpha. The draw uniform is therefore shared by the whole opaque or
+/// translucent batch — identity `model` and `view_proj` as `mvp`. Everything
 /// else comes from [`emit_wgsl_baked_quad_pull`]'s vocabulary, so the record
 /// offsets live in exactly one place.
 const BAKED_QUAD_VERTEX_WGSL: &str = r#"
 const BAKED_QUAD_CORNERS = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
 
+// One per-section record of the group-3 metadata table: `origin_fade.xyz` is
+// the section's world origin (zero when the section carries its own `model`
+// matrix through `draw`), `origin_fade.w` the chunk fade-in, `alpha_pad.x` the
+// section's global alpha and `alpha_pad.y` the "use the draw uniform's model
+// matrix" flag. Two `vec4<f32>` give the 32-byte array stride the CPU mirror
+// (`BakedSectionGpuMeta`) asserts.
+struct BakedSectionMeta {
+    origin_fade: vec4<f32>,
+    alpha_pad: vec4<f32>,
+};
+
+@group(3) @binding(1) var<storage, read> baked_sections: array<BakedSectionMeta>;
+
 @vertex
-fn baked_quad_vs(@builtin(vertex_index) vertex_index: u32) -> LitFragment {
-    let base = (u32(draw.params.w) + vertex_index / 6u) * BAKED_QUAD_WORDS;
+fn baked_quad_vs(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> LitFragment {
+    let meta = baked_sections[instance_index];
+    let base = (vertex_index / 6u) * BAKED_QUAD_WORDS;
     let corner = BAKED_QUAD_CORNERS[vertex_index % 6u];
     let position = baked_quad_position(base, corner);
     let packed_light = baked_quad_light(base, corner);
     let local = vec4<f32>(position, 1.0);
-    return lit_emit(
-        draw.mvp * local,
-        (draw.model * local).xyz,
-        normalize((draw.model * vec4<f32>(unpack_oct_normal(baked_quad_normal(base)), 0.0)).xyz),
+    var world: vec3<f32>;
+    var clip: vec4<f32>;
+    if (meta.alpha_pad.y > 0.5) {
+        // Not a pure translation: the section kept its own model matrix, so
+        // this is the legacy per-section transform unchanged — `mvp` is
+        // `view_proj * model` and the vertex goes through it exactly once.
+        clip = draw.mvp * local;
+        world = (draw.model * local).xyz;
+    } else {
+        // Pure translation: one add, and `mvp` is the shared `view_proj`.
+        world = meta.origin_fade.xyz + position;
+        clip = draw.mvp * vec4<f32>(world, 1.0);
+    }
+    var out = lit_emit(
+        clip,
+        world,
+        normalize(unpack_oct_normal(baked_quad_normal(base))),
         baked_quad_albedo(base, corner),
         0.0,
         baked_quad_uv(base, corner),
@@ -10858,6 +10935,12 @@ fn baked_quad_vs(@builtin(vertex_index) vertex_index: u32) -> LitFragment {
         packed_world_light_uv(packed_light),
         f32(packed_light & 0xfu),
     );
+    // The batch shares one draw uniform, so the per-section fade and global
+    // alpha ride the varyings `lit_fs` already applies, exactly where
+    // `draw.params.x`/`draw.params.y` supplied them for a per-section draw.
+    out.fade = meta.origin_fade.w;
+    out.alpha_scale = meta.alpha_pad.x;
+    return out;
 }
 "#;
 
@@ -15692,6 +15775,17 @@ impl GpuRenderer {
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+        // The baked-quad batch selects a section's metadata record with the
+        // indirect argument's `first_instance`, which wgpu only accepts when
+        // the device granted `INDIRECT_FIRST_INSTANCE`; multi-draw itself
+        // needs `INDIRECT_EXECUTION`. Both are optional device features
+        // (`optional_device_features`), so an adapter without them stages the
+        // identical batch and submits it as one tight `draw()` per section.
+        let baked_mdi_supported = indirect_execution_supported
+            && ctx
+                .device
+                .features()
+                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let staging_ring = UploadStagingRing::new(&ctx.device, &transfer_budget);
         // The shared static quad index buffer starts at one slab of the
         // canonical `[0,1,2,0,2,3]` pattern; `flush_region_arenas` grows
@@ -15846,6 +15940,13 @@ impl GpuRenderer {
             external_unpacked_sections: CoordMap::default(),
             shaped_terrain_bank: SubWorldRenderBank::new(),
             shaped_terrain_gpu: ShapedPackedGpu::new(),
+            baked_section_scratch: Vec::new(),
+            baked_batch_plan: BakedBatchPlan::default(),
+            baked_mdi_supported,
+            baked_matrix_fallbacks: 0,
+            baked_mdi_draws: 0,
+            baked_mdi_sections_submitted: 0,
+            baked_direct_batched_draws: 0,
             shaped_terrain_revisions: CoordMap::default(),
             shaped_terrain_uploads: 0,
             external_sections_rev: None,
@@ -17362,22 +17463,38 @@ impl GpuRenderer {
             entries: &[uniform_entry(0)],
         });
         // Group 3 of the packed shaped pipelines: the shared baked-quad
-        // storage arena. Only the shaped module declares it, so every other
-        // lit/terrain pipeline keeps its three-group `lit_layout` untouched.
-        // The runtime-sized `array<u32>` record buffer needs one word of
-        // binding, which the arena always allocates.
+        // storage arena plus the per-section metadata table the vertex stage
+        // indexes by `@builtin(instance_index)`. Only the shaped module
+        // declares them, so every other lit/terrain pipeline keeps its
+        // three-group `lit_layout` untouched. Both bindings are
+        // runtime-sized arrays, so each needs one element of binding size —
+        // the metadata table always allocates at least one 32-byte record.
         let baked_quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("baked-quad-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(4),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(4),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            BAKED_SECTION_META_BYTES as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
         });
         // The receiver layout lives on `CompositeGpu` (not `ShadowGpu`)
         // so pack `gbuffers_*` sub-world pipelines can share the exact
@@ -25192,15 +25309,34 @@ impl GpuRenderer {
         // Scene + the GPU-indirect submission record + one translucent draw
         // per live/pending section (translucent geometry is always
         // per-section); the same `3` the previous estimate reserved.
+        //
+        // The shaped baked terrain no longer scales with residency: all of its
+        // sections share one `view_proj` uniform per phase (one opaque, one
+        // translucent), and the few record slots a section whose transform is
+        // not a pure translation would need are carried from the last batch
+        // prepare (always zero for vanilla shaped sections).
         bucket_sections * DIRECTION_BUCKETS
             + live
             + pending
             + 3
             + self.subworld_gpu.entry_count()
-            + self.shaped_terrain_gpu.entry_count()
+            + self.baked_draw_uniform_reservation()
             + self.subworld_gpu.batch_count()
             + usize::from(self.entity_ber.is_some())
             + self.particle_draw_slots()
+    }
+
+    /// Draw-uniform records the shaped baked-terrain lane reserves for one
+    /// composed pass: one shared `view_proj` uniform for the opaque phase and
+    /// one for the translucent phase, plus a record for each section whose
+    /// transform is not a pure translation (none for vanilla shaped terrain).
+    ///
+    /// Independent of how many shaped sections are resident — a forest with
+    /// 2,000 of them reserves exactly two, where the per-section draw it
+    /// replaced reserved 2,000. Diagnostic/test surface for
+    /// [`Self::composited_draw_reservation`].
+    pub fn baked_draw_uniform_reservation(&self) -> usize {
+        2 + self.baked_matrix_fallbacks
     }
 
     /// Grow the dynamic-offset draw-uniform pool past `needed` records
@@ -25761,6 +25897,10 @@ impl GpuRenderer {
         let mut scratch = std::mem::take(&mut self.composite.frame_scratch);
         scratch.draws.clear();
         self.prepare_opaque_terrain_bundle(target, &mut scratch, !indirect);
+        // The baked-quad batch stages its metadata table and indirect args
+        // before the pass opens: both uploads and any growth need `&mut self`,
+        // which the recording phase cannot borrow.
+        self.prepare_baked_section_batches(target);
         self.record_composed_world_pass(encoder, target, &mut scratch, indirect);
         self.encode_composed_post_world(encoder, target);
         if self.gpu_hiz.is_some() {
@@ -26435,10 +26575,13 @@ impl GpuRenderer {
         // All depth-writing world objects precede glass and water. Alpha
         // sub-worlds, particles and debug lines draw over those surfaces.
         let draws = &mut scratch.draws;
-        let instanced_draws = self.record_opaque_objects(&mut pass, target, draws);
+        let (instanced_draws, mut baked) = self.record_opaque_objects(&mut pass, target, draws);
         self.record_translucent_terrain(&mut pass, target, draws);
         self.record_alpha_subworlds(&mut pass, target, draws);
-        self.record_shaped_entries(&mut pass, target, draws, true);
+        let baked_alpha = self.record_shaped_entries(&mut pass, target, draws, true);
+        baked.mdi_draws += baked_alpha.mdi_draws;
+        baked.batched_sections += baked_alpha.batched_sections;
+        baked.direct_draws += baked_alpha.direct_draws;
         self.record_particles_and_debug_lines(&mut pass, &target.view_proj, target.size, draws);
         // World-space live maps (item frames) draw last inside the world
         // pass: depth-tested against scene depth, over debug lines —
@@ -26462,6 +26605,9 @@ impl GpuRenderer {
         self.region_arena_draws += arena_draws;
         self.bind_group_switches_saved += arena_sections.saturating_sub(arena_regions) as u64;
         self.instanced_kinetic_draws = instanced_draws;
+        self.baked_mdi_draws += baked.mdi_draws;
+        self.baked_mdi_sections_submitted += baked.batched_sections;
+        self.baked_direct_batched_draws += baked.direct_draws;
         self.gpu_indirect_draw_passes += u64::from(use_indirect);
     }
 
@@ -26514,7 +26660,7 @@ impl GpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
         target: &ComposedWorldTarget<'_>,
         draws: &mut Vec<CompositeDrawUniforms>,
-    ) -> u64 {
+    ) -> (u64, BakedBatchCounts) {
         let gpu = &self.composite;
         let subworld_gpu = &self.subworld_gpu;
         let entries = subworld_gpu.entries().filter(|entry| {
@@ -26532,7 +26678,7 @@ impl GpuRenderer {
                 self.record_lit_entry(pass, &target.view_proj, draws, entry, 1.0, false);
             }
         }
-        self.record_shaped_entries(pass, target, draws, false);
+        let baked = self.record_shaped_entries(pass, target, draws, false);
         let instanced_pipeline = self
             .active_pack_subworld()
             .and_then(|p| p.instanced.as_ref())
@@ -26654,53 +26800,139 @@ impl GpuRenderer {
             self.crack_overlay_pass
                 .encode(pass, &self.ctx.queue, target.view_proj);
         }
-        instanced_draws
+        (instanced_draws, baked)
     }
 
+    /// Stage this frame's visible baked sections into the group-3 metadata
+    /// table and the indirect args buffer.
+    ///
+    /// Runs before the world pass opens because buffer growth needs the device
+    /// and `queue.write_buffer` needs `&mut self`; the recording phase then
+    /// only reads the staged batch. Culling and the chunk fade are resolved
+    /// here, where the frame's [`ChunkFadeTracker`] and cull set live, so the
+    /// staging list is exactly the set the per-section loop used to visit.
+    fn prepare_baked_section_batches(&mut self, target: &ComposedWorldTarget<'_>) {
+        let mut staged = std::mem::take(&mut self.baked_section_scratch);
+        staged.clear();
+        for entry in self.shaped_terrain_gpu.entries() {
+            if entry.quad_count == 0 || self.cull_result.contains(&entry.coord) {
+                continue;
+            }
+            let coord = entry.coord;
+            staged.push(BakedSectionDraw {
+                transform: entry.transform,
+                fade: target.chunk_fades.fade_alpha(coord.0, coord.2),
+                alpha: entry.alpha,
+                first_quad: entry.first_quad,
+                quad_count: entry.quad_count,
+            });
+        }
+        self.baked_batch_plan = self.shaped_terrain_gpu.prepare_draw_batches(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &self.composite.baked_quad_layout,
+            &staged,
+        );
+        self.baked_matrix_fallbacks =
+            self.shaped_terrain_gpu.matrix_fallback_indices().len();
+        self.baked_section_scratch = staged;
+    }
+
+    /// Draw one phase of the staged baked-quad batch.
+    ///
+    /// One group-3 bind and one draw-uniform record cover every section in the
+    /// phase: the section's origin, chunk fade and alpha arrive from the
+    /// group-3 metadata table, selected by `@builtin(instance_index)`, so no
+    /// section needs its own `set_bind_group(1)`, its own `draw_ubo` entry or
+    /// its own CPU-side `model_matrix()`. `multi_draw_indirect` submits the
+    /// phase in one call where the adapter grants it; otherwise the identical
+    /// args are replayed as one tight `draw()` each.
     fn record_shaped_entries(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         target: &ComposedWorldTarget<'_>,
         draws: &mut Vec<CompositeDrawUniforms>,
         alpha: bool,
-    ) {
+    ) -> BakedBatchCounts {
+        let mut counts = BakedBatchCounts::default();
         // One shared arena spans every shaped section, so there is exactly one
         // group-3 bind for the whole phase and one pipeline switch per
         // opaque/translucent half — no per-section vertex or index buffer.
         let Some(quad_arena) = self.shaped_terrain_gpu.bind_group() else {
-            return;
+            return counts;
         };
+        let plan = self.baked_batch_plan;
+        let phase_count = if alpha {
+            plan.alpha_count
+        } else {
+            plan.opaque_count
+        };
+        let args = if alpha {
+            self.shaped_terrain_gpu.alpha_draw_args()
+        } else {
+            self.shaped_terrain_gpu.opaque_draw_args()
+        };
+        let fallbacks = self.shaped_terrain_gpu.matrix_fallback_indices();
+        let phase_fallback = |index: u32| -> bool {
+            self.baked_section_scratch
+                .get(index as usize)
+                .is_some_and(|section| section.is_translucent() == alpha)
+        };
+        let fallback_draws = fallbacks
+            .iter()
+            .copied()
+            .filter(|&index| phase_fallback(index))
+            .count();
+        if phase_count == 0 && fallback_draws == 0 {
+            return counts;
+        }
         let pipeline = if alpha {
             &self.composite.shaped_packed_alpha_pipeline
         } else {
             // The cutout pipeline discards transparent plant and model texels.
             &self.composite.shaped_packed_pipeline
         };
-        let entries = self.shaped_terrain_gpu.entries().filter_map(|entry| {
-            if entry.quad_count == 0
-                || if alpha {
-                    entry.alpha >= 0.999
-                } else {
-                    entry.alpha < 0.999
-                }
-            {
-                return None;
-            }
-            let coord = entry.coord;
-            if self.cull_result.contains(&coord) {
-                return None;
-            }
-            Some((entry, target.chunk_fades.fade_alpha(coord.0, coord.2)))
-        });
-        let mut entries = entries.peekable();
-        if entries.peek().is_none() {
-            return;
-        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.composite.lit_frame_bg, &[]);
         pass.set_bind_group(3, quad_arena, &[]);
-        for (entry, fade) in entries {
-            self.record_baked_quad_entry(pass, &target.view_proj, draws, entry, fade);
+        if phase_count > 0 {
+            let shared = push_baked_quad_draw(draws, &target.view_proj, COMPOSITE_IDENTITY);
+            pass.set_bind_group(1, &self.composite.draw_bg, &[shared]);
+            let indirect = self
+                .shaped_terrain_gpu
+                .indirect_buffer()
+                .filter(|_| self.baked_mdi_supported);
+            if let Some(indirect) = indirect {
+                let offset = if alpha { plan.alpha_offset } else { 0 };
+                pass.multi_draw_indirect(indirect, offset, phase_count);
+                counts.mdi_draws += 1;
+                counts.batched_sections += u64::from(phase_count);
+            } else {
+                for record in args {
+                    pass.draw(
+                        record.first_vertex..record.first_vertex + record.vertex_count,
+                        record.first_instance..record.first_instance + 1,
+                    );
+                }
+                counts.direct_draws += u64::from(phase_count);
+            }
+        }
+        // Sections whose placement is not a pure translation cannot fold into
+        // the shared identity-model uniform: they keep their own matrix draw
+        // and still read fade/alpha from their metadata slot.
+        for &index in fallbacks.iter().filter(|&&index| phase_fallback(index)) {
+            let Some(section) = self.baked_section_scratch.get(index as usize) else {
+                continue;
+            };
+            let offset =
+                push_baked_quad_draw(draws, &target.view_proj, section.transform.model_matrix());
+            pass.set_bind_group(1, &self.composite.draw_bg, &[offset]);
+            let first_vertex = section.first_quad * 6;
+            pass.draw(
+                first_vertex..first_vertex + section.quad_count * 6,
+                index..index + 1,
+            );
+            counts.direct_draws += 1;
         }
         // Group 3 belongs to the shadow receiver for every pipeline that
         // shares `pack_lit_layout`, so hand it back rather than leaving the
@@ -26708,29 +26940,7 @@ impl GpuRenderer {
         if let Some(shadow) = self.active_shadow_gpu() {
             pass.set_bind_group(3, &shadow.receiver_bg, &[]);
         }
-    }
-
-    /// Draw one shaped section from the packed arena. The pipeline declares no
-    /// vertex buffer and no index buffer: six corners per 48-byte record are
-    /// pulled with `@builtin(vertex_index)` from `entry.first_quad`.
-    fn record_baked_quad_entry(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        view_proj: &Mat4,
-        draws: &mut Vec<CompositeDrawUniforms>,
-        entry: &crate::subworld_render::ShapedPackedEntry,
-        fade: f32,
-    ) {
-        let off = push_baked_quad_draw(
-            draws,
-            view_proj,
-            entry.transform.model_matrix(),
-            fade,
-            entry.alpha,
-            entry.first_quad,
-        );
-        pass.set_bind_group(1, &self.composite.draw_bg, &[off]);
-        pass.draw(0..entry.quad_count * 6, 0..1);
+        counts
     }
 
     fn record_lit_entry(

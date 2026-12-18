@@ -38,6 +38,7 @@ mod live_session_gameplay_tests;
 mod live_session_visual_bridge_tests;
 mod live_subtitle_hud_wiring_tests;
 mod m52_baked_quad_pull_tests;
+mod m53_baked_mdi_tests;
 mod mega_w4_10kfps_c3_tests;
 mod mod_sync_auto_tx_tests;
 mod mod_translator_tests;

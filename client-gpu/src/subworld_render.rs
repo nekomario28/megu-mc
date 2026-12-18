@@ -629,6 +629,33 @@ impl SubWorldTransform {
     pub fn mvp(&self, view_proj: &Mat4) -> Mat4 {
         mat4_mul(view_proj, &self.model_matrix())
     }
+
+    /// `true` when this placement only translates: the rotation is the
+    /// identity and the scale is unit, so world space is exactly
+    /// `position + local` and no per-section matrix is needed.
+    ///
+    /// The GPU-driven baked-quad batch folds a pure translation into its
+    /// per-section metadata (`origin`) and shares one identity-model draw
+    /// uniform; anything else keeps a matrix of its own, because the batched
+    /// shader applies no rotation/scale.
+    ///
+    /// The sanitizing rules are [`Self::model_matrix`]'s exactly — a
+    /// non-finite position, a non-finite/non-positive scale or a rotation that
+    /// is not the identity all fail closed to "needs a matrix", so the fast
+    /// path can never disagree with the model it replaces.
+    pub fn is_pure_translation(&self) -> bool {
+        if !self.position.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        let [x, y, z, w] = self.normalized_quaternion();
+        let rotation_is_identity = x == 0.0 && y == 0.0 && z == 0.0 && w.abs() == 1.0;
+        rotation_is_identity && scale == 1.0
+    }
 }
 
 impl Default for SubWorldTransform {
@@ -3619,6 +3646,17 @@ struct LitFragment {
     // Vertex-stage `(block, sky)` nibble for world-light draws; `15` for
     // env-model draws. Sky-gated optical terms read it for cave sealing.
     @location(9) sky_light: f32,
+    // Chunk fade-in of the geometry this fragment belongs to. Vanilla mixes
+    // the shaded colour toward the fog colour *and* scales coverage by it, so
+    // it is not an alpha-lane value and every lane carries it as its own
+    // varying. `flat` because it is constant per draw (or per baked section)
+    // and must reach the fragment stage bit-exactly.
+    @location(10) @interpolate(flat) fade: f32,
+    // Global per-draw/per-section alpha multiplier. `lit_emit` writes the
+    // neutral `1.0`; the packed baked-quad stage refills it from the
+    // section's GPU metadata, so a whole arena-wide batch can share one draw
+    // uniform and still honour each section's own alpha.
+    @location(11) @interpolate(flat) alpha_scale: f32,
 };
 
 // `draw.params.z` selects the vertex-light mode: `1` = this draw's
@@ -3875,6 +3913,11 @@ fn lit_emit(
     out.mat_flags = mat_flags;
     out.light = sample_lightmap(light_uv);
     out.sky_light = sky_light;
+    // The chunk fade lives in this draw's uniform, so handing it to the
+    // fragment stage as a varying is the same value by construction — the
+    // packed baked-quad stage overrides it per section instead.
+    out.fade = draw.params.x;
+    out.alpha_scale = 1.0;
     return out;
 }
 
@@ -4274,9 +4317,12 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     }
     let fog_factor = smoothstep(frame.fog_start, frame.fog_end, dist);
     color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
-    let fade = clamp(draw.params.x, 0.0, 1.0);
+    // The chunk fade arrives as a per-fragment varying (`lit_emit` copies this
+    // draw's `params.x` into it), so the baked-quad batch can carry one fade
+    // per section while sharing a single draw uniform.
+    let fade = clamp(in.fade, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(grade(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
+    return vec4<f32>(grade(color), draw.params.y * in.alpha_scale * fade * in.alpha * cloud_alpha * texel.a);
 }
 ";
 
@@ -5518,10 +5564,13 @@ mod natural_optics_wiring_tests {
 // creation.
 
 /// Vertex-pulling span allocator over a grow-only quad arena.
+///
+/// The arena owns the record buffer only: group 3 binds it beside the
+/// section metadata table, so [`ShapedPackedGpu`] owns the single bind group
+/// that pairs the two.
 #[derive(Default)]
 pub struct BakedQuadArena {
     buffer: Option<wgpu::Buffer>,
-    bind_group: Option<wgpu::BindGroup>,
     quad_capacity: u32,
     /// Sorted, coalesced `(start_quad, quad_count)` free runs.
     free: Vec<(u32, u32)>,
@@ -5577,18 +5626,14 @@ impl BakedQuadArena {
         self.free.insert(index, run);
     }
 
-    /// Grow the backing buffer (and rebuild the group-3 bind group) until it
-    /// holds `needed` records. Growing re-creates the buffer, so the caller
-    /// must repack every span afterwards.
-    pub fn ensure_capacity(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        needed: u32,
-    ) {
+    /// Grow the backing buffer until it holds `needed` records, returning
+    /// `true` when the buffer was created or re-created. Growing replaces the
+    /// buffer, so the caller must repack every span afterwards — and must
+    /// rebuild the group-3 bind group, which is what the flag reports.
+    pub fn ensure_capacity(&mut self, device: &wgpu::Device, needed: u32) -> bool {
         let needed = needed.max(1);
         if self.buffer.is_some() && self.quad_capacity >= needed {
-            return;
+            return false;
         }
         let capacity = needed.max(64) + needed / 2;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -5597,17 +5642,9 @@ impl BakedQuadArena {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shaped-baked-quad-arena"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
         self.buffer = Some(buffer);
-        self.bind_group = Some(bind_group);
         self.quad_capacity = capacity;
+        true
     }
 
     /// Push `records` at `start_quad`. One `write_buffer` at an offset — no
@@ -5632,10 +5669,10 @@ impl BakedQuadArena {
         self.uploaded_bytes += (records.len() * PACKED_BAKED_QUAD_BYTES) as u64;
     }
 
-    /// The group-3 bind group for the packed shaped pipeline, once the arena
-    /// has been sized.
-    pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.bind_group.as_ref()
+    /// The record buffer group 3 binding 0 points at, once the arena has been
+    /// sized.
+    pub fn buffer(&self) -> Option<&wgpu::Buffer> {
+        self.buffer.as_ref()
     }
 
     /// Record capacity in quads.
@@ -5656,6 +5693,121 @@ impl BakedQuadArena {
     /// High-water mark in quads.
     pub fn high_water(&self) -> u32 {
         self.high_water
+    }
+}
+
+/// Bytes one [`BakedSectionGpuMeta`] record occupies — the array stride WGSL
+/// derives for `array<BakedSectionMeta>` (two `vec4<f32>`, 16-byte aligned).
+pub const BAKED_SECTION_META_BYTES: usize = 32;
+
+/// Bytes one [`BakedDrawIndirectArgs`] record occupies — WebGPU's
+/// `DrawIndirectArgs` layout, four tightly packed `u32`.
+pub const BAKED_INDIRECT_ARGS_BYTES: usize = 16;
+
+/// One shaped-terrain section's metadata record in the group-3 table.
+///
+/// The batch shares a single draw uniform (identity `model`, `view_proj` as
+/// `mvp`, unit fade/alpha), so everything that used to differ per section
+/// arrives here instead: where the section sits, how far its chunk has faded
+/// in, and its global alpha. Sections are selected by
+/// `@builtin(instance_index)`, which the draw args pin to this record's slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct BakedSectionGpuMeta {
+    /// `xyz` = section world origin (zero when the transform is not a pure
+    /// translation and the section carries its own `model` matrix instead);
+    /// `w` = the chunk fade-in the fragment stage mixes colour and coverage
+    /// with.
+    pub origin_fade: [f32; 4],
+    /// `x` = the section's global alpha multiplier (`1.0` opaque, `< 1`
+    /// translucent); `y` = `1.0` when the section's placement is not a pure
+    /// translation, so the vertex stage must transform through the draw
+    /// uniform's `model` matrix instead of `origin_fade.xyz` (vanilla shaped
+    /// terrain always leaves this `0.0`); `zw` reserved zero.
+    pub alpha_pad: [f32; 4],
+}
+
+/// One indirect draw record: `entry.quad_count * 6` vertices starting at the
+/// section's first arena record, one instance, and `first_instance` naming the
+/// [`BakedSectionGpuMeta`] slot the shader reads.
+///
+/// Field order and width match WebGPU's `DrawIndirectArgs` exactly, so the
+/// buffer can be handed to `multi_draw_indirect` without any repacking.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct BakedDrawIndirectArgs {
+    /// Vertices this draw rasterizes (six per baked quad).
+    pub vertex_count: u32,
+    /// Instances — always `1` for a section.
+    pub instance_count: u32,
+    /// First vertex index; includes the section's arena offset because
+    /// `@builtin(vertex_index)` starts at `first_vertex`.
+    pub first_vertex: u32,
+    /// Metadata slot (`@builtin(instance_index)`).
+    pub first_instance: u32,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<BakedSectionGpuMeta>() == BAKED_SECTION_META_BYTES,
+    "BakedSectionGpuMeta must keep the WGSL array stride"
+);
+const _: () = assert!(
+    std::mem::size_of::<BakedDrawIndirectArgs>() == BAKED_INDIRECT_ARGS_BYTES,
+    "BakedDrawIndirectArgs must keep the WebGPU DrawIndirectArgs layout"
+);
+const _: () = assert!(
+    std::mem::align_of::<BakedDrawIndirectArgs>() == 4,
+    "indirect args must be four-byte aligned u32 fields"
+);
+
+/// One visible shaped-terrain section staged for the batched submit.
+///
+/// The renderer resolves culling and the chunk fade, then hands the list to
+/// [`ShapedPackedGpu::prepare_draw_batches`], which owns the translation/
+/// rotation split and the opaque/translucent partition.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BakedSectionDraw {
+    /// Section placement mirrored from the bank.
+    pub transform: SubWorldTransform,
+    /// Chunk fade-in alpha for the section's column.
+    pub fade: f32,
+    /// Global alpha (`1.0` opaque, `< 1` translucent).
+    pub alpha: f32,
+    /// First record the section owns in the arena.
+    pub first_quad: u32,
+    /// Records the section draws.
+    pub quad_count: u32,
+}
+
+impl BakedSectionDraw {
+    /// `true` when this section belongs to the translucent phase — the exact
+    /// split [`ShapedPackedGpu::prepare_draw_batches`] applies.
+    pub fn is_translucent(&self) -> bool {
+        self.alpha < 0.999
+    }
+}
+
+/// What [`ShapedPackedGpu::prepare_draw_batches`] staged for this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BakedBatchPlan {
+    /// Opaque/cutout sections, in the indirect buffer's first run.
+    pub opaque_count: u32,
+    /// Translucent sections, in the run that follows.
+    pub alpha_count: u32,
+    /// Byte offset of the alpha run inside the indirect buffer (the opaque
+    /// run starts at zero, so both live in one contiguous submission).
+    pub alpha_offset: u64,
+}
+
+impl BakedBatchPlan {
+    /// Sections staged across both phases.
+    pub fn section_count(&self) -> u32 {
+        self.opaque_count + self.alpha_count
+    }
+
+    /// `true` when neither phase staged a section.
+    pub fn is_empty(&self) -> bool {
+        self.opaque_count == 0 && self.alpha_count == 0
     }
 }
 
@@ -5680,10 +5832,34 @@ pub struct ShapedPackedEntry {
 }
 
 /// GPU mirror of the shaped-terrain bank on the packed arena.
+///
+/// Steady-state frames allocate nothing: the arena, the section-metadata
+/// table, the indirect args buffer and every staging vec are grow-only.
 #[derive(Default)]
 pub struct ShapedPackedGpu {
     entries: BTreeMap<u64, ShapedPackedEntry>,
     arena: BakedQuadArena,
+    /// One [`BakedSectionGpuMeta`] per section, indexed by
+    /// `@builtin(instance_index)`. Always holds at least one record while the
+    /// arena exists, so group-3 binding 1 is never an empty binding.
+    section_meta_buffer: Option<wgpu::Buffer>,
+    /// Capacity of [`Self::section_meta_buffer`] in records.
+    section_meta_cap: usize,
+    /// One contiguous `DrawIndirectArgs` buffer: the opaque run first, the
+    /// translucent run after it.
+    indirect_buffer: Option<wgpu::Buffer>,
+    /// Capacity of [`Self::indirect_buffer`] in draw records.
+    indirect_cap: usize,
+    /// Group 3 = (0) the quad arena, (1) the section metadata table.
+    bind_group: Option<wgpu::BindGroup>,
+    /// Retained per-frame staging: metadata, then both indirect runs.
+    meta_scratch: Vec<BakedSectionGpuMeta>,
+    opaque_indirect_scratch: Vec<BakedDrawIndirectArgs>,
+    alpha_indirect_scratch: Vec<BakedDrawIndirectArgs>,
+    /// Staged positions of sections that could not use the translation fast
+    /// path (indices into the slice handed to
+    /// [`Self::prepare_draw_batches`]).
+    matrix_fallback: Vec<u32>,
     /// Quads whose encoding clamped a coordinate out of the representable
     /// range. A clamp is a visual defect, so it is counted instead of hidden;
     /// vanilla model geometry never triggers one.
@@ -5714,9 +5890,200 @@ impl ShapedPackedGpu {
         self.entries.values().map(|entry| entry.quad_count).sum()
     }
 
-    /// Group-3 storage bind group for the packed shaped pipeline.
+    /// Group-3 storage bind group for the packed shaped pipeline: the shared
+    /// quad arena plus the section metadata table.
     pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.arena.bind_group()
+        self.bind_group.as_ref()
+    }
+
+    /// The indirect args buffer the batched submits read, once staged.
+    pub fn indirect_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.indirect_buffer.as_ref()
+    }
+
+    /// Sections the last [`Self::prepare_draw_batches`] could not fold into
+    /// the shared identity-model uniform because their transform is not a
+    /// pure translation. Indices address the slice that was staged, so the
+    /// caller can rebuild each one's `model` matrix and draw it directly.
+    /// Empty for every vanilla shaped section (`shaped_section_transform` is a
+    /// pure translation), so this is an observable fallback rather than a
+    /// path.
+    pub fn matrix_fallback_indices(&self) -> &[u32] {
+        &self.matrix_fallback
+    }
+
+    /// Opaque/cutout indirect records staged by the last
+    /// [`Self::prepare_draw_batches`].
+    pub fn opaque_draw_args(&self) -> &[BakedDrawIndirectArgs] {
+        &self.opaque_indirect_scratch
+    }
+
+    /// Translucent indirect records staged by the last
+    /// [`Self::prepare_draw_batches`].
+    pub fn alpha_draw_args(&self) -> &[BakedDrawIndirectArgs] {
+        &self.alpha_indirect_scratch
+    }
+
+    /// Grow the section metadata table to `needed` records (at least one, so
+    /// binding 1 is always a valid non-empty binding). Returns `true` when the
+    /// buffer was created or replaced.
+    fn ensure_section_meta(&mut self, device: &wgpu::Device, needed: usize) -> bool {
+        let needed = needed.max(1);
+        if self.section_meta_buffer.is_some() && self.section_meta_cap >= needed {
+            return false;
+        }
+        let capacity = needed.max(64) + needed / 2;
+        self.section_meta_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shaped-baked-section-meta"),
+            size: (capacity * BAKED_SECTION_META_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.section_meta_cap = capacity;
+        true
+    }
+
+    /// Grow the indirect args buffer to `needed` records. Returns `true` when
+    /// the buffer was created or replaced.
+    fn ensure_indirect(&mut self, device: &wgpu::Device, needed: usize) -> bool {
+        let needed = needed.max(1);
+        if self.indirect_buffer.is_some() && self.indirect_cap >= needed {
+            return false;
+        }
+        let capacity = needed.max(64) + needed / 2;
+        self.indirect_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shaped-baked-indirect-args"),
+            size: (capacity * BAKED_INDIRECT_ARGS_BYTES) as u64,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.indirect_cap = capacity;
+        true
+    }
+
+    /// Rebuild the group-3 bind group against the current arena and metadata
+    /// buffers. A no-op until both exist.
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) {
+        let (Some(quads), Some(meta)) = (self.arena.buffer(), self.section_meta_buffer.as_ref())
+        else {
+            return;
+        };
+        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shaped-baked-quad-arena"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: quads.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: meta.as_entire_binding(),
+                },
+            ],
+        }));
+    }
+
+    /// Stage this frame's visible sections into the metadata table and the
+    /// indirect args buffer and upload both.
+    ///
+    /// Called before the world render pass opens (buffer growth needs the
+    /// device and `queue.write_buffer` needs `&mut self`), so the recording
+    /// phase only reads the staged records. Steady frames reuse the retained
+    /// staging vecs, the metadata table and the args buffer outright: zero
+    /// buffer creation, zero per-frame heap allocation, one upload per run.
+    ///
+    /// A section whose transform is not a pure translation cannot use the
+    /// shared identity-model uniform; it still gets a metadata slot (with no
+    /// origin) and is reported through [`Self::matrix_fallback_indices`] so
+    /// the caller draws it with its own matrix.
+    pub fn prepare_draw_batches(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        visible: &[BakedSectionDraw],
+    ) -> BakedBatchPlan {
+        self.meta_scratch.clear();
+        self.opaque_indirect_scratch.clear();
+        self.alpha_indirect_scratch.clear();
+        self.matrix_fallback.clear();
+        for (index, section) in visible.iter().enumerate() {
+            // The metadata slot is the section's position in the staged slice,
+            // so a fallback draw can address both its own metadata (fade,
+            // alpha) and its own transform without a second index.
+            let translated = section.transform.is_pure_translation();
+            let origin = if translated {
+                section.transform.position
+            } else {
+                [0.0; 3]
+            };
+            self.meta_scratch.push(BakedSectionGpuMeta {
+                origin_fade: [origin[0], origin[1], origin[2], section.fade],
+                // `alpha_pad.y` selects the transform source: `0.0` folds the
+                // pure translation above, `1.0` tells the vertex stage to
+                // apply the draw uniform's `model` matrix instead.
+                alpha_pad: [
+                    section.alpha,
+                    if translated { 0.0 } else { 1.0 },
+                    0.0,
+                    0.0,
+                ],
+            });
+            if section.quad_count == 0 {
+                continue;
+            }
+            let args = BakedDrawIndirectArgs {
+                vertex_count: section.quad_count * 6,
+                instance_count: 1,
+                first_vertex: section.first_quad * 6,
+                first_instance: index as u32,
+            };
+            if section.is_translucent() {
+                self.alpha_indirect_scratch.push(args);
+            } else {
+                self.opaque_indirect_scratch.push(args);
+            }
+            if !translated {
+                self.matrix_fallback.push(index as u32);
+            }
+        }
+        let plan = BakedBatchPlan {
+            opaque_count: self.opaque_indirect_scratch.len() as u32,
+            alpha_count: self.alpha_indirect_scratch.len() as u32,
+            alpha_offset: self.opaque_indirect_scratch.len() as u64
+                * BAKED_INDIRECT_ARGS_BYTES as u64,
+        };
+        if !self.meta_scratch.is_empty() {
+            let meta_resized = self.ensure_section_meta(device, self.meta_scratch.len());
+            let indirect_needed =
+                self.opaque_indirect_scratch.len() + self.alpha_indirect_scratch.len();
+            let indirect_resized = self.ensure_indirect(device, indirect_needed);
+            if meta_resized || indirect_resized {
+                self.rebuild_bind_group(device, layout);
+            }
+            let Some(meta) = self.section_meta_buffer.as_ref() else {
+                return plan;
+            };
+            queue.write_buffer(meta, 0, bytemuck::cast_slice(&self.meta_scratch));
+            if let Some(indirect) = self.indirect_buffer.as_ref() {
+                if !self.opaque_indirect_scratch.is_empty() {
+                    queue.write_buffer(
+                        indirect,
+                        0,
+                        bytemuck::cast_slice(&self.opaque_indirect_scratch),
+                    );
+                }
+                if !self.alpha_indirect_scratch.is_empty() {
+                    queue.write_buffer(
+                        indirect,
+                        plan.alpha_offset,
+                        bytemuck::cast_slice(&self.alpha_indirect_scratch),
+                    );
+                }
+            }
+        }
+        plan
     }
 
     /// Quads whose encoding clamped a coordinate (always `0` for vanilla
@@ -5792,9 +6159,14 @@ impl ShapedPackedGpu {
                 needed = needed.max(target.first_quad + target.quad_capacity.max(quads));
             }
         }
-        let capacity_before = self.arena.quad_capacity();
-        self.arena.ensure_capacity(device, layout, needed);
-        let recreated = self.arena.quad_capacity() != capacity_before;
+        let recreated = self.arena.ensure_capacity(device, needed);
+        // Group 3 pairs the arena with the metadata table, so binding 1 must
+        // exist before the bind group can be built — and the bind group must
+        // be rebuilt whenever either buffer is replaced.
+        let meta_created = self.ensure_section_meta(device, 1);
+        if recreated || meta_created {
+            self.rebuild_bind_group(device, layout);
+        }
 
         let mut scratch = std::mem::take(&mut self.scratch);
         for (_, source) in bank.keyed_entries_mut() {
