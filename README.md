@@ -17,7 +17,7 @@
 
 Megu is an open-source, clean-room reimplementation of **Minecraft: Java Edition 1.21.1** in Rust: a dedicated server (`megu`) and a pure-`wgpu` native GPU client (`megu-client-gpu`) built for low CPU/RAM usage, fast startup, and zero JVM or OpenGL dependencies.
 
-> **Beta (`v0.1.0-beta.7`)**: Core 1.21.1 survival gameplay, native Vulkan / DX12 / Metal rendering, and data-driven mods work today; full general-seed worldgen parity and arbitrary Java Mixin execution remain in progress. See the [Roadmap](specs/ROADMAP.md) and [Operator Guide](docs/operator-guide.md).
+> **Beta (`v0.1.0-beta.8`)**: Core 1.21.1 survival gameplay, native Vulkan / DX12 / Metal rendering, and data-driven mods work today; full general-seed worldgen parity and arbitrary Java Mixin execution remain in progress. See the [Roadmap](specs/ROADMAP.md) and [Operator Guide](docs/operator-guide.md).
 
 ## Highlights
 
@@ -47,16 +47,16 @@ Prebuilt installers and universal bundles (`megu`, `megu-client-gpu`, `megu-inst
 
 | Platform | Installer / Command | Universal Bundle |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-installer-windows-x64.exe) (`gui` for GUI) | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-windows-x64.zip) |
-| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-macos-universal.tar.gz) |
-| **Linux (x64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-linux-x64.tar.gz) |
-| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-linux-arm64.tar.gz) |
-| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-prism-1.21.1.zip) | Bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.7/megu-integrated.jar) |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-installer-windows-x64.exe) (`gui` for GUI) | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-windows-x64.zip) |
+| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-macos-universal.tar.gz) |
+| **Linux (x64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-linux-x64.tar.gz) |
+| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-linux-arm64.tar.gz) |
+| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-prism-1.21.1.zip) | Bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.8/megu-integrated.jar) |
 
 Additional targets (`musl`, FreeBSD, RISC-V 64, Windows ARM64) are listed in the [Platform Support Matrix](docs/PLATFORMS.md). Verify any release archive against `SHA256SUMS-all.txt` before running:
 
 ```sh
-TAG=v0.1.0-beta.7; TARGET=linux-x64; ARCHIVE="megu-${TARGET}.tar.gz"
+TAG=v0.1.0-beta.8; TARGET=linux-x64; ARCHIVE="megu-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/nekomario28/megu-mc/releases/download/${TAG}/${ARCHIVE}"
 curl -fsSLO "https://github.com/nekomario28/megu-mc/releases/download/${TAG}/SHA256SUMS-all.txt"
 grep "  ${ARCHIVE}$" SHA256SUMS-all.txt | sha256sum -c - && tar -xzf "${ARCHIVE}" && "./megu-${TAG}-${TARGET}/megu-installer"
