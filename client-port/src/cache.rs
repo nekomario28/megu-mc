@@ -454,6 +454,32 @@ pub fn build_and_pack_section_mesh_with_baked_models(
     (packed, baked, unpacked)
 }
 
+/// Runs `f` on one stored section's flat block array and, when the section kept
+/// its compact storage, on the [`SectionBlocks`] form it was expanded from so a
+/// caller can classify per palette entry instead of per cell.
+///
+/// [`SectionBlocks::Dense`] borrows its array in place; `Uniform` and `Palette`
+/// expand into a reusable thread-local 64 KiB buffer, so meshing a compact
+/// section allocates no block storage at all.
+fn with_section_blocks<R>(
+    stored: &CompressedSection,
+    f: impl FnOnce(&[Block; SECTION_CELLS], Option<&SectionBlocks>) -> R,
+) -> R {
+    let compact = &stored.blocks;
+    if let Some(dense) = compact.as_dense() {
+        return f(dense, None);
+    }
+    thread_local! {
+        static EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
+            std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
+    }
+    EXPAND_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        compact.expand_into(&mut scratch);
+        f(&scratch, Some(compact))
+    })
+}
+
 fn build_section_mesh(
     input: &SectionMeshInput,
     unpacked: Option<&mut Vec<Quad>>,
@@ -526,42 +552,28 @@ fn build_section_mesh(
     let all_opaque_sight = center.blocks.all_blocks_cheap(blocks_sight);
     // Compact and uniform centers expand into a reusable thread-local 64 KB
     // buffer so `SectionView` keeps its flat-block layout with zero per-section
-    // heap allocation, bit-identical to `build`.
-    if let SectionBlocks::Dense(dense) = &center.blocks {
+    // heap allocation, bit-identical to `build`. The same section storage rides
+    // along to the mesher, whose pad interior then classifies once per palette
+    // entry (O(1) for a uniform section) instead of once per cell.
+    with_section_blocks(center, |blocks, compact| {
         build_section_mesh_with_blocks(
             input,
             center,
-            dense,
+            blocks,
+            compact,
             all_opaque_sight,
             unpacked,
             baked_cache,
             out,
         )
-    } else {
-        thread_local! {
-            static EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
-                std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
-        }
-        EXPAND_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            center.blocks.expand_into(&mut scratch);
-            build_section_mesh_with_blocks(
-                input,
-                center,
-                &scratch,
-                all_opaque_sight,
-                unpacked,
-                baked_cache,
-                out,
-            )
-        })
-    }
+    })
 }
 
 fn build_section_mesh_with_blocks(
     input: &SectionMeshInput,
     center: &CompressedSection,
     blocks: &[Block; SECTION_CELLS],
+    compact: Option<&SectionBlocks>,
     all_opaque_sight: bool,
     mut unpacked: Option<&mut Vec<Quad>>,
     baked_cache: Option<(&mut BakedBlockStateCache, &mut Vec<BakedTerrainFace>)>,
@@ -599,10 +611,16 @@ fn build_section_mesh_with_blocks(
                 cache,
                 &mut quads,
                 baked_out,
+                compact,
             );
             baked_geometry = Some(scan_baked_render_geometry(baked_out));
         } else {
-            crate::mesh::mesh_section_into(&view, &mut quads);
+            match compact {
+                Some(storage) => {
+                    crate::mesh::mesh_section_compact_into(&view, storage, &mut quads)
+                }
+                None => crate::mesh::mesh_section_into(&view, &mut quads),
+            }
         }
 
         // Strict-occluder occupancy feeds the portal connectivity the render_cs
@@ -848,18 +866,19 @@ fn fill_fingerprint_streams<'a>(
                 fingerprint_push_block(words, block);
             }
         }
-        SectionBlocks::Palette { .. } => {
-            thread_local! {
-                static FP_EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
-                    std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
+        SectionBlocks::Palette { palette, indices } => {
+            // One word quadruple per palette entry, then a lookup per cell: the
+            // stream is the same bytes the dense loop pushes, without expanding
+            // the section into a 64 KiB array first.
+            let mut entry_words: Vec<[u32; 4]> = Vec::with_capacity(palette.len());
+            for &block in palette.iter() {
+                entry_words.push(fingerprint_block_words(block));
             }
-            FP_EXPAND_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                stored.blocks.expand_into(&mut scratch);
-                for &block in scratch.iter() {
-                    fingerprint_push_block(words, block);
+            for row in 0..FACE_CELLS {
+                for &index in indices.row(row).iter() {
+                    words.extend_from_slice(&entry_words[index as usize]);
                 }
-            });
+            }
         }
     }
     bytes.extend_from_slice(stored.block_light.as_array());
@@ -2088,35 +2107,40 @@ impl MeshCache {
         cache: &mut BakedBlockStateCache,
     ) -> (Vec<Quad>, Vec<BakedTerrainFace>) {
         let stored = &sections[&coord];
-        let expanded;
-        let blocks: &[Block; SECTION_CELLS] = match &stored.blocks {
-            SectionBlocks::Dense(dense) => dense,
-            SectionBlocks::Uniform(block) => {
-                expanded = Box::new([*block; SECTION_CELLS]);
-                &expanded
+        with_section_blocks(stored, |blocks, compact| {
+            let (borders, edges) = sample_neighbor_halo(coord, missing, |neighbor, _| {
+                sections.get(&neighbor).map(|arc| &**arc)
+            });
+            let view = SectionView {
+                blocks,
+                block_light: stored.block_light.as_array(),
+                sky_light: stored.sky_light.as_array(),
+                borders: borders.each_ref().map(Some),
+                edges_and_corners: Some(&edges),
+                missing,
+            };
+            let world_origin = [
+                coord.0.saturating_mul(EDGE as i32),
+                coord.1.saturating_mul(EDGE as i32),
+                coord.2.saturating_mul(EDGE as i32),
+            ];
+            match compact {
+                Some(compact) => {
+                    let mut legacy = Vec::new();
+                    let mut baked = Vec::new();
+                    crate::mesh::mesh_section_with_baked_models_into(
+                        &view,
+                        world_origin,
+                        cache,
+                        &mut legacy,
+                        &mut baked,
+                        Some(compact),
+                    );
+                    (legacy, baked)
+                }
+                None => mesh_section_with_baked_models(&view, world_origin, cache),
             }
-            blocks @ SectionBlocks::Palette { .. } => {
-                expanded = blocks.expand();
-                &expanded
-            }
-        };
-        let (borders, edges) = sample_neighbor_halo(coord, missing, |neighbor, _| {
-            sections.get(&neighbor).map(|arc| &**arc)
-        });
-        let view = SectionView {
-            blocks,
-            block_light: stored.block_light.as_array(),
-            sky_light: stored.sky_light.as_array(),
-            borders: borders.each_ref().map(Some),
-            edges_and_corners: Some(&edges),
-            missing,
-        };
-        let world_origin = [
-            coord.0.saturating_mul(EDGE as i32),
-            coord.1.saturating_mul(EDGE as i32),
-            coord.2.saturating_mul(EDGE as i32),
-        ];
-        mesh_section_with_baked_models(&view, world_origin, cache)
+        })
     }
 
     fn build_sections(
@@ -2125,33 +2149,31 @@ impl MeshCache {
         coord: SectionCoord,
     ) -> Vec<Quad> {
         let stored = &sections[&coord];
-        // Compact and uniform sections hold no dense array; materialize one just for
-        // this meshing pass so `SectionView` keeps its flat-block layout and
-        // the mesher output is bit-identical to a dense snapshot.
-        let expanded;
-        let blocks: &[Block; SECTION_CELLS] = match &stored.blocks {
-            SectionBlocks::Dense(dense) => dense,
-            SectionBlocks::Uniform(block) => {
-                expanded = Box::new([*block; SECTION_CELLS]);
-                &expanded
+        // Compact and uniform sections hold no dense array; expand into the
+        // reusable thread-local buffer so `SectionView` keeps its flat-block
+        // layout, the mesher output stays bit-identical to a dense snapshot,
+        // and no per-section 64 KiB allocation happens.
+        with_section_blocks(stored, |blocks, compact| {
+            let (borders, edges) = sample_neighbor_halo(coord, missing, |neighbor, _| {
+                sections.get(&neighbor).map(|arc| &**arc)
+            });
+            let view = SectionView {
+                blocks,
+                block_light: stored.block_light.as_array(),
+                sky_light: stored.sky_light.as_array(),
+                borders: borders.each_ref().map(Some),
+                edges_and_corners: Some(&edges),
+                missing,
+            };
+            match compact {
+                Some(compact) => {
+                    let mut quads = Vec::new();
+                    crate::mesh::mesh_section_compact_into(&view, compact, &mut quads);
+                    quads
+                }
+                None => mesh_section(&view),
             }
-            blocks @ SectionBlocks::Palette { .. } => {
-                expanded = blocks.expand();
-                &expanded
-            }
-        };
-        let (borders, edges) = sample_neighbor_halo(coord, missing, |neighbor, _| {
-            sections.get(&neighbor).map(|arc| &**arc)
-        });
-        let view = SectionView {
-            blocks,
-            block_light: stored.block_light.as_array(),
-            sky_light: stored.sky_light.as_array(),
-            borders: borders.each_ref().map(Some),
-            edges_and_corners: Some(&edges),
-            missing,
-        };
-        mesh_section(&view)
+        })
     }
 }
 

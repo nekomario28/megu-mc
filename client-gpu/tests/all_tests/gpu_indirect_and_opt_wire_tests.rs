@@ -16,8 +16,10 @@
 
 use megu_client::protocol::{decode_chunk_packet, ClientPlayEvent, PlayEvent, TeleportSync};
 use megu_client_gpu::gpu_hiz::IndirectArgs;
-use megu_client_gpu::live_session::hw_adaptive_engine::DomainKind;
-use megu_client_gpu::live_session::LiveSession;
+use megu_client_gpu::live_session::hw_adaptive_engine::{
+    detect_universal_hardware_profile, DomainKind,
+};
+use megu_client_gpu::live_session::{gpu_indirect_policy, LiveSession};
 use megu_client_gpu::renderer::{
     aabb_in_frustum_pvertex, frustum_planes_from_view_proj, morton3d, opaque_section_sort_key,
     probe_adapters, request_gpu_device, section_morton_key, skip_without_gpu, GpuDevice,
@@ -462,12 +464,15 @@ fn live_session_feeds_kernel_autotuner_and_upload_budget_p95_feedback() {
     assert_eq!(applied, renderer.shadow_quality);
     // The chunk_mesh hint lands on the renderer's ordering flag.
     assert_eq!(renderer.morton_order_enabled, hints.chunk_mesh.use_morton_layout);
-    // gpu_cull hint: discrete adapters with INDIRECT_EXECUTION get the
-    // GPU-driven path; TBDR/iGPU single-pass plans keep it off.
+    // gpu_cull hint: capable adapters get the GPU-driven path unless the
+    // paradigm is tile-based. Immediate-mode iGPUs are indirect-friendly, so
+    // only TBDR keeps the fused single-pass lane.
+    let paradigm = detect_universal_hardware_profile().gpu_paradigm;
     assert_eq!(
         renderer.gpu_indirect_enabled,
-        renderer.indirect_execution_supported() && !hints.gpu_cull.prefer_single_pass_gpu
+        renderer.indirect_execution_supported() && gpu_indirect_policy(paradigm)
     );
+
 
     // Composed frames feed the measured frame P95 into the upload
     // budget — the observation counter must advance.
@@ -510,11 +515,14 @@ fn attach_arms_strategy_and_first_live_frame_pushes_once() {
     assert!(!app.live_strategy_pending());
     assert_eq!(renderer.compute_strategy_apply_count(), 1);
     let hints = *app.live().as_ref().unwrap().domain_hints();
+    assert_eq!(hints.gpu_cull.domain, DomainKind::Lighting);
+    let paradigm = detect_universal_hardware_profile().gpu_paradigm;
     assert_eq!(
         renderer.gpu_indirect_enabled,
-        renderer.indirect_execution_supported() && !hints.gpu_cull.prefer_single_pass_gpu,
-        "indirect must engage only on capable adapters the plan allows"
+        renderer.indirect_execution_supported() && gpu_indirect_policy(paradigm),
+        "indirect must engage on every capable adapter except tile-based ones"
     );
+
 
     // Later frames are free: the flag stays cleared and the renderer is
     // not re-negotiated.

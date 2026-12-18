@@ -12221,3 +12221,299 @@ fn cauldron_weather_fill_matches_handle_precipitation_chances_and_levels() {
     assert_eq!(cauldron_weather_fill(Lava, Rain, 0.0), Lava);
     assert_eq!(cauldron_weather_fill(Lava, Snow, 0.0), Lava);
 }
+
+/// M52-C: a published `LiveColumn` is the authoritative block source for its
+/// chunk, not a cache a reader has to correct against the `WORLD` overlay.
+///
+/// `publish_section` folds the overlay into the section under the chunk's
+/// `WORLD` shard and every later overlay write patches the section under that
+/// same shard, so `stored_state`/`block_at_dim`/`height_at_published_dim` and
+/// `overlay_block_dim` must always agree. These tests fail against the previous
+/// architecture: the fold did not exist, so an edit that landed before the
+/// publish was invisible to the column, and an edit that dug the surface out
+/// left `height_at_published_dim` reporting the old (pre-edit) height.
+mod live_column_tests {
+    use super::*;
+
+    fn air_section() -> std::sync::Arc<PalettedSection> {
+        std::sync::Arc::new(pack_section(&[0u32; 4096]))
+    }
+
+    fn column_version(dim: DimId, cx: i32, cz: i32) -> Option<u64> {
+        let key = (dim, cx, cz);
+        section_store().map.read(&key).get(&key).map(|c| c.version)
+    }
+
+    fn drop_column(dim: DimId, cx: i32, cz: i32) {
+        let key = (dim, cx, cz);
+        world().write(&key).remove(&key);
+        section_store().remove_column(&key);
+    }
+
+    /// Every cell `chunk`'s edit log holds must read back from the published
+    /// column it was mirrored into. This is the invariant that lets a block probe
+    /// stop taking the `WORLD` lock: a write that reached the overlay without
+    /// reaching the section — a fixture calling `world().write(..)` directly, or
+    /// a load path that skipped `invalidate_published_columns` — shows up here as
+    /// a mismatch instead of as a silently stale read.
+    fn assert_column_matches_overlay(dim: DimId, cx: i32, cz: i32) {
+        let cells: Vec<(i32, i32, i32, u32)> = {
+            let key = (dim, cx, cz);
+            let all = world().read_all();
+            all.get(&key)
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .map(|(&idx, &st)| {
+                            (
+                                cx * 16 + (idx & 15) as i32,
+                                MIN_Y + (idx >> 8) as i32,
+                                cz * 16 + ((idx >> 4) & 15) as i32,
+                                st,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (x, y, z, edited) in cells {
+            assert_eq!(
+                stored_state(dim, x, y, z),
+                Some(edited),
+                "({dim:?} {x},{y},{z}) is {edited} in the edit log but the \
+                 published column does not agree"
+            );
+        }
+    }
+
+    /// An overlay edit that landed before the chunk was streamed is folded into
+    /// the section the publish installs, so the column answers the edited state
+    /// and the surface height reflects it.
+    #[test]
+    fn an_edit_before_publish_is_folded_into_the_published_section() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (cx, cz) = (31_121, -31_127);
+        let (x, y, z) = (cx * 16 + 4, 7, cz * 16 + 9);
+        let diamond = reg.state_of("minecraft:diamond_block", None);
+
+        // The edit lands in the overlay while the chunk has no published column,
+        // which is what a `/fill` on an unstreamed chunk does.
+        set_block_dim(dim, x, y, z, diamond);
+        assert_eq!(
+            stored_state(dim, x, y, z),
+            None,
+            "no section is published yet, so the store cannot answer"
+        );
+        assert_eq!(overlay_block_dim(dim, x, y, z), Some(diamond));
+
+        publish_section(dim, cx, cz, 0, air_section());
+
+        assert_eq!(
+            stored_state(dim, x, y, z),
+            Some(diamond),
+            "publish must fold the earlier overlay edit into the section"
+        );
+        assert_eq!(block_at_dim(dim, x, y, z), diamond);
+        assert_eq!(block_at_cached_dim(dim, x, y, z), diamond);
+        assert_eq!(
+            height_at_published_dim(dim, x, z),
+            Some(y + 1),
+            "the folded edit is the column's top solid cell"
+        );
+        assert_column_matches_overlay(dim, cx, cz);
+        drop_column(dim, cx, cz);
+    }
+
+    /// A publish-then-edit patches the live column in place, advances its
+    /// version, and keeps the three read paths on the same answer.
+    #[test]
+    fn an_edit_after_publish_patches_the_live_column_and_bumps_its_version() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (cx, cz) = (31_131, -31_137);
+        let (x, y, z) = (cx * 16 + 6, 3, cz * 16 + 11);
+        let diamond = reg.state_of("minecraft:diamond_block", None);
+
+        publish_section(dim, cx, cz, 0, air_section());
+        let before = column_version(dim, cx, cz).expect("published column");
+        assert_eq!(stored_state(dim, x, y, z), Some(0), "a fresh section is air");
+
+        set_block_dim(dim, x, y, z, diamond);
+
+        assert_eq!(
+            column_version(dim, cx, cz),
+            Some(before + 1),
+            "one write advances the column version exactly once"
+        );
+        assert_eq!(stored_state(dim, x, y, z), Some(diamond));
+        assert_eq!(overlay_block_dim(dim, x, y, z), Some(diamond));
+        assert_eq!(
+            block_at_dim(dim, x, y, z),
+            diamond,
+            "the store fast path must answer the edited state"
+        );
+        assert_eq!(block_at_cached_dim(dim, x, y, z), diamond);
+        assert_eq!(block_at_loaded_dim(dim, x, y, z), Some(diamond));
+        assert_column_matches_overlay(dim, cx, cz);
+        drop_column(dim, cx, cz);
+    }
+
+    /// Digging the top solid cell out of a published column lowers the published
+    /// surface height in the same call. The previous shape scanned the sections
+    /// and then only let overlay edits *raise* the height, so a dug-out column
+    /// kept reporting the pre-edit surface.
+    #[test]
+    fn clearing_the_top_solid_cell_lowers_the_published_height() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (cx, cz) = (31_141, -31_147);
+        let (lx, lz) = (2usize, 3usize);
+        let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+        let stone = reg.state_of("minecraft:stone", None);
+
+        let mut states = [0u32; 4096];
+        for ly in 0..16usize {
+            states[(ly << 8) | (lz << 4) | lx] = stone;
+        }
+        publish_section(dim, cx, cz, 0, std::sync::Arc::new(pack_section(&states)));
+        assert_eq!(height_at_published_dim(dim, x, z), Some(16));
+
+        set_block_dim(dim, x, 15, z, 0);
+
+        assert_eq!(stored_state(dim, x, 15, z), Some(0));
+        assert_eq!(
+            height_at_published_dim(dim, x, z),
+            Some(15),
+            "the dug-out cell must lower the published surface"
+        );
+        assert_column_matches_overlay(dim, cx, cz);
+        drop_column(dim, cx, cz);
+    }
+
+    /// Interleaved publishes and writes on one chunk lose no write: every
+    /// mirrored patch is either folded by the next publish or applied on top of
+    /// the section it installed, never dropped between the two.
+    #[test]
+    fn interleaved_publish_and_edit_lose_no_write() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (cx, cz) = (31_151, -31_157);
+        let diamond = reg.state_of("minecraft:diamond_block", None);
+
+        publish_section(dim, cx, cz, 0, air_section());
+        let cells: Vec<(i32, i32, i32)> = (0..8i32)
+            .map(|i| (cx * 16 + i, 5, cz * 16 + i))
+            .collect();
+        let writer_cells = cells.clone();
+        let writers: Vec<std::thread::JoinHandle<()>> = writer_cells
+            .into_iter()
+            .map(|(x, y, z)| std::thread::spawn(move || set_block_dim(dim, x, y, z, diamond)))
+            .collect();
+        let publisher = std::thread::spawn(move || {
+            for _ in 0..32 {
+                publish_section(dim, cx, cz, 0, air_section());
+            }
+        });
+        for writer in writers {
+            writer.join().expect("edit thread");
+        }
+        publisher.join().expect("publish thread");
+
+        for (x, y, z) in cells {
+            assert_eq!(
+                overlay_block_dim(dim, x, y, z),
+                Some(diamond),
+                "the overlay kept the write"
+            );
+            assert_eq!(
+                stored_state(dim, x, y, z),
+                Some(diamond),
+                "the published column kept the write at ({x},{y},{z})"
+            );
+            assert_eq!(block_at_dim(dim, x, y, z), diamond);
+        }
+        assert_column_matches_overlay(dim, cx, cz);
+        drop_column(dim, cx, cz);
+    }
+
+    /// A cold-cache reset drops every published column, and the chunk's `WORLD`
+    /// edits still read back accurately through the overlay chain.
+    #[test]
+    fn clearing_chunk_caches_drops_columns_and_keeps_overlay_edits_readable() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (cx, cz) = (31_161, -31_167);
+        let (x, y, z) = (cx * 16 + 1, 9, cz * 16 + 14);
+        let diamond = reg.state_of("minecraft:diamond_block", None);
+
+        publish_section(dim, cx, cz, 0, air_section());
+        set_block_dim(dim, x, y, z, diamond);
+        assert_eq!(stored_state(dim, x, y, z), Some(diamond));
+
+        clear_chunk_caches_for_tests();
+
+        assert_eq!(
+            stored_state(dim, x, y, z),
+            None,
+            "a cold cache reset leaves no published column behind"
+        );
+        assert_eq!(
+            overlay_block_dim(dim, x, y, z),
+            Some(diamond),
+            "the edit log is not a cache and survives the reset"
+        );
+        assert_eq!(block_at_dim(dim, x, y, z), diamond);
+        drop_column(dim, cx, cz);
+    }
+
+    /// A column published under a replaced generator is not authoritative: the
+    /// readers fall back to the overlay instead of answering for the old world.
+    #[test]
+    fn a_stale_generation_column_is_not_authoritative() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (cx, cz) = (31_171, -31_177);
+        let (x, y, z) = (cx * 16 + 8, 2, cz * 16 + 8);
+        let diamond = reg.state_of("minecraft:diamond_block", None);
+
+        publish_section(dim, cx, cz, 0, air_section());
+        set_block_dim(dim, x, y, z, diamond);
+        assert_eq!(stored_state(dim, x, y, z), Some(diamond));
+
+        let store = section_store();
+        let live = current_gen_seq();
+        let stale = live.wrapping_add(1);
+        let saved = store.generation.swap(stale, Ordering::Relaxed);
+        let current = store_is_current(store);
+        let from_store = stored_state(dim, x, y, z);
+        let from_chain = block_at_dim(dim, x, y, z);
+        store.generation.store(saved, Ordering::Relaxed);
+
+        assert!(!current, "a column from another generator is not current");
+        assert_eq!(
+            from_store, None,
+            "a stale column must not answer a block probe"
+        );
+        assert_eq!(
+            from_chain, diamond,
+            "the overlay still answers while the column is stale"
+        );
+        assert!(store_is_current(store), "the generation is restored");
+        assert_eq!(stored_state(dim, x, y, z), Some(diamond));
+        assert_column_matches_overlay(dim, cx, cz);
+        drop_column(dim, cx, cz);
+    }
+}

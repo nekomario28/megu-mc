@@ -24,7 +24,10 @@ use bytemuck::{Pod, Zeroable};
 use megu_client_mesh::ber_instancing::VanillaParticleQuad;
 use megu_client_mesh::builtin_shadow_wgsl::VfxLightUniforms;
 use megu_client_mesh::dir_basis::DIR_BASIS;
-use megu_client_mesh::{BerInstanceData, Direction};
+use megu_client_mesh::compact_vertex::{
+    pack_baked_quad, BakedQuadInput, PACKED_BAKED_QUAD_BYTES, PACKED_BAKED_QUAD_WORDS,
+};
+use megu_client_mesh::{BerInstanceData, Direction, SectionCoord, EDGE};
 use megu_proto::subworld_wire::{
     pivot_adjusted_position, SubworldFrameMode, SubworldSyncFrame as WireSubworldSyncFrame,
 };
@@ -5494,5 +5497,374 @@ mod natural_optics_wiring_tests {
         assert!(COMPOSITE_LIT_WGSL.contains("if unlit || is_cloud {"));
         assert!(COMPOSITE_LIT_WGSL.contains("max(frame.fog_end * 1.15, 96.0)"));
         assert!(!COMPOSITE_LIT_WGSL.contains("smoothstep(60.0, 96.0, dist_xz)"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed baked-quad arena: vertex-pulled shaped terrain
+// ---------------------------------------------------------------------------
+//
+// Every baked model face used to reach the device as four 32-byte
+// `TerrainVertex` records in a per-section vertex buffer plus six `u32`
+// indices in a per-section index buffer: 152 B and two `wgpu::Buffer`
+// objects per face. A face is a quad, so both were redundant.
+//
+// `BakedQuadArena` is one grow-only storage buffer holding compact
+// `megu_client_mesh::compact_vertex` records, and `ShapedPackedGpu` mirrors
+// the shaped-terrain bank onto it with one stable span per section. The
+// shaped pipeline then pulls six corners per record with
+// `@builtin(vertex_index)`, so it needs no vertex buffer and no index buffer,
+// and a section respan is a `write_buffer` at an offset rather than a buffer
+// creation.
+
+/// Vertex-pulling span allocator over a grow-only quad arena.
+#[derive(Default)]
+pub struct BakedQuadArena {
+    buffer: Option<wgpu::Buffer>,
+    bind_group: Option<wgpu::BindGroup>,
+    quad_capacity: u32,
+    /// Sorted, coalesced `(start_quad, quad_count)` free runs.
+    free: Vec<(u32, u32)>,
+    /// One past the highest quad ever handed out.
+    high_water: u32,
+    /// Bytes pushed into `buffer` since it was created.
+    uploaded_bytes: u64,
+}
+
+impl BakedQuadArena {
+    /// Reserve `quads` consecutive records, reusing the first free run that
+    /// fits and bumping the high-water mark otherwise.
+    pub fn alloc(&mut self, quads: u32) -> u32 {
+        if quads == 0 {
+            return 0;
+        }
+        if let Some(index) = self.free.iter().position(|&(_, len)| len >= quads) {
+            let (start, len) = self.free[index];
+            if len == quads {
+                self.free.remove(index);
+            } else {
+                self.free[index] = (start + quads, len - quads);
+            }
+            return start;
+        }
+        let start = self.high_water;
+        self.high_water += quads;
+        start
+    }
+
+    /// Return a span to the free list, coalescing both neighbours so a
+    /// section that comes back at the same size reuses its old offset.
+    pub fn release(&mut self, start: u32, quads: u32) {
+        if quads == 0 {
+            return;
+        }
+        let mut run = (start, quads);
+        let mut index = self.free.partition_point(|&(offset, _)| offset < start);
+        if let Some(&(next_start, next_len)) = self.free.get(index) {
+            if run.0 + run.1 == next_start {
+                run.1 += next_len;
+                self.free.remove(index);
+            }
+        }
+        if index > 0 {
+            let (prev_start, prev_len) = self.free[index - 1];
+            if prev_start + prev_len == run.0 {
+                run = (prev_start, run.1 + prev_len);
+                index -= 1;
+                self.free.remove(index);
+            }
+        }
+        self.free.insert(index, run);
+    }
+
+    /// Grow the backing buffer (and rebuild the group-3 bind group) until it
+    /// holds `needed` records. Growing re-creates the buffer, so the caller
+    /// must repack every span afterwards.
+    pub fn ensure_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        needed: u32,
+    ) {
+        let needed = needed.max(1);
+        if self.buffer.is_some() && self.quad_capacity >= needed {
+            return;
+        }
+        let capacity = needed.max(64) + needed / 2;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shaped-baked-quad-arena"),
+            size: u64::from(capacity) * PACKED_BAKED_QUAD_BYTES as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shaped-baked-quad-arena"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        self.buffer = Some(buffer);
+        self.bind_group = Some(bind_group);
+        self.quad_capacity = capacity;
+    }
+
+    /// Push `records` at `start_quad`. One `write_buffer` at an offset — no
+    /// buffer creation, no per-section index buffer.
+    pub fn write(
+        &mut self,
+        queue: &wgpu::Queue,
+        start_quad: u32,
+        records: &[[u32; PACKED_BAKED_QUAD_WORDS]],
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        queue.write_buffer(
+            buffer,
+            u64::from(start_quad) * PACKED_BAKED_QUAD_BYTES as u64,
+            bytemuck::cast_slice(records),
+        );
+        self.uploaded_bytes += (records.len() * PACKED_BAKED_QUAD_BYTES) as u64;
+    }
+
+    /// The group-3 bind group for the packed shaped pipeline, once the arena
+    /// has been sized.
+    pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.bind_group.as_ref()
+    }
+
+    /// Record capacity in quads.
+    pub fn quad_capacity(&self) -> u32 {
+        self.quad_capacity
+    }
+
+    /// Bytes uploaded since the buffer was created.
+    pub fn uploaded_bytes(&self) -> u64 {
+        self.uploaded_bytes
+    }
+
+    /// Live free runs, for the allocator's unit tests and diagnostics.
+    pub fn free_runs(&self) -> &[(u32, u32)] {
+        &self.free
+    }
+
+    /// High-water mark in quads.
+    pub fn high_water(&self) -> u32 {
+        self.high_water
+    }
+}
+
+/// One shaped-terrain section's span in the shared baked-quad arena.
+pub struct ShapedPackedEntry {
+    /// Stable shaped-terrain id (`SHAPED_TERRAIN_ID_BASE | coord | layer`).
+    pub id: u64,
+    /// Section the entry's geometry belongs to: culling and chunk fade key
+    /// on it.
+    pub coord: SectionCoord,
+    /// Section transform mirrored from the bank.
+    pub transform: SubWorldTransform,
+    /// Global alpha (`1.0` opaque, `< 1` translucent) — the same split the
+    /// legacy per-section draw used.
+    pub alpha: f32,
+    /// First record this section owns in the arena.
+    pub first_quad: u32,
+    /// Records this section draws.
+    pub quad_count: u32,
+    /// Reserved records (`>= quad_count`); a smaller respan reuses it.
+    quad_capacity: u32,
+}
+
+/// GPU mirror of the shaped-terrain bank on the packed arena.
+#[derive(Default)]
+pub struct ShapedPackedGpu {
+    entries: BTreeMap<u64, ShapedPackedEntry>,
+    arena: BakedQuadArena,
+    /// Quads whose encoding clamped a coordinate out of the representable
+    /// range. A clamp is a visual defect, so it is counted instead of hidden;
+    /// vanilla model geometry never triggers one.
+    quantize_clamps: u64,
+    /// Records packed since construction.
+    packed_quads: u64,
+    scratch: Vec<[u32; PACKED_BAKED_QUAD_WORDS]>,
+}
+
+impl ShapedPackedGpu {
+    /// Empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sections resident in the arena (draw order).
+    pub fn entries(&self) -> impl Iterator<Item = &ShapedPackedEntry> {
+        self.entries.values()
+    }
+
+    /// Resident section count.
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Records every resident section draws.
+    pub fn quad_count(&self) -> u32 {
+        self.entries.values().map(|entry| entry.quad_count).sum()
+    }
+
+    /// Group-3 storage bind group for the packed shaped pipeline.
+    pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.arena.bind_group()
+    }
+
+    /// Quads whose encoding clamped a coordinate (always `0` for vanilla
+    /// model geometry).
+    pub fn quantize_clamps(&self) -> u64 {
+        self.quantize_clamps
+    }
+
+    /// Records packed since construction.
+    pub fn packed_quads(&self) -> u64 {
+        self.packed_quads
+    }
+
+    /// Bytes uploaded into the arena.
+    pub fn arena_uploaded_bytes(&self) -> u64 {
+        self.arena.uploaded_bytes()
+    }
+
+    /// Arena capacity in records.
+    pub fn arena_capacity_quads(&self) -> u32 {
+        self.arena.quad_capacity()
+    }
+
+    /// Mirror `bank` onto the arena: reserve a span for every new section,
+    /// repack only the sections whose geometry changed, and release the spans
+    /// of removed sections.
+    pub fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        bank: &mut SubWorldRenderBank,
+    ) {
+        let mut live: Vec<u64> = bank.entries().map(|entry| entry.id).collect();
+        live.sort_unstable();
+        live.dedup();
+        let stale: Vec<u64> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|id| live.binary_search(id).is_err())
+            .collect();
+        for id in stale {
+            if let Some(entry) = self.entries.remove(&id) {
+                self.arena.release(entry.first_quad, entry.quad_capacity);
+            }
+        }
+        for (_, source) in bank.keyed_entries() {
+            if self.entries.contains_key(&source.id) {
+                continue;
+            }
+            let quads = shaped_quad_count(source);
+            let first_quad = self.arena.alloc(quads);
+            self.entries.insert(
+                source.id,
+                ShapedPackedEntry {
+                    id: source.id,
+                    coord: shaped_coord(source.transform),
+                    transform: source.transform,
+                    alpha: source.alpha,
+                    first_quad,
+                    quad_count: quads,
+                    quad_capacity: quads,
+                },
+            );
+        }
+        // Size the arena for every span the bank will need before any write,
+        // so a section that grew never forces a mid-sync re-creation.
+        let mut needed = 1u32;
+        for (_, source) in bank.keyed_entries() {
+            let quads = shaped_quad_count(source);
+            if let Some(target) = self.entries.get(&source.id) {
+                needed = needed.max(target.first_quad + target.quad_capacity.max(quads));
+            }
+        }
+        let capacity_before = self.arena.quad_capacity();
+        self.arena.ensure_capacity(device, layout, needed);
+        let recreated = self.arena.quad_capacity() != capacity_before;
+
+        let mut scratch = std::mem::take(&mut self.scratch);
+        for (_, source) in bank.keyed_entries_mut() {
+            let quads = shaped_quad_count(source);
+            let Some(target) = self.entries.get_mut(&source.id) else {
+                continue;
+            };
+            target.coord = shaped_coord(source.transform);
+            target.transform = source.transform;
+            target.alpha = source.alpha;
+            let repack = source.dirty || recreated || quads != target.quad_count;
+            source.dirty = false;
+            if !repack {
+                continue;
+            }
+            if quads > target.quad_capacity {
+                self.arena.release(target.first_quad, target.quad_capacity);
+                target.first_quad = self.arena.alloc(quads);
+                target.quad_capacity = quads;
+            }
+            scratch.clear();
+            pack_shaped_quads(&source.vertices, &mut scratch, &mut self.quantize_clamps);
+            self.arena.write(queue, target.first_quad, &scratch);
+            target.quad_count = quads;
+            self.packed_quads += u64::from(quads);
+        }
+        self.scratch = scratch;
+    }
+}
+
+/// Records one shaped entry's vertex stream holds (`4` vertices per quad).
+fn shaped_quad_count(entry: &SubWorldRenderEntry) -> u32 {
+    (entry.vertices.len() / 4) as u32
+}
+
+/// Section coordinate a shaped entry's transform encodes.
+fn shaped_coord(transform: SubWorldTransform) -> SectionCoord {
+    let edge = EDGE as f32;
+    SectionCoord(
+        (transform.position[0] / edge).floor() as i32,
+        (transform.position[1] / edge).floor() as i32,
+        (transform.position[2] / edge).floor() as i32,
+    )
+}
+
+/// Pack a shaped entry's `TerrainVertex` stream into arena records.
+///
+/// The four vertices of one quad carry the same `atlas_index` and
+/// `packed_normal`, per-corner albedo `unorm8x3`, and the per-corner
+/// `(block, sky)` light byte the shaped lane already spends `packed_albedo`'s
+/// flags byte on — so the record preserves vertex colour, the vanilla
+/// `AO`/shade product and the raw `UV2` pair bit-for-bit.
+fn pack_shaped_quads(
+    vertices: &[TerrainVertex],
+    out: &mut Vec<[u32; PACKED_BAKED_QUAD_WORDS]>,
+    clamps: &mut u64,
+) {
+    for corners in vertices.chunks_exact(4) {
+        let input = BakedQuadInput {
+            sprite_and_flags: corners[0].atlas_index,
+            packed_normal: corners[0].packed_normal,
+            positions: std::array::from_fn(|corner| corners[corner].position),
+            uvs: std::array::from_fn(|corner| corners[corner].uv),
+            albedo_rgb: std::array::from_fn(|corner| corners[corner].packed_albedo & 0x00ff_ffff),
+            light: std::array::from_fn(|corner| (corners[corner].packed_albedo >> 24) as u8),
+        };
+        let packed = pack_baked_quad(&input);
+        if packed.clamped {
+            *clamps += 1;
+        }
+        out.push(packed.record);
     }
 }

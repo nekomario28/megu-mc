@@ -10,9 +10,9 @@ use crate::ambient_occlusion::{
 use crate::dir_basis::DIR_BASIS;
 use crate::model_baker::BakedModelQuad;
 use crate::section::{
-    Block, BlockShape, Direction, Light, MissingNeighbor, Sample, SectionView, ALL_FACES, CUTOUT,
-    EDGE, FACE_CELLS, FLUID_TINTED, LIGHT_BYTES, NO_FLUID, OPAQUE, SAME_STATE_CULL, SECTION_CELLS,
-    SOLID, TINTED, TRANSLUCENT, WATERLOGGED,
+    Block, BlockShape, Direction, Light, MissingNeighbor, PaletteIndices, Sample, SectionBlocks,
+    SectionView, ALL_FACES, CUTOUT, EDGE, FACE_CELLS, FLUID_TINTED, LIGHT_BYTES, NO_FLUID, OPAQUE,
+    SAME_STATE_CULL, SECTION_CELLS, SOLID, TINTED, TRANSLUCENT, WATERLOGGED,
 };
 use crate::vanilla_block_models::BakedBlockStateCache;
 
@@ -857,56 +857,119 @@ struct InteriorRow {
     any_same_state_cull: bool,
 }
 
+/// The mesher's per-cell derivation from a [`Block`]: the encoded occupancy
+/// byte, the packed AO predicates, and the strip-mask membership
+/// [`InteriorRow::apply`] accumulates.
+///
+/// [`classify_cell`] is the single owner of every predicate — the full-opaque
+/// cube short circuit, the empty short circuit and the general derivation — so
+/// a palette entry classified once yields exactly the bytes a dense array
+/// would re-derive for each of its cells.
+#[derive(Clone, Copy)]
+struct CellClass {
+    occ: u8,
+    ao_flags: u8,
+    is_cube: bool,
+    occ_all: bool,
+    has_partial: bool,
+    is_fluid: bool,
+    is_shape: bool,
+    same_state_cull: bool,
+}
+
+/// [`classify_cell`] of [`Block::AIR`]: the empty branch of the derivation.
+const EMPTY_CELL_CLASS: CellClass = CellClass {
+    occ: 0,
+    ao_flags: 0,
+    is_cube: false,
+    occ_all: false,
+    has_partial: false,
+    is_fluid: false,
+    is_shape: false,
+    same_state_cull: false,
+};
+
+#[inline(always)]
+fn classify_cell(block: Block) -> CellClass {
+    let is_shape = block.shape() != BlockShape::Cube;
+    if !is_shape
+        && block.flags == OPAQUE
+        && block.occlusion & ALL_FACES == ALL_FACES
+        && block.fluid_kind == NO_FLUID
+    {
+        return CellClass {
+            occ: ALL_FACES | CUBE_BIT,
+            // A full opaque cube with no fluid is collision-full, view
+            // blocking and opaque to light at once, which is what
+            // [`classify_ao`] answers for it without the per-cell derivation.
+            ao_flags: AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING,
+            is_cube: true,
+            occ_all: true,
+            has_partial: false,
+            is_fluid: false,
+            is_shape: false,
+            same_state_cull: false,
+        };
+    }
+    if block.flags == 0 && block.fluid_kind == NO_FLUID {
+        // Nothing renders, so no predicate holds: the same answer
+        // [`classify_ao`] gives `Block::AIR`. The shape flag still rides
+        // through because the section-wide `any_shape` OR sees every cell.
+        return CellClass {
+            is_shape,
+            ..EMPTY_CELL_CLASS
+        };
+    }
+    let occ = if !is_shape && block.flags & OPAQUE != 0 {
+        block.occlusion & ALL_FACES
+    } else {
+        0
+    };
+    let is_cube = !is_shape && (block.flags & CUBE_FLAGS) != 0;
+    CellClass {
+        occ: occ | (block.flags & SAME_STATE_CULL) | if is_cube { CUBE_BIT } else { 0 },
+        ao_flags: ao_flags_of(is_full_cube(block), occ != 0),
+        is_cube,
+        occ_all: occ == ALL_FACES,
+        has_partial: occ != 0 && occ != ALL_FACES,
+        is_fluid: block.fluid() != NO_FLUID,
+        is_shape,
+        same_state_cull: !is_shape && block.flags & SAME_STATE_CULL != 0,
+    }
+}
+
+impl InteriorRow {
+    /// Records one classified cell at row position `x`, writing its encoded
+    /// `occ` and AO flag byte into the row slab buffers.
+    #[inline(always)]
+    fn apply(&mut self, x: usize, cell: CellClass, occ_dst: &mut [u8], flags_dst: &mut [u8]) {
+        self.any_shape |= cell.is_shape;
+        let bit = 1u16 << x;
+        if cell.is_cube {
+            self.cube_m |= bit;
+        }
+        if cell.occ_all {
+            self.occ_all_m |= bit;
+        } else if cell.has_partial {
+            self.has_partial = true;
+        }
+        if cell.is_fluid {
+            self.fluid_m |= bit;
+        }
+        if cell.same_state_cull {
+            self.any_same_state_cull = true;
+        }
+        occ_dst[x] = cell.occ;
+        flags_dst[x] = cell.ao_flags;
+    }
+}
+
 /// Classifies one 16-cell interior row into `occ_dst`/`flags_dst` and returns
 /// its strip masks. This is the per-cell hot loop of [`load_interior`].
 fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8], flags_dst: &mut [u8]) -> InteriorRow {
     let mut row = InteriorRow::default();
     for (x, &b) in row_blocks.iter().enumerate() {
-        let is_shape = b.shape() != BlockShape::Cube;
-        row.any_shape |= is_shape;
-        if !is_shape
-            && b.flags == OPAQUE
-            && b.occlusion & ALL_FACES == ALL_FACES
-            && b.fluid_kind == NO_FLUID
-        {
-            let bit = 1u16 << x;
-            row.cube_m |= bit;
-            row.occ_all_m |= bit;
-            occ_dst[x] = ALL_FACES | CUBE_BIT;
-            // A full opaque cube with no fluid is collision-full, view
-            // blocking and opaque to light at once, which is what
-            // [`classify_ao`] answers for it without the per-cell derivation.
-            flags_dst[x] = AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING;
-        } else if b.flags == 0 && b.fluid_kind == NO_FLUID {
-            occ_dst[x] = 0;
-            // Nothing renders, so no predicate holds: the same answer
-            // [`classify_ao`] gives `Block::AIR`.
-            flags_dst[x] = 0;
-        } else {
-            let bit = 1u16 << x;
-            let occ = if !is_shape && b.flags & OPAQUE != 0 {
-                b.occlusion & ALL_FACES
-            } else {
-                0
-            };
-            let is_cube = !is_shape && (b.flags & CUBE_FLAGS) != 0;
-            if is_cube {
-                row.cube_m |= bit;
-            }
-            if occ == ALL_FACES {
-                row.occ_all_m |= bit;
-            } else if occ != 0 {
-                row.has_partial = true;
-            }
-            if !is_shape && b.flags & SAME_STATE_CULL != 0 {
-                row.any_same_state_cull = true;
-            }
-            if b.fluid() != NO_FLUID {
-                row.fluid_m |= bit;
-            }
-            occ_dst[x] = occ | (b.flags & SAME_STATE_CULL) | if is_cube { CUBE_BIT } else { 0 };
-            flags_dst[x] = ao_flags_of(is_full_cube(b), occ != 0);
-        }
+        row.apply(x, classify_cell(b), occ_dst, flags_dst);
     }
     row
 }
@@ -936,52 +999,136 @@ pub(crate) fn load_interior(
     if let Some(block) = uniform_block(blocks) {
         return load_interior_uniform(block, block_light, sky_light, scratch);
     }
+    load_interior_rows(
+        block_light,
+        sky_light,
+        scratch,
+        |row_idx: usize, occ_row: &mut [u8; EDGE], flags_row: &mut [u8; EDGE]| {
+            let sec_base = row_idx * EDGE;
+            scan_interior_row(&blocks[sec_base..sec_base + EDGE], occ_row, flags_row)
+        },
+        |row_idx: usize, fluid_row: &mut [u8; EDGE]| {
+            // Every cell is encoded, not just the fluid ones: a dry cell still
+            // carries the `isSolid()` bit the corner-height probe needs for its
+            // neighbours.
+            let sec_base = row_idx * EDGE;
+            for (dst, &block) in fluid_row.iter_mut().zip(&blocks[sec_base..sec_base + EDGE]) {
+                *dst = encode_fluid(block);
+            }
+        },
+    )
+}
+
+/// [`load_interior`] driven by [`SectionBlocks`] storage instead of a dense
+/// array, so a compact section classifies once per palette entry instead of
+/// once per cell.
+///
+/// `Uniform` answers through [`load_interior_uniform`] in O(1) — no 4,096 cell
+/// uniform scan and no per-cell derivation; `Palette` classifies each of its
+/// entries into a [`CellClass`] and applies it per cell; `Dense` defers to
+/// [`load_interior`]. The row driver, the strip masks and the light/fluid fills
+/// are shared with the dense path, so every pad byte matches it.
+pub(crate) fn load_interior_compact(
+    blocks: &SectionBlocks,
+    block_light: &[u8; LIGHT_BYTES],
+    sky_light: &[u8; LIGHT_BYTES],
+    scratch: &mut MesherScratch,
+) -> InteriorScan {
+    match blocks {
+        SectionBlocks::Uniform(block) => {
+            load_interior_uniform(*block, block_light, sky_light, scratch)
+        }
+        SectionBlocks::Dense(dense) => load_interior(dense, block_light, sky_light, scratch),
+        SectionBlocks::Palette { palette, indices } => {
+            load_interior_palette(palette, indices, block_light, sky_light, scratch)
+        }
+    }
+}
+
+/// [`load_interior_compact`]'s `Palette` arm: one [`classify_cell`] per palette
+/// entry, then one table lookup per cell through [`InteriorRow::apply`].
+fn load_interior_palette(
+    palette: &[Block],
+    indices: &PaletteIndices,
+    block_light: &[u8; LIGHT_BYTES],
+    sky_light: &[u8; LIGHT_BYTES],
+    scratch: &mut MesherScratch,
+) -> InteriorScan {
+    let mut classes = Vec::with_capacity(palette.len());
+    for &block in palette {
+        classes.push(classify_cell(block));
+    }
+    load_interior_rows(
+        block_light,
+        sky_light,
+        scratch,
+        |row_idx: usize, occ_row: &mut [u8; EDGE], flags_row: &mut [u8; EDGE]| {
+            let mut row = InteriorRow::default();
+            for (x, &index) in indices.row(row_idx).iter().enumerate() {
+                row.apply(x, classes[index as usize], occ_row, flags_row);
+            }
+            row
+        },
+        |row_idx: usize, fluid_row: &mut [u8; EDGE]| {
+            for (dst, &index) in fluid_row.iter_mut().zip(indices.row(row_idx).iter()) {
+                *dst = encode_fluid(palette[index as usize]);
+            }
+        },
+    )
+}
+
+/// The interior-row driver every [`load_interior`] arm shares: `scan_row`
+/// classifies one row into the `occ` and AO flag slabs it is handed, the driver
+/// copies those bytes into the pad and accumulates the section-wide strip masks
+/// and flags, then fills the light rows and the fluid plane.
+fn load_interior_rows(
+    block_light: &[u8; LIGHT_BYTES],
+    sky_light: &[u8; LIGHT_BYTES],
+    scratch: &mut MesherScratch,
+    mut scan_row: impl FnMut(usize, &mut [u8; EDGE], &mut [u8; EDGE]) -> InteriorRow,
+    mut fill_fluid_row: impl FnMut(usize, &mut [u8; EDGE]),
+) -> InteriorScan {
     let mut any_cube_bits = 0u16;
     let mut any_fluid_bits = 0u16;
     let mut any_shape = false;
     let mut any_same_state_cull = false;
     let mut any_partial_occ = false;
+    let mut occ_row = [0u8; EDGE];
+    let mut flags_row = [0u8; EDGE];
 
-    for y in 0..EDGE {
-        let pad_y = (y + 1) * PAD_SLICE;
-        let sec_y = y * FACE_CELLS;
-        for z in 0..EDGE {
-            let row_idx = y * EDGE + z;
-            let sec_base = sec_y + z * EDGE;
-            let pad_base = pad_y + (z + 1) * PAD_EDGE + 1;
-            let row_blocks = &blocks[sec_base..sec_base + EDGE];
-            let occ_dst = &mut scratch.occ[pad_base..pad_base + EDGE];
-            let flags_dst = &mut scratch.ao_flags[pad_base..pad_base + EDGE];
+    for row_idx in 0..FACE_CELLS {
+        let y = row_idx / EDGE;
+        let z = row_idx % EDGE;
+        let pad_base = (y + 1) * PAD_SLICE + (z + 1) * PAD_EDGE + 1;
 
-            let row = scan_interior_row(row_blocks, occ_dst, flags_dst);
-            any_shape |= row.any_shape;
-            any_same_state_cull |= row.any_same_state_cull;
+        let row = scan_row(row_idx, &mut occ_row, &mut flags_row);
+        scratch.occ[pad_base..pad_base + EDGE].copy_from_slice(&occ_row);
+        scratch.ao_flags[pad_base..pad_base + EDGE].copy_from_slice(&flags_row);
+        any_shape |= row.any_shape;
+        any_same_state_cull |= row.any_same_state_cull;
 
-            scratch.cube_rows[row_idx] = row.cube_m;
-            scratch.fluid_rows[row_idx] = row.fluid_m;
-            any_cube_bits |= row.cube_m;
-            any_fluid_bits |= row.fluid_m;
+        scratch.cube_rows[row_idx] = row.cube_m;
+        scratch.fluid_rows[row_idx] = row.fluid_m;
+        any_cube_bits |= row.cube_m;
+        any_fluid_bits |= row.fluid_m;
 
-            if !row.has_partial {
-                scratch.occ_rows[0][row_idx] = row.occ_all_m;
-                if any_partial_occ {
-                    scratch.occ_rows[1][row_idx] = row.occ_all_m;
-                    scratch.occ_rows[2][row_idx] = row.occ_all_m;
-                    scratch.occ_rows[3][row_idx] = row.occ_all_m;
-                    scratch.occ_rows[4][row_idx] = row.occ_all_m;
-                    scratch.occ_rows[5][row_idx] = row.occ_all_m;
+        if !row.has_partial {
+            scratch.occ_rows[0][row_idx] = row.occ_all_m;
+            if any_partial_occ {
+                for rows in scratch.occ_rows[1..].iter_mut() {
+                    rows[row_idx] = row.occ_all_m;
                 }
-            } else {
-                if !any_partial_occ {
-                    any_partial_occ = true;
-                    let (first, rest) = scratch.occ_rows.split_at_mut(1);
-                    for dst in rest {
-                        dst[..row_idx].copy_from_slice(&first[0][..row_idx]);
-                    }
+            }
+        } else {
+            if !any_partial_occ {
+                any_partial_occ = true;
+                let (first, rest) = scratch.occ_rows.split_at_mut(1);
+                for dst in rest {
+                    dst[..row_idx].copy_from_slice(&first[0][..row_idx]);
                 }
-                for (d, &mask) in occ_direction_masks(occ_dst).iter().enumerate() {
-                    scratch.occ_rows[d][row_idx] = mask;
-                }
+            }
+            for (d, &mask) in occ_direction_masks(&occ_row).iter().enumerate() {
+                scratch.occ_rows[d][row_idx] = mask;
             }
         }
     }
@@ -995,20 +1142,13 @@ pub(crate) fn load_interior(
     fill_light_rows(block_light, sky_light, scratch);
 
     if any_fluid {
-        for y in 0..EDGE {
-            let pad_y = (y + 1) * PAD_SLICE;
-            let sec_y = y * FACE_CELLS;
-            for z in 0..EDGE {
-                let pad_base = pad_y + (z + 1) * PAD_EDGE + 1;
-                let dst = &mut scratch.fluid[pad_base..pad_base + EDGE];
-                // Every cell is encoded, not just the fluid ones: a dry cell
-                // still carries the `isSolid()` bit the corner-height probe
-                // needs for its neighbours.
-                let row_blocks = &blocks[sec_y + z * EDGE..sec_y + z * EDGE + EDGE];
-                for (x, &block) in row_blocks.iter().enumerate() {
-                    dst[x] = encode_fluid(block);
-                }
-            }
+        let mut fluid_row = [0u8; EDGE];
+        for row_idx in 0..FACE_CELLS {
+            let y = row_idx / EDGE;
+            let z = row_idx % EDGE;
+            let pad_base = (y + 1) * PAD_SLICE + (z + 1) * PAD_EDGE + 1;
+            fill_fluid_row(row_idx, &mut fluid_row);
+            scratch.fluid[pad_base..pad_base + EDGE].copy_from_slice(&fluid_row);
         }
     }
 
@@ -1198,12 +1338,21 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
 /// samples sit one step off the block, so a face on the section edge reads the
 /// halo — and it also needs the interior light rows that [`load_interior`]
 /// skips for a section with no cube and no fluid, so it asks for both.
+///
+/// `compact` carries the section's [`SectionBlocks`] storage when the caller
+/// has it, so the interior classifies once per palette entry (and in O(1) for a
+/// uniform section) instead of once per cell; `view.blocks` must be that
+/// storage's expansion.
 fn load_pad(
     view: &SectionView<'_>,
     scratch: &mut MesherScratch,
     for_baked_faces: bool,
+    compact: Option<&SectionBlocks>,
 ) -> InteriorScan {
-    let scan = load_interior(view.blocks, view.block_light, view.sky_light, scratch);
+    let scan = match compact {
+        Some(blocks) => load_interior_compact(blocks, view.block_light, view.sky_light, scratch),
+        None => load_interior(view.blocks, view.block_light, view.sky_light, scratch),
+    };
     if !for_baked_faces {
         if scan.any_cube || scan.any_fluid {
             load_section_shell(view, scan.any_fluid, scratch);
@@ -2934,7 +3083,24 @@ pub(crate) fn mesh_section_with_scratch<S: QuadSink>(
     y_offset: f32,
     quads: &mut S,
 ) {
-    mesh_section_with_replaced_solids(view, scratch, y_offset, None, quads);
+    mesh_section_with_replaced_solids(view, scratch, y_offset, None, quads, None);
+}
+
+/// [`mesh_section_into`] for a caller that still holds the section's compact
+/// [`SectionBlocks`] storage: the pad's interior is classified once per palette
+/// entry (O(1) for a uniform section) instead of once per cell.
+///
+/// `compact` must be the storage `view.blocks` was expanded from — the two are
+/// read as the same 4,096 cells.
+pub(crate) fn mesh_section_compact_into(
+    view: &SectionView<'_>,
+    compact: &SectionBlocks,
+    out: &mut Vec<Quad>,
+) {
+    out.clear();
+    with_scratch(|scratch| {
+        mesh_section_with_replaced_solids(view, scratch, 0.0, None, out, Some(compact));
+    });
 }
 
 fn mesh_section_with_replaced_solids<S: QuadSink>(
@@ -2943,6 +3109,7 @@ fn mesh_section_with_replaced_solids<S: QuadSink>(
     y_offset: f32,
     replaced_solids: Option<&[u16; FACE_CELLS]>,
     quads: &mut S,
+    compact: Option<&SectionBlocks>,
 ) {
     // Sealed and empty sections skip the interior load, shell fill and greedy
     // pass entirely. `emits_nothing` exits on the first live boundary face, so
@@ -2966,7 +3133,7 @@ fn mesh_section_with_replaced_solids<S: QuadSink>(
     ) {
         return;
     }
-    let scan = load_pad(view, scratch, false);
+    let scan = load_pad(view, scratch, false, compact);
     finish_mesh_section(view, scratch, scan, y_offset, replaced_solids, quads);
 }
 
@@ -3288,6 +3455,7 @@ pub(crate) fn mesh_section_with_baked_models_into(
     cache: &mut BakedBlockStateCache,
     legacy_out: &mut Vec<Quad>,
     baked_out: &mut Vec<BakedTerrainFace>,
+    compact: Option<&SectionBlocks>,
 ) {
     legacy_out.clear();
     baked_out.clear();
@@ -3358,7 +3526,7 @@ pub(crate) fn mesh_section_with_baked_models_into(
                     continue;
                 }
                 if pad.is_none() {
-                    pad = Some(load_pad(view, scratch, true));
+                    pad = Some(load_pad(view, scratch, true, compact));
                 }
                 let cells = AoPad::new(scratch, view.missing);
                 // Lighting reads block-local positions, so it runs before the
@@ -3392,7 +3560,7 @@ pub(crate) fn mesh_section_with_baked_models_into(
         let replaced = replaced.iter().any(|&row| row != 0).then_some(&replaced);
         match pad {
             Some(scan) => finish_mesh_section(view, scratch, scan, 0.0, replaced, legacy_out),
-            None => mesh_section_with_replaced_solids(view, scratch, 0.0, replaced, legacy_out),
+            None => mesh_section_with_replaced_solids(view, scratch, 0.0, replaced, legacy_out, compact),
         }
     });
 }
@@ -3405,7 +3573,7 @@ pub fn mesh_section_with_baked_models(
 ) -> (Vec<Quad>, Vec<BakedTerrainFace>) {
     let mut legacy = Vec::new();
     let mut baked = Vec::new();
-    mesh_section_with_baked_models_into(view, world_origin, cache, &mut legacy, &mut baked);
+    mesh_section_with_baked_models_into(view, world_origin, cache, &mut legacy, &mut baked, None);
     (legacy, baked)
 }
 
@@ -3652,7 +3820,7 @@ mod tests {
             missing: MissingNeighbor::Air,
         };
         let mut scratch = MesherScratch::new();
-        load_pad(&view, &mut scratch, true);
+        load_pad(&view, &mut scratch, true, None);
         let pad = AoPad::new(&scratch, view.missing);
         let edge = EDGE as i32;
         for px in -3..=edge + 2 {
@@ -4069,5 +4237,128 @@ mod tests {
         let (open, _) = shade_pair(&ring, 0b0101, centre, 0, 0xAA, opp_bit);
         assert_eq!((open >> 8) & 7, 2);
         assert_eq!(shade_fields(open).block_light[0], 7);
+    }
+
+    /// The compact interior load answers, byte for byte, what the dense load
+    /// answers for the same cells: the pad's occupancy, AO classification and
+    /// light arrays, the per-row strip masks, and every section-wide flag.
+    ///
+    /// The palette form classifies each entry once (`classify_cell`) and looks
+    /// the result up per cell; the dense form derives it per cell. Equal bytes
+    /// here are what makes the palette path safe to run instead of it.
+    #[test]
+    fn compact_interior_load_reproduces_the_dense_pad() {
+        // A section covering every classification branch: opaque cubes, a
+        // waterlogged cutout, a slab, a stair, glass with same-state cull,
+        // leaves, plus water in the fluid branch.
+        let anchors = ao_anchor_blocks();
+        let mut dense = [Block::AIR; SECTION_CELLS];
+        for (cell, block) in dense.iter_mut().enumerate() {
+            let x = cell % EDGE;
+            let y = (cell / FACE_CELLS) % EDGE;
+            let z = (cell / EDGE) % EDGE;
+            *block = if (x + y + z) % 5 == 0 {
+                Block::AIR
+            } else {
+                anchors[(x * 3 + y * 5 + z * 7) % anchors.len()]
+            };
+        }
+        // Water in the floor row so `any_fluid` takes the fluid fill.
+        for z in 0..EDGE {
+            for x in 0..EDGE {
+                dense[z * EDGE + x] = Block {
+                    state_id: 900 + x as u32,
+                    fluid_kind: crate::WATER,
+                    fluid_level: (x % 8) as u8,
+                    ..Block::AIR
+                };
+            }
+        }
+        let mut block_light = [0u8; LIGHT_BYTES];
+        let mut sky_light = [0u8; LIGHT_BYTES];
+        for byte in 0..LIGHT_BYTES {
+            block_light[byte] = (byte * 37) as u8;
+            sky_light[byte] = ((byte * 11) as u8 & 0xf0) | 0x0f;
+        }
+
+        // The same cells in compact storage, first-seen palette order.
+        let mut palette: Vec<Block> = Vec::new();
+        let mut indices = [0u16; SECTION_CELLS];
+        for (cell, &block) in dense.iter().enumerate() {
+            let index = match palette.iter().position(|&known| known == block) {
+                Some(index) => index,
+                None => {
+                    palette.push(block);
+                    palette.len() - 1
+                }
+            };
+            indices[cell] = index as u16;
+        }
+        let compact = SectionBlocks::from_palette_indices(palette.into_boxed_slice(), &indices);
+        assert!(
+            matches!(compact, SectionBlocks::Palette { .. }),
+            "the fixture must exercise the palette arm"
+        );
+
+        let mut dense_scratch = MesherScratch::new();
+        let dense_scan = load_interior(&dense, &block_light, &sky_light, &mut dense_scratch);
+        let mut compact_scratch = MesherScratch::new();
+        let compact_scan =
+            load_interior_compact(&compact, &block_light, &sky_light, &mut compact_scratch);
+
+        assert_eq!(&dense_scratch.occ[..], &compact_scratch.occ[..], "occ");
+        assert_eq!(
+            &dense_scratch.ao_flags[..],
+            &compact_scratch.ao_flags[..],
+            "ao_flags"
+        );
+        assert_eq!(&dense_scratch.light[..], &compact_scratch.light[..], "light");
+        assert_eq!(&dense_scratch.fluid[..], &compact_scratch.fluid[..], "fluid");
+        assert_eq!(dense_scratch.cube_rows, compact_scratch.cube_rows);
+        assert_eq!(dense_scratch.fluid_rows, compact_scratch.fluid_rows);
+        assert_eq!(dense_scratch.occ_rows, compact_scratch.occ_rows);
+        assert_eq!(dense_scratch.occ_missing, compact_scratch.occ_missing);
+        assert_eq!(dense_scan.any_cube, compact_scan.any_cube);
+        assert_eq!(dense_scan.any_fluid, compact_scan.any_fluid);
+        assert_eq!(dense_scan.any_shape, compact_scan.any_shape);
+        assert_eq!(
+            dense_scan.any_same_state_cull,
+            compact_scan.any_same_state_cull
+        );
+        assert_eq!(dense_scan.any_partial_occ, compact_scan.any_partial_occ);
+        assert_eq!(dense_scan.uniform, compact_scan.uniform);
+
+        // A uniform block answers through the O(1) arm with the same pad bytes
+        // as its dense expansion.
+        for block in [Block::AIR, Block::opaque_cube(1), anchors[4], anchors[5]] {
+            let expanded = [block; SECTION_CELLS];
+            let mut expanded_scratch = MesherScratch::new();
+            let expanded_scan =
+                load_interior(&expanded, &block_light, &sky_light, &mut expanded_scratch);
+            let mut uniform_scratch = MesherScratch::new();
+            let uniform_scan = load_interior_compact(
+                &SectionBlocks::Uniform(block),
+                &block_light,
+                &sky_light,
+                &mut uniform_scratch,
+            );
+            assert_eq!(
+                &expanded_scratch.occ[..],
+                &uniform_scratch.occ[..],
+                "uniform {block:?} occ"
+            );
+            assert_eq!(
+                &expanded_scratch.ao_flags[..],
+                &uniform_scratch.ao_flags[..],
+                "uniform {block:?} ao_flags"
+            );
+            assert_eq!(
+                expanded_scratch.occ_rows, uniform_scratch.occ_rows,
+                "uniform {block:?} occ_rows"
+            );
+            assert_eq!(expanded_scan.uniform, uniform_scan.uniform);
+            assert_eq!(expanded_scan.any_cube, uniform_scan.any_cube);
+            assert_eq!(expanded_scan.any_fluid, uniform_scan.any_fluid);
+        }
     }
 }

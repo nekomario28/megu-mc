@@ -142,8 +142,8 @@ use crate::SecretString;
 use hw_adaptive_engine::{
     build_unified_optimization_plan, detect_host_hardware_caps, detect_universal_hardware_profile,
     select_compute_strategy, ComputeKernelMode, ComputeStrategy, DomainKind,
-    DomainSpecializationPlan, HostHardwareCaps, KernelAutotuner, PagedSectionPool,
-    SpeculativeChunkPrefetcher, SpeculativeState, UnifiedOptimizationPlan,
+    DomainSpecializationPlan, GpuComputeParadigm, HostHardwareCaps, KernelAutotuner,
+    PagedSectionPool, SpeculativeChunkPrefetcher, SpeculativeState, UnifiedOptimizationPlan,
 };
 use sys_metrics::{sample_host_metrics, CpuSampler, FrameTimingStats};
 
@@ -315,13 +315,30 @@ type CrackDecalCache = BTreeMap<(u32, [i32; 3]), Option<Arc<[CrackQuad]>>>;
 /// [`sys_metrics::HostMetricsSnapshot`] is reused between samples.
 pub const COMPACT_DEBUG_HUD_SYS_SAMPLE_INTERVAL_MS: u64 = 500;
 
+/// Whether the GPU paradigm benefits from GPU-driven indirect meshing draws.
+///
+/// Only tile-based (TBDR) parts must keep the fused single-pass path: their
+/// depth lives in an on-tile buffer, so an extra pass costs a full tile
+/// resolve. `LowPowerIntegratedWgpu` (Intel UHD, AMD Vega-class iGPUs) are
+/// immediate-mode renderers with weak CPUs and no tile memory at all — they
+/// are exactly the parts indirect submission helps most, because it collapses
+/// thousands of per-section draw calls into one `multi_draw_indexed_indirect`
+/// dispatch among uniform buckets. Treating them as single-pass-only threw
+/// that away.
+///
+/// `prefer_single_pass_gpu` keeps its pass-count meaning for every plan; it
+/// just no longer disables indirect draws, which is what this gate owns.
+pub fn gpu_indirect_policy(paradigm: GpuComputeParadigm) -> bool {
+    !matches!(paradigm, GpuComputeParadigm::TileBasedTbdr)
+}
+
 /// The [`UnifiedOptimizationPlan`] domain projections `client-gpu`
 /// applies on startup and every settings/strategy push:
 /// `chunk_mesh` (`DomainKind::Meshing` — `use_morton_layout` selects the
 /// distance-ring + Z-order arena record ordering), `gpu_cull`
-/// (`DomainKind::Lighting` — `prefer_single_pass_gpu` gates the
-/// GPU-driven indirect path on TBDR/iGPU plans), and `shadow`
-/// (`DomainKind::ShadowRendering` — shadow scheduling hints).
+/// (`DomainKind::Lighting` — `prefer_single_pass_gpu` keeps the pass-count
+/// hint while [`gpu_indirect_policy`] owns the indirect-draw gate), and
+/// `shadow` (`DomainKind::ShadowRendering` — shadow scheduling hints).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientDomainHints {
     /// `DomainKind::Meshing` projection — mesh/arena ordering hints.
@@ -13116,13 +13133,15 @@ impl LiveSession {
         // The universal profile's GPU paradigm drives the renderer's
         // depth-store policy (TBDR adapters drop the depth tile).
         renderer.set_gpu_paradigm(profile.gpu_paradigm);
-        // gpu_cull domain (Lighting): TBDR and low-power iGPU plans
-        // prefer one fused pass — depth never leaves the tile — so the
-        // GPU-driven indirect arena path stays off there. Discrete
-        // adapters that prove `INDIRECT_EXECUTION` take it.
+        // gpu_cull domain (Lighting): the GPU-driven indirect arena path is
+        // engaged wherever the adapter proves `INDIRECT_EXECUTION` and the
+        // paradigm is not tile-based. TBDR adapters keep the fused
+        // single-pass/depth-tile path (an extra pass costs a tile resolve),
+        // while immediate-mode iGPUs — `LowPowerIntegratedWgpu` included —
+        // get indirect draws, which is precisely where collapsing thousands
+        // of per-section calls onto a weak CPU pays off.
         renderer.set_gpu_indirect_enabled(
-            renderer.indirect_execution_supported()
-                && !self.domain_hints.gpu_cull.prefer_single_pass_gpu,
+            renderer.indirect_execution_supported() && gpu_indirect_policy(profile.gpu_paradigm),
         );
         // chunk_mesh domain (Meshing): `use_morton_layout` selects the
         // distance-ring + Z-order tie-break for arena record ordering.

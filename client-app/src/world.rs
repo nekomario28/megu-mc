@@ -2359,8 +2359,52 @@ impl StoredSection {
                     sky_light: self.sky_light.clone(),
                 };
             }
+            if let Some(compact) = self.to_compressed_palette_section(blocks, tint) {
+                return compact;
+            }
         }
         CompressedSection::from(self.to_mesh_section(blocks, dynamic, tint))
+    }
+
+    /// [`to_compressed_mesh_section`](Self::to_compressed_mesh_section)'s
+    /// palette form for a position-independent tint: one `Block` per unique
+    /// state plus the same per-cell indices the wire palette already holds.
+    ///
+    /// With a uniform [`BiomeTintRing`] a cell's mesher `Block` depends on its
+    /// state alone, so `mesh_block_with_tint` runs once per unique state (a
+    /// terrain section holds a handful) instead of once per cell, and no 64 KiB
+    /// dense array is materialized. `None` when the palette form would not be
+    /// smaller than that array, leaving the dense path to store it.
+    fn to_compressed_palette_section(
+        &self,
+        blocks: &BlockTable,
+        tint: &BiomeTintRing,
+    ) -> Option<CompressedSection> {
+        let mut states = [0u32; SECTION_CELLS];
+        self.palette.unpack_into(&mut states);
+        let mut lookup: HashMap<u32, u16> = HashMap::with_capacity(16);
+        let mut palette: Vec<Block> = Vec::with_capacity(16);
+        let mut indices = [0u16; SECTION_CELLS];
+        for (cell, &state) in states.iter().enumerate() {
+            let index = match lookup.entry(state) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    if !SectionBlocks::palette_beats_dense(palette.len() + 1) {
+                        return None;
+                    }
+                    let index = u16::try_from(palette.len()).ok()?;
+                    palette.push(blocks.mesh_block_with_tint(state, tint, 0, 0, 0));
+                    entry.insert(index);
+                    index
+                }
+            };
+            indices[cell] = index;
+        }
+        Some(CompressedSection {
+            blocks: SectionBlocks::from_palette_indices(palette.into_boxed_slice(), &indices),
+            block_light: self.block_light.clone(),
+            sky_light: self.sky_light.clone(),
+        })
     }
 }
 
@@ -2371,38 +2415,13 @@ fn blocks_sight_local(block: Block) -> bool {
         && block.shape() == BlockShape::Cube
 }
 
-/// [`FaceVisibility::compute`] for a [`CompressedSection`] block array: a
-/// uniform section resolves in O(1) to `uniform_air`/`sealed_solid` without
-/// materializing the dense block array. `blocks_sight_local` mirrors the
-/// client-port predicate — only a full-occlusion opaque cube stops sight.
+/// [`FaceVisibility::compute`] for a [`CompressedSection`] block array: the
+/// `Uniform` and `Palette` forms resolve without materializing the dense block
+/// array, classifying `blocks_sight` once per palette entry rather than once
+/// per cell. `client-port` owns that classification — [`FaceVisibility::compute_blocks`]
+/// reuses its `Uniform`/`Palette`/`Dense` split.
 fn face_visibility_of(blocks: &SectionBlocks) -> FaceVisibility {
-    match blocks {
-        SectionBlocks::Uniform(block) => {
-            if blocks_sight_local(*block) {
-                FaceVisibility::sealed_solid()
-            } else {
-                FaceVisibility::uniform_air()
-            }
-        }
-        SectionBlocks::Dense(dense) => FaceVisibility::compute(dense),
-        SectionBlocks::Palette { .. } => {
-            if blocks.all_blocks_cheap(blocks_sight_local) {
-                return FaceVisibility::sealed_solid();
-            }
-            if blocks.all_blocks_cheap(|b| !blocks_sight_local(b)) {
-                return FaceVisibility::uniform_air();
-            }
-            thread_local! {
-                static VIS_EXPAND_SCRATCH: std::cell::RefCell<Box<[Block; SECTION_CELLS]>> =
-                    std::cell::RefCell::new(Box::new([Block::AIR; SECTION_CELLS]));
-            }
-            VIS_EXPAND_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                blocks.expand_into(&mut scratch);
-                FaceVisibility::compute(&scratch)
-            })
-        }
-    }
+    FaceVisibility::compute_blocks(blocks)
 }
 
 /// Identity key for one translucent quad inside a released mesh: the bit
@@ -9695,6 +9714,60 @@ mod tests {
         assert_eq!(world.block_updates, 2);
     }
 
+    /// Lane M52-B: ingestion keeps the compact form. A multi-state section
+    /// becomes `SectionBlocks::Palette` with one `Block` per distinct state —
+    /// never a 64 KiB dense array — and holds exactly the cells
+    /// `to_mesh_section` produces, so meshing it is unchanged.
+    #[test]
+    fn ingested_multi_state_sections_keep_the_palette_form() {
+        let blocks = BlockTable::builtin();
+        // States 1 and 2 are distinct builtin blocks (the test below pins
+        // `mesh_block(1) != mesh_block(2)`).
+        let state_palette = [1u32, 2, 1];
+        let mut states = [0u32; SECTION_CELLS];
+        for (cell, slot) in states.iter_mut().enumerate() {
+            *slot = state_palette[cell % state_palette.len()];
+        }
+        let mut dynamic = BTreeMap::new();
+        let mut section = StoredSection::from_states(
+            &states,
+            [0; LIGHT_BYTES],
+            [0; LIGHT_BYTES],
+            &blocks,
+            blocks.state_count(),
+            &mut dynamic,
+        )
+        .unwrap();
+        section.biomes.fill(0);
+        let tint = BiomeTintRing::uniform(&blocks.biome_tints, 0);
+
+        let compact = section.to_compressed_mesh_section(&blocks, &dynamic, &tint);
+        let dense = CompressedSection::from(section.to_mesh_section(&blocks, &dynamic, &tint));
+
+        assert!(
+            compact.blocks.is_compact(),
+            "a position-independent tint must keep the compact form"
+        );
+        assert_eq!(compact.blocks.dense_bytes(), 0);
+        let palette = compact.blocks.palette().expect("palette entries");
+        assert_eq!(palette.len(), 2, "one Block per distinct state");
+        assert_eq!(
+            compact.blocks.heap_bytes(),
+            SECTION_CELLS / 2 + palette.len() * std::mem::size_of::<Block>()
+        );
+        assert!(compact.blocks.heap_bytes() < SECTION_CELLS * std::mem::size_of::<Block>());
+        assert_eq!(
+            compact.blocks, dense.blocks,
+            "the compact form must hold the same cells as the dense snapshot"
+        );
+        assert_eq!(
+            FaceVisibility::compute_blocks(&compact.blocks),
+            FaceVisibility::compute(&dense.expand().blocks)
+        );
+        assert_eq!(compact.block_light, dense.block_light);
+        assert_eq!(compact.sky_light, dense.sky_light);
+    }
+
     #[test]
     fn twenty_four_section_column_releases_dense_mesh_snapshots_after_meshing() {
         use crate::protocol::DecodedSection;
@@ -9738,12 +9811,17 @@ mod tests {
             })
             .unwrap();
 
+        // Ingestion stores the palette form directly: the snapshot never holds
+        // a 64 KiB dense block array, so the post-mesh compaction releases
+        // nothing and the compact size is already final before the first mesh.
         let before = world.mesh_cache_dense_bytes();
-        assert_eq!(before, 24 * 65_536);
+        assert_eq!(before, 0);
+        let compact_bytes = 24 * (4096 / 2 + 2 * std::mem::size_of::<Block>());
+        assert_eq!(world.mesh_cache.mesh_cache_blocks_heap_bytes(), compact_bytes);
         assert_eq!(world.mesh_cache.rebuild_dirty(usize::MAX).len(), 24);
         let after = world.mesh_cache.mesh_cache_blocks_heap_bytes();
         assert_eq!(world.mesh_cache_dense_bytes(), 0);
-        assert_eq!(after, 24 * (4096 / 2 + 2 * std::mem::size_of::<Block>()));
+        assert_eq!(after, compact_bytes);
         assert_eq!(world.get_block_state(0, -64, 0), Some(2));
         assert_eq!(world.get_block_state(1, -64, 0), Some(1));
     }

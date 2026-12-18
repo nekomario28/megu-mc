@@ -19,7 +19,10 @@
 use megu_core::bloom::VoxelBitset4096;
 use megu_core::render_cs::{compute_section_visibility, FaceDir, SectionVisBits};
 
-use crate::section::{Block, BlockShape, Direction, ALL_FACES, OPAQUE, SECTION_CELLS};
+use crate::section::{
+    Block, BlockShape, Direction, PaletteIndices, SectionBlocks, ALL_FACES, EDGE, OPAQUE,
+    SECTION_CELLS,
+};
 
 const FACES: usize = 6;
 /// All 36 entries of the 6x6 matrix, bit `enter * 6 + exit` per pair.
@@ -208,6 +211,78 @@ impl FaceVisibility {
             any_closed |= m != 0;
             any_open |= m != u64::MAX;
             opaque.set_word(w, m);
+        }
+        if !any_open {
+            return Self::NONE;
+        }
+        if !any_closed {
+            return Self::ALL;
+        }
+        Self::from_vis_bits(compute_section_visibility(&opaque))
+    }
+
+    /// [`Self::compute`] over [`SectionBlocks`] storage, without expanding a
+    /// compact section into the 4,096 cell dense array first.
+    ///
+    /// A section's `Palette` holds a handful of distinct blocks (typically two
+    /// to twenty-four) for the same 4,096 cells, so [`blocks_sight`] runs once
+    /// per palette entry here instead of once per cell. `Uniform` answers in
+    /// O(1) from its single block: a sight-blocking block seals every face and
+    /// anything else connects them all — the same answers [`Self::compute`]
+    /// gives for that value's dense expansion, which its `!any_open` /
+    /// `!any_closed` exits produce. `Dense` defers to [`Self::compute`].
+    pub fn compute_blocks(blocks: &SectionBlocks) -> Self {
+        match blocks {
+            SectionBlocks::Uniform(block) => {
+                if blocks_sight(*block) {
+                    Self::NONE
+                } else {
+                    Self::ALL
+                }
+            }
+            SectionBlocks::Dense(dense) => Self::compute(dense),
+            SectionBlocks::Palette { palette, indices } => Self::compute_palette(palette, indices),
+        }
+    }
+
+    /// [`Self::compute_blocks`] for `Palette` storage: classify each palette
+    /// entry once, then pack the closed cells into the same 64-bit words
+    /// [`Self::compute`] builds.
+    ///
+    /// A row is `EDGE` contiguous cells and `EDGE` divides 64, so every row
+    /// lands inside exactly one bitset word at a 16-bit offset — the packing
+    /// below never straddles a word.
+    fn compute_palette(palette: &[Block], indices: &PaletteIndices) -> Self {
+        let mut seals = Vec::with_capacity(palette.len());
+        let mut any_sealing_entry = false;
+        let mut any_open_entry = false;
+        for &block in palette {
+            let seals_sight = blocks_sight(block);
+            any_sealing_entry |= seals_sight;
+            any_open_entry |= !seals_sight;
+            seals.push(seals_sight);
+        }
+        if !any_sealing_entry {
+            return Self::ALL;
+        }
+        if !any_open_entry {
+            return Self::NONE;
+        }
+        let mut opaque = VoxelBitset4096::new();
+        let mut any_open = false;
+        let mut any_closed = false;
+        for word in 0..SECTION_CELLS / 64 {
+            let mut m = 0u64;
+            for lane in 0..64 / EDGE {
+                let mut lane_bits = 0u16;
+                for (x, &index) in indices.row(word * (64 / EDGE) + lane).iter().enumerate() {
+                    lane_bits |= u16::from(seals[index as usize]) << x;
+                }
+                m |= u64::from(lane_bits) << (lane * EDGE);
+            }
+            any_closed |= m != 0;
+            any_open |= m != u64::MAX;
+            opaque.set_word(word, m);
         }
         if !any_open {
             return Self::NONE;

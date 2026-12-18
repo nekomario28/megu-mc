@@ -19388,29 +19388,41 @@ fn base_state_dim(dim: DimId, x: i32, y: i32, z: i32) -> u32 {
     dim_base_state(dim, x, y, z).unwrap_or(0)
 }
 
+/// The block at a cell in `dim`, in one shard lock for a published chunk.
+///
+/// A published `LiveColumn` is the authoritative content of its sections, not a
+/// cache of generated terrain: `publish_section` folded the `WORLD` overlay into
+/// the section under the chunk's overlay shard and every later overlay write
+/// patched it under that same shard (see `store_patch`). So the store probe
+/// answers exactly the cells the overlay would have answered — and it answers
+/// them without taking a `WORLD` lock or an `OP_BANDS` lock, which is what the
+/// previous overlay -> store -> band chain cost on every unedited cell (the
+/// overlay probe missed 99%+ of the time on generated terrain). The remaining
+/// chain is unchanged: overlay, then band, then `dim_base_state`.
 fn block_at_dim(dim: DimId, x: i32, y: i32, z: i32) -> u32 {
+    let prof = chunkprof::enabled();
+    if let Some(st) = stored_state(dim, x, y, z) {
+        if prof {
+            chunkprof::BLOCK_AT.fetch_add(1, Ordering::Relaxed);
+        }
+        return st;
+    }
     let w = timed_world_read(&(dim, x >> 4, z >> 4));
     let hit = w
         .get(&(dim, x >> 4, z >> 4))
         .and_then(|c| c.get(&local_idx(x, y, z)).copied());
-    if chunkprof::enabled() {
-        use std::sync::atomic::Ordering;
-        chunkprof::BLOCK_AT.fetch_add(1, Ordering::Relaxed);
-        if hit.is_none() {
-            chunkprof::BLOCK_AT_MISS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
     drop(w); // Never acquire SAVE_LOCK through generation while holding WORLD.
+    if prof {
+        // A miss is a read no materialized store answered: it needed the band
+        // or a live generator evaluation, and that is what this counts.
+        chunkprof::BLOCK_AT.fetch_add(1, Ordering::Relaxed);
+        chunkprof::BLOCK_AT_MISS.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(st) = hit {
         return st;
     }
-    // Published sections and surface bands are immutable caches of `dim_base_state`,
-    // invalidated whenever the generator sequence rotates (`store_is_current`).
-    // Checking them before falling through to `dim_base_state` avoids taking the
-    // global worldgen mutex for already-materialized chunks.
-    if let Some(st) = stored_state(dim, x, y, z) {
-        return st;
-    }
+    // Surface bands are immutable caches of `dim_base_state`, invalidated
+    // whenever the generator sequence rotates (`band_for` -> `BandStore::get`).
     if let Some(st) =
         band_for(dim, x >> 4, z >> 4).and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
     {
@@ -19424,16 +19436,16 @@ fn block_at(x: i32, y: i32, z: i32) -> u32 {
 }
 
 /// `block_at_dim` ordered so a loaded chunk never reaches the generator: the
-/// edit overlay, the published section, the surface band, and only then
-/// `dim_base_state`. Published sections and bands carry the same writes as the
-/// overlay, so the answer is `block_at_dim`'s cell for cell — but a mob probe
-/// inside streamed terrain resolves from the store or band instead of paying
-/// a worldgen evaluation under its lock on the tick thread.
+/// published section, the edit overlay, the surface band, and only then
+/// `dim_base_state`. The column is authoritative for its own sections (see
+/// `block_at_dim`), so a mob probe inside streamed terrain resolves from the
+/// store — one shard lock — instead of paying a `WORLD` lock, a band probe or a
+/// worldgen evaluation under its lock on the tick thread.
 fn block_at_cached_dim(dim: DimId, x: i32, y: i32, z: i32) -> u32 {
-    if let Some(st) = overlay_block_dim(dim, x, y, z) {
+    if let Some(st) = stored_state(dim, x, y, z) {
         return st;
     }
-    if let Some(st) = stored_state(dim, x, y, z) {
+    if let Some(st) = overlay_block_dim(dim, x, y, z) {
         return st;
     }
     if let Some(st) =
@@ -19458,7 +19470,12 @@ fn chunk_is_materialized_for_tick(dim: DimId, cx: i32, cz: i32) -> bool {
 }
 
 /// Surface height (`first non-solid cell above the highest solid block`) read
-/// strictly from published `SECTION_STORE` sections + `WORLD` overlay edits.
+/// straight out of the published `LiveColumn` — no `WORLD` lock and no overlay
+/// pass, because the column already carries every edit its chunk has (see
+/// `block_at_dim`). An edit that punches the surface down to air therefore
+/// lowers the answer in the same call that made the edit; the previous shape
+/// scanned sections and then only let edits *raise* the surface, so a dug-out
+/// column kept reporting the old height.
 /// Returns `None` when the chunk is not yet published in `SECTION_STORE`.
 fn height_at_published_dim(dim: DimId, x: i32, z: i32) -> Option<i32> {
     let key = (dim, x >> 4, z >> 4);
@@ -19470,40 +19487,26 @@ fn height_at_published_dim(dim: DimId, x: i32, z: i32) -> Option<i32> {
     if !store_is_current(store) {
         return None;
     }
-    let mut surface = store.map.read(&key).get(&key).map(|col| {
-        let mut top = min_y;
-        'sections: for (sec_idx, slot) in col.iter().enumerate().rev() {
-            let Some(sec) = slot.as_ref() else {
-                continue;
-            };
-            if sec.non_air() == 0 {
-                continue;
-            }
-            let sy = min_y + (sec_idx as i32) * 16;
-            for ly in (0..16i32).rev() {
-                let st = sec.get(((ly as usize) << 8) | (lz << 4) | lx);
-                if st != 0 && !reg.is_air(st) && !reg.is_liquid(st) {
-                    top = sy + ly + 1;
-                    break 'sections;
-                }
-            }
+    let map = store.map.read(&key);
+    let col = map.get(&key)?;
+    let mut top = min_y;
+    'sections: for (sec_idx, slot) in col.sections.iter().enumerate().rev() {
+        let Some(sec) = slot.as_ref() else {
+            continue;
+        };
+        if sec.non_air() == 0 {
+            continue;
         }
-        top
-    })?;
-    let col_mask = (lz << 4) | lx;
-    let w = world().read(&key);
-    if let Some(edits) = w.get(&key) {
-        for (&idx, &st) in edits {
-            if (idx as usize & 0xff) != col_mask {
-                continue;
-            }
-            let y = min_y + (idx >> 8) as i32;
-            if y >= surface && st != 0 && !reg.is_air(st) && !reg.is_liquid(st) {
-                surface = y + 1;
+        let sy = min_y + (sec_idx as i32) * 16;
+        for ly in (0..16i32).rev() {
+            let st = sec.get(((ly as usize) << 8) | (lz << 4) | lx);
+            if st != 0 && !reg.is_air(st) && !reg.is_liquid(st) {
+                top = sy + ly + 1;
+                break 'sections;
             }
         }
     }
-    Some(surface)
+    Some(top)
 }
 
 /// Surface height (`first non-solid cell above the highest solid block`) read
@@ -19516,14 +19519,14 @@ fn height_at_cached_dim(dim: DimId, x: i32, z: i32) -> i32 {
 }
 
 /// Non-generating block lookup for hot tick/packet scans (`sculk_shrieker`,
-/// ambient listeners): checks the edit overlay, published `SECTION_STORE`, and
-/// surface band, returning `None` for unmaterialized worldgen chunks instead
-/// of acquiring `gen_lock_dim` synchronously on a network or tick thread.
+/// ambient listeners): checks the published `LiveColumn`, then the edit overlay
+/// and the surface band, returning `None` for unmaterialized worldgen chunks
+/// instead of acquiring `gen_lock_dim` synchronously on a network or tick thread.
 fn block_at_loaded_dim(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
-    if let Some(st) = overlay_block_dim(dim, x, y, z) {
+    if let Some(st) = stored_state(dim, x, y, z) {
         return Some(st);
     }
-    if let Some(st) = stored_state(dim, x, y, z) {
+    if let Some(st) = overlay_block_dim(dim, x, y, z) {
         return Some(st);
     }
     if let Some(st) =
@@ -20190,54 +20193,60 @@ fn set_block_if_inner_dim_opts(
     }
     let idx = local_idx(x, y, z);
     let key: DimChunkKey = (dim, x >> 4, z >> 4);
-    let (old, was_edited) = if dim == DimId::Overworld {
-        // Resolve published section/band state *before* acquiring `WORLD` write lock
-        // so `sched/write_loop` leaf writes never stall holding `SAVE_LOCK` + `WORLD`
-        // waiting on the global worldgen mutex.
-        let cached_cur = stored_state(dim, x, y, z).or_else(|| {
-            band_for(dim, x >> 4, z >> 4)
-                .and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
-        });
-        let fallback_base = if cached_cur.is_none() {
-            dim_base_state(dim, x, y, z).unwrap_or(0)
-        } else {
-            0
-        };
-        let mut w = world().write(&key);
-        let c = w.entry(key).or_default();
-        let (old, was_edited) = match c.get(&idx).copied() {
-            Some(prev) => (prev, true),
-            None => (cached_cur.unwrap_or(fallback_base), false),
-        };
-        if expected.is_some_and(|value| old != value) {
-            return false;
-        }
-        if !was_edited && st == old {
-            c.remove(&idx);
-        } else {
-            c.insert(idx, st);
-        }
-        (old, was_edited)
+    // Resolve the pre-edit state *before* acquiring the `WORLD` write shard: a
+    // `sched/write_loop` leaf write must never stall holding `WORLD` behind a
+    // worldgen evaluation, and the generator lock must never be taken under it.
+    // A published section or a band row already carries its write-through patch,
+    // so for the Overworld it *is* the pre-edit state; asking the generator again
+    // would cost a locked evaluation for a cell that is already materialized.
+    let pre_state = if dim == DimId::Overworld {
+        stored_state(dim, x, y, z)
+            .or_else(|| {
+                band_for(dim, x >> 4, z >> 4)
+                    .and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
+            })
+            .unwrap_or_else(|| dim_base_state(dim, x, y, z).unwrap_or(0))
     } else {
-        let base = dim_base_state(dim, x, y, z).unwrap_or(0);
+        // A non-Overworld chunk has no band/section fast path for the base state,
+        // and its overlay answers `dim_base_state` directly, exactly as before.
+        dim_base_state(dim, x, y, z).unwrap_or(0)
+    };
+    let (old, was_edited) = {
+        // `WORLD` shard -> `SECTION_STORE.map` shard, the global order. Holding the
+        // overlay shard across `store_patch` is what serialises this write against
+        // a `publish_section` fold of the same chunk, so no edit can fall between
+        // the overlay and the section that stands for it.
         let mut w = world().write(&key);
         let c = w.entry(key).or_default();
-        let old = c.get(&idx).copied().unwrap_or(base);
+        let edited = c.get(&idx).copied();
+        let was_edited = edited.is_some() && dim == DimId::Overworld;
+        let old = edited.unwrap_or(pre_state);
         if expected.is_some_and(|value| old != value) {
             return false;
         }
-        if st == base {
+        if dim == DimId::Overworld {
+            if !was_edited && st == old {
+                c.remove(&idx);
+            } else {
+                c.insert(idx, st);
+            }
+        } else if st == pre_state {
             c.remove(&idx);
         } else {
             c.insert(idx, st);
         }
-        (old, false)
+        store_patch(dim, x, y, z, st);
+        (old, was_edited)
     };
     if dim == DimId::Overworld
         && was_edited
         && !worldgen::on_tick_thread()
         && st == dim_base_state(dim, x, y, z).unwrap_or(0)
     {
+        // The written state *is* the generated one, so the overlay entry only
+        // repeats it. The generator read above happens before the shard is taken,
+        // and the section already holds `st` from the `store_patch` above, so the
+        // overlay is the only copy that needs dropping.
         let mut w = world().write(&key);
         if let Some(c) = w.get_mut(&key) {
             if c.get(&idx).copied() == Some(st) {
@@ -20245,11 +20254,12 @@ fn set_block_if_inner_dim_opts(
             }
         }
     }
-    // The band and section store are dimension-keyed write-through views of
-    // the chunk, so patching the written dimension keeps them equal to
-    // `block_at_dim` without rebuilding the whole band.
+    // The band is a dimension-keyed write-through view of the chunk. The section
+    // store was already mirrored inside the `WORLD` critical section above, so
+    // only the band is left — and it is patched after that shard is released,
+    // because `install_band_rows` takes the band shard first and reads `WORLD`
+    // under it (`BAND -> WORLD`): a `WORLD -> BAND` acquisition here would invert it.
     band_patch_dim(dim, x, y, z, st);
-    store_patch(dim, x, y, z, st);
     if st != old {
         // A rewrite of the identical state must not invalidate chunk caches —
         // the stored content is unchanged; only the version tick cost real work.
@@ -21084,7 +21094,24 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
             if prepared.is_empty() {
                 continue;
             }
+            // Section-local cells for the store mirror, resolved before the
+            // overlay write so the overlay shard is held for the write and its
+            // mirror only — never across the band shard or a generator read.
+            let mut by_section: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+            for &(x, y, z, st, _, _) in &prepared {
+                if let Some(idx) = section_index_dim(dim, y & !15) {
+                    by_section.entry(idx).or_default().push((
+                        (((y & 15) as usize) << 8)
+                            | (((z & 15) as usize) << 4)
+                            | (x & 15) as usize,
+                        st,
+                    ));
+                }
+            }
             {
+                // `WORLD` shard -> `SECTION_STORE.map` shard: the overlay write and
+                // its mirror are one critical section, so a concurrent
+                // `publish_section` fold cannot land between them.
                 let mut w = world().write(&(dim, cx, cz));
                 let c = w.entry((dim, cx, cz)).or_default();
                 for &(x, y, z, st, cell, base) in &prepared {
@@ -21098,9 +21125,12 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
                         changed.push((x, y, z, old, st));
                     }
                 }
+                store_patch_many(dim, cx, cz, &by_section);
             }
             // One band lock for the column's whole edit set: the band is the
-            // same write-through view `band_patch_dim` patches per cell.
+            // same write-through view `band_patch_dim` patches per cell. It is
+            // taken after the overlay shard is released, because
+            // `install_band_rows` reads `WORLD` under the band shard.
             {
                 let mut bands = op_bands().map.write(&(dim, cx, cz));
                 if let Some((_, slot)) = bands.get_mut(&(dim, cx, cz)) {
@@ -21110,37 +21140,6 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
                             band.cells[(((y - band.y0) as usize) << 8)
                                 | (((z & 15) as usize) << 4)
                                 | (x & 15) as usize] = st;
-                        }
-                    }
-                }
-            }
-            // One store lock for every touched section of the column.
-            {
-                let mut by_section: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
-                for &(x, y, z, st, _, _) in &prepared {
-                    if let Some(idx) = section_index_dim(dim, y & !15) {
-                        by_section.entry(idx).or_default().push((
-                            (((y & 15) as usize) << 8)
-                                | (((z & 15) as usize) << 4)
-                                | (x & 15) as usize,
-                            st,
-                        ));
-                    }
-                }
-                if !by_section.is_empty() {
-                    let reg = breg();
-                    let hidden = HiddenSet::new();
-                    let is_opaque = |s: u32| reg.is_some_and(|r| r.opacity_of(s) == 15);
-                    let is_hid = |s: u32| hidden.contains(s);
-                    let mut store = section_store().map.write(&(dim, cx, cz));
-                    if let Some(sections) = store.get_mut(&(dim, cx, cz)) {
-                        for (idx, edits) in &by_section {
-                            if let Some(sec) = sections.get_mut(*idx).and_then(|s| s.as_mut()) {
-                                let sec = std::sync::Arc::make_mut(sec);
-                                for &(cell, st) in edits {
-                                    sec.set(cell, st, &is_opaque, &is_hid);
-                                }
-                            }
                         }
                     }
                 }
@@ -26979,7 +26978,7 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
     // Snapshot the 3x3 published sections once so the block-light BFS reads
     // packed sections directly instead of acquiring `GEN.lock()` on every
     // visited cell via `base_state_h` -> `wg2_block`.
-    let mut sec_grid: [Option<Vec<Option<std::sync::Arc<PalettedSection>>>>; 9] =
+    let mut sec_grid: [Option<LiveColumn>; 9] =
         std::array::from_fn(|_| None);
     {
         let store = section_store();
@@ -27534,18 +27533,68 @@ impl BandStore {
 /// Each slot is an `Arc<PalettedSection>`, not a 16 KB `Box<[u32; 4096]>`: a typical section
 /// holds a 4-8 bit palette (a few hundred bytes to ~4 KB; Direct is 8 KB), and the delivery
 /// path can now reuse the very same `Arc` it publishes — no 16 KB copy out of the store and
-/// no repack on the way back to the wire. Bounded to the last 32 chunks.
-type PublishedColumn = Vec<Option<std::sync::Arc<PalettedSection>>>;
+/// no repack on the way back to the wire.
+///
+/// A column is the *authoritative* content of its chunk's published sections, not a cache of
+/// generated terrain that a reader has to correct with the `WORLD` overlay: `publish_section`
+/// folds the overlay into the section while holding the chunk's `WORLD` shard, and every later
+/// overlay write patches the section under that same shard (see `store_patch`). So one shard
+/// lock plus one palette read answers a block probe for a published chunk — no `WORLD` probe
+/// and no band probe. `WORLD` stays the dirty edit log the save path serialises; it is simply
+/// never the faster answer any more.
+struct LiveColumn {
+    sections: Box<[Option<std::sync::Arc<PalettedSection>>]>,
+    /// Advances on every publish and every in-place patch of this column, so a
+    /// consumer that cached encoded output can tell whether the column it
+    /// encoded is still the one the store holds.
+    version: u64,
+}
+
+impl LiveColumn {
+    fn new(sections: usize) -> Self {
+        Self {
+            sections: std::iter::repeat_with(|| None).take(sections).collect(),
+            version: 0,
+        }
+    }
+}
+
+impl Clone for LiveColumn {
+    fn clone(&self) -> Self {
+        Self {
+            sections: self.sections.clone(),
+            version: self.version,
+        }
+    }
+}
+
+/// Readers reach the section slots directly: `sections[idx]`, `sections.iter()`
+/// and `sections.get(idx)` keep meaning the section array, so a column and the
+/// plain `[Option<Arc<PalettedSection>>]` it replaced are interchangeable at
+/// every read site.
+impl std::ops::Deref for LiveColumn {
+    type Target = [Option<std::sync::Arc<PalettedSection>>];
+    fn deref(&self) -> &Self::Target {
+        &self.sections
+    }
+}
+
+impl std::ops::DerefMut for LiveColumn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.sections
+    }
+}
 
 struct SectionStore {
     /// The published columns, sharded by `(dim, cx, cz)`: a `stored_state` or
     /// `take_published` read takes a shared lock on one shard instead of
     /// queueing behind every other thread's section access.
-    map: ShardedChunks<PublishedColumn>,
-    /// Insertion order for the 256-column bound. Only `publish_section`
-    /// mutates it, and it is the one lock a publish holds while it takes a
-    /// shard write lock — `order` then shard, always in that order, so the
-    /// pairing cannot cycle against a shard-only reader or patcher.
+    map: ShardedChunks<LiveColumn>,
+    /// Insertion order for the column bound. Mutated by `publish_section`
+    /// (`ensure_column`, `evict_to_cap`), by `drop_published_column`, and by
+    /// `invalidate_published_columns` — always *before* the shard write lock
+    /// they pair with, and never while a `WORLD` shard is held, so the global
+    /// order is `WORLD` shard -> `map` shard, with `order` outside both.
     order: Mutex<std::collections::VecDeque<DimChunkKey>>,
     /// `worldgen::generation_seq` the store's contents belong to. Atomic so a
     /// reader can rule out stale columns without taking `order`.
@@ -27573,9 +27622,44 @@ impl SectionStore {
         SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Make sure `key` has a column under the current generator, clearing the
+    /// whole store when the generator rotated since the last publish.
+    ///
+    /// `order` is taken first and no `WORLD` shard is ever acquired here, so
+    /// this cannot invert the `WORLD` shard -> `map` shard order that
+    /// `publish_section` and `store_patch` share.
+    fn ensure_column(&self, dim: DimId, key: DimChunkKey) {
+        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = current_gen_seq();
+        if self.generation.swap(seq, Ordering::Relaxed) != seq {
+            self.map.clear();
+            order.clear();
+        }
+        let mut map = self.map.write(&key);
+        if map.contains_key(&key) {
+            return;
+        }
+        let (_, count) = section_window(dim);
+        map.insert(key, LiveColumn::new(count));
+        order.push_back(key);
+    }
+
+    /// Evict the oldest columns past the memory bound. `order` then one shard
+    /// at a time, and never called with a `WORLD` shard held.
+    fn evict_to_cap(&self) {
+        let limit = section_store_cap();
+        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        while order.len() > limit {
+            let Some(old) = order.pop_front() else {
+                break;
+            };
+            self.map.write(&old).remove(&old);
+        }
+    }
+
     /// Remove a column from the map and its slot in the eviction order.
     #[cfg(all(test, megu_vanilla_data))]
-    fn remove_column(&self, key: &DimChunkKey) -> Option<PublishedColumn> {
+    fn remove_column(&self, key: &DimChunkKey) -> Option<LiveColumn> {
         self.order
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -27587,7 +27671,7 @@ impl SectionStore {
     /// Re-seat a column a test removed with `remove_column`: back in the map
     /// and at the newest end of the eviction order.
     #[cfg(all(test, megu_vanilla_data))]
-    fn insert_column(&self, key: DimChunkKey, column: PublishedColumn) {
+    fn insert_column(&self, key: DimChunkKey, column: LiveColumn) {
         self.map.insert(key, column);
         self.order
             .lock()
@@ -27595,6 +27679,44 @@ impl SectionStore {
             .push_back(key);
         SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Drop one chunk's published column. Used where a chunk's `WORLD` edit set is
+/// replaced wholesale from persistent storage (`save_v2::apply_dim_overlay`):
+/// the column folded before it can no longer stand for the chunk, and readers
+/// fall back to the overlay chain until the next `publish_section` re-folds.
+fn drop_published_column(dim: DimId, cx: i32, cz: i32) {
+    let store = section_store();
+    if store.map.remove(&(dim, cx, cz)).is_none() {
+        return;
+    }
+    store
+        .order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k| *k != (dim, cx, cz));
+    SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Drop every published column after a wholesale overlay install (a world save
+/// load or an Anvil import): those write chunk edit sets straight into `WORLD`
+/// without mirroring them, so no column published before them is authoritative.
+/// Reported unconditionally when it actually frees columns — a silent store
+/// reset would hide a load path that forgot to run through `set_block`.
+fn invalidate_published_columns(reason: &str) {
+    let store = section_store();
+    let dropped = store.map.len();
+    if dropped == 0 {
+        return;
+    }
+    store.map.clear();
+    store
+        .order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
+    eprintln!("[spine] dropped {dropped} published section column(s) after an overlay install ({reason})");
 }
 
 /// The current-generation test every store reader shares: contents published
@@ -27656,36 +27778,75 @@ fn section_store_cap() -> usize {
 /// instead of re-probing six sharded maps per chunk.
 static SECTION_PUBLISH_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Fold the `WORLD` overlay edits that land inside section `sy` into `sec`.
+///
+/// Returns the shared handle unchanged when no edit touches the section, which
+/// is the overwhelming case for freshly generated terrain: no clone, no palette
+/// work, the caller's `Arc` is installed as-is. A section that *is* touched gets
+/// a private copy (`Arc::make_mut`) so the caller's handle — the same one the
+/// encoder writes to the wire — is never mutated behind its back.
+///
+/// The overlay index packs the global `MIN_Y`, not the dimension floor
+/// (`local_idx`), so the decode uses `MIN_Y` for every dimension.
+fn fold_overlay_into_section(
+    sy: i32,
+    edits: Option<&HashMap<u32, u32>>,
+    sec: std::sync::Arc<PalettedSection>,
+) -> std::sync::Arc<PalettedSection> {
+    let Some(edits) = edits else {
+        return sec;
+    };
+    let mut touching: Vec<(usize, u32)> = Vec::new();
+    for (&idx, &st) in edits {
+        let y = MIN_Y + (idx >> 8) as i32;
+        if y & !15 != sy {
+            continue;
+        }
+        touching.push(((((y & 15) as usize) << 8) | (idx as usize & 0xff), st));
+    }
+    if touching.is_empty() {
+        return sec;
+    }
+    let mut folded = sec;
+    let target = std::sync::Arc::make_mut(&mut folded);
+    let reg = breg();
+    let hidden = HiddenSet::new();
+    let is_opaque = |st: u32| reg.is_some_and(|r| r.opacity_of(st) == 15);
+    let is_hid = |st: u32| hidden.contains(st);
+    for (cell, st) in touching {
+        target.set(cell, st, &is_opaque, &is_hid);
+    }
+    folded
+}
+
+/// Install a generated section as the authoritative content of its chunk
+/// column, folding whatever `WORLD` overlay edits already landed in it.
+///
+/// Lock order (global, and the reason the fold is race-free): a `WORLD` shard is
+/// always taken *before* a `SECTION_STORE.map` shard, never after. This function
+/// holds the chunk's `WORLD` read shard across both the fold and the install,
+/// and every overlay writer (`set_block_if_inner_dim_opts`,
+/// `set_blocks_bulk_dim`) holds that same shard's write lock across its
+/// `store_patch`. So a write either lands in the overlay this fold reads, or it
+/// is applied on top of the section installed here — it can never fall between
+/// the two and be lost. `SECTION_STORE.order` is only ever taken with no `WORLD`
+/// shard held, so it cannot close a cycle.
 fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<PalettedSection>) {
     let Some(idx) = section_index_dim(dim, sy) else {
         return;
     };
     let store = section_store();
-    let mut order = store.order.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = current_gen_seq();
-    if store.generation.swap(seq, Ordering::Relaxed) != seq {
-        store.map.clear();
-        order.clear();
-    }
     let key = (dim, cx, cz);
-    {
-        let mut map = store.map.write(&key);
-        if let std::collections::hash_map::Entry::Vacant(vacant) = map.entry(key) {
-            let (_, count) = section_window(dim);
-            vacant.insert((0..count).map(|_| None).collect());
-            order.push_back(key);
-        }
-        if let Some(sections) = map.get_mut(&key) {
-            sections[idx] = Some(sec);
-        }
+    store.ensure_column(dim, key);
+    let w = world().read(&key);
+    let mut map = store.map.write(&key);
+    if let Some(col) = map.get_mut(&key) {
+        col.sections[idx] = Some(fold_overlay_into_section(sy, w.get(&key), sec));
+        col.version = col.version.wrapping_add(1);
     }
-    let limit = section_store_cap();
-    while order.len() > limit {
-        if let Some(old) = order.pop_front() {
-            store.map.write(&old).remove(&old);
-        }
-    }
-    drop(order);
+    drop(map);
+    drop(w);
+    store.evict_to_cap();
     SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -27916,6 +28077,14 @@ fn stored_state(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
     )
 }
 
+/// Patch one cell of a published column and advance that column's `version`.
+///
+/// Every production caller holds the cell's `WORLD` shard write lock across
+/// this call (`set_block_if_inner_dim_opts`, `set_blocks_bulk_dim`), which is
+/// the global order `WORLD` shard -> `SECTION_STORE.map` shard. That is what
+/// makes a published column strictly authoritative: a `publish_section` fold
+/// for the same chunk cannot interleave between an overlay write and its mirror
+/// here, so the section never misses an edit and no edit is folded twice.
 fn store_patch(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
     let Some(idx) = section_index_dim(dim, y & !15) else {
         return;
@@ -27926,18 +28095,53 @@ fn store_patch(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
     let is_hid = |s: u32| hidden.contains(s);
     let key = (dim, x >> 4, z >> 4);
     let mut store = section_store().map.write(&key);
-    let Some(sections) = store.get_mut(&key) else {
+    let Some(col) = store.get_mut(&key) else {
         return;
     };
-    let Some(sec) = sections[idx].as_mut() else {
+    {
+        let Some(sec) = col.sections[idx].as_mut() else {
+            return;
+        };
+        std::sync::Arc::make_mut(sec).set(
+            (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize),
+            st,
+            &is_opaque,
+            &is_hid,
+        );
+    }
+    col.version = col.version.wrapping_add(1);
+}
+
+/// `store_patch` for a whole column's edit set: one shard write lock and one
+/// version advance instead of one of each per block. Same `WORLD` shard
+/// precondition as `store_patch` — the caller holds the column's overlay write
+/// lock across the call.
+fn store_patch_many(dim: DimId, cx: i32, cz: i32, by_section: &HashMap<usize, Vec<(usize, u32)>>) {
+    if by_section.is_empty() {
+        return;
+    }
+    let reg = breg();
+    let hidden = HiddenSet::new();
+    let is_opaque = |s: u32| reg.is_some_and(|r| r.opacity_of(s) == 15);
+    let is_hid = |s: u32| hidden.contains(s);
+    let key = (dim, cx, cz);
+    let mut store = section_store().map.write(&key);
+    let Some(col) = store.get_mut(&key) else {
         return;
     };
-    std::sync::Arc::make_mut(sec).set(
-        (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize),
-        st,
-        &is_opaque,
-        &is_hid,
-    );
+    for (idx, edits) in by_section {
+        let Some(slot) = col.sections.get_mut(*idx) else {
+            continue;
+        };
+        let Some(sec) = slot.as_mut() else {
+            continue;
+        };
+        let sec = std::sync::Arc::make_mut(sec);
+        for &(cell, st) in edits {
+            sec.set(cell, st, &is_opaque, &is_hid);
+        }
+    }
+    col.version = col.version.wrapping_add(1);
 }
 
 fn band_patch_dim(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
@@ -28350,8 +28554,15 @@ fn chunk_opacity_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
         .unwrap_or(0)
 }
 
-/// Call after any write into `world()` at `(x, z)`: that chunk's caches are now suspect.
+/// The saved-overlay install signal: `save_v2::apply_dim_overlay` replaces a
+/// chunk's whole `WORLD` edit set from the persisted save, so the Overworld
+/// column published for that chunk no longer describes it and must stop
+/// answering reads. The next `publish_section` re-folds the new edits.
+///
+/// It is not the per-write bump — a single-cell write goes through
+/// `bump_world_epoch_dim_opts` and keeps the column it just patched.
 fn bump_world_epoch(x: i32, z: i32) {
+    drop_published_column(DimId::Overworld, x >> 4, z >> 4);
     bump_world_epoch_dim(DimId::Overworld, x, z);
 }
 
@@ -28459,7 +28670,7 @@ fn cached_chunk_biomes(
 struct SkyFloorCells {
     dim: DimId,
     reg: &'static block_registry::BReg,
-    sections: Option<PublishedColumn>,
+    sections: Option<LiveColumn>,
     band: Option<std::sync::Arc<OpBand>>,
     overlay: HashMap<u32, u32>,
 }
@@ -28780,7 +28991,7 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     // Snapshot the 3x3 published sections once so sky-floor scans and the
     // spill BFS read packed `PalettedSection`s directly without per-cell
     // shard locks or `band_for` / `GEN.lock()` fallbacks.
-    let mut sec_grid: [Option<Vec<Option<std::sync::Arc<PalettedSection>>>>; 9] =
+    let mut sec_grid: [Option<LiveColumn>; 9] =
         std::array::from_fn(|_| None);
     if worldgen::enabled() {
         let store = section_store();
@@ -36528,6 +36739,7 @@ fn main() {
             eprintln!("[anvil] {error}");
         }
         apply_anvil_import(&report);
+        invalidate_published_columns("--import-anvil");
         save_world();
         println!(
             "imported {} chunk(s) from {} region file(s), {} decode error(s)",
@@ -37848,6 +38060,11 @@ fn main() {
     // A configured live Anvil directory imports after the overlay save so its
     // chunks win where both stores name the same position.
     live_anvil_load_if_armed();
+    // Both overlay installs above write chunk edit sets straight into `WORLD`
+    // from disk, without going through `set_block`'s mirror. Nothing is
+    // published this early, but drop any column that survived anyway so a
+    // published section can never answer for an overlay it was not folded from.
+    invalidate_published_columns("boot overlay load");
     // Opt-in delta WAL (`MEGU_WAL_PATH`): replay journaled post-save edits
     // last so the newest recorded write wins, then arm the journal for live
     // edits. A no-op unless the variable names a valid path.

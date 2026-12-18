@@ -38,6 +38,7 @@ mod all_tests {
     mod model_baker_parity_tests;
     mod model_baker_tests;
     mod mt_port_snap_tests;
+    mod paletted_meshing_tests;
     mod particle_fx_parity_tests;
     mod particles_ber_parity_tests;
     mod perceptual_gpu_offload_tests;

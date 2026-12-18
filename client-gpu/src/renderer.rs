@@ -46,6 +46,7 @@ use megu_client_mesh::vanilla_plus_nature::{
 };
 use megu_client_mesh::vfx_engine::DynamicColoredLight;
 use megu_client_mesh::wgsl_common::{SRGB_DECODE_WGSL, SRGB_ENCODE_WGSL};
+use megu_client_mesh::compact_vertex::emit_wgsl_baked_quad_pull;
 use megu_client_mesh::{
     ao_brightness, box_in_frustum, face_dir_direction, BakedTerrainFace, ChunkUploadBudget,
     Direction, DirectionBuckets, HiZPyramid, Layer, Quad, RenderRegions, SectionCoord,
@@ -109,8 +110,9 @@ use crate::post_chain::{
 };
 use crate::subworld_render::{
     lit_wgsl, pack_particle_billboard, CompositeDrawUniforms, CompositeEnvUniforms,
-    DebugLineVertex, ParticleBillboardPack, ParticleInstance, SubWorldGpuCache, SubWorldRenderBank,
-    SubWorldRenderEntry, SubWorldTransform, SubworldOwner, TerrainVertex, VfxLightsGpu,
+    DebugLineVertex, ParticleBillboardPack, ParticleInstance, ShapedPackedGpu,
+    SubWorldGpuCache, SubWorldRenderBank, SubWorldRenderEntry, SubWorldTransform, SubworldOwner,
+    TerrainVertex, VfxLightsGpu,
     COMPOSITE_TERRAIN_WGSL,
     DEBUG_LINE_VERTEX_LAYOUT, DEBUG_LINE_WGSL, DRAW_UNIFORM_STRIDE, LIT_VERTEX_LAYOUT,
     PARTICLE_BILLBOARD_CORNERS, PARTICLE_BILLBOARD_INDICES, PARTICLE_INSTANCE_LAYOUT,
@@ -3042,14 +3044,6 @@ fn shaped_section_transform(coord: SectionCoord) -> SubWorldTransform {
     }
 }
 
-fn shaped_entry_coord(entry: &crate::subworld_render::GpuSubWorldEntry) -> SectionCoord {
-    SectionCoord(
-        (entry.transform.position[0] / 16.0).floor() as i32,
-        (entry.transform.position[1] / 16.0).floor() as i32,
-        (entry.transform.position[2] / 16.0).floor() as i32,
-    )
-}
-
 /// The dominant axis of `normal` as a `Direction` index in the atlas
 /// face-slot order (Down, Up, North, South, West, East).
 ///
@@ -4913,6 +4907,22 @@ struct CullSectionSoa {
     graph_visible_bits: Vec<u64>,
 }
 
+/// One portal-flood-reached section resolved to its [`CullSectionSoa`] slot
+/// and section-min bound.
+///
+/// Both inputs are view-independent — the flood key already carries the
+/// camera section and the world revision, and the slot table is
+/// revision-gated — so the coord→slot `HashMap` probes and the bounds
+/// arithmetic happen once per flood instead of once per camera rotation.
+/// The per-rotation scatter is then a linear slice scan over eight-byte rows.
+#[derive(Clone, Copy, Debug)]
+struct CullBfsSlot {
+    /// Section minimum in blocks, the frustum test's input.
+    min: [f32; 3],
+    /// `CullSectionSoa` slot the section occupies.
+    slot: u32,
+}
+
 /// Bitset cull verdicts over the [`CullSectionSoa`] slot order — the
 /// cull path writes one bit per verdict instead of paying a SipHash
 /// `HashSet` insert per culled coord, and `len` is a running popcount.
@@ -5093,6 +5103,37 @@ fn push_aux_lit_draw(draws: &mut Vec<CompositeDrawUniforms>, view_proj: &Mat4) -
     );
     if let Some(draw) = draws.last_mut() {
         draw.params[2] = 2.0;
+    }
+    offset
+}
+
+/// Append the per-draw uniform for one packed baked-quad section. Positions
+/// come from the group-3 arena, so the draw has no vertex buffer; `params.w`
+/// carries the section's first record index, which `baked_quad_vs` adds to
+/// `vertex_index / 6`. `params.w` is otherwise unused by every other lit and
+/// terrain draw, so the lane is free.
+fn push_baked_quad_draw(
+    draws: &mut Vec<CompositeDrawUniforms>,
+    view_proj: &Mat4,
+    model: Mat4,
+    fade: f32,
+    alpha: f32,
+    first_quad: u32,
+) -> u32 {
+    let offset = push_lit_draw(
+        draws,
+        view_proj,
+        model,
+        fade,
+        alpha,
+        0,
+        0.0,
+        // Shaped terrain always shades through the raw per-vertex light map.
+        true,
+        PORTAL_CLIP_DISABLED,
+    );
+    if let Some(draw) = draws.last_mut() {
+        draw.params[3] = first_quad as f32;
     }
     offset
 }
@@ -5503,8 +5544,9 @@ pub struct GpuRenderer {
     shaped_terrain_bank: SubWorldRenderBank,
     /// GPU mirror dedicated to static shaped terrain (kept separate from
     /// moving contraption sub-worlds so either domain can sync without
-    /// evicting the other).
-    shaped_terrain_gpu: SubWorldGpuCache,
+    /// evicting the other). One vertex-pulled baked-quad arena: no
+    /// per-section vertex buffer and no index buffer at all.
+    shaped_terrain_gpu: ShapedPackedGpu,
     /// `(mesh/content revision, atlas epoch, constantAmbientLight)` per
     /// section currently mirrored in `shaped_terrain_bank`; equality skips
     /// all conversion work.
@@ -5643,6 +5685,17 @@ pub struct GpuRenderer {
     cull_subpixel_count: u64,
     /// Composed frames that reused the cached cull result verbatim.
     pub cull_cache_hits: u64,
+    /// Ordinary camera-rotation cull misses that re-scattered the retained
+    /// portal flood without a single `HashMap` probe.
+    pub cull_bfs_slot_scans: u64,
+    /// Retained `(flood key, SoA revision)` the flat
+    /// [`CullBfsSlot`] list was resolved from — both inputs are
+    /// view-independent, so a rotation reuses the list verbatim.
+    cull_bfs_slots_key: Option<(Option<(i32, i32, i32, u64)>, Option<u64>)>,
+    /// Flat portal-flood-reached slot list, in `bfs_out` order.
+    cull_bfs_slots: Vec<CullBfsSlot>,
+    /// Times the flat slot list was rebuilt, cumulative.
+    pub cull_bfs_slot_rebuilds: u64,
     /// Instanced `draw_indexed` calls the most recent composed pass
     /// emitted for `InstancedPartBatch` streams (per-pass value, not
     /// cumulative): 2,000 same-kind parts still cost 1 draw.
@@ -10773,6 +10826,41 @@ fn particle_instancing_supported(device: &wgpu::Device) -> bool {
         && limits.max_vertex_buffer_array_stride >= std::mem::size_of::<ParticleInstance>() as u32
 }
 
+/// The shaped-terrain `@vertex` entry point that pulls one packed baked-quad
+/// corner out of the group-3 arena.
+///
+/// `draw.params.w` is the section's first record: `vertex_index / 6` steps
+/// records and `BAKED_QUAD_CORNERS` reproduces the legacy
+/// `[0, 1, 2, 0, 2, 3]` index buffer, so the six rasterised corners are the
+/// two triangles the per-section index buffer used to spell out. Everything
+/// else comes from [`emit_wgsl_baked_quad_pull`]'s vocabulary, so the record
+/// offsets live in exactly one place.
+const BAKED_QUAD_VERTEX_WGSL: &str = r#"
+const BAKED_QUAD_CORNERS = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
+
+@vertex
+fn baked_quad_vs(@builtin(vertex_index) vertex_index: u32) -> LitFragment {
+    let base = (u32(draw.params.w) + vertex_index / 6u) * BAKED_QUAD_WORDS;
+    let corner = BAKED_QUAD_CORNERS[vertex_index % 6u];
+    let position = baked_quad_position(base, corner);
+    let packed_light = baked_quad_light(base, corner);
+    let local = vec4<f32>(position, 1.0);
+    return lit_emit(
+        draw.mvp * local,
+        (draw.model * local).xyz,
+        normalize((draw.model * vec4<f32>(unpack_oct_normal(baked_quad_normal(base)), 0.0)).xyz),
+        baked_quad_albedo(base, corner),
+        0.0,
+        baked_quad_uv(base, corner),
+        baked_quad_sprite(base),
+        1.0,
+        0u,
+        packed_world_light_uv(packed_light),
+        f32(packed_light & 0xfu),
+    );
+}
+"#;
+
 /// Clone the composite lit module with alpha testing enabled for shaped
 /// terrain's opaque/cutout entry point. The explicit atlas UV path already
 /// reads texel alpha; transparent leaf/plant texels must not rasterize as
@@ -10785,7 +10873,15 @@ fn particle_instancing_supported(device: &wgpu::Device) -> bool {
 /// the translucent BER lane keep their own `0.1` sites in
 /// `COMPOSITE_LIT_WGSL`, so a shaped section's leaves and a shaped section's
 /// plants stop sharing one threshold.
-fn shaped_cutout_lit_wgsl(source: &str) -> String {
+///
+/// The clone also gains the packed baked-quad vertex path: the group-3
+/// storage binding and per-lane accessors emitted from
+/// [`emit_wgsl_baked_quad_pull`], plus [`BAKED_QUAD_VERTEX_WGSL`]'s
+/// `@vertex fn baked_quad_vs`, which pulls six corners per 48-byte record with
+/// `@builtin(vertex_index)`. The shaped pipelines therefore declare no vertex
+/// buffers and draw no index buffer. The plain lit module never sees these
+/// declarations, so its three-group layout is untouched.
+pub fn shaped_cutout_lit_wgsl(source: &str) -> String {
     const FRAGMENT_ANCHOR: &str = "@fragment\nfn lit_fs";
     const TEXEL: &str = "var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);";
     const SURFACE: &str = "let surface = in.albedo * texel.rgb;";
@@ -10827,8 +10923,18 @@ fn shaped_atlas_sample(sprite: u32, uv: vec2<f32>) -> vec4<f32> {
     // The shared sub-world helper deliberately drops texture alpha for
     // opaque entity/voxel materials. Shaped terrain needs the alpha lane
     // for vanilla cutout holes, so clone the sampler as vec4 locally and
-    // leave every other lighting/fog/f16 instruction untouched.
-    let mut shaped = format!("{}{}{}", &source[..split], ALPHA_SAMPLE, &source[split..]);
+    // leave every other lighting/fog/f16 instruction untouched. The packed
+    // baked-quad vertex path is injected at the same anchor: both are
+    // module-scope declarations ahead of the fragment entry point.
+    let mut baked_quad_pull = emit_wgsl_baked_quad_pull();
+    baked_quad_pull.push_str(BAKED_QUAD_VERTEX_WGSL);
+    let mut shaped = format!(
+        "{}{}{}{}",
+        &source[..split],
+        baked_quad_pull,
+        ALPHA_SAMPLE,
+        &source[split..]
+    );
     shaped = shaped.replace(
         TEXEL,
         "var texel = shaped_atlas_sample(in.atlas_index, in.uv);",
@@ -11074,13 +11180,17 @@ struct CompositeGpu {
     terrain_region_pipeline: wgpu::RenderPipeline,
     terrain_alpha_pipeline: wgpu::RenderPipeline,
     lit_pipeline: wgpu::RenderPipeline,
-    /// Explicit-UV shaped-terrain variant of `lit_pipeline` with alpha
-    /// testing (stairs/fences share the same opaque depth-writing lane as
-    /// cutout plants, whose transparent texels must discard).
-    shaped_lit_pipeline: wgpu::RenderPipeline,
+    /// Packed baked-quad variant of `lit_pipeline` for shaped terrain: the
+    /// vertex stage pulls six corners per 48-byte arena record, so the
+    /// pipeline declares no vertex buffers and no index buffer. Depth-writing
+    /// like the opaque/island lane, with vanilla `cutout`/`cutout_mipped`
+    /// alpha testing from the record's sprite word.
+    shaped_packed_pipeline: wgpu::RenderPipeline,
     /// Alpha-blended counterpart sharing the shaped module's texture-alpha
     /// sampler so translucent shaped blocks keep partial cutout coverage.
-    shaped_lit_alpha_pipeline: wgpu::RenderPipeline,
+    shaped_packed_alpha_pipeline: wgpu::RenderPipeline,
+    /// Group-3 storage layout the packed baked-quad arena binds at.
+    baked_quad_layout: wgpu::BindGroupLayout,
     lit_alpha_pipeline: wgpu::RenderPipeline,
     instanced_pipeline: wgpu::RenderPipeline,
     /// Instanced particle billboard state — `None` when the device's
@@ -15735,7 +15845,7 @@ impl GpuRenderer {
             external_baked_sections: CoordMap::default(),
             external_unpacked_sections: CoordMap::default(),
             shaped_terrain_bank: SubWorldRenderBank::new(),
-            shaped_terrain_gpu: SubWorldGpuCache::new(),
+            shaped_terrain_gpu: ShapedPackedGpu::new(),
             shaped_terrain_revisions: CoordMap::default(),
             shaped_terrain_uploads: 0,
             external_sections_rev: None,
@@ -15776,6 +15886,10 @@ impl GpuRenderer {
             cull_hiz_count: 0,
             cull_subpixel_count: 0,
             cull_cache_hits: 0,
+            cull_bfs_slot_scans: 0,
+            cull_bfs_slots_key: None,
+            cull_bfs_slots: Vec::new(),
+            cull_bfs_slot_rebuilds: 0,
             instanced_kinetic_draws: 0,
             region_arenas: BTreeMap::new(),
             arena_enabled: true,
@@ -17247,6 +17361,24 @@ impl GpuRenderer {
             label: Some("lit-frame-layout"),
             entries: &[uniform_entry(0)],
         });
+        // Group 3 of the packed shaped pipelines: the shared baked-quad
+        // storage arena. Only the shaped module declares it, so every other
+        // lit/terrain pipeline keeps its three-group `lit_layout` untouched.
+        // The runtime-sized `array<u32>` record buffer needs one word of
+        // binding, which the arena always allocates.
+        let baked_quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("baked-quad-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(4),
+                },
+                count: None,
+            }],
+        });
         // The receiver layout lives on `CompositeGpu` (not `ShadowGpu`)
         // so pack `gbuffers_*` sub-world pipelines can share the exact
         // layout object — a pack shader declaring group 3 then binds the
@@ -17299,6 +17431,20 @@ impl GpuRenderer {
             ],
             immediate_size: 0,
         });
+        // The packed shaped pipelines add the group-3 baked-quad arena to the
+        // three shared groups, so they bind the exact same frame/draw/env
+        // objects and differ only in which vertex stage runs.
+        let shaped_packed_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("composite-shaped-baked-layout"),
+                bind_group_layouts: &[
+                    Some(&lit_frame_layout),
+                    Some(&draw_layout),
+                    Some(&env_layout),
+                    Some(&baked_quad_layout),
+                ],
+                immediate_size: 0,
+            });
 
         let terrain_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite-terrain"),
@@ -17403,24 +17549,27 @@ impl GpuRenderer {
             true,
             None,
         );
-        let shaped_lit_pipeline = composite_pipeline(
-            "composite-lit-shaped-terrain-opaque",
-            &lit_layout,
+        // Packed baked terrain: `baked_quad_vs` pulls six corners per 48-byte
+        // arena record, so these pipelines declare no vertex buffers at all
+        // and the draw is a bare `draw(0..quads * 6, 0..1)`.
+        let shaped_packed_pipeline = composite_pipeline(
+            "composite-shaped-baked-opaque",
+            &shaped_packed_layout,
             &shaped_lit_module,
-            "lit_vs",
+            "baked_quad_vs",
             "lit_fs",
-            &lit_buffers,
+            &[],
             None,
             true,
             None,
         );
-        let shaped_lit_alpha_pipeline = composite_pipeline(
-            "composite-lit-shaped-terrain-alpha",
-            &lit_layout,
+        let shaped_packed_alpha_pipeline = composite_pipeline(
+            "composite-shaped-baked-alpha",
+            &shaped_packed_layout,
             &shaped_lit_module,
-            "lit_vs",
+            "baked_quad_vs",
             "lit_fs",
-            &lit_buffers,
+            &[],
             Some(ALPHA_BLEND),
             false,
             None,
@@ -17632,8 +17781,9 @@ impl GpuRenderer {
             terrain_region_pipeline,
             terrain_alpha_pipeline,
             lit_pipeline,
-            shaped_lit_pipeline,
-            shaped_lit_alpha_pipeline,
+            shaped_packed_pipeline,
+            shaped_packed_alpha_pipeline,
+            baked_quad_layout,
             lit_alpha_pipeline,
             instanced_pipeline,
             billboard,
@@ -18444,6 +18594,35 @@ impl GpuRenderer {
             .entries()
             .map(|entry| entry.vertices.len())
             .sum()
+    }
+
+    /// Packed baked-quad records the shaped-terrain arena currently draws.
+    pub fn shaped_terrain_quad_count(&self) -> u32 {
+        self.shaped_terrain_gpu.quad_count()
+    }
+
+    /// Records packed into the shaped-terrain arena since the renderer was
+    /// created.
+    pub fn shaped_terrain_packed_quads(&self) -> u64 {
+        self.shaped_terrain_gpu.packed_quads()
+    }
+
+    /// Quads whose packed encoding clamped a coordinate out of the
+    /// representable range. `0` is the healthy value: vanilla model geometry
+    /// always fits, so a non-zero count is a parity defect rather than a
+    /// tolerated approximation.
+    pub fn shaped_terrain_quantize_clamps(&self) -> u64 {
+        self.shaped_terrain_gpu.quantize_clamps()
+    }
+
+    /// Arena capacity in records (grow-only, so it only ever increases).
+    pub fn shaped_terrain_arena_capacity_quads(&self) -> u32 {
+        self.shaped_terrain_gpu.arena_capacity_quads()
+    }
+
+    /// Bytes uploaded into the shaped-terrain arena.
+    pub fn shaped_terrain_arena_uploaded_bytes(&self) -> u64 {
+        self.shaped_terrain_gpu.arena_uploaded_bytes()
     }
 
     /// Sync [`Self::external_sections`] from a live session's
@@ -19969,31 +20148,51 @@ impl GpuRenderer {
             let soa = &mut self.cull_soa;
             let n = soa.coords.len();
             let words = n.div_ceil(64);
-            // Scatter the BFS-reachable set into the per-slot mask —
-            // `bfs_out` is a `Vec`, so this is one `index_of` probe per
-            // reached coord and no `HashSet` materialization at all.
+            // Scatter the BFS-reachable set into the per-slot mask. The
+            // flood's answer and the SoA slot table are both
+            // view-independent (`cull_flood_key` already carries the camera
+            // section and world revision, and the slots are
+            // revision-gated), so each reached coord resolves to its slot and
+            // section-min bound exactly once per flood. A camera rotation
+            // then re-scatters from a flat eight-byte-row slice: zero
+            // `HashMap` probes, zero allocations.
             // `visible`-list parity with the old search: only renderable
             // sections in the frustum count as graph-visible.
             soa.graph_visible_bits.clear();
             soa.graph_visible_bits.resize(words, 0);
-            for &key in &self.bfs_out {
-                let coord = SectionCoord(key.cx, key.sy, key.cz);
-                let Some(graph) = self.section_graphs.get(&coord) else {
-                    continue;
-                };
-                if !graph.renderable {
-                    continue;
+            let bfs_slots_key = (self.cull_flood_key, soa.revision);
+            if self.cull_bfs_slots_key != Some(bfs_slots_key) {
+                let mut slots = std::mem::take(&mut self.cull_bfs_slots);
+                slots.clear();
+                for &key in &self.bfs_out {
+                    let coord = SectionCoord(key.cx, key.sy, key.cz);
+                    let Some(graph) = self.section_graphs.get(&coord) else {
+                        continue;
+                    };
+                    if !graph.renderable {
+                        continue;
+                    }
+                    let Some(&slot) = culled.index_of.get(&coord) else {
+                        continue;
+                    };
+                    slots.push(CullBfsSlot {
+                        min: [
+                            coord.0 as f32 * EDGE as f32,
+                            coord.1 as f32 * EDGE as f32,
+                            coord.2 as f32 * EDGE as f32,
+                        ],
+                        slot,
+                    });
                 }
-                let min = [
-                    coord.0 as f32 * EDGE as f32,
-                    coord.1 as f32 * EDGE as f32,
-                    coord.2 as f32 * EDGE as f32,
-                ];
-                if !box_in_frustum(min, &planes) {
-                    continue;
-                }
-                if let Some(&i) = culled.index_of.get(&coord) {
-                    soa.graph_visible_bits[i as usize / 64] |= 1_u64 << (i % 64);
+                self.cull_bfs_slots = slots;
+                self.cull_bfs_slots_key = Some(bfs_slots_key);
+                self.cull_bfs_slot_rebuilds += 1;
+            }
+            self.cull_bfs_slot_scans += 1;
+            for bfs_slot in &self.cull_bfs_slots {
+                if box_in_frustum(bfs_slot.min, &planes) {
+                    soa.graph_visible_bits[bfs_slot.slot as usize / 64] |=
+                        1_u64 << (bfs_slot.slot % 64);
                 }
             }
             soa.pre_culled.clear();
@@ -24739,6 +24938,7 @@ impl GpuRenderer {
         self.shaped_terrain_gpu.sync(
             &self.ctx.device,
             &self.ctx.queue,
+            &self.composite.baked_quad_layout,
             &mut self.shaped_terrain_bank,
         );
         self.last_shadow_casters = digest;
@@ -26464,14 +26664,20 @@ impl GpuRenderer {
         draws: &mut Vec<CompositeDrawUniforms>,
         alpha: bool,
     ) {
+        // One shared arena spans every shaped section, so there is exactly one
+        // group-3 bind for the whole phase and one pipeline switch per
+        // opaque/translucent half — no per-section vertex or index buffer.
+        let Some(quad_arena) = self.shaped_terrain_gpu.bind_group() else {
+            return;
+        };
         let pipeline = if alpha {
-            &self.composite.shaped_lit_alpha_pipeline
+            &self.composite.shaped_packed_alpha_pipeline
         } else {
             // The cutout pipeline discards transparent plant and model texels.
-            &self.composite.shaped_lit_pipeline
+            &self.composite.shaped_packed_pipeline
         };
         let entries = self.shaped_terrain_gpu.entries().filter_map(|entry| {
-            if entry.index_count == 0
+            if entry.quad_count == 0
                 || if alpha {
                     entry.alpha >= 0.999
                 } else {
@@ -26480,7 +26686,7 @@ impl GpuRenderer {
             {
                 return None;
             }
-            let coord = shaped_entry_coord(entry);
+            let coord = entry.coord;
             if self.cull_result.contains(&coord) {
                 return None;
             }
@@ -26492,9 +26698,39 @@ impl GpuRenderer {
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.composite.lit_frame_bg, &[]);
+        pass.set_bind_group(3, quad_arena, &[]);
         for (entry, fade) in entries {
-            self.record_lit_entry(pass, &target.view_proj, draws, entry, fade, true);
+            self.record_baked_quad_entry(pass, &target.view_proj, draws, entry, fade);
         }
+        // Group 3 belongs to the shadow receiver for every pipeline that
+        // shares `pack_lit_layout`, so hand it back rather than leaving the
+        // quad arena bound for a later pack draw.
+        if let Some(shadow) = self.active_shadow_gpu() {
+            pass.set_bind_group(3, &shadow.receiver_bg, &[]);
+        }
+    }
+
+    /// Draw one shaped section from the packed arena. The pipeline declares no
+    /// vertex buffer and no index buffer: six corners per 48-byte record are
+    /// pulled with `@builtin(vertex_index)` from `entry.first_quad`.
+    fn record_baked_quad_entry(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view_proj: &Mat4,
+        draws: &mut Vec<CompositeDrawUniforms>,
+        entry: &crate::subworld_render::ShapedPackedEntry,
+        fade: f32,
+    ) {
+        let off = push_baked_quad_draw(
+            draws,
+            view_proj,
+            entry.transform.model_matrix(),
+            fade,
+            entry.alpha,
+            entry.first_quad,
+        );
+        pass.set_bind_group(1, &self.composite.draw_bg, &[off]);
+        pass.draw(0..entry.quad_count * 6, 0..1);
     }
 
     fn record_lit_entry(
@@ -27051,6 +27287,7 @@ impl GpuRenderer {
         self.shaped_terrain_gpu.sync(
             &self.ctx.device,
             &self.ctx.queue,
+            &self.composite.baked_quad_layout,
             &mut self.shaped_terrain_bank,
         );
         self.last_shadow_casters = caster_digest;

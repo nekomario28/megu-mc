@@ -526,6 +526,45 @@ impl PaletteIndices {
         }
     }
 
+    /// The `EDGE` palette indices of interior row `row` (`row = y * EDGE + z`),
+    /// in ascending `x`.
+    ///
+    /// Row-at-a-time access is what lets a consumer classify a section once per
+    /// palette entry and then walk the section without materializing the 4,096
+    /// cell dense array: `U4` reads eight packed bytes per row, `U8` and `U16`
+    /// copy one contiguous run.
+    pub fn row(&self, row: usize) -> [u16; EDGE] {
+        let base = row * EDGE;
+        let mut out = [0u16; EDGE];
+        match self {
+            Self::U4(bytes) => {
+                for (x, dst) in out.iter_mut().enumerate() {
+                    let index = base + x;
+                    *dst = u16::from((bytes[index / 2] >> ((index & 1) * 4)) & 0x0f);
+                }
+            }
+            Self::U8(bytes) => {
+                for (dst, &src) in out.iter_mut().zip(&bytes[base..base + EDGE]) {
+                    *dst = u16::from(src);
+                }
+            }
+            Self::U16(words) => out.copy_from_slice(&words[base..base + EDGE]),
+        }
+        out
+    }
+
+    /// Heap bytes [`Self::from_u16_slice`] allocates for a palette of
+    /// `palette_len` entries — the narrowest index width that fits.
+    pub const fn narrowest_bytes(palette_len: usize) -> usize {
+        if palette_len <= 16 {
+            SECTION_CELLS / 2
+        } else if palette_len <= 256 {
+            SECTION_CELLS
+        } else {
+            SECTION_CELLS * std::mem::size_of::<u16>()
+        }
+    }
+
     fn from_u16_slice(raw: &[u16; SECTION_CELLS], palette_len: usize) -> Self {
         if palette_len <= 16 {
             let mut packed = Box::new([0u8; SECTION_CELLS / 2]);
@@ -586,7 +625,10 @@ pub enum SectionBlocks {
     Uniform(Block),
     /// Fully expanded per-cell storage.
     Dense(Box<[Block; SECTION_CELLS]>),
-    /// Palette-compressed storage used for retained mesh snapshots.
+    /// Palette-compressed storage used for retained mesh snapshots. Every
+    /// entry is held by at least one cell (the producers below emit
+    /// first-seen order), so the expanded array is never uniform and a
+    /// consumer may classify per entry.
     Palette {
         palette: Box<[Block]>,
         indices: PaletteIndices,
@@ -607,8 +649,112 @@ impl SectionBlocks {
         }
     }
 
+    /// Whether the storage is one of the compact forms ([`Self::Uniform`] or
+    /// [`Self::Palette`]), i.e. holds no expanded 64 KiB block array.
+    pub fn is_compact(&self) -> bool {
+        !matches!(self, Self::Dense(_))
+    }
+
+    /// The palette entries of [`Self::Palette`], in palette-index order.
+    ///
+    /// `None` for [`Self::Uniform`] (whose single value is
+    /// [`Self::uniform_block`]) and for [`Self::Dense`] (which has no palette).
+    pub fn palette(&self) -> Option<&[Block]> {
+        match self {
+            Self::Palette { palette, .. } => Some(palette),
+            Self::Uniform(_) | Self::Dense(_) => None,
+        }
+    }
+
+    /// The palette index of one flat `section_index` cell, or `None` when the
+    /// storage is not [`Self::Palette`].
+    pub fn palette_index(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::Palette { indices, .. } => Some(indices.get(index)),
+            Self::Uniform(_) | Self::Dense(_) => None,
+        }
+    }
+
+    /// The [`EDGE`] palette indices of interior row `row` (`row = y * EDGE + z`),
+    /// or `None` when the storage is not [`Self::Palette`].
+    pub fn palette_row(&self, row: usize) -> Option<[u16; EDGE]> {
+        match self {
+            Self::Palette { indices, .. } => Some(indices.row(row)),
+            Self::Uniform(_) | Self::Dense(_) => None,
+        }
+    }
+
+    /// Unpacks every cell's palette index into `out` and returns `true` for the
+    /// compact forms; [`Self::Uniform`] fills zeros (the only index its single
+    /// palette entry can have) and [`Self::Dense`] writes nothing and returns
+    /// `false`.
+    pub fn unpack_palette_indices_into(&self, out: &mut [u16; SECTION_CELLS]) -> bool {
+        match self {
+            Self::Uniform(_) => {
+                out.fill(0);
+                true
+            }
+            Self::Palette { indices, .. } => {
+                match indices {
+                    PaletteIndices::U4(bytes) => {
+                        for (byte_idx, &packed) in bytes.iter().enumerate() {
+                            out[byte_idx * 2] = u16::from(packed & 0x0f);
+                            out[byte_idx * 2 + 1] = u16::from(packed >> 4);
+                        }
+                    }
+                    PaletteIndices::U8(bytes) => {
+                        for (dst, &src) in out.iter_mut().zip(bytes.iter()) {
+                            *dst = u16::from(src);
+                        }
+                    }
+                    PaletteIndices::U16(words) => out.copy_from_slice(&words[..]),
+                }
+                true
+            }
+            Self::Dense(_) => false,
+        }
+    }
+
+    /// Whether a [`Self::Palette`] of `palette_len` entries plus its indices is
+    /// smaller than the dense array it replaces — the accounting
+    /// [`Self::compact_dense`] applies before it accepts the palette form, so a
+    /// producer holding a palette and indices can decide up front whether to
+    /// store the compact form or materialize the dense one.
+    pub const fn palette_beats_dense(palette_len: usize) -> bool {
+        palette_len * std::mem::size_of::<Block>() + PaletteIndices::narrowest_bytes(palette_len)
+            < SECTION_CELLS * std::mem::size_of::<Block>()
+    }
+
+    /// Builds the compact form from a first-seen-order `palette` and the
+    /// per-cell `indices` into it, collapsing a one-entry palette to
+    /// [`Self::Uniform`] and picking the narrowest index width for the rest.
+    ///
+    /// This is the ingest-side counterpart of [`Self::compact_dense`]: a
+    /// producer that already knows its palette (the wire decoder's state
+    /// palette) stores compact storage directly instead of writing a 64 KiB
+    /// dense array and compacting it back.
+    pub fn from_palette_indices(palette: Box<[Block]>, indices: &[u16; SECTION_CELLS]) -> Self {
+        debug_assert!(
+            !palette.is_empty(),
+            "a palette must hold at least the block its cells index"
+        );
+        match palette.len() {
+            0 => Self::Uniform(Block::AIR),
+            1 => Self::Uniform(palette[0]),
+            len => Self::Palette {
+                palette,
+                indices: PaletteIndices::from_u16_slice(indices, len),
+            },
+        }
+    }
+
     /// Cheap O(1)/O(palette_len) universal predicate check over `Uniform` and
-    /// `Palette` storage. Returns `false` for `Dense` without scanning 4,096 cells.
+    /// `Palette` storage.
+    ///
+    /// Returns `false` for `Dense` without scanning 4,096 cells: a dense array
+    /// carries no proof that every cell satisfies `pred`, and answering `false`
+    /// keeps both of the shapes its callers use — "every cell passes" and
+    /// "no cell passes" — on their conservative branch.
     pub fn all_blocks_cheap(&self, mut pred: impl FnMut(Block) -> bool) -> bool {
         match self {
             Self::Uniform(block) => pred(*block),
@@ -752,14 +898,8 @@ impl SectionBlocks {
             *self = Self::Uniform(palette[0]);
             return released;
         }
-        let index_bytes = if palette.len() <= 16 {
-            SECTION_CELLS / 2
-        } else if palette.len() <= 256 {
-            SECTION_CELLS
-        } else {
-            SECTION_CELLS * std::mem::size_of::<u16>()
-        };
-        let compact_bytes = index_bytes + palette.len() * std::mem::size_of::<Block>();
+        let compact_bytes = PaletteIndices::narrowest_bytes(palette.len())
+            + palette.len() * std::mem::size_of::<Block>();
         if compact_bytes >= released {
             return 0;
         }
