@@ -112,12 +112,13 @@ use crate::subworld_render::{
     lit_wgsl, pack_particle_billboard, BakedBatchPlan, BakedSectionDraw, CompositeDrawUniforms,
     CompositeEnvUniforms, DebugLineVertex, ParticleBillboardPack, ParticleInstance,
     ShapedPackedGpu, SubWorldGpuCache, SubWorldRenderBank, SubWorldRenderEntry, SubWorldTransform,
-    SubworldOwner, TerrainVertex, VfxLightsGpu, BAKED_SECTION_META_BYTES,
+    SubworldOwner, TerrainVertex, TranslucentArena, TranslucentSectionDraw, VfxLightsGpu,
+    BAKED_SECTION_META_BYTES,
     COMPOSITE_TERRAIN_WGSL,
     DEBUG_LINE_VERTEX_LAYOUT, DEBUG_LINE_WGSL, DRAW_UNIFORM_STRIDE, LIT_VERTEX_LAYOUT,
     PARTICLE_BILLBOARD_CORNERS, PARTICLE_BILLBOARD_INDICES, PARTICLE_INSTANCE_LAYOUT,
     PARTICLE_QUAD_LAYOUT, PART_INSTANCE_LAYOUT, PORTAL_CLIP_DISABLED,
-    SHAPED_CUTOUT_MIPPED_BIT, SHAPED_SPRITE_INDEX_MASK,
+    SHAPED_CUTOUT_MIPPED_BIT, SHAPED_SPRITE_INDEX_MASK, TRANSLUCENT_SECTION_META_BYTES,
 };
 use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::vanilla_world_assets::{
@@ -4879,6 +4880,164 @@ pub fn region_opaque_wgsl(source: &str) -> String {
     out
 }
 
+/// The group-3 translucent metadata table the batched translucent pipeline
+/// declares: one [`crate::subworld_render::TranslucentSectionGpuMeta`] record
+/// per submitted section, selected by `@builtin(instance_index)`.
+///
+/// `origin_block` is the section's exact integer minimum (`coord * 16`), so the
+/// camera-relative decode keeps subtracting an exact `i32` difference from
+/// `frame.camera_anchor` at any world coordinate — the per-section
+/// `SectionUniforms` this replaces carried the same value. `fade_tint.x` is the
+/// chunk fade-in the fragment mixes colour and coverage with, `fade_tint.y` the
+/// biome tint strength and `biome_tint` the frame's tint, which is all
+/// `terrain_albedo`'s synthetic-palette fallback ever read from the section
+/// uniform.
+pub const TRANSLUCENT_META_WGSL: &str = r#"
+// One per-section record of the group-3 table: `origin_block.xyz` is the
+// section's exact integer minimum, `fade_tint.x` the chunk fade-in the
+// fragment mixes colour and coverage with, `fade_tint.y` the biome tint
+// strength and `biome_tint.rgb` the frame's biome tint.
+struct TranslucentSectionMeta {
+    origin_block: vec4<i32>,
+    fade_tint: vec4<f32>,
+    biome_tint: vec4<f32>,
+};
+
+@group(3) @binding(0) var<storage, read> translucent_sections: array<TranslucentSectionMeta>;
+"#;
+
+/// Clone the packed terrain module into the batched translucent variant.
+///
+/// The composed pass draws every live translucent section out of the shared
+/// [`crate::subworld_render::TranslucentArena`] with one pipeline, one draw
+/// uniform and one group-3 metadata table instead of a per-section section
+/// uniform, vertex buffer, index buffer and draw. The clone therefore:
+///
+/// * drops `terrain_vs`, the batch never runs the opaque entry and it is the
+///   other reader of the per-section `section` uniform;
+/// * rebinds the section's mutable facts — the integer origin, the biome tint —
+///   to the group-3 record the vertex stage selects with `instance_index`;
+/// * carries the chunk fade as a flat `trans_fade` varying, because the batch
+///   shares one draw uniform and vanilla mixes the shaded colour toward the fog
+///   colour *and* scales coverage by that fade;
+/// * leaves every decode, fluid mapping, lightmap sample, fog term, dynamic
+///   light accumulation and blend-relevant arithmetic byte-identical to
+///   [`COMPOSITE_TERRAIN_WGSL`], so far-to-near glass and water stay
+///   pixel-identical.
+///
+/// Panics on anchor drift: a silently different translucent decode is a visual
+/// parity break, so a loud build failure is the cheaper answer.
+pub fn translucent_batched_terrain_wgsl(source: &str) -> String {
+    const SECTION_BINDING: &str = "@group(0) @binding(1) var<uniform> section: SectionUniforms;\n";
+    const OPAQUE_ENTRY: &str = "@vertex\nfn terrain_vs(in: TerrainVertex) -> TerrainFragment {";
+    const OPAQUE_TAIL: &str = "\n}\n\nstruct TranslucentVertex {";
+    const TRANSLUCENT_ENTRY: &str =
+        "fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {";
+    const ALBEDO_SIGNATURE: &str =
+        "fn terrain_albedo(state_id: u32, tint: u32, rect: vec4<f32>) -> vec3<f32> {";
+    const ALBEDO_TINT: &str =
+        "mix(vec3<f32>(1.0), section.biome_tint, section.biome_tint_strength)";
+    const ALBEDO_CALL: &str = ", tint, sprite.rect)";
+    const FRAGMENT_LANES: &str = "    @location(11) sky_light: f32,\n};";
+    const FRAGMENT_ENTRY: &str =
+        "fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {";
+    const ENTRY_TAIL: &str = "    out.sky_light = sky_light;\n    return out;\n}";
+    const FRAGMENT_FADE: &str = "clamp(draw.params.x, 0.0, 1.0)";
+    for anchor in [
+        SECTION_BINDING,
+        OPAQUE_ENTRY,
+        OPAQUE_TAIL,
+        TRANSLUCENT_ENTRY,
+        ALBEDO_SIGNATURE,
+        ALBEDO_TINT,
+        ALBEDO_CALL,
+        FRAGMENT_LANES,
+        FRAGMENT_ENTRY,
+        ENTRY_TAIL,
+        FRAGMENT_FADE,
+    ] {
+        assert!(
+            source.contains(anchor),
+            "translucent batched WGSL anchor missing: {anchor}"
+        );
+    }
+    // The opaque entry runs from its `@vertex` attribute to the closing brace
+    // that precedes `TranslucentVertex`; only that span goes.
+    let Some(entry) = source.find(OPAQUE_ENTRY) else {
+        panic!("translucent batched WGSL anchor missing: {OPAQUE_ENTRY}");
+    };
+    let Some(tail_rel) = source[entry..].find(OPAQUE_TAIL) else {
+        panic!("translucent batched WGSL anchor missing: {OPAQUE_TAIL}");
+    };
+    let tail = entry + tail_rel;
+    let keep_from = tail + OPAQUE_TAIL.len() - "struct TranslucentVertex {".len();
+    let mut out = format!(
+        "{}\n\n{}",
+        source[..entry].trim_end(),
+        &source[keep_from..]
+    );
+    // The section uniform leaves with `terrain_vs`; the group-3 table takes its
+    // place as the per-section state carrier, bound where group 0's section
+    // slot used to be.
+    out = out.replace(SECTION_BINDING, TRANSLUCENT_META_WGSL);
+    // `terrain_albedo` is shared with the opaque entry, so the biome tint it
+    // read from the section uniform becomes an explicit argument.
+    out = out.replace(
+        ALBEDO_SIGNATURE,
+        "fn terrain_albedo(\n    state_id: u32,\n    tint: u32,\n    rect: vec4<f32>,\n    biome_tint: vec3<f32>,\n    biome_tint_strength: f32,\n) -> vec3<f32> {",
+    );
+    out = out.replace(ALBEDO_TINT, "mix(vec3<f32>(1.0), biome_tint, biome_tint_strength)");
+    out = out.replace(
+        ALBEDO_CALL,
+        ", tint, sprite.rect, trans_meta.biome_tint.xyz, trans_meta.fade_tint.y)",
+    );
+    // The vertex stage selects its own record instead of binding a section
+    // uniform, and reads the exact integer origin from it.
+    out = out.replace(
+        TRANSLUCENT_ENTRY,
+        "fn terrain_translucent_vs(\n    in: TranslucentVertex,\n    @builtin(instance_index) instance_index: u32,\n) -> TranslucentFragment {\n    let trans_meta = translucent_sections[instance_index];",
+    );
+    out = out.replace(
+        "`section.origin_i - camera_anchor`",
+        "`trans_meta.origin_block.xyz - camera_anchor`",
+    );
+    out = out.replace(
+        "section.origin_i - frame.camera_anchor",
+        "trans_meta.origin_block.xyz - frame.camera_anchor",
+    );
+    out = out.replace(
+        ENTRY_TAIL,
+        "    out.sky_light = sky_light;\n    out.trans_fade = trans_meta.fade_tint.x;\n    return out;\n}",
+    );
+    // The per-section chunk fade rides a flat varying: the batch shares one
+    // draw uniform, so `draw.params.x` is a batch constant.
+    out = out.replace(
+        FRAGMENT_LANES,
+        "    @location(11) sky_light: f32,\n    // Per-section chunk fade-in, flat so a section's triangles all see the\n    // exact value the per-section draw uniform used to carry.\n    @location(12) @interpolate(flat) trans_fade: f32,\n};",
+    );
+    let Some(fragment) = out.find(FRAGMENT_ENTRY) else {
+        panic!("translucent batched WGSL anchor missing: {FRAGMENT_ENTRY}");
+    };
+    let fragment_body = out[fragment..].replace(FRAGMENT_FADE, "clamp(in.trans_fade, 0.0, 1.0)");
+    out.truncate(fragment);
+    out.push_str(&fragment_body);
+    for anchor in [
+        "section.",
+        "@group(0) @binding(1)",
+        "var<uniform> section",
+    ] {
+        assert!(
+            !out.contains(anchor),
+            "translucent batched WGSL kept a per-section binding: {anchor}"
+        );
+    }
+    assert!(
+        out.contains("translucent_sections[instance_index]"),
+        "translucent batched WGSL lost the group-3 record lookup"
+    );
+    out
+}
+
 /// Retained structure-of-arrays section bounds for the SIMD batch
 /// frustum cull — [`GpuRenderer::cull_live_sections`] resyncs them only
 /// when `cull_world_revision` moves (zero repacking on camera-only
@@ -5121,6 +5280,18 @@ struct BakedBatchCounts {
     /// Sections submitted through the indirect args buffer.
     batched_sections: u64,
     /// Sections submitted one `draw()` at a time out of the staged batch.
+    direct_draws: u64,
+}
+
+/// What the translucent batch actually submitted, folded into the renderer's
+/// telemetry counters by the caller (the recording phase only borrows `&self`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TranslucentBatchCounts {
+    /// `multi_draw_indexed_indirect` calls issued.
+    mdi_draws: u64,
+    /// Sections submitted through the indirect args buffer.
+    batched_sections: u64,
+    /// Sections submitted one `draw_indexed()` at a time out of the same batch.
     direct_draws: u64,
 }
 
@@ -5506,6 +5677,7 @@ pub struct GpuRenderer {
     /// composed pass's "any water?" question is O(1) instead of an
     /// O(N) `live_sections` values scan every frame.
     pub water_sections: usize,
+    opaque_fallback_sections: usize,
     /// Retained sort buffer for the windowed frame-P95 read —
     /// `upload_frame_p95_us` refills it instead of collecting a fresh
     /// `Vec` every rendered frame.
@@ -5585,6 +5757,28 @@ pub struct GpuRenderer {
     /// (adapter without indirect multi-draw, or a section whose transform needs
     /// its own matrix), cumulative.
     pub baked_direct_batched_draws: u64,
+    /// Shared translucent terrain arena: one vertex stream, one index stream,
+    /// one metadata table and one indirect args buffer for every live section
+    /// with water/ice/stained-glass geometry.
+    translucent_arena: TranslucentArena,
+    /// Retained staging list of this frame's visible translucent sections, in
+    /// the far-to-near order [`Self::sort_visible_translucent_sections`]
+    /// produced, handed to [`TranslucentArena::prepare_batches`] before the
+    /// world pass opens.
+    translucent_section_scratch: Vec<TranslucentSectionDraw>,
+    /// Draws the last [`Self::prepare_translucent_batches`] staged.
+    translucent_batch_draws: u32,
+    /// `multi_draw_indexed_indirect` calls the translucent batch issued,
+    /// cumulative (telemetry/test surface).
+    pub translucent_mdi_draws: u64,
+    /// Sections submitted through the translucent indirect args buffer,
+    /// cumulative.
+    pub translucent_mdi_sections_submitted: u64,
+    /// Sections submitted one `draw_indexed()` at a time out of the same staged
+    /// batch (adapter without indirect multi-draw), cumulative. Still one
+    /// pipeline, one bind-group set and one vertex/index buffer pair for the
+    /// whole batch.
+    pub translucent_direct_batched_draws: u64,
     /// `(mesh/content revision, atlas epoch, constantAmbientLight)` per
     /// section currently mirrored in `shaped_terrain_bank`; equality skips
     /// all conversion work.
@@ -11262,6 +11456,19 @@ struct CompositeGpu {
     /// `terrain_opaque_pipeline`'s region-vertex variant for arena draws.
     terrain_region_pipeline: wgpu::RenderPipeline,
     terrain_alpha_pipeline: wgpu::RenderPipeline,
+    /// Batched translucent terrain variant of `terrain_alpha_pipeline`: the
+    /// shared `TranslucentArena` supplies the vertex and index streams, the
+    /// group-3 metadata table supplies the per-section origin, chunk fade and
+    /// biome tint, and one shared draw uniform supplies `view_proj`. Same
+    /// vertex layout, alpha blend and `depth_write_enabled = false` /
+    /// `LessEqual` depth contract, so the composite is bit-identical to the
+    /// per-section lane it replaces.
+    terrain_alpha_batched_pipeline: wgpu::RenderPipeline,
+    /// Group-0 frame-only binding the batched translucent pipeline uses (the
+    /// per-section `SectionUniforms` slot is what the group-3 table replaces).
+    translucent_frame_bg: wgpu::BindGroup,
+    /// Group-3 metadata-table layout the batched translucent arena binds at.
+    translucent_meta_layout: wgpu::BindGroupLayout,
     lit_pipeline: wgpu::RenderPipeline,
     /// Packed baked-quad variant of `lit_pipeline` for shaped terrain: the
     /// vertex stage pulls six corners per 48-byte arena record, so the
@@ -15928,6 +16135,7 @@ impl GpuRenderer {
             scene: None,
             live_sections: CoordMap::default(),
             water_sections: 0,
+            opaque_fallback_sections: 0,
             upload_p95_scratch: Vec::new(),
             last_upload_frame_p95_us: 0.0,
             pipeline_cache_save_at: std::time::Instant::now(),
@@ -15947,6 +16155,12 @@ impl GpuRenderer {
             baked_mdi_draws: 0,
             baked_mdi_sections_submitted: 0,
             baked_direct_batched_draws: 0,
+            translucent_arena: TranslucentArena::new(),
+            translucent_section_scratch: Vec::new(),
+            translucent_batch_draws: 0,
+            translucent_mdi_draws: 0,
+            translucent_mdi_sections_submitted: 0,
+            translucent_direct_batched_draws: 0,
             shaped_terrain_revisions: CoordMap::default(),
             shaped_terrain_uploads: 0,
             external_sections_rev: None,
@@ -17539,6 +17753,50 @@ impl GpuRenderer {
             bind_group_layouts: &[Some(frame_layout), Some(&draw_layout), Some(&env_layout)],
             immediate_size: 0,
         });
+        // The batched translucent lane replaces group 0's per-section uniform
+        // with the frame uniform alone and adds the group-3 metadata table, so
+        // one section bind, one draw uniform and one vertex/index buffer pair
+        // cover every visible translucent section of the frame.
+        let translucent_frame_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("composite-translucent-frame-layout"),
+                entries: &[uniform_entry(0)],
+            });
+        let translucent_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite-translucent-frame-bind-group"),
+            layout: &translucent_frame_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_ubo.as_entire_binding(),
+            }],
+        });
+        let translucent_meta_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("composite-translucent-meta-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            TRANSLUCENT_SECTION_META_BYTES as u64,
+                        ),
+                    },
+                    count: None,
+                }],
+            });
+        let translucent_batched_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("composite-terrain-alpha-batched-layout"),
+                bind_group_layouts: &[
+                    Some(&translucent_frame_layout),
+                    Some(&draw_layout),
+                    Some(&env_layout),
+                    Some(&translucent_meta_layout),
+                ],
+                immediate_size: 0,
+            });
         let lit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("composite-lit-layout"),
             bind_group_layouts: &[
@@ -17648,6 +17906,29 @@ impl GpuRenderer {
             "composite-terrain-alpha",
             &terrain_layout,
             &terrain_module,
+            "terrain_translucent_vs",
+            "terrain_translucent_fs",
+            &terrain_buffers,
+            Some(ALPHA_BLEND),
+            false,
+            None,
+        );
+        // The batched translucent pipeline: same vertex layout, same fragment
+        // stage, same alpha blend and same `depth_write_enabled = false` /
+        // `LessEqual` depth contract as `terrain_alpha_pipeline`, so far-to-near
+        // glass and water composite bit-identically — only the per-section
+        // state moves from a bind group into the group-3 metadata table.
+        let terrain_alpha_batched_module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("composite-terrain-alpha-batched"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(translucent_batched_terrain_wgsl(
+                    &compact_terrain_wgsl(&terrain_wgsl(ctx.report.shader_f16), None),
+                ))),
+            });
+        let terrain_alpha_batched_pipeline = composite_pipeline(
+            "composite-terrain-alpha-batched",
+            &translucent_batched_layout,
+            &terrain_alpha_batched_module,
             "terrain_translucent_vs",
             "terrain_translucent_fs",
             &terrain_buffers,
@@ -17897,6 +18178,9 @@ impl GpuRenderer {
             terrain_opaque_pipeline,
             terrain_region_pipeline,
             terrain_alpha_pipeline,
+            terrain_alpha_batched_pipeline,
+            translucent_frame_bg,
+            translucent_meta_layout,
             lit_pipeline,
             shaped_packed_pipeline,
             shaped_packed_alpha_pipeline,
@@ -18833,17 +19117,22 @@ impl GpuRenderer {
         self.external_sections
             .retain(|coord, _| external_section_valid(world, *coord));
         let mut water_dropped = 0usize;
+        let mut opaque_fallback_dropped = 0usize;
         self.live_sections.retain(|coord, section| {
             let keep = world.packed_mesh(*coord).is_some()
                 || world.released_mesh_meta(*coord).is_some()
                 || self.external_sections.contains_key(coord);
             if !keep {
                 water_dropped += usize::from(section.terrain.water_index_count > 0);
+                opaque_fallback_dropped += usize::from(section.terrain.opaque_index_count > 0);
                 removed.push((*coord, section.arena));
             }
             keep
         });
         self.water_sections = self.water_sections.saturating_sub(water_dropped);
+        self.opaque_fallback_sections = self
+            .opaque_fallback_sections
+            .saturating_sub(opaque_fallback_dropped);
         self.pending_uploads.retain(|coord, _| {
             world.packed_mesh(*coord).is_some()
                 || world.released_mesh_meta(*coord).is_some()
@@ -18870,6 +19159,7 @@ impl GpuRenderer {
                     arena.remove(coord);
                 }
             }
+            self.translucent_arena.release(coord);
             self.section_render_meta.remove(&coord);
             self.invalidate_hiz();
         }
@@ -19069,11 +19359,16 @@ impl GpuRenderer {
                         self.water_sections = self
                             .water_sections
                             .saturating_sub(usize::from(section.terrain.water_index_count > 0));
+                        self.opaque_fallback_sections =
+                            self.opaque_fallback_sections.saturating_sub(usize::from(
+                                section.terrain.opaque_index_count > 0,
+                            ));
                         if let Some(origin) = section.arena {
                             if let Some(arena) = self.region_arenas.get_mut(&origin) {
                                 arena.remove(coord);
                             }
                         }
+                        self.translucent_arena.release(coord);
                         self.invalidate_hiz();
                     }
                     self.section_graph_remove(coord);
@@ -19136,11 +19431,16 @@ impl GpuRenderer {
                         self.water_sections = self
                             .water_sections
                             .saturating_sub(usize::from(section.terrain.water_index_count > 0));
+                        self.opaque_fallback_sections =
+                            self.opaque_fallback_sections.saturating_sub(usize::from(
+                                section.terrain.opaque_index_count > 0,
+                            ));
                         if let Some(origin) = section.arena {
                             if let Some(arena) = self.region_arenas.get_mut(&origin) {
                                 arena.remove(coord);
                             }
                         }
+                        self.translucent_arena.release(coord);
                         self.invalidate_hiz();
                     }
                     self.section_graph_remove(coord);
@@ -19309,23 +19609,34 @@ impl GpuRenderer {
         // when the arena already owns their opaque stream — the shared
         // dummy bind group too, so an opaque-only section costs zero
         // `create_buffer`/`create_bind_group` calls.
+        // Translucent geometry now lives in the shared arena: the section's
+        // back-to-front stream takes one span in each of the arena's two
+        // grow-only buffers instead of a vertex/index `wgpu::Buffer` pair of
+        // its own, so an ocean costs two buffers for every section rather than
+        // two per section. The handles on `TerrainBuffers` stay the shared
+        // dummies — the batched pipeline binds the arena streams, never a
+        // section's.
         let translucent_index_count = geometry.translucent_indices.len() as u32;
-        let (translucent_vertices, translucent_indices) = if translucent_index_count == 0 {
-            (
-                self.empty_vertex_buffer.clone(),
-                self.empty_index_buffer.clone(),
-            )
+        if translucent_index_count == 0 {
+            self.translucent_arena.release(coord);
         } else {
-            (
-                self.compact_vertex_buffer("live-translucent-verts", &geometry.translucent),
-                index_buffer(
-                    &self.ctx.device,
-                    &self.ctx.queue,
-                    "live-translucent-indices",
-                    &geometry.translucent_indices,
-                ),
-            )
-        };
+            let mut bytes = std::mem::take(&mut self.compact_vertex_bytes);
+            self.compact_unrepresentable_quads += stage_compact_verts_with_smooth_lighting(
+                &mut bytes,
+                &geometry.translucent,
+                self.smooth_lighting,
+            );
+            self.translucent_arena.insert(
+                &self.ctx.device,
+                &self.ctx.queue,
+                coord,
+                &bytes,
+                &geometry.translucent_indices,
+            );
+            self.compact_vertex_bytes = bytes;
+        }
+        let translucent_vertices = self.empty_vertex_buffer.clone();
+        let translucent_indices = self.empty_index_buffer.clone();
         let cutout_index_count = geometry.cutout_indices.len() as u32;
         let cutout_indices = if cutout_index_count == 0 || arena_origin.is_some() {
             // Arena-resident opaque streams keep section-local indices
@@ -19378,8 +19689,13 @@ impl GpuRenderer {
             water_indices,
             water_index_count,
         };
-        let shared_group =
-            translucent_index_count == 0 && (arena_origin.is_some() || opaque_index_total == 0);
+        // A section's own uniform is only needed by a stream that still draws
+        // through a per-section section binding: the arena-resident opaque
+        // region path carries its origin in the region's uniform, and both the
+        // translucent and the baked lanes read `section`-free pipelines. So a
+        // water-only section, and every section whose opaque stream is
+        // arena-resident, costs no section uniform and no section bind group.
+        let shared_group = arena_origin.is_some() || opaque_index_total == 0;
         let (uniform, bind_group) = if shared_group {
             (
                 self.empty_section_uniform.clone(),
@@ -19457,8 +19773,12 @@ impl GpuRenderer {
             self.water_sections = self
                 .water_sections
                 .saturating_sub(usize::from(old.terrain.water_index_count > 0));
+            self.opaque_fallback_sections = self
+                .opaque_fallback_sections
+                .saturating_sub(usize::from(old.terrain.opaque_index_count > 0));
         }
         self.water_sections += usize::from(water_index_count > 0);
+        self.opaque_fallback_sections += usize::from(opaque_index_count > 0);
         // Telemetry: bytes the resident set would have pinned before the
         // CPU-lifetime drop — full packed mesh + order per section.
         self.cpu_mesh_bytes_freed += (std::mem::size_of_val(packed)
@@ -19514,18 +19834,26 @@ impl GpuRenderer {
             &streams.translucent,
             self.smooth_lighting,
         );
+        // The arena rewrites the section's own vertex and index slices in
+        // place, so a camera re-sort allocates nothing, creates no buffer and
+        // never touches either free list. A section the arena does not hold
+        // cannot be rebuilt here at all — that is a real re-upload, so report
+        // it instead of writing into a buffer that is not there.
+        let in_place = translucent_count == 0
+            || self.translucent_arena.resort(
+                &self.ctx.queue,
+                coord,
+                &bytes,
+                &streams.translucent_indices,
+            );
+        if !in_place {
+            self.compact_vertex_bytes = bytes;
+            return false;
+        }
         let Some(section) = self.live_sections.get_mut(&coord) else {
             return false;
         };
         let queue = &self.ctx.queue;
-        if translucent_count != 0 {
-            queue.write_buffer(&section.terrain.translucent_vertices, 0, &bytes);
-            queue.write_buffer(
-                &section.terrain.translucent_indices,
-                0,
-                bytemuck::cast_slice(&streams.translucent_indices),
-            );
-        }
         if water_count != 0 {
             queue.write_buffer(
                 &section.terrain.water_vertices,
@@ -23650,8 +23978,10 @@ impl GpuRenderer {
             );
         } else if !title_panorama {
             // No camera => no composed pass; still run the per-frame upload
-            // boundary so queued section uploads keep draining.
+            // boundary so queued section uploads keep draining, and stage the
+            // shared translucent batch this fallback now draws from.
             self.begin_render_upload_frame();
+            self.prepare_neutral_translucent_batches();
             self.record_world_without_camera(&mut encoder, view, sky);
         }
         self.encode_gameplay_screen_overlay(&mut encoder, view, width, height);
@@ -23762,7 +24092,7 @@ impl GpuRenderer {
     }
 
     fn record_world_without_camera(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         sky: &SkyFogOutput,
@@ -23853,19 +24183,22 @@ impl GpuRenderer {
                     });
                 }
             }
-            pass.set_pipeline(&self.translucent_pipeline);
-            for section in self.live_sections.values() {
-                if section.terrain.translucent_index_count == 0 {
-                    continue;
-                }
-                pass.set_bind_group(0, &section.bind_group, &[]);
-                pass.set_vertex_buffer(0, section.terrain.translucent_vertices.slice(..));
-                pass.set_index_buffer(
-                    section.terrain.translucent_indices.slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                pass.draw_indexed(0..section.terrain.translucent_index_count, 0, 0..1);
+            // Live translucent terrain rides the shared arena batch, exactly
+            // as in the composed pass: one pipeline, one shared draw record and
+            // one vertex/index pair for every resident section. This fallback
+            // has no per-pass draw staging, so the single neutral record is
+            // written at offset 0 — nothing earlier in the pass reads group 1.
+            let mut draws = Vec::new();
+            let counts =
+                self.record_translucent_batches(&mut pass, &COMPOSITE_IDENTITY, &mut draws);
+            if let Some(draw) = draws.first() {
+                self.ctx
+                    .queue
+                    .write_buffer(&self.composite.draw_ubo, 0, bytemuck::bytes_of(draw));
             }
+            self.translucent_mdi_draws += counts.mdi_draws;
+            self.translucent_mdi_sections_submitted += counts.batched_sections;
+            self.translucent_direct_batched_draws += counts.direct_draws;
         }
     }
 
@@ -25299,25 +25632,28 @@ impl GpuRenderer {
     /// only ever *adds* fallback sections between two reservations) cannot
     /// overflow the pool.
     fn composited_draw_reservation(&self, use_indirect: bool) -> usize {
-        let live = self.live_sections.len();
         let pending = self.pending_uploads.len();
         let bucket_sections = if use_indirect {
-            live.saturating_sub(self.arena_resident_section_count()) + pending
+            self.opaque_fallback_sections + pending
         } else {
-            live + pending
+            self.arena_resident_section_count() + self.opaque_fallback_sections + pending
         };
-        // Scene + the GPU-indirect submission record + one translucent draw
-        // per live/pending section (translucent geometry is always
-        // per-section); the same `3` the previous estimate reserved.
+        // One shared record for the whole live translucent batch, plus one for
+        // the standalone scene, plus the GPU-indirect submission record — the
+        // same `3` the previous estimate reserved. The translucent lane no
+        // longer scales with residency: every live section shares the arena's
+        // single vertex/index pair, one shared draw uniform and one group-3
+        // metadata table, so an ocean of a thousand water sections reserves
+        // exactly what an empty world does.
         //
-        // The shaped baked terrain no longer scales with residency: all of its
-        // sections share one `view_proj` uniform per phase (one opaque, one
+        // The shaped baked terrain does not scale either: all of its sections
+        // share one `view_proj` uniform per phase (one opaque, one
         // translucent), and the few record slots a section whose transform is
         // not a pure translation would need are carried from the last batch
         // prepare (always zero for vanilla shaped sections).
         bucket_sections * DIRECTION_BUCKETS
-            + live
-            + pending
+            + 1
+            + usize::from(self.scene.is_some())
             + 3
             + self.subworld_gpu.entry_count()
             + self.baked_draw_uniform_reservation()
@@ -26422,8 +26758,11 @@ impl GpuRenderer {
         } = *target;
         // Sort visible translucent sections while `&mut self` is unborrowed
         // (before `pass` holds `&self.depth_view`). Same window: drain the
-        // world-space staged live maps staged by `stage_live_maps`.
+        // world-space staged live maps staged by `stage_live_maps`, and stage
+        // the translucent batch in that sorted order so the recording phase
+        // submits it without touching the device.
         self.sort_visible_translucent_sections(target.camera_position);
+        self.prepare_translucent_batches(target);
         let mut map_stages = if target.record_live_maps {
             self.take_map_stages(false)
         } else {
@@ -26576,7 +26915,7 @@ impl GpuRenderer {
         // sub-worlds, particles and debug lines draw over those surfaces.
         let draws = &mut scratch.draws;
         let (instanced_draws, mut baked) = self.record_opaque_objects(&mut pass, target, draws);
-        self.record_translucent_terrain(&mut pass, target, draws);
+        let translucent = self.record_translucent_terrain(&mut pass, target, draws);
         self.record_alpha_subworlds(&mut pass, target, draws);
         let baked_alpha = self.record_shaped_entries(&mut pass, target, draws, true);
         baked.mdi_draws += baked_alpha.mdi_draws;
@@ -26608,6 +26947,9 @@ impl GpuRenderer {
         self.baked_mdi_draws += baked.mdi_draws;
         self.baked_mdi_sections_submitted += baked.batched_sections;
         self.baked_direct_batched_draws += baked.direct_draws;
+        self.translucent_mdi_draws += translucent.mdi_draws;
+        self.translucent_mdi_sections_submitted += translucent.batched_sections;
+        self.translucent_direct_batched_draws += translucent.direct_draws;
         self.gpu_indirect_draw_passes += u64::from(use_indirect);
     }
 
@@ -26836,6 +27178,121 @@ impl GpuRenderer {
         self.baked_matrix_fallbacks =
             self.shaped_terrain_gpu.matrix_fallback_indices().len();
         self.baked_section_scratch = staged;
+    }
+
+    /// Stage this frame's visible translucent sections into the arena's group-3
+    /// metadata table and indirect args buffer.
+    ///
+    /// Runs before the world pass opens because buffer growth needs the device
+    /// and `queue.write_buffer` needs `&mut self`; the recording phase then only
+    /// reads the staged batch. The list is exactly
+    /// [`Self::translucent_sort_scratch`]'s far-to-near order — vanilla draws
+    /// translucent chunks back to front, and indirect submissions execute in
+    /// buffer order — filtered to sections the arena actually holds and the
+    /// chunk fade resolved here, where the frame's [`ChunkFadeTracker`] lives.
+    fn prepare_translucent_batches(&mut self, target: &ComposedWorldTarget<'_>) {
+        let mut staged = std::mem::take(&mut self.translucent_section_scratch);
+        staged.clear();
+        for (_, coord) in &self.translucent_sort_scratch {
+            let Some(slot) = self.translucent_arena.slot(*coord).copied() else {
+                continue;
+            };
+            if slot.index_count == 0 {
+                continue;
+            }
+            staged.push(TranslucentSectionDraw {
+                coord: *coord,
+                fade: target.chunk_fades.fade_alpha(coord.0, coord.2),
+                first_vertex: slot.first_vertex,
+                first_index: slot.first_index,
+                index_count: slot.index_count,
+            });
+        }
+        self.translucent_batch_draws = self.translucent_arena.prepare_batches(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &self.composite.translucent_meta_layout,
+            &staged,
+            self.biome_tint,
+            self.biome_tint_strength,
+        );
+        self.translucent_section_scratch = staged;
+    }
+
+    /// Stage the translucent batch for the no-camera fallback.
+    ///
+    /// That path has neither a [`ChunkFadeTracker`] nor a cull set — the
+    /// per-section loop it used to run had no eye to sort against either — so
+    /// every resident section stages with the neutral fade, in ascending coord
+    /// order so the submission is deterministic rather than hash-ordered.
+    fn prepare_neutral_translucent_batches(&mut self) {
+        let mut staged = std::mem::take(&mut self.translucent_section_scratch);
+        staged.clear();
+        for (coord, _) in self.live_sections.iter() {
+            let Some(slot) = self.translucent_arena.slot(*coord).copied() else {
+                continue;
+            };
+            if slot.index_count == 0 {
+                continue;
+            }
+            staged.push(TranslucentSectionDraw {
+                coord: *coord,
+                fade: 1.0,
+                first_vertex: slot.first_vertex,
+                first_index: slot.first_index,
+                index_count: slot.index_count,
+            });
+        }
+        staged.sort_by_key(|draw| draw.coord);
+        self.translucent_batch_draws = self.translucent_arena.prepare_batches(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &self.composite.translucent_meta_layout,
+            &staged,
+            self.biome_tint,
+            self.biome_tint_strength,
+        );
+        self.translucent_section_scratch = staged;
+    }
+
+    /// Resident translucent sections, as the arena sees them (telemetry/test
+    /// surface).
+    pub fn translucent_arena_section_count(&self) -> usize {
+        self.translucent_arena.section_count()
+    }
+
+    /// Arena vertex capacity in 12-byte `CompactVoxelVertex` records.
+    pub fn translucent_arena_vertex_capacity(&self) -> usize {
+        self.translucent_arena.vertex_capacity()
+    }
+
+    /// Arena index capacity in `u32` units.
+    pub fn translucent_arena_index_capacity(&self) -> usize {
+        self.translucent_arena.index_capacity()
+    }
+
+    /// Camera re-sorts that rewrote a section's own vertex and index slices in
+    /// place — the proof that a translucent order change creates no buffer.
+    pub fn translucent_arena_in_place_resorts(&self) -> u64 {
+        self.translucent_arena.in_place_resorts()
+    }
+
+    /// Spans the `base_vertex` guard refused (defect signal, expected zero).
+    pub fn translucent_arena_base_vertex_clamps(&self) -> u64 {
+        self.translucent_arena.base_vertex_clamps()
+    }
+
+    /// Section coords the last prepared translucent batch submits, in
+    /// submission order — vanilla's far-to-near order, as data.
+    pub fn translucent_batch_order(&self) -> &[SectionCoord] {
+        self.translucent_arena.staged_order()
+    }
+
+    /// Draw-uniform records [`Self::composited_draw_reservation`] reserves for
+    /// one composed pass. The translucent lane's proof that it no longer scales
+    /// with the resident water/glass section count.
+    pub fn composed_draw_reservation(&self, use_indirect: bool) -> usize {
+        self.composited_draw_reservation(use_indirect)
     }
 
     /// Draw one phase of the staged baked-quad batch.
@@ -27071,48 +27528,38 @@ impl GpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
         target: &ComposedWorldTarget<'_>,
         draws: &mut Vec<CompositeDrawUniforms>,
-    ) {
+    ) -> TranslucentBatchCounts {
         let gpu = &self.composite;
-        let scene = self
+        // The standalone test scene still owns its per-section stream, so it
+        // keeps the per-section lane: one section uniform, one dynamic-offset
+        // draw record, one draw.
+        if let Some(terrain) = self
             .scene
-            .iter()
-            .map(|scene| (scene, &self.frame_bind_group, 1.0));
-        let live = self
-            .translucent_sort_scratch
-            .iter()
-            .filter_map(|(_, coord)| {
-                let section = self.live_sections.get(coord)?;
-                let fade = target.chunk_fades.fade_alpha(coord.0, coord.2);
-                Some((&section.terrain, &section.bind_group, fade))
-            });
-        let mut glass = scene
-            .chain(live)
-            .filter(|(terrain, _, _)| terrain.translucent_index_count > 0)
-            .peekable();
-        if glass.peek().is_some() {
+            .as_ref()
+            .filter(|terrain| terrain.translucent_index_count > 0)
+        {
             pass.set_pipeline(&gpu.terrain_alpha_pipeline);
-            for (terrain, section_bg, fade) in glass {
-                let off = push_lit_draw(
-                    draws,
-                    &target.view_proj,
-                    COMPOSITE_IDENTITY,
-                    fade,
-                    1.0,
-                    0,
-                    0.0,
-                    false,
-                    PORTAL_CLIP_DISABLED,
-                );
-                pass.set_bind_group(0, section_bg, &[]);
-                pass.set_bind_group(1, &gpu.draw_bg, &[off]);
-                pass.set_vertex_buffer(0, terrain.translucent_vertices.slice(..));
-                pass.set_index_buffer(
-                    terrain.translucent_indices.slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                pass.draw_indexed(0..terrain.translucent_index_count, 0, 0..1);
-            }
+            let off = push_lit_draw(
+                draws,
+                &target.view_proj,
+                COMPOSITE_IDENTITY,
+                1.0,
+                1.0,
+                0,
+                0.0,
+                false,
+                PORTAL_CLIP_DISABLED,
+            );
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, &gpu.draw_bg, &[off]);
+            pass.set_vertex_buffer(0, terrain.translucent_vertices.slice(..));
+            pass.set_index_buffer(
+                terrain.translucent_indices.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..terrain.translucent_index_count, 0, 0..1);
         }
+        let counts = self.record_translucent_batches(pass, &target.view_proj, draws);
 
         // Dedicated water pass: decoded world-space stream through
         // `MEGU_WATER_SURFACE_WGSL` (waves, depth tint, sun/moon
@@ -27145,6 +27592,92 @@ impl GpuRenderer {
                 pass.draw_indexed(0..section.terrain.water_index_count, 0, 0..1);
             }
         }
+        counts
+    }
+
+    /// Draw the staged translucent batch: one pipeline, one group-0 frame bind,
+    /// one shared draw uniform, one group-3 metadata table, one vertex buffer
+    /// and one index buffer for every visible translucent section of the frame.
+    ///
+    /// The staged args are in the far-to-near order
+    /// [`Self::sort_visible_translucent_sections`] produced, and
+    /// `multi_draw_indexed_indirect` preserves submission order, so vanilla's
+    /// back-to-front blend is bit-identical to the per-section lane this
+    /// replaces. Each section's own back-to-front quad order rides its index
+    /// stream; its origin, chunk fade and biome tint ride its group-3 record.
+    fn record_translucent_batches(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view_proj: &Mat4,
+        draws: &mut Vec<CompositeDrawUniforms>,
+    ) -> TranslucentBatchCounts {
+        let mut counts = TranslucentBatchCounts::default();
+        let Some(meta) = self.translucent_arena.bind_group() else {
+            return counts;
+        };
+        let args = self.translucent_arena.draw_args();
+        let draw_count = self.translucent_batch_draws.min(args.len() as u32);
+        if draw_count == 0 {
+            return counts;
+        }
+        let (Some(vertices), Some(indices)) = (
+            self.translucent_arena.vertex_buffer(),
+            self.translucent_arena.index_buffer(),
+        ) else {
+            return counts;
+        };
+        pass.set_pipeline(&self.composite.terrain_alpha_batched_pipeline);
+        pass.set_bind_group(0, &self.composite.translucent_frame_bg, &[]);
+        // The batch shares one draw uniform: identity `model`, the frame's
+        // `view_proj`, and the neutral fade/alpha lanes every per-section value
+        // now arrives from the metadata table instead.
+        let shared = push_lit_draw(
+            draws,
+            view_proj,
+            COMPOSITE_IDENTITY,
+            1.0,
+            1.0,
+            0,
+            0.0,
+            false,
+            PORTAL_CLIP_DISABLED,
+        );
+        pass.set_bind_group(1, &self.composite.draw_bg, &[shared]);
+        // Bound explicitly rather than inherited: the batch must not depend on
+        // which phase ran before it (the no-camera fallback never runs the
+        // opaque bundle), and it is one bind for every section.
+        pass.set_bind_group(2, &self.composite.env_bg, &[]);
+        pass.set_bind_group(3, meta, &[]);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        match self
+            .translucent_arena
+            .indirect_buffer()
+            .filter(|_| self.baked_mdi_supported)
+        {
+            Some(indirect) => {
+                pass.multi_draw_indexed_indirect(indirect, 0, draw_count);
+                counts.mdi_draws += 1;
+                counts.batched_sections += u64::from(draw_count);
+            }
+            None => {
+                for args in &args[..draw_count as usize] {
+                    pass.draw_indexed(
+                        args.first_index..args.first_index + args.index_count,
+                        args.base_vertex,
+                        args.first_instance..args.first_instance + 1,
+                    );
+                }
+                counts.direct_draws += u64::from(draw_count);
+            }
+        }
+        // Group 3 belongs to the shadow receiver for every pipeline that shares
+        // `pack_lit_layout`, so hand it back rather than leaving the translucent
+        // metadata table bound for a later pack draw.
+        if let Some(shadow) = self.active_shadow_gpu() {
+            pass.set_bind_group(3, &shadow.receiver_bg, &[]);
+        }
+        counts
     }
 
     fn record_alpha_subworlds(

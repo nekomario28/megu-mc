@@ -25,9 +25,11 @@ use megu_client_mesh::ber_instancing::VanillaParticleQuad;
 use megu_client_mesh::builtin_shadow_wgsl::VfxLightUniforms;
 use megu_client_mesh::dir_basis::DIR_BASIS;
 use megu_client_mesh::compact_vertex::{
-    pack_baked_quad, BakedQuadInput, PACKED_BAKED_QUAD_BYTES, PACKED_BAKED_QUAD_WORDS,
+    pack_baked_quad, BakedQuadInput, CompactVoxelVertex, PACKED_BAKED_QUAD_BYTES,
+    PACKED_BAKED_QUAD_WORDS,
 };
 use megu_client_mesh::{BerInstanceData, Direction, SectionCoord, EDGE};
+use megu_core::coords::CoordMap;
 use megu_proto::subworld_wire::{
     pivot_adjusted_position, SubworldFrameMode, SubworldSyncFrame as WireSubworldSyncFrame,
 };
@@ -5693,6 +5695,677 @@ impl BakedQuadArena {
     /// High-water mark in quads.
     pub fn high_water(&self) -> u32 {
         self.high_water
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared translucent terrain arena: the GPU-driven glass/water submit
+// ---------------------------------------------------------------------------
+//
+// Translucent terrain was the last per-section terrain lane. Every section with
+// water, ice or stained-glass geometry owned its own vertex and index
+// `wgpu::Buffer`, its own section uniform, its own `draw_ubo` record and its own
+// `draw_indexed` — hundreds of each per frame in an ocean, a river, or a
+// stained-glass build.
+//
+// `TranslucentArena` is the shared destination the opaque region arena and the
+// `BakedQuadArena` already use, extended to the one stream whose *order* is
+// content: the per-section back-to-front translucent index list. A section owns
+// one grow-only span in each of two arenas (vertices in 12-byte
+// `CompactVoxelVertex` units, indices in `u32` units), and its section-local
+// index stream stays section-local because the draw args pass the span as
+// `base_vertex` — so a camera re-sort overwrites the section's own slices in
+// place instead of allocating anything.
+
+/// Vertex stride of the translucent arena: the 12-byte `CompactVoxelVertex`
+/// record `TERRAIN_VERTEX_LAYOUT` fetches, one byte-compatible unit for the
+/// arena's span arithmetic and the shader's `packed_pos`/`state_id` words.
+pub const TRANSLUCENT_VERTEX_BYTES: usize = std::mem::size_of::<CompactVoxelVertex>();
+
+/// Bytes one [`TranslucentSectionGpuMeta`] record occupies — the array stride
+/// WGSL derives for `array<TranslucentSectionMeta>` (three 16-byte-aligned
+/// fields).
+pub const TRANSLUCENT_SECTION_META_BYTES: usize = 48;
+
+/// Bytes one [`TranslucentDrawIndexedIndirectArgs`] record occupies — WebGPU's
+/// `DrawIndexedIndirectArgs` layout, five tightly packed `u32`/`i32` words.
+pub const TRANSLUCENT_INDIRECT_ARGS_BYTES: usize = 20;
+
+/// Floor vertex capacity of [`TranslucentArena`]'s vertex buffer: growth is
+/// geometric from here, so the first resident section does not pin a
+/// per-section allocation profile.
+const TRANSLUCENT_VERTEX_FLOOR_BYTES: u64 = 64 * 1024;
+
+/// Floor index capacity of [`TranslucentArena`]'s index buffer.
+const TRANSLUCENT_INDEX_FLOOR_BYTES: u64 = 32 * 1024;
+
+/// One visible translucent section's metadata record in the group-3 table.
+///
+/// The batch shares one draw uniform and one section binding, so everything
+/// that used to reach the shaders through a per-section `SectionUniforms`
+/// arrives here instead: the section minimum the camera-relative decode
+/// subtracts (exact `i32`, never an absolute `f32`), the chunk fade-in, and the
+/// biome tint the synthetic-palette fallback mixes with. Sections are selected
+/// by `@builtin(instance_index)`, which the draw args pin to this record's
+/// slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct TranslucentSectionGpuMeta {
+    /// `xyz` = the section's exact integer minimum in blocks
+    /// (`coord * 16`) — the same value `SectionUniforms::origin_i` carried, so
+    /// the camera-relative decode `origin_i - frame.camera_anchor` stays an
+    /// exact integer difference; `w` reserved zero.
+    pub origin_block: [i32; 4],
+    /// `x` = the chunk fade-in the fragment mixes colour and coverage with;
+    /// `y` = the biome tint strength; `zw` reserved zero.
+    pub fade_tint: [f32; 4],
+    /// `rgb` = the frame's biome tint (the exact `SectionUniforms::biome_tint`
+    /// every per-section bind group carried), `a` reserved zero.
+    pub biome_tint: [f32; 4],
+}
+
+/// One indirect draw record: the section's `index_count` indices starting at
+/// its arena index span, one instance, and `first_instance` naming the
+/// [`TranslucentSectionGpuMeta`] slot the vertex stage reads.
+///
+/// Field order and width match WebGPU's `DrawIndexedIndirectArgs` exactly, so
+/// the buffer is handed to `multi_draw_indexed_indirect` with no repacking.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct TranslucentDrawIndexedIndirectArgs {
+    /// Indices this draw rasterizes.
+    pub index_count: u32,
+    /// Instances — always `1` for a section.
+    pub instance_count: u32,
+    /// First index inside the shared index buffer.
+    pub first_index: u32,
+    /// Added to every fetched index, so a section's index stream stays
+    /// section-local.
+    pub base_vertex: i32,
+    /// Metadata slot (`@builtin(instance_index)`).
+    pub first_instance: u32,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<TranslucentSectionGpuMeta>() == TRANSLUCENT_SECTION_META_BYTES,
+    "TranslucentSectionGpuMeta must keep the WGSL array stride"
+);
+const _: () = assert!(
+    std::mem::size_of::<TranslucentDrawIndexedIndirectArgs>() == TRANSLUCENT_INDIRECT_ARGS_BYTES,
+    "TranslucentDrawIndexedIndirectArgs must keep the WebGPU DrawIndexedIndirectArgs layout"
+);
+const _: () = assert!(
+    std::mem::align_of::<TranslucentDrawIndexedIndirectArgs>() == 4,
+    "indirect args must be four-byte aligned words"
+);
+
+/// Coalescing span free-list over a grow-only arena, in caller-chosen units
+/// (12-byte vertices or `u32` indices).
+///
+/// The same first-fit/bump bookkeeping [`BakedQuadArena`] runs, factored out so
+/// the translucent arena's two streams cannot drift on coalescing: releasing a
+/// span merges it with both neighbours, so a section that comes back at the
+/// same size reuses its exact old offset and needs no buffer churn.
+#[derive(Default)]
+pub struct SpanAllocator {
+    /// Sorted, coalesced `(start, unit_count)` free runs.
+    free: Vec<(u32, u32)>,
+    /// One past the highest unit ever handed out.
+    high_water: u32,
+}
+
+impl SpanAllocator {
+    /// Reserve `units` consecutive units, reusing the first free run that fits
+    /// and bumping the high-water mark otherwise.
+    pub fn alloc(&mut self, units: u32) -> u32 {
+        if units == 0 {
+            return 0;
+        }
+        if let Some(index) = self.free.iter().position(|&(_, len)| len >= units) {
+            let (start, len) = self.free[index];
+            if len == units {
+                self.free.remove(index);
+            } else {
+                self.free[index] = (start + units, len - units);
+            }
+            return start;
+        }
+        let start = self.high_water;
+        self.high_water += units;
+        start
+    }
+
+    /// Return a span, coalescing both neighbours.
+    pub fn release(&mut self, start: u32, units: u32) {
+        if units == 0 {
+            return;
+        }
+        let mut run = (start, units);
+        let mut index = self.free.partition_point(|&(offset, _)| offset < start);
+        if let Some(&(next_start, next_len)) = self.free.get(index) {
+            if run.0 + run.1 == next_start {
+                run.1 += next_len;
+                self.free.remove(index);
+            }
+        }
+        if index > 0 {
+            let (prev_start, prev_len) = self.free[index - 1];
+            if prev_start + prev_len == run.0 {
+                run = (prev_start, run.1 + prev_len);
+                index -= 1;
+                self.free.remove(index);
+            }
+        }
+        self.free.insert(index, run);
+    }
+
+    /// Live free runs, for the allocator's unit tests and diagnostics.
+    pub fn free_runs(&self) -> &[(u32, u32)] {
+        &self.free
+    }
+
+    /// High-water mark in units — the prefix a growth copy must preserve.
+    pub fn high_water(&self) -> u32 {
+        self.high_water
+    }
+}
+
+/// One section's span in the shared translucent arena.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslucentArenaSlot {
+    /// First vertex the section owns; the indirect args pass it as
+    /// `base_vertex`.
+    pub first_vertex: u32,
+    /// Vertices reserved for the section (`>= vertex_count`), so a respan of
+    /// the same size never touches the free list.
+    pub vertex_capacity: u32,
+    /// Vertices the section's current geometry uses.
+    pub vertex_count: u32,
+    /// First `u32` index the section owns.
+    pub first_index: u32,
+    /// Indices reserved for the section (`>= index_count`).
+    pub index_capacity: u32,
+    /// Indices the section's current back-to-front order uses.
+    pub index_count: u32,
+}
+
+/// One visible translucent section staged for the batched submit.
+///
+/// The renderer resolves culling, the far-to-near order and the chunk fade,
+/// then hands the list to [`TranslucentArena::prepare_batches`], which owns the
+/// metadata table and the indirect args.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TranslucentSectionDraw {
+    /// Section the draw addresses — the metadata record's origin.
+    pub coord: SectionCoord,
+    /// Chunk fade-in alpha for the section's column.
+    pub fade: f32,
+    /// First vertex the section owns in the arena.
+    pub first_vertex: u32,
+    /// First index the section owns in the arena.
+    pub first_index: u32,
+    /// Indices this draw rasterizes, in the section's sorted order.
+    pub index_count: u32,
+}
+
+/// The shared translucent terrain arena.
+///
+/// Steady-state frames allocate nothing: both streams, the metadata table, the
+/// indirect args buffer and every staging vec are grow-only, and a camera
+/// re-sort rewrites one section's own slices in place.
+#[derive(Default)]
+pub struct TranslucentArena {
+    vertices: Option<wgpu::Buffer>,
+    vertex_capacity: u32,
+    vertex_spans: SpanAllocator,
+    indices: Option<wgpu::Buffer>,
+    index_capacity: u32,
+    index_spans: SpanAllocator,
+    /// One [`TranslucentSectionGpuMeta`] per draw, indexed by
+    /// `@builtin(instance_index)`.
+    section_meta_buffer: Option<wgpu::Buffer>,
+    meta_capacity: usize,
+    /// Group 3 = the section metadata table.
+    bind_group: Option<wgpu::BindGroup>,
+    indirect_buffer: Option<wgpu::Buffer>,
+    indirect_capacity: usize,
+    slots: CoordMap<SectionCoord, TranslucentArenaSlot>,
+    /// Retained per-frame staging: metadata, then the draw args.
+    meta_scratch: Vec<TranslucentSectionGpuMeta>,
+    indirect_scratch: Vec<TranslucentDrawIndexedIndirectArgs>,
+    /// The coords the staged draw args address, in submission order — the
+    /// far-to-near order vanilla requires, kept for the order tests and for
+    /// diagnostics so a submission never has to be read back to prove it.
+    order_scratch: Vec<SectionCoord>,
+    /// In-place order rewrites that reused a resident span (test/telemetry).
+    in_place_resorts: u64,
+    /// Draws a section's span could not name because `base_vertex` is `i32`
+    /// and the arena had passed `i32::MAX` vertices. Unreachable on any
+    /// device (25 GiB of vertices), so a non-zero value is a defect signal
+    /// rather than a silent fallback.
+    base_vertex_clamps: u64,
+    /// Bytes uploaded into the vertex stream since construction.
+    uploaded_vertex_bytes: u64,
+    /// Bytes uploaded into the index stream since construction.
+    uploaded_index_bytes: u64,
+}
+
+impl TranslucentArena {
+    /// Empty arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resident section's span, if any.
+    pub fn slot(&self, coord: SectionCoord) -> Option<&TranslucentArenaSlot> {
+        self.slots.get(&coord)
+    }
+
+    /// Resident sections.
+    pub fn section_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Vertex capacity in 12-byte records.
+    pub fn vertex_capacity(&self) -> usize {
+        self.vertex_capacity as usize
+    }
+
+    /// Index capacity in `u32` units.
+    pub fn index_capacity(&self) -> usize {
+        self.index_capacity as usize
+    }
+
+    /// In-place order rewrites that reused a resident span.
+    pub fn in_place_resorts(&self) -> u64 {
+        self.in_place_resorts
+    }
+
+    /// Spans the `base_vertex` guard refused (defect signal, expected zero).
+    pub fn base_vertex_clamps(&self) -> u64 {
+        self.base_vertex_clamps
+    }
+
+    /// Bytes uploaded into the vertex stream.
+    pub fn uploaded_vertex_bytes(&self) -> u64 {
+        self.uploaded_vertex_bytes
+    }
+
+    /// Bytes uploaded into the index stream.
+    pub fn uploaded_index_bytes(&self) -> u64 {
+        self.uploaded_index_bytes
+    }
+
+    /// Live vertex free runs (allocator diagnostics).
+    pub fn free_vertex_runs(&self) -> &[(u32, u32)] {
+        self.vertex_spans.free_runs()
+    }
+
+    /// Live index free runs (allocator diagnostics).
+    pub fn free_index_runs(&self) -> &[(u32, u32)] {
+        self.index_spans.free_runs()
+    }
+
+    /// The shared vertex buffer the batched submit binds at slot 0.
+    pub fn vertex_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.vertices.as_ref()
+    }
+
+    /// The shared index buffer the batched submit binds.
+    pub fn index_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.indices.as_ref()
+    }
+
+    /// The group-3 metadata binding, once a batch has been staged.
+    pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.bind_group.as_ref()
+    }
+
+    /// The indirect args buffer the batched submit reads.
+    pub fn indirect_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.indirect_buffer.as_ref()
+    }
+
+    /// Draw args staged by the last [`Self::prepare_batches`], far-to-near.
+    pub fn draw_args(&self) -> &[TranslucentDrawIndexedIndirectArgs] {
+        &self.indirect_scratch
+    }
+
+    /// The coords those args address, in submission order.
+    pub fn staged_order(&self) -> &[SectionCoord] {
+        &self.order_scratch
+    }
+
+    /// Drop `coord`'s spans back to both free lists.
+    pub fn release(&mut self, coord: SectionCoord) {
+        let Some(slot) = self.slots.remove(&coord) else {
+            return;
+        };
+        self.vertex_spans
+            .release(slot.first_vertex, slot.vertex_capacity);
+        self.index_spans.release(slot.first_index, slot.index_capacity);
+    }
+
+    /// Store (or replace) `coord`'s translucent streams.
+    ///
+    /// `vertices` is the serialized 12-byte `CompactVoxelVertex` stream and
+    /// `indices` is the section-local back-to-front index list. A section whose
+    /// stream fits its reserved spans keeps its offsets, so a re-upload of an
+    /// unchanged mesh is two `write_buffer`s under the same handles; anything
+    /// larger frees both spans and takes two fresh ones.
+    pub fn insert(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        coord: SectionCoord,
+        vertices: &[u8],
+        indices: &[u32],
+    ) {
+        let vertex_count = (vertices.len() / TRANSLUCENT_VERTEX_BYTES) as u32;
+        let index_count = indices.len() as u32;
+        if index_count == 0 || vertex_count == 0 {
+            // No translucent geometry left: the spans go back to the free
+            // lists so an ocean that drained releases its arena footprint.
+            self.release(coord);
+            return;
+        }
+        let reuse = self.slots.get(&coord).copied().filter(|slot| {
+            slot.vertex_capacity >= vertex_count && slot.index_capacity >= index_count
+        });
+        let slot = match reuse {
+            Some(mut slot) => {
+                slot.vertex_count = vertex_count;
+                slot.index_count = index_count;
+                slot
+            }
+            None => {
+                self.release(coord);
+                let first_vertex = self.vertex_spans.alloc(vertex_count);
+                let first_index = self.index_spans.alloc(index_count);
+                TranslucentArenaSlot {
+                    first_vertex,
+                    vertex_capacity: vertex_count,
+                    vertex_count,
+                    first_index,
+                    index_capacity: index_count,
+                    index_count,
+                }
+            }
+        };
+        if slot.first_vertex > i32::MAX as u32 {
+            // `base_vertex` is `i32`: a span past it cannot be named by an
+            // indirect record. Refuse the residency instead of staging an
+            // out-of-range draw, and keep the refusal observable.
+            self.base_vertex_clamps += 1;
+            self.release(coord);
+            return;
+        }
+        let vertex_needed = self.vertex_spans.high_water();
+        let index_needed = self.index_spans.high_water();
+        self.ensure_vertex_capacity(device, queue, vertex_needed);
+        self.ensure_index_capacity(device, queue, index_needed);
+        if let Some(buffer) = self.vertices.as_ref() {
+            queue.write_buffer(
+                buffer,
+                u64::from(slot.first_vertex) * TRANSLUCENT_VERTEX_BYTES as u64,
+                vertices,
+            );
+        }
+        if let Some(buffer) = self.indices.as_ref() {
+            queue.write_buffer(
+                buffer,
+                u64::from(slot.first_index) * std::mem::size_of::<u32>() as u64,
+                bytemuck::cast_slice(indices),
+            );
+        }
+        self.uploaded_vertex_bytes += vertices.len() as u64;
+        self.uploaded_index_bytes += (indices.len() * std::mem::size_of::<u32>()) as u64;
+        self.slots.insert(coord, slot);
+    }
+
+    /// Rewrite a resident section's streams for a new camera sort order,
+    /// in place.
+    ///
+    /// The translucent order changes both the index list and the vertex order
+    /// (each quad owns its four vertices), but never their sizes, so a re-sort
+    /// is exactly two `write_buffer`s at the section's existing offsets — no
+    /// buffer creation and no free-list churn. Returns `false` when the section
+    /// is not arena-resident or its stream sizes moved, which is a re-upload
+    /// the caller already knows how to do.
+    pub fn resort(
+        &mut self,
+        queue: &wgpu::Queue,
+        coord: SectionCoord,
+        vertices: &[u8],
+        indices: &[u32],
+    ) -> bool {
+        let Some(slot) = self.slots.get(&coord).copied() else {
+            return false;
+        };
+        if (vertices.len() / TRANSLUCENT_VERTEX_BYTES) as u32 != slot.vertex_count
+            || indices.len() as u32 != slot.index_count
+        {
+            return false;
+        }
+        let (Some(vertex_buffer), Some(index_buffer)) =
+            (self.vertices.as_ref(), self.indices.as_ref())
+        else {
+            return false;
+        };
+        queue.write_buffer(
+            vertex_buffer,
+            u64::from(slot.first_vertex) * TRANSLUCENT_VERTEX_BYTES as u64,
+            vertices,
+        );
+        queue.write_buffer(
+            index_buffer,
+            u64::from(slot.first_index) * std::mem::size_of::<u32>() as u64,
+            bytemuck::cast_slice(indices),
+        );
+        self.uploaded_vertex_bytes += vertices.len() as u64;
+        self.uploaded_index_bytes += (indices.len() * std::mem::size_of::<u32>()) as u64;
+        self.in_place_resorts += 1;
+        true
+    }
+
+    /// Geometric capacity for `needed` units: at least the floor, doubling
+    /// until it covers the request.
+    fn grown_capacity(current: u32, needed: u32, floor: u32) -> u32 {
+        let mut capacity = current.max(floor);
+        while capacity < needed {
+            capacity = capacity.saturating_mul(2);
+        }
+        capacity
+    }
+
+    /// Grow the vertex buffer to cover `needed` vertices, preserving the live
+    /// prefix with a buffer-to-buffer copy.
+    ///
+    /// The arena retains no CPU copy of any section's vertices, so a growth
+    /// realloc moves the bytes on the GPU instead of repacking from host
+    /// memory — one copy of the live prefix, once per doubling.
+    fn ensure_vertex_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, needed: u32) {
+        let floor = (TRANSLUCENT_VERTEX_FLOOR_BYTES / TRANSLUCENT_VERTEX_BYTES as u64) as u32;
+        if self.vertices.is_some() && self.vertex_capacity >= needed.max(1) {
+            return;
+        }
+        let capacity = Self::grown_capacity(self.vertex_capacity, needed.max(1), floor.max(1));
+        let size = u64::from(capacity) * TRANSLUCENT_VERTEX_BYTES as u64;
+        let copy_units = self.vertex_capacity.min(capacity);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("translucent-arena-vertices"),
+            size,
+            // `COPY_SRC` is what lets a growth realloc move the live prefix on
+            // the GPU instead of repacking it from host memory the arena does
+            // not keep.
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        if let Some(old) = self.vertices.as_ref().filter(|_| copy_units > 0) {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("translucent-arena-vertex-growth"),
+            });
+            encoder.copy_buffer_to_buffer(
+                old,
+                0,
+                &buffer,
+                0,
+                u64::from(copy_units) * TRANSLUCENT_VERTEX_BYTES as u64,
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+        self.vertices = Some(buffer);
+        self.vertex_capacity = capacity;
+    }
+
+    /// Grow the index buffer to cover `needed` indices, preserving the live
+    /// prefix the same way.
+    fn ensure_index_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, needed: u32) {
+        let index_bytes = std::mem::size_of::<u32>() as u64;
+        let floor = (TRANSLUCENT_INDEX_FLOOR_BYTES / index_bytes) as u32;
+        if self.indices.is_some() && self.index_capacity >= needed.max(1) {
+            return;
+        }
+        let capacity = Self::grown_capacity(self.index_capacity, needed.max(1), floor.max(1));
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("translucent-arena-indices"),
+            size: u64::from(capacity) * index_bytes,
+            usage: wgpu::BufferUsages::INDEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let copy_units = self.index_capacity.min(capacity);
+        if let Some(old) = self.indices.as_ref().filter(|_| copy_units > 0) {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("translucent-arena-index-growth"),
+            });
+            encoder.copy_buffer_to_buffer(old, 0, &buffer, 0, u64::from(copy_units) * index_bytes);
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+        self.indices = Some(buffer);
+        self.index_capacity = capacity;
+    }
+
+    /// Grow the metadata table to `needed` records (at least one, so the
+    /// group-3 binding is never empty). Returns `true` when it was created or
+    /// replaced — the bind group must be rebuilt then.
+    fn ensure_section_meta(&mut self, device: &wgpu::Device, needed: usize) -> bool {
+        let needed = needed.max(1);
+        if self.section_meta_buffer.is_some() && self.meta_capacity >= needed {
+            return false;
+        }
+        let mut capacity = self.meta_capacity.max(16);
+        while capacity < needed {
+            capacity = capacity.saturating_mul(2);
+        }
+        self.section_meta_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("translucent-arena-section-meta"),
+            size: (capacity * TRANSLUCENT_SECTION_META_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.meta_capacity = capacity;
+        true
+    }
+
+    /// Grow the indirect args buffer to `needed` records. Returns `true` when
+    /// it was created or replaced.
+    fn ensure_indirect(&mut self, device: &wgpu::Device, needed: usize) -> bool {
+        let needed = needed.max(1);
+        if self.indirect_buffer.is_some() && self.indirect_capacity >= needed {
+            return false;
+        }
+        let mut capacity = self.indirect_capacity.max(16);
+        while capacity < needed {
+            capacity = capacity.saturating_mul(2);
+        }
+        self.indirect_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("translucent-arena-indirect-args"),
+            size: (capacity * TRANSLUCENT_INDIRECT_ARGS_BYTES) as u64,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.indirect_capacity = capacity;
+        true
+    }
+
+    /// Rebuild the group-3 bind group against the current metadata table.
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) {
+        let Some(meta) = self.section_meta_buffer.as_ref() else {
+            return;
+        };
+        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("translucent-arena-meta"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: meta.as_entire_binding(),
+            }],
+        }));
+    }
+
+    /// Stage one frame's batch: the metadata table and the indirect args, in
+    /// the far-to-near order `staged` arrives in.
+    ///
+    /// Called before the world render pass opens (buffer growth needs the
+    /// device, `queue.write_buffer` needs `&mut self`), so the recording phase
+    /// only reads the staged records. Steady frames reuse both buffers and both
+    /// staging vecs outright: zero buffer creation, zero per-frame heap
+    /// allocation, one upload each.
+    ///
+    /// Returns the number of draws staged.
+    pub fn prepare_batches(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        staged: &[TranslucentSectionDraw],
+        biome_tint: [f32; 3],
+        biome_tint_strength: f32,
+    ) -> u32 {
+        self.meta_scratch.clear();
+        self.indirect_scratch.clear();
+        self.order_scratch.clear();
+        for draw in staged {
+            if draw.index_count == 0 {
+                continue;
+            }
+            if draw.first_vertex > i32::MAX as u32 {
+                self.base_vertex_clamps += 1;
+                continue;
+            }
+            let slot = self.meta_scratch.len() as u32;
+            self.meta_scratch.push(TranslucentSectionGpuMeta {
+                origin_block: [draw.coord.0 * 16, draw.coord.1 * 16, draw.coord.2 * 16, 0],
+                fade_tint: [draw.fade, biome_tint_strength, 0.0, 0.0],
+                biome_tint: [biome_tint[0], biome_tint[1], biome_tint[2], 0.0],
+            });
+            self.indirect_scratch
+                .push(TranslucentDrawIndexedIndirectArgs {
+                    index_count: draw.index_count,
+                    instance_count: 1,
+                    first_index: draw.first_index,
+                    base_vertex: draw.first_vertex as i32,
+                    first_instance: slot,
+                });
+            self.order_scratch.push(draw.coord);
+        }
+        let draws = self.indirect_scratch.len() as u32;
+        let meta_resized = self.ensure_section_meta(device, self.meta_scratch.len());
+        self.ensure_indirect(device, self.indirect_scratch.len());
+        if meta_resized {
+            self.rebuild_bind_group(device, layout);
+        }
+        if let Some(meta) = self.section_meta_buffer.as_ref().filter(|_| draws > 0) {
+            queue.write_buffer(meta, 0, bytemuck::cast_slice(&self.meta_scratch));
+        }
+        if let Some(indirect) = self.indirect_buffer.as_ref().filter(|_| draws > 0) {
+            queue.write_buffer(indirect, 0, bytemuck::cast_slice(&self.indirect_scratch));
+        }
+        draws
     }
 }
 
