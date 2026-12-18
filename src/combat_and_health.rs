@@ -1708,9 +1708,9 @@ fn fire_tick_update(remaining: i32, tick: u64, fire_immune: bool) -> (i32, bool)
 // mob record so weapon ignition can never alias the creeper fuse countdown or
 // the sunlight-burn refresh the environment tick owns. Values are server
 // ticks, matching `fire_aspect_duration_ticks`/`fire_tick_update`.
-static MOB_FIRE_TICKS: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
-fn mob_fire_ticks() -> &'static Mutex<HashMap<i32, u32>> {
-    MOB_FIRE_TICKS.get_or_init(|| Mutex::new(HashMap::new()))
+static MOB_FIRE_TICKS: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
+fn mob_fire_ticks() -> &'static Mutex<EntityIntMap<u32>> {
+    MOB_FIRE_TICKS.get_or_init(Mutex::default)
 }
 /// Vanilla `Entity.igniteForTicks` (`bsr.g` offsets 0..13): only extends the
 /// burn when the new duration exceeds the remaining ticks, without touching
@@ -4984,13 +4984,13 @@ static MOB_LAST_HURT_AMOUNT: OnceLock<Mutex<HashMap<i32, f32>>> = OnceLock::new(
 fn mob_last_hurt_amount() -> &'static Mutex<HashMap<i32, f32>> {
     MOB_LAST_HURT_AMOUNT.get_or_init(|| Mutex::new(HashMap::new()))
 }
-static MOB_EFFECTS: OnceLock<Mutex<HashMap<i32, Vec<Eff>>>> = OnceLock::new();
-fn mob_effects() -> &'static Mutex<HashMap<i32, Vec<Eff>>> {
-    MOB_EFFECTS.get_or_init(|| Mutex::new(HashMap::new()))
+static MOB_EFFECTS: OnceLock<Mutex<EntityIntMap<Vec<Eff>>>> = OnceLock::new();
+fn mob_effects() -> &'static Mutex<EntityIntMap<Vec<Eff>>> {
+    MOB_EFFECTS.get_or_init(Mutex::default)
 }
-static MOB_ABSORPTION_AMOUNTS: OnceLock<Mutex<HashMap<i32, f32>>> = OnceLock::new();
-fn mob_absorption_amounts() -> &'static Mutex<HashMap<i32, f32>> {
-    MOB_ABSORPTION_AMOUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+static MOB_ABSORPTION_AMOUNTS: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
+fn mob_absorption_amounts() -> &'static Mutex<EntityIntMap<f32>> {
+    MOB_ABSORPTION_AMOUNTS.get_or_init(Mutex::default)
 }
 /// Hard ceiling on `MOB_LAST_HURT_AMOUNT` rows. Both side tables mirror live
 /// mobs, which `MOB_CAP` already bounds, and the per-tick retain drops ids the
@@ -5015,7 +5015,7 @@ fn bound_mob_last_hurt_amount(map: &mut HashMap<i32, f32>) {
 }
 
 /// Enforce [`MAX_MOB_EFFECTS_ENTRIES`] after the live-id retain sweep.
-fn bound_mob_effects(map: &mut HashMap<i32, Vec<Eff>>) {
+fn bound_mob_effects(map: &mut EntityIntMap<Vec<Eff>>) {
     while map.len() > MAX_MOB_EFFECTS_ENTRIES {
         let Some(eid) = map.keys().next().copied() else {
             break;
@@ -14161,7 +14161,7 @@ mod dim_entity_tests {
         tile_drops: u8,
         mob_loot: u8,
         scheduled: scheduled_ticks::ScheduledTicks,
-        fire_ticks: HashMap<i32, u32>,
+        fire_ticks: EntityIntMap<u32>,
         sheared: HashSet<i32>,
         loot_hits: HashMap<i32, MobLootHit>,
         tick: u64,

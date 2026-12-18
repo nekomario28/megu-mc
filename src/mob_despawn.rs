@@ -33,9 +33,9 @@ fn should_exempt_from_despawn(flags: MobPersistenceFlags) -> bool {
 
 /// Call from an entity interaction whenever its persistent attributes change.
 /// Entries are keyed by the live entity id, which is unique within a session.
-fn mob_persistence_flags() -> &'static Mutex<HashMap<i32, MobPersistenceFlags>> {
-    static FLAGS: OnceLock<Mutex<HashMap<i32, MobPersistenceFlags>>> = OnceLock::new();
-    FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+fn mob_persistence_flags() -> &'static Mutex<EntityIntMap<MobPersistenceFlags>> {
+    static FLAGS: OnceLock<Mutex<EntityIntMap<MobPersistenceFlags>>> = OnceLock::new();
+    FLAGS.get_or_init(Mutex::default)
 }
 
 fn set_mob_persistence_flags(eid: i32, flags: MobPersistenceFlags) {
@@ -82,9 +82,9 @@ pub(crate) fn mark_mob_bucket_spawned(eid: i32) {
 /// Items a live mob picked up off the ground (entity id -> item id). Vanilla
 /// `Mob`/`Fox`/`Allay` pickup implies `PersistenceRequired`: a mob carrying a
 /// found item never despawns.
-pub(crate) fn mob_picked_up_items() -> &'static Mutex<HashMap<i32, u32>> {
-    static ITEMS: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
-    ITEMS.get_or_init(|| Mutex::new(HashMap::new()))
+pub(crate) fn mob_picked_up_items() -> &'static Mutex<EntityIntMap<u32>> {
+    static ITEMS: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
+    ITEMS.get_or_init(Mutex::default)
 }
 
 /// Record one picked-up item and set `PersistenceRequired`, matching the
@@ -801,6 +801,12 @@ fn discard_natural_hostiles(discarded: &HashMap<i32, Arc<Mob>>) {
         });
         removed
     });
+    if !removed.is_empty() {
+        // The registry prune reads this: mobs left the list here, and the
+        // side-table sweep has to run for the next `mob_tick` even though the
+        // list length may be unchanged by a same-tick spawn.
+        bump_mob_death_epoch();
+    }
     for (eid, etype) in removed {
         live_mob_states()
             .lock()

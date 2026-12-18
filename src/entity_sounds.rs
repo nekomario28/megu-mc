@@ -397,18 +397,22 @@ struct MobSoundState {
     last_z: f64,
 }
 
-fn mob_sound_state() -> &'static Mutex<HashMap<i32, MobSoundState>> {
-    static STATE: OnceLock<Mutex<HashMap<i32, MobSoundState>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+fn mob_sound_state() -> &'static Mutex<EntityIntMap<MobSoundState>> {
+    static STATE: OnceLock<Mutex<EntityIntMap<MobSoundState>>> = OnceLock::new();
+    STATE.get_or_init(Mutex::default)
 }
 
 /// Prune the per-eid sound state to mobs still live — dead, despawned and
 /// converted-away mobs must not leak accumulator entries over a long-running
-/// server. Runs once per entity-tick pass next to `mob_vocalize_tick`.
-pub(crate) fn mob_sound_state_prune() {
-    let Ok(guard) = mobs().try_lock() else { return };
-    let live: HashSet<i32> = guard.iter().map(|m| m.eid).collect();
-    drop(guard);
+/// server.
+///
+/// Runs once per entity-tick pass, against the id set
+/// `prune_dead_mob_registries` already built from this tick's `mobs()` read, so
+/// the sweep costs one guard and no set of its own. `retire_mob_side_tables`
+/// drops a dying mob's entry with the mob, so this only has to catch ids that
+/// left the mob list without passing through it; the caller therefore runs it
+/// only when the live set actually changed.
+pub(crate) fn mob_sound_state_prune(live: &EntityIntSet) {
     lk(mob_sound_state()).retain(|eid, _| live.contains(eid));
 }
 

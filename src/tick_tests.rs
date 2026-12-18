@@ -12517,3 +12517,304 @@ mod live_column_tests {
         drop_column(dim, cx, cz);
     }
 }
+
+/// M53-B: the server-side mob tick fast path.
+///
+/// Three exactness properties the perf work cannot be allowed to break:
+/// the integer-hashed entity side tables answer every id the SipHash ones did;
+/// the death-epoch gate skips the registry prune only when nothing died; and the
+/// retained work buffer feeds the fire/persistence step the same mobs a freshly
+/// built one did.
+mod m53_mob_tick_perf_tests {
+    use super::*;
+
+    /// The first sweep of a process (or of a fixture) must always run: a stamp
+    /// that no list can carry is the same "nothing has been pruned yet" state
+    /// `MOB_TICK_SCRATCH` starts in.
+    fn never_pruned() -> MobSetStamp {
+        MobSetStamp {
+            epoch: 0,
+            len: usize::MAX,
+            eid_xor: 0,
+            eid_sum: 0,
+        }
+    }
+
+    fn drop_at(eid: i32, item: i64, pos: (f64, f64, f64)) -> Drop {
+        Drop {
+            eid,
+            x: pos.0,
+            y: pos.1,
+            z: pos.2,
+            item,
+            cnt: 1,
+            comps: Vec::new(),
+            age: 0,
+            target: None,
+            thrower: None,
+        }
+    }
+
+    #[test]
+    fn entity_int_sided_tables_roundtrip_every_entity_id() {
+        // Entity ids are dense sequential integers handed out by `NEXT_EID`, so
+        // the table has to carry a full wave of them — and the negative ids a
+        // protocol packet can carry must not alias their positive counterparts.
+        let mut map: EntityIntMap<usize> = EntityIntMap::default();
+        let eids: Vec<i32> = (0..4096).map(|i| 1 + i * 3).collect();
+        for (idx, eid) in eids.iter().enumerate() {
+            map.insert(*eid, idx);
+        }
+        assert_eq!(map.len(), eids.len(), "no id collides with another");
+        for (idx, eid) in eids.iter().enumerate() {
+            assert_eq!(map.get(eid).copied(), Some(idx));
+        }
+        map.insert(-7, 4096);
+        assert_eq!(map.get(&-7).copied(), Some(4096));
+        assert_eq!(map.get(&7).copied(), Some(2), "`-7` is not `7`");
+        assert_eq!(map.remove(&-7), Some(4096));
+        assert!(!map.contains_key(&-7));
+        map.retain(|eid, _| *eid % 2 == 1);
+        assert!(map.keys().all(|eid| *eid % 2 == 1));
+
+        let mut set: EntityIntSet = EntityIntSet::default();
+        assert!(set.insert(42));
+        assert!(!set.insert(42), "a set entry is inserted once");
+        assert!(set.contains(&42));
+        assert!(!set.contains(&43));
+        set.clear();
+        assert!(set.is_empty());
+
+        // The hasher's own contract: equal keys hash equal, and sequential ids
+        // spread across the bucket space instead of bunching the way an
+        // identity hash would.
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let builder = std::hash::BuildHasherDefault::<EntityIntHasher>::default();
+        let hash_of = |eid: i32| {
+            let mut hasher = builder.build_hasher();
+            eid.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash_of(9_001), hash_of(9_001));
+        let spread: std::collections::HashSet<u64> = (0..1024i32).map(hash_of).collect();
+        assert_eq!(
+            spread.len(),
+            1024,
+            "1024 sequential entity ids must land in 1024 distinct hash values"
+        );
+    }
+
+    #[test]
+    fn the_registry_prune_skips_a_tick_that_changed_no_mob_and_runs_on_a_death() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let saved_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_falls = std::mem::take(
+            &mut *mob_fall_distances()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let cow_t = name_to_etype("cow").unwrap();
+
+        let mut snap: Vec<Arc<Mob>> = Vec::new();
+        let mut alive = EntityIntSet::default();
+        let mut pruned = never_pruned();
+
+        let a = test_mob(93_001, cow_t, (0.5, 70.0, 0.5), 10.0);
+        let b = test_mob(93_002, cow_t, (1.5, 70.0, 0.5), 10.0);
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![a.clone(), b.clone()];
+        // A row the previous world left for an id no live mob carries.
+        mob_fall_distances()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(93_999, 3.0);
+
+        assert!(
+            prune_dead_mob_registries(&mut snap, &mut alive, &mut pruned),
+            "the first sweep of a fixture must always run"
+        );
+        assert_eq!(snap.len(), 2, "the snapshot is refilled either way");
+        assert!(
+            !mob_fall_distances()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&93_999),
+            "a stale row is swept by the sweep that runs"
+        );
+        assert!(alive.contains(&93_001) && alive.contains(&93_002));
+
+        // Nothing died: the sweep is skipped, so a row that appears between two
+        // ticks is still there afterwards. That is the whole saving — six
+        // `retain` scans and a set build per tick on an idle server.
+        mob_fall_distances()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(93_998, 1.0);
+        assert!(
+            !prune_dead_mob_registries(&mut snap, &mut alive, &mut pruned),
+            "an unchanged mob set must not re-scan every registry"
+        );
+        assert!(
+            mob_fall_distances()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&93_998),
+            "the skipped sweep did nothing at all"
+        );
+        mob_fall_distances()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&93_998);
+
+        // `b` dies and `c` spawns in the same tick, so the length is unchanged:
+        // the eid fingerprint, not the count, is what catches it.
+        let c = test_mob(93_003, cow_t, (2.5, 70.0, 0.5), 10.0);
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![a.clone(), c.clone()];
+        mob_fall_distances()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(93_002, 5.0);
+        assert!(
+            prune_dead_mob_registries(&mut snap, &mut alive, &mut pruned),
+            "a death must run the sweep even when the mob count is unchanged"
+        );
+        assert!(
+            !mob_fall_distances()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&93_002),
+            "the dead mob's row is gone"
+        );
+        assert!(alive.contains(&93_003) && !alive.contains(&93_002));
+
+        // A removal site that bumped the epoch while the id set stood still: the
+        // counter alone is enough to force the sweep back on.
+        bump_mob_death_epoch();
+        assert!(
+            prune_dead_mob_registries(&mut snap, &mut alive, &mut pruned),
+            "a bumped death epoch re-runs the sweep"
+        );
+
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = saved_mobs;
+        *mob_fall_distances()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved_falls;
+    }
+
+    #[test]
+    fn the_fire_and_persistence_pass_reads_a_retained_work_buffer_like_a_fresh_one() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let saved_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_raining = RAINING.swap(0, Ordering::Relaxed);
+        let saved_tick = TICK_IDX.load(Ordering::Relaxed);
+        let zombie_t = name_to_etype("zombie").unwrap();
+        let stone = name_to_item("stone").unwrap();
+        let (near, far) = (93_501, 93_502);
+        let near_mob = test_mob(near, zombie_t, (0.5, 120.0, 0.5), 10.0);
+        let far_mob = test_mob(far, zombie_t, (400.5, 120.0, 400.5), 10.0);
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![near_mob.clone()];
+        for eid in [near, far] {
+            // The pickup roll is a `finalizeSpawn` draw, so pin it: the test is
+            // about the work buffer, not about the RNG.
+            set_mob_can_pick_up_loot(eid, true);
+        }
+        // A dry tick on a burn boundary: every burning mob pays exactly one
+        // countdown step and, on that step, one point of damage.
+        TICK_IDX.store(server_ticks(MOB_BURN_TICK_GT), Ordering::Relaxed);
+
+        // The retained run first fills the buffer with a mob that stands nowhere
+        // near the drop, so the slot the second call reuses holds another id,
+        // another position and another health.
+        let mut retained: Vec<Mob> = Vec::new();
+        let retained_out = {
+            ignite_mob(far, server_ticks(80) as u32);
+            ignite_mob(near, server_ticks(80) as u32);
+            mob_fire_and_persistence_tick(std::slice::from_ref(&far_mob), &mut retained);
+            let far_fire = mob_fire_ticks_of(far);
+            drops()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(drop_at(93_601, stone, (0.5, 120.0, 0.5)));
+            *near_mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+            ignite_mob(near, server_ticks(80) as u32);
+            mob_fire_and_persistence_tick(std::slice::from_ref(&near_mob), &mut retained);
+            let held = mob_picked_up_items()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&near)
+                .copied();
+            (
+                far_fire,
+                mob_fire_ticks_of(near),
+                *near_mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                held,
+            )
+        };
+
+        // The same two mobs against a buffer that has never held one.
+        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        clear_mob_persistence_state(near);
+        let mut fresh: Vec<Mob> = Vec::new();
+        let fresh_out = {
+            ignite_mob(far, server_ticks(80) as u32);
+            mob_fire_and_persistence_tick(std::slice::from_ref(&far_mob), &mut fresh);
+            let far_fire = mob_fire_ticks_of(far);
+            drops()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(drop_at(93_601, stone, (0.5, 120.0, 0.5)));
+            *near_mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+            ignite_mob(near, server_ticks(80) as u32);
+            mob_fire_and_persistence_tick(std::slice::from_ref(&near_mob), &mut fresh);
+            let held = mob_picked_up_items()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&near)
+                .copied();
+            (
+                far_fire,
+                mob_fire_ticks_of(near),
+                *near_mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                held,
+            )
+        };
+        assert_eq!(
+            retained_out, fresh_out,
+            "a reused work slot must read back exactly what a fresh one does"
+        );
+        assert_eq!(
+            retained_out.1,
+            server_ticks(80) as u32 - 1,
+            "the burning mob inside the pass pays one countdown step"
+        );
+        assert!(
+            retained_out.2 < 10.0,
+            "the burn boundary pays one point of fire damage"
+        );
+        assert_eq!(
+            retained_out.3,
+            Some(stone as u32),
+            "the near mob takes the drop it stands on"
+        );
+        assert!(
+            !mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the pickup does not disturb the live list"
+        );
+
+        for eid in [near, far] {
+            extinguish_mob_fire(eid);
+            clear_mob_persistence_state(eid);
+            clear_mob_can_pick_up_loot(eid);
+            // The fire damage above is a real hit: it left the loot-roll
+            // context and the hurt stamps behind for these two ids.
+            lk(mob_loot_hits()).remove(&eid);
+        }
+        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved_drops;
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = saved_mobs;
+        RAINING.store(saved_raining, Ordering::Relaxed);
+        TICK_IDX.store(saved_tick, Ordering::Relaxed);
+    }
+}

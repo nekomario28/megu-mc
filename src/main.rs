@@ -363,9 +363,9 @@ mod evict_oldest_front_tests {
 // chunk of a structure.
 const FRAME_CAP: usize = 4096;
 
-fn mob_fall_distances() -> &'static Mutex<HashMap<i32, f32>> {
-    static FALL_DISTANCES: OnceLock<Mutex<HashMap<i32, f32>>> = OnceLock::new();
-    FALL_DISTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+fn mob_fall_distances() -> &'static Mutex<EntityIntMap<f32>> {
+    static FALL_DISTANCES: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
+    FALL_DISTANCES.get_or_init(Mutex::default)
 }
 
 /// Vanilla `LivingEntity` types whose `causeFallDamage` is disabled either by
@@ -707,6 +707,73 @@ static MOBS: OnceLock<Mutex<Vec<Arc<Mob>>>> = OnceLock::new();
 fn mobs() -> &'static Mutex<Vec<Arc<Mob>>> {
     MOBS.get_or_init(|| Mutex::new(Vec::new()))
 }
+
+/// Hasher for the per-entity side tables, which are all keyed by the 4-byte
+/// `Entity.getId()`.
+///
+/// The default `HashMap` hasher is SipHash-1-3 under a per-process random key:
+/// four mixing rounds for a key that is already a dense sequential integer, paid
+/// on every per-mob lookup of every tick across every registry below. This is
+/// the FxHash shape — rotate, xor, one multiply. The key stream is built by the
+/// server itself (`NEXT_EID`), never taken from a packet field a client picks,
+/// so there is no collision-injection surface to defend against here.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct EntityIntHasher {
+    hash: u64,
+}
+
+/// FxHash's 64-bit odd multiplier (2^64 / golden ratio).
+const ENTITY_INT_HASH_MUL: u64 = 0x517c_c1b7_2722_0a95;
+
+impl EntityIntHasher {
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(ENTITY_INT_HASH_MUL);
+    }
+}
+
+impl std::hash::Hasher for EntityIntHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    /// The fallback for any key shape without a specialised `write_*` below:
+    /// fold the bytes in 8-byte words, then the tail. The side tables are only
+    /// ever keyed by `i32`, so this exists for correctness, not for speed.
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for chunk in &mut words {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.mix(u64::from_ne_bytes(word));
+        }
+        let tail = words.remainder();
+        if !tail.is_empty() {
+            let mut word = [0u8; 8];
+            word[..tail.len()].copy_from_slice(tail);
+            self.mix(u64::from_ne_bytes(word));
+        }
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.mix(u64::from(value as u32));
+    }
+}
+
+/// One per-entity side table: `HashMap` keyed by entity id, [`EntityIntHasher`].
+pub(crate) type EntityIntMap<V> =
+    std::collections::HashMap<i32, V, std::hash::BuildHasherDefault<EntityIntHasher>>;
+
+/// The set shape of [`EntityIntMap`].
+pub(crate) type EntityIntSet =
+    std::collections::HashSet<i32, std::hash::BuildHasherDefault<EntityIntHasher>>;
+
+// Four mob tables still run the default hasher, and not because they were
+// missed: `sheared()`, `sitting_cats()`, `live_mob_states()` and
+// `mob_last_hurt_amount()` are parked and restored by fixtures that `mem::take`
+// them into a concretely typed field — `WorldOwnedEntityState` in `save_v2.rs`,
+// `BotNet2World` in `play_protocol.rs`, `OwnerWorld` in `explode_owner_tests.rs`,
+// and one local fixture map in this file. Widening the alias reaches those
+// types too, so each of them needs the fixture and the table change at once.
 
 /// Reclaim the backing store of a per-tick accretion Vec after a sweep left
 /// it nearly empty: a one-time spike would otherwise pin its peak capacity
@@ -5431,7 +5498,7 @@ fn water_tick() {
 thread_local! {
     // Goal trait objects stay on the server tick thread. Network handlers own
     // interaction and death events, so the separate behavior store is shared.
-    static LIVE_MOB_AI: std::cell::RefCell<HashMap<i32, MobAiProfile>> = Default::default();
+    static LIVE_MOB_AI: std::cell::RefCell<EntityIntMap<MobAiProfile>> = Default::default();
 }
 
 struct LiveMobState {
@@ -5458,8 +5525,8 @@ fn live_mob_states() -> &'static Mutex<HashMap<i32, LiveMobState>> {
 /// Vanilla `AgeableMob.age`: negative while the mob is a baby counting up to
 /// adult (`setBaby` writes -24000, `ageUp` adds 1 per tick). Only mobs that
 /// can be young carry an entry; adults have none.
-fn live_mob_ages() -> &'static Mutex<HashMap<i32, i32>> {
-    static AGES: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+fn live_mob_ages() -> &'static Mutex<EntityIntMap<i32>> {
+    static AGES: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
     AGES.get_or_init(Mutex::default)
 }
 
@@ -5794,6 +5861,9 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
     let mob = mobs.remove(index);
     shrink_if_sparse(&mut mobs);
     drop(mobs);
+    // The registry prune reads this: a mob left the list, so its side-table rows
+    // must be swept on the next `mob_tick`.
+    bump_mob_death_epoch();
     retire_mob_side_tables(eid, mob.etype, true);
     // Vanilla `Entity.remove` drops the leash at the dying entity; any tether
     // this mob anchored (a mob cannot hold a lead, but the generic table does
@@ -5825,6 +5895,9 @@ fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
     let hp = default_mob_hp(spec.name);
     let fresh = new_live_mob(etype, dim, pos, hp, None);
     *slot = fresh.clone();
+    // `convertTo` is a `discard` + `addFreshEntity`: the old id leaves the live
+    // set even though the slot is reused, so the prune has to run again.
+    bump_mob_death_epoch();
     live_mob_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5870,9 +5943,9 @@ fn entity_tethers() -> &'static Mutex<HashMap<i32, EntityTether>> {
 }
 /// Custom names applied by `name_tag`, keyed by the mob's entity id. Metadata
 /// slot 2/3 broadcasts keep the viewers in sync; the entry dies with the mob.
-static MOB_CUSTOM_NAMES: OnceLock<Mutex<HashMap<i32, String>>> = OnceLock::new();
-fn mob_custom_names() -> &'static Mutex<HashMap<i32, String>> {
-    MOB_CUSTOM_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+static MOB_CUSTOM_NAMES: OnceLock<Mutex<EntityIntMap<String>>> = OnceLock::new();
+fn mob_custom_names() -> &'static Mutex<EntityIntMap<String>> {
+    MOB_CUSTOM_NAMES.get_or_init(Mutex::default)
 }
 /// Live `leash_knot` entities: knot eid -> (dimension, fence block position).
 static LEASH_KNOTS: OnceLock<Mutex<HashMap<i32, (DimId, BlockPos)>>> = OnceLock::new();
@@ -8088,8 +8161,8 @@ enum W1LiveMobAi {
     Guardian(GuardianBehavior),
 }
 
-fn w1_live_mob_ai() -> &'static Mutex<HashMap<i32, W1LiveMobAi>> {
-    static AI: OnceLock<Mutex<HashMap<i32, W1LiveMobAi>>> = OnceLock::new();
+fn w1_live_mob_ai() -> &'static Mutex<EntityIntMap<W1LiveMobAi>> {
+    static AI: OnceLock<Mutex<EntityIntMap<W1LiveMobAi>>> = OnceLock::new();
     AI.get_or_init(Mutex::default)
 }
 
@@ -8118,19 +8191,19 @@ fn w1_evoker_fangs() -> &'static Mutex<Vec<(i32, i32)>> {
 /// Wool colors the live wololo wrote: mob eid -> dye index. Sheep colors are
 /// not instanced at spawn yet, so an unrecorded sheep still counts as a blue
 /// candidate for the easter-egg spell.
-fn w1_wool_colors() -> &'static Mutex<HashMap<i32, u8>> {
-    static WOOL: OnceLock<Mutex<HashMap<i32, u8>>> = OnceLock::new();
+fn w1_wool_colors() -> &'static Mutex<EntityIntMap<u8>> {
+    static WOOL: OnceLock<Mutex<EntityIntMap<u8>>> = OnceLock::new();
     WOOL.get_or_init(Mutex::default)
 }
 
 const MAX_PLAYER_FIRE_TICKS: usize = 4096;
 
-fn player_fire_ticks() -> &'static Mutex<HashMap<i32, i32>> {
-    static FIRE: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+fn player_fire_ticks() -> &'static Mutex<EntityIntMap<i32>> {
+    static FIRE: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
     FIRE.get_or_init(Mutex::default)
 }
 
-fn note_player_fire_ticks(timers: &mut HashMap<i32, i32>, eid: i32, burn: i32) {
+fn note_player_fire_ticks(timers: &mut EntityIntMap<i32>, eid: i32, burn: i32) {
     if !timers.contains_key(&eid) && timers.len() >= MAX_PLAYER_FIRE_TICKS {
         timers.retain(|_, &mut left| left > 0);
         if timers.len() >= MAX_PLAYER_FIRE_TICKS {
@@ -8170,16 +8243,16 @@ fn w1_evoker_fangs_tick() {
 
 /// Per-player powder-snow contact time in server ticks (`Entity#getTicksFrozen`
 /// is not instanced on `Client` yet, so the live ramp is tracked here).
-fn w1_frozen_ticks() -> &'static Mutex<HashMap<i32, u64>> {
-    static FROZEN: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
+fn w1_frozen_ticks() -> &'static Mutex<EntityIntMap<u64>> {
+    static FROZEN: OnceLock<Mutex<EntityIntMap<u64>>> = OnceLock::new();
     FROZEN.get_or_init(Mutex::default)
 }
 
 /// Vanilla `LivingEntity.bB`: per-entity count of consecutive fall-flying
 /// ticks (`Client` carries no such field yet). The counter resets the tick
 /// the glide ends, exactly like `updateFallFlying` zeroing it.
-fn elytra_glide_ticks() -> &'static Mutex<HashMap<i32, u32>> {
-    static GLIDE: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
+fn elytra_glide_ticks() -> &'static Mutex<EntityIntMap<u32>> {
+    static GLIDE: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
     GLIDE.get_or_init(Mutex::default)
 }
 
@@ -9646,6 +9719,56 @@ fn w1_hostile_mob_tick(
     }
 }
 
+/// M53-B: bumped whenever a mob leaves `mobs()`.
+///
+/// The per-mob registries are pruned against the live id set, which cost a
+/// `HashSet` allocation, six global guards and six `retain` scans every tick
+/// even when nothing had died. Nothing can leave the mob list without either
+/// bumping this counter (every removal site in this file and
+/// `mob_despawn.rs`) or changing [`MobSetStamp`]'s eid fingerprint, so a tick
+/// that matches its predecessor's stamp has nothing to prune.
+static MOB_DEATH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn bump_mob_death_epoch() {
+    MOB_DEATH_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// The mob set one prune sweep ran against: the death epoch, the list length
+/// and a fingerprint of every entity id in it.
+///
+/// `len` alone is not enough — a mob can die and a newborn be added in the same
+/// tick, leaving the count unchanged — and the epoch alone is not enough — a
+/// test or a fixture can replace `mobs()` wholesale, and the boat removal in
+/// `play_protocol` does exactly that. Both together, plus the id fingerprint,
+/// make a false "nothing changed" answer unreachable: the stamp is derived from
+/// the list itself, so any list whose ids differ produces a different stamp.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MobSetStamp {
+    epoch: u64,
+    len: usize,
+    eid_xor: u64,
+    eid_sum: u64,
+}
+
+impl MobSetStamp {
+    /// Fold one entity id in. `mix` is the splitmix64 finalizer, so two ids that
+    /// differ in a single bit move both accumulators.
+    fn fold(&mut self, eid: i32) {
+        let mixed = entity_id_fingerprint(eid);
+        self.eid_xor ^= mixed;
+        self.eid_sum = self.eid_sum.wrapping_add(mixed.rotate_left(32));
+    }
+}
+
+/// splitmix64's finalizer over one entity id: the per-id half of
+/// [`MobSetStamp`].
+fn entity_id_fingerprint(eid: i32) -> u64 {
+    let mut x = u64::from(eid as u32).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// MEGA-W2 §3.3: `mob_tick`'s per-tick scratch, hoisted so a steady-state
 /// tick refills existing buffers instead of re-allocating the client
 /// snapshot, the mob snapshot and each dimension's filter list.
@@ -9655,6 +9778,19 @@ struct MobTickScratch {
     breed_cands: Vec<u32>,
     /// One prepared stage per registered dimension, retained across ticks.
     dims: Vec<DimTickStage>,
+    /// The live mobs inside this tick's entity-ticking window, in `mobs()`
+    /// order. Built once per tick and shared by the vocalize pass and the
+    /// fire/persistence pass; both used to re-clone `mobs()` and re-lock every
+    /// mob's position for themselves.
+    ticking: Vec<Arc<Mob>>,
+    /// The persistence step's per-mob work copies, also retained: rebuilding
+    /// them allocated ten `Mutex`es per mob per tick.
+    work: Vec<Mob>,
+    /// The live id set the registry prune filters on, retained so a death sweep
+    /// does not allocate one.
+    alive: Option<EntityIntSet>,
+    /// The mob set the last prune sweep ran against.
+    pruned: MobSetStamp,
 }
 
 thread_local! {
@@ -9665,6 +9801,15 @@ thread_local! {
                 snap: Vec::new(),
                 breed_cands: Vec::new(),
                 dims: Vec::new(),
+                ticking: Vec::new(),
+                work: Vec::new(),
+                alive: None,
+                pruned: MobSetStamp {
+                    epoch: 0,
+                    len: usize::MAX,
+                    eid_xor: 0,
+                    eid_sum: 0,
+                },
             })
         };
 }
@@ -9672,16 +9817,52 @@ thread_local! {
 /// Prune the per-mob registries to the ids that are still alive and refill the
 /// tick's mob snapshot from the same read.
 ///
+/// Vanilla owner: there is none — the registries are Megu's per-entity side
+/// tables, and vanilla drops an entity's state by dropping the entity. Megu
+/// owner: this sweep is the `Entity.remove` tail for every table that
+/// `retire_mob_side_tables` does not already own.
+///
 /// Each registry is locked in its own scope. They are six independent maps that
 /// all filter on one `alive` set, so the set is computed once and no two of
 /// their guards are ever held together.
-fn prune_dead_mob_registries(snap: &mut Vec<Arc<Mob>>) {
-    let alive: HashSet<i32> = {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-        snap.clear();
-        snap.extend(mobs.iter().cloned());
-        mobs.iter().map(|mob| mob.eid).collect()
+///
+/// Returns `true` when the sweep ran, i.e. when the live mob set differs from
+/// the one the previous sweep saw. `snap` is refilled either way — the tick
+/// needs the snapshot regardless — but a tick in which no mob died skips the
+/// `alive` set refill, the six guards and the six `retain` scans entirely.
+fn prune_dead_mob_registries(
+    snap: &mut Vec<Arc<Mob>>,
+    alive: &mut EntityIntSet,
+    pruned: &mut MobSetStamp,
+) -> bool {
+    // The death epoch is read *before* the list: a removal that lands between
+    // the two reads bumps the counter to a value this stamp cannot carry, so
+    // the next sweep re-runs instead of trusting a half-observed set.
+    let mut stamp = MobSetStamp {
+        epoch: MOB_DEATH_EPOCH.load(Ordering::Acquire),
+        len: 0,
+        eid_xor: 0,
+        eid_sum: 0,
     };
+    snap.clear();
+    {
+        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        snap.reserve(mobs.len());
+        for mob in mobs.iter() {
+            stamp.fold(mob.eid);
+            snap.push(Arc::clone(mob));
+        }
+    }
+    stamp.len = snap.len();
+    if stamp == *pruned {
+        return false;
+    }
+    *pruned = stamp;
+    // `mobs()` cannot hold the same id twice, so the retained set is exactly
+    // what `snap.iter().map(eid).collect()` built before.
+    alive.clear();
+    alive.reserve(snap.len());
+    alive.extend(snap.iter().map(|mob| mob.eid));
     mob_fall_distances()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -9703,6 +9884,7 @@ fn prune_dead_mob_registries(snap: &mut Vec<Arc<Mob>>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| alive.contains(eid));
+    true
 }
 
 /// The chunks this tick runs entity ticking in, sampled once from the
@@ -9777,19 +9959,28 @@ impl EntityTickingWindow {
     }
 }
 
-/// The live mobs in entity-ticking chunks this tick, in `mobs()` order.
+/// Refill `out` with the live mobs in entity-ticking chunks this tick, in
+/// `mobs()` order.
 ///
-/// This is the list `mob_fire_and_persistence_tick` runs its fire countdown,
-/// pickup pass and persistence AI over. A mob in a chunk no player simulates
-/// keeps all of it frozen, like vanilla, and never costs the snapshot worker
-/// pool a read of the chunk it stands in.
-fn entity_ticking_mobs(window: &EntityTickingWindow) -> Vec<Arc<Mob>> {
-    let mut live: Vec<Arc<Mob>> = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    live.retain(|mob| {
+/// This is the list `mob_vocalize_tick` and `mob_fire_and_persistence_tick` run
+/// over. A mob in a chunk no player simulates keeps all of it frozen, like
+/// vanilla, and never costs the snapshot worker pool a read of the chunk it
+/// stands in. `out` is scratch: it keeps its capacity across ticks, so the
+/// steady state clones the `Arc`s and nothing else.
+fn refill_entity_ticking_mobs(window: &EntityTickingWindow, out: &mut Vec<Arc<Mob>>) {
+    out.clear();
+    {
+        // The mob list and the per-mob position lock are taken in two separate
+        // passes: `mobs()` never nests with `mob.pos` here, which is the order
+        // every other writer to these two takes them in.
+        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        out.reserve(mobs.len());
+        out.extend(mobs.iter().cloned());
+    }
+    out.retain(|mob| {
         let (x, _, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         window.ticks_entity(mob.dim, x, z)
     });
-    live
 }
 
 /// Test view of what `mob_tick` actually staged last tick, across every
@@ -9818,6 +10009,10 @@ fn mob_tick() {
             snap,
             breed_cands,
             dims,
+            ticking,
+            work,
+            alive,
+            pruned,
         } = &mut *scratch.borrow_mut();
         clients_snap.clear();
         {
@@ -9827,7 +10022,16 @@ fn mob_tick() {
         let players: Vec<_> = clients_snap.iter().map(LiveMobPlayer::new).collect();
         // PR #66: despawn before taking the simulation snapshot.
         tick_natural_hostile_despawn();
-        prune_dead_mob_registries(snap);
+        let alive = alive.get_or_insert_with(EntityIntSet::default);
+        let changed = prune_dead_mob_registries(snap, alive, pruned);
+        // The sound registry is pruned against the same id set the death sweep
+        // just refreshed. `retire_mob_side_tables` takes a dying mob's sound
+        // state with it, so this sweep only has to catch entries whose mob left
+        // the list without passing through it — and it therefore only has to
+        // run when the list changed at all.
+        if changed {
+            mob_sound_state_prune(alive);
+        }
         w1_evoker_fangs_tick();
         if players.is_empty() {
             return;
@@ -9884,58 +10088,101 @@ fn mob_tick() {
         // `Mob.baseTick` ambient countdown + `Entity.move` step accumulator —
         // after the commit pass so positions are this tick's, before the
         // fire/persistence sweep.
-        {
-            let vocal_mobs = entity_ticking_mobs(&window);
-            for mob in &vocal_mobs {
-                mob_vocalize_tick(mob);
-                if let Some(spec) = entity_spec_by_id(mob.etype) {
-                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = landing::dispatch_entity_inside_block(
-                        mob.dim,
-                        mx.floor() as i32,
-                        my.floor() as i32,
-                        mz.floor() as i32,
-                        spec.name,
-                    );
-                }
+        //
+        // One list serves both passes: each of them used to clone `mobs()` and
+        // lock every mob's position for itself, right after the stage above had
+        // already paid both. It is refilled from `mobs()` — not filtered out of
+        // `snap` — so a mob spawned by the commit pass (breeding, a conversion,
+        // a raid wave) is still in it, exactly as it was when the same list was
+        // rebuilt twice.
+        refill_entity_ticking_mobs(&window, &mut *ticking);
+        let deaths_before = MOB_DEATH_EPOCH.load(Ordering::Acquire);
+        for mob in ticking.iter() {
+            mob_vocalize_tick(mob);
+            if let Some(spec) = entity_spec_by_id(mob.etype) {
+                let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = landing::dispatch_entity_inside_block(
+                    mob.dim,
+                    mx.floor() as i32,
+                    my.floor() as i32,
+                    mz.floor() as i32,
+                    spec.name,
+                );
             }
-            mob_sound_state_prune();
         }
-        mob_fire_and_persistence_tick(&window);
+        // `dispatch_entity_inside_block` can kill a mob (magma, cactus, sweet
+        // berry, a fire tick), and the fire/persistence pass must not see one
+        // that died here: re-read the list only when a removal actually landed,
+        // which the death epoch answers for free.
+        if MOB_DEATH_EPOCH.load(Ordering::Acquire) != deaths_before {
+            refill_entity_ticking_mobs(&window, &mut *ticking);
+        }
+        mob_fire_and_persistence_tick(&*ticking, &mut *work);
     });
 }
 
-fn mob_fire_and_persistence_tick(window: &EntityTickingWindow) {
-    let live = entity_ticking_mobs(window);
-    // The persistence step mutates a throwaway copy of every live mob, so the
-    // copy is the stage's read-only half: it runs on the tick worker pool, and
-    // this loop rebuilds the same `Vec<Mob>` in the same order the serial
-    // `map` did. A slot the pool could not finish falls back to the identical
-    // inline read.
-    let mut fields_batch = crate::tick_workers::mob_field_snapshot_batch(&live);
-    let mut tick_mobs: Vec<Mob> = Vec::with_capacity(live.len());
+/// Refill `out` with one work copy per live mob, reusing the copies it already
+/// holds.
+///
+/// A slot that already exists keeps its ten `Mutex`es and only has its contents
+/// overwritten, through `Mutex::get_mut` — no lock, no allocation. Only a tick
+/// with more live mobs than the buffer has ever held allocates a new `Mob`.
+fn refill_mob_work_copies(live: &[Arc<Mob>], out: &mut Vec<Mob>) {
+    let mut fields_batch = crate::tick_workers::mob_field_snapshot_batch(live);
     for (idx, mob) in live.iter().enumerate() {
         let fields = match fields_batch.resolve(idx) {
             Some(fields) => fields,
             None => crate::tick_workers::mob_fields(mob),
         };
-        tick_mobs.push(Mob {
-            dim: mob.dim,
-            eid: mob.eid,
-            uuid: mob.uuid,
-            etype: mob.etype,
-            pos: Mutex::new(fields.pos),
-            hp: Mutex::new(fields.hp),
-            last_hit: Mutex::new(fields.last_hit),
-            hurt_at: Mutex::new(fields.hurt_at),
-            last_hurt_tick: Mutex::new(fields.last_hurt_tick),
-            fuse: Mutex::new(fields.fuse),
-            fire_ticks: Mutex::new(fields.fire_ticks),
-            love: Mutex::new(fields.love),
-            air: Mutex::new(fields.air),
-            vel: Mutex::new(fields.vel),
-        });
+        if idx >= out.len() {
+            out.push(Mob {
+                dim: mob.dim,
+                eid: mob.eid,
+                uuid: mob.uuid,
+                etype: mob.etype,
+                pos: Mutex::new(fields.pos),
+                hp: Mutex::new(fields.hp),
+                last_hit: Mutex::new(fields.last_hit),
+                hurt_at: Mutex::new(fields.hurt_at),
+                last_hurt_tick: Mutex::new(fields.last_hurt_tick),
+                fuse: Mutex::new(fields.fuse),
+                fire_ticks: Mutex::new(fields.fire_ticks),
+                love: Mutex::new(fields.love),
+                air: Mutex::new(fields.air),
+                vel: Mutex::new(fields.vel),
+            });
+            continue;
+        }
+        let slot = &mut out[idx];
+        slot.dim = mob.dim;
+        slot.eid = mob.eid;
+        slot.uuid = mob.uuid;
+        slot.etype = mob.etype;
+        *slot.pos.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.pos;
+        *slot.hp.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.hp;
+        *slot.last_hit.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.last_hit;
+        *slot.hurt_at.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.hurt_at;
+        *slot.last_hurt_tick.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.last_hurt_tick;
+        *slot.fuse.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.fuse;
+        *slot.fire_ticks.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.fire_ticks;
+        *slot.love.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.love;
+        *slot.air.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.air;
+        *slot.vel.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.vel;
     }
+}
+
+fn mob_fire_and_persistence_tick(live: &[Arc<Mob>], work: &mut Vec<Mob>) {
+    // The persistence step mutates a throwaway copy of every live mob: that copy
+    // is the stage's read-only half, it runs on the tick worker pool, and this
+    // loop rebuilds the same `Vec<Mob>` in the same order the serial `map` did. A
+    // slot the pool could not finish falls back to the identical inline read.
+    //
+    // The copies are `Mob`s because `try_mob_pickup_item` takes `&Mob` (its
+    // memoized `finalizeSpawn` roll is keyed by the entity and needs the record),
+    // but they are *retained* `Mob`s: one carries ten `Mutex`es, and building
+    // them fresh allocated ten per mob per tick. Each slot's fields are written
+    // through `Mutex::get_mut`, which needs neither a lock nor an allocation.
+    refill_mob_work_copies(live, work);
     let candidates: Vec<_> = {
         let world_drops = drops().lock().unwrap_or_else(|e| e.into_inner());
         let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
@@ -9953,8 +10200,11 @@ fn mob_fire_and_persistence_tick(window: &EntityTickingWindow) {
             })
             .collect()
     };
+    // Only the slots this tick's mobs fill are the step's input; the buffer may
+    // still hold copies retained from a tick with more live mobs.
+    let work = &mut work[..live.len()];
     let outcome = mob_fire_and_persistence_tick_step(
-        &mut tick_mobs,
+        work,
         &candidates,
         TICK_IDX.load(Ordering::Relaxed),
         |mob| {
@@ -10661,7 +10911,8 @@ fn commit_live_mob_dimension(
     let world = LiveWorldPathAdapter::new(dim, reg);
     // Dense eid → snapshot index for this dimension pass: the melee victim
     // lookup below used to rescan the whole snapshot per attacker.
-    let mut by_eid: HashMap<i32, usize> = HashMap::with_capacity(mobs_snap.len());
+    let mut by_eid: EntityIntMap<usize> =
+        EntityIntMap::with_capacity_and_hasher(mobs_snap.len(), Default::default());
     for (idx, mob) in mobs_snap.iter().enumerate() {
         by_eid.entry(mob.eid).or_insert(idx);
     }
@@ -10669,6 +10920,12 @@ fn commit_live_mob_dimension(
     // helmet/leather/attack-damage row the loop reads is resolved here instead
     // of one lock and one `e:<eid>` lookup per mob per fact.
     let facts = MobTickFactsBuf::acquire(mobs_snap);
+    // `LivingEntity.getTicksFrozen` — the same ramp `Entity.setTicksFrozen`
+    // drives. The table is reachable from this pass and nowhere else, so one
+    // guard spans the loop instead of one acquisition per mob.
+    const MAX_MOB_TICKS_FROZEN: usize = 8192;
+    static MOB_TICKS_FROZEN: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
+    let mut mob_ticks_frozen = lk(MOB_TICKS_FROZEN.get_or_init(Mutex::default));
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
         if dead_by_cramming[mob_idx] {
             continue;
@@ -11062,9 +11319,7 @@ fn commit_live_mob_dimension(
             etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"]) || wears_leather;
         let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
         let frozen_ticks = {
-            const MAX_MOB_TICKS_FROZEN: usize = 8192;
-            static MOB_TICKS_FROZEN: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
-            let mut map = lk(MOB_TICKS_FROZEN.get_or_init(|| Mutex::new(HashMap::new())));
+            let map = &mut *mob_ticks_frozen;
             if map.len() >= MAX_MOB_TICKS_FROZEN {
                 map.retain(|_, v| *v > 0);
                 if map.len() >= MAX_MOB_TICKS_FROZEN {
@@ -38366,7 +38621,13 @@ static WORLD_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// to stop two tests touching the world at once, and a test that has finished cannot do that.
 #[cfg(test)]
 fn world_guard() -> std::sync::MutexGuard<'static, ()> {
-    crate::test_support::global_world_test_guard()
+    let guard = crate::test_support::global_world_test_guard();
+    // A fresh test world invalidates the per-mob registry prune stamp: rows the
+    // previous test left behind in the side tables are not rows this test's mob
+    // list accounts for, and the first `mob_tick` here has to sweep them exactly
+    // the way the unconditionally-pruning sweep did.
+    bump_mob_death_epoch();
+    guard
 }
 
 /// Knobs the tick oracles drive over process-wide tick state: a fixture resets the
@@ -47332,6 +47593,16 @@ mod entity_ticking_window_tests {
         fire_eids: Vec<i32>,
     }
 
+    /// The production tick's handoff into the fire/persistence pass, for the
+    /// fixtures that drive the step directly: one entity-ticking snapshot, then
+    /// the retained work copies built from it, exactly as `mob_tick` does.
+    fn run_fire_and_persistence(window: &EntityTickingWindow) {
+        let mut live = Vec::new();
+        let mut work = Vec::new();
+        refill_entity_ticking_mobs(window, &mut live);
+        mob_fire_and_persistence_tick(&live, &mut work);
+    }
+
     impl WindowFixture {
         fn take(fire_eids: &[i32]) -> Self {
             // One registry per statement: no two of these guards is ever held
@@ -47558,7 +47829,7 @@ mod entity_ticking_window_tests {
             vec![near.clone(), distant.clone(), elsewhere.clone()];
         let (me, _peer) = player(9_614, DimId::Overworld, (0.5, 64.0, 0.5));
         let players = [LiveMobPlayer::new(&me)];
-        mob_fire_and_persistence_tick(&EntityTickingWindow::new(&players));
+        run_fire_and_persistence(&EntityTickingWindow::new(&players));
 
         assert_eq!(
             mob_fire_ticks_of(9_611),
@@ -47592,7 +47863,7 @@ mod entity_ticking_window_tests {
         let (me, _peer) = player(9_622, DimId::Overworld, (0.5, 64.0, 0.5));
         let players = [LiveMobPlayer::new(&me)];
 
-        mob_fire_and_persistence_tick(&EntityTickingWindow::new(&players));
+        run_fire_and_persistence(&EntityTickingWindow::new(&players));
         assert_eq!(
             mob_fire_ticks_of(9_621),
             40,
@@ -47603,7 +47874,7 @@ mod entity_ticking_window_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((far_chunk, 0));
-        mob_fire_and_persistence_tick(&EntityTickingWindow::new(&players));
+        run_fire_and_persistence(&EntityTickingWindow::new(&players));
         assert_eq!(
             mob_fire_ticks_of(9_621),
             39,
