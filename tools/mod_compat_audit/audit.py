@@ -135,13 +135,26 @@ def run_shimcheck(work, java_home, env, asm, jars):
     adapter = shim_root / "compat/neoforge-events"
     scanner = adapter / SCANNER
     scanner.parent.mkdir(parents=True)
+    scanner_sources = [scanner]
     shutil.copyfile(ADAPTER / SCANNER, scanner)
+    for rel_helper in (
+        Path("java/net/megu/neoforge/S1MixinRuntime.java"),
+        Path("java/net/megu/neoforge/S1MixinTransformer.java"),
+        Path("java/net/megu/neoforge/S1AccessTransformer.java"),
+        Path("java/org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java"),
+        Path("java/org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java"),
+    ):
+        src_helper = ADAPTER / rel_helper
+        dst_helper = adapter / rel_helper
+        dst_helper.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_helper, dst_helper)
+        scanner_sources.append(dst_helper)
     surface = adapter / SURFACE.name
     shutil.copyfile(SURFACE, surface)
     build = adapter / ".build"
     build.mkdir(parents=True)
     classes = build / "classes"
-    javac(java_home, env, classes, [scanner], [asm])
+    javac(java_home, env, classes, scanner_sources, [asm])
     (build / "classpath.txt").write_text(os.pathsep.join(map(str, [classes, asm])))
     result = checked([sys.executable, str(wrapper), "--json", "--surface", str(surface),
                       "--java-home", str(java_home), *map(str, jars)], env, accepted=(0, 2))

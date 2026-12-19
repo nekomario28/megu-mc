@@ -22179,10 +22179,6 @@ fn drop_live_stack_dim(dim: DimId, (x, y, z): (f64, f64, f64), stack: Stack) {
     );
 }
 
-fn drop_live_stack(pos: (f64, f64, f64), stack: Stack) {
-    drop_live_stack_dim(DimId::Overworld, pos, stack);
-}
-
 /// `Player.drop(stack, true)` from a container click: vanilla spawns the entity
 /// at eye height - 0.3, records the thrower and gives it
 /// `ItemEntity.setPickUpDelay(40)`. The drop pool carries no velocity, so the
@@ -32654,7 +32650,7 @@ fn cauldron_item_interact(
                 drop(inv);
                 if extra.1 > 0 {
                     let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    drop_live_stack((px, py + 1.3, pz), extra);
+                    drop_live_stack_dim(key.0, (px, py + 1.3, pz), extra);
                 }
             }
         }

@@ -1977,13 +1977,19 @@ fn read_dim_overlay(
 }
 
 fn apply_dim_overlay(chunks: HashMap<DimChunkKey, HashMap<u32, u32>>) {
-    let mut world = world().write_all();
-    for (key @ (dim, cx, cz), edits) in chunks {
-        world.entry(key).or_default().extend(edits);
-        // Only Overworld edits can invalidate the Overworld band/section caches.
-        if dim == DimId::Overworld {
-            bump_world_epoch(cx << 4, cz << 4);
+    let mut touched: Vec<DimChunkKey> = Vec::with_capacity(chunks.len());
+    {
+        let mut world = world().write_all();
+        for (key, edits) in chunks {
+            world.entry(key).or_default().extend(edits);
+            touched.push(key);
         }
+    }
+    // Drop stale published columns and bump chunk/opacity/LOD versions across
+    // every dimension (Overworld, Nether, End, and custom dimensions) after
+    // dropping the world write guard.
+    for (dim, cx, cz) in touched {
+        bump_world_epoch(dim, cx << 4, cz << 4);
     }
 }
 
@@ -11703,6 +11709,9 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
             }
         }
     }
+    if !parked_mobs.is_empty() {
+        bump_mob_death_epoch();
+    }
     // One store lock per statement: a `MutexGuard` temporary inside a struct
     // literal lives to the end of the whole expression, which would hold every
     // store at once — and re-locking `attrs()` there deadlocks. The loop is a
@@ -11750,17 +11759,29 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
         });
     }
     let mut parked_drops = Vec::new();
-    if dim == DimId::Overworld {
+    let drop_dim_index = drop_dims()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    {
         let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < ds.len() {
-            let in_chunk = (ds[i].x.floor() as i32).div_euclid(16) == cx
+            let in_dim = drop_dim_in(&drop_dim_index, ds[i].eid) == dim;
+            let in_chunk = in_dim
+                && (ds[i].x.floor() as i32).div_euclid(16) == cx
                 && (ds[i].z.floor() as i32).div_euclid(16) == cz;
             if in_chunk {
                 parked_drops.push(ds.remove(i));
             } else {
                 i += 1;
             }
+        }
+    }
+    if dim != DimId::Overworld && !parked_drops.is_empty() {
+        let mut dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        for d in &parked_drops {
+            dims.remove(&d.eid);
         }
     }
     (parked.len() + parked_drops.len(), parked, parked_drops)
@@ -12019,6 +12040,9 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(parked.mob);
+        }
+        for d in &archive.drops {
+            note_drop_dim(d.eid, dim);
         }
         drops()
             .lock()

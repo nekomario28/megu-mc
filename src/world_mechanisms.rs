@@ -4208,7 +4208,10 @@ fn take_live_mob(dim: DimId, eid: i32) -> Option<Arc<Mob>> {
     let index = live
         .iter()
         .position(|mob| mob.eid == eid && mob.dim == dim)?;
-    Some(live.remove(index))
+    let removed = live.remove(index);
+    drop(live);
+    bump_mob_death_epoch();
+    Some(removed)
 }
 
 /// Push a live mob back into the world, honoring [`MOB_CAP`] like every other
@@ -4371,13 +4374,19 @@ pub(crate) struct BeehiveBreak {
 /// for in [`BeehiveBreak`] — the component payload keeps it — but no phantom
 /// entity is created for it.
 fn release_hive_occupant(dim: DimId, pos: BlockPos, occupant: &BeeOccupant) {
+    if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= MOB_CAP {
+        return;
+    }
     let location = [
         f64::from(pos.0) + 0.5,
         f64::from(pos.1) + 0.5,
         f64::from(pos.2) + 0.5,
     ];
     if let Some(mob) = spawn_live_mob(dim, &occupant.entity_id, location, 0.0) {
-        let _ = push_live_mob(mob);
+        let (eid, etype) = (mob.eid, mob.etype);
+        if push_live_mob(mob).is_none() {
+            retire_mob_side_tables(eid, etype, false);
+        }
     }
 }
 
@@ -4497,22 +4506,14 @@ fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bo
     if !force_enter && !has_nectar {
         return false;
     }
-    let has_room = {
-        let store = lock_world_block_entities();
-        matches!(
-            store.get(&(dim, pos.0, pos.1, pos.2)),
-            Some(VanillaBlockEntity::Beehive(hive))
-                if hive.occupants.len() < BEEHIVE_MAX_OCCUPANTS
-        )
-    };
-    if !has_room {
-        return false;
-    }
-    let Some(bee) = take_live_mob(dim, eid) else {
+    let Some(bee) = live_mob_arc(eid).filter(|mob| mob.dim == dim) else {
         return false;
     };
     let entity_id = entity_spec_by_id(bee.etype)
         .map_or_else(|| "minecraft:bee".to_string(), |spec| spec.name.to_string());
+    // Commit the hive slot BEFORE removing the live mob from `mobs()`, so a
+    // full or broken hive leaves the bee untouched even when `mobs()` is at
+    // `MOB_CAP` (preventing loss of the live entity and side-table leaks).
     let stored = {
         let mut store = lock_world_block_entities();
         match store.get_mut(&(dim, pos.0, pos.1, pos.2)) {
@@ -4521,11 +4522,19 @@ fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bo
         }
     };
     if !stored {
-        // The hive filled or vanished between the two phases: the bee stays a
-        // live entity rather than being dropped on the floor of the registry.
-        let _ = push_live_mob(bee);
+        return false;
     }
-    stored
+    if take_live_mob(dim, eid).is_none() {
+        // The bee died or left the world concurrently between lookup and
+        // removal: roll back the hive slot so no phantom occupant remains.
+        let mut store = lock_world_block_entities();
+        if let Some(VanillaBlockEntity::Beehive(hive)) = store.get_mut(&(dim, pos.0, pos.1, pos.2))
+        {
+            hive.occupants.pop();
+        }
+        return false;
+    }
+    true
 }
 
 /// Advance every registered ticking entity for one world tick and return the

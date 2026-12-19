@@ -1816,3 +1816,189 @@ fn w5_safe_initial_world_spawn_avoids_ocean_lava_and_returns_dry_ground() {
         );
     }
 }
+
+#[test]
+fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
+    let _guard = crate::world_guard();
+    let reg = crate::block_registry::breg().expect("breg");
+    let prev_tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
+    let stone = reg.state_of("minecraft:stone", None);
+    let chest = reg.state_of("minecraft:chest", None);
+    let diamond = name_to_item("diamond").expect("diamond");
+    let before_eids: HashSet<i32> = drops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|d| d.eid)
+        .collect();
+
+    let (mut me, _peer) = crate::effect_tests::client_pair_with_eid(991_234);
+    me.name = "multidim_drop_op".to_owned();
+    let prev_ops = ops_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .clone();
+    ops_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set(&me.name, 4, false);
+    let me = Arc::new(me);
+    *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+    *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (316.5, 70.0, 310.5, 0.0, 0.0, true);
+
+    // 1. `/fill ... destroy` and `/setblock ... destroy` in the Nether must emit
+    //    their block drops in `DimId::Nether` (neither voided nor sent to Overworld).
+    set_block_dim(DimId::Nether, 310, 70, 310, stone);
+    set_block_dim(DimId::Nether, 311, 70, 310, stone);
+    let ctx = CmdCtx {
+        me: Some(Arc::clone(&me)),
+        x: 310.5,
+        y: 70.0,
+        z: 310.5,
+    };
+    let fill_out = run_command_ctx(&ctx, "/fill 310 70 310 310 70 310 minecraft:air destroy", &mut None);
+    assert!(
+        fill_out.contains("filled"),
+        "expected /fill destroy to succeed, got: {fill_out}"
+    );
+    let set_out = run_command_ctx(&ctx, "/setblock 311 70 310 minecraft:air destroy", &mut None);
+    assert!(
+        set_out.starts_with("Set block at"),
+        "expected /setblock destroy to succeed, got: {set_out}"
+    );
+
+    // 2. Breaking a chest in the Nether must spill its contents in `DimId::Nether`.
+    set_block_dim(DimId::Nether, 312, 70, 310, chest);
+    chests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ContainerKey::at(DimId::Nether, (312, 70, 310)),
+            HashMap::from([(0i16, (diamond, 3u8, Vec::new()))]),
+        );
+    set_block_dim(DimId::Nether, 312, 70, 310, COMMAND_AIR_STATE);
+
+    // 3. Popping an item frame in the End must drop in `DimId::End`.
+    spawn_frame_drop(DimId::End, [315.5, 70.5, 310.5], &(diamond, 1u8, Vec::new()));
+
+    // 4. Closing a container with a carried cursor stack in the Nether drops in `DimId::Nether`.
+    *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (diamond, 2u8, Vec::new());
+    let mut keepalive = connection_limits::KeepaliveState::new(Instant::now());
+    let mut keepalive_sent_at = None;
+    let mut retry_chunks = false;
+    let mut view = 2;
+    let mut held_slot = 0i16;
+    let mut chat_throttle = connection_limits::ChatThrottle::new(Instant::now());
+    let mut move_guard = ingress_guard::MovementFloodGuard::new();
+    let mut cx = PlayPacketContext {
+        me: &me,
+        retry_chunks: &mut retry_chunks,
+        keepalive: &mut keepalive,
+        keepalive_sent_at: &mut keepalive_sent_at,
+        view: &mut view,
+        held_slot: &mut held_slot,
+        chat_throttle: &mut chat_throttle,
+        move_guard: &mut move_guard,
+    };
+    let _ = play_c2s_close_window(&mut cx, &[0]);
+
+    let new_drops: Vec<Drop> = drops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|d| !before_eids.contains(&d.eid))
+        .cloned()
+        .collect();
+    assert!(
+        new_drops.len() >= 5,
+        "expected >= 5 drops across fill/setblock/chest/frame/cursor, got {}",
+        new_drops.len()
+    );
+    let mut nether_count = 0usize;
+    let mut end_count = 0usize;
+    for d in &new_drops {
+        match drop_dim_of(d.eid) {
+            DimId::Nether => nether_count += 1,
+            DimId::End => end_count += 1,
+            other => panic!("drop {} ({:?}) escaped to wrong dimension {other:?}", d.eid, d.item),
+        }
+    }
+    assert!(nether_count >= 4, "expected >= 4 Nether drops, got {nether_count}");
+    assert_eq!(end_count, 1, "expected 1 End frame drop, got {end_count}");
+
+    // 5. Draining an Overworld chunk at the same (cx, cz) must NOT steal Nether drops,
+    //    and draining/rehydrating the Nether chunk must preserve its Nether drop dimension.
+    let cx_chunk = 310i32.div_euclid(16);
+    let cz_chunk = 310i32.div_euclid(16);
+    let (_, _, ow_drained) = drain_chunk_entities(DimId::Overworld, cx_chunk, cz_chunk);
+    assert!(
+        ow_drained.iter().all(|d| !new_drops.iter().any(|nd| nd.eid == d.eid)),
+        "Overworld chunk drain must never steal Nether/End drops at the same chunk coords"
+    );
+    let (_, _, nether_drained) = drain_chunk_entities(DimId::Nether, cx_chunk, cz_chunk);
+    assert!(
+        !nether_drained.is_empty(),
+        "Nether chunk drain must reclaim Nether drops in that chunk"
+    );
+
+    // Clean up any drops and op entries created by this test.
+    let new_ids: HashSet<i32> = new_drops.iter().map(|d| d.eid).collect();
+    drops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|d| !new_ids.contains(&d.eid));
+    drop_dims()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|eid, _| !new_ids.contains(eid));
+    ops_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries = prev_ops;
+    GR_DO_TILE_DROPS.store(prev_tile_drops, Ordering::Relaxed);
+}
+
+#[test]
+fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
+    let _guard = crate::world_guard();
+    let prev_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let pos = (420, 70, 420);
+    let key = (DimId::Overworld, pos.0, pos.1, pos.2);
+    // Seed a full beehive (3/3 occupants) so admission fails.
+    {
+        let mut store = lock_world_block_entities();
+        let mut hive = BeehiveState::default();
+        assert!(hive.try_enter_hive("minecraft:bee", false));
+        assert!(hive.try_enter_hive("minecraft:bee", false));
+        assert!(hive.try_enter_hive("minecraft:bee", false));
+        store.insert(key, VanillaBlockEntity::Beehive(hive));
+    }
+    let bee = spawn_live_mob(DimId::Overworld, "minecraft:bee", [420.5, 70.5, 420.5], 0.0)
+        .expect("bee mob");
+    let bee_eid = bee.eid;
+    let filler = spawn_live_mob(DimId::Overworld, "minecraft:pig", [0.0, 64.0, 0.0], 0.0)
+        .expect("filler mob");
+    {
+        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        live.push(bee);
+        // Saturate `mobs()` to MOB_CAP so a remove-then-repush would have failed.
+        while live.len() < MOB_CAP {
+            live.push(Arc::clone(&filler));
+        }
+    }
+    assert!(!admit_live_bee_into_hive(DimId::Overworld, pos, bee_eid, true));
+    assert!(
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|m| m.eid == bee_eid),
+        "failed hive admission at MOB_CAP must never delete the live bee"
+    );
+
+    // Cleanup.
+    lock_world_block_entities().remove(&key);
+    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = prev_mobs;
+    bump_mob_death_epoch();
+}

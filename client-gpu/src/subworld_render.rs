@@ -5625,7 +5625,11 @@ impl BakedQuadArena {
                 self.free.remove(index);
             }
         }
-        self.free.insert(index, run);
+        if run.0 + run.1 == self.high_water {
+            self.high_water = run.0;
+        } else {
+            self.free.insert(index, run);
+        }
     }
 
     /// Grow the backing buffer until it holds `needed` records, returning
@@ -6706,6 +6710,10 @@ impl ShapedPackedGpu {
             if section.quad_count == 0 {
                 continue;
             }
+            if !translated {
+                self.matrix_fallback.push(index as u32);
+                continue;
+            }
             let args = BakedDrawIndirectArgs {
                 vertex_count: section.quad_count * 6,
                 instance_count: 1,
@@ -6716,9 +6724,6 @@ impl ShapedPackedGpu {
                 self.alpha_indirect_scratch.push(args);
             } else {
                 self.opaque_indirect_scratch.push(args);
-            }
-            if !translated {
-                self.matrix_fallback.push(index as u32);
             }
         }
         let plan = BakedBatchPlan {
@@ -6805,10 +6810,15 @@ impl ShapedPackedGpu {
             }
         }
         for (_, source) in bank.keyed_entries() {
-            if self.entries.contains_key(&source.id) {
+            let quads = shaped_quad_count(source);
+            if let Some(target) = self.entries.get_mut(&source.id) {
+                if quads > target.quad_capacity {
+                    self.arena.release(target.first_quad, target.quad_capacity);
+                    target.first_quad = self.arena.alloc(quads);
+                    target.quad_capacity = quads;
+                }
                 continue;
             }
-            let quads = shaped_quad_count(source);
             let first_quad = self.arena.alloc(quads);
             self.entries.insert(
                 source.id,
@@ -6818,20 +6828,17 @@ impl ShapedPackedGpu {
                     transform: source.transform,
                     alpha: source.alpha,
                     first_quad,
-                    quad_count: quads,
+                    // Start at 0 so a brand-new non-empty section always packs
+                    // into its freshly allocated span even if `source.dirty`
+                    // was cleared upstream.
+                    quad_count: 0,
                     quad_capacity: quads,
                 },
             );
         }
-        // Size the arena for every span the bank will need before any write,
-        // so a section that grew never forces a mid-sync re-creation.
-        let mut needed = 1u32;
-        for (_, source) in bank.keyed_entries() {
-            let quads = shaped_quad_count(source);
-            if let Some(target) = self.entries.get(&source.id) {
-                needed = needed.max(target.first_quad + target.quad_capacity.max(quads));
-            }
-        }
+        // Size the arena from the post-alloc high-water mark so every new and
+        // grown span is guaranteed in bounds before any `queue.write_buffer`.
+        let needed = self.arena.high_water().max(1);
         let recreated = self.arena.ensure_capacity(device, needed);
         // Group 3 pairs the arena with the metadata table, so binding 1 must
         // exist before the bind group can be built — and the bind group must
@@ -6854,11 +6861,6 @@ impl ShapedPackedGpu {
             source.dirty = false;
             if !repack {
                 continue;
-            }
-            if quads > target.quad_capacity {
-                self.arena.release(target.first_quad, target.quad_capacity);
-                target.first_quad = self.arena.alloc(quads);
-                target.quad_capacity = quads;
             }
             scratch.clear();
             pack_shaped_quads(&source.vertices, &mut scratch, &mut self.quantize_clamps);

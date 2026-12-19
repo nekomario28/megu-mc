@@ -20093,9 +20093,9 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
         && w1_explosion_drop_allowed()
         && !SUPPRESS_BE_SPILL.with(std::cell::Cell::get)
     {
-        let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
-        for (item, cnt, comps) in spill {
-            ds.push(
+        let spilled: Vec<Drop> = spill
+            .into_iter()
+            .map(|(item, cnt, comps)| {
                 Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                     x: x as f64 + 0.5,
@@ -20108,9 +20108,16 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
                     target: None,
                     thrower: None,
                 }
-                .world_scatter(dim),
-            );
+                .world_scatter(dim)
+            })
+            .collect();
+        for drop in &spilled {
+            note_drop_dim(drop.eid, dim);
         }
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(spilled);
     }
     // `ChestBlockEntity.setRemoved` -> `recheckOpeners`: a menu built on a
     // container the world no longer has is closed, and the opener counters of
@@ -28811,15 +28818,15 @@ fn chunk_opacity_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
 }
 
 /// The saved-overlay install signal: `save_v2::apply_dim_overlay` replaces a
-/// chunk's whole `WORLD` edit set from the persisted save, so the Overworld
-/// column published for that chunk no longer describes it and must stop
+/// chunk's whole `WORLD` edit set from the persisted save, so the column
+/// published for that chunk in `dim` no longer describes it and must stop
 /// answering reads. The next `publish_section` re-folds the new edits.
 ///
 /// It is not the per-write bump — a single-cell write goes through
 /// `bump_world_epoch_dim_opts` and keeps the column it just patched.
-fn bump_world_epoch(x: i32, z: i32) {
-    drop_published_column(DimId::Overworld, x >> 4, z >> 4);
-    bump_world_epoch_dim(DimId::Overworld, x, z);
+fn bump_world_epoch(dim: DimId, x: i32, z: i32) {
+    drop_published_column(dim, x >> 4, z >> 4);
+    bump_world_epoch_dim(dim, x, z);
 }
 
 fn bump_world_epoch_dim(dim: DimId, x: i32, z: i32) {

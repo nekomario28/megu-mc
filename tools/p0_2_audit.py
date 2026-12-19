@@ -456,8 +456,34 @@ def parse_spawn_runtime(root=ROOT, sources=None):
         if key in registry or category not in SPAWNER_CATEGORIES.values():
             raise AuditError(f"invalid/duplicate entity registry row: {key} ({category})")
         registry[key] = category
-    if not registry or not re.search(r"ENTITY_REGISTRY_1211:\s*\[EntitySpec;\s*" + str(len(registry)) + r"\]", sources["entity_registry"]):
-        raise AuditError("incomplete ENTITY_REGISTRY_1211 mapping")
+    if registry:
+        if not re.search(
+            r"ENTITY_REGISTRY_1211:\s*\[EntitySpec;\s*" + str(len(registry)) + r"\]",
+            sources["entity_registry"],
+        ):
+            raise AuditError("incomplete ENTITY_REGISTRY_1211 mapping")
+    else:
+        # Data-driven entity registry: verify the pinned loader anchor in
+        # `src/entity_registry.rs` and read the canonical entity rows from
+        # `assets/vanilla_world_facts_1211.json`.
+        if not re.search(r"vanilla_world_facts_1211\.json", sources["entity_registry"]) or not re.search(
+            r'root\.get\(\s*"entity_types"\s*\)', sources["entity_registry"]
+        ):
+            raise AuditError("incomplete ENTITY_REGISTRY_1211 mapping")
+        facts_path = root / "assets/vanilla_world_facts_1211.json"
+        if not facts_path.is_file():
+            raise AuditError(f"missing entity registry facts: {facts_path}")
+        facts = json.loads(facts_path.read_text())
+        for row in facts.get("entity_types", []):
+            raw_id = row.get("id", "")
+            key = raw_id if raw_id.startswith("minecraft:") else f"minecraft:{raw_id}"
+            raw_cat = row.get("category", "").lower()
+            category = SPAWNER_CATEGORIES.get(raw_cat)
+            if not raw_id or key in registry or category is None:
+                raise AuditError(f"invalid/duplicate entity registry row: {key} ({raw_cat})")
+            registry[key] = category
+        if not registry:
+            raise AuditError("incomplete ENTITY_REGISTRY_1211 mapping")
 
     feat = sources["feature"]
     for fn, anchors in {
@@ -573,7 +599,11 @@ def parse_spawn_runtime(root=ROOT, sources=None):
 
     # A category is reachable only when the gated tick calls a weighted
     # biome-table selector whose selected mob reaches the live insertion path.
-    scratch = rust_function(natural, "spawn_natural_category_scratch")
+    scratch_wrapper = rust_function(natural, "spawn_natural_category_scratch")
+    if "spawn_natural_category_scratch_bounded(" in scratch_wrapper:
+        scratch = rust_function(natural, "spawn_natural_category_scratch_bounded")
+    else:
+        scratch = scratch_wrapper
     for pattern, label in (
         (r"spawn_source_at\(dim,\s*pos,\s*category_key\)", "weighted category biome table"),
         (r"mob_category_key\(category\)", "category key derivation"),

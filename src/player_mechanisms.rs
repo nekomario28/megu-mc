@@ -3651,22 +3651,26 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
                 crate::chest_loot::note_unmounted_loot_table("advancement reward", table);
                 continue;
             };
+            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
             for (item, cnt, comps) in items
                 .iter()
                 .filter_map(|item| loot_item_to_stack_logged(item, None))
             {
-                drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
-                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                    x,
-                    y,
-                    z,
-                    item,
-                    cnt,
-                    comps,
-                    age: 0,
-                    target: Some(client.uuid),
-                    thrower: None,
-                });
+                spawn_drop_in_dim(
+                    Drop {
+                        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                        x,
+                        y,
+                        z,
+                        item,
+                        cnt,
+                        comps,
+                        age: 0,
+                        target: Some(client.uuid),
+                        thrower: None,
+                    },
+                    dim,
+                );
                 // Vanilla `AdvancementRewards.grant`: `SoundEvents.ITEM_PICKUP`
                 // with volume 0.2 and `((nextFloat - nextFloat) * 0.7 + 1.0) * 2.0`.
                 let pitch = ((rng.next_f32() - rng.next_f32()) * 0.7 + 1.0) * 2.0;

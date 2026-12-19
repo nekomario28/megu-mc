@@ -32,8 +32,9 @@ use megu_client_gpu::renderer::{
     GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{
-    lit_wgsl, BakedBatchPlan, BakedDrawIndirectArgs, BakedSectionDraw, BakedSectionGpuMeta,
-    SubWorldTransform, BAKED_INDIRECT_ARGS_BYTES, BAKED_SECTION_META_BYTES,
+    lit_wgsl, BakedBatchPlan, BakedDrawIndirectArgs, BakedQuadArena, BakedSectionDraw,
+    BakedSectionGpuMeta, ShapedPackedGpu, SubWorldRenderBank, SubWorldRenderEntry,
+    SubWorldTransform, TerrainVertex, BAKED_INDIRECT_ARGS_BYTES, BAKED_SECTION_META_BYTES,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::atlas::{build_mipmaps_vanilla, AtlasBuilder};
@@ -635,4 +636,211 @@ fn pure_translation_detection_separates_the_batched_path_from_the_fallback() {
         scale: 2.0,
     };
     assert!(!scaled.is_pure_translation());
+}
+
+fn synthetic_quad_verts(quads: usize) -> (Vec<TerrainVertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity(quads * 4);
+    let mut indices = Vec::with_capacity(quads * 6);
+    for q in 0..quads {
+        let base = (q * 4) as u32;
+        let x = (q % 16) as f32;
+        let z = ((q / 16) % 16) as f32;
+        for (dx, dz) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            verts.push(TerrainVertex {
+                position: [x + dx, 1.0, z + dz],
+                packed_normal: 0,
+                packed_albedo: 0x00ff_ffff,
+                uv: [dx, dz],
+                atlas_index: 0,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (verts, indices)
+}
+
+#[test]
+fn baked_quad_arena_tail_release_rewinds_high_water() {
+    let mut arena = BakedQuadArena::default();
+    let a = arena.alloc(100);
+    let b = arena.alloc(50);
+    assert_eq!((a, b, arena.high_water()), (0, 100, 150));
+    arena.release(b, 50);
+    assert_eq!(arena.high_water(), 100, "tail release must rewind high_water");
+    arena.release(a, 100);
+    assert_eq!(arena.high_water(), 0, "releasing all spans must rewind high_water to 0");
+    // Coalescing a middle hole into a tail release must also rewind across both.
+    let c = arena.alloc(40);
+    let d = arena.alloc(60);
+    arena.release(c, 40);
+    assert_eq!(arena.high_water(), 100);
+    arena.release(d, 60);
+    assert_eq!(arena.high_water(), 0);
+}
+
+#[test]
+fn shaped_packed_gpu_growth_never_overruns_arena_buffer() {
+    if probe_adapters(RenderBackendPreference::Auto).is_empty() {
+        skip_without_gpu("m53 arena growth GPU test: probe_adapters found 0 adapters");
+        return;
+    }
+    let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
+        .expect("probe found adapters but request_gpu_device failed");
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&errors);
+    ctx.device.on_uncaptured_error(Arc::new(move |err| {
+        sink.lock().unwrap_or_else(|e| e.into_inner()).push(err.to_string());
+    }));
+    let layout = ctx
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("m53-growth-test-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(BAKED_SECTION_META_BYTES as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+    let mut gpu = ShapedPackedGpu::new();
+    let mut bank = SubWorldRenderBank::new();
+    // Two 100-quad sections fill 200 quads (capacity = 200 + 100 = 300).
+    let (v100, i100) = synthetic_quad_verts(100);
+    bank.upsert(SubWorldRenderEntry::new(
+        1,
+        SubWorldTransform::IDENTITY,
+        v100.clone(),
+        i100.clone(),
+    ));
+    bank.upsert(SubWorldRenderEntry::new(
+        2,
+        SubWorldTransform {
+            position: [16.0, 0.0, 0.0],
+            ..SubWorldTransform::IDENTITY
+        },
+        v100,
+        i100,
+    ));
+    gpu.sync(&ctx.device, &ctx.queue, &layout, &mut bank);
+
+    // Growing BOTH sections by 1 quad in the same frame previously computed
+    // `needed = 201 <= 300`, skipped `ensure_capacity`, and then bump-allocated
+    // past 300 causing an out-of-bounds `queue.write_buffer` validation error.
+    let (v101, i101) = synthetic_quad_verts(101);
+    bank.upsert(SubWorldRenderEntry::new(
+        1,
+        SubWorldTransform::IDENTITY,
+        v101.clone(),
+        i101.clone(),
+    ));
+    bank.upsert(SubWorldRenderEntry::new(
+        2,
+        SubWorldTransform {
+            position: [16.0, 0.0, 0.0],
+            ..SubWorldTransform::IDENTITY
+        },
+        v101,
+        i101,
+    ));
+    gpu.sync(&ctx.device, &ctx.queue, &layout, &mut bank);
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+
+    for entry in gpu.entries() {
+        assert_eq!(entry.quad_count, 101);
+        assert!(
+            entry.first_quad + entry.quad_count <= gpu.arena_capacity_quads(),
+            "span {}..{} exceeded arena capacity {}",
+            entry.first_quad,
+            entry.first_quad + entry.quad_count,
+            gpu.arena_capacity_quads()
+        );
+    }
+    let recorded = errors.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        recorded.is_empty(),
+        "arena growth must produce zero wgpu validation errors, got: {recorded:?}"
+    );
+}
+
+#[test]
+fn non_translation_shaped_sections_use_fallback_only_without_double_draw() {
+    if probe_adapters(RenderBackendPreference::Auto).is_empty() {
+        skip_without_gpu("m53 fallback batch GPU test: probe_adapters found 0 adapters");
+        return;
+    }
+    let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
+        .expect("probe found adapters but request_gpu_device failed");
+    let layout = ctx
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("m53-fallback-test-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(BAKED_SECTION_META_BYTES as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+    let mut gpu = ShapedPackedGpu::new();
+    let visible = [
+        BakedSectionDraw {
+            transform: SubWorldTransform {
+                position: [16.0, 0.0, 0.0],
+                ..SubWorldTransform::IDENTITY
+            },
+            fade: 1.0,
+            alpha: 1.0,
+            first_quad: 0,
+            quad_count: 4,
+        },
+        BakedSectionDraw {
+            transform: SubWorldTransform {
+                position: [32.0, 0.0, 0.0],
+                quaternion: [0.0, 0.707_106_77, 0.0, 0.707_106_77],
+                scale: 1.0,
+            },
+            fade: 1.0,
+            alpha: 1.0,
+            first_quad: 4,
+            quad_count: 6,
+        },
+    ];
+    let plan = gpu.prepare_draw_batches(&ctx.device, &ctx.queue, &layout, &visible);
+    assert_eq!(plan.opaque_count, 1, "rotated section must be excluded from MDI");
+    assert_eq!(plan.alpha_count, 0);
+    assert_eq!(gpu.opaque_draw_args().len(), 1);
+    assert_eq!(gpu.opaque_draw_args()[0].first_instance, 0);
+    assert_eq!(gpu.matrix_fallback_indices(), &[1]);
 }

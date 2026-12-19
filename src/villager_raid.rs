@@ -3172,7 +3172,7 @@ fn live_snow_golem_shear(eid: i32) -> bool {
         if snow.shear() {
             let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(item) = name_to_item("carved_pumpkin") {
-                drop_live_stack((x, y, z), (item, 1, Vec::new()));
+                drop_live_stack_dim(mob.dim, (x, y, z), (item, 1, Vec::new()));
             }
             return true;
         }
@@ -3407,7 +3407,11 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                         }
                     };
                     if let Some(stack) = carried {
-                        drop_live_stack((destination[0], destination[1], destination[2]), stack);
+                        drop_live_stack_dim(
+                            mob.dim,
+                            (destination[0], destination[1], destination[2]),
+                            stack,
+                        );
                     }
                 });
             } else {
@@ -3416,16 +3420,21 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         }
         return;
     }
-    // The drop registry does not carry a dimension, so it represents the
-    // Overworld. Never collect an item from another dimension's coordinates.
-    if mob.dim != DimId::Overworld {
-        return;
-    }
+    // Filter drops by the dimension index so Allays operate in every dimension
+    // and never collect an item from another dimension's coordinates.
+    let drop_dim_index = drop_dims()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let candidate = {
         let states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
         let Some(NativeUtilityState::Allay(allay)) = states.get(&mob.eid) else { return };
         drops().lock().unwrap_or_else(|e| e.into_inner()).iter()
-            .filter(|drop| drop.pickup_delay_elapsed() && allay.matches_drop(drop, at))
+            .filter(|drop| {
+                drop_dim_in(&drop_dim_index, drop.eid) == mob.dim
+                    && drop.pickup_delay_elapsed()
+                    && allay.matches_drop(drop, at)
+            })
             .min_by(|a, b| {
                 let distance = |drop: &Drop| (drop.x - at[0]).powi(2)
                     + (drop.y - at[1]).powi(2) + (drop.z - at[2]).powi(2);
@@ -3450,6 +3459,10 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         Some(count)
     });
     if let Some(count) = consumed {
+        drop_dims()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
         broadcast_seen(eid, |_c| (0x6f, collect_pkt(eid, mob.eid, count)));
         broadcast_seen_destroy(eid);
     }

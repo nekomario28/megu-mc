@@ -26749,21 +26749,24 @@ fn disconnect_cleanup_with_login(
                 }
             }
             if !to_drop.is_empty() {
+                let dim = *me_cleanup.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (px, py, pz, ..) = *me_cleanup.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let mut drp = drops().lock().unwrap_or_else(|e| e.into_inner());
                 for st in to_drop {
-                    drp.push(Drop {
-                        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                        x: px,
-                        y: py + 1.3,
-                        z: pz,
-                        item: st.0,
-                        cnt: st.1,
-                        comps: st.2,
-                        age: 0,
-                        target: None,
-                        thrower: None,
-                    });
+                    spawn_drop_in_dim(
+                        Drop {
+                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                            x: px,
+                            y: py + 1.3,
+                            z: pz,
+                            item: st.0,
+                            cnt: st.1,
+                            comps: st.2,
+                            age: 0,
+                            target: None,
+                            thrower: None,
+                        },
+                        dim,
+                    );
                 }
             }
             *me_cleanup.drag.lock().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());

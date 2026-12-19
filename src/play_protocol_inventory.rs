@@ -168,8 +168,9 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         ac_sanitize_creative_item(&mut st, client_permission_level(&me));
         if negative {
             if st.1 > 0 && creative_drop_throttle_allows(me.eid) {
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                drop_live_stack((px, py + 1.3, pz), st);
+                drop_live_stack_dim(dim, (px, py + 1.3, pz), st);
             }
             return PlayPacketControl::Handled;
         }
@@ -385,11 +386,10 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         // thrown into the world, crafting grid goes back to inv
         let cur = std::mem::take(&mut *me.cursor.lock().unwrap_or_else(|e| e.into_inner()));
         if cur.1 > 0 {
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
             let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-            drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Drop {
+            spawn_drop_in_dim(
+                Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                     x: px,
                     y: py + 1.3,
@@ -400,7 +400,9 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                     age: -(server_ticks(40) as i32), // pickup delay: 2s already elapsed,
                     target: None,
                     thrower: None,
-                });
+                },
+                dim,
+            );
         }
         let mut leftovers = Vec::new();
         {
@@ -516,6 +518,7 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (px, py, pz, ..) = {
                     let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     *p
@@ -532,7 +535,13 @@ fn play_c2s_window_click_mode0(
                     target: None,
                     thrower: Some(me.uuid),
                 };
-                drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                let cursor = cur.clone();
+                drop(cur);
+                drop(inv);
+                drop(all);
+                spawn_drop_in_dim(d, dim);
+                resync_slot(me, 255, -1, &cursor);
+                return PlayPacketControl::Skip;
             }
         } else if slot >= 0 && slot < rows + 36 {
             let (gslot, gmap): (i16, &mut HashMap<i16, Stack>) = if slot < 27 {
@@ -600,6 +609,7 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (px, py, pz, ..) = {
                     let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     *p
@@ -616,7 +626,13 @@ fn play_c2s_window_click_mode0(
                     target: None,
                     thrower: Some(me.uuid),
                 };
-                drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                let cursor = cur.clone();
+                drop(cur);
+                drop(inv);
+                drop(fs);
+                spawn_drop_in_dim(d, dim);
+                resync_slot(me, 255, -1, &cursor);
+                return PlayPacketControl::Skip;
             }
         } else if (0..39).contains(&slot) {
             if slot == 2 {
@@ -826,6 +842,7 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (px, py, pz, ..) = {
                     let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     *p
@@ -842,10 +859,10 @@ fn play_c2s_window_click_mode0(
                     target: None,
                     thrower: Some(me.uuid),
                 };
-                drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
                 drop(cur);
                 drop(grid);
                 drop(inv);
+                spawn_drop_in_dim(d, dim);
                 // spawn streams via interest_tick
                 // drop meta streams via interest_tick
                 return PlayPacketControl::Skip;
@@ -874,11 +891,12 @@ fn play_c2s_window_click_mode0(
                 if take > 0 {
                     let overflow = consume_crafting_grid(&mut grid, 1..=9);
                     let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                     let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     for mut remainder in overflow {
                         pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
-                            drop_live_stack((px, py + 1.3, pz), remainder);
+                            drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
                         }
                     }
                     *cur = (ri, cur.1 + take, _rc.clone());
@@ -962,6 +980,7 @@ fn play_c2s_window_click_mode0(
             } else {
                 me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 -= n;
             }
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
             let (px, py, pz, ..) = {
                 let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                 *p
@@ -978,7 +997,7 @@ fn play_c2s_window_click_mode0(
                 target: None,
                 thrower: Some(me.uuid),
             };
-            drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+            spawn_drop_in_dim(d, dim);
         }
     } else if slot == 0 {
         // craft output: take result, consume one of each ingredient
@@ -1745,6 +1764,7 @@ fn play_c2s_window_click_mode14(
         }
     }
     let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let (px, py, pz, ..) = {
         let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
         *p
@@ -1753,10 +1773,8 @@ fn play_c2s_window_click_mode14(
         ($st:expr) => {{
             let st: Stack = $st;
             if st.1 > 0 {
-                drops()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(Drop {
+                spawn_drop_in_dim(
+                    Drop {
                         eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                         x: px,
                         y: py + 1.3,
@@ -1767,7 +1785,9 @@ fn play_c2s_window_click_mode14(
                         age: 0,
                         target: None,
                         thrower: Some(me.uuid),
-                    });
+                    },
+                    dim,
+                );
             }
         }};
     }
@@ -2121,12 +2141,12 @@ fn play_c2s_window_click_mode14(
                 if let Some(result) = craft_result(&grid) {
                     let n = if btn == 0 { 1.min(result.1) } else { result.1 };
                     let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    drop_live_stack((px, py + 1.3, pz), (result.0, n, result.2.clone()));
+                    drop_live_stack_dim(dim, (px, py + 1.3, pz), (result.0, n, result.2.clone()));
                     let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
                     for mut remainder in consume_crafting_grid(&mut grid, 1..=4) {
                         pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
-                            drop_live_stack((px, py + 1.3, pz), remainder);
+                            drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
                         }
                     }
                 }
@@ -2153,7 +2173,7 @@ fn play_c2s_window_click_mode14(
                 quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result, selected);
             let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             for remainder in overflow {
-                drop_live_stack((px, py + 1.3, pz), remainder);
+                drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
             }
         } else if (9..=35).contains(&slot) {
             // shift from main inv: armor equips, else -> hotbar

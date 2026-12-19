@@ -3610,12 +3610,13 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
             return;
         }
     }
+    let dim = *lk(&c.dim);
     let (x, y, z, ..) = {
         let p = lk(&c.pos);
         *p
     };
-    lk(drops())
-        .push(Drop {
+    spawn_drop_in_dim(
+        Drop {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             x,
             y,
@@ -3626,7 +3627,9 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
             age: 0,
             target: None,
             thrower: None,
-        });
+        },
+        dim,
+    );
 }
 // vanilla hurtArmor: each worn piece pays max(1, floor(raw/4)); each
 // piece rolls its own Unbreaking. Returns slots that broke (for resync).

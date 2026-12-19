@@ -5167,6 +5167,9 @@ struct TerrainBundleKey {
     atlas_epoch: u64,
     fades_active: bool,
     shadow_active: bool,
+    shadow_gpu_epoch: u64,
+    draw_capacity: u64,
+    target_format: wgpu::TextureFormat,
     /// `lights_epoch` at record time — the per-draw `params2` light
     /// masks baked into the recorded `draw_scratch` stay valid only
     /// while the packed light set is unchanged.
@@ -19827,7 +19830,6 @@ impl GpuRenderer {
         {
             return false;
         }
-        self.translucent_order_rewrites += 1;
         let mut bytes = std::mem::take(&mut self.compact_vertex_bytes);
         self.compact_unrepresentable_quads += stage_compact_verts_with_smooth_lighting(
             &mut bytes,
@@ -19851,8 +19853,10 @@ impl GpuRenderer {
             return false;
         }
         let Some(section) = self.live_sections.get_mut(&coord) else {
+            self.compact_vertex_bytes = bytes;
             return false;
         };
+        self.translucent_order_rewrites += 1;
         let queue = &self.ctx.queue;
         if water_count != 0 {
             queue.write_buffer(
@@ -25720,6 +25724,10 @@ impl GpuRenderer {
         self.composite.draw_ubo = draw_ubo;
         self.composite.draw_bg = draw_bg;
         self.composite.draw_capacity = capacity;
+        // Cached terrain bundles capture `&self.composite.draw_bg`, so replacing
+        // the draw uniform pool must invalidate any previously recorded bundle.
+        self.terrain_bundle = None;
+        self.terrain_bundle_key = None;
     }
 
     /// Ensure the reduced-resolution world target exists at `size`
@@ -26470,6 +26478,9 @@ impl GpuRenderer {
             atlas_epoch: self.atlas_epoch,
             fades_active: false,
             shadow_active: self.shadow_active,
+            shadow_gpu_epoch: self.shadow_gpu_epoch,
+            draw_capacity: self.composite.draw_capacity,
+            target_format: self.target_format,
             lights_epoch: self.lights_epoch,
         };
         if self.terrain_bundle_key == Some(key) && self.terrain_bundle.is_some() {

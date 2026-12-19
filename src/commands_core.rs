@@ -7536,32 +7536,41 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
             let audit_before = block_at_dim(dim, x, y, z);
             if let Some(previous) = destroyed {
                 set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
-                // Item entities currently belong to the Overworld item simulation.
-                // /fill destroy honors doTileDrops the way vanilla's
-                // dropResources check does.
-                if dim == DimId::Overworld && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-                    let mut drops = drops().lock().unwrap_or_else(|e| e.into_inner());
-                    let remaining = DROP_CAP.saturating_sub(drops.len());
-                    drops.extend(
-                        block_destroy_drops(previous)
-                            .into_iter()
-                            .take(remaining)
-                            .map(|item| {
-                                Drop {
-                                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                                    x: f64::from(x) + 0.5,
-                                    y: f64::from(y) + 0.5,
-                                    z: f64::from(z) + 0.5,
-                                    item,
-                                    cnt: 1,
-                                    comps: Vec::new(),
-                                    age: 0,
-                                    target: None,
-                                    thrower: None,
-                                }
-                                .world_scatter(dim)
-                            }),
-                    );
+                // Vanilla `FillCommand` destroys via `Level.destroyBlock` ->
+                // `Block.dropResources` in every dimension when `doTileDrops` is on.
+                if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
+                    let remaining = {
+                        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                        DROP_CAP.saturating_sub(ds.len())
+                    };
+                    let spawned: Vec<Drop> = block_destroy_drops(previous)
+                        .into_iter()
+                        .take(remaining)
+                        .map(|item| {
+                            Drop {
+                                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                                x: f64::from(x) + 0.5,
+                                y: f64::from(y) + 0.5,
+                                z: f64::from(z) + 0.5,
+                                item,
+                                cnt: 1,
+                                comps: Vec::new(),
+                                age: 0,
+                                target: None,
+                                thrower: None,
+                            }
+                            .world_scatter(dim)
+                        })
+                        .collect();
+                    for drop in &spawned {
+                        note_drop_dim(drop.eid, dim);
+                    }
+                    if !spawned.is_empty() {
+                        drops()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(spawned);
+                    }
                 }
             }
             if destroyed.is_none() {
@@ -14510,29 +14519,39 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 broadcast_near(dim, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, -1, |_c| {
                     (0x28, p.clone())
                 });
-                if dim == DimId::Overworld && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-                    let mut drops = drops().lock().unwrap_or_else(|e| e.into_inner());
-                    let remaining = DROP_CAP.saturating_sub(drops.len());
-                    drops.extend(
-                        block_destroy_drops(old)
-                            .into_iter()
-                            .take(remaining)
-                            .map(|item| {
-                                Drop {
-                                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                                    x: f64::from(x) + 0.5,
-                                    y: f64::from(y) + 0.5,
-                                    z: f64::from(z) + 0.5,
-                                    item,
-                                    cnt: 1,
-                                    comps: Vec::new(),
-                                    age: 0,
-                                    target: None,
-                                    thrower: None,
-                                }
-                                .world_scatter(dim)
-                            }),
-                    );
+                if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
+                    let remaining = {
+                        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                        DROP_CAP.saturating_sub(ds.len())
+                    };
+                    let spawned: Vec<Drop> = block_destroy_drops(old)
+                        .into_iter()
+                        .take(remaining)
+                        .map(|item| {
+                            Drop {
+                                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                                x: f64::from(x) + 0.5,
+                                y: f64::from(y) + 0.5,
+                                z: f64::from(z) + 0.5,
+                                item,
+                                cnt: 1,
+                                comps: Vec::new(),
+                                age: 0,
+                                target: None,
+                                thrower: None,
+                            }
+                            .world_scatter(dim)
+                        })
+                        .collect();
+                    for drop in &spawned {
+                        note_drop_dim(drop.eid, dim);
+                    }
+                    if !spawned.is_empty() {
+                        drops()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(spawned);
+                    }
                 }
             }
             let st = setblock_update_from_neighbour_shapes(dim, x, y, z, st);

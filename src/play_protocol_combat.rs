@@ -657,22 +657,20 @@ fn item_frame_attack(target: i32, creative: bool) -> bool {
 /// Spawn the popped/framed stack as an item entity, mirroring the drop half
 /// of `break_generated_cart`.
 fn spawn_frame_drop(dim: DimId, pos: [f64; 3], stack: &Stack) {
-    let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
-    ds.push(
-        Drop {
-            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-            x: pos[0],
-            y: pos[1] + 0.1,
-            z: pos[2],
-            item: stack.0,
-            cnt: stack.1,
-            comps: stack.2.clone(),
-            age: 0,
-            target: None,
-            thrower: None,
-        }
-        .world_scatter(dim),
-    );
+    let drop = Drop {
+        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+        x: pos[0],
+        y: pos[1] + 0.1,
+        z: pos[2],
+        item: stack.0,
+        cnt: stack.1,
+        comps: stack.2.clone(),
+        age: 0,
+        target: None,
+        thrower: None,
+    }
+    .world_scatter(dim);
+    spawn_drop_in_dim(drop, dim);
 }
 
 /// `MushroomCow.Variant.BROWN` — the `DATA_TYPE` string `thunderHit` and
