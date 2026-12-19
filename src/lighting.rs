@@ -475,7 +475,7 @@ impl ChunkLightInput {
     fn from_flat(height: i32, blocks: Vec<LightBlock>) -> Self {
         assert_eq!(blocks.len(), height as usize * 256);
         let mut input = Self::with_capacity((height / 16) as usize);
-        for cells in blocks.chunks_exact(SECTION_CELLS) {
+        for cells in blocks.as_chunks::<SECTION_CELLS>().0 {
             let first = cells[0];
             if cells[1..].iter().all(|&block| block == first) {
                 input.push_uniform(first);
@@ -1284,12 +1284,11 @@ impl<'a> Iterator for ChunkSlabIter<'a> {
     type Item = (&'a Chunk, &'a LightingChunk);
 
     fn next(&mut self) -> Option<Self::Item> {
-        for slot in self.slots.by_ref() {
-            if let Some(slot) = slot {
-                return Some((&slot.key, &slot.chunk));
-            }
-        }
-        None
+        self.slots
+            .by_ref()
+            .flatten()
+            .next()
+            .map(|slot| (&slot.key, &slot.chunk))
     }
 }
 
@@ -1312,12 +1311,11 @@ impl<'a> Iterator for ChunkSlabIterMut<'a> {
     type Item = (&'a Chunk, &'a mut LightingChunk);
 
     fn next(&mut self) -> Option<Self::Item> {
-        for slot in self.slots.by_ref() {
-            if let Some(slot) = slot {
-                return Some((&slot.key, &mut slot.chunk));
-            }
-        }
-        None
+        self.slots
+            .by_ref()
+            .flatten()
+            .next()
+            .map(|slot| (&slot.key, &mut slot.chunk))
     }
 }
 
@@ -3096,7 +3094,7 @@ mod incremental_lighting_tests {
                     // roof of emitters and half slabs: both kinds cross the
                     // chunk and section seams, and every section mixes states.
                     let floor = 4 + (rng() % 28) as usize;
-                    let ground = 1 + (rng() % 2) as u32;
+                    let ground = 1 + (rng() % 2);
                     for y in 0..floor {
                         states[y * 256 + i] = ground;
                         cells[y * 256 + i] = palette[ground as usize];
@@ -3128,7 +3126,7 @@ mod incremental_lighting_tests {
                 if (cx + cz) % 2 == 0 {
                     let dy = 8 + (rng() % (HEIGHT as u32 - 8)) as usize;
                     let column = (rng() % 256) as usize;
-                    let state = 1 + (rng() % 5) as u32;
+                    let state = 1 + (rng() % 5);
                     let index = (dy << 8) | column;
                     input.set(index, palette[state as usize]);
                     cells[index] = palette[state as usize];

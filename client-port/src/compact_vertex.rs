@@ -1012,21 +1012,21 @@ pub fn unpack_baked_quad(record: &[u32; PACKED_BAKED_QUAD_WORDS]) -> UnpackedBak
     for corner in 0..4 {
         let position_at =
             PACKED_BAKED_QUAD_POSITION_OFFSET + corner as u16 * PACKED_BAKED_QUAD_POSITION_STRIDE;
-        for axis in 0..3 {
+        for (axis, pos) in positions[corner].iter_mut().enumerate() {
             let raw = read(
                 position_at + axis as u16 * PACKED_BAKED_QUAD_POSITION_BITS,
                 PACKED_BAKED_QUAD_POSITION_BITS,
             );
-            positions[corner][axis] = raw as f32 / PACKED_BAKED_QUAD_POSITION_SCALE
+            *pos = raw as f32 / PACKED_BAKED_QUAD_POSITION_SCALE
                 - PACKED_BAKED_QUAD_POSITION_BIAS;
         }
         let uv_at = PACKED_BAKED_QUAD_UV_OFFSET + corner as u16 * PACKED_BAKED_QUAD_UV_STRIDE;
-        for axis in 0..2 {
+        for (axis, uv) in uvs[corner].iter_mut().enumerate() {
             let raw = read(
                 uv_at + axis as u16 * PACKED_BAKED_QUAD_UV_BITS,
                 PACKED_BAKED_QUAD_UV_BITS,
             );
-            uvs[corner][axis] = raw as f32 / PACKED_BAKED_QUAD_UV_SCALE;
+            *uv = raw as f32 / PACKED_BAKED_QUAD_UV_SCALE;
         }
         albedo_rgb[corner] = read(
             PACKED_BAKED_QUAD_ALBEDO_OFFSET + corner as u16 * PACKED_BAKED_QUAD_ALBEDO_BITS,

@@ -5087,6 +5087,9 @@ struct CullBfsSlot {
     slot: u32,
 }
 
+/// Retained `(flood key, SoA revision)` cache key for [`CullBfsSlot`] lists.
+type CullBfsSlotsKey = (Option<(i32, i32, i32, u64)>, Option<u64>);
+
 /// Bitset cull verdicts over the [`CullSectionSoa`] slot order — the
 /// cull path writes one bit per verdict instead of paying a SipHash
 /// `HashSet` insert per culled coord, and `len` is a running popcount.
@@ -5926,7 +5929,7 @@ pub struct GpuRenderer {
     /// Retained `(flood key, SoA revision)` the flat
     /// [`CullBfsSlot`] list was resolved from — both inputs are
     /// view-independent, so a rotation reuses the list verbatim.
-    cull_bfs_slots_key: Option<(Option<(i32, i32, i32, u64)>, Option<u64>)>,
+    cull_bfs_slots_key: Option<CullBfsSlotsKey>,
     /// Flat portal-flood-reached slot list, in `bfs_out` order.
     cull_bfs_slots: Vec<CullBfsSlot>,
     /// Times the flat slot list was rebuilt, cumulative.
@@ -27251,7 +27254,7 @@ impl GpuRenderer {
     fn prepare_neutral_translucent_batches(&mut self) {
         let mut staged = std::mem::take(&mut self.translucent_section_scratch);
         staged.clear();
-        for (coord, _) in self.live_sections.iter() {
+        for coord in self.live_sections.keys() {
             let Some(slot) = self.translucent_arena.slot(*coord).copied() else {
                 continue;
             };

@@ -2717,12 +2717,12 @@ impl FluidCell {
         &self,
         light: &[u8; PAD_CELLS],
         y_offset: f32,
-        down_faces: &mut [Option<FlatFluidFace>; FACE_CELLS],
-        up_faces: &mut [Option<FlatFluidFace>; FACE_CELLS],
-        has_down: &mut bool,
-        has_up: &mut bool,
+        down: (&mut [Option<FlatFluidFace>; FACE_CELLS], &mut bool),
+        up: (&mut [Option<FlatFluidFace>; FACE_CELLS], &mut bool),
         quads: &mut S,
     ) {
+        let (down_faces, has_down) = down;
+        let (up_faces, has_up) = up;
         let x = self.p[0] as usize;
         let z = self.p[2] as usize;
         let mut vm = self.vis_mask;
@@ -2873,10 +2873,8 @@ fn mesh_fluids_fast<S: QuadSink>(
                 cell.emit(
                     light,
                     y_offset,
-                    &mut down_faces,
-                    &mut up_faces,
-                    &mut has_down,
-                    &mut has_up,
+                    (&mut down_faces, &mut has_down),
+                    (&mut up_faces, &mut has_up),
                     quads,
                 );
             }
@@ -4257,7 +4255,7 @@ mod tests {
             let x = cell % EDGE;
             let y = (cell / FACE_CELLS) % EDGE;
             let z = (cell / EDGE) % EDGE;
-            *block = if (x + y + z) % 5 == 0 {
+            *block = if (x + y + z).is_multiple_of(5) {
                 Block::AIR
             } else {
                 anchors[(x * 3 + y * 5 + z * 7) % anchors.len()]

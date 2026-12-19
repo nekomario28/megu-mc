@@ -4967,7 +4967,7 @@ impl WorldState {
             BakedBlockStateCache::new_shared_with_greedy_material_check(
                 Arc::clone(&catalog),
                 Arc::from(self.blocks.state_names()),
-                move |_state_id, quad| lookup(&*quad.texture).is_some(),
+                move |_state_id, quad| lookup(&quad.texture).is_some(),
             ),
         );
         self.block_model_catalog = Some(catalog);
@@ -9753,7 +9753,7 @@ mod tests {
         assert_eq!(palette.len(), 2, "one Block per distinct state");
         assert_eq!(
             compact.blocks.heap_bytes(),
-            SECTION_CELLS / 2 + palette.len() * std::mem::size_of::<Block>()
+            SECTION_CELLS / 2 + std::mem::size_of_val(palette)
         );
         assert!(compact.blocks.heap_bytes() < SECTION_CELLS * std::mem::size_of::<Block>());
         assert_eq!(

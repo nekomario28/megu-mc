@@ -762,7 +762,7 @@ fn catalog_bakes_carry_dense_shared_texture_ids() {
             quad.texture,
             ids.len()
         );
-        let (id, shared) = ids.get(&*quad.texture).expect("baked texture is interned");
+        let (id, shared) = ids.get(&quad.texture).expect("baked texture is interned");
         assert_eq!(id, quad.texture_id, "{} id disagrees with the table", quad.texture);
         assert_eq!(
             &**shared, &*quad.texture,

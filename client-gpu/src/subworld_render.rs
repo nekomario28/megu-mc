@@ -6123,7 +6123,7 @@ impl TranslucentArena {
             );
         }
         self.uploaded_vertex_bytes += vertices.len() as u64;
-        self.uploaded_index_bytes += (indices.len() * std::mem::size_of::<u32>()) as u64;
+        self.uploaded_index_bytes += std::mem::size_of_val(indices) as u64;
         self.slots.insert(coord, slot);
     }
 
@@ -6167,7 +6167,7 @@ impl TranslucentArena {
             bytemuck::cast_slice(indices),
         );
         self.uploaded_vertex_bytes += vertices.len() as u64;
-        self.uploaded_index_bytes += (indices.len() * std::mem::size_of::<u32>()) as u64;
+        self.uploaded_index_bytes += std::mem::size_of_val(indices) as u64;
         self.in_place_resorts += 1;
         true
     }
@@ -6899,7 +6899,7 @@ fn pack_shaped_quads(
     out: &mut Vec<[u32; PACKED_BAKED_QUAD_WORDS]>,
     clamps: &mut u64,
 ) {
-    for corners in vertices.chunks_exact(4) {
+    for corners in vertices.as_chunks::<4>().0 {
         let input = BakedQuadInput {
             sprite_and_flags: corners[0].atlas_index,
             packed_normal: corners[0].packed_normal,

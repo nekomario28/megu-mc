@@ -15,6 +15,7 @@ pub(crate) type StagedPayloads =
     Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>;
 
 type PopulationOrder<'a> = (&'a HashMap<(i32, i32), usize>, usize);
+pub(crate) type PrefScratch = (Vec<u8>, Vec<Option<std::sync::Arc<[u32; 4096]>>>);
 #[cfg(test)]
 type TestBlockWrites = Vec<((i32, i32, i32), u32)>;
 
@@ -261,10 +262,11 @@ impl FlatChunkWriteMap {
         gen_min_y: i32,
         mut f: impl FnMut((i32, i32), &[(u32, u32)]),
     ) {
+        type OverflowChunkBuf = ((i32, i32), Vec<(u32, u32)>);
         thread_local! {
             static CHUNK_BUFS: std::cell::RefCell<[Vec<(u32, u32)>; 9]> =
                 std::cell::RefCell::new(std::array::from_fn(|_| Vec::new()));
-            static OVERFLOW_BUFS: std::cell::RefCell<Vec<((i32, i32), Vec<(u32, u32)>)>> =
+            static OVERFLOW_BUFS: std::cell::RefCell<Vec<OverflowChunkBuf>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
         if self.view.get().is_none() {
@@ -910,13 +912,9 @@ impl<'a> FC<'a> {
         ctx
     }
 
-    pub(crate) fn take_pref_scratch(
-        &mut self,
-    ) -> (Vec<u8>, Vec<Option<std::sync::Arc<[u32; 4096]>>>) {
+    pub(crate) fn take_pref_scratch(&mut self) -> PrefScratch {
         self.pref_state.fill(0);
-        for s in &mut self.pref_secs {
-            *s = None;
-        }
+        self.pref_secs.fill(None);
         (
             std::mem::take(&mut self.pref_state),
             std::mem::take(&mut self.pref_secs),
@@ -1072,9 +1070,7 @@ impl<'a> FC<'a> {
         }
         self.pref_anchor = Some((cx, cz));
         self.pref_state.fill(0);
-        for s in &mut self.pref_secs {
-            *s = None;
-        }
+        self.pref_secs.fill(None);
         // A different window is a different set of buckets.
         self.release_feat_pins();
         if let Some(v) = self.commit_view {

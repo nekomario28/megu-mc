@@ -6258,7 +6258,7 @@ pub(crate) mod generic_structures {
                         .collect()
                 };
                 util_shuffle(&mut list, rng);
-                list.sort_by(|a, b| b.selection_priority.cmp(&a.selection_priority));
+                list.sort_by_key(|a| std::cmp::Reverse(a.selection_priority));
                 Ok(list)
             }
             GenericPoolElement::List { elements, .. } => {

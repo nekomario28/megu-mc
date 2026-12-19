@@ -2455,7 +2455,7 @@ mod wide_kernel_bits {
     /// under an integer, and magnitudes past `wrap`'s 2^25 rounding window (where `wrap`
     /// subtracts a rounded multiple instead of returning the input).
     const LANE_X: [f64; 4] = [0.0, -0.0, 0.5, 1.999_999_9];
-    const LANE_Y: [f64; 4] = [-0.0, 0.25, -2.0, 1234.567_8];
+    const LANE_Y: [f64; 4] = [-0.0, 0.25, -2.0, 1_234.567_8];
     const LANE_Z: [f64; 4] = [-3.0, 0.75, -0.0, 33_554_433.25];
 
     fn lanes8() -> ([f64; 8], [f64; 8], [f64; 8]) {

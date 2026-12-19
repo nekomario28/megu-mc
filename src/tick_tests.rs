@@ -7300,7 +7300,7 @@ fn chunk_delivery_digest() {
                 for sec in 0..24 {
                     let sy = sec * 16 + crate::worldgen::min_y();
                     if let Some(arr) =
-                        worldgen::terrain_section(cx, sy, cz, crate::feature::populate)
+                        worldgen::worldgen_test_support::terrain_section(cx, sy, cz, crate::feature::populate)
                     {
                         for st in arr.iter() {
                             bytes.extend_from_slice(&st.to_le_bytes());
@@ -7387,7 +7387,7 @@ fn p2_3_s1_overworld_streaming_path_keeps_its_bytes() {
                 Some(dimension) => {
                     worldgen::terrain_section_dim(dimension, cx, sy, cz, crate::feature::populate)
                 }
-                None => worldgen::terrain_section(cx, sy, cz, crate::feature::populate),
+                None => worldgen::worldgen_test_support::terrain_section(cx, sy, cz, crate::feature::populate),
             };
             let arr = arr.unwrap_or_else(|| panic!("no section {sy} at ({cx},{cz})"));
             for st in arr.iter() {
@@ -12594,13 +12594,9 @@ mod m53_mob_tick_perf_tests {
         // The hasher's own contract: equal keys hash equal, and sequential ids
         // spread across the bucket space instead of bunching the way an
         // identity hash would.
-        use std::hash::{BuildHasher, Hash, Hasher};
+        use std::hash::BuildHasher;
         let builder = std::hash::BuildHasherDefault::<EntityIntHasher>::default();
-        let hash_of = |eid: i32| {
-            let mut hasher = builder.build_hasher();
-            eid.hash(&mut hasher);
-            hasher.finish()
-        };
+        let hash_of = |eid: i32| builder.hash_one(eid);
         assert_eq!(hash_of(9_001), hash_of(9_001));
         let spread: std::collections::HashSet<u64> = (0..1024i32).map(hash_of).collect();
         assert_eq!(

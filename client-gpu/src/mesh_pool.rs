@@ -152,7 +152,7 @@ fn new_worker_baked_cache(config: &SharedBakedModelConfig) -> BakedBlockStateCac
         move |_state_id, quad| {
             sprite_lookup
                 .as_ref()
-                .is_none_or(|lookup| lookup(&*quad.texture).is_some())
+                .is_none_or(|lookup| lookup(&quad.texture).is_some())
         },
     )
 }

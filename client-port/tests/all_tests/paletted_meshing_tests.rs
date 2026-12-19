@@ -353,7 +353,7 @@ fn visibility_graph_matches_dense_across_storage_forms() {
                     if roll == 0 {
                         continue;
                     }
-                    let pick = ((x * 7 + y * 3 + z * 5 + roll as usize) % universe.len()) as usize;
+                    let pick = (x * 7 + y * 3 + z * 5 + roll as usize) % universe.len();
                     blocks[y * 256 + z * 16 + x] = universe[pick];
                 }
             }

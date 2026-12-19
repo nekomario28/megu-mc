@@ -4201,11 +4201,9 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
                     true
                 })
             };
-            if removed {
-                if hopper_insert_own_one(own_pos, stack.0, stack.2) {
-                    update_brewing_bottles(key);
-                    return true;
-                }
+            if removed && hopper_insert_own_one(own_pos, stack.0, stack.2) {
+                update_brewing_bottles(key);
+                return true;
             }
             return false;
         }
@@ -6831,7 +6829,7 @@ fn drop_tick() {
                     if reg.blocks_motion(below_state) {
                         let top_y = reg
                             .collision_boxes(below_state)
-                            .map(|(_, hi)| f64::from(hi[1]))
+                            .map(|(_, hi)| hi[1])
                             .fold(0.0_f64, f64::max);
                         let floor_y = f64::from(below_y) + if top_y > 0.0 { top_y } else { 1.0 };
                         if y > floor_y { floor_y } else { y }
@@ -6859,7 +6857,7 @@ fn drop_tick() {
                 if reg.blocks_motion(below_state) {
                     let top_y = reg
                         .collision_boxes(below_state)
-                        .map(|(_, hi)| f64::from(hi[1]))
+                        .map(|(_, hi)| hi[1])
                         .fold(0.0_f64, f64::max);
                     let floor_y = f64::from(below_y) + if top_y > 0.0 { top_y } else { 1.0 };
                     if next_y < floor_y {

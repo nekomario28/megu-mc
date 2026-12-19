@@ -1024,7 +1024,6 @@ impl ExecuteSource {
                     team: entity_teams
                         .get(index)
                         .and_then(|team| team.as_deref()),
-                    ..Default::default()
                 }
             })
             .collect();

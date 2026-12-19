@@ -3769,7 +3769,7 @@ fn detect_min_pos_guard(dfs: &[DF], other: usize) -> Option<MinPosGuard> {
     let DF::RangeChoice { i, mi, ma, wr, wo } = *dfs.get(root)? else {
         return None;
     };
-    if !mi.is_finite() || !ma.is_finite() || !(mi < ma) {
+    if !mi.is_finite() || !ma.is_finite() || mi >= ma {
         return None;
     }
     let wr_s = strip(wr);
@@ -8902,9 +8902,7 @@ impl DfCols {
             c.local_slots.clear();
             progs.push(std::mem::take(&mut c.ops).into_boxed_slice());
         }
-        let Some(col) = c.col.take() else {
-            return None;
-        };
+        let col = c.col.take()?;
         let mut ops2 = col.ops2;
         ops2.push(Op::Done);
         let n2 = col.n2 as usize;
@@ -12882,14 +12880,14 @@ impl Gen {
             return false;
         }
         if let Some(m) = lz.min_found {
-            return c.y - m + 1 <= limit;
+            return c.y - m < limit;
         }
         let min_y = self.min_y;
         let target = (c.y - limit).max(min_y);
         if lz.min_checked <= target {
             if lz.min_checked == min_y {
                 lz.min_found = Some(min_y);
-                return c.y - min_y + 1 <= limit;
+                return c.y - min_y < limit;
             }
             return false;
         }
@@ -12900,7 +12898,7 @@ impl Gen {
                     let m = sy + 1;
                     lz.min_found = Some(m);
                     lz.min_checked = m;
-                    return c.y - m + 1 <= limit;
+                    return c.y - m < limit;
                 }
             }
             lz.min_checked = above_lo;
@@ -12912,14 +12910,14 @@ impl Gen {
                 let m = sy + 1;
                 lz.min_found = Some(m);
                 lz.min_checked = m;
-                return c.y - m + 1 <= limit;
+                return c.y - m < limit;
             }
             sy -= 1;
         }
         lz.min_checked = target;
         if target == min_y {
             lz.min_found = Some(min_y);
-            return c.y - min_y + 1 <= limit;
+            return c.y - min_y < limit;
         }
         false
     }
@@ -13671,7 +13669,7 @@ static GEN_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// With `expect = 2`, the first worker to arrive blocks until a second one is inside the
 /// same window; if the dispatch were serial the wait times out and the probe records that
 /// failure rather than hanging the suite.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) mod parallel_probe {
     use std::sync::{Condvar, Mutex};
 
@@ -13727,6 +13725,14 @@ pub(crate) mod parallel_probe {
         out
     }
 }
+
+type BaseSectionRows = (std::sync::Arc<[u32; 4096]>, Vec<(u8, i32, i32, i32)>);
+type ChunkBiomesArc = std::sync::Arc<Vec<String>>;
+pub(crate) type ColumnBatchParts = (
+    Vec<(i32, TerrainSectionRows)>,
+    Option<std::sync::Arc<ChunkCols>>,
+    Option<[i32; 256]>,
+);
 
 /// The generator lock, timing how long a caller waited for it and how long it held it.
 ///
@@ -14433,20 +14439,6 @@ pub fn with_gen<R>(f: impl FnOnce(&mut Gen) -> R) -> Option<R> {
 
 /// Generate one chunk's columns on a scratch generator, without the world lock.
 ///
-/// Stage 2A of `specs/chunk-parallelism`: terrain is a pure function of the immutable
-/// data and the seed — `cols` reads no feature write — so a worker can compute it while
-/// the owner keeps the generator. Features stay sequential: they read other chunks' writes, and
-/// their order is pinned to the native capture.
-pub fn chunk_cols_scratch(
-    data: &std::sync::Arc<GenData>,
-    cx: i32,
-    cz: i32,
-) -> Option<std::sync::Arc<ChunkCols>> {
-    Gen::fresh_scratch(data.clone()).cols(cx, cz)
-}
-
-
-
 /// The resident background task pool every scoped worldgen/feature batch shares
 /// (§1.1/§1.2 of
 /// `audit/full-multithreading-server-client-parallel-architecture-20261123.md`).
@@ -14489,8 +14481,8 @@ macro_rules! bg_scope {
 
 pub(crate) use bg_scope;
 
-#[cfg(test)]
-mod bg_pool_tests {
+#[cfg(all(test, megu_vanilla_data))]
+mod flight_cache_test_helpers {
     use super::*;
 
     impl<K, V> FlightCache<K, V> {
@@ -14502,6 +14494,11 @@ mod bg_pool_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod bg_pool_tests {
+    use super::*;
 
     /// `bg_scope!` must dispatch its batch to the resident `MeguTaskPool` in
     /// every build — default included, not only `mod-suite`. The executed-job
@@ -14535,59 +14532,6 @@ mod bg_pool_tests {
 }
 
 
-
-/// [`prefetch_cols`] with the owner's per-generator beardifier resolver, for a world whose
-/// columns must resolve structures the way the owner generator would.
-pub(crate) fn prefetch_cols_with(
-    data: &std::sync::Arc<GenData>,
-    resolver: Option<BeardResolver>,
-    keys: &[(i32, i32)],
-    workers: usize,
-    starts_round: Option<u64>,
-) -> Vec<Option<std::sync::Arc<ChunkCols>>> {
-    let mut out: Vec<Option<std::sync::Arc<ChunkCols>>> = keys.iter().map(|_| None).collect();
-    if keys.is_empty() {
-        return out;
-    }
-    if workers <= 1 || keys.len() <= 1 {
-        match resolver {
-            Some(resolver) => {
-                let mut g = Gen::fresh_scratch(data.clone());
-                g.starts_round = starts_round;
-                g.set_beard_resolver(resolver);
-                for (slot, &(cx, cz)) in out.iter_mut().zip(keys) {
-                    *slot = g.cols(cx, cz);
-                }
-            }
-            None => {
-                for (slot, &(cx, cz)) in out.iter_mut().zip(keys) {
-                    *slot = chunk_cols_scratch(data, cx, cz);
-                }
-            }
-        }
-        return out;
-    }
-    let per = keys.len().div_ceil(workers);
-    bg_scope!(|s| {
-        for (kslice, slice) in keys.chunks(per).zip(out.chunks_mut(per)) {
-            s.spawn(move || {
-                // M3 P1a M1: a column built here is off-owner work, and at `jobs=1` the same
-                // build happens on the caller's thread instead (`workers <= 1` above).
-                let _m3w = M3WorkerScope::enter();
-                let mut g = Gen::fresh_scratch(data.clone());
-                g.starts_round = starts_round;
-                if let Some(resolver) = resolver {
-                    g.set_beard_resolver(resolver);
-                }
-                for (slot, &(cx, cz)) in slice.iter_mut().zip(kslice) {
-                    *slot = g.cols(cx, cz);
-                }
-                m3_flush();
-            });
-        }
-    });
-    out
-}
 
 /// One chunk's base terrain, built by a worker: its columns plus the section rows the
 /// consumer will read. `cols` is what the serial path would have had in `col_c`, so the
@@ -14735,8 +14679,9 @@ pub(crate) fn prefetch_terrain_with_cols(
             let deferred = &deferred;
             s.spawn(move || {
                 let _m3w = M3WorkerScope::enter();
+                type TerrainWorkerGenSlot = Option<(usize, usize, Option<u64>, Gen)>;
                 thread_local! {
-                    static TERRAIN_WORKER_GEN: std::cell::RefCell<Option<(usize, usize, Option<u64>, Gen)>> =
+                    static TERRAIN_WORKER_GEN: std::cell::RefCell<TerrainWorkerGenSlot> =
                         const { std::cell::RefCell::new(None) };
                 }
                 let mut g = TERRAIN_WORKER_GEN.with(|cell| {
@@ -14897,98 +14842,6 @@ pub(crate) fn prefetch_terrain_with_cols(
 /// already-completed future). The feature layer therefore stays on the serial path: this
 /// function produces base terrain only.
 ///
-/// `cols` is the already-built column set per key (from [`prefetch_cols_with`]), so the
-/// rows reuse it instead of computing it a second time.
-///
-/// A worker that panics leaves its keys as `None` (the consumer builds those chunks
-/// inline) and gets a fresh generator; it never poisons the owner's.
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn prefetch_terrain(
-    data: &std::sync::Arc<GenData>,
-    resolver: Option<BeardResolver>,
-    keys: &[(i32, i32)],
-    cols: &[Option<std::sync::Arc<ChunkCols>>],
-    lo: i32,
-    hi: i32,
-    jobs: usize,
-    starts_round: Option<u64>,
-) -> Vec<Option<PrefetchedTerrain>> {
-    let mut out: Vec<Option<PrefetchedTerrain>> = keys.iter().map(|_| None).collect();
-    if keys.is_empty() {
-        return out;
-    }
-    let started = std::time::Instant::now();
-    let jobs = jobs.max(1).min(keys.len());
-    // Each worker claims one contiguous slice, so a chunk's columns and its result slot are
-    // addressed by the same index and nothing is shared.
-    let per = keys.len().div_ceil(jobs).max(1);
-    bg_scope!(|s| {
-        for (i, oslice) in out.chunks_mut(per).enumerate() {
-            let start = i * per;
-            let end = (start + per).min(keys.len());
-            let kslice = &keys[start..end];
-            let cslice = &cols[start..end];
-            s.spawn(move || {
-                // M3 P1a M1/M4: everything this thread does is off-owner terrain work.
-                let _m3w = M3WorkerScope::enter();
-                let mut g = Gen::fresh_scratch(data.clone());
-                g.starts_round = starts_round;
-                if let Some(resolver) = resolver {
-                    g.set_beard_resolver(resolver);
-                }
-                for ((&key, cols), slot) in kslice.iter().zip(cslice).zip(oslice.iter_mut()) {
-                    #[cfg(test)]
-                    parallel_probe::arrive();
-                    let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        g.build_terrain_rows(key.0, key.1, lo, hi, cols.clone())
-                    }));
-                    match filled {
-                        Ok(Some((cc, rows))) => {
-                            *slot = Some(PrefetchedTerrain {
-                                key,
-                                cols: cc,
-                                rows,
-                            })
-                        }
-                        // No columns for this chunk: the owner answers 0 for it today, so
-                        // leave the slot empty and let the serial path do the same.
-                        Ok(None) => {}
-                        Err(_) => {
-                            // The generator may hold a half-updated cache after a panic;
-                            // discard it rather than hand it the next chunk.
-                            g = Gen::fresh_scratch(data.clone());
-                            if let Some(resolver) = resolver {
-                                g.set_beard_resolver(resolver);
-                            }
-                        }
-                    }
-                }
-                // The meter is per thread, so the worker's own counts die with this thread
-                // unless they are merged first: `MEGU_M3_PROFILE` would then under-count
-                // exactly the work P1a exists to attribute.
-                m3_flush();
-            });
-        }
-    });
-    // `MEGU_GEN_TRACE=1`: one line per round, so a run can show the parallel path
-    // actually executed instead of assuming it did (a bit-identical dump is produced by
-    // the serial fallback too).
-    if env_flag!("MEGU_GEN_TRACE") {
-        let filled = out.iter().filter(|c| c.is_some()).count();
-        eprintln!(
-            "[terrain] round chunks={} filled={} jobs={} sections={} fill_ms={:.1}",
-            keys.len(),
-            filled,
-            jobs,
-            out.iter()
-                .filter_map(|c| c.as_ref().map(|c| c.rows.len()))
-                .sum::<usize>(),
-            started.elapsed().as_secs_f64() * 1e3
-        );
-    }
-    out
-}
-
 /// The parallel terrain worker count.
 ///
 /// `MEGU_GEN_JOBS` (0 or 1 = run inline) wins; the older name `MEGU_GEN_WORKERS`
@@ -15511,7 +15364,7 @@ impl Gen {
         sy: i32,
         cz: i32,
         chunk_surf: Option<(i32, i32, &[i32; 32])>,
-    ) -> (std::sync::Arc<[u32; 4096]>, Vec<(u8, i32, i32, i32)>) {
+    ) -> BaseSectionRows {
         // M3 P1a M4/M5: which thread filled this section, and what the fill cost. A worker
         // and the owner run this same function, so the split is decided by the thread the
         // caller marked (`m3_set_worker`), not by looking at the generator.
@@ -15686,7 +15539,12 @@ impl Gen {
                                         let base = (z_base + xi + dx) * ny + yi;
                                         let v0 = cells[base];
                                         let v1 = cells[base + 1];
-                                        if all_pos && (!(v0 > 1e-12) || !(v1 > 1e-12)) {
+                                        if all_pos
+                                            && (v0.partial_cmp(&1e-12)
+                                                != Some(std::cmp::Ordering::Greater)
+                                                || v1.partial_cmp(&1e-12)
+                                                    != Some(std::cmp::Ordering::Greater))
+                                        {
                                             all_pos = false;
                                         }
                                         if all_le0 && (v0 > 0.0 || v1 > 0.0) {
@@ -17563,14 +17421,17 @@ impl Gen {
                 let base = (zi * nx + xi) * ny;
                 if let Some((lo, hi)) = iron_band {
                     for yi in lo..=hi {
-                        if !(cells[base + yi] > -0.399999) {
+                        if cells[base + yi].partial_cmp(&-0.399999)
+                            != Some(std::cmp::Ordering::Greater)
+                        {
                             return true;
                         }
                     }
                 }
                 if let Some((lo, hi)) = copper_band {
                     for yi in lo..=hi {
-                        if !(cells[base + yi] < 0.399999) {
+                        if cells[base + yi].partial_cmp(&0.399999) != Some(std::cmp::Ordering::Less)
+                        {
                             return true;
                         }
                     }
@@ -17812,7 +17673,7 @@ impl Gen {
         let ub_slot = self.upper_bound_interp;
         let cell_w = cc.cell_w as usize;
         let cell_h = cc.cell_h;
-        let nx = if cell_w > 0 { 16 / cell_w + 1 } else { 0 };
+        let nx = 16usize.checked_div(cell_w).map_or(0, |q| q + 1);
         let ny = cc.ny;
         // M3 P4 / A2-c: eight columns of one `z` row per pass. Each lane keeps its own answer
         // - the first `y` from the top whose density is positive - so the searches share the
@@ -18146,7 +18007,7 @@ impl Gen {
                                 }
                             } else if active_hi {
                                 let d4 = self.block_density_x4(cc, wx + DF4 as i32, yy, wz);
-                                for k in 0..DF4 {
+                                for (k, &d) in d4.iter().enumerate() {
                                     let idx = DF4 + k;
                                     if wt[idx] == sy[idx] && yy <= cap[idx] && yy > sy[idx] {
                                         last_skipped = None;
@@ -18154,7 +18015,7 @@ impl Gen {
                                             wx + idx as i32,
                                             yy,
                                             wz,
-                                            d4[k],
+                                            d,
                                             aq_trace,
                                             m3_read,
                                         );
@@ -18197,8 +18058,11 @@ impl Gen {
                         }
                     }
                 }
-                for k in 0..DF8 {
-                    cc.wtop[lz * 16 + xb + k] = wt[k] as i16;
+                for (dst, &w) in cc.wtop[lz * 16 + xb..lz * 16 + xb + DF8]
+                    .iter_mut()
+                    .zip(&wt)
+                {
+                    *dst = w as i16;
                 }
                 xb += DF8;
             }
@@ -18224,10 +18088,10 @@ impl Gen {
         let mut sec_mat_mask = 0u64;
         let mut vals_boxed: Box<[u16]> = Box::new([]);
         if let Some(root) = g.surface_rule {
+            type SurfMatScratch = Option<(SC, Vec<[f64; DF8]>, Vec<SurfaceCell>, Vec<u16>)>;
             thread_local! {
-                static SURF_MAT_SCRATCH: std::cell::RefCell<
-                    Option<(SC, Vec<[f64; DF8]>, Vec<SurfaceCell>, Vec<u16>)>,
-                > = const { std::cell::RefCell::new(None) };
+                static SURF_MAT_SCRATCH: std::cell::RefCell<SurfMatScratch> =
+                    const { std::cell::RefCell::new(None) };
             }
             let (mut c, mut dbuf, mut cells, mut slab) = SURF_MAT_SCRATCH
                 .with(|cell| cell.borrow_mut().take())
@@ -18400,7 +18264,12 @@ impl Gen {
                                                         let v0 = scells[base];
                                                         let v1 = scells[base + 1];
                                                         if all_pos
-                                                            && (!(v0 > 1e-12) || !(v1 > 1e-12))
+                                                            && (v0.partial_cmp(&1e-12)
+                                                                != Some(std::cmp::Ordering::Greater)
+                                                                || v1.partial_cmp(&1e-12)
+                                                                    != Some(
+                                                                        std::cmp::Ordering::Greater,
+                                                                    ))
                                                         {
                                                             all_pos = false;
                                                         }
@@ -19024,7 +18893,10 @@ impl Gen {
                 let base = (zi * nx + xi) * ny;
                 for yi in yi_lo..=yi_hi {
                     let val = cells[base + yi];
-                    if (has_copper && !(val < 0.399999)) || (has_iron && !(val > -0.399999)) {
+                    if (has_copper && val.partial_cmp(&0.399999) != Some(std::cmp::Ordering::Less))
+                        || (has_iron
+                            && val.partial_cmp(&-0.399999) != Some(std::cmp::Ordering::Greater))
+                    {
                         return true;
                     }
                 }
@@ -20964,8 +20836,8 @@ pub(crate) struct PopReadView {
     col_c_base: CoordMap<(i32, i32), std::sync::Arc<ChunkCols>>,
     col_c_delta: std::sync::RwLock<CoordMap<(i32, i32), std::sync::Arc<ChunkCols>>>,
     col_c_has_delta: std::sync::atomic::AtomicBool,
-    biomes_base: CoordMap<(i32, i32), std::sync::Arc<Vec<String>>>,
-    biomes_delta: std::sync::RwLock<CoordMap<(i32, i32), std::sync::Arc<Vec<String>>>>,
+    biomes_base: CoordMap<(i32, i32), ChunkBiomesArc>,
+    biomes_delta: std::sync::RwLock<CoordMap<(i32, i32), ChunkBiomesArc>>,
     biomes_has_delta: std::sync::atomic::AtomicBool,
     feat_c: [std::sync::RwLock<CoordMap<(i32, i32), PopFeatBucketLock>>; POP_VIEW_SHARDS],
     feat_hm: [std::sync::RwLock<CoordMap<(i32, i32), PopFeatHmLock>>; POP_VIEW_SHARDS],
@@ -21227,7 +21099,7 @@ impl PopReadView {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn merge_chunk_biomes(&self, biomes: &[((i32, i32), std::sync::Arc<Vec<String>>)]) {
+    pub(crate) fn merge_chunk_biomes(&self, biomes: &[((i32, i32), ChunkBiomesArc)]) {
         if biomes.is_empty() {
             return;
         }
@@ -22665,30 +22537,7 @@ pub fn block_state(
     Some(guard.as_mut()?.block_state_at(x, y, z, populate))
 }
 
-/// Base terrain states for one 16x16x16 section, in the send layout
-/// `(ly << 8) | (lz << 4) | lx`, with one generator lock for the whole section.
-///
-/// The section is built in two halves, and only the first one is ever parallel:
-///
-/// 1. **terrain** — density, material rules, aquifers, surface/deep rules. A pure
-///    function of the immutable data and the seed, so a worker's scratch generator
-///    gives the same array (see [`prefetch_terrain`]); a row a worker already built is
-///    taken from `terr_c` instead of recomputed here.
-/// 2. **the feature layer** — `feat_state` first, exactly as `block_state_at` did, so a
-///    feature write still wins over terrain, the population dispatch still happens at the
-///    first cell of the section in the same order, and the marks it files are unchanged.
-///    A base cell is computed even where a feature later overrides it; that is work the
-///    parallel half absorbs, and it is why the two halves can be separated at all.
-pub fn terrain_section(
-    cx: i32,
-    sy: i32,
-    cz: i32,
-    populate: impl FnMut(&mut Gen, i32, i32),
-) -> Option<TerrainSectionRows> {
-    terrain_section_dim(active_dim(), cx, sy, cz, populate)
-}
-
-/// One 16³ section's block-state rows returned by [`terrain_column_sections_dim`]:
+/// One 16³ section's block-state rows returned by `terrain_section_dim` / `terrain_column_batch_dim`:
 /// either borrowing an unmodified cached `Arc` from `terr_c` (avoiding a 16 KiB copy
 /// when no feature overrides touch this section) or owning a freshly filled /
 /// feature-overridden `Box`.
@@ -22797,23 +22646,7 @@ pub fn terrain_section_dim(
     Some(gg.as_mut()?.terrain_section_at(cx, sy, cz, populate))
 }
 
-/// Batch [`terrain_section_dim`] for an entire chunk column `min_y..top` (step 16),
-/// acquiring `gen_lock_dim(dimension)` once instead of once per section and returning
-/// [`TerrainSectionRows::Shared`] directly whenever no feature overrides mutate a cached
-/// `terr_c` section.
-pub fn terrain_column_sections_dim(
-    dimension: DimId,
-    cx: i32,
-    cz: i32,
-    min_y: i32,
-    top: i32,
-    populate: impl FnMut(&mut Gen, i32, i32),
-) -> Option<Vec<(i32, TerrainSectionRows)>> {
-    terrain_column_batch_dim(dimension, cx, cz, min_y, top, populate)
-        .map(|batch| batch.into_parts().0)
-}
-
-/// Like [`terrain_column_sections_dim`], but also returns `(cols, feature_heights)`
+/// Like `terrain_section_dim` for an entire chunk column, also returning `(cols, feature_heights)`
 /// snapshot metadata when a generator owns the dimension so `stream_gen`'s
 /// `publish_chunk_sections` can populate `PUBLISHED_EMITTERS` without dropping
 /// height metadata.
@@ -23074,13 +22907,7 @@ impl ColumnSectionBatch {
         }
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Vec<(i32, TerrainSectionRows)>,
-        Option<std::sync::Arc<ChunkCols>>,
-        Option<[i32; 256]>,
-    ) {
+    pub(crate) fn into_parts(self) -> ColumnBatchParts {
         let sections = match self.kind {
             ColumnSectionKind::Ready(v) => v,
             ColumnSectionKind::Deferred {
@@ -24876,6 +24703,7 @@ pub(crate) fn lock_gen_for_tests() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(all(test, megu_vanilla_data))]
 mod wg_tests {
+    use super::worldgen_test_support::{prefetch_cols_with, prefetch_terrain, terrain_section};
     use super::*;
 
     impl Gen {
@@ -32446,7 +32274,7 @@ mod wg_tests {
         #[cfg(target_arch = "x86_64")]
         let eval8 = |cells: &[f64], cols: &ChunkCols, x: i32, y: i32, z: i32| -> Option<[f64; DF8]> {
             if df8_avx512() {
-                unsafe { trilinear_x8_avx512(cells, cols, x, y, z).map(|v| v8_to_arr(v)) }
+                unsafe { trilinear_x8_avx512(cells, cols, x, y, z).map(v8_to_arr) }
             } else {
                 let lx0 = x & 15;
                 if (lx0 & 7) != 0 || cols.cell_w != 4 {
@@ -34668,8 +34496,150 @@ mod world_preset_tests {
 /// counter names, fingerprints, prefetch helpers and the generator-locked state
 /// accessors. Test-only — production reads the same values through its own paths.
 #[cfg(test)]
-mod worldgen_test_support {
+pub(crate) mod worldgen_test_support {
     use super::*;
+
+    pub(crate) fn terrain_section(
+        cx: i32,
+        sy: i32,
+        cz: i32,
+        populate: impl FnMut(&mut Gen, i32, i32),
+    ) -> Option<TerrainSectionRows> {
+        terrain_section_dim(active_dim(), cx, sy, cz, populate)
+    }
+
+    #[cfg(megu_vanilla_data)]
+    pub(crate) fn chunk_cols_scratch(
+        data: &std::sync::Arc<GenData>,
+        cx: i32,
+        cz: i32,
+    ) -> Option<std::sync::Arc<ChunkCols>> {
+        Gen::fresh_scratch(data.clone()).cols(cx, cz)
+    }
+
+    #[cfg(megu_vanilla_data)]
+    pub(crate) fn prefetch_cols_with(
+        data: &std::sync::Arc<GenData>,
+        resolver: Option<BeardResolver>,
+        keys: &[(i32, i32)],
+        workers: usize,
+        starts_round: Option<u64>,
+    ) -> Vec<Option<std::sync::Arc<ChunkCols>>> {
+        let mut out: Vec<Option<std::sync::Arc<ChunkCols>>> = keys.iter().map(|_| None).collect();
+        if keys.is_empty() {
+            return out;
+        }
+        if workers <= 1 || keys.len() <= 1 {
+            match resolver {
+                Some(resolver) => {
+                    let mut g = Gen::fresh_scratch(data.clone());
+                    g.starts_round = starts_round;
+                    g.set_beard_resolver(resolver);
+                    for (slot, &(cx, cz)) in out.iter_mut().zip(keys) {
+                        *slot = g.cols(cx, cz);
+                    }
+                }
+                None => {
+                    for (slot, &(cx, cz)) in out.iter_mut().zip(keys) {
+                        *slot = chunk_cols_scratch(data, cx, cz);
+                    }
+                }
+            }
+            return out;
+        }
+        let per = keys.len().div_ceil(workers);
+        bg_scope!(|s| {
+            for (kslice, slice) in keys.chunks(per).zip(out.chunks_mut(per)) {
+                s.spawn(move || {
+                    let _m3w = M3WorkerScope::enter();
+                    let mut g = Gen::fresh_scratch(data.clone());
+                    g.starts_round = starts_round;
+                    if let Some(resolver) = resolver {
+                        g.set_beard_resolver(resolver);
+                    }
+                    for (slot, &(cx, cz)) in slice.iter_mut().zip(kslice) {
+                        *slot = g.cols(cx, cz);
+                    }
+                    m3_flush();
+                });
+            }
+        });
+        out
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn prefetch_terrain(
+        data: &std::sync::Arc<GenData>,
+        resolver: Option<BeardResolver>,
+        keys: &[(i32, i32)],
+        cols: &[Option<std::sync::Arc<ChunkCols>>],
+        lo: i32,
+        hi: i32,
+        jobs: usize,
+        starts_round: Option<u64>,
+    ) -> Vec<Option<PrefetchedTerrain>> {
+        let mut out: Vec<Option<PrefetchedTerrain>> = keys.iter().map(|_| None).collect();
+        if keys.is_empty() {
+            return out;
+        }
+        let started = std::time::Instant::now();
+        let jobs = jobs.max(1).min(keys.len());
+        let per = keys.len().div_ceil(jobs).max(1);
+        bg_scope!(|s| {
+            for (i, oslice) in out.chunks_mut(per).enumerate() {
+                let start = i * per;
+                let end = (start + per).min(keys.len());
+                let kslice = &keys[start..end];
+                let cslice = &cols[start..end];
+                s.spawn(move || {
+                    let _m3w = M3WorkerScope::enter();
+                    let mut g = Gen::fresh_scratch(data.clone());
+                    g.starts_round = starts_round;
+                    if let Some(resolver) = resolver {
+                        g.set_beard_resolver(resolver);
+                    }
+                    for ((&key, cols), slot) in kslice.iter().zip(cslice).zip(oslice.iter_mut()) {
+                        parallel_probe::arrive();
+                        let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g.build_terrain_rows(key.0, key.1, lo, hi, cols.clone())
+                        }));
+                        match filled {
+                            Ok(Some((cc, rows))) => {
+                                *slot = Some(PrefetchedTerrain {
+                                    key,
+                                    cols: cc,
+                                    rows,
+                                })
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                g = Gen::fresh_scratch(data.clone());
+                                if let Some(resolver) = resolver {
+                                    g.set_beard_resolver(resolver);
+                                }
+                            }
+                        }
+                    }
+                    m3_flush();
+                });
+            }
+        });
+        if env_flag!("MEGU_GEN_TRACE") {
+            let filled = out.iter().filter(|c| c.is_some()).count();
+            eprintln!(
+                "[terrain] round chunks={} filled={} jobs={} sections={} fill_ms={:.1}",
+                keys.len(),
+                filled,
+                jobs,
+                out.iter()
+                    .filter_map(|c| c.as_ref().map(|c| c.rows.len()))
+                    .sum::<usize>(),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        out
+    }
 
     impl Gen {
         /// Test-cache fingerprint of [`Gen::wg_packs`]: pack identity plus the zip

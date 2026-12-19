@@ -1892,7 +1892,7 @@ fn element_shuffled_jigsaws<D: JigsawData>(
             };
             util_shuffle(&mut list, rng);
             // Stable sort descending by selection_priority (default 0)
-            list.sort_by(|a, b| b.selection_priority.cmp(&a.selection_priority));
+            list.sort_by_key(|a| std::cmp::Reverse(a.selection_priority));
             Ok(list)
         }
         PoolElement::List { elements, .. } => {

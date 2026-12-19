@@ -549,7 +549,6 @@ fn build_section_mesh(
             }
         }
     }
-    let all_opaque_sight = center.blocks.all_blocks_cheap(blocks_sight);
     // Compact and uniform centers expand into a reusable thread-local 64 KB
     // buffer so `SectionView` keeps its flat-block layout with zero per-section
     // heap allocation, bit-identical to `build`. The same section storage rides
@@ -561,7 +560,6 @@ fn build_section_mesh(
             center,
             blocks,
             compact,
-            all_opaque_sight,
             unpacked,
             baked_cache,
             out,
@@ -574,11 +572,11 @@ fn build_section_mesh_with_blocks(
     center: &CompressedSection,
     blocks: &[Block; SECTION_CELLS],
     compact: Option<&SectionBlocks>,
-    all_opaque_sight: bool,
     mut unpacked: Option<&mut Vec<Quad>>,
     baked_cache: Option<(&mut BakedBlockStateCache, &mut Vec<BakedTerrainFace>)>,
     mut out: BuiltSectionMesh,
 ) -> BuiltSectionMesh {
+    let all_opaque_sight = center.blocks.all_blocks_cheap(blocks_sight);
     let coord = input.coord;
     let (borders, edges) = sample_neighbor_halo(coord, input.missing, |_, offset| {
         input.cell_at_offset(offset)

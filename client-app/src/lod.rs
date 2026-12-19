@@ -131,7 +131,7 @@ fn entry_bytes(entry: &LodEntry) -> usize {
 
 fn encode_cells_into(cells: &[LodCell], out: &mut [u8]) {
     debug_assert_eq!(out.len(), cells.len() * LOD_V1_CELL_BYTES);
-    for (cell, dst) in cells.iter().zip(out.chunks_exact_mut(LOD_V1_CELL_BYTES)) {
+    for (cell, dst) in cells.iter().zip(out.as_chunks_mut::<LOD_V1_CELL_BYTES>().0) {
         dst[0..4].copy_from_slice(&cell.state_id.to_le_bytes());
         dst[4..8].copy_from_slice(&cell.tint.to_le_bytes());
         dst[8..10].copy_from_slice(&cell.top_y.to_le_bytes());
@@ -783,7 +783,7 @@ pub fn decode_lod_v1(frame: &[u8]) -> Result<LodFrame, LodError> {
     let cx = i32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
     let cz = i32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
     let mut cells = Vec::with_capacity(count);
-    for chunk in frame[LOD_V1_HEADER..].chunks_exact(LOD_V1_CELL_BYTES) {
+    for chunk in frame[LOD_V1_HEADER..].as_chunks::<LOD_V1_CELL_BYTES>().0 {
         let mut cell = LodCell::EMPTY;
         cell.state_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         cell.tint = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);

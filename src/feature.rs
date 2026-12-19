@@ -12650,18 +12650,20 @@ impl<'s> CarveRun<'s> {
         // `terrain_cell` (vanilla's `carveBlock` reads the chunk's blocks without touching
         // `Aquifer.shouldScheduleFluidUpdate`), the prefetched section answers for all `y`
         // inside `(self.tx, self.tz)` — including at or below `self.lava`.
-        if (x >> 4) == self.tx && (z >> 4) == self.tz {
-            if y >= self.min_y && y < self.min_y + self.height {
-                let si = ((y - self.min_y) >> 4) as usize;
-                if let Some(Some(rows)) = self.scratch.pref_secs.get(si) {
-                    let st = rows[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
-                    #[cfg(test)]
-                    CARVE_PREFETCH_READS.with(|c| c.set(c.get() + 1));
-                    return st;
-                }
-                if y > cc.wtop((x & 15) as usize, (z & 15) as usize) {
-                    return 0;
-                }
+        if (x >> 4) == self.tx
+            && (z >> 4) == self.tz
+            && y >= self.min_y
+            && y < self.min_y + self.height
+        {
+            let si = ((y - self.min_y) >> 4) as usize;
+            if let Some(Some(rows)) = self.scratch.pref_secs.get(si) {
+                let st = rows[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize];
+                #[cfg(test)]
+                CARVE_PREFETCH_READS.with(|c| c.set(c.get() + 1));
+                return st;
+            }
+            if y > cc.wtop((x & 15) as usize, (z & 15) as usize) {
+                return 0;
             }
         }
         // Keep the flag across the fallback too: a `terrain_cell` call here stands in for
@@ -12980,8 +12982,9 @@ pub(crate) fn carve_batch(
     };
     // The commit order is the claim order, so the writes, the marks and the WG heightmaps
     // land exactly where the serial ring put them.
+    type PreBiomesEntry = ((i32, i32), std::sync::Arc<Vec<String>>);
     let mut pre_cols: Vec<((i32, i32), std::sync::Arc<ChunkCols>)> = Vec::new();
-    let mut pre_biomes: Vec<((i32, i32), std::sync::Arc<Vec<String>>)> = Vec::new();
+    let mut pre_biomes: Vec<PreBiomesEntry> = Vec::new();
     for (i, &(tx, tz)) in claims.iter().enumerate() {
         match results[i].take() {
             Some(CarveSlot::Carved(out, cc, biomes)) => {
@@ -13541,8 +13544,7 @@ struct TickBatch {
 fn commit_populate(
     g: &mut Gen,
     view: &crate::worldgen::PopReadView,
-    sx: i32,
-    sz: i32,
+    (sx, sz): (i32, i32),
     res: PopulateWorkerResult,
     pref_state: &mut Vec<u8>,
     pref_secs: &mut Vec<Option<std::sync::Arc<[u32; 4096]>>>,
@@ -13679,7 +13681,7 @@ impl Ord for PoolJob {
 /// What a wave worker reports back to the owner.
 enum PoolMsg {
     /// A placement job's result (`None` when the worker unwound).
-    Placed(usize, Option<PopulateWorkerResult>),
+    Placed(usize, Option<Box<PopulateWorkerResult>>),
     /// A flush job's owner-side bookkeeping.
     Flushed(usize, Vec<crate::worldgen::PopFlushChunk>),
 }
@@ -13795,9 +13797,9 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
         }
         tail_depth[i] = max_child;
     }
+    type ChunkPayloadEntry = ((i32, i32, i32), crate::generation_payload::GenerationPayload);
     let mut ticks: Vec<Option<TickBatch>> = (0..n).map(|_| None).collect();
-    let mut payloads: Vec<Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>> =
-        (0..n).map(|_| Vec::new()).collect();
+    let mut payloads: Vec<Vec<ChunkPayloadEntry>> = (0..n).map(|_| Vec::new()).collect();
     // Ticks filed by the pre-carve stay in front of the feature ticks, as they do in the
     // serial arm (CARVERS precede FEATURES for every chunk).
     let (pre_leaves, pre_fluids) = g.take_generated_ticks();
@@ -13935,7 +13937,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                     }
                     match out {
                         Ok(r) => {
-                            let _ = rtx.send(PoolMsg::Placed(i, Some(r)));
+                            let _ = rtx.send(PoolMsg::Placed(i, Some(Box::new(r))));
                         }
                         Err(payload) => {
                             let _ = rtx.send(PoolMsg::Placed(i, None));
@@ -13991,13 +13993,11 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                         release_dependents(ci, &dependents, &mut dep_left, &mut ready);
                     }
                     PoolMsg::Placed(_, Some(res)) => {
-                        let (sx, sz) = pending[ci];
                         let out = commit_populate(
                             g,
                             &view,
-                            sx,
-                            sz,
-                            res,
+                            pending[ci],
+                            *res,
                             &mut commit_pref_state,
                             &mut commit_pref_secs,
                             &mut commit_mark_states,
@@ -16022,7 +16022,7 @@ mod carver_parity_tests {
         // out-of-chunk check to mean anything.
         let keys = [(cx, cz), (cx - 1, cz)];
         let cols: [Option<std::sync::Arc<ChunkCols>>; 2] = [None, None];
-        let rows = crate::worldgen::prefetch_terrain(&data, None, &keys, &cols, lo, hi, 1, None);
+        let rows = crate::worldgen::worldgen_test_support::prefetch_terrain(&data, None, &keys, &cols, lo, hi, 1, None);
         assert!(
             rows.iter().all(|r| r.is_some()),
             "prefetched rows installed"
@@ -16101,7 +16101,7 @@ mod carver_parity_tests {
         let (lo, hi) = (warm.min_y, warm.min_y + warm.height - 16);
         let keys = [(cx, cz)];
         let cols: Vec<Option<std::sync::Arc<ChunkCols>>> = vec![None];
-        let rows = crate::worldgen::prefetch_terrain(&data, None, &keys, &cols, lo, hi, 1, None);
+        let rows = crate::worldgen::worldgen_test_support::prefetch_terrain(&data, None, &keys, &cols, lo, hi, 1, None);
         assert!(
             rows.iter().all(|r| r.is_some()),
             "the fixture needs the prefetched rows installed"

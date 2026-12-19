@@ -76,7 +76,7 @@ thread_local! {
     // deduplicated once by `take_drawn_slabs`'s caller. The buffer outlives the
     // frame, so its capacity is reused instead of re-allocating a `HashSet` for
     // every frame.
-    static DRAWN_SLABS: RefCell<Vec<DrawnSlab>> = RefCell::new(Vec::new());
+    static DRAWN_SLABS: RefCell<Vec<DrawnSlab>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One drawn section's uploaded slab: `(region origin, vertex offset, index
@@ -813,7 +813,7 @@ impl Rasterizer {
                 (top[2] + (bottom[2] - top[2]) * t) as u8,
             ];
             let row_start = y * w * 3;
-            for px in rgb[row_start..row_start + w * 3].chunks_exact_mut(3) {
+            for px in rgb[row_start..row_start + w * 3].as_chunks_mut::<3>().0 {
                 px[0] = row_rgb[0];
                 px[1] = row_rgb[1];
                 px[2] = row_rgb[2];

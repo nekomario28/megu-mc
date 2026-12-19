@@ -2436,7 +2436,7 @@ fn block_face_sprites(
                 });
                 if let Some(direction) = direction {
                     let face = &mut faces[direction as usize];
-                    if face.is_none() && has_sprite(&*quad.texture) {
+                    if face.is_none() && has_sprite(&quad.texture) {
                         *face = Some(quad.texture.to_string());
                     }
                 }

@@ -3950,8 +3950,7 @@ fn clear_single_test_matches(stack: &Stack, test: &ClearCompTest) -> bool {
         ClearCompTest::Or(branches) => branches.iter().any(|b| clear_single_test_matches(stack, b)),
         ClearCompTest::Sub(key, value) => match key.as_str() {
             "count" => clear_int_range_matches(i64::from(stack.1), value),
-            "damage" => comp_varint(&stack.2, COMP_DAMAGE)
-                .map_or(false, |d| {
+            "damage" => comp_varint(&stack.2, COMP_DAMAGE).is_some_and(|d| {
                     let mut reader = brigadier::StringReader::new(value);
                     if let Some(ExecTag::Compound(fields)) = execute_read_snbt(&mut reader, 0) {
                         if let Some(dmg) = fields.get(&NbtString::text("damage")) {
@@ -11145,7 +11144,7 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                     return format!("Invalid particle options for '{name}'");
                 };
                 write_varint(&mut out, 1);
-                write_varint(&mut out, i64::from(iid));
+                write_varint(&mut out, iid);
                 write_varint(&mut out, 0);
                 write_varint(&mut out, 0);
             }
@@ -21207,6 +21206,7 @@ mod audit1_advancement_tests {
 mod item_replace_dimension_tests {
     use super::*;
 
+    #[cfg(megu_vanilla_data)]
     fn console(command: &str) -> String {
         run_command_ctx(
             &CmdCtx {

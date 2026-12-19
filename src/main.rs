@@ -740,13 +740,10 @@ impl std::hash::Hasher for EntityIntHasher {
     /// fold the bytes in 8-byte words, then the tail. The side tables are only
     /// ever keyed by `i32`, so this exists for correctness, not for speed.
     fn write(&mut self, bytes: &[u8]) {
-        let mut words = bytes.chunks_exact(8);
-        for chunk in &mut words {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(chunk);
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &word in chunks {
             self.mix(u64::from_ne_bytes(word));
         }
-        let tail = words.remainder();
         if !tail.is_empty() {
             let mut word = [0u8; 8];
             word[..tail.len()].copy_from_slice(tail);
@@ -10751,6 +10748,7 @@ impl std::ops::Drop for MobTickFactsBuf {
 /// - `attrs` rows are never retired inside a tick (only spawn, `/attribute`,
 ///   NBT and chunk save/unload touch them), so the attack-damage presence test
 ///   is pass-stable.
+///
 /// Nothing else in the loop equips, un-NPCs or re-attributes a live mob, let
 /// alone another mob's. Entries are keyed by snapshot index, so the by-eid
 /// lookups happen here exactly once instead of per read site.
@@ -16104,13 +16102,15 @@ fn extend_chunk_square(chunks: &mut HashSet<(i32, i32)>, (cx, cz): (i32, i32), r
 /// match and this counter does not move.
 static HOT_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
+type HotSigScratch = (Vec<(i32, i32)>, Vec<(i32, i32)>);
+
 thread_local! {
     /// `refresh_hot` scratch: the sorted forceloaded snapshot and the sorted,
     /// deduped observer chunk centres its signature is made of. Reused so the
     /// idle tick's signature check — the overwhelmingly common case — neither
     /// allocates nor builds a temporary set.
-    static HOT_SIG_SCRATCH: std::cell::RefCell<(Vec<(i32, i32)>, Vec<(i32, i32)>)> =
-        std::cell::RefCell::new((Vec::new(), Vec::new()));
+    static HOT_SIG_SCRATCH: std::cell::RefCell<HotSigScratch> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 fn refresh_hot() {
@@ -28540,10 +28540,6 @@ fn install_band_rows_with_bounds(
     }
 }
 
-fn install_band_rows(dim: DimId, cx: i32, cz: i32, sy: i32, sec: &PalettedSection) {
-    install_band_rows_with_bounds(dim, cx, cz, sy, sec, band_range(dim, cx, cz));
-}
-
 /// Apply a chunk's overlay edits to its band: the overlay wins over generated state,
 /// exactly as `block_at` prefers it. Called once per chunk delivery, after the rows.
 fn overlay_band(dim: DimId, cx: i32, cz: i32) {
@@ -36873,8 +36869,8 @@ fn install_panic_hook() {
 /// no per-cell length check, no temporary `Vec` and no `unsafe` — `bytemuck` is
 /// a `client-gpu` dependency, not one of the server crate's.
 fn write_le_rows(dst: &mut [u8], rows: &[u32; SECTION_CELLS]) {
-    for (cell, value) in dst.chunks_exact_mut(4).zip(rows) {
-        cell.copy_from_slice(&value.to_le_bytes());
+    for (cell, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
+        *cell = value.to_le_bytes();
     }
 }
 
