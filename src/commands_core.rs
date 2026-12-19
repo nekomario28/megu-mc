@@ -21202,6 +21202,7 @@ mod item_replace_dimension_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn item_replace_block_writes_the_container_in_the_source_dimension() {
         let _world = world_guard();
         let pos = (1270, 70, 1270);

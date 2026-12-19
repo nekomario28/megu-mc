@@ -12516,7 +12516,7 @@ impl Gen {
         cc: &ChunkCols,
     ) -> Option<i32> {
         let cells = cc.mats.ext_cells(self, cc);
-        if cells.reach <= i16::MIN {
+        if cells.reach == i16::MIN {
             return None;
         }
         cells.tops[(lz & 15) * 16 + (lx & 15)]

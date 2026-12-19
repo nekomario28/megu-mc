@@ -28312,6 +28312,7 @@ mod w2_live_wire_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn w2_live_wire_comparator_reads_world_be_and_live_stores() {
         let _guard = world_guard();
         let _world = DatapackWorld::new();

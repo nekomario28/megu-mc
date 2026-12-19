@@ -1300,7 +1300,7 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         return false;
     };
     if asset.get("format").and_then(Json::as_f64) != Some(1.0)
-        || asset.get("extractor_version").and_then(Json::as_f64) != Some(2.0)
+        || asset.get("extractor_version").and_then(Json::as_f64) != Some(3.0)
         || asset.get("generated_by").and_then(Json::as_str) != Some(BEHAVIOUR_FACTS_GENERATOR)
         || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
         || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
@@ -1340,6 +1340,25 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
             Some(megu_core::json::JsonValue::Null) | None => {}
             Some(value) if value.as_str().is_some_and(valid_namespaced_name) => {}
             Some(_) => return false,
+        }
+        let open_sound = match block.get("openSound") {
+            Some(megu_core::json::JsonValue::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(s) if s.starts_with("block.") => Some(s),
+                _ => return false,
+            },
+            None => return false,
+        };
+        let close_sound = match block.get("closeSound") {
+            Some(megu_core::json::JsonValue::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(s) if s.starts_with("block.") => Some(s),
+                _ => return false,
+            },
+            None => return false,
+        };
+        if open_sound.is_some() != close_sound.is_some() {
+            return false;
         }
     }
     let Some(items) = asset.get("items").and_then(Json::as_array) else {
@@ -2608,14 +2627,14 @@ fn graphics_facts_asset_valid(path: &Path) -> bool {
 /// placements and `finalizeSpawn` overrides.
 ///
 /// Same provenance contract as the graphics artifact (client jar sha1 +
-/// pinned mappings sha256, extractor version 3). Counts mirror
+/// pinned mappings sha256, extractor version 4). Counts mirror
 /// `tools/vanilla_world_facts.py`'s `EXPECTED` table and its `validate()`
 /// ordering invariants, so a truncated or reordered artifact fails closed.
 fn world_facts_asset_valid(path: &Path) -> bool {
     let Some(asset) = runtime_json_asset(path, 500_000) else {
         return false;
     };
-    if !graphics_facts_header_valid(&asset, "tools/vanilla_world_facts.py", 3.0) {
+    if !graphics_facts_header_valid(&asset, "tools/vanilla_world_facts.py", 4.0) {
         return false;
     }
 
@@ -6326,7 +6345,7 @@ mod tests {
     /// generator and jar, and both sections carry the registry row counts.
     fn behaviour_facts_json() -> String {
         let mut out = String::from(
-            "{\"format\":1,\"extractor_version\":2,\"generated_by\":\
+            "{\"format\":1,\"extractor_version\":3,\"generated_by\":\
              \"tools/block_behaviour_facts.py\",\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_SERVER_SHA1);
@@ -6338,7 +6357,7 @@ mod tests {
             out.push_str(&format!(
                 "{{\"name\":\"block{index}\",\"pushReaction\":\"normal\",\
                  \"instrument\":\"harp\",\"blockEntityType\":null,\"containerSlots\":0,\
-                 \"friction\":0.6}}"
+                 \"friction\":0.6,\"openSound\":null,\"closeSound\":null}}"
             ));
         }
         out.push_str("],\"items\":[");
@@ -6638,7 +6657,7 @@ mod tests {
         let entity_ids = world_entity_ids();
         let mut out = String::from(
             "{\"format\":1,\"minecraft\":\"1.21.1\",\"generated_by\":\
-             \"tools/vanilla_world_facts.py\",\"extractor_version\":3,\"jar_sha1\":\"",
+             \"tools/vanilla_world_facts.py\",\"extractor_version\":4,\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_CLIENT_JAR_SHA1);
         out.push_str("\",\"mappings_sha256\":\"");
@@ -6995,8 +7014,9 @@ mod tests {
         );
 
         for (name, broken) in [
-            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":2", "\"extractor_version\":1", 1)),
+            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":3", "\"extractor_version\":2", 1)),
             ("out-of-range friction", behaviour_facts_json().replacen("\"friction\":0.6", "\"friction\":1.5", 1)),
+            ("unpaired openSound", behaviour_facts_json().replacen("\"openSound\":null", "\"openSound\":\"block.wooden_door.open\"", 1)),
         ] {
             std::fs::write(&path, broken).unwrap();
             assert_eq!(
@@ -7748,7 +7768,7 @@ mod tests {
             ),
             // Missing mob-variant family.
             world_good.replacen("\"mob_variants\"", "\"mob_variants_x\"", 1),
-            world_good.replacen("\"extractor_version\":3", "\"extractor_version\":4", 1),
+            world_good.replacen("\"extractor_version\":4", "\"extractor_version\":3", 1),
         ] {
             std::fs::write(&world, broken).unwrap();
             assert!(

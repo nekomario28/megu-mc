@@ -716,7 +716,7 @@ def _behaviour_facts_asset_valid(path):
         return False
     if (
         _as_num(_gv(asset, "format")) != 1.0
-        or _as_num(_gv(asset, "extractor_version")) != 2.0
+        or _as_num(_gv(asset, "extractor_version")) != 3.0
         or _as_str(_gv(asset, "generated_by")) != BEHAVIOUR_FACTS_GENERATOR
         or _as_str(_gv(asset, "minecraft")) != "1.21.1"
         or _as_str(_gv(asset, "jar_sha1")) != VANILLA_SERVER_SHA1
@@ -754,6 +754,15 @@ def _behaviour_facts_asset_valid(path):
             and _valid_namespaced_name(block_entity)
         ):
             return False
+        open_sound = _gv(block, "openSound")
+        close_sound = _gv(block, "closeSound")
+        if (open_sound is None) != (close_sound is None):
+            return False
+        for sound in (open_sound, close_sound):
+            if sound is not None and not (
+                isinstance(sound, str) and sound.startswith("block.")
+            ):
+                return False
     items = _as_arr(_gv(asset, "items"))
     if items is None or len(items) != ITEM_COUNT:
         return False
@@ -2866,7 +2875,7 @@ def _synthetic_feature_order_json():
 
 def _synthetic_behaviour_facts_json():
     out = [
-        '{"format":1,"extractor_version":2,"generated_by":"'
+        '{"format":1,"extractor_version":3,"generated_by":"'
         + BEHAVIOUR_FACTS_GENERATOR
         + '","minecraft":"1.21.1","jar_sha1":"'
         + VANILLA_SERVER_SHA1
@@ -2877,7 +2886,8 @@ def _synthetic_behaviour_facts_json():
             out.append(",")
         out.append(
             '{{"name":"block{}","pushReaction":"normal","instrument":"harp",'
-            '"blockEntityType":null,"containerSlots":0,"friction":0.6}}'.format(index)
+            '"blockEntityType":null,"containerSlots":0,"friction":0.6,'
+            '"openSound":null,"closeSound":null}}'.format(index)
         )
     out.append('],"items":[')
     for index in range(ITEM_COUNT):
