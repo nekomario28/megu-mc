@@ -1260,21 +1260,17 @@ impl SelectorFilter {
                 advancements.is_empty()
                     || (is_player
                         && advancements.iter().all(|(id, expected)| {
-                            let actual = candidate.advancements.get(id.as_str());
-                            match expected {
-                                SelectorAdvancement::Done(done) => {
-                                    actual.is_some_and(|a| a.done) == *done
-                                }
-                                SelectorAdvancement::Criteria(criteria) => {
-                                    criteria.iter().all(|(name, done)| {
-                                        actual
-                                            .and_then(|a| a.criteria.get(name.as_str()))
-                                            .copied()
-                                            .unwrap_or(false)
-                                            == *done
-                                    })
-                                }
-                            }
+                            candidate
+                                .advancements
+                                .get(id.as_str())
+                                .is_some_and(|actual| match expected {
+                                    SelectorAdvancement::Done(done) => actual.done == *done,
+                                    SelectorAdvancement::Criteria(criteria) => {
+                                        criteria.iter().all(|(name, done)| {
+                                            actual.criteria.get(name.as_str()) == Some(done)
+                                        })
+                                    }
+                                })
                         }))
             }
         }

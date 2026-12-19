@@ -10006,6 +10006,7 @@ fn command_block_record_of(
         "minecraft:command_block" => CommandBlockMode::Redstone,
         _ => return None,
     };
+    rec.automatic = rec.mode == CommandBlockMode::Sequence;
     rec.facing = match reg.get_prop(state, "facing").as_deref() {
         Some("down") => CommandBlockFacing::Down,
         Some("north") => CommandBlockFacing::North,
@@ -11039,9 +11040,14 @@ mod p3_parity_tests {
             let live = mounts().lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(live.registry.passengers_of(mob_eid), &[player.eid]);
         }
-        // self-mount is rejected by the registry (vanilla EntityLoopException)
+        // Players cannot be ridden (Vanilla RideCommand.ERROR_CANT_RIDE_PLAYERS),
+        // and non-player self-mount is rejected by the registry.
         assert_eq!(
             p3_run(&ctx, "/ride p3rider mount p3rider"),
+            "Players cannot be ridden"
+        );
+        assert_eq!(
+            p3_run(&ctx, "/ride @e[tag=p3ride_vehicle] mount @e[tag=p3ride_vehicle]"),
             "Entity cannot ride itself"
         );
         assert_eq!(p3_run(&ctx, "/ride p3rider dismount"), "p3rider stopped riding");
@@ -11419,7 +11425,10 @@ mod p5d_parity_tests {
         }
         // clear <id> removes every pending entry and reports the count.
         assert_eq!(p5d_run(&ctx, "/schedule clear p5d:alpha"), "Removed 1 scheduled function(s)");
-        assert_eq!(p5d_run(&ctx, "/schedule clear p5d:alpha"), "Removed 0 scheduled function(s)");
+        assert_eq!(
+            p5d_run(&ctx, "/schedule clear p5d:alpha"),
+            "Nothing changed. No scheduled function 'p5d:alpha' found"
+        );
         assert_eq!(p5d_run(&ctx, "/schedule clear"), "Removed 1 scheduled function(s)");
         assert!(sched_fns().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         // malformed time and unknown mode are rejected like vanilla parse errors.
@@ -11448,11 +11457,11 @@ mod p5d_parity_tests {
         }
         assert_eq!(
             p5d_run(&console, "/help time"),
-            "Usage: /time add <time>[t|s|d] | set <day|noon|night|midnight|ticks> | query <day|daytime|gametime>"
+            "Help: /time add <time>[t|s|d] | set <day|noon|night|midnight|ticks> | query <day|daytime|gametime>"
         );
         assert_eq!(
             p5d_run(&console, "/help spreadplayers"),
-            "Usage: /spreadplayers <x> <z> <spreadDistance> <maxRange> [under <maxHeight>] <respectTeams> <targets>"
+            "Help: /spreadplayers <x> <z> <spreadDistance> <maxRange> [under <maxHeight>] <respectTeams> <targets>"
         );
         assert_eq!(
             p5d_run(&console, "/help nosuchthing"),
@@ -11481,7 +11490,7 @@ mod p5d_parity_tests {
         let player_help = p5d_run(&player_ctx, "/help");
         assert!(player_help.split_whitespace().any(|c| c == "help"), "{player_help}");
         assert!(!player_help.split_whitespace().any(|c| c == "op"), "{player_help}");
-        assert_eq!(p5d_run(&player_ctx, "/help list"), "Usage: /list [uuids]");
+        assert_eq!(p5d_run(&player_ctx, "/help list"), "Help: /list [uuids]");
         assert_eq!(
             p5d_run(&player_ctx, "/help op"),
             "Unknown command or insufficient permissions"
@@ -11553,9 +11562,9 @@ mod p5d_parity_tests {
         let player_ctx = p5d_ctx(Some(player.clone()));
         assert_eq!(
             p5d_run(&player_ctx, "/spawnpoint"),
-            "Set spawn point to 7.5, 64, -3.5 facing 0 for p5d_spawn"
+            "Set spawn point to 7, 64, -4 facing 0 for p5d_spawn"
         );
-        assert_eq!(*player.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()), Some((7.5, 64.0, -3.5, 0.0)));
+        assert_eq!(*player.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()), Some((7.0, 64.0, -4.0, 0.0)));
         ops_registry()
             .lock()
             .unwrap()
@@ -12291,61 +12300,54 @@ mod p6d_parity_tests {
             p6d_run(&ctx, "/data get entity p6d_data Motion"),
             "p6d_data has the following entity data: [0.0d, 0.0d, 0.0d]"
         );
-        // merge writes reach the live model: Health lands in the hp mutex.
+        // Vanilla `EntityDataAccessor.setData` forbids modifying player NBT.
         assert_eq!(
             p6d_run(&ctx, "/data merge entity p6d_data {Health:5.0f,Tags:[\"marker\"],NoAI:1b}"),
-            "Modified data"
+            "Unable to modify player data"
         );
-        assert_eq!(*player.hp.lock().unwrap_or_else(|e| e.into_inner()), 5.0);
-        assert!(tags()
-            .lock()
-            .unwrap()
-            .get("p:p6d_data")
-            .is_some_and(|set| set.contains("marker")));
         assert_eq!(
-            p6d_run(&ctx, "/data get entity p6d_data NoAI"),
-            "p6d_data has the following entity data: 1b"
+            p6d_run(&ctx, "/data modify entity p6d_data Tags append value \"second\""),
+            "Unable to modify player data"
         );
-        // modify append on Tags, then remove Health restores the load default.
-        assert_eq!(
-            p6d_run(
-                &ctx,
-                "/data modify entity p6d_data Tags append value \"second\""
-            ),
-            "Modified data"
-        );
-        let tags_out = p6d_run(&ctx, "/data get entity p6d_data Tags");
-        assert!(tags_out.contains("\"marker\"") && tags_out.contains("\"second\""), "{tags_out}");
         assert_eq!(
             p6d_run(&ctx, "/data remove entity p6d_data Health"),
-            "Removed data"
+            "Unable to modify player data"
         );
         assert_eq!(*player.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
-        // SelectedItem/Inventory write through to the live inventory map.
-        let stone = name_to_item("stone").unwrap();
+        // Non-player entity merge/modify/remove roundtrip reaches the live mob model.
+        let zombie_etype = name_to_etype("zombie").unwrap();
+        assert!(insert_live_mob(zombie_etype, DimId::Overworld, (2.5, 64.0, -2.5, 0.0, 0.0), 20.0, None));
+        let mob = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().clone();
+        let mob_key = format!("e:{}", mob.eid);
+        tags().lock().unwrap_or_else(|e| e.into_inner()).entry(mob_key.clone()).or_default().insert("p6d_mob".into());
         assert_eq!(
-            p6d_run(
-                &ctx,
-                "/data merge entity p6d_data {SelectedItem:{id:\"minecraft:stone\",count:2}}"
-            ),
+            p6d_run(&ctx, "/data merge entity @e[tag=p6d_mob,limit=1] {Health:5.0f,Tags:[\"p6d_mob\",\"marker\"],NoAI:1b}"),
             "Modified data"
         );
-        let held_slot = 36 + *player.held.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*mob.hp.lock().unwrap_or_else(|e| e.into_inner()), 5.0);
+        assert!(tags().lock().unwrap_or_else(|e| e.into_inner()).get(&mob_key).is_some_and(|set| set.contains("marker")));
+        let no_ai = p6d_run(&ctx, "/data get entity @e[tag=p6d_mob,limit=1] NoAI");
+        assert!(no_ai.ends_with(" has the following entity data: 1b"), "{no_ai}");
         assert_eq!(
-            player.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&held_slot).map(|s| (s.0, s.1)),
-            Some((stone, 2))
-        );
-        assert_eq!(
-            p6d_run(&ctx, "/data get entity p6d_data SelectedItem.id"),
-            "p6d_data has the following entity data: \"minecraft:stone\""
-        );
-        // Rotation/Pos land in the live position tuple.
-        assert_eq!(
-            p6d_run(&ctx, "/data merge entity p6d_data {Rotation:[90.0f,45.0f]}"),
+            p6d_run(&ctx, "/data modify entity @e[tag=p6d_mob,limit=1] Tags append value \"second\""),
             "Modified data"
         );
-        let pos = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!((pos.3, pos.4), (90.0, 45.0));
+        let tags_out = p6d_run(&ctx, "/data get entity @e[tag=p6d_mob,limit=1] Tags");
+        assert!(tags_out.contains("\"marker\"") && tags_out.contains("\"second\""), "{tags_out}");
+        assert_eq!(
+            p6d_run(&ctx, "/data remove entity @e[tag=p6d_mob,limit=1] Health"),
+            "Removed data"
+        );
+        assert_eq!(*mob.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
+        assert_eq!(
+            p6d_run(&ctx, "/data merge entity @e[tag=p6d_mob,limit=1] {Rotation:[90.0f,45.0f]}"),
+            "Modified data"
+        );
+        let mob_pos = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((mob_pos.3, mob_pos.4), (90.0, 45.0));
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != mob.eid);
+        tags().lock().unwrap_or_else(|e| e.into_inner()).remove(&mob_key);
+        data_entity_extras().lock().unwrap_or_else(|e| e.into_inner()).remove(&mob_key);
         clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != 97_200);
         tags().lock().unwrap_or_else(|e| e.into_inner()).remove("p:p6d_data");
         data_entity_extras().lock().unwrap_or_else(|e| e.into_inner()).remove("p:p6d_data");
@@ -15979,7 +15981,7 @@ mod damage_type_tests {
             .push(victim.clone());
         assert_eq!(
             dt_run(&ctx, "/damage dt_creative 3 generic"),
-            "Applied 3 damage to 0 target(s)"
+            "Could not apply damage to target (entity is invulnerable)"
         );
         assert_eq!(*victim.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
         assert_eq!(
@@ -16000,7 +16002,7 @@ mod damage_type_tests {
             .push(shield.clone());
         assert_eq!(
             dt_run(&ctx, "/damage dt_shield 5 arrow"),
-            "Applied 5 damage to 0 target(s)"
+            "Could not apply damage to target (entity is invulnerable)"
         );
         assert_eq!(*shield.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
         assert_eq!(

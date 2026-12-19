@@ -560,11 +560,11 @@ fn m2_crafting_log_to_planks_uses_item_registry_ids() {
     ] {
         let log_id = name_to_item(log).unwrap();
         let plank_id = name_to_item(plank).unwrap();
-        assert_eq!(planks_for_log(log_id), Some(plank_id), "{log}");
-        assert!(tag_planks(plank_id), "{plank}");
-        let grid = HashMap::from([(1i16, (log_id, 1u8, Vec::new()))]);
         // Vanilla yields 4 planks per log but only 2 per bamboo block.
         let want = if log == "bamboo_block" { 2 } else { 4 };
+        assert_eq!(planks_yield_for_log(log_id), Some((plank_id, want)), "{log}");
+        assert!(tag_planks(plank_id), "{plank}");
+        let grid = HashMap::from([(1i16, (log_id, 1u8, Vec::new()))]);
         assert_eq!(craft_result(&grid), Some((plank_id, want, Vec::new())), "{log}");
     }
     assert!(!tag_planks(name_to_item("tuff_wall").unwrap()));
@@ -4048,10 +4048,15 @@ fn sixteen_random_ticks_raise_sugar_cane_one_block() {
     let (old_hot, old_warm) = test_region();
     let top = 150;
     let cane = name_to_state("sugar_cane").expect("sugar_cane must exist");
-    let original: Vec<(i32, u32)> = (top..=top + 4).map(|y| (y, block_at(0, y, 0))).collect();
+    let sand = name_to_state("sand").expect("sand must exist");
+    let water = name_to_state("water").expect("water must exist");
+    let original: Vec<(i32, u32)> = (top - 1..=top + 4).map(|y| (y, block_at(0, y, 0))).collect();
+    let orig_water = block_at(1, top - 1, 0);
     for y in top..=top + 4 {
         set_block(0, y, 0, 0);
     }
+    set_block(0, top - 1, 0, sand);
+    set_block(1, top - 1, 0, water);
     set_block(0, top, 0, cane);
 
     let reg = crate::block_registry::breg().expect("the block registry must load from assets/");
@@ -4106,6 +4111,7 @@ fn sixteen_random_ticks_raise_sugar_cane_one_block() {
     for (y, st) in original {
         set_block(0, y, 0, st);
     }
+    set_block(1, top - 1, 0, orig_water);
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
     set_test_region(old_hot, old_warm);
 }
@@ -5282,7 +5288,7 @@ fn every_falling_block_becomes_an_entity_and_lands() {
         .filter(|&st| reg.behaviour_of(st) == crate::block_registry::B_FALLING)
         .map(|st| reg.name_of(st).trim_start_matches("minecraft:").to_string())
         .collect();
-    assert_eq!(names.len(), 24, "the asset set changed: {names:?}");
+    assert_eq!(names.len(), 25, "the asset set changed: {names:?}");
     let base = 150;
     let mut x = 20;
     for n in &names {

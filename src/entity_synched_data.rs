@@ -3239,6 +3239,9 @@ mod tests {
             multiplier > 0.0,
             "hard difficulty after three vanilla days must allow pickup rolls"
         );
+        // `Mob.finalizeSpawn` draws `leftHanded` first, then `Zombie.finalizeSpawn`
+        // draws `canPickUpLoot`.
+        let _left_handed = world_rng::next_f64();
         let draw = world_rng::next_f64();
         let expected = draw < f64::from(0.55_f32 * multiplier);
         world_rng::seed(0x05EE_D005);
@@ -3249,9 +3252,10 @@ mod tests {
             {
                 world_rng::seed(0x05EE_D005);
                 let _ = world_rng::next_f64();
+                let _ = world_rng::next_f64();
                 world_rng::saved_state()
             },
-            "a zombie with no variant roll consumes only the pickup float"
+            "a zombie with no variant roll consumes left_handed and the pickup float"
         );
         set_mob_can_pick_up_loot(mob.eid, !expected);
         assert_eq!(mob_spawn_pick_up_loot(mob.eid), !expected);
@@ -3265,8 +3269,12 @@ mod tests {
         assert!(mob_spawn_pick_up_loot(mob.eid));
         assert_eq!(
             world_rng::saved_state(),
-            before,
-            "no second spawn roll is drawn"
+            {
+                world_rng::restore(before);
+                let _ = world_rng::next_f64();
+                world_rng::saved_state()
+            },
+            "only the left_handed roll is drawn when canPickUpLoot was already assigned"
         );
         forget_mob_meta(mob.eid);
         DIFFICULTY.store(old_difficulty, Ordering::Relaxed);

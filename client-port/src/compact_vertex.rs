@@ -656,7 +656,7 @@ fn write_bits(words: &mut [u32; 5], offset: usize, bits: usize, mut value: u32) 
             (1u32 << count) - 1
         };
         words[word] |= (value & mask) << shift;
-        value >>= count;
+        value = if count == 32 { 0 } else { value >> count };
         cursor += count;
         remaining -= count;
     }
@@ -1070,7 +1070,7 @@ fn write_stream_bits(words: &mut [u32], offset: usize, bits: usize, mut value: u
             (1u32 << count) - 1
         };
         words[word] |= (value & mask) << shift;
-        value >>= count;
+        value = if count == 32 { 0 } else { value >> count };
         cursor += count;
         remaining -= count;
     }

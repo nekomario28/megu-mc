@@ -871,6 +871,17 @@ impl ExecuteSource {
                 .collect()
         };
 
+        let advancement_filters: Vec<&str> = spec
+            .filters()
+            .iter()
+            .filter_map(|filter| match filter {
+                brigadier::SelectorFilter::Advancements(map) => {
+                    Some(map.keys().map(String::as_str))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
         let entity_nbt: Vec<_> = if spec
             .filters()
             .iter()
@@ -962,19 +973,25 @@ impl ExecuteSource {
                 });
                 let health = entity.health();
                 let advancements = match entity {
-                    ExecuteEntity::Player(player) => {
+                    ExecuteEntity::Player(player) if !advancement_filters.is_empty() => {
                         let tracker = player_advancements()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        let mut map = HashMap::new();
-                        if let Some(rows) = tracker.progress.get(&player.name) {
-                            for (&adv_id, crit_map) in rows {
-                                let done = tracker
-                                    .definition(adv_id)
-                                    .is_some_and(|def| tracker.criteria_complete(&player.name, def));
-                                let criteria = crit_map.keys().map(|&c| (c, true)).collect();
+                        let player_rows = tracker.progress.get(&player.name);
+                        let mut map = HashMap::with_capacity(advancement_filters.len());
+                        for &req_id in &advancement_filters {
+                            if let Some(def) = tracker.definition(req_id) {
+                                let done = tracker.criteria_complete(&player.name, def);
+                                let earned = player_rows.and_then(|rows| rows.get(def.id));
+                                let criteria = def
+                                    .requirements
+                                    .iter()
+                                    .copied()
+                                    .flatten()
+                                    .map(|&c| (c, earned.is_some_and(|m| m.contains_key(c))))
+                                    .collect();
                                 map.insert(
-                                    adv_id,
+                                    def.id,
                                     brigadier::SelectorAdvancementProgress { done, criteria },
                                 );
                             }
@@ -2853,13 +2870,19 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     if is_sign_block_state(state) {
         return Some(execute_sign_block_data(dim, (x, y, z), state));
     }
-    if block_full_name.as_deref().is_some_and(command_block_name) {
+    if let Some(full_name) = block_full_name.as_deref().filter(|n| command_block_name(n)) {
         let rec = live_command_blocks()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(dim, x, y, z))
             .cloned()
-            .unwrap_or_else(|| CommandBlockRecord::new(dim, (x, y, z)));
+            .unwrap_or_else(|| {
+                let mut r = CommandBlockRecord::new(dim, (x, y, z));
+                if full_name == "minecraft:chain_command_block" {
+                    r.automatic = true;
+                }
+                r
+            });
         return Some(execute_nbt_compound([
             ("id", ExecTag::String(NbtString::text("minecraft:command_block"))),
             ("Command", ExecTag::String(NbtString::text(&rec.command))),
@@ -2925,31 +2948,15 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             ("bees", ExecTag::List(10, Vec::new())),
         ]));
     }
-    // DEBT (AGENTS.md exception): the vanilla half of this is "the block's block
-    // entity serializes its contents under `Items`", which is
-    // `ContainerHelper.saveAllItems` in the block entity's `saveAdditional`.
-    // `assets/block_behaviour_facts_1211.json` carries `containerSlots` (the `Container`
-    // interface, from which chest/barrel/hopper/dispenser/dropper/furnace/shulker follow)
-    // and the `blockEntityType` id, but neither answers which NBT key the entity writes —
-    // a decorated pot writes `item`, a jukebox `RecordItem`, a campfire `Items` with no
-    // `Container` implementation. The missing extractor is a per-block-entity NBT-key
-    // export (the oracle would run `saveAdditional` on an empty entity and record the
-    // root keys); widening this list to `container_slots > 0` instead would answer
-    // `/data get` for a crafter correctly but for a decorated pot incorrectly.
-    matches!(
-        name,
-        "chest"
-            | "trapped_chest"
-            | "barrel"
-            | "hopper"
-            | "dispenser"
-            | "dropper"
-            | "furnace"
-            | "blast_furnace"
-            | "smoker"
-            | "shulker_box"
-    )
-    .then(|| execute_nbt_compound([("Items", ExecTag::List(0, Vec::new()))]))
+    // Fallback when `vanilla_block_entity_defaults_1211.json` is absent: every
+    // multi-slot vanilla container (`container_slots > 1` in
+    // `assets/block_behaviour_facts_1211.json`) serializes its inventory under
+    // `Items` via `ContainerHelper.saveAllItems`, whereas single-slot blocks
+    // (`decorated_pot` -> `item`, `jukebox` -> `RecordItem`) do not.
+    block_behaviour_facts()
+        .and_then(|facts| facts.block(name))
+        .is_some_and(|block| block.container_slots > 1)
+        .then(|| execute_nbt_compound([("Items", ExecTag::List(0, Vec::new()))]))
 }
 
 /// The sign's stored text projected into the same compound shape the chunk packet's

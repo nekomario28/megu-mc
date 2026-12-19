@@ -13990,13 +13990,18 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if name.is_empty() || !command_allowed_for_source(name, level) {
                 "Unknown command or insufficient permissions".into()
             } else {
-                record_command_result(1);
-                format!(
-                    "Help: {}",
-                    command_usage(name)
-                        .trim_start_matches("usage: ")
-                        .trim_start_matches("Usage: ")
-                )
+                let usage = command_usage(name);
+                if usage == "Unknown command or insufficient permissions" {
+                    usage
+                } else {
+                    record_command_result(1);
+                    format!(
+                        "Help: {}",
+                        usage
+                            .trim_start_matches("usage: ")
+                            .trim_start_matches("Usage: ")
+                    )
+                }
             }
         }
         "help" | "?" => {
@@ -14532,22 +14537,21 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             }
             let st = setblock_update_from_neighbour_shapes(dim, x, y, z, st);
             // Vanilla `SetBlockCommand` uses `setBlock(pos, state, 2)` (no
-            // self-`neighborChanged`), so explicit `power` on `daylight_detector`
-            // and explicit `powered` on `#minecraft:doors` / `#minecraft:trapdoors`
-            // are preserved rather than immediately overwritten by a redstone pass.
+            // self-`neighborChanged`), so explicit `power`, `powered`, `triggered`,
+            // and `ominous` state properties on these blocks are preserved rather
+            // than immediately overwritten by a redstone or column pass.
             let preserve_self_redstone_state = crate::block_registry::breg().is_some_and(|reg| {
-                matches!(
-                    reg.name_of(st),
-                    "minecraft:daylight_detector"
-                        | "minecraft:bubble_column"
-                        | "minecraft:bell"
-                        | "minecraft:dispenser"
-                        | "minecraft:dropper"
-                        | "minecraft:crafter"
-                        | "minecraft:lectern"
-                        | "minecraft:trial_spawner"
-                        | "minecraft:vault"
-                ) || reg.in_tag(st, "minecraft:doors")
+                let name = reg.name_of(st);
+                reg.has_prop(name, "triggered")
+                    || reg.has_prop(name, "ominous")
+                    || matches!(
+                        name,
+                        "minecraft:daylight_detector"
+                            | "minecraft:bubble_column"
+                            | "minecraft:bell"
+                            | "minecraft:lectern"
+                    )
+                    || reg.in_tag(st, "minecraft:doors")
                     || reg.in_tag(st, "minecraft:trapdoors")
             });
             let write_setblock = || {
@@ -18795,10 +18799,10 @@ mod p5f_parity_tests {
             p5f_run(&ctx, "/scoreboard objectives add p5f dummy"),
             "Added objective p5f"
         );
-        // not force-loaded -> 0
+        // not force-loaded -> Vanilla ERROR_NOT_TICKING failure, and `execute store result` records 0
         assert_eq!(
             p5f_run(&ctx, "/execute store result score holder p5f run forceload query 7 9"),
-            "Stored 0 in p5f for holder"
+            "Chunk [0, 0] in minecraft:overworld is not marked for force loading"
         );
         assert_eq!(scoreboard().lock().unwrap_or_else(|e| e.into_inner()).get("holder", "p5f"), Some(0));
         // force-loaded -> 1
@@ -18816,7 +18820,7 @@ mod p5f_parity_tests {
         );
         assert_eq!(
             run_command_outcome_level(&ctx, "/forceload query 40 9", &mut None, None),
-            CommandOutcome::ok(0, "Chunk [2, 0] in minecraft:overworld is not marked for force loading")
+            CommandOutcome::failed("Chunk [2, 0] in minecraft:overworld is not marked for force loading")
         );
         assert!(p5f_run(&ctx, "/forceload add 20 9").contains("force"));
         assert_eq!(
@@ -19561,7 +19565,7 @@ mod issue225_parity_tests {
         // An out-of-range spec is rejected rather than wrapped.
         assert_eq!(
             c225_run(&ctx, "/item replace entity @a[name=c225-item] inventory.27 with stone"),
-            "Replaced item on 0 target(s)"
+            "Target doesn't have slot inventory.27"
         );
         c225_remove_client(&client);
     }
@@ -21202,6 +21206,9 @@ mod item_replace_dimension_tests {
         let _world = world_guard();
         let pos = (1270, 70, 1270);
         let stone = name_to_item("stone").expect("stone is a registry item");
+        let chest_state = breg().expect("block registry").state_of("minecraft:chest", None);
+        let old_nether_block = block_at_dim(DimId::Nether, pos.0, pos.1, pos.2);
+        set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, chest_state);
         chests()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -21227,6 +21234,7 @@ mod item_replace_dimension_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&ContainerKey::at(DimId::Nether, pos));
+        set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, old_nether_block);
     }
 }
 

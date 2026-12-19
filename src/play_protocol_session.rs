@@ -817,7 +817,7 @@ fn read_handshake_frame(
     deadline: Instant,
     rate: &mut connection_limits::PacketRateLimit,
 ) -> Option<(i64, Vec<u8>)> {
-    let (id, hs) = read_preplay_frame(s, deadline, None, rate)?;
+    let (id, hs) = read_preplay_frame_with_legacy(s, deadline, None, rate, true)?;
     if id == 0xfe {
         handle_handshake_legacy_ping(s, &hs);
         return None;

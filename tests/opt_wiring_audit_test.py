@@ -89,8 +89,15 @@ impl GpuRenderer {
         }
         None
     }
-    fn fallback(&self, coord: SectionCoord) -> Option<Draw> {
-        if self.cull_result.contains(&coord) {
+    fn shaped_batches(&self, entries: &[Entry]) {
+        for entry in entries {
+            if entry.quad_count == 0 || self.cull_result.contains(&entry.coord) {
+                continue;
+            }
+        }
+    }
+    fn translucent(&self, coord: &SectionCoord) -> Option<Draw> {
+        if self.cull_result.contains(coord) {
             return None;
         }
         None
@@ -413,11 +420,11 @@ struct Region {
     sig: Option<HotSig>,
 }
 static HOT_REBUILDS: u64 = 0;
-fn refresh_hot(r: &mut Region, warm_radius: i32, centers: u32, forced_set: u32) {
+fn refresh_hot(r: &mut Region, warm_radius: i32, centers: u32, forced: u32) {
     if let Some(sig) = &r.sig {
         if sig.warm_radius == warm_radius
             && sig.centers == centers
-            && sig.forced == forced_set
+            && sig.forced == forced
         {
             return;
         }
@@ -431,8 +438,7 @@ fn shard_read(k: u32) -> usize {
     chunk_shard_of(k)
 }
 fn prefetch_group() {
-    let _ = worldgen::prefetch_cols_with();
-    let _ = worldgen::prefetch_terrain();
+    let _ = worldgen::prefetch_terrain_with_cols();
 }
 fn tick() {
     let _ = tick_workers::mob_plans();
@@ -563,8 +569,17 @@ impl CreateFactory {
 """
 
 VISIBILITY = """\
+struct VisBits;
+impl VisBits {
+    fn set_word(&mut self, _idx: usize, _word: u64) {}
+}
+fn compute_section_visibility(_bits: &VisBits) -> u64 {
+    0
+}
 fn closed_cell_mask(states: &[u16; 64]) -> u64 {
-    megu_core::simd_voxel::build_non_air_bitmask_64(states)
+    let mut bits = VisBits;
+    bits.set_word(0, megu_core::simd_voxel::build_non_air_bitmask_64(states));
+    compute_section_visibility(&bits)
 }
 """
 

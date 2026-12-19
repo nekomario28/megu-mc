@@ -32,10 +32,12 @@ MUTATIONS = {
     "canonical protocol 767 frame cap": [
         ("proto/src/wire.rs", "PROTOCOL_767_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024 - 1", "PROTOCOL_767_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024")],
     "pre-login frame cap before allocation": [
-        # Widen the pre-play caller's ceiling: the bound is still applied, but
-        # to a value that is not vanilla's 64 KiB.
-        (PLAY, "read_login_frame_cap(s, deadline, compression, connection_limits::MAX_PRELOGIN_FRAME_BYTES)",
-               "read_login_frame_cap(s, deadline, compression, 64 * 1024 * 1024)"),
+        # Widen either pre-play caller's ceiling: the bound is still applied,
+        # but to a value that is not vanilla's 64 KiB.
+        (PLAY, "read_login_frame_cap(s, deadline, compression, connection_limits::MAX_PRELOGIN_FRAME_BYTES, false)",
+               "read_login_frame_cap(s, deadline, compression, 64 * 1024 * 1024, false)"),
+        (PLAY, "                connection_limits::MAX_PRELOGIN_FRAME_BYTES,\n                true,",
+               "                64 * 1024 * 1024,\n                true,"),
         # Drop the bound itself and keep the allocation: the shape the rule
         # exists for. `d03d69a2d` moved the ceiling to a parameter, so the
         # mutation has to target the check, not the removed constant.

@@ -768,7 +768,7 @@ def register_waves_210_240(scenarios, edge_run_for_key_fn, with_bot_fn):
             "setblock {x} 79 {z} minecraft:water[level=0]",
             0.55,
         ], [
-            ("washed", f"execute if block {{xp1}} 79 {{z}} minecraft:water run seed"),
+            ("washed", "execute if block {xp1} 79 {z} minecraft:water run seed"),
         ])
     _waterlog = [
         (95, "w210_waterlog_chest",       "minecraft:chest[waterlogged=true]"),

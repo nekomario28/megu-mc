@@ -1104,12 +1104,18 @@ fn item_attack_speed(name: &str) -> Option<f64> {
 /// A tag no enabled pack defines is a missing data path, not an empty tag: it is reported
 /// once, and the answer stays `false` (vanilla's answer for an item outside the tag).
 fn pack_item_tag_contains(tag: &str, item_name: &str) -> bool {
-    if !datapack_tag_known("item", tag) {
-        note_unmounted_item_tag(tag);
-        return false;
-    }
     let bare = item_fact_key(item_name);
-    datapack_tag_contains("item", tag, &format!("minecraft:{bare}"))
+    if datapack_tag_known("item", tag) {
+        return datapack_tag_contains("item", tag, &format!("minecraft:{bare}"));
+    }
+    if !vanilla_datapack_loaded() {
+        let bare_tag = tag.strip_prefix("minecraft:").unwrap_or(tag);
+        if let Some(members) = vanilla_item_tags().get(bare_tag) {
+            return members.contains(bare);
+        }
+    }
+    note_unmounted_item_tag(tag);
+    false
 }
 
 /// One line per tag per process for the fallback in [`pack_item_tag_contains`]. The
@@ -5235,9 +5241,10 @@ fn mob_natural_armor(etype: i64) -> f64 {
 /// `attribute_modifiers` codec players use.
 fn mob_armor_values(mob: &Mob) -> (f64, f64) {
     let (base_armor, base_toughness) = with_entity_key(mob.eid, |key| {
-        let has_armor_attr = lk(attrs())
+        let has_base_armor = lk(attrs())
             .get(key)
-            .is_some_and(|m| m.contains_key("generic.armor"))
+            .is_some_and(|m| m.contains_key("generic.armor"));
+        let has_armor_attr = has_base_armor
             || attr_modifiers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5248,9 +5255,10 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
         } else {
             mob_natural_armor(mob.etype)
         };
-        let has_tough_attr = lk(attrs())
+        let has_base_tough = lk(attrs())
             .get(key)
-            .is_some_and(|m| m.contains_key("generic.armor_toughness"))
+            .is_some_and(|m| m.contains_key("generic.armor_toughness"));
+        let has_tough_attr = has_base_tough
             || attr_modifiers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

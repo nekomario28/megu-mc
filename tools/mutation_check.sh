@@ -816,7 +816,8 @@ check "a knockout and a save in one tick conserve the column" \
   a_knockout_and_a_save_in_the_same_tick_conserve_the_block
 
 check "adjacent knockouts conserve every block" \
-  src/main.rs '            if fallable_state(current)
+  src/main.rs '            if !half_height_support
+                && fallable_state(current)
                 && set_block_if_dim(dim, bx, top, bz, landed_state, Some(current))
             {' \
   '            if false {' \
@@ -1047,11 +1048,13 @@ check "the promotion pass ticks a marked fluid cell" \
   src/template_structures.rs '        if reg.fluid_name(state) != "minecraft:empty" {
             if let Some(tick) = ticker {
                 tick(world, pos);
+                mutated = true;
             }
         }' \
   '        if false {
             if let Some(tick) = ticker {
                 tick(world, pos);
+                mutated = true;
             }
         }' \
   structure_template::template_structures_tests::postprocess_ticks_a_marked_source_fluid_into_its_neighbour
@@ -1069,9 +1072,9 @@ check "a fluid replaces a cell whose collision shape is empty" \
   '            LiquidCell::Air | LiquidCell::Passable => Ok(()),' \
   flowing_fluid::tests::a_source_replaces_an_empty_collision_shape_cell_sideways
 check "a traced column names the layer that answered it" \
-  src/generation_context.rs '        } else if self.rc.contains_key(&(x, y, z)) {
+  src/generation_context.rs '        } else if rc_key(x, y, z).is_some_and(|k| self.rc.contains_key(&k)) {
             "rc"' \
-  '        } else if self.rc.contains_key(&(x, y, z)) {
+  '        } else if rc_key(x, y, z).is_some_and(|k| self.rc.contains_key(&k)) {
             "terrain"' \
   feature::generation_contract_tests::cel_column_trace_tags_the_layer_that_answered
 check "matching_fluids uses the fluid rather than block type" \
@@ -1744,8 +1747,24 @@ check "surface steep keeps the four-block threshold" \
   surface_steep_reads_the_world_surface_heightmap
 
 check "surface stone depth selects the ceiling/below fields" \
-  src/worldgen.rs 'let sd = if ceil { c.sdb } else { c.sda };' \
-  'let sd = if ceil { c.sda } else { c.sdb };' \
+  src/worldgen.rs '                if ceil {
+                    if let Some(lz) = sdb_lazy {
+                        self.sdb_le_limit(c, lz, limit)
+                    } else {
+                        c.sdb <= limit
+                    }
+                } else {
+                    c.sda <= limit
+                }' \
+  '                if !ceil {
+                    if let Some(lz) = sdb_lazy {
+                        self.sdb_le_limit(c, lz, limit)
+                    } else {
+                        c.sdb <= limit
+                    }
+                } else {
+                    c.sda <= limit
+                }' \
   surface_conditions_match_the_pinned_context_formulas
 
 check "surface scan keeps stone depth above the column" \
@@ -2035,10 +2054,25 @@ check "the canonical state keeps its properties" \
   overworld_chunk_matches_native_capture_state_for_state
 
 check "an Overworld chunk falls back to the deep state" \
-  src/worldgen.rs '            let st = self.deep_state_cached(x, y, z, cc);
-            let st = self.vein_override(cc, x, y, z, st);' \
+  src/worldgen.rs '            let st = match uniform_deep {
+                Some(st) => st,
+                None => self.deep_state_cached(x, y, z, cc),
+            };
+            let st = if check_vein {
+                self.vein_override(cc, x, y, z, st)
+            } else {
+                st
+            };
+            inc_if(m3_read, M3_FALLBACK_DEEP);
+            return (st, 0);' \
   '            let st = self.def_st;
-            let st = self.vein_override(cc, x, y, z, st);' \
+            let st = if check_vein {
+                self.vein_override(cc, x, y, z, st)
+            } else {
+                st
+            };
+            inc_if(m3_read, M3_FALLBACK_DEEP);
+            return (st, 0);' \
   overworld_chunk_matches_native_capture_state_for_state
 
 check "an entity offset flips the axis native flips" \
@@ -2947,8 +2981,13 @@ check "ruined portal cold variant replaces lava with netherrack" \
   structure_template::template_structures_tests::template_structures_match_1211_native_fixture
 
 check "jigsaw expansion hack applies to candidate boxes up to 16 blocks tall" \
-  src/jigsaw_structures.rs '                            if structure.use_expansion_hack && bb_yspan(cand_zero_bb) <= 16 {' \
-  '                            if false && structure.use_expansion_hack && bb_yspan(cand_zero_bb) <= 16 {' \
+  src/jigsaw_structures.rs '                                    let expansion = if structure.use_expansion_hack
+                                        && bb_yspan(cand_zero_bb) <= 16
+                                    {' \
+  '                                    let expansion = if false
+                                        && structure.use_expansion_hack
+                                        && bb_yspan(cand_zero_bb) <= 16
+                                    {' \
   feature::jigsaw_structures::tests::jigsaw_structures_match_1211_native_fixture
 
 check "jigsaw legacy single pool element appends STRUCTURE_AND_AIR after jigsaw replacement" \
@@ -3231,15 +3270,16 @@ check "a sapling's support is the dirt tag or farmland, not dirt_path" \
   feature::generation_contract_tests::bush_block_family_support_is_the_dirt_tag_or_farmland
 
 check "spore blossom hangs from the cell above, not two above" \
-  src/generation_providers.rs 'reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, at)' \
-  'reg.side_solid(ctx.get(x, y + 2, z), 0) && !is_water_st(reg, at)' \
+  src/generation_providers.rs 'reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, ctx.get(x, y, z))' \
+  'reg.side_solid(ctx.get(x, y + 2, z), 0) && !is_water_st(reg, ctx.get(x, y, z))' \
   feature::generation_contract_tests::spore_blossom_needs_a_sturdy_ceiling_and_a_dry_cell
 
 check "small dripleaf's placeable supports do not need water in the cell" \
-  src/generation_providers.rs 'reg.in_tag(below, "minecraft:small_dripleaf_placeable")
-                || (is_water_st(reg, at)' \
-  'is_water_st(reg, at) && reg.in_tag(below, "minecraft:small_dripleaf_placeable")
-                || (is_water_st(reg, at)' \
+  src/generation_providers.rs '            reg.in_tag(below, "minecraft:small_dripleaf_placeable")
+                || ((reg.in_tag(below, "minecraft:dirt")' \
+  '            is_water_st(reg, ctx.get(x, y, z))
+                && reg.in_tag(below, "minecraft:small_dripleaf_placeable")
+                || ((reg.in_tag(below, "minecraft:dirt")' \
   feature::generation_contract_tests::small_dripleaf_supports_are_the_placeable_tag_or_dirt_under_water
 
 check "vines try the UP support before any horizontal one" \
@@ -3743,10 +3783,10 @@ check "p2_1_t0_template_place_marks_shape_check_blocks" \
 # Promotion-only BushBlock / DoublePlantBlock removal (`village-taiga` fern at (82,69,-500)).
 check "bush_block_postprocess_removes_unsupported_plants" \
   src/template_structures.rs '        let updated = postprocess_bush_shape(reg, state, world, pos)
-            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, world, pos));' \
+            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, air_st, world, pos));' \
   '        let updated = postprocess_bush_shape(reg, state, world, pos)
             .filter(|_| false)
-            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, world, pos));' \
+            .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, air_st, world, pos));' \
   structure_template::template_structures_tests::postprocess_shape_marks_removes_unsupported_bush_blocks_only_at_promotion
 
 # Feature.markAboveForPostProcessing (`ece.a`): DiskFeature & LakeFeature's two sites.

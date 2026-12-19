@@ -908,17 +908,14 @@ impl<'a> SynthBlock<'a> {
             || name.ends_with("_pressure_plate");
         let occlude = !self.transparent && (self.full_bounds || full) && !air && !liquid;
         let solid_render = occlude && (full || name == "soul_sand");
-        let double_plant = matches!(
-            name,
-            "sunflower"
-                | "lilac"
-                | "rose_bush"
-                | "peony"
-                | "tall_grass"
-                | "large_fern"
-                | "tall_seagrass"
-                | "pitcher_plant"
-        );
+        // `DoublePlantBlock` (sunflower/lilac/rose_bush/peony/tall_grass/
+        // large_fern/tall_seagrass/pitcher_plant): derived directly from the
+        // loaded state schema — the exact vanilla blocks whose sole property
+        // is `half={upper,lower}`.
+        let double_plant = props.len() == 1
+            && props[0].name == "half"
+            && props[0].vals.iter().any(|v| v == "upper")
+            && props[0].vals.iter().any(|v| v == "lower");
         let replaceable = air
             || liquid
             || matches!(

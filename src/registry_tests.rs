@@ -2242,7 +2242,7 @@ fn m3_p5_sky_spill_flat_matches_dense_edge_cases() {
 fn m3_p5_sky_floors_cache_fifo_eviction() {
     // The bound is what the production singleton is built with, so it is asserted where the
     // eviction is tested rather than read from the type.
-    assert_eq!(SkyFloorsCache::CAP, 256);
+    assert_eq!(SkyFloorsCache::CAP, 1024);
     let mut cache = SkyFloorsCache {
         map: HashMap::new(),
         order: std::collections::VecDeque::new(),
@@ -2296,7 +2296,7 @@ fn m3_p5_sky_floors_cache_fifo_eviction() {
     // only meaningful while every stored key is in the order exactly once, oldest first.
     assert_eq!(cache.order.len(), cache.map.len(), "order and map agree in size");
     let oldest = cache.order.front().copied().unwrap();
-    cache.put((999, 0), 1, floors(0));
+    cache.put((SkyFloorsCache::CAP as i32 + 1, 0), 1, floors(0));
     assert_eq!(
         cache.get(oldest, 1),
         None,

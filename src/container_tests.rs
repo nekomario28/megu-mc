@@ -1468,8 +1468,9 @@ mod block_entity_helpers {
         );
         assert_eq!(vault.phase, VaultPhase::Inactive);
         assert_eq!(vault.total_ejections_needed, 0);
+        assert_eq!(vault.tick(179, |_| panic!("waits for 20-tick boundary")), None);
         assert_eq!(
-            vault.tick(184, |range| {
+            vault.tick(180, |range| {
                 assert_eq!(range, 5.0);
                 vec![nearby, player, nearby]
             }),

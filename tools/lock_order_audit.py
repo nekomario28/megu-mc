@@ -495,8 +495,9 @@ def let_token(st, tokens, i):
 
 def new_state(hi):
     return {'held': [], 'pending': [], 'let': None, 'paren': 0, 'brack': 0,
-            'brace': 0, 'prev': None, 'hi': hi, 'edges': [], 'peak': 0,
-            'peak_locks': [], 'acquisitions': [], 'blocking': []}
+            'brace': 0, 'brace_delims': [(0, 0)], 'prev': None, 'hi': hi,
+            'edges': [], 'peak': 0, 'peak_locks': [], 'acquisitions': [],
+            'blocking': []}
 
 
 def scan_fn_segment(tokens, lo, hi, providers, st):
@@ -514,17 +515,21 @@ def scan_fn_segment(tokens, lo, hi, providers, st):
             st['brack'] -= 1
         elif text == '{':
             st['brace'] += 1
+            st['brace_delims'].append((st['paren'], st['brack']))
             for entry in st['pending']:
                 entry['scope'] = st['brace']
                 entry['temp'] = False
             st['pending'] = []
         elif text == '}':
             st['brace'] -= 1
+            if len(st['brace_delims']) > 1:
+                st['brace_delims'].pop()
             st['held'] = [e for e in st['held'] if e['scope'] <= st['brace']]
             st['pending'] = []
         elif text == ';':
-            if st['paren'] == 0 and st['brack'] == 0:
-                st['held'] = [e for e in st['held'] if not e['temp']]
+            if (st['paren'], st['brack']) == st['brace_delims'][-1]:
+                st['held'] = [e for e in st['held']
+                              if not (e['temp'] and e['scope'] == st['brace'])]
             st['pending'] = []
             st['let'] = None
         elif kind == 'ident' and text == 'let' and st['prev'] != '.':

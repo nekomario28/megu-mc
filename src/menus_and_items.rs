@@ -6943,10 +6943,14 @@ fn drop_tick() {
                                 };
                                 at_cactus(bx, by, bz)
                                     || at_cactus(bx, (d.y - 0.05).floor() as i32, bz)
-                                    || ((d.x - f64::from(bx)) < 0.15 && at_cactus(bx - 1, by, bz))
-                                    || ((d.x - f64::from(bx)) > 0.85 && at_cactus(bx + 1, by, bz))
-                                    || ((d.z - f64::from(bz)) < 0.15 && at_cactus(bx, by, bz - 1))
-                                    || ((d.z - f64::from(bz)) > 0.85 && at_cactus(bx, by, bz + 1))
+                                    || ((d.x - f64::from(bx)) < 0.15
+                                        && bx.checked_sub(1).is_some_and(|nx| at_cactus(nx, by, bz)))
+                                    || ((d.x - f64::from(bx)) > 0.85
+                                        && bx.checked_add(1).is_some_and(|nx| at_cactus(nx, by, bz)))
+                                    || ((d.z - f64::from(bz)) < 0.15
+                                        && bz.checked_sub(1).is_some_and(|nz| at_cactus(bx, by, nz)))
+                                    || ((d.z - f64::from(bz)) > 0.85
+                                        && bz.checked_add(1).is_some_and(|nz| at_cactus(bx, by, nz)))
                             })
                         })
                         .map(|d| d.eid),
@@ -16114,10 +16118,9 @@ impl Vault {
                 return item;
             }
             _ => {
-                if now % 20 != 0 {
+                if self.phase != VaultPhase::Ejecting && now % 20 != 0 {
                     return None;
                 }
-                self.state_updating_resumes_at = now.saturating_add(20);
                 let range = if self.phase == VaultPhase::Inactive {
                     self.config.activation_range
                 } else {
@@ -19434,19 +19437,19 @@ fn tag_planks(it: i64) -> bool {
     (36..=46).contains(&it)
 }
 // log id -> its own plank item (vanilla: oak_log->oak_planks, not oak for all)
-fn planks_for_log(it: i64) -> Option<i64> {
+fn planks_yield_for_log(it: i64) -> Option<(i64, u8)> {
     Some(match it {
-        132 => 36,
-        133 => 37,
-        134 => 38,
-        135 => 39,
-        136 => 40,
-        137 => 41,
-        138 => 42,
-        139 => 43,
-        144 => 44, // logs + bamboo_block
-        142 => 45,
-        143 => 46, // crimson/warped stems
+        132 => (36, 4),
+        133 => (37, 4),
+        134 => (38, 4),
+        135 => (39, 4),
+        136 => (40, 4),
+        137 => (41, 4),
+        138 => (42, 4),
+        139 => (43, 4),
+        144 => (44, 2), // logs + bamboo_block (2 planks per vanilla bamboo_planks.json)
+        142 => (45, 4),
+        143 => (46, 4), // crimson/warped stems
         _ => return None,
     })
 }
@@ -19966,8 +19969,8 @@ fn craft_result(grid: &HashMap<i16, Stack>) -> Option<Stack> {
         .filter_map(|i| grid.get(&i).map(|(it, _, _)| (i, *it)))
         .collect();
     if vals.len() == 1 {
-        if let Some(p) = planks_for_log(vals[0].1) {
-            return Some((p, 4, Vec::new()));
+        if let Some((p, cnt)) = planks_yield_for_log(vals[0].1) {
+            return Some((p, cnt, Vec::new()));
         }
     }
     if vals.len() == 4 && vals.iter().all(|v| tag_planks(v.1)) {
@@ -20926,8 +20929,8 @@ fn craft3_result(g: &HashMap<i16, Stack>) -> Option<Stack> {
     // single log -> its own planks (vanilla #minecraft:logs, type-preserving)
     if (1..=9).filter(|&i| !air(i)).count() == 1 {
         if let Some(it) = (1..=9).find(|&i| !air(i)).map(at) {
-            if let Some(p) = planks_for_log(it) {
-                return Some((p, 4, Vec::new()));
+            if let Some((p, cnt)) = planks_yield_for_log(it) {
+                return Some((p, cnt, Vec::new()));
             }
         }
     }

@@ -1612,7 +1612,7 @@ fn read_packet(s: &mut TcpStream, deadline: Instant) -> Option<(i64, Vec<u8>)> {
     } else {
         connection_limits::MAX_PRELOGIN_FRAME_BYTES
     };
-    read_login_frame_cap(s, deadline, None, max_frame)
+    read_login_frame_cap(s, deadline, None, max_frame, false)
 }
 
 /// Read a pre-play packet only after charging it against the connection's
@@ -1624,8 +1624,28 @@ fn read_preplay_frame(
     compression: Option<usize>,
     rate: &mut connection_limits::PacketRateLimit,
 ) -> Option<(i64, Vec<u8>)> {
+    read_preplay_frame_with_legacy(s, deadline, compression, rate, false)
+}
+
+fn read_preplay_frame_with_legacy(
+    s: &mut TcpStream,
+    deadline: Instant,
+    compression: Option<usize>,
+    rate: &mut connection_limits::PacketRateLimit,
+    allow_legacy_ping: bool,
+) -> Option<(i64, Vec<u8>)> {
     loop {
-        let packet = read_login_frame(s, deadline, compression)?;
+        let packet = if allow_legacy_ping {
+            read_login_frame_cap(
+                s,
+                deadline,
+                compression,
+                connection_limits::MAX_PRELOGIN_FRAME_BYTES,
+                true,
+            )?
+        } else {
+            read_login_frame(s, deadline, compression)?
+        };
         let now = Instant::now();
         if rate.allow(now) {
             return Some(packet);
@@ -1641,7 +1661,7 @@ fn read_login_frame(
     deadline: Instant,
     compression: Option<usize>,
 ) -> Option<(i64, Vec<u8>)> {
-    read_login_frame_cap(s, deadline, compression, connection_limits::MAX_PRELOGIN_FRAME_BYTES)
+    read_login_frame_cap(s, deadline, compression, connection_limits::MAX_PRELOGIN_FRAME_BYTES, false)
 }
 
 fn read_login_frame_cap(
@@ -1649,15 +1669,18 @@ fn read_login_frame_cap(
     deadline: Instant,
     compression: Option<usize>,
     max_login_frame: usize,
+    allow_legacy_ping: bool,
 ) -> Option<(i64, Vec<u8>)> {
     let mut len = 0u64;
     let mut done = false;
-    for i in 0..3 {
+    for i in 0..5 {
         let mut b = [0u8; 1];
         read_before(s, &mut b, deadline)?;
         // Legacy Server List Ping (0xFE): raw unframed byte starting Beta 1.8 /
-        // 1.4-1.5 / 1.6 status queries before any VarInt length prefix.
-        if i == 0 && b[0] == 0xfe && compression.is_none() {
+        // 1.4-1.5 / 1.6 status queries before any VarInt length prefix. Valid
+        // ONLY on the initial handshake byte, never on framed packets whose
+        // VarInt length happens to start with 0xfe (len % 128 == 126, len >= 128).
+        if allow_legacy_ping && i == 0 && b[0] == 0xfe && compression.is_none() {
             let prev = s.read_timeout().ok().flatten();
             let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
             let mut tail = [0u8; 64];
@@ -2529,7 +2552,7 @@ struct Client {
 /// would notice it.
 struct ChunkWarmEntry {
     dim: DimId,
-    attempted: u64,
+    attempted: Option<u64>,
     ticket: Option<async_chunk_delivery::Ticket<FrameOutcome>>,
     /// Live `stream_gen` ticket held while waiting for a column (or halo
     /// neighbor) to finish worldgen and publish its sections + emitters before
@@ -12833,7 +12856,7 @@ fn warm_chunk_frames(
                     })
                     .or_insert(ChunkWarmEntry {
                         dim,
-                        attempted: tick,
+                        attempted: Some(tick),
                         ticket: None,
                         gen_ticket: None,
                         ready: Some(frame),
@@ -12930,7 +12953,7 @@ fn warm_chunk_frames(
                     })
                     .or_insert(ChunkWarmEntry {
                         dim,
-                        attempted: tick.saturating_sub(WARM_RETRY_TICKS),
+                        attempted: None,
                         ticket: None,
                         gen_ticket: Some(gt),
                         ready: None,
@@ -13008,7 +13031,7 @@ fn warm_chunk_frames(
                     (cx, cz),
                     ChunkWarmEntry {
                         dim,
-                        attempted: tick,
+                        attempted: Some(tick),
                         ticket,
                         gen_ticket: prev_gen_ticket,
                         ready: prev_ready,
@@ -13036,7 +13059,10 @@ fn warm_chunk_frames(
 fn warm_probe_due(entry: Option<&ChunkWarmEntry>, tick: u64) -> bool {
     match entry {
         Some(entry) => {
-            entry.ticket.is_none() && tick.saturating_sub(entry.attempted) >= WARM_RETRY_TICKS
+            entry.ticket.is_none()
+                && entry
+                    .attempted
+                    .is_none_or(|a| tick.saturating_sub(a) >= WARM_RETRY_TICKS)
         }
         None => true,
     }
@@ -13066,7 +13092,7 @@ fn rearm_warm_recheck(
         c,
         ChunkWarmEntry {
             dim,
-            attempted: tick,
+            attempted: Some(tick),
             ticket: None,
             gen_ticket: prev_gen_ticket,
             ready: prev_ready,
@@ -13122,7 +13148,7 @@ mod chunk_warm_delivery_tests {
             .get(&c)
             .expect("an uncached frame still owes the sender a build");
         assert!(entry.ticket.is_none());
-        assert_eq!(entry.attempted, 100);
+        assert_eq!(entry.attempted, Some(100));
         // Emitters alone must not satisfy the probe gate: inside the retry
         // cadence the column defers, past it the cache is probed again —
         // the arm the old `gen`-skip defeated.
@@ -13182,7 +13208,7 @@ mod chunk_warm_delivery_tests {
             c,
             ChunkWarmEntry {
                 dim: DimId::Overworld,
-                attempted: 110,
+                attempted: Some(110),
                 ticket: None,
                 gen_ticket: None,
                 ready: None,
@@ -13190,6 +13216,16 @@ mod chunk_warm_delivery_tests {
         );
         assert!(!warm_probe_due(warm_state.get(&c), 110 + WARM_RETRY_TICKS - 1));
         assert!(warm_probe_due(warm_state.get(&c), 110 + WARM_RETRY_TICKS));
+
+        // A gen-only entry (never frame-probed yet) is due immediately even at tick 0.
+        let unprobed = ChunkWarmEntry {
+            dim: DimId::Overworld,
+            attempted: None,
+            ticket: None,
+            gen_ticket: None,
+            ready: None,
+        };
+        assert!(warm_probe_due(Some(&unprobed), 0));
 
         // No record at all — first sight, post-retain re-entry, or the tick
         // after a `Cached`/failed harvest — is always due, emitters or not.
@@ -13219,7 +13255,7 @@ mod chunk_warm_delivery_tests {
             .expect("the delivery pool accepts within its cap");
         let inflight = ChunkWarmEntry {
             dim: DimId::Overworld,
-            attempted: 0,
+            attempted: Some(0),
             ticket: Some(ticket),
             gen_ticket: None,
             ready: None,
@@ -28780,6 +28816,26 @@ mod connection_limits_wire_tests {
     }
 
     #[test]
+    fn uncompressed_254_byte_frame_is_not_hijacked_as_legacy_ping() {
+        // An uncompressed frame whose body length is 254 bytes starts with VarInt
+        // bytes `[0xfe, 0x01]`. Only the initial Handshake reader may treat a raw
+        // `0xfe` byte as Legacy Server List Ping; `read_login_frame` and
+        // `read_packet` must decode the full 254-byte frame cleanly.
+        let (client, mut peer) = effect_tests::client_pair();
+        let payload = vec![0x5au8; 253]; // 1-byte packet id (0x28) + 253 bytes = 254-byte frame
+        {
+            let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            send_packet(&mut sock, 0x28, payload.clone()).unwrap();
+            send_packet(&mut sock, 0x28, payload.clone()).unwrap();
+        }
+        assert_eq!(
+            read_login_frame(&mut peer, deadline(), None),
+            Some((0x28, payload.clone()))
+        );
+        assert_eq!(read_packet(&mut peer, deadline()), Some((0x28, payload)));
+    }
+
+    #[test]
     fn login_negotiation_and_play_framing_use_the_same_threshold() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -29993,6 +30049,7 @@ mod w3_tests {
         let _guard = world_guard();
         let (mut atk_cli, atk_server, atk) = w3_connect("W3PvpAtk", [0x3au8; 16]);
         let (vic_cli, vic_server, vic) = w3_connect("W3PvpVic", [0x3bu8; 16]);
+        vic.spawn_invulnerable.store(0, Ordering::Relaxed);
         let hp0 = *vic.hp.lock().unwrap_or_else(|e| e.into_inner());
         // Victim stands one block east of the attacker, who faces east.
         {
@@ -30342,9 +30399,11 @@ mod w3_tests {
         let block_empty = w3_read_bitset(&mut light).expect("block empty bitset");
         assert!(sky_mask.is_empty() && sky_empty.is_empty());
         // Sections above the top-block window are intentionally omitted from
-        // both masks. With the edited block at y=1023 the materialized window
-        // reaches light-section bit 64, which already exercises the second
-        // bitset word without inventing data for the empty upper guard.
+        // both masks. Vanilla 1.21.1 materializes through one section above the
+        // highest non-air block section (`+2` in `light_window_sections`): with
+        // the edited block at y=1023 the materialized window reaches all 66
+        // light sections (bits 0..66 -> `[u64::MAX, 0b11]`), exercising the
+        // second bitset word.
         let cover: Vec<u64> = (0..tall.light_mask_longs().len())
             .map(|i| {
                 block_mask.get(i).copied().unwrap_or(0)
@@ -30353,8 +30412,8 @@ mod w3_tests {
             .collect();
         assert_eq!(
             cover,
-            vec![u64::MAX, 0b01],
-            "every materialized light section must sit in mask or empty through bit 64"
+            vec![u64::MAX, 0b11],
+            "every materialized light section must sit in mask or empty through bit 65"
         );
 
         // The update writer over a synthetic 130-section payload: the lit

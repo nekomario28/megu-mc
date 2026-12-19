@@ -146,8 +146,13 @@ def audit(root):
         "pre-login frame cap before allocation": (
             has(play, r"fn read_login_frame\(\s*s:\s*&mut TcpStream,[\s\S]{0,200}?\)\s*->"
                       r"[\s\S]{0,80}?\{\s*read_login_frame_cap\(\s*s,\s*deadline,\s*compression,\s*"
-                      r"(?:connection_limits::MAX_PRELOGIN_FRAME_BYTES|64\s*\*\s*1024)\s*\)")
-            and has(play, r"fn read_login_frame_cap\([\s\S]{0,200}?max_login_frame:\s*usize")
+                      r"(?:connection_limits::MAX_PRELOGIN_FRAME_BYTES|64\s*\*\s*1024),\s*false\s*,?\s*\)")
+            and has(play, r"fn read_preplay_frame_with_legacy\(\s*s:\s*&mut TcpStream,[\s\S]{0,260}?\)\s*->"
+                          r"[\s\S]{0,120}?\{\s*loop\s*\{\s*let packet = if allow_legacy_ping\s*\{\s*"
+                          r"read_login_frame_cap\(\s*s,\s*deadline,\s*compression,\s*"
+                          r"(?:connection_limits::MAX_PRELOGIN_FRAME_BYTES|64\s*\*\s*1024),\s*true\s*,?\s*\)\?"
+                          r"\s*\}\s*else\s*\{\s*read_login_frame\(s,\s*deadline,\s*compression\)\?\s*\};")
+            and has(play, r"fn read_login_frame_cap\([\s\S]{0,260}?max_login_frame:\s*usize")
             and has(play, r"if\s+!done\s*\|\|\s*len\s*==\s*0\s*\|\|\s*len\s*>\s*max_login_frame as u64"
                           r"[\s\S]{0,240}?vec!\[0u8; len as usize\]")
             and has(limits, r"MAX_PRELOGIN_FRAME_BYTES:\s*usize\s*=\s*64\s*\*\s*1024\s*;")),
@@ -163,14 +168,20 @@ def audit(root):
                              r"let mut preplay_rate = connection_limits::PacketRateLimit::new\(Instant::now\(\)\);\s*"
                              r"let \(id, hs\) = read_handshake_frame\(&mut s, login_deadline, &mut preplay_rate\)\?;")
             and has(SESSION, r"fn read_handshake_frame\([^{}]*\{\s*"
-                             r"let \(id, hs\) = read_preplay_frame\(s, deadline, None, rate\)\?;")
+                             r"let \(id, hs\) = read_preplay_frame_with_legacy\(s, deadline, None, rate, true\)\?;")
             and has(SESSION, r"let \(lid, lbody\) = read_preplay_frame\(&mut s, login_deadline, None, &mut preplay_rate\)\?;")
             and has(SESSION, r"match read_preplay_frame\(&mut s, login_deadline, compression, &mut preplay_rate\)")
             and has(SESSION, r"run_config_exchange\(\s*&mut s,\s*&mut rx,\s*&cfg,\s*compression,\s*&mut preplay_rate,")
             and has(play, r"if !rate\.allow\(received\)\s*\{\s*if rate\.should_disconnect\(received\)\s*\{\s*"
                           r"send_config_disconnect\([^;]*;\s*return ConfigPoll::Abort;\s*\}\s*return ConfigPoll::Serviced;")
-            and has(play, r"fn read_preplay_frame\([^{}]*\{\s*loop\s*\{\s*"
-                          r"let packet = read_login_frame\(s, deadline, compression\)\?;\s*let now = Instant::now\(\);\s*"
+            and has(play, r"fn read_preplay_frame\([^{}]*\{\s*"
+                          r"read_preplay_frame_with_legacy\(s, deadline, compression, rate, false\)\s*\}")
+            and has(play, r"fn read_preplay_frame_with_legacy\([^{}]*\{\s*loop\s*\{\s*"
+                          r"let packet = if allow_legacy_ping\s*\{\s*"
+                          r"read_login_frame_cap\(\s*s,\s*deadline,\s*compression,\s*"
+                          r"connection_limits::MAX_PRELOGIN_FRAME_BYTES,\s*true\s*,?\s*\)\?\s*"
+                          r"\}\s*else\s*\{\s*read_login_frame\(s,\s*deadline,\s*compression\)\?\s*\};\s*"
+                          r"let now = Instant::now\(\);\s*"
                           r"if rate\.allow\(now\)\s*\{\s*return Some\(packet\);\s*\}\s*"
                           r"if rate\.should_disconnect\(now\)\s*\{\s*return None;\s*\}")
             and has(play, r"fn read_before\([^{}]*\{\s*while !out\.is_empty\(\)\s*\{\s*"

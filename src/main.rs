@@ -29130,8 +29130,8 @@ fn sky_floors_dim(
             }
         }
     }
-    if let Some(ref c) = cells {
-        for (&idx, &st) in &c.overlay {
+    let mut apply_overlay_starts = |overlay: &HashMap<u32, u32>| {
+        for (&idx, &st) in overlay {
             if st != 0 && world_surface_counts(st) {
                 let lx = (idx & 15) as usize;
                 let lz = ((idx >> 4) & 15) as usize;
@@ -29142,6 +29142,11 @@ fn sky_floors_dim(
                 }
             }
         }
+    };
+    if let Some(ref c) = cells {
+        apply_overlay_starts(&c.overlay);
+    } else if let Some(ov) = timed_world_read(&(dim, cx, cz)).get(&(dim, cx, cz)) {
+        apply_overlay_starts(ov);
     }
     if let Some(t) = __ts {
         chunkprof::add(&chunkprof::FLOORS_STARTS, t);
@@ -37550,6 +37555,8 @@ fn main() {
                 prefetch_terrain_group(&to_prefetch, lo, hi, dump_workers, dump_round);
                 t_pref_ns += tp0.elapsed().as_nanos();
                 let tp1 = Instant::now();
+                let sec_count = ((hi - lo).max(0) / 16 + 1) as usize;
+                let top_aligned = lo + (sec_count as i32) * 16;
                 let batches = worldgen::with_gen(|g| {
                     g.ensure_populated_batch(chunk_group, crate::feature::populate);
                     t_pop_ns += tp1.elapsed().as_nanos();
@@ -37557,7 +37564,7 @@ fn main() {
                     let b = g.take_columns_sections_batch(
                         chunk_group,
                         lo,
-                        hi + 16,
+                        top_aligned,
                         crate::feature::populate,
                     );
                     t_take_ns += tp2.elapsed().as_nanos();
@@ -37565,7 +37572,6 @@ fn main() {
                 })
                 .unwrap_or_default();
                 let tp3 = Instant::now();
-                let sec_count = ((hi - lo).max(0) / 16 + 1) as usize;
                 let chunk_bytes = sec_count * 4096 * 4;
                 if dump_workers > 1 && batches.len() > 1 {
                     let batch_count = batches.len();
@@ -40201,6 +40207,9 @@ mod mineshaft_runtime_tests {
             );
         }
         // NoFall: fall 29 blocks while claiming to stand on the ground.
+        // Expire the 60-tick login spawn-invulnerability window so vanilla fall
+        // damage reaches the player immediately.
+        me.spawn_invulnerable.store(0, Ordering::Relaxed);
         *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
         *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 100.0, 0.5, 0.0, 0.0, true);
         *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 100.0;

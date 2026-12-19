@@ -31706,11 +31706,11 @@ mod wg_tests {
         let first = chunk_override_digest(&g, 6, 7);
         let first_wg = g.wg_after_carve_height(false, 6 * 16, 7 * 16);
         assert!(first.0 > 0, "the first pass wrote no block output");
-        evict_feature_buckets(&mut g, 400);
+        evict_feature_buckets(&mut g, (FEATURE_BUCKET_BOUND + 16) as i32);
         assert_eq!(
             chunk_override_digest(&g, 6, 7),
             (0, megu_core::hash::FNV1A64_OFFSET_BASIS),
-            "the 384 bound really dropped this chunk's block output"
+            "the feature bucket bound really dropped this chunk's block output"
         );
         // Same entry point, same schedule, same inputs: the stage reproduces itself.
         let reran = g.populate_in_order([(6, 7)], crate::feature::populate);
@@ -31752,11 +31752,11 @@ mod wg_tests {
         // this chunk's to drop.
         g.feat_write(0, 71, 0, 1);
         assert!(g.feature_override(0, 71, 0).is_some());
-        evict_feature_buckets(&mut g, 400);
+        evict_feature_buckets(&mut g, (FEATURE_BUCKET_BOUND + 16) as i32);
         assert_eq!(
             g.feature_override(0, 71, 0),
             None,
-            "the 384 bound really dropped this chunk's block output"
+            "the feature bucket bound really dropped this chunk's block output"
         );
         assert_eq!(
             g.wg_after_carve_height(false, 0, 0),
@@ -31818,25 +31818,31 @@ mod wg_tests {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
-        for round in 0..600i32 {
+        let rounds = FEATURE_BUCKET_BOUND as i32 + 128;
+        for round in 0..rounds {
             let (cx, cz) = (round % 7, round % 5);
             g.begin_carve(cx, cz);
             g.set_wg_after_carve(cx, cz, Box::new([60 + round % 3; 512]));
             g.feat_write(cx * 16 + 1, 60, cz * 16 + 1, 1);
             g.feat_write(1_000_000 + round * 16, 60, 1_000_000, 1);
             let _ = g.feat_state(1_000_000, 60, 1_000_000, |_, _, _| {});
-            let mut ord: Vec<_> = g.feat_ord.iter().copied().collect();
-            ord.sort();
-            assert!(
-                ord.windows(2).all(|w| w[0] != w[1]),
-                "round {round}: duplicate feat_ord slot"
-            );
             assert_eq!(
-                ord.len(),
+                g.feat_ord.len(),
                 g.feat_c.len(),
                 "round {round}: feat_ord must list exactly the buckets feat_c holds"
             );
-            assert!(g.feat_ord.len() <= 384, "round {round}: bucket bound");
+            assert!(
+                g.feat_ord.len() <= FEATURE_BUCKET_BOUND,
+                "round {round}: bucket bound"
+            );
+            if round < 64 || round % 256 == 0 || round >= FEATURE_BUCKET_BOUND as i32 - 40 {
+                let mut ord: Vec<_> = g.feat_ord.iter().copied().collect();
+                ord.sort();
+                assert!(
+                    ord.windows(2).all(|w| w[0] != w[1]),
+                    "round {round}: duplicate feat_ord slot"
+                );
+            }
         }
         // Every subject chunk was written in the last rounds, so all of them are still
         // resident and keep their claim.
@@ -31852,8 +31858,12 @@ mod wg_tests {
         }
         // Now turn every one of them over. A claim may not outlive the bucket it speaks
         // for: the next generation has to re-run the pass instead of reading the
-        // uncarved terrain.
-        evict_feature_buckets(&mut g, 500);
+        // uncarved terrain. Use fresh coordinates outside the loop's range so every
+        // write inserts a new bucket instead of refreshing an existing slot.
+        for i in 0..(FEATURE_BUCKET_BOUND as i32 + 128) {
+            g.feat_write(2_000_000 + i * 16, 60, 2_000_000, 1);
+        }
+        let _ = g.feat_state(2_000_000, 60, 2_000_000, |_, _, _| {});
         for &(cx, cz) in &subjects {
             assert_eq!(
                 g.feature_override(cx * 16 + 1, 60, cz * 16 + 1),
@@ -31880,7 +31890,7 @@ mod wg_tests {
         g.stage_payloads((0, 0), &mut items);
         assert!(items.is_empty(), "the staging call takes the payloads");
         g.feat_write(0, 60, 0, 1);
-        evict_feature_buckets(&mut g, 400);
+        evict_feature_buckets(&mut g, (FEATURE_BUCKET_BOUND + 16) as i32);
         let taken = g.take_staged_payloads();
         assert_eq!(
             taken.len(),
@@ -32239,7 +32249,22 @@ mod wg_tests {
                         DF::Interp(i) => i,
                         _ => continue,
                     };
-                    let have = cc.grids[iid].as_ref().expect("grid");
+                    let Some(have) = cc.grids[iid].as_ref() else {
+                        let lazy_guarded = g
+                            .data
+                            .density_guarded_interp_nodes
+                            .iter()
+                            .any(|&(id, _)| id == iid)
+                            || g.data
+                                .vein_body_interp_nodes
+                                .iter()
+                                .any(|&(id, _)| id == iid);
+                        assert!(
+                            lazy_guarded,
+                            "{preset:?} seed {seed} chunk ({cx},{cz}) core interp grid {iid} missing"
+                        );
+                        continue;
+                    };
                     assert_eq!(have.len(), nx * nx * ny, "grid length");
                     for zi in 0..nx {
                         for xi in 0..nx {

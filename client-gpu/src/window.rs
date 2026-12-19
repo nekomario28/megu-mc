@@ -6029,9 +6029,9 @@ impl GpuApp {
         self.own_inventory_open
     }
 
-    /// `true` while the `L`-key advancements overlay is up.
+    /// `true` while the `L`-key advancements screen or overlay is up.
     pub fn advancements_open(&self) -> bool {
-        self.advancements_open
+        self.advancements_open || self.ui.screen == Screen::Advancements
     }
 
     /// Slot count of the open container surface (own inventory or server
@@ -20094,10 +20094,13 @@ fn entity_pose_key(spec: EntityRigSpec, pose: &EntityPose, held_item_id: Option<
         pose.swing_progress,
         pose.fall_fly_ticks,
         pose.swim_amount,
-        pose.age_ticks,
     ] {
         mix((f64::from(v) * 64.0).round() as i64 as u64);
     }
+    // `age_ticks` advances continuously at 20 Hz; quantize to whole ticks (50 ms)
+    // instead of 1/64 tick (0.78 ms) so unchanged entities do not thrash the mesh
+    // cache every frame while idle animations still step at Vanilla's 20 Hz cadence.
+    mix(f64::from(pose.age_ticks).floor() as i64 as u64);
     mix(u64::from(pose.sneaking)
         | u64::from(pose.swimming) << 1
         | u64::from(pose.elytra_flying) << 2

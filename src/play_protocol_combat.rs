@@ -1817,11 +1817,15 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     return PlayPacketControl::Skip;
                 }
                 if matches!(*v.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3) {
-                } else if !effective_pvp_enabled(attacker_dim.dimension_id()) {
+                } else if !effective_pvp_enabled(attacker_dim.dimension_id())
+                    || player_spawn_invulnerable(v, damage_type_flags("player_attack"))
+                {
                     // `pvp=false` (globally, or for this managed world's own
                     // `[[worlds]] pvp` row): a player's melee against another
                     // player does nothing, the same way Vanilla's
                     // `Player.attack` returns early on `!isPvpAllowed`.
+                    // Likewise Vanilla `ServerPlayer.hurt` rejects damage
+                    // before opening the hurt window while `spawnInvulnerableTime > 0`.
                     return PlayPacketControl::Skip;
                 } else {
                     // Vanilla `Player.attack`: resolve the weapon and attack_damage

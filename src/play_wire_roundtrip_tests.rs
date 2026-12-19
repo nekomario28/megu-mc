@@ -424,10 +424,17 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
     let _guard = crate::world_guard();
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
+    // Match production login's initial 3x3 window (`view = 0`) and record the
+    // nine picked columns in `me.chunks` as already sent, so the follow-up
+    // `pump_client_chunks` inside `play_c2s_chunk_batch_received` does not
+    // immediately start a second batch from process-wide warm caches left by
+    // earlier tests.
+    *me.view.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     // Put one batch in flight through the production select path: nine pending
     // columns at the seeded 9/tick desire resolve as a single batch.
     {
         let mut ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sent = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
         for cx in -1..=1 {
             for cz in -1..=1 {
                 ack.mark_pending((cx, cz));
@@ -435,6 +442,9 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
         }
         let picked = ack.select_batch((0, 0), 0, Some);
         assert_eq!(picked.len(), 9);
+        for (c, _) in picked {
+            sent.insert(c);
+        }
         assert!(ack.in_flight());
         assert!(ack.awaiting());
     }

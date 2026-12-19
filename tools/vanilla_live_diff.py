@@ -6150,7 +6150,7 @@ def sc_world_height_bounds_and_nether_bounds_wire(ctx):
         client.command(f"tp {ctx.name} 20.5 80.0 -50.5")
         time.sleep(wait)
 
-        ow_min_ok = _edge_run_for_key(
+        _edge_run_for_key(
             client, ctx, "setblock 20 -64 -50 minecraft:bedrock")
         ow_min_ok2 = _edge_run_for_key(
             client, ctx, "setblock 20 -64 -50 minecraft:stone")
@@ -6400,7 +6400,6 @@ def sc_fluid_collision_and_bubble_column_wire(ctx):
     """Water meeting lava source forms obsidian, water meeting flowing lava
     forms cobblestone, soul_sand under water forms bubble_column[drag=false],
     and magma_block under water forms bubble_column[drag=true]."""
-    wait = 0.25 if ctx.settle >= 0.1 else 0.02
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode creative {ctx.name}")
@@ -7345,7 +7344,6 @@ def sc_sculk_sensor_and_wool_occlusion_wire(ctx):
     """A block placement vibration activates an unoccluded sculk_sensor while
     white_wool placed directly between the source and a second sculk_sensor
     occludes the vibration."""
-    wait = 0.3 if ctx.settle >= 0.1 else 0.02
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode creative {ctx.name}")
@@ -7361,7 +7359,7 @@ def sc_sculk_sensor_and_wool_occlusion_wire(ctx):
         client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:stone 1")
         time.sleep(0.5 if ctx.settle >= 0.1 else 0.04)
 
-        base = client.baseline()
+        client.baseline()
         client.use_item_on(454, 79, -52, face=1)
         time.sleep(0.5 if ctx.settle >= 0.1 else 0.04)
         open_active = _edge_run_for_key(
@@ -7383,7 +7381,6 @@ def sc_sculk_sensor_and_wool_occlusion_wire(ctx):
 def sc_waterlogging_and_redstone_torch_burnout_wire(ctx):
     """Using water_bucket on oak_stairs sets waterlogged=true and water flows
     to adjacent air; a 1-clock redstone wall torch burns out (lit=false)."""
-    wait = 0.35 if ctx.settle >= 0.1 else 0.02
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode creative {ctx.name}")
@@ -8119,7 +8116,6 @@ def sc_creeper_flint_pig_saddle_snowgolem_shear_wire(ctx):
 def sc_hopper_minecart_solid_pull_and_activator_wire(ctx):
     """A hopper_minecart pulls a dropped item through a full solid stone block
     above it, and a powered activator_rail sets Enabled:0b on a hopper_minecart."""
-    wait = 0.3 if ctx.settle >= 0.1 else 0.02
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode creative {ctx.name}")
@@ -8253,7 +8249,6 @@ def sc_item_frame_and_beehive_comparator_wire(ctx):
 def sc_anvil_slab_break_and_scaffolding_limit_wire(ctx):
     """Falling anvil onto a bottom stone_slab breaks into an item rather than
     stacking; scaffolding placed at horizontal distance 7 from support falls."""
-    wait = 0.25 if ctx.settle >= 0.1 else 0.02
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode creative {ctx.name}")
@@ -11326,7 +11321,6 @@ def sc_hopper_locked_ignores_item_entity_wire(ctx):
 def sc_cactus_destroys_item_vs_stone_survives_wire(ctx):
     """A dropped item falling onto a cactus is destroyed, while an item on
     stone survives."""
-    wait = 0.25 if ctx.settle >= 0.1 else 0.02
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode creative {ctx.name}")
@@ -16761,8 +16755,6 @@ def sc_comparator_reads_double_chest_vs_single_chest_fill_wire(ctx):
         client.command("fill 5056 78 -58 5074 78 -42 minecraft:stone")
 
         # Double chest at 5060 79 -50 (left) and 5060 79 -51 (right), facing east -> comparator at 5061 79 -50
-        # Put 27 stacks (full left half = 27/54 = 0.5 -> floor(1 + 14*0.5) = 8)
-        items_27 = ",".join(f"{{Slot:{i}b,id:\"minecraft:stone\",count:64}}" for i in range(27))
         client.command("setblock 5060 79 -51 minecraft:chest[facing=east,type=left]")
         client.command("setblock 5060 79 -50 minecraft:chest[facing=east,type=right]")
         # Fill 9 stacks in right half via item replace (keeps command < 256 chars)

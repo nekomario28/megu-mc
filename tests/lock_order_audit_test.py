@@ -161,6 +161,36 @@ fn rev() {
 ''')
         self.check(0)
 
+    def test_closure_statement_temporary_locks_do_not_overlap(self):
+        self.source('src/lib.rs', PRELUDE + '''fn with_key<R>(f: impl FnOnce() -> R) -> R { f() }
+fn temps_in_closure() {
+    with_key(|| {
+        let _a = ax().lock().unwrap().is_positive();
+        let _b = ay().lock().unwrap().is_positive();
+        *ax().lock().unwrap() = 1;
+    });
+}
+fn rev() {
+    let _b = ay().lock().unwrap();
+    let _a = ax().lock().unwrap();
+}
+''')
+        self.check(0)
+
+    def test_closure_same_statement_temps_still_overlap(self):
+        self.source('src/lib.rs', PRELUDE + '''fn with_key<R>(f: impl FnOnce() -> R) -> R { f() }
+fn overlap_in_closure() -> bool {
+    with_key(|| {
+        *ax().lock().unwrap() == *ay().lock().unwrap()
+    })
+}
+fn rev() {
+    let _b = ay().lock().unwrap();
+    let _a = ax().lock().unwrap();
+}
+''')
+        self.check(1, 'lock_order_inversion')
+
     def test_struct_literal_temps_overlap(self):
         self.source('src/lib.rs', PRELUDE + '''struct Both { a: i32, b: i32 }
 fn fwd() -> Both {

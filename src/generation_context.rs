@@ -1267,6 +1267,16 @@ impl<'a> FC<'a> {
         if let Some(st) = self.feature_override(x, y, z) {
             return st;
         }
+        #[cfg(test)]
+        if self.test_default_air || self.test_no_terrain {
+            if let Some(s) = rc_key(x, y, z).and_then(|k| self.rc.get(&k).copied()) {
+                return s;
+            }
+            if self.test_default_air {
+                return 0;
+            }
+            panic!("unprovided scripted world input at {x},{y},{z}");
+        }
         if let Some(Some(st)) = self.prefetched_cell_flat(x, y, z) {
             return st;
         }
@@ -1275,15 +1285,6 @@ impl<'a> FC<'a> {
             crate::worldgen::m3_inc(crate::worldgen::M3_RC_HIT);
             return s;
         }
-        #[cfg(test)]
-        if self.test_default_air {
-            return 0;
-        }
-        #[cfg(test)]
-        assert!(
-            !self.test_no_terrain,
-            "unprovided scripted world input at {x},{y},{z}"
-        );
         let t0 = if self.prof {
             Some(std::time::Instant::now())
         } else {

@@ -671,6 +671,20 @@ impl AudioSink for SubprocessSink {
                 // Writer is stuck in a blocking write on a stalled child —
                 // kill the child, which errors the writer out promptly.
                 let _ = child.kill();
+            } else {
+                // Even after stdin reaches EOF, `pw-cat`/`paplay`/`aplay` can
+                // block indefinitely waiting for a suspended or headless audio
+                // sink to drain. Poll up to `deadline` and kill if it stalls.
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if Instant::now() >= deadline => {
+                            let _ = child.kill();
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
             }
             let _ = child.wait();
         }

@@ -12046,19 +12046,19 @@ mod p1a_random_tick_and_gamerule_tests {
         assert_eq!(block_at(4, 150, 0), fire, "doFireTick=false froze the fire");
         assert_eq!(name(4, 150, 1), "minecraft:oak_planks");
 
-        // fallDamage: mob_snap_y's fall arm honors it.
+        // fallDamage is player-only in Vanilla 1.21.1 (`Player.isInvulnerableTo`):
+        // non-player mobs still take fall damage regardless of fallDamage=false.
         gamerule(&mut sink, "fallDamage false");
         let ground = surface_y(48, 0) as i32;
         for dy in 0..14 {
             cells.set(48, ground + dy, 0, 0);
         }
-        let safe = new_mob(9601, 22, 48.5, ground as f64 + 12.0, 0.5, 20.0, 300);
-        let mut pos = *safe.pos.lock().unwrap_or_else(|e| e.into_inner());
-        crate::sky_tower_parity_tests::mob_snap_y(&safe, &mut pos);
-        assert_eq!(
-            *safe.hp.lock().unwrap_or_else(|e| e.into_inner()),
-            20.0,
-            "fallDamage=false suppresses mob fall damage"
+        let mob_while_off = new_mob(9601, 22, 48.5, ground as f64 + 12.0, 0.5, 20.0, 300);
+        let mut pos = *mob_while_off.pos.lock().unwrap_or_else(|e| e.into_inner());
+        crate::sky_tower_parity_tests::mob_snap_y(&mob_while_off, &mut pos);
+        assert!(
+            *mob_while_off.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            "fallDamage=false is player-only; mobs still take fall damage"
         );
         gamerule(&mut sink, "fallDamage true");
         let hurt = new_mob(9602, 22, 48.5, ground as f64 + 12.0, 0.5, 20.0, 300);
@@ -12070,7 +12070,9 @@ mod p1a_random_tick_and_gamerule_tests {
             *hurt.hp.lock().unwrap_or_else(|e| e.into_inner())
         );
 
-        // Exercise the live mob tick's fire and drowning damage.
+        // Exercise the live mob tick's fire and drowning damage; in Vanilla 1.21.1
+        // `fireDamage` and `drowningDamage` are player-only rules, so mobs still
+        // take lava/drowning damage even when those gamerules are false.
         let dummy_client = world_mechanism_test_client("gamerule_tester", 9999, [9u8; 16], 1);
         let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
         let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
@@ -12107,15 +12109,13 @@ mod p1a_random_tick_and_gamerule_tests {
         let chicken = submerged_chicken(9611);
         refresh_hot();
         mob_tick();
-        assert_eq!(
-            *pig.hp.lock().unwrap_or_else(|e| e.into_inner()),
-            10.0,
-            "fireDamage=false suppresses lava damage"
+        assert!(
+            *pig.hp.lock().unwrap_or_else(|e| e.into_inner()) < 10.0,
+            "fireDamage=false is player-only; mobs still take lava damage"
         );
-        assert_eq!(
-            *chicken.hp.lock().unwrap_or_else(|e| e.into_inner()),
-            4.0,
-            "drowningDamage=false suppresses drowning"
+        assert!(
+            *chicken.hp.lock().unwrap_or_else(|e| e.into_inner()) < 4.0,
+            "drowningDamage=false is player-only; mobs still take drowning damage"
         );
         mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
         gamerule(&mut sink, "fireDamage true");

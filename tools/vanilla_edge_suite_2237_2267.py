@@ -73,13 +73,13 @@ def register_waves_2237_2267(scenarios, edge_run_for_key_fn, play_fn):
                 "scoreboard objectives remove tp_o",
                 "scoreboard objectives add tp_o dummy",
                 "summon minecraft:armor_stand {x} 80 {z} {Tags:[\"tm\"],NoGravity:1b}",
-                f"tp @e[tag=tm,limit=1] {{x}} 81 {{z}}",
+                "tp @e[tag=tm,limit=1] {x} 81 {z}",
                 f"execute positioned {{x}} 81 {{z}} run tp @e[tag=tm,limit=1] ~{dx} ~ ~{dz}",
                 "execute store result score rx tp_o run data get entity @e[tag=tm,limit=1] Pos[0]",
                 "execute store result score ry tp_o run data get entity @e[tag=tm,limit=1] Pos[1]",
                 "execute store result score rz tp_o run data get entity @e[tag=tm,limit=1] Pos[2]",
             ],
-            [("ok", f"execute if score ry tp_o matches 81 if entity @e[tag=tm,x={{x}},y=81,z={{z}},distance=..5] run seed")],
+            [("ok", "execute if score ry tp_o matches 81 if entity @e[tag=tm,x={x},y=81,z={z},distance=..5] run seed")],
             cleanup_cmds=["scoreboard objectives remove tp_o"])
 
     # 2) tp with yaw & pitch rotation readback (100 scenarios)

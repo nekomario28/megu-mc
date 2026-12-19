@@ -892,7 +892,8 @@ def _crate_emissions(root, phase_ids):
 
 # Readers that hand back one decoded frame. The id they return was chosen by the
 # peer, so an id a function compares it against is a serverbound packet.
-FRAME_READERS = ("read_preplay_frame", "read_login_frame", "read_login_frame_cap",
+FRAME_READERS = ("read_preplay_frame", "read_preplay_frame_with_legacy",
+                 "read_login_frame", "read_login_frame_cap",
                  "read_packet", "next_frame", "config_next_frame", "rx.next")
 FRAME_READER_CALL = "|".join(re.escape(reader) for reader in FRAME_READERS)
 # `let (pid, body) = ... rx.next(..)` / `let (id, hs) = read_preplay_frame(..)`.

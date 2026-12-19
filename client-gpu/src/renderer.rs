@@ -21879,7 +21879,6 @@ impl GpuRenderer {
     #[allow(clippy::too_many_arguments)]
     fn encode_seamless_portal_destination_passes(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
         size: (u32, u32),
         sky: &SkyFogOutput,
         chunk_fades: &ChunkFadeTracker,
@@ -21908,8 +21907,14 @@ impl GpuRenderer {
                     sky.fog_end,
                     world_time_ticks,
                 );
+                let mut portal_encoder =
+                    self.ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("portal-destination-world"),
+                        });
                 self.encode_composed_world(
-                    encoder,
+                    &mut portal_encoder,
                     &ComposedWorldTarget {
                         view: &view,
                         format: self.target_format,
@@ -21925,6 +21930,7 @@ impl GpuRenderer {
                         subworld_dim: config.subworld_dim,
                     },
                 );
+                self.ctx.queue.submit([portal_encoder.finish()]);
             }
             // Level `level`'s children are already rendered and recursively
             // composited, so folding them in now is the last step needed to
@@ -21937,14 +21943,21 @@ impl GpuRenderer {
                     continue;
                 }
                 let view = self.portal_targets[index].view.clone();
+                let mut composite_encoder =
+                    self.ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("portal-nested-composite"),
+                        });
                 self.encode_portal_group_masked_composite(
-                    encoder,
+                    &mut composite_encoder,
                     &view,
                     PortalGroupSelect::Children {
                         parent: index,
                         depth: level.saturating_add(1),
                     },
                 );
+                self.ctx.queue.submit([composite_encoder.finish()]);
             }
         }
         self.write_frame_uniforms(
@@ -24418,7 +24431,6 @@ impl GpuRenderer {
         // cull never observes a portal camera's pyramid. No staged gates
         // ⇒ both helpers return before touching any resource.
         self.encode_seamless_portal_destination_passes(
-            encoder,
             (world_w, world_h),
             sky,
             chunk_fades,

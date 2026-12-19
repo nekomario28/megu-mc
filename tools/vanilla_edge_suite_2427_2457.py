@@ -109,10 +109,10 @@ def register_waves_2427_2457(scenarios, edge_run_for_key_fn, play_fn):
                 f"attribute @e[tag=a2427,limit=1] minecraft:generic.max_health base set {_base}",
                 f"execute store success score s1 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health modifier add {_mid} {_addv} add_value",
                 f"execute store success score s2 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health modifier add {_mid} {_addv} add_value",
-                f"execute store result score r1 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health get 1",
+                "execute store result score r1 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health get 1",
                 f"execute store result score r2 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health modifier value get {_mid} 1",
                 f"execute store success score s3 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health modifier remove {_mid}",
-                f"execute store result score r3 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health get 1",
+                "execute store result score r3 w2427 run attribute @e[tag=a2427,limit=1] minecraft:generic.max_health get 1",
             ],
             [
                 ("s1", "execute if score s1 w2427 matches 1 run seed"),
