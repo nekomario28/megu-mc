@@ -28,6 +28,7 @@ public class Level implements LevelAccessor {
     private final int dim;
     private final DirectBatchBridge.TickContext tickContext;
     private final Map<BlockPos, BlockState> blocks = new HashMap<>();
+    private final Map<BlockPos, BlockEntity> blockEntities = new HashMap<>();
     public final boolean isClientSide = false;
     private final RandomSource random = RandomSource.create(0L);
     private final RecipeManager recipeManager = new RecipeManager();
@@ -75,6 +76,9 @@ public class Level implements LevelAccessor {
 
     /** Populate an input snapshot from the Rust owner before dispatch. */
     public void snapshotBlock(BlockPos pos, BlockState state) { blocks.put(pos, state); }
+
+    public BlockEntity getBlockEntity(BlockPos pos) { return blockEntities.get(pos); }
+    public void snapshotBlockEntity(BlockPos pos, BlockEntity be) { blockEntities.put(pos, be); }
 
     public <T, C> T getCapability(BlockCapability<T, C> capability, BlockPos pos, C context) {
         return getCapability(capability, pos, null, null, context);

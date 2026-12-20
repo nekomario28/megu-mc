@@ -142,12 +142,46 @@
         "z()I",
         "getX()I",
         "getY()I",
-        "getZ()I"
+        "getZ()I",
+        "offset(III)Lnet/minecraft/core/BlockPos;",
+        "relative(Lnet/minecraft/core/Direction;)Lnet/minecraft/core/BlockPos;",
+        "relative(Lnet/minecraft/core/Direction;I)Lnet/minecraft/core/BlockPos;",
+        "above()Lnet/minecraft/core/BlockPos;",
+        "above(I)Lnet/minecraft/core/BlockPos;",
+        "below()Lnet/minecraft/core/BlockPos;",
+        "below(I)Lnet/minecraft/core/BlockPos;",
+        "north()Lnet/minecraft/core/BlockPos;",
+        "north(I)Lnet/minecraft/core/BlockPos;",
+        "south()Lnet/minecraft/core/BlockPos;",
+        "south(I)Lnet/minecraft/core/BlockPos;",
+        "west()Lnet/minecraft/core/BlockPos;",
+        "west(I)Lnet/minecraft/core/BlockPos;",
+        "east()Lnet/minecraft/core/BlockPos;",
+        "east(I)Lnet/minecraft/core/BlockPos;",
+        "immutable()Lnet/minecraft/core/BlockPos;",
+        "getCenter()Lnet/minecraft/world/phys/Vec3;",
+        "asLong()J",
+        "of(J)Lnet/minecraft/core/BlockPos;"
       ],
-      "fields": []
+      "fields": [
+        "ZERO:Lnet/minecraft/core/BlockPos;"
+      ]
     },
     "net/minecraft/core/Direction": {
-      "methods": [],
+      "methods": [
+        "get3DDataValue()I",
+        "get2DDataValue()I",
+        "getOpposite()Lnet/minecraft/core/Direction;",
+        "getAxis()Lnet/minecraft/core/Direction$Axis;",
+        "getAxisDirection()Lnet/minecraft/core/Direction$AxisDirection;",
+        "getStepX()I",
+        "getStepY()I",
+        "getStepZ()I",
+        "getName()Ljava/lang/String;",
+        "getClockWise()Lnet/minecraft/core/Direction;",
+        "getCounterClockWise()Lnet/minecraft/core/Direction;",
+        "from3DDataValue(I)Lnet/minecraft/core/Direction;"
+      ],
       "fields": [
         "DOWN:Lnet/minecraft/core/Direction;",
         "UP:Lnet/minecraft/core/Direction;",
@@ -727,7 +761,8 @@
         "scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V",
         "getRecipeManager()Lnet/minecraft/world/item/crafting/RecipeManager;",
         "isClientSide()Z",
-        "getRandom()Lnet/minecraft/util/RandomSource;"
+        "getRandom()Lnet/minecraft/util/RandomSource;",
+        "getBlockEntity(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;"
       ],
       "fields": [
         "OVERWORLD:Lnet/minecraft/resources/ResourceKey;",
@@ -1602,6 +1637,32 @@
         "nextGaussian()D"
       ],
       "fields": []
+    },
+    "net/minecraft/core/Direction$Axis": {
+      "methods": [
+        "values()[Lnet/minecraft/core/Direction$Axis;",
+        "valueOf(Ljava/lang/String;)Lnet/minecraft/core/Direction$Axis;",
+        "isVertical()Z",
+        "isHorizontal()Z",
+        "getName()Ljava/lang/String;"
+      ],
+      "fields": [
+        "X:Lnet/minecraft/core/Direction$Axis;",
+        "Y:Lnet/minecraft/core/Direction$Axis;",
+        "Z:Lnet/minecraft/core/Direction$Axis;"
+      ]
+    },
+    "net/minecraft/core/Direction$AxisDirection": {
+      "methods": [
+        "values()[Lnet/minecraft/core/Direction$AxisDirection;",
+        "valueOf(Ljava/lang/String;)Lnet/minecraft/core/Direction$AxisDirection;",
+        "getStep()I",
+        "opposite()Lnet/minecraft/core/Direction$AxisDirection;"
+      ],
+      "fields": [
+        "POSITIVE:Lnet/minecraft/core/Direction$AxisDirection;",
+        "NEGATIVE:Lnet/minecraft/core/Direction$AxisDirection;"
+      ]
     }
   }
 }
