@@ -331,16 +331,24 @@ is normally one-way data loss. Megu keeps the bytes:
   `tools/gen_neoforge_shims.py` (invoked via
   `compat/neoforge-events/build.py --with-generated`) build an untracked local
   overlay under `compat/neoforge-events/.build/generated/` (6,542 extracted
-  classes: 1,032 backed + 5,510 fail-closed `signature_only_unbacked`, plus
-  Fabric Intermediary projection under `compat/fabric-probe/.build/generated/`).
-  Unbacked symbols always fail closed in `ShimCheck`, `mod_tier_classifier.py`,
-  and `bytecode_subset_vm.rs`.
+  classes: 2,078 backed — `backed_core=162`, `generated_pure=1,054`,
+  `generated_delegating=862` via structural hierarchy delegation — + 4,464
+  fail-closed `signature_only_unbacked`, plus Fabric Intermediary projection
+  under `compat/fabric-probe/.build/generated/`). Unbacked symbols (including
+  all network/protocol/storage/IO/thread boundaries) always fail closed in
+  `ShimCheck`, `mod_tier_classifier.py`, and `bytecode_subset_vm.rs`.
 - **Tier-2 zero-JVM bytecode VM (`mod-adapter-core::bytecode_subset_vm`):**
-  Supports 194 JVM opcodes including `Object`/`Record.<init>()V`, data-driven
-  `checkcast`/`instanceof` (`0xC0`/`0xC1` via `ShimSurface` hierarchy + host
-  `ref_class`), allowlisted `invokedynamic` (`0xBA`: `StringConcatFactory`,
-  `ObjectMethods`, bounded same-class `LambdaMetafactory`), and pure JDK
-  intrinsics. Hooks whose verified opcodes exceed WASM MVP lowering execute
+  Supports 195 JVM opcodes including `Object`/`Record.<init>()V`, `Enum.<init>`,
+  data-driven `checkcast`/`instanceof` (`0xC0`/`0xC1` via `ShimSurface`
+  hierarchy + standard JDK hierarchy + host `ref_class`), allowlisted
+  `invokedynamic` (`0xBA`: `StringConcatFactory`, `ObjectMethods`, bounded
+  same-class `LambdaMetafactory`), bounded hook-local arena Collections
+  (`ArrayList`/`LinkedList`/`HashMap`/`LinkedHashMap`/`HashSet`/`LinkedHashSet`/
+  `List`/`Map`/`Set`/`Collection`/`Iterator`/`Map$Entry`/`Collections`/`Arrays`,
+  `StringBuilder`, `Optional`, pure `String`/boxing/Kotlin null-check
+  intrinsics), and bounded local exceptions (`Code.exception_table` + `0xBF athrow`
+  with declaration-order catch dispatch and fail-closed `UncaughtException`
+  quarantine). Hooks whose verified opcodes exceed WASM MVP lowering execute
   zero-JVM through the bounded Tier-2 VM interpreter in `src/wasm_host_bridge.rs`
   under the same fuel caps, block-write journaling, and quarantine rollback.
 - Embedded JARs are reported and bounded; they are not executed natively.

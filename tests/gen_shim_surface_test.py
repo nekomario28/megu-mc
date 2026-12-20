@@ -292,6 +292,9 @@ class GenShimSurfaceTest(unittest.TestCase):
                 surface_file, gen_out, handwritten_root=handwritten, cache_dir=tmp / "nocache", deps_file=tmp / "nodeps.json"
             )
             self.assertEqual(m1["counts"]["pure_enums"], 1)
+            self.assertEqual(m1["counts"]["pure_records"], 1)
+            rec_java = (gen_out / "net/minecraft/world/PurePairRecord.java").read_text(encoding="utf-8")
+            self.assertIn("public record PurePairRecord(int left, String right)", rec_java)
             enum_java = (gen_out / "net/minecraft/world/SampleEnum.java").read_text(encoding="utf-8")
             self.assertIn("public enum SampleEnum", enum_java)
             self.assertIn("ALPHA", enum_java)
@@ -322,6 +325,69 @@ class GenShimSurfaceTest(unittest.TestCase):
                 "method_99999()I",
                 projected["classes"]["net/minecraft/class_3218"]["methods"],
             )
+
+    def test_structural_delegation_and_forbidden_auto_backing_fail_closed(self) -> None:
+        """Subclasses of backed core boundaries delegate structurally; IO/net/protocol stay unbacked."""
+        hierarchy = {
+            "net/minecraft/world/level/block/Block": gen_shim_surface.ExtractedClass(
+                name="net/minecraft/world/level/block/Block",
+                super_class="java/lang/Object",
+                interfaces=[],
+                access_flags=0x0021,
+            ),
+            "net/minecraft/world/level/block/HorizontalDirectionalBlock": gen_shim_surface.ExtractedClass(
+                name="net/minecraft/world/level/block/HorizontalDirectionalBlock",
+                super_class="net/minecraft/world/level/block/Block",
+                interfaces=[],
+                access_flags=0x0421,
+            ),
+            "net/minecraft/network/protocol/game/ClientboundFakeRecord": gen_shim_surface.ExtractedClass(
+                name="net/minecraft/network/protocol/game/ClientboundFakeRecord",
+                super_class="java/lang/Record",
+                interfaces=[],
+                access_flags=0x0031,
+                record_components=[("id", "I")],
+            ),
+            "net/minecraft/Util": gen_shim_surface.ExtractedClass(
+                name="net/minecraft/Util",
+                super_class="java/lang/Object",
+                interfaces=[],
+                access_flags=0x0021,
+            ),
+        }
+        core = {"net/minecraft/world/level/block/Block"}
+        self.assertEqual(
+            gen_shim_surface.classify_backing(
+                hierarchy["net/minecraft/world/level/block/HorizontalDirectionalBlock"],
+                core,
+                hierarchy,
+            ),
+            "generated_delegating",
+        )
+        self.assertEqual(
+            gen_shim_surface.resolve_delegating_target(
+                "net/minecraft/world/level/block/HorizontalDirectionalBlock",
+                hierarchy,
+            ),
+            "net/minecraft/world/level/block/Block",
+        )
+        # Network protocol records and Util MUST remain fail-closed signature_only_unbacked
+        self.assertEqual(
+            gen_shim_surface.classify_backing(
+                hierarchy["net/minecraft/network/protocol/game/ClientboundFakeRecord"],
+                core,
+                hierarchy,
+            ),
+            "signature_only_unbacked",
+        )
+        self.assertEqual(
+            gen_shim_surface.classify_backing(
+                hierarchy["net/minecraft/Util"],
+                core,
+                hierarchy,
+            ),
+            "signature_only_unbacked",
+        )
 
 
 if __name__ == "__main__":

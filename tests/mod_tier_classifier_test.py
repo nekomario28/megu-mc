@@ -777,6 +777,153 @@ const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
         self.assertEqual(res_bad["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_bad)
         self.assertIn("io_net_process", dict(res_bad["top_blockers"]))
 
+    def test_arena_collections_and_local_exceptions_classify_and_fail_closed(self) -> None:
+        """Hook-local collections & valid local exceptions are Tier-2; forbidden/malformed handlers stay Tier-3."""
+        def build_class(
+            this_class: str,
+            method_name: str,
+            method_desc: str,
+            setup_fn,
+            exc_entries_fn=None,
+        ) -> bytes:
+            cp: list[bytes] = []
+
+            def add_utf8(s: str) -> int:
+                b = s.encode("utf-8")
+                cp.append(b"\x01" + struct.pack(">H", len(b)) + b)
+                return len(cp)
+
+            def add_cls(name: str) -> int:
+                u = add_utf8(name)
+                cp.append(b"\x07" + struct.pack(">H", u))
+                return len(cp)
+
+            def add_nat(n: str, d: str) -> int:
+                nu = add_utf8(n)
+                du = add_utf8(d)
+                cp.append(b"\x0c" + struct.pack(">HH", nu, du))
+                return len(cp)
+
+            def add_mref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0a" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_imref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0b" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            this_idx = add_cls(this_class)
+            super_idx = add_cls("java/lang/Object")
+            code_idx = add_utf8("Code")
+            mname_idx = add_utf8(method_name)
+            mdesc_idx = add_utf8(method_desc)
+            code_bytes = setup_fn(add_cls, add_mref, add_imref)
+            exc_entries = exc_entries_fn(add_cls) if exc_entries_fn is not None else []
+            exc_blob = b"".join(struct.pack(">HHHH", *e) for e in exc_entries)
+            body = (
+                struct.pack(">HHI", 6, 4, len(code_bytes))
+                + code_bytes
+                + struct.pack(">H", len(exc_entries))
+                + exc_blob
+                + struct.pack(">H", 0)
+            )
+            buf = bytearray()
+            buf += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp) + 1)
+            for item in cp:
+                buf += item
+            buf += struct.pack(">HHHHHH", 0x0021, this_idx, super_idx, 0, 0, 1)
+            buf += struct.pack(">HHHH", 0x0009, mname_idx, mdesc_idx, 1)
+            buf += struct.pack(">HI", code_idx, len(body)) + body
+            buf += struct.pack(">H", 0)
+            return bytes(buf)
+
+        # 1. Positive: ArrayList + Iterator + StringBuilder + Optional + local try/catch RuntimeException -> Tier-2
+        def setup_ok(add_cls, add_mref, add_imref):
+            al_cls = add_cls("java/util/ArrayList")
+            al_init = add_mref("java/util/ArrayList", "<init>", "()V")
+            al_iter = add_imref("java/util/List", "iterator", "()Ljava/util/Iterator;")
+            it_has = add_imref("java/util/Iterator", "hasNext", "()Z")
+            ex_cls = add_cls("java/lang/RuntimeException")
+            ex_init = add_mref("java/lang/RuntimeException", "<init>", "()V")
+            return (
+                b"\xbb" + struct.pack(">H", al_cls)
+                + b"\x59\xb7" + struct.pack(">H", al_init)
+                + b"\xb9" + struct.pack(">H", al_iter) + b"\x01\x00"
+                + b"\xb9" + struct.pack(">H", it_has) + b"\x01\x00"
+                + b"\x57"
+                + b"\xbb" + struct.pack(">H", ex_cls)
+                + b"\x59\xb7" + struct.pack(">H", ex_init)
+                + b"\xbf"  # athrow
+                + b"\x57\x04\xac"  # handler: pop, iconst_1, ireturn
+            )
+
+        def exc_ok(add_cls):
+            re_cls = add_cls("java/lang/RuntimeException")
+            return [(0, 26, 26, re_cls)]
+
+        jar_ok = self.tmp / "collections_and_exc_ok.jar"
+        with zipfile.ZipFile(jar_ok, "w") as zf:
+            zf.writestr(
+                "com/example/CollectionsAndExcOk.class",
+                build_class("com/example/CollectionsAndExcOk", "run", "()I", setup_ok, exc_ok),
+            )
+        res_ok = mod_tier_classifier.classify_jar(jar_ok)
+        self.assertEqual(res_ok["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM, res_ok)
+        self.assertEqual(res_ok["tier2_arena_value_objects_promoted"], 1, res_ok)
+
+        # 2. Fail-closed: catching forbidden java/io/IOException stays Tier-3 (`io_net_process`)
+        def setup_simple(add_cls, add_mref, add_imref):
+            return b"\x03\xac\x57\x04\xac"
+
+        def exc_forbidden(add_cls):
+            io_cls = add_cls("java/io/IOException")
+            return [(0, 2, 2, io_cls)]
+
+        jar_forb = self.tmp / "exc_forbidden_catch.jar"
+        with zipfile.ZipFile(jar_forb, "w") as zf:
+            zf.writestr(
+                "com/example/ExcForbiddenCatch.class",
+                build_class("com/example/ExcForbiddenCatch", "run", "()I", setup_simple, exc_forbidden),
+            )
+        res_forb = mod_tier_classifier.classify_jar(jar_forb)
+        self.assertEqual(res_forb["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_forb)
+        self.assertIn("io_net_process", dict(res_forb["top_blockers"]))
+
+        # 3. Fail-closed: malformed exception table (`start_pc >= end_pc`) stays Tier-3
+        jar_mal = self.tmp / "exc_malformed.jar"
+        with zipfile.ZipFile(jar_mal, "w") as zf:
+            zf.writestr(
+                "com/example/ExcMalformed.class",
+                build_class("com/example/ExcMalformed", "run", "()I", setup_simple, lambda _c: [(2, 2, 2, 0)]),
+            )
+        res_mal = mod_tier_classifier.classify_jar(jar_mal)
+        self.assertEqual(res_mal["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_mal)
+        self.assertIn("exception_handler_malformed", dict(res_mal["top_blockers"]))
+
+        # 4. Fail-closed: unsupported constructor descriptor on ArrayList stays Tier-3
+        def setup_bad_ctor(add_cls, add_mref, add_imref):
+            al_cls = add_cls("java/util/ArrayList")
+            bad_init = add_mref("java/util/ArrayList", "<init>", "(Ljava/lang/String;)V")
+            return (
+                b"\xbb" + struct.pack(">H", al_cls)
+                + b"\x59\x01\xb7" + struct.pack(">H", bad_init)
+                + b"\x57\x03\xac"
+            )
+
+        jar_bad_ctor = self.tmp / "bad_arena_ctor.jar"
+        with zipfile.ZipFile(jar_bad_ctor, "w") as zf:
+            zf.writestr(
+                "com/example/BadArenaCtor.class",
+                build_class("com/example/BadArenaCtor", "run", "()I", setup_bad_ctor),
+            )
+        res_bad_ctor = mod_tier_classifier.classify_jar(jar_bad_ctor)
+        self.assertEqual(res_bad_ctor["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_bad_ctor)
+        self.assertIn("unmapped_symbol:java/util/ArrayList.<init>", dict(res_bad_ctor["top_blockers"]))
+
 
 if __name__ == "__main__":
     unittest.main()

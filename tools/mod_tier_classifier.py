@@ -122,6 +122,53 @@ IO_NET_PROCESS_EXACT = {
 }
 UNSAFE_PREFIXES = ("sun/misc/", "jdk/internal/misc/")
 
+# Pure, bounded JDK classes constructible inside a hook-local HookArena
+# (exact mirror of `builtin_arena_constructible` in bytecode_subset_vm.rs).
+_STD_THROWABLE_CTORS: frozenset[str] = frozenset({
+    "()V",
+    "(Ljava/lang/String;)V",
+    "(Ljava/lang/Throwable;)V",
+    "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+})
+BUILTIN_ARENA_CONSTRUCTORS: dict[str, frozenset[str]] = {
+    "java/util/ArrayList": frozenset({"()V", "(I)V", "(Ljava/util/Collection;)V"}),
+    "java/util/LinkedList": frozenset({"()V", "(Ljava/util/Collection;)V"}),
+    "java/util/HashMap": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Map;)V"}),
+    "java/util/LinkedHashMap": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Map;)V"}),
+    "java/util/HashSet": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Collection;)V"}),
+    "java/util/LinkedHashSet": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Collection;)V"}),
+    "java/lang/StringBuilder": frozenset({
+        "()V",
+        "(I)V",
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/CharSequence;)V",
+    }),
+    "java/lang/Throwable": _STD_THROWABLE_CTORS,
+    "java/lang/Exception": _STD_THROWABLE_CTORS,
+    "java/lang/RuntimeException": _STD_THROWABLE_CTORS,
+    "java/lang/IllegalArgumentException": _STD_THROWABLE_CTORS,
+    "java/lang/IllegalStateException": _STD_THROWABLE_CTORS,
+    "java/lang/NullPointerException": _STD_THROWABLE_CTORS,
+    "java/lang/UnsupportedOperationException": _STD_THROWABLE_CTORS,
+    "java/lang/IndexOutOfBoundsException": _STD_THROWABLE_CTORS,
+    "java/lang/ArithmeticException": _STD_THROWABLE_CTORS,
+    "java/lang/ClassCastException": _STD_THROWABLE_CTORS,
+    "java/lang/NumberFormatException": _STD_THROWABLE_CTORS,
+    "java/util/NoSuchElementException": _STD_THROWABLE_CTORS,
+    "java/lang/AssertionError": frozenset({
+        "()V",
+        "(Ljava/lang/Object;)V",
+        "(Ljava/lang/String;)V",
+        "(Z)V",
+        "(C)V",
+        "(I)V",
+        "(J)V",
+        "(F)V",
+        "(D)V",
+        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+    }),
+}
+
 # Ephemeral value objects eligible for Tier-2 GC-free per-hook bump-arena allocation
 ARENA_VALUE_CLASSES = frozenset({
     "net/minecraft/core/BlockPos",
@@ -130,8 +177,7 @@ ARENA_VALUE_CLASSES = frozenset({
     "net/minecraft/resources/ResourceLocation",
     "net/minecraft/network/chat/Component",
     "net/minecraft/network/chat/MutableComponent",
-    "java/lang/StringBuilder",
-})
+}) | frozenset(BUILTIN_ARENA_CONSTRUCTORS)
 
 # ---------------------------------------------------------------------------
 # Single source of truth for the Tier-2 contract (audit P0-6, P0-8, P1-9)
@@ -187,16 +233,104 @@ ALLOWLISTED_SAM_METHODS: frozenset[tuple[str, str, str]] = frozenset({
     ("java/util/function/BooleanSupplier", "getAsBoolean", "()Z"),
     ("java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V"),
     ("java/util/function/IntConsumer", "accept", "(I)V"),
+    ("java/util/function/LongConsumer", "accept", "(J)V"),
+    ("java/util/function/DoubleConsumer", "accept", "(D)V"),
     ("java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z"),
     ("java/util/function/IntPredicate", "test", "(I)Z"),
+    ("java/util/function/LongPredicate", "test", "(J)Z"),
+    ("java/util/function/DoublePredicate", "test", "(D)Z"),
     ("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
     ("java/util/function/UnaryOperator", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/util/function/IntUnaryOperator", "applyAsInt", "(I)I"),
+    ("java/util/function/LongUnaryOperator", "applyAsLong", "(J)J"),
+    ("java/util/function/DoubleUnaryOperator", "applyAsDouble", "(D)D"),
+    ("java/util/function/IntBinaryOperator", "applyAsInt", "(II)I"),
     ("java/util/function/IntFunction", "apply", "(I)Ljava/lang/Object;"),
     ("java/util/function/ToIntFunction", "applyAsInt", "(Ljava/lang/Object;)I"),
+    ("java/util/function/ToLongFunction", "applyAsLong", "(Ljava/lang/Object;)J"),
+    ("java/util/function/ToDoubleFunction", "applyAsDouble", "(Ljava/lang/Object;)D"),
     ("java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"),
     ("java/util/function/BiPredicate", "test", "(Ljava/lang/Object;Ljava/lang/Object;)Z"),
     ("java/util/function/BiFunction", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
     ("java/util/function/BinaryOperator", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/util/Comparator", "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"),
+})
+
+_COLLECTION_OWNERS = frozenset({
+    "java/util/List",
+    "java/util/ArrayList",
+    "java/util/LinkedList",
+    "java/util/Set",
+    "java/util/HashSet",
+    "java/util/LinkedHashSet",
+    "java/util/Collection",
+})
+_LIST_OWNERS = frozenset({"java/util/List", "java/util/ArrayList", "java/util/LinkedList"})
+_MAP_OWNERS = frozenset({"java/util/Map", "java/util/HashMap", "java/util/LinkedHashMap"})
+_THROWABLE_OWNERS = frozenset({
+    "java/lang/Throwable",
+    "java/lang/Exception",
+    "java/lang/RuntimeException",
+    "java/lang/IllegalArgumentException",
+    "java/lang/IllegalStateException",
+    "java/lang/NullPointerException",
+    "java/lang/UnsupportedOperationException",
+    "java/lang/IndexOutOfBoundsException",
+    "java/lang/ArithmeticException",
+    "java/lang/ClassCastException",
+    "java/lang/NumberFormatException",
+    "java/util/NoSuchElementException",
+    "java/lang/Error",
+    "java/lang/AssertionError",
+})
+
+_COLLECTION_INSTANCE_METHODS = frozenset({
+    ("add", "(Ljava/lang/Object;)Z"),
+    ("addAll", "(Ljava/util/Collection;)Z"),
+    ("remove", "(Ljava/lang/Object;)Z"),
+    ("size", "()I"),
+    ("isEmpty", "()Z"),
+    ("contains", "(Ljava/lang/Object;)Z"),
+    ("clear", "()V"),
+    ("iterator", "()Ljava/util/Iterator;"),
+    ("toArray", "()[Ljava/lang/Object;"),
+    ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;"),
+    ("equals", "(Ljava/lang/Object;)Z"),
+    ("hashCode", "()I"),
+    ("toString", "()Ljava/lang/String;"),
+})
+_LIST_INSTANCE_METHODS = frozenset({
+    ("add", "(ILjava/lang/Object;)V"),
+    ("get", "(I)Ljava/lang/Object;"),
+    ("set", "(ILjava/lang/Object;)Ljava/lang/Object;"),
+    ("remove", "(I)Ljava/lang/Object;"),
+    ("indexOf", "(Ljava/lang/Object;)I"),
+    ("lastIndexOf", "(Ljava/lang/Object;)I"),
+    ("subList", "(II)Ljava/util/List;"),
+})
+_MAP_INSTANCE_METHODS = frozenset({
+    ("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("putAll", "(Ljava/util/Map;)V"),
+    ("get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("remove", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("containsKey", "(Ljava/lang/Object;)Z"),
+    ("containsValue", "(Ljava/lang/Object;)Z"),
+    ("size", "()I"),
+    ("isEmpty", "()Z"),
+    ("clear", "()V"),
+    ("keySet", "()Ljava/util/Set;"),
+    ("values", "()Ljava/util/Collection;"),
+    ("entrySet", "()Ljava/util/Set;"),
+    ("equals", "(Ljava/lang/Object;)Z"),
+    ("hashCode", "()I"),
+    ("toString", "()Ljava/lang/String;"),
+})
+_THROWABLE_INSTANCE_METHODS = frozenset({
+    ("getMessage", "()Ljava/lang/String;"),
+    ("getCause", "()Ljava/lang/Throwable;"),
+    ("toString", "()Ljava/lang/String;"),
 })
 
 # Method-level pure JDK/Kotlin intrinsics executed wholly inside the VM arena
@@ -207,11 +341,20 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (True, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z"),
     (True, "java/util/Objects", "isNull", "(Ljava/lang/Object;)Z"),
     (True, "java/util/Objects", "nonNull", "(Ljava/lang/Object;)Z"),
+    (True, "java/util/Objects", "hashCode", "(Ljava/lang/Object;)I"),
+    (True, "java/util/Objects", "toString", "(Ljava/lang/Object;)Ljava/lang/String;"),
+    (True, "java/util/Objects", "toString", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;"),
+    (False, "java/lang/Object", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/lang/Object", "hashCode", "()I"),
+    (False, "java/lang/Object", "toString", "()Ljava/lang/String;"),
     (True, "kotlin/jvm/internal/Intrinsics", "checkNotNullParameter", "(Ljava/lang/Object;Ljava/lang/String;)V"),
     (True, "kotlin/jvm/internal/Intrinsics", "checkNotNullExpressionValue", "(Ljava/lang/Object;Ljava/lang/String;)V"),
+    (True, "kotlin/jvm/internal/Intrinsics", "checkNotNull", "(Ljava/lang/Object;Ljava/lang/String;)V"),
+    (True, "kotlin/jvm/internal/Intrinsics", "checkNotNull", "(Ljava/lang/Object;)V"),
     (True, "kotlin/jvm/internal/Intrinsics", "areEqual", "(Ljava/lang/Object;Ljava/lang/Object;)Z"),
     (True, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;"),
     (False, "java/lang/Boolean", "booleanValue", "()Z"),
+    (True, "java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z"),
     (True, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;"),
     (False, "java/lang/Byte", "byteValue", "()B"),
     (True, "java/lang/Short", "valueOf", "(S)Ljava/lang/Short;"),
@@ -222,25 +365,52 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (False, "java/lang/Integer", "intValue", "()I"),
     (True, "java/lang/Integer", "compare", "(II)I"),
     (True, "java/lang/Integer", "parseInt", "(Ljava/lang/String;)I"),
+    (True, "java/lang/Integer", "toString", "(I)Ljava/lang/String;"),
     (True, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;"),
     (False, "java/lang/Long", "longValue", "()J"),
     (True, "java/lang/Long", "compare", "(JJ)I"),
+    (True, "java/lang/Long", "parseLong", "(Ljava/lang/String;)J"),
+    (True, "java/lang/Long", "toString", "(J)Ljava/lang/String;"),
     (True, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;"),
     (False, "java/lang/Float", "floatValue", "()F"),
     (True, "java/lang/Float", "isNaN", "(F)Z"),
     (True, "java/lang/Float", "isFinite", "(F)Z"),
+    (True, "java/lang/Float", "compare", "(FF)I"),
+    (True, "java/lang/Float", "parseFloat", "(Ljava/lang/String;)F"),
     (True, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;"),
     (False, "java/lang/Double", "doubleValue", "()D"),
     (True, "java/lang/Double", "isNaN", "(D)Z"),
     (True, "java/lang/Double", "isFinite", "(D)Z"),
+    (True, "java/lang/Double", "compare", "(DD)I"),
+    (True, "java/lang/Double", "parseDouble", "(Ljava/lang/String;)D"),
     (False, "java/lang/String", "length", "()I"),
+    (False, "java/lang/CharSequence", "length", "()I"),
     (False, "java/lang/String", "isEmpty", "()Z"),
+    (False, "java/lang/CharSequence", "isEmpty", "()Z"),
     (False, "java/lang/String", "equals", "(Ljava/lang/Object;)Z"),
     (False, "java/lang/String", "equalsIgnoreCase", "(Ljava/lang/String;)Z"),
     (False, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z"),
     (False, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z"),
     (False, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z"),
     (False, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;"),
+    (False, "java/lang/String", "toLowerCase", "()Ljava/lang/String;"),
+    (False, "java/lang/String", "toUpperCase", "()Ljava/lang/String;"),
+    (False, "java/lang/String", "trim", "()Ljava/lang/String;"),
+    (False, "java/lang/String", "strip", "()Ljava/lang/String;"),
+    (False, "java/lang/String", "substring", "(I)Ljava/lang/String;"),
+    (False, "java/lang/String", "substring", "(II)Ljava/lang/String;"),
+    (False, "java/lang/String", "charAt", "(I)C"),
+    (False, "java/lang/CharSequence", "charAt", "(I)C"),
+    (False, "java/lang/String", "indexOf", "(I)I"),
+    (False, "java/lang/String", "indexOf", "(Ljava/lang/String;)I"),
+    (False, "java/lang/String", "lastIndexOf", "(I)I"),
+    (False, "java/lang/String", "lastIndexOf", "(Ljava/lang/String;)I"),
+    (False, "java/lang/String", "replace", "(CC)Ljava/lang/String;"),
+    (False, "java/lang/String", "replace", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;"),
+    (False, "java/lang/String", "compareTo", "(Ljava/lang/String;)I"),
+    (False, "java/lang/String", "hashCode", "()I"),
+    (False, "java/lang/String", "toString", "()Ljava/lang/String;"),
+    (False, "java/lang/CharSequence", "toString", "()Ljava/lang/String;"),
     (True, "java/lang/String", "valueOf", "(Z)Ljava/lang/String;"),
     (True, "java/lang/String", "valueOf", "(C)Ljava/lang/String;"),
     (True, "java/lang/String", "valueOf", "(I)Ljava/lang/String;"),
@@ -248,7 +418,102 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (True, "java/lang/String", "valueOf", "(F)Ljava/lang/String;"),
     (True, "java/lang/String", "valueOf", "(D)Ljava/lang/String;"),
     (True, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;"),
+    (False, "java/lang/Iterable", "iterator", "()Ljava/util/Iterator;"),
+    (False, "java/util/Iterator", "hasNext", "()Z"),
+    (False, "java/util/Iterator", "next", "()Ljava/lang/Object;"),
+    (False, "java/util/Iterator", "remove", "()V"),
+    (False, "java/util/Map$Entry", "getKey", "()Ljava/lang/Object;"),
+    (False, "java/util/Map$Entry", "getValue", "()Ljava/lang/Object;"),
+    (True, "java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;"),
+    (True, "java/util/Set", "copyOf", "(Ljava/util/Collection;)Ljava/util/Set;"),
+    (True, "java/util/Map", "copyOf", "(Ljava/util/Map;)Ljava/util/Map;"),
+    (True, "java/util/Collections", "emptyList", "()Ljava/util/List;"),
+    (True, "java/util/Collections", "emptySet", "()Ljava/util/Set;"),
+    (True, "java/util/Collections", "emptyMap", "()Ljava/util/Map;"),
+    (True, "java/util/Collections", "singletonList", "(Ljava/lang/Object;)Ljava/util/List;"),
+    (True, "java/util/Collections", "singleton", "(Ljava/lang/Object;)Ljava/util/Set;"),
+    (True, "java/util/Collections", "singletonMap", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;"),
+    (True, "java/util/Collections", "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;"),
+    (True, "java/util/Collections", "unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;"),
+    (True, "java/util/Collections", "unmodifiableMap", "(Ljava/util/Map;)Ljava/util/Map;"),
+    (True, "java/util/Collections", "unmodifiableCollection", "(Ljava/util/Collection;)Ljava/util/Collection;"),
+    (True, "java/util/Collections", "reverse", "(Ljava/util/List;)V"),
+    (True, "java/util/Arrays", "asList", "([Ljava/lang/Object;)Ljava/util/List;"),
+    (True, "java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;"),
+    (True, "java/util/Arrays", "copyOf", "([II)[I"),
+    (True, "java/util/Arrays", "equals", "([I[I)Z"),
+    (True, "java/util/Arrays", "equals", "([Ljava/lang/Object;[Ljava/lang/Object;)Z"),
+    (True, "java/util/Arrays", "fill", "([II)V"),
+    (True, "java/util/Arrays", "fill", "([Ljava/lang/Object;Ljava/lang/Object;)V"),
+    (False, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(Ljava/lang/Object;)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(Z)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(J)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(F)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "append", "(D)Ljava/lang/StringBuilder;"),
+    (False, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;"),
+    (False, "java/lang/StringBuilder", "length", "()I"),
+    (False, "java/lang/StringBuilder", "isEmpty", "()Z"),
+    (False, "java/lang/StringBuilder", "setLength", "(I)V"),
+    (True, "java/util/Optional", "empty", "()Ljava/util/Optional;"),
+    (True, "java/util/Optional", "of", "(Ljava/lang/Object;)Ljava/util/Optional;"),
+    (True, "java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;"),
+    (False, "java/util/Optional", "isPresent", "()Z"),
+    (False, "java/util/Optional", "isEmpty", "()Z"),
+    (False, "java/util/Optional", "get", "()Ljava/lang/Object;"),
+    (False, "java/util/Optional", "orElse", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "java/util/Optional", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/lang/Enum", "name", "()Ljava/lang/String;"),
+    (False, "java/lang/Enum", "ordinal", "()I"),
+    (False, "java/lang/Enum", "toString", "()Ljava/lang/String;"),
+    (False, "java/lang/Enum", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/lang/Enum", "compareTo", "(Ljava/lang/Enum;)I"),
 })
+
+
+def _count_object_params(desc: str, ret: str) -> int | None:
+    if not (desc.startswith("(") and desc.endswith(")" + ret)):
+        return None
+    params = desc[1 : len(desc) - len(ret) - 1]
+    unit = "Ljava/lang/Object;"
+    if len(params) % len(unit) != 0:
+        return None
+    count = len(params) // len(unit)
+    if params == unit * count:
+        return count
+    return None
+
+
+def _is_pure_jdk_intrinsic(is_static: bool, owner: str, name: str, desc: str) -> bool:
+    if (is_static, owner, name, desc) in PURE_JDK_INTRINSICS:
+        return True
+    if not is_static:
+        if owner in _COLLECTION_OWNERS and (name, desc) in _COLLECTION_INSTANCE_METHODS:
+            return True
+        if owner in _LIST_OWNERS and (name, desc) in _LIST_INSTANCE_METHODS:
+            return True
+        if owner in _MAP_OWNERS and (name, desc) in _MAP_INSTANCE_METHODS:
+            return True
+        if owner in _THROWABLE_OWNERS and (name, desc) in _THROWABLE_INSTANCE_METHODS:
+            return True
+        return False
+    if owner == "java/util/List" and name == "of":
+        if desc == "([Ljava/lang/Object;)Ljava/util/List;":
+            return True
+        n = _count_object_params(desc, "Ljava/util/List;")
+        return n is not None and n <= 10
+    if owner == "java/util/Set" and name == "of":
+        if desc == "([Ljava/lang/Object;)Ljava/util/Set;":
+            return True
+        n = _count_object_params(desc, "Ljava/util/Set;")
+        return n is not None and n <= 10
+    if owner == "java/util/Map" and name == "of":
+        n = _count_object_params(desc, "Ljava/util/Map;")
+        return n is not None and n % 2 == 0 and n <= 20
+    return False
 
 # Read-only backed host value fields lowered directly by `decode_field` (0xB4).
 HOST_READONLY_FIELDS: frozenset[tuple[str, str, str]] = frozenset({
@@ -544,6 +809,7 @@ class Tier2Policy:
     blocker_reasons: dict[int, str]
     vm_source: Path
     surface_paths: tuple[Path, ...]
+    arena_constructible_classes: frozenset[str] = frozenset()
 
     @classmethod
     def from_data(
@@ -553,6 +819,13 @@ class Tier2Policy:
     ) -> Tier2Policy:
         paths = tuple(surface_paths) if surface_paths is not None else tuple(SHIM_SURFACES.values())
         allowed = tier2_allowed_opcodes(vm_source)
+        surface = load_tier2_host_surface(paths)
+        surface_ctors = frozenset(
+            owner
+            for owner, spec in surface.items()
+            if not _is_forbidden_owner(owner)
+            and any(m.startswith("<init>") for m in spec["methods"])
+        )
         return cls(
             allowed_opcodes=allowed,
             safe_owners=tier2_safe_owners(vm_source, paths),
@@ -563,6 +836,7 @@ class Tier2Policy:
             },
             vm_source=vm_source,
             surface_paths=paths,
+            arena_constructible_classes=ARENA_VALUE_CLASSES | surface_ctors,
         )
 
     def summary(self) -> dict[str, Any]:
@@ -721,6 +995,7 @@ class ParsedMethod:
     access_flags: int
     code: bytes | None = None
     exception_table_len: int = 0
+    exception_table: list[tuple[int, int, int, str | None]] = field(default_factory=list)
     annotations: list[str] = field(default_factory=list)
 
 
@@ -889,6 +1164,7 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
         m_attrs = cur.u2("method attributes_count")
         code_bytes: bytes | None = None
         exc_len = 0
+        exc_table: list[tuple[int, int, int, str | None]] = []
         m_annos: list[str] = []
         for _ in range(m_attrs):
             attr_name = _cp_utf8(cp, cur.u2("method attr name"))
@@ -901,7 +1177,14 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
                 code_len = cc.u4("code_length")
                 code_bytes = cc.take(code_len, "code bytes")
                 exc_len = cc.u2("exception_table_length")
-                cc.skip(exc_len * 8, "exception_table")
+                exc_table = []
+                for _ in range(exc_len):
+                    start_pc = cc.u2("exception start_pc")
+                    end_pc = cc.u2("exception end_pc")
+                    handler_pc = cc.u2("exception handler_pc")
+                    catch_idx = cc.u2("exception catch_type")
+                    catch_cls = _cp_class_name(cp, catch_idx) if catch_idx != 0 else None
+                    exc_table.append((start_pc, end_pc, handler_pc, catch_cls))
             elif attr_name in ("RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"):
                 m_annos.extend(_parse_annotations_attr(payload, cp))
         methods.append(
@@ -911,6 +1194,7 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
                 access_flags=m_flags,
                 code=code_bytes,
                 exception_table_len=exc_len,
+                exception_table=exc_table,
                 annotations=m_annos,
             )
         )
@@ -989,9 +1273,10 @@ def _is_client_or_non_gameplay_class(parsed: ParsedClass) -> bool:
 
 
 def _classify_symbol_security(owner: str) -> str | None:
-    if owner in REFLECTION_EXACT or any(owner.startswith(p) for p in REFLECTION_PREFIXES):
+    outer = owner.split("$", 1)[0]
+    if outer in REFLECTION_EXACT or any(owner.startswith(p) for p in REFLECTION_PREFIXES):
         return "reflection"
-    if owner in IO_NET_PROCESS_EXACT or any(owner.startswith(p) for p in IO_NET_PROCESS_PREFIXES):
+    if outer in IO_NET_PROCESS_EXACT or any(owner.startswith(p) for p in IO_NET_PROCESS_PREFIXES):
         return "io_net_process"
     if any(owner.startswith(p) for p in UNSAFE_PREFIXES):
         return "unsafe"
@@ -1112,7 +1397,20 @@ def _scan_method(
         return (TIER1_DATA_DRIVEN, [], False)
 
     if method.exception_table_len > 0:
-        blockers.append("exception_handler")
+        if 0xbf not in policy.allowed_opcodes:
+            blockers.append("exception_handler")
+        elif method.exception_table_len > 64:
+            blockers.append("exception_handler_limit")
+        else:
+            code_len = len(method.code)
+            for start_pc, end_pc, handler_pc, catch_cls in method.exception_table:
+                if start_pc >= end_pc or end_pc > code_len or handler_pc >= code_len:
+                    blockers.append("exception_handler_malformed")
+                    break
+                if catch_cls is not None:
+                    sec = _classify_symbol_security(catch_cls)
+                    if sec:
+                        blockers.append(sec)
 
     code = method.code
     n = len(code)
@@ -1175,12 +1473,22 @@ def _scan_method(
             sec = _classify_symbol_security(owner)
             if sec:
                 blockers.append(sec)
-            elif op == 0xb7 and owner in ("java/lang/Object", "java/lang/Record") and mname == "<init>" and mdesc == "()V":
+            elif op == 0xb7 and mname == "<init>" and (
+                (owner in ("java/lang/Object", "java/lang/Record") and mdesc == "()V")
+                or (owner == "java/lang/Enum" and mdesc == "(Ljava/lang/String;I)V")
+            ):
                 pass
-            elif owner in ARENA_VALUE_CLASSES and mname == "<init>":
+            elif op == 0xb7 and mname == "<init>" and owner in BUILTIN_ARENA_CONSTRUCTORS:
+                if mdesc in BUILTIN_ARENA_CONSTRUCTORS[owner]:
+                    used_arena = True
+                else:
+                    blockers.append(f"unmapped_symbol:{owner}.{mname}")
+            elif op == 0xb7 and mname == "<init>" and owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
                 used_arena = True
-            elif (op == 0xb8, owner, mname, mdesc) in PURE_JDK_INTRINSICS:
-                pass
+            elif _is_pure_jdk_intrinsic(op == 0xb8, owner, mname, mdesc):
+                used_arena = used_arena or owner in (
+                    _COLLECTION_OWNERS | _MAP_OWNERS | {"java/lang/StringBuilder", "java/util/Optional", "java/util/Collections", "java/util/Arrays"}
+                )
             elif op in (0xb6, 0xb9) and (owner, mname, mdesc) in ALLOWLISTED_SAM_METHODS:
                 pass
             elif not _is_tier2_host_owner(owner, parsed.this_class, mod_classes, policy):
@@ -1197,11 +1505,15 @@ def _scan_method(
             sec = _classify_symbol_security(owner)
             if sec:
                 blockers.append(sec)
-            elif owner in ARENA_VALUE_CLASSES:
+            elif owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
                 used_arena = True
             else:
                 blockers.append(f"object_allocation:{owner}")
+        elif op == 0xbc:  # newarray
+            used_arena = True
         elif op in (0xbd, 0xc0, 0xc1):  # anewarray, checkcast, instanceof
+            if op == 0xbd:
+                used_arena = True
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             target = _cp_class_name(parsed.cp, idx)
             base = _strip_array_base_class(target)

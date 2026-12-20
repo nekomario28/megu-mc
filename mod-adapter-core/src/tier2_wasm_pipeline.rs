@@ -1895,8 +1895,35 @@ mod tests {
 
         let code = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
 
-        // A hook whose body is `athrow` (0xBF, outside the table).
+        // A hook whose body is `monitorenter` (0xC2, outside the table).
         let assembler = ClassAssembler::new("net/example/Gate");
+        let bytes = assembler.finish(&[MethodSpec::static_method(
+            "onTick",
+            "(I)V",
+            1,
+            0,
+            code(&[&[0xC2], &[0xB1]]),
+        )]);
+        let class = parse_class_methods(&bytes).expect("parse");
+        let target = hook_target("onTick", "(I)V");
+        let reason = opcode_gate(&class, &target).expect_err("monitorenter is outside the table");
+        match reason {
+            Tier3EscalationReason::UnsupportedOpcode {
+                opcode,
+                offset,
+                decoded_but_not_lowered,
+                ..
+            } => {
+                assert_eq!(opcode, 0xC2);
+                assert_eq!(offset, 0);
+                assert!(!decoded_but_not_lowered);
+            }
+            other => panic!("expected UnsupportedOpcode, got {other:?}"),
+        }
+
+        // `athrow` (0xBF) is decoded by the bounded Tier-2 VM interpreter, but
+        // not lowered to WASM MVP.
+        let assembler = ClassAssembler::new("net/example/GateThrow");
         let bytes = assembler.finish(&[MethodSpec::static_method(
             "onTick",
             "(I)V",
@@ -1906,7 +1933,7 @@ mod tests {
         )]);
         let class = parse_class_methods(&bytes).expect("parse");
         let target = hook_target("onTick", "(I)V");
-        let reason = opcode_gate(&class, &target).expect_err("athrow is outside the table");
+        let reason = opcode_gate(&class, &target).expect_err("athrow is interpreter-only");
         match reason {
             Tier3EscalationReason::UnsupportedOpcode {
                 opcode,
@@ -1916,7 +1943,7 @@ mod tests {
             } => {
                 assert_eq!(opcode, 0xBF);
                 assert_eq!(offset, 0);
-                assert!(!decoded_but_not_lowered);
+                assert!(decoded_but_not_lowered);
             }
             other => panic!("expected UnsupportedOpcode, got {other:?}"),
         }

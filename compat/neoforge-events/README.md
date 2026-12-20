@@ -205,7 +205,7 @@ or generated `net.minecraft.*` sources to Git, local builds can extract an
 untracked Vanilla 1.21.1 + NeoForge 21.1.172 overlay into `.build/generated/`:
 
 ```sh
-python3 tools/gen_shim_surface.py --full
+python3 tools/gen_shim_surface.py --mode full
 python3 compat/neoforge-events/build.py --java-home /usr/lib/jvm/java-21-openjdk --with-generated
 python3 tools/mod_tier_classifier.py --surface compat/neoforge-events/.build/generated/shim-surface.json path/to/mods
 ```
@@ -214,9 +214,12 @@ python3 tools/mod_tier_classifier.py --surface compat/neoforge-events/.build/gen
   Mojang `server.txt` (`MEGU_VANILLA_MAPPINGS`), and pinned NeoForge/Bus/FML JARs
   in `.cache/`, recording SHA-256 provenance and classifying every class into
   one of four fail-closed backing tiers: `backed_core`, `generated_pure`,
-  `generated_delegating`, or `signature_only_unbacked`.
-- `gen_neoforge_shims.py` emits deterministic pure Java shims into
-  `.build/generated-src/` (never overwriting hand-written core classes under `java/`).
+  `generated_delegating` (including structural subclasses of backed core
+  boundaries), or `signature_only_unbacked` (all IO/network/protocol/storage
+  classes remain fail-closed unbacked).
+- `gen_neoforge_shims.py` emits deterministic pure Java shims (enums, pure
+  records, tag holders) into `.build/generated-src/` (never overwriting
+  hand-written core classes under `java/`).
 - `ShimCheck`, `mod_tier_classifier.py`, and Rust `bytecode_subset_vm.rs`
   admit only backed classes (`backed_core`, `generated_pure`,
   `generated_delegating`) and fail closed with `UNBACKED_VANILLA_SYMBOL` on

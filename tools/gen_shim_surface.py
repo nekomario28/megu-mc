@@ -161,7 +161,91 @@ GENERATED_PURE_CLASSES: Set[str] = {
     "net/neoforged/neoforge/common/ItemAbility",
     "net/neoforged/neoforge/common/util/TriState",
     "net/neoforged/neoforge/fluids/FluidStack",
+    # Pure geometry / shapes / bounding / collections / sound / food / attributes / data holders
+    "net/minecraft/world/level/levelgen/structure/BoundingBox",
+    "net/minecraft/world/phys/shapes/VoxelShape",
+    "net/minecraft/world/phys/shapes/Shapes",
+    "net/minecraft/world/phys/shapes/BooleanOp",
+    "net/minecraft/world/phys/shapes/CollisionContext",
+    "net/minecraft/core/NonNullList",
+    "net/minecraft/world/level/block/SoundType",
+    "net/minecraft/world/item/component/CustomData",
+    "net/minecraft/world/food/FoodProperties",
+    "net/minecraft/world/food/FoodProperties$Builder",
+    "net/minecraft/world/food/Foods",
+    "net/minecraft/world/item/Rarity",
+    "net/minecraft/world/item/Tiers",
+    "net/minecraft/world/item/Tier",
+    "net/minecraft/world/item/ArmorMaterials",
+    "net/minecraft/world/item/ArmorMaterial",
+    "net/minecraft/world/item/CreativeModeTabs",
+    "net/minecraft/world/item/CreativeModeTab",
+    "net/minecraft/world/item/CreativeModeTab$Output",
+    "net/minecraft/world/item/CreativeModeTab$Builder",
+    "net/minecraft/world/entity/ai/attributes/Attributes",
+    "net/minecraft/world/entity/ai/attributes/Attribute",
+    "net/minecraft/world/entity/ai/attributes/AttributeModifier",
+    "net/minecraft/world/entity/ai/attributes/AttributeSupplier",
+    "net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder",
+    "net/minecraft/world/entity/ai/attributes/AttributeInstance",
+    "net/minecraft/world/entity/ai/attributes/AttributeMap",
+    "net/minecraft/world/entity/player/Abilities",
+    "net/minecraft/world/damagesource/DamageSource",
+    "net/minecraft/world/damagesource/DamageSources",
+    "net/minecraft/core/particles/ParticleTypes",
+    "net/minecraft/core/particles/ParticleOptions",
+    "net/minecraft/core/particles/SimpleParticleType",
+    "net/minecraft/core/RegistryAccess",
+    "net/minecraft/core/RegistryAccess$Frozen",
+    "net/minecraft/network/syncher/SynchedEntityData",
+    "net/minecraft/network/syncher/SynchedEntityData$Builder",
+    "net/minecraft/network/syncher/EntityDataAccessor",
+    "net/minecraft/network/syncher/EntityDataSerializer",
+    "net/minecraft/network/syncher/EntityDataSerializers",
+    "net/neoforged/neoforge/common/ModConfigSpec",
+    "net/neoforged/neoforge/common/ModConfigSpec$Builder",
+    "net/neoforged/neoforge/common/ModConfigSpec$ConfigValue",
+    "net/neoforged/fml/ModList",
+    "net/neoforged/fml/ModContainer",
+    "net/neoforged/fml/loading/FMLEnvironment",
+    "net/minecraft/world/entity/EntityType$Builder",
+    "net/minecraft/world/level/block/entity/BlockEntityType$Builder",
 }
+
+# Packages and classes that MUST remain fail-closed `signature_only_unbacked`
+# because they cross IO, networking, storage, thread-pool, or datagen boundaries.
+FORBIDDEN_AUTO_BACKING_PREFIXES: Tuple[str, ...] = (
+    "net/minecraft/network/protocol/",
+    "net/minecraft/network/codec/",
+    "net/minecraft/world/level/storage/",
+    "net/minecraft/data/",
+    "net/minecraft/gametest/",
+    "net/minecraft/util/datafix/",
+    "net/minecraft/server/network/",
+)
+FORBIDDEN_AUTO_BACKING_EXACT: Set[str] = {
+    "net/minecraft/Util",
+    "net/minecraft/network/FriendlyByteBuf",
+    "net/minecraft/network/RegistryFriendlyByteBuf",
+    "net/minecraft/network/Connection",
+    "net/minecraft/nbt/NbtIo",
+}
+
+# Ordered `(ancestor_class, core_delegate_target)` rules for structural
+# hierarchy-driven delegation (data-driven from the extracted JVMS class graph).
+STRUCTURAL_DELEGATING_ANCESTORS: Tuple[Tuple[str, str], ...] = (
+    ("net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/Block"),
+    ("net/minecraft/world/item/Item", "net/minecraft/world/item/Item"),
+    ("net/minecraft/world/level/block/entity/BlockEntity", "net/minecraft/world/level/block/entity/BlockEntity"),
+    ("net/minecraft/world/entity/player/Player", "net/minecraft/world/entity/player/Player"),
+    ("net/minecraft/world/entity/LivingEntity", "net/minecraft/world/entity/LivingEntity"),
+    ("net/minecraft/world/entity/Entity", "net/minecraft/world/entity/Entity"),
+    ("net/minecraft/world/entity/ai/goal/Goal", "net/minecraft/world/entity/LivingEntity"),
+    ("net/minecraft/world/level/block/state/StateHolder", "net/minecraft/world/level/block/state/BlockState"),
+    ("net/minecraft/world/level/material/Fluid", "net/minecraft/world/level/block/state/BlockState"),
+    ("net/minecraft/world/inventory/AbstractContainerMenu", "net/minecraft/world/Container"),
+    ("net/minecraft/world/level/chunk/ChunkAccess", "net/minecraft/world/level/Level"),
+)
 
 # Declarative core-facade delegation mapping:
 # Each entry maps a Vanilla / NeoForge API class or interface to the clean-room
@@ -200,6 +284,9 @@ GENERATED_DELEGATING_TARGETS: Dict[str, str] = {
     "net/minecraft/world/entity/projectile/Projectile": "net/minecraft/world/entity/Entity",
     "net/minecraft/world/entity/projectile/AbstractArrow": "net/minecraft/world/entity/Entity",
     "net/minecraft/world/entity/EntityType": "net/minecraft/world/entity/Entity",
+    "net/minecraft/world/entity/ai/goal/GoalSelector": "net/minecraft/world/entity/LivingEntity",
+    "net/minecraft/world/entity/ai/navigation/PathNavigation": "net/minecraft/world/entity/LivingEntity",
+    "net/minecraft/world/entity/ai/control/MoveControl": "net/minecraft/world/entity/LivingEntity",
     "net/minecraft/world/entity/player/Inventory": "net/minecraft/world/Container",
     # Block / Item / BlockEntity / Properties facades -> Block / Item / BlockState
     "net/minecraft/world/level/block/state/BlockBehaviour": "net/minecraft/world/level/block/Block",
@@ -766,6 +853,24 @@ def _implements_interface(
     return False
 
 
+def _is_forbidden_auto_backing(name: str) -> bool:
+    return name in FORBIDDEN_AUTO_BACKING_EXACT or name.startswith(FORBIDDEN_AUTO_BACKING_PREFIXES)
+
+
+def resolve_delegating_target(
+    cls_name: str,
+    hierarchy: Dict[str, ExtractedClass],
+) -> Optional[str]:
+    if cls_name in GENERATED_DELEGATING_TARGETS:
+        return GENERATED_DELEGATING_TARGETS[cls_name]
+    if _is_forbidden_auto_backing(cls_name):
+        return None
+    for ancestor, target in STRUCTURAL_DELEGATING_ANCESTORS:
+        if _is_subclass_of(cls_name, ancestor, hierarchy):
+            return target
+    return None
+
+
 def classify_backing(
     cls: ExtractedClass,
     core_classes: Set[str],
@@ -775,6 +880,8 @@ def classify_backing(
     name = cls.name
     if name in core_classes:
         return "backed_core"
+    if _is_forbidden_auto_backing(name):
+        return "signature_only_unbacked"
     if name in GENERATED_DELEGATING_TARGETS:
         return "generated_delegating"
     if name in GENERATED_PURE_CLASSES:
@@ -790,9 +897,26 @@ def classify_backing(
         name, "net/neoforged/bus/api/Event", hierarchy
     ):
         return "generated_pure"
+    # NeoForge ModConfigSpec$ConfigValue typed value holders (BooleanValue, IntValue, ...)
+    if _is_subclass_of(
+        name, "net/neoforged/neoforge/common/ModConfigSpec$ConfigValue", hierarchy
+    ):
+        return "generated_pure"
+    # Pure blockstate property / value-provider / recipe DTO subclasses
+    if (
+        _is_subclass_of(name, "net/minecraft/world/level/block/state/properties/Property", hierarchy)
+        or _is_subclass_of(name, "net/minecraft/util/valueproviders/IntProvider", hierarchy)
+        or _is_subclass_of(name, "net/minecraft/util/valueproviders/FloatProvider", hierarchy)
+        or _is_subclass_of(name, "net/minecraft/world/level/levelgen/heightproviders/HeightProvider", hierarchy)
+        or _implements_interface(name, "net/minecraft/world/item/crafting/Recipe", hierarchy)
+        or _implements_interface(name, "net/minecraft/world/item/crafting/RecipeInput", hierarchy)
+        or _implements_interface(name, "net/minecraft/world/item/crafting/RecipeSerializer", hierarchy)
+        or _implements_interface(name, "net/minecraft/world/item/crafting/RecipeType", hierarchy)
+    ):
+        return "generated_pure"
     # Pure Java 21 records whose components are primitives/Strings/known pure types
     if cls.super_class == "java/lang/Record" and cls.record_components:
-        if all(_is_pure_value_descriptor(desc) for _, desc in cls.record_components):
+        if all(_is_pure_value_descriptor(desc, core_classes, hierarchy) for _, desc in cls.record_components):
             return "generated_pure"
     # Pure tag / registry constant-holder classes (no mutable state)
     if (
@@ -801,23 +925,48 @@ def classify_backing(
         and (cls.access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) == 0
     ):
         return "generated_pure"
+    # Structural delegation: direct subclasses of backed core boundaries
+    if resolve_delegating_target(name, hierarchy) is not None:
+        return "generated_delegating"
     return "signature_only_unbacked"
 
 
-def _is_pure_value_descriptor(desc: str) -> bool:
+def _is_pure_value_descriptor(
+    desc: str,
+    core_classes: Optional[Set[str]] = None,
+    hierarchy: Optional[Dict[str, ExtractedClass]] = None,
+) -> bool:
     if desc in ("Z", "B", "C", "S", "I", "J", "F", "D"):
         return True
     if desc in (
         "Ljava/lang/String;",
+        "Ljava/util/List;",
+        "Ljava/util/Set;",
+        "Ljava/util/Map;",
+        "Ljava/util/Optional;",
         "Lnet/minecraft/resources/ResourceLocation;",
         "Lnet/minecraft/resources/ResourceKey;",
         "Lnet/minecraft/core/BlockPos;",
+        "Lnet/minecraft/core/Holder;",
         "Lnet/minecraft/world/phys/Vec3;",
         "Lnet/minecraft/world/level/ChunkPos;",
         "Lnet/minecraft/network/chat/Component;",
         "Lnet/minecraft/tags/TagKey;",
+        "Lnet/minecraft/world/item/ItemStack;",
+        "Lnet/minecraft/world/level/block/state/BlockState;",
+        "Lnet/minecraft/nbt/CompoundTag;",
     ):
         return True
+    if desc.startswith("L") and desc.endswith(";"):
+        internal = desc[1:-1]
+        if internal in GENERATED_PURE_CLASSES:
+            return True
+        if core_classes is not None and internal in core_classes:
+            return True
+        if hierarchy is not None:
+            info = hierarchy.get(internal)
+            if info is not None and (info.access_flags & ACC_ENUM):
+                return True
     return False
 
 
@@ -904,7 +1053,7 @@ def auto_detect_vanilla_jar() -> Optional[Path]:
     if env and Path(env).is_file():
         return Path(env)
     for candidate in (
-        Path("/home/yuu/civitas-sewm-live/versions/1.21.1/server-1.21.1.jar"),
+        Path.home() / "civitas-sewm-live" / "versions" / "1.21.1" / "server-1.21.1.jar",
         ROOT / "server-1.21.1.jar",
         ROOT / "server.jar",
     ):
@@ -1067,8 +1216,9 @@ def build_full_surface(
                 row["cancellable"] = _implements_interface(
                     cname, "net/neoforged/bus/api/ICancellableEvent", extracted
                 )
-        if cname in GENERATED_DELEGATING_TARGETS:
-            row["delegates_to"] = GENERATED_DELEGATING_TARGETS[cname]
+        delegate = resolve_delegating_target(cname, extracted)
+        if backing == "generated_delegating" and delegate is not None:
+            row["delegates_to"] = delegate
 
         out_classes[cname] = row
         backing_counts[backing] += 1

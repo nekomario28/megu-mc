@@ -130,6 +130,45 @@ def render_pure_tag_holder_java(
     )
 
 
+_SIMPLE_RECORD_TYPES: Dict[str, str] = {
+    "Z": "boolean",
+    "B": "byte",
+    "C": "char",
+    "S": "short",
+    "I": "int",
+    "J": "long",
+    "F": "float",
+    "D": "double",
+    "Ljava/lang/String;": "String",
+}
+
+
+def render_pure_record_java(
+    internal_name: str,
+    components: Sequence[dict],
+) -> Optional[str]:
+    """Generate clean-room Java 21 `record` shims for top-level pure primitive/String records."""
+    if "$" in internal_name or "/" not in internal_name or not components:
+        return None
+    pkg, simple = internal_name.rsplit("/", 1)
+    if not _valid_java_ident(simple):
+        return None
+    rendered_params: List[str] = []
+    for comp in components:
+        cname = comp.get("name", "")
+        cdesc = comp.get("descriptor", "")
+        jtype = _SIMPLE_RECORD_TYPES.get(cdesc)
+        if jtype is None or not _valid_java_ident(cname):
+            return None
+        rendered_params.append(f"{jtype} {cname}")
+    pkg_dot = pkg.replace("/", ".")
+    return (
+        f"// Auto-generated clean-room pure record shim from local surface metadata.\n"
+        f"package {pkg_dot};\n\n"
+        f"public record {simple}({', '.join(rendered_params)}) {{}}\n"
+    )
+
+
 def generate_shims(
     surface_path: Path,
     out_dir: Path,
@@ -148,7 +187,7 @@ def generate_shims(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     generated_files: Dict[str, str] = {}
-    counts = {"pure_enums": 0, "pure_tag_holders": 0, "skipped_existing": 0}
+    counts = {"pure_enums": 0, "pure_tag_holders": 0, "pure_records": 0, "skipped_existing": 0}
 
     for cname in sorted(classes.keys()):
         row = classes[cname]
@@ -167,6 +206,10 @@ def generate_shims(
             source = render_pure_enum_java(cname, row["enum_constants"])
             if source is not None:
                 counts["pure_enums"] += 1
+        elif row.get("kind") == "record" and row.get("record_components"):
+            source = render_pure_record_java(cname, row["record_components"])
+            if source is not None:
+                counts["pure_records"] += 1
         elif cname.startswith("net/minecraft/tags/") and cname.endswith("Tags"):
             source = render_pure_tag_holder_java(cname, row.get("fields", []), handwritten | lib_classes)
             if source is not None:
@@ -205,8 +248,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         c = manifest["counts"]
         print(
             f"generated {manifest['generated_file_count']} Java shims in {args.out_dir} "
-            f"(pure_enums={c['pure_enums']}, pure_tag_holders={c['pure_tag_holders']}, "
-            f"skipped_existing={c['skipped_existing']})"
+            f"(pure_enums={c['pure_enums']}, pure_records={c['pure_records']}, "
+            f"pure_tag_holders={c['pure_tag_holders']}, skipped_existing={c['skipped_existing']})"
         )
     return 0
 
