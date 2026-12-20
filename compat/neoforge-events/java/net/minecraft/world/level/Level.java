@@ -10,6 +10,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -27,8 +28,12 @@ public class Level implements LevelAccessor {
     private final int dim;
     private final DirectBatchBridge.TickContext tickContext;
     private final Map<BlockPos, BlockState> blocks = new HashMap<>();
+    public final boolean isClientSide = false;
+    private final RandomSource random = RandomSource.create(0L);
     private final RecipeManager recipeManager = new RecipeManager();
 
+    public boolean isClientSide() { return isClientSide; }
+    public RandomSource getRandom() { return random; }
     public RecipeManager getRecipeManager() { return recipeManager; }
 
     public Level() { this(0); }
