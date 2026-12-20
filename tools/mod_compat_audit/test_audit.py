@@ -124,13 +124,16 @@ class AuditTest(unittest.TestCase):
 
     def test_declared_transform_diagnostics_distinguish_config_injections_and_at(self):
         mixin = "auditfixture/transforms/WorldMixin"
+        # Valid declared [[accessTransformers]] configs are supported in S1;
+        # unsupported mixin configs/injections/@At points are still rejected.
+        self.assertIn("META-INF/accesstransformer.cfg", self.fixtures["transforms"]["resources"])
         self.assert_diagnostics("transforms", [
-            ("UNSUPPORTED_ACCESS_TRANSFORMER", "META-INF/accesstransformer.cfg",
-             "Access transformers are unsupported in S0"),
             *(("UNSUPPORTED_MIXIN_AT", f"{mixin} @At({point})", "Unsupported injection point")
               for point in ("INVOKE", "STORE")),
-            *(("UNSUPPORTED_MIXIN_CONFIG", config, "No mixin transformer in S0")
-              for config in ("hooks.mixins.json", "transforms.mixins.json")),
+            ("UNSUPPORTED_MIXIN_CONFIG", "hooks.mixins.json",
+             "Mixin target net/minecraft/world/level/Level#close is not in S1-Mixin hookable surface"),
+            ("UNSUPPORTED_MIXIN_CONFIG", "transforms.mixins.json",
+             f"Unsupported injection @ModifyVariable in {mixin}"),
             *(("UNSUPPORTED_MIXIN_INJECTION", f"{mixin} @{injection}", "Unsupported S0 injection")
               for injection in ("ModifyVariable", "Overwrite", "Redirect")),
         ])
@@ -162,12 +165,14 @@ class AuditTest(unittest.TestCase):
             row = self.fixtures[name]
             self.assertEqual(row["status"], "REJECTED")
             self.assertIn("META-INF/accesstransformer.cfg", row["resources"])
-            self.assertEqual([reason["symbol"] for reason in row["diagnostics"]
-                              if reason["code"] == "UNSUPPORTED_ACCESS_TRANSFORMER"],
-                             ["META-INF/accesstransformer.cfg"])
+        self.assertEqual(
+            [reason["symbol"] for reason in self.fixtures["transforms"]["diagnostics"]
+             if reason["code"] == "UNSUPPORTED_ACCESS_TRANSFORMER"],
+            [],
+        )
         self.assert_diagnostics("implicit_at", [
             ("UNSUPPORTED_ACCESS_TRANSFORMER", "META-INF/accesstransformer.cfg",
-             "Access transformers are unsupported in S0"),
+             "Undeclared or manifest-only access transformer is unsupported"),
         ])
 
     def test_member_totals_deduplicate_across_jars_without_losing_each_report(self):
