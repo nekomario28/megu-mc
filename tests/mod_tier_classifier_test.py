@@ -924,6 +924,242 @@ const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
         self.assertEqual(res_bad_ctor["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_bad_ctor)
         self.assertIn("unmapped_symbol:java/util/ArrayList.<init>", dict(res_bad_ctor["top_blockers"]))
 
+    def test_classtoken_stream_logger_callback_dfu_and_fail_closed(self) -> None:
+        """Non-reflective ClassToken, Stream, Logger, CallbackInfo, DFU, Guava & readonly fields promote to Tier-2 while reflection/writes stay Tier-3."""
+        def build_class(this_class: str, method_name: str, method_desc: str, setup_fn) -> bytes:
+            cp: list[bytes] = []
+
+            def add_utf8(s: str) -> int:
+                raw = s.encode("utf-8")
+                cp.append(b"\x01" + struct.pack(">H", len(raw)) + raw)
+                return len(cp)
+
+            def add_cls(name: str) -> int:
+                u = add_utf8(name)
+                cp.append(b"\x07" + struct.pack(">H", u))
+                return len(cp)
+
+            def add_nat(n: str, d: str) -> int:
+                nu = add_utf8(n)
+                du = add_utf8(d)
+                cp.append(b"\x0c" + struct.pack(">HH", nu, du))
+                return len(cp)
+
+            def add_fref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x09" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_mref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0a" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_imref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0b" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            this_idx = add_cls(this_class)
+            super_idx = add_cls("java/lang/Object")
+            code_idx = add_utf8("Code")
+            mname_idx = add_utf8(method_name)
+            mdesc_idx = add_utf8(method_desc)
+            code_bytes = setup_fn(add_cls, add_fref, add_mref, add_imref)
+            body = (
+                struct.pack(">HHI", 6, 4, len(code_bytes))
+                + code_bytes
+                + struct.pack(">HH", 0, 0)
+            )
+            buf = bytearray()
+            buf += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp) + 1)
+            for item in cp:
+                buf += item
+            buf += struct.pack(">HHHHHH", 0x0021, this_idx, super_idx, 0, 0, 1)
+            buf += struct.pack(">HHHH", 0x0009, mname_idx, mdesc_idx, 1)
+            buf += struct.pack(">HI", code_idx, len(body)) + body
+            buf += struct.pack(">H", 0)
+            return bytes(buf)
+
+        # 1. Positive: ClassToken + Enum.valueOf + Boolean.TRUE + Stream + Logger + CallbackInfoReturnable + DFU + Guava + Level.random -> Tier-2
+        def setup_ok(add_cls, add_fref, add_mref, add_imref):
+            dir_cls = add_cls("net/minecraft/core/Direction")
+            cls_simple = add_mref("java/lang/Class", "getSimpleName", "()Ljava/lang/String;")
+            enum_vof = add_mref("java/lang/Enum", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
+            bool_true = add_fref("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;")
+            st_empty = add_imref("java/util/stream/Stream", "empty", "()Ljava/util/stream/Stream;")
+            st_tolist = add_imref("java/util/stream/Stream", "toList", "()Ljava/util/List;")
+            get_log = add_mref("org/slf4j/LoggerFactory", "getLogger", "(Ljava/lang/Class;)Lorg/slf4j/Logger;")
+            log_info = add_imref("org/slf4j/Logger", "info", "(Ljava/lang/String;)V")
+            cir_cls = add_cls("org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable")
+            cir_init = add_mref("org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable", "<init>", "(Ljava/lang/String;Z)V")
+            cir_set = add_mref("org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable", "setReturnValue", "(Ljava/lang/Object;)V")
+            codec_int = add_fref("com/mojang/serialization/Codec", "INT", "Lcom/mojang/serialization/codecs/PrimitiveCodec;")
+            p2_apply = add_mref(
+                "com/mojang/datafixers/Products$P2",
+                "apply",
+                "(Lcom/mojang/datafixers/kinds/Applicative;Ljava/util/function/BiFunction;)Lcom/mojang/datafixers/kinds/App;",
+            )
+            lvl_rand = add_fref("net/minecraft/world/level/Level", "random", "Lnet/minecraft/util/RandomSource;")
+            guava_al = add_mref("com/google/common/collect/Lists", "newArrayList", "()Ljava/util/ArrayList;")
+            me_cls = add_cls("java/lang/MatchException")
+            me_init = add_mref("java/lang/MatchException", "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V")
+            return (
+                b"\x12" + bytes([dir_cls])
+                + b"\xb6" + struct.pack(">H", cls_simple) + b"\x57"
+                + b"\x12" + bytes([dir_cls]) + b"\x01\xb8" + struct.pack(">H", enum_vof) + b"\x57"
+                + b"\xb2" + struct.pack(">H", bool_true) + b"\x57"
+                + b"\xb8" + struct.pack(">H", st_empty)
+                + b"\xb9" + struct.pack(">H", st_tolist) + b"\x01\x00\x57"
+                + b"\x12" + bytes([dir_cls]) + b"\xb8" + struct.pack(">H", get_log)
+                + b"\x01\xb9" + struct.pack(">H", log_info) + b"\x02\x00"
+                + b"\xbb" + struct.pack(">H", cir_cls) + b"\x59\x01\x04\xb7" + struct.pack(">H", cir_init)
+                + b"\x01\xb6" + struct.pack(">H", cir_set)
+                + b"\xb2" + struct.pack(">H", codec_int) + b"\x57"
+                + b"\x01\x01\x01\xb6" + struct.pack(">H", p2_apply) + b"\x57"
+                + b"\x01\xb4" + struct.pack(">H", lvl_rand) + b"\x57"
+                + b"\xb8" + struct.pack(">H", guava_al) + b"\x57"
+                + b"\xbb" + struct.pack(">H", me_cls) + b"\x59\x01\x01\xb7" + struct.pack(">H", me_init) + b"\x57"
+                + b"\xb1"
+            )
+
+        jar_ok = self.tmp / "slices_abc_ok.jar"
+        with zipfile.ZipFile(jar_ok, "w") as zf:
+            zf.writestr("com/example/SlicesOk.class", build_class("com/example/SlicesOk", "run", "()V", setup_ok))
+        res_ok = mod_tier_classifier.classify_jar(jar_ok)
+        self.assertEqual(res_ok["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM, res_ok)
+
+        # 2. Fail-closed: Class.forName stays Tier-3 (`reflection`)
+        def setup_for_name(add_cls, add_fref, add_mref, add_imref):
+            fn = add_mref("java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;")
+            return b"\x01\xb8" + struct.pack(">H", fn) + b"\x57\xb1"
+
+        jar_fn = self.tmp / "class_for_name.jar"
+        with zipfile.ZipFile(jar_fn, "w") as zf:
+            zf.writestr("com/example/ForName.class", build_class("com/example/ForName", "run", "()V", setup_for_name))
+        res_fn = mod_tier_classifier.classify_jar(jar_fn)
+        self.assertEqual(res_fn["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_fn)
+        self.assertIn("reflection", dict(res_fn["top_blockers"]))
+
+        # 3. Fail-closed: ldc java/lang/Runtime.class stays Tier-3 (`io_net_process`)
+        def setup_ldc_runtime(add_cls, add_fref, add_mref, add_imref):
+            rt = add_cls("java/lang/Runtime")
+            return b"\x12" + bytes([rt]) + b"\x57\xb1"
+
+        jar_rt = self.tmp / "ldc_runtime.jar"
+        with zipfile.ZipFile(jar_rt, "w") as zf:
+            zf.writestr("com/example/LdcRt.class", build_class("com/example/LdcRt", "run", "()V", setup_ldc_runtime))
+        res_rt = mod_tier_classifier.classify_jar(jar_rt)
+        self.assertEqual(res_rt["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_rt)
+        self.assertIn("io_net_process", dict(res_rt["top_blockers"]))
+
+        # 4. Fail-closed: putstatic Boolean.TRUE & putfield AABB.minX stay Tier-3
+        def setup_bad_put(add_cls, add_fref, add_mref, add_imref):
+            bt = add_fref("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;")
+            ax = add_fref("net/minecraft/world/phys/AABB", "minX", "D")
+            return (
+                b"\x01\xb3" + struct.pack(">H", bt)
+                + b"\x01\x0e\xb5" + struct.pack(">H", ax)
+                + b"\xb1"
+            )
+
+        jar_put = self.tmp / "bad_field_writes.jar"
+        with zipfile.ZipFile(jar_put, "w") as zf:
+            zf.writestr("com/example/BadPut.class", build_class("com/example/BadPut", "run", "()V", setup_bad_put))
+        res_put = mod_tier_classifier.classify_jar(jar_put)
+        self.assertEqual(res_put["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_put)
+        blockers = dict(res_put["top_blockers"])
+        self.assertIn("foreign_field_access:java/lang/Boolean.TRUE", blockers)
+        self.assertIn("foreign_field_access:net/minecraft/world/phys/AABB.minX", blockers)
+
+    def test_client_only_manifest_metadata_alignment(self) -> None:
+        """Authoritative Fabric/NeoForge client-only manifests & client mixin arrays map to Tier-1."""
+        def build_mc_client_caller(this_class: str) -> bytes:
+            cp: list[bytes] = []
+
+            def add_utf8(s: str) -> int:
+                raw = s.encode("utf-8")
+                cp.append(b"\x01" + struct.pack(">H", len(raw)) + raw)
+                return len(cp)
+
+            def add_cls(name: str) -> int:
+                u = add_utf8(name)
+                cp.append(b"\x07" + struct.pack(">H", u))
+                return len(cp)
+
+            def add_nat(n: str, d: str) -> int:
+                nu = add_utf8(n)
+                du = add_utf8(d)
+                cp.append(b"\x0c" + struct.pack(">HH", nu, du))
+                return len(cp)
+
+            def add_mref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0a" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            this_idx = add_cls(this_class)
+            super_idx = add_cls("java/lang/Object")
+            code_idx = add_utf8("Code")
+            mname_idx = add_utf8("tick")
+            mdesc_idx = add_utf8("()V")
+            mc_get = add_mref(
+                "net/minecraft/client/Minecraft",
+                "getInstance",
+                "()Lnet/minecraft/client/Minecraft;",
+            )
+            code_bytes = b"\xb8" + struct.pack(">H", mc_get) + b"\x57\xb1"
+            body = struct.pack(">HHI", 2, 1, len(code_bytes)) + code_bytes + struct.pack(">HH", 0, 0)
+            buf = bytearray()
+            buf += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp) + 1)
+            for item in cp:
+                buf += item
+            buf += struct.pack(">HHHHHH", 0x0021, this_idx, super_idx, 0, 0, 1)
+            buf += struct.pack(">HHHH", 0x0009, mname_idx, mdesc_idx, 1)
+            buf += struct.pack(">HI", code_idx, len(body)) + body
+            buf += struct.pack(">H", 0)
+            return bytes(buf)
+
+        # 1. Fabric environment="client" -> Tier-1
+        jar_fab = self.tmp / "fabric_client_only.jar"
+        with zipfile.ZipFile(jar_fab, "w") as zf:
+            zf.writestr("fabric.mod.json", json.dumps({"schemaVersion": 1, "id": "hud", "version": "1.0", "environment": "client"}))
+            zf.writestr("com/example/Hud.class", build_mc_client_caller("com/example/Hud"))
+        res_fab = mod_tier_classifier.classify_jar(jar_fab)
+        self.assertEqual(res_fab["tier"], mod_tier_classifier.TIER1_DATA_DRIVEN, res_fab)
+        self.assertTrue(res_fab["loader_hints"]["client_only_jar"])
+
+        # 2. NeoForge [[dependencies.foo]] minecraft side="CLIENT" -> Tier-1
+        jar_nf = self.tmp / "neoforge_client_only.jar"
+        with zipfile.ZipFile(jar_nf, "w") as zf:
+            zf.writestr(
+                "META-INF/neoforge.mods.toml",
+                'modLoader="javafml"\n[[mods]]\nmodId="hud"\n[[dependencies.hud]]\nmodId="minecraft"\nside="CLIENT"\n',
+            )
+            zf.writestr("com/example/Hud.class", build_mc_client_caller("com/example/Hud"))
+        res_nf = mod_tier_classifier.classify_jar(jar_nf)
+        self.assertEqual(res_nf["tier"], mod_tier_classifier.TIER1_DATA_DRIVEN, res_nf)
+        self.assertTrue(res_nf["loader_hints"]["client_only_jar"])
+
+        # 3. Mixed JAR with mixins.json: only `client` mixin becomes Tier-1; common mixin stays Tier-3
+        jar_mix = self.tmp / "mixed_mixins.jar"
+        with zipfile.ZipFile(jar_mix, "w") as zf:
+            zf.writestr(
+                "demo.mixins.json",
+                json.dumps({"package": "com.example.mixin", "mixins": ["CommonMixin"], "client": ["ClientOnlyMixin"]}),
+            )
+            zf.writestr("com/example/mixin/ClientOnlyMixin.class", build_mc_client_caller("com/example/mixin/ClientOnlyMixin"))
+            zf.writestr("com/example/mixin/CommonMixin.class", build_mc_client_caller("com/example/mixin/CommonMixin"))
+        res_mix = mod_tier_classifier.classify_jar(jar_mix)
+        self.assertEqual(res_mix["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_mix)
+        self.assertEqual(res_mix[mod_tier_classifier.TIER1_DATA_DRIVEN], 1, res_mix)
+        self.assertEqual(res_mix[mod_tier_classifier.TIER3_MINIMAL_JVM], 1, res_mix)
+        self.assertFalse(res_mix["loader_hints"]["client_only_jar"])
+
 
 if __name__ == "__main__":
     unittest.main()

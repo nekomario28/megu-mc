@@ -338,19 +338,34 @@ is normally one-way data loss. Megu keeps the bytes:
   all network/protocol/storage/IO/thread boundaries) always fail closed in
   `ShimCheck`, `mod_tier_classifier.py`, and `bytecode_subset_vm.rs`.
 - **Tier-2 zero-JVM bytecode VM (`mod-adapter-core::bytecode_subset_vm`):**
-  Supports 195 JVM opcodes including `Object`/`Record.<init>()V`, `Enum.<init>`,
-  data-driven `checkcast`/`instanceof` (`0xC0`/`0xC1` via `ShimSurface`
+  Supports 195 JVM opcodes including `Object`/`Record`/`kotlin.jvm.internal.Lambda.<init>()V`,
+  `Enum.<init>`, data-driven `checkcast`/`instanceof` (`0xC0`/`0xC1` via `ShimSurface`
   hierarchy + standard JDK hierarchy + host `ref_class`), allowlisted
   `invokedynamic` (`0xBA`: `StringConcatFactory`, `ObjectMethods`, bounded
-  same-class `LambdaMetafactory`), bounded hook-local arena Collections
+  same-class `LambdaMetafactory`), non-reflective `ClassToken` (`ldc <Class>`
+  excluding forbidden reflection/IO/process/thread classes, `Object.getClass`,
+  `Class` name/assignability/enum queries, `Enum.valueOf`, `EnumSet`), pure
+  static constants (`Boolean.TRUE/FALSE`, `Locale.ROOT`, `kotlin.Unit.INSTANCE`,
+  `Collections.EMPTY_*`, DFU primitive codecs, Log4j `Level`), bounded
+  `String.format`, bounded hook-local arena Collections & Guava factories
   (`ArrayList`/`LinkedList`/`HashMap`/`LinkedHashMap`/`HashSet`/`LinkedHashSet`/
-  `List`/`Map`/`Set`/`Collection`/`Iterator`/`Map$Entry`/`Collections`/`Arrays`,
-  `StringBuilder`, `Optional`, pure `String`/boxing/Kotlin null-check
-  intrinsics), and bounded local exceptions (`Code.exception_table` + `0xBF athrow`
-  with declaration-order catch dispatch and fail-closed `UncaughtException`
-  quarantine). Hooks whose verified opcodes exceed WASM MVP lowering execute
-  zero-JVM through the bounded Tier-2 VM interpreter in `src/wasm_host_bridge.rs`
-  under the same fuel caps, block-write journaling, and quarantine rollback.
+  `List`/`Map`/`Set`/`Collection`/`Iterator`/`Map$Entry`/`Collections`/`Arrays`/
+  `Lists`/`Maps`/`Sets`, `StringBuilder`, `Optional` + lambda ops, Collection/Map
+  lambda helpers `forEach`/`removeIf`/`computeIfAbsent`/`merge`), bounded
+  hook-local `Stream`/`IntStream`/`Collectors`, bounded SLF4J/Log4j/`LogUtils`
+  logger sink, liftable Mixin `CallbackInfo`/`CallbackInfoReturnable`, read-only
+  host fields (`Level.isClientSide`/`random`, `Abilities.instabuild`, `Vec3.*`,
+  `AABB.*`), pure declarative DFU (`DataResult`/`Codec`/`MapCodec`/
+  `RecordCodecBuilder`/`Products$P1..P16`), and bounded local exceptions
+  (`Code.exception_table` + `0xBF athrow` with declaration-order catch dispatch
+  and fail-closed `UncaughtException` quarantine). Hooks whose verified opcodes
+  exceed WASM MVP lowering execute zero-JVM through the bounded Tier-2 VM
+  interpreter in `src/wasm_host_bridge.rs` under the same fuel caps, block-write
+  journaling, and quarantine rollback. `tools/mod_tier_classifier.py` aligns
+  client-only JAR and client-only mixin classification with `auto_adapter.rs`
+  manifest metadata (`fabric.mod.json` `environment: "client"` /
+  `neoforge.mods.toml` `clientSideOnly=true` / mixin JSON `client` arrays) and
+  enforces 1:1 Rust VM parity via `--check-vm-sync`.
 - Embedded JARs are reported and bounded; they are not executed natively.
 - Tag aliasing covers `c:` ↔ `forge:` / `neoforge:`; an arbitrary third-party
   namespace is only resolved when a datapack declares the alias.

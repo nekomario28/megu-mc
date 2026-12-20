@@ -905,6 +905,119 @@ pub enum ArenaPayload {
         name: String,
         ordinal: i32,
     },
+    /// A non-reflective, interned class identity token (`ldc <Class>` / `Object.getClass()`).
+    /// Supports identity, name, and non-reflective assignability checks only; all
+    /// reflective `java/lang/Class` methods remain strictly forbidden.
+    ClassToken {
+        class: String,
+    },
+    /// A bounded hook-local `java/util/stream/Stream` (eagerly bounded at `MAX_ARENA_ARRAY_LEN`).
+    Stream {
+        items: Vec<WideValue>,
+        consumed: bool,
+    },
+    /// A bounded hook-local `java/util/stream/IntStream`.
+    IntStream {
+        items: Vec<i32>,
+        consumed: bool,
+    },
+    /// A bounded hook-local `java/util/stream/Collector`.
+    Collector {
+        kind: StreamCollectorKind,
+    },
+    /// A bounded hook-local `java/util/Comparator` built from `Comparator.*` helpers.
+    Comparator {
+        kind: ArenaComparatorKind,
+    },
+    /// A bounded hook-local pure logger sink (SLF4J / Log4j); writes only to the
+    /// bounded per-hook log buffer, never to host IO.
+    Logger {
+        class: &'static str,
+        name: String,
+    },
+    /// A bounded hook-local Mixin `CallbackInfo` / `CallbackInfoReturnable`.
+    CallbackInfo {
+        class: &'static str,
+        id: String,
+        cancellable: bool,
+        cancelled: bool,
+        has_return_value: bool,
+        return_value: Option<WideValue>,
+    },
+    /// A bounded hook-local `com/mojang/serialization/DataResult`.
+    DataResult {
+        ok: Option<WideValue>,
+        err: Option<String>,
+    },
+    /// A pure declarative `com/mojang/serialization` Codec / MapCodec / Products descriptor AST.
+    Codec {
+        class: &'static str,
+        desc: CodecDescriptor,
+    },
+    /// A pure immutable JDK / Kotlin / logging singleton constant token.
+    ConstToken {
+        class: &'static str,
+        tag: &'static str,
+    },
+}
+
+/// Supported pure `java/util/stream/Collectors` collector descriptors.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamCollectorKind {
+    ToList,
+    ToUnmodifiableList,
+    ToSet,
+    ToUnmodifiableSet,
+    Joining {
+        delimiter: String,
+        prefix: String,
+        suffix: String,
+    },
+    ToMap {
+        key_fn: WideValue,
+        val_fn: WideValue,
+        merge_fn: Option<WideValue>,
+    },
+    Counting,
+}
+
+/// Supported pure `java/util/Comparator` descriptors.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArenaComparatorKind {
+    Natural,
+    Reverse,
+    KeyExtractor { key_fn: WideValue, reversed: bool },
+    IntKeyExtractor { key_fn: WideValue, reversed: bool },
+}
+
+/// Pure declarative `com/mojang/serialization` Codec descriptor tree built inside `HookArena`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CodecDescriptor {
+    Primitive(&'static str),
+    Field {
+        name: String,
+        inner: Box<CodecDescriptor>,
+        optional: bool,
+        default_val: Option<WideValue>,
+    },
+    ForGetter {
+        codec: Box<CodecDescriptor>,
+        getter: WideValue,
+    },
+    ListOf(Box<CodecDescriptor>),
+    Xmap {
+        inner: Box<CodecDescriptor>,
+        to_fn: WideValue,
+        from_fn: WideValue,
+    },
+    Unit(WideValue),
+    RecordBuilderInstance,
+    RecordGroup(Vec<CodecDescriptor>),
+    RecordApplied {
+        fields: Vec<CodecDescriptor>,
+        ctor: WideValue,
+    },
+    CodecView(Box<CodecDescriptor>),
 }
 
 impl ArenaPayload {
@@ -916,12 +1029,22 @@ impl ArenaPayload {
             Self::Boxed { class, .. }
             | Self::List { class, .. }
             | Self::Map { class, .. }
-            | Self::Set { class, .. } => Some(*class),
+            | Self::Set { class, .. }
+            | Self::Logger { class, .. }
+            | Self::CallbackInfo { class, .. }
+            | Self::Codec { class, .. }
+            | Self::ConstToken { class, .. } => Some(*class),
             Self::Iterator { .. } => Some("java/util/Iterator"),
             Self::MapEntry { .. } => Some("java/util/Map$Entry"),
             Self::StringBuilder { .. } => Some("java/lang/StringBuilder"),
             Self::Optional { .. } => Some("java/util/Optional"),
             Self::EnumInstance { class, .. } => Some(class.as_str()),
+            Self::ClassToken { .. } => Some("java/lang/Class"),
+            Self::Stream { .. } => Some("java/util/stream/Stream"),
+            Self::IntStream { .. } => Some("java/util/stream/IntStream"),
+            Self::Collector { .. } => Some("java/util/stream/Collector"),
+            Self::Comparator { .. } => Some("java/util/Comparator"),
+            Self::DataResult { .. } => Some("com/mojang/serialization/DataResult"),
             Self::Array { .. } => None,
         }
     }
@@ -934,12 +1057,22 @@ impl ArenaPayload {
             Self::Boxed { class, .. }
             | Self::List { class, .. }
             | Self::Map { class, .. }
-            | Self::Set { class, .. } => Cow::Borrowed(*class),
+            | Self::Set { class, .. }
+            | Self::Logger { class, .. }
+            | Self::CallbackInfo { class, .. }
+            | Self::Codec { class, .. }
+            | Self::ConstToken { class, .. } => Cow::Borrowed(*class),
             Self::Iterator { .. } => Cow::Borrowed("java/util/Iterator"),
             Self::MapEntry { .. } => Cow::Borrowed("java/util/Map$Entry"),
             Self::StringBuilder { .. } => Cow::Borrowed("java/lang/StringBuilder"),
             Self::Optional { .. } => Cow::Borrowed("java/util/Optional"),
             Self::EnumInstance { class, .. } => Cow::Borrowed(class.as_str()),
+            Self::ClassToken { .. } => Cow::Borrowed("java/lang/Class"),
+            Self::Stream { .. } => Cow::Borrowed("java/util/stream/Stream"),
+            Self::IntStream { .. } => Cow::Borrowed("java/util/stream/IntStream"),
+            Self::Collector { .. } => Cow::Borrowed("java/util/stream/Collector"),
+            Self::Comparator { .. } => Cow::Borrowed("java/util/Comparator"),
+            Self::DataResult { .. } => Cow::Borrowed("com/mojang/serialization/DataResult"),
             Self::Array {
                 kind,
                 element_class,
@@ -983,6 +1116,9 @@ pub const MAX_ARENA_OBJECTS: usize = 64;
 /// Largest element count of one arena array.
 pub const MAX_ARENA_ARRAY_LEN: usize = 256;
 
+/// Largest number of hook-local log sink entries retained per hook execution.
+pub const MAX_HOOK_LOG_MESSAGES: usize = 16;
+
 /// `true` when `handle` names a hook-local arena value rather than a host
 /// handle (`0` is `null` and is neither).
 pub fn is_arena_handle(handle: u32) -> bool {
@@ -999,6 +1135,7 @@ pub fn is_arena_handle(handle: u32) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HookArena {
     slots: Vec<Option<ArenaPayload>>,
+    log_messages: Vec<String>,
 }
 
 impl HookArena {
@@ -1006,7 +1143,98 @@ impl HookArena {
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),
+            log_messages: Vec::new(),
         }
+    }
+
+    /// Bounded per-hook logger messages captured by SLF4J/Log4j sinks.
+    pub fn log_messages(&self) -> &[String] {
+        &self.log_messages
+    }
+
+    fn record_log(&mut self, msg: String) {
+        if self.log_messages.len() < MAX_HOOK_LOG_MESSAGES {
+            let truncated = if msg.len() > MAX_STRING_LEN {
+                let mut end = MAX_STRING_LEN;
+                while end > 0 && !msg.is_char_boundary(end) {
+                    end -= 1;
+                }
+                msg[..end].to_string()
+            } else {
+                msg
+            };
+            self.log_messages.push(truncated);
+        }
+    }
+
+    /// Intern one non-reflective `ClassToken` so `Foo.class == Foo.class` and
+    /// `a.getClass() == b.getClass()` preserve Java identity semantics.
+    fn intern_class_token(&mut self, class: &str) -> Result<u32, VmError> {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(ArenaPayload::ClassToken { class: existing }) = slot {
+                if existing == class {
+                    return Ok(ARENA_HANDLE_TAG | (idx as u32 + 1));
+                }
+            }
+        }
+        self.alloc(ArenaPayload::ClassToken {
+            class: class.to_string(),
+        })
+    }
+
+    fn alloc_stream(&mut self, items: Vec<WideValue>) -> Result<u32, VmError> {
+        if items.len() > MAX_ARENA_ARRAY_LEN {
+            return Err(VmError::ArenaExhausted("arena stream element cap"));
+        }
+        self.alloc(ArenaPayload::Stream {
+            items,
+            consumed: false,
+        })
+    }
+
+    fn alloc_int_stream(&mut self, items: Vec<i32>) -> Result<u32, VmError> {
+        if items.len() > MAX_ARENA_ARRAY_LEN {
+            return Err(VmError::ArenaExhausted("arena int-stream element cap"));
+        }
+        self.alloc(ArenaPayload::IntStream {
+            items,
+            consumed: false,
+        })
+    }
+
+    fn alloc_collector(&mut self, kind: StreamCollectorKind) -> Result<u32, VmError> {
+        self.alloc(ArenaPayload::Collector { kind })
+    }
+
+    fn alloc_comparator(&mut self, kind: ArenaComparatorKind) -> Result<u32, VmError> {
+        self.alloc(ArenaPayload::Comparator { kind })
+    }
+
+    fn alloc_logger(&mut self, class: &'static str, name: String) -> Result<u32, VmError> {
+        self.alloc(ArenaPayload::Logger { class, name })
+    }
+
+    fn alloc_data_result(
+        &mut self,
+        ok: Option<WideValue>,
+        err: Option<String>,
+    ) -> Result<u32, VmError> {
+        self.alloc(ArenaPayload::DataResult { ok, err })
+    }
+
+    fn alloc_codec(&mut self, class: &'static str, desc: CodecDescriptor) -> Result<u32, VmError> {
+        self.alloc(ArenaPayload::Codec { class, desc })
+    }
+
+    fn alloc_const_token(&mut self, class: &'static str, tag: &'static str) -> Result<u32, VmError> {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(ArenaPayload::ConstToken { class: c, tag: t }) = slot {
+                if *c == class && *t == tag {
+                    return Ok(ARENA_HANDLE_TAG | (idx as u32 + 1));
+                }
+            }
+        }
+        self.alloc(ArenaPayload::ConstToken { class, tag })
     }
 
     /// Reserve one slot for `payload`, returning its tagged handle.
@@ -2548,6 +2776,7 @@ fn standard_jdk_supertypes(actual: &str) -> Option<&'static [&'static str]> {
         | "java/lang/IndexOutOfBoundsException"
         | "java/lang/ArithmeticException"
         | "java/lang/ClassCastException"
+        | "java/lang/MatchException"
         | "java/util/NoSuchElementException" => Some(&[
             "java/lang/RuntimeException",
             "java/lang/Exception",
@@ -2567,6 +2796,45 @@ fn standard_jdk_supertypes(actual: &str) -> Option<&'static [&'static str]> {
             "java/lang/Throwable",
             "java/io/Serializable",
         ]),
+        "java/util/EnumSet" => Some(&[
+            "java/util/AbstractSet",
+            "java/util/AbstractCollection",
+            "java/util/Set",
+            "java/util/Collection",
+            "java/lang/Iterable",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ]),
+        "java/util/stream/Stream" | "java/util/stream/IntStream" => {
+            Some(&["java/util/stream/BaseStream", "java/lang/AutoCloseable"])
+        }
+        "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable" => Some(&[
+            "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
+            "org/spongepowered/asm/mixin/injection/callback/Cancellable",
+        ]),
+        "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" => {
+            Some(&["org/spongepowered/asm/mixin/injection/callback/Cancellable"])
+        }
+        "com/mojang/serialization/codecs/PrimitiveCodec" => Some(&[
+            "com/mojang/serialization/Codec",
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        "com/mojang/serialization/Codec" => Some(&[
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        "com/mojang/serialization/MapCodec" => Some(&[
+            "com/mojang/serialization/MapEncoder",
+            "com/mojang/serialization/MapDecoder",
+            "com/mojang/serialization/Keyable",
+        ]),
+        "com/mojang/serialization/codecs/RecordCodecBuilder" => {
+            Some(&["com/mojang/datafixers/kinds/App"])
+        }
+        "com/mojang/serialization/codecs/RecordCodecBuilder$Instance" => {
+            Some(&["com/mojang/datafixers/kinds/Applicative"])
+        }
         _ => None,
     }
 }
@@ -2601,6 +2869,7 @@ pub fn builtin_arena_constructible(class: &str, descriptor: Option<&str>) -> boo
         | "java/lang/ArithmeticException"
         | "java/lang/ClassCastException"
         | "java/lang/NumberFormatException"
+        | "java/lang/MatchException"
         | "java/util/NoSuchElementException" => &[
             "()V",
             "(Ljava/lang/String;)V",
@@ -2618,6 +2887,13 @@ pub fn builtin_arena_constructible(class: &str, descriptor: Option<&str>) -> boo
             "(F)V",
             "(D)V",
             "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        ],
+        "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" => {
+            &["(Ljava/lang/String;Z)V"]
+        }
+        "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable" => &[
+            "(Ljava/lang/String;Z)V",
+            "(Ljava/lang/String;ZLjava/lang/Object;)V",
         ],
         _ => return false,
     };
@@ -5199,6 +5475,175 @@ enum PureJdkOp {
     // Hook-local Throwable / Exception accessors
     ThrowableGetMessage,
     ThrowableGetCause,
+    // Non-reflective ClassToken / Enum.valueOf / EnumSet / String.format
+    ObjectGetClass,
+    ClassGetName,
+    ClassGetSimpleName,
+    ClassIsInstance,
+    ClassCast,
+    ClassIsAssignableFrom,
+    ClassIsEnum,
+    ClassIsPrimitive,
+    ClassGetEnumConstants,
+    EnumValueOf,
+    EnumSetNoneOf,
+    EnumSetAllOf,
+    EnumSetOf(u8),
+    EnumSetOfVarargs,
+    EnumSetCopyOf,
+    EnumSetComplementOf,
+    StringFormat2,
+    StringFormatLocale,
+    StringFormatted,
+    StringToLowerCaseLocale,
+    StringToUpperCaseLocale,
+    // Hook-local bounded Stream / IntStream / Collectors / Comparator / Lambda collection & Optional ops
+    CollectionStream,
+    StreamEmpty,
+    StreamOf1,
+    StreamOfArray,
+    StreamOfNullable,
+    StreamConcat,
+    ArraysStreamObj,
+    ArraysStreamInt,
+    IntStreamEmpty,
+    IntStreamOfArray,
+    IntStreamRange,
+    IntStreamRangeClosed,
+    StreamMap,
+    StreamFilter,
+    StreamFlatMap,
+    StreamPeek,
+    StreamDistinct,
+    StreamLimit,
+    StreamSkip,
+    StreamSorted0,
+    StreamSorted1,
+    StreamMapToInt,
+    StreamToList,
+    StreamCollect,
+    StreamForEach,
+    StreamFindFirst,
+    StreamAnyMatch,
+    StreamAllMatch,
+    StreamNoneMatch,
+    StreamCount,
+    StreamToArray0,
+    StreamToArrayTyped,
+    StreamReduce1,
+    StreamReduce2,
+    StreamMinMax(bool),
+    IntStreamMap,
+    IntStreamFilter,
+    IntStreamBoxed,
+    IntStreamMapToObj,
+    IntStreamSum,
+    IntStreamCount,
+    IntStreamToArray,
+    IntStreamAnyMatch,
+    IntStreamAllMatch,
+    IntStreamNoneMatch,
+    IntStreamForEach,
+    CollectorsToList,
+    CollectorsToUnmodifiableList,
+    CollectorsToSet,
+    CollectorsToUnmodifiableSet,
+    CollectorsJoining0,
+    CollectorsJoining1,
+    CollectorsJoining3,
+    CollectorsToMap2,
+    CollectorsToMap3,
+    CollectorsCounting,
+    ComparatorNaturalOrder,
+    ComparatorReverseOrder,
+    ComparatorComparing,
+    ComparatorComparingInt,
+    ComparatorReversed,
+    OptionalMap,
+    OptionalFilter,
+    OptionalFlatMap,
+    OptionalIfPresent,
+    OptionalIfPresentOrElse,
+    OptionalOrElseGet,
+    OptionalOrElseThrow0,
+    OptionalOrElseThrow1,
+    OptionalStream,
+    IterableForEach,
+    CollectionRemoveIf,
+    ListSort,
+    MapForEach,
+    MapComputeIfAbsent,
+    MapMerge,
+    // Hook-local pure Logger sink (SLF4J / Log4j / Mojang LogUtils)
+    Slf4jGetLogger,
+    Log4jGetLogger0,
+    Log4jGetLogger1,
+    LogUtilsGetLogger,
+    LoggerLog1,
+    LoggerLog2,
+    LoggerLog3,
+    LoggerIsEnabled(bool),
+    // Hook-local Mixin CallbackInfo / CallbackInfoReturnable
+    CallbackInfoCancel,
+    CallbackInfoIsCancelled,
+    CallbackInfoIsCancellable,
+    CallbackInfoGetId,
+    CallbackInfoSetReturnValue,
+    CallbackInfoGetReturnValue,
+    CallbackInfoGetReturnValueBool,
+    CallbackInfoGetReturnValueInt,
+    CallbackInfoGetReturnValueLong,
+    CallbackInfoGetReturnValueFloat,
+    CallbackInfoGetReturnValueDouble,
+    // Hook-local pure declarative DFU DataResult / Codec / MapCodec / RecordCodecBuilder
+    DataResultSuccess,
+    DataResultError,
+    DataResultIsSuccess,
+    DataResultIsError,
+    DataResultResult,
+    DataResultErrorOpt,
+    DataResultGetOrThrow0,
+    DataResultGetOrThrow1,
+    DataResultMap,
+    DataResultFlatMap,
+    DataResultPromotePartial,
+    CodecFieldOf,
+    CodecOptionalFieldOf1,
+    CodecOptionalFieldOf2,
+    CodecForGetter,
+    CodecListOf,
+    CodecXmap,
+    CodecUnit,
+    CodecCodec,
+    RecordCodecBuilderCreate,
+    RecordCodecBuilderMapCodec,
+    CodecInstanceGroup(u8),
+    CodecProductsApply,
+    // Guava pure hook-local collection factories (aliases onto HookArena ArrayList/HashSet/HashMap)
+    GuavaNewList0(&'static str),
+    GuavaNewListCapacity,
+    GuavaNewListArray,
+    GuavaNewListIterable,
+    GuavaNewSet0(&'static str),
+    GuavaNewSetArray,
+    GuavaNewSetIterable,
+    GuavaNewMap0(&'static str),
+    GuavaNewMapCapacity,
+    KotlinLambdaSuperInit,
+}
+
+/// Pure immutable JDK / Kotlin / DFU / logging constant static fields loadable via `getstatic`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PureConstKind {
+    BooleanTrue,
+    BooleanFalse,
+    LocaleRoot,
+    KotlinUnit,
+    EmptyList,
+    EmptySet,
+    EmptyMap,
+    CodecPrimitive(&'static str),
+    Log4jLevel(&'static str),
 }
 
 impl PureJdkOp {
@@ -5212,6 +5657,7 @@ impl PureJdkOp {
                 | "java/util/Set"
                 | "java/util/HashSet"
                 | "java/util/LinkedHashSet"
+                | "java/util/EnumSet"
                 | "java/util/Collection"
         );
         let is_list_owner = matches!(
@@ -5235,6 +5681,7 @@ impl PureJdkOp {
                 | "java/lang/ArithmeticException"
                 | "java/lang/ClassCastException"
                 | "java/lang/NumberFormatException"
+                | "java/lang/MatchException"
                 | "java/util/NoSuchElementException"
                 | "java/lang/Error"
                 | "java/lang/AssertionError"
@@ -5249,6 +5696,16 @@ impl PureJdkOp {
                 ("contains", "(Ljava/lang/Object;)Z") => return Some(Self::CollectionContains),
                 ("clear", "()V") => return Some(Self::CollectionClear),
                 ("iterator", "()Ljava/util/Iterator;") => return Some(Self::IterableIterator),
+                ("stream", "()Ljava/util/stream/Stream;")
+                | ("parallelStream", "()Ljava/util/stream/Stream;") => {
+                    return Some(Self::CollectionStream)
+                }
+                ("forEach", "(Ljava/util/function/Consumer;)V") => {
+                    return Some(Self::IterableForEach)
+                }
+                ("removeIf", "(Ljava/util/function/Predicate;)Z") => {
+                    return Some(Self::CollectionRemoveIf)
+                }
                 ("toArray", "()[Ljava/lang/Object;") => return Some(Self::CollectionToArray),
                 ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;") => {
                     return Some(Self::CollectionToArrayTyped)
@@ -5268,6 +5725,7 @@ impl PureJdkOp {
                 ("indexOf", "(Ljava/lang/Object;)I") => return Some(Self::ListIndexOf),
                 ("lastIndexOf", "(Ljava/lang/Object;)I") => return Some(Self::ListLastIndexOf),
                 ("subList", "(II)Ljava/util/List;") => return Some(Self::ListSubList),
+                ("sort", "(Ljava/util/Comparator;)V") => return Some(Self::ListSort),
                 _ => {}
             }
         }
@@ -5293,6 +5751,15 @@ impl PureJdkOp {
                 ("keySet", "()Ljava/util/Set;") => return Some(Self::MapKeySet),
                 ("values", "()Ljava/util/Collection;") => return Some(Self::MapValues),
                 ("entrySet", "()Ljava/util/Set;") => return Some(Self::MapEntrySet),
+                ("forEach", "(Ljava/util/function/BiConsumer;)V") => return Some(Self::MapForEach),
+                (
+                    "computeIfAbsent",
+                    "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;",
+                ) => return Some(Self::MapComputeIfAbsent),
+                (
+                    "merge",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+                ) => return Some(Self::MapMerge),
                 ("equals", "(Ljava/lang/Object;)Z") => return Some(Self::ObjectEquals),
                 ("hashCode", "()I") => return Some(Self::ObjectHashCode),
                 ("toString", "()Ljava/lang/String;") => return Some(Self::ObjectToString),
@@ -5693,7 +6160,810 @@ impl PureJdkOp {
             (false, "java/lang/Enum", "compareTo", "(Ljava/lang/Enum;)I") => {
                 Some(Self::EnumCompareTo)
             }
-            _ => None,
+            // --- Non-reflective ClassToken / Enum.valueOf / EnumSet / String.format ---
+            (false, "java/lang/Object", "getClass", "()Ljava/lang/Class;") => {
+                Some(Self::ObjectGetClass)
+            }
+            (false, "java/lang/Class", "getName", "()Ljava/lang/String;") => {
+                Some(Self::ClassGetName)
+            }
+            (false, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;") => {
+                Some(Self::ClassGetSimpleName)
+            }
+            (false, "java/lang/Class", "isInstance", "(Ljava/lang/Object;)Z") => {
+                Some(Self::ClassIsInstance)
+            }
+            (false, "java/lang/Class", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;") => {
+                Some(Self::ClassCast)
+            }
+            (false, "java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => {
+                Some(Self::ClassIsAssignableFrom)
+            }
+            (false, "java/lang/Class", "isEnum", "()Z") => Some(Self::ClassIsEnum),
+            (false, "java/lang/Class", "isPrimitive", "()Z") => Some(Self::ClassIsPrimitive),
+            (false, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;") => {
+                Some(Self::ClassGetEnumConstants)
+            }
+            (
+                true,
+                "java/lang/Enum",
+                "valueOf",
+                "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;",
+            ) => Some(Self::EnumValueOf),
+            (true, "java/util/EnumSet", "noneOf", "(Ljava/lang/Class;)Ljava/util/EnumSet;") => {
+                Some(Self::EnumSetNoneOf)
+            }
+            (true, "java/util/EnumSet", "allOf", "(Ljava/lang/Class;)Ljava/util/EnumSet;") => {
+                Some(Self::EnumSetAllOf)
+            }
+            (true, "java/util/EnumSet", "of", "(Ljava/lang/Enum;)Ljava/util/EnumSet;") => {
+                Some(Self::EnumSetOf(1))
+            }
+            (
+                true,
+                "java/util/EnumSet",
+                "of",
+                "(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetOf(2)),
+            (
+                true,
+                "java/util/EnumSet",
+                "of",
+                "(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetOf(3)),
+            (
+                true,
+                "java/util/EnumSet",
+                "of",
+                "(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetOf(4)),
+            (
+                true,
+                "java/util/EnumSet",
+                "of",
+                "(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetOf(5)),
+            (
+                true,
+                "java/util/EnumSet",
+                "of",
+                "(Ljava/lang/Enum;[Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetOfVarargs),
+            (
+                true,
+                "java/util/EnumSet",
+                "copyOf",
+                "(Ljava/util/Collection;)Ljava/util/EnumSet;"
+                    | "(Ljava/util/EnumSet;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetCopyOf),
+            (
+                true,
+                "java/util/EnumSet",
+                "complementOf",
+                "(Ljava/util/EnumSet;)Ljava/util/EnumSet;",
+            ) => Some(Self::EnumSetComplementOf),
+            (
+                true,
+                "java/lang/String",
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            ) => Some(Self::StringFormat2),
+            (
+                true,
+                "java/lang/String",
+                "format",
+                "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            ) => Some(Self::StringFormatLocale),
+            (
+                false,
+                "java/lang/String",
+                "formatted",
+                "([Ljava/lang/Object;)Ljava/lang/String;",
+            ) => Some(Self::StringFormatted),
+            (
+                false,
+                "java/lang/String",
+                "toLowerCase",
+                "(Ljava/util/Locale;)Ljava/lang/String;",
+            ) => Some(Self::StringToLowerCaseLocale),
+            (
+                false,
+                "java/lang/String",
+                "toUpperCase",
+                "(Ljava/util/Locale;)Ljava/lang/String;",
+            ) => Some(Self::StringToUpperCaseLocale),
+            // --- Bounded hook-local Stream / IntStream / Collectors / Comparator / Optional / Iterable ---
+            (false, "java/lang/Iterable", "forEach", "(Ljava/util/function/Consumer;)V") => {
+                Some(Self::IterableForEach)
+            }
+            (true, "java/util/stream/Stream", "empty", "()Ljava/util/stream/Stream;") => {
+                Some(Self::StreamEmpty)
+            }
+            (
+                true,
+                "java/util/stream/Stream",
+                "of",
+                "(Ljava/lang/Object;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamOf1),
+            (
+                true,
+                "java/util/stream/Stream",
+                "of",
+                "([Ljava/lang/Object;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamOfArray),
+            (
+                true,
+                "java/util/stream/Stream",
+                "ofNullable",
+                "(Ljava/lang/Object;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamOfNullable),
+            (
+                true,
+                "java/util/stream/Stream",
+                "concat",
+                "(Ljava/util/stream/Stream;Ljava/util/stream/Stream;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamConcat),
+            (
+                true,
+                "java/util/Arrays",
+                "stream",
+                "([Ljava/lang/Object;)Ljava/util/stream/Stream;",
+            ) => Some(Self::ArraysStreamObj),
+            (true, "java/util/Arrays", "stream", "([I)Ljava/util/stream/IntStream;") => {
+                Some(Self::ArraysStreamInt)
+            }
+            (true, "java/util/stream/IntStream", "empty", "()Ljava/util/stream/IntStream;") => {
+                Some(Self::IntStreamEmpty)
+            }
+            (true, "java/util/stream/IntStream", "of", "([I)Ljava/util/stream/IntStream;") => {
+                Some(Self::IntStreamOfArray)
+            }
+            (true, "java/util/stream/IntStream", "range", "(II)Ljava/util/stream/IntStream;") => {
+                Some(Self::IntStreamRange)
+            }
+            (
+                true,
+                "java/util/stream/IntStream",
+                "rangeClosed",
+                "(II)Ljava/util/stream/IntStream;",
+            ) => Some(Self::IntStreamRangeClosed),
+            (
+                false,
+                "java/util/stream/Stream",
+                "map",
+                "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamMap),
+            (
+                false,
+                "java/util/stream/Stream",
+                "filter",
+                "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamFilter),
+            (
+                false,
+                "java/util/stream/Stream",
+                "flatMap",
+                "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamFlatMap),
+            (
+                false,
+                "java/util/stream/Stream",
+                "peek",
+                "(Ljava/util/function/Consumer;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamPeek),
+            (false, "java/util/stream/Stream", "distinct", "()Ljava/util/stream/Stream;") => {
+                Some(Self::StreamDistinct)
+            }
+            (false, "java/util/stream/Stream", "limit", "(J)Ljava/util/stream/Stream;") => {
+                Some(Self::StreamLimit)
+            }
+            (false, "java/util/stream/Stream", "skip", "(J)Ljava/util/stream/Stream;") => {
+                Some(Self::StreamSkip)
+            }
+            (false, "java/util/stream/Stream", "sorted", "()Ljava/util/stream/Stream;") => {
+                Some(Self::StreamSorted0)
+            }
+            (
+                false,
+                "java/util/stream/Stream",
+                "sorted",
+                "(Ljava/util/Comparator;)Ljava/util/stream/Stream;",
+            ) => Some(Self::StreamSorted1),
+            (
+                false,
+                "java/util/stream/Stream",
+                "mapToInt",
+                "(Ljava/util/function/ToIntFunction;)Ljava/util/stream/IntStream;",
+            ) => Some(Self::StreamMapToInt),
+            (false, "java/util/stream/Stream", "toList", "()Ljava/util/List;") => {
+                Some(Self::StreamToList)
+            }
+            (
+                false,
+                "java/util/stream/Stream",
+                "collect",
+                "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+            ) => Some(Self::StreamCollect),
+            (
+                false,
+                "java/util/stream/Stream",
+                "forEach" | "forEachOrdered",
+                "(Ljava/util/function/Consumer;)V",
+            ) => Some(Self::StreamForEach),
+            (
+                false,
+                "java/util/stream/Stream",
+                "findFirst" | "findAny",
+                "()Ljava/util/Optional;",
+            ) => Some(Self::StreamFindFirst),
+            (
+                false,
+                "java/util/stream/Stream",
+                "anyMatch",
+                "(Ljava/util/function/Predicate;)Z",
+            ) => Some(Self::StreamAnyMatch),
+            (
+                false,
+                "java/util/stream/Stream",
+                "allMatch",
+                "(Ljava/util/function/Predicate;)Z",
+            ) => Some(Self::StreamAllMatch),
+            (
+                false,
+                "java/util/stream/Stream",
+                "noneMatch",
+                "(Ljava/util/function/Predicate;)Z",
+            ) => Some(Self::StreamNoneMatch),
+            (false, "java/util/stream/Stream", "count", "()J") => Some(Self::StreamCount),
+            (false, "java/util/stream/Stream", "toArray", "()[Ljava/lang/Object;") => {
+                Some(Self::StreamToArray0)
+            }
+            (
+                false,
+                "java/util/stream/Stream",
+                "toArray",
+                "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;",
+            ) => Some(Self::StreamToArrayTyped),
+            (
+                false,
+                "java/util/stream/Stream",
+                "reduce",
+                "(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;",
+            ) => Some(Self::StreamReduce1),
+            (
+                false,
+                "java/util/stream/Stream",
+                "reduce",
+                "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;",
+            ) => Some(Self::StreamReduce2),
+            (
+                false,
+                "java/util/stream/Stream",
+                "min",
+                "(Ljava/util/Comparator;)Ljava/util/Optional;",
+            ) => Some(Self::StreamMinMax(false)),
+            (
+                false,
+                "java/util/stream/Stream",
+                "max",
+                "(Ljava/util/Comparator;)Ljava/util/Optional;",
+            ) => Some(Self::StreamMinMax(true)),
+            (
+                false,
+                "java/util/stream/IntStream",
+                "map",
+                "(Ljava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;",
+            ) => Some(Self::IntStreamMap),
+            (
+                false,
+                "java/util/stream/IntStream",
+                "filter",
+                "(Ljava/util/function/IntPredicate;)Ljava/util/stream/IntStream;",
+            ) => Some(Self::IntStreamFilter),
+            (false, "java/util/stream/IntStream", "boxed", "()Ljava/util/stream/Stream;") => {
+                Some(Self::IntStreamBoxed)
+            }
+            (
+                false,
+                "java/util/stream/IntStream",
+                "mapToObj",
+                "(Ljava/util/function/IntFunction;)Ljava/util/stream/Stream;",
+            ) => Some(Self::IntStreamMapToObj),
+            (false, "java/util/stream/IntStream", "sum", "()I") => Some(Self::IntStreamSum),
+            (false, "java/util/stream/IntStream", "count", "()J") => Some(Self::IntStreamCount),
+            (false, "java/util/stream/IntStream", "toArray", "()[I") => {
+                Some(Self::IntStreamToArray)
+            }
+            (
+                false,
+                "java/util/stream/IntStream",
+                "anyMatch",
+                "(Ljava/util/function/IntPredicate;)Z",
+            ) => Some(Self::IntStreamAnyMatch),
+            (
+                false,
+                "java/util/stream/IntStream",
+                "allMatch",
+                "(Ljava/util/function/IntPredicate;)Z",
+            ) => Some(Self::IntStreamAllMatch),
+            (
+                false,
+                "java/util/stream/IntStream",
+                "noneMatch",
+                "(Ljava/util/function/IntPredicate;)Z",
+            ) => Some(Self::IntStreamNoneMatch),
+            (
+                false,
+                "java/util/stream/IntStream",
+                "forEach" | "forEachOrdered",
+                "(Ljava/util/function/IntConsumer;)V",
+            ) => Some(Self::IntStreamForEach),
+            (true, "java/util/stream/Collectors", "toList", "()Ljava/util/stream/Collector;") => {
+                Some(Self::CollectorsToList)
+            }
+            (
+                true,
+                "java/util/stream/Collectors",
+                "toUnmodifiableList",
+                "()Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsToUnmodifiableList),
+            (true, "java/util/stream/Collectors", "toSet", "()Ljava/util/stream/Collector;") => {
+                Some(Self::CollectorsToSet)
+            }
+            (
+                true,
+                "java/util/stream/Collectors",
+                "toUnmodifiableSet",
+                "()Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsToUnmodifiableSet),
+            (
+                true,
+                "java/util/stream/Collectors",
+                "joining",
+                "()Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsJoining0),
+            (
+                true,
+                "java/util/stream/Collectors",
+                "joining",
+                "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsJoining1),
+            (
+                true,
+                "java/util/stream/Collectors",
+                "joining",
+                "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsJoining3),
+            (
+                true,
+                "java/util/stream/Collectors",
+                "toMap",
+                "(Ljava/util/function/Function;Ljava/util/function/Function;)Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsToMap2),
+            (
+                true,
+                "java/util/stream/Collectors",
+                "toMap",
+                "(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsToMap3),
+            (
+                true,
+                "java/util/stream/Collectors",
+                "counting",
+                "()Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorsCounting),
+            (true, "java/util/Comparator", "naturalOrder", "()Ljava/util/Comparator;") => {
+                Some(Self::ComparatorNaturalOrder)
+            }
+            (true, "java/util/Comparator", "reverseOrder", "()Ljava/util/Comparator;") => {
+                Some(Self::ComparatorReverseOrder)
+            }
+            (
+                true,
+                "java/util/Comparator",
+                "comparing",
+                "(Ljava/util/function/Function;)Ljava/util/Comparator;",
+            ) => Some(Self::ComparatorComparing),
+            (
+                true,
+                "java/util/Comparator",
+                "comparingInt",
+                "(Ljava/util/function/ToIntFunction;)Ljava/util/Comparator;",
+            ) => Some(Self::ComparatorComparingInt),
+            (false, "java/util/Comparator", "reversed", "()Ljava/util/Comparator;") => {
+                Some(Self::ComparatorReversed)
+            }
+            (
+                false,
+                "java/util/Optional",
+                "map",
+                "(Ljava/util/function/Function;)Ljava/util/Optional;",
+            ) => Some(Self::OptionalMap),
+            (
+                false,
+                "java/util/Optional",
+                "filter",
+                "(Ljava/util/function/Predicate;)Ljava/util/Optional;",
+            ) => Some(Self::OptionalFilter),
+            (
+                false,
+                "java/util/Optional",
+                "flatMap",
+                "(Ljava/util/function/Function;)Ljava/util/Optional;",
+            ) => Some(Self::OptionalFlatMap),
+            (false, "java/util/Optional", "ifPresent", "(Ljava/util/function/Consumer;)V") => {
+                Some(Self::OptionalIfPresent)
+            }
+            (
+                false,
+                "java/util/Optional",
+                "ifPresentOrElse",
+                "(Ljava/util/function/Consumer;Ljava/lang/Runnable;)V",
+            ) => Some(Self::OptionalIfPresentOrElse),
+            (
+                false,
+                "java/util/Optional",
+                "orElseGet",
+                "(Ljava/util/function/Supplier;)Ljava/lang/Object;",
+            ) => Some(Self::OptionalOrElseGet),
+            (false, "java/util/Optional", "orElseThrow", "()Ljava/lang/Object;") => {
+                Some(Self::OptionalOrElseThrow0)
+            }
+            (
+                false,
+                "java/util/Optional",
+                "orElseThrow",
+                "(Ljava/util/function/Supplier;)Ljava/lang/Object;",
+            ) => Some(Self::OptionalOrElseThrow1),
+            (false, "java/util/Optional", "stream", "()Ljava/util/stream/Stream;") => {
+                Some(Self::OptionalStream)
+            }
+            // --- Bounded hook-local pure Logger sink (SLF4J / Log4j / LogUtils) ---
+            (
+                true,
+                "org/slf4j/LoggerFactory",
+                "getLogger",
+                "(Ljava/lang/String;)Lorg/slf4j/Logger;" | "(Ljava/lang/Class;)Lorg/slf4j/Logger;",
+            ) => Some(Self::Slf4jGetLogger),
+            (
+                true,
+                "org/apache/logging/log4j/LogManager",
+                "getLogger",
+                "()Lorg/apache/logging/log4j/Logger;",
+            ) => Some(Self::Log4jGetLogger0),
+            (
+                true,
+                "org/apache/logging/log4j/LogManager",
+                "getLogger",
+                "(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;"
+                    | "(Ljava/lang/Class;)Lorg/apache/logging/log4j/Logger;"
+                    | "(Ljava/lang/Object;)Lorg/apache/logging/log4j/Logger;",
+            ) => Some(Self::Log4jGetLogger1),
+            (true, "com/mojang/logging/LogUtils", "getLogger", "()Lorg/slf4j/Logger;") => {
+                Some(Self::LogUtilsGetLogger)
+            }
+            (
+                false,
+                "org/slf4j/Logger" | "org/apache/logging/log4j/Logger",
+                "info" | "warn" | "error" | "debug" | "trace" | "fatal",
+                "(Ljava/lang/String;)V" | "(Ljava/lang/Object;)V",
+            ) => Some(Self::LoggerLog1),
+            (
+                false,
+                "org/slf4j/Logger" | "org/apache/logging/log4j/Logger",
+                "info" | "warn" | "error" | "debug" | "trace" | "fatal",
+                "(Ljava/lang/String;Ljava/lang/Object;)V"
+                    | "(Ljava/lang/String;[Ljava/lang/Object;)V"
+                    | "(Ljava/lang/String;Ljava/lang/Throwable;)V"
+                    | "(Ljava/lang/Object;Ljava/lang/Throwable;)V",
+            ) => Some(Self::LoggerLog2),
+            (
+                false,
+                "org/slf4j/Logger" | "org/apache/logging/log4j/Logger",
+                "info" | "warn" | "error" | "debug" | "trace" | "fatal",
+                "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+            ) => Some(Self::LoggerLog3),
+            (
+                false,
+                "org/apache/logging/log4j/Logger",
+                "log",
+                "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;)V"
+                    | "(Lorg/apache/logging/log4j/Level;Ljava/lang/Object;)V",
+            ) => Some(Self::LoggerLog2),
+            (
+                false,
+                "org/apache/logging/log4j/Logger",
+                "log",
+                "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;Ljava/lang/Object;)V"
+                    | "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;[Ljava/lang/Object;)V"
+                    | "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;Ljava/lang/Throwable;)V",
+            ) => Some(Self::LoggerLog3),
+            (
+                false,
+                "org/slf4j/Logger" | "org/apache/logging/log4j/Logger",
+                "isDebugEnabled" | "isTraceEnabled",
+                "()Z",
+            ) => Some(Self::LoggerIsEnabled(false)),
+            (
+                false,
+                "org/slf4j/Logger" | "org/apache/logging/log4j/Logger",
+                "isInfoEnabled" | "isWarnEnabled" | "isErrorEnabled" | "isFatalEnabled",
+                "()Z",
+            ) => Some(Self::LoggerIsEnabled(true)),
+            // --- Bounded hook-local Mixin CallbackInfo / CallbackInfoReturnable ---
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+                    | "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "cancel",
+                "()V",
+            ) => Some(Self::CallbackInfoCancel),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+                    | "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "isCancelled",
+                "()Z",
+            ) => Some(Self::CallbackInfoIsCancelled),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+                    | "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "isCancellable",
+                "()Z",
+            ) => Some(Self::CallbackInfoIsCancellable),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+                    | "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getId",
+                "()Ljava/lang/String;",
+            ) => Some(Self::CallbackInfoGetId),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "setReturnValue",
+                "(Ljava/lang/Object;)V",
+            ) => Some(Self::CallbackInfoSetReturnValue),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getReturnValue",
+                "()Ljava/lang/Object;",
+            ) => Some(Self::CallbackInfoGetReturnValue),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getReturnValueZ",
+                "()Z",
+            ) => Some(Self::CallbackInfoGetReturnValueBool),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getReturnValueI" | "getReturnValueB" | "getReturnValueC" | "getReturnValueS",
+                "()I" | "()B" | "()C" | "()S",
+            ) => Some(Self::CallbackInfoGetReturnValueInt),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getReturnValueJ",
+                "()J",
+            ) => Some(Self::CallbackInfoGetReturnValueLong),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getReturnValueF",
+                "()F",
+            ) => Some(Self::CallbackInfoGetReturnValueFloat),
+            (
+                false,
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                "getReturnValueD",
+                "()D",
+            ) => Some(Self::CallbackInfoGetReturnValueDouble),
+            // --- Pure declarative DFU DataResult / Codec / MapCodec / RecordCodecBuilder ---
+            (
+                true,
+                "com/mojang/serialization/DataResult",
+                "success",
+                "(Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+            ) => Some(Self::DataResultSuccess),
+            (
+                true,
+                "com/mojang/serialization/DataResult",
+                "error",
+                "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/DataResult;",
+            ) => Some(Self::DataResultError),
+            (false, "com/mojang/serialization/DataResult", "isSuccess", "()Z") => {
+                Some(Self::DataResultIsSuccess)
+            }
+            (false, "com/mojang/serialization/DataResult", "isError", "()Z") => {
+                Some(Self::DataResultIsError)
+            }
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "result",
+                "()Ljava/util/Optional;",
+            ) => Some(Self::DataResultResult),
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "error",
+                "()Ljava/util/Optional;",
+            ) => Some(Self::DataResultErrorOpt),
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "getOrThrow" | "orThrow",
+                "()Ljava/lang/Object;",
+            ) => Some(Self::DataResultGetOrThrow0),
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "getOrThrow",
+                "(Ljava/util/function/Function;)Ljava/lang/Object;",
+            ) => Some(Self::DataResultGetOrThrow1),
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "map",
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/DataResult;",
+            ) => Some(Self::DataResultMap),
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "flatMap",
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/DataResult;",
+            ) => Some(Self::DataResultFlatMap),
+            (
+                false,
+                "com/mojang/serialization/DataResult",
+                "promotePartial",
+                "(Ljava/util/function/Consumer;)Lcom/mojang/serialization/DataResult;",
+            ) => Some(Self::DataResultPromotePartial),
+            (
+                false,
+                "com/mojang/serialization/Codec"
+                    | "com/mojang/serialization/codecs/PrimitiveCodec"
+                    | "com/mojang/serialization/Codec$ResultFunction",
+                "fieldOf",
+                "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;",
+            ) => Some(Self::CodecFieldOf),
+            (
+                false,
+                "com/mojang/serialization/Codec"
+                    | "com/mojang/serialization/codecs/PrimitiveCodec",
+                "optionalFieldOf",
+                "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;",
+            ) => Some(Self::CodecOptionalFieldOf1),
+            (
+                false,
+                "com/mojang/serialization/Codec"
+                    | "com/mojang/serialization/codecs/PrimitiveCodec",
+                "optionalFieldOf",
+                "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;",
+            ) => Some(Self::CodecOptionalFieldOf2),
+            (
+                false,
+                "com/mojang/serialization/MapCodec",
+                "forGetter",
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+            ) => Some(Self::CodecForGetter),
+            (
+                false,
+                "com/mojang/serialization/Codec"
+                    | "com/mojang/serialization/codecs/PrimitiveCodec",
+                "listOf",
+                "()Lcom/mojang/serialization/Codec;",
+            ) => Some(Self::CodecListOf),
+            (
+                false,
+                "com/mojang/serialization/Codec"
+                    | "com/mojang/serialization/codecs/PrimitiveCodec"
+                    | "com/mojang/serialization/MapCodec",
+                "xmap" | "comapFlatMap" | "flatXmap" | "flatComapMap",
+                "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;"
+                    | "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;",
+            ) => Some(Self::CodecXmap),
+            (
+                true,
+                "com/mojang/serialization/Codec" | "com/mojang/serialization/MapCodec",
+                "unit",
+                "(Ljava/lang/Object;)Lcom/mojang/serialization/Codec;"
+                    | "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/Codec;"
+                    | "(Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;"
+                    | "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/MapCodec;",
+            ) => Some(Self::CodecUnit),
+            (
+                false,
+                "com/mojang/serialization/MapCodec",
+                "codec",
+                "()Lcom/mojang/serialization/Codec;",
+            ) => Some(Self::CodecCodec),
+            (
+                true,
+                "com/mojang/serialization/codecs/RecordCodecBuilder",
+                "create",
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;",
+            ) => Some(Self::RecordCodecBuilderCreate),
+            (
+                true,
+                "com/mojang/serialization/codecs/RecordCodecBuilder",
+                "mapCodec",
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;",
+            ) => Some(Self::RecordCodecBuilderMapCodec),
+            _ => {
+                if !is_static
+                    && class == "com/mojang/serialization/codecs/RecordCodecBuilder$Instance"
+                    && name == "group"
+                {
+                    if let Some(n) = count_dfu_app_params(descriptor) {
+                        return Some(Self::CodecInstanceGroup(n));
+                    }
+                }
+                if !is_static && name == "apply" && is_products_apply(class, descriptor) {
+                    return Some(Self::CodecProductsApply);
+                }
+                if is_static {
+                    match (class, name, descriptor) {
+                        ("com/google/common/collect/Lists", "newArrayList", "()Ljava/util/ArrayList;") => {
+                            return Some(Self::GuavaNewList0("java/util/ArrayList"));
+                        }
+                        ("com/google/common/collect/Lists", "newLinkedList", "()Ljava/util/LinkedList;") => {
+                            return Some(Self::GuavaNewList0("java/util/LinkedList"));
+                        }
+                        (
+                            "com/google/common/collect/Lists",
+                            "newArrayListWithExpectedSize" | "newArrayListWithCapacity",
+                            "(I)Ljava/util/ArrayList;",
+                        ) => return Some(Self::GuavaNewListCapacity),
+                        (
+                            "com/google/common/collect/Lists",
+                            "newArrayList",
+                            "([Ljava/lang/Object;)Ljava/util/ArrayList;",
+                        ) => return Some(Self::GuavaNewListArray),
+                        (
+                            "com/google/common/collect/Lists",
+                            "newArrayList",
+                            "(Ljava/lang/Iterable;)Ljava/util/ArrayList;",
+                        ) => return Some(Self::GuavaNewListIterable),
+                        ("com/google/common/collect/Sets", "newHashSet", "()Ljava/util/HashSet;") => {
+                            return Some(Self::GuavaNewSet0("java/util/HashSet"));
+                        }
+                        (
+                            "com/google/common/collect/Sets",
+                            "newLinkedHashSet",
+                            "()Ljava/util/LinkedHashSet;",
+                        ) => return Some(Self::GuavaNewSet0("java/util/LinkedHashSet")),
+                        (
+                            "com/google/common/collect/Sets",
+                            "newHashSet",
+                            "([Ljava/lang/Object;)Ljava/util/HashSet;",
+                        ) => return Some(Self::GuavaNewSetArray),
+                        (
+                            "com/google/common/collect/Sets",
+                            "newHashSet",
+                            "(Ljava/lang/Iterable;)Ljava/util/HashSet;",
+                        ) => return Some(Self::GuavaNewSetIterable),
+                        ("com/google/common/collect/Maps", "newHashMap", "()Ljava/util/HashMap;") => {
+                            return Some(Self::GuavaNewMap0("java/util/HashMap"));
+                        }
+                        (
+                            "com/google/common/collect/Maps",
+                            "newLinkedHashMap",
+                            "()Ljava/util/LinkedHashMap;",
+                        ) => return Some(Self::GuavaNewMap0("java/util/LinkedHashMap")),
+                        (
+                            "com/google/common/collect/Maps",
+                            "newHashMapWithExpectedSize",
+                            "(I)Ljava/util/HashMap;",
+                        ) => return Some(Self::GuavaNewMapCapacity),
+                        _ => {}
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -5703,25 +6973,55 @@ impl PureJdkOp {
             Self::CollectionsEmptyList
             | Self::CollectionsEmptySet
             | Self::CollectionsEmptyMap
-            | Self::OptionalEmpty => (0, 1),
-            Self::ListOf(n) | Self::SetOf(n) => (usize::from(n), 1 - i32::from(n)),
+            | Self::OptionalEmpty
+            | Self::StreamEmpty
+            | Self::IntStreamEmpty
+            | Self::CollectorsToList
+            | Self::CollectorsToUnmodifiableList
+            | Self::CollectorsToSet
+            | Self::CollectorsToUnmodifiableSet
+            | Self::CollectorsJoining0
+            | Self::CollectorsCounting
+            | Self::ComparatorNaturalOrder
+            | Self::ComparatorReverseOrder
+            | Self::Log4jGetLogger0
+            | Self::LogUtilsGetLogger
+            | Self::GuavaNewList0(_)
+            | Self::GuavaNewSet0(_)
+            | Self::GuavaNewMap0(_) => (0, 1),
+            Self::ListOf(n) | Self::SetOf(n) | Self::EnumSetOf(n) => {
+                (usize::from(n), 1 - i32::from(n))
+            }
             Self::MapOfPairs(p) => {
                 let n = usize::from(p) * 2;
                 (n, 1 - n as i32)
             }
+            Self::CodecInstanceGroup(n) => (usize::from(n) + 1, -(i32::from(n))),
             // 1 slot -> 0 slots
             Self::CollectionClear
             | Self::IteratorRemove
             | Self::CollectionsReverse
-            | Self::KotlinCheckNotNull1 => (1, -1),
+            | Self::KotlinCheckNotNull1
+            | Self::CallbackInfoCancel => (1, -1),
             // 2 slots -> 0 slots
             Self::KotlinCheckNotNull
             | Self::MapPutAll
             | Self::StringBuilderSetLength
             | Self::ArraysFillInt
-            | Self::ArraysFillObj => (2, -2),
+            | Self::ArraysFillObj
+            | Self::IterableForEach
+            | Self::StreamForEach
+            | Self::IntStreamForEach
+            | Self::OptionalIfPresent
+            | Self::ListSort
+            | Self::MapForEach
+            | Self::LoggerLog1
+            | Self::CallbackInfoSetReturnValue
+            | Self::KotlinLambdaSuperInit => (2, -2),
             // 3 slots -> 0 slots
-            Self::ListAddAt => (3, -3),
+            Self::ListAddAt | Self::OptionalIfPresentOrElse | Self::LoggerLog2 => (3, -3),
+            // 4 slots -> 0 slots
+            Self::LoggerLog3 => (4, -4),
             // 1 slot -> 1 slot
             Self::ObjectsRequireNonNull
             | Self::ObjectsIsNull
@@ -5730,6 +7030,59 @@ impl PureJdkOp {
             | Self::ObjectsToString
             | Self::ObjectHashCode
             | Self::ObjectToString
+            | Self::ObjectGetClass
+            | Self::ClassGetName
+            | Self::ClassGetSimpleName
+            | Self::ClassIsEnum
+            | Self::ClassIsPrimitive
+            | Self::ClassGetEnumConstants
+            | Self::EnumSetNoneOf
+            | Self::EnumSetAllOf
+            | Self::EnumSetCopyOf
+            | Self::EnumSetComplementOf
+            | Self::CollectionStream
+            | Self::StreamOf1
+            | Self::StreamOfArray
+            | Self::StreamOfNullable
+            | Self::ArraysStreamObj
+            | Self::ArraysStreamInt
+            | Self::IntStreamOfArray
+            | Self::StreamDistinct
+            | Self::StreamSorted0
+            | Self::StreamToList
+            | Self::StreamFindFirst
+            | Self::StreamToArray0
+            | Self::IntStreamBoxed
+            | Self::IntStreamSum
+            | Self::IntStreamToArray
+            | Self::CollectorsJoining1
+            | Self::ComparatorComparing
+            | Self::ComparatorComparingInt
+            | Self::ComparatorReversed
+            | Self::OptionalOrElseThrow0
+            | Self::OptionalStream
+            | Self::Slf4jGetLogger
+            | Self::Log4jGetLogger1
+            | Self::LoggerIsEnabled(_)
+            | Self::CallbackInfoIsCancelled
+            | Self::CallbackInfoIsCancellable
+            | Self::CallbackInfoGetId
+            | Self::CallbackInfoGetReturnValue
+            | Self::CallbackInfoGetReturnValueBool
+            | Self::CallbackInfoGetReturnValueInt
+            | Self::CallbackInfoGetReturnValueFloat
+            | Self::DataResultSuccess
+            | Self::DataResultError
+            | Self::DataResultIsSuccess
+            | Self::DataResultIsError
+            | Self::DataResultResult
+            | Self::DataResultErrorOpt
+            | Self::DataResultGetOrThrow0
+            | Self::CodecListOf
+            | Self::CodecUnit
+            | Self::CodecCodec
+            | Self::RecordCodecBuilderCreate
+            | Self::RecordCodecBuilderMapCodec
             | Self::BoxBoolean
             | Self::UnboxBoolean
             | Self::BooleanParseBoolean
@@ -5788,6 +7141,12 @@ impl PureJdkOp {
             | Self::EnumOrdinal
             | Self::ThrowableGetMessage
             | Self::ThrowableGetCause
+            | Self::GuavaNewListCapacity
+            | Self::GuavaNewListArray
+            | Self::GuavaNewListIterable
+            | Self::GuavaNewSetArray
+            | Self::GuavaNewSetIterable
+            | Self::GuavaNewMapCapacity
             | Self::StringValueOf(
                 StringConcatArg::Boolean
                 | StringConcatArg::Char
@@ -5802,7 +7161,11 @@ impl PureJdkOp {
             Self::UnboxLong
             | Self::UnboxDouble
             | Self::LongParseLong
-            | Self::DoubleParseDouble => (1, 1),
+            | Self::DoubleParseDouble
+            | Self::StreamCount
+            | Self::IntStreamCount
+            | Self::CallbackInfoGetReturnValueLong
+            | Self::CallbackInfoGetReturnValueDouble => (1, 1),
             // 2 slots -> 1 slot
             Self::ObjectsRequireNonNullMsg
             | Self::ObjectsEquals
@@ -5823,6 +7186,51 @@ impl PureJdkOp {
             | Self::StringLastIndexOfChar
             | Self::StringLastIndexOfStr
             | Self::StringCompareTo
+            | Self::StringFormat2
+            | Self::StringFormatted
+            | Self::StringToLowerCaseLocale
+            | Self::StringToUpperCaseLocale
+            | Self::ClassIsInstance
+            | Self::ClassCast
+            | Self::ClassIsAssignableFrom
+            | Self::EnumValueOf
+            | Self::EnumSetOfVarargs
+            | Self::StreamConcat
+            | Self::IntStreamRange
+            | Self::IntStreamRangeClosed
+            | Self::StreamMap
+            | Self::StreamFilter
+            | Self::StreamFlatMap
+            | Self::StreamPeek
+            | Self::StreamSorted1
+            | Self::StreamMapToInt
+            | Self::StreamCollect
+            | Self::StreamAnyMatch
+            | Self::StreamAllMatch
+            | Self::StreamNoneMatch
+            | Self::StreamToArrayTyped
+            | Self::StreamReduce1
+            | Self::StreamMinMax(_)
+            | Self::IntStreamMap
+            | Self::IntStreamFilter
+            | Self::IntStreamMapToObj
+            | Self::IntStreamAnyMatch
+            | Self::IntStreamAllMatch
+            | Self::IntStreamNoneMatch
+            | Self::CollectorsToMap2
+            | Self::OptionalMap
+            | Self::OptionalFilter
+            | Self::OptionalFlatMap
+            | Self::OptionalOrElseGet
+            | Self::OptionalOrElseThrow1
+            | Self::CollectionRemoveIf
+            | Self::DataResultGetOrThrow1
+            | Self::DataResultMap
+            | Self::DataResultFlatMap
+            | Self::DataResultPromotePartial
+            | Self::CodecFieldOf
+            | Self::CodecOptionalFieldOf1
+            | Self::CodecForGetter
             | Self::CollectionAdd
             | Self::CollectionAddAll
             | Self::ListGet
@@ -5863,14 +7271,24 @@ impl PureJdkOp {
             Self::StringSubstring2
             | Self::StringReplaceChar
             | Self::StringReplaceSeq
+            | Self::StringFormatLocale
             | Self::ListSet
             | Self::ListSubList
             | Self::MapPut
             | Self::MapPutIfAbsent
             | Self::MapGetOrDefault
+            | Self::MapComputeIfAbsent
+            | Self::StreamLimit
+            | Self::StreamSkip
+            | Self::StreamReduce2
+            | Self::CollectorsJoining3
+            | Self::CollectorsToMap3
+            | Self::CodecOptionalFieldOf2
+            | Self::CodecXmap
+            | Self::CodecProductsApply
             | Self::StringBuilderAppend(StringConcatArg::Long | StringConcatArg::Double) => (3, -2),
             // 4 slots -> 1 slot
-            Self::LongCompare | Self::DoubleCompare => (4, -3),
+            Self::LongCompare | Self::DoubleCompare | Self::MapMerge => (4, -3),
         }
     }
 
@@ -5879,27 +7297,68 @@ impl PureJdkOp {
             Self::CollectionsEmptyList
             | Self::CollectionsEmptySet
             | Self::CollectionsEmptyMap
-            | Self::OptionalEmpty => (0, 1),
-            Self::ListOf(n) | Self::SetOf(n) => (usize::from(n), 1 - i32::from(n)),
+            | Self::OptionalEmpty
+            | Self::StreamEmpty
+            | Self::IntStreamEmpty
+            | Self::CollectorsToList
+            | Self::CollectorsToUnmodifiableList
+            | Self::CollectorsToSet
+            | Self::CollectorsToUnmodifiableSet
+            | Self::CollectorsJoining0
+            | Self::CollectorsCounting
+            | Self::ComparatorNaturalOrder
+            | Self::ComparatorReverseOrder
+            | Self::Log4jGetLogger0
+            | Self::LogUtilsGetLogger
+            | Self::GuavaNewList0(_)
+            | Self::GuavaNewSet0(_)
+            | Self::GuavaNewMap0(_) => (0, 1),
+            Self::ListOf(n) | Self::SetOf(n) | Self::EnumSetOf(n) => {
+                (usize::from(n), 1 - i32::from(n))
+            }
             Self::MapOfPairs(p) => {
                 let n = usize::from(p) * 2;
                 (n, 1 - n as i32)
             }
-            Self::CollectionClear | Self::IteratorRemove | Self::CollectionsReverse => (1, -1),
+            Self::CodecInstanceGroup(n) => (usize::from(n) + 1, -(i32::from(n))),
+            Self::CollectionClear
+            | Self::IteratorRemove
+            | Self::CollectionsReverse
+            | Self::KotlinCheckNotNull1
+            | Self::CallbackInfoCancel => (1, -1),
             Self::KotlinCheckNotNull
             | Self::MapPutAll
             | Self::StringBuilderSetLength
             | Self::ArraysFillInt
-            | Self::ArraysFillObj => (2, -2),
-            Self::ListAddAt => (3, -3),
+            | Self::ArraysFillObj
+            | Self::IterableForEach
+            | Self::StreamForEach
+            | Self::IntStreamForEach
+            | Self::OptionalIfPresent
+            | Self::ListSort
+            | Self::MapForEach
+            | Self::LoggerLog1
+            | Self::CallbackInfoSetReturnValue
+            | Self::KotlinLambdaSuperInit => (2, -2),
+            Self::ListAddAt | Self::OptionalIfPresentOrElse | Self::LoggerLog2 => (3, -3),
+            Self::LoggerLog3 => (4, -4),
+            Self::MapMerge => (4, -3),
             Self::StringSubstring2
             | Self::StringReplaceChar
             | Self::StringReplaceSeq
+            | Self::StringFormatLocale
             | Self::ListSet
             | Self::ListSubList
             | Self::MapPut
             | Self::MapPutIfAbsent
-            | Self::MapGetOrDefault => (3, -2),
+            | Self::MapGetOrDefault
+            | Self::MapComputeIfAbsent
+            | Self::StreamReduce2
+            | Self::CollectorsJoining3
+            | Self::CollectorsToMap3
+            | Self::CodecOptionalFieldOf2
+            | Self::CodecXmap
+            | Self::CodecProductsApply => (3, -2),
             Self::ObjectsRequireNonNullMsg
             | Self::ObjectsEquals
             | Self::ObjectsToStringDefault
@@ -5921,6 +7380,53 @@ impl PureJdkOp {
             | Self::StringLastIndexOfChar
             | Self::StringLastIndexOfStr
             | Self::StringCompareTo
+            | Self::StringFormat2
+            | Self::StringFormatted
+            | Self::StringToLowerCaseLocale
+            | Self::StringToUpperCaseLocale
+            | Self::ClassIsInstance
+            | Self::ClassCast
+            | Self::ClassIsAssignableFrom
+            | Self::EnumValueOf
+            | Self::EnumSetOfVarargs
+            | Self::StreamConcat
+            | Self::IntStreamRange
+            | Self::IntStreamRangeClosed
+            | Self::StreamMap
+            | Self::StreamFilter
+            | Self::StreamFlatMap
+            | Self::StreamPeek
+            | Self::StreamLimit
+            | Self::StreamSkip
+            | Self::StreamSorted1
+            | Self::StreamMapToInt
+            | Self::StreamCollect
+            | Self::StreamAnyMatch
+            | Self::StreamAllMatch
+            | Self::StreamNoneMatch
+            | Self::StreamToArrayTyped
+            | Self::StreamReduce1
+            | Self::StreamMinMax(_)
+            | Self::IntStreamMap
+            | Self::IntStreamFilter
+            | Self::IntStreamMapToObj
+            | Self::IntStreamAnyMatch
+            | Self::IntStreamAllMatch
+            | Self::IntStreamNoneMatch
+            | Self::CollectorsToMap2
+            | Self::OptionalMap
+            | Self::OptionalFilter
+            | Self::OptionalFlatMap
+            | Self::OptionalOrElseGet
+            | Self::OptionalOrElseThrow1
+            | Self::CollectionRemoveIf
+            | Self::DataResultGetOrThrow1
+            | Self::DataResultMap
+            | Self::DataResultFlatMap
+            | Self::DataResultPromotePartial
+            | Self::CodecFieldOf
+            | Self::CodecOptionalFieldOf1
+            | Self::CodecForGetter
             | Self::CollectionAdd
             | Self::CollectionAddAll
             | Self::ListGet
@@ -5945,6 +7451,54 @@ impl PureJdkOp {
             _ => (1, 0),
         }
     }
+}
+
+/// Count `Lcom/mojang/datafixers/kinds/App;` parameters (1..=16) for `RecordCodecBuilder$Instance.group`.
+fn count_dfu_app_params(descriptor: &str) -> Option<u8> {
+    let close = descriptor.find(')')?;
+    let body = descriptor.strip_prefix('(')?[..close - 1].as_bytes();
+    let ret = &descriptor[close + 1..];
+    let unit = b"Lcom/mojang/datafixers/kinds/App;";
+    if body.is_empty() || !body.len().is_multiple_of(unit.len()) {
+        return None;
+    }
+    let count = body.len() / unit.len();
+    if !(1..=16).contains(&count) {
+        return None;
+    }
+    for chunk in body.chunks_exact(unit.len()) {
+        if chunk != unit {
+            return None;
+        }
+    }
+    let expected_ret = format!("Lcom/mojang/datafixers/Products$P{count};");
+    if ret == expected_ret {
+        Some(count as u8)
+    } else {
+        None
+    }
+}
+
+/// `true` when `(class, descriptor)` is `com/mojang/datafixers/Products$P{1..=16}.apply(Applicative, Function*)App`.
+fn is_products_apply(class: &str, descriptor: &str) -> bool {
+    let Some(suffix) = class.strip_prefix("com/mojang/datafixers/Products$P") else {
+        return false;
+    };
+    let Ok(n) = suffix.parse::<u8>() else {
+        return false;
+    };
+    if !(1..=16).contains(&n) {
+        return false;
+    }
+    let expected_fn = match n {
+        1 => "Ljava/util/function/Function;".to_string(),
+        2 => "Ljava/util/function/BiFunction;".to_string(),
+        k => format!("Lcom/mojang/datafixers/util/Function{k};"),
+    };
+    let expected = format!(
+        "(Lcom/mojang/datafixers/kinds/Applicative;{expected_fn})Lcom/mojang/datafixers/kinds/App;"
+    );
+    descriptor == expected
 }
 
 /// Count `Ljava/lang/Object;` parameters in `(... )<ret>` for `List.of` / `Set.of` / `Map.of`.
@@ -6100,8 +7654,14 @@ enum Insn {
     },
     /// Method-level pure JDK/Kotlin intrinsic (boxing, `Objects`, `String`).
     PureJdkCall(PureJdkOp),
+    /// Widened `ldc`/`ldc_w` of a non-forbidden `CONSTANT_Class` literal -> interned `ClassToken`.
+    LdcClass(String),
+    /// Read-only pure immutable JDK/Kotlin/DFU/Log4j static constant field (`getstatic`).
+    PureConst(PureConstKind),
     /// Read `Vec3.x` / `.y` / `.z` (`axis` = `0`/`1`/`2`) from an arena `Vec3`.
     ReadVec3Coord(u8),
+    /// Read `AABB.minX..maxZ` (`axis` = `0..=5`) from an arena `AABB`.
+    ReadAabbCoord(u8),
     /// `arraylength`.
     ArrayLength,
     /// `*aload`.
@@ -6277,7 +7837,10 @@ impl Insn {
                 | Self::MakeLambda { .. }
                 | Self::InvokeSam { .. }
                 | Self::PureJdkCall(_)
+                | Self::LdcClass(_)
+                | Self::PureConst(_)
                 | Self::ReadVec3Coord(_)
+                | Self::ReadAabbCoord(_)
                 | Self::ArrayLength
                 | Self::ArrayLoad(_)
                 | Self::ArrayStore(_)
@@ -6373,7 +7936,8 @@ impl Insn {
                 (pops, push - pops as i32)
             }
             Self::PureJdkCall(op) => op.stack_effect(),
-            Self::ReadVec3Coord(_) => (1, 1),
+            Self::LdcClass(_) | Self::PureConst(_) => (0, 1),
+            Self::ReadVec3Coord(_) | Self::ReadAabbCoord(_) => (1, 1),
             Self::ArrayLength => (1, 0),
             Self::ArrayLoad(kind) => (2, kind.value_width() as i32 - 2),
             Self::ArrayStore(kind) => {
@@ -6483,7 +8047,8 @@ impl Insn {
                 (pops, i32::from(result.is_some()) - pops as i32)
             }
             Self::PureJdkCall(op) => op.elem_effect(),
-            Self::ReadVec3Coord(_) => (1, 0),
+            Self::LdcClass(_) | Self::PureConst(_) => (0, 1),
+            Self::ReadVec3Coord(_) | Self::ReadAabbCoord(_) => (1, 0),
             Self::LReturn | Self::DReturn => (1, -1),
             other => other.stack_effect(),
         })
@@ -7278,6 +8843,12 @@ fn decode_invoke_special(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<
             width: 3,
         });
     }
+    if class == "kotlin/jvm/internal/Lambda" && descriptor == "(I)V" {
+        return Ok(Decoded {
+            insn: Insn::PureJdkCall(PureJdkOp::KotlinLambdaSuperInit),
+            width: 3,
+        });
+    }
     if !arena_constructible(class, Some(descriptor)) {
         return Err(verr(VmError::UnsupportedAllocation {
             offset: at,
@@ -7554,13 +9125,21 @@ fn decode_invoke_dynamic(
                     .class_methods
                     .iter()
                     .any(|m| m.name == impl_name && m.descriptor == impl_desc);
+            let impl_opcode = if impl_kind == 6 { 0xB8 } else { 0xB6 };
+            let pure_jdk_ref =
+                PureJdkOp::resolve(impl_opcode, impl_owner, impl_name, impl_desc).is_some();
+            let ctor_ref = impl_kind == 8
+                && impl_name == "<init>"
+                && (arena_constructible(impl_owner, Some(impl_desc))
+                    || impl_owner == ctx.own_class);
             let allowlisted_host = matches!(
                 resolve_host_call(impl_owner, impl_name, impl_desc),
                 HostResolution::Kind(_)
             ) || matches!(
                 resolve_mod_host_call(impl_owner, impl_name, impl_desc),
                 ModHostResolution::Kind(_)
-            );
+            ) || pure_jdk_ref
+                || ctor_ref;
             if !same_class && !allowlisted_host {
                 return Err(verr(VmError::UnsupportedInvokeDynamic {
                     offset: at,
@@ -7622,10 +9201,26 @@ fn decode_invoke(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DRes
             Insn::Invoke(kind)
         }
         HostResolution::Forbidden => {
-            return Err(verr(VmError::ForbiddenHostClass {
-                offset: at,
-                class: class.to_string(),
-            }))
+            // Only the 8 pure non-reflective ClassToken metadata/identity ops
+            // on `java/lang/Class` are permitted in widened mode; every
+            // reflective method (`forName`, `getMethod`, `getDeclaredField`,
+            // `getClassLoader`, `newInstance`, etc.) remains strictly forbidden.
+            if wide && class == "java/lang/Class" {
+                if let Some(pure_op) = PureJdkOp::resolve(opcode, class, name, descriptor) {
+                    expected_count = Some(pure_op.stack_effect().0);
+                    Insn::PureJdkCall(pure_op)
+                } else {
+                    return Err(verr(VmError::ForbiddenHostClass {
+                        offset: at,
+                        class: class.to_string(),
+                    }));
+                }
+            } else {
+                return Err(verr(VmError::ForbiddenHostClass {
+                    offset: at,
+                    class: class.to_string(),
+                }));
+            }
         }
         other => {
             // A widened method may also call the multi-subsystem surface.
@@ -7753,6 +9348,19 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
                 width: 3,
             });
         }
+        if matches!(
+            class,
+            "net/minecraft/world/level/Level"
+                | "net/minecraft/server/level/ServerLevel"
+                | "net/minecraft/world/level/LevelAccessor"
+        ) && name == "random"
+            && descriptor == "Lnet/minecraft/util/RandomSource;"
+        {
+            return Ok(Decoded {
+                insn: Insn::InvokeMod(ModHostCall::LevelGetRandom),
+                width: 3,
+            });
+        }
         if class == "net/minecraft/world/phys/Vec3" && descriptor == "D" {
             let axis = match name {
                 "x" => Some(0),
@@ -7766,6 +9374,139 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
                     width: 3,
                 });
             }
+        }
+        if class == "net/minecraft/world/phys/AABB" && descriptor == "D" {
+            let axis = match name {
+                "minX" => Some(0),
+                "minY" => Some(1),
+                "minZ" => Some(2),
+                "maxX" => Some(3),
+                "maxY" => Some(4),
+                "maxZ" => Some(5),
+                _ => None,
+            };
+            if let Some(axis) = axis {
+                return Ok(Decoded {
+                    insn: Insn::ReadAabbCoord(axis),
+                    width: 3,
+                });
+            }
+        }
+    }
+    // Read-only pure immutable JDK / Kotlin / DFU / Log4j static constant fields.
+    // Writes (`putstatic` 0xB3) to any foreign class remain strictly forbidden.
+    if opcode == 0xB2 {
+        let pure_const = match (class, name, descriptor) {
+            ("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;") => Some(PureConstKind::BooleanTrue),
+            ("java/lang/Boolean", "FALSE", "Ljava/lang/Boolean;") => Some(PureConstKind::BooleanFalse),
+            ("java/util/Locale", "ROOT", "Ljava/util/Locale;") => Some(PureConstKind::LocaleRoot),
+            ("kotlin/Unit", "INSTANCE", "Lkotlin/Unit;") => Some(PureConstKind::KotlinUnit),
+            ("java/util/Collections", "EMPTY_LIST", "Ljava/util/List;") => {
+                Some(PureConstKind::EmptyList)
+            }
+            ("java/util/Collections", "EMPTY_SET", "Ljava/util/Set;") => {
+                Some(PureConstKind::EmptySet)
+            }
+            ("java/util/Collections", "EMPTY_MAP", "Ljava/util/Map;") => {
+                Some(PureConstKind::EmptyMap)
+            }
+            (
+                "com/mojang/serialization/Codec",
+                "BOOL",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("BOOL")),
+            (
+                "com/mojang/serialization/Codec",
+                "BYTE",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("BYTE")),
+            (
+                "com/mojang/serialization/Codec",
+                "SHORT",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("SHORT")),
+            (
+                "com/mojang/serialization/Codec",
+                "INT",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("INT")),
+            (
+                "com/mojang/serialization/Codec",
+                "LONG",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("LONG")),
+            (
+                "com/mojang/serialization/Codec",
+                "FLOAT",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("FLOAT")),
+            (
+                "com/mojang/serialization/Codec",
+                "DOUBLE",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("DOUBLE")),
+            (
+                "com/mojang/serialization/Codec",
+                "STRING",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("STRING")),
+            (
+                "com/mojang/serialization/Codec",
+                "BYTE_BUFFER",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("BYTE_BUFFER")),
+            (
+                "com/mojang/serialization/Codec",
+                "INT_STREAM",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("INT_STREAM")),
+            (
+                "com/mojang/serialization/Codec",
+                "LONG_STREAM",
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+                    | "Lcom/mojang/serialization/Codec;",
+            ) => Some(PureConstKind::CodecPrimitive("LONG_STREAM")),
+            ("org/apache/logging/log4j/Level", "OFF", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("OFF"))
+            }
+            ("org/apache/logging/log4j/Level", "FATAL", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("FATAL"))
+            }
+            ("org/apache/logging/log4j/Level", "ERROR", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("ERROR"))
+            }
+            ("org/apache/logging/log4j/Level", "WARN", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("WARN"))
+            }
+            ("org/apache/logging/log4j/Level", "INFO", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("INFO"))
+            }
+            ("org/apache/logging/log4j/Level", "DEBUG", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("DEBUG"))
+            }
+            ("org/apache/logging/log4j/Level", "TRACE", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("TRACE"))
+            }
+            ("org/apache/logging/log4j/Level", "ALL", "Lorg/apache/logging/log4j/Level;") => {
+                Some(PureConstKind::Log4jLevel("ALL"))
+            }
+            _ => None,
+        };
+        if let Some(kind) = pure_const {
+            return Ok(Decoded {
+                insn: Insn::PureConst(kind),
+                width: 3,
+            });
         }
     }
     let value_type = if class == ctx.own_class {
@@ -7877,14 +9618,14 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
         0x12 => {
             let index = u16::from(operand_u1(0)?);
             Decoded {
-                insn: decode_ldc(cp, at, index)?,
+                insn: decode_ldc(cp, wide, at, index)?,
                 width: 2,
             }
         }
         0x13 => {
             let index = operand_u2()?;
             Decoded {
-                insn: decode_ldc(cp, at, index)?,
+                insn: decode_ldc(cp, wide, at, index)?,
                 width: 3,
             }
         }
@@ -8538,13 +10279,28 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
     })
 }
 
-/// Decode one `ldc`/`ldc_w` constant (int, float, or string).
-fn decode_ldc(cp: &ConstantPool, at: usize, index: u16) -> DResult<Insn> {
+/// Decode one `ldc`/`ldc_w` constant. Widened mode additionally allows
+/// non-forbidden `CONSTANT_Class` literals as non-reflective `ClassToken`s.
+fn decode_ldc(cp: &ConstantPool, wide: bool, at: usize, index: u16) -> DResult<Insn> {
     Ok(match cp.entry(index, "ldc constant")? {
         CpEntry::Integer(v) => Insn::Ldc(LdcConst::Int(*v)),
         CpEntry::Float(v) => Insn::Ldc(LdcConst::Float(*v)),
         CpEntry::String { utf8_index } => {
             Insn::Ldc(LdcConst::Str(cp.utf8(*utf8_index, "ldc string")?.to_string()))
+        }
+        CpEntry::Class { name_index } if wide => {
+            let internal = cp.utf8(*name_index, "ldc class")?;
+            let mut base = internal.trim_start_matches('[');
+            if let Some(inner) = base.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+                base = inner;
+            }
+            if is_forbidden_class(base) {
+                return Err(verr(VmError::ForbiddenHostClass {
+                    offset: at,
+                    class: internal.to_string(),
+                }));
+            }
+            Insn::LdcClass(internal.to_string())
         }
         _ => {
             return Err(verr(VmError::BadConstantKind {
@@ -9009,7 +10765,10 @@ pub fn execute_verified_method(
             | Insn::MakeLambda { .. }
             | Insn::InvokeSam { .. }
             | Insn::PureJdkCall(_)
+            | Insn::LdcClass(_)
+            | Insn::PureConst(_)
             | Insn::ReadVec3Coord(_)
+            | Insn::ReadAabbCoord(_)
             | Insn::ArrayLength
             | Insn::ArrayLoad(_)
             | Insn::ArrayStore(_) => {
@@ -9244,6 +11003,14 @@ fn wide_values_equal_depth(a: &WideValue, b: &WideValue, arena: &HookArena, dept
                         ..
                     }),
                 ) => c1 == c2 && o1 == o2,
+                (
+                    Some(ArenaPayload::ClassToken { class: c1 }),
+                    Some(ArenaPayload::ClassToken { class: c2 }),
+                ) => c1 == c2,
+                (
+                    Some(ArenaPayload::ConstToken { class: c1, tag: t1 }),
+                    Some(ArenaPayload::ConstToken { class: c2, tag: t2 }),
+                ) => c1 == c2 && t1 == t2,
                 _ => false,
             }
         }
@@ -9273,6 +11040,8 @@ fn wide_value_hash(v: &WideValue, arena: &HookArena) -> i32 {
         WideValue::Ref(h) if is_arena_handle(*h) => match arena.get(*h) {
             Some(ArenaPayload::Boxed { value, .. }) => wide_value_hash(value, arena),
             Some(ArenaPayload::EnumInstance { ordinal, .. }) => *ordinal,
+            Some(ArenaPayload::ClassToken { class }) => java_string_hash(class),
+            Some(ArenaPayload::ConstToken { tag, .. }) => java_string_hash(tag),
             Some(ArenaPayload::Optional { value: Some(inner) }) => wide_value_hash(inner, arena),
             Some(ArenaPayload::Optional { value: None }) => 0,
             _ => *h as i32,
@@ -9333,13 +11102,592 @@ fn extract_throwable_message(v: &WideValue, arena: &HookArena) -> Option<String>
     }
 }
 
+fn wide_value_to_display(v: &WideValue, arena: &HookArena) -> String {
+    match v {
+        WideValue::Int(x) => x.to_string(),
+        WideValue::Long(x) => x.to_string(),
+        WideValue::Float(x) => format_java_float(*x),
+        WideValue::Double(x) => format_java_double(*x),
+        WideValue::Str(s) => s.clone(),
+        WideValue::Ref(0) => "null".to_string(),
+        WideValue::Ref(h) if is_arena_handle(*h) => match arena.get(*h) {
+            Some(ArenaPayload::Boxed {
+                class: "java/lang/Boolean",
+                value: WideValue::Int(v),
+            }) => if *v != 0 { "true" } else { "false" }.to_string(),
+            Some(ArenaPayload::Boxed {
+                class: "java/lang/Character",
+                value: WideValue::Int(v),
+            }) => char::from_u32(*v as u32)
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+            Some(ArenaPayload::Boxed { value, .. }) => wide_value_to_display(value, arena),
+            Some(ArenaPayload::StringBuilder { buf }) => buf.clone(),
+            Some(ArenaPayload::EnumInstance { name, .. }) => name.clone(),
+            Some(ArenaPayload::ClassToken { class }) => {
+                format!("class {}", class.replace('/', "."))
+            }
+            Some(ArenaPayload::ConstToken { tag, .. }) => (*tag).to_string(),
+            Some(ArenaPayload::List { items, .. } | ArenaPayload::Set { items, .. }) => {
+                let mut out = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&wide_value_to_display(item, arena));
+                    if out.len() > MAX_STRING_LEN {
+                        break;
+                    }
+                }
+                out.push(']');
+                out
+            }
+            Some(ArenaPayload::Optional { value: Some(inner) }) => {
+                format!("Optional[{}]", wide_value_to_display(inner, arena))
+            }
+            Some(ArenaPayload::Optional { value: None }) => "Optional.empty".to_string(),
+            Some(other) => format!("{}@arena:{h:x}", other.runtime_class()),
+            None => format!("ref@{h:x}"),
+        },
+        WideValue::Ref(h) => format!("host@{h:x}"),
+    }
+}
+
+fn wide_value_as_i64(v: &WideValue, arena: &HookArena) -> Option<i64> {
+    match v {
+        WideValue::Int(x) => Some(i64::from(*x)),
+        WideValue::Long(x) => Some(*x),
+        WideValue::Ref(h) if is_arena_handle(*h) => match arena.get(*h) {
+            Some(ArenaPayload::Boxed {
+                value: WideValue::Int(x),
+                ..
+            }) => Some(i64::from(*x)),
+            Some(ArenaPayload::Boxed {
+                value: WideValue::Long(x),
+                ..
+            }) => Some(*x),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn wide_value_as_f64(v: &WideValue, arena: &HookArena) -> Option<f64> {
+    match v {
+        WideValue::Float(x) => Some(f64::from(*x)),
+        WideValue::Double(x) => Some(*x),
+        WideValue::Int(x) => Some(f64::from(*x)),
+        WideValue::Long(x) => Some(*x as f64),
+        WideValue::Ref(h) if is_arena_handle(*h) => match arena.get(*h) {
+            Some(ArenaPayload::Boxed { value, .. }) => wide_value_as_f64(value, arena),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn wide_value_as_bool(v: &WideValue, arena: &HookArena) -> bool {
+    match v {
+        WideValue::Int(x) => *x != 0,
+        WideValue::Ref(0) => false,
+        WideValue::Ref(h) if is_arena_handle(*h) => match arena.get(*h) {
+            Some(ArenaPayload::Boxed {
+                class: "java/lang/Boolean",
+                value: WideValue::Int(x),
+            }) => *x != 0,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Pure bounded `String.format` / `String.formatted` formatter (capped at `MAX_STRING_LEN`).
+fn format_java_printf(
+    fmt: &str,
+    args: &[WideValue],
+    arena: &HookArena,
+) -> Result<String, VmError> {
+    let bytes = fmt.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < bytes.len() {
+        if out.len() > MAX_STRING_LEN {
+            return Err(VmError::StringTooLong {
+                len: out.len(),
+                max: MAX_STRING_LEN,
+            });
+        }
+        if bytes[i] != b'%' {
+            let ch = fmt[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err(VmError::TypeMismatch("String.format trailing '%'"));
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'n' {
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        // Optional argument index (`1$`), flags (`-+# 0,(`), width, `.precision`.
+        let mut explicit_idx: Option<usize> = None;
+        let scan_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'$' && i > scan_start {
+            if let Ok(n) = fmt[scan_start..i].parse::<usize>() {
+                if n > 0 {
+                    explicit_idx = Some(n - 1);
+                }
+            }
+            i += 1;
+        } else {
+            i = scan_start;
+        }
+        let mut zero_pad = false;
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b'#' | b' ' | b'0' | b',' | b'(') {
+            if bytes[i] == b'0' {
+                zero_pad = true;
+            }
+            i += 1;
+        }
+        let w_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let width: usize = fmt[w_start..i].parse().unwrap_or(0).min(64);
+        let mut precision: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let p_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            precision = Some(fmt[p_start..i].parse().unwrap_or(0).min(32));
+        }
+        if i >= bytes.len() {
+            return Err(VmError::TypeMismatch("String.format truncated specifier"));
+        }
+        let spec = bytes[i] as char;
+        i += 1;
+        let idx = match explicit_idx {
+            Some(k) => k,
+            None => {
+                let k = arg_idx;
+                arg_idx += 1;
+                k
+            }
+        };
+        let Some(val) = args.get(idx) else {
+            return Err(VmError::TypeMismatch("String.format missing format argument"));
+        };
+        let mut piece = match spec {
+            's' => wide_value_to_display(val, arena),
+            'S' => wide_value_to_display(val, arena).to_ascii_uppercase(),
+            'b' => if wide_value_as_bool(val, arena) { "true" } else { "false" }.to_string(),
+            'B' => if wide_value_as_bool(val, arena) { "TRUE" } else { "FALSE" }.to_string(),
+            'd' => wide_value_as_i64(val, arena)
+                .ok_or(VmError::TypeMismatch("String.format %d non-integer"))?
+                .to_string(),
+            'x' => format!(
+                "{:x}",
+                wide_value_as_i64(val, arena)
+                    .ok_or(VmError::TypeMismatch("String.format %x non-integer"))?
+            ),
+            'X' => format!(
+                "{:X}",
+                wide_value_as_i64(val, arena)
+                    .ok_or(VmError::TypeMismatch("String.format %X non-integer"))?
+            ),
+            'o' => format!(
+                "{:o}",
+                wide_value_as_i64(val, arena)
+                    .ok_or(VmError::TypeMismatch("String.format %o non-integer"))?
+            ),
+            'c' | 'C' => {
+                let code = wide_value_as_i64(val, arena)
+                    .ok_or(VmError::TypeMismatch("String.format %c non-char"))? as u32;
+                let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                if spec == 'C' {
+                    ch.to_uppercase().to_string()
+                } else {
+                    ch.to_string()
+                }
+            }
+            'f' | 'e' | 'E' | 'g' | 'G' => {
+                let f = wide_value_as_f64(val, arena)
+                    .ok_or(VmError::TypeMismatch("String.format %f non-float"))?;
+                let prec = precision.unwrap_or(6);
+                format!("{f:.prec$}")
+            }
+            _ => return Err(VmError::TypeMismatch("String.format unsupported specifier")),
+        };
+        if width > piece.len() {
+            let pad = if zero_pad { '0' } else { ' ' };
+            let prefix: String = std::iter::repeat_n(pad, width - piece.len()).collect();
+            piece = format!("{prefix}{piece}");
+        }
+        out.push_str(&piece);
+    }
+    if out.len() > MAX_STRING_LEN {
+        return Err(VmError::StringTooLong {
+            len: out.len(),
+            max: MAX_STRING_LEN,
+        });
+    }
+    Ok(out)
+}
+
+fn format_slf4j_message(template: &str, args: &[WideValue], arena: &HookArena) -> String {
+    let mut out = String::new();
+    let mut arg_idx = 0usize;
+    let mut rest = template;
+    while let Some(pos) = rest.find("{}") {
+        out.push_str(&rest[..pos]);
+        if let Some(arg) = args.get(arg_idx) {
+            out.push_str(&wide_value_to_display(arg, arena));
+            arg_idx += 1;
+        } else {
+            out.push_str("{}");
+        }
+        rest = &rest[pos + 2..];
+        if out.len() >= MAX_STRING_LEN {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Reusable bounded invocation of an `ArenaPayload::Lambda` (same-class method,
+/// pure JDK method reference, host method reference, or constructor reference)
+/// sharing caller `fuel`, `executed`, `arena`, and `depth + 1`.
+#[allow(clippy::too_many_arguments)]
+fn invoke_arena_lambda(
+    lambda_val: &WideValue,
+    expected_sam: Option<(&str, &str)>,
+    call_args: &[WideValue],
+    caller: &VerifiedMethod,
+    host: &mut dyn WideSubsetVmHost,
+    fuel: u32,
+    executed: &mut u32,
+    arena: &mut HookArena,
+    depth: usize,
+) -> Result<Option<WideValue>, VmError> {
+    if depth + 1 > MAX_LAMBDA_CALL_DEPTH {
+        return Err(VmError::CallDepthExceeded {
+            depth: depth + 1,
+            max: MAX_LAMBDA_CALL_DEPTH,
+        });
+    }
+    let WideValue::Ref(handle) = lambda_val else {
+        return Err(VmError::TypeMismatch("lambda invocation on non-reference"));
+    };
+    let (lam_iface, lam_method, impl_owner, impl_name, impl_descriptor, impl_is_static, captures) =
+        match arena.get(*handle) {
+            Some(ArenaPayload::Lambda {
+                sam_interface,
+                sam_method,
+                impl_owner,
+                impl_name,
+                impl_descriptor,
+                impl_is_static,
+                captures,
+            }) => (
+                sam_interface.clone(),
+                sam_method.clone(),
+                impl_owner.clone(),
+                impl_name.clone(),
+                impl_descriptor.clone(),
+                *impl_is_static,
+                captures.clone(),
+            ),
+            _ => {
+                return Err(VmError::TypeMismatch(
+                    "lambda invocation receiver is not an arena lambda",
+                ))
+            }
+        };
+    if let Some((want_iface, want_method)) = expected_sam {
+        if lam_iface != want_iface || lam_method != want_method {
+            return Err(VmError::ClassCastFailed {
+                actual: lam_iface,
+                expected: want_iface.to_string(),
+            });
+        }
+    }
+    let mut full_args = captures;
+    full_args.extend_from_slice(call_args);
+    if let Some(target_verified) = caller
+        .lambda_targets
+        .get(&(impl_name.clone(), impl_descriptor.clone()))
+    {
+        return execute_verified_wide_inner(
+            target_verified,
+            &full_args,
+            host,
+            fuel,
+            executed,
+            arena,
+            depth + 1,
+        );
+    }
+    if impl_name == "<init>" && (arena_constructible(&impl_owner, Some(&impl_descriptor)) || impl_owner == caller.class_name) {
+        let h = arena.alloc_object(&impl_owner)?;
+        let init_payload = match impl_owner.as_str() {
+            "java/util/ArrayList" => Some(ArenaPayload::List {
+                class: "java/util/ArrayList",
+                items: if impl_descriptor == "(Ljava/util/Collection;)V" {
+                    extract_collection_items(&full_args[0], arena)?
+                } else {
+                    Vec::new()
+                },
+            }),
+            "java/util/LinkedList" => Some(ArenaPayload::List {
+                class: "java/util/LinkedList",
+                items: if impl_descriptor == "(Ljava/util/Collection;)V" {
+                    extract_collection_items(&full_args[0], arena)?
+                } else {
+                    Vec::new()
+                },
+            }),
+            "java/util/HashMap" => Some(ArenaPayload::Map {
+                class: "java/util/HashMap",
+                entries: if impl_descriptor == "(Ljava/util/Map;)V" {
+                    extract_map_entries(&full_args[0], arena)?
+                } else {
+                    Vec::new()
+                },
+            }),
+            "java/util/LinkedHashMap" => Some(ArenaPayload::Map {
+                class: "java/util/LinkedHashMap",
+                entries: if impl_descriptor == "(Ljava/util/Map;)V" {
+                    extract_map_entries(&full_args[0], arena)?
+                } else {
+                    Vec::new()
+                },
+            }),
+            "java/util/HashSet" => Some(ArenaPayload::Set {
+                class: "java/util/HashSet",
+                items: Vec::new(),
+            }),
+            "java/util/LinkedHashSet" => Some(ArenaPayload::Set {
+                class: "java/util/LinkedHashSet",
+                items: Vec::new(),
+            }),
+            "java/lang/StringBuilder" => Some(ArenaPayload::StringBuilder {
+                buf: if impl_descriptor == "(Ljava/lang/String;)V"
+                    || impl_descriptor == "(Ljava/lang/CharSequence;)V"
+                {
+                    extract_char_sequence(&full_args[0], arena)?
+                } else {
+                    String::new()
+                },
+            }),
+            _ => None,
+        };
+        if let Some(slot) = arena.get_mut(h) {
+            if let Some(payload) = init_payload {
+                *slot = payload;
+            } else if let ArenaPayload::Object {
+                descriptor, args, ..
+            } = slot
+            {
+                *descriptor = Some(impl_descriptor);
+                *args = full_args;
+            }
+        }
+        return Ok(Some(WideValue::Ref(h)));
+    }
+    let impl_opcode = if impl_is_static { 0xB8 } else { 0xB6 };
+    if let Some(pure_op) =
+        PureJdkOp::resolve(impl_opcode, &impl_owner, &impl_name, &impl_descriptor)
+    {
+        let mut mini_stack = full_args;
+        let mut mini_slots: usize = mini_stack.iter().map(|v| v.ty().slot_width()).sum();
+        let max_s = mini_slots.max(4) + 4;
+        execute_pure_jdk_op(
+            pure_op,
+            &mut mini_stack,
+            &mut mini_slots,
+            max_s,
+            caller,
+            host,
+            fuel,
+            executed,
+            arena,
+            depth + 1,
+        )?;
+        return Ok(mini_stack.pop());
+    }
+    if let HostResolution::Kind(kind) =
+        resolve_host_call(&impl_owner, &impl_name, &impl_descriptor)
+    {
+        let mut narrow_args = Vec::with_capacity(full_args.len());
+        for v in &full_args {
+            narrow_args.push(v.to_narrow()?);
+        }
+        reject_arena_escape(
+            host.accepts_arena_handles(),
+            &full_args,
+            &format!("{kind:?}"),
+        )?;
+        return Ok(host.call(kind, &narrow_args)?.map(|v| v.to_wide()));
+    }
+    if let ModHostResolution::Kind(kind) =
+        resolve_mod_host_call(&impl_owner, &impl_name, &impl_descriptor)
+    {
+        reject_arena_escape(
+            host.accepts_arena_handles(),
+            &full_args,
+            &format!("{kind:?}"),
+        )?;
+        return host.call_wide(kind, &full_args);
+    }
+    Err(VmError::UnknownHostCall {
+        offset: 0,
+        class: impl_owner,
+        method: impl_name,
+        descriptor: impl_descriptor,
+    })
+}
+
+fn natural_compare_wide(a: &WideValue, b: &WideValue, arena: &HookArena) -> Result<std::cmp::Ordering, VmError> {
+    match (a, b) {
+        (WideValue::Str(x), WideValue::Str(y)) => Ok(x.cmp(y)),
+        (WideValue::Int(x), WideValue::Int(y)) => Ok(x.cmp(y)),
+        (WideValue::Long(x), WideValue::Long(y)) => Ok(x.cmp(y)),
+        (WideValue::Float(x), WideValue::Float(y)) => Ok(x.total_cmp(y)),
+        (WideValue::Double(x), WideValue::Double(y)) => Ok(x.total_cmp(y)),
+        (WideValue::Ref(h1), WideValue::Ref(h2)) if is_arena_handle(*h1) && is_arena_handle(*h2) => {
+            match (arena.get(*h1), arena.get(*h2)) {
+                (
+                    Some(ArenaPayload::Boxed { value: v1, .. }),
+                    Some(ArenaPayload::Boxed { value: v2, .. }),
+                ) => natural_compare_wide(v1, v2, arena),
+                (
+                    Some(ArenaPayload::EnumInstance { ordinal: o1, .. }),
+                    Some(ArenaPayload::EnumInstance { ordinal: o2, .. }),
+                ) => Ok(o1.cmp(o2)),
+                _ => Err(VmError::TypeMismatch("values are not naturally comparable")),
+            }
+        }
+        _ => Err(VmError::TypeMismatch("values are not naturally comparable")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_wide_values(
+    a: &WideValue,
+    b: &WideValue,
+    cmp: Option<&WideValue>,
+    caller: &VerifiedMethod,
+    host: &mut dyn WideSubsetVmHost,
+    fuel: u32,
+    executed: &mut u32,
+    arena: &mut HookArena,
+    depth: usize,
+) -> Result<std::cmp::Ordering, VmError> {
+    let Some(cmp_val) = cmp else {
+        return natural_compare_wide(a, b, arena);
+    };
+    let WideValue::Ref(h) = cmp_val else {
+        return Err(VmError::TypeMismatch("Comparator must be a reference"));
+    };
+    if let Some(ArenaPayload::Comparator { kind }) = arena.get(*h).cloned() {
+        return match kind {
+            ArenaComparatorKind::Natural => natural_compare_wide(a, b, arena),
+            ArenaComparatorKind::Reverse => Ok(natural_compare_wide(a, b, arena)?.reverse()),
+            ArenaComparatorKind::KeyExtractor { key_fn, reversed } => {
+                let ka = invoke_arena_lambda(&key_fn, None, std::slice::from_ref(a), caller, host, fuel, executed, arena, depth)?
+                    .ok_or(VmError::TypeMismatch("Comparator key extractor returned void"))?;
+                let kb = invoke_arena_lambda(&key_fn, None, std::slice::from_ref(b), caller, host, fuel, executed, arena, depth)?
+                    .ok_or(VmError::TypeMismatch("Comparator key extractor returned void"))?;
+                let ord = natural_compare_wide(&ka, &kb, arena)?;
+                Ok(if reversed { ord.reverse() } else { ord })
+            }
+            ArenaComparatorKind::IntKeyExtractor { key_fn, reversed } => {
+                let ka = match invoke_arena_lambda(&key_fn, None, std::slice::from_ref(a), caller, host, fuel, executed, arena, depth)? {
+                    Some(WideValue::Int(v)) => v,
+                    _ => return Err(VmError::TypeMismatch("Comparator.comparingInt returned non-int")),
+                };
+                let kb = match invoke_arena_lambda(&key_fn, None, std::slice::from_ref(b), caller, host, fuel, executed, arena, depth)? {
+                    Some(WideValue::Int(v)) => v,
+                    _ => return Err(VmError::TypeMismatch("Comparator.comparingInt returned non-int")),
+                };
+                let ord = ka.cmp(&kb);
+                Ok(if reversed { ord.reverse() } else { ord })
+            }
+        };
+    }
+    match invoke_arena_lambda(cmp_val, None, &[a.clone(), b.clone()], caller, host, fuel, executed, arena, depth)? {
+        Some(WideValue::Int(c)) => Ok(c.cmp(&0)),
+        _ => Err(VmError::TypeMismatch("Comparator.compare must return int")),
+    }
+}
+
+fn take_stream_items(handle: u32, arena: &mut HookArena) -> Result<Vec<WideValue>, VmError> {
+    match arena.get_mut(handle) {
+        Some(ArenaPayload::Stream { items, consumed }) => {
+            if *consumed {
+                return Err(VmError::TypeMismatch(
+                    "Stream has already been operated upon or closed",
+                ));
+            }
+            *consumed = true;
+            Ok(std::mem::take(items))
+        }
+        _ => Err(VmError::TypeMismatch("expected hook-local Stream")),
+    }
+}
+
+fn take_int_stream_items(handle: u32, arena: &mut HookArena) -> Result<Vec<i32>, VmError> {
+    match arena.get_mut(handle) {
+        Some(ArenaPayload::IntStream { items, consumed }) => {
+            if *consumed {
+                return Err(VmError::TypeMismatch(
+                    "IntStream has already been operated upon or closed",
+                ));
+            }
+            *consumed = true;
+            Ok(std::mem::take(items))
+        }
+        _ => Err(VmError::TypeMismatch("expected hook-local IntStream")),
+    }
+}
+
+fn extract_codec_desc(v: &WideValue, arena: &HookArena) -> Result<CodecDescriptor, VmError> {
+    let WideValue::Ref(h) = v else {
+        return Err(VmError::TypeMismatch("expected Codec reference"));
+    };
+    match arena.get(*h) {
+        Some(ArenaPayload::Codec { desc, .. }) => Ok(desc.clone()),
+        _ => Err(VmError::TypeMismatch("expected hook-local Codec descriptor")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_pure_jdk_op(
     op: PureJdkOp,
     stack: &mut Vec<WideValue>,
     slots: &mut usize,
     max_stack: usize,
+    caller: &VerifiedMethod,
+    host: &mut dyn WideSubsetVmHost,
+    fuel: u32,
+    executed: &mut u32,
     arena: &mut HookArena,
-    host: &dyn WideSubsetVmHost,
+    depth: usize,
 ) -> Result<(), VmError> {
     macro_rules! pop {
         () => {
@@ -11006,6 +13354,2284 @@ fn execute_pure_jdk_op(
             };
             push!(cause);
         }
+        // --- Non-reflective ClassToken / Enum.valueOf / EnumSet / String.format ---
+        PureJdkOp::ObjectGetClass => {
+            let recv = pop!();
+            if matches!(recv, WideValue::Ref(0)) || !recv.is_ref_kind() {
+                return Err(VmError::TypeMismatch("Object.getClass on null"));
+            }
+            let cls = resolve_runtime_class(&recv, arena, host)
+                .map(Cow::into_owned)
+                .ok_or(VmError::TypeMismatch("Object.getClass unknown runtime type"))?;
+            let h = arena.intern_class_token(&cls)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ClassGetName => {
+            let h = pop_ref_handle!("Class.getName on null");
+            let name = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => class.replace('/', "."),
+                _ => return Err(VmError::TypeMismatch("Class.getName requires ClassToken")),
+            };
+            push_str_bounded!(name);
+        }
+        PureJdkOp::ClassGetSimpleName => {
+            let h = pop_ref_handle!("Class.getSimpleName on null");
+            let simple = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => class
+                    .rsplit(['/', '$'])
+                    .next()
+                    .unwrap_or(class.as_str())
+                    .to_string(),
+                _ => return Err(VmError::TypeMismatch("Class.getSimpleName requires ClassToken")),
+            };
+            push_str_bounded!(simple);
+        }
+        PureJdkOp::ClassIsInstance => {
+            let obj = pop!();
+            let h = pop_ref_handle!("Class.isInstance on null");
+            let target = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => class.clone(),
+                _ => return Err(VmError::TypeMismatch("Class.isInstance requires ClassToken")),
+            };
+            let matches = if matches!(obj, WideValue::Ref(0)) {
+                false
+            } else if let Some(actual) = resolve_runtime_class(&obj, arena, host) {
+                shim_surface().is_assignable(actual.as_ref(), &target)
+            } else {
+                false
+            };
+            push!(WideValue::Int(i32::from(matches)));
+        }
+        PureJdkOp::ClassCast => {
+            let obj = pop!();
+            let h = pop_ref_handle!("Class.cast on null");
+            let target = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => class.clone(),
+                _ => return Err(VmError::TypeMismatch("Class.cast requires ClassToken")),
+            };
+            if !matches!(obj, WideValue::Ref(0)) {
+                let actual = resolve_runtime_class(&obj, arena, host)
+                    .map(Cow::into_owned)
+                    .ok_or(VmError::TypeMismatch("Class.cast unknown object type"))?;
+                if !shim_surface().is_assignable(&actual, &target) {
+                    return Err(VmError::ClassCastFailed {
+                        actual,
+                        expected: target,
+                    });
+                }
+            }
+            push!(obj);
+        }
+        PureJdkOp::ClassIsAssignableFrom => {
+            let other_h = pop_ref_handle!("Class.isAssignableFrom arg null");
+            let self_h = pop_ref_handle!("Class.isAssignableFrom recv null");
+            let (self_cls, other_cls) = match (arena.get(self_h), arena.get(other_h)) {
+                (
+                    Some(ArenaPayload::ClassToken { class: s }),
+                    Some(ArenaPayload::ClassToken { class: o }),
+                ) => (s.clone(), o.clone()),
+                _ => {
+                    return Err(VmError::TypeMismatch(
+                        "Class.isAssignableFrom requires ClassToken operands",
+                    ))
+                }
+            };
+            push!(WideValue::Int(i32::from(
+                shim_surface().is_assignable(&other_cls, &self_cls)
+            )));
+        }
+        PureJdkOp::ClassIsEnum => {
+            let h = pop_ref_handle!("Class.isEnum on null");
+            let is_enum = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => {
+                    shim_surface().is_assignable(class, "java/lang/Enum")
+                        && class != "java/lang/Enum"
+                }
+                _ => return Err(VmError::TypeMismatch("Class.isEnum requires ClassToken")),
+            };
+            push!(WideValue::Int(i32::from(is_enum)));
+        }
+        PureJdkOp::ClassIsPrimitive => {
+            let h = pop_ref_handle!("Class.isPrimitive on null");
+            let is_prim = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => matches!(
+                    class.as_str(),
+                    "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" | "V"
+                        | "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void"
+                ),
+                _ => return Err(VmError::TypeMismatch("Class.isPrimitive requires ClassToken")),
+            };
+            push!(WideValue::Int(i32::from(is_prim)));
+        }
+        PureJdkOp::ClassGetEnumConstants => {
+            let h = pop_ref_handle!("Class.getEnumConstants on null");
+            let cls = match arena.get(h) {
+                Some(ArenaPayload::ClassToken { class }) => class.clone(),
+                _ => {
+                    return Err(VmError::TypeMismatch(
+                        "Class.getEnumConstants requires ClassToken",
+                    ))
+                }
+            };
+            let is_enum = shim_surface().is_assignable(&cls, "java/lang/Enum")
+                && cls != "java/lang/Enum";
+            if !is_enum {
+                push!(WideValue::Ref(0));
+            } else {
+                let names: Vec<String> = shim_surface()
+                    .class(&cls)
+                    .map(|row| {
+                        let expected_desc = format!(":L{cls};");
+                        row.fields
+                            .iter()
+                            .filter_map(|f| f.strip_suffix(&expected_desc))
+                            .filter(|n| !n.starts_with('$'))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut handles = Vec::with_capacity(names.len().min(MAX_ARENA_ARRAY_LEN));
+                for (ord, name) in names.into_iter().take(MAX_ARENA_ARRAY_LEN).enumerate() {
+                    let eh = arena.alloc(ArenaPayload::EnumInstance {
+                        class: cls.clone(),
+                        name,
+                        ordinal: ord as i32,
+                    })?;
+                    handles.push(WideValue::Ref(eh));
+                }
+                let arr_h = arena.alloc(ArenaPayload::Array {
+                    kind: ArrayKind::Ref,
+                    element_class: Some(cls),
+                    elements: handles,
+                })?;
+                push!(WideValue::Ref(arr_h));
+            }
+        }
+        PureJdkOp::EnumValueOf => {
+            let WideValue::Str(name) = pop!() else {
+                return Err(VmError::TypeMismatch("Enum.valueOf name must be non-null String"));
+            };
+            let cls_h = pop_ref_handle!("Enum.valueOf class is null");
+            let cls = match arena.get(cls_h) {
+                Some(ArenaPayload::ClassToken { class }) => class.clone(),
+                _ => return Err(VmError::TypeMismatch("Enum.valueOf requires ClassToken")),
+            };
+            if name.is_empty() || is_forbidden_class(&cls) {
+                return Err(VmError::TypeMismatch("Enum.valueOf invalid enum class or name"));
+            }
+            let ordinal = if let Some(row) = shim_surface().class(&cls) {
+                let expected_desc = format!(":L{cls};");
+                let constants: Vec<&str> = row
+                    .fields
+                    .iter()
+                    .filter_map(|f| f.strip_suffix(&expected_desc))
+                    .filter(|n| !n.starts_with('$'))
+                    .collect();
+                if !constants.is_empty() {
+                    match constants.iter().position(|c| *c == name) {
+                        Some(pos) => pos as i32,
+                        None => {
+                            return Err(VmError::TypeMismatch(
+                                "Enum.valueOf unknown enum constant",
+                            ))
+                        }
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let eh = arena.alloc(ArenaPayload::EnumInstance {
+                class: cls,
+                name,
+                ordinal,
+            })?;
+            push!(WideValue::Ref(eh));
+        }
+        PureJdkOp::EnumSetNoneOf => {
+            let cls_h = pop_ref_handle!("EnumSet.noneOf class is null");
+            if !matches!(arena.get(cls_h), Some(ArenaPayload::ClassToken { .. })) {
+                return Err(VmError::TypeMismatch("EnumSet.noneOf requires ClassToken"));
+            }
+            let h = arena.alloc_set("java/util/EnumSet", Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::EnumSetAllOf => {
+            let cls_h = pop_ref_handle!("EnumSet.allOf class is null");
+            let cls = match arena.get(cls_h) {
+                Some(ArenaPayload::ClassToken { class }) => class.clone(),
+                _ => return Err(VmError::TypeMismatch("EnumSet.allOf requires ClassToken")),
+            };
+            let mut items = Vec::new();
+            if let Some(row) = shim_surface().class(&cls) {
+                let expected_desc = format!(":L{cls};");
+                for (ord, cname) in row
+                    .fields
+                    .iter()
+                    .filter_map(|f| f.strip_suffix(&expected_desc))
+                    .filter(|n| !n.starts_with('$'))
+                    .take(MAX_ARENA_ARRAY_LEN)
+                    .enumerate()
+                {
+                    let eh = arena.alloc(ArenaPayload::EnumInstance {
+                        class: cls.clone(),
+                        name: cname.to_string(),
+                        ordinal: ord as i32,
+                    })?;
+                    items.push(WideValue::Ref(eh));
+                }
+            }
+            let h = arena.alloc_set("java/util/EnumSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::EnumSetOf(n) => {
+            let mut raw = Vec::with_capacity(usize::from(n));
+            for _ in 0..n {
+                let item = pop!();
+                if matches!(item, WideValue::Ref(0)) {
+                    return Err(VmError::TypeMismatch("EnumSet.of rejects null element"));
+                }
+                raw.push(item);
+            }
+            raw.reverse();
+            let mut items = Vec::new();
+            for item in raw {
+                if !items.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                    items.push(item);
+                }
+            }
+            let h = arena.alloc_set("java/util/EnumSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::EnumSetOfVarargs => {
+            let rest_arr = pop!();
+            let first = pop!();
+            if matches!(first, WideValue::Ref(0)) {
+                return Err(VmError::TypeMismatch("EnumSet.of rejects null first element"));
+            }
+            let mut items = vec![first];
+            if let WideValue::Ref(arr_h) = rest_arr {
+                if arr_h != 0 {
+                    let elems = match arena.get(arr_h) {
+                        Some(ArenaPayload::Array { elements, .. }) => elements.clone(),
+                        _ => return Err(VmError::TypeMismatch("EnumSet.of varargs expects array")),
+                    };
+                    for item in elems {
+                        if matches!(item, WideValue::Ref(0)) {
+                            return Err(VmError::TypeMismatch("EnumSet.of rejects null vararg"));
+                        }
+                        if !items.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+            let h = arena.alloc_set("java/util/EnumSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::EnumSetCopyOf => {
+            let col = pop!();
+            let raw = extract_collection_items(&col, arena)?;
+            let mut items = Vec::new();
+            for item in raw {
+                if !items.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                    items.push(item);
+                }
+            }
+            let h = arena.alloc_set("java/util/EnumSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::EnumSetComplementOf => {
+            let src = pop!();
+            let present = extract_collection_items(&src, arena)?;
+            let cls_opt = present.iter().find_map(|v| match v {
+                WideValue::Ref(eh) => match arena.get(*eh) {
+                    Some(ArenaPayload::EnumInstance { class, .. }) => Some(class.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let mut items = Vec::new();
+            if let Some(cls) = cls_opt {
+                if let Some(row) = shim_surface().class(&cls) {
+                    let expected_desc = format!(":L{cls};");
+                    for (ord, cname) in row
+                        .fields
+                        .iter()
+                        .filter_map(|f| f.strip_suffix(&expected_desc))
+                        .filter(|n| !n.starts_with('$'))
+                        .take(MAX_ARENA_ARRAY_LEN)
+                        .enumerate()
+                    {
+                        let already = present.iter().any(|v| match v {
+                            WideValue::Ref(eh) => matches!(
+                                arena.get(*eh),
+                                Some(ArenaPayload::EnumInstance { name, .. }) if name == cname
+                            ),
+                            _ => false,
+                        });
+                        if !already {
+                            let eh = arena.alloc(ArenaPayload::EnumInstance {
+                                class: cls.clone(),
+                                name: cname.to_string(),
+                                ordinal: ord as i32,
+                            })?;
+                            items.push(WideValue::Ref(eh));
+                        }
+                    }
+                }
+            }
+            let h = arena.alloc_set("java/util/EnumSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StringFormat2 | PureJdkOp::StringFormatted => {
+            let args_val = pop!();
+            let WideValue::Str(fmt) = pop!() else {
+                return Err(VmError::TypeMismatch("String.format expects String format"));
+            };
+            let args = match args_val {
+                WideValue::Ref(0) => Vec::new(),
+                WideValue::Ref(h) => match arena.get(h) {
+                    Some(ArenaPayload::Array { elements, .. }) => elements.clone(),
+                    _ => return Err(VmError::TypeMismatch("String.format expects Object[]")),
+                },
+                _ => return Err(VmError::TypeMismatch("String.format expects Object[]")),
+            };
+            let formatted = format_java_printf(&fmt, &args, arena)?;
+            push_str_bounded!(formatted);
+        }
+        PureJdkOp::StringFormatLocale => {
+            let args_val = pop!();
+            let WideValue::Str(fmt) = pop!() else {
+                return Err(VmError::TypeMismatch("String.format expects String format"));
+            };
+            let _locale = pop!();
+            let args = match args_val {
+                WideValue::Ref(0) => Vec::new(),
+                WideValue::Ref(h) => match arena.get(h) {
+                    Some(ArenaPayload::Array { elements, .. }) => elements.clone(),
+                    _ => return Err(VmError::TypeMismatch("String.format expects Object[]")),
+                },
+                _ => return Err(VmError::TypeMismatch("String.format expects Object[]")),
+            };
+            let formatted = format_java_printf(&fmt, &args, arena)?;
+            push_str_bounded!(formatted);
+        }
+        PureJdkOp::StringToLowerCaseLocale => {
+            let _locale = pop!();
+            let WideValue::Str(s) = pop!() else {
+                return Err(VmError::TypeMismatch("String.toLowerCase(Locale) expects String"));
+            };
+            push_str_bounded!(s.to_lowercase());
+        }
+        PureJdkOp::StringToUpperCaseLocale => {
+            let _locale = pop!();
+            let WideValue::Str(s) = pop!() else {
+                return Err(VmError::TypeMismatch("String.toUpperCase(Locale) expects String"));
+            };
+            push_str_bounded!(s.to_uppercase());
+        }
+        // --- Bounded hook-local Stream / IntStream / Collectors / Comparator / Lambda ops ---
+        PureJdkOp::CollectionStream => {
+            let col = pop!();
+            let items = extract_collection_items(&col, arena)?;
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamEmpty => {
+            let h = arena.alloc_stream(Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamOf1 => {
+            let v = pop!();
+            let h = arena.alloc_stream(vec![v])?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamOfNullable => {
+            let v = pop!();
+            let items = if matches!(v, WideValue::Ref(0)) {
+                Vec::new()
+            } else {
+                vec![v]
+            };
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamOfArray | PureJdkOp::ArraysStreamObj => {
+            let arr_h = pop_ref_handle!("Stream.of/Arrays.stream on null array");
+            let items = match arena.get(arr_h) {
+                Some(ArenaPayload::Array { elements, .. }) => elements.clone(),
+                _ => return Err(VmError::TypeMismatch("Stream.of/Arrays.stream requires array")),
+            };
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamConcat => {
+            let b_h = pop_ref_handle!("Stream.concat second stream null");
+            let a_h = pop_ref_handle!("Stream.concat first stream null");
+            let mut items = take_stream_items(a_h, arena)?;
+            let b_items = take_stream_items(b_h, arena)?;
+            if items.len() + b_items.len() > MAX_ARENA_ARRAY_LEN {
+                return Err(VmError::ArenaExhausted("arena stream element cap"));
+            }
+            items.extend(b_items);
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamEmpty => {
+            let h = arena.alloc_int_stream(Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ArraysStreamInt | PureJdkOp::IntStreamOfArray => {
+            let arr_h = pop_ref_handle!("IntStream.of/Arrays.stream on null int[]");
+            let elems = match arena.get(arr_h) {
+                Some(ArenaPayload::Array {
+                    kind: ArrayKind::Int,
+                    elements,
+                    ..
+                }) => elements
+                    .iter()
+                    .map(|v| match v {
+                        WideValue::Int(x) => Ok(*x),
+                        _ => Err(VmError::TypeMismatch("int[] element not Int")),
+                    })
+                    .collect::<Result<Vec<i32>, _>>()?,
+                _ => return Err(VmError::TypeMismatch("IntStream requires int[]")),
+            };
+            let h = arena.alloc_int_stream(elems)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamRange | PureJdkOp::IntStreamRangeClosed => {
+            let end = pop_int!();
+            let start = pop_int!();
+            let inclusive = matches!(op, PureJdkOp::IntStreamRangeClosed);
+            let mut items = Vec::new();
+            let mut cur = start;
+            while (inclusive && cur <= end) || (!inclusive && cur < end) {
+                if items.len() >= MAX_ARENA_ARRAY_LEN {
+                    return Err(VmError::ArenaExhausted("arena int-stream element cap"));
+                }
+                items.push(cur);
+                if cur == i32::MAX {
+                    break;
+                }
+                cur += 1;
+            }
+            let h = arena.alloc_int_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamMap => {
+            let func = pop!();
+            let sh = pop_ref_handle!("Stream.map on null");
+            let items = take_stream_items(sh, arena)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let mapped = invoke_arena_lambda(
+                    &func,
+                    None,
+                    &[item],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?
+                .ok_or(VmError::TypeMismatch("Stream.map lambda returned void"))?;
+                out.push(mapped);
+            }
+            let h = arena.alloc_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamFilter => {
+            let pred = pop!();
+            let sh = pop_ref_handle!("Stream.filter on null");
+            let items = take_stream_items(sh, arena)?;
+            let mut out = Vec::new();
+            for item in items {
+                let keep = match invoke_arena_lambda(
+                    &pred,
+                    None,
+                    std::slice::from_ref(&item),
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(b)) => b != 0,
+                    _ => return Err(VmError::TypeMismatch("Stream.filter predicate non-boolean")),
+                };
+                if keep {
+                    out.push(item);
+                }
+            }
+            let h = arena.alloc_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamFlatMap => {
+            let func = pop!();
+            let sh = pop_ref_handle!("Stream.flatMap on null");
+            let items = take_stream_items(sh, arena)?;
+            let mut out = Vec::new();
+            for item in items {
+                let sub = invoke_arena_lambda(
+                    &func,
+                    None,
+                    &[item],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?
+                .ok_or(VmError::TypeMismatch("Stream.flatMap lambda returned void"))?;
+                if let WideValue::Ref(sub_h) = sub {
+                    if sub_h != 0 {
+                        let sub_items = take_stream_items(sub_h, arena)?;
+                        if out.len() + sub_items.len() > MAX_ARENA_ARRAY_LEN {
+                            return Err(VmError::ArenaExhausted("arena stream element cap"));
+                        }
+                        out.extend(sub_items);
+                    }
+                }
+            }
+            let h = arena.alloc_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamPeek => {
+            let consumer = pop!();
+            let sh = pop_ref_handle!("Stream.peek on null");
+            let items = take_stream_items(sh, arena)?;
+            for item in &items {
+                invoke_arena_lambda(
+                    &consumer,
+                    None,
+                    std::slice::from_ref(item),
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?;
+            }
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamDistinct => {
+            let sh = pop_ref_handle!("Stream.distinct on null");
+            let items = take_stream_items(sh, arena)?;
+            let mut out = Vec::new();
+            for item in items {
+                if !out.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                    out.push(item);
+                }
+            }
+            let h = arena.alloc_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamLimit => {
+            let max_n = pop_long!();
+            let sh = pop_ref_handle!("Stream.limit on null");
+            if max_n < 0 {
+                return Err(VmError::TypeMismatch("Stream.limit negative size"));
+            }
+            let mut items = take_stream_items(sh, arena)?;
+            items.truncate((max_n as usize).min(MAX_ARENA_ARRAY_LEN));
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamSkip => {
+            let skip_n = pop_long!();
+            let sh = pop_ref_handle!("Stream.skip on null");
+            if skip_n < 0 {
+                return Err(VmError::TypeMismatch("Stream.skip negative size"));
+            }
+            let items = take_stream_items(sh, arena)?;
+            let skip = (skip_n as usize).min(items.len());
+            let h = arena.alloc_stream(items.into_iter().skip(skip).collect())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamSorted0 | PureJdkOp::StreamSorted1 => {
+            let cmp = if matches!(op, PureJdkOp::StreamSorted1) {
+                Some(pop!())
+            } else {
+                None
+            };
+            let sh = pop_ref_handle!("Stream.sorted on null");
+            let mut items = take_stream_items(sh, arena)?;
+            // Insertion sort preserves stability and cleanly propagates comparator VmErrors.
+            for i in 1..items.len() {
+                let mut j = i;
+                while j > 0 {
+                    let ord = compare_wide_values(
+                        &items[j - 1],
+                        &items[j],
+                        cmp.as_ref(),
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?;
+                    if ord == std::cmp::Ordering::Greater {
+                        items.swap(j - 1, j);
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let h = arena.alloc_stream(items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamMapToInt => {
+            let func = pop!();
+            let sh = pop_ref_handle!("Stream.mapToInt on null");
+            let items = take_stream_items(sh, arena)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match invoke_arena_lambda(
+                    &func,
+                    None,
+                    &[item],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(v)) => out.push(v),
+                    _ => return Err(VmError::TypeMismatch("Stream.mapToInt returned non-int")),
+                }
+            }
+            let h = arena.alloc_int_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamToList => {
+            let sh = pop_ref_handle!("Stream.toList on null");
+            let items = take_stream_items(sh, arena)?;
+            let h = arena.alloc_list("java/util/List", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamCollect => {
+            let col_h = pop_ref_handle!("Stream.collect null collector");
+            let sh = pop_ref_handle!("Stream.collect on null stream");
+            let kind = match arena.get(col_h) {
+                Some(ArenaPayload::Collector { kind }) => kind.clone(),
+                _ => return Err(VmError::TypeMismatch("Stream.collect requires hook-local Collector")),
+            };
+            let items = take_stream_items(sh, arena)?;
+            match kind {
+                StreamCollectorKind::ToList => {
+                    let h = arena.alloc_list("java/util/ArrayList", items)?;
+                    push!(WideValue::Ref(h));
+                }
+                StreamCollectorKind::ToUnmodifiableList => {
+                    let h = arena.alloc_list("java/util/List", items)?;
+                    push!(WideValue::Ref(h));
+                }
+                StreamCollectorKind::ToSet | StreamCollectorKind::ToUnmodifiableSet => {
+                    let mut uniq = Vec::new();
+                    for item in items {
+                        if !uniq.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                            uniq.push(item);
+                        }
+                    }
+                    let cls = if matches!(kind, StreamCollectorKind::ToSet) {
+                        "java/util/HashSet"
+                    } else {
+                        "java/util/Set"
+                    };
+                    let h = arena.alloc_set(cls, uniq)?;
+                    push!(WideValue::Ref(h));
+                }
+                StreamCollectorKind::Joining {
+                    delimiter,
+                    prefix,
+                    suffix,
+                } => {
+                    let mut out = prefix;
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(&delimiter);
+                        }
+                        out.push_str(&extract_char_sequence(item, arena)?);
+                        if out.len() > MAX_STRING_LEN {
+                            return Err(VmError::StringTooLong {
+                                len: out.len(),
+                                max: MAX_STRING_LEN,
+                            });
+                        }
+                    }
+                    out.push_str(&suffix);
+                    push_str_bounded!(out);
+                }
+                StreamCollectorKind::ToMap {
+                    key_fn,
+                    val_fn,
+                    merge_fn,
+                } => {
+                    let mut entries: Vec<(WideValue, WideValue)> = Vec::new();
+                    for item in items {
+                        let k = invoke_arena_lambda(
+                            &key_fn,
+                            None,
+                            std::slice::from_ref(&item),
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )?
+                        .ok_or(VmError::TypeMismatch("Collectors.toMap keyFn returned void"))?;
+                        let v = invoke_arena_lambda(
+                            &val_fn,
+                            None,
+                            &[item],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )?
+                        .ok_or(VmError::TypeMismatch("Collectors.toMap valFn returned void"))?;
+                        if let Some(pos) =
+                            entries.iter().position(|(ek, _)| wide_values_equal(ek, &k, arena))
+                        {
+                            let Some(ref mfn) = merge_fn else {
+                                return Err(VmError::TypeMismatch(
+                                    "Collectors.toMap duplicate key without merge function",
+                                ));
+                            };
+                            let old_v = entries[pos].1.clone();
+                            let merged = invoke_arena_lambda(
+                                mfn,
+                                None,
+                                &[old_v, v],
+                                caller,
+                                host,
+                                fuel,
+                                executed,
+                                arena,
+                                depth,
+                            )?
+                            .ok_or(VmError::TypeMismatch("Collectors.toMap mergeFn returned void"))?;
+                            entries[pos].1 = merged;
+                        } else {
+                            if entries.len() >= MAX_ARENA_ARRAY_LEN {
+                                return Err(VmError::ArenaExhausted("arena map entry cap"));
+                            }
+                            entries.push((k, v));
+                        }
+                    }
+                    let h = arena.alloc_map("java/util/HashMap", entries)?;
+                    push!(WideValue::Ref(h));
+                }
+                StreamCollectorKind::Counting => {
+                    let h = arena.alloc_boxed("java/lang/Long", WideValue::Long(items.len() as i64))?;
+                    push!(WideValue::Ref(h));
+                }
+            }
+        }
+        PureJdkOp::StreamForEach => {
+            let consumer = pop!();
+            let sh = pop_ref_handle!("Stream.forEach on null");
+            let items = take_stream_items(sh, arena)?;
+            for item in items {
+                invoke_arena_lambda(
+                    &consumer,
+                    None,
+                    &[item],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?;
+            }
+        }
+        PureJdkOp::StreamFindFirst => {
+            let sh = pop_ref_handle!("Stream.findFirst on null");
+            let items = take_stream_items(sh, arena)?;
+            let first = items.into_iter().next().filter(|v| !matches!(v, WideValue::Ref(0)));
+            let h = arena.alloc_optional(first)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamAnyMatch | PureJdkOp::StreamAllMatch | PureJdkOp::StreamNoneMatch => {
+            let pred = pop!();
+            let sh = pop_ref_handle!("Stream.*Match on null");
+            let items = take_stream_items(sh, arena)?;
+            let result = match op {
+                PureJdkOp::StreamAnyMatch => {
+                    let mut matched = false;
+                    for item in items {
+                        match invoke_arena_lambda(
+                            &pred,
+                            None,
+                            &[item],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )? {
+                            Some(WideValue::Int(b)) if b != 0 => {
+                                matched = true;
+                                break;
+                            }
+                            Some(WideValue::Int(_)) => {}
+                            _ => return Err(VmError::TypeMismatch("Stream.anyMatch predicate non-boolean")),
+                        }
+                    }
+                    matched
+                }
+                PureJdkOp::StreamAllMatch => {
+                    let mut all = true;
+                    for item in items {
+                        match invoke_arena_lambda(
+                            &pred,
+                            None,
+                            &[item],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )? {
+                            Some(WideValue::Int(0)) => {
+                                all = false;
+                                break;
+                            }
+                            Some(WideValue::Int(_)) => {}
+                            _ => return Err(VmError::TypeMismatch("Stream.allMatch predicate non-boolean")),
+                        }
+                    }
+                    all
+                }
+                _ => {
+                    let mut none = true;
+                    for item in items {
+                        match invoke_arena_lambda(
+                            &pred,
+                            None,
+                            &[item],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )? {
+                            Some(WideValue::Int(b)) if b != 0 => {
+                                none = false;
+                                break;
+                            }
+                            Some(WideValue::Int(_)) => {}
+                            _ => return Err(VmError::TypeMismatch("Stream.noneMatch predicate non-boolean")),
+                        }
+                    }
+                    none
+                }
+            };
+            push!(WideValue::Int(i32::from(result)));
+        }
+        PureJdkOp::StreamCount => {
+            let sh = pop_ref_handle!("Stream.count on null");
+            let items = take_stream_items(sh, arena)?;
+            push!(WideValue::Long(items.len() as i64));
+        }
+        PureJdkOp::StreamToArray0 => {
+            let sh = pop_ref_handle!("Stream.toArray on null");
+            let items = take_stream_items(sh, arena)?;
+            let h = arena.alloc(ArenaPayload::Array {
+                kind: ArrayKind::Ref,
+                element_class: Some("java/lang/Object".to_string()),
+                elements: items,
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamToArrayTyped => {
+            let gen_fn = pop!();
+            let sh = pop_ref_handle!("Stream.toArray(IntFunction) on null");
+            let items = take_stream_items(sh, arena)?;
+            let len = items.len() as i32;
+            let arr_val = invoke_arena_lambda(
+                &gen_fn,
+                None,
+                &[WideValue::Int(len)],
+                caller,
+                host,
+                fuel,
+                executed,
+                arena,
+                depth,
+            )?
+            .ok_or(VmError::TypeMismatch("Stream.toArray generator returned void"))?;
+            let WideValue::Ref(arr_h) = arr_val else {
+                return Err(VmError::TypeMismatch("Stream.toArray generator returned non-array"));
+            };
+            match arena.get_mut(arr_h) {
+                Some(ArenaPayload::Array {
+                    kind: ArrayKind::Ref,
+                    elements,
+                    ..
+                }) => {
+                    *elements = items;
+                }
+                _ => return Err(VmError::TypeMismatch("Stream.toArray generator returned non-Object[]")),
+            }
+            push!(WideValue::Ref(arr_h));
+        }
+        PureJdkOp::StreamReduce1 => {
+            let op_fn = pop!();
+            let sh = pop_ref_handle!("Stream.reduce on null");
+            let mut it = take_stream_items(sh, arena)?.into_iter();
+            let acc = match it.next() {
+                None => None,
+                Some(mut cur) => {
+                    for next in it {
+                        cur = invoke_arena_lambda(
+                            &op_fn,
+                            None,
+                            &[cur, next],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )?
+                        .ok_or(VmError::TypeMismatch("Stream.reduce returned void"))?;
+                    }
+                    if matches!(cur, WideValue::Ref(0)) {
+                        None
+                    } else {
+                        Some(cur)
+                    }
+                }
+            };
+            let h = arena.alloc_optional(acc)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::StreamReduce2 => {
+            let op_fn = pop!();
+            let mut acc = pop!();
+            let sh = pop_ref_handle!("Stream.reduce(id, op) on null");
+            let items = take_stream_items(sh, arena)?;
+            for item in items {
+                acc = invoke_arena_lambda(
+                    &op_fn,
+                    None,
+                    &[acc, item],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?
+                .ok_or(VmError::TypeMismatch("Stream.reduce returned void"))?;
+            }
+            push!(acc);
+        }
+        PureJdkOp::StreamMinMax(is_max) => {
+            let cmp = pop!();
+            let sh = pop_ref_handle!("Stream.min/max on null");
+            let mut it = take_stream_items(sh, arena)?.into_iter();
+            let best = match it.next() {
+                None => None,
+                Some(mut cur) => {
+                    for item in it {
+                        let ord = compare_wide_values(
+                            &item,
+                            &cur,
+                            Some(&cmp),
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth,
+                        )?;
+                        let better = if is_max {
+                            ord == std::cmp::Ordering::Greater
+                        } else {
+                            ord == std::cmp::Ordering::Less
+                        };
+                        if better {
+                            cur = item;
+                        }
+                    }
+                    Some(cur)
+                }
+            };
+            let h = arena.alloc_optional(best)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamMap => {
+            let func = pop!();
+            let sh = pop_ref_handle!("IntStream.map on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let mut out = Vec::with_capacity(items.len());
+            for x in items {
+                match invoke_arena_lambda(
+                    &func,
+                    None,
+                    &[WideValue::Int(x)],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(v)) => out.push(v),
+                    _ => return Err(VmError::TypeMismatch("IntStream.map returned non-int")),
+                }
+            }
+            let h = arena.alloc_int_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamFilter => {
+            let pred = pop!();
+            let sh = pop_ref_handle!("IntStream.filter on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let mut out = Vec::new();
+            for x in items {
+                match invoke_arena_lambda(
+                    &pred,
+                    None,
+                    &[WideValue::Int(x)],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(b)) if b != 0 => out.push(x),
+                    Some(WideValue::Int(_)) => {}
+                    _ => return Err(VmError::TypeMismatch("IntStream.filter returned non-boolean")),
+                }
+            }
+            let h = arena.alloc_int_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamBoxed => {
+            let sh = pop_ref_handle!("IntStream.boxed on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let mut boxed = Vec::with_capacity(items.len());
+            for x in items {
+                let bh = arena.alloc_boxed("java/lang/Integer", WideValue::Int(x))?;
+                boxed.push(WideValue::Ref(bh));
+            }
+            let h = arena.alloc_stream(boxed)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamMapToObj => {
+            let func = pop!();
+            let sh = pop_ref_handle!("IntStream.mapToObj on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let mut out = Vec::with_capacity(items.len());
+            for x in items {
+                let v = invoke_arena_lambda(
+                    &func,
+                    None,
+                    &[WideValue::Int(x)],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?
+                .ok_or(VmError::TypeMismatch("IntStream.mapToObj returned void"))?;
+                out.push(v);
+            }
+            let h = arena.alloc_stream(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamSum => {
+            let sh = pop_ref_handle!("IntStream.sum on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let sum = items.into_iter().fold(0i32, i32::wrapping_add);
+            push!(WideValue::Int(sum));
+        }
+        PureJdkOp::IntStreamCount => {
+            let sh = pop_ref_handle!("IntStream.count on null");
+            let items = take_int_stream_items(sh, arena)?;
+            push!(WideValue::Long(items.len() as i64));
+        }
+        PureJdkOp::IntStreamToArray => {
+            let sh = pop_ref_handle!("IntStream.toArray on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let h = arena.alloc(ArenaPayload::Array {
+                kind: ArrayKind::Int,
+                element_class: None,
+                elements: items.into_iter().map(WideValue::Int).collect(),
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IntStreamAnyMatch
+        | PureJdkOp::IntStreamAllMatch
+        | PureJdkOp::IntStreamNoneMatch => {
+            let pred = pop!();
+            let sh = pop_ref_handle!("IntStream.*Match on null");
+            let items = take_int_stream_items(sh, arena)?;
+            let mut res = !matches!(op, PureJdkOp::IntStreamAnyMatch);
+            for x in items {
+                let b = match invoke_arena_lambda(
+                    &pred,
+                    None,
+                    &[WideValue::Int(x)],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(v)) => v != 0,
+                    _ => return Err(VmError::TypeMismatch("IntStream.*Match non-boolean")),
+                };
+                match op {
+                    PureJdkOp::IntStreamAnyMatch if b => {
+                        res = true;
+                        break;
+                    }
+                    PureJdkOp::IntStreamAllMatch if !b => {
+                        res = false;
+                        break;
+                    }
+                    PureJdkOp::IntStreamNoneMatch if b => {
+                        res = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            push!(WideValue::Int(i32::from(res)));
+        }
+        PureJdkOp::IntStreamForEach => {
+            let consumer = pop!();
+            let sh = pop_ref_handle!("IntStream.forEach on null");
+            let items = take_int_stream_items(sh, arena)?;
+            for x in items {
+                invoke_arena_lambda(
+                    &consumer,
+                    None,
+                    &[WideValue::Int(x)],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?;
+            }
+        }
+        PureJdkOp::CollectorsToList => {
+            let h = arena.alloc_collector(StreamCollectorKind::ToList)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsToUnmodifiableList => {
+            let h = arena.alloc_collector(StreamCollectorKind::ToUnmodifiableList)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsToSet => {
+            let h = arena.alloc_collector(StreamCollectorKind::ToSet)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsToUnmodifiableSet => {
+            let h = arena.alloc_collector(StreamCollectorKind::ToUnmodifiableSet)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsJoining0 => {
+            let h = arena.alloc_collector(StreamCollectorKind::Joining {
+                delimiter: String::new(),
+                prefix: String::new(),
+                suffix: String::new(),
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsJoining1 => {
+            let delim = extract_char_sequence(&pop!(), arena)?;
+            let h = arena.alloc_collector(StreamCollectorKind::Joining {
+                delimiter: delim,
+                prefix: String::new(),
+                suffix: String::new(),
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsJoining3 => {
+            let suffix = extract_char_sequence(&pop!(), arena)?;
+            let prefix = extract_char_sequence(&pop!(), arena)?;
+            let delimiter = extract_char_sequence(&pop!(), arena)?;
+            let h = arena.alloc_collector(StreamCollectorKind::Joining {
+                delimiter,
+                prefix,
+                suffix,
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsToMap2 => {
+            let val_fn = pop!();
+            let key_fn = pop!();
+            let h = arena.alloc_collector(StreamCollectorKind::ToMap {
+                key_fn,
+                val_fn,
+                merge_fn: None,
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsToMap3 => {
+            let merge_fn = pop!();
+            let val_fn = pop!();
+            let key_fn = pop!();
+            let h = arena.alloc_collector(StreamCollectorKind::ToMap {
+                key_fn,
+                val_fn,
+                merge_fn: Some(merge_fn),
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CollectorsCounting => {
+            let h = arena.alloc_collector(StreamCollectorKind::Counting)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ComparatorNaturalOrder => {
+            let h = arena.alloc_comparator(ArenaComparatorKind::Natural)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ComparatorReverseOrder => {
+            let h = arena.alloc_comparator(ArenaComparatorKind::Reverse)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ComparatorComparing => {
+            let key_fn = pop!();
+            let h = arena.alloc_comparator(ArenaComparatorKind::KeyExtractor {
+                key_fn,
+                reversed: false,
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ComparatorComparingInt => {
+            let key_fn = pop!();
+            let h = arena.alloc_comparator(ArenaComparatorKind::IntKeyExtractor {
+                key_fn,
+                reversed: false,
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::ComparatorReversed => {
+            let ch = pop_ref_handle!("Comparator.reversed on null");
+            let new_kind = match arena.get(ch) {
+                Some(ArenaPayload::Comparator { kind }) => match kind.clone() {
+                    ArenaComparatorKind::Natural => ArenaComparatorKind::Reverse,
+                    ArenaComparatorKind::Reverse => ArenaComparatorKind::Natural,
+                    ArenaComparatorKind::KeyExtractor { key_fn, reversed } => {
+                        ArenaComparatorKind::KeyExtractor {
+                            key_fn,
+                            reversed: !reversed,
+                        }
+                    }
+                    ArenaComparatorKind::IntKeyExtractor { key_fn, reversed } => {
+                        ArenaComparatorKind::IntKeyExtractor {
+                            key_fn,
+                            reversed: !reversed,
+                        }
+                    }
+                },
+                _ => return Err(VmError::TypeMismatch("Comparator.reversed requires arena Comparator")),
+            };
+            let h = arena.alloc_comparator(new_kind)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::OptionalMap => {
+            let func = pop!();
+            let oh = pop_ref_handle!("Optional.map on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.map requires Optional")),
+            };
+            let out = match inner {
+                None => None,
+                Some(v) => {
+                    let mapped = invoke_arena_lambda(
+                        &func,
+                        None,
+                        &[v],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?
+                    .ok_or(VmError::TypeMismatch("Optional.map returned void"))?;
+                    if matches!(mapped, WideValue::Ref(0)) {
+                        None
+                    } else {
+                        Some(mapped)
+                    }
+                }
+            };
+            let h = arena.alloc_optional(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::OptionalFilter => {
+            let pred = pop!();
+            let oh = pop_ref_handle!("Optional.filter on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.filter requires Optional")),
+            };
+            let out = match inner {
+                None => None,
+                Some(v) => match invoke_arena_lambda(
+                    &pred,
+                    None,
+                    std::slice::from_ref(&v),
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(b)) if b != 0 => Some(v),
+                    Some(WideValue::Int(_)) => None,
+                    _ => return Err(VmError::TypeMismatch("Optional.filter non-boolean")),
+                },
+            };
+            let h = arena.alloc_optional(out)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::OptionalFlatMap => {
+            let func = pop!();
+            let oh = pop_ref_handle!("Optional.flatMap on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.flatMap requires Optional")),
+            };
+            match inner {
+                None => {
+                    let h = arena.alloc_optional(None)?;
+                    push!(WideValue::Ref(h));
+                }
+                Some(v) => {
+                    let res = invoke_arena_lambda(
+                        &func,
+                        None,
+                        &[v],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?
+                    .ok_or(VmError::TypeMismatch("Optional.flatMap returned void"))?;
+                    push!(res);
+                }
+            }
+        }
+        PureJdkOp::OptionalIfPresent => {
+            let consumer = pop!();
+            let oh = pop_ref_handle!("Optional.ifPresent on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.ifPresent requires Optional")),
+            };
+            if let Some(v) = inner {
+                invoke_arena_lambda(&consumer, None, &[v], caller, host, fuel, executed, arena, depth)?;
+            }
+        }
+        PureJdkOp::OptionalIfPresentOrElse => {
+            let runnable = pop!();
+            let consumer = pop!();
+            let oh = pop_ref_handle!("Optional.ifPresentOrElse on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.ifPresentOrElse requires Optional")),
+            };
+            if let Some(v) = inner {
+                invoke_arena_lambda(&consumer, None, &[v], caller, host, fuel, executed, arena, depth)?;
+            } else {
+                invoke_arena_lambda(&runnable, None, &[], caller, host, fuel, executed, arena, depth)?;
+            }
+        }
+        PureJdkOp::OptionalOrElseGet => {
+            let supplier = pop!();
+            let oh = pop_ref_handle!("Optional.orElseGet on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.orElseGet requires Optional")),
+            };
+            let res = match inner {
+                Some(v) => v,
+                None => invoke_arena_lambda(&supplier, None, &[], caller, host, fuel, executed, arena, depth)?
+                    .ok_or(VmError::TypeMismatch("Optional.orElseGet supplier returned void"))?,
+            };
+            push!(res);
+        }
+        PureJdkOp::OptionalOrElseThrow0 => {
+            let oh = pop_ref_handle!("Optional.orElseThrow on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.orElseThrow requires Optional")),
+            };
+            match inner {
+                Some(v) => push!(v),
+                None => {
+                    return Err(VmError::UncaughtException {
+                        class: "java/util/NoSuchElementException".to_string(),
+                        message: Some("No value present".to_string()),
+                    })
+                }
+            }
+        }
+        PureJdkOp::OptionalOrElseThrow1 => {
+            let supplier = pop!();
+            let oh = pop_ref_handle!("Optional.orElseThrow(Supplier) on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.orElseThrow requires Optional")),
+            };
+            match inner {
+                Some(v) => push!(v),
+                None => {
+                    let ex = invoke_arena_lambda(&supplier, None, &[], caller, host, fuel, executed, arena, depth)?
+                        .ok_or(VmError::TypeMismatch("Optional.orElseThrow supplier returned void"))?;
+                    let cls = resolve_runtime_class(&ex, arena, host)
+                        .map(Cow::into_owned)
+                        .unwrap_or_else(|| "java/lang/RuntimeException".to_string());
+                    return Err(VmError::UncaughtException {
+                        class: cls,
+                        message: extract_throwable_message(&ex, arena),
+                    });
+                }
+            }
+        }
+        PureJdkOp::OptionalStream => {
+            let oh = pop_ref_handle!("Optional.stream on null");
+            let inner = match arena.get(oh) {
+                Some(ArenaPayload::Optional { value }) => value.clone(),
+                _ => return Err(VmError::TypeMismatch("Optional.stream requires Optional")),
+            };
+            let h = arena.alloc_stream(inner.into_iter().collect())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::IterableForEach => {
+            let consumer = pop!();
+            let col = pop!();
+            let items = extract_collection_items(&col, arena)?;
+            for item in items {
+                invoke_arena_lambda(&consumer, None, &[item], caller, host, fuel, executed, arena, depth)?;
+            }
+        }
+        PureJdkOp::CollectionRemoveIf => {
+            let pred = pop!();
+            let ch = pop_ref_handle!("Collection.removeIf on null");
+            let items = extract_collection_items(&WideValue::Ref(ch), arena)?;
+            let mut kept = Vec::with_capacity(items.len());
+            let mut removed = false;
+            for item in items {
+                match invoke_arena_lambda(
+                    &pred,
+                    None,
+                    std::slice::from_ref(&item),
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )? {
+                    Some(WideValue::Int(b)) if b != 0 => removed = true,
+                    Some(WideValue::Int(_)) => kept.push(item),
+                    _ => return Err(VmError::TypeMismatch("Collection.removeIf non-boolean")),
+                }
+            }
+            match arena.get_mut(ch) {
+                Some(ArenaPayload::List { items, .. } | ArenaPayload::Set { items, .. }) => {
+                    *items = kept;
+                }
+                _ => return Err(VmError::TypeMismatch("Collection.removeIf requires Collection")),
+            }
+            push!(WideValue::Int(i32::from(removed)));
+        }
+        PureJdkOp::ListSort => {
+            let cmp = pop!();
+            let lh = pop_ref_handle!("List.sort on null");
+            let mut items = match arena.get(lh) {
+                Some(ArenaPayload::List { items, .. }) => items.clone(),
+                _ => return Err(VmError::TypeMismatch("List.sort requires hook-local List")),
+            };
+            let cmp_opt = if matches!(cmp, WideValue::Ref(0)) {
+                None
+            } else {
+                Some(&cmp)
+            };
+            for i in 1..items.len() {
+                let mut j = i;
+                while j > 0 {
+                    let ord = compare_wide_values(
+                        &items[j - 1],
+                        &items[j],
+                        cmp_opt,
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?;
+                    if ord == std::cmp::Ordering::Greater {
+                        items.swap(j - 1, j);
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if let Some(ArenaPayload::List { items: dst, .. }) = arena.get_mut(lh) {
+                *dst = items;
+            }
+        }
+        PureJdkOp::MapForEach => {
+            let consumer = pop!();
+            let m = pop!();
+            let entries = extract_map_entries(&m, arena)?;
+            for (k, v) in entries {
+                invoke_arena_lambda(&consumer, None, &[k, v], caller, host, fuel, executed, arena, depth)?;
+            }
+        }
+        PureJdkOp::MapComputeIfAbsent => {
+            let func = pop!();
+            let key = pop!();
+            let mh = pop_ref_handle!("Map.computeIfAbsent on null");
+            let existing = match arena.get(mh) {
+                Some(ArenaPayload::Map { entries, .. }) => entries
+                    .iter()
+                    .find(|(k, _)| wide_values_equal(k, &key, arena))
+                    .map(|(_, v)| v.clone())
+                    .filter(|v| !matches!(v, WideValue::Ref(0))),
+                _ => return Err(VmError::TypeMismatch("Map.computeIfAbsent requires Map")),
+            };
+            let result = if let Some(val) = existing {
+                val
+            } else {
+                let computed = invoke_arena_lambda(
+                    &func,
+                    None,
+                    std::slice::from_ref(&key),
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?
+                .ok_or(VmError::TypeMismatch("Map.computeIfAbsent returned void"))?;
+                if !matches!(computed, WideValue::Ref(0)) {
+                    let entries_snapshot = extract_map_entries(&WideValue::Ref(mh), arena)?;
+                    let pos = entries_snapshot
+                        .iter()
+                        .position(|(k, _)| wide_values_equal(k, &key, arena));
+                    match arena.get_mut(mh) {
+                        Some(ArenaPayload::Map { entries, .. }) => {
+                            if let Some(idx) = pos {
+                                entries[idx].1 = computed.clone();
+                            } else {
+                                if entries.len() >= MAX_ARENA_ARRAY_LEN {
+                                    return Err(VmError::ArenaExhausted("arena map entry cap"));
+                                }
+                                entries.push((key, computed.clone()));
+                            }
+                        }
+                        _ => return Err(VmError::TypeMismatch("Map.computeIfAbsent requires Map")),
+                    }
+                }
+                computed
+            };
+            push!(result);
+        }
+        PureJdkOp::MapMerge => {
+            let remapping = pop!();
+            let new_val = pop!();
+            let key = pop!();
+            let mh = pop_ref_handle!("Map.merge on null");
+            let entries_snapshot = extract_map_entries(&WideValue::Ref(mh), arena)?;
+            let found = entries_snapshot
+                .iter()
+                .enumerate()
+                .find(|(_, (k, _))| wide_values_equal(k, &key, arena))
+                .map(|(i, (_, v))| (i, v.clone()));
+            let final_val = match found {
+                Some((idx, old_v)) if !matches!(old_v, WideValue::Ref(0)) => {
+                    let merged = invoke_arena_lambda(
+                        &remapping,
+                        None,
+                        &[old_v, new_val],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?
+                    .ok_or(VmError::TypeMismatch("Map.merge returned void"))?;
+                    if let Some(ArenaPayload::Map { entries, .. }) = arena.get_mut(mh) {
+                        if matches!(merged, WideValue::Ref(0)) {
+                            entries.remove(idx);
+                        } else {
+                            entries[idx].1 = merged.clone();
+                        }
+                    }
+                    merged
+                }
+                Some((idx, _)) => {
+                    if let Some(ArenaPayload::Map { entries, .. }) = arena.get_mut(mh) {
+                        entries[idx].1 = new_val.clone();
+                    }
+                    new_val
+                }
+                None => {
+                    if let Some(ArenaPayload::Map { entries, .. }) = arena.get_mut(mh) {
+                        if entries.len() >= MAX_ARENA_ARRAY_LEN {
+                            return Err(VmError::ArenaExhausted("arena map entry cap"));
+                        }
+                        entries.push((key, new_val.clone()));
+                    }
+                    new_val
+                }
+            };
+            push!(final_val);
+        }
+        // --- Bounded hook-local pure Logger sink ---
+        PureJdkOp::Slf4jGetLogger => {
+            let name = wide_value_to_display(&pop!(), arena);
+            let h = arena.alloc_logger("org/slf4j/Logger", name)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::Log4jGetLogger0 => {
+            let h = arena.alloc_logger("org/apache/logging/log4j/Logger", caller.class_name.clone())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::Log4jGetLogger1 => {
+            let name = wide_value_to_display(&pop!(), arena);
+            let h = arena.alloc_logger("org/apache/logging/log4j/Logger", name)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::LogUtilsGetLogger => {
+            let h = arena.alloc_logger("org/slf4j/Logger", caller.class_name.clone())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::LoggerLog1 => {
+            let msg = pop!();
+            let _logger = pop!();
+            let text = wide_value_to_display(&msg, arena);
+            arena.record_log(text);
+        }
+        PureJdkOp::LoggerLog2 => {
+            let arg1 = pop!();
+            let msg = pop!();
+            let _logger = pop!();
+            let template = wide_value_to_display(&msg, arena);
+            let rendered = match &arg1 {
+                WideValue::Ref(h) if is_arena_handle(*h) => match arena.get(*h) {
+                    Some(ArenaPayload::Array { elements, .. }) => {
+                        format_slf4j_message(&template, elements, arena)
+                    }
+                    _ => format_slf4j_message(&template, &[arg1], arena),
+                },
+                _ => format_slf4j_message(&template, &[arg1], arena),
+            };
+            arena.record_log(rendered);
+        }
+        PureJdkOp::LoggerLog3 => {
+            let arg2 = pop!();
+            let arg1 = pop!();
+            let msg = pop!();
+            let _logger = pop!();
+            let template = wide_value_to_display(&msg, arena);
+            let rendered = format_slf4j_message(&template, &[arg1, arg2], arena);
+            arena.record_log(rendered);
+        }
+        PureJdkOp::LoggerIsEnabled(enabled) => {
+            let _logger = pop!();
+            push!(WideValue::Int(i32::from(enabled)));
+        }
+        // --- Bounded hook-local Mixin CallbackInfo / CallbackInfoReturnable ---
+        PureJdkOp::CallbackInfoCancel => {
+            let ch = pop_ref_handle!("CallbackInfo.cancel on null");
+            match arena.get_mut(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    cancellable,
+                    cancelled,
+                    ..
+                }) => {
+                    if !*cancellable {
+                        return Err(VmError::TypeMismatch(
+                            "CallbackInfo.cancel on non-cancellable callback",
+                        ));
+                    }
+                    *cancelled = true;
+                }
+                _ => return Err(VmError::TypeMismatch("CallbackInfo.cancel requires CallbackInfo")),
+            }
+        }
+        PureJdkOp::CallbackInfoIsCancelled => {
+            let ch = pop_ref_handle!("CallbackInfo.isCancelled on null");
+            let flag = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo { cancelled, .. }) => *cancelled,
+                _ => return Err(VmError::TypeMismatch("CallbackInfo.isCancelled requires CallbackInfo")),
+            };
+            push!(WideValue::Int(i32::from(flag)));
+        }
+        PureJdkOp::CallbackInfoIsCancellable => {
+            let ch = pop_ref_handle!("CallbackInfo.isCancellable on null");
+            let flag = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo { cancellable, .. }) => *cancellable,
+                _ => {
+                    return Err(VmError::TypeMismatch(
+                        "CallbackInfo.isCancellable requires CallbackInfo",
+                    ))
+                }
+            };
+            push!(WideValue::Int(i32::from(flag)));
+        }
+        PureJdkOp::CallbackInfoGetId => {
+            let ch = pop_ref_handle!("CallbackInfo.getId on null");
+            let id = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo { id, .. }) => id.clone(),
+                _ => return Err(VmError::TypeMismatch("CallbackInfo.getId requires CallbackInfo")),
+            };
+            push_str_bounded!(id);
+        }
+        PureJdkOp::CallbackInfoSetReturnValue => {
+            let ret = pop!();
+            let ch = pop_ref_handle!("CallbackInfoReturnable.setReturnValue on null");
+            match arena.get_mut(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    class,
+                    cancellable,
+                    cancelled,
+                    has_return_value,
+                    return_value,
+                    ..
+                }) if *class
+                    == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable" =>
+                {
+                    if !*cancellable {
+                        return Err(VmError::TypeMismatch(
+                            "CallbackInfoReturnable.setReturnValue on non-cancellable callback",
+                        ));
+                    }
+                    *cancelled = true;
+                    *has_return_value = true;
+                    *return_value = Some(ret);
+                }
+                _ => {
+                    return Err(VmError::TypeMismatch(
+                        "setReturnValue requires CallbackInfoReturnable",
+                    ))
+                }
+            }
+        }
+        PureJdkOp::CallbackInfoGetReturnValue => {
+            let ch = pop_ref_handle!("CallbackInfoReturnable.getReturnValue on null");
+            let ret = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo { return_value, .. }) => {
+                    return_value.clone().unwrap_or(WideValue::Ref(0))
+                }
+                _ => return Err(VmError::TypeMismatch("getReturnValue requires CallbackInfoReturnable")),
+            };
+            push!(ret);
+        }
+        PureJdkOp::CallbackInfoGetReturnValueBool => {
+            let ch = pop_ref_handle!("getReturnValueZ on null");
+            let b = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    return_value: Some(v),
+                    ..
+                }) => wide_value_as_bool(v, arena),
+                Some(ArenaPayload::CallbackInfo { return_value: None, .. }) => false,
+                _ => return Err(VmError::TypeMismatch("getReturnValueZ requires CallbackInfoReturnable")),
+            };
+            push!(WideValue::Int(i32::from(b)));
+        }
+        PureJdkOp::CallbackInfoGetReturnValueInt => {
+            let ch = pop_ref_handle!("getReturnValueI on null");
+            let i = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    return_value: Some(v),
+                    ..
+                }) => wide_value_as_i64(v, arena).unwrap_or(0) as i32,
+                Some(ArenaPayload::CallbackInfo { return_value: None, .. }) => 0,
+                _ => return Err(VmError::TypeMismatch("getReturnValueI requires CallbackInfoReturnable")),
+            };
+            push!(WideValue::Int(i));
+        }
+        PureJdkOp::CallbackInfoGetReturnValueLong => {
+            let ch = pop_ref_handle!("getReturnValueJ on null");
+            let l = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    return_value: Some(v),
+                    ..
+                }) => wide_value_as_i64(v, arena).unwrap_or(0),
+                Some(ArenaPayload::CallbackInfo { return_value: None, .. }) => 0,
+                _ => return Err(VmError::TypeMismatch("getReturnValueJ requires CallbackInfoReturnable")),
+            };
+            push!(WideValue::Long(l));
+        }
+        PureJdkOp::CallbackInfoGetReturnValueFloat => {
+            let ch = pop_ref_handle!("getReturnValueF on null");
+            let f = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    return_value: Some(v),
+                    ..
+                }) => wide_value_as_f64(v, arena).unwrap_or(0.0) as f32,
+                Some(ArenaPayload::CallbackInfo { return_value: None, .. }) => 0.0,
+                _ => return Err(VmError::TypeMismatch("getReturnValueF requires CallbackInfoReturnable")),
+            };
+            push!(WideValue::Float(f));
+        }
+        PureJdkOp::CallbackInfoGetReturnValueDouble => {
+            let ch = pop_ref_handle!("getReturnValueD on null");
+            let d = match arena.get(ch) {
+                Some(ArenaPayload::CallbackInfo {
+                    return_value: Some(v),
+                    ..
+                }) => wide_value_as_f64(v, arena).unwrap_or(0.0),
+                Some(ArenaPayload::CallbackInfo { return_value: None, .. }) => 0.0,
+                _ => return Err(VmError::TypeMismatch("getReturnValueD requires CallbackInfoReturnable")),
+            };
+            push!(WideValue::Double(d));
+        }
+        // --- Pure declarative DFU DataResult / Codec / MapCodec / RecordCodecBuilder ---
+        PureJdkOp::DataResultSuccess => {
+            let v = pop!();
+            let h = arena.alloc_data_result(Some(v), None)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::DataResultError => {
+            let supplier = pop!();
+            let msg_val =
+                invoke_arena_lambda(&supplier, None, &[], caller, host, fuel, executed, arena, depth)?
+                    .ok_or(VmError::TypeMismatch("DataResult.error supplier returned void"))?;
+            let msg = wide_value_to_display(&msg_val, arena);
+            let h = arena.alloc_data_result(None, Some(msg))?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::DataResultIsSuccess => {
+            let dh = pop_ref_handle!("DataResult.isSuccess on null");
+            let ok = match arena.get(dh) {
+                Some(ArenaPayload::DataResult { ok, .. }) => ok.is_some(),
+                _ => return Err(VmError::TypeMismatch("DataResult.isSuccess requires DataResult")),
+            };
+            push!(WideValue::Int(i32::from(ok)));
+        }
+        PureJdkOp::DataResultIsError => {
+            let dh = pop_ref_handle!("DataResult.isError on null");
+            let err = match arena.get(dh) {
+                Some(ArenaPayload::DataResult { err, .. }) => err.is_some(),
+                _ => return Err(VmError::TypeMismatch("DataResult.isError requires DataResult")),
+            };
+            push!(WideValue::Int(i32::from(err)));
+        }
+        PureJdkOp::DataResultResult => {
+            let dh = pop_ref_handle!("DataResult.result on null");
+            let ok = match arena.get(dh) {
+                Some(ArenaPayload::DataResult { ok, .. }) => ok.clone(),
+                _ => return Err(VmError::TypeMismatch("DataResult.result requires DataResult")),
+            };
+            let h = arena.alloc_optional(ok)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::DataResultErrorOpt => {
+            let dh = pop_ref_handle!("DataResult.error on null");
+            let err = match arena.get(dh) {
+                Some(ArenaPayload::DataResult { err, .. }) => err.clone().map(WideValue::Str),
+                _ => return Err(VmError::TypeMismatch("DataResult.error requires DataResult")),
+            };
+            let h = arena.alloc_optional(err)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::DataResultGetOrThrow0 => {
+            let dh = pop_ref_handle!("DataResult.getOrThrow on null");
+            match arena.get(dh).cloned() {
+                Some(ArenaPayload::DataResult { ok: Some(v), .. }) => push!(v),
+                Some(ArenaPayload::DataResult { err, .. }) => {
+                    return Err(VmError::UncaughtException {
+                        class: "java/lang/IllegalStateException".to_string(),
+                        message: err,
+                    })
+                }
+                _ => return Err(VmError::TypeMismatch("DataResult.getOrThrow requires DataResult")),
+            }
+        }
+        PureJdkOp::DataResultGetOrThrow1 => {
+            let ex_fn = pop!();
+            let dh = pop_ref_handle!("DataResult.getOrThrow(Function) on null");
+            match arena.get(dh).cloned() {
+                Some(ArenaPayload::DataResult { ok: Some(v), .. }) => push!(v),
+                Some(ArenaPayload::DataResult { err, .. }) => {
+                    let msg = err.unwrap_or_default();
+                    let ex = invoke_arena_lambda(
+                        &ex_fn,
+                        None,
+                        &[WideValue::Str(msg.clone())],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?;
+                    let cls = ex
+                        .as_ref()
+                        .and_then(|v| resolve_runtime_class(v, arena, host).map(Cow::into_owned))
+                        .unwrap_or_else(|| "java/lang/IllegalStateException".to_string());
+                    return Err(VmError::UncaughtException {
+                        class: cls,
+                        message: Some(msg),
+                    });
+                }
+                _ => return Err(VmError::TypeMismatch("DataResult.getOrThrow requires DataResult")),
+            }
+        }
+        PureJdkOp::DataResultMap => {
+            let func = pop!();
+            let dh = pop_ref_handle!("DataResult.map on null");
+            match arena.get(dh).cloned() {
+                Some(ArenaPayload::DataResult { ok: Some(v), err }) => {
+                    let mapped = invoke_arena_lambda(
+                        &func,
+                        None,
+                        &[v],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?
+                    .ok_or(VmError::TypeMismatch("DataResult.map returned void"))?;
+                    let h = arena.alloc_data_result(Some(mapped), err)?;
+                    push!(WideValue::Ref(h));
+                }
+                Some(ArenaPayload::DataResult { ok: None, .. }) => push!(WideValue::Ref(dh)),
+                _ => return Err(VmError::TypeMismatch("DataResult.map requires DataResult")),
+            }
+        }
+        PureJdkOp::DataResultFlatMap => {
+            let func = pop!();
+            let dh = pop_ref_handle!("DataResult.flatMap on null");
+            match arena.get(dh).cloned() {
+                Some(ArenaPayload::DataResult { ok: Some(v), .. }) => {
+                    let res = invoke_arena_lambda(
+                        &func,
+                        None,
+                        &[v],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth,
+                    )?
+                    .ok_or(VmError::TypeMismatch("DataResult.flatMap returned void"))?;
+                    push!(res);
+                }
+                Some(ArenaPayload::DataResult { ok: None, .. }) => push!(WideValue::Ref(dh)),
+                _ => return Err(VmError::TypeMismatch("DataResult.flatMap requires DataResult")),
+            }
+        }
+        PureJdkOp::DataResultPromotePartial => {
+            let consumer = pop!();
+            let dh = pop_ref_handle!("DataResult.promotePartial on null");
+            if let Some(ArenaPayload::DataResult {
+                err: Some(msg), ..
+            }) = arena.get(dh).cloned()
+            {
+                invoke_arena_lambda(
+                    &consumer,
+                    None,
+                    &[WideValue::Str(msg)],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?;
+            }
+            push!(WideValue::Ref(dh));
+        }
+        PureJdkOp::CodecFieldOf => {
+            let WideValue::Str(name) = pop!() else {
+                return Err(VmError::TypeMismatch("Codec.fieldOf expects String field name"));
+            };
+            let inner = extract_codec_desc(&pop!(), arena)?;
+            let h = arena.alloc_codec(
+                "com/mojang/serialization/MapCodec",
+                CodecDescriptor::Field {
+                    name,
+                    inner: Box::new(inner),
+                    optional: false,
+                    default_val: None,
+                },
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecOptionalFieldOf1 => {
+            let WideValue::Str(name) = pop!() else {
+                return Err(VmError::TypeMismatch("Codec.optionalFieldOf expects String name"));
+            };
+            let inner = extract_codec_desc(&pop!(), arena)?;
+            let h = arena.alloc_codec(
+                "com/mojang/serialization/MapCodec",
+                CodecDescriptor::Field {
+                    name,
+                    inner: Box::new(inner),
+                    optional: true,
+                    default_val: None,
+                },
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecOptionalFieldOf2 => {
+            let default_val = pop!();
+            let WideValue::Str(name) = pop!() else {
+                return Err(VmError::TypeMismatch("Codec.optionalFieldOf expects String name"));
+            };
+            let inner = extract_codec_desc(&pop!(), arena)?;
+            let h = arena.alloc_codec(
+                "com/mojang/serialization/MapCodec",
+                CodecDescriptor::Field {
+                    name,
+                    inner: Box::new(inner),
+                    optional: true,
+                    default_val: Some(default_val),
+                },
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecForGetter => {
+            let getter = pop!();
+            let codec = extract_codec_desc(&pop!(), arena)?;
+            let h = arena.alloc_codec(
+                "com/mojang/serialization/codecs/RecordCodecBuilder",
+                CodecDescriptor::ForGetter {
+                    codec: Box::new(codec),
+                    getter,
+                },
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecListOf => {
+            let inner = extract_codec_desc(&pop!(), arena)?;
+            let h = arena.alloc_codec(
+                "com/mojang/serialization/Codec",
+                CodecDescriptor::ListOf(Box::new(inner)),
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecXmap => {
+            let from_fn = pop!();
+            let to_fn = pop!();
+            let recv = pop!();
+            let cls = match recv {
+                WideValue::Ref(h) => match arena.get(h) {
+                    Some(ArenaPayload::Codec { class, .. }) => *class,
+                    _ => "com/mojang/serialization/Codec",
+                },
+                _ => "com/mojang/serialization/Codec",
+            };
+            let inner = extract_codec_desc(&recv, arena)?;
+            let h = arena.alloc_codec(
+                cls,
+                CodecDescriptor::Xmap {
+                    inner: Box::new(inner),
+                    to_fn,
+                    from_fn,
+                },
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecUnit => {
+            let val = pop!();
+            let h = arena.alloc_codec("com/mojang/serialization/Codec", CodecDescriptor::Unit(val))?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecCodec => {
+            let inner = extract_codec_desc(&pop!(), arena)?;
+            let h = arena.alloc_codec(
+                "com/mojang/serialization/Codec",
+                CodecDescriptor::CodecView(Box::new(inner)),
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::RecordCodecBuilderCreate | PureJdkOp::RecordCodecBuilderMapCodec => {
+            let builder_fn = pop!();
+            let inst_h = arena.alloc_codec(
+                "com/mojang/serialization/codecs/RecordCodecBuilder$Instance",
+                CodecDescriptor::RecordBuilderInstance,
+            )?;
+            let app = invoke_arena_lambda(
+                &builder_fn,
+                None,
+                &[WideValue::Ref(inst_h)],
+                caller,
+                host,
+                fuel,
+                executed,
+                arena,
+                depth,
+            )?
+            .ok_or(VmError::TypeMismatch("RecordCodecBuilder lambda returned void"))?;
+            let desc = extract_codec_desc(&app, arena)?;
+            let cls = if matches!(op, PureJdkOp::RecordCodecBuilderMapCodec) {
+                "com/mojang/serialization/MapCodec"
+            } else {
+                "com/mojang/serialization/Codec"
+            };
+            let h = arena.alloc_codec(cls, desc)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecInstanceGroup(n) => {
+            let mut fields = Vec::with_capacity(usize::from(n));
+            for _ in 0..n {
+                fields.push(extract_codec_desc(&pop!(), arena)?);
+            }
+            fields.reverse();
+            let _instance = pop!();
+            let cls = match n {
+                1 => "com/mojang/datafixers/Products$P1",
+                2 => "com/mojang/datafixers/Products$P2",
+                3 => "com/mojang/datafixers/Products$P3",
+                4 => "com/mojang/datafixers/Products$P4",
+                5 => "com/mojang/datafixers/Products$P5",
+                6 => "com/mojang/datafixers/Products$P6",
+                7 => "com/mojang/datafixers/Products$P7",
+                8 => "com/mojang/datafixers/Products$P8",
+                9 => "com/mojang/datafixers/Products$P9",
+                10 => "com/mojang/datafixers/Products$P10",
+                11 => "com/mojang/datafixers/Products$P11",
+                12 => "com/mojang/datafixers/Products$P12",
+                13 => "com/mojang/datafixers/Products$P13",
+                14 => "com/mojang/datafixers/Products$P14",
+                15 => "com/mojang/datafixers/Products$P15",
+                _ => "com/mojang/datafixers/Products$P16",
+            };
+            let h = arena.alloc_codec(cls, CodecDescriptor::RecordGroup(fields))?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::CodecProductsApply => {
+            let ctor = pop!();
+            let _applicative = pop!();
+            let prod = extract_codec_desc(&pop!(), arena)?;
+            let fields = match prod {
+                CodecDescriptor::RecordGroup(fs) => fs,
+                other => vec![other],
+            };
+            let h = arena.alloc_codec(
+                "com/mojang/datafixers/kinds/App",
+                CodecDescriptor::RecordApplied { fields, ctor },
+            )?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewList0(cls) => {
+            let h = arena.alloc_list(cls, Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewListCapacity => {
+            let cap = pop_int!();
+            if cap < 0 {
+                return Err(VmError::TypeMismatch("negative initial capacity"));
+            }
+            let h = arena.alloc_list("java/util/ArrayList", Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewListArray => {
+            let arr_h = pop_ref_handle!("Lists.newArrayList on null array");
+            let items = match arena.get(arr_h) {
+                Some(ArenaPayload::Array { elements, .. }) => elements.clone(),
+                _ => return Err(VmError::TypeMismatch("Lists.newArrayList requires Object[]")),
+            };
+            let h = arena.alloc_list("java/util/ArrayList", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewListIterable => {
+            let src = pop!();
+            let items = extract_collection_items(&src, arena)?;
+            let h = arena.alloc_list("java/util/ArrayList", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewSet0(cls) => {
+            let h = arena.alloc_set(cls, Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewSetArray => {
+            let arr_h = pop_ref_handle!("Sets.newHashSet on null array");
+            let raw = match arena.get(arr_h) {
+                Some(ArenaPayload::Array { elements, .. }) => elements.clone(),
+                _ => return Err(VmError::TypeMismatch("Sets.newHashSet requires Object[]")),
+            };
+            let mut items = Vec::new();
+            for item in raw {
+                if !items.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                    items.push(item);
+                }
+            }
+            let h = arena.alloc_set("java/util/HashSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewSetIterable => {
+            let src = pop!();
+            let raw = extract_collection_items(&src, arena)?;
+            let mut items = Vec::new();
+            for item in raw {
+                if !items.iter().any(|x| wide_values_equal(x, &item, arena)) {
+                    items.push(item);
+                }
+            }
+            let h = arena.alloc_set("java/util/HashSet", items)?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewMap0(cls) => {
+            let h = arena.alloc_map(cls, Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::GuavaNewMapCapacity => {
+            let cap = pop_int!();
+            if cap < 0 {
+                return Err(VmError::TypeMismatch("negative initial capacity"));
+            }
+            let h = arena.alloc_map("java/util/HashMap", Vec::new())?;
+            push!(WideValue::Ref(h));
+        }
+        PureJdkOp::KotlinLambdaSuperInit => {
+            let _arity = pop_int!();
+            let recv = pop!();
+            if matches!(recv, WideValue::Ref(0)) || !recv.is_ref_kind() {
+                return Err(VmError::TypeMismatch("kotlin.jvm.internal.Lambda.<init> on null"));
+            }
+        }
     }
     Ok(())
 }
@@ -11920,6 +16546,40 @@ fn execute_verified_wide_inner(
                         }
                         Some(ArenaPayload::StringBuilder { buf })
                     }
+                    "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" => {
+                        let id = match call_args.first() {
+                            Some(WideValue::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let cancellable = matches!(call_args.get(1), Some(WideValue::Int(v)) if *v != 0);
+                        Some(ArenaPayload::CallbackInfo {
+                            class: "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
+                            id,
+                            cancellable,
+                            cancelled: false,
+                            has_return_value: false,
+                            return_value: None,
+                        })
+                    }
+                    "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable" => {
+                        let id = match call_args.first() {
+                            Some(WideValue::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let cancellable = matches!(call_args.get(1), Some(WideValue::Int(v)) if *v != 0);
+                        let (has_return_value, return_value) = match call_args.get(2) {
+                            Some(v) => (true, Some(v.clone())),
+                            None => (false, None),
+                        };
+                        Some(ArenaPayload::CallbackInfo {
+                            class: "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+                            id,
+                            cancellable,
+                            cancelled: false,
+                            has_return_value,
+                            return_value,
+                        })
+                    }
                     _ => None,
                 };
                 match arena.get_mut(handle) {
@@ -12290,12 +16950,6 @@ fn execute_verified_wide_inner(
                 params,
                 result,
             } => {
-                if depth + 1 > MAX_LAMBDA_CALL_DEPTH {
-                    return Err(VmError::CallDepthExceeded {
-                        depth: depth + 1,
-                        max: MAX_LAMBDA_CALL_DEPTH,
-                    });
-                }
                 let mut call_args: Vec<WideValue> = Vec::with_capacity(params.len());
                 for want in params.iter().rev() {
                     let val = pop!();
@@ -12306,89 +16960,17 @@ fn execute_verified_wide_inner(
                 }
                 call_args.reverse();
                 let receiver = pop!();
-                let WideValue::Ref(handle) = receiver else {
-                    return Err(VmError::TypeMismatch("SAM invocation on non-lambda handle"));
-                };
-                let (
-                    lam_iface,
-                    lam_method,
-                    impl_owner,
-                    impl_name,
-                    impl_descriptor,
-                    captures,
-                ) = match arena.get(handle) {
-                    Some(ArenaPayload::Lambda {
-                        sam_interface,
-                        sam_method,
-                        impl_owner,
-                        impl_name,
-                        impl_descriptor,
-                        captures,
-                        ..
-                    }) => (
-                        sam_interface.clone(),
-                        sam_method.clone(),
-                        impl_owner.clone(),
-                        impl_name.clone(),
-                        impl_descriptor.clone(),
-                        captures.clone(),
-                    ),
-                    _ => {
-                        return Err(VmError::TypeMismatch(
-                            "SAM invocation receiver is not an arena lambda",
-                        ))
-                    }
-                };
-                if lam_iface != *interface || lam_method != *sam_method_name {
-                    return Err(VmError::ClassCastFailed {
-                        actual: lam_iface,
-                        expected: interface.clone(),
-                    });
-                }
-                let mut full_args = captures;
-                full_args.extend(call_args);
-                let out_val = if let Some(target_verified) =
-                    method.lambda_targets.get(&(impl_name.clone(), impl_descriptor.clone()))
-                {
-                    execute_verified_wide_inner(
-                        target_verified,
-                        &full_args,
-                        host,
-                        fuel,
-                        executed,
-                        arena,
-                        depth + 1,
-                    )?
-                } else if let HostResolution::Kind(kind) =
-                    resolve_host_call(&impl_owner, &impl_name, &impl_descriptor)
-                {
-                    let mut narrow_args = Vec::with_capacity(full_args.len());
-                    for v in &full_args {
-                        narrow_args.push(v.to_narrow()?);
-                    }
-                    reject_arena_escape(
-                        host.accepts_arena_handles(),
-                        &full_args,
-                        &format!("{kind:?}"),
-                    )?;
-                    host.call(kind, &narrow_args)?.map(|v| v.to_wide())
-                } else if let ModHostResolution::Kind(kind) =
-                    resolve_mod_host_call(&impl_owner, &impl_name, &impl_descriptor)
-                {
-                    reject_arena_escape(
-                        host.accepts_arena_handles(),
-                        &full_args,
-                        &format!("{kind:?}"),
-                    )?;
-                    host.call_wide(kind, &full_args)?
-                } else {
-                    return Err(VmError::UnknownHostCall {
-                        offset: method.offsets.get(pc).copied().unwrap_or(0),
-                        class: impl_owner,
-                        method: impl_name,
-                        descriptor: impl_descriptor,
-                    });
-                };
+                let out_val = invoke_arena_lambda(
+                    &receiver,
+                    Some((interface.as_str(), sam_method_name.as_str())),
+                    &call_args,
+                    method,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?;
                 match (result, out_val) {
                     (Some(expected), Some(v))
                         if v.ty() == *expected
@@ -12406,7 +16988,45 @@ fn execute_verified_wide_inner(
                 }
             }
             Insn::PureJdkCall(op) => {
-                execute_pure_jdk_op(*op, &mut stack, &mut slots, method.max_stack, arena, host)?;
+                execute_pure_jdk_op(
+                    *op,
+                    &mut stack,
+                    &mut slots,
+                    method.max_stack,
+                    method,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth,
+                )?;
+            }
+            Insn::LdcClass(cls) => {
+                let h = arena.intern_class_token(cls)?;
+                push!(WideValue::Ref(h));
+            }
+            Insn::PureConst(kind) => {
+                let h = match kind {
+                    PureConstKind::BooleanTrue => {
+                        arena.alloc_boxed("java/lang/Boolean", WideValue::Int(1))?
+                    }
+                    PureConstKind::BooleanFalse => {
+                        arena.alloc_boxed("java/lang/Boolean", WideValue::Int(0))?
+                    }
+                    PureConstKind::LocaleRoot => arena.alloc_const_token("java/util/Locale", "ROOT")?,
+                    PureConstKind::KotlinUnit => arena.alloc_const_token("kotlin/Unit", "INSTANCE")?,
+                    PureConstKind::EmptyList => arena.alloc_list("java/util/List", Vec::new())?,
+                    PureConstKind::EmptySet => arena.alloc_set("java/util/Set", Vec::new())?,
+                    PureConstKind::EmptyMap => arena.alloc_map("java/util/Map", Vec::new())?,
+                    PureConstKind::CodecPrimitive(prim) => arena.alloc_codec(
+                        "com/mojang/serialization/codecs/PrimitiveCodec",
+                        CodecDescriptor::Primitive(prim),
+                    )?,
+                    PureConstKind::Log4jLevel(lvl) => {
+                        arena.alloc_const_token("org/apache/logging/log4j/Level", lvl)?
+                    }
+                };
+                push!(WideValue::Ref(h));
             }
             Insn::ReadVec3Coord(axis) => {
                 let WideValue::Ref(h) = pop!() else {
@@ -12428,6 +17048,30 @@ fn execute_verified_wide_inner(
                     _ => {
                         return Err(VmError::TypeMismatch(
                             "Vec3 coord read requires an initialized arena Vec3",
+                        ))
+                    }
+                }
+            }
+            Insn::ReadAabbCoord(axis) => {
+                let WideValue::Ref(h) = pop!() else {
+                    return Err(VmError::TypeMismatch("AABB coord read on non-reference"));
+                };
+                match arena.get(h) {
+                    Some(ArenaPayload::Object { class, args, .. })
+                        if class == "net/minecraft/world/phys/AABB" =>
+                    {
+                        match args.get(usize::from(*axis)) {
+                            Some(WideValue::Double(d)) => push!(WideValue::Double(*d)),
+                            _ => {
+                                return Err(VmError::TypeMismatch(
+                                    "AABB arena object missing double coordinate",
+                                ))
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(VmError::TypeMismatch(
+                            "AABB coord read requires an initialized arena AABB",
                         ))
                     }
                 }
@@ -14700,7 +19344,10 @@ fn lower_wasm_insn(
         | Insn::MakeLambda { .. }
         | Insn::InvokeSam { .. }
         | Insn::PureJdkCall(_)
-        | Insn::ReadVec3Coord(_) => {
+        | Insn::LdcClass(_)
+        | Insn::PureConst(_)
+        | Insn::ReadVec3Coord(_)
+        | Insn::ReadAabbCoord(_) => {
             return unsupported(
                 "runtime type checks / allowlisted invokedynamic run on the bounded \
                  Tier-2 bytecode VM interpreter",
@@ -18853,5 +23500,657 @@ mod tests {
         let err_range = verify_wide_method(&class, "badRange", "()V")
             .expect_err("malformed exception_table range must fail closed");
         assert!(matches!(err_range, VmError::Malformed(_)), "got {err_range:?}");
+    }
+
+    #[test]
+    fn wide_class_token_enum_value_of_pure_consts_and_format() {
+        let mut a = ClassAssembler::new("megu/test/ClassTokenTest");
+        let dir_cls = a.cp.class("net/minecraft/core/Direction");
+        let runtime_cls = a.cp.class("java/lang/Runtime");
+        let obj_cls = a.cp.class("java/lang/Object");
+        let class_simple = a
+            .cp
+            .method_ref("java/lang/Class", "getSimpleName", "()Ljava/lang/String;");
+        let class_for_name = a.cp.method_ref(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+        );
+        let enum_value_of = a.cp.method_ref(
+            "java/lang/Enum",
+            "valueOf",
+            "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;",
+        );
+        let enum_name = a
+            .cp
+            .method_ref("java/lang/Enum", "name", "()Ljava/lang/String;");
+        let bool_true = a
+            .cp
+            .field_ref("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;");
+        let bool_val = a.cp.method_ref("java/lang/Boolean", "booleanValue", "()Z");
+        let locale_root = a
+            .cp
+            .field_ref("java/util/Locale", "ROOT", "Ljava/util/Locale;");
+        let int_box = a
+            .cp
+            .method_ref("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+        let str_fmt = a.cp.method_ref(
+            "java/lang/String",
+            "format",
+            "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+        );
+        let north_str = a.cp.string("NORTH");
+        let fmt_str = a.cp.string("dir=%s#%02d");
+
+        // 1. ldc Direction.class -> getSimpleName() -> "Direction"
+        let simple_code = code(&[
+            &[0x12, dir_cls as u8],
+            &invoke(INVOKEVIRTUAL, class_simple),
+            &bc(0xB0),
+        ]);
+
+        // 2. Enum.valueOf(Direction.class, "NORTH").name() -> "NORTH"
+        let enum_code = code(&[
+            &[0x12, dir_cls as u8],
+            &[0x12, north_str as u8],
+            &invoke(INVOKESTATIC, enum_value_of),
+            &invoke(INVOKEVIRTUAL, enum_name),
+            &bc(0xB0),
+        ]);
+
+        // 3. Boolean.TRUE.booleanValue() -> 1
+        let bool_code = code(&[
+            &[0xB2],
+            &bool_true.to_be_bytes(),
+            &invoke(INVOKEVIRTUAL, bool_val),
+            &bc(IRETURN),
+        ]);
+
+        // 4. String.format(Locale.ROOT, "dir=%s#%02d", new Object[]{"NORTH", Integer.valueOf(7)})
+        let fmt_code = code(&[
+            &[0xB2],
+            &locale_root.to_be_bytes(),
+            &[0x12, fmt_str as u8],
+            &bc(0x05), // iconst_2
+            &[0xBD],
+            &obj_cls.to_be_bytes(),
+            &bc(0x59), // dup
+            &bc(0x03), // iconst_0
+            &[0x12, north_str as u8],
+            &bc(0x53), // aastore
+            &bc(0x59), // dup
+            &bc(0x04), // iconst_1
+            &bc(BIPUSH),
+            &[7],
+            &invoke(INVOKESTATIC, int_box),
+            &bc(0x53), // aastore
+            &invoke(INVOKESTATIC, str_fmt),
+            &bc(0xB0),
+        ]);
+
+        // 5. Fail-closed: ldc Runtime.class must reject with ForbiddenHostClass
+        let bad_ldc = code(&[&[0x12, runtime_cls as u8], &bc(0x57), &bc(RETURN)]);
+
+        // 6. Fail-closed: Class.forName("x") must reject with ForbiddenHostClass
+        let bad_for_name = code(&[
+            &[0x12, north_str as u8],
+            &invoke(INVOKESTATIC, class_for_name),
+            &bc(0x57),
+            &bc(RETURN),
+        ]);
+
+        // 7. Fail-closed: putstatic Boolean.TRUE must reject
+        let bad_put = code(&[
+            &bc(0x01),
+            &[0xB3],
+            &bool_true.to_be_bytes(),
+            &bc(RETURN),
+        ]);
+
+        let bytes = a.finish(&[
+            MethodSpec::static_method("simpleName", "()Ljava/lang/String;", 2, 0, simple_code),
+            MethodSpec::static_method("enumVal", "()Ljava/lang/String;", 3, 0, enum_code),
+            MethodSpec::static_method("boolConst", "()I", 2, 0, bool_code),
+            MethodSpec::static_method("fmt", "()Ljava/lang/String;", 6, 0, fmt_code),
+            MethodSpec::static_method("badLdc", "()V", 2, 0, bad_ldc),
+            MethodSpec::static_method("badForName", "()V", 2, 0, bad_for_name),
+            MethodSpec::static_method("badPut", "()V", 2, 0, bad_put),
+        ]);
+        let class = parse(&bytes);
+        let mut host = TypedHost {
+            classes: BTreeMap::new(),
+        };
+
+        let v1 = verify_wide_method(&class, "simpleName", "()Ljava/lang/String;").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v1, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Str("Direction".to_string()))
+        );
+        let v2 = verify_wide_method(&class, "enumVal", "()Ljava/lang/String;").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v2, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Str("NORTH".to_string()))
+        );
+        let v3 = verify_wide_method(&class, "boolConst", "()I").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v3, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(1))
+        );
+        let v4 = verify_wide_method(&class, "fmt", "()Ljava/lang/String;").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v4, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Str("dir=NORTH#07".to_string()))
+        );
+
+        assert!(matches!(
+            verify_wide_method(&class, "badLdc", "()V"),
+            Err(VmError::ForbiddenHostClass { .. })
+        ));
+        assert!(matches!(
+            verify_wide_method(&class, "badForName", "()V"),
+            Err(VmError::ForbiddenHostClass { .. })
+        ));
+        assert!(verify_wide_method(&class, "badPut", "()V").is_err());
+    }
+
+    #[test]
+    fn wide_stream_int_stream_collectors_and_optional_lambda() {
+        // Part 1: IntStream.range + Collectors.joining + consumed-stream fail-closed via ClassAssembler
+        let mut a = ClassAssembler::new("megu/test/StreamTest");
+        let is_range = a.cp.interface_method_ref(
+            "java/util/stream/IntStream",
+            "range",
+            "(II)Ljava/util/stream/IntStream;",
+        );
+        let is_sum = a
+            .cp
+            .interface_method_ref("java/util/stream/IntStream", "sum", "()I");
+        let list_of3 = a.cp.interface_method_ref(
+            "java/util/List",
+            "of",
+            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;",
+        );
+        let col_stream = a
+            .cp
+            .interface_method_ref("java/util/List", "stream", "()Ljava/util/stream/Stream;");
+        let join1 = a.cp.method_ref(
+            "java/util/stream/Collectors",
+            "joining",
+            "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;",
+        );
+        let st_collect = a.cp.interface_method_ref(
+            "java/util/stream/Stream",
+            "collect",
+            "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+        );
+        let s_a = a.cp.string("a");
+        let s_b = a.cp.string("b");
+        let s_c = a.cp.string("c");
+        let s_comma = a.cp.string(",");
+
+        let range_sum_code = code(&[
+            &bc(0x04), // iconst_1
+            &bc(BIPUSH),
+            &[6],
+            &invoke(INVOKESTATIC, is_range),
+            &[0xB9],
+            &is_sum.to_be_bytes(),
+            &[1, 0],
+            &bc(IRETURN),
+        ]);
+        let join_code = code(&[
+            &[0x12, s_a as u8],
+            &[0x12, s_b as u8],
+            &[0x12, s_c as u8],
+            &invoke(INVOKESTATIC, list_of3),
+            &[0xB9],
+            &col_stream.to_be_bytes(),
+            &[1, 0],
+            &[0x12, s_comma as u8],
+            &invoke(INVOKESTATIC, join1),
+            &[0xB9],
+            &st_collect.to_be_bytes(),
+            &[2, 0],
+            &bc(0xB0),
+        ]);
+        let reuse_code = code(&[
+            &bc(0x04),
+            &bc(0x05),
+            &invoke(INVOKESTATIC, is_range),
+            &bc(0x59), // dup stream
+            &[0xB9],
+            &is_sum.to_be_bytes(),
+            &[1, 0],
+            &bc(0x57), // pop sum
+            &[0xB9],
+            &is_sum.to_be_bytes(),
+            &[1, 0],
+            &bc(IRETURN),
+        ]);
+
+        let bytes = a.finish(&[
+            MethodSpec::static_method("rangeSum", "()I", 4, 0, range_sum_code),
+            MethodSpec::static_method("joinList", "()Ljava/lang/String;", 4, 0, join_code),
+            MethodSpec::static_method("reuseStream", "()I", 4, 0, reuse_code),
+        ]);
+        let class = parse(&bytes);
+        let mut host = TypedHost {
+            classes: BTreeMap::new(),
+        };
+
+        let v1 = verify_wide_method(&class, "rangeSum", "()I").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v1, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(15))
+        );
+        let v2 = verify_wide_method(&class, "joinList", "()Ljava/lang/String;").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v2, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Str("a,b,c".to_string()))
+        );
+        let v3 = verify_wide_method(&class, "reuseStream", "()I").unwrap();
+        assert!(
+            execute_verified_wide_method(&v3, &[], &mut host, DEFAULT_FUEL).is_err(),
+            "reusing consumed IntStream must trap fail-closed"
+        );
+
+        // Part 2: Stream.filter/map/reduce/Optional.map reusing LambdaMetafactory + invoke_arena_lambda
+        // Build a class calling Optional.of("hello").map(String::length).orElse(0)
+        // via LambdaMetafactory targeting pure JDK `String.length()I` / same-class lambda!
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        let utf8 = |entries: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+            let mut e = vec![1u8];
+            e.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            e.extend_from_slice(s.as_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let cls = |entries: &mut Vec<Vec<u8>>, name: &str| -> u16 {
+            let u = utf8(entries, name);
+            let mut e = vec![7u8];
+            e.extend_from_slice(&u.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let nat = |entries: &mut Vec<Vec<u8>>, n: &str, d: &str| -> u16 {
+            let nu = utf8(entries, n);
+            let du = utf8(entries, d);
+            let mut e = vec![12u8];
+            e.extend_from_slice(&nu.to_be_bytes());
+            e.extend_from_slice(&du.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let mref = |entries: &mut Vec<Vec<u8>>, o: &str, n: &str, d: &str, tag: u8| -> u16 {
+            let c = cls(entries, o);
+            let nt = nat(entries, n, d);
+            let mut e = vec![tag];
+            e.extend_from_slice(&c.to_be_bytes());
+            e.extend_from_slice(&nt.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let mh = |entries: &mut Vec<Vec<u8>>, kind: u8, idx: u16| -> u16 {
+            let mut e = vec![15u8, kind];
+            e.extend_from_slice(&idx.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let mt = |entries: &mut Vec<Vec<u8>>, d: &str| -> u16 {
+            let du = utf8(entries, d);
+            let mut e = vec![16u8];
+            e.extend_from_slice(&du.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let this_idx = cls(&mut entries, "megu/test/StreamLambdaTest");
+        let super_idx = cls(&mut entries, "java/lang/Object");
+        let code_idx = utf8(&mut entries, "Code");
+        let bsm_attr_idx = utf8(&mut entries, "BootstrapMethods");
+        let lmf_ref = mref(
+            &mut entries,
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            10,
+        );
+        let lmf_mh = mh(&mut entries, 6, lmf_ref);
+        let pred_mt = mt(&mut entries, "(I)Z");
+        let pred_impl = mref(&mut entries, "megu/test/StreamLambdaTest", "lambda$gt2", "(I)Z", 10);
+        let pred_mh = mh(&mut entries, 6, pred_impl);
+        let unary_mt = mt(&mut entries, "(I)I");
+        let unary_impl = mref(&mut entries, "megu/test/StreamLambdaTest", "lambda$mul10", "(I)I", 10);
+        let unary_mh = mh(&mut entries, 6, unary_impl);
+        let indy_pred_nat = nat(&mut entries, "test", "()Ljava/util/function/IntPredicate;");
+        let mut indy_pred_e = vec![18u8];
+        indy_pred_e.extend_from_slice(&0u16.to_be_bytes());
+        indy_pred_e.extend_from_slice(&indy_pred_nat.to_be_bytes());
+        entries.push(indy_pred_e);
+        let indy_pred = entries.len() as u16;
+        let indy_unary_nat = nat(&mut entries, "applyAsInt", "()Ljava/util/function/IntUnaryOperator;");
+        let mut indy_unary_e = vec![18u8];
+        indy_unary_e.extend_from_slice(&1u16.to_be_bytes());
+        indy_unary_e.extend_from_slice(&indy_unary_nat.to_be_bytes());
+        entries.push(indy_unary_e);
+        let indy_unary = entries.len() as u16;
+        let irange = mref(&mut entries, "java/util/stream/IntStream", "range", "(II)Ljava/util/stream/IntStream;", 11);
+        let ifilter = mref(&mut entries, "java/util/stream/IntStream", "filter", "(Ljava/util/function/IntPredicate;)Ljava/util/stream/IntStream;", 11);
+        let imap = mref(&mut entries, "java/util/stream/IntStream", "map", "(Ljava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;", 11);
+        let isum = mref(&mut entries, "java/util/stream/IntStream", "sum", "()I", 11);
+        let run_name = utf8(&mut entries, "pipeline");
+        let run_desc = utf8(&mut entries, "()I");
+        let gt2_name = utf8(&mut entries, "lambda$gt2");
+        let gt2_desc = utf8(&mut entries, "(I)Z");
+        let mul10_name = utf8(&mut entries, "lambda$mul10");
+        let mul10_desc = utf8(&mut entries, "(I)I");
+
+        let pipeline_code = code(&[
+            &bc(0x04), // iconst_1
+            &bc(BIPUSH),
+            &[6],
+            &invoke(INVOKESTATIC, irange),
+            &[0xBA],
+            &indy_pred.to_be_bytes(),
+            &[0, 0],
+            &[0xB9],
+            &ifilter.to_be_bytes(),
+            &[2, 0],
+            &[0xBA],
+            &indy_unary.to_be_bytes(),
+            &[0, 0],
+            &[0xB9],
+            &imap.to_be_bytes(),
+            &[2, 0],
+            &[0xB9],
+            &isum.to_be_bytes(),
+            &[1, 0],
+            &bc(IRETURN),
+        ]);
+        let gt2_code = code(&[
+            &bc(ILOAD_0),
+            &bc(0x05), // iconst_2
+            &[0xA4, 0, 5], // if_icmple -> offset 7
+            &bc(0x04),
+            &bc(IRETURN),
+            &bc(0x03),
+            &bc(IRETURN),
+        ]);
+        let mul10_code = code(&[&bc(ILOAD_0), &bc(BIPUSH), &[10], &bc(0x68), &bc(IRETURN)]);
+
+        let enc_code = |ms: u16, ml: u16, cb: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&ms.to_be_bytes());
+            b.extend_from_slice(&ml.to_be_bytes());
+            b.extend_from_slice(&(cb.len() as u32).to_be_bytes());
+            b.extend_from_slice(cb);
+            b.extend_from_slice(&0u16.to_be_bytes());
+            b.extend_from_slice(&0u16.to_be_bytes());
+            let mut attr = Vec::new();
+            attr.extend_from_slice(&code_idx.to_be_bytes());
+            attr.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            attr.extend_from_slice(&b);
+            attr
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&65u16.to_be_bytes());
+        raw.extend_from_slice(&((entries.len() + 1) as u16).to_be_bytes());
+        for e in &entries {
+            raw.extend_from_slice(e);
+        }
+        raw.extend_from_slice(&0x0021u16.to_be_bytes());
+        raw.extend_from_slice(&this_idx.to_be_bytes());
+        raw.extend_from_slice(&super_idx.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+        raw.extend_from_slice(&0u16.to_be_bytes()); // fields
+        raw.extend_from_slice(&3u16.to_be_bytes()); // methods
+        for (flags, n_i, d_i, ms, ml, cb) in [
+            (0x0009u16, run_name, run_desc, 4u16, 0u16, pipeline_code.as_slice()),
+            (0x000Au16, gt2_name, gt2_desc, 2u16, 1u16, gt2_code.as_slice()),
+            (0x000Au16, mul10_name, mul10_desc, 2u16, 1u16, mul10_code.as_slice()),
+        ] {
+            raw.extend_from_slice(&flags.to_be_bytes());
+            raw.extend_from_slice(&n_i.to_be_bytes());
+            raw.extend_from_slice(&d_i.to_be_bytes());
+            raw.extend_from_slice(&1u16.to_be_bytes());
+            raw.extend_from_slice(&enc_code(ms, ml, cb));
+        }
+        raw.extend_from_slice(&1u16.to_be_bytes()); // 1 class attr: BootstrapMethods
+        let mut bsm = Vec::new();
+        bsm.extend_from_slice(&2u16.to_be_bytes());
+        for (m1, mh_i, m2) in [(pred_mt, pred_mh, pred_mt), (unary_mt, unary_mh, unary_mt)] {
+            bsm.extend_from_slice(&lmf_mh.to_be_bytes());
+            bsm.extend_from_slice(&3u16.to_be_bytes());
+            bsm.extend_from_slice(&m1.to_be_bytes());
+            bsm.extend_from_slice(&mh_i.to_be_bytes());
+            bsm.extend_from_slice(&m2.to_be_bytes());
+        }
+        raw.extend_from_slice(&bsm_attr_idx.to_be_bytes());
+        raw.extend_from_slice(&(bsm.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&bsm);
+
+        let lam_cls = parse(&raw);
+        let v_pipe = verify_wide_method(&lam_cls, "pipeline", "()I").unwrap();
+        // IntStream.range(1, 6).filter(x -> x > 2).map(x -> x * 10).sum() == (3+4+5)*10 == 120
+        assert_eq!(
+            execute_verified_wide_method(&v_pipe, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(120))
+        );
+    }
+
+    #[test]
+    fn wide_logger_callback_info_readonly_aabb_and_dfu_codec() {
+        let mut a = ClassAssembler::new("megu/test/SliceCTest");
+        let get_logger = a.cp.method_ref(
+            "org/slf4j/LoggerFactory",
+            "getLogger",
+            "(Ljava/lang/String;)Lorg/slf4j/Logger;",
+        );
+        let log_info = a.cp.interface_method_ref(
+            "org/slf4j/Logger",
+            "info",
+            "(Ljava/lang/String;Ljava/lang/Object;)V",
+        );
+        let log_is_debug = a
+            .cp
+            .interface_method_ref("org/slf4j/Logger", "isDebugEnabled", "()Z");
+
+        let cir_cls = a
+            .cp
+            .class("org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable");
+        let cir_init = a.cp.method_ref(
+            "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+            "<init>",
+            "(Ljava/lang/String;Z)V",
+        );
+        let cir_set = a.cp.method_ref(
+            "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+            "setReturnValue",
+            "(Ljava/lang/Object;)V",
+        );
+        let cir_get_i = a.cp.method_ref(
+            "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
+            "getReturnValueI",
+            "()I",
+        );
+        let int_box = a
+            .cp
+            .method_ref("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+
+        let dr_success = a.cp.method_ref(
+            "com/mojang/serialization/DataResult",
+            "success",
+            "(Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+        );
+        let dr_is_ok = a.cp.interface_method_ref(
+            "com/mojang/serialization/DataResult",
+            "isSuccess",
+            "()Z",
+        );
+        let codec_int = a.cp.field_ref(
+            "com/mojang/serialization/Codec",
+            "INT",
+            "Lcom/mojang/serialization/codecs/PrimitiveCodec;",
+        );
+        let codec_field = a.cp.interface_method_ref(
+            "com/mojang/serialization/codecs/PrimitiveCodec",
+            "fieldOf",
+            "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;",
+        );
+        let mc_codec = a.cp.method_ref(
+            "com/mojang/serialization/MapCodec",
+            "codec",
+            "()Lcom/mojang/serialization/Codec;",
+        );
+        let guava_list = a.cp.method_ref(
+            "com/google/common/collect/Lists",
+            "newArrayList",
+            "()Ljava/util/ArrayList;",
+        );
+        let list_size = a
+            .cp
+            .interface_method_ref("java/util/List", "size", "()I");
+        let aabb_max_x = a
+            .cp
+            .field_ref("net/minecraft/world/phys/AABB", "maxX", "D");
+
+        let s_name = a.cp.string("megu");
+        let s_msg = a.cp.string("val={}");
+        let s_val = a.cp.string("ok");
+
+        // 1. Logger sink: getLogger -> info("val={}", "ok") -> isDebugEnabled() == 0
+        let log_code = code(&[
+            &[0x12, s_name as u8],
+            &invoke(INVOKESTATIC, get_logger),
+            &bc(0x59),
+            &[0x12, s_msg as u8],
+            &[0x12, s_val as u8],
+            &[0xB9],
+            &log_info.to_be_bytes(),
+            &[3, 0],
+            &[0xB9],
+            &log_is_debug.to_be_bytes(),
+            &[1, 0],
+            &bc(IRETURN),
+        ]);
+
+        // 2. CallbackInfoReturnable("megu", true) -> setReturnValue(42) -> getReturnValueI() == 42
+        let cir_code = code(&[
+            &[0xBB],
+            &cir_cls.to_be_bytes(),
+            &bc(0x59),
+            &[0x12, s_name as u8],
+            &bc(0x04), // cancellable = true
+            &invoke(0xB7, cir_init),
+            &bc(0x59),
+            &bc(BIPUSH),
+            &[42],
+            &invoke(INVOKESTATIC, int_box),
+            &invoke(INVOKEVIRTUAL, cir_set),
+            &invoke(INVOKEVIRTUAL, cir_get_i),
+            &bc(IRETURN),
+        ]);
+
+        // 3. Non-cancellable CallbackInfoReturnable.setReturnValue traps fail-closed
+        let cir_noncancel_code = code(&[
+            &[0xBB],
+            &cir_cls.to_be_bytes(),
+            &bc(0x59),
+            &[0x12, s_name as u8],
+            &bc(0x03), // cancellable = false
+            &invoke(0xB7, cir_init),
+            &bc(BIPUSH),
+            &[1],
+            &invoke(INVOKESTATIC, int_box),
+            &invoke(INVOKEVIRTUAL, cir_set),
+            &bc(RETURN),
+        ]);
+
+        // 4. DFU Codec.INT.fieldOf("megu").codec() + DataResult.success("ok").isSuccess() + Lists.newArrayList().size() == 1
+        let dfu_code = code(&[
+            &[0xB2],
+            &codec_int.to_be_bytes(),
+            &[0x12, s_name as u8],
+            &[0xB9],
+            &codec_field.to_be_bytes(),
+            &[2, 0],
+            &invoke(INVOKEVIRTUAL, mc_codec),
+            &bc(0x57), // pop Codec
+            &invoke(INVOKESTATIC, guava_list),
+            &[0xB9],
+            &list_size.to_be_bytes(),
+            &[1, 0],
+            &[0x12, s_val as u8],
+            &invoke(INVOKESTATIC, dr_success),
+            &[0xB9],
+            &dr_is_ok.to_be_bytes(),
+            &[1, 0],
+            &bc(0x60), // iadd (0 + 1 = 1)
+            &bc(IRETURN),
+        ]);
+
+        // 5. Fail-closed: putfield AABB.maxX must reject at verification!
+        let bad_aabb_write = code(&[
+            &bc(0x01), // aconst_null
+            &bc(0x0E), // dconst_0
+            &[0xB5],
+            &aabb_max_x.to_be_bytes(),
+            &bc(RETURN),
+        ]);
+
+        let bytes = a.finish(&[
+            MethodSpec::static_method("logTest", "()I", 4, 0, log_code),
+            MethodSpec::static_method("cirTest", "()I", 5, 0, cir_code),
+            MethodSpec::static_method("cirNonCancel", "()V", 5, 0, cir_noncancel_code),
+            MethodSpec::static_method("dfuAndGuava", "()I", 4, 0, dfu_code),
+            MethodSpec::static_method("badAabbPut", "()V", 4, 0, bad_aabb_write),
+        ]);
+        let class = parse(&bytes);
+        let mut host = TypedHost {
+            classes: BTreeMap::new(),
+        };
+
+        let v1 = verify_wide_method(&class, "logTest", "()I").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v1, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(0))
+        );
+        let v2 = verify_wide_method(&class, "cirTest", "()I").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v2, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(42))
+        );
+        let v3 = verify_wide_method(&class, "cirNonCancel", "()V").unwrap();
+        assert!(
+            execute_verified_wide_method(&v3, &[], &mut host, DEFAULT_FUEL).is_err(),
+            "non-cancellable CallbackInfoReturnable.setReturnValue must fail closed"
+        );
+        let v4 = verify_wide_method(&class, "dfuAndGuava", "()I").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v4, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(1))
+        );
+        assert!(verify_wide_method(&class, "badAabbPut", "()V").is_err());
     }
 }
