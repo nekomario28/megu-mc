@@ -109,7 +109,7 @@ def expanded_modules(root):
     env["CARGO_TARGET_DIR"] = str(cache)
     result = subprocess.run(
         ["cargo", "rustc", "--offline", "--locked", "--all-features", "--bin", "megu",
-         "--", "-Zunpretty=expanded"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+         "--", "-Zunpretty=expanded"], cwd=root, env=env, capture_output=True, text=True, timeout=300)
     if result.returncode or not result.stdout.strip():
         raise ValueError(f"Rust expansion unavailable (exit {result.returncode}): {result.stderr[-3000:]}")
     return split_modules(strip_macro_definitions(tokens(result.stdout)))

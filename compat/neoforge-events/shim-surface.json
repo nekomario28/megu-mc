@@ -1663,6 +1663,100 @@
         "POSITIVE:Lnet/minecraft/core/Direction$AxisDirection;",
         "NEGATIVE:Lnet/minecraft/core/Direction$AxisDirection;"
       ]
+    },
+    "net/minecraft/nbt/Tag": {
+      "methods": [
+        "getId()B",
+        "copy()Lnet/minecraft/nbt/Tag;",
+        "getAsString()Ljava/lang/String;"
+      ],
+      "fields": [
+        "TAG_END:B",
+        "TAG_BYTE:B",
+        "TAG_SHORT:B",
+        "TAG_INT:B",
+        "TAG_LONG:B",
+        "TAG_FLOAT:B",
+        "TAG_DOUBLE:B",
+        "TAG_BYTE_ARRAY:B",
+        "TAG_STRING:B",
+        "TAG_LIST:B",
+        "TAG_COMPOUND:B",
+        "TAG_INT_ARRAY:B",
+        "TAG_LONG_ARRAY:B",
+        "TAG_ANY_NUMERIC:B"
+      ]
+    },
+    "net/minecraft/nbt/ListTag": {
+      "methods": [
+        "<init>()V",
+        "size()I",
+        "isEmpty()Z",
+        "get(I)Lnet/minecraft/nbt/Tag;",
+        "getCompound(I)Lnet/minecraft/nbt/CompoundTag;",
+        "getString(I)Ljava/lang/String;",
+        "getInt(I)I",
+        "getDouble(I)D",
+        "getFloat(I)F",
+        "add(Lnet/minecraft/nbt/Tag;)Z",
+        "add(ILnet/minecraft/nbt/Tag;)V",
+        "remove(I)Lnet/minecraft/nbt/Tag;",
+        "clear()V",
+        "getId()B",
+        "copy()Lnet/minecraft/nbt/ListTag;",
+        "equals(Ljava/lang/Object;)Z",
+        "hashCode()I",
+        "toString()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/nbt/CompoundTag": {
+      "methods": [
+        "<init>()V",
+        "put(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;",
+        "putByte(Ljava/lang/String;B)V",
+        "putShort(Ljava/lang/String;S)V",
+        "putInt(Ljava/lang/String;I)V",
+        "putLong(Ljava/lang/String;J)V",
+        "putUUID(Ljava/lang/String;Ljava/util/UUID;)V",
+        "putFloat(Ljava/lang/String;F)V",
+        "putDouble(Ljava/lang/String;D)V",
+        "putString(Ljava/lang/String;Ljava/lang/String;)V",
+        "putByteArray(Ljava/lang/String;[B)V",
+        "putIntArray(Ljava/lang/String;[I)V",
+        "putLongArray(Ljava/lang/String;[J)V",
+        "putBoolean(Ljava/lang/String;Z)V",
+        "get(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;",
+        "getTagType(Ljava/lang/String;)B",
+        "contains(Ljava/lang/String;)Z",
+        "contains(Ljava/lang/String;I)Z",
+        "getByte(Ljava/lang/String;)B",
+        "getShort(Ljava/lang/String;)S",
+        "getInt(Ljava/lang/String;)I",
+        "getLong(Ljava/lang/String;)J",
+        "getUUID(Ljava/lang/String;)Ljava/util/UUID;",
+        "hasUUID(Ljava/lang/String;)Z",
+        "getFloat(Ljava/lang/String;)F",
+        "getDouble(Ljava/lang/String;)D",
+        "getString(Ljava/lang/String;)Ljava/lang/String;",
+        "getByteArray(Ljava/lang/String;)[B",
+        "getIntArray(Ljava/lang/String;)[I",
+        "getLongArray(Ljava/lang/String;)[J",
+        "getCompound(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;",
+        "getList(Ljava/lang/String;I)Lnet/minecraft/nbt/ListTag;",
+        "getBoolean(Ljava/lang/String;)Z",
+        "remove(Ljava/lang/String;)V",
+        "isEmpty()Z",
+        "size()I",
+        "getAllKeys()Ljava/util/Set;",
+        "merge(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;",
+        "getId()B",
+        "copy()Lnet/minecraft/nbt/CompoundTag;",
+        "equals(Ljava/lang/Object;)Z",
+        "hashCode()I",
+        "toString()Ljava/lang/String;"
+      ],
+      "fields": []
     }
   }
 }
