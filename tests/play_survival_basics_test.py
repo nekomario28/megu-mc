@@ -52,6 +52,17 @@ class PacketBuilderTests(unittest.TestCase):
         self.assertEqual(body[9], 2)  # face byte
         self.assertEqual(body[10:], vint(99))
 
+    def test_finish_dig_packet_shape(self):
+        c = FakeClient()
+        psb.finish_dig(c, (10, 64, -3), face=2, sequence=100)
+        pid, body = c.sent[0]
+        self.assertEqual(pid, 0x24)
+        r = Reader(body)
+        self.assertEqual(r.varint(), 2)  # finish-digging status
+        self.assertEqual(body[1:9], position(10, 64, -3))
+        self.assertEqual(body[9], 2)
+        self.assertEqual(body[10:], vint(100))
+
     def test_place_packet_shape(self):
         c = FakeClient()
         psb.place_block(c, (1, 70, 2), sequence=5)

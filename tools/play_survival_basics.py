@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import struct
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
@@ -86,8 +87,34 @@ def sneak(client, entity_id, enabled):
 
 
 def dig(client, cell, face=1, sequence=71):
-    """Player action (0x24): status 0 = start digging (insta in creative)."""
+    """Player action (0x24): status 0 = start digging."""
     client.send(0x24, vint(0) + position(*cell) + bytes([face]) + vint(sequence))
+
+
+def finish_dig(client, cell, face=1, sequence=72):
+    """Player action (0x24): status 2 = finish digging (survival completion)."""
+    client.send(0x24, vint(2) + position(*cell) + bytes([face]) + vint(sequence))
+
+
+def block_hardness(state_id):
+    """Hardness of a block state from protocol767.WIRE_BLOCKS (default 1.5)."""
+    for b in protocol767.WIRE_BLOCKS:
+        if b["minStateId"] <= state_id <= b["maxStateId"]:
+            return float(b.get("hardness", 1.5))
+    return 1.5
+
+
+def pump_for(client, seconds):
+    """Drain incoming packets (including keepalives) for `seconds`."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        try:
+            client.read(min(rem, 0.1))
+        except TimeoutError:
+            pass
 
 
 def place_block(client, cell, sequence=1):
@@ -155,10 +182,24 @@ def exercise(game):
             sneak(client, client.entity_id, False)
             summary["steps"].append("sneak")
 
-            # Dig the block under the player's feet area.
+            # Dig the block under the player's feet area (real vanilla survival
+            # timing: START_DESTROY_BLOCK -> wait destroy duration -> STOP_DESTROY_BLOCK).
             target = floor_cell(client, sx, sy, sz, breakable)
+            target_state = client.block(*target)
+            hardness = block_hardness(target_state)
             client.move(sx, target[1] + 1.0, sz)
-            dig(client, target)
+            dig(client, target, sequence=71)
+            if (target, 0) not in client.updates:
+                # Try hand-harvestable duration first (1.5 * hardness), then
+                # non-harvestable hand duration (5.0 * hardness) if needed.
+                first_wait = max(0.25, hardness * 1.5 + 0.35)
+                pump_for(client, first_wait)
+                finish_dig(client, target, sequence=72)
+                pump_for(client, 0.35)
+                if (target, 0) not in client.updates:
+                    extra_wait = max(0.0, hardness * 5.0 + 0.45 - first_wait)
+                    pump_for(client, extra_wait)
+                    finish_dig(client, target, sequence=73)
             client.until(lambda *_: (target, 0) in client.updates, "dig-confirm")
             require(client.block(*target) == 0, "dig-to-air")
             summary["steps"].append("dig")
