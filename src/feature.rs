@@ -12309,7 +12309,7 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
             for (chunk, out) in missing.chunks(per).zip(resolved.chunks_mut(per)) {
                 s.spawn(move || {
                     let data_ptr = std::sync::Arc::as_ptr(&owner.data) as usize;
-                    let gen_seq = crate::current_gen_seq();
+                    let gen_seq = crate::worldgen::generation_seq();
                     thread_local! {
                         static ORIGIN_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
                             const { std::cell::RefCell::new(None) };
@@ -12856,7 +12856,7 @@ pub(crate) fn carve_batch(
                     // M3 P1a M1/M4: everything this thread does is off-owner work.
                     let _m3w = crate::worldgen::M3WorkerScope::enter();
                     let data_ptr = std::sync::Arc::as_ptr(&owner.data) as usize;
-                    let gen_seq = crate::current_gen_seq();
+                    let gen_seq = crate::worldgen::generation_seq();
                     thread_local! {
                         static CARVE_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
                             const { std::cell::RefCell::new(None) };
@@ -13860,7 +13860,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 // and structure caches stay warm across consecutive `populate_parallel`
                 // calls instead of rebuilding from cold every batch.
                 let data_ptr = std::sync::Arc::as_ptr(&data) as usize;
-                let gen_seq = crate::current_gen_seq();
+                let gen_seq = crate::worldgen::generation_seq();
                 thread_local! {
                     static POP_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
                         const { std::cell::RefCell::new(None) };

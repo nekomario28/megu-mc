@@ -2522,7 +2522,7 @@ thread_local! {
 impl ColdStartsWorker {
     pub(crate) fn begin(starts: &ColdStarts) -> Self {
         let data_ptr = std::sync::Arc::as_ptr(&starts.data) as usize;
-        let gen_seq = crate::current_gen_seq();
+        let gen_seq = crate::worldgen::generation_seq();
         let mut scratch = STARTS_WORKER_GEN.with(|cell| {
             let mut slot = cell.borrow_mut();
             match slot.take() {

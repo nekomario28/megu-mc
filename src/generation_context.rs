@@ -707,6 +707,18 @@ impl std::ops::DerefMut for FlatChunkWriteMap {
     }
 }
 
+impl crate::worldgen::ChunkPackedWrites for FlatChunkWriteMap {
+    fn for_each_chunk_packed(
+        &self,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+        f: impl FnMut((i32, i32), &[(u32, u32)]),
+    ) {
+        FlatChunkWriteMap::for_each_chunk_packed(self, min_y, top, gen_min_y, f);
+    }
+}
+
 /// Packed `(x, y, z)` key for the [`FC`] read-through cache (`fc.rc`), or `None` for a
 /// position outside the range the three fields cover.
 ///

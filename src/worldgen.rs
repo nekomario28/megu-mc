@@ -20507,7 +20507,7 @@ impl Gen {
 
     pub(crate) fn feat_write_flat_map(
         &mut self,
-        wr: &crate::generation_context::FlatChunkWriteMap,
+        wr: &impl ChunkPackedWrites,
     ) {
         let min_y = self.world_min_y;
         let top = min_y + self.world_height;
@@ -20812,6 +20812,30 @@ pub(crate) type PopFeatHmLock = std::sync::Arc<std::sync::RwLock<Box<[i32; 512]>
 /// (`feat_ord`, `sky_light_sources`, `feat_emitters`). The cells themselves already landed
 /// in the sharded `feat_c` bucket on the worker, which is what keeps the insert cost off
 /// the owner's commit loop.
+/// Chunk-grouped packed feature writes supplied by `generation_context::FlatChunkWriteMap`.
+/// Kept as a trait in `worldgen` so `worldgen` does not depend upward on `generation_context`.
+pub(crate) trait ChunkPackedWrites {
+    fn for_each_chunk_packed(
+        &self,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+        f: impl FnMut((i32, i32), &[(u32, u32)]),
+    );
+}
+
+impl<T: ChunkPackedWrites + ?Sized> ChunkPackedWrites for Box<T> {
+    fn for_each_chunk_packed(
+        &self,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+        f: impl FnMut((i32, i32), &[(u32, u32)]),
+    ) {
+        (**self).for_each_chunk_packed(min_y, top, gen_min_y, f);
+    }
+}
+
 pub(crate) struct PopFlushChunk {
     key: (i32, i32),
     /// The view had no bucket for this chunk before the flush (`feat_ord` enrolment).
@@ -21019,7 +21043,7 @@ impl PopReadView {
     /// clear of every other live job's 3x3.
     pub(crate) fn feat_write_flat_map(
         &self,
-        wr: &crate::generation_context::FlatChunkWriteMap,
+        wr: &impl ChunkPackedWrites,
         min_y: i32,
         top: i32,
         gen_min_y: i32,
@@ -24589,7 +24613,7 @@ pub fn biome_section(cx: i32, sy: i32, cz: i32) -> Option<Box<[i64; 64]>> {
 }
 
 fn with_biome_scratch_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> Option<R>) -> Option<R> {
-    let generation = crate::current_gen_seq();
+    let generation = generation_seq();
     thread_local! {
         static BIOME_SCRATCH: std::cell::RefCell<Option<(DimId, u64, Gen)>> =
             const { std::cell::RefCell::new(None) };
