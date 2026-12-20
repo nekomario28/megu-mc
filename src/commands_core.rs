@@ -21202,11 +21202,10 @@ mod audit1_advancement_tests {
 /// P0 lane: the container store is keyed by dimension, so `/item replace block`
 /// must address the block entity in the source's dimension. The Nether and the
 /// Overworld can both hold a container at the same coordinates.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod item_replace_dimension_tests {
     use super::*;
 
-    #[cfg(megu_vanilla_data)]
     fn console(command: &str) -> String {
         run_command_ctx(
             &CmdCtx {
@@ -21221,7 +21220,6 @@ mod item_replace_dimension_tests {
     }
 
     #[test]
-    #[cfg(megu_vanilla_data)]
     fn item_replace_block_writes_the_container_in_the_source_dimension() {
         let _world = world_guard();
         let pos = (1270, 70, 1270);

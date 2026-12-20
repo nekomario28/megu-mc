@@ -34499,6 +34499,7 @@ mod world_preset_tests {
 pub(crate) mod worldgen_test_support {
     use super::*;
 
+    #[cfg(megu_vanilla_data)]
     pub(crate) fn terrain_section(
         cx: i32,
         sy: i32,

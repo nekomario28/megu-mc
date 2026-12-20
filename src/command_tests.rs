@@ -1818,6 +1818,7 @@ fn w5_safe_initial_world_spawn_avoids_ocean_lava_and_returns_dry_ground() {
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     let _guard = crate::world_guard();
     let reg = crate::block_registry::breg().expect("breg");
