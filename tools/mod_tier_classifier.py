@@ -165,16 +165,107 @@ class VmSyncError(Exception):
 # proves each row still exists in the VM source, so deleting a binding shows up
 # as a divergence instead of staying a stale permission.
 #
-# Deliberately absent: `java/lang/Object` (`invokespecial` is not a decodable
-# opcode, and the VM has no `Object` host row, so blessing it would repeat
-# P1-9), `java/lang/String`/boxed values (no host rows; `StringBuilder` is
-# covered as an arena value object), and `net/minecraft/util/Mth`/
-# `RandomSource` (Minecraft owners, so they come from the VM host families and
-# the shim surfaces like every other MC owner).
+# Deliberately absent: `java/lang/Object` (only `invokespecial <init>()V` is
+# accepted as a super-constructor no-op, not arbitrary `Object` methods),
+# `java/lang/String`/boxed values (no broad host rows; `StringBuilder` is
+# covered as an arena value object and `StringConcatFactory` via `0xBA`), and
+# `net/minecraft/util/Mth`/`RandomSource` (Minecraft owners from VM host
+# families and shim surfaces).
 JDK_TIER2_HOST_OWNERS: dict[str, str] = {
     "java/lang/Math": "HOST_ALLOWLIST MATH_CLASSES rows (abs/min/max/floor/ceil/sqrt/sin/cos/clamp)",
     "java/util/Random": "MOD_HOST_ALLOWLIST MOD_RANDOM_CLASSES rows (nextInt/nextFloat/nextDouble)",
 }
+
+# Pure JDK functional-interface SAM signatures dispatchable on hook-local
+# arena lambdas (mirroring `is_allowlisted_sam_method` in bytecode_subset_vm.rs).
+ALLOWLISTED_SAM_METHODS: frozenset[tuple[str, str, str]] = frozenset({
+    ("java/lang/Runnable", "run", "()V"),
+    ("java/util/function/Supplier", "get", "()Ljava/lang/Object;"),
+    ("java/util/function/IntSupplier", "getAsInt", "()I"),
+    ("java/util/function/LongSupplier", "getAsLong", "()J"),
+    ("java/util/function/DoubleSupplier", "getAsDouble", "()D"),
+    ("java/util/function/BooleanSupplier", "getAsBoolean", "()Z"),
+    ("java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V"),
+    ("java/util/function/IntConsumer", "accept", "(I)V"),
+    ("java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z"),
+    ("java/util/function/IntPredicate", "test", "(I)Z"),
+    ("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/util/function/UnaryOperator", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/util/function/IntFunction", "apply", "(I)Ljava/lang/Object;"),
+    ("java/util/function/ToIntFunction", "applyAsInt", "(Ljava/lang/Object;)I"),
+    ("java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"),
+    ("java/util/function/BiPredicate", "test", "(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+    ("java/util/function/BiFunction", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/util/function/BinaryOperator", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+})
+
+# Method-level pure JDK/Kotlin intrinsics executed wholly inside the VM arena
+# (mirroring `PureJdkOp::resolve` in bytecode_subset_vm.rs — exact `(is_static, owner, name, desc)`).
+PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
+    (True, "java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (True, "java/util/Objects", "requireNonNull", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"),
+    (True, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+    (True, "java/util/Objects", "isNull", "(Ljava/lang/Object;)Z"),
+    (True, "java/util/Objects", "nonNull", "(Ljava/lang/Object;)Z"),
+    (True, "kotlin/jvm/internal/Intrinsics", "checkNotNullParameter", "(Ljava/lang/Object;Ljava/lang/String;)V"),
+    (True, "kotlin/jvm/internal/Intrinsics", "checkNotNullExpressionValue", "(Ljava/lang/Object;Ljava/lang/String;)V"),
+    (True, "kotlin/jvm/internal/Intrinsics", "areEqual", "(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+    (True, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;"),
+    (False, "java/lang/Boolean", "booleanValue", "()Z"),
+    (True, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;"),
+    (False, "java/lang/Byte", "byteValue", "()B"),
+    (True, "java/lang/Short", "valueOf", "(S)Ljava/lang/Short;"),
+    (False, "java/lang/Short", "shortValue", "()S"),
+    (True, "java/lang/Character", "valueOf", "(C)Ljava/lang/Character;"),
+    (False, "java/lang/Character", "charValue", "()C"),
+    (True, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;"),
+    (False, "java/lang/Integer", "intValue", "()I"),
+    (True, "java/lang/Integer", "compare", "(II)I"),
+    (True, "java/lang/Integer", "parseInt", "(Ljava/lang/String;)I"),
+    (True, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;"),
+    (False, "java/lang/Long", "longValue", "()J"),
+    (True, "java/lang/Long", "compare", "(JJ)I"),
+    (True, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;"),
+    (False, "java/lang/Float", "floatValue", "()F"),
+    (True, "java/lang/Float", "isNaN", "(F)Z"),
+    (True, "java/lang/Float", "isFinite", "(F)Z"),
+    (True, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;"),
+    (False, "java/lang/Double", "doubleValue", "()D"),
+    (True, "java/lang/Double", "isNaN", "(D)Z"),
+    (True, "java/lang/Double", "isFinite", "(D)Z"),
+    (False, "java/lang/String", "length", "()I"),
+    (False, "java/lang/String", "isEmpty", "()Z"),
+    (False, "java/lang/String", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/lang/String", "equalsIgnoreCase", "(Ljava/lang/String;)Z"),
+    (False, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z"),
+    (False, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z"),
+    (False, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z"),
+    (False, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(Z)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(C)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(I)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(J)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(F)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(D)Ljava/lang/String;"),
+    (True, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;"),
+})
+
+# Read-only backed host value fields lowered directly by `decode_field` (0xB4).
+HOST_READONLY_FIELDS: frozenset[tuple[str, str, str]] = frozenset({
+    ("net/minecraft/world/level/Level", "isClientSide", "Z"),
+    ("net/minecraft/server/level/ServerLevel", "isClientSide", "Z"),
+    ("net/minecraft/world/level/LevelAccessor", "isClientSide", "Z"),
+    ("net/minecraft/world/phys/Vec3", "x", "D"),
+    ("net/minecraft/world/phys/Vec3", "y", "D"),
+    ("net/minecraft/world/phys/Vec3", "z", "D"),
+})
+
+VALID_SHIM_BACKINGS: frozenset[str] = frozenset({
+    "backed_core",
+    "generated_pure",
+    "generated_delegating",
+    "signature_only_unbacked",
+})
 
 _RUST_OPCODE = re.compile(r"0x[0-9A-Fa-f]{2}")
 _RUST_STRING_LITERAL = re.compile(r'"([^"\n]*)"')
@@ -378,11 +469,25 @@ def parse_vm_host_class_families(source: str) -> frozenset[str]:
     return frozenset(families)
 
 
-def load_shim_surface(surface_path: Path) -> dict[str, dict[str, set[str]]]:
-    """Load one `shim-surface.json` into `{class: {"methods": set, "fields": set}}`."""
+def load_shim_surface(
+    surface_path: Path,
+    *,
+    include_unbacked: bool = False,
+) -> dict[str, dict[str, set[str]]]:
+    """Load one `shim-surface.json` into `{class: {"methods": set, "fields": set}}`.
+
+    Fail-closed: rows marked `backing == "signature_only_unbacked"` carry
+    hierarchy/signature metadata only and are excluded unless `include_unbacked`
+    is explicitly requested.
+    """
     raw = json.loads(surface_path.read_text(encoding="utf-8"))
     out: dict[str, dict[str, set[str]]] = {}
     for cls_name, spec in raw.get("classes", {}).items():
+        backing = spec.get("backing", "backed_core")
+        if backing not in VALID_SHIM_BACKINGS:
+            raise ValueError(f"{surface_path}: class {cls_name} has invalid backing {backing!r}")
+        if backing == "signature_only_unbacked" and not include_unbacked:
+            continue
         out[cls_name] = {
             "methods": set(spec.get("methods", [])),
             "fields": set(spec.get("fields", [])),
@@ -630,6 +735,7 @@ class ParsedClass:
     referenced_classes: set[str]
     referenced_methods: set[tuple[str, str, str]]
     referenced_fields: set[tuple[str, str, str]]
+    bootstrap_methods: list[tuple[int, list[int]]] = field(default_factory=list)
 
 
 def _cp_utf8(cp: list[Any], idx: int) -> str:
@@ -721,8 +827,12 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
                 raise ClassParseError(f"invalid utf8: {exc}") from exc
             cp[i] = (tag, text)
             i += 1
-        elif tag in (CP_INTEGER, CP_FLOAT):
-            cur.skip(4, "cp 4-byte numeric")
+        elif tag == CP_INTEGER:
+            val = struct.unpack(">i", cur.take(4, "cp int"))[0]
+            cp[i] = (tag, val)
+            i += 1
+        elif tag == CP_FLOAT:
+            cur.skip(4, "cp float")
             cp[i] = (tag,)
             i += 1
         elif tag in (CP_LONG, CP_DOUBLE):
@@ -807,12 +917,21 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
 
     class_attrs = cur.u2("class attributes_count")
     class_annos: list[str] = []
+    bootstrap_methods: list[tuple[int, list[int]]] = []
     for _ in range(class_attrs):
         attr_name = _cp_utf8(cp, cur.u2("class attr name"))
         attr_len = cur.u4("class attr length")
         payload = cur.take(attr_len, "class attr payload")
         if attr_name in ("RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"):
             class_annos.extend(_parse_annotations_attr(payload, cp))
+        elif attr_name == "BootstrapMethods":
+            bc = _Cursor(payload)
+            num_bsm = bc.u2("num_bootstrap_methods")
+            for _ in range(num_bsm):
+                bsm_ref = bc.u2("bootstrap_method_ref")
+                num_args = bc.u2("num_bootstrap_arguments")
+                bsm_args = [bc.u2("bootstrap_argument") for _ in range(num_args)]
+                bootstrap_methods.append((bsm_ref, bsm_args))
 
     referenced_classes: set[str] = set()
     referenced_methods: set[tuple[str, str, str]] = set()
@@ -844,6 +963,7 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
         referenced_classes=referenced_classes,
         referenced_methods=referenced_methods,
         referenced_fields=referenced_fields,
+        bootstrap_methods=bootstrap_methods,
     )
 
 
@@ -880,6 +1000,94 @@ def _classify_symbol_security(owner: str) -> str | None:
 
 def _is_tier2_host_owner(owner: str, this_class: str, mod_classes: set[str], policy: Tier2Policy) -> bool:
     return owner == this_class or owner in mod_classes or owner in policy.safe_owners
+
+
+def _strip_array_base_class(descriptor: str) -> str | None:
+    stripped = descriptor.lstrip("[")
+    if len(stripped) == len(descriptor):
+        return descriptor
+    if stripped.startswith("L") and stripped.endswith(";"):
+        return stripped[1:-1]
+    return None
+
+
+def _validate_invokedynamic(
+    parsed: ParsedClass,
+    cp_idx: int,
+    mod_classes: set[str],
+    policy: Tier2Policy,
+) -> str | None:
+    """Validate one `0xBA invokedynamic` site against the VM's bounded allowlist.
+
+    Returns `None` when the Rust VM (`decode_invoke_dynamic`) accepts the
+    bootstrap factory, or a precise Tier-3 blocker label otherwise.
+    """
+    cp = parsed.cp
+    if cp_idx <= 0 or cp_idx >= len(cp) or cp[cp_idx] is None or cp[cp_idx][0] != CP_INVOKE_DYNAMIC:
+        return "invokedynamic_non_trivial"
+    _, bsm_idx, nat_idx = cp[cp_idx]
+    if bsm_idx < 0 or bsm_idx >= len(parsed.bootstrap_methods):
+        return "invokedynamic_non_trivial"
+    if nat_idx <= 0 or nat_idx >= len(cp) or cp[nat_idx] is None or cp[nat_idx][0] != CP_NAME_AND_TYPE:
+        return "invokedynamic_non_trivial"
+    _, cs_name_idx, _cs_desc_idx = cp[nat_idx]
+    cs_name = _cp_utf8(cp, cs_name_idx)
+
+    bsm_ref, bsm_args = parsed.bootstrap_methods[bsm_idx]
+    if bsm_ref <= 0 or bsm_ref >= len(cp) or cp[bsm_ref] is None or cp[bsm_ref][0] != CP_METHOD_HANDLE:
+        return "invokedynamic_non_trivial"
+    _, ref_kind, ref_idx = cp[bsm_ref]
+    if ref_kind != 6:  # REF_invokeStatic
+        return "invokedynamic_non_trivial"
+    try:
+        bsm_owner, bsm_name, _bsm_desc = _cp_member_ref(cp, ref_idx)
+    except ClassParseError:
+        return "invokedynamic_non_trivial"
+
+    if bsm_owner == "java/lang/invoke/StringConcatFactory" and bsm_name in (
+        "makeConcatWithConstants",
+        "makeConcat",
+    ):
+        return None
+
+    if bsm_owner == "java/lang/runtime/ObjectMethods" and bsm_name == "bootstrap":
+        if cs_name in ("toString", "hashCode", "equals") and len(bsm_args) >= 2:
+            try:
+                rec_cls = _cp_class_name(cp, bsm_args[0])
+            except ClassParseError:
+                return "invokedynamic_non_trivial"
+            if rec_cls == parsed.this_class:
+                return None
+        return "invokedynamic_non_trivial"
+
+    if bsm_owner == "java/lang/invoke/LambdaMetafactory" and bsm_name in (
+        "metafactory",
+        "altMetafactory",
+    ):
+        if len(bsm_args) < 3:
+            return "invokedynamic_non_trivial"
+        if bsm_name == "altMetafactory" and len(bsm_args) >= 4:
+            flag_entry = cp[bsm_args[3]] if 0 < bsm_args[3] < len(cp) else None
+            if flag_entry is not None and flag_entry[0] == CP_INTEGER and (flag_entry[1] & 1) != 0:
+                return "invokedynamic_non_trivial"
+        impl_mh = cp[bsm_args[1]] if 0 < bsm_args[1] < len(cp) else None
+        if impl_mh is None or impl_mh[0] != CP_METHOD_HANDLE:
+            return "invokedynamic_non_trivial"
+        _, impl_kind, impl_ref = impl_mh
+        if not (5 <= impl_kind <= 9):
+            return "invokedynamic_non_trivial"
+        try:
+            impl_owner, impl_name, _impl_desc = _cp_member_ref(cp, impl_ref)
+        except ClassParseError:
+            return "invokedynamic_non_trivial"
+        sec = _classify_symbol_security(impl_owner)
+        if sec:
+            return sec
+        if _is_tier2_host_owner(impl_owner, parsed.this_class, mod_classes, policy):
+            return None
+        return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}"
+
+    return f"invokedynamic_non_trivial:{bsm_owner}.{bsm_name}"
 
 
 def _scan_method(
@@ -948,25 +1156,41 @@ def _scan_method(
 
         if op in (0xb2, 0xb3, 0xb4, 0xb5):  # field access
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
-            owner, fname, _fdesc = _cp_member_ref(parsed.cp, idx)
+            owner, fname, fdesc = _cp_member_ref(parsed.cp, idx)
             sec = _classify_symbol_security(owner)
             if sec:
                 blockers.append(sec)
             elif owner != parsed.this_class and owner not in mod_classes:
-                # Reading a well-known static (e.g. `Direction.NORTH`,
-                # `ItemStack.EMPTY`) is a host field read; writing one is not.
-                if not (op == 0xb2 and owner in policy.safe_owners):
+                # Reading a well-known static (`Direction.NORTH`, `ItemStack.EMPTY`)
+                # or a backed read-only value field (`Level.isClientSide`, `Vec3.x/y/z`)
+                # is a host field read; writing one is not.
+                if not (
+                    (op == 0xb2 and owner in policy.safe_owners)
+                    or (op == 0xb4 and (owner, fname, fdesc) in HOST_READONLY_FIELDS)
+                ):
                     blockers.append(f"foreign_field_access:{owner}.{fname}")
         elif op in (0xb6, 0xb7, 0xb8, 0xb9):  # invoke*
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
-            owner, mname, _mdesc = _cp_member_ref(parsed.cp, idx)
+            owner, mname, mdesc = _cp_member_ref(parsed.cp, idx)
             sec = _classify_symbol_security(owner)
             if sec:
                 blockers.append(sec)
+            elif op == 0xb7 and owner in ("java/lang/Object", "java/lang/Record") and mname == "<init>" and mdesc == "()V":
+                pass
             elif owner in ARENA_VALUE_CLASSES and mname == "<init>":
                 used_arena = True
+            elif (op == 0xb8, owner, mname, mdesc) in PURE_JDK_INTRINSICS:
+                pass
+            elif op in (0xb6, 0xb9) and (owner, mname, mdesc) in ALLOWLISTED_SAM_METHODS:
+                pass
             elif not _is_tier2_host_owner(owner, parsed.this_class, mod_classes, policy):
                 blockers.append(f"unmapped_symbol:{owner}.{mname}")
+        elif op == 0xba:  # invokedynamic
+            idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
+            if op in policy.allowed_opcodes:
+                indy_blocker = _validate_invokedynamic(parsed, idx, mod_classes, policy)
+                if indy_blocker is not None:
+                    blockers.append(indy_blocker)
         elif op == 0xbb:  # new
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             owner = _cp_class_name(parsed.cp, idx)
@@ -977,6 +1201,14 @@ def _scan_method(
                 used_arena = True
             else:
                 blockers.append(f"object_allocation:{owner}")
+        elif op in (0xbd, 0xc0, 0xc1):  # anewarray, checkcast, instanceof
+            idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
+            target = _cp_class_name(parsed.cp, idx)
+            base = _strip_array_base_class(target)
+            if base is not None:
+                sec = _classify_symbol_security(base)
+                if sec:
+                    blockers.append(sec)
 
         pc += 1 + oplen
 
@@ -1153,6 +1385,23 @@ def classify_jar(
     }
 
 
+def count_surface_backings(surface_path: Path) -> dict[str, int]:
+    """Count classes per backing tier in one `shim-surface.json`."""
+    raw = json.loads(surface_path.read_text(encoding="utf-8"))
+    counts = {
+        "backed_core": 0,
+        "generated_pure": 0,
+        "generated_delegating": 0,
+        "signature_only_unbacked": 0,
+    }
+    for cls_name, spec in raw.get("classes", {}).items():
+        backing = spec.get("backing", "backed_core")
+        if backing not in VALID_SHIM_BACKINGS:
+            raise ValueError(f"{surface_path}: class {cls_name} has invalid backing {backing!r}")
+        counts[backing] += 1
+    return counts
+
+
 def classify_paths(
     inputs: list[Path],
     surface_path: Path | None = DEFAULT_SURFACE,
@@ -1164,7 +1413,23 @@ def classify_paths(
         if surface_path is not None and surface_path.is_file()
         else None
     )
-    policy = policy if policy is not None else default_tier2_policy()
+    surface_backing_counts = (
+        count_surface_backings(surface_path)
+        if surface_path is not None and surface_path.is_file()
+        else {}
+    )
+    if policy is None:
+        if (
+            surface_path is not None
+            and surface_path.is_file()
+            and surface_path.resolve() != DEFAULT_SURFACE.resolve()
+        ):
+            extra_surfaces = [
+                p for p in SHIM_SURFACES.values() if p.resolve() != surface_path.resolve()
+            ]
+            policy = Tier2Policy.from_data(surface_paths=(surface_path, *extra_surfaces))
+        else:
+            policy = default_tier2_policy()
     jars: list[Path] = []
     for item in inputs:
         if item.is_dir():
@@ -1206,6 +1471,7 @@ def classify_paths(
         "schema_version": SCHEMA_VERSION,
         "tier_vocabulary": dict(TIER_VOCABULARY),
         "policy": policy.summary(),
+        "surface_backing_counts": surface_backing_counts,
         "jars_scanned": len(reports),
         "jars_by_tier": jars_by_tier,
         "jars_zero_jvm": jars_by_tier[TIER1_DATA_DRIVEN] + jars_by_tier[TIER2_ZERO_JVM_WASM],

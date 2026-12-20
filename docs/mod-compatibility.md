@@ -316,13 +316,33 @@ is normally one-way data loss. Megu keeps the bytes:
   other Mixins (`@Redirect`/`@Overwrite`/`@ModifyArg`, arbitrary targets) and
   unsupported access transformers fail closed as Tier 3 rather than being
   silently approximated.
-- **NeoForge 1.21.1 facade & live parity (NF-8–NF-11):** The NeoForge 1.21.1
-  `shim-surface.json` covers 155 runtime classes (including Fluid/Energy
-  capabilities `IFluidHandler`/`IEnergyStorage`/`FluidStack`, `LivingEntity`,
-  `AbstractContainerMenu`, `Recipe`/`LootTable` facades, and NeoForge 21.1.172
-  Configuration negotiation + S4 PLAY channels), verified 10/10 MATCH on
+- **NeoForge 1.21.1 facade, generated overlay & live parity (NF-8–NF-11):** The
+  checked-in NeoForge 1.21.1 `shim-surface.json` covers 162 backed core runtime
+  classes (including Fluid/Energy capabilities `IFluidHandler`/`IEnergyStorage`/
+  `FluidStack`, `LivingEntity`, `AbstractContainerMenu`, `Recipe`/`LootTable`
+  facades, `Vec3`/`RandomSource`/`Tag`/`CompoundTag`/`ListTag`, and NeoForge
+  21.1.172 Configuration negotiation + S4 PLAY channels), verified 10/10 MATCH on
   Protocol 767 side-by-side against an official NeoForge 21.1.172 dedicated
   server using one identical compiled pure-NeoForge JAR (`tools/neoforge_live_diff.py`).
+  Each class entry carries optional `super`, `interfaces`, and 4-tier `backing`
+  metadata (`backed_core`, `generated_pure`, `generated_delegating`,
+  `signature_only_unbacked`). On machines with a local Vanilla 1.21.1 server JAR
+  and Mojang `server.txt` mappings, `tools/gen_shim_surface.py` and
+  `tools/gen_neoforge_shims.py` (invoked via
+  `compat/neoforge-events/build.py --with-generated`) build an untracked local
+  overlay under `compat/neoforge-events/.build/generated/` (6,542 extracted
+  classes: 1,032 backed + 5,510 fail-closed `signature_only_unbacked`, plus
+  Fabric Intermediary projection under `compat/fabric-probe/.build/generated/`).
+  Unbacked symbols always fail closed in `ShimCheck`, `mod_tier_classifier.py`,
+  and `bytecode_subset_vm.rs`.
+- **Tier-2 zero-JVM bytecode VM (`mod-adapter-core::bytecode_subset_vm`):**
+  Supports 194 JVM opcodes including `Object`/`Record.<init>()V`, data-driven
+  `checkcast`/`instanceof` (`0xC0`/`0xC1` via `ShimSurface` hierarchy + host
+  `ref_class`), allowlisted `invokedynamic` (`0xBA`: `StringConcatFactory`,
+  `ObjectMethods`, bounded same-class `LambdaMetafactory`), and pure JDK
+  intrinsics. Hooks whose verified opcodes exceed WASM MVP lowering execute
+  zero-JVM through the bounded Tier-2 VM interpreter in `src/wasm_host_bridge.rs`
+  under the same fuel caps, block-write journaling, and quarantine rollback.
 - Embedded JARs are reported and bounded; they are not executed natively.
 - Tag aliasing covers `c:` ↔ `forge:` / `neoforge:`; an arbitrary third-party
   namespace is only resolved when a datapack declares the alias.

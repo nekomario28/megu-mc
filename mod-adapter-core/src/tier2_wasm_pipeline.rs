@@ -498,8 +498,9 @@ fn trampoline_can_bridge(descriptor: &str) -> bool {
     }
 }
 
-/// One hook that compiled to a dispatchable WASM module.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One hook that compiled to a dispatchable WASM module or a statically
+/// verified bounded Tier-2 bytecode VM hook.
+#[derive(Clone, Debug)]
 pub struct Tier2CompiledHook {
     /// The lifted subscription this hook serves; `None` for a declared ABI
     /// entry.
@@ -512,14 +513,62 @@ pub struct Tier2CompiledHook {
     pub method_descriptor: String,
     /// Guest export the module provides.
     pub export_name: String,
-    /// The complete WebAssembly 1.0 module.
+    /// The complete WebAssembly 1.0 module (empty when `verified_vm` is `Some`).
     pub wasm_bytes: Vec<u8>,
     /// Host imports the module requires, in import order.
     pub required_imports: Vec<String>,
     /// `true` when the module came from the AOT cache (no verification, no
     /// lowering on this run).
     pub cache_hit: bool,
+    /// Verified bytecode method when this hook runs on the bounded zero-JVM
+    /// Tier-2 VM interpreter (used for widened Tier-2 constructs such as
+    /// `checkcast`, `instanceof`, allowlisted `invokedynamic`, `Object.<init>`,
+    /// pure JDK intrinsics, arena objects/arrays, or mod fields).
+    pub verified_vm: Option<VerifiedMethod>,
+    /// `true` when the JVM method is an instance method (`slot 0 == this`).
+    pub instance_method: bool,
 }
+
+impl Tier2CompiledHook {
+    /// `true` when this hook runs through the bounded zero-JVM Tier-2 VM
+    /// interpreter instead of a lowered WASM module.
+    pub fn is_vm_interpreted(&self) -> bool {
+        self.verified_vm.is_some()
+    }
+}
+
+impl PartialEq for Tier2CompiledHook {
+    fn eq(&self, other: &Self) -> bool {
+        self.subscription == other.subscription
+            && self.class_name == other.class_name
+            && self.method_name == other.method_name
+            && self.method_descriptor == other.method_descriptor
+            && self.export_name == other.export_name
+            && self.wasm_bytes == other.wasm_bytes
+            && self.required_imports == other.required_imports
+            && self.cache_hit == other.cache_hit
+            && self.instance_method == other.instance_method
+            && self.verified_vm.as_ref().map(|v| {
+                (
+                    v.class_name.as_str(),
+                    v.name.as_str(),
+                    v.descriptor.as_str(),
+                    v.code_length,
+                    v.instruction_count(),
+                )
+            }) == other.verified_vm.as_ref().map(|v| {
+                (
+                    v.class_name.as_str(),
+                    v.name.as_str(),
+                    v.descriptor.as_str(),
+                    v.code_length,
+                    v.instruction_count(),
+                )
+            })
+    }
+}
+
+impl Eq for Tier2CompiledHook {}
 
 /// The handler identity an escalation names: the binary class, the method and
 /// its JVM descriptor.
@@ -1031,6 +1080,7 @@ pub struct Tier2CompileRequest<'a> {
 pub struct Tier2ModCompiler {
     cache: WasmAotCache,
     arena_budget: ArenaBudget,
+    allow_vm_interpreter: bool,
 }
 
 impl Tier2ModCompiler {
@@ -1039,6 +1089,7 @@ impl Tier2ModCompiler {
         Self {
             cache,
             arena_budget: ArenaBudget::HARD,
+            allow_vm_interpreter: false,
         }
     }
 
@@ -1053,6 +1104,22 @@ impl Tier2ModCompiler {
     pub fn with_arena_budget(mut self, budget: ArenaBudget) -> Self {
         self.arena_budget = budget.clamped();
         self
+    }
+
+    /// Enable the bounded zero-JVM Tier-2 bytecode VM backend for hooks that
+    /// pass [`verify_wide_method`] but use interpreter-only constructs (such
+    /// as `checkcast`, `instanceof`, allowlisted `invokedynamic`,
+    /// `Object.<init>`, pure JDK intrinsics, arena objects/arrays, or mod
+    /// fields) that WebAssembly MVP lowering cannot emit yet.
+    pub fn with_vm_interpreter(mut self, enabled: bool) -> Self {
+        self.allow_vm_interpreter = enabled;
+        self
+    }
+
+    /// Whether verified interpreter-only Tier-2 hooks are accepted instead of
+    /// escalating to Tier 3.
+    pub fn allows_vm_interpreter(&self) -> bool {
+        self.allow_vm_interpreter
     }
 
     /// The AOT cache this compiler reads and writes.
@@ -1093,10 +1160,42 @@ impl Tier2ModCompiler {
                 escalations.push(shape_escalation(target, entry));
                 continue;
             }
+            let instance_method = is_instance_method(&class, target);
             // The shared opcode table decides first: an opcode outside it (or
             // outside the lowering) is an escalation with its own identity, not
-            // a late verification or run-time failure (audit P0-6).
+            // a late verification or run-time failure (audit P0-6). When the
+            // bounded Tier-2 VM interpreter backend is enabled, opcodes that
+            // are in `TIER2_SUPPORTED_OPCODES` (`decoded_but_not_lowered`) are
+            // verified with `verify_wide_method` and dispatched zero-JVM.
             if let Err(reason) = opcode_gate(&class, target) {
+                if self.allow_vm_interpreter
+                    && matches!(
+                        reason,
+                        Tier3EscalationReason::UnsupportedOpcode {
+                            decoded_but_not_lowered: true,
+                            ..
+                        }
+                    )
+                {
+                    match verify_hook(&class, target) {
+                        Ok(verified) => {
+                            hooks.push(Tier2CompiledHook {
+                                subscription: target.subscription.clone(),
+                                class_name: target.class_name.clone(),
+                                method_name: target.method_name.clone(),
+                                method_descriptor: target.method_descriptor.clone(),
+                                export_name: entry.export_name.to_string(),
+                                wasm_bytes: Vec::new(),
+                                required_imports: Vec::new(),
+                                cache_hit: false,
+                                verified_vm: Some(verified),
+                                instance_method,
+                            });
+                        }
+                        Err(verify_err) => escalations.push(verify_err),
+                    }
+                    continue;
+                }
                 escalations.push(reason);
                 continue;
             }
@@ -1118,7 +1217,30 @@ impl Tier2ModCompiler {
                         wasm_bytes,
                         required_imports,
                         cache_hit,
+                        verified_vm: None,
+                        instance_method,
                     });
+                }
+                Err(Tier3EscalationReason::WasmLoweringFailed { .. })
+                    if self.allow_vm_interpreter =>
+                {
+                    match verify_hook(&class, target) {
+                        Ok(verified) => {
+                            hooks.push(Tier2CompiledHook {
+                                subscription: target.subscription.clone(),
+                                class_name: target.class_name.clone(),
+                                method_name: target.method_name.clone(),
+                                method_descriptor: target.method_descriptor.clone(),
+                                export_name: entry.export_name.to_string(),
+                                wasm_bytes: Vec::new(),
+                                required_imports: Vec::new(),
+                                cache_hit: false,
+                                verified_vm: Some(verified),
+                                instance_method,
+                            });
+                        }
+                        Err(verify_err) => escalations.push(verify_err),
+                    }
                 }
                 Err(reason) => escalations.push(reason),
             }

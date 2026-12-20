@@ -675,6 +675,108 @@ const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
         with self.assertRaises(ValueError):
             jlink_minimal_jre.validate_modules(["unknown.evil.module"])
 
+    def test_widened_checkcast_instanceof_object_init_and_invokedynamic_classification(self) -> None:
+        # 1. Object.<init>()V + instanceof + checkcast + pure JDK String.length() => Tier-2
+        cp: list[bytes] = []
+
+        def add_utf8(s: str) -> int:
+            b = s.encode("utf-8")
+            cp.append(b"\x01" + struct.pack(">H", len(b)) + b)
+            return len(cp)
+
+        def add_cls(name: str) -> int:
+            u = add_utf8(name)
+            cp.append(b"\x07" + struct.pack(">H", u))
+            return len(cp)
+
+        def add_nat(n: str, d: str) -> int:
+            nu = add_utf8(n)
+            du = add_utf8(d)
+            cp.append(b"\x0c" + struct.pack(">HH", nu, du))
+            return len(cp)
+
+        def add_mref(o: str, n: str, d: str) -> int:
+            c = add_cls(o)
+            nt = add_nat(n, d)
+            cp.append(b"\x0a" + struct.pack(">HH", c, nt))
+            return len(cp)
+
+        this_idx = add_cls("com/example/WidenedOk")
+        super_idx = add_cls("java/lang/Object")
+        code_idx = add_utf8("Code")
+        obj_init = add_mref("java/lang/Object", "<init>", "()V")
+        str_len = add_mref("java/lang/String", "length", "()I")
+        str_cls = add_cls("java/lang/String")
+        m1_name = add_utf8("<init>")
+        m1_desc = add_utf8("()V")
+        m2_name = add_utf8("measure")
+        m2_desc = add_utf8("(Ljava/lang/Object;)I")
+
+        ctor_code = b"\x2a\xb7" + struct.pack(">H", obj_init) + b"\xb1"
+        measure_code = (
+            b"\x2a\xc1"
+            + struct.pack(">H", str_cls)
+            + b"\x57\x2a\xc0"
+            + struct.pack(">H", str_cls)
+            + b"\xb6"
+            + struct.pack(">H", str_len)
+            + b"\xac"
+        )
+
+        def code_attr(code_bytes: bytes) -> bytes:
+            body = struct.pack(">HHI", 4, 2, len(code_bytes)) + code_bytes + struct.pack(">HH", 0, 0)
+            return struct.pack(">HI", code_idx, len(body)) + body
+
+        cls_buf = bytearray()
+        cls_buf += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp) + 1)
+        for item in cp:
+            cls_buf += item
+        cls_buf += struct.pack(">HHHHHH", 0x0021, this_idx, super_idx, 0, 0, 2)
+        cls_buf += struct.pack(">HHHH", 0x0001, m1_name, m1_desc, 1) + code_attr(ctor_code)
+        cls_buf += struct.pack(">HHHH", 0x0009, m2_name, m2_desc, 1) + code_attr(measure_code)
+        cls_buf += struct.pack(">H", 0)
+
+        jar_ok = self.tmp / "widened_ok.jar"
+        with zipfile.ZipFile(jar_ok, "w") as zf:
+            zf.writestr("com/example/WidenedOk.class", bytes(cls_buf))
+        res_ok = mod_tier_classifier.classify_jar(jar_ok)
+        self.assertEqual(res_ok["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM, res_ok)
+
+        # 2. Forbidden checkcast (java/lang/Runtime) must stay Tier-3 fail-closed
+        cp2: list[bytes] = []
+
+        def add_u2(s: str) -> int:
+            b = s.encode("utf-8")
+            cp2.append(b"\x01" + struct.pack(">H", len(b)) + b)
+            return len(cp2)
+
+        def add_c2(name: str) -> int:
+            u = add_u2(name)
+            cp2.append(b"\x07" + struct.pack(">H", u))
+            return len(cp2)
+
+        t2 = add_c2("com/example/BadCast")
+        s2 = add_c2("java/lang/Object")
+        c2 = add_u2("Code")
+        rt_cls = add_c2("java/lang/Runtime")
+        mn2 = add_u2("evil")
+        md2 = add_u2("(Ljava/lang/Object;)Ljava/lang/Object;")
+        bad_code = b"\x2a\xc0" + struct.pack(">H", rt_cls) + b"\xb0"
+        body2 = struct.pack(">HHI", 2, 1, len(bad_code)) + bad_code + struct.pack(">HH", 0, 0)
+        buf2 = bytearray()
+        buf2 += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp2) + 1)
+        for item in cp2:
+            buf2 += item
+        buf2 += struct.pack(">HHHHHH", 0x0021, t2, s2, 0, 0, 1)
+        buf2 += struct.pack(">HHHH", 0x0009, mn2, md2, 1) + struct.pack(">HI", c2, len(body2)) + body2
+        buf2 += struct.pack(">H", 0)
+        jar_bad = self.tmp / "widened_bad_cast.jar"
+        with zipfile.ZipFile(jar_bad, "w") as zf:
+            zf.writestr("com/example/BadCast.class", bytes(buf2))
+        res_bad = mod_tier_classifier.classify_jar(jar_bad)
+        self.assertEqual(res_bad["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM, res_bad)
+        self.assertIn("io_net_process", dict(res_bad["top_blockers"]))
+
 
 if __name__ == "__main__":
     unittest.main()

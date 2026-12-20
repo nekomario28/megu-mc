@@ -197,3 +197,32 @@ uses the v1 payload frame and preserves the Configuration phase for nested
 handlers and replies. Play dispatch looks up only Play registrations.
 Both phases share the frame and depth limits. The Rust server Configuration
 loop still requires host routing for this entry point.
+
+## Local auto-generated shim overlay (`gen_shim_surface.py` & `gen_neoforge_shims.py`)
+
+To scale beyond hand-written shims without committing Mojang-derived API dumps
+or generated `net.minecraft.*` sources to Git, local builds can extract an
+untracked Vanilla 1.21.1 + NeoForge 21.1.172 overlay into `.build/generated/`:
+
+```sh
+python3 tools/gen_shim_surface.py --full
+python3 compat/neoforge-events/build.py --java-home /usr/lib/jvm/java-21-openjdk --with-generated
+python3 tools/mod_tier_classifier.py --surface compat/neoforge-events/.build/generated/shim-surface.json path/to/mods
+```
+
+- `gen_shim_surface.py` parses the local Vanilla 1.21.1 server JAR (`MEGU_VANILLA_JAR`),
+  Mojang `server.txt` (`MEGU_VANILLA_MAPPINGS`), and pinned NeoForge/Bus/FML JARs
+  in `.cache/`, recording SHA-256 provenance and classifying every class into
+  one of four fail-closed backing tiers: `backed_core`, `generated_pure`,
+  `generated_delegating`, or `signature_only_unbacked`.
+- `gen_neoforge_shims.py` emits deterministic pure Java shims into
+  `.build/generated-src/` (never overwriting hand-written core classes under `java/`).
+- `ShimCheck`, `mod_tier_classifier.py`, and Rust `bytecode_subset_vm.rs`
+  admit only backed classes (`backed_core`, `generated_pure`,
+  `generated_delegating`) and fail closed with `UNBACKED_VANILLA_SYMBOL` on
+  `signature_only_unbacked` references.
+- Pass `--fabric-tiny <intermediary.tiny>` (or let `--full` auto-detect a local
+  Intermediary mapping) to emit the matching Fabric projection at
+  `compat/fabric-probe/.build/generated/shim-surface.json`.
+- Without `--with-generated` (e.g., no-data CI), `build.py` continues to build
+  cleanly using only the 162 checked-in core classes in `shim-surface.json`.

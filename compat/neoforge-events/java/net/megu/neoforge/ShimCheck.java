@@ -245,7 +245,9 @@ public final class ShimCheck {
                 for (String symbol : info.symbols) {
                     result.referenced.add(symbol);
                     if (surface.supports(symbol)) result.supported.add(symbol);
-                    else result.reject("UNSUPPORTED_SYMBOL", symbol, "Referenced from " + info.name);
+                    else if (surface.isUnbackedVanilla(symbol)) {
+                        result.reject("UNBACKED_VANILLA_SYMBOL", symbol, "Unbacked vanilla/NeoForge signature referenced from " + info.name);
+                    } else result.reject("UNSUPPORTED_SYMBOL", symbol, "Referenced from " + info.name);
                 }
                 for (String reference : info.ownReferences) {
                     if (ownClasses.contains(reference) && result.classes.get(reference).client) {
@@ -972,6 +974,10 @@ public final class ShimCheck {
     public static final class Surface {
         private final Map<String, Set<String>> methods = new TreeMap<>();
         private final Map<String, Set<String>> fields = new TreeMap<>();
+        private final Map<String, Set<String>> unbackedMethods = new TreeMap<>();
+        private final Map<String, Set<String>> unbackedFields = new TreeMap<>();
+        private final Map<String, String> superClasses = new TreeMap<>();
+        private final Map<String, Set<String>> interfaces = new TreeMap<>();
         static Surface read(Path path) throws IOException {
             return parse(Files.readString(path, StandardCharsets.UTF_8));
         }
@@ -986,15 +992,38 @@ public final class ShimCheck {
             try { data = Json.object(Json.parse(json)); }
             catch (IllegalArgumentException error) { throw new IOException("Invalid surface: " + error.getMessage(), error); }
             Surface surface = new Surface();
-            if (!"megu-neoforge-s0".equals(data.get("schema"))) throw new IOException("Unsupported surface schema");
+            Object schema = data.get("schema");
+            if (!"megu-neoforge-s0".equals(schema) && !"megu-neoforge-generated-v1".equals(schema)) {
+                throw new IOException("Unsupported surface schema");
+            }
             Map<String, Object> classes = Json.object(data.get("classes"));
             for (var entry : classes.entrySet()) {
                 if (!auditedClass(entry.getKey()) || internalBridge(entry.getKey())) {
                     throw new IOException("Invalid surface class: " + entry.getKey());
                 }
                 Map<String, Object> members = Json.object(entry.getValue());
-                surface.methods.put(entry.getKey(), parseMembers(members, "methods"));
-                surface.fields.put(entry.getKey(), parseMembers(members, "fields"));
+                String backing = members.get("backing") instanceof String text ? text : "backed_core";
+                if (!"backed_core".equals(backing)
+                    && !"generated_pure".equals(backing)
+                    && !"generated_delegating".equals(backing)
+                    && !"signature_only_unbacked".equals(backing)) {
+                    throw new IOException("Invalid surface backing for " + entry.getKey() + ": " + backing);
+                }
+                if (members.get("super") instanceof String superName && !superName.isEmpty()) {
+                    surface.superClasses.put(entry.getKey(), superName);
+                }
+                if (members.containsKey("interfaces")) {
+                    surface.interfaces.put(entry.getKey(), parseMembers(members, "interfaces"));
+                }
+                Set<String> parsedMethods = parseMembers(members, "methods");
+                Set<String> parsedFields = parseMembers(members, "fields");
+                if ("signature_only_unbacked".equals(backing)) {
+                    surface.unbackedMethods.put(entry.getKey(), parsedMethods);
+                    surface.unbackedFields.put(entry.getKey(), parsedFields);
+                } else {
+                    surface.methods.put(entry.getKey(), parsedMethods);
+                    surface.fields.put(entry.getKey(), parsedFields);
+                }
             }
             return surface;
         }
@@ -1017,9 +1046,24 @@ public final class ShimCheck {
             return fieldSep >= 0 ? fields.getOrDefault(owner, Set.of()).contains(member)
                 : methods.getOrDefault(owner, Set.of()).contains(member);
         }
+        boolean isUnbackedVanilla(String symbol) {
+            int separator = symbol.indexOf('#');
+            if (separator < 0) return unbackedMethods.containsKey(symbol);
+            String owner = symbol.substring(0, separator);
+            String member = symbol.substring(separator + 1);
+            int fieldSep = member.indexOf(':');
+            return fieldSep >= 0 ? unbackedFields.getOrDefault(owner, Set.of()).contains(member)
+                : unbackedMethods.getOrDefault(owner, Set.of()).contains(member);
+        }
         boolean supportsFieldName(String owner, String fieldName) {
             String prefix = fieldName + ":";
             return fields.getOrDefault(owner, Set.of()).stream().anyMatch(f -> f.startsWith(prefix));
+        }
+        String superClassOf(String owner) {
+            return superClasses.get(owner);
+        }
+        Set<String> interfacesOf(String owner) {
+            return interfaces.getOrDefault(owner, Set.of());
         }
     }
 

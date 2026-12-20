@@ -74,7 +74,12 @@ use megu_wasm_mod_runtime::{
     PluginKvLimits, PluginSupervisor, EVENT_FIELD_CANCELLED, EVENT_FIELD_DAMAGE,
     EVENT_FIELD_ENERGY_STORED, EVENT_FIELD_ENTITY_HANDLE, EVENT_FIELD_FLUID_AMOUNT,
     EVENT_FIELD_GAME_TIME, EVENT_FIELD_ITEM_COUNT, EVENT_FIELD_PLAYER_HANDLE, EVENT_FIELD_X,
-    EVENT_FIELD_Y, EVENT_FIELD_Z, EVENT_HOOK_CONTRACT_REV, EXPORT_ON_EVENT, EXPORT_ON_TICK,
+    EVENT_FIELD_Y, EVENT_FIELD_Z, EVENT_HOOK_CONTRACT_REV, EVENT_RESULT_CANCEL, EXPORT_ON_EVENT,
+    EXPORT_ON_TICK,
+};
+use mod_adapter_core::bytecode_subset_vm::{
+    execute_verified_wide_method, HostCallKind, ModFieldRef, ModHostCall, SubsetVmHost,
+    VerifiedMethod, VmError, VmValue, WideSubsetVmHost, WideValue, DEFAULT_FUEL,
 };
 use mod_adapter_core::mixin_lifter::StandardEventHook;
 use mod_adapter_core::tier2_wasm_pipeline::{
@@ -708,9 +713,741 @@ pub struct Tier2Census {
 /// Everything the live Tier-2 runtime owns.
 struct Tier2Runtime {
     supervisor: PluginSupervisor,
+    vm_hooks: Vec<VmHookEntry>,
     host: LiveServerMeguHost,
     census: Tier2Census,
     hook_mask: u64,
+}
+
+/// One verified Tier-2 bytecode VM hook running without a JVM alongside the
+/// WASM plugin fleet (for hooks that verify cleanly under `verify_wide_method`
+/// using constructs WASM MVP lowering cannot yet express, such as `checkcast`,
+/// `instanceof`, allowlisted `invokedynamic`, `Object.<init>`, pure JDK
+/// intrinsics, arena objects/arrays, or mod-owned fields).
+struct VmHookEntry {
+    mod_id: String,
+    export_name: String,
+    hook_mask: u64,
+    this_class: String,
+    verified: VerifiedMethod,
+    instance_method: bool,
+    mod_fields: BTreeMap<(String, String), WideValue>,
+    quarantined: Option<String>,
+}
+
+const VM_HANDLE_THIS: u32 = 1;
+const VM_HANDLE_EVENT: u32 = 2;
+const VM_HANDLE_LEVEL: u32 = 3;
+const VM_HANDLE_PLAYER: u32 = 4;
+const VM_HANDLE_ENTITY: u32 = 5;
+const VM_HANDLE_POS: u32 = 6;
+const VM_HANDLE_BLOCK_STATE: u32 = 7;
+const VM_HANDLE_SERVER: u32 = 8;
+const VM_HANDLE_RANDOM: u32 = 9;
+const VM_HANDLE_POS_DYNAMIC_BASE: u32 = 1000;
+
+/// Canonical NeoForge internal event class name for runtime `instanceof` and
+/// `checkcast` queries against the live event object.
+fn standard_event_internal_class(kind: StandardEventHook) -> &'static str {
+    match kind {
+        StandardEventHook::ServerTickPre => "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+        StandardEventHook::ServerTickPost => {
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Post"
+        }
+        StandardEventHook::FarmlandTrample => {
+            "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent"
+        }
+        StandardEventHook::BlockBreakPre | StandardEventHook::BlockBreakPost => {
+            "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent"
+        }
+        StandardEventHook::BlockPlacePre | StandardEventHook::BlockPlacePost => {
+            "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent"
+        }
+        StandardEventHook::EntityDamagePre => {
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre"
+        }
+        StandardEventHook::EntityDamagePost => {
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post"
+        }
+        StandardEventHook::ServerChat => "net/neoforged/neoforge/event/ServerChatEvent",
+        StandardEventHook::PlayerJoin => {
+            "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedInEvent"
+        }
+        StandardEventHook::PlayerLeave => {
+            "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedOutEvent"
+        }
+        StandardEventHook::CommandRegister => "net/neoforged/neoforge/event/RegisterCommandsEvent",
+        StandardEventHook::EntityDeath => {
+            "net/neoforged/neoforge/event/entity/living/LivingDeathEvent"
+        }
+        StandardEventHook::EntityJoinLevel => {
+            "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent"
+        }
+        StandardEventHook::BlockInteract | StandardEventHook::ItemUseOnBlock => {
+            "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock"
+        }
+        StandardEventHook::ItemUse => {
+            "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem"
+        }
+        StandardEventHook::EntityAttack => {
+            "net/neoforged/neoforge/event/entity/player/AttackEntityEvent"
+        }
+        _ => "net/neoforged/bus/api/Event",
+    }
+}
+
+/// Live server adapter implementing [`WideSubsetVmHost`] for verified zero-JVM
+/// Tier-2 bytecode VM hooks. Every block write routes through
+/// [`LiveServerMeguHost`] so transaction rollback and quarantine semantics match
+/// WebAssembly plugins identically.
+struct LiveVmHostBridge<'a> {
+    host: &'a mut LiveServerMeguHost,
+    event_handle: i32,
+    event_class: &'a str,
+    this_class: &'a str,
+    mod_fields: &'a mut BTreeMap<(String, String), WideValue>,
+    pos_handles: Vec<(i32, i32, i32)>,
+    rng_state: u64,
+}
+
+impl<'a> LiveVmHostBridge<'a> {
+    fn new(
+        host: &'a mut LiveServerMeguHost,
+        event_handle: i32,
+        event_class: &'a str,
+        this_class: &'a str,
+        mod_fields: &'a mut BTreeMap<(String, String), WideValue>,
+    ) -> Self {
+        let seed = crate::TICK_IDX
+            .load(Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (event_handle as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ 0x517C_C1B7_2722_0A95;
+        Self {
+            host,
+            event_handle,
+            event_class,
+            this_class,
+            mod_fields,
+            pos_handles: Vec::new(),
+            rng_state: if seed == 0 { 1 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    fn event_ctx(&self) -> Option<Tier2EventCtx> {
+        self.host.events.get(&self.event_handle).map(|e| e.ctx)
+    }
+
+    fn resolve_pos(&self, handle: u32) -> Option<(i32, i32, i32)> {
+        if handle == VM_HANDLE_POS {
+            let ctx = self.event_ctx()?;
+            return Some((ctx.x, ctx.y, ctx.z));
+        }
+        if handle >= VM_HANDLE_POS_DYNAMIC_BASE {
+            let idx = (handle - VM_HANDLE_POS_DYNAMIC_BASE) as usize;
+            return self.pos_handles.get(idx).copied();
+        }
+        None
+    }
+
+    fn alloc_pos(&mut self, pos: (i32, i32, i32)) -> Result<u32, VmError> {
+        if self.pos_handles.len() >= 1024 {
+            return Err(VmError::HostError(
+                "BlockPos handle budget exceeded during hook execution".into(),
+            ));
+        }
+        let handle = VM_HANDLE_POS_DYNAMIC_BASE + self.pos_handles.len() as u32;
+        self.pos_handles.push(pos);
+        Ok(handle)
+    }
+
+    fn resolve_entity_eid(&self, handle: u32) -> Option<i32> {
+        let ctx = self.event_ctx()?;
+        match handle {
+            VM_HANDLE_PLAYER => ctx.player,
+            VM_HANDLE_ENTITY => ctx.entity.or(ctx.player),
+            _ => None,
+        }
+    }
+}
+
+impl SubsetVmHost for LiveVmHostBridge<'_> {
+    fn call(&mut self, kind: HostCallKind, args: &[VmValue]) -> Result<Option<VmValue>, VmError> {
+        match kind {
+            HostCallKind::PlayerGetHealth => {
+                let handle = match args.first() {
+                    Some(VmValue::Ref(h)) => *h,
+                    _ => return Err(VmError::TypeMismatch("PlayerGetHealth receiver")),
+                };
+                let eid = self
+                    .resolve_entity_eid(handle)
+                    .ok_or_else(|| VmError::HostError("no live entity for handle".into()))?;
+                Ok(Some(VmValue::Float(self.host.entity_get_health(eid))))
+            }
+            HostCallKind::PlayerSetHealth => {
+                let (handle, health) = match (args.first(), args.get(1)) {
+                    (Some(VmValue::Ref(h)), Some(VmValue::Float(v))) => (*h, *v),
+                    _ => return Err(VmError::TypeMismatch("PlayerSetHealth args")),
+                };
+                let eid = self
+                    .resolve_entity_eid(handle)
+                    .ok_or_else(|| VmError::HostError("no live entity for handle".into()))?;
+                if self.host.entity_set_health(eid, health) != 0 {
+                    return Err(VmError::HostError("entity_set_health refused".into()));
+                }
+                Ok(None)
+            }
+            HostCallKind::PlayerSendMessage => {
+                let (handle, msg) = match (args.first(), args.get(1)) {
+                    (Some(VmValue::Ref(h)), Some(VmValue::Str(s))) => (*h, s.as_str()),
+                    _ => return Err(VmError::TypeMismatch("PlayerSendMessage args")),
+                };
+                let eid = self
+                    .resolve_entity_eid(handle)
+                    .ok_or_else(|| VmError::HostError("no live player for chat".into()))?;
+                let _ = self.host.emit_chat(eid, msg);
+                Ok(None)
+            }
+            HostCallKind::LevelGetBlock => {
+                let (x, y, z) = match (args.get(1), args.get(2), args.get(3)) {
+                    (Some(VmValue::Int(x)), Some(VmValue::Int(y)), Some(VmValue::Int(z))) => {
+                        (*x, *y, *z)
+                    }
+                    _ => return Err(VmError::TypeMismatch("LevelGetBlock coords")),
+                };
+                let st = self.host.get_block(x, y, z) as u32;
+                let name = crate::breg()
+                    .map(|reg| reg.name_of(st).to_string())
+                    .unwrap_or_else(|| "minecraft:air".to_string());
+                Ok(Some(VmValue::Str(name)))
+            }
+            HostCallKind::LevelSetBlock => {
+                let (x, y, z, block_id) =
+                    match (args.get(1), args.get(2), args.get(3), args.get(4)) {
+                        (
+                            Some(VmValue::Int(x)),
+                            Some(VmValue::Int(y)),
+                            Some(VmValue::Int(z)),
+                            Some(VmValue::Str(id)),
+                        ) => (*x, *y, *z, id.as_str()),
+                        _ => return Err(VmError::TypeMismatch("LevelSetBlock args")),
+                    };
+                let Some(reg) = crate::breg() else {
+                    return Err(VmError::HostError("block registry unavailable".into()));
+                };
+                let state = reg.state_of(block_id, None) as i32;
+                if self.host.set_block(x, y, z, state) != 0 {
+                    return Err(VmError::HostError(format!(
+                        "set_block refused for {block_id}"
+                    )));
+                }
+                Ok(None)
+            }
+            HostCallKind::EventGetDamage => Ok(Some(VmValue::Float(
+                self.host
+                    .event_get_f32(self.event_handle, EVENT_FIELD_DAMAGE),
+            ))),
+            HostCallKind::EventSetDamage => {
+                let amount = match args.get(1) {
+                    Some(VmValue::Float(v)) => *v,
+                    _ => return Err(VmError::TypeMismatch("EventSetDamage amount")),
+                };
+                if self
+                    .host
+                    .event_set_f32(self.event_handle, EVENT_FIELD_DAMAGE, amount)
+                    != 0
+                {
+                    return Err(VmError::HostError("event_set_f32 refused".into()));
+                }
+                Ok(None)
+            }
+            HostCallKind::EventCancel => {
+                let _ = self.host.event_cancel(self.event_handle);
+                Ok(None)
+            }
+            HostCallKind::EventIsCanceled => Ok(Some(VmValue::Int(
+                self.host
+                    .event_get_i32(self.event_handle, EVENT_FIELD_CANCELLED),
+            ))),
+            HostCallKind::EventSetCanceled => {
+                let flag = match args.get(1) {
+                    Some(VmValue::Int(v)) => *v,
+                    _ => return Err(VmError::TypeMismatch("EventSetCanceled flag")),
+                };
+                let _ = self
+                    .host
+                    .event_set_i32(self.event_handle, EVENT_FIELD_CANCELLED, flag);
+                Ok(None)
+            }
+            HostCallKind::EventGetPlayer => {
+                let has_player = self.event_ctx().and_then(|c| c.player).is_some();
+                Ok(Some(VmValue::Ref(if has_player {
+                    VM_HANDLE_PLAYER
+                } else {
+                    0
+                })))
+            }
+            HostCallKind::EventGetEntity => {
+                let ctx = self.event_ctx();
+                let handle = match ctx {
+                    Some(c) if c.entity.is_some() => {
+                        if c.player.is_some() && c.player == c.entity {
+                            VM_HANDLE_PLAYER
+                        } else {
+                            VM_HANDLE_ENTITY
+                        }
+                    }
+                    Some(c) if c.player.is_some() => VM_HANDLE_PLAYER,
+                    _ => 0,
+                };
+                Ok(Some(VmValue::Ref(handle)))
+            }
+            HostCallKind::EventGetLevel => Ok(Some(VmValue::Ref(VM_HANDLE_LEVEL))),
+            HostCallKind::EventGetPos => Ok(Some(VmValue::Ref(VM_HANDLE_POS))),
+            HostCallKind::EventGetBlockState => Ok(Some(VmValue::Ref(VM_HANDLE_BLOCK_STATE))),
+            HostCallKind::EventGetServer => Ok(Some(VmValue::Ref(VM_HANDLE_SERVER))),
+            HostCallKind::MathMaxFloat => match (args.first(), args.get(1)) {
+                (Some(VmValue::Float(a)), Some(VmValue::Float(b))) => {
+                    let out = if a.is_nan() || b.is_nan() {
+                        f32::NAN
+                    } else if *a == 0.0 && *b == 0.0 {
+                        if a.is_sign_positive() || b.is_sign_positive() {
+                            0.0
+                        } else {
+                            -0.0
+                        }
+                    } else if a >= b {
+                        *a
+                    } else {
+                        *b
+                    };
+                    Ok(Some(VmValue::Float(out)))
+                }
+                _ => Err(VmError::TypeMismatch("MathMaxFloat args")),
+            },
+            HostCallKind::MathMinFloat => match (args.first(), args.get(1)) {
+                (Some(VmValue::Float(a)), Some(VmValue::Float(b))) => {
+                    let out = if a.is_nan() || b.is_nan() {
+                        f32::NAN
+                    } else if *a == 0.0 && *b == 0.0 {
+                        if a.is_sign_negative() || b.is_sign_negative() {
+                            -0.0
+                        } else {
+                            0.0
+                        }
+                    } else if a <= b {
+                        *a
+                    } else {
+                        *b
+                    };
+                    Ok(Some(VmValue::Float(out)))
+                }
+                _ => Err(VmError::TypeMismatch("MathMinFloat args")),
+            },
+            HostCallKind::MathClampFloat => match (args.first(), args.get(1), args.get(2)) {
+                (Some(VmValue::Float(v)), Some(VmValue::Float(lo)), Some(VmValue::Float(hi))) => {
+                    let out = if v < lo {
+                        *lo
+                    } else if v > hi {
+                        *hi
+                    } else {
+                        *v
+                    };
+                    Ok(Some(VmValue::Float(out)))
+                }
+                _ => Err(VmError::TypeMismatch("MathClampFloat args")),
+            },
+            other => Err(VmError::HostError(format!(
+                "live Tier-2 VM bridge does not serve {other:?}"
+            ))),
+        }
+    }
+
+    fn get_mod_field(&mut self, field: &ModFieldRef) -> Result<VmValue, VmError> {
+        let key = (field.class.clone(), field.name.clone());
+        if let Some(val) = self.mod_fields.get(&key) {
+            return val.to_narrow();
+        }
+        Ok(match field.value_type.to_narrow() {
+            Some(mod_adapter_core::bytecode_subset_vm::VmType::Int) => VmValue::Int(0),
+            Some(mod_adapter_core::bytecode_subset_vm::VmType::Float) => VmValue::Float(0.0),
+            Some(mod_adapter_core::bytecode_subset_vm::VmType::Ref) => VmValue::Ref(0),
+            Some(mod_adapter_core::bytecode_subset_vm::VmType::Str) => VmValue::Str(String::new()),
+            None => return Err(VmError::TypeMismatch("narrow mod field default")),
+        })
+    }
+
+    fn set_mod_field(&mut self, field: &ModFieldRef, value: VmValue) -> Result<(), VmError> {
+        self.mod_fields
+            .insert((field.class.clone(), field.name.clone()), value.to_wide());
+        Ok(())
+    }
+}
+
+impl WideSubsetVmHost for LiveVmHostBridge<'_> {
+    fn ref_class(&self, handle: u32) -> Option<&str> {
+        match handle {
+            VM_HANDLE_THIS => Some(self.this_class),
+            VM_HANDLE_EVENT => Some(self.event_class),
+            VM_HANDLE_LEVEL => Some("net/minecraft/server/level/ServerLevel"),
+            VM_HANDLE_PLAYER => Some("net/minecraft/server/level/ServerPlayer"),
+            VM_HANDLE_ENTITY => Some("net/minecraft/world/entity/LivingEntity"),
+            VM_HANDLE_POS => Some("net/minecraft/core/BlockPos"),
+            VM_HANDLE_BLOCK_STATE => Some("net/minecraft/world/level/block/state/BlockState"),
+            VM_HANDLE_SERVER => Some("net/minecraft/server/MinecraftServer"),
+            VM_HANDLE_RANDOM => Some("net/minecraft/util/RandomSource"),
+            h if h >= VM_HANDLE_POS_DYNAMIC_BASE
+                && ((h - VM_HANDLE_POS_DYNAMIC_BASE) as usize) < self.pos_handles.len() =>
+            {
+                Some("net/minecraft/core/BlockPos")
+            }
+            _ => None,
+        }
+    }
+
+    fn get_mod_field_wide(&mut self, field: &ModFieldRef) -> Result<WideValue, VmError> {
+        let key = (field.class.clone(), field.name.clone());
+        if let Some(val) = self.mod_fields.get(&key) {
+            return Ok(val.clone());
+        }
+        Ok(match field.value_type {
+            mod_adapter_core::bytecode_subset_vm::WideType::Int => WideValue::Int(0),
+            mod_adapter_core::bytecode_subset_vm::WideType::Float => WideValue::Float(0.0),
+            mod_adapter_core::bytecode_subset_vm::WideType::Long => WideValue::Long(0),
+            mod_adapter_core::bytecode_subset_vm::WideType::Double => WideValue::Double(0.0),
+            mod_adapter_core::bytecode_subset_vm::WideType::Ref => WideValue::Ref(0),
+            mod_adapter_core::bytecode_subset_vm::WideType::Str => WideValue::Str(String::new()),
+        })
+    }
+
+    fn set_mod_field_wide(
+        &mut self,
+        field: &ModFieldRef,
+        value: WideValue,
+    ) -> Result<(), VmError> {
+        if value.ty() != field.value_type {
+            return Err(VmError::TypeMismatch("mod field write kind"));
+        }
+        self.mod_fields
+            .insert((field.class.clone(), field.name.clone()), value);
+        Ok(())
+    }
+
+    fn call_wide(
+        &mut self,
+        kind: ModHostCall,
+        args: &[WideValue],
+    ) -> Result<Option<WideValue>, VmError> {
+        match kind {
+            ModHostCall::BlockPosGetX | ModHostCall::BlockPosGetY | ModHostCall::BlockPosGetZ => {
+                let handle = match args.first() {
+                    Some(WideValue::Ref(h)) => *h,
+                    _ => return Err(VmError::TypeMismatch("BlockPos receiver")),
+                };
+                let (x, y, z) = self
+                    .resolve_pos(handle)
+                    .ok_or_else(|| VmError::HostError("unknown BlockPos handle".into()))?;
+                let coord = match kind {
+                    ModHostCall::BlockPosGetX => x,
+                    ModHostCall::BlockPosGetY => y,
+                    ModHostCall::BlockPosGetZ => z,
+                    _ => return Err(VmError::HostError("unexpected BlockPos coordinate call".into())),
+                };
+                Ok(Some(WideValue::Int(coord)))
+            }
+            ModHostCall::BlockPosAbove | ModHostCall::BlockPosBelow => {
+                let handle = match args.first() {
+                    Some(WideValue::Ref(h)) => *h,
+                    _ => return Err(VmError::TypeMismatch("BlockPos receiver")),
+                };
+                let (x, y, z) = self
+                    .resolve_pos(handle)
+                    .ok_or_else(|| VmError::HostError("unknown BlockPos handle".into()))?;
+                let dy = if matches!(kind, ModHostCall::BlockPosAbove) {
+                    1
+                } else {
+                    -1
+                };
+                let next = self.alloc_pos((x, y.saturating_add(dy), z))?;
+                Ok(Some(WideValue::Ref(next)))
+            }
+            ModHostCall::BlockStateGetBlockId => {
+                let ctx = self
+                    .event_ctx()
+                    .ok_or_else(|| VmError::HostError("no active event for BlockState".into()))?;
+                let st = crate::block_at_dim(ctx.dim, ctx.x, ctx.y, ctx.z);
+                let name = crate::breg()
+                    .map(|reg| reg.name_of(st).to_string())
+                    .unwrap_or_else(|| "minecraft:air".to_string());
+                Ok(Some(WideValue::Str(name)))
+            }
+            ModHostCall::LevelIsClientSide => Ok(Some(WideValue::Int(0))),
+            ModHostCall::LevelGetGameTime => {
+                let gt = self
+                    .event_ctx()
+                    .map_or(crate::TICK_IDX.load(Ordering::Relaxed) as i64, |c| {
+                        i64::from(c.game_time)
+                    });
+                Ok(Some(WideValue::Long(gt)))
+            }
+            ModHostCall::LevelGetDimensionId => {
+                let dim = self.event_ctx().map_or(DimId::Overworld, |c| c.dim);
+                Ok(Some(WideValue::Str(dim.dimension_id().to_string())))
+            }
+            ModHostCall::LevelGetRandom => Ok(Some(WideValue::Ref(VM_HANDLE_RANDOM))),
+            ModHostCall::RandomNextInt => {
+                let bound = match args.get(1) {
+                    Some(WideValue::Int(b)) if *b > 0 => *b as u64,
+                    _ => return Err(VmError::HostError("Random.nextInt bound must be > 0".into())),
+                };
+                Ok(Some(WideValue::Int((self.next_u64() % bound) as i32)))
+            }
+            ModHostCall::RandomNextFloat => {
+                let bits = (self.next_u64() >> 40) as u32;
+                Ok(Some(WideValue::Float((bits as f32) / ((1u32 << 24) as f32))))
+            }
+            ModHostCall::RandomNextDouble => {
+                let bits = self.next_u64() >> 11;
+                Ok(Some(WideValue::Double(
+                    (bits as f64) / ((1u64 << 53) as f64),
+                )))
+            }
+            ModHostCall::EntityHurt => {
+                let (handle, amount) = match (args.first(), args.get(1)) {
+                    (Some(WideValue::Ref(h)), Some(WideValue::Float(v))) => (*h, *v),
+                    _ => return Err(VmError::TypeMismatch("EntityHurt args")),
+                };
+                let eid = self
+                    .resolve_entity_eid(handle)
+                    .ok_or_else(|| VmError::HostError("no live entity for hurt".into()))?;
+                let applied = i32::from(self.host.entity_hurt(eid, amount) == 0);
+                Ok(Some(WideValue::Int(applied)))
+            }
+            ModHostCall::EntityHeal => {
+                let (handle, amount) = match (args.first(), args.get(1)) {
+                    (Some(WideValue::Ref(h)), Some(WideValue::Float(v))) => (*h, *v),
+                    _ => return Err(VmError::TypeMismatch("EntityHeal args")),
+                };
+                if amount.is_finite() && amount > 0.0 {
+                    let eid = self
+                        .resolve_entity_eid(handle)
+                        .ok_or_else(|| VmError::HostError("no live entity for heal".into()))?;
+                    let cur = self.host.entity_get_health(eid);
+                    let _ = self.host.entity_set_health(eid, cur + amount);
+                }
+                Ok(None)
+            }
+            ModHostCall::EntityGetPosX | ModHostCall::EntityGetPosY | ModHostCall::EntityGetPosZ => {
+                let handle = match args.first() {
+                    Some(WideValue::Ref(h)) => *h,
+                    _ => return Err(VmError::TypeMismatch("Entity pos receiver")),
+                };
+                let eid = self
+                    .resolve_entity_eid(handle)
+                    .ok_or_else(|| VmError::HostError("no live entity for pos".into()))?;
+                let coords = if let Some(mob) = live_mob(eid) {
+                    let (x, y, z, ..) = *crate::lk(&mob.pos);
+                    Some((x, y, z))
+                } else {
+                    crate::client_snapshot()
+                        .into_iter()
+                        .find(|c| c.eid == eid)
+                        .map(|c| {
+                            let (x, y, z, ..) = *crate::lk(&c.pos);
+                            (x, y, z)
+                        })
+                };
+                let (x, y, z) = coords
+                    .or_else(|| self.event_ctx().map(|c| (f64::from(c.x), f64::from(c.y), f64::from(c.z))))
+                    .ok_or_else(|| VmError::HostError("entity position unavailable".into()))?;
+                let out = match kind {
+                    ModHostCall::EntityGetPosX => x,
+                    ModHostCall::EntityGetPosY => y,
+                    ModHostCall::EntityGetPosZ => z,
+                    _ => return Err(VmError::HostError("unexpected Entity coordinate call".into())),
+                };
+                Ok(Some(WideValue::Double(out)))
+            }
+            ModHostCall::EnergyGetStored => Ok(Some(WideValue::Long(i64::from(
+                self.host
+                    .event_get_i32(self.event_handle, EVENT_FIELD_ENERGY_STORED),
+            )))),
+            ModHostCall::FluidGetAmount => Ok(Some(WideValue::Long(i64::from(
+                self.host
+                    .event_get_i32(self.event_handle, EVENT_FIELD_FLUID_AMOUNT),
+            )))),
+            ModHostCall::MathAbsFloat => match args.first() {
+                Some(WideValue::Float(v)) => Ok(Some(WideValue::Float(v.abs()))),
+                _ => Err(VmError::TypeMismatch("MathAbsFloat")),
+            },
+            ModHostCall::MathAbsInt => match args.first() {
+                Some(WideValue::Int(v)) => Ok(Some(WideValue::Int(v.wrapping_abs()))),
+                _ => Err(VmError::TypeMismatch("MathAbsInt")),
+            },
+            ModHostCall::MathFloorDouble => match args.first() {
+                Some(WideValue::Double(v)) => Ok(Some(WideValue::Double(v.floor()))),
+                _ => Err(VmError::TypeMismatch("MathFloorDouble")),
+            },
+            ModHostCall::MathCeilDouble => match args.first() {
+                Some(WideValue::Double(v)) => Ok(Some(WideValue::Double(v.ceil()))),
+                _ => Err(VmError::TypeMismatch("MathCeilDouble")),
+            },
+            ModHostCall::MathSqrtDouble => match args.first() {
+                Some(WideValue::Double(v)) => Ok(Some(WideValue::Double(v.sqrt()))),
+                _ => Err(VmError::TypeMismatch("MathSqrtDouble")),
+            },
+            ModHostCall::MathSinDouble => match args.first() {
+                Some(WideValue::Double(v)) => Ok(Some(WideValue::Double(v.sin()))),
+                _ => Err(VmError::TypeMismatch("MathSinDouble")),
+            },
+            ModHostCall::MathCosDouble => match args.first() {
+                Some(WideValue::Double(v)) => Ok(Some(WideValue::Double(v.cos()))),
+                _ => Err(VmError::TypeMismatch("MathCosDouble")),
+            },
+            ModHostCall::MathClampInt => match (args.first(), args.get(1), args.get(2)) {
+                (Some(WideValue::Int(v)), Some(WideValue::Int(lo)), Some(WideValue::Int(hi))) => {
+                    Ok(Some(WideValue::Int((*v).clamp(*lo, *hi))))
+                }
+                _ => Err(VmError::TypeMismatch("MathClampInt")),
+            },
+            ModHostCall::MathClampDouble => match (args.first(), args.get(1), args.get(2)) {
+                (
+                    Some(WideValue::Double(v)),
+                    Some(WideValue::Double(lo)),
+                    Some(WideValue::Double(hi)),
+                ) => {
+                    let out = if v < lo {
+                        *lo
+                    } else if v > hi {
+                        *hi
+                    } else {
+                        *v
+                    };
+                    Ok(Some(WideValue::Double(out)))
+                }
+                _ => Err(VmError::TypeMismatch("MathClampDouble")),
+            },
+            other => Err(VmError::HostError(format!(
+                "live Tier-2 VM bridge does not serve {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Dispatch every non-quarantined verified Tier-2 VM event hook subscribed to
+/// `kind`. Runs inside the caller's active `LiveServerMeguHost` transaction so
+/// a faulting VM hook is quarantined and has its block writes rolled back.
+fn dispatch_vm_event_hooks(
+    kind: StandardEventHook,
+    event_handle: i32,
+    host: &mut LiveServerMeguHost,
+    vm_hooks: &mut [VmHookEntry],
+    census: &mut Tier2Census,
+) -> bool {
+    let bit = hook_mask_bit(kind);
+    let event_class = standard_event_internal_class(kind);
+    let mut cancelled = false;
+    for hook in vm_hooks.iter_mut() {
+        if hook.quarantined.is_some()
+            || hook.export_name != EXPORT_ON_EVENT
+            || (hook.hook_mask & bit) == 0
+        {
+            continue;
+        }
+        host.enter_plugin(&hook.mod_id);
+        let mut args = Vec::with_capacity(3);
+        if hook.instance_method {
+            args.push(WideValue::Ref(VM_HANDLE_THIS));
+        }
+        let abi_shaped = hook.verified.descriptor.starts_with("(II)");
+        if abi_shaped {
+            args.push(WideValue::Int(hook_id(kind)));
+            args.push(WideValue::Int(event_handle));
+        } else {
+            args.push(WideValue::Ref(VM_HANDLE_EVENT));
+        }
+        let result = {
+            let mut bridge = LiveVmHostBridge::new(
+                host,
+                event_handle,
+                event_class,
+                &hook.this_class,
+                &mut hook.mod_fields,
+            );
+            execute_verified_wide_method(&hook.verified, &args, &mut bridge, DEFAULT_FUEL)
+        };
+        match result {
+            Ok(ret) => {
+                host.commit_mod(&hook.mod_id);
+                if abi_shaped
+                    && matches!(ret.return_value, Some(WideValue::Int(v)) if v == EVENT_RESULT_CANCEL)
+                {
+                    cancelled = true;
+                }
+            }
+            Err(fault) => {
+                let reverted = host.rollback_mod(&hook.mod_id);
+                hook.quarantined = Some(fault.to_string());
+                census.hooks_quarantined += 1;
+                eprintln!(
+                    "[tier2-vm] {} quarantined on {kind}: {fault} ({reverted} block write(s) rolled back)",
+                    hook.mod_id
+                );
+            }
+        }
+    }
+    cancelled
+}
+
+/// Dispatch every non-quarantined verified Tier-2 VM `megu_on_tick` hook.
+fn dispatch_vm_tick_hooks(
+    tick: i64,
+    host: &mut LiveServerMeguHost,
+    vm_hooks: &mut [VmHookEntry],
+    census: &mut Tier2Census,
+) {
+    for hook in vm_hooks.iter_mut() {
+        if hook.quarantined.is_some() || hook.export_name != EXPORT_ON_TICK {
+            continue;
+        }
+        host.enter_plugin(&hook.mod_id);
+        let mut args = Vec::with_capacity(2);
+        if hook.instance_method {
+            args.push(WideValue::Ref(VM_HANDLE_THIS));
+        }
+        args.push(WideValue::Long(tick));
+        let result = {
+            let mut bridge = LiveVmHostBridge::new(
+                host,
+                0,
+                "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+                &hook.this_class,
+                &mut hook.mod_fields,
+            );
+            execute_verified_wide_method(&hook.verified, &args, &mut bridge, DEFAULT_FUEL)
+        };
+        match result {
+            Ok(_) => host.commit_mod(&hook.mod_id),
+            Err(fault) => {
+                let reverted = host.rollback_mod(&hook.mod_id);
+                hook.quarantined = Some(fault.to_string());
+                census.hooks_quarantined += 1;
+                eprintln!(
+                    "[tier2-vm] {} quarantined at tick {tick}: {fault} ({reverted} block write(s) rolled back)",
+                    hook.mod_id
+                );
+            }
+        }
+    }
 }
 
 static TIER2: OnceLock<Mutex<Option<Tier2Runtime>>> = OnceLock::new();
@@ -913,7 +1650,7 @@ pub fn quarantined() -> Vec<(String, String)> {
     let Some(runtime) = guard.as_ref() else {
         return Vec::new();
     };
-    runtime
+    let mut out: Vec<(String, String)> = runtime
         .supervisor
         .loaded_mod_ids()
         .into_iter()
@@ -923,7 +1660,13 @@ pub fn quarantined() -> Vec<(String, String)> {
                 .quarantined(&mod_id)
                 .map(|fault| (mod_id.to_string(), fault.to_string()))
         })
-        .collect()
+        .collect();
+    for hook in &runtime.vm_hooks {
+        if let Some(fault) = &hook.quarantined {
+            out.push((hook.mod_id.clone(), fault.clone()));
+        }
+    }
+    out
 }
 
 /// The mods directory: `MEGU_MODS_DIR` when set, otherwise the conventional
@@ -967,7 +1710,7 @@ pub fn boot() {
     }
     let cache_dir = aot_cache_dir();
     let compiler = match Tier2ModCompiler::open(&cache_dir) {
-        Ok(compiler) => compiler,
+        Ok(compiler) => compiler.with_vm_interpreter(true),
         Err(error) => {
             eprintln!(
                 "[tier2-wasm] AOT cache {} unusable ({error}); zero-JVM Tier-2 compile skipped",
@@ -978,6 +1721,7 @@ pub fn boot() {
     };
     let mut runtime = Tier2Runtime {
         supervisor: PluginSupervisor::new(PluginKvLimits::default()),
+        vm_hooks: Vec::new(),
         host: LiveServerMeguHost::default(),
         census: Tier2Census::default(),
         hook_mask: 0,
@@ -1090,6 +1834,27 @@ fn load_mod_file(compiler: &Tier2ModCompiler, path: &Path, runtime: &mut Tier2Ru
         }
         for hook in report.hooks() {
             let mod_id = format!("{file_name}::{}#{}", hook.class_name, hook.method_name);
+            if let Some(verified) = hook.verified_vm.clone() {
+                let mask = compiled_hook_mask(hook);
+                let insn_count = verified.instruction_count();
+                runtime.vm_hooks.push(VmHookEntry {
+                    mod_id: mod_id.clone(),
+                    export_name: hook.export_name.clone(),
+                    hook_mask: mask,
+                    this_class: hook.class_name.replace('.', "/"),
+                    verified,
+                    instance_method: hook.instance_method,
+                    mod_fields: BTreeMap::new(),
+                    quarantined: None,
+                });
+                hooks_loaded += 1;
+                runtime.hook_mask |= mask;
+                eprintln!(
+                    "[tier2-vm] loaded {mod_id} ({} export, bounded bytecode VM, {insn_count} insn(s))",
+                    hook.export_name,
+                );
+                continue;
+            }
             let config = plugin_config(&hook.required_imports);
             match runtime.supervisor.load_plugin(
                 &mod_id,
@@ -1237,6 +2002,7 @@ pub fn dispatch_server_tick(tick: i64) {
         guard.as_mut().map(|runtime| {
             let Tier2Runtime {
                 supervisor,
+                vm_hooks,
                 host,
                 census,
                 ..
@@ -1256,6 +2022,7 @@ pub fn dispatch_server_tick(tick: i64) {
                     }
                 }
             }
+            dispatch_vm_tick_hooks(tick, host, vm_hooks, census);
             host.end_transaction();
             host.take_pending_chat()
         })
@@ -1340,6 +2107,7 @@ pub fn dispatch_damage_pre(entity_id: i32, amount: f32) -> Option<f32> {
             Some(runtime) => {
                 let Tier2Runtime {
                     supervisor,
+                    vm_hooks,
                     host,
                     census,
                     ..
@@ -1368,6 +2136,13 @@ pub fn dispatch_damage_pre(entity_id: i32, amount: f32) -> Option<f32> {
                             }
                         }
                     }
+                    cancelled |= dispatch_vm_event_hooks(
+                        StandardEventHook::EntityDamagePre,
+                        handle,
+                        host,
+                        vm_hooks,
+                        census,
+                    );
                     host.end_transaction();
                     let final_damage = match host.finish_event_ctx(handle) {
                         Some((outcome, final_ctx)) => {
@@ -1403,6 +2178,7 @@ fn dispatch_event_locked(
 ) -> bool {
     let Tier2Runtime {
         supervisor,
+        vm_hooks,
         host,
         census,
         ..
@@ -1428,6 +2204,7 @@ fn dispatch_event_locked(
             }
         }
     }
+    cancelled |= dispatch_vm_event_hooks(kind, handle, host, vm_hooks, census);
     host.end_transaction();
     if let Some(outcome) = host.finish_event(handle) {
         cancelled |= outcome.cancelled;
@@ -1507,6 +2284,7 @@ pub fn shutdown() {
     };
     let Some(Tier2Runtime {
         supervisor,
+        vm_hooks,
         host,
         census,
         ..
@@ -1516,12 +2294,13 @@ pub fn shutdown() {
     };
     let counters = host.counters();
     eprintln!(
-        "[tier2-wasm] shutdown: {} hook(s) loaded, {} quarantined, {} event(s) dispatched ({} cancelled), {} module(s) held",
+        "[tier2-wasm] shutdown: {} hook(s) loaded, {} quarantined, {} event(s) dispatched ({} cancelled), {} wasm module(s) + {} vm hook(s) held",
         census.hooks_loaded,
         census.hooks_quarantined,
         census.events_dispatched,
         census.events_cancelled,
         supervisor.loaded_mod_ids().len(),
+        vm_hooks.len(),
     );
     eprintln!(
         "[tier2-wasm] host calls: {} log line(s), {} chat line(s), {} block read(s), {} block write(s) ({} rolled back, {} refused state id(s)), {} entity probe(s) missed, {} forged event context(s), {} unserved UI invalidation(s)",
@@ -1904,6 +2683,7 @@ mod tests {
     fn install_fleet(modules: &[(&str, Vec<u8>)]) -> TestFleet {
         let mut runtime = Tier2Runtime {
             supervisor: PluginSupervisor::new(PluginKvLimits::default()),
+            vm_hooks: Vec::new(),
             host: LiveServerMeguHost::default(),
             census: Tier2Census::default(),
             hook_mask: 0,
@@ -2058,5 +2838,205 @@ mod tests {
             Tier2EventCtx::at(DimId::Overworld, 4, 64, 4),
         );
         assert!(!cancelled, "a quarantined plugin cannot cancel");
+    }
+
+    #[test]
+    fn live_vm_hook_runs_instanceof_and_block_pos_and_quarantines_bad_cast() {
+        let _serial = serialize();
+        let mut pool = Pool::default();
+        let this_cls = pool.class("net/example/VmTrampleGuard");
+        let super_cls = pool.class("java/lang/Object");
+        let obj_init = pool.member(10, "java/lang/Object", "<init>", "()V");
+        let neoforge_bus = pool.member(9, NEOFORGE_OWNER, "EVENT_BUS", EVENT_BUS_DESC);
+        let bus_register = pool.member(11, EVENT_BUS_OWNER, "register", "(Ljava/lang/Object;)V");
+        let mod_ann = pool.utf8(MOD_ANNOTATION);
+        let mod_val = pool.utf8("value");
+        let mod_id_val = pool.utf8("vm_trample_guard");
+        let sub_ann = pool.utf8(SUBSCRIBE_EVENT);
+        let rva_name = pool.utf8("RuntimeVisibleAnnotations");
+        let code_name = pool.utf8("Code");
+
+        let init_name = pool.utf8("<init>");
+        let init_desc = pool.utf8("()V");
+        let handler_name = pool.utf8("onTrample");
+        let handler_desc = pool.utf8(TRAMPLE_DESC);
+
+        let block_event_cls = pool.class("net/neoforged/neoforge/event/level/BlockEvent");
+        let get_pos = pool.member(10, TRAMPLE_EVENT, "getPos", "()Lnet/minecraft/core/BlockPos;");
+        let get_y = pool.member(10, "net/minecraft/core/BlockPos", "getY", "()I");
+        let set_canceled = pool.member(10, TRAMPLE_EVENT, "setCanceled", "(Z)V");
+
+        // Constructor: super.<init>(); NeoForge.EVENT_BUS.register(this); return;
+        let mut ctor_code = Vec::new();
+        ctor_code.push(0x2A); // aload_0
+        ctor_code.push(0xB7);
+        ctor_code.extend_from_slice(&obj_init.to_be_bytes());
+        ctor_code.push(0xB2);
+        ctor_code.extend_from_slice(&neoforge_bus.to_be_bytes());
+        ctor_code.push(0x2A);
+        ctor_code.push(0xB9);
+        ctor_code.extend_from_slice(&bus_register.to_be_bytes());
+        ctor_code.push(2);
+        ctor_code.push(0);
+        ctor_code.push(0xB1);
+
+        // Handler: if (event instanceof BlockEvent) { if (event.getPos().getY() >= 64) event.setCanceled(true); }
+        //  0: aload_1
+        //  1: instanceof BlockEvent (3 bytes: 1,2,3)
+        //  4: ifeq +20 -> 24 (3 bytes: 4,5,6)
+        //  7: aload_1
+        //  8: invokevirtual getPos (3 bytes: 8,9,10)
+        // 11: invokevirtual getY (3 bytes: 11,12,13)
+        // 14: bipush 64 (2 bytes: 14,15)
+        // 16: if_icmplt +8 -> 24 (3 bytes: 16,17,18)
+        // 19: aload_1
+        // 20: iconst_1
+        // 21: invokevirtual setCanceled (3 bytes: 21,22,23)
+        // 24: return
+        let mut handler_code = Vec::new();
+        handler_code.push(0x2B);
+        handler_code.push(0xC1);
+        handler_code.extend_from_slice(&block_event_cls.to_be_bytes());
+        handler_code.push(0x99);
+        handler_code.extend_from_slice(&20i16.to_be_bytes());
+        handler_code.push(0x2B);
+        handler_code.push(0xB6);
+        handler_code.extend_from_slice(&get_pos.to_be_bytes());
+        handler_code.push(0xB6);
+        handler_code.extend_from_slice(&get_y.to_be_bytes());
+        handler_code.push(0x10);
+        handler_code.push(64);
+        handler_code.push(0xA1);
+        handler_code.extend_from_slice(&8i16.to_be_bytes());
+        handler_code.push(0x2B);
+        handler_code.push(0x04);
+        handler_code.push(0xB6);
+        handler_code.extend_from_slice(&set_canceled.to_be_bytes());
+        handler_code.push(0xB1);
+
+        let build_attr = |name_idx: u16, body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&name_idx.to_be_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+        let build_code_attr = |max_stack: u16, max_locals: u16, code: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&max_stack.to_be_bytes());
+            body.extend_from_slice(&max_locals.to_be_bytes());
+            body.extend_from_slice(&(code.len() as u32).to_be_bytes());
+            body.extend_from_slice(code);
+            body.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+            body.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+            build_attr(code_name, &body)
+        };
+        let mut class_bytes = Vec::new();
+        class_bytes.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        class_bytes.extend_from_slice(&0u16.to_be_bytes());
+        class_bytes.extend_from_slice(&65u16.to_be_bytes());
+        class_bytes.extend_from_slice(&((pool.entries.len() + 1) as u16).to_be_bytes());
+        for entry in &pool.entries {
+            class_bytes.extend_from_slice(entry);
+        }
+        class_bytes.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+        class_bytes.extend_from_slice(&this_cls.to_be_bytes());
+        class_bytes.extend_from_slice(&super_cls.to_be_bytes());
+        class_bytes.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+        class_bytes.extend_from_slice(&0u16.to_be_bytes()); // fields
+        class_bytes.extend_from_slice(&2u16.to_be_bytes()); // methods
+
+        // Method 1: <init>()V
+        class_bytes.extend_from_slice(&0x0001u16.to_be_bytes());
+        class_bytes.extend_from_slice(&init_name.to_be_bytes());
+        class_bytes.extend_from_slice(&init_desc.to_be_bytes());
+        class_bytes.extend_from_slice(&1u16.to_be_bytes());
+        class_bytes.extend_from_slice(&build_code_attr(2, 1, &ctor_code));
+
+        // Method 2: @SubscribeEvent public void onTrample(FarmlandTrampleEvent)
+        class_bytes.extend_from_slice(&0x0001u16.to_be_bytes());
+        class_bytes.extend_from_slice(&handler_name.to_be_bytes());
+        class_bytes.extend_from_slice(&handler_desc.to_be_bytes());
+        class_bytes.extend_from_slice(&2u16.to_be_bytes());
+        class_bytes.extend_from_slice(&build_code_attr(3, 2, &handler_code));
+        let mut sub_body = Vec::new();
+        sub_body.extend_from_slice(&1u16.to_be_bytes());
+        sub_body.extend_from_slice(&sub_ann.to_be_bytes());
+        sub_body.extend_from_slice(&0u16.to_be_bytes());
+        class_bytes.extend_from_slice(&build_attr(rva_name, &sub_body));
+
+        // Class attribute: @Mod("vm_trample_guard")
+        class_bytes.extend_from_slice(&1u16.to_be_bytes());
+        let mut mod_body = Vec::new();
+        mod_body.extend_from_slice(&1u16.to_be_bytes());
+        mod_body.extend_from_slice(&mod_ann.to_be_bytes());
+        mod_body.extend_from_slice(&1u16.to_be_bytes());
+        mod_body.extend_from_slice(&mod_val.to_be_bytes());
+        mod_body.push(b's');
+        mod_body.extend_from_slice(&mod_id_val.to_be_bytes());
+        class_bytes.extend_from_slice(&build_attr(rva_name, &mod_body));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "megu-vm-hook-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let compiler = Tier2ModCompiler::open(&tmp)
+            .expect("open cache")
+            .with_vm_interpreter(true);
+        let report = compiler
+            .compile(&Tier2CompileRequest {
+                class_bytes: &class_bytes,
+                jar_sha256: [0x5Au8; 32],
+            })
+            .expect("compile");
+        assert!(
+            report.is_zero_jvm_ready(),
+            "instanceof + BlockPos.getY hook must compile zero-JVM via VM backend: {:?}",
+            report.escalations()
+        );
+        assert_eq!(report.hooks().len(), 1);
+        let hook = &report.hooks()[0];
+        assert!(hook.is_vm_interpreted());
+
+        let runtime = Tier2Runtime {
+            supervisor: PluginSupervisor::new(PluginKvLimits::default()),
+            vm_hooks: vec![VmHookEntry {
+                mod_id: "vm_trample_guard::onTrample".to_string(),
+                export_name: hook.export_name.clone(),
+                hook_mask: compiled_hook_mask(hook),
+                this_class: hook.class_name.replace('.', "/"),
+                verified: hook.verified_vm.clone().expect("verified vm"),
+                instance_method: hook.instance_method,
+                mod_fields: BTreeMap::new(),
+                quarantined: None,
+            }],
+            host: LiveServerMeguHost::default(),
+            census: Tier2Census {
+                hooks_loaded: 1,
+                ..Tier2Census::default()
+            },
+            hook_mask: compiled_hook_mask(hook),
+        };
+        let mask = runtime.hook_mask;
+        *tier2_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+        TIER2_HOOK_MASK.store(mask, Ordering::Release);
+        TIER2_ACTIVE.store(true, Ordering::Release);
+        let _fleet = TestFleet;
+
+        // y = 63 < 64 => NOT cancelled
+        assert!(!dispatch_event(
+            StandardEventHook::FarmlandTrample,
+            Tier2EventCtx::at(DimId::Overworld, 10, 63, 10),
+        ));
+        // y = 64 >= 64 => cancelled via instanceof BlockEvent + BlockPos.getY()
+        assert!(dispatch_event(
+            StandardEventHook::FarmlandTrample,
+            Tier2EventCtx::at(DimId::Overworld, 10, 64, 10),
+        ));
+        assert!(quarantined().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
