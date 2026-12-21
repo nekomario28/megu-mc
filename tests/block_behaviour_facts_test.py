@@ -127,6 +127,26 @@ class ArtifactFacts(unittest.TestCase):
         for name in JUMP_FACTOR_BLOCKS:
             self.assertEqual(self.rows[name]["friction"], DEFAULT_FRICTION, name)
 
+    def test_buttons_pressure_plates_and_containers_carry_open_close_sounds(self):
+        expected = {
+            "oak_button": ("block.wooden_button.click_on", "block.wooden_button.click_off"),
+            "bamboo_button": ("block.bamboo_wood_button.click_on", "block.bamboo_wood_button.click_off"),
+            "stone_button": ("block.stone_button.click_on", "block.stone_button.click_off"),
+            "polished_blackstone_button": ("block.stone_button.click_on", "block.stone_button.click_off"),
+            "oak_pressure_plate": ("block.wooden_pressure_plate.click_on", "block.wooden_pressure_plate.click_off"),
+            "stone_pressure_plate": ("block.stone_pressure_plate.click_on", "block.stone_pressure_plate.click_off"),
+            "light_weighted_pressure_plate": ("block.metal_pressure_plate.click_on", "block.metal_pressure_plate.click_off"),
+            "heavy_weighted_pressure_plate": ("block.metal_pressure_plate.click_on", "block.metal_pressure_plate.click_off"),
+            "chest": ("block.chest.open", "block.chest.close"),
+            "trapped_chest": ("block.chest.open", "block.chest.close"),
+            "ender_chest": ("block.ender_chest.open", "block.ender_chest.close"),
+            "barrel": ("block.barrel.open", "block.barrel.close"),
+            "shulker_box": ("block.shulker_box.open", "block.shulker_box.close"),
+        }
+        for name, (open_sound, close_sound) in expected.items():
+            self.assertEqual(self.rows[name].get("openSound"), open_sound, name)
+            self.assertEqual(self.rows[name].get("closeSound"), close_sound, name)
+
 
 class PinParity(unittest.TestCase):
     """The tracked manifest is exactly what the generator writes for this artifact."""

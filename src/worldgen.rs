@@ -4717,6 +4717,7 @@ enum FlightOutcome<T> {
 
 /// One key's publication channel.
 pub(crate) struct RoundFlight<T> {
+    leader: std::thread::ThreadId,
     outcome: std::sync::Mutex<FlightOutcome<T>>,
     cv: std::sync::Condvar,
 }
@@ -4724,6 +4725,7 @@ pub(crate) struct RoundFlight<T> {
 impl<T: Clone> RoundFlight<T> {
     fn new() -> Self {
         RoundFlight {
+            leader: std::thread::current().id(),
             outcome: std::sync::Mutex::new(FlightOutcome::Pending),
             cv: std::sync::Condvar::new(),
         }
@@ -4780,6 +4782,66 @@ thread_local! {
 
 fn flight_stack_contains(token: u64) -> bool {
     FLIGHT_STACK.with(|s| s.borrow().contains(&token))
+}
+
+fn flight_stack_is_empty() -> bool {
+    FLIGHT_STACK.with(|s| s.borrow().is_empty())
+}
+
+/// Active cross-thread `(waiter, leader)` wait edges for nested `FlightCache` lookups.
+///
+/// `FLIGHT_STACK` only breaks same-thread re-entry (`A -> A`). When parallel workers lead
+/// mutually dependent flights (for example `adapting_starts_cached(A)` needing `cols(B)`
+/// while `cols(B)` resolves `beardifier` -> `adapting_starts_cached(A)`), blocking without
+/// cycle detection creates a cross-thread AB-BA deadlock. Only threads that already lead an
+/// in-flight key (`!FLIGHT_STACK.is_empty()`) can close a cycle, so unnested waits never
+/// touch this table.
+const MAX_FLIGHT_WAITERS: usize = 256;
+static FLIGHT_WAITERS: Mutex<Vec<(std::thread::ThreadId, std::thread::ThreadId)>> =
+    Mutex::new(Vec::new());
+
+struct FlightWaitGuard {
+    waiter: Option<std::thread::ThreadId>,
+}
+
+impl Drop for FlightWaitGuard {
+    fn drop(&mut self) {
+        if let Some(me) = self.waiter.take() {
+            let mut edges = FLIGHT_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = edges.iter().rposition(|&(w, _)| w == me) {
+                edges.swap_remove(pos);
+            }
+        }
+    }
+}
+
+/// Try to enter a blocking wait on `leader`. Returns `None` if waiting would form a
+/// cross-thread wait-for cycle (or if the bounded wait table is saturated), signaling
+/// the caller to compute inline instead of deadlocking.
+fn try_begin_flight_wait(leader: std::thread::ThreadId) -> Option<FlightWaitGuard> {
+    if flight_stack_is_empty() {
+        return Some(FlightWaitGuard { waiter: None });
+    }
+    let me = std::thread::current().id();
+    if leader == me {
+        return None;
+    }
+    let mut edges = FLIGHT_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cur = leader;
+    for _ in 0..=edges.len() {
+        let Some(&(_, next)) = edges.iter().find(|&&(w, _)| w == cur) else {
+            break;
+        };
+        if next == me {
+            return None;
+        }
+        cur = next;
+    }
+    if edges.len() >= MAX_FLIGHT_WAITERS {
+        return None;
+    }
+    edges.push((me, leader));
+    Some(FlightWaitGuard { waiter: Some(me) })
 }
 
 /// Identity of one flight, for the re-entry check. Two different keys may collide (the hash
@@ -4927,23 +4989,31 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> FlightCache<K, V> {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 v
             }
-            Claim::Wait(flight) => match flight.wait() {
-                Some(v) => {
-                    #[cfg(test)]
-                    self.shared
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    v
+            Claim::Wait(flight) => {
+                let waited = if let Some(_wait_guard) = try_begin_flight_wait(flight.leader) {
+                    flight.wait()
+                } else {
+                    None
+                };
+                match waited {
+                    Some(v) => {
+                        #[cfg(test)]
+                        self.shared
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        v
+                    }
+                    // The leader panicked, gave up, or waiting would close a cross-thread
+                    // wait-for cycle: compute inline and push the token so any nested ask
+                    // inside this build still sees this thread's active flight stack.
+                    None => {
+                        #[cfg(test)]
+                        self.built
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _token = FlightToken::push(token);
+                        build()
+                    }
                 }
-                // The leader panicked or gave up: this thread computes its own answer, and
-                // pushes the token so a nested ask inside that build behaves the same way.
-                None => {
-                    #[cfg(test)]
-                    self.built
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _token = FlightToken::push(token);
-                    build()
-                }
-            },
+            }
             Claim::Lead(flight) => {
                 #[cfg(test)]
                 self.built
@@ -14528,6 +14598,41 @@ mod bg_pool_tests {
             bg_task_pool().tasks_executed() > before,
             "bg_scope! must run on the resident pool"
         );
+    }
+
+    /// Two worker threads leading mutually dependent `FlightCache` keys (`A -> B` and
+    /// `B -> A`, as happens when `adapting_starts_cached` and `cols` run concurrently in
+    /// `carve_batch`) must break the wait-for cycle by computing inline rather than
+    /// deadlocking on each other's `RoundFlight` condvars.
+    #[test]
+    fn flight_cache_cross_thread_cycle_breaks_instead_of_deadlocking() {
+        use std::sync::{Arc, Barrier};
+        let cache_a: Arc<FlightCache<u32, u32>> = Arc::new(FlightCache::new(None));
+        let cache_b: Arc<FlightCache<u32, u32>> = Arc::new(FlightCache::new(None));
+        let entered = Arc::new(Barrier::new(2));
+
+        let (a1, b1, bar1) = (cache_a.clone(), cache_b.clone(), entered.clone());
+        let t1 = std::thread::spawn(move || {
+            a1.get_or_build(1, flight_token(101, &1u32), || {
+                bar1.wait();
+                let vb = b1.get_or_build(2, flight_token(102, &2u32), || 20);
+                vb + 1
+            })
+        });
+
+        let (a2, b2, bar2) = (cache_a.clone(), cache_b.clone(), entered.clone());
+        let t2 = std::thread::spawn(move || {
+            b2.get_or_build(2, flight_token(102, &2u32), || {
+                bar2.wait();
+                let va = a2.get_or_build(1, flight_token(101, &1u32), || 10);
+                va + 2
+            })
+        });
+
+        let r1 = t1.join().expect("thread 1 must not panic or deadlock");
+        let r2 = t2.join().expect("thread 2 must not panic or deadlock");
+        assert!(r1 == 21 || r1 == 13, "unexpected thread 1 result {r1}");
+        assert!(r2 == 12 || r2 == 23, "unexpected thread 2 result {r2}");
     }
 }
 

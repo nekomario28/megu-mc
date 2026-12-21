@@ -67,10 +67,13 @@ ORACLE = ROOT / "tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.ja
 MAIN = "dev.megu.tools.BlockBehaviourFactsOracle"
 EXTRACTOR = "tools/block_behaviour_facts.py"
 # 2: the block rows carry `friction`. 3: the block rows carry `openSound`/`closeSound`
-# (the `BlockSetType`/`WoodType` powerable sounds). The artifact `format` stays 1 because
-# the columns are additive and a reader may omit them; the extractor version moves so a
-# stale artifact that predates a column is distinguishable from a current one.
-EXTRACTOR_VERSION = 3
+# (the `BlockSetType`/`WoodType` powerable sounds). 4: `openSound`/`closeSound` also cover
+# `ButtonBlock`, `BasePressurePlateBlock` (`BlockSetType` click on/off), and container
+# blocks (`ChestBlock`, `EnderChestBlock`, `BarrelBlock`, `ShulkerBoxBlock`). The artifact
+# `format` stays 1 because the columns are additive and a reader may omit them; the
+# extractor version moves so a stale artifact that predates a column is distinguishable
+# from a current one.
+EXTRACTOR_VERSION = 4
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -91,8 +94,8 @@ DERIVATION = {
         "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
         "server jar's live registries: Block.BLOCK_STATE_REGISTRY for the state fields, "
         "BlockBehaviour.getFriction() for the friction column, "
-        "the DoorBlock/TrapDoorBlock BlockSetType and FenceGateBlock WoodType sound "
-        "accessors for the openSound/closeSound columns, "
+        "the DoorBlock/TrapDoorBlock/ButtonBlock/BasePressurePlateBlock BlockSetType, "
+        "FenceGateBlock WoodType, and container block SoundEvents for openSound/closeSound, "
         "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
         "the type's own block entity for the container columns, and "
         "BuiltInRegistries.ITEM's DataComponents.FOOD / ComposterBlock.COMPOSTABLES / "

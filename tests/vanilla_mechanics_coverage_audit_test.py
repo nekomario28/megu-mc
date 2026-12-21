@@ -50,5 +50,37 @@ fn dyn_damage_type_usable(scaling: &str) -> bool {
         self.assertIn("fall", registry)
 
 
+class MobAiGoalCoverageTest(unittest.TestCase):
+    def test_repository_scans_non_vacuous_mob_ai_goals(self):
+        sources = audit_tool.load_sources(ROOT)
+        scanner = audit_tool.Scanner(sources)
+        declared, live = audit_tool.check_mob_ai_goals(sources, scanner, ROOT)
+        self.assertGreaterEqual(len(declared), 24)
+        self.assertEqual(set(declared) - set(live), set())
+
+    def test_catches_unwired_goal_variant_and_unavailable_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "main.rs").write_text('''
+enum MobGoalKind { Float, OrphanGoal }
+fn build_selector(k: MobGoalKind) {
+    match k { MobGoalKind::Float => {}, _ => {} }
+}
+fn main() {
+    build_selector(MobGoalKind::Float);
+    let _ = Unavailable("placeholder_goal");
+}
+''')
+            sources = audit_tool.load_sources(root)
+            scanner = audit_tool.Scanner(sources)
+            declared, live = audit_tool.check_mob_ai_goals(sources, scanner, root)
+            gaps = set(declared) - set(live)
+            self.assertIn("MobGoalKind::OrphanGoal", gaps)
+            self.assertIn("unavailable:placeholder_goal", gaps)
+            self.assertIn("MobGoalKind::Float", live)
+
+
 if __name__ == "__main__":
     unittest.main()

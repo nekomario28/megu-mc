@@ -1300,7 +1300,7 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         return false;
     };
     if asset.get("format").and_then(Json::as_f64) != Some(1.0)
-        || asset.get("extractor_version").and_then(Json::as_f64) != Some(3.0)
+        || asset.get("extractor_version").and_then(Json::as_f64) != Some(4.0)
         || asset.get("generated_by").and_then(Json::as_str) != Some(BEHAVIOUR_FACTS_GENERATOR)
         || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
         || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
@@ -6345,7 +6345,7 @@ mod tests {
     /// generator and jar, and both sections carry the registry row counts.
     fn behaviour_facts_json() -> String {
         let mut out = String::from(
-            "{\"format\":1,\"extractor_version\":3,\"generated_by\":\
+            "{\"format\":1,\"extractor_version\":4,\"generated_by\":\
              \"tools/block_behaviour_facts.py\",\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_SERVER_SHA1);
@@ -7014,7 +7014,7 @@ mod tests {
         );
 
         for (name, broken) in [
-            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":3", "\"extractor_version\":2", 1)),
+            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":4", "\"extractor_version\":3", 1)),
             ("out-of-range friction", behaviour_facts_json().replacen("\"friction\":0.6", "\"friction\":1.5", 1)),
             ("unpaired openSound", behaviour_facts_json().replacen("\"openSound\":null", "\"openSound\":\"block.wooden_door.open\"", 1)),
         ] {

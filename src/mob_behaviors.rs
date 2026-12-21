@@ -2116,6 +2116,19 @@ enum MobBehaviorState {
 }
 
 impl MobBehaviorState {
+    /// Whether this special behavior delegates ground melee pursuit to
+    /// `GoalSelector` (`MeleeAttackGoal`), rather than owning ranged, flying,
+    /// stationary, or non-hostile pet combat itself.
+    fn uses_goal_melee(&self) -> bool {
+        matches!(
+            self,
+            Self::Piglin(_)
+                | Self::Hoglin(_)
+                | Self::Enderman
+                | Self::Slime { .. }
+                | Self::Warden(_)
+        )
+    }
     fn set_time_in_overworld(&mut self, ticks: u16) {
         match self {
             Self::Piglin(piglin) => piglin.conversion.set_unsafe_ticks(ticks),
@@ -3717,30 +3730,26 @@ const PILLAGER_CROSSBOW_CHARGE_TICKS: u8 = 25;
 
 struct PillagerBehavior {
     charge_ticks: u8,
-    #[cfg(test)]
     strafe_clockwise: bool,
+    strafe_time: u8,
 }
 
 impl PillagerBehavior {
     /// `RangedCrossbowAttackMob` holds roughly a 10 m ring around the target.
-    #[cfg(test)]
     const STRAFE_RANGE: f64 = 12.0;
-    #[cfg(test)]
     const STRAFE_MIN: f64 = 4.0;
-    #[cfg(test)]
     const STRAFE_SPEED: f64 = 0.5;
 
     fn new() -> Self {
         Self {
             charge_ticks: 0,
-            #[cfg(test)]
             strafe_clockwise: true,
+            strafe_time: 0,
         }
     }
 
     /// `distance` is the horizontal gap to the visible target; the strafe is
     /// the same shape as the skeleton's, just the pillager's band and speed.
-    #[cfg(test)]
     fn strafe_velocity(&self, distance: f64, forward: bool) -> [f64; 3] {
         if distance < Self::STRAFE_MIN || distance > Self::STRAFE_RANGE {
             return [0.0; 3];
@@ -3752,6 +3761,47 @@ impl PillagerBehavior {
             0.0,
             ahead * Self::STRAFE_SPEED * 0.5,
         ]
+    }
+
+    /// World-space horizontal step `(dx, dz)` and look `(yaw, pitch)` for a
+    /// live pillager engaging a visible target (`RangedCrossbowAttackGoal`,
+    /// `cbn`): closes in from outside `STRAFE_RANGE`, strafes inside the
+    /// `STRAFE_MIN..=STRAFE_RANGE` ring while charging, and backs off when the
+    /// target crowds inside `STRAFE_MIN`.
+    fn combat_move(&mut self, from: [f64; 3], target: [f64; 3]) -> ([f64; 2], f32, f32) {
+        let vx = target[0] - from[0];
+        let vy = target[1] - from[1];
+        let vz = target[2] - from[2];
+        let dist = vx.hypot(vz);
+        let yaw = (-vx).atan2(vz).to_degrees() as f32;
+        let pitch = (-vy).atan2(dist.max(1e-6)).to_degrees() as f32;
+        if dist < 1e-6 {
+            return ([0.0, 0.0], yaw, pitch);
+        }
+        self.strafe_time = self.strafe_time.wrapping_add(1);
+        if self.strafe_time >= 20 {
+            self.strafe_time = 0;
+            self.strafe_clockwise = !self.strafe_clockwise;
+        }
+        let fx = vx / dist;
+        let fz = vz / dist;
+        let rx = -fz;
+        let rz = fx;
+        let delta = if dist > Self::STRAFE_RANGE {
+            let step = Self::STRAFE_SPEED * 0.5;
+            [fx * step, fz * step]
+        } else if dist < Self::STRAFE_MIN {
+            let step = Self::STRAFE_SPEED * 0.25;
+            [-fx * step, -fz * step]
+        } else {
+            let forward = dist > (Self::STRAFE_MIN + Self::STRAFE_RANGE) * 0.5;
+            let local = self.strafe_velocity(dist, forward);
+            [
+                (rx * local[0] + fx * local[2]) * 0.5,
+                (rz * local[0] + fz * local[2]) * 0.5,
+            ]
+        };
+        (delta, yaw, pitch)
     }
 
     /// `Some(eid)` while a target is visible. A charge started stays latched
@@ -10569,5 +10619,31 @@ mod tamable_teleport_tests {
         assert!(state
             .step_with_world(&ctx, MobBehaviorWorldTick::Basic)
             .is_empty());
+    }
+
+    #[test]
+    fn pillager_combat_move_closes_strafes_and_backs_off() {
+        let mut pillager = PillagerBehavior::new();
+        // Outside STRAFE_RANGE (12 m): advances toward target along +X.
+        let (close_delta, yaw, _) = pillager.combat_move([0.0, 64.0, 0.0], [16.0, 64.0, 0.0]);
+        assert!(close_delta[0] > 0.1);
+        assert!(close_delta[1].abs() < 1e-6);
+        assert!((yaw + 90.0).abs() < 1e-3);
+
+        // Inside 4..=12 m band: non-zero lateral strafe, flipping clockwise every 20 ticks.
+        let (strafe_a, _, _) = pillager.combat_move([0.0, 64.0, 0.0], [8.0, 64.0, 0.0]);
+        assert!(strafe_a[1].abs() > 0.01, "expected lateral strafe along Z");
+        for _ in 0..20 {
+            let _ = pillager.combat_move([0.0, 64.0, 0.0], [8.0, 64.0, 0.0]);
+        }
+        let (strafe_b, _, _) = pillager.combat_move([0.0, 64.0, 0.0], [8.0, 64.0, 0.0]);
+        assert!(
+            strafe_a[1] * strafe_b[1] < 0.0,
+            "strafe direction must reverse after 20 ticks"
+        );
+
+        // Inside STRAFE_MIN (4 m): backs away from target along -X.
+        let (back_delta, _, _) = pillager.combat_move([0.0, 64.0, 0.0], [2.0, 64.0, 0.0]);
+        assert!(back_delta[0] < -0.05);
     }
 }

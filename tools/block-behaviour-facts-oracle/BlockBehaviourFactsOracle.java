@@ -120,12 +120,21 @@ public class BlockBehaviourFactsOracle {
         Class<?> doorClass = Class.forName("die");
         Class<?> trapdoorClass = Class.forName("dom");
         Class<?> gateClass = Class.forName("dix");
+        Class<?> buttonClass = Class.forName("dgi");
+        Class<?> plateClass = Class.forName("dfm");
+        Class<?> chestClass = Class.forName("dhb");
+        Class<?> enderChestClass = Class.forName("dip");
+        Class<?> barrelClass = Class.forName("dfe");
+        Class<?> shulkerBoxClass = Class.forName("dmy");
         Class<?> blockSetType = Class.forName("dtr");
         Class<?> woodType = Class.forName("dup");
-        Object tntPrimed = Class.forName("avp").getField("zy").get(null);
+        Class<?> soundEventsClass = Class.forName("avp");
+        Object tntPrimed = soundEventsClass.getField("zy").get(null);
         Field doorTypeField = uniqueField(doorClass, blockSetType);
         Field trapdoorTypeField = uniqueField(trapdoorClass, blockSetType);
         Field gateTypeField = uniqueField(gateClass, woodType);
+        Field buttonTypeField = uniqueField(buttonClass, blockSetType);
+        Field plateTypeField = uniqueField(plateClass, blockSetType);
         Object soundRegistry = null;
         for (Field field : builtin.getDeclaredFields()) {
             if (!registryClass.isAssignableFrom(field.getType()))
@@ -155,6 +164,26 @@ public class BlockBehaviourFactsOracle {
                 "block.fence_gate.open");
         Method gateClose = soundAccessor(woodType, soundEventClass, oakWoodType,
                 "block.fence_gate.close");
+        Method buttonClickOn = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_button.click_on");
+        Method buttonClickOff = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_button.click_off");
+        Method plateClickOn = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_pressure_plate.click_on");
+        Method plateClickOff = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_pressure_plate.click_off");
+        String[] chestSoundPair = new String[]{
+                soundFromEvents(soundEventsClass, soundEventClass, "block.chest.open"),
+                soundFromEvents(soundEventsClass, soundEventClass, "block.chest.close")};
+        String[] enderChestSoundPair = new String[]{
+                soundFromEvents(soundEventsClass, soundEventClass, "block.ender_chest.open"),
+                soundFromEvents(soundEventsClass, soundEventClass, "block.ender_chest.close")};
+        String[] barrelSoundPair = new String[]{
+                soundFromEvents(soundEventsClass, soundEventClass, "block.barrel.open"),
+                soundFromEvents(soundEventsClass, soundEventClass, "block.barrel.close")};
+        String[] shulkerBoxSoundPair = new String[]{
+                soundFromEvents(soundEventsClass, soundEventClass, "block.shulker_box.open"),
+                soundFromEvents(soundEventsClass, soundEventClass, "block.shulker_box.close")};
         Map<String, String[]> powerableSounds = new HashMap<>();
         for (Map.Entry<String, Object> entry : blocksByName.entrySet()) {
             String name = entry.getKey();
@@ -171,6 +200,22 @@ public class BlockBehaviourFactsOracle {
                 Object type = gateTypeField.get(block);
                 powerableSounds.put(name, new String[]{
                         soundName(gateOpen.invoke(type)), soundName(gateClose.invoke(type))});
+            } else if (buttonClass.isInstance(block)) {
+                Object type = buttonTypeField.get(block);
+                powerableSounds.put(name, new String[]{
+                        soundName(buttonClickOn.invoke(type)), soundName(buttonClickOff.invoke(type))});
+            } else if (plateClass.isInstance(block)) {
+                Object type = plateTypeField.get(block);
+                powerableSounds.put(name, new String[]{
+                        soundName(plateClickOn.invoke(type)), soundName(plateClickOff.invoke(type))});
+            } else if (chestClass.isInstance(block)) {
+                powerableSounds.put(name, chestSoundPair);
+            } else if (enderChestClass.isInstance(block)) {
+                powerableSounds.put(name, enderChestSoundPair);
+            } else if (barrelClass.isInstance(block)) {
+                powerableSounds.put(name, barrelSoundPair);
+            } else if (shulkerBoxClass.isInstance(block)) {
+                powerableSounds.put(name, shulkerBoxSoundPair);
             }
         }
 
@@ -367,14 +412,20 @@ public class BlockBehaviourFactsOracle {
         require(itemFacts.get("oak_planks")[3] == null, "tag members stay out of the singles map");
         require(itemFacts.get("white_wool")[3] == null, "wool is a tag member");
         require(itemFacts.get("crimson_planks")[3] == null, "crimson_planks is never fuel");
-        // Powerable open/close sounds: the family counts pin the `instanceof` split and the
-        // wood/iron/nether/copper anchors pin the per-family accessor resolution.
+        // Powerable & container open/close/click sounds: family counts pin the `instanceof`
+        // split and anchors pin the per-family BlockSetType/WoodType/container resolution.
         long doors = powerableSounds.keySet().stream().filter(n -> n.endsWith("_door")).count();
         long trapdoors = powerableSounds.keySet().stream().filter(n -> n.endsWith("_trapdoor")).count();
         long gates = powerableSounds.keySet().stream().filter(n -> n.endsWith("_fence_gate")).count();
+        long buttons = powerableSounds.keySet().stream().filter(n -> n.endsWith("_button")).count();
+        long plates = powerableSounds.keySet().stream().filter(n -> n.endsWith("_pressure_plate")).count();
+        long shulkers = powerableSounds.keySet().stream().filter(n -> n.endsWith("shulker_box")).count();
         require(doors == 20, "door count " + doors);
         require(trapdoors == 20, "trapdoor count " + trapdoors);
         require(gates == 11, "fence gate count " + gates);
+        require(buttons == 13, "button count " + buttons);
+        require(plates == 15, "pressure plate count " + plates);
+        require(shulkers == 17, "shulker box count " + shulkers);
         require("block.wooden_door.open".equals(powerableSounds.get("oak_door")[0]), "oak_door open");
         require("block.wooden_door.close".equals(powerableSounds.get("oak_door")[1]), "oak_door close");
         require("block.iron_door.open".equals(powerableSounds.get("iron_door")[0]), "iron_door open");
@@ -390,6 +441,25 @@ public class BlockBehaviourFactsOracle {
                 "oak_fence_gate close");
         require("block.cherry_wood_fence_gate.open".equals(powerableSounds.get("cherry_fence_gate")[0]),
                 "cherry_fence_gate open " + powerableSounds.get("cherry_fence_gate")[0]);
+        require("block.wooden_button.click_on".equals(powerableSounds.get("oak_button")[0]),
+                "oak_button click_on");
+        require("block.wooden_button.click_off".equals(powerableSounds.get("oak_button")[1]),
+                "oak_button click_off");
+        require("block.stone_button.click_on".equals(powerableSounds.get("stone_button")[0]),
+                "stone_button click_on");
+        require("block.bamboo_wood_button.click_on".equals(powerableSounds.get("bamboo_button")[0]),
+                "bamboo_button click_on " + powerableSounds.get("bamboo_button")[0]);
+        require("block.wooden_pressure_plate.click_on".equals(powerableSounds.get("oak_pressure_plate")[0]),
+                "oak_pressure_plate click_on");
+        require("block.stone_pressure_plate.click_off".equals(powerableSounds.get("stone_pressure_plate")[1]),
+                "stone_pressure_plate click_off");
+        require("block.metal_pressure_plate.click_on".equals(powerableSounds.get("heavy_weighted_pressure_plate")[0]),
+                "heavy_weighted_pressure_plate click_on " + powerableSounds.get("heavy_weighted_pressure_plate")[0]);
+        require("block.chest.open".equals(powerableSounds.get("chest")[0]), "chest open");
+        require("block.chest.close".equals(powerableSounds.get("trapped_chest")[1]), "trapped_chest close");
+        require("block.ender_chest.open".equals(powerableSounds.get("ender_chest")[0]), "ender_chest open");
+        require("block.barrel.open".equals(powerableSounds.get("barrel")[0]), "barrel open");
+        require("block.shulker_box.close".equals(powerableSounds.get("shulker_box")[1]), "shulker_box close");
         require(!powerableSounds.containsKey("stone"), "stone has no powerable sound");
 
         List<String> rows = new ArrayList<>();
@@ -522,6 +592,19 @@ public class BlockBehaviourFactsOracle {
         }
         require(found != null, "no SoundEvent accessor answering " + expected);
         return found;
+    }
+
+    /** Verify {@code expected} is declared on {@code SoundEvents} and registered. */
+    static String soundFromEvents(Class<?> soundEventsClass, Class<?> soundEventClass,
+            String expected) throws Exception {
+        for (Field field : soundEventsClass.getFields()) {
+            if (field.getType() != soundEventClass)
+                continue;
+            Object event = field.get(null);
+            if (event != null && expected.equals(soundName(event)))
+                return expected;
+        }
+        throw new IllegalStateException("no SoundEvents constant for " + expected);
     }
 
     static String dash(Object value) {

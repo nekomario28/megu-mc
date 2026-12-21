@@ -6354,7 +6354,7 @@ const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
 /// `format` stays 1; `extractor_version` moves to 2 so an artifact written before the
 /// column existed cannot pass as one whose every block carries default friction.
 const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
-const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 3;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 4;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -6646,7 +6646,7 @@ mod block_behaviour_facts_tests {
     /// carries `friction`, so the same document pins both the column and the answer for a
     /// row written before it existed.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":3,
+        r#"{"format":1,"extractor_version":4,
             "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "blocks":[
@@ -6752,6 +6752,23 @@ mod block_behaviour_facts_tests {
         assert_eq!(facts.item("wheat_seeds").and_then(|f| f.composter_chance), Some(0.3));
         assert_eq!(facts.item("coal").map(|f| f.burn_ticks), Some(1600));
         assert_eq!(facts.item("diamond").map(|f| f.burn_ticks), Some(0));
+        // `BlockSetType` button & pressure-plate sounds and container open/close
+        // sounds (extractor_version 4).
+        for (block, open, close) in [
+            ("oak_button", "block.wooden_button.click_on", "block.wooden_button.click_off"),
+            ("bamboo_button", "block.bamboo_wood_button.click_on", "block.bamboo_wood_button.click_off"),
+            ("stone_button", "block.stone_button.click_on", "block.stone_button.click_off"),
+            ("stone_pressure_plate", "block.stone_pressure_plate.click_on", "block.stone_pressure_plate.click_off"),
+            ("heavy_weighted_pressure_plate", "block.metal_pressure_plate.click_on", "block.metal_pressure_plate.click_off"),
+            ("chest", "block.chest.open", "block.chest.close"),
+            ("ender_chest", "block.ender_chest.open", "block.ender_chest.close"),
+            ("barrel", "block.barrel.open", "block.barrel.close"),
+            ("shulker_box", "block.shulker_box.open", "block.shulker_box.close"),
+        ] {
+            let fact = facts.block(block).unwrap_or_else(|| panic!("{block} row"));
+            assert_eq!(fact.open_sound, Some(open), "{block} open_sound");
+            assert_eq!(fact.close_sound, Some(close), "{block} close_sound");
+        }
     }
 
     #[test]

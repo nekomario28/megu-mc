@@ -1442,6 +1442,47 @@ fn plate_state_for_occupancy(
     Some((next, pressed))
 }
 
+/// Whether `st` is currently emitting a non-zero signal (`BasePressurePlateBlock`
+/// `oldSignal > 0` in `checkPressed`).
+fn plate_is_powered(reg: &crate::block_registry::BReg, st: u32) -> bool {
+    if let Some(power) = reg.get_prop(st, "power").and_then(|p| p.parse::<u32>().ok()) {
+        return power > 0;
+    }
+    reg.get_prop(st, "powered").as_deref() == Some("true")
+}
+
+/// Emit `BasePressurePlateBlock.checkPressed` (`dfm.a`) sound via
+/// `BlockSetType.pressurePlateClickOn`/`Off` from pinned behaviour facts.
+fn emit_plate_transition_sound(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    was_active: bool,
+    now_active: bool,
+) {
+    if was_active == now_active {
+        return;
+    }
+    if let Some(sound) = block_behaviour_facts()
+        .and_then(|facts| facts.block(reg.name_of(st)))
+        .and_then(|fact| if now_active { fact.open_sound } else { fact.close_sound })
+    {
+        play_world_sound(
+            dim,
+            sound,
+            SOUND_SOURCE_BLOCKS,
+            f64::from(x) + 0.5,
+            f64::from(y) + 0.5,
+            f64::from(z) + 0.5,
+            1.0,
+            1.0,
+        );
+    }
+}
+
 type ActiveTripwireSet = HashSet<(DimId, i32, i32, i32)>;
 
 fn active_tripwires() -> &'static Mutex<ActiveTripwireSet> {
@@ -1526,12 +1567,14 @@ fn pressure_plate_tick() {
         }
         if let Some(reg) = reg {
             if let Some((next, active)) = plate_state_for_occupancy(reg, st, occ) {
+                let was_active = plate_is_powered(reg, st);
                 if next != st {
                     if __prof {
                         tickprof::PLATE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     set_block_dim(dim, x, y, z, next);
                     note_block_update_dim(dim, x, y, z, next);
+                    emit_plate_transition_sound(reg, dim, x, y, z, st, was_active, active);
                 }
                 if active {
                     if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
@@ -1559,12 +1602,16 @@ fn pressure_plate_tick() {
         .collect();
     for (dim, x, y, z) in off {
         let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-        if let Some((released, _)) =
-            reg.and_then(|reg| plate_state_for_occupancy(reg, st, PlateOccupancy::default()))
-        {
-            if released != st {
-                set_block_dim(dim, x, y, z, released);
-                note_block_update_dim(dim, x, y, z, released);
+        if let Some(reg) = reg {
+            if let Some((released, active)) =
+                plate_state_for_occupancy(reg, st, PlateOccupancy::default())
+            {
+                let was_active = plate_is_powered(reg, st);
+                if released != st {
+                    set_block_dim(dim, x, y, z, released);
+                    note_block_update_dim(dim, x, y, z, released);
+                    emit_plate_transition_sound(reg, dim, x, y, z, st, was_active, active);
+                }
             }
         }
         pw.remove(&(dim, x, y, z));
@@ -5742,6 +5789,10 @@ fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    spider_climbing_mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     wolf_body_armor()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -6947,6 +6998,9 @@ fn live_mob_move(
                     mob_collide_move_dim(dim, mob, &mut pos, dx, dz);
                 }
             } else if !no_gravity {
+                if mob_can_climb_walls(mob.etype) {
+                    set_spider_climbing(mob.eid, false);
+                }
                 if let Some((landing_pos, fall)) = mob_gravity_step(dim, mob, &mut pos) {
                     if dim == DimId::Overworld {
                         drop(pos);
@@ -9672,16 +9726,21 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
 
 /// One live `mob_tick` step for the four P6a families `MobBehaviorState` does
 /// not enumerate. `target`/`perception` are the same snapshot the generic
-/// profile consumed this tick.
+/// profile consumed this tick. Returns `true` when this handler owned the
+/// mob's movement for the tick and the caller should skip the generic AI move.
 fn w1_hostile_mob_tick(
-    m: &Mob,
+    m: &Arc<Mob>,
     dim: DimId,
     pos: [f64; 3],
     target: Option<&LiveMobPlayer<'_>>,
     perception: Option<AiEntityPerception>,
     players: &[LiveMobPlayer<'_>],
     mobs_snap: &[Arc<Mob>],
-) {
+    no_ai: bool,
+) -> bool {
+    if no_ai {
+        return false;
+    }
     let visible = target
         .zip(perception)
         .filter(|(_, seen)| seen.line_of_sight);
@@ -9726,15 +9785,60 @@ fn w1_hostile_mob_tick(
                     live_mob_melee(m, player.client, pos, PHANTOM_ATTACK_DAMAGE, 0.35);
                 }
             }
+            return true;
         }
         W1LiveMobAi::Pillager(pillager) => {
             let action = pillager.tick(visible.map(|(player, _)| player.client.eid));
+            let combat_move = visible.map(|(player, _)| {
+                pillager.combat_move(pos, [player.pos.0, player.pos.1, player.pos.2])
+            });
             drop(states);
             if let Some(PillagerAction::Shoot { .. }) = action {
                 if let Some(player) = target {
                     live_skeleton_shoot(m, pos, player.pos);
                 }
             }
+            if let Some(([dx, dz], yaw, pitch)) = combat_move {
+                let (old, next) = {
+                    let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let old = *mp;
+                    if !mob_has_no_gravity(m.eid) {
+                        mob_collide_move_dim(dim, m, &mut mp, dx, dz);
+                    } else if dx != 0.0 || dz != 0.0 {
+                        let (w, h) = mob_dimensions(m.etype);
+                        let on_ground = mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2);
+                        let (np, _) = step_entity_move_dim(
+                            dim,
+                            [mp.0, mp.1, mp.2],
+                            w,
+                            h,
+                            [dx, 0.0, dz],
+                            on_ground,
+                            0.6,
+                        );
+                        mp.0 = np[0];
+                        mp.1 = np[1];
+                        mp.2 = np[2];
+                    }
+                    mp.3 = yaw;
+                    mp.4 = pitch;
+                    (old, *mp)
+                };
+                if old != next {
+                    let grounded = mob_has_support_dim(dim, m.etype, next.0, next.1, next.2);
+                    broadcast_seen(m.eid, |_| {
+                        (
+                            0x70,
+                            entity_teleport(m.eid, next.0, next.1, next.2, next.3, next.4, grounded),
+                        )
+                    });
+                    if old.3 != next.3 {
+                        broadcast_seen(m.eid, |_| (0x48, head_rot(m.eid, next.3)));
+                    }
+                }
+                return true;
+            }
+            return false;
         }
         W1LiveMobAi::Evoker(evoker) => {
             let sheep: Vec<(i32, [f64; 3])> = mobs_snap
@@ -9957,6 +10061,7 @@ fn w1_hostile_mob_tick(
             }
         }
     }
+    false
 }
 
 /// M53-B: bumped whenever a mob leaves `mobs()`.
@@ -10586,6 +10691,42 @@ fn mob_has_support_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
     entity_collide_world_dim(dim, aabb, [0.0, -1e-4, 0.0], false, 0.0, &[]).vertical_collision_below
 }
 
+/// `Spider.DATA_FLAGS_ID` (index 16, Byte, bit `0x01` = climbing).
+const META_INDEX_SPIDER_FLAGS: u8 = 16;
+/// `LivingEntity.handleRelativeFrictionAndCalculateMovement` (`btn.a`):
+/// vertical climb velocity when `onClimbable() && horizontalCollision`.
+const VANILLA_CLIMB_UP_SPEED: f64 = 0.2;
+
+fn spider_climbing_mobs() -> &'static Mutex<EntityIntSet> {
+    static CLIMBING: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
+    CLIMBING.get_or_init(Mutex::default)
+}
+
+/// `Spider` (`cko`) and its subclass `CaveSpider` both override `onClimbable()`
+/// to climb any vertical wall on `horizontalCollision`.
+fn mob_can_climb_walls(etype: i64) -> bool {
+    entity_spec_by_id(etype)
+        .is_some_and(|spec| matches!(spec.name, "minecraft:spider" | "minecraft:cave_spider"))
+}
+
+/// `Spider.setClimbing(boolean)` (`cko.x(Z)`): updates bit `0x01` of
+/// `DATA_FLAGS_ID` (index 16) and broadcasts metadata only when the bit flips.
+fn set_spider_climbing(eid: i32, climbing: bool) {
+    let changed = {
+        let mut set = spider_climbing_mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if climbing {
+            set.insert(eid)
+        } else {
+            set.remove(&eid)
+        }
+    };
+    if changed {
+        broadcast_mob_meta(eid, META_INDEX_SPIDER_FLAGS, MetaValue::Byte(u8::from(climbing)));
+    }
+}
+
 fn mob_collide_move_dim(
     dim: DimId,
     m: &Arc<Mob>,
@@ -10600,6 +10741,25 @@ fn mob_collide_move_dim(
     mp.0 = next_pos[0];
     mp.1 = next_pos[1];
     mp.2 = next_pos[2];
+    if mob_can_climb_walls(m.etype) {
+        set_spider_climbing(m.eid, res.horizontal_collision);
+        if res.horizontal_collision {
+            let (climbed, _) = step_entity_move_dim(
+                dim,
+                [mp.0, mp.1, mp.2],
+                w,
+                h,
+                [0.0, VANILLA_CLIMB_UP_SPEED, 0.0],
+                false,
+                0.0,
+            );
+            mp.0 = climbed[0];
+            mp.1 = climbed[1];
+            mp.2 = climbed[2];
+            mob_reset_fall_distance(m.eid);
+            return;
+        }
+    }
     if !res.stepped_up
         && (!mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2)
             || mob_effect_amplifier(m.eid, "levitation").is_some())
@@ -11762,12 +11922,10 @@ fn commit_live_mob_dimension(
             }
         }
 
-        if w1_hostile_ai_owns(m.etype) {
-            w1_hostile_mob_tick(m, dim, pos, target, perception, players, mobs_snap);
-            // The phantom's Circle/Swoop/Climb evaluator owns its motion.
-            if etype_is(m.etype, "phantom") {
-                continue;
-            }
+        if w1_hostile_ai_owns(m.etype)
+            && w1_hostile_mob_tick(m, dim, pos, target, perception, players, mobs_snap, is_no_ai)
+        {
+            continue;
         }
 
         if etype_is(m.etype, "armadillo") {
@@ -12049,7 +12207,8 @@ fn commit_live_mob_dimension(
         if let Some(player) = target.filter(|p| result.attack_target == Some(p.client.eid)) {
             if etype_is(m.etype, "skeleton") {
                 live_skeleton_shoot(m, pos, player.pos);
-            } else if !etype_is(m.etype, "skeleton")
+            } else if result.ranged_attack.is_none()
+                && !etype_is(m.etype, "skeleton")
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
@@ -16927,6 +17086,21 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
                 let released = reg.with_prop(st, "powered", "false");
                 if released != st && set_block_if(x, y, z, released, Some(st)) {
                     note_block_update(x, y, z, released);
+                    if let Some(click) = block_behaviour_facts()
+                        .and_then(|facts| facts.block(reg.name_of(st)))
+                        .and_then(|fact| fact.close_sound)
+                    {
+                        play_world_sound(
+                            DimId::Overworld,
+                            click,
+                            SOUND_SOURCE_BLOCKS,
+                            f64::from(x) + 0.5,
+                            f64::from(y) + 0.5,
+                            f64::from(z) + 0.5,
+                            1.0,
+                            1.0,
+                        );
+                    }
                 }
             }
             continue;
@@ -18107,7 +18281,12 @@ fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, 
             &DamageSource::new("fly_into_wall"),
             None,
         ) {
-            broadcast_entity_sound(client.eid, "minecraft:entity.player.hurt", 7);
+            let hurt_sound = damage_effects_sound(
+                damage_type_profile("fly_into_wall")
+                    .as_ref()
+                    .and_then(|p| p.effects.as_deref()),
+            );
+            broadcast_entity_sound(client.eid, hurt_sound, 7);
             if *client.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
                 drop_player_items_on_death(client);
                 player_death_broadcast(&client.name, "fly_into_wall");
@@ -18613,6 +18792,9 @@ fn on_random_tick_dim(reg: &crate::block_registry::BReg, dim: DimId, x: i32, y: 
         "minecraft:water" => water_random_tick(reg, dim, x, y, z, st),
         "minecraft:snow" => snow_random_tick(reg, dim, x, y, z, st),
         "minecraft:grass_block" | "minecraft:mycelium" => grass_random_tick(reg, dim, x, y, z, st),
+        "minecraft:nether_portal" => {
+            nether_portal_random_tick_with_roll(reg, dim, x, y, z, world_rng::next_below(2000));
+        }
         // `bamboo_sapling` must reach its own handler before the `_sapling`
         // suffix arm claims it for the tree-grow tick.
         _ if p2_plant_random_tick(reg, dim, x, y, z, st) => {}
@@ -18676,6 +18858,54 @@ fn random_tick_light(reg: &crate::block_registry::BReg, dim: DimId, x: i32, y: i
         0
     };
     block.max(sky)
+}
+
+/// Vanilla 1.21.1 `NetherPortalBlock.randomTick` (`dlc.b`): in natural
+/// dimensions (`Overworld`) when `doMobSpawning` is on and
+/// `random.nextInt(2000) < difficulty.getId()`, walks down to the bottom of the
+/// portal column and spawns a `zombified_piglin` on a valid sturdy floor.
+fn nether_portal_random_tick_with_roll(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    roll: u32,
+) -> Option<i32> {
+    if dim != DimId::Overworld || !gr_do_mob_spawning() {
+        return None;
+    }
+    let difficulty = DIFFICULTY.load(Ordering::Relaxed);
+    if difficulty == 0 || roll >= u32::from(difficulty) {
+        return None;
+    }
+    let min_y = dim.min_y();
+    let mut by = y;
+    while by > min_y && reg.name_of(block_at_dim(dim, x, by, z)) == "minecraft:nether_portal" {
+        by -= 1;
+    }
+    let floor = block_at_dim(dim, x, by, z);
+    if !reg.is_face_sturdy(floor, 1, Support::Full) {
+        return None;
+    }
+    let etype = name_to_etype("zombified_piglin")?;
+    let spawned = spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype,
+        dim,
+        pos: (
+            f64::from(x) + 0.5,
+            f64::from(by + 1),
+            f64::from(z) + 0.5,
+            0.0,
+            0.0,
+        ),
+        hp: None,
+        slime_size: None,
+        nbt: None,
+        broadcast: true,
+        register_despawn: true,
+    })?;
+    Some(spawned.eid)
 }
 
 /// `Biome.shouldSnow`/`Biome.coldEnoughToSnow` from the biome the generator
@@ -22404,6 +22634,10 @@ fn redstone_component(reg: &BReg, state: u32) -> bool {
             | "minecraft:powered_rail"
             | "minecraft:activator_rail"
             | "minecraft:detector_rail"
+            | "minecraft:structure_block"
+            | "minecraft:command_block"
+            | "minecraft:repeating_command_block"
+            | "minecraft:chain_command_block"
     ) || name.ends_with("copper_bulb")
         || is_target_name(name)
         || reg.in_tag(state, "minecraft:buttons")
@@ -22905,6 +23139,16 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
         rs_extend_neighborhood(&mut inspect, network.iter().copied());
         for pos in inspect {
             let block = adapter.redstone_block(pos);
+            // Vanilla `NoteBlock` (`dlh`) declares neither `onPlace` nor a
+            // `POWERED` probe in `getStateForPlacement`: placing a note block
+            // beside an already-powered source stays silent and unlatched until
+            // a real neighbor update arrives.
+            if scheduled.is_none()
+                && pos == origin
+                && matches!(block, RsBlock::NoteBlock { .. })
+            {
+                continue;
+            }
             // Vanilla `PistonBaseBlock.neighborChanged` & `DispenserBlock.neighborChanged`:
             // pistons, dispensers, and droppers only discover quasi-connectivity
             // power when they receive a direct neighbor update (BUD behavior),
@@ -23065,6 +23309,12 @@ fn drain_piston_pass_outputs(
             // `moving_piston`; vanilla's packet names the piston block —
             // the flight state's TYPE prop is the piston family.
             let cell = block_at_dim(dim, x, y, z);
+            if action == 1 && reg.name_of(cell) == "minecraft:bell" {
+                // `BellBlock.attemptToRing` -> `BellBlockEntity.onHit` (`dqf.a`):
+                // drive the live bell block entity so redstone-rung bells also
+                // run their 50-tick shake and 48-block raider resonance glow.
+                bell_ring_dim(dim, (x, y, z));
+            }
             let block_id = if reg.name_of(cell) == "minecraft:moving_piston" {
                 let piston_name = match reg.get_prop(cell, "type").as_deref() {
                     Some("sticky") => "minecraft:sticky_piston",
@@ -26576,6 +26826,55 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
     // The remaining per-neighbor check (the copper bulb's POWERED/LIT latch)
     // still iterates the changed cell plus its 6 neighbors.
     update_adjacent_copper_bulbs(dim, x, y, z);
+    update_adjacent_structure_blocks(dim, x, y, z);
+}
+
+/// Vanilla 1.21.1 `StructureBlock.neighborChanged` (`dnx.a`): tracks rising
+/// `hasNeighborSignal` transitions in `StructureBlock.powered` and runs
+/// `SAVE`/`LOAD` on the rising edge (`StructureBlock.trigger`).
+fn update_adjacent_structure_blocks(dim: DimId, x: i32, y: i32, z: i32) {
+    let Some(reg) = breg() else { return };
+    for (dx, dy, dz) in [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ] {
+        let (bx, by, bz) = (x + dx, y + dy, z + dz);
+        let st = block_at_dim(dim, bx, by, bz);
+        if reg.name_of(st) != "minecraft:structure_block" {
+            continue;
+        }
+        let powered = rs_neighbor_signal(&placement_world(reg, dim), RsPos(bx, by, bz), true) != 0;
+        let triggered: Option<StructureBlock> = {
+            let mut store = live_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(LiveBlockEntity::StructureBlock(sb)) = store.at(reg, (dim, bx, by, bz), st) {
+                if sb.powered == powered {
+                    None
+                } else {
+                    sb.powered = powered;
+                    powered.then(|| sb.clone())
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(sb) = triggered {
+            match sb.mode.as_str() {
+                "SAVE" => {
+                    let _ = structure_block_save_area(dim, (bx, by, bz), &sb, reg);
+                }
+                "LOAD" => {
+                    let _ = structure_block_load_area(dim, (bx, by, bz), &sb, reg);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn update_adjacent_copper_bulbs(dim: DimId, x: i32, y: i32, z: i32) {
@@ -26591,9 +26890,8 @@ fn update_adjacent_copper_bulbs(dim: DimId, x: i32, y: i32, z: i32) {
     ] {
         let (bx, by, bz) = (x + dx, y + dy, z + dz);
         let st = block_at_dim(dim, bx, by, bz);
-        // CopperBulbBlock.neighborChanged: POWERED mirrors hasNeighborSignal;
-        // the LIT bit toggles only on the rising edge. The plain variant's name
-        // ends in ":copper_bulb", so the match must not require a leading '_'.
+        // CopperBulbBlock.checkAndFlip (`dhm.a`): POWERED mirrors hasNeighborSignal;
+        // on the rising edge LIT flips and plays `copper_bulb.turn_on`/`turn_off`.
         if reg.name_of(st).ends_with("copper_bulb") {
             let powered = rs_neighbor_signal(
                 &placement_world(reg, dim),
@@ -26604,13 +26902,32 @@ fn update_adjacent_copper_bulbs(dim: DimId, x: i32, y: i32, z: i32) {
             if powered != was {
                 let mut next =
                     reg.with_prop(st, "powered", if powered { "true" } else { "false" });
+                let mut toggled_to_lit: Option<bool> = None;
                 if powered {
                     let lit = reg.get_prop(st, "lit").as_deref() == Some("true");
-                    next = reg.with_prop(next, "lit", if lit { "false" } else { "true" });
+                    let new_lit = !lit;
+                    next = reg.with_prop(next, "lit", if new_lit { "true" } else { "false" });
+                    toggled_to_lit = Some(new_lit);
                 }
                 if set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
                     note_block_update_dim(dim, bx, by, bz, next);
                     wake_comparator_output_signal(dim, (bx, by, bz));
+                    if let Some(now_lit) = toggled_to_lit {
+                        play_world_sound(
+                            dim,
+                            if now_lit {
+                                "block.copper_bulb.turn_on"
+                            } else {
+                                "block.copper_bulb.turn_off"
+                            },
+                            SOUND_SOURCE_BLOCKS,
+                            f64::from(bx) + 0.5,
+                            f64::from(by) + 0.5,
+                            f64::from(bz) + 0.5,
+                            1.0,
+                            1.0,
+                        );
+                    }
                 }
             }
         }
@@ -50166,6 +50483,166 @@ mod wave49_phase7_parity_tests {
             set_block_dim(dim, bx + dx, by - 1, bz, air);
             set_block_dim(dim, bx + dx, by, bz, air);
             set_block_dim(dim, bx + dx, by + 1, bz, air);
+        }
+    }
+
+    #[test]
+    fn wave3_redstone_portal_plate_and_spider_climb_parity() {
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (264_000, 96, 264_000);
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let obsidian = reg.state_of("minecraft:obsidian", None);
+        let redstone_block = reg.state_of("minecraft:redstone_block", None);
+
+        // 1) `plate_is_powered` tracks weighted power 0 vs >=1 so transition
+        //    sounds fire only on unpowered <-> powered edges.
+        let weighted = reg.state_of("minecraft:heavy_weighted_pressure_plate", None);
+        assert!(!plate_is_powered(reg, weighted));
+        let p1 = reg.with_prop(weighted, "power", "1");
+        let p2 = reg.with_prop(weighted, "power", "2");
+        assert!(plate_is_powered(reg, p1));
+        assert!(plate_is_powered(reg, p2));
+
+        // 2) `NoteBlock` has no vanilla `onPlace` trigger: placing it beside a
+        //    live redstone block must not latch `powered=true` on placement.
+        set_block_dim(dim, bx, by, bz, redstone_block);
+        let note = reg.state_of("minecraft:note_block", None);
+        set_block_dim(dim, bx + 1, by, bz, note);
+        live_block_changed(dim, RsPos(bx + 1, by, bz), air, note);
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered").as_deref(),
+            Some("false"),
+            "placing a note block next to power must not self-trigger"
+        );
+        // A real neighbor update from the adjacent redstone block latches it.
+        live_block_changed(dim, RsPos(bx, by, bz), air, redstone_block);
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered").as_deref(),
+            Some("true")
+        );
+
+        // 3) `BellBlockEntity` ring + resonance highlights nearby raiders with Glowing.
+        let pillager_etype = entity_spec_by_name("pillager").unwrap().id;
+        let bell_pos = (bx + 4, by, bz);
+        bell_ring_dim(dim, bell_pos);
+        let raider_eid = 918_273;
+        let snap = [LiveMobSnapshot {
+            eid: raider_eid,
+            etype: pillager_etype,
+            pos: [f64::from(bx + 10) + 0.5, f64::from(by), f64::from(bz) + 0.5],
+            alive: true,
+            in_water_or_rain: false,
+        }];
+        for _ in 0..70 {
+            tick_bell_block_entities(dim, &snap);
+        }
+        let glow_id = name_to_effect("minecraft:glowing").expect("glowing effect id");
+        let has_glow = mob_effects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&raider_eid)
+            .is_some_and(|list| list.iter().any(|e| e.id == glow_id && e.left > 0));
+        assert!(has_glow, "ringing bell near raider must apply Glowing after resonance");
+        mob_effects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&raider_eid);
+        bell_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(dim, bell_pos.0, bell_pos.1, bell_pos.2));
+
+        // 4) `NetherPortalBlock.randomTick` spawns a zombified piglin only in
+        //    Overworld when roll < difficulty on a sturdy floor.
+        let portal = reg.state_of("minecraft:nether_portal", None);
+        set_block_dim(dim, bx + 8, by - 1, bz, obsidian);
+        set_block_dim(dim, bx + 8, by, bz, portal);
+        set_block_dim(dim, bx + 8, by + 1, bz, portal);
+        let prev_diff = DIFFICULTY.swap(2, Ordering::Relaxed);
+        let prev_spawn = GR_MOB_SPAWNING.swap(1, Ordering::Relaxed);
+        assert!(
+            nether_portal_random_tick_with_roll(reg, dim, bx + 8, by + 1, bz, 2).is_none(),
+            "roll >= difficulty must not spawn"
+        );
+        assert!(
+            nether_portal_random_tick_with_roll(reg, DimId::Nether, bx + 8, by + 1, bz, 0)
+                .is_none(),
+            "non-Overworld nether portal must not spawn"
+        );
+        let spawned_eid = nether_portal_random_tick_with_roll(reg, dim, bx + 8, by + 1, bz, 0)
+            .expect("roll < difficulty in Overworld must spawn zombified_piglin");
+        let (spawned_mob, _) = remove_live_mob(spawned_eid).expect("spawned mob lives in mobs()");
+        assert!(etype_is(spawned_mob.etype, "zombified_piglin"));
+        DIFFICULTY.store(prev_diff, Ordering::Relaxed);
+        GR_MOB_SPAWNING.store(prev_spawn, Ordering::Relaxed);
+
+        // 5) Spider and CaveSpider climb solid vertical walls on horizontal
+        //    collision (`+0.2`/tick + climbing flag), while Zombie does not.
+        for dx in 10..=15 {
+            for dz in -1..=1 {
+                set_block_dim(dim, bx + dx, by - 1, bz + dz, stone);
+                for dy in 0..=3 {
+                    set_block_dim(dim, bx + dx, by + dy, bz + dz, air);
+                }
+            }
+        }
+        for dy in 0..=3 {
+            for dz in -1..=1 {
+                set_block_dim(dim, bx + 13, by + dy, bz + dz, stone);
+            }
+        }
+        for name in ["spider", "cave_spider"] {
+            let etype = entity_spec_by_name(name).unwrap().id;
+            let mob = new_live_mob(
+                etype,
+                dim,
+                (f64::from(bx + 12), f64::from(by), f64::from(bz) + 0.5, 0.0, 0.0),
+                16.0,
+                None,
+            );
+            let mut mp = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let y0 = mp.1;
+            mob_collide_move_dim(dim, &mob, &mut mp, 0.8, 0.0);
+            assert!(
+                mp.1 > y0 + 0.15,
+                "{name} must climb upward when horizontally colliding with wall (y0={y0}, y1={})",
+                mp.1
+            );
+            assert!(
+                spider_climbing_mobs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&mob.eid),
+                "{name} must latch climbing flag on horizontal collision"
+            );
+            retire_mob_side_tables(mob.eid, mob.etype, false);
+        }
+        let zombie_etype = entity_spec_by_name("zombie").unwrap().id;
+        let zombie = new_live_mob(
+            zombie_etype,
+            dim,
+            (f64::from(bx + 12), f64::from(by), f64::from(bz) + 0.5, 0.0, 0.0),
+            20.0,
+            None,
+        );
+        let mut zmp = *zombie.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let zy0 = zmp.1;
+        mob_collide_move_dim(dim, &zombie, &mut zmp, 0.8, 0.0);
+        assert!(
+            (zmp.1 - zy0).abs() < 1e-6,
+            "zombie must not climb vertical walls (y0={zy0}, y1={})",
+            zmp.1
+        );
+
+        // Cleanup test arena cells.
+        for dx in 0..=15 {
+            for dz in -1..=1 {
+                for dy in -1..=3 {
+                    set_block_dim(dim, bx + dx, by + dy, bz + dz, air);
+                }
+            }
         }
     }
 }

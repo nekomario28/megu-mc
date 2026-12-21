@@ -8338,32 +8338,102 @@ fn bell_block_entities() -> &'static Mutex<BellEntityMap> {
 }
 
 fn is_raider_mob(etype: i64) -> bool {
+    if mod_entity_in_tag(etype, "minecraft:raiders") {
+        return true;
+    }
     entity_spec_by_id(etype).is_some_and(|spec| {
         matches!(
-            spec.name,
+            spec.name.strip_prefix("minecraft:").unwrap_or(spec.name),
             "pillager" | "vindicator" | "evoker" | "ravager" | "witch" | "illusioner"
         )
     })
 }
 
-fn tick_bell_block_entities(dim: DimId, live_mobs: &[LiveMobSnapshot]) {
+fn bell_ring_dim(dim: DimId, pos: BlockPos) {
     let mut bells = bell_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for (&(bdim, x, y, z), bell) in bells.iter_mut() {
-        if bdim != dim || (!bell.shaking && !bell.resonating) {
-            continue;
+    let entry = bells.entry((dim, pos.0, pos.1, pos.2)).or_default();
+    entry.shaking = true;
+    entry.ticks = 0;
+}
+
+fn tick_bell_block_entities(dim: DimId, live_mobs: &[LiveMobSnapshot]) {
+    let mut highlight_centers: Vec<(i32, i32, i32)> = Vec::new();
+    {
+        let mut bells = bell_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&(bdim, x, y, z), bell) in bells.iter_mut() {
+            if bdim != dim || (!bell.shaking && !bell.resonating) {
+                continue;
+            }
+            let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
+            let raider_nearby = live_mobs.iter().any(|mob| {
+                mob.alive
+                    && is_raider_mob(mob.etype)
+                    && (mob.pos[0] - center[0]).powi(2)
+                        + (mob.pos[1] - center[1]).powi(2)
+                        + (mob.pos[2] - center[2]).powi(2)
+                        <= BellBlockEntity::RAIDER_SCAN_RADIUS_SQ
+            });
+            if bell.server_tick(raider_nearby) == BellTickOutcome::HighlightRaiders {
+                highlight_centers.push((x, y, z));
+            }
         }
+    }
+    if highlight_centers.is_empty() {
+        return;
+    }
+    let glow_id = name_to_effect("minecraft:glowing");
+    let glow_ticks = server_ticks(60) as i32;
+    let mut glowing_raiders: Vec<i32> = Vec::new();
+    for (x, y, z) in highlight_centers {
         let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
-        let raider_nearby = live_mobs.iter().any(|mob| {
-            mob.alive
-                && is_raider_mob(mob.etype)
-                && (mob.pos[0] - center[0]).powi(2)
-                    + (mob.pos[1] - center[1]).powi(2)
-                    + (mob.pos[2] - center[2]).powi(2)
-                    <= BellBlockEntity::RAIDER_SCAN_RADIUS_SQ
-        });
-        let _ = bell.server_tick(raider_nearby);
+        play_world_sound(
+            dim,
+            "block.bell.resonate",
+            SOUND_SOURCE_BLOCKS,
+            center[0],
+            center[1],
+            center[2],
+            1.0,
+            1.0,
+        );
+        for mob in live_mobs {
+            if !mob.alive || !is_raider_mob(mob.etype) {
+                continue;
+            }
+            let dist_sq = (mob.pos[0] - center[0]).powi(2)
+                + (mob.pos[1] - center[1]).powi(2)
+                + (mob.pos[2] - center[2]).powi(2);
+            if dist_sq <= BellBlockEntity::RAIDER_SCAN_RADIUS_SQ
+                && !glowing_raiders.contains(&mob.eid)
+            {
+                glowing_raiders.push(mob.eid);
+            }
+        }
+    }
+    if let Some(gid) = glow_id {
+        if !glowing_raiders.is_empty() {
+            let mut ce = mob_effects()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &eid in &glowing_raiders {
+                let list = ce.entry(eid).or_default();
+                list.retain(|e| e.id != gid);
+                list.push(Eff {
+                    id: gid,
+                    amp: 0,
+                    left: glow_ticks,
+                });
+            }
+            bound_mob_effects(&mut ce);
+        }
+    }
+    for eid in glowing_raiders {
+        let fire_bit = u8::from(mob_fire_ticks_of(eid) > 0);
+        broadcast_mob_meta(eid, META_INDEX_SHARED_FLAGS, MetaValue::Byte(fire_bit | 0x40));
     }
 }
 

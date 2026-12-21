@@ -5091,17 +5091,6 @@ const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
         },
     );
 
-#[cfg(test)]
-const PLACEMENT_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
-    megu_core::pose_ray::ReachPolicy::with_server_acceptance(
-        megu_core::pose_ray::InteractionReach {
-            block_survival: 5.5,
-            block_creative: 6.0,
-            entity_survival: 3.0,
-            entity_creative: 5.0,
-        },
-    );
-
 fn hotbar_slot_from_menu(menu: i16) -> Option<megu_core::slot_coords::HotbarSlot> {
     let index = u8::try_from(menu).ok()?;
     let menu = megu_core::slot_coords::PlayerMenuSlot::try_from(index).ok()?;
@@ -5232,11 +5221,6 @@ impl AdventureTarget {
             state,
             pos: Some((dim, x, y, z)),
         }
-    }
-
-    #[cfg(all(test, megu_vanilla_data))]
-    fn state_only(state: u32) -> Self {
-        Self { state, pos: None }
     }
 }
 
@@ -22402,14 +22386,14 @@ fn try_use_block_family(
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, next);
         }
-        let click = if name == "minecraft:stone_button" {
-            "block.stone_button.click_on"
-        } else if name == "minecraft:polished_blackstone_button" {
-            "block.polished_blackstone_button.click_on"
-        } else {
-            "block.wooden_button.click_on"
-        };
-        play_world_sound(dim, click, SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        // `ButtonBlock.playSound`: reads `BlockSetType.buttonClickOn()` from
+        // the pinned block-behaviour facts rather than a hardcoded wood table.
+        if let Some(click) = block_behaviour_facts()
+            .and_then(|facts| facts.block(name))
+            .and_then(|fact| fact.open_sound)
+        {
+            play_world_sound(dim, click, SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        }
         schedule_button_release(dim, x, y, z, next, if name == "minecraft:stone_button" { 20 } else { 30 });
         return true;
     }
@@ -23030,6 +23014,7 @@ fn try_ring_bell(
     );
     // `BellBlockEntity.applyGlow` selects raiders around the bell and stamps the
     // heard-bell memory the raid lane already mirrors as a 60-tick glow.
+    bell_ring_dim(dim, pos);
     live_apply_bell_glowing(dim, pos, TICK.load(Ordering::Relaxed));
     true
 }
@@ -26645,6 +26630,15 @@ mod play_protocol_opt_s2_tests {
 
     #[test]
     fn reach_policy_dig_and_placement_keep_server_thresholds() {
+        const PLACEMENT_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
+            megu_core::pose_ray::ReachPolicy::with_server_acceptance(
+                megu_core::pose_ray::InteractionReach {
+                    block_survival: 5.5,
+                    block_creative: 6.0,
+                    entity_survival: 3.0,
+                    entity_creative: 5.0,
+                },
+            );
         assert_eq!(DIG_REACH_POLICY.server_block_acceptance(false), 4.9);
         assert_eq!(DIG_REACH_POLICY.server_block_acceptance(true), 5.6);
         assert_eq!(PLACEMENT_REACH_POLICY.server_block_acceptance(false), 5.5);
@@ -28371,26 +28365,22 @@ fn sync_chest_openers_dim(audience: &[Arc<Client>], before: &[(DimBlockPos, u32)
             }
             if transition && !sound_emitted {
                 let opening = now > 0;
-                let sound_name = if block_name == "minecraft:barrel" {
-                    if opening { "block.barrel.open" } else { "block.barrel.close" }
-                } else if block_name.ends_with("shulker_box") {
-                    if opening { "block.shulker_box.open" } else { "block.shulker_box.close" }
-                } else if opening {
-                    "block.chest.open"
-                } else {
-                    "block.chest.close"
-                };
-                play_world_sound(
-                    dim,
-                    sound_name,
-                    SOUND_SOURCE_BLOCKS,
-                    f64::from(x) + 0.5,
-                    f64::from(y) + 0.5,
-                    f64::from(z) + 0.5,
-                    0.5,
-                    0.95,
-                );
-                sound_emitted = true;
+                if let Some(sound_name) = block_behaviour_facts()
+                    .and_then(|facts| facts.block(block_name))
+                    .and_then(|fact| if opening { fact.open_sound } else { fact.close_sound })
+                {
+                    play_world_sound(
+                        dim,
+                        sound_name,
+                        SOUND_SOURCE_BLOCKS,
+                        f64::from(x) + 0.5,
+                        f64::from(y) + 0.5,
+                        f64::from(z) + 0.5,
+                        0.5,
+                        0.95,
+                    );
+                    sound_emitted = true;
+                }
             }
         }
     }
@@ -32736,6 +32726,12 @@ mod p5c_live_tests {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         test_region_warm_remove(&(0, 0));
+    }
+
+    impl AdventureTarget {
+        fn state_only(state: u32) -> Self {
+            Self { state, pos: None }
+        }
     }
 
     #[test]

@@ -13705,6 +13705,7 @@ impl PoolMsg {
 struct PopQueueState {
     heap: std::collections::BinaryHeap<PoolJob>,
     parked: usize,
+    closed: bool,
 }
 
 type PopQueue = std::sync::Mutex<PopQueueState>;
@@ -13831,9 +13832,9 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     let queue: PopQueue = std::sync::Mutex::new(PopQueueState {
         heap: std::collections::BinaryHeap::new(),
         parked: 0,
+        closed: false,
     });
     let queue_cv = PopQueueCv::new();
-    let queue_closed = std::sync::atomic::AtomicBool::new(false);
     let mut ready: Vec<usize> = (0..n).filter(|&i| dep_left[i] == 0).collect();
     // Commits whose write map is waiting for a flush job, in commit order.
     let mut flushes: Vec<PoolJob> = Vec::new();
@@ -13849,7 +13850,6 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             let data = data.clone();
             let queue = &queue;
             let queue_cv = &queue_cv;
-            let queue_closed = &queue_closed;
             let view = &view;
             let order = &order;
             let w_work_ns = &w_work_ns;
@@ -13886,7 +13886,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                             if let Some(job) = q.heap.pop() {
                                 break Some(job);
                             }
-                            if queue_closed.load(std::sync::atomic::Ordering::Relaxed) {
+                            if q.closed {
                                 break None;
                             }
                             // Park under the same mutex `Condvar::wait` releases, so the
@@ -14026,7 +14026,10 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 c_commit_ns += t.elapsed().as_nanos();
             }
         }
-        queue_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+        }
         queue_cv.notify_all();
     });
     g.restore_from_pop_read_view(view);

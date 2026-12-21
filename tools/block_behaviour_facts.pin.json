@@ -1,9 +1,9 @@
 {
   "artifact": "assets/block_behaviour_facts_1211.json",
-  "artifact_bytes": 397687,
-  "artifact_sha256": "8b089c287c6695d74b941a7d69840cec40fdfad848cae31fc0076e61c23adde9",
+  "artifact_bytes": 400343,
+  "artifact_sha256": "2aa43044d01f25d55b9ca39fd13907768ba5e0cd975a0232e81c9fceb46cb4de",
   "extractor": "tools/block_behaviour_facts.py",
-  "extractor_version": 3,
+  "extractor_version": 4,
   "format": 1,
   "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
   "minecraft": "1.21.1",

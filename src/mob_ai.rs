@@ -3751,11 +3751,15 @@ const NO_MISSING_TARGETS: &[(i32, &str)] = &[];
 const ZOMBIE_VILLAGE_GOAL: usize = 2;
 const SKELETON_ATTACK_GOAL: usize = 3;
 
-/// Stray and Bogged extend AbstractSkeleton in 1.21.1 and register its goals.
+/// Skeleton, Stray, Bogged, and WitherSkeleton all extend `AbstractSkeleton`
+/// (`cjl`) in 1.21.1 and inherit `AbstractSkeleton.registerGoals`.
 fn is_skeleton_etype(name: &str) -> bool {
     matches!(
         name,
-        "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
+        "minecraft:skeleton"
+            | "minecraft:stray"
+            | "minecraft:bogged"
+            | "minecraft:wither_skeleton"
     )
 }
 
@@ -3794,7 +3798,13 @@ impl MobGoalPlan {
             if settings.zombie_can_break_doors {
                 goals.insert(0, (1, BreakDoor));
             }
-        } else if settings.skeleton_has_bow && is_skeleton_etype(entity.name) {
+        } else if settings.skeleton_has_bow
+            && is_skeleton_etype(entity.name)
+            && entity.name != "minecraft:wither_skeleton"
+        {
+            // `WitherSkeleton.populateDefaultEquipmentSlots` (`cku`) arms a
+            // `stone_sword` rather than a bow, so `reassessWeaponGoal` keeps
+            // `MeleeAttackGoal` instead of swapping in `RangedBowAttackGoal`.
             goals[SKELETON_ATTACK_GOAL].1 = RangedBow {
                 tipped: skeleton_tipped_arrow(entity.name),
             };
@@ -4087,13 +4097,24 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
 
     let mut selector = GoalSelector::default();
     selector.add_goal(Box::new(FloatGoal { priority: 0 }));
-    match spec.name {
-        // MeleeAttackGoal must outrank WaterAvoidingRandomStrollGoal (6) so
-        // mob-vs-mob target goals preempt idle strolling, matching Vanilla.
-        "minecraft:iron_golem" => selector.add_goal(Box::new(MeleeAttackGoal::new(1))),
-        "minecraft:fox" => selector.add_goal(Box::new(MeleeAttackGoal::new(4))),
-        "minecraft:wolf" => selector.add_goal(Box::new(MeleeAttackGoal::new(5))),
-        _ => {}
+    if spec.category == EntityMobCategory::Monster
+        && !w1_hostile_ai_owns(etype)
+        && MobBehaviorState::for_etype(etype).is_none_or(|state| state.uses_goal_melee())
+    {
+        // Data-driven hostile combat dispatch: every living `MONSTER` from
+        // `vanilla_world_facts_1211.json` without a dedicated ranged/flying/
+        // stationary behavior engages targets via `MeleeAttackGoal` instead of
+        // silently idling.
+        selector.add_goal(Box::new(MeleeAttackGoal::new(2)));
+    } else {
+        match spec.name {
+            // MeleeAttackGoal must outrank WaterAvoidingRandomStrollGoal (6) so
+            // mob-vs-mob target goals preempt idle strolling, matching Vanilla.
+            "minecraft:iron_golem" => selector.add_goal(Box::new(MeleeAttackGoal::new(1))),
+            "minecraft:fox" => selector.add_goal(Box::new(MeleeAttackGoal::new(4))),
+            "minecraft:wolf" => selector.add_goal(Box::new(MeleeAttackGoal::new(5))),
+            _ => {}
+        }
     }
     selector.add_goal(Box::new(WaterAvoidingRandomStrollGoal::new(6, seed)));
     selector.add_goal(Box::new(LookAtPlayerGoal {
@@ -7402,5 +7423,73 @@ mod mob_ai_tests {
         }
         assert_eq!(goal.see_time, 20);
         assert_eq!(move_at_20, None);
+    }
+
+    #[test]
+    fn wither_skeleton_uses_melee_skeleton_plan_and_monsters_get_melee_goal() {
+        let wither_skel = entity_spec_by_name("wither_skeleton").unwrap().id;
+        let plan = MobGoalPlan::for_entity(
+            wither_skel,
+            MobGoalSettings {
+                skeleton_has_bow: true,
+                zombie_can_break_doors: false,
+            },
+        )
+        .expect("wither_skeleton inherits AbstractSkeleton goals");
+        // WitherSkeleton spawns with a stone sword, so skeleton_has_bow does
+        // not swap its MeleeAttack slot to RangedBow.
+        assert!(plan.goals.iter().any(|&(_, g)| g == MobGoalKind::MeleeAttack));
+        assert!(!plan
+            .goals
+            .iter()
+            .any(|&(_, g)| matches!(g, MobGoalKind::RangedBow { .. })));
+
+        // WitherSkeleton still flees wolves (inherited from AbstractSkeleton).
+        let mut ws_selector = build_goal_selector_for_etype(wither_skel);
+        let ctx = GoalContext {
+            position: (0.0, 1.0, 0.0),
+            ..GoalContext::default()
+        };
+        ws_selector.perception.nearby_mobs = vec![mob_at(122, 7, 4.0, 0.0)];
+        assert!(ws_selector
+            .tick(&ctx)
+            .move_target
+            .is_some_and(|(x, ..)| x < 0.0));
+
+        // Unowned melee monsters (piglin_brute, ravager, zoglin, silverfish,
+        // endermite) and melee+special monsters (warden) now chase/attack via
+        // MeleeAttackGoal, while ranged/stationary monsters (shulker, ghast,
+        // witch) do not gain a phantom melee goal.
+        let close = GoalContext {
+            position: (0.0, 1.0, 0.0),
+            target: Some(target(15, 1.0, 1.0, 0.0)),
+            ..GoalContext::default()
+        };
+        for name in [
+            "wither_skeleton",
+            "piglin_brute",
+            "ravager",
+            "zoglin",
+            "silverfish",
+            "endermite",
+            "warden",
+        ] {
+            let etype = entity_spec_by_name(name).unwrap().id;
+            let mut sel = build_goal_selector_for_etype(etype);
+            assert_eq!(
+                sel.tick(&close).attack_target,
+                Some(15),
+                "{name} must engage melee target"
+            );
+        }
+        for name in ["shulker", "ghast", "witch", "horse"] {
+            let etype = entity_spec_by_name(name).unwrap().id;
+            let mut sel = build_goal_selector_for_etype(etype);
+            assert_eq!(
+                sel.tick(&close).attack_target,
+                None,
+                "{name} must not receive generic melee goal"
+            );
+        }
     }
 }

@@ -978,7 +978,7 @@ fn wind_charged_death_burst(dim: DimId, impact: [f64; 3], radius: f32) {
             DamageSource::new("explosion"),
         )
         .without_entity_damage()
-        .with_presentation(EXPLOSION_PRESENTATION_GUST),
+        .with_presentation(EXPLOSION_PRESENTATION_BREEZE_GUST),
     );
 }
 

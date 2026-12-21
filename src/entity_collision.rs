@@ -529,34 +529,7 @@ fn mob_dimensions(etype: i64) -> (f32, f32) {
 }
 
 fn mob_collide_move(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32), dx: f64, dz: f64) {
-    // The Overworld keeps `mob_snap_y`'s surface snap and fall-damage landing;
-    // every other dimension runs the quarter-block `mob_snap_y_dim` variant —
-    // they are deliberately different semantics, not a fallback chain.
-    if m.dim != DimId::Overworld {
-        mob_collide_move_dim(m.dim, m, mp, dx, dz);
-        return;
-    }
-    let (w, h) = mob_dimensions(m.etype);
-    let on_ground = mob_has_support_dim(m.dim, m.etype, mp.0, mp.1, mp.2);
-    // 1.21.1 Attributes.STEP_HEIGHT (`buw.B`): default 0.6f.
-    let (next_pos, res) = step_entity_move_dim(
-        m.dim,
-        [mp.0, mp.1, mp.2],
-        w,
-        h,
-        [dx, 0.0, dz],
-        on_ground,
-        0.6,
-    );
-    mp.0 = next_pos[0];
-    mp.1 = next_pos[1];
-    mp.2 = next_pos[2];
-    if !res.stepped_up
-        && (!mob_has_support_dim(m.dim, m.etype, mp.0, mp.1, mp.2)
-            || mob_effect_amplifier(m.eid, "levitation").is_some())
-    {
-        mob_gravity_step(m.dim, m, mp);
-    }
+    mob_collide_move_dim(m.dim, m, mp, dx, dz);
 }
 
 #[cfg(test)]

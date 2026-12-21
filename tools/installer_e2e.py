@@ -716,7 +716,7 @@ def _behaviour_facts_asset_valid(path):
         return False
     if (
         _as_num(_gv(asset, "format")) != 1.0
-        or _as_num(_gv(asset, "extractor_version")) != 3.0
+        or _as_num(_gv(asset, "extractor_version")) != 4.0
         or _as_str(_gv(asset, "generated_by")) != BEHAVIOUR_FACTS_GENERATOR
         or _as_str(_gv(asset, "minecraft")) != "1.21.1"
         or _as_str(_gv(asset, "jar_sha1")) != VANILLA_SERVER_SHA1
@@ -2875,7 +2875,7 @@ def _synthetic_feature_order_json():
 
 def _synthetic_behaviour_facts_json():
     out = [
-        '{"format":1,"extractor_version":3,"generated_by":"'
+        '{"format":1,"extractor_version":4,"generated_by":"'
         + BEHAVIOUR_FACTS_GENERATOR
         + '","minecraft":"1.21.1","jar_sha1":"'
         + VANILLA_SERVER_SHA1

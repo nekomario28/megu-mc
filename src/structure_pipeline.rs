@@ -2238,7 +2238,15 @@ fn adapting_starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<(
             return std::sync::Arc::new(Vec::new());
         };
         let saved_pop = g.pop_active.take();
-        let starts = std::sync::Arc::new(adapting_starts_uncached(d, g, cx, cz));
+        // Vanilla `ChunkStatus.STRUCTURE_STARTS` builds adapting starts against
+        // unbearded `ChunkGenerator.getBaseHeight`, never bearded `cols`. Enforcing
+        // `with_beard_scope` at this owning boundary guarantees every caller
+        // (`resolve_beard`, `warm_adapting_start`, and `ColdStartsWorker::warm` ->
+        // `starts_cached`) builds the exact same unbearded start and cannot close an
+        // `adapting_starts_cached <-> cols` cross-thread cycle.
+        let starts = g.with_beard_scope(|g| {
+            std::sync::Arc::new(adapting_starts_uncached(d, g, cx, cz))
+        });
         g.pop_active = saved_pop;
         starts
     };
@@ -7059,5 +7067,40 @@ mod cold_starts_rank_tests {
             vec![(-2, 0), (0, 1), (3, -4)],
             "no keys means no overlap, so the ascending tie-break alone decides the order"
         );
+    }
+
+    /// Cold adapting starts warmed via `starts_cached` (at `beard_depth == 0`, as
+    /// `ColdStartsWorker::warm` does in `carve_batch`) must produce the exact same
+    /// `Beardifier` rigids and junctions as building under `with_beard_scope`
+    /// (`resolve_beard` / `warm_adapting_start`). Regression guard for the M54
+    /// savanna-village corruption at `MEGU_GEN_JOBS >= 5`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn adapting_starts_cached_enforces_beard_scope_at_depth_zero() {
+        use crate::worldgen::{Gen, NoisePreset};
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        crate::feature::register_beard_resolver();
+
+        let round_a = crate::feature::starts_round_begin();
+        let mut g_cold = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
+            .expect("overworld gen");
+        g_cold.starts_round = Some(round_a);
+        // Cold `starts_cached` at `beard_depth == 0` on savanna village (38, 45).
+        let _ = super::starts_cached(&mut g_cold, 38, 45);
+        let beard_a = super::beard_chunk_data(&mut g_cold, 39, 45);
+        crate::feature::starts_round_end(round_a);
+
+        let round_b = crate::feature::starts_round_begin();
+        let mut g_scoped = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
+            .expect("overworld gen");
+        g_scoped.starts_round = Some(round_b);
+        super::warm_adapting_start(&mut g_scoped, 38, 45);
+        let beard_b = super::beard_chunk_data(&mut g_scoped, 39, 45);
+        crate::feature::starts_round_end(round_b);
+
+        assert!(!beard_a.rigids.is_empty());
+        assert_eq!(beard_a.rigids.len(), beard_b.rigids.len());
+        assert_eq!(beard_a.junctions.len(), beard_b.junctions.len());
     }
 }

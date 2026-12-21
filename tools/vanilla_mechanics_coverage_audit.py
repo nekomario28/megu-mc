@@ -712,16 +712,104 @@ def check_damage_types(sources, scanner):
     return sorted(names), live
 
 
-def check_mob_ai_goals(sources, scanner):
-    found = set()
+def _extract_enum_variants(text, enum_name):
+    match = re.search(rf"\benum\s+{enum_name}\s*\{{", text)
+    if not match:
+        return []
+    end = _balanced_end(text, match.end() - 1, "{", "}")
+    body = text[match.end():end - 1]
+    variants = []
+    depth = 0
+    buf = []
+    for ch in body:
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            buf = []
+            if item:
+                ident = re.match(r"([A-Z][A-Za-z0-9_]*)", item)
+                if ident:
+                    variants.append(ident.group(1))
+            continue
+        if depth == 0:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        ident = re.match(r"([A-Z][A-Za-z0-9_]*)", tail)
+        if ident:
+            variants.append(ident.group(1))
+    return variants
+
+
+def check_mob_ai_goals(sources, scanner, root=REPO_ROOT):
+    declared = set()
+    live = set()
+    # 1. Any explicit `Unavailable("...")` placeholder is always a gap.
     for source in sources:
         for match in re.finditer(
                 r'\bUnavailable\s*\(\s*"((?:[^"\\]|\\.)*)"', source.values):
             if enclosing(source.fns, match.start()) is None:
                 continue
-            found.add(match.group(1))
-    # A placeholder is by definition unimplemented; nothing is "live".
-    return sorted(found), set()
+            declared.add(f"unavailable:{match.group(1)}")
+
+    # 2. Every declared `MobGoalKind` and `AnimalGoal` enum variant must be
+    #    constructed/matched inside a live goal-builder function.
+    goal_enums = ("MobGoalKind", "AnimalGoal")
+    for source in sources:
+        for enum_name in goal_enums:
+            for variant in _extract_enum_variants(source.code, enum_name):
+                key = f"{enum_name}::{variant}"
+                declared.add(key)
+                pattern = re.compile(rf"\b{enum_name}::{variant}\b")
+                for fn in source.fns:
+                    if not scanner.fn_is_live(source, fn):
+                        continue
+                    if pattern.search(source.code[fn.start:fn.end]):
+                        live.add(key)
+                        break
+
+    # 3. When pinned `vanilla_world_facts_1211.json` is present, verify every
+    #    hostile MONSTER living mob is covered by a live goal/behavior dispatch.
+    facts_path = root / "assets/vanilla_world_facts_1211.json"
+    if facts_path.is_file():
+        try:
+            facts = json.loads(facts_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            facts = {}
+        monsters = [
+            e["id"].removeprefix("minecraft:")
+            for e in facts.get("entity_types", [])
+            if e.get("category") == "MONSTER"
+            and (e.get("max_health") or 0) > 0
+            and e.get("id") not in ("minecraft:player", "minecraft:armor_stand")
+        ]
+        category_melee_live = False
+        live_monster_literals = set()
+        for source in sources:
+            for fn in source.fns:
+                if not scanner.fn_is_live(source, fn):
+                    continue
+                body = source.code[fn.start:fn.end]
+                if (
+                    fn.name == "build_goal_selector_for_etype"
+                    and "EntityMobCategory::Monster" in body
+                    and "MeleeAttackGoal" in body
+                ):
+                    category_melee_live = True
+            for s, _e, value in source.lits:
+                fn = enclosing(source.fns, s)
+                if fn is not None and scanner.fn_is_live(source, fn):
+                    live_monster_literals.add(value.removeprefix("minecraft:"))
+        for monster in monsters:
+            key = f"monster:{monster}"
+            declared.add(key)
+            if category_melee_live or monster in live_monster_literals:
+                live.add(key)
+
+    return sorted(declared), live
 
 
 def gamerule_atomic_map(sources):
@@ -1020,6 +1108,7 @@ def waiver_names(waivers, category):
 
 MIN_SCANNED_FLOOR = {
     "unimplemented_damage_type": 40,
+    "unavailable_mob_ai_goal": 24,
     "unconsumed_gamerule": 50,
     "unapplied_status_effect": 35,
     "unapplied_enchantment": 40,
@@ -1031,7 +1120,7 @@ def audit(root):
     scanner = Scanner(sources)
     checks = {
         "unimplemented_damage_type": check_damage_types,
-        "unavailable_mob_ai_goal": check_mob_ai_goals,
+        "unavailable_mob_ai_goal": lambda srcs, sc: check_mob_ai_goals(srcs, sc, root),
         "unconsumed_gamerule": check_gamerules,
         "unapplied_status_effect": check_status_effects,
         "unapplied_enchantment": lambda srcs, sc: check_enchantments(srcs, sc, root),

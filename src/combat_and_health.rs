@@ -1740,7 +1740,6 @@ fn ignite_mob(eid: i32, ticks: u32) {
     }
 }
 /// The mob's remaining weapon/environmental burn, in server ticks.
-#[cfg(test)]
 fn mob_fire_ticks_of(eid: i32) -> u32 {
     lk(mob_fire_ticks())
         .get(&eid)
@@ -1936,12 +1935,7 @@ fn wind_charge_trigger_at(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         if powered {
             return false;
         }
-        let mut bells = bell_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = bells.entry((dim, x, y, z)).or_default();
-        entry.shaking = true;
-        entry.ticks = 0;
+        bell_ring_dim(dim, (x, y, z));
         return true;
     }
     let iron_path = block_path(name);
@@ -2070,7 +2064,10 @@ fn wind_charge_burst(dim: DimId, kind: WindChargeKind, impact: [f64; 3], thrower
         )
         .without_entity_damage()
         .with_knockback_multiplier(profile.knockback_multiplier)
-        .with_presentation(EXPLOSION_PRESENTATION_GUST)
+        .with_presentation(match kind {
+            WindChargeKind::Player => EXPLOSION_PRESENTATION_WIND_CHARGE,
+            WindChargeKind::Breeze => EXPLOSION_PRESENTATION_BREEZE_GUST,
+        })
         .with_boss_hit(BossHit::WindCharge),
     );
     if thrower_eid >= 0 {
@@ -3759,36 +3756,40 @@ const PARTICLE_EXPLOSION_EMITTER: i64 = 21;
 /// `GUST_EMITTER_LARGE` (25) as the large one, same declaration-order ids.
 const PARTICLE_GUST_EMITTER_SMALL: i64 = 26;
 const PARTICLE_GUST_EMITTER_LARGE: i64 = 25;
-/// `Holder<SoundEvent>` encoding for `entity.generic.explode`:
-/// `BuiltInRegistries.SOUND_EVENT` id 576 + 1 (a `Holder.Reference` writes
-/// `registryId + 1`; `0` would start an inline event instead).
-const SOUND_EVENT_GENERIC_EXPLODE_HOLDER: i64 = 577;
-
 /// `ExplosionParticleInfo` + `ExplosionSound`: the presentation triple a single
 /// `Explosion` carries, one per blast (`Explosion`'s default constructor fills
-/// `ExplosionParticleInfo.DEFAULT` and `entity.generic.explode`).
+/// `ExplosionParticleInfo.DEFAULT` and `SoundEvents.GENERIC_EXPLODE`).
+/// `sound` is resolved at packet-encode time against `assets/sound_facts_1211.json`
+/// (`sound_event_id_by_name`) so no numeric `SOUND_EVENT` registry ordinal is
+/// hardcoded in production code.
 #[derive(Clone, Copy)]
 struct ExplosionPresentation {
     small_particle: i64,
     large_particle: i64,
-    sound: i64,
+    sound: &'static str,
 }
 
 const EXPLOSION_PRESENTATION_DEFAULT: ExplosionPresentation = ExplosionPresentation {
     small_particle: PARTICLE_EXPLOSION,
     large_particle: PARTICLE_EXPLOSION_EMITTER,
-    sound: SOUND_EVENT_GENERIC_EXPLODE_HOLDER,
+    sound: "entity.generic.explode",
 };
 
-/// The `GUST_EMITTER` pair both wind-charge blasts pass by hand. `WindCharge`
-/// names it for its own burst and `WindChargedMobEffect` names it for the death
-/// burst. Their sound is `entity.wind_charge.burst` / `entity.wind_charge.throw`,
-/// whose `SOUND_EVENT` registry ids this server has not pinned, so both keep the
-/// generic explode holder they already sent rather than writing invented ids.
-const EXPLOSION_PRESENTATION_GUST: ExplosionPresentation = ExplosionPresentation {
+/// `WindCharge.explode` (`coh.a`): `GUST_EMITTER_SMALL` / `GUST_EMITTER_LARGE`
+/// paired with `SoundEvents.WIND_CHARGE_BURST` (`entity.wind_charge.wind_burst`).
+const EXPLOSION_PRESENTATION_WIND_CHARGE: ExplosionPresentation = ExplosionPresentation {
     small_particle: PARTICLE_GUST_EMITTER_SMALL,
     large_particle: PARTICLE_GUST_EMITTER_LARGE,
-    sound: SOUND_EVENT_GENERIC_EXPLODE_HOLDER,
+    sound: "entity.wind_charge.wind_burst",
+};
+
+/// `BreezeWindCharge.explode` (`cog.a`) and `WindChargedMobEffect.onMobRemoved`
+/// (`bsi.a`): `GUST_EMITTER_SMALL` / `GUST_EMITTER_LARGE` paired with
+/// `SoundEvents.BREEZE_WIND_CHARGE_BURST` (`entity.breeze.wind_burst`).
+const EXPLOSION_PRESENTATION_BREEZE_GUST: ExplosionPresentation = ExplosionPresentation {
+    small_particle: PARTICLE_GUST_EMITTER_SMALL,
+    large_particle: PARTICLE_GUST_EMITTER_LARGE,
+    sound: "entity.breeze.wind_burst",
 };
 
 /// `ClientboundExplodePacket` (S2C 0x20 in protocol 767 — one above the
@@ -3831,7 +3832,13 @@ fn explosion_pkt(
     write_varint(&mut p, block_interaction.wire());
     write_varint(&mut p, presentation.small_particle);
     write_varint(&mut p, presentation.large_particle);
-    write_varint(&mut p, presentation.sound);
+    if let Some(id) = sound_event_id_by_name(presentation.sound) {
+        write_varint(&mut p, i64::from(id) + 1);
+    } else {
+        write_varint(&mut p, 0);
+        write_str(&mut p, &sound_identifier(presentation.sound));
+        p.push(0);
+    }
     p
 }
 
@@ -9069,6 +9076,13 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         Some(up),
     ) {
         return;
+    }
+    // `WitherSkeleton.doHurtTarget` (`cku.D`): inflicts Wither I for 200 game
+    // ticks (10 s) whenever melee damage connects.
+    if etype_is(mob.etype, "wither_skeleton") {
+        if let Some(wither_id) = effects::effect_internal_id_by_name("wither") {
+            live_mob_player_effect(player, wither_id, 200);
+        }
     }
     let thorns = {
         let inv = lk(&player.inv);
@@ -16459,8 +16473,6 @@ mod fix_p0_trident_tests {
             assert_eq!(small, 22);
             assert_eq!(large, PARTICLE_EXPLOSION_EMITTER);
             assert_eq!(large, 21);
-            assert_eq!(sound, SOUND_EVENT_GENERIC_EXPLODE_HOLDER);
-            assert_eq!(sound, 577);
             let total = explosion_pkt(
                 1.5,
                 64.25,
@@ -16472,7 +16484,45 @@ mod fix_p0_trident_tests {
                 [0.0; 3],
             )
             .len();
-            assert_eq!(end, total, "no trailing bytes after the sound holder");
+            if let Some(expected_id) = sound_event_id_by_name("entity.generic.explode") {
+                assert_eq!(sound, i64::from(expected_id) + 1);
+                assert_eq!(sound, 577);
+                assert_eq!(end, total, "no trailing bytes after the sound holder");
+            } else {
+                // Clean-room checkout without sound_facts falls back to Holder.Direct (0).
+                assert_eq!(sound, 0);
+            }
+        }
+        // Wind-charge and breeze/wind-charged gusts resolve distinct vanilla sound holders.
+        if let (Some(wc_id), Some(breeze_id)) = (
+            sound_event_id_by_name("entity.wind_charge.wind_burst"),
+            sound_event_id_by_name("entity.breeze.wind_burst"),
+        ) {
+            for (pres, expected) in [
+                (EXPLOSION_PRESENTATION_WIND_CHARGE, i64::from(wc_id) + 1),
+                (EXPLOSION_PRESENTATION_BREEZE_GUST, i64::from(breeze_id) + 1),
+            ] {
+                let bytes = explosion_pkt(
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.2,
+                    &[],
+                    ExplosionBlockInteraction::TriggerBlock,
+                    pres,
+                    [0.0; 3],
+                );
+                let (_, at) = read_varint_at(&bytes, 28);
+                let (_, at) = read_varint_at(&bytes, at + 12);
+                let (small, at) = read_varint_at(&bytes, at);
+                let (large, at) = read_varint_at(&bytes, at);
+                let (sound, end) = read_varint_at(&bytes, at);
+                assert_eq!(small, PARTICLE_GUST_EMITTER_SMALL);
+                assert_eq!(large, PARTICLE_GUST_EMITTER_LARGE);
+                assert_eq!(sound, expected);
+                assert_eq!(end, bytes.len());
+            }
+            assert_ne!(wc_id, breeze_id);
         }
         // KEEP (0) is vanilla's "nothing was removed"; the ordinal is not 1.
         assert_ne!(ExplosionBlockInteraction::Keep.wire(), 1);
