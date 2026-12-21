@@ -1375,7 +1375,6 @@ GENERATED_DELEGATING_TARGETS: Dict[str, str] = {
     "net/minecraft/world/inventory/ContainerData": "net/minecraft/world/Container",
     "net/minecraft/world/inventory/SimpleContainerData": "net/minecraft/world/Container",
     "net/minecraft/world/inventory/ContainerLevelAccess": "net/minecraft/world/Container",
-    "net/minecraft/world/level/saveddata/SavedData$Factory": "net/minecraft/world/level/Level",
     "net/minecraft/world/level/biome/Biome": "net/minecraft/world/level/Level",
     "net/minecraft/world/level/biome/Biomes": "net/minecraft/world/level/Level",
     "net/minecraft/world/level/dimension/DimensionType": "net/minecraft/world/level/Level",
@@ -2433,17 +2432,17 @@ def parse_java_source_hierarchy(java_root: Path) -> Dict[str, Tuple[Optional[str
         kind, simple_name, ext_raw, imp_raw = m.groups()
         internal = f"{pkg}/{simple_name}" if pkg else simple_name
 
-        def resolve(raw_type: str) -> str:
+        def resolve(raw_type: str, _imports: Dict[str, str] = imports, _pkg: str = pkg) -> str:
             t = re.sub(r"<.*>", "", raw_type).strip()
             if "." in t:
                 return t.replace(".", "/")
-            if t in imports:
-                return imports[t]
+            if t in _imports:
+                return _imports[t]
             if t in ("Object", "Enum", "Record", "Comparable", "CharSequence", "Iterable", "AutoCloseable", "Runnable"):
                 return f"java/lang/{t}"
             if t == "Serializable":
                 return "java/io/Serializable"
-            return f"{pkg}/{t}" if pkg else t
+            return f"{_pkg}/{t}" if _pkg else t
 
         super_cls: Optional[str] = None
         ifaces: List[str] = []

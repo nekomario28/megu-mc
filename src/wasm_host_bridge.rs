@@ -1375,6 +1375,7 @@ fn dispatch_vm_event_hooks(
         } else {
             args.push(WideValue::Ref(VM_HANDLE_EVENT));
         }
+        let mod_fields_snapshot = hook.mod_fields.clone();
         let result = {
             let mut bridge = LiveVmHostBridge::new(
                 host,
@@ -1395,6 +1396,7 @@ fn dispatch_vm_event_hooks(
                 }
             }
             Err(fault) => {
+                hook.mod_fields = mod_fields_snapshot;
                 let reverted = host.rollback_mod(&hook.mod_id);
                 hook.quarantined = Some(fault.to_string());
                 census.hooks_quarantined += 1;
@@ -1425,6 +1427,7 @@ fn dispatch_vm_tick_hooks(
             args.push(WideValue::Ref(VM_HANDLE_THIS));
         }
         args.push(WideValue::Long(tick));
+        let mod_fields_snapshot = hook.mod_fields.clone();
         let result = {
             let mut bridge = LiveVmHostBridge::new(
                 host,
@@ -1438,6 +1441,7 @@ fn dispatch_vm_tick_hooks(
         match result {
             Ok(_) => host.commit_mod(&hook.mod_id),
             Err(fault) => {
+                hook.mod_fields = mod_fields_snapshot;
                 let reverted = host.rollback_mod(&hook.mod_id);
                 hook.quarantined = Some(fault.to_string());
                 census.hooks_quarantined += 1;

@@ -89,6 +89,7 @@ python3 tests/component_wire_oracle_test.py
 # `proto/tests/` and `src/play_protocol.rs` compare both encoders to them.
 python3 tests/entity_metadata_wire_oracle_test.py
 python3 tests/mod_tier_classifier_test.py
+python3 tests/gen_shim_surface_test.py
 # The two mesh/lightmap oracles read the pinned client jar's bytecode constants
 # and are hermetic: they parse the extracted oracle dumps, never spawn Java.
 python3 tests/vanilla_mesh_shadow_oracle_test.py

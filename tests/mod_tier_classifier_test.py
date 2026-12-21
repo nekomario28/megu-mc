@@ -1316,6 +1316,277 @@ const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
         self.assertEqual(res_hybrid[mod_tier_classifier.TIER2_ZERO_JVM_WASM], 2, res_hybrid)
         self.assertIn("io_net_process", dict(res_hybrid["top_blockers"]))
 
+    def test_step_b_pillars_1_2_3_and_soundness_boundaries(self) -> None:
+        """Step B Pillars 1-3: cold deopt, absent optional deps, JVMS client soundness, Collector.of/StampedLock."""
+        def build_class(
+            this_class: str,
+            methods: list[tuple[int, str, str, object]],
+            *,
+            super_class: str = "java/lang/Object",
+            interfaces: tuple[str, ...] = (),
+            access_flags: int = 0x0021,
+            annotations: tuple[str, ...] = (),
+        ) -> bytes:
+            cp: list[bytes] = []
+
+            def add_utf8(s: str) -> int:
+                raw = s.encode("utf-8")
+                cp.append(b"\x01" + struct.pack(">H", len(raw)) + raw)
+                return len(cp)
+
+            def add_cls(name: str) -> int:
+                u = add_utf8(name)
+                cp.append(b"\x07" + struct.pack(">H", u))
+                return len(cp)
+
+            def add_nat(n: str, d: str) -> int:
+                nu = add_utf8(n)
+                du = add_utf8(d)
+                cp.append(b"\x0c" + struct.pack(">HH", nu, du))
+                return len(cp)
+
+            def add_fref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x09" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_mref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0a" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_imref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0b" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            this_idx = add_cls(this_class)
+            super_idx = add_cls(super_class)
+            iface_idxs = [add_cls(i) for i in interfaces]
+            code_idx = add_utf8("Code")
+            rva_idx = add_utf8("RuntimeVisibleAnnotations") if annotations else 0
+            anno_idxs = [add_utf8(a) for a in annotations]
+
+            built_methods = []
+            for mflags, mname, mdesc, builder in methods:
+                mn = add_utf8(mname)
+                md = add_utf8(mdesc)
+                mcode = builder(add_cls, add_fref, add_mref, add_imref) if builder is not None else None
+                built_methods.append((mflags, mn, md, mcode))
+
+            buf = bytearray()
+            buf += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp) + 1)
+            for item in cp:
+                buf += item
+            buf += struct.pack(">HHHH", access_flags, this_idx, super_idx, len(iface_idxs))
+            for idx in iface_idxs:
+                buf += struct.pack(">H", idx)
+            buf += struct.pack(">HH", 0, len(built_methods))
+            for mflags, mn, md, mcode in built_methods:
+                if mcode is None:
+                    buf += struct.pack(">HHHH", mflags, mn, md, 0)
+                else:
+                    body = struct.pack(">HHI", 8, 4, len(mcode)) + mcode + struct.pack(">HH", 0, 0)
+                    buf += struct.pack(">HHHH", mflags, mn, md, 1)
+                    buf += struct.pack(">HI", code_idx, len(body)) + body
+            if anno_idxs:
+                rva_body = bytearray(struct.pack(">H", len(anno_idxs)))
+                for ai in anno_idxs:
+                    rva_body += struct.pack(">HH", ai, 0)
+                buf += struct.pack(">HHI", 1, rva_idx, len(rva_body)) + rva_body
+            else:
+                buf += struct.pack(">H", 0)
+            return bytes(buf)
+
+        def default_init(_c, _f, add_mref, _i) -> bytes:
+            obj_init = add_mref("java/lang/Object", "<init>", "()V")
+            return b"\x2a\xb7" + struct.pack(">H", obj_init) + b"\xb1"
+
+        # 1. Pillar 1: cold-branch Tier-3 call -> Tier-2 with cold_deopt; unconditional & direct cold IO -> Tier-3!
+        def io_body(add_cls, _f, add_mref, _i) -> bytes:
+            fis = add_cls("java/io/FileInputStream")
+            fis_init = add_mref("java/io/FileInputStream", "<init>", "(Ljava/lang/String;)V")
+            return b"\xbb" + struct.pack(">H", fis) + b"\x59\x01\xb7" + struct.pack(">H", fis_init) + b"\x57\x03\xac"
+
+        def cold_caller(_c, _f, add_mref, _i) -> bytes:
+            bad_m = add_mref("com/example/BadIo", "boom", "()I")
+            # 0: iload_0; 1: ifeq +7 -> 8; 4: invokestatic boom; 7: ireturn; 8: iconst_1; 9: ireturn
+            return b"\x1a\x99\x00\x07\xb8" + struct.pack(">H", bad_m) + b"\xac\x04\xac"
+
+        def uncond_caller(_c, _f, add_mref, _i) -> bytes:
+            bad_m = add_mref("com/example/BadIo", "boom", "()I")
+            return b"\xb8" + struct.pack(">H", bad_m) + b"\xac"
+
+        def direct_cold_io(add_cls, _f, add_mref, _i) -> bytes:
+            fis = add_cls("java/io/FileInputStream")
+            fis_init = add_mref("java/io/FileInputStream", "<init>", "(Ljava/lang/String;)V")
+            # iload_0; ifeq +11; new FIS; dup; aconst_null; invokespecial; pop; iconst_1; ireturn
+            return b"\x1a\x99\x00\x0b\xbb" + struct.pack(">H", fis) + b"\x59\x01\xb7" + struct.pack(">H", fis_init) + b"\x57\x04\xac"
+
+        jar_p1 = self.tmp / "step_b_p1.jar"
+        with zipfile.ZipFile(jar_p1, "w") as zf:
+            zf.writestr("com/example/BadIo.class", build_class("com/example/BadIo", [(0x0009, "boom", "()I", io_body)]))
+            zf.writestr("com/example/ColdCaller.class", build_class("com/example/ColdCaller", [(0x0009, "run", "(I)I", cold_caller)]))
+            zf.writestr("com/example/UncondCaller.class", build_class("com/example/UncondCaller", [(0x0009, "run", "()I", uncond_caller)]))
+            zf.writestr("com/example/DirectColdIo.class", build_class("com/example/DirectColdIo", [(0x0009, "run", "(I)I", direct_cold_io)]))
+        res_p1 = mod_tier_classifier.classify_jar(jar_p1)
+        self.assertEqual(res_p1[mod_tier_classifier.TIER2_ZERO_JVM_WASM], 1, res_p1)
+        self.assertEqual(res_p1["tier2_cold_deopt_trapped_classes"], 1, res_p1)
+        self.assertEqual(res_p1[mod_tier_classifier.TIER3_MINIMAL_JVM], 3, res_p1)
+
+        # 2. Pillar 2: absent optional dep (EMI) + cross-loader Fabric intermediary + guarded vs unconditional
+        def guarded_emi(_c, _f, add_mref, _i) -> bytes:
+            emi = add_mref("dev/emi/emi/api/EmiRegistry", "register", "()V")
+            return b"\x1a\x99\x00\x08\xb8" + struct.pack(">H", emi) + b"\x03\xac\x04\xac"
+
+        def uncond_emi(_c, _f, add_mref, _i) -> bytes:
+            emi = add_mref("dev/emi/emi/api/EmiRegistry", "register", "()V")
+            return b"\xb8" + struct.pack(">H", emi) + b"\x04\xac"
+
+        jar_p2 = self.tmp / "step_b_p2.jar"
+        with zipfile.ZipFile(jar_p2, "w") as zf:
+            # Plugin implementing absent optional mod interface -> Tier-1 absent_opt
+            zf.writestr(
+                "com/example/EmiPlugin.class",
+                build_class(
+                    "com/example/EmiPlugin",
+                    [(0x0001, "<init>", "()V", default_init)],
+                    interfaces=("dev/emi/emi/api/EmiPlugin",),
+                ),
+            )
+            # Cross-loader Fabric intermediary class -> Tier-1 absent_opt
+            zf.writestr(
+                "com/example/FabricBridge.class",
+                build_class(
+                    "com/example/FabricBridge",
+                    [(0x0001, "<init>", "()V", default_init)],
+                    super_class="net/minecraft/class_310",
+                ),
+            )
+            # Server class guarding EMI behind a branch -> Tier-2 absent_dep_trap
+            zf.writestr(
+                "com/example/GuardedEmi.class",
+                build_class("com/example/GuardedEmi", [(0x0009, "run", "(I)I", guarded_emi)]),
+            )
+            # Server class unconditionally calling EMI -> Tier-3 (or absent-only body-proven if no other methods)
+            # Give it a second live server method so the class stays server-side and fails closed on `run()`!
+            zf.writestr(
+                "com/example/UncondEmi.class",
+                build_class(
+                    "com/example/UncondEmi",
+                    [
+                        (0x0009, "run", "()I", uncond_emi),
+                        (0x0009, "serverOk", "()I", lambda *_a: b"\x04\xac"),
+                    ],
+                ),
+            )
+        # Open-world single-JAR mode: only cross-loader Fabric intermediary is proven absent;
+        # external mod EMI fails closed as unmapped_symbol.
+        res_p2_open = mod_tier_classifier.classify_jar(jar_p2, closed_world_optional_deps=False)
+        self.assertEqual(res_p2_open["tier1_absent_optional_dep_classes"], 1, res_p2_open)
+        self.assertEqual(res_p2_open[mod_tier_classifier.TIER3_MINIMAL_JVM], 2, res_p2_open)
+        # Closed-world modpack mode: absent EMI plugin + Fabric bridge -> Tier-1 absent_opt;
+        # guarded EMI caller -> Tier-2 absent_dep_trap; unconditional EMI caller -> fail-closed Tier-3!
+        res_p2 = mod_tier_classifier.classify_jar(jar_p2, closed_world_optional_deps=True)
+        self.assertEqual(res_p2["tier1_absent_optional_dep_classes"], 2, res_p2)
+        self.assertEqual(res_p2["tier2_absent_dep_trapped_classes"], 1, res_p2)
+        self.assertEqual(res_p2[mod_tier_classifier.TIER3_MINIMAL_JVM], 1, res_p2)
+
+        # 3. Pillar 3 soundness regressions:
+        #    (a) Interface with server abstract method + 1 client-descriptor default method MUST stay Tier-2 (NOT client_classes!)
+        #    (b) Concrete class with clean public <init>()V + datagen method (`GaugeGenerator` pattern) MUST stay Tier-2
+        #        and MUST NOT poison its server caller (`AllBlocks` pattern) into client_classes!
+        def call_gauge(add_cls, _f, add_mref, _i) -> bytes:
+            g_cls = add_cls("com/example/GaugeGen")
+            g_init = add_mref("com/example/GaugeGen", "<init>", "()V")
+            return b"\xbb" + struct.pack(">H", g_cls) + b"\x59\xb7" + struct.pack(">H", g_init) + b"\x57\xb1"
+
+        jar_p3 = self.tmp / "step_b_p3_soundness.jar"
+        with zipfile.ZipFile(jar_p3, "w") as zf:
+            zf.writestr(
+                "com/example/ProxyLike.class",
+                build_class(
+                    "com/example/ProxyLike",
+                    [
+                        (0x0401, "serverOp", "()I", None),
+                        (0x0001, "clientHelper", "(Lnet/minecraft/client/gui/screens/Screen;)V", lambda *_a: b"\xb1"),
+                    ],
+                    access_flags=0x0601,
+                ),
+            )
+            zf.writestr(
+                "com/example/GaugeGen.class",
+                build_class(
+                    "com/example/GaugeGen",
+                    [
+                        (0x0001, "<init>", "()V", default_init),
+                        (0x0001, "generate", "(Lnet/minecraft/data/DataGenerator;)V", lambda *_a: b"\xb1"),
+                    ],
+                ),
+            )
+            zf.writestr(
+                "com/example/AllBlocksLike.class",
+                build_class(
+                    "com/example/AllBlocksLike",
+                    [(0x0008, "<clinit>", "()V", call_gauge), (0x0009, "register", "()V", lambda *_a: b"\xb1")],
+                ),
+            )
+        policy = mod_tier_classifier.default_tier2_policy()
+        b_p3, ec_p3 = mod_tier_classifier._extract_jar_bundle(jar_p3)
+        cl_p3 = mod_tier_classifier._analyze_closure([b_p3], ec_p3, policy, closed_world_optional_deps=True)
+        self.assertNotIn("com/example/ProxyLike", cl_p3.client_classes)
+        self.assertNotIn("com/example/GaugeGen", cl_p3.client_classes)
+        self.assertNotIn("com/example/AllBlocksLike", cl_p3.client_classes)
+        res_p3 = mod_tier_classifier.classify_jar(jar_p3)
+        self.assertEqual(res_p3[mod_tier_classifier.TIER3_MINIMAL_JVM], 0, res_p3)
+        self.assertEqual(res_p3[mod_tier_classifier.TIER2_ZERO_JVM_WASM], 3, res_p3)
+
+        # 4. Step B pure intrinsics: StampedLock & Collector.of promote to Tier-2; ThreadPoolExecutor stays Tier-3.
+        def stamped_body(add_cls, _f, add_mref, _i) -> bytes:
+            sl = add_cls("java/util/concurrent/locks/StampedLock")
+            sl_init = add_mref("java/util/concurrent/locks/StampedLock", "<init>", "()V")
+            sl_opt = add_mref("java/util/concurrent/locks/StampedLock", "tryOptimisticRead", "()J")
+            sl_val = add_mref("java/util/concurrent/locks/StampedLock", "validate", "(J)Z")
+            return (
+                b"\xbb" + struct.pack(">H", sl)
+                + b"\x59\xb7" + struct.pack(">H", sl_init)
+                + b"\x59\xb6" + struct.pack(">H", sl_opt)
+                + b"\xb6" + struct.pack(">H", sl_val)
+                + b"\xac"
+            )
+
+        def collector_of_body(_c, add_fref, _m, add_imref) -> bytes:
+            ch_f = add_fref(
+                "java/util/stream/Collector$Characteristics",
+                "UNORDERED",
+                "Ljava/util/stream/Collector$Characteristics;",
+            )
+            c_of = add_imref(
+                "java/util/stream/Collector",
+                "of",
+                "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;",
+            )
+            return b"\xb2" + struct.pack(">H", ch_f) + b"\x57\x01\x01\x01\x01\xb8" + struct.pack(">H", c_of) + b"\xb0"
+
+        def bad_tpe_body(_c, _f, add_mref, _i) -> bytes:
+            tpe = add_mref("java/util/concurrent/ThreadPoolExecutor", "execute", "(Ljava/lang/Runnable;)V")
+            return b"\x01\x01\xb6" + struct.pack(">H", tpe) + b"\xb1"
+
+        jar_intr = self.tmp / "step_b_intrinsics.jar"
+        with zipfile.ZipFile(jar_intr, "w") as zf:
+            zf.writestr("com/example/LockOk.class", build_class("com/example/LockOk", [(0x0009, "ok", "()Z", stamped_body)]))
+            zf.writestr(
+                "com/example/CollectorOk.class",
+                build_class("com/example/CollectorOk", [(0x0009, "mk", "()Ljava/util/stream/Collector;", collector_of_body)]),
+            )
+            zf.writestr("com/example/BadTpe.class", build_class("com/example/BadTpe", [(0x0009, "bad", "()V", bad_tpe_body)]))
+        res_intr = mod_tier_classifier.classify_jar(jar_intr)
+        self.assertEqual(res_intr[mod_tier_classifier.TIER2_ZERO_JVM_WASM], 2, res_intr)
+        self.assertEqual(res_intr[mod_tier_classifier.TIER3_MINIMAL_JVM], 1, res_intr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -252,7 +252,6 @@ BUILTIN_ARENA_CONSTRUCTORS: dict[str, frozenset[str]] = {
     "oshi/util/tuples/Triplet": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"}),
     "oshi/util/tuples/Quartet": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"}),
     "oshi/util/tuples/Quintet": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"}),
-    "java/lang/ThreadLocal": frozenset({"()V"}),
     "java/lang/ArrayIndexOutOfBoundsException": _STD_THROWABLE_CTORS | frozenset({"(I)V"}),
     "java/lang/StringIndexOutOfBoundsException": _STD_THROWABLE_CTORS | frozenset({"(I)V"}),
     "java/util/ConcurrentModificationException": _STD_THROWABLE_CTORS,
@@ -360,6 +359,7 @@ BUILTIN_ARENA_CONSTRUCTORS: dict[str, frozenset[str]] = {
     "java/util/concurrent/CompletableFuture": frozenset({"()V"}),
     "java/util/concurrent/locks/ReentrantLock": frozenset({"()V", "(Z)V"}),
     "java/util/concurrent/locks/ReentrantReadWriteLock": frozenset({"()V", "(Z)V"}),
+    "java/util/concurrent/locks/StampedLock": frozenset({"()V"}),
     "java/awt/Color": frozenset({
         "(I)V",
         "(IZ)V",
@@ -1667,6 +1667,30 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;"),
     (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "readLock", "()Ljava/util/concurrent/locks/Lock;"),
     (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/Lock;"),
+    # Step B: Deterministic single-thread StampedLock + Collector.of (4/5-arg custom pure collector)
+    (False, "java/util/concurrent/locks/StampedLock", "tryOptimisticRead", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "validate", "(J)Z"),
+    (False, "java/util/concurrent/locks/StampedLock", "readLock", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "readLockInterruptibly", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryReadLock", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "writeLock", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "writeLockInterruptibly", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryWriteLock", "()J"),
+    (False, "java/util/concurrent/locks/StampedLock", "unlockRead", "(J)V"),
+    (False, "java/util/concurrent/locks/StampedLock", "unlockWrite", "(J)V"),
+    (False, "java/util/concurrent/locks/StampedLock", "unlock", "(J)V"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryUnlockRead", "()Z"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryUnlockWrite", "()Z"),
+    (False, "java/util/concurrent/locks/StampedLock", "isReadLocked", "()Z"),
+    (False, "java/util/concurrent/locks/StampedLock", "isWriteLocked", "()Z"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryConvertToWriteLock", "(J)J"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryConvertToReadLock", "(J)J"),
+    (False, "java/util/concurrent/locks/StampedLock", "tryConvertToOptimisticRead", "(J)J"),
+    (False, "java/util/concurrent/locks/StampedLock", "asReadLock", "()Ljava/util/concurrent/locks/Lock;"),
+    (False, "java/util/concurrent/locks/StampedLock", "asWriteLock", "()Ljava/util/concurrent/locks/Lock;"),
+    (False, "java/util/concurrent/locks/StampedLock", "asReadWriteLock", "()Ljava/util/concurrent/locks/ReadWriteLock;"),
+    (True, "java/util/stream/Collector", "of", "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collector", "of", "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;Ljava/util/function/Function;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;"),
     # 8. StackTraceElement + Log4j MessageFactory / Message + Object.clone
     (False, "java/lang/StackTraceElement", "getClassName", "()Ljava/lang/String;"),
     (False, "java/lang/StackTraceElement", "getMethodName", "()Ljava/lang/String;"),
@@ -1753,6 +1777,11 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
         )
         for d in ("()Ljava/util/ListIterator;", "(I)Ljava/util/ListIterator;")
     ],
+    (False, "java/util/Stack", "push", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "java/util/Stack", "pop", "()Ljava/lang/Object;"),
+    (False, "java/util/Stack", "peek", "()Ljava/lang/Object;"),
+    (False, "java/util/Stack", "empty", "()Z"),
+    (False, "java/util/Stack", "search", "(Ljava/lang/Object;)I"),
     (True, "com/google/gson/JsonParser", "parseString", "(Ljava/lang/String;)Lcom/google/gson/JsonElement;"),
     (True, "com/google/gson/JsonParser", "parseReader", "(Ljava/io/Reader;)Lcom/google/gson/JsonElement;"),
     (False, "com/google/gson/JsonParser", "parse", "(Ljava/lang/String;)Lcom/google/gson/JsonElement;"),
@@ -3110,6 +3139,10 @@ PURE_STATIC_CONST_FIELDS: frozenset[tuple[str, str, str]] = frozenset({
         for rm in ("UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN", "UNNECESSARY")
     ],
     *[
+        ("java/util/stream/Collector$Characteristics", ch, "Ljava/util/stream/Collector$Characteristics;")
+        for ch in ("CONCURRENT", "UNORDERED", "IDENTITY_FINISH")
+    ],
+    *[
         ("java/util/Calendar", fld, "I")
         for fld in (
             "ERA", "YEAR", "MONTH", "WEEK_OF_YEAR", "WEEK_OF_MONTH", "DATE",
@@ -3481,6 +3514,7 @@ def _load_surface_metadata(
     verified_only: set[str] = set()
     hierarchy: dict[str, tuple[str | None, tuple[str, ...]]] = {}
     client_only_classes: set[str] = set()
+    all_surface_classes: set[str] = set()
 
     for path in surface_paths:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -3488,6 +3522,7 @@ def _load_surface_metadata(
             if isinstance(co, str) and co:
                 client_only_classes.add(co)
         for cls_name, spec in raw.get("classes", {}).items():
+            all_surface_classes.add(cls_name)
             backing = spec.get("backing", "backed_core")
             if backing not in VALID_SHIM_BACKINGS:
                 raise ValueError(f"{path}: class {cls_name} has invalid backing {backing!r}")
@@ -3514,7 +3549,7 @@ def _load_surface_metadata(
                 broad_backed.add(cls_name)
 
     strict_method_owners = frozenset(verified_only - broad_backed)
-    return merged, strict_method_owners, hierarchy, frozenset(client_only_classes)
+    return merged, strict_method_owners, hierarchy, frozenset(client_only_classes), frozenset(all_surface_classes)
 
 
 @dataclass(frozen=True)
@@ -3533,6 +3568,7 @@ class Tier2Policy:
     surface_at_fields: dict[str, frozenset[str]] = field(default_factory=dict)
     surface_hierarchy: dict[str, tuple[str | None, tuple[str, ...]]] = field(default_factory=dict)
     surface_client_only_classes: frozenset[str] = frozenset()
+    surface_all_classes: frozenset[str] = frozenset()
 
     @classmethod
     def from_data(
@@ -3542,7 +3578,7 @@ class Tier2Policy:
     ) -> Tier2Policy:
         paths = tuple(surface_paths) if surface_paths is not None else tuple(SHIM_SURFACES.values())
         allowed = tier2_allowed_opcodes(vm_source)
-        surface, strict_owners, hierarchy, surface_client_only = _load_surface_metadata(paths)
+        surface, strict_owners, hierarchy, surface_client_only, surface_all = _load_surface_metadata(paths)
         surface_ctors = frozenset(
             owner
             for owner, spec in surface.items()
@@ -3566,6 +3602,7 @@ class Tier2Policy:
             surface_at_fields={k: frozenset(v["at_fields"]) for k, v in surface.items()},
             surface_hierarchy=hierarchy,
             surface_client_only_classes=surface_client_only,
+            surface_all_classes=surface_all,
         )
 
     def allows_surface_field(self, owner: str, fname: str, fdesc: str, *, allow_at: bool = True) -> bool:
@@ -4322,6 +4359,197 @@ def _strip_array_base_class(descriptor: str) -> str | None:
     return None
 
 
+_CORE_RUNTIME_NAMESPACE_PREFIXES: tuple[str, ...] = (
+    "java/",
+    "javax/",
+    "jdk/",
+    "sun/",
+    "com/sun/",
+    "org/w3c/",
+    "org/xml/",
+    "org/ietf/",
+    "org/omg/",
+    "net/minecraft/",
+    "com/mojang/",
+    "net/neoforged/",
+    "net/minecraftforge/",
+    "cpw/mods/",
+    "org/spongepowered/",
+    "org/objectweb/asm/",
+    "io/netty/",
+    "com/google/",
+    "org/apache/",
+    "org/slf4j/",
+    "it/unimi/dsi/",
+    "org/joml/",
+    "org/lwjgl/",
+    "com/electronwill/",
+    "kotlin/",
+    "kotlinx/",
+    "scala/",
+    "org/jetbrains/",
+    "org/checkerframework/",
+    "com/ibm/icu/",
+    "oshi/",
+    "ca/weblite/",
+    "joptsimple/",
+)
+
+_RETURN_OPCODES = frozenset({0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1})
+
+
+def _is_fabric_intermediary_class(internal: str) -> bool:
+    """1:1 mirror of `is_fabric_intermediary_class` in `bytecode_subset_vm.rs`."""
+    if not internal.startswith("net/minecraft/class_"):
+        return False
+    rest = internal[len("net/minecraft/class_") :]
+    digits = rest.split("$", 1)[0]
+    return bool(digits) and digits.isascii() and digits.isdigit()
+
+
+def _is_runtime_or_loader_core_namespace(internal: str) -> bool:
+    """1:1 mirror of `is_runtime_or_loader_core_namespace` in `bytecode_subset_vm.rs`."""
+    if _classify_symbol_security(internal) is not None:
+        return True
+    return internal.startswith(_CORE_RUNTIME_NAMESPACE_PREFIXES)
+
+
+def _is_absent_optional_dep_owner(
+    owner: str,
+    pool_classes: set[str] | frozenset[str],
+    policy: Tier2Policy,
+    absent_dep_classes: set[str] | frozenset[str] = frozenset(),
+    closed_world: bool = False,
+) -> bool:
+    """1:1 mirror of `VerifiedClassPool::is_absent_optional_dep_class` (Pillar 2)."""
+    if not owner or owner.startswith("["):
+        return False
+    if _classify_symbol_security(owner) is not None:
+        return False
+    if _is_fabric_intermediary_class(owner):
+        return owner not in pool_classes
+    if owner in absent_dep_classes:
+        return True
+    if not closed_world:
+        return False
+    if (
+        _is_runtime_or_loader_core_namespace(owner)
+        or owner in pool_classes
+        or owner in policy.safe_owners
+        or owner in policy.surface_all_classes
+        or owner in ARENA_VALUE_CLASSES
+        or owner in BUILTIN_ARENA_CONSTRUCTORS
+    ):
+        return False
+    return "/" in owner
+
+
+def _descriptor_mentions_absent_optional_dep(
+    descriptor: str,
+    pool_classes: set[str] | frozenset[str],
+    policy: Tier2Policy,
+    absent_dep_classes: set[str] | frozenset[str] = frozenset(),
+    closed_world: bool = False,
+) -> bool:
+    for m in _DESCRIPTOR_CLASS_RE.finditer(descriptor):
+        if _is_absent_optional_dep_owner(
+            m.group(1),
+            pool_classes,
+            policy,
+            absent_dep_classes,
+            closed_world,
+        ):
+            return True
+    return False
+
+
+def _has_clean_path_to_return(
+    code: bytes,
+    live_offsets: set[int] | frozenset[int] | None,
+    bad_pcs: set[int] | frozenset[int],
+) -> bool:
+    """1:1 mirror of `has_clean_path_to_return` in `bytecode_subset_vm.rs` (Pillar 1).
+
+    Returns `True` iff at least one normal intra-procedural control-flow path exists
+    from `pc = 0` to a normal `*return` without executing any byte offset in `bad_pcs`
+    (nor dead server offsets nor `athrow`). Exception-handler edges are NEVER followed.
+    """
+    n = len(code)
+    if n == 0 or 0 in bad_pcs or (live_offsets is not None and 0 not in live_offsets):
+        return False
+    visited: set[int] = {0}
+    queue: deque[int] = deque([0])
+    while queue:
+        pc = queue.popleft()
+        if pc in bad_pcs or (live_offsets is not None and pc not in live_offsets):
+            continue
+        if pc < 0 or pc >= n:
+            continue
+        op = code[pc]
+        if op in _RETURN_OPCODES:
+            return True
+        if op == 0xbf:  # athrow
+            continue
+        w = _raw_jvm_insn_len(code, pc)
+        if w is None:
+            continue
+        if op == 0xa7:  # goto
+            if pc + 3 <= n:
+                nxt = pc + struct.unpack(">h", code[pc + 1 : pc + 3])[0]
+                if 0 <= nxt < n and nxt not in visited and nxt not in bad_pcs:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        elif op == 0xc8:  # goto_w
+            if pc + 5 <= n:
+                nxt = pc + struct.unpack(">i", code[pc + 1 : pc + 5])[0]
+                if 0 <= nxt < n and nxt not in visited and nxt not in bad_pcs:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        elif op in _CONDITIONAL_BRANCH_OPCODES:
+            if pc + 3 <= n:
+                t1 = pc + struct.unpack(">h", code[pc + 1 : pc + 3])[0]
+                t2 = pc + w
+                for nxt in (t1, t2):
+                    if 0 <= nxt < n and nxt not in visited and nxt not in bad_pcs:
+                        visited.add(nxt)
+                        queue.append(nxt)
+        elif op == 0xaa:  # tableswitch
+            pad = (4 - ((pc + 1) % 4)) % 4
+            off = pc + 1 + pad
+            if off + 12 <= n:
+                default, low, high = struct.unpack(">iii", code[off : off + 12])
+                count = high - low + 1
+                if 0 <= count <= 4096 and off + 12 + count * 4 <= n:
+                    targets = [pc + default]
+                    for i in range(count):
+                        rel = struct.unpack(">i", code[off + 12 + i * 4 : off + 16 + i * 4])[0]
+                        targets.append(pc + rel)
+                    for nxt in targets:
+                        if 0 <= nxt < n and nxt not in visited and nxt not in bad_pcs:
+                            visited.add(nxt)
+                            queue.append(nxt)
+        elif op == 0xab:  # lookupswitch
+            pad = (4 - ((pc + 1) % 4)) % 4
+            off = pc + 1 + pad
+            if off + 8 <= n:
+                default, npairs = struct.unpack(">ii", code[off : off + 8])
+                if 0 <= npairs <= 4096 and off + 8 + npairs * 8 <= n:
+                    targets = [pc + default]
+                    for i in range(npairs):
+                        rel = struct.unpack(">i", code[off + 12 + i * 8 : off + 16 + i * 8])[0]
+                        targets.append(pc + rel)
+                    for nxt in targets:
+                        if 0 <= nxt < n and nxt not in visited and nxt not in bad_pcs:
+                            visited.add(nxt)
+                            queue.append(nxt)
+        else:
+            nxt = pc + w
+            if 0 <= nxt < n and nxt not in visited and nxt not in bad_pcs:
+                visited.add(nxt)
+                queue.append(nxt)
+    return False
+
+
 def _validate_invokedynamic(
     parsed: ParsedClass,
     cp_idx: int,
@@ -4332,6 +4560,12 @@ def _validate_invokedynamic(
     client_classes: set[str] | frozenset[str] = frozenset(),
     datagen_classes: set[str] | frozenset[str] = frozenset(),
     saw_branch: bool = False,
+    pool_call_sites_out: list[tuple[int, str, str]] | None = None,
+    pc: int = 0,
+    absent_dep_classes: set[str] | frozenset[str] = frozenset(),
+    closed_world_optional_deps: bool = False,
+    absent_dep_pcs_out: dict[int, str] | None = None,
+    client_only_pcs_out: dict[int, str] | None = None,
 ) -> tuple[str | None, int]:
     """Validate one `0xBA invokedynamic` site against the VM's bounded allowlist.
 
@@ -4410,9 +4644,21 @@ def _validate_invokedynamic(
             # never execute on a gameplay server; VerifiedClassPool lowers them to `Insn::ClientOnlyTrap`.
             return None, 1
         if _is_client_only_owner(impl_owner, client_classes):
-            if saw_branch:
-                return None, 1
-            return f"client_only_unconditional:{impl_owner}", 0
+            # Deferred lambda / method-reference targeting a Dist.CLIENT-only class
+            # (e.g. `CreateRegistrate.blockModel(() -> BracketedKineticBlockModel::new)`):
+            # `MakeLambda` allocates a closure whose body lowers to fail-closed
+            # `Insn::ClientOnlyTrap` and never executes on a dedicated server.
+            return None, 1
+        if _is_absent_optional_dep_owner(
+            impl_owner,
+            mod_classes,
+            policy,
+            absent_dep_classes,
+            closed_world_optional_deps,
+        ):
+            if absent_dep_pcs_out is not None:
+                absent_dep_pcs_out[pc] = impl_owner
+            return None, 0
         if _is_safe_granular_call(impl_is_static, impl_owner, impl_name, impl_desc):
             return None, 0
         if impl_kind == 8 and impl_name == "<init>" and impl_owner in BUILTIN_ARENA_CONSTRUCTORS:
@@ -4440,12 +4686,16 @@ def _validate_invokedynamic(
             if impl_owner in mod_classes:
                 if pool_calls_out is not None:
                     pool_calls_out.add((impl_owner, f"{impl_name}{impl_desc}"))
+                if pool_call_sites_out is not None:
+                    pool_call_sites_out.append((pc, impl_owner, f"{impl_name}{impl_desc}"))
                 if pool_clinit_out is not None:
                     pool_clinit_out.add(impl_owner)
                 return None, 0
         if impl_owner == parsed.this_class or impl_owner in mod_classes:
             if pool_calls_out is not None:
                 pool_calls_out.add((impl_owner, f"{impl_name}{impl_desc}"))
+            if pool_call_sites_out is not None:
+                pool_call_sites_out.append((pc, impl_owner, f"{impl_name}{impl_desc}"))
             if pool_clinit_out is not None and impl_owner != parsed.this_class:
                 pool_clinit_out.add(impl_owner)
             return None, 0
@@ -4466,6 +4716,14 @@ class _MethodScanFacts:
     pool_clinit_deps: set[str]
     service_loader_targets: set[str] = field(default_factory=set)
     guarded_pool_calls: set[tuple[str, str]] = field(default_factory=set)
+    pool_call_sites: list[tuple[int, str, str]] = field(default_factory=list)
+    lambda_capture_pcs: frozenset[int] = frozenset()
+    service_loader_sites: list[tuple[int, str]] = field(default_factory=list)
+    absent_dep_pcs: dict[int, str] = field(default_factory=dict)
+    client_only_pcs: dict[int, str] = field(default_factory=dict)
+    live_offsets: frozenset[int] | None = None
+    is_entry_trapped: bool = False
+    absent_dep_traps: int = 0
 
 
 _DESCRIPTOR_CLASS_RE = re.compile(r"L([^;]+);")
@@ -4856,6 +5114,8 @@ def _scan_method_detailed(
     policy: Tier2Policy,
     client_classes: set[str] | frozenset[str] = frozenset(),
     datagen_classes: set[str] | frozenset[str] = frozenset(),
+    absent_dep_classes: set[str] | frozenset[str] = frozenset(),
+    closed_world_optional_deps: bool = False,
 ) -> _MethodScanFacts:
     """Scan one method for direct blockers + multi-class pool call-graph dependencies."""
     blockers: list[str] = []
@@ -4865,6 +5125,11 @@ def _scan_method_detailed(
     guarded_pool_calls: set[tuple[str, str]] = set()
     pool_clinit_deps: set[str] = set()
     service_loader_targets: set[str] = set()
+    pool_call_sites: list[tuple[int, str, str]] = []
+    lambda_capture_pcs: set[int] = set()
+    service_loader_sites: list[tuple[int, str]] = []
+    absent_dep_pcs: dict[int, str] = {}
+    client_only_pcs: dict[int, str] = {}
 
     # JVMS §5.4.3: a method annotated `@OnlyIn(Dist.CLIENT)` / `@Environment(EnvType.CLIENT)`
     # or whose parameter/return descriptor mentions a Dist.CLIENT-only or datagen-only class
@@ -4879,7 +5144,36 @@ def _scan_method_detailed(
         or _descriptor_mentions_client_only(method.descriptor, client_classes)
         or _descriptor_mentions_datagen_only(method.descriptor, datagen_classes)
     ):
-        return _MethodScanFacts(TIER2_ZERO_JVM_WASM, [], False, 1, pool_calls, pool_clinit_deps)
+        return _MethodScanFacts(
+            TIER2_ZERO_JVM_WASM,
+            [],
+            False,
+            1,
+            pool_calls,
+            pool_clinit_deps,
+            is_entry_trapped=True,
+        )
+
+    # Pillar 2 (JVMS §5.3.5): a method whose descriptor mentions an absent optional third-party
+    # mod class or cross-loader Fabric intermediary class cannot be invoked on this server;
+    # VerifiedClassPool lowers it to a fail-closed `Insn::AbsentOptionalDepTrap`.
+    if _descriptor_mentions_absent_optional_dep(
+        method.descriptor,
+        pool_classes,
+        policy,
+        absent_dep_classes,
+        closed_world_optional_deps,
+    ):
+        return _MethodScanFacts(
+            TIER2_ZERO_JVM_WASM,
+            [],
+            False,
+            0,
+            pool_calls,
+            pool_clinit_deps,
+            is_entry_trapped=True,
+            absent_dep_traps=1,
+        )
 
     for anno in method.annotations:
         if anno in UNLIFTABLE_MIXIN_ANNOTATIONS:
@@ -5068,11 +5362,14 @@ def _scan_method_detailed(
                 _is_datagen_only_owner(owner, datagen_classes)
                 and not (op == 0xb2 and owner in pool_classes)
             ):
-                if saw_branch:
-                    client_traps += 1
-                else:
-                    blockers.append(f"client_only_unconditional:{owner}")
-            elif op == 0xb2 and (owner, fname, fdesc) in PURE_STATIC_CONST_FIELDS:
+                client_only_pcs[pc] = owner
+            elif op == 0xb2 and (
+                (owner, fname, fdesc) in PURE_STATIC_CONST_FIELDS
+                or (
+                    owner == "net/minecraft/util/datafix/fixes/References"
+                    and fdesc == "Lcom/mojang/datafixers/DSL$TypeReference;"
+                )
+            ):
                 pass
             elif op in (0xb4, 0xb5) and owner == "java/awt/Point" and fname in ("x", "y") and fdesc == "I":
                 pass
@@ -5080,6 +5377,14 @@ def _scan_method_detailed(
                 sec = _classify_symbol_security(owner)
                 if sec:
                     blockers.append(sec)
+                elif _is_absent_optional_dep_owner(
+                    owner,
+                    pool_classes,
+                    policy,
+                    absent_dep_classes,
+                    closed_world_optional_deps,
+                ):
+                    absent_dep_pcs[pc] = owner
                 elif owner == parsed.this_class:
                     pass
                 elif owner in pool_classes:
@@ -5176,7 +5481,9 @@ def _scan_method_detailed(
                     "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;",
                 )
             ):
-                service_loader_targets.add(last_ldc_class or "*")
+                svc_tgt = last_ldc_class or "*"
+                service_loader_targets.add(svc_tgt)
+                service_loader_sites.append((pc, svc_tgt))
                 used_arena = True
                 last_ldc_class = None
             elif owner.startswith("["):
@@ -5185,10 +5492,7 @@ def _scan_method_detailed(
                 else:
                     blockers.append(f"unmapped_symbol:{owner}.{mname}")
             elif _is_client_only_owner(owner, client_classes) or _is_datagen_only_owner(owner, datagen_classes):
-                if saw_branch:
-                    client_traps += 1
-                else:
-                    blockers.append(f"client_only_unconditional:{owner}")
+                client_only_pcs[pc] = owner
             elif _is_safe_granular_call(op == 0xb8, owner, mname, mdesc):
                 used_arena = True
             elif op == 0xb7 and mname == "<init>" and _canon_shaded_guava(owner) in BUILTIN_ARENA_CONSTRUCTORS:
@@ -5264,6 +5568,7 @@ def _scan_method_detailed(
                             "java/util/concurrent/locks/ReentrantLock",
                             "java/util/concurrent/locks/ReadWriteLock",
                             "java/util/concurrent/locks/ReentrantReadWriteLock",
+                            "java/util/concurrent/locks/StampedLock",
                             "java/awt/Color",
                             "java/text/NumberFormat",
                             "java/text/DecimalFormat",
@@ -5281,15 +5586,27 @@ def _scan_method_detailed(
                 elif op in (0xb6, 0xb9) and (owner, mname, mdesc) in ALLOWLISTED_SAM_METHODS:
                     pass
                 elif owner == parsed.this_class or owner in pool_classes:
-                    call_target = (owner, f"{mname}{mdesc}")
-                    if saw_branch:
-                        guarded_pool_calls.add(call_target)
+                    if owner in absent_dep_classes:
+                        absent_dep_pcs[pc] = owner
                     else:
-                        pool_calls.add(call_target)
-                    if owner != parsed.this_class:
-                        pool_clinit_deps.add(owner)
+                        call_target = (owner, f"{mname}{mdesc}")
+                        pool_call_sites.append((pc, owner, f"{mname}{mdesc}"))
+                        if saw_branch:
+                            guarded_pool_calls.add(call_target)
+                        else:
+                            pool_calls.add(call_target)
+                        if owner != parsed.this_class:
+                            pool_clinit_deps.add(owner)
                 elif policy.allows_surface_method(owner, mname, mdesc):
                     pass
+                elif _is_absent_optional_dep_owner(
+                    owner,
+                    pool_classes,
+                    policy,
+                    absent_dep_classes,
+                    closed_world_optional_deps,
+                ):
+                    absent_dep_pcs[pc] = owner
                 else:
                     blockers.append(f"unmapped_symbol:{owner}.{mname}")
         elif op == 0xba:  # invokedynamic
@@ -5318,6 +5635,7 @@ def _scan_method_detailed(
                 if is_dead_dist_exec_lambda:
                     client_traps += 1
                 else:
+                    before_sites = len(pool_call_sites)
                     indy_blocker, indy_traps = _validate_invokedynamic(
                         parsed,
                         idx,
@@ -5328,7 +5646,15 @@ def _scan_method_detailed(
                         client_classes=client_classes,
                         datagen_classes=datagen_classes,
                         saw_branch=saw_branch,
+                        pool_call_sites_out=pool_call_sites,
+                        pc=pc,
+                        absent_dep_classes=absent_dep_classes,
+                        closed_world_optional_deps=closed_world_optional_deps,
+                        absent_dep_pcs_out=absent_dep_pcs,
+                        client_only_pcs_out=client_only_pcs,
                     )
+                    if len(pool_call_sites) > before_sites:
+                        lambda_capture_pcs.add(pc)
                     client_traps += indy_traps
                     if indy_blocker is not None:
                         blockers.append(indy_blocker)
@@ -5336,10 +5662,7 @@ def _scan_method_detailed(
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             owner = _canon_shaded_guava(_cp_class_name(parsed.cp, idx))
             if _is_client_only_owner(owner, client_classes) or _is_datagen_only_owner(owner, datagen_classes):
-                if saw_branch:
-                    client_traps += 1
-                else:
-                    blockers.append(f"client_only_unconditional:{owner}")
+                client_only_pcs[pc] = owner
             elif owner in _SAFE_GRANULAR_CONSTRUCTIBLE_OWNERS and owner in BUILTIN_ARENA_CONSTRUCTORS:
                 used_arena = True
             else:
@@ -5349,10 +5672,21 @@ def _scan_method_detailed(
                 elif owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
                     used_arena = True
                 elif owner == parsed.this_class or owner in pool_classes:
-                    # Bounded Multi-Class Closure VM (`NewPoolObject`, Slice 2 parity)
-                    used_arena = True
-                    if owner != parsed.this_class:
-                        pool_clinit_deps.add(owner)
+                    if owner in absent_dep_classes:
+                        absent_dep_pcs[pc] = owner
+                    else:
+                        # Bounded Multi-Class Closure VM (`NewPoolObject`, Slice 2 parity)
+                        used_arena = True
+                        if owner != parsed.this_class:
+                            pool_clinit_deps.add(owner)
+                elif _is_absent_optional_dep_owner(
+                    owner,
+                    pool_classes,
+                    policy,
+                    absent_dep_classes,
+                    closed_world_optional_deps,
+                ):
+                    absent_dep_pcs[pc] = owner
                 else:
                     blockers.append(f"object_allocation:{owner}")
         elif op in (0xbc, 0xc5):  # newarray, multianewarray
@@ -5395,6 +5729,13 @@ def _scan_method_detailed(
                 bb_history.pop(0)
         pc += 1 + oplen
 
+    frozen_live = frozenset(live_offsets) if live_offsets is not None else None
+    if client_only_pcs:
+        if _has_clean_path_to_return(code, frozen_live, set(client_only_pcs)):
+            client_traps += len(client_only_pcs)
+        else:
+            first_cli_owner = next(iter(client_only_pcs.values()))
+            blockers.append(f"client_only_unconditional:{first_cli_owner}")
     if blockers:
         seen: set[str] = set()
         unique = [b for b in blockers if not (b in seen or seen.add(b))]
@@ -5407,6 +5748,14 @@ def _scan_method_detailed(
             pool_clinit_deps,
             service_loader_targets,
             guarded_pool_calls,
+            pool_call_sites,
+            frozenset(lambda_capture_pcs),
+            service_loader_sites,
+            absent_dep_pcs,
+            client_only_pcs,
+            frozen_live,
+            False,
+            len(absent_dep_pcs),
         )
     return _MethodScanFacts(
         TIER2_ZERO_JVM_WASM,
@@ -5417,6 +5766,14 @@ def _scan_method_detailed(
         pool_clinit_deps,
         service_loader_targets,
         guarded_pool_calls,
+        pool_call_sites,
+        frozenset(lambda_capture_pcs),
+        service_loader_sites,
+        absent_dep_pcs,
+        client_only_pcs,
+        frozen_live,
+        False,
+        len(absent_dep_pcs),
     )
 
 
@@ -5681,26 +6038,43 @@ class _ClosureAnalysis:
     datagen_classes: set[str]
     method_facts: dict[tuple[str, str], _MethodScanFacts]
     tainted_methods: dict[tuple[str, str], list[str]]  # (cls, sig) -> blockers (direct + transitive)
+    absent_dep_classes: set[str] = field(default_factory=set)
+    cold_deopt_traps: dict[tuple[str, str], int] = field(default_factory=dict)
+    absent_dep_traps: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
 def _analyze_closure(
     bundles: list[_ExtractedJarBundle],
     extra_client_seed: set[str],
     policy: Tier2Policy,
+    closed_world_optional_deps: bool | None = None,
 ) -> _ClosureAnalysis:
-    """Strict method-level transitive closure across JAR(s) + Jar-in-Jar + surface.
+    """Method-level transitive closure across JAR(s) + Jar-in-Jar + surface (Step B Pillars 1–3).
 
     1. Builds unified class pool (`pool_by_name`) and inheritance graph (`super_class`
        + `interfaces` + `policy.surface_hierarchy`).
-    2. Computes JVMS transitive Client-only and Datagen Tier-1 inheritance sets.
-    3. Scans every concrete method locally for direct blockers & pool call-graph edges.
-    4. Runs reverse-BFS taint propagation across the resolved call graph + `<clinit>()V`
-       dependencies so any poisoned helper method or class initializer transitively
-       rejects every caller method to Tier-3.
+    2. Computes JVMS transitive Client-only, Datagen, and (Pillar 2) Absent Optional-Dep /
+       Cross-Loader Fabric Intermediary unloadability sets (`NoClassDefFoundError`, §5.3.5).
+    3. Scans every concrete method locally for direct blockers, pool call sites, and
+       absent-dep / client-only traps.
+    4. Runs Pillar 1 CFG-proven cold-branch deoptimization (`Insn::Tier3CallTrap`) fixed point
+       1:1 with `VerifiedClassPool::verify_method_hybrid` (direct security blockers NEVER trap;
+       only pool/lambda/ServiceLoader calls with a CFG-proven clean server path to `*return`
+       deopt via `Tier3CallTrap`).
+    5. Runs Pillar 3 closed-world JVMS client-only reachability fixed point (all-client `<init>`
+       including abstract bases + exclusive client-only reachability with dynamic-name guard).
     """
     pool_by_name: dict[str, ParsedClass] = {}
     client_classes: set[str] = set(extra_client_seed) | set(policy.surface_client_only_classes)
     datagen_classes: set[str] = set()
+    absent_dep_classes: set[str] = set()
+
+    if closed_world_optional_deps is None:
+        closed_world = bool(policy.surface_all_classes) and (
+            len(bundles) > 1 or any(b.has_neoforge_toml or b.has_fabric_json for b in bundles)
+        )
+    else:
+        closed_world = closed_world_optional_deps
 
     for bundle in bundles:
         for _, p in bundle.own_classes:
@@ -5715,6 +6089,8 @@ def _analyze_closure(
                 client_classes.add(p.this_class)
             if _is_datagen_only_owner(p.this_class):
                 datagen_classes.add(p.this_class)
+            if _is_fabric_intermediary_class(p.this_class):
+                absent_dep_classes.add(p.this_class)
         for p in bundle.embedded_classes:
             pool_by_name.setdefault(p.this_class, p)
             if (
@@ -5724,9 +6100,15 @@ def _analyze_closure(
                 client_classes.add(p.this_class)
             if _is_datagen_only_owner(p.this_class):
                 datagen_classes.add(p.this_class)
+            if _is_fabric_intermediary_class(p.this_class):
+                absent_dep_classes.add(p.this_class)
 
-    # Step 1: JVMS transitive Client-only & Datagen inheritance over `super_class` + `interfaces`
-    # + `policy.surface_hierarchy` (zero package-name guessing).
+    pool_classes = set(pool_by_name.keys())
+    all_common_mixins: set[str] = set()
+    for b in bundles:
+        all_common_mixins.update(b.common_mixins)
+
+    # Step 1: JVMS transitive Client-only, Datagen, and Absent Optional-Dep (§5.3.5) closure.
     def parents_of(cname: str) -> Iterable[str]:
         p = pool_by_name.get(cname)
         if p is not None:
@@ -5738,8 +6120,15 @@ def _analyze_closure(
             yield sup
         yield from ifaces
 
-    # Fixed-point inheritance + `@Mixin(ClientTarget)` + all-client-signature propagation
-    # across `pool_by_name` (100% JVMS/NeoForge metadata-driven; zero package-name guessing).
+    def _is_absent_owner(owner: str) -> bool:
+        return _is_absent_optional_dep_owner(
+            owner,
+            pool_classes,
+            policy,
+            absent_dep_classes,
+            closed_world,
+        )
+
     changed = True
     while changed:
         changed = False
@@ -5751,17 +6140,13 @@ def _analyze_closure(
                     changed = True
                     continue
                 # 2. `@Mixin` whose declared target classes are ALL client-only
-                #    (never applied on a dedicated server where target classes do not exist)
                 if p.mixin_targets and all(_is_client_only_owner(t, client_classes) for t in p.mixin_targets):
                     client_classes.add(cname)
                     changed = True
                     continue
                 # 3. Standalone concrete helper class (`super_class` is Object/Record,
                 #    no `<clinit>`) whose EVERY non-`<init>` method descriptor directly
-                #    mentions a client-only type (e.g. client context helpers taking
-                #    `BlockEntityRendererProvider`/`PoseStack`/`Screen`/`Minecraft`).
-                #    Server subclasses (`Block`/`Item`/`BlockEntity` like `TrackBlockItem`)
-                #    that only override an optional client hook are NEVER classified client-only.
+                #    mentions a client-only type.
                 non_init = [m for m in p.methods if m.name not in ("<init>", "<clinit>")]
                 has_clinit = any(m.name == "<clinit>" for m in p.methods)
                 if (
@@ -5778,8 +6163,6 @@ def _analyze_closure(
                     changed = True
                     continue
                 # 3b. Pure standalone `@EventBusSubscriber(Dist.CLIENT)` listener class
-                #     (extends Object and every non-<init>/<clinit> method is `@SubscribeEvent`
-                #     or already client-only — never common Block/Item subclasses).
                 if (
                     "__MEGU_CLIENT_EVENT_SUBSCRIBER__" in p.annotations
                     and (p.access_flags & ACC_INTERFACE) == 0
@@ -5794,15 +6177,11 @@ def _analyze_closure(
                     client_classes.add(cname)
                     changed = True
                     continue
-                # 3c. Pure client-only static holder class (e.g. `ModAnimations` /
-                #     `PartialModel` / `RenderType` constant holders): extends Object/Record,
-                #     implements no non-client server interface, has no non-client gameplay
-                #     methods, declares at least one field, and EVERY declared field descriptor
-                #     directly references a client-only type.
+                # 3c. Pure client-only static holder class
                 non_synthetic_fields = [
                     (fl, fn, fd)
                     for fl, fn, fd in p.declared_fields
-                    if (fl & 0x1000) == 0  # skip ACC_SYNTHETIC
+                    if (fl & 0x1000) == 0
                 ]
                 has_server_interface = any(
                     ifc in policy.safe_owners and not _is_client_only_owner(ifc, client_classes)
@@ -5826,9 +6205,7 @@ def _analyze_closure(
                     changed = True
                     continue
                 # 4. Inner / anonymous / lambda helper class whose enclosing outer class
-                #    is already authoritatively client-only (JVMS inner-class ownership),
-                #    EXCEPT static nested types implementing a common server gameplay type
-                #    (e.g. `CannonFireParticle$Options implements ParticleOptions`).
+                #    is already authoritatively client-only
                 if "$" in cname:
                     outer = cname.rsplit("$", 1)[0]
                     has_server_parent = any(
@@ -5842,14 +6219,9 @@ def _analyze_closure(
                         changed = True
                         continue
             if cname not in datagen_classes and cname not in client_classes:
-                # A class implementing `DataProvider` that carries server-loaded static
-                # registry fields (e.g. `RegistrateDataProvider.TYPES` / `TAG_TYPES`) stays
-                # a normal pool class: its datagen-descriptor methods (`<init>(GatherDataEvent)`
-                # / `run(CachedOutput)`) still lower to fail-closed `ClientOnlyTrap`, while its
-                # pure `<clinit>` verifies in Tier-2 without poisoning common callers.
                 has_server_static_fields = any(
-                    (fl & 0x0008) != 0  # ACC_STATIC
-                    and (fl & 0x1000) == 0  # not ACC_SYNTHETIC
+                    (fl & 0x0008) != 0
+                    and (fl & 0x1000) == 0
                     and not any(_is_datagen_only_owner(t, datagen_classes) for t in _extract_descriptor_types(fd))
                     and not any(_is_client_only_owner(t, client_classes) for t in _extract_descriptor_types(fd))
                     for fl, _, fd in p.declared_fields
@@ -5863,14 +6235,52 @@ def _analyze_closure(
                 ):
                     datagen_classes.add(cname)
                     changed = True
+                    continue
+            # Pillar 2: JVMS §5.3.5 absent optional-mod / cross-loader Fabric intermediary unloadability
+            if cname not in absent_dep_classes and cname not in client_classes and cname not in datagen_classes:
+                direct_parents = [par for par in (p.super_class, *p.interfaces) if par]
+                if any(_is_absent_owner(par) for par in direct_parents):
+                    absent_dep_classes.add(cname)
+                    changed = True
+                    continue
+                if p.mixin_targets and all(_is_absent_owner(t) for t in p.mixin_targets):
+                    absent_dep_classes.add(cname)
+                    changed = True
+                    continue
+                non_init = [m for m in p.methods if m.name not in ("<init>", "<clinit>")]
+                has_clinit = any(m.name == "<clinit>" for m in p.methods)
+                if (
+                    (p.access_flags & ACC_INTERFACE) == 0
+                    and p.super_class in ("", "java/lang/Object", "java/lang/Record")
+                    and non_init
+                    and not has_clinit
+                    and all(
+                        any(_is_absent_owner(t) for t in _extract_descriptor_types(m.descriptor))
+                        for m in non_init
+                    )
+                ):
+                    absent_dep_classes.add(cname)
+                    changed = True
+                    continue
+                if "$" in cname:
+                    outer = cname.rsplit("$", 1)[0]
+                    has_live_server_parent = any(
+                        par in policy.safe_owners
+                        and not _is_client_only_owner(par, client_classes)
+                        and not _is_absent_owner(par)
+                        and par not in ("java/lang/Object", "java/lang/Record")
+                        for par in parents_of(cname)
+                    )
+                    if outer in absent_dep_classes and not has_live_server_parent:
+                        absent_dep_classes.add(cname)
+                        changed = True
+                        continue
 
     # Build subtype index & method index on `pool_by_name`
-    pool_classes = set(pool_by_name.keys())
     subtypes: dict[str, list[str]] = {}
     methods_by_class: dict[str, dict[str, ParsedMethod]] = {}
     for cname, p in pool_by_name.items():
         methods_by_class[cname] = {f"{m.name}{m.descriptor}": m for m in p.methods}
-        # `@Mixin` classes are never runtime subclasses of their declared superclass.
         if "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations:
             continue
         if p.super_class and p.super_class in pool_by_name:
@@ -5879,12 +6289,12 @@ def _analyze_closure(
             if ifc in pool_by_name:
                 subtypes.setdefault(ifc, []).append(cname)
 
-    # Step 2: Local per-method bytecode scan for every non-Tier-1 pool class
+    # Step 2: Local per-method bytecode scan for every live pool class
     method_facts: dict[tuple[str, str], _MethodScanFacts] = {}
     direct_blockers: dict[tuple[str, str], list[str]] = {}
 
     for cname, p in pool_by_name.items():
-        if cname in client_classes or cname in datagen_classes:
+        if cname in client_classes or cname in datagen_classes or cname in absent_dep_classes:
             continue
         cls_anno_blockers = [
             f"unliftable_mixin:{UNLIFTABLE_MIXIN_ANNOTATIONS[a]}"
@@ -5895,7 +6305,14 @@ def _analyze_closure(
             sig = f"{m.name}{m.descriptor}"
             node = (cname, sig)
             facts = _scan_method_detailed(
-                p, m, pool_classes, policy, client_classes, datagen_classes
+                p,
+                m,
+                pool_classes,
+                policy,
+                client_classes,
+                datagen_classes,
+                absent_dep_classes,
+                closed_world,
             )
             method_facts[node] = facts
             b_list = list(cls_anno_blockers) + list(facts.blockers)
@@ -5948,7 +6365,7 @@ def _analyze_closure(
             if cur in visited:
                 continue
             visited.add(cur)
-            if cur in client_classes or cur in datagen_classes:
+            if cur in client_classes or cur in datagen_classes or cur in absent_dep_classes:
                 continue
             m = methods_by_class.get(cur, {}).get(sig)
             if m is not None and m.code is not None:
@@ -5958,37 +6375,31 @@ def _analyze_closure(
         impls_cache[key] = out
         return out
 
-    # Step 3: Build reverse dependency graph across pool methods + `<clinit>()V`
-    # Separate unguarded (`saw_branch == False`) vs branch-guarded / deferred-lambda
-    # (`saw_branch == True`) edges so pure `client_only_unconditional` helpers stop
-    # cleanly at a branch guard (matching `VerifiedClassPool` + `Insn::ClientOnlyTrap`),
-    # while ALL hard security/unmapped blockers still propagate across every edge fail-closed.
+    # Step 3: Build forward + reverse dependency graph across pool methods, `<clinit>()V`,
+    # polymorphic interfaces, and `ServiceLoader` providers.
     unguarded_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    guarded_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    # Cross-class `<clinit>` edges propagate ONLY for `client_tainted` (a Dist.CLIENT
-    # `<clinit>` cannot even bootstrap on a dedicated server), whereas server-bootable
-    # classes with Tier-3 `<clinit>` stay Tier-3 themselves and export read-only
-    # `frozen_statics` snapshots to Tier-2 callers (1:1 with `VerifiedClassPool::frozen_statics`).
     client_clinit_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    same_class_clinit_callers: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    rev_call_sites: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    # Forward call-site map for Pillar 1 CFG-proven cold-branch deoptimization:
+    # node -> list of (pc, kind, payload)
+    #   kind == "concrete": payload is target_node (cls, sig)
+    #   kind == "poly": payload is ikey (decl_cls, sig) with candidates in iface_impl_map[ikey]
+    #   kind == "svc_exact": payload is list[target_node] (ALL providers must verify)
+    node_forward_sites: dict[tuple[str, str], list[tuple[int, str, Any]]] = {}
     iface_callers: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    guarded_iface_callers: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    all_iface_callers: dict[tuple[str, str], set[tuple[str, str]]] = {}
     iface_impl_map: dict[tuple[str, str], list[tuple[str, str]]] = {}
     impl_to_ifaces: dict[tuple[str, str], list[tuple[str, str]]] = {}
 
-    def add_dep(caller: tuple[str, str], callee: tuple[str, str], guarded: bool = False) -> None:
-        if caller != callee:
-            if guarded:
-                guarded_rev_deps.setdefault(callee, set()).add(caller)
-            else:
-                unguarded_rev_deps.setdefault(callee, set()).add(caller)
-
-    # Build static JAR-manifest `META-INF/services/` index per bundle & across pool.
     pool_service_providers: dict[str, list[str]] = {}
     class_bundle_services: dict[str, dict[str, list[str]]] = {}
+    all_service_provider_impls: set[str] = set()
     for bundle in bundles:
         for svc, impls in bundle.service_providers.items():
             slot = pool_service_providers.setdefault(svc, [])
             for imp in impls:
+                all_service_provider_impls.add(imp)
                 if imp not in slot:
                     slot.append(imp)
         for _, p in bundle.own_classes:
@@ -5998,15 +6409,11 @@ def _analyze_closure(
 
     for (cname, sig), facts in method_facts.items():
         node = (cname, sig)
-        # Same-class `<clinit>()V` dependency (JVMS §5.5)
+        # Same-class `<clinit>()V` dependency (JVMS §5.5 — unconditional!)
         if sig != "<clinit>()V" and "<clinit>()V" in methods_by_class.get(cname, {}):
-            add_dep(node, (cname, "<clinit>()V"), guarded=False)
-        # Cross-class `<clinit>()V` dependencies:
-        # - For `client_tainted` (Dist.CLIENT `<clinit>` that crashes dedicated server boot):
-        #   unguarded cross-class `<clinit>` references propagate client taint fail-closed.
-        # - For server-bootable `hard_tainted` `<clinit>` (reflection/IO/threads at mod startup):
-        #   the owning class itself remains Tier-3 (via same-class `<clinit>` above) and exports
-        #   boot-frozen static field snapshots (`VerifiedClassPool::frozen_statics`) to Tier-2.
+            clinit_node = (cname, "<clinit>()V")
+            unguarded_rev_deps.setdefault(clinit_node, set()).add(node)
+            same_class_clinit_callers.setdefault(clinit_node, set()).add(node)
         unguarded_owners = {owner for owner, _ in facts.pool_calls}
         for dep_cls in facts.pool_clinit_deps:
             if "<clinit>()V" in methods_by_class.get(dep_cls, {}):
@@ -6015,11 +6422,8 @@ def _analyze_closure(
                 )
                 if not is_guarded_clinit:
                     client_clinit_rev_deps.setdefault((dep_cls, "<clinit>()V"), set()).add(node)
-        # Static JAR-manifest `ServiceLoader.load(Class)` provider closure (1:1 with
-        # `VerifiedClassPool::verify_method_hybrid`: exact target requires all its
-        # providers to verify; wildcard `ServiceLoader.load(param)` is polymorphic
-        # over the runtime `ClassToken` and requires >=1 verified Tier-2 provider).
-        for svc_target in facts.service_loader_targets:
+        # ServiceLoader sites
+        for sl_pc, svc_target in facts.service_loader_sites:
             if svc_target != "*":
                 providers = pool_service_providers.get(svc_target)
                 if not providers:
@@ -6028,17 +6432,26 @@ def _analyze_closure(
                             "unmapped_symbol:java/util/ServiceLoader.load"
                         )
                     continue
+                req_nodes: list[tuple[str, str]] = []
                 for impl_cls in providers:
-                    if impl_cls in client_classes or impl_cls in datagen_classes:
+                    if impl_cls in client_classes or impl_cls in datagen_classes or impl_cls in absent_dep_classes:
                         continue
                     if impl_cls not in pool_classes or "<init>()V" not in methods_by_class.get(impl_cls, {}):
                         direct_blockers.setdefault(node, []).append(
                             "unmapped_symbol:java/util/ServiceLoader.load"
                         )
                         continue
-                    add_dep(node, (impl_cls, "<init>()V"), guarded=False)
+                    init_n = (impl_cls, "<init>()V")
+                    req_nodes.append(init_n)
+                    unguarded_rev_deps.setdefault(init_n, set()).add(node)
+                    rev_call_sites.setdefault(init_n, set()).add(node)
                     if "<clinit>()V" in methods_by_class.get(impl_cls, {}):
-                        add_dep(node, (impl_cls, "<clinit>()V"), guarded=False)
+                        cl_n = (impl_cls, "<clinit>()V")
+                        req_nodes.append(cl_n)
+                        unguarded_rev_deps.setdefault(cl_n, set()).add(node)
+                        rev_call_sites.setdefault(cl_n, set()).add(node)
+                if req_nodes:
+                    node_forward_sites.setdefault(node, []).append((sl_pc, "svc_exact", req_nodes))
             else:
                 b_svcs = class_bundle_services.get(cname) or {}
                 if not b_svcs:
@@ -6049,7 +6462,7 @@ def _analyze_closure(
                 svc_candidates: list[tuple[str, str]] = []
                 for providers in b_svcs.values():
                     for impl_cls in providers:
-                        if impl_cls in client_classes or impl_cls in datagen_classes:
+                        if impl_cls in client_classes or impl_cls in datagen_classes or impl_cls in absent_dep_classes:
                             continue
                         if impl_cls in pool_classes and "<init>()V" in methods_by_class.get(impl_cls, {}):
                             svc_candidates.append((impl_cls, "<init>()V"))
@@ -6058,79 +6471,94 @@ def _analyze_closure(
                         "unmapped_symbol:java/util/ServiceLoader.load"
                     )
                     continue
-                # Register as a polymorphic hybrid dispatch site (reuses `iface_impl_map`):
-                # `node` stays Tier-2 as long as >=1 provider `<init>()V` verifies in Tier-2,
-                # and runtime `ServiceLoader.load(unverifiedSvc)` returns `Tier3DispatchFallback`.
-                skey = (f"__service_loader__:{cname}", sig)
+                skey = (f"__service_loader__:{cname}", f"{sig}@{sl_pc}")
                 iface_impl_map[skey] = svc_candidates
                 for cand in svc_candidates:
                     impl_to_ifaces.setdefault(cand, []).append(skey)
                 iface_callers.setdefault(skey, set()).add(node)
-        # Method call dependencies (unguarded + branch-guarded/deferred)
-        for is_guarded, call_set in ((False, facts.pool_calls), (True, facts.guarded_pool_calls)):
-            for callee_owner, callee_sig in call_set:
-                if callee_owner in client_classes or callee_owner in datagen_classes:
-                    continue
-                resolved = resolve_pool_up(callee_owner, callee_sig)
-                if resolved is not None:
-                    decl_cls, decl_m = resolved
-                    if decl_cls in client_classes or decl_cls in datagen_classes:
-                        continue
-                    if decl_m.code is not None:
-                        add_dep(node, (decl_cls, callee_sig), guarded=is_guarded)
-                    else:
-                        ikey = (decl_cls, callee_sig)
-                        if is_guarded:
-                            guarded_iface_callers.setdefault(ikey, set()).add(node)
-                        else:
-                            iface_callers.setdefault(ikey, set()).add(node)
-                        if ikey not in iface_impl_map:
-                            impls = pool_implementors(decl_cls, callee_sig)
-                            iface_impl_map[ikey] = impls
-                            for impl_node in impls:
-                                impl_to_ifaces.setdefault(impl_node, []).append(ikey)
-                else:
-                    callee_p = pool_by_name.get(callee_owner)
-                    if callee_p is None:
-                        continue
-                    mname, mdesc = callee_sig.split("(", 1)
-                    mdesc = "(" + mdesc
-                    inherited_ok = False
-                    visited_ext: set[str] = set()
-                    eq: deque[str] = deque([callee_owner])
-                    while eq:
-                        cur = eq.popleft()
-                        if cur in visited_ext:
-                            continue
-                        visited_ext.add(cur)
-                        if cur not in pool_by_name:
-                            if (
-                                policy.allows_surface_method(cur, mname, mdesc)
-                                or _is_pure_jdk_intrinsic(False, cur, mname, mdesc)
-                                or _is_pure_jdk_intrinsic(True, cur, mname, mdesc)
-                                or (cur, mname, mdesc) in ALLOWLISTED_SAM_METHODS
-                                or (
-                                    cur in ("java/lang/Object", "java/lang/Record", "java/lang/Enum")
-                                    and mname in ("equals", "hashCode", "toString", "getClass", "clone", "name", "ordinal", "compareTo", "<init>")
-                                )
-                            ):
-                                inherited_ok = True
-                                break
-                        for par in parents_of(cur):
-                            eq.append(par)
-                    if not inherited_ok:
-                        direct_blockers.setdefault(node, []).append(
-                            f"unmapped_symbol:{callee_owner}.{mname}"
-                        )
+                all_iface_callers.setdefault(skey, set()).add(node)
+                node_forward_sites.setdefault(node, []).append((sl_pc, "poly", skey))
 
-    # Step 4: Two-channel reverse-BFS fixed-point taint propagation:
-    # - Channel 1 (`hard_tainted`): ALL non-client blockers (`reflection`, `io_net_process`,
-    #   `unsafe`, `unmapped_symbol`, `unliftable_mixin`, disallowed opcode, ...) propagate
-    #   across BOTH unguarded and branch-guarded/deferred edges (strictly fail-closed).
-    # - Channel 2 (`client_tainted`): pure `client_only_unconditional:*` traps propagate
-    #   ONLY across unguarded edges; a branch-guarded or deferred-lambda caller executes
-    #   `Insn::ClientOnlyTrap` fail-closed if that branch is ever entered at runtime.
+        # Concrete & polymorphic pool call sites (with exact byte offsets for Pillar 1 CFG!)
+        for call_pc, callee_owner, callee_sig in facts.pool_call_sites:
+            if callee_owner in client_classes or callee_owner in datagen_classes:
+                continue
+            if callee_owner in absent_dep_classes:
+                facts.absent_dep_pcs[call_pc] = callee_owner
+                continue
+            is_unguarded = (callee_owner, callee_sig) in facts.pool_calls
+            resolved = resolve_pool_up(callee_owner, callee_sig)
+            if resolved is not None:
+                decl_cls, decl_m = resolved
+                if decl_cls in client_classes or decl_cls in datagen_classes:
+                    continue
+                if decl_cls in absent_dep_classes:
+                    facts.absent_dep_pcs[call_pc] = decl_cls
+                    continue
+                if decl_m.code is not None:
+                    target = (decl_cls, callee_sig)
+                    if target != node:
+                        if is_unguarded:
+                            unguarded_rev_deps.setdefault(target, set()).add(node)
+                        rev_call_sites.setdefault(target, set()).add(node)
+                        node_forward_sites.setdefault(node, []).append((call_pc, "concrete", target))
+                else:
+                    ikey = (decl_cls, callee_sig)
+                    if is_unguarded:
+                        iface_callers.setdefault(ikey, set()).add(node)
+                    all_iface_callers.setdefault(ikey, set()).add(node)
+                    if ikey not in iface_impl_map:
+                        impls = pool_implementors(decl_cls, callee_sig)
+                        iface_impl_map[ikey] = impls
+                        for impl_node in impls:
+                            impl_to_ifaces.setdefault(impl_node, []).append(ikey)
+                    node_forward_sites.setdefault(node, []).append((call_pc, "poly", ikey))
+            else:
+                callee_p = pool_by_name.get(callee_owner)
+                if callee_p is None:
+                    continue
+                mname, mdesc = callee_sig.split("(", 1)
+                mdesc = "(" + mdesc
+                inherited_ok = False
+                visited_ext: set[str] = set()
+                eq: deque[str] = deque([callee_owner])
+                while eq:
+                    cur = eq.popleft()
+                    if cur in visited_ext:
+                        continue
+                    visited_ext.add(cur)
+                    if cur not in pool_by_name:
+                        if (
+                            policy.allows_surface_method(cur, mname, mdesc)
+                            or _is_pure_jdk_intrinsic(False, cur, mname, mdesc)
+                            or _is_pure_jdk_intrinsic(True, cur, mname, mdesc)
+                            or (cur, mname, mdesc) in ALLOWLISTED_SAM_METHODS
+                            or (
+                                cur in ("java/lang/Object", "java/lang/Record", "java/lang/Enum")
+                                and mname in ("equals", "hashCode", "toString", "getClass", "clone", "name", "ordinal", "compareTo", "<init>")
+                            )
+                        ):
+                            inherited_ok = True
+                            break
+                    for par in parents_of(cur):
+                        eq.append(par)
+                if not inherited_ok:
+                    direct_blockers.setdefault(node, []).append(
+                        f"unmapped_symbol:{callee_owner}.{mname}"
+                    )
+
+    # Step 4: Three-channel CFG-exact fixed-point taint propagation (Step B Pillars 1–3).
+    # - Channel 1 (`hard_tainted`): real security / unmapped / unliftable_mixin blockers +
+    #   Pillar 1 CFG-proven cold-branch deopt (`Insn::Tier3CallTrap`) 1:1 with Rust
+    #   `VerifiedClassPool::verify_method_hybrid`.
+    # - Channel 2 (`absent_tainted`): Pillar 2 unconditional `AbsentOptionalDepTrap` sites
+    #   (methods with ZERO hard blockers whose absent-dep / Fabric intermediary refs block
+    #   every clean path to `*return`), feeding JVMS §5.3.5 body-proven `absent_dep_classes`.
+    # - Channel 3 (`client_tainted`): unconditional `ClientOnlyTrap` sites (methods with ZERO
+    #   hard blockers whose client/datagen refs block every clean path to `*return`), feeding
+    #   JVMS body-proven `client_classes` and §4.10.1.9 uninstantiable client class closure.
     hard_tainted: dict[tuple[str, str], list[str]] = {}
+    absent_tainted: dict[tuple[str, str], list[str]] = {}
     client_tainted: dict[tuple[str, str], list[str]] = {}
     for node, reasons in direct_blockers.items():
         hard_reasons = [r for r in reasons if not r.startswith("client_only_unconditional:")]
@@ -6139,148 +6567,595 @@ def _analyze_closure(
         else:
             client_tainted[node] = list(reasons)
 
-    # Pass 4a: Hard taint across ALL edges (unguarded + guarded)
-    q_hard: deque[tuple[str, str]] = deque(hard_tainted.keys())
-    while q_hard:
-        bad_node = q_hard.popleft()
-        root_reason = hard_tainted[bad_node][0]
-        prop_reason = (
-            root_reason
-            if root_reason.startswith("transitive_pool:")
-            else f"transitive_pool:{root_reason}"
-        )
-        for caller in unguarded_rev_deps.get(bad_node, ()):
-            if caller not in hard_tainted:
-                hard_tainted[caller] = [prop_reason]
-                q_hard.append(caller)
-        for caller in guarded_rev_deps.get(bad_node, ()):
-            if caller not in hard_tainted:
-                hard_tainted[caller] = [prop_reason]
-                q_hard.append(caller)
-        if bad_node in impl_to_ifaces:
-            # Wave 6 Per-Method Hybrid Dispatch (1:1 with `VerifiedClassPool::verify_method_hybrid`):
-            # An unverified interface/virtual override NEVER back-poisons unrelated `<init>`
-            # constructors of its declaring class; instead, callers of the polymorphic site stay
-            # Tier-2 whenever >= 1 concrete implementor verifies, and runtime dispatch hitting an
-            # unverified override rolls back hook-local writes with `VmError::Tier3DispatchFallback`.
-            for ikey in impl_to_ifaces[bad_node]:
-                impls = iface_impl_map.get(ikey, ())
-                if impls and all(n in hard_tainted for n in impls):
-                    for caller in iface_callers.get(ikey, set()) | guarded_iface_callers.get(ikey, set()):
-                        if caller not in hard_tainted:
-                            hard_tainted[caller] = [prop_reason]
-                            q_hard.append(caller)
-
-    # Pass 4b: Pure client-only unconditional trap taint across UNGUARDED edges only
-    q_client: deque[tuple[str, str]] = deque(
-        n for n in client_tainted if n not in hard_tainted
-    )
-    while q_client:
-        bad_node = q_client.popleft()
-        root_reason = client_tainted[bad_node][0]
-        prop_reason = (
-            root_reason
-            if root_reason.startswith("transitive_pool:")
-            else f"transitive_pool:{root_reason}"
-        )
-        for caller in unguarded_rev_deps.get(bad_node, set()) | client_clinit_rev_deps.get(bad_node, set()):
-            if caller not in hard_tainted and caller not in client_tainted:
-                client_tainted[caller] = [prop_reason]
-                q_client.append(caller)
-        if bad_node in impl_to_ifaces:
-            for ikey in impl_to_ifaces[bad_node]:
-                impls = iface_impl_map.get(ikey, ())
-                if impls and all(n in hard_tainted or n in client_tainted for n in impls):
-                    for caller in iface_callers.get(ikey, ()):
-                        if caller not in hard_tainted and caller not in client_tainted:
-                            client_tainted[caller] = [prop_reason]
-                            q_client.append(caller)
-
-    # Pass 4c (Wave 6/7): JVMS body-proven client-only class closure (ZERO package-name guessing).
-    # Excludes all `@Mixin` classes AND all classes declared in `mixins.json` common/server arrays.
-    # A class with ZERO hard blockers is JVMS-proven client-only when:
-    #  (a) JVMS §5.5: `<clinit>()V` unconditionally traps on `Dist.CLIENT`, OR
-    #  (b) Every non-trivial live method unconditionally traps on `Dist.CLIENT`, OR
-    #  (c) JVMS §4.10.1.9: non-abstract class declaring >=1 `<init>`, EVERY `<init>` unconditionally
-    #      traps on `Dist.CLIENT`, and ZERO non-client `static` methods exist.
-    all_common_mixins: set[str] = set()
-    for b in bundles:
-        all_common_mixins.update(b.common_mixins)
-
-    body_client_added: set[str] = set()
-    for cname, p in pool_by_name.items():
-        if cname in client_classes or cname in datagen_classes or cname in all_common_mixins:
+    # Pillar 2 initial check: unconditional AbsentOptionalDepTrap enters `absent_tainted`
+    for node, facts in method_facts.items():
+        if node in hard_tainted or facts.is_entry_trapped or not facts.absent_dep_pcs:
             continue
-        if (
-            "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations
-            or any(a in UNLIFTABLE_MIXIN_ANNOTATIONS for a in p.annotations)
+        m = methods_by_class.get(node[0], {}).get(node[1])
+        if m is None or m.code is None:
+            continue
+        if not _has_clean_path_to_return(
+            m.code, facts.live_offsets, set(facts.absent_dep_pcs) | set(facts.client_only_pcs)
         ):
-            continue
-        live_methods = [
-            m
-            for m in p.methods
-            if m.code is not None
-            and not (m.name == "<init>" and m.descriptor == "()V" and len(m.code) <= 5)
-        ]
-        if not live_methods:
-            continue
-        live_sigs = [f"{m.name}{m.descriptor}" for m in live_methods]
-        if any((cname, sig) in hard_tainted for sig in live_sigs):
-            continue
-        clinit_client = (cname, "<clinit>()V") in client_tainted
-        all_live_client = all((cname, sig) in client_tainted for sig in live_sigs)
-        ctors = [m for m in p.methods if m.name == "<init>" and m.code is not None]
-        has_server_static = any(
+            first_owner = next(iter(facts.absent_dep_pcs.values()))
+            absent_tainted[node] = [f"absent_optional_dep_unconditional:{first_owner}"]
+
+    def _compute_node_bad_pcs(
+        node: tuple[str, str],
+        taint_set: dict[tuple[str, str], list[str]],
+        include_lambda_captures: bool = True,
+    ) -> tuple[set[int], str | None]:
+        """Return `(bad_call_pcs, first_root_reason)` against `taint_set` for `node`."""
+        facts = method_facts.get(node)
+        if facts is None or facts.is_entry_trapped:
+            return set(), None
+        bad_call_pcs: set[int] = set()
+        first_reason: str | None = None
+        for call_pc, kind, payload in node_forward_sites.get(node, ()):
+            if not include_lambda_captures and call_pc in facts.lambda_capture_pcs:
+                continue
+            if kind == "concrete":
+                if payload in taint_set:
+                    bad_call_pcs.add(call_pc)
+                    if first_reason is None:
+                        first_reason = taint_set[payload][0]
+            elif kind == "poly":
+                impls = iface_impl_map.get(payload, ())
+                if impls and all(imp in taint_set for imp in impls):
+                    bad_call_pcs.add(call_pc)
+                    if first_reason is None:
+                        first_reason = taint_set[impls[0]][0]
+            elif kind == "svc_exact":
+                for req_n in payload:
+                    if req_n in taint_set:
+                        bad_call_pcs.add(call_pc)
+                        if first_reason is None:
+                            first_reason = taint_set[req_n][0]
+                        break
+        return bad_call_pcs, first_reason
+
+    def _run_cfg_worklist(
+        target_taint: dict[tuple[str, str], list[str]],
+        exclude_taint: set[tuple[str, str]],
+        combined_lookup: dict[tuple[str, str], list[str]],
+        include_cross_clinit: bool = False,
+        include_lambda_captures: bool = True,
+    ) -> None:
+        q: deque[tuple[str, str]] = deque()
+        in_q_local: set[tuple[str, str]] = set()
+
+        def _enq(bad_node: tuple[str, str]) -> None:
+            for caller in same_class_clinit_callers.get(bad_node, ()):
+                if caller not in target_taint and caller not in exclude_taint and caller not in in_q_local:
+                    in_q_local.add(caller)
+                    q.append(caller)
+            if include_cross_clinit:
+                for caller in client_clinit_rev_deps.get(bad_node, ()):
+                    if caller not in target_taint and caller not in exclude_taint and caller not in in_q_local:
+                        in_q_local.add(caller)
+                        q.append(caller)
+            for caller in rev_call_sites.get(bad_node, ()):
+                if caller not in target_taint and caller not in exclude_taint and caller not in in_q_local:
+                    in_q_local.add(caller)
+                    q.append(caller)
+            if bad_node in impl_to_ifaces:
+                for ikey in impl_to_ifaces[bad_node]:
+                    impls = iface_impl_map.get(ikey, ())
+                    if impls and all(imp in combined_lookup for imp in impls):
+                        for caller in all_iface_callers.get(ikey, ()):
+                            if caller not in target_taint and caller not in exclude_taint and caller not in in_q_local:
+                                in_q_local.add(caller)
+                                q.append(caller)
+
+        for bad_node in list(target_taint.keys()):
+            _enq(bad_node)
+
+        while q:
+            cand = q.popleft()
+            in_q_local.discard(cand)
+            if cand in target_taint or cand in exclude_taint:
+                continue
+            cname, sig = cand
+            clinit_node = (cname, "<clinit>()V")
+            if sig != "<clinit>()V" and clinit_node in target_taint:
+                root_r = target_taint[clinit_node][0]
+                prop = root_r if root_r.startswith("transitive_pool:") else f"transitive_pool:{root_r}"
+                target_taint[cand] = [prop]
+                combined_lookup[cand] = [prop]
+                _enq(cand)
+                continue
+            if include_cross_clinit:
+                facts = method_facts.get(cand)
+                if facts is not None and not facts.is_entry_trapped:
+                    unguarded_owners = {owner for owner, _ in facts.pool_calls}
+                    clinit_hit = next(
+                        (
+                            (dep_cls, "<clinit>()V")
+                            for dep_cls in facts.pool_clinit_deps
+                            if (dep_cls, "<clinit>()V") in target_taint
+                            and (
+                                dep_cls in unguarded_owners
+                                or not any(o == dep_cls for o, _ in facts.guarded_pool_calls)
+                            )
+                        ),
+                        None,
+                    )
+                    if clinit_hit is not None:
+                        root_r = target_taint[clinit_hit][0]
+                        prop = root_r if root_r.startswith("transitive_pool:") else f"transitive_pool:{root_r}"
+                        target_taint[cand] = [prop]
+                        combined_lookup[cand] = [prop]
+                        _enq(cand)
+                        continue
+            bad_call_pcs, first_reason = _compute_node_bad_pcs(
+                cand, combined_lookup, include_lambda_captures=include_lambda_captures
+            )
+            facts = method_facts.get(cand)
+            if facts is None or facts.is_entry_trapped:
+                continue
+            all_bad = bad_call_pcs | set(facts.absent_dep_pcs) | set(facts.client_only_pcs)
+            if not bad_call_pcs:
+                continue
+            m = methods_by_class.get(cname, {}).get(sig)
+            if m is None or m.code is None:
+                continue
+            if not _has_clean_path_to_return(m.code, facts.live_offsets, all_bad):
+                root_r = first_reason or "transitive_pool:tier3_call"
+                prop = root_r if root_r.startswith("transitive_pool:") else f"transitive_pool:{root_r}"
+                target_taint[cand] = [prop]
+                combined_lookup[cand] = [prop]
+                _enq(cand)
+
+    # Pass 4a–4e outer monotonic fixed-point loop:
+    # Whenever Pass 4d/4e discovers new JVMS body-proven or closed-world `client_classes`,
+    # `absent_dep_classes`, uninstantiable classes, or descriptor entry-trapped methods, we
+    # mark their call sites in remaining live callers as `client_only_pcs` / `absent_dep_pcs`
+    # and re-run the three-channel CFG worklists from the immutable `direct_blockers` seed so
+    # cold-branch callers become trapped cleanly while unconditional callers remain fail-closed.
+    _SECURITY_BLOCKER_PREFIXES = ("reflection", "io_net_process", "unsafe", "unliftable_mixin")
+    _ENTRYPOINT_ANNOTATIONS = {
+        "Lnet/neoforged/fml/common/Mod;",
+        "Lnet/minecraftforge/fml/common/Mod;",
+        "Lnet/neoforged/fml/common/EventBusSubscriber;",
+        "Lnet/minecraftforge/fml/common/Mod$EventBusSubscriber;",
+        "Lorg/spongepowered/asm/mixin/Mixin;",
+    }
+    _TRIVIAL_JDK_PARENTS = {
+        "java/lang/Object",
+        "java/lang/Record",
+        "java/lang/Enum",
+        "java/io/Serializable",
+        "java/lang/Comparable",
+        "java/lang/Cloneable",
+        "java/lang/AutoCloseable",
+    }
+
+    referrers: dict[str, set[str]] = {}
+    dynamically_named_classes: set[str] = set()
+    for src_name, src_p in pool_by_name.items():
+        for ref in src_p.referenced_classes:
+            if ref != src_name and ref in pool_by_name:
+                referrers.setdefault(ref, set()).add(src_name)
+        for par in (src_p.super_class, *src_p.interfaces):
+            if par and par != src_name and par in pool_by_name:
+                referrers.setdefault(par, set()).add(src_name)
+        for entry in src_p.cp:
+            if entry is not None and entry[0] == CP_STRING:
+                try:
+                    lit = _cp_utf8(src_p.cp, entry[1]).replace(".", "/")
+                except ClassParseError:
+                    continue
+                if lit in pool_by_name:
+                    dynamically_named_classes.add(lit)
+
+    def _is_non_synthetic_static(m: ParsedMethod) -> bool:
+        return (
             (m.access_flags & 0x0008) != 0
+            and (m.access_flags & 0x1000) == 0
             and m.name != "<clinit>"
-            and (cname, f"{m.name}{m.descriptor}") not in client_tainted
-            for m in live_methods
+            and not m.name.startswith(("lambda$", "access$"))
         )
-        all_ctors_client = (
-            (p.access_flags & (ACC_INTERFACE | 0x0400)) == 0  # non-interface, non-abstract
-            and bool(ctors)
-            and all((cname, f"{m.name}{m.descriptor}") in client_tainted for m in ctors)
-            and not has_server_static
+
+    def _has_direct_security_blocker(cname: str, p: ParsedClass) -> bool:
+        if any(a in UNLIFTABLE_MIXIN_ANNOTATIONS for a in p.annotations):
+            return True
+        for m in p.methods:
+            if m.code is None:
+                continue
+            for b in direct_blockers.get((cname, f"{m.name}{m.descriptor}"), ()):
+                if b.startswith(_SECURITY_BLOCKER_PREFIXES):
+                    return True
+        return False
+
+    def _has_live_server_parent(cname: str) -> bool:
+        return any(
+            (par in policy.safe_owners or par in policy.surface_all_classes)
+            and not _is_client_only_owner(par, client_classes)
+            and not _is_absent_owner(par)
+            and par not in _TRIVIAL_JDK_PARENTS
+            for par in parents_of(cname)
         )
-        if clinit_client or all_live_client or all_ctors_client:
-            body_client_added.add(cname)
-    if body_client_added:
-        client_classes.update(body_client_added)
-        inner_changed = True
-        while inner_changed:
-            inner_changed = False
+
+    base_hard_seed: dict[tuple[str, str], list[str]] = dict(hard_tainted)
+    base_absent_seed: dict[tuple[str, str], list[str]] = dict(absent_tainted)
+    base_client_seed: dict[tuple[str, str], list[str]] = dict(client_tainted)
+    uninstantiable_client_classes: set[str] = set()
+    uninstantiable_absent_classes: set[str] = set()
+    client_entry_trapped: set[tuple[str, str]] = {
+        node
+        for node, f in method_facts.items()
+        if f.is_entry_trapped and f.client_traps > 0 and f.absent_dep_traps == 0
+    }
+    absent_entry_trapped: set[tuple[str, str]] = {
+        node
+        for node, f in method_facts.items()
+        if f.is_entry_trapped and f.absent_dep_traps > 0
+    }
+
+    for _outer_iter in range(8):
+        # Reset three-channel taint maps from immutable direct seeds, excluding pruned classes
+        # and descriptor-entry-trapped methods.
+        pruned_classes = client_classes | datagen_classes | absent_dep_classes
+        entry_trapped_all = client_entry_trapped | absent_entry_trapped
+
+        hard_tainted = {
+            n: list(r)
+            for n, r in base_hard_seed.items()
+            if n[0] not in pruned_classes and n not in entry_trapped_all
+        }
+        absent_tainted = {
+            n: list(r)
+            for n, r in base_absent_seed.items()
+            if n[0] not in pruned_classes and n not in entry_trapped_all and n not in hard_tainted
+        }
+        client_tainted = {
+            n: list(r)
+            for n, r in base_client_seed.items()
+            if n[0] not in pruned_classes and n not in entry_trapped_all and n not in hard_tainted and n not in absent_tainted
+        }
+
+        # Re-seed direct call-site traps against newly discovered client / absent-dep classes
+        # and newly entry-trapped methods (cold branch -> trap; unconditional -> channel taint).
+        if _outer_iter > 0:
+            for node, facts in method_facts.items():
+                cname, sig = node
+                if cname in pruned_classes or node in entry_trapped_all or node in hard_tainted:
+                    continue
+                new_client_hit = False
+                new_absent_hit = False
+                for call_pc, kind, payload in node_forward_sites.get(node, ()):
+                    if call_pc in facts.lambda_capture_pcs:
+                        continue
+                    if kind == "concrete":
+                        t_cls = payload[0]
+                        if t_cls in absent_dep_classes or payload in absent_entry_trapped:
+                            if call_pc not in facts.absent_dep_pcs:
+                                facts.absent_dep_pcs[call_pc] = t_cls
+                                facts.absent_dep_traps += 1
+                                new_absent_hit = True
+                        elif t_cls in client_classes or t_cls in datagen_classes or payload in client_entry_trapped:
+                            if call_pc not in facts.client_only_pcs:
+                                facts.client_only_pcs[call_pc] = t_cls
+                                facts.client_traps += 1
+                                new_client_hit = True
+                if (new_absent_hit or new_client_hit) and node not in absent_tainted and node not in client_tainted:
+                    m = methods_by_class.get(cname, {}).get(sig)
+                    if m is not None and m.code is not None:
+                        all_trap_pcs = set(facts.absent_dep_pcs) | set(facts.client_only_pcs)
+                        if not _has_clean_path_to_return(m.code, facts.live_offsets, all_trap_pcs):
+                            if facts.absent_dep_pcs:
+                                first_owner = next(iter(facts.absent_dep_pcs.values()))
+                                absent_tainted[node] = [f"absent_optional_dep_unconditional:{first_owner}"]
+                            elif facts.client_only_pcs:
+                                first_owner = next(iter(facts.client_only_pcs.values()))
+                                client_tainted[node] = [f"client_only_unconditional:{first_owner}"]
+
+        # Pass 4a: Pillar 1 hard taint (strictly fail-closed when no clean server path avoids traps)
+        _run_cfg_worklist(
+            hard_tainted, set(), hard_tainted, include_cross_clinit=False, include_lambda_captures=True
+        )
+
+        # Pass 4b: Pillar 2 absent-optional-dep / cross-loader Fabric intermediary CFG worklist
+        hard_keys = set(hard_tainted.keys())
+        hard_plus_absent: dict[tuple[str, str], list[str]] = dict(hard_tainted)
+        hard_plus_absent.update({k: v for k, v in absent_tainted.items() if k not in hard_tainted})
+        absent_tainted = {k: v for k, v in absent_tainted.items() if k not in hard_tainted}
+        _run_cfg_worklist(
+            absent_tainted, hard_keys, hard_plus_absent, include_cross_clinit=True, include_lambda_captures=False
+        )
+
+        # Pass 4c: Pure client-only / datagen unconditional trap CFG worklist
+        hard_absent_keys = hard_keys | set(absent_tainted.keys())
+        all_taint_lookup: dict[tuple[str, str], list[str]] = dict(hard_plus_absent)
+        client_tainted = {k: v for k, v in client_tainted.items() if k not in hard_absent_keys}
+        all_taint_lookup.update(client_tainted)
+        _run_cfg_worklist(
+            client_tainted, hard_absent_keys, all_taint_lookup, include_cross_clinit=True, include_lambda_captures=False
+        )
+
+        # Pass 4d: JVMS body-proven class closure for BOTH `client_classes` and `absent_dep_classes`,
+        # plus JVMS §4.10.1.9 uninstantiable client/absent-dep class closure.
+        # Soundness invariants:
+        # 1. Never prune an interface/abstract class that has live non-client abstract methods
+        #    (e.g. `ProxyImpl` with 15 server abstract methods + 1 client default method).
+        # 2. Never prune a class with a clean non-private `<init>` (e.g. `new GaugeGenerator()`)
+        #    just because its only other method is descriptor-entry-trapped (`all_live_client` must
+        #    respect constructible `<init>`!).
+        outer_changed = False
+        effective_client_types = client_classes | datagen_classes | uninstantiable_client_classes
+        effective_absent_types = absent_dep_classes | uninstantiable_absent_classes
+        for cname, p in pool_by_name.items():
+            if cname in client_classes or cname in datagen_classes or cname in absent_dep_classes or cname in all_common_mixins:
+                continue
+            if (
+                "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations
+                or any(a in UNLIFTABLE_MIXIN_ANNOTATIONS for a in p.annotations)
+            ):
+                continue
+            live_methods = [
+                m
+                for m in p.methods
+                if m.code is not None
+                and not (m.name == "<init>" and m.descriptor == "()V" and len(m.code) <= 5)
+            ]
+            if not live_methods:
+                continue
+            live_sigs = [f"{m.name}{m.descriptor}" for m in live_methods]
+            if any((cname, sig) in hard_tainted for sig in live_sigs):
+                continue
+            ctors = [m for m in p.methods if m.name == "<init>" and m.code is not None]
+            abstract_methods = [m for m in p.methods if m.code is None and (m.access_flags & 0x0400) != 0]
+
+            def _is_client_node(
+                nd: tuple[str, str],
+                _ct: set[tuple[str, str]] = client_tainted,
+                _cet: set[tuple[str, str]] = client_entry_trapped,
+            ) -> bool:
+                return nd in _ct or nd in _cet
+
+            def _is_absent_node(
+                nd: tuple[str, str],
+                _at: set[tuple[str, str]] = absent_tainted,
+                _aet: set[tuple[str, str]] = absent_entry_trapped,
+            ) -> bool:
+                return nd in _at or nd in _aet
+
+            clinit_client = (cname, "<clinit>()V") in client_tainted
+            has_live_server_abstract_for_client = any(
+                not _descriptor_mentions_client_only(m.descriptor, effective_client_types)
+                for m in abstract_methods
+            )
+            non_private_ctors = [m for m in ctors if (m.access_flags & 0x0002) == 0]
+            all_ctors_are_client = (
+                (p.access_flags & ACC_INTERFACE) == 0
+                and bool(ctors)
+                and (
+                    all(_is_client_node((cname, f"{m.name}{m.descriptor}")) for m in non_private_ctors)
+                    if non_private_ctors
+                    else all(_is_client_node((cname, f"{m.name}{m.descriptor}")) for m in ctors)
+                )
+            )
+            static_only_utility_client = (
+                (p.access_flags & ACC_INTERFACE) == 0
+                and not non_private_ctors
+                and not has_live_server_abstract_for_client
+                and any(_is_non_synthetic_static(m) for m in live_methods)
+                and all(
+                    _is_client_node((cname, f"{m.name}{m.descriptor}"))
+                    for m in live_methods
+                    if _is_non_synthetic_static(m)
+                )
+            )
+            has_server_static_non_client = any(
+                _is_non_synthetic_static(m)
+                and not _is_client_node((cname, f"{m.name}{m.descriptor}"))
+                for m in live_methods
+            )
+            if clinit_client or static_only_utility_client or (
+                all_ctors_are_client
+                and not has_server_static_non_client
+                and not has_live_server_abstract_for_client
+            ):
+                client_classes.add(cname)
+                outer_changed = True
+                continue
+            if all_ctors_are_client and cname not in uninstantiable_client_classes:
+                uninstantiable_client_classes.add(cname)
+                outer_changed = True
+
+            clinit_absent = (cname, "<clinit>()V") in absent_tainted
+            has_live_server_abstract_for_absent = any(
+                not _descriptor_mentions_absent_optional_dep(
+                    m.descriptor, pool_classes, policy, effective_absent_types, closed_world
+                )
+                and not _descriptor_mentions_client_only(m.descriptor, effective_client_types)
+                for m in abstract_methods
+            )
+            ctor_check_list = non_private_ctors if non_private_ctors else ctors
+            all_ctors_are_absent = (
+                (p.access_flags & ACC_INTERFACE) == 0
+                and bool(ctors)
+                and all(
+                    _is_absent_node((cname, f"{m.name}{m.descriptor}"))
+                    or _is_client_node((cname, f"{m.name}{m.descriptor}"))
+                    for m in ctor_check_list
+                )
+                and any(_is_absent_node((cname, f"{m.name}{m.descriptor}")) for m in ctor_check_list)
+            )
+            static_only_utility_absent = (
+                (p.access_flags & ACC_INTERFACE) == 0
+                and not non_private_ctors
+                and not has_live_server_abstract_for_absent
+                and any(_is_non_synthetic_static(m) for m in live_methods)
+                and all(
+                    _is_absent_node((cname, f"{m.name}{m.descriptor}"))
+                    or _is_client_node((cname, f"{m.name}{m.descriptor}"))
+                    for m in live_methods
+                    if _is_non_synthetic_static(m)
+                )
+                and any(
+                    _is_absent_node((cname, f"{m.name}{m.descriptor}"))
+                    for m in live_methods
+                    if _is_non_synthetic_static(m)
+                )
+            )
+            has_server_static_non_absent = any(
+                _is_non_synthetic_static(m)
+                and not _is_absent_node((cname, f"{m.name}{m.descriptor}"))
+                and not _is_client_node((cname, f"{m.name}{m.descriptor}"))
+                for m in live_methods
+            )
+            if clinit_absent or static_only_utility_absent or (
+                all_ctors_are_absent
+                and not has_server_static_non_absent
+                and not has_live_server_abstract_for_absent
+            ):
+                absent_dep_classes.add(cname)
+                outer_changed = True
+            elif all_ctors_are_absent and cname not in uninstantiable_absent_classes:
+                uninstantiable_absent_classes.add(cname)
+                outer_changed = True
+
+        # Pass 4e: Closed-world JVMS exclusive reachability + inheritance + inner-class fixed point
+        p3_changed = True
+        while p3_changed:
+            p3_changed = False
             for cname, p in pool_by_name.items():
                 if (
                     cname in client_classes
                     or cname in datagen_classes
+                    or cname in absent_dep_classes
                     or cname in all_common_mixins
-                    or "$" not in cname
                 ):
                     continue
-                if (
-                    "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations
-                    or any(a in UNLIFTABLE_MIXIN_ANNOTATIONS for a in p.annotations)
-                ):
+                if _has_direct_security_blocker(cname, p):
                     continue
-                outer = cname.rsplit("$", 1)[0]
-                if outer not in client_classes:
-                    continue
-                has_hard = any(
-                    (cname, f"{m.name}{m.descriptor}") in hard_tainted
-                    for m in p.methods
-                    if m.code is not None
-                )
-                if has_hard:
-                    continue
-                has_server_parent = any(
-                    par in policy.safe_owners
-                    and not _is_client_only_owner(par, client_classes)
-                    and par not in ("java/lang/Object", "java/lang/Record")
-                    for par in parents_of(cname)
-                )
-                if not has_server_parent:
+                if any(_is_client_only_owner(par, client_classes) for par in parents_of(cname)):
                     client_classes.add(cname)
-                    inner_changed = True
+                    p3_changed = True
+                    outer_changed = True
+                    continue
+                if any(par in absent_dep_classes for par in (p.super_class, *p.interfaces) if par):
+                    absent_dep_classes.add(cname)
+                    p3_changed = True
+                    outer_changed = True
+                    continue
+                if "$" in cname:
+                    outer = cname.rsplit("$", 1)[0]
+                    if outer in client_classes and not _has_live_server_parent(cname):
+                        client_classes.add(cname)
+                        p3_changed = True
+                        outer_changed = True
+                        continue
+                    if outer in absent_dep_classes and not _has_live_server_parent(cname):
+                        absent_dep_classes.add(cname)
+                        p3_changed = True
+                        outer_changed = True
+                        continue
+                if closed_world:
+                    if (
+                        cname in dynamically_named_classes
+                        or cname in all_service_provider_impls
+                        or any(a in _ENTRYPOINT_ANNOTATIONS for a in p.annotations)
+                        or _has_live_server_parent(cname)
+                    ):
+                        continue
+                    refs = referrers.get(cname)
+                    if refs:
+                        if all(r in client_classes or r in datagen_classes for r in refs):
+                            client_classes.add(cname)
+                            p3_changed = True
+                            outer_changed = True
+                            continue
+                        if all(
+                            r in absent_dep_classes or r in client_classes or r in datagen_classes
+                            for r in refs
+                        ) and any(r in absent_dep_classes for r in refs):
+                            absent_dep_classes.add(cname)
+                            p3_changed = True
+                            outer_changed = True
+                            continue
+
+        # JVMS §4.10.1.9 uninstantiable instance method & descriptor entry-trap cleanup
+        effective_client_param_types = client_classes | uninstantiable_client_classes
+        effective_absent_param_types = absent_dep_classes | uninstantiable_absent_classes
+
+        for cname in uninstantiable_client_classes:
+            p = pool_by_name.get(cname)
+            if p is None:
+                continue
+            for m in p.methods:
+                if (m.access_flags & 0x0008) == 0:
+                    node = (cname, f"{m.name}{m.descriptor}")
+                    if node in client_tainted:
+                        client_tainted.pop(node, None)
+                        if node not in client_entry_trapped:
+                            client_entry_trapped.add(node)
+                            outer_changed = True
+                        facts = method_facts.get(node)
+                        if facts is not None:
+                            facts.client_traps = max(facts.client_traps, 1)
+                            facts.is_entry_trapped = True
+
+        for cname in uninstantiable_absent_classes:
+            p = pool_by_name.get(cname)
+            if p is None:
+                continue
+            for m in p.methods:
+                if (m.access_flags & 0x0008) == 0:
+                    node = (cname, f"{m.name}{m.descriptor}")
+                    if node in absent_tainted:
+                        absent_tainted.pop(node, None)
+                        if node not in absent_entry_trapped:
+                            absent_entry_trapped.add(node)
+                            outer_changed = True
+                        facts = method_facts.get(node)
+                        if facts is not None:
+                            facts.absent_dep_traps = max(facts.absent_dep_traps, 1)
+                            facts.is_entry_trapped = True
+
+        for taint_map in (hard_tainted, absent_tainted, client_tainted):
+            for node in list(taint_map.keys()):
+                cname, sig = node
+                if cname in client_classes or cname in datagen_classes or cname in absent_dep_classes:
+                    continue
+                desc = "(" + sig.split("(", 1)[1] if "(" in sig else ""
+                if _descriptor_mentions_client_only(desc, effective_client_param_types):
+                    taint_map.pop(node, None)
+                    if node not in client_entry_trapped:
+                        client_entry_trapped.add(node)
+                        outer_changed = True
+                    facts = method_facts.get(node)
+                    if facts is not None:
+                        facts.client_traps = max(facts.client_traps, 1)
+                        facts.is_entry_trapped = True
+                    continue
+                if _descriptor_mentions_absent_optional_dep(
+                    desc, pool_classes, policy, effective_absent_param_types, closed_world
+                ):
+                    taint_map.pop(node, None)
+                    if node not in absent_entry_trapped:
+                        absent_entry_trapped.add(node)
+                        outer_changed = True
+                    facts = method_facts.get(node)
+                    if facts is not None:
+                        facts.absent_dep_traps = max(facts.absent_dep_traps, 1)
+                        facts.is_entry_trapped = True
+
+        if not outer_changed:
+            break
+
+    # Record final Pillar 1 & Pillar 2 trap counts on surviving Tier-2 methods
+    cold_deopt_traps: dict[tuple[str, str], int] = {}
+    absent_dep_traps: dict[tuple[str, str], int] = {}
+    for node, facts in method_facts.items():
+        if node in hard_tainted or node in absent_tainted or node in client_tainted:
+            continue
+        if facts.absent_dep_traps > 0:
+            absent_dep_traps[node] = facts.absent_dep_traps
+        bad_call_pcs, _ = _compute_node_bad_pcs(node, hard_tainted)
+        if bad_call_pcs:
+            cold_deopt_traps[node] = len(bad_call_pcs)
 
     # Whole-JAR client-only `@Mod` proof (zero data entries, zero common mixins, zero
     # ServiceLoader providers, >=1 `@Mod` entrypoint, and EVERY `@Mod` entrypoint is in
@@ -6299,6 +7174,7 @@ def _analyze_closure(
 
     tainted_methods: dict[tuple[str, str], list[str]] = {}
     tainted_methods.update(client_tainted)
+    tainted_methods.update(absent_tainted)
     tainted_methods.update(hard_tainted)
 
     return _ClosureAnalysis(
@@ -6306,6 +7182,9 @@ def _analyze_closure(
         datagen_classes=datagen_classes,
         method_facts=method_facts,
         tainted_methods=tainted_methods,
+        absent_dep_classes=absent_dep_classes,
+        cold_deopt_traps=cold_deopt_traps,
+        absent_dep_traps=absent_dep_traps,
     )
 
 
@@ -6315,11 +7194,19 @@ def _score_jar_bundle(
     shim_surface: dict[str, dict[str, set[str]]] | None,
 ) -> dict[str, Any]:
     tier1_classes = 0
+    tier1_absent_dep_classes = 0
     tier2_classes = 0
     tier2_arena_promoted = 0
     tier2_client_trapped_classes = 0
     tier2_client_trap_sites = 0
+    tier2_cold_deopt_trapped_classes = 0
+    tier2_cold_deopt_trap_sites = 0
+    tier2_absent_dep_trapped_classes = 0
+    tier2_absent_dep_trap_sites = 0
     tier3_classes = len(bundle.parse_errors)
+    tier1_methods = 0
+    tier2_methods = 0
+    tier3_methods = 0
     blocker_counts: Counter[str] = Counter()
     if bundle.parse_errors:
         blocker_counts["malformed_class"] += len(bundle.parse_errors)
@@ -6334,20 +7221,36 @@ def _score_jar_bundle(
             bundle.is_client_only_jar
             or cname in closure.client_classes
             or cname in closure.datagen_classes
+            or cname in closure.absent_dep_classes
             or _is_client_or_non_gameplay_class(parsed)
         ):
             tier1_classes += 1
+            if cname in closure.absent_dep_classes:
+                tier1_absent_dep_classes += 1
+            tier1_methods += sum(1 for m in parsed.methods if m.code is not None)
             continue
 
         class_blockers: list[str] = []
+        cls_has_unliftable = False
         for anno in parsed.annotations:
             if anno in UNLIFTABLE_MIXIN_ANNOTATIONS:
                 class_blockers.append(f"unliftable_mixin:{UNLIFTABLE_MIXIN_ANNOTATIONS[anno]}")
+                cls_has_unliftable = True
 
         class_used_arena = False
         class_client_traps = 0
+        class_cold_deopt_traps = 0
+        class_absent_dep_traps = 0
         has_live_code = False
         for method in parsed.methods:
+            sig = f"{method.name}{method.descriptor}"
+            node = (cname, sig)
+            taint = closure.tainted_methods.get(node)
+            if method.code is not None:
+                if cls_has_unliftable or taint:
+                    tier3_methods += 1
+                else:
+                    tier2_methods += 1
             if (
                 method.name == "<init>"
                 and method.descriptor == "()V"
@@ -6355,8 +7258,6 @@ def _score_jar_bundle(
                 and len(method.code) <= 5
             ):
                 continue
-            sig = f"{method.name}{method.descriptor}"
-            node = (cname, sig)
             facts = closure.method_facts.get(node)
             if method.code is not None:
                 has_live_code = True
@@ -6364,7 +7265,9 @@ def _score_jar_bundle(
                 if facts.used_arena:
                     class_used_arena = True
                 class_client_traps += facts.client_traps
-            taint = closure.tainted_methods.get(node)
+            if not taint:
+                class_cold_deopt_traps += closure.cold_deopt_traps.get(node, 0)
+                class_absent_dep_traps += closure.absent_dep_traps.get(node, 0)
             if taint:
                 class_blockers.extend(taint)
 
@@ -6379,6 +7282,12 @@ def _score_jar_bundle(
             if class_client_traps > 0:
                 tier2_client_trapped_classes += 1
                 tier2_client_trap_sites += class_client_traps
+            if class_cold_deopt_traps > 0:
+                tier2_cold_deopt_trapped_classes += 1
+                tier2_cold_deopt_trap_sites += class_cold_deopt_traps
+            if class_absent_dep_traps > 0:
+                tier2_absent_dep_trapped_classes += 1
+                tier2_absent_dep_trap_sites += class_absent_dep_traps
             continue
 
         tier3_classes += 1
@@ -6416,6 +7325,12 @@ def _score_jar_bundle(
     total_classes = tier1_classes + tier2_classes + tier3_classes
     avoiding_jvm = tier1_classes + tier2_classes
     avoid_pct = 100.0 if total_classes == 0 else round((avoiding_jvm / total_classes) * 100.0, 2)
+    total_methods = tier1_methods + tier2_methods + tier3_methods
+    method_avoid_pct = (
+        100.0
+        if total_methods == 0
+        else round(((tier1_methods + tier2_methods) / total_methods) * 100.0, 2)
+    )
     required_modules = compute_jlink_modules(tier3_jdk_refs) if tier3_classes > 0 else []
     if tier3_classes > 0:
         jar_tier = TIER3_MINIMAL_JVM
@@ -6439,12 +7354,24 @@ def _score_jar_bundle(
         },
         "total_classes": total_classes,
         TIER1_DATA_DRIVEN: tier1_classes,
+        "tier1_absent_optional_dep_classes": tier1_absent_dep_classes,
         TIER2_ZERO_JVM_WASM: tier2_classes,
         "tier2_arena_value_objects_promoted": tier2_arena_promoted,
         "tier2_client_only_trapped_classes": tier2_client_trapped_classes,
         "tier2_client_only_trap_sites": tier2_client_trap_sites,
+        "tier2_cold_deopt_trapped_classes": tier2_cold_deopt_trapped_classes,
+        "tier2_cold_deopt_trap_sites": tier2_cold_deopt_trap_sites,
+        "tier2_absent_dep_trapped_classes": tier2_absent_dep_trapped_classes,
+        "tier2_absent_dep_trap_sites": tier2_absent_dep_trap_sites,
         TIER3_MINIMAL_JVM: tier3_classes,
         "jvm_avoidance_percent": avoid_pct,
+        "total_methods": total_methods,
+        "methods_by_tier": {
+            TIER1_DATA_DRIVEN: tier1_methods,
+            TIER2_ZERO_JVM_WASM: tier2_methods,
+            TIER3_MINIMAL_JVM: tier3_methods,
+        },
+        "method_jvm_avoidance_percent": method_avoid_pct,
         "top_blockers": blocker_counts.most_common(20),
         "parse_errors": bundle.parse_errors,
         "tier3_classes": tier3_class_details[:50],
@@ -6461,11 +7388,17 @@ def classify_jar(
     jar_path: Path,
     shim_surface: dict[str, dict[str, set[str]]] | None = None,
     policy: Tier2Policy | None = None,
+    closed_world_optional_deps: bool | None = None,
 ) -> dict[str, Any]:
     """Classify one mod JAR (including nested Jar-in-Jar closure) without launching a JVM."""
     policy = policy if policy is not None else default_tier2_policy()
     bundle, embedded_client = _extract_jar_bundle(jar_path)
-    closure = _analyze_closure([bundle], embedded_client, policy)
+    closure = _analyze_closure(
+        [bundle],
+        embedded_client,
+        policy,
+        closed_world_optional_deps=closed_world_optional_deps,
+    )
     return _score_jar_bundle(bundle, closure, shim_surface)
 
 
@@ -6542,9 +7475,20 @@ def classify_paths(
         TIER2_ZERO_JVM_WASM: sum(r[TIER2_ZERO_JVM_WASM] for r in reports),
         TIER3_MINIMAL_JVM: sum(r[TIER3_MINIMAL_JVM] for r in reports),
     }
+    tier1_absent_dep = sum(r["tier1_absent_optional_dep_classes"] for r in reports)
     tier2_arena = sum(r["tier2_arena_value_objects_promoted"] for r in reports)
     tier2_client_trapped = sum(r["tier2_client_only_trapped_classes"] for r in reports)
     tier2_client_trap_sites = sum(r["tier2_client_only_trap_sites"] for r in reports)
+    tier2_cold_deopt_trapped = sum(r["tier2_cold_deopt_trapped_classes"] for r in reports)
+    tier2_cold_deopt_trap_sites = sum(r["tier2_cold_deopt_trap_sites"] for r in reports)
+    tier2_absent_dep_trapped = sum(r["tier2_absent_dep_trapped_classes"] for r in reports)
+    tier2_absent_dep_trap_sites = sum(r["tier2_absent_dep_trap_sites"] for r in reports)
+    total_methods = sum(r["total_methods"] for r in reports)
+    methods_by_tier = {
+        TIER1_DATA_DRIVEN: sum(r["methods_by_tier"][TIER1_DATA_DRIVEN] for r in reports),
+        TIER2_ZERO_JVM_WASM: sum(r["methods_by_tier"][TIER2_ZERO_JVM_WASM] for r in reports),
+        TIER3_MINIMAL_JVM: sum(r["methods_by_tier"][TIER3_MINIMAL_JVM] for r in reports),
+    }
     jars_by_tier = {tier: 0 for tier in TIER_RANK}
     for r in reports:
         jars_by_tier[r["tier"]] += 1
@@ -6564,6 +7508,10 @@ def classify_paths(
     avoid_pct = (
         100.0 if total_classes == 0 else round((zero_jvm_classes / total_classes) * 100.0, 2)
     )
+    zero_jvm_methods = methods_by_tier[TIER1_DATA_DRIVEN] + methods_by_tier[TIER2_ZERO_JVM_WASM]
+    method_avoid_pct = (
+        100.0 if total_methods == 0 else round((zero_jvm_methods / total_methods) * 100.0, 2)
+    )
     return {
         "schema": REPORT_SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -6578,10 +7526,18 @@ def classify_paths(
         "required_jvm_modules": sorted(agg_modules) if needs_jre else [],
         "total_classes": total_classes,
         "classes_by_tier": classes_by_tier,
+        "tier1_absent_optional_dep_classes": tier1_absent_dep,
         "tier2_arena_value_objects_promoted": tier2_arena,
         "tier2_client_only_trapped_classes": tier2_client_trapped,
         "tier2_client_only_trap_sites": tier2_client_trap_sites,
+        "tier2_cold_deopt_trapped_classes": tier2_cold_deopt_trapped,
+        "tier2_cold_deopt_trap_sites": tier2_cold_deopt_trap_sites,
+        "tier2_absent_dep_trapped_classes": tier2_absent_dep_trapped,
+        "tier2_absent_dep_trap_sites": tier2_absent_dep_trap_sites,
         "jvm_avoidance_percent": avoid_pct,
+        "total_methods": total_methods,
+        "methods_by_tier": methods_by_tier,
+        "method_jvm_avoidance_percent": method_avoid_pct,
         "top_blockers": agg_blockers.most_common(25),
         "top_missing_shim_symbols": agg_missing.most_common(40),
         "jars": reports,
@@ -6719,13 +7675,24 @@ def main(argv: list[str] | None = None) -> int:
         f"{report['jars_requiring_minimal_jvm']} minimal-JVM"
     )
     classes = report["classes_by_tier"]
+    methods = report["methods_by_tier"]
     print(
         f"Classes: total={report['total_classes']} "
         f"{TIER1_DATA_DRIVEN}={classes[TIER1_DATA_DRIVEN]} "
+        f"(absent_opt={report['tier1_absent_optional_dep_classes']}) "
         f"{TIER2_ZERO_JVM_WASM}={classes[TIER2_ZERO_JVM_WASM]} "
-        f"(arena={report['tier2_arena_value_objects_promoted']}) "
+        f"(arena={report['tier2_arena_value_objects_promoted']}, "
+        f"cold_deopt={report['tier2_cold_deopt_trapped_classes']}, "
+        f"absent_dep_trap={report['tier2_absent_dep_trapped_classes']}) "
         f"{TIER3_MINIMAL_JVM}={classes[TIER3_MINIMAL_JVM]} "
         f"-> {report['jvm_avoidance_percent']}% avoid JVM"
+    )
+    print(
+        f"Methods: total={report['total_methods']} "
+        f"{TIER1_DATA_DRIVEN}={methods[TIER1_DATA_DRIVEN]} "
+        f"{TIER2_ZERO_JVM_WASM}={methods[TIER2_ZERO_JVM_WASM]} "
+        f"{TIER3_MINIMAL_JVM}={methods[TIER3_MINIMAL_JVM]} "
+        f"-> {report['method_jvm_avoidance_percent']}% avoid JVM"
     )
     if report["needs_jre"]:
         print(f"Required JVM modules: {', '.join(report['required_jvm_modules'])}")

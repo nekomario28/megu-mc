@@ -406,9 +406,17 @@ pub enum VmError {
         owner: String,
         member: String,
     },
-    /// Polymorphic hybrid dispatch encountered a concrete runtime receiver whose
-    /// override is outside the verified Tier-2 method table; all hook-local
-    /// writes are rolled back so the host can fail closed or route to Tier-3.
+    /// Server-side execution entered a branch referencing an absent optional
+    /// third-party mod class or cross-loader Fabric intermediary class not
+    /// present on the active dedicated-server classpath (JVMS §5.3.5 / §5.4.3).
+    AbsentOptionalDepOnServer {
+        owner: String,
+        member: String,
+    },
+    /// Polymorphic hybrid dispatch or CFG-proven cold-branch deoptimization
+    /// reached a Tier-3 target outside the verified Tier-2 method table; all
+    /// hook-local writes are rolled back so the host can fail closed or route
+    /// to Tier-3.
     Tier3DispatchFallback {
         class: String,
         method: String,
@@ -555,6 +563,12 @@ impl fmt::Display for VmError {
             Self::IllegalMonitorState(why) => write!(f, "illegal monitor state: {why}"),
             Self::ClientOnlyApiOnServer { owner, member } => {
                 write!(f, "client-only API invoked on server: {owner}.{member}")
+            }
+            Self::AbsentOptionalDepOnServer { owner, member } => {
+                write!(
+                    f,
+                    "absent optional dependency or cross-loader API invoked on server: {owner}.{member}"
+                )
             }
             Self::Tier3DispatchFallback {
                 class,
@@ -1132,6 +1146,12 @@ pub enum ArenaPayload {
         class: &'static str,
         hold_count: u32,
     },
+    /// Deterministic single-thread hook-local `java/util/concurrent/locks/StampedLock`.
+    StampedLock {
+        stamp: i64,
+        read_holds: u32,
+        write_locked: bool,
+    },
     /// Pure immutable 32-bit ARGB `java/awt/Color` value object (no AWT/windowing).
     Color {
         argb: i32,
@@ -1271,6 +1291,11 @@ pub enum StreamCollectorKind {
         downstream: Box<StreamCollectorKind>,
         finisher: WideValue,
     },
+    Custom {
+        supplier: WideValue,
+        accumulator: WideValue,
+        finisher: Option<WideValue>,
+    },
 }
 
 /// Supported pure `java/util/Comparator` descriptors.
@@ -1363,6 +1388,7 @@ impl ArenaPayload {
             Self::Gson { class, .. }
             | Self::ReentrantLock { class, .. }
             | Self::DecimalFormat { class, .. } => Some(*class),
+            Self::StampedLock { .. } => Some("java/util/concurrent/locks/StampedLock"),
             Self::FutureVal { .. } => Some("java/util/concurrent/CompletableFuture"),
             Self::LongStream { .. } => Some("java/util/stream/LongStream"),
             Self::DoubleStream { .. } => Some("java/util/stream/DoubleStream"),
@@ -1411,6 +1437,7 @@ impl ArenaPayload {
             | Self::Gson { class, .. }
             | Self::ReentrantLock { class, .. }
             | Self::DecimalFormat { class, .. } => Cow::Borrowed(*class),
+            Self::StampedLock { .. } => Cow::Borrowed("java/util/concurrent/locks/StampedLock"),
             Self::Iterator { .. } => Cow::Borrowed("java/util/Iterator"),
             Self::MapEntry { .. } => Cow::Borrowed("java/util/Map$Entry"),
             Self::StringBuilder { .. } => Cow::Borrowed("java/lang/StringBuilder"),
@@ -2170,6 +2197,134 @@ pub fn descriptor_mentions_client_only(descriptor: &str) -> bool {
     false
 }
 
+/// Returns `true` if `internal` names a Fabric intermediary Minecraft class
+/// (`net/minecraft/class_<digits>` or inner `$...` of one). On Mojang-mapped
+/// NeoForge dedicated servers where intermediary classes do not exist on the
+/// classpath, any reference throws `NoClassDefFoundError` (JVMS §5.3.5).
+pub fn is_fabric_intermediary_class(internal: &str) -> bool {
+    let Some(rest) = internal.strip_prefix("net/minecraft/class_") else {
+        return false;
+    };
+    let digits = rest.split('$').next().unwrap_or("");
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` if `internal` belongs to the JDK, Vanilla, Mojang, NeoForge,
+/// Forge, or bundled Minecraft runtime libraries (never treated as an absent
+/// optional third-party mod — missing symbols there remain real Tier-3 blockers).
+fn is_runtime_or_loader_core_namespace(internal: &str) -> bool {
+    if is_forbidden_class(internal) {
+        return true;
+    }
+    const CORE_PREFIXES: &[&str] = &[
+        "java/",
+        "javax/",
+        "jdk/",
+        "sun/",
+        "com/sun/",
+        "org/w3c/",
+        "org/xml/",
+        "org/ietf/",
+        "org/omg/",
+        "net/minecraft/",
+        "com/mojang/",
+        "net/neoforged/",
+        "net/minecraftforge/",
+        "cpw/mods/",
+        "org/spongepowered/",
+        "org/objectweb/asm/",
+        "io/netty/",
+        "com/google/",
+        "org/apache/",
+        "org/slf4j/",
+        "it/unimi/dsi/",
+        "org/joml/",
+        "org/lwjgl/",
+        "com/electronwill/",
+        "kotlin/",
+        "kotlinx/",
+        "scala/",
+        "org/jetbrains/",
+        "org/checkerframework/",
+        "com/ibm/icu/",
+        "oshi/",
+        "ca/weblite/",
+        "joptsimple/",
+    ];
+    CORE_PREFIXES.iter().any(|p| internal.starts_with(p))
+}
+
+/// Returns `true` if a JVM method descriptor mentions any class that is provably
+/// absent from the closed-world dedicated-server classpath (`VerifiedClassPool`).
+fn descriptor_mentions_absent_optional_dep(descriptor: &str, pool: &VerifiedClassPool) -> bool {
+    let bytes = descriptor.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'L' {
+            if let Some(rel_end) = descriptor[i + 1..].find(';') {
+                let internal = &descriptor[i + 1..i + 1 + rel_end];
+                if pool.is_absent_optional_dep_class(internal) {
+                    return true;
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` if a JVM method descriptor mentions any `Dist.CLIENT`-only or
+/// datagen-only class, including pool classes annotated `@OnlyIn(Dist.CLIENT)` /
+/// `@Environment(EnvType.CLIENT)` or extending a client/datagen class.
+fn descriptor_mentions_client_only_with_pool(
+    descriptor: &str,
+    pool: Option<&VerifiedClassPool>,
+) -> bool {
+    let Some(pool) = pool else {
+        return descriptor_mentions_client_only(descriptor);
+    };
+    let bytes = descriptor.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'L' {
+            if let Some(rel_end) = descriptor[i + 1..].find(';') {
+                let internal = &descriptor[i + 1..i + 1 + rel_end];
+                if pool.is_client_only_class(internal) {
+                    return true;
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when a method carries an authoritative client-only stripping
+/// annotation (`@OnlyIn(Dist.CLIENT)` or `@Environment(EnvType.CLIENT)`).
+fn method_has_client_only_annotation(
+    annotations: &BTreeMap<String, BTreeMap<String, AnnotationValue>>,
+) -> bool {
+    for ann_name in [
+        "net/neoforged/api/distmarker/OnlyIn",
+        "net/minecraftforge/api/distmarker/OnlyIn",
+        "net/fabricmc/api/Environment",
+    ] {
+        if let Some(pairs) = annotations.get(ann_name) {
+            if matches!(
+                pairs.get("value"),
+                Some(AnnotationValue::Enum(_, val)) if val == "CLIENT"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Forbidden-prefix owners for which an explicit, method-level pure non-IO /
 /// non-reflective subset is allowlisted inside [`PureJdkOp::resolve`]. Every
 /// method outside that exact signature allowlist still fails closed with
@@ -2451,6 +2606,11 @@ impl ShimSurface {
         self.classes.is_empty()
     }
 
+    /// `true` when `class` is present in the loaded shim surface (regardless of backing tier).
+    pub fn contains_class(&self, class: &str) -> bool {
+        self.classes.contains_key(class)
+    }
+
     /// `true` when `class` (or any surface ancestor) is backed and declares `name:descriptor`.
     pub fn declares_backed_field(&self, class: &str, name: &str, descriptor: &str) -> bool {
         self.declares_backed_field_inner(class, name, descriptor, false)
@@ -2530,15 +2690,13 @@ impl ShimSurface {
         if actual == target || target == "java/lang/Object" {
             return true;
         }
-        if actual.starts_with('[') {
+        if let Some(actual_elem) = actual.strip_prefix('[') {
             if matches!(target, "java/lang/Cloneable" | "java/io/Serializable") {
                 return true;
             }
-            if !target.starts_with('[') {
+            let Some(target_elem) = target.strip_prefix('[') else {
                 return false;
-            }
-            let actual_elem = &actual[1..];
-            let target_elem = &target[1..];
+            };
             if actual_elem.starts_with('[') && target_elem.starts_with('[') {
                 return self.is_assignable_depth(actual_elem, target_elem, extra_edge, depth + 1);
             }
@@ -3477,6 +3635,7 @@ fn standard_jdk_supertypes(actual: &str) -> Option<&'static [&'static str]> {
             "java/util/concurrent/locks/ReadWriteLock",
             "java/io/Serializable",
         ]),
+        "java/util/concurrent/locks/StampedLock" => Some(&["java/io/Serializable"]),
         "java/text/DecimalFormat" => Some(&[
             "java/text/NumberFormat",
             "java/text/Format",
@@ -4241,6 +4400,7 @@ pub fn builtin_arena_constructible(class: &str, descriptor: Option<&str>) -> boo
         "java/util/concurrent/CompletableFuture" => &["()V"],
         "java/util/concurrent/locks/ReentrantLock"
         | "java/util/concurrent/locks/ReentrantReadWriteLock" => &["()V", "(Z)V"],
+        "java/util/concurrent/locks/StampedLock" => &["()V"],
         "java/awt/Color" => &[
             "(I)V",
             "(IZ)V",
@@ -6074,6 +6234,8 @@ pub struct ParsedMethod {
     pub code: Vec<u8>,
     /// Parsed `Code.exception_table` handlers in declaration order.
     pub exception_table: Vec<ParsedExceptionHandler>,
+    /// Parsed `RuntimeVisibleAnnotations` on this method (internal annotation class -> pairs).
+    pub annotations: BTreeMap<String, BTreeMap<String, AnnotationValue>>,
 }
 
 /// One `BootstrapMethods` table entry: the bootstrap method handle plus
@@ -6379,10 +6541,16 @@ pub fn parse_class_methods(bytes: &[u8]) -> Result<ParsedClassMethods, VmError> 
             return Err(VmError::LimitExceeded("method attributes_count"));
         }
         let mut code: Option<(u16, u16, Vec<u8>, Vec<ParsedExceptionHandler>)> = None;
+        let mut method_annotations: BTreeMap<String, BTreeMap<String, AnnotationValue>> =
+            BTreeMap::new();
         for _ in 0..attr_count {
             let attr_name = cp.utf8(r.u2("attribute_name_index")?, "attribute name")?;
             let len = r.u4("attribute_length")? as usize;
             let payload = r.take(len, "method attribute payload")?;
+            if attr_name == "RuntimeVisibleAnnotations" {
+                parse_runtime_visible_annotations(payload, &cp, &mut method_annotations);
+                continue;
+            }
             if attr_name == "AnnotationDefault" && is_annotation_iface {
                 let mut ac = Cursor::new(payload);
                 if let Some(val) = parse_annotation_element_value(&mut ac, &cp, 0) {
@@ -6452,6 +6620,7 @@ pub fn parse_class_methods(bytes: &[u8]) -> Result<ParsedClassMethods, VmError> 
                 max_locals,
                 code: code_bytes,
                 exception_table,
+                annotations: method_annotations,
             });
         } else if is_annotation_iface && descriptor.starts_with("()") {
             annotation_methods.push((name, descriptor));
@@ -7679,6 +7848,10 @@ enum RuntimeStdOp {
     GsonToJsonTyped,
     GsonHelperParse,
     GsonHelperFromJson,
+    // Step B: Collector.of (4/5-arg pure custom collector) & deterministic single-thread StampedLock.
+    CollectorOf4,
+    CollectorOf5,
+    StampedLockOp(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7808,6 +7981,12 @@ enum ExtPureOp {
     DequeGetLast,
     DequeRemoveLast,
     ListReversed,
+    // java/util/Stack (Vector-backed LIFO semantics at tail)
+    StackPush,
+    StackPop,
+    StackPeek,
+    StackEmpty,
+    StackSearch,
     // java/util/UUID
     UuidFromString,
     UuidNameUuidFromBytes,
@@ -7974,6 +8153,8 @@ enum PureConstKind {
     TriStateConst(&'static str),
     MonthConst(&'static str),
     ChronoUnitConst(&'static str),
+    DataFixReference,
+    CollectorCharacteristic(&'static str),
 }
 
 impl PureJdkOp {
@@ -14224,6 +14405,79 @@ impl RuntimeStdOp {
             (false, "java/util/zip/CRC32" | "java/util/zip/Checksum", "reset", "()V") => {
                 Some(Self::Crc32Op(4))
             }
+            // Step B: Collector.of (4/5-arg custom pure collector) & deterministic StampedLock.
+            (
+                true,
+                "java/util/stream/Collector",
+                "of",
+                "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorOf4),
+            (
+                true,
+                "java/util/stream/Collector",
+                "of",
+                "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;Ljava/util/function/Function;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;",
+            ) => Some(Self::CollectorOf5),
+            (false, "java/util/concurrent/locks/StampedLock", "tryOptimisticRead", "()J") => {
+                Some(Self::StampedLockOp(0))
+            }
+            (false, "java/util/concurrent/locks/StampedLock", "validate", "(J)Z") => {
+                Some(Self::StampedLockOp(1))
+            }
+            (
+                false,
+                "java/util/concurrent/locks/StampedLock",
+                "readLock" | "readLockInterruptibly" | "tryReadLock",
+                "()J",
+            ) => Some(Self::StampedLockOp(2)),
+            (
+                false,
+                "java/util/concurrent/locks/StampedLock",
+                "writeLock" | "writeLockInterruptibly" | "tryWriteLock",
+                "()J",
+            ) => Some(Self::StampedLockOp(3)),
+            (
+                false,
+                "java/util/concurrent/locks/StampedLock",
+                "unlockRead" | "unlockWrite" | "unlock",
+                "(J)V",
+            ) => Some(Self::StampedLockOp(4)),
+            (false, "java/util/concurrent/locks/StampedLock", "tryUnlockRead", "()Z") => {
+                Some(Self::StampedLockOp(5))
+            }
+            (false, "java/util/concurrent/locks/StampedLock", "tryUnlockWrite", "()Z") => {
+                Some(Self::StampedLockOp(6))
+            }
+            (false, "java/util/concurrent/locks/StampedLock", "isReadLocked", "()Z") => {
+                Some(Self::StampedLockOp(7))
+            }
+            (false, "java/util/concurrent/locks/StampedLock", "isWriteLocked", "()Z") => {
+                Some(Self::StampedLockOp(8))
+            }
+            (false, "java/util/concurrent/locks/StampedLock", "tryConvertToWriteLock", "(J)J") => {
+                Some(Self::StampedLockOp(9))
+            }
+            (false, "java/util/concurrent/locks/StampedLock", "tryConvertToReadLock", "(J)J") => {
+                Some(Self::StampedLockOp(10))
+            }
+            (
+                false,
+                "java/util/concurrent/locks/StampedLock",
+                "tryConvertToOptimisticRead",
+                "(J)J",
+            ) => Some(Self::StampedLockOp(11)),
+            (
+                false,
+                "java/util/concurrent/locks/StampedLock",
+                "asReadLock" | "asWriteLock",
+                "()Ljava/util/concurrent/locks/Lock;",
+            ) => Some(Self::StampedLockOp(12)),
+            (
+                false,
+                "java/util/concurrent/locks/StampedLock",
+                "asReadWriteLock",
+                "()Ljava/util/concurrent/locks/ReadWriteLock;",
+            ) => Some(Self::StampedLockOp(13)),
             _ => None,
         }
     }
@@ -14325,7 +14579,8 @@ impl RuntimeStdOp {
             | Self::PointOp(2)
             | Self::PointOp(3)
             | Self::PointOp(4)
-            | Self::GsonToJsonAppendable => (3, -3),
+            | Self::GsonToJsonAppendable
+            | Self::StampedLockOp(4) => (3, -3),
             // 4 slots -> 0 slots
             Self::ValidateCheck(4)
             | Self::CalendarOp(5)
@@ -14334,8 +14589,8 @@ impl RuntimeStdOp {
             | Self::InMemStreamOp(16)
             | Self::ObfReflSetPrivateValue
             | Self::Crc32Op(2) => (4, -4),
-            // 5 slots -> 1 slot (recv + 2 doubles -> boolean)
-            Self::AtomicDoubleOp(5) => (5, -4),
+            // 5 slots -> 1 slot (recv + 2 doubles -> boolean, or 5 refs -> ref)
+            Self::AtomicDoubleOp(5) | Self::CollectorOf5 => (5, -4),
             // 1 slot -> 2 slots (long / double return)
             Self::LongStreamSum
             | Self::LongStreamCount
@@ -14352,7 +14607,10 @@ impl RuntimeStdOp {
             | Self::JavaTimeOp(5)
             | Self::PointOp(0)
             | Self::PointOp(1)
-            | Self::Crc32Op(3) => (1, 1),
+            | Self::Crc32Op(3)
+            | Self::StampedLockOp(0)
+            | Self::StampedLockOp(2)
+            | Self::StampedLockOp(3) => (1, 1),
             // 2 slots -> 2 slots (recv + ref -> long)
             Self::InMemStreamOp(24) | Self::TemporalAmountOp(1) => (2, 0),
             // 3 slots -> 2 slots (recv + long/double -> long/double)
@@ -14361,7 +14619,10 @@ impl RuntimeStdOp {
             | Self::InMemStreamOp(23)
             | Self::AtomicDoubleOp(2)
             | Self::AtomicDoubleOp(3)
-            | Self::AtomicDoubleOp(4) => (3, -1),
+            | Self::AtomicDoubleOp(4)
+            | Self::StampedLockOp(9)
+            | Self::StampedLockOp(10)
+            | Self::StampedLockOp(11) => (3, -1),
             // 2 slots -> 1 slot (single long/double arg -> ref)
             Self::LongStreamOf1
             | Self::DoubleStreamOf1
@@ -14375,7 +14636,8 @@ impl RuntimeStdOp {
             | Self::DoubleStreamLimit
             | Self::DoubleStreamSkip
             | Self::DecimalFormatFormatDouble
-            | Self::DecimalFormatFormatLong => (3, -2),
+            | Self::DecimalFormatFormatLong
+            | Self::StampedLockOp(1) => (3, -2),
             // 4 slots -> 1 slot (2 longs -> ref, or 4 category-1 args -> ref)
             Self::LongStreamRange(_)
             | Self::CollectorsToMap4
@@ -14386,7 +14648,8 @@ impl RuntimeStdOp {
             | Self::StringBuilderSubOp(5)
             | Self::InMemStreamOp(3)
             | Self::InMemStreamOp(5)
-            | Self::StreamWave5Op(2) => (4, -3),
+            | Self::StreamWave5Op(2)
+            | Self::CollectorOf4 => (4, -3),
             // 3 slots -> 1 slot (3 category-1 args -> ref/int)
             Self::GsonBuilderConfigInt2
             | Self::GsonBuilderRegisterAdapter
@@ -14637,7 +14900,8 @@ impl RuntimeStdOp {
             | Self::ServiceLoaderForEach
             | Self::PointOp(5)
             | Self::Crc32Op(0)
-            | Self::Crc32Op(1) => (2, -2),
+            | Self::Crc32Op(1)
+            | Self::StampedLockOp(4) => (2, -2),
             Self::ValidateCheck(3)
             | Self::ValidateCheck(4)
             | Self::ValidateCheck(10)
@@ -14663,7 +14927,9 @@ impl RuntimeStdOp {
             | Self::StringBuilderSubOp(5)
             | Self::InMemStreamOp(3)
             | Self::InMemStreamOp(5)
-            | Self::StreamWave5Op(2) => (4, -3),
+            | Self::StreamWave5Op(2)
+            | Self::CollectorOf4 => (4, -3),
+            Self::CollectorOf5 => (5, -4),
             Self::GsonBuilderConfigInt2
             | Self::GsonBuilderRegisterAdapter
             | Self::GsonFromJson
@@ -14841,7 +15107,11 @@ impl RuntimeStdOp {
             | Self::TriStateOp(3)
             | Self::TypeTokenOp(3)
             | Self::StreamMapMulti
-            | Self::TemporalAmountOp(1) => (2, -1),
+            | Self::TemporalAmountOp(1)
+            | Self::StampedLockOp(1)
+            | Self::StampedLockOp(9)
+            | Self::StampedLockOp(10)
+            | Self::StampedLockOp(11) => (2, -1),
             _ => (1, 0),
         }
     }
@@ -15183,6 +15453,18 @@ impl ExtPureOp {
                 "peek" | "peekFirst",
                 "()Ljava/lang/Object;",
             ) => Some(Self::DequePeek),
+            (
+                false,
+                "java/util/Stack",
+                "push",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+            ) => Some(Self::StackPush),
+            (false, "java/util/Stack", "pop", "()Ljava/lang/Object;") => Some(Self::StackPop),
+            (false, "java/util/Stack", "peek", "()Ljava/lang/Object;") => Some(Self::StackPeek),
+            (false, "java/util/Stack", "empty", "()Z") => Some(Self::StackEmpty),
+            (false, "java/util/Stack", "search", "(Ljava/lang/Object;)I") => {
+                Some(Self::StackSearch)
+            }
             (
                 false,
                 "java/util/Deque"
@@ -15857,6 +16139,8 @@ impl ExtPureOp {
             | Self::StringGetBytes(true)
             | Self::StringCodePointAt
             | Self::DequeOffer
+            | Self::StackPush
+            | Self::StackSearch
             | Self::UuidCompareTo
             | Self::ByteBufOrderSet
             | Self::ByteBufPositionSet
@@ -15946,13 +16230,15 @@ impl ExtPureOp {
             | Self::AtomicCompareAndSetRef => (3, -2),
             Self::ByteBufPutBytes3(true) | Self::ByteBufReadBytes3 => (4, -3),
             Self::ReflectArrayNewInstance
-            | Self::ReflectArrayGet(0 | 1 | 2 | 3 | 4)
+            | Self::ReflectArrayGet(0..=4)
             | Self::ClassAsSubclass
             | Self::StringSplit(false)
             | Self::StringMatches
             | Self::StringGetBytes(true)
             | Self::StringCodePointAt
             | Self::DequeOffer
+            | Self::StackPush
+            | Self::StackSearch
             | Self::UuidCompareTo
             | Self::ByteBufOrderSet
             | Self::ByteBufPositionSet
@@ -16001,7 +16287,7 @@ impl ExtPureOp {
 /// Count `Lcom/mojang/datafixers/kinds/App;` parameters (1..=16) for `RecordCodecBuilder$Instance.group`.
 fn count_dfu_app_params(descriptor: &str) -> Option<u8> {
     let close = descriptor.find(')')?;
-    let body = descriptor.strip_prefix('(')?[..close - 1].as_bytes();
+    let body = &descriptor.strip_prefix('(')?.as_bytes()[..close - 1];
     let ret = &descriptor[close + 1..];
     let unit = b"Lcom/mojang/datafixers/kinds/App;";
     if body.is_empty() || !body.len().is_multiple_of(unit.len()) {
@@ -16217,8 +16503,6 @@ enum Insn {
     /// whose public/protected field is declared in `shim-surface.json` (`putstatic`
     /// and `at_fields` remain strictly rejected).
     WriteSurfaceField {
-        #[allow(dead_code)]
-        owner: String,
         name: String,
         value_type: WideType,
     },
@@ -16253,6 +16537,32 @@ enum Insn {
     ArrayClone,
     /// JVMS §5.4.3 fail-closed trap for server-unreachable `Dist.CLIENT`-only API references.
     ClientOnlyTrap {
+        owner: String,
+        member: String,
+        pops: usize,
+        push_slots: usize,
+        elem_pops: usize,
+        elem_push: usize,
+    },
+    /// CFG-proven cold-branch deoptimization trap (Pillar 1): replaces a pool
+    /// call or lambda whose target failed Tier-2 verification, ONLY when CFG
+    /// reachability proves a clean path from `pc = 0` to normal return exists
+    /// avoiding all Tier-3 call sites. Entering it rolls back all hook-local
+    /// writes and returns [`VmError::Tier3DispatchFallback`].
+    Tier3CallTrap {
+        class: String,
+        method: String,
+        descriptor: String,
+        pops: usize,
+        push_slots: usize,
+        elem_pops: usize,
+        elem_push: usize,
+    },
+    /// Closed-world JVMS §5.3.5 / §5.4.3 fail-closed trap (Pillar 2) for an
+    /// absent optional third-party mod class or cross-loader Fabric intermediary
+    /// class not present on the dedicated-server classpath. Entering it rolls
+    /// back all hook-local writes and returns [`VmError::AbsentOptionalDepOnServer`].
+    AbsentOptionalDepTrap {
         owner: String,
         member: String,
         pops: usize,
@@ -16324,14 +16634,10 @@ enum Insn {
         class: String,
     },
     GetPoolField {
-        #[allow(dead_code)]
-        owner: String,
         name: String,
         value_type: WideType,
     },
     PutPoolField {
-        #[allow(dead_code)]
-        owner: String,
         name: String,
         value_type: WideType,
     },
@@ -16496,6 +16802,8 @@ impl Insn {
                 | Self::SwitchBootstrap { .. }
                 | Self::ArrayClone
                 | Self::ClientOnlyTrap { .. }
+                | Self::Tier3CallTrap { .. }
+                | Self::AbsentOptionalDepTrap { .. }
                 | Self::PopGoto { .. }
                 | Self::PopN(_)
                 | Self::NewPoolObject { .. }
@@ -16615,6 +16923,12 @@ impl Insn {
             Self::SwitchBootstrap { .. } => (2, -1),
             Self::ArrayClone => (1, 0),
             Self::ClientOnlyTrap {
+                pops, push_slots, ..
+            }
+            | Self::Tier3CallTrap {
+                pops, push_slots, ..
+            }
+            | Self::AbsentOptionalDepTrap {
                 pops, push_slots, ..
             } => (*pops, *push_slots as i32 - *pops as i32),
             Self::PopGoto { pops, .. } | Self::PopN(pops) => (*pops, -(*pops as i32)),
@@ -16763,6 +17077,16 @@ impl Insn {
             }
             Self::WriteSurfaceField { .. } => (2, -2),
             Self::ClientOnlyTrap {
+                elem_pops,
+                elem_push,
+                ..
+            }
+            | Self::Tier3CallTrap {
+                elem_pops,
+                elem_push,
+                ..
+            }
+            | Self::AbsentOptionalDepTrap {
                 elem_pops,
                 elem_push,
                 ..
@@ -17021,6 +17345,11 @@ pub struct VerifiedClassPool {
     resources: BTreeMap<String, Vec<u8>>,
     /// Boot-frozen read-only static fields `(owner_internal_name, field_name) -> WideValue`.
     frozen_statics: BTreeMap<(String, String), WideValue>,
+    /// Explicitly declared absent optional-mod classes not present on the active server classpath.
+    absent_optional_dep_classes: BTreeSet<String>,
+    /// When `true`, any non-core, non-forbidden third-party class absent from the pool
+    /// and loaded shim surface is treated as an absent optional dependency (JVMS §5.3.5).
+    closed_world_optional_deps: bool,
 }
 
 impl VerifiedClassPool {
@@ -17032,7 +17361,90 @@ impl VerifiedClassPool {
             at_widened_fields: BTreeSet::new(),
             resources: BTreeMap::new(),
             frozen_statics: BTreeMap::new(),
+            absent_optional_dep_classes: BTreeSet::new(),
+            closed_world_optional_deps: false,
         }
+    }
+
+    /// Explicitly mark a non-core, non-forbidden third-party class as absent from the
+    /// active dedicated-server classpath so references lower to fail-closed
+    /// [`Insn::AbsentOptionalDepTrap`].
+    pub fn mark_absent_optional_dep_class(&mut self, internal_name: impl Into<String>) {
+        let name = internal_name.into().replace('.', "/");
+        if !is_forbidden_class(&name) && !is_runtime_or_loader_core_namespace(&name) {
+            self.absent_optional_dep_classes.insert(name);
+        }
+    }
+
+    /// Enable or disable closed-world optional-dependency detection (Pillar 2):
+    /// when enabled, any non-core, non-forbidden third-party class missing from
+    /// both this pool and the loaded shim surface is classified as an absent
+    /// optional dependency under JVMS §5.3.5.
+    pub fn set_closed_world_optional_deps(&mut self, enabled: bool) {
+        self.closed_world_optional_deps = enabled;
+    }
+
+    /// Returns `true` iff `internal` is provably absent from the active
+    /// dedicated-server classpath as either a cross-loader Fabric intermediary
+    /// class (`net/minecraft/class_<digits>`) or an absent optional third-party
+    /// mod class. Never returns `true` for forbidden/security-sensitive or core
+    /// JDK/Vanilla/NeoForge/library classes.
+    pub fn is_absent_optional_dep_class(&self, internal: &str) -> bool {
+        if is_forbidden_class(internal) {
+            return false;
+        }
+        if is_fabric_intermediary_class(internal) {
+            return !self.classes.contains_key(internal);
+        }
+        if self.absent_optional_dep_classes.contains(internal) {
+            return !self.classes.contains_key(internal);
+        }
+        if !self.closed_world_optional_deps {
+            return false;
+        }
+        if is_runtime_or_loader_core_namespace(internal)
+            || is_client_or_datagen_trap_class(internal)
+            || self.classes.contains_key(internal)
+            || shim_surface().contains_class(internal)
+            || builtin_arena_constructible(internal, None)
+        {
+            return false;
+        }
+        internal.contains('/') && !internal.starts_with('[')
+    }
+
+    /// Returns `true` when `internal` is provably `Dist.CLIENT`-only or
+    /// datagen-only from authoritative metadata: built-in client/datagen
+    /// boundaries, `@OnlyIn(Dist.CLIENT)` / `@Environment(EnvType.CLIENT)`
+    /// class annotations, or inheriting from a client/datagen class in the pool.
+    pub fn is_client_only_class(&self, internal: &str) -> bool {
+        if is_client_or_datagen_trap_class(internal) {
+            return true;
+        }
+        let mut cursor = Some(internal);
+        let mut depth = 0usize;
+        while let Some(name) = cursor {
+            if depth > 64 {
+                break;
+            }
+            depth += 1;
+            let Some(cls) = self.classes.get(name) else {
+                break;
+            };
+            if method_has_client_only_annotation(&cls.class_annotations) {
+                return true;
+            }
+            for iface in &cls.interfaces {
+                if is_client_or_datagen_trap_class(iface) {
+                    return true;
+                }
+            }
+            if !cls.super_class.is_empty() && is_client_or_datagen_trap_class(&cls.super_class) {
+                return true;
+            }
+            cursor = (!cls.super_class.is_empty()).then_some(cls.super_class.as_str());
+        }
+        false
     }
 
     /// Seed one boot-frozen read-only static field value `(owner, field)` captured
@@ -17515,12 +17927,26 @@ impl VerifiedClassPool {
         Ok(root)
     }
 
-    /// Per-method hybrid verification (Wave 6): verifies `(class_name, name, descriptor)`
-    /// and every concrete `Static`/`Special`/`<clinit>`/`MakeLambda` dependency strictly
-    /// fail-closed, while permitting polymorphic `Virtual`/`Interface` call sites when
-    /// at least one concrete implementation verifies in Tier-2. If runtime dispatch later
-    /// encounters a concrete receiver outside the verified Tier-2 table, execution rolls
-    /// back all hook-local writes and returns [`VmError::Tier3DispatchFallback`].
+    /// Per-method hybrid verification (Wave 6 + Step B Pillar 1 & 2):
+    /// verifies `(class_name, name, descriptor)` and its reachable closure.
+    ///
+    /// - Polymorphic `Virtual`/`Interface` and `ServiceLoader` sites succeed when
+    ///   at least one concrete implementation verifies in Tier-2; unverified
+    ///   runtime receivers roll back all hook-local writes and return
+    ///   [`VmError::Tier3DispatchFallback`].
+    /// - Pillar 1 (CFG-proven cold-branch deoptimization): if a pool call or
+    ///   lambda target fails Tier-2 verification, the caller still verifies iff
+    ///   intra-procedural CFG reachability proves a clean path from `pc = 0` to
+    ///   a normal `*return` avoiding all bad sites (never following exception
+    ///   handlers). Every such cold site is rewritten in place to
+    ///   [`Insn::Tier3CallTrap`], which rolls back all writes and returns
+    ///   [`VmError::Tier3DispatchFallback`] if ever reached at runtime. Direct
+    ///   forbidden/IO/reflection/Unsafe instructions inside a method itself are
+    ///   NEVER trapped and always fail closed.
+    /// - Pillar 2 (absent optional-mod / cross-loader isolation): normal-descriptor
+    ///   methods with [`Insn::AbsentOptionalDepTrap`] verify iff a clean path to
+    ///   normal return avoids every trap; unconditional absent-dep methods fail
+    ///   verification (and callers guarding them behind a branch trap cleanly).
     pub fn verify_method_hybrid(
         &self,
         class_name: &str,
@@ -17530,29 +17956,30 @@ impl VerifiedClassPool {
         let entry_owner = self
             .resolve_method_owner(class_name, name, descriptor)
             .ok_or_else(|| VmError::MethodNotFound(format!("{class_name}.{name}{descriptor}")))?;
-        let mut worklist: std::collections::VecDeque<(String, String, String, bool)> =
-            std::collections::VecDeque::new();
-        let mut verified: BTreeMap<(String, String, String), VerifiedMethod> = BTreeMap::new();
-        let mut failed_poly: BTreeSet<(String, String, String)> = BTreeSet::new();
-        let mut poly_sites: Vec<Vec<(String, String, String)>> = Vec::new();
         let root_key = (entry_owner, name.to_string(), descriptor.to_string());
-        worklist.push_back((root_key.0.clone(), root_key.1.clone(), root_key.2.clone(), true));
 
-        while let Some((cls_name, m_name, m_desc, required)) = worklist.pop_front() {
-            let key = (cls_name.clone(), m_name.clone(), m_desc.clone());
-            if verified.contains_key(&key) || (!required && failed_poly.contains(&key)) {
-                continue;
-            }
+        let mut worklist: std::collections::VecDeque<(String, String, String)> =
+            std::collections::VecDeque::new();
+        let mut discovered: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut verified: BTreeMap<(String, String, String), VerifiedMethod> = BTreeMap::new();
+        let mut entry_trapped: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut failed_reasons: BTreeMap<(String, String, String), VmError> = BTreeMap::new();
+
+        discovered.insert(root_key.clone());
+        worklist.push_back(root_key.clone());
+
+        // Phase 1: discover and individually verify all reachable pool methods.
+        while let Some(key) = worklist.pop_front() {
             if verified.len() >= MAX_CLOSURE_METHODS {
                 return Err(VmError::LimitExceeded(
                     "VerifiedClassPool hybrid closure method limit",
                 ));
             }
             let Some(cls) = self.classes.get(&key.0) else {
-                if required {
-                    return Err(VmError::MethodNotFound(format!("{}.{}{}", key.0, key.1, key.2)));
-                }
-                failed_poly.insert(key);
+                failed_reasons.insert(
+                    key.clone(),
+                    VmError::MethodNotFound(format!("{}.{}{}", key.0, key.1, key.2)),
+                );
                 continue;
             };
             let mut visiting = BTreeSet::new();
@@ -17566,15 +17993,59 @@ impl VerifiedClassPool {
             ) {
                 Ok(v) => v,
                 Err(err) => {
-                    if required {
-                        return Err(err);
-                    }
-                    failed_poly.insert(key);
+                    failed_reasons.insert(key, err);
                     continue;
                 }
             };
 
-            let mut enqueue_insns = |insns: &[Insn]| -> Result<(), VmError> {
+            let is_entry_trap = vm.insns.len() == 1
+                && matches!(
+                    vm.insns[0],
+                    Insn::ClientOnlyTrap { .. } | Insn::AbsentOptionalDepTrap { .. }
+                )
+                && (descriptor_mentions_client_only_with_pool(&key.2, Some(self))
+                    || descriptor_mentions_absent_optional_dep(&key.2, self)
+                    || self.is_client_only_class(&key.0)
+                    || cls
+                        .methods
+                        .iter()
+                        .find(|m| m.name == key.1 && m.descriptor == key.2)
+                        .is_some_and(|m| method_has_client_only_annotation(&m.annotations)));
+
+            if is_entry_trap {
+                entry_trapped.insert(key.clone());
+            } else {
+                // Pillar 2: a normal-descriptor method that unconditionally hits an
+                // AbsentOptionalDepTrap (no clean path to normal return) fails closed.
+                let absent_pcs: BTreeSet<usize> = vm
+                    .insns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, insn)| {
+                        matches!(insn, Insn::AbsentOptionalDepTrap { .. }).then_some(idx)
+                    })
+                    .collect();
+                if let Some(&first_idx) = absent_pcs.iter().next() {
+                    if !has_clean_path_to_return(&vm.insns, &absent_pcs) {
+                        let err = match &vm.insns[first_idx] {
+                            Insn::AbsentOptionalDepTrap { owner, member, .. } => {
+                                VmError::AbsentOptionalDepOnServer {
+                                    owner: owner.clone(),
+                                    member: member.clone(),
+                                }
+                            }
+                            _ => VmError::AbsentOptionalDepOnServer {
+                                owner: key.0.clone(),
+                                member: format!("{}{}", key.1, key.2),
+                            },
+                        };
+                        failed_reasons.insert(key, err);
+                        continue;
+                    }
+                }
+            }
+
+            let mut enqueue_insns = |insns: &[Insn]| {
                 for (insn_idx, insn) in insns.iter().enumerate() {
                     if is_dead_client_dist_executor_lambda(insns, insn_idx) {
                         continue;
@@ -17588,61 +18059,28 @@ impl VerifiedClassPool {
                             ..
                         } => match kind {
                             PoolCallKind::Static | PoolCallKind::Special => {
-                                let resolved = self
-                                    .resolve_method_owner(owner, name, descriptor)
-                                    .ok_or_else(|| {
-                                        VmError::MethodNotFound(format!(
-                                            "{owner}.{name}{descriptor}"
-                                        ))
-                                    })?;
-                                let tk = (resolved, name.clone(), descriptor.clone());
-                                if !verified.contains_key(&tk) {
-                                    worklist.push_back((tk.0, tk.1, tk.2, required));
+                                if let Some(resolved) =
+                                    self.resolve_method_owner(owner, name, descriptor)
+                                {
+                                    let tk = (resolved, name.clone(), descriptor.clone());
+                                    if discovered.insert(tk.clone()) {
+                                        worklist.push_back(tk);
+                                    }
                                 }
                             }
                             PoolCallKind::Virtual | PoolCallKind::Interface => {
-                                let mut candidates: Vec<(String, String, String)> = Vec::new();
                                 if let Some(base) =
                                     self.resolve_method_owner(owner, name, descriptor)
                                 {
-                                    candidates.push((base, name.clone(), descriptor.clone()));
+                                    let tk = (base, name.clone(), descriptor.clone());
+                                    if discovered.insert(tk.clone()) {
+                                        worklist.push_back(tk);
+                                    }
                                 }
                                 for sub in self.concrete_overrides(owner, name, descriptor) {
                                     let tk = (sub, name.clone(), descriptor.clone());
-                                    if !candidates.contains(&tk) {
-                                        candidates.push(tk);
-                                    }
-                                }
-                                let is_ann_member = self.classes.get(owner).is_some_and(|c| {
-                                    c.annotation_methods
-                                        .iter()
-                                        .any(|(n, d)| n == name && d == descriptor)
-                                });
-                                if candidates.is_empty() && !is_ann_member {
-                                    if required {
-                                        return Err(VmError::UnknownHostCall {
-                                            offset: 0,
-                                            class: owner.clone(),
-                                            method: name.clone(),
-                                            descriptor: descriptor.clone(),
-                                        });
-                                    }
-                                    continue;
-                                }
-                                if candidates.len() == 1 {
-                                    let tk = candidates.remove(0);
-                                    if !verified.contains_key(&tk) {
-                                        worklist.push_back((tk.0, tk.1, tk.2, required));
-                                    }
-                                } else if !candidates.is_empty() {
-                                    if required {
-                                        poly_sites.push(candidates.clone());
-                                    }
-                                    for tk in candidates {
-                                        if !verified.contains_key(&tk) && !failed_poly.contains(&tk)
-                                        {
-                                            worklist.push_back((tk.0, tk.1, tk.2, false));
-                                        }
+                                    if discovered.insert(tk.clone()) {
+                                        worklist.push_back(tk);
                                     }
                                 }
                             }
@@ -17657,18 +18095,15 @@ impl VerifiedClassPool {
                                 self.resolve_method_owner(impl_owner, impl_name, impl_descriptor)
                             {
                                 let tk = (resolved, impl_name.clone(), impl_descriptor.clone());
-                                if !verified.contains_key(&tk) {
-                                    worklist.push_back((tk.0, tk.1, tk.2, required));
+                                if discovered.insert(tk.clone()) {
+                                    worklist.push_back(tk);
                                 }
                             }
                         }
                         Insn::PureJdkCall(PureJdkOp::ServiceLoaderLoad)
-                        | Insn::PureJdkCall(PureJdkOp::RuntimeStd(RuntimeStdOp::ServiceLoaderLoad2)) => {
-                            // Polymorphic over the runtime `ClassToken` argument: verify providers
-                            // with `required = false` and require >=1 Tier-2 verified provider
-                            // (fail-closed at runtime via `Tier3DispatchFallback` if an unverified
-                            // or client-only provider's service class is ever requested).
-                            let mut provider_inits: Vec<(String, String, String)> = Vec::new();
+                        | Insn::PureJdkCall(PureJdkOp::RuntimeStd(
+                            RuntimeStdOp::ServiceLoaderLoad2,
+                        )) => {
                             for providers in self.service_providers.values() {
                                 for impl_cls in providers {
                                     if is_client_only_internal_class(impl_cls) {
@@ -17677,52 +18112,345 @@ impl VerifiedClassPool {
                                     if let Some(resolved) =
                                         self.resolve_method_owner(impl_cls, "<init>", "()V")
                                     {
-                                        let tk = (resolved, "<init>".to_string(), "()V".to_string());
-                                        provider_inits.push(tk.clone());
-                                        if !verified.contains_key(&tk) && !failed_poly.contains(&tk)
-                                        {
-                                            worklist.push_back((tk.0, tk.1, tk.2, false));
+                                        let tk =
+                                            (resolved, "<init>".to_string(), "()V".to_string());
+                                        if discovered.insert(tk.clone()) {
+                                            worklist.push_back(tk);
                                         }
                                     }
                                     if let Some(clinit_owner) =
                                         self.resolve_method_owner(impl_cls, "<clinit>", "()V")
                                     {
-                                        let ck =
-                                            (clinit_owner, "<clinit>".to_string(), "()V".to_string());
-                                        if !verified.contains_key(&ck) && !failed_poly.contains(&ck)
-                                        {
-                                            worklist.push_back((ck.0, ck.1, ck.2, false));
+                                        let ck = (
+                                            clinit_owner,
+                                            "<clinit>".to_string(),
+                                            "()V".to_string(),
+                                        );
+                                        if discovered.insert(ck.clone()) {
+                                            worklist.push_back(ck);
                                         }
                                     }
                                 }
-                            }
-                            if required && !provider_inits.is_empty() {
-                                poly_sites.push(provider_inits);
                             }
                         }
                         _ => {}
                     }
                 }
-                Ok(())
             };
-            enqueue_insns(&vm.insns)?;
+            enqueue_insns(&vm.insns);
             for lam in vm.lambda_targets.values() {
-                enqueue_insns(&lam.insns)?;
+                enqueue_insns(&lam.insns);
             }
             verified.insert(key, vm);
         }
 
-        // Fail-closed: every required polymorphic call site must retain >=1 verified Tier-2 impl.
-        for candidates in poly_sites {
-            if !candidates.iter().any(|k| verified.contains_key(k)) {
-                let first = &candidates[0];
-                return Err(VmError::Tier3DispatchFallback {
-                    class: first.0.clone(),
-                    method: first.1.clone(),
-                    descriptor: first.2.clone(),
-                });
+        // Helper: find every bad call/lambda/absent-dep instruction index in `insns`
+        // given the current set of surviving `verified` methods.
+        let collect_bad_sites = |insns: &[Insn],
+                                 is_entry_trap: bool,
+                                 bad_lambda_keys: &BTreeSet<(String, String)>,
+                                 verified: &BTreeMap<(String, String, String), VerifiedMethod>,
+                                 failed_reasons: &BTreeMap<(String, String, String), VmError>|
+         -> BTreeMap<usize, (String, String, String, Option<VmError>)> {
+            let mut bad: BTreeMap<usize, (String, String, String, Option<VmError>)> =
+                BTreeMap::new();
+            for (idx, insn) in insns.iter().enumerate() {
+                if is_dead_client_dist_executor_lambda(insns, idx) {
+                    continue;
+                }
+                match insn {
+                    Insn::InvokePoolMethod {
+                        kind,
+                        owner,
+                        name,
+                        descriptor,
+                        ..
+                    } => match kind {
+                        PoolCallKind::Static | PoolCallKind::Special => {
+                            let resolved = self.resolve_method_owner(owner, name, descriptor);
+                            match resolved {
+                                Some(res) => {
+                                    let tk = (res, name.clone(), descriptor.clone());
+                                    if !verified.contains_key(&tk) {
+                                        let err = failed_reasons.get(&tk).cloned();
+                                        bad.insert(idx, (tk.0, tk.1, tk.2, err));
+                                    }
+                                }
+                                None => {
+                                    bad.insert(
+                                        idx,
+                                        (
+                                            owner.clone(),
+                                            name.clone(),
+                                            descriptor.clone(),
+                                            Some(VmError::MethodNotFound(format!(
+                                                "{owner}.{name}{descriptor}"
+                                            ))),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        PoolCallKind::Virtual | PoolCallKind::Interface => {
+                            let mut candidates: Vec<(String, String, String)> = Vec::new();
+                            if let Some(base) = self.resolve_method_owner(owner, name, descriptor) {
+                                candidates.push((base, name.clone(), descriptor.clone()));
+                            }
+                            for sub in self.concrete_overrides(owner, name, descriptor) {
+                                let tk = (sub, name.clone(), descriptor.clone());
+                                if !candidates.contains(&tk) {
+                                    candidates.push(tk);
+                                }
+                            }
+                            let is_ann_member = self.classes.get(owner).is_some_and(|c| {
+                                c.annotation_methods
+                                    .iter()
+                                    .any(|(n, d)| n == name && d == descriptor)
+                            });
+                            if candidates.is_empty() && !is_ann_member {
+                                bad.insert(
+                                    idx,
+                                    (
+                                        owner.clone(),
+                                        name.clone(),
+                                        descriptor.clone(),
+                                        Some(VmError::UnknownHostCall {
+                                            offset: 0,
+                                            class: owner.clone(),
+                                            method: name.clone(),
+                                            descriptor: descriptor.clone(),
+                                        }),
+                                    ),
+                                );
+                            } else if !candidates.is_empty()
+                                && !candidates.iter().any(|c| verified.contains_key(c))
+                            {
+                                let first = &candidates[0];
+                                let err = failed_reasons.get(first).cloned().or_else(|| {
+                                    Some(VmError::Tier3DispatchFallback {
+                                        class: first.0.clone(),
+                                        method: first.1.clone(),
+                                        descriptor: first.2.clone(),
+                                    })
+                                });
+                                bad.insert(
+                                    idx,
+                                    (first.0.clone(), first.1.clone(), first.2.clone(), err),
+                                );
+                            }
+                        }
+                    },
+                    Insn::MakeLambda {
+                        impl_owner,
+                        impl_name,
+                        impl_descriptor,
+                        ..
+                    } => {
+                        if bad_lambda_keys
+                            .contains(&(impl_name.clone(), impl_descriptor.clone()))
+                        {
+                            bad.insert(
+                                idx,
+                                (
+                                    impl_owner.clone(),
+                                    impl_name.clone(),
+                                    impl_descriptor.clone(),
+                                    None,
+                                ),
+                            );
+                        } else if let Some(resolved) =
+                            self.resolve_method_owner(impl_owner, impl_name, impl_descriptor)
+                        {
+                            let tk = (resolved, impl_name.clone(), impl_descriptor.clone());
+                            if !verified.contains_key(&tk) {
+                                let err = failed_reasons.get(&tk).cloned();
+                                bad.insert(idx, (tk.0, tk.1, tk.2, err));
+                            }
+                        }
+                    }
+                    Insn::PureJdkCall(PureJdkOp::ServiceLoaderLoad)
+                    | Insn::PureJdkCall(PureJdkOp::RuntimeStd(
+                        RuntimeStdOp::ServiceLoaderLoad2,
+                    )) => {
+                        let mut provider_inits: Vec<(String, String, String)> = Vec::new();
+                        for providers in self.service_providers.values() {
+                            for impl_cls in providers {
+                                if is_client_only_internal_class(impl_cls) {
+                                    continue;
+                                }
+                                if let Some(resolved) =
+                                    self.resolve_method_owner(impl_cls, "<init>", "()V")
+                                {
+                                    provider_inits.push((
+                                        resolved,
+                                        "<init>".to_string(),
+                                        "()V".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        if !provider_inits.is_empty()
+                            && !provider_inits.iter().any(|c| verified.contains_key(c))
+                        {
+                            let first = &provider_inits[0];
+                            let err = failed_reasons.get(first).cloned().or_else(|| {
+                                Some(VmError::Tier3DispatchFallback {
+                                    class: first.0.clone(),
+                                    method: first.1.clone(),
+                                    descriptor: first.2.clone(),
+                                })
+                            });
+                            bad.insert(
+                                idx,
+                                (first.0.clone(), first.1.clone(), first.2.clone(), err),
+                            );
+                        }
+                    }
+                    Insn::AbsentOptionalDepTrap { owner, member, .. } if !is_entry_trap => {
+                        bad.insert(
+                            idx,
+                            (
+                                owner.clone(),
+                                member.clone(),
+                                String::new(),
+                                Some(VmError::AbsentOptionalDepOnServer {
+                                    owner: owner.clone(),
+                                    member: member.clone(),
+                                }),
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            bad
+        };
+
+        // Phase 2: monotonic shrinking fixed point (Pillar 1 CFG-proven cold-branch deopt).
+        // Any method whose bad sites block EVERY normal path from pc=0 to *return is evicted;
+        // methods with a proven clean server path survive and will have their cold bad sites
+        // rewritten to Insn::Tier3CallTrap in Phase 3.
+        loop {
+            let mut to_evict: Vec<((String, String, String), VmError)> = Vec::new();
+            let empty_bad_lambdas: BTreeSet<(String, String)> = BTreeSet::new();
+            for (key, vm) in &verified {
+                let is_entry = entry_trapped.contains(key);
+                let mut bad_lambdas: BTreeSet<(String, String)> = BTreeSet::new();
+                for (lkey, lam) in &vm.lambda_targets {
+                    let lbad = collect_bad_sites(
+                        &lam.insns,
+                        false,
+                        &empty_bad_lambdas,
+                        &verified,
+                        &failed_reasons,
+                    );
+                    if !lbad.is_empty() {
+                        let lbad_pcs: BTreeSet<usize> = lbad.keys().copied().collect();
+                        if !has_clean_path_to_return(&lam.insns, &lbad_pcs) {
+                            bad_lambdas.insert(lkey.clone());
+                        }
+                    }
+                }
+                let bad = collect_bad_sites(
+                    &vm.insns,
+                    is_entry,
+                    &bad_lambdas,
+                    &verified,
+                    &failed_reasons,
+                );
+                if !bad.is_empty() {
+                    let bad_pcs: BTreeSet<usize> = bad.keys().copied().collect();
+                    if !has_clean_path_to_return(&vm.insns, &bad_pcs) {
+                        if let Some((_, (c, m, d, opt_err))) = bad.into_iter().next() {
+                            let err = opt_err.unwrap_or(VmError::Tier3DispatchFallback {
+                                class: c,
+                                method: m,
+                                descriptor: d,
+                            });
+                            to_evict.push((key.clone(), err));
+                        }
+                    }
+                }
+            }
+            if to_evict.is_empty() {
+                break;
+            }
+            for (key, err) in to_evict {
+                verified.remove(&key);
+                failed_reasons.entry(key).or_insert(err);
             }
         }
+
+        if !verified.contains_key(&root_key) {
+            return Err(failed_reasons.remove(&root_key).unwrap_or(
+                VmError::Tier3DispatchFallback {
+                    class: root_key.0,
+                    method: root_key.1,
+                    descriptor: root_key.2,
+                },
+            ));
+        }
+
+        // Phase 3: rewrite all surviving cold bad call/lambda sites in-place to Insn::Tier3CallTrap.
+        let rewrite_cold_traps = |insns: &mut [Insn],
+                                  bad: &BTreeMap<usize, (String, String, String, Option<VmError>)>| {
+            for (&idx, (c, m, d, _)) in bad {
+                if matches!(insns[idx], Insn::AbsentOptionalDepTrap { .. }) {
+                    continue;
+                }
+                let (pops, net_slots) = insns[idx].stack_effect();
+                let push_slots = (pops as i32 + net_slots).max(0) as usize;
+                let (elem_pops, elem_net) = insns[idx]
+                    .element_effect()
+                    .unwrap_or((pops, net_slots));
+                let elem_push = (elem_pops as i32 + elem_net).max(0) as usize;
+                insns[idx] = Insn::Tier3CallTrap {
+                    class: c.clone(),
+                    method: m.clone(),
+                    descriptor: d.clone(),
+                    pops,
+                    push_slots,
+                    elem_pops,
+                    elem_push,
+                };
+            }
+        };
+        let verified_snapshot: BTreeMap<(String, String, String), VerifiedMethod> =
+            verified.clone();
+        let empty_bad_lambdas: BTreeSet<(String, String)> = BTreeSet::new();
+        for (key, vm) in &mut verified {
+            let is_entry = entry_trapped.contains(key);
+            let mut bad_lambdas: BTreeSet<(String, String)> = BTreeSet::new();
+            for (lkey, lam) in &mut vm.lambda_targets {
+                let lbad = collect_bad_sites(
+                    &lam.insns,
+                    false,
+                    &empty_bad_lambdas,
+                    &verified_snapshot,
+                    &failed_reasons,
+                );
+                if !lbad.is_empty() {
+                    let lbad_pcs: BTreeSet<usize> = lbad.keys().copied().collect();
+                    if !has_clean_path_to_return(&lam.insns, &lbad_pcs) {
+                        bad_lambdas.insert(lkey.clone());
+                    } else {
+                        rewrite_cold_traps(&mut lam.insns, &lbad);
+                    }
+                }
+            }
+            let bad = collect_bad_sites(
+                &vm.insns,
+                is_entry,
+                &bad_lambdas,
+                &verified_snapshot,
+                &failed_reasons,
+            );
+            if !bad.is_empty() {
+                rewrite_cold_traps(&mut vm.insns, &bad);
+            }
+        }
+        let failed_poly: BTreeSet<(String, String, String)> =
+            failed_reasons.keys().cloned().collect();
 
         let hierarchy: BTreeMap<String, (Option<String>, Vec<String>)> = self
             .classes
@@ -18113,6 +18841,75 @@ fn verify_with_profile(
     verify_with_profile_inner(class, name, descriptor, profile, &mut visiting, None)
 }
 
+/// Intra-procedural CFG reachability prover (Pillar 1): returns `true` iff at
+/// least one normal control-flow path exists from `pc = 0` to a normal `*return`
+/// without executing any instruction index in `bad_sites` (nor any trap/`athrow`).
+/// Exception-handler edges are intentionally NOT treated as clean paths.
+fn has_clean_path_to_return(insns: &[Insn], bad_sites: &BTreeSet<usize>) -> bool {
+    if insns.is_empty() || bad_sites.contains(&0) {
+        return false;
+    }
+    let mut visited = vec![false; insns.len()];
+    let mut queue = std::collections::VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+    while let Some(pc) = queue.pop_front() {
+        if bad_sites.contains(&pc) {
+            continue;
+        }
+        match &insns[pc] {
+            Insn::Return
+            | Insn::IReturn
+            | Insn::FReturn
+            | Insn::LReturn
+            | Insn::DReturn
+            | Insn::AReturn => return true,
+            Insn::AThrow
+            | Insn::ClientOnlyTrap { .. }
+            | Insn::Tier3CallTrap { .. }
+            | Insn::AbsentOptionalDepTrap { .. } => {}
+            Insn::Goto { target } | Insn::PopGoto { target, .. } => {
+                if *target < insns.len() && !visited[*target] && !bad_sites.contains(target) {
+                    visited[*target] = true;
+                    queue.push_back(*target);
+                }
+            }
+            Insn::If { target, .. }
+            | Insn::IfICmp { target, .. }
+            | Insn::IfACmp { target, .. }
+            | Insn::IfNull { target, .. } => {
+                for next in [*target, pc + 1] {
+                    if next < insns.len() && !visited[next] && !bad_sites.contains(&next) {
+                        visited[next] = true;
+                        queue.push_back(next);
+                    }
+                }
+            }
+            Insn::TableSwitch {
+                default, targets, ..
+            }
+            | Insn::LookupSwitch {
+                default, targets, ..
+            } => {
+                for &next in std::iter::once(default).chain(targets.iter()) {
+                    if next < insns.len() && !visited[next] && !bad_sites.contains(&next) {
+                        visited[next] = true;
+                        queue.push_back(next);
+                    }
+                }
+            }
+            _ => {
+                let next = pc + 1;
+                if next < insns.len() && !visited[next] && !bad_sites.contains(&next) {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    false
+}
+
 fn verify_with_profile_inner(
     class: &ParsedClassMethods,
     name: &str,
@@ -18132,8 +18929,16 @@ fn verify_with_profile_inner(
     }
     // JVMS §5.4.3: a method whose parameter or return descriptor mentions an
     // authoritative Dist.CLIENT-only or datagen-only class can never be invoked
-    // on a gameplay server; lower its entire body to a single fail-closed ClientOnlyTrap.
-    if profile == WidenProfile::Wide && descriptor_mentions_client_only(descriptor) {
+    // Pillar 3: `@OnlyIn(Dist.CLIENT)` / `@Environment(EnvType.CLIENT)` annotated
+    // methods or methods whose descriptor mentions a `Dist.CLIENT`-only or
+    // datagen-only class can never be validly invoked on a gameplay server;
+    // lower the entire body to a single fail-closed `ClientOnlyTrap`.
+    if profile == WidenProfile::Wide
+        && (descriptor_mentions_client_only_with_pool(descriptor, pool)
+            || method_has_client_only_annotation(&method.annotations)
+            || method_has_client_only_annotation(&class.class_annotations)
+            || pool.is_some_and(|p| p.is_client_only_class(&class.class_name)))
+    {
         return Ok(VerifiedMethod {
             class_name: class.class_name.clone(),
             super_class: if class.super_class.is_empty() {
@@ -18147,6 +18952,39 @@ fn verify_with_profile_inner(
             max_stack: usize::from(method.max_stack),
             code_length: method.code.len(),
             insns: vec![Insn::ClientOnlyTrap {
+                owner: class.class_name.clone(),
+                member: sig,
+                pops: 0,
+                push_slots: 0,
+                elem_pops: 0,
+                elem_push: 0,
+            }],
+            offsets: vec![0],
+            exception_handlers: Vec::new(),
+            lambda_targets: BTreeMap::new(),
+            pool_closure: None,
+        });
+    }
+    // Pillar 2: a method whose descriptor mentions a class provably absent from
+    // the active dedicated-server classpath (absent optional third-party mod or
+    // cross-loader Fabric intermediary) cannot be validly invoked on this server
+    // (JVMS §5.3.5); lower its body to a single fail-closed `AbsentOptionalDepTrap`.
+    if profile == WidenProfile::Wide
+        && pool.is_some_and(|p| descriptor_mentions_absent_optional_dep(descriptor, p))
+    {
+        return Ok(VerifiedMethod {
+            class_name: class.class_name.clone(),
+            super_class: if class.super_class.is_empty() {
+                None
+            } else {
+                Some(class.super_class.clone())
+            },
+            name: name.to_string(),
+            descriptor: descriptor.to_string(),
+            max_locals: usize::from(method.max_locals),
+            max_stack: usize::from(method.max_stack),
+            code_length: method.code.len(),
+            insns: vec![Insn::AbsentOptionalDepTrap {
                 owner: class.class_name.clone(),
                 member: sig,
                 pops: 0,
@@ -18860,15 +19698,35 @@ fn compute_dedicated_server_live_offsets(
                 let _ = stk.pop();
                 let pad = (4 - ((pc + 1) % 4)) % 4;
                 let base = pc + 1 + pad;
-                let def = i32::from_be_bytes(code[base..base + 4].try_into().unwrap());
-                let lo = i32::from_be_bytes(code[base + 4..base + 8].try_into().unwrap());
-                let hi = i32::from_be_bytes(code[base + 8..base + 12].try_into().unwrap());
+                let def = i32::from_be_bytes([
+                    code[base],
+                    code[base + 1],
+                    code[base + 2],
+                    code[base + 3],
+                ]);
+                let lo = i32::from_be_bytes([
+                    code[base + 4],
+                    code[base + 5],
+                    code[base + 6],
+                    code[base + 7],
+                ]);
+                let hi = i32::from_be_bytes([
+                    code[base + 8],
+                    code[base + 9],
+                    code[base + 10],
+                    code[base + 11],
+                ]);
                 if !push_rel(&mut worklist, pc, i64::from(def), stk.clone()) {
                     return (None, HashMap::new());
                 }
                 for i in 0..=(hi - lo) as usize {
                     let off = base + 12 + i * 4;
-                    let rel = i32::from_be_bytes(code[off..off + 4].try_into().unwrap());
+                    let rel = i32::from_be_bytes([
+                        code[off],
+                        code[off + 1],
+                        code[off + 2],
+                        code[off + 3],
+                    ]);
                     if !push_rel(&mut worklist, pc, i64::from(rel), stk.clone()) {
                         return (None, HashMap::new());
                     }
@@ -18879,14 +19737,29 @@ fn compute_dedicated_server_live_offsets(
                 let _ = stk.pop();
                 let pad = (4 - ((pc + 1) % 4)) % 4;
                 let base = pc + 1 + pad;
-                let def = i32::from_be_bytes(code[base..base + 4].try_into().unwrap());
-                let npairs = i32::from_be_bytes(code[base + 4..base + 8].try_into().unwrap());
+                let def = i32::from_be_bytes([
+                    code[base],
+                    code[base + 1],
+                    code[base + 2],
+                    code[base + 3],
+                ]);
+                let npairs = i32::from_be_bytes([
+                    code[base + 4],
+                    code[base + 5],
+                    code[base + 6],
+                    code[base + 7],
+                ]);
                 if !push_rel(&mut worklist, pc, i64::from(def), stk.clone()) {
                     return (None, HashMap::new());
                 }
                 for i in 0..npairs as usize {
                     let off = base + 8 + i * 8 + 4;
-                    let rel = i32::from_be_bytes(code[off..off + 4].try_into().unwrap());
+                    let rel = i32::from_be_bytes([
+                        code[off],
+                        code[off + 1],
+                        code[off + 2],
+                        code[off + 3],
+                    ]);
                     if !push_rel(&mut worklist, pc, i64::from(rel), stk.clone()) {
                         return (None, HashMap::new());
                     }
@@ -18924,7 +19797,7 @@ fn compute_dedicated_server_live_offsets(
                 };
                 stk.push(tag);
             }
-            0xB6 | 0xB7 | 0xB8 | 0xB9 => {
+            0xB6..=0xB9 => {
                 let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
                 if let Ok((cls, name, desc)) = cp.method_ref(idx) {
                     if let Some(parsed) = parse_method_descriptor(desc) {
@@ -19232,6 +20105,21 @@ fn decode_new(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<Decoded> {
             width: 3,
         });
     }
+    if ctx.profile == WidenProfile::Wide
+        && ctx.pool.is_some_and(|p| p.is_absent_optional_dep_class(class))
+    {
+        return Ok(Decoded {
+            insn: Insn::AbsentOptionalDepTrap {
+                owner: class.to_string(),
+                member: "<new>".to_string(),
+                pops: 0,
+                push_slots: 1,
+                elem_pops: 0,
+                elem_push: 1,
+            },
+            width: 3,
+        });
+    }
     if !arena_constructible(class, None) {
         if let Some(pool) = ctx.pool {
             if pool.get(class).is_some() {
@@ -19262,6 +20150,7 @@ fn decode_new(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<Decoded> {
 ///    every Java class/record constructor), and
 /// 2. `<init>` on an arena value object whose exact constructor the loaded
 ///    shim surface declares.
+///
 /// Private methods, arbitrary `super` calls with unknown side effects, and
 /// interface `invokespecial` calls remain rejected.
 fn decode_invoke_special(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<Decoded> {
@@ -19280,6 +20169,27 @@ fn decode_invoke_special(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<
             let elem_push = usize::from(parsed.result.is_some());
             return Ok(Decoded {
                 insn: Insn::ClientOnlyTrap {
+                    owner: class.to_string(),
+                    member: format!("{name}{descriptor}"),
+                    pops,
+                    push_slots,
+                    elem_pops,
+                    elem_push,
+                },
+                width: 3,
+            });
+        }
+    }
+    if ctx.profile == WidenProfile::Wide
+        && ctx.pool.is_some_and(|p| p.is_absent_optional_dep_class(class))
+    {
+        if let Some(parsed) = parse_method_descriptor(descriptor) {
+            let pops = 1 + parsed.params.iter().map(|t| t.slot_width()).sum::<usize>();
+            let push_slots = parsed.result.map_or(0, WideType::slot_width);
+            let elem_pops = 1 + parsed.params.len();
+            let elem_push = usize::from(parsed.result.is_some());
+            return Ok(Decoded {
+                insn: Insn::AbsentOptionalDepTrap {
                     owner: class.to_string(),
                     member: format!("{name}{descriptor}"),
                     pops,
@@ -19427,6 +20337,7 @@ fn decode_type_check(
 /// 2. `java/lang/runtime/ObjectMethods.bootstrap` (Java 21 `record` synthesis)
 /// 3. `java/lang/invoke/LambdaMetafactory.metafactory` / non-serializable `altMetafactory`
 ///    targeting either a same-class method or an allowlisted host method.
+///
 /// Every other bootstrap fails closed at verification time.
 fn decode_invoke_dynamic(
     ctx: &DecodeCtx<'_>,
@@ -19670,6 +20581,41 @@ fn decode_invoke_dynamic(
                 || ctor_ref
                 || pool_target;
             if !same_class && !allowlisted_host {
+                if ctx.profile == WidenProfile::Wide
+                    && (is_client_or_datagen_trap_class(impl_owner)
+                        || ctx
+                            .pool
+                            .is_some_and(|p| p.is_absent_optional_dep_class(impl_owner)))
+                {
+                    if let Some(parsed_cs) = parse_method_descriptor(cs_desc) {
+                        let pops = parsed_cs
+                            .params
+                            .iter()
+                            .map(|t| t.slot_width())
+                            .sum::<usize>();
+                        let elem_pops = parsed_cs.params.len();
+                        let insn = if is_client_or_datagen_trap_class(impl_owner) {
+                            Insn::ClientOnlyTrap {
+                                owner: impl_owner.to_string(),
+                                member: format!("{impl_name}{impl_desc}"),
+                                pops,
+                                push_slots: 1,
+                                elem_pops,
+                                elem_push: 1,
+                            }
+                        } else {
+                            Insn::AbsentOptionalDepTrap {
+                                owner: impl_owner.to_string(),
+                                member: format!("{impl_name}{impl_desc}"),
+                                pops,
+                                push_slots: 1,
+                                elem_pops,
+                                elem_push: 1,
+                            }
+                        };
+                        return Ok(Decoded { insn, width: 5 });
+                    }
+                }
                 return Err(verr(VmError::UnsupportedInvokeDynamic {
                     offset: at,
                     bootstrap: format!(
@@ -19877,6 +20823,28 @@ fn decode_invoke(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DRes
                                 let elem_push = usize::from(parsed.result.is_some());
                                 expected_count = Some(pops);
                                 Some(Insn::ClientOnlyTrap {
+                                    owner: class.to_string(),
+                                    member: format!("{name}{descriptor}"),
+                                    pops,
+                                    push_slots,
+                                    elem_pops,
+                                    elem_push,
+                                })
+                            } else {
+                                None
+                            }
+                        } else if ctx
+                            .pool
+                            .is_some_and(|p| p.is_absent_optional_dep_class(class))
+                        {
+                            if let Some(parsed) = parse_method_descriptor(descriptor) {
+                                let pops = usize::from(opcode != 0xB8)
+                                    + parsed.params.iter().map(|t| t.slot_width()).sum::<usize>();
+                                let push_slots = parsed.result.map_or(0, WideType::slot_width);
+                                let elem_pops = usize::from(opcode != 0xB8) + parsed.params.len();
+                                let elem_push = usize::from(parsed.result.is_some());
+                                expected_count = Some(pops);
+                                Some(Insn::AbsentOptionalDepTrap {
                                     owner: class.to_string(),
                                     member: format!("{name}{descriptor}"),
                                     pops,
@@ -20429,6 +21397,15 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
                 _ => "REPORT",
             })),
             (
+                "java/util/stream/Collector$Characteristics",
+                "CONCURRENT" | "UNORDERED" | "IDENTITY_FINISH",
+                "Ljava/util/stream/Collector$Characteristics;",
+            ) => Some(PureConstKind::CollectorCharacteristic(match name {
+                "CONCURRENT" => "CONCURRENT",
+                "UNORDERED" => "UNORDERED",
+                _ => "IDENTITY_FINISH",
+            })),
+            (
                 "org/objectweb/asm/Type",
                 "VOID_TYPE" | "BOOLEAN_TYPE" | "CHAR_TYPE" | "BYTE_TYPE" | "SHORT_TYPE"
                 | "INT_TYPE" | "FLOAT_TYPE" | "LONG_TYPE" | "DOUBLE_TYPE",
@@ -20537,6 +21514,11 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
                 "ERAS" => "ERAS",
                 _ => "FOREVER",
             })),
+            (
+                "net/minecraft/util/datafix/fixes/References",
+                _,
+                "Lcom/mojang/datafixers/DSL$TypeReference;",
+            ) => Some(PureConstKind::DataFixReference),
             _ => None,
         };
         if let Some(kind) = pure_const {
@@ -20559,6 +21541,32 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
             };
             return Ok(Decoded {
                 insn: Insn::ClientOnlyTrap {
+                    owner: class.to_string(),
+                    member: format!("{name}:{descriptor}"),
+                    pops,
+                    push_slots,
+                    elem_pops,
+                    elem_push,
+                },
+                width: 3,
+            });
+        }
+    }
+    if ctx.profile == WidenProfile::Wide
+        && !is_forbidden_class(class)
+        && ctx
+            .pool
+            .is_some_and(|p| p.is_absent_optional_dep_class(class))
+    {
+        if let Some(width) = field_descriptor_slot_width(descriptor) {
+            let (pops, push_slots, elem_pops, elem_push) = match opcode {
+                0xB2 => (0, width, 0, 1),
+                0xB3 => (width, 0, 1, 0),
+                0xB4 => (1, width, 1, 1),
+                _ => (1 + width, 0, 2, 0),
+            };
+            return Ok(Decoded {
+                insn: Insn::AbsentOptionalDepTrap {
                     owner: class.to_string(),
                     member: format!("{name}:{descriptor}"),
                     pops,
@@ -20612,7 +21620,6 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
         if let Some(value_type) = parse_pool_field_type(descriptor) {
             return Ok(Decoded {
                 insn: Insn::WriteSurfaceField {
-                    owner: class.to_string(),
                     name: name.to_string(),
                     value_type,
                 },
@@ -20627,13 +21634,11 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
     {
         let insn = if opcode == 0xB4 {
             Insn::GetPoolField {
-                owner: class.to_string(),
                 name: name.to_string(),
                 value_type: WideType::Int,
             }
         } else {
             Insn::PutPoolField {
-                owner: class.to_string(),
                 name: name.to_string(),
                 value_type: WideType::Int,
             }
@@ -20675,12 +21680,10 @@ fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResu
                         value_type: pool_ty,
                     },
                     0xB4 => Insn::GetPoolField {
-                        owner: class.to_string(),
                         name: name.to_string(),
                         value_type: pool_ty,
                     },
                     _ => Insn::PutPoolField {
-                        owner: class.to_string(),
                         name: name.to_string(),
                         value_type: pool_ty,
                     },
@@ -22060,6 +23063,8 @@ pub fn execute_verified_method(
             | Insn::SwitchBootstrap { .. }
             | Insn::ArrayClone
             | Insn::ClientOnlyTrap { .. }
+            | Insn::Tier3CallTrap { .. }
+            | Insn::AbsentOptionalDepTrap { .. }
             | Insn::PopGoto { .. }
             | Insn::PopN(_)
             | Insn::NewPoolObject { .. }
@@ -22560,7 +23565,9 @@ fn format_java_printf(
             });
         }
         if bytes[i] != b'%' {
-            let ch = fmt[i..].chars().next().unwrap();
+            let Some(ch) = fmt[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -25906,6 +26913,52 @@ fn execute_pure_jdk_op(
                     .unwrap_or(WideValue::Ref(0));
                     push!(res);
                 }
+                StreamCollectorKind::Custom {
+                    supplier,
+                    accumulator,
+                    finisher,
+                } => {
+                    let mut acc = invoke_arena_lambda(
+                        &supplier,
+                        None,
+                        &[],
+                        caller,
+                        host,
+                        fuel,
+                        executed,
+                        arena,
+                        depth + 1,
+                    )?
+                    .unwrap_or(WideValue::Ref(0));
+                    for item in items {
+                        invoke_arena_lambda(
+                            &accumulator,
+                            None,
+                            &[acc.clone(), item],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth + 1,
+                        )?;
+                    }
+                    if let Some(fin) = finisher {
+                        acc = invoke_arena_lambda(
+                            &fin,
+                            None,
+                            &[acc],
+                            caller,
+                            host,
+                            fuel,
+                            executed,
+                            arena,
+                            depth + 1,
+                        )?
+                        .unwrap_or(WideValue::Ref(0));
+                    }
+                    push!(acc);
+                }
             }
         }
         PureJdkOp::StreamForEach => {
@@ -28665,7 +29718,7 @@ fn execute_pure_jdk_op(
                 let computed = invoke_arena_lambda(
                     &loader,
                     None,
-                    &[key.clone()],
+                    std::slice::from_ref(&key),
                     caller,
                     host,
                     fuel,
@@ -29057,6 +30110,52 @@ fn run_stream_collector(
                 depth + 1,
             )?
             .unwrap_or(WideValue::Ref(0)))
+        }
+        StreamCollectorKind::Custom {
+            supplier,
+            accumulator,
+            finisher,
+        } => {
+            let mut acc = invoke_arena_lambda(
+                supplier,
+                None,
+                &[],
+                caller,
+                host,
+                fuel,
+                executed,
+                arena,
+                depth + 1,
+            )?
+            .unwrap_or(WideValue::Ref(0));
+            for item in items {
+                invoke_arena_lambda(
+                    accumulator,
+                    None,
+                    &[acc.clone(), item],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth + 1,
+                )?;
+            }
+            if let Some(fin) = finisher {
+                acc = invoke_arena_lambda(
+                    fin,
+                    None,
+                    &[acc],
+                    caller,
+                    host,
+                    fuel,
+                    executed,
+                    arena,
+                    depth + 1,
+                )?
+                .unwrap_or(WideValue::Ref(0));
+            }
+            Ok(acc)
         }
     }
 }
@@ -30295,10 +31394,7 @@ fn execute_runtime_std_op(
                 if mode == 0 && ok {
                     ans = true;
                     break;
-                } else if mode == 1 && !ok {
-                    ans = false;
-                    break;
-                } else if mode == 2 && ok {
+                } else if (mode == 1 && !ok) || (mode == 2 && ok) {
                     ans = false;
                     break;
                 }
@@ -30632,10 +31728,7 @@ fn execute_runtime_std_op(
                 if mode == 0 && ok {
                     ans = true;
                     break;
-                } else if mode == 1 && !ok {
-                    ans = false;
-                    break;
-                } else if mode == 2 && ok {
+                } else if (mode == 1 && !ok) || (mode == 2 && ok) {
                     ans = false;
                     break;
                 }
@@ -30862,7 +31955,7 @@ fn execute_runtime_std_op(
             let ch = pop_ref_handle!("KClass.getQualifiedName null");
             let name = match arena.get(ch) {
                 Some(ArenaPayload::ClassToken { class }) => {
-                    class.replace('/', ".").replace('$', ".")
+                    class.replace(['/', '$'], ".")
                 }
                 _ => return Err(VmError::TypeMismatch("expected KClass/ClassToken")),
             };
@@ -31191,7 +32284,7 @@ fn execute_runtime_std_op(
             let mut g = ((argb >> 8) & 0xFF) as f64;
             let mut b = (argb & 0xFF) as f64;
             if brighter {
-                let i = (1.0 / 0.3) as f64;
+                let i = 1.0 / 0.3;
                 if r == 0.0 && g == 0.0 && b == 0.0 {
                     r = i;
                     g = i;
@@ -31825,7 +32918,7 @@ fn execute_runtime_std_op(
                     *buf = chars.into_iter().collect();
                 }
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::LoggerLogN(n) => {
             let mut parts: Vec<String> = Vec::with_capacity(usize::from(n));
@@ -31933,7 +33026,7 @@ fn execute_runtime_std_op(
         RuntimeStdOp::PrimStreamOptOp(which) => {
             let sh = pop_ref_handle!("PrimStream min/max/average null");
             let opt_val: Option<WideValue> = match which {
-                0 | 1 | 2 => {
+                0..=2 => {
                     let items = take_int_stream_items(sh, arena)?;
                     if items.is_empty() {
                         None
@@ -31946,7 +33039,7 @@ fn execute_runtime_std_op(
                         Some(WideValue::Double(sum / (items.len() as f64)))
                     }
                 }
-                3 | 4 | 5 => {
+                3..=5 => {
                     let items = match arena.get_mut(sh) {
                         Some(ArenaPayload::LongStream { items, consumed }) if !*consumed => {
                             *consumed = true;
@@ -32262,11 +33355,8 @@ fn execute_runtime_std_op(
                 push!(val);
             }
             2 | 3 | 4 | 9 | 10 => {
-                if matches!(which, 3 | 10) {
-                    let _args = pop!();
-                    let _fmt = pop!();
-                } else if which == 4 {
-                    let _num = pop!();
+                if matches!(which, 3 | 4 | 10) {
+                    let _arg = pop!();
                     let _fmt = pop!();
                 }
                 let cond = pop_int!();
@@ -32282,7 +33372,7 @@ fn execute_runtime_std_op(
                     });
                 }
             }
-            5 | 6 | 7 | 8 => {
+            5..=8 => {
                 if matches!(which, 6 | 8) {
                     let _args = pop!();
                     let _fmt = pop!();
@@ -32382,7 +33472,7 @@ fn execute_runtime_std_op(
             push!(v);
         }
         RuntimeStdOp::CalendarOp(which) => match which {
-            0 | 1 | 2 => {
+            0..=2 => {
                 for _ in 0..usize::from(which) {
                     let _ = pop!();
                 }
@@ -32713,10 +33803,8 @@ fn execute_runtime_std_op(
                             *writer_idx = bytes.len();
                         }
                     }
-                    Some(ArenaPayload::TextStream { buf, .. }) => {
-                        if buf.len() < MAX_STRING_LEN {
-                            buf.push(char::from_u32(v as u32).unwrap_or('\u{FFFD}'));
-                        }
+                    Some(ArenaPayload::TextStream { buf, .. }) if buf.len() < MAX_STRING_LEN => {
+                        buf.push(char::from_u32(v as u32).unwrap_or('\u{FFFD}'));
                     }
                     _ => {}
                 }
@@ -33213,7 +34301,7 @@ fn execute_runtime_std_op(
                     _ => return Err(VmError::TypeMismatch("ArrayUtils.addAll expects arrays")),
                 }
             }
-            3 | 4 | 5 | 6 => {
+            3..=6 => {
                 // indexOf / contains
                 let needle = pop!();
                 let arr_v = pop!();
@@ -33463,7 +34551,7 @@ fn execute_runtime_std_op(
                 };
                 push!(WideValue::Int(i32::from(if which == 15 { empty } else { !empty })));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4A: Pure normalized Path/Paths string algebra (zero host disk IO) ---
         RuntimeStdOp::PathOp(which) => match which {
@@ -33598,10 +34686,7 @@ fn execute_runtime_std_op(
                 while common < a.len() && common < b.len() && a[common] == b[common] {
                     common += 1;
                 }
-                let mut out: Vec<&str> = Vec::new();
-                for _ in common..a.len() {
-                    out.push("..");
-                }
+                let mut out: Vec<&str> = vec![".."; a.len() - common];
                 out.extend_from_slice(&b[common..]);
                 let rel = out.join("/");
                 let h = arena.alloc(ArenaPayload::PathValue { path: rel })?;
@@ -33699,7 +34784,7 @@ fn execute_runtime_std_op(
                 let base_str = extract_path_string(&pop!(), arena);
                 push!(WideValue::Str(base_str));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4A: Sandboxed deterministic System.getProperty / Runtime CPU+memory ---
         RuntimeStdOp::SystemGetProperty1 => {
@@ -33740,10 +34825,9 @@ fn execute_runtime_std_op(
         RuntimeStdOp::ClassGetPackage => {
             let ch = pop_ref_handle!("Class.getPackage null");
             let pkg = match arena.get(ch) {
-                Some(ArenaPayload::ClassToken { class }) => match class.rfind('/') {
-                    Some(idx) => Some(class[..idx].replace('/', ".")),
-                    None => None,
-                },
+                Some(ArenaPayload::ClassToken { class }) => {
+                    class.rfind('/').map(|idx| class[..idx].replace('/', "."))
+                }
                 _ => None,
             };
             match pkg {
@@ -33917,13 +35001,9 @@ fn execute_runtime_std_op(
                 let pos = match arena.get_mut(bh) {
                     Some(ArenaPayload::BreakIterator {
                         boundaries, cursor, ..
-                    }) => {
-                        if *cursor > 0 {
-                            *cursor -= 1;
-                            boundaries[*cursor] as i32
-                        } else {
-                            -1
-                        }
+                    }) if *cursor > 0 => {
+                        *cursor -= 1;
+                        boundaries[*cursor] as i32
                     }
                     _ => -1,
                 };
@@ -34013,7 +35093,7 @@ fn execute_runtime_std_op(
                 };
                 push!(WideValue::Int(i32::from(ok)));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4B: joptsimple/internal/Strings ---
         RuntimeStdOp::JoptStringsOp(which) => match which {
@@ -34066,7 +35146,7 @@ fn execute_runtime_std_op(
                 }
                 push!(WideValue::Str(out));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4B: net/minecraft/Util shuffle / random / iterable ---
         RuntimeStdOp::UtilWave4Op(which) => match which {
@@ -34172,7 +35252,7 @@ fn execute_runtime_std_op(
                     push!(items[idx].clone());
                 }
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4B: Deterministic single-thread hook-local java/lang/ThreadLocal ---
         RuntimeStdOp::ThreadLocalOp(which) => match which {
@@ -34233,7 +35313,7 @@ fn execute_runtime_std_op(
                     *value = None;
                 }
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4B: Collection.removeAll/retainAll, ArrayList capacity, ListIterator ---
         RuntimeStdOp::CollectionExtraOp(which) => match which {
@@ -34393,7 +35473,7 @@ fn execute_runtime_std_op(
                 };
                 push!(WideValue::Int(idx));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 4B: Optional.or(Supplier), Stream.builder/generate, DateTimeFormatter ---
         RuntimeStdOp::OptionalOr => {
@@ -34494,7 +35574,7 @@ fn execute_runtime_std_op(
                 let sh = arena.alloc_stream(items)?;
                 push!(WideValue::Ref(sh));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::DateTimeFormatterOp(which) => match which {
             0 | 1 => {
@@ -34510,7 +35590,7 @@ fn execute_runtime_std_op(
                 let _fh = pop_ref_handle!("DateTimeFormatter.format null");
                 push!(WideValue::Str(wide_value_to_string(&temporal, arena)));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::ObfReflGetPrivateValue => {
             let field_name = wide_value_to_string(&pop!(), arena);
@@ -34619,7 +35699,7 @@ fn execute_runtime_std_op(
                 let th = arena.intern_class_token(&impl_class)?;
                 push!(WideValue::Ref(th));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::ClassAnnotationOp(which) => {
             let ann_cls_h = pop_ref_handle!("Class.getAnnotation null annotation class");
@@ -34715,7 +35795,7 @@ fn execute_runtime_std_op(
                         push!(WideValue::Ref(nh));
                     }
                     14 => push!(WideValue::Str(raw)),
-                    _ => unreachable!(),
+                    _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
                 }
             }
             15 => {
@@ -34792,7 +35872,7 @@ fn execute_runtime_std_op(
                     std::cmp::Ordering::Greater => 1,
                 }));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::AsmTypeOp(which) => match which {
             0 => {
@@ -34894,7 +35974,7 @@ fn execute_runtime_std_op(
                         })?;
                         push!(WideValue::Ref(ah));
                     }
-                    _ => unreachable!(),
+                    _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
                 }
             }
             14 => {
@@ -34913,7 +35993,7 @@ fn execute_runtime_std_op(
                 out.push_str(&ret_desc);
                 push!(WideValue::Str(out));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::ResourceBundleOp(which) => match which {
             0..=2 => {
@@ -34998,7 +36078,7 @@ fn execute_runtime_std_op(
                 let sh = arena.alloc_set("java/util/Set", keys)?;
                 push!(WideValue::Ref(sh));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::AtomicDoubleOp(which) => match which {
             0 => {
@@ -35019,7 +36099,7 @@ fn execute_runtime_std_op(
                     *value = new_v;
                 }
             }
-            2 | 3 | 4 => {
+            2..=4 => {
                 let delta = match pop!() {
                     WideValue::Double(d) => d,
                     _ => 0.0,
@@ -35092,7 +36172,7 @@ fn execute_runtime_std_op(
                 };
                 push!(WideValue::Float(v));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::UtilIsSymmetrical => {
             let list_val = pop!();
@@ -35141,7 +36221,7 @@ fn execute_runtime_std_op(
                     })?;
                     push!(WideValue::Ref(h));
                 }
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         RuntimeStdOp::ThrowableSetStackTrace => {
@@ -35199,7 +36279,7 @@ fn execute_runtime_std_op(
                 };
                 push!(prev);
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::FuncCombinatorOp(which) => match which {
             0 | 3 | 9 => {
@@ -35291,7 +36371,7 @@ fn execute_runtime_std_op(
                 )?;
                 push!(WideValue::Ref(lh));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::StreamWave5Op(which) => match which {
             0 | 1 => {
@@ -35360,7 +36440,7 @@ fn execute_runtime_std_op(
                 }
                 push!(container);
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::CollectionWave5Op(which) => match which {
             0 => {
@@ -35405,7 +36485,7 @@ fn execute_runtime_std_op(
                 let _fh = pop_ref_handle!("Format.format null");
                 push!(WideValue::Str(wide_value_to_string(&obj, arena)));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::Slf4jLevelOp(which) => {
             const LEVELS: &[(&str, i32)] = &[
@@ -35470,7 +36550,7 @@ fn execute_runtime_std_op(
                         _ => push!(WideValue::Str(tag.to_string())),
                     }
                 }
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         RuntimeStdOp::KotlinThrowUninitProp => {
@@ -35668,7 +36748,7 @@ fn execute_runtime_std_op(
                 };
                 push!(WideValue::Ref(built));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::Log4jLevelOp(which) => {
             const LOG4J_LEVELS: &[(&str, i32)] = &[
@@ -35775,7 +36855,7 @@ fn execute_runtime_std_op(
                         .alloc_const_token("org/apache/logging/log4j/spi/StandardLevel", name)?;
                     push!(WideValue::Ref(h));
                 }
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         RuntimeStdOp::MessageFormatOp(which) => {
@@ -35925,7 +37005,7 @@ fn execute_runtime_std_op(
                 let nh = arena.alloc(ArenaPayload::DateVal { millis: ms })?;
                 push!(WideValue::Ref(nh));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::CollectorsCollectingAndThen => {
             let finisher = pop!();
@@ -35978,7 +37058,7 @@ fn execute_runtime_std_op(
                 })?;
                 push!(WideValue::Ref(uh));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::UrlCodecOp(which) => {
             let _charset = pop!();
@@ -36128,7 +37208,7 @@ fn execute_runtime_std_op(
                 }
                 push!(WideValue::Int(acc));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::DurationParse => {
             let raw = wide_value_to_string(&pop!(), arena);
@@ -36185,7 +37265,7 @@ fn execute_runtime_std_op(
                 let _obs = pop!();
                 push!(WideValue::Int(0));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::PropertiesLoad => {
             let src_h = pop_ref_handle!("Properties.load null stream/reader");
@@ -36284,7 +37364,7 @@ fn execute_runtime_std_op(
                 };
                 push!(WideValue::Int(res));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         // --- Wave 7: Kotlin JDK7+ addSuppressed, Gson TypeToken, Map.compute,
         // ServiceLoader.forEach, LocalDate.getDayOfWeek ---
@@ -36341,7 +37421,7 @@ fn execute_runtime_std_op(
                 })?;
                 push!(WideValue::Ref(h));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::MapCompute => {
             let remapping = pop!();
@@ -36658,7 +37738,7 @@ fn execute_runtime_std_op(
                         is_time
                     })));
                 }
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         RuntimeStdOp::PointOp(which) => match which {
@@ -36736,7 +37816,7 @@ fn execute_runtime_std_op(
                     fields.insert("y".to_string(), WideValue::Int(ny));
                 }
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         RuntimeStdOp::Crc32Op(which) => {
             fn crc32_step(mut crc: u32, byte: u8) -> u32 {
@@ -36839,7 +37919,7 @@ fn execute_runtime_std_op(
                         }
                     }
                 }
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         RuntimeStdOp::GsonToJsonAppendable => {
@@ -36942,6 +38022,274 @@ fn execute_runtime_std_op(
             };
             push!(out_val);
         }
+        RuntimeStdOp::CollectorOf4 => {
+            let _characteristics = pop!();
+            let _combiner = pop!();
+            let accumulator = pop!();
+            let supplier = pop!();
+            let h = arena.alloc_collector(StreamCollectorKind::Custom {
+                supplier,
+                accumulator,
+                finisher: None,
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        RuntimeStdOp::CollectorOf5 => {
+            let _characteristics = pop!();
+            let finisher = pop!();
+            let _combiner = pop!();
+            let accumulator = pop!();
+            let supplier = pop!();
+            let h = arena.alloc_collector(StreamCollectorKind::Custom {
+                supplier,
+                accumulator,
+                finisher: Some(finisher),
+            })?;
+            push!(WideValue::Ref(h));
+        }
+        RuntimeStdOp::StampedLockOp(which) => match which {
+            0 => {
+                // tryOptimisticRead() -> long
+                let lh = pop_ref_handle!("StampedLock.tryOptimisticRead on null");
+                let s = match arena.get(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        write_locked,
+                        ..
+                    }) => {
+                        if *write_locked {
+                            0
+                        } else {
+                            *stamp
+                        }
+                    }
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Long(s));
+            }
+            1 => {
+                // validate(long) -> boolean
+                let s = match pop!() {
+                    WideValue::Long(v) => v,
+                    _ => return Err(VmError::TypeMismatch("StampedLock.validate expected long")),
+                };
+                let lh = pop_ref_handle!("StampedLock.validate on null");
+                let ok = match arena.get(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        write_locked,
+                        ..
+                    }) => s != 0 && !*write_locked && s == *stamp,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Int(i32::from(ok)));
+            }
+            2 => {
+                // readLock / readLockInterruptibly / tryReadLock -> long
+                let lh = pop_ref_handle!("StampedLock.readLock on null");
+                let s = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        read_holds,
+                        ..
+                    }) => {
+                        *read_holds = read_holds.saturating_add(1);
+                        *stamp
+                    }
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Long(s));
+            }
+            3 => {
+                // writeLock / writeLockInterruptibly / tryWriteLock -> long
+                let lh = pop_ref_handle!("StampedLock.writeLock on null");
+                let s = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        write_locked,
+                        ..
+                    }) => {
+                        *write_locked = true;
+                        *stamp = stamp.wrapping_add(2);
+                        *stamp
+                    }
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Long(s));
+            }
+            4 => {
+                // unlockRead / unlockWrite / unlock(long) -> void
+                let _s = match pop!() {
+                    WideValue::Long(v) => v,
+                    _ => return Err(VmError::TypeMismatch("StampedLock.unlock expected long")),
+                };
+                let lh = pop_ref_handle!("StampedLock.unlock on null");
+                if let Some(ArenaPayload::StampedLock {
+                    stamp,
+                    read_holds,
+                    write_locked,
+                }) = arena.get_mut(lh)
+                {
+                    if *write_locked {
+                        *write_locked = false;
+                        *stamp = stamp.wrapping_add(2);
+                    } else {
+                        *read_holds = read_holds.saturating_sub(1);
+                    }
+                }
+            }
+            5 => {
+                // tryUnlockRead() -> boolean
+                let lh = pop_ref_handle!("StampedLock.tryUnlockRead on null");
+                let ok = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock { read_holds, .. }) if *read_holds > 0 => {
+                        *read_holds -= 1;
+                        true
+                    }
+                    Some(ArenaPayload::StampedLock { .. }) => false,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Int(i32::from(ok)));
+            }
+            6 => {
+                // tryUnlockWrite() -> boolean
+                let lh = pop_ref_handle!("StampedLock.tryUnlockWrite on null");
+                let ok = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        write_locked,
+                        ..
+                    }) if *write_locked => {
+                        *write_locked = false;
+                        *stamp = stamp.wrapping_add(2);
+                        true
+                    }
+                    Some(ArenaPayload::StampedLock { .. }) => false,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Int(i32::from(ok)));
+            }
+            7 => {
+                // isReadLocked() -> boolean
+                let lh = pop_ref_handle!("StampedLock.isReadLocked on null");
+                let locked = match arena.get(lh) {
+                    Some(ArenaPayload::StampedLock { read_holds, .. }) => *read_holds > 0,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Int(i32::from(locked)));
+            }
+            8 => {
+                // isWriteLocked() -> boolean
+                let lh = pop_ref_handle!("StampedLock.isWriteLocked on null");
+                let locked = match arena.get(lh) {
+                    Some(ArenaPayload::StampedLock { write_locked, .. }) => *write_locked,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Int(i32::from(locked)));
+            }
+            9 => {
+                // tryConvertToWriteLock(long) -> long
+                let s = match pop!() {
+                    WideValue::Long(v) => v,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected long")),
+                };
+                let lh = pop_ref_handle!("StampedLock.tryConvertToWriteLock on null");
+                let out = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        read_holds,
+                        write_locked,
+                    }) => {
+                        if s == 0 {
+                            0
+                        } else if *write_locked && s == *stamp {
+                            *stamp
+                        } else if s == *stamp {
+                            *read_holds = 0;
+                            *write_locked = true;
+                            *stamp = stamp.wrapping_add(2);
+                            *stamp
+                        } else {
+                            0
+                        }
+                    }
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Long(out));
+            }
+            10 => {
+                // tryConvertToReadLock(long) -> long
+                let s = match pop!() {
+                    WideValue::Long(v) => v,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected long")),
+                };
+                let lh = pop_ref_handle!("StampedLock.tryConvertToReadLock on null");
+                let out = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        read_holds,
+                        write_locked,
+                    }) => {
+                        if s == 0 || s != *stamp {
+                            0
+                        } else {
+                            if *write_locked {
+                                *write_locked = false;
+                                *stamp = stamp.wrapping_add(2);
+                            }
+                            *read_holds = read_holds.saturating_add(1);
+                            *stamp
+                        }
+                    }
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Long(out));
+            }
+            11 => {
+                // tryConvertToOptimisticRead(long) -> long
+                let s = match pop!() {
+                    WideValue::Long(v) => v,
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected long")),
+                };
+                let lh = pop_ref_handle!("StampedLock.tryConvertToOptimisticRead on null");
+                let out = match arena.get_mut(lh) {
+                    Some(ArenaPayload::StampedLock {
+                        stamp,
+                        read_holds,
+                        write_locked,
+                    }) => {
+                        if s == 0 || s != *stamp {
+                            0
+                        } else {
+                            if *write_locked {
+                                *write_locked = false;
+                                *stamp = stamp.wrapping_add(2);
+                            } else {
+                                *read_holds = read_holds.saturating_sub(1);
+                            }
+                            *stamp
+                        }
+                    }
+                    _ => return Err(VmError::TypeMismatch("StampedLock expected")),
+                };
+                push!(WideValue::Long(out));
+            }
+            12 | 13 => {
+                // asReadLock / asWriteLock / asReadWriteLock
+                let _lh = pop_ref_handle!("StampedLock.as*Lock on null");
+                let class = if which == 13 {
+                    "java/util/concurrent/locks/ReentrantReadWriteLock"
+                } else {
+                    "java/util/concurrent/locks/ReentrantLock"
+                };
+                let vh = arena.alloc(ArenaPayload::ReentrantLock {
+                    class,
+                    hold_count: 0,
+                })?;
+                push!(WideValue::Ref(vh));
+            }
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
+        },
     }
     Ok(())
 }
@@ -37727,7 +39075,7 @@ fn simple_base64_decode(input: &[u8]) -> Result<Vec<u8>, VmError> {
         .copied()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return Err(VmError::TypeMismatch("invalid base64 length"));
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
@@ -38013,7 +39361,7 @@ fn execute_ext_pure_op(
                     WideValue::Int(v) => f64::from(v),
                     _ => 0.0,
                 })),
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         ExtPureOp::ReflectArraySet(_which) => {
@@ -38113,7 +39461,7 @@ fn execute_ext_pure_op(
                 };
                 push!(WideValue::Double(cur));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         ExtPureOp::DoubleAdderOp(which) => match which {
             0 => {
@@ -38191,7 +39539,7 @@ fn execute_ext_pure_op(
                 };
                 push!(WideValue::Float(cur));
             }
-            _ => unreachable!(),
+            _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
         },
         ExtPureOp::ClassGetCanonicalName | ExtPureOp::ClassGetTypeName => {
             let h = pop_ref_handle!("Class name on null");
@@ -38497,7 +39845,7 @@ fn execute_ext_pure_op(
                 ExtPureOp::NumberDoubleValue => push!(WideValue::Double(num)),
                 ExtPureOp::NumberByteValue => push!(WideValue::Int(i32::from(num as i8))),
                 ExtPureOp::NumberShortValue => push!(WideValue::Int(i32::from(num as i16))),
-                _ => unreachable!(),
+                _ => return Err(VmError::Malformed("unknown runtime op discriminant")),
             }
         }
         ExtPureOp::DequeOffer => {
@@ -38608,6 +39956,67 @@ fn execute_ext_pure_op(
             rev.reverse();
             let nh = arena.alloc_list("java/util/ArrayList", rev)?;
             push!(WideValue::Ref(nh));
+        }
+        ExtPureOp::StackPush => {
+            let elem = pop!();
+            let h = pop_ref_handle!("Stack.push null");
+            match arena.get_mut(h) {
+                Some(ArenaPayload::List { items, .. }) => {
+                    if items.len() >= MAX_ARENA_ARRAY_LEN {
+                        return Err(VmError::ArenaExhausted("Stack.push cap"));
+                    }
+                    items.push(elem.clone());
+                }
+                _ => return Err(VmError::TypeMismatch("Stack.push requires Stack/List")),
+            }
+            push!(elem);
+        }
+        ExtPureOp::StackPop => {
+            let h = pop_ref_handle!("Stack.pop null");
+            let val = match arena.get_mut(h) {
+                Some(ArenaPayload::List { items, .. }) => items.pop().ok_or_else(|| {
+                    VmError::UncaughtException {
+                        class: "java/util/EmptyStackException".to_string(),
+                        message: None,
+                    }
+                })?,
+                _ => return Err(VmError::TypeMismatch("Stack.pop requires Stack/List")),
+            };
+            push!(val);
+        }
+        ExtPureOp::StackPeek => {
+            let h = pop_ref_handle!("Stack.peek null");
+            let val = match arena.get(h) {
+                Some(ArenaPayload::List { items, .. }) => items.last().cloned().ok_or_else(|| {
+                    VmError::UncaughtException {
+                        class: "java/util/EmptyStackException".to_string(),
+                        message: None,
+                    }
+                })?,
+                _ => return Err(VmError::TypeMismatch("Stack.peek requires Stack/List")),
+            };
+            push!(val);
+        }
+        ExtPureOp::StackEmpty => {
+            let h = pop_ref_handle!("Stack.empty null");
+            let empty = match arena.get(h) {
+                Some(ArenaPayload::List { items, .. }) => items.is_empty(),
+                _ => return Err(VmError::TypeMismatch("Stack.empty requires Stack/List")),
+            };
+            push!(WideValue::Int(i32::from(empty)));
+        }
+        ExtPureOp::StackSearch => {
+            let target = pop!();
+            let h = pop_ref_handle!("Stack.search null");
+            let pos = match arena.get(h) {
+                Some(ArenaPayload::List { items, .. }) => items
+                    .iter()
+                    .rev()
+                    .position(|item| wide_values_equal(item, &target, arena))
+                    .map_or(-1i32, |idx| (idx + 1) as i32),
+                _ => return Err(VmError::TypeMismatch("Stack.search requires Stack/List")),
+            };
+            push!(WideValue::Int(pos));
         }
         ExtPureOp::UuidFromString => {
             let s = extract_char_sequence(&pop!(), arena)?;
@@ -39559,13 +40968,13 @@ fn execute_ext_pure_op(
                 Some(ArenaPayload::BitSet { bits }) => {
                     let n = bits.len().max(other_bits.len());
                     bits.resize(n, 0);
-                    for i in 0..n {
+                    for (i, slot) in bits.iter_mut().enumerate().take(n) {
                         let o = *other_bits.get(i).unwrap_or(&0);
                         match mode {
-                            0 => bits[i] &= o,
-                            1 => bits[i] |= o,
-                            2 => bits[i] ^= o,
-                            _ => bits[i] &= !o,
+                            0 => *slot &= o,
+                            1 => *slot |= o,
+                            2 => *slot ^= o,
+                            _ => *slot &= !o,
                         }
                     }
                 }
@@ -40998,11 +42407,7 @@ fn execute_verified_wide_body(
                 let h = arena.alloc_pool_object(class)?;
                 push!(WideValue::Ref(h));
             }
-            Insn::GetPoolField {
-                owner: _,
-                name,
-                value_type,
-            } => {
+            Insn::GetPoolField { name, value_type } => {
                 let receiver = pop!();
                 let WideValue::Ref(h) = receiver else {
                     return Err(VmError::TypeMismatch("getfield on non-reference"));
@@ -41022,7 +42427,6 @@ fn execute_verified_wide_body(
                 push!(val);
             }
             Insn::PutPoolField {
-                owner: _,
                 name,
                 value_type: _,
             } => {
@@ -42111,6 +43515,11 @@ fn execute_verified_wide_body(
                             hold_count: 0,
                         })
                     }
+                    "java/util/concurrent/locks/StampedLock" => Some(ArenaPayload::StampedLock {
+                        stamp: 256,
+                        read_holds: 0,
+                        write_locked: false,
+                    }),
                     "java/util/AbstractMap$SimpleEntry"
                     | "java/util/AbstractMap$SimpleImmutableEntry" => {
                         let (key, value) = if descriptor == "(Ljava/util/Map$Entry;)V" {
@@ -42467,9 +43876,7 @@ fn execute_verified_wide_body(
                 if !value.is_ref_kind() {
                     return Err(VmError::TypeMismatch("checkcast on non-reference value"));
                 }
-                if matches!(value, WideValue::Ref(0)) {
-                    push!(value);
-                } else if target == "java/lang/Object" {
+                if matches!(value, WideValue::Ref(0)) || target == "java/lang/Object" {
                     push!(value);
                 } else {
                     let extra = (method.class_name.as_str(), method.super_class.as_deref());
@@ -42903,6 +44310,14 @@ fn execute_verified_wide_body(
                     PureConstKind::ChronoUnitConst(tag) => {
                         arena.alloc_const_token("java/time/temporal/ChronoUnit", tag)?
                     }
+                    PureConstKind::DataFixReference => arena.alloc_const_token(
+                        "com/mojang/datafixers/DSL$TypeReference",
+                        "DATAFIX_REFERENCE",
+                    )?,
+                    PureConstKind::CollectorCharacteristic(tag) => arena.alloc_const_token(
+                        "java/util/stream/Collector$Characteristics",
+                        tag,
+                    )?,
                 };
                 push!(WideValue::Ref(h));
             }
@@ -43003,7 +44418,6 @@ fn execute_verified_wide_body(
                 push!(val);
             }
             Insn::WriteSurfaceField {
-                owner: _,
                 name,
                 value_type: _,
             } => {
@@ -43192,6 +44606,24 @@ fn execute_verified_wide_body(
             }
             Insn::ClientOnlyTrap { owner, member, .. } => {
                 return Err(VmError::ClientOnlyApiOnServer {
+                    owner: owner.clone(),
+                    member: member.clone(),
+                });
+            }
+            Insn::Tier3CallTrap {
+                class,
+                method,
+                descriptor,
+                ..
+            } => {
+                return Err(VmError::Tier3DispatchFallback {
+                    class: class.clone(),
+                    method: method.clone(),
+                    descriptor: descriptor.clone(),
+                });
+            }
+            Insn::AbsentOptionalDepTrap { owner, member, .. } => {
+                return Err(VmError::AbsentOptionalDepOnServer {
                     owner: owner.clone(),
                     member: member.clone(),
                 });
@@ -45469,6 +46901,8 @@ fn lower_wasm_insn(
         | Insn::MonitorEnter
         | Insn::MonitorExit
         | Insn::ClientOnlyTrap { .. }
+        | Insn::Tier3CallTrap { .. }
+        | Insn::AbsentOptionalDepTrap { .. }
         | Insn::PopGoto { .. }
         | Insn::PopN(_) => {
             return unsupported(
@@ -48852,6 +50286,7 @@ mod tests {
         assert!(matches!(err, VmError::ForbiddenHostClass { .. }), "got {err:?}");
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_indy_class(
         this_name: &str,
         bsm_owner: &str,
@@ -48937,7 +50372,7 @@ mod tests {
                     entries.push(e);
                     entries.len() as u16
                 }
-                _ => unreachable!(),
+                _ => unreachable!("unsupported test bsm arg tag {tag}"),
             };
             bsm_arg_idxs.push(idx);
         }
@@ -50783,6 +52218,582 @@ mod tests {
                 Err(VmError::Tier3DispatchFallback { .. })
             ),
             "dispatching onto an unverified override must return VmError::Tier3DispatchFallback"
+        );
+    }
+
+    #[test]
+    fn step_b_pillar1_cold_deopt_pillar2_absent_dep_and_fail_closed() {
+        // Class `megu/test/BadTier3` has a method `boom()I` that opens a FileInputStream (Tier-3).
+        let mut bad = ClassAssembler::new("megu/test/BadTier3");
+        let fis_cls = bad.cp.class("java/io/FileInputStream");
+        let fis_init = bad
+            .cp
+            .method_ref("java/io/FileInputStream", "<init>", "(Ljava/lang/String;)V");
+        let s_path = bad.cp.string("/etc/passwd");
+        let boom_code = code(&[
+            &[0xBB], &fis_cls.to_be_bytes(),
+            &bc(0x59),
+            &[0x13], &s_path.to_be_bytes(),
+            &invoke(0xB7, fis_init),
+            &bc(0x57),
+            &bc(0x03), // iconst_0
+            &bc(IRETURN),
+        ]);
+        let bad_bytes = bad.finish(&[MethodSpec::static_method("boom", "()I", 4, 0, boom_code)]);
+
+        // Class `megu/test/StepBCaller`:
+        // - `coldDeopt(I)I`: if arg != 0 -> calls BadTier3.boom() (cold branch -> Tier3CallTrap), else returns 77.
+        // - `uncondTier3()I`: unconditionally calls BadTier3.boom() -> MUST FAIL verification.
+        // - `directColdIo(I)I`: directly constructs FileInputStream on a cold branch -> MUST FAIL verification.
+        // - `coldAbsentDep(I)I`: if arg != 0 -> calls dev/emi/emi/api/EmiRegistry.init()V (absent optional dep), else returns 88.
+        // - `uncondAbsentDep()I`: unconditionally calls absent optional dep -> MUST FAIL verification.
+        let mut caller = ClassAssembler::new("megu/test/StepBCaller");
+        let bad_boom = caller.cp.method_ref("megu/test/BadTier3", "boom", "()I");
+        let c_fis = caller.cp.class("java/io/FileInputStream");
+        let c_fis_init = caller
+            .cp
+            .method_ref("java/io/FileInputStream", "<init>", "(Ljava/lang/String;)V");
+        let c_path = caller.cp.string("/tmp/nope");
+        let emi_init = caller
+            .cp
+            .method_ref("dev/emi/emi/api/EmiRegistry", "register", "()V");
+
+        // coldDeopt(int flag):
+        //   0: iload_0         (1)
+        //   1: ifeq +7 -> 8    (3)
+        //   4: invokestatic BadTier3.boom (3)
+        //   7: ireturn         (1)
+        //   8: bipush 77       (2)
+        //  10: ireturn         (1)
+        let cold_deopt_code = code(&[
+            &bc(ILOAD_0),
+            &[0x99, 0x00, 0x07], // ifeq +7
+            &invoke(INVOKESTATIC, bad_boom),
+            &bc(IRETURN),
+            &bc(BIPUSH), &[77],
+            &bc(IRETURN),
+        ]);
+        let uncond_tier3_code = code(&[
+            &invoke(INVOKESTATIC, bad_boom),
+            &bc(IRETURN),
+        ]);
+        let direct_cold_io_code = code(&[
+            &bc(ILOAD_0),
+            &[0x99, 0x00, 0x0D], // ifeq +13 -> offset 14
+            &[0xBB], &c_fis.to_be_bytes(),
+            &bc(0x59),
+            &[0x13], &c_path.to_be_bytes(),
+            &invoke(0xB7, c_fis_init),
+            &bc(0x57),
+            &bc(BIPUSH), &[99],
+            &bc(IRETURN),
+        ]);
+        // coldAbsentDep(int flag):
+        //   0: iload_0         (1)
+        //   1: ifeq +8 -> 9    (3)
+        //   4: invokestatic EmiRegistry.register (3)
+        //   7: iconst_0        (1)
+        //   8: ireturn         (1)
+        //   9: bipush 88       (2)
+        //  11: ireturn         (1)
+        let cold_absent_code = code(&[
+            &bc(ILOAD_0),
+            &[0x99, 0x00, 0x08], // ifeq +8
+            &invoke(INVOKESTATIC, emi_init),
+            &bc(0x03), // iconst_0
+            &bc(IRETURN),
+            &bc(BIPUSH), &[88],
+            &bc(IRETURN),
+        ]);
+        let uncond_absent_code = code(&[
+            &invoke(INVOKESTATIC, emi_init),
+            &bc(0x03),
+            &bc(IRETURN),
+        ]);
+        let caller_bytes = caller.finish(&[
+            MethodSpec::static_method("coldDeopt", "(I)I", 4, 1, cold_deopt_code),
+            MethodSpec::static_method("uncondTier3", "()I", 4, 0, uncond_tier3_code),
+            MethodSpec::static_method("directColdIo", "(I)I", 4, 1, direct_cold_io_code),
+            MethodSpec::static_method("coldAbsentDep", "(I)I", 4, 1, cold_absent_code),
+            MethodSpec::static_method("uncondAbsentDep", "()I", 4, 0, uncond_absent_code),
+        ]);
+
+        let mut pool = VerifiedClassPool::new();
+        pool.set_closed_world_optional_deps(true);
+        pool.insert_bytes(&bad_bytes).unwrap();
+        pool.insert_bytes(&caller_bytes).unwrap();
+
+        let mut host = TypedHost {
+            classes: BTreeMap::new(),
+        };
+
+        // 1. Pillar 1 positive: cold-branch Tier-3 call verifies via Insn::Tier3CallTrap.
+        let v_cold = pool
+            .verify_method_hybrid("megu/test/StepBCaller", "coldDeopt", "(I)I")
+            .expect("cold-branch Tier-3 pool call must verify via Tier3CallTrap");
+        assert!(
+            v_cold
+                .insns
+                .iter()
+                .any(|i| matches!(i, Insn::Tier3CallTrap { .. })),
+            "expected at least one Insn::Tier3CallTrap"
+        );
+        assert_eq!(
+            execute_verified_wide_method(&v_cold, &[WideValue::Int(0)], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(77))
+        );
+        assert!(
+            matches!(
+                execute_verified_wide_method(&v_cold, &[WideValue::Int(1)], &mut host, DEFAULT_FUEL),
+                Err(VmError::Tier3DispatchFallback { .. })
+            ),
+            "entering cold Tier3CallTrap branch must return VmError::Tier3DispatchFallback"
+        );
+
+        // 2. Pillar 1 fail-closed: unconditional Tier-3 call & direct cold IO MUST be rejected.
+        assert!(
+            pool.verify_method_hybrid("megu/test/StepBCaller", "uncondTier3", "()I")
+                .is_err(),
+            "unconditional Tier-3 pool call must fail verification"
+        );
+        assert!(
+            pool.verify_method_hybrid("megu/test/StepBCaller", "directColdIo", "(I)I")
+                .is_err(),
+            "direct FileInputStream on a cold branch must never be trapped"
+        );
+
+        // 3. Pillar 2 positive + fail-closed: guarded absent optional dep traps cleanly; unconditional fails.
+        let v_abs = pool
+            .verify_method_hybrid("megu/test/StepBCaller", "coldAbsentDep", "(I)I")
+            .expect("guarded absent optional dep call must verify via AbsentOptionalDepTrap");
+        assert!(
+            v_abs
+                .insns
+                .iter()
+                .any(|i| matches!(i, Insn::AbsentOptionalDepTrap { .. })),
+            "expected at least one Insn::AbsentOptionalDepTrap"
+        );
+        assert_eq!(
+            execute_verified_wide_method(&v_abs, &[WideValue::Int(0)], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(88))
+        );
+        assert!(
+            matches!(
+                execute_verified_wide_method(&v_abs, &[WideValue::Int(1)], &mut host, DEFAULT_FUEL),
+                Err(VmError::AbsentOptionalDepOnServer { .. })
+            ),
+            "entering AbsentOptionalDepTrap must return VmError::AbsentOptionalDepOnServer"
+        );
+        assert!(
+            pool.verify_method_hybrid("megu/test/StepBCaller", "uncondAbsentDep", "()I")
+                .is_err(),
+            "unconditional absent optional dep call must fail closed"
+        );
+    }
+
+    #[test]
+    fn step_b_stamped_lock_and_collector_of_execution() {
+        // Part 1: Deterministic single-thread StampedLock optimistic-read + write-invalidation semantics.
+        let mut a = ClassAssembler::new("megu/test/StepBIntrinsics");
+        let sl_cls = a.cp.class("java/util/concurrent/locks/StampedLock");
+        let sl_init = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "<init>", "()V");
+        let sl_opt = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "tryOptimisticRead", "()J");
+        let sl_val = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "validate", "(J)Z");
+        let sl_wlock = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "writeLock", "()J");
+        let sl_isw = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "isWriteLocked", "()Z");
+        let sl_wunlock = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "unlockWrite", "(J)V");
+        let sl_rlock = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "readLock", "()J");
+        let sl_isr = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "isReadLocked", "()Z");
+        let sl_runlock = a.cp.method_ref("java/util/concurrent/locks/StampedLock", "unlockRead", "(J)V");
+        let sl_as_rl = a.cp.method_ref(
+            "java/util/concurrent/locks/StampedLock",
+            "asReadLock",
+            "()Ljava/util/concurrent/locks/Lock;",
+        );
+        let lock_lock = a.cp.interface_method_ref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let lock_unlock = a.cp.interface_method_ref("java/util/concurrent/locks/Lock", "unlock", "()V");
+
+        // Bitmask result:
+        //   bit 0: initial validate(opt) == true   (1)
+        //   bit 1: isWriteLocked() after writeLock == true (2)
+        //   bit 2: validate(old_opt) after unlockWrite == false -> !ok (4)
+        //   bit 3: isReadLocked() after readLock == true (8)
+        //   bit 4: !isReadLocked() after unlockRead (16)
+        // Expected total = 1 + 2 + 4 + 8 + 16 = 31.
+        // locals: 0=sl, 1..2=opt, 3..4=ws, 5=acc
+        let sl_code = code(&[
+            &[0xBB], &sl_cls.to_be_bytes(),
+            &bc(0x59),
+            &invoke(0xB7, sl_init),
+            &bc(0x4B), // astore_0
+            &bc(0x03), // iconst_0
+            &[0x36, 5], // istore 5 (acc = 0)
+            // opt = sl.tryOptimisticRead()
+            &bc(0x2A), // aload_0
+            &invoke(INVOKEVIRTUAL, sl_opt),
+            &bc(0x40), // lstore_1
+            // if sl.validate(opt) -> acc += 1
+            &bc(0x2A),
+            &bc(0x1F), // lload_1
+            &invoke(INVOKEVIRTUAL, sl_val),
+            &[0x15, 5], // iload 5
+            &bc(IADD),
+            &[0x36, 5],
+            // ws = sl.writeLock()
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sl_wlock),
+            &bc(0x42), // lstore_3
+            // acc += sl.isWriteLocked() * 2
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sl_isw),
+            &bc(0x05), // iconst_2
+            &bc(0x68), // imul
+            &[0x15, 5],
+            &bc(IADD),
+            &[0x36, 5],
+            // sl.unlockWrite(ws)
+            &bc(0x2A),
+            &bc(0x21), // lload_3
+            &invoke(INVOKEVIRTUAL, sl_wunlock),
+            // acc += (1 - sl.validate(opt)) * 4
+            &bc(0x04), // iconst_1
+            &bc(0x2A),
+            &bc(0x1F), // lload_1
+            &invoke(INVOKEVIRTUAL, sl_val),
+            &bc(0x64), // isub
+            &bc(0x07), // iconst_4
+            &bc(0x68), // imul
+            &[0x15, 5],
+            &bc(IADD),
+            &[0x36, 5],
+            // rs = sl.readLock() (reuse slot 3..4)
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sl_rlock),
+            &bc(0x42), // lstore_3
+            // acc += sl.isReadLocked() * 8
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sl_isr),
+            &bc(BIPUSH), &[8],
+            &bc(0x68), // imul
+            &[0x15, 5],
+            &bc(IADD),
+            &[0x36, 5],
+            // sl.unlockRead(rs)
+            &bc(0x2A),
+            &bc(0x21), // lload_3
+            &invoke(INVOKEVIRTUAL, sl_runlock),
+            // acc += (1 - sl.isReadLocked()) * 16
+            &bc(0x04),
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sl_isr),
+            &bc(0x64), // isub
+            &bc(BIPUSH), &[16],
+            &bc(0x68), // imul
+            &[0x15, 5],
+            &bc(IADD),
+            &[0x36, 5],
+            // exercise asReadLock() Lock view
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sl_as_rl),
+            &bc(0x59),
+            &[0xB9], &lock_lock.to_be_bytes(), &[1, 0],
+            &[0xB9], &lock_unlock.to_be_bytes(), &[1, 0],
+            &[0x15, 5],
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("stampedLockTest", "()I", 8, 6, sl_code)]);
+        let cls = parse(&bytes);
+        let mut host = TypedHost {
+            classes: BTreeMap::new(),
+        };
+        let v_sl = verify_wide_method(&cls, "stampedLockTest", "()I").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v_sl, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Int(31))
+        );
+
+        // Part 2: Collector.of(Supplier, BiConsumer, BinaryOperator, Function, Characteristics...)
+        // collects Stream.of("a", "b", "c") into a StringBuilder and finishes with toString() -> "abc".
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        let utf8 = |entries: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+            let mut e = vec![1u8];
+            e.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            e.extend_from_slice(s.as_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let cls_cp = |entries: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+            let u = utf8(entries, s);
+            let mut e = vec![7u8];
+            e.extend_from_slice(&u.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let str_cp = |entries: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+            let u = utf8(entries, s);
+            let mut e = vec![8u8];
+            e.extend_from_slice(&u.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let nat = |entries: &mut Vec<Vec<u8>>, n: &str, d: &str| -> u16 {
+            let nu = utf8(entries, n);
+            let du = utf8(entries, d);
+            let mut e = vec![12u8];
+            e.extend_from_slice(&nu.to_be_bytes());
+            e.extend_from_slice(&du.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let mref = |entries: &mut Vec<Vec<u8>>, o: &str, n: &str, d: &str, tag: u8| -> u16 {
+            let c = cls_cp(entries, o);
+            let nt = nat(entries, n, d);
+            let mut e = vec![tag];
+            e.extend_from_slice(&c.to_be_bytes());
+            e.extend_from_slice(&nt.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let mh = |entries: &mut Vec<Vec<u8>>, kind: u8, idx: u16| -> u16 {
+            let mut e = vec![15u8, kind];
+            e.extend_from_slice(&idx.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let mt = |entries: &mut Vec<Vec<u8>>, d: &str| -> u16 {
+            let du = utf8(entries, d);
+            let mut e = vec![16u8];
+            e.extend_from_slice(&du.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+        let add_indy = |entries: &mut Vec<Vec<u8>>, bsm_idx: u16, n: &str, d: &str| -> u16 {
+            let nt = nat(entries, n, d);
+            let mut e = vec![18u8];
+            e.extend_from_slice(&bsm_idx.to_be_bytes());
+            e.extend_from_slice(&nt.to_be_bytes());
+            entries.push(e);
+            entries.len() as u16
+        };
+
+        let this_idx = cls_cp(&mut entries, "megu/test/CollectorOfTest");
+        let super_idx = cls_cp(&mut entries, "java/lang/Object");
+        let code_idx = utf8(&mut entries, "Code");
+        let bsm_attr_idx = utf8(&mut entries, "BootstrapMethods");
+        let lmf_ref = mref(
+            &mut entries,
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            10,
+        );
+        let lmf_mh = mh(&mut entries, 6, lmf_ref);
+
+        let sb_cls = cls_cp(&mut entries, "java/lang/StringBuilder");
+        let sb_init = mref(&mut entries, "java/lang/StringBuilder", "<init>", "()V", 10);
+        let sb_append = mref(
+            &mut entries,
+            "java/lang/StringBuilder",
+            "append",
+            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+            10,
+        );
+        let sb_tostr = mref(&mut entries, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", 10);
+        let obj_cls = cls_cp(&mut entries, "java/lang/Object");
+        let char_cls = cls_cp(&mut entries, "java/util/stream/Collector$Characteristics");
+        let char_unordered = mref(
+            &mut entries,
+            "java/util/stream/Collector$Characteristics",
+            "UNORDERED",
+            "Ljava/util/stream/Collector$Characteristics;",
+            9,
+        );
+        let list_of = mref(&mut entries, "java/util/List", "of", "([Ljava/lang/Object;)Ljava/util/List;", 11);
+        let list_stream = mref(&mut entries, "java/util/List", "stream", "()Ljava/util/stream/Stream;", 11);
+        let stream_collect = mref(
+            &mut entries,
+            "java/util/stream/Stream",
+            "collect",
+            "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+            11,
+        );
+        let collector_of5 = mref(
+            &mut entries,
+            "java/util/stream/Collector",
+            "of",
+            "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;Ljava/util/function/Function;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;",
+            11,
+        );
+        let s_a = str_cp(&mut entries, "a");
+        let s_b = str_cp(&mut entries, "b");
+        let s_c = str_cp(&mut entries, "c");
+
+        // 4 lambdas on CollectorOfTest: sup, acc, comb, fin
+        let sup_mt = mt(&mut entries, "()Ljava/lang/Object;");
+        let sup_impl = mref(&mut entries, "megu/test/CollectorOfTest", "l_sup", "()Ljava/lang/StringBuilder;", 10);
+        let sup_mh = mh(&mut entries, 6, sup_impl);
+        let sup_imt = mt(&mut entries, "()Ljava/lang/StringBuilder;");
+
+        let acc_mt = mt(&mut entries, "(Ljava/lang/Object;Ljava/lang/Object;)V");
+        let acc_impl = mref(
+            &mut entries,
+            "megu/test/CollectorOfTest",
+            "l_acc",
+            "(Ljava/lang/StringBuilder;Ljava/lang/String;)V",
+            10,
+        );
+        let acc_mh = mh(&mut entries, 6, acc_impl);
+        let acc_imt = mt(&mut entries, "(Ljava/lang/StringBuilder;Ljava/lang/String;)V");
+
+        let comb_mt = mt(&mut entries, "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+        let comb_impl = mref(
+            &mut entries,
+            "megu/test/CollectorOfTest",
+            "l_comb",
+            "(Ljava/lang/StringBuilder;Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;",
+            10,
+        );
+        let comb_mh = mh(&mut entries, 6, comb_impl);
+        let comb_imt = mt(
+            &mut entries,
+            "(Ljava/lang/StringBuilder;Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;",
+        );
+
+        let fin_mt = mt(&mut entries, "(Ljava/lang/Object;)Ljava/lang/Object;");
+        let fin_impl = mref(
+            &mut entries,
+            "megu/test/CollectorOfTest",
+            "l_fin",
+            "(Ljava/lang/StringBuilder;)Ljava/lang/String;",
+            10,
+        );
+        let fin_mh = mh(&mut entries, 6, fin_impl);
+        let fin_imt = mt(&mut entries, "(Ljava/lang/StringBuilder;)Ljava/lang/String;");
+
+        let indy_sup = add_indy(&mut entries, 0, "get", "()Ljava/util/function/Supplier;");
+        let indy_acc = add_indy(&mut entries, 1, "accept", "()Ljava/util/function/BiConsumer;");
+        let indy_comb = add_indy(&mut entries, 2, "apply", "()Ljava/util/function/BinaryOperator;");
+        let indy_fin = add_indy(&mut entries, 3, "apply", "()Ljava/util/function/Function;");
+
+        let m_run_n = utf8(&mut entries, "run");
+        let m_run_d = utf8(&mut entries, "()Ljava/lang/Object;");
+        let m_sup_n = utf8(&mut entries, "l_sup");
+        let m_sup_d = utf8(&mut entries, "()Ljava/lang/StringBuilder;");
+        let m_acc_n = utf8(&mut entries, "l_acc");
+        let m_acc_d = utf8(&mut entries, "(Ljava/lang/StringBuilder;Ljava/lang/String;)V");
+        let m_comb_n = utf8(&mut entries, "l_comb");
+        let m_comb_d = utf8(&mut entries, "(Ljava/lang/StringBuilder;Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;");
+        let m_fin_n = utf8(&mut entries, "l_fin");
+        let m_fin_d = utf8(&mut entries, "(Ljava/lang/StringBuilder;)Ljava/lang/String;");
+
+        let run_code = code(&[
+            &bc(0x06), // iconst_3
+            &[0xBD], &obj_cls.to_be_bytes(),
+            &bc(0x59), &bc(0x03), &[0x13], &s_a.to_be_bytes(), &bc(0x53),
+            &bc(0x59), &bc(0x04), &[0x13], &s_b.to_be_bytes(), &bc(0x53),
+            &bc(0x59), &bc(0x05), &[0x13], &s_c.to_be_bytes(), &bc(0x53),
+            &invoke(INVOKESTATIC, list_of),
+            &[0xB9], &list_stream.to_be_bytes(), &[1, 0],
+            &[0xBA], &indy_sup.to_be_bytes(), &[0, 0],
+            &[0xBA], &indy_acc.to_be_bytes(), &[0, 0],
+            &[0xBA], &indy_comb.to_be_bytes(), &[0, 0],
+            &[0xBA], &indy_fin.to_be_bytes(), &[0, 0],
+            &bc(0x04), // iconst_1
+            &[0xBD], &char_cls.to_be_bytes(),
+            &bc(0x59), &bc(0x03), &[0xB2], &char_unordered.to_be_bytes(), &bc(0x53),
+            &invoke(INVOKESTATIC, collector_of5),
+            &[0xB9], &stream_collect.to_be_bytes(), &[2, 0],
+            &bc(0xB0),
+        ]);
+        let sup_code = code(&[
+            &[0xBB], &sb_cls.to_be_bytes(),
+            &bc(0x59),
+            &invoke(0xB7, sb_init),
+            &bc(0xB0),
+        ]);
+        let acc_code = code(&[
+            &bc(0x2A), // aload_0
+            &bc(0x2B), // aload_1
+            &invoke(INVOKEVIRTUAL, sb_append),
+            &bc(0x57),
+            &bc(RETURN),
+        ]);
+        let comb_code = code(&[&bc(0x2A), &bc(0xB0)]);
+        let fin_code = code(&[
+            &bc(0x2A),
+            &invoke(INVOKEVIRTUAL, sb_tostr),
+            &bc(0xB0),
+        ]);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&65u16.to_be_bytes());
+        out.extend_from_slice(&((entries.len() + 1) as u16).to_be_bytes());
+        for e in &entries {
+            out.extend_from_slice(e);
+        }
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&this_idx.to_be_bytes());
+        out.extend_from_slice(&super_idx.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&5u16.to_be_bytes());
+        for (mn, md, ms, ml, mc) in [
+            (m_run_n, m_run_d, 10u16, 1u16, &run_code),
+            (m_sup_n, m_sup_d, 4u16, 0u16, &sup_code),
+            (m_acc_n, m_acc_d, 4u16, 2u16, &acc_code),
+            (m_comb_n, m_comb_d, 2u16, 2u16, &comb_code),
+            (m_fin_n, m_fin_d, 2u16, 1u16, &fin_code),
+        ] {
+            out.extend_from_slice(&0x0009u16.to_be_bytes());
+            out.extend_from_slice(&mn.to_be_bytes());
+            out.extend_from_slice(&md.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&code_idx.to_be_bytes());
+            let mut body = Vec::new();
+            body.extend_from_slice(&ms.to_be_bytes());
+            body.extend_from_slice(&ml.to_be_bytes());
+            body.extend_from_slice(&(mc.len() as u32).to_be_bytes());
+            body.extend_from_slice(mc);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+        }
+        // BootstrapMethods attribute (4 lambdas)
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&bsm_attr_idx.to_be_bytes());
+        let mut bsm_body = Vec::new();
+        bsm_body.extend_from_slice(&4u16.to_be_bytes());
+        for (a0, a1, a2) in [
+            (sup_mt, sup_mh, sup_imt),
+            (acc_mt, acc_mh, acc_imt),
+            (comb_mt, comb_mh, comb_imt),
+            (fin_mt, fin_mh, fin_imt),
+        ] {
+            bsm_body.extend_from_slice(&lmf_mh.to_be_bytes());
+            bsm_body.extend_from_slice(&3u16.to_be_bytes());
+            bsm_body.extend_from_slice(&a0.to_be_bytes());
+            bsm_body.extend_from_slice(&a1.to_be_bytes());
+            bsm_body.extend_from_slice(&a2.to_be_bytes());
+        }
+        out.extend_from_slice(&(bsm_body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&bsm_body);
+
+        let col_cls = parse(&out);
+        let v_col = verify_wide_method(&col_cls, "run", "()Ljava/lang/Object;").unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&v_col, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Str("abc".to_string()))
         );
     }
 }

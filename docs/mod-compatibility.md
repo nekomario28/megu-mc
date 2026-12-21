@@ -346,30 +346,41 @@ is normally one-way data loss. Megu keeps the bytes:
   closure verification with per-method hybrid polymorphic dispatch
   (`verify_method_hybrid` returning fail-closed `VmError::Tier3DispatchFallback`
   with full hook-write rollback when a runtime receiver hits an unverified override),
-  boot-frozen read-only static snapshots (`frozen_statics`), closed-JAR read-only
-  resources & `META-INF/services/` `ServiceLoader` providers, non-reflective
-  `ClassToken` (`ldc <Class>` excluding forbidden reflection/IO/process/thread
-  classes, `Object.getClass`, `Class` name/assignability/enum queries,
-  `Enum.valueOf`, `EnumSet`), pure static constants (`Boolean.TRUE/FALSE`,
-  `Locale.ROOT`, `kotlin.Unit.INSTANCE`, `Collections.EMPTY_*`, `Month`/`ChronoUnit`,
-  DFU primitive codecs, Log4j `Level`), bounded `String.format`, bounded hook-local
-  arena Collections, Guava/Fastutil/Gson/AWT-Point/CRC32/Time/Streams (`ArrayList`/
-  `LinkedList`/`HashMap`/`LinkedHashMap`/`HashSet`/`LinkedHashSet`/`List`/`Map`/
-  `Set`/`Collection`/`Iterator`/`Map$Entry`/`AbstractMap$SimpleEntry`/`Collections`/
-  `Arrays`/`Lists`/`Maps`/`Sets`/`StringBuilder`/`Optional`/`Stream`/`IntStream`/
-  `Collectors`/`CRC32`/`Point`/`TypeToken`/`GsonHelper`), bounded SLF4J/Log4j/
-  `LogUtils` logger sink, liftable Mixin `CallbackInfo`/`CallbackInfoReturnable`,
-  read-only host & AT/AW-widened fields (`putfield`/`putstatic` on foreign fields
-  rejected at verification), pure declarative DFU (`DataResult`/`Codec`/`MapCodec`/
-  `RecordCodecBuilder`/`Products$P1..P16`), and bounded local exceptions
-  (`Code.exception_table` + `0xBF athrow` with declaration-order catch dispatch
-  and fail-closed `UncaughtException` quarantine). Hooks whose verified opcodes
-  exceed WASM MVP lowering execute zero-JVM through the bounded Tier-2 VM
-  interpreter in `src/wasm_host_bridge.rs` under the same fuel caps, block-write
-  journaling, and quarantine rollback. `tools/mod_tier_classifier.py` aligns
-  client-only JAR, client-only mixin, and JVMS body-proven client-only class
-  classification with `auto_adapter.rs` / `bytecode_subset_vm.rs` (no package-name
-  guessing) and enforces 1:1 Rust VM parity via `--check-vm-sync` (`199/199`).
+  CFG-proven cold-branch deoptimization (`Insn::Tier3CallTrap` emitted only when
+  intra-procedural reachability from `pc = 0` proves a clean path to normal `*return`
+  avoiding all bad sites; direct reflection/IO/Unsafe instructions never trap and
+  always fail closed), closed-world absent optional-mod & cross-loader Fabric
+  intermediary isolation (`Insn::AbsentOptionalDepTrap` returning fail-closed
+  `VmError::AbsentOptionalDepOnServer`), boot-frozen read-only static snapshots
+  (`frozen_statics`), closed-JAR read-only resources & `META-INF/services/`
+  `ServiceLoader` providers, non-reflective `ClassToken` (`ldc <Class>` excluding
+  forbidden reflection/IO/process/thread classes, `Object.getClass`, `Class`
+  name/assignability/enum queries, `Enum.valueOf`, `EnumSet`), pure static constants
+  (`Boolean.TRUE/FALSE`, `Locale.ROOT`, `kotlin.Unit.INSTANCE`, `Collections.EMPTY_*`,
+  `Month`/`ChronoUnit`, `Collector$Characteristics`, DFU primitive codecs, Log4j
+  `Level`), bounded `String.format`, bounded hook-local arena Collections,
+  Guava/Fastutil/Gson/AWT-Point/CRC32/Time/Streams/Locks (`ArrayList`/`LinkedList`/
+  `HashMap`/`LinkedHashMap`/`HashSet`/`LinkedHashSet`/`List`/`Map`/`Set`/`Collection`/
+  `Iterator`/`Map$Entry`/`AbstractMap$SimpleEntry`/`Collections`/`Arrays`/`Lists`/
+  `Maps`/`Sets`/`StringBuilder`/`Optional`/`Stream`/`IntStream`/`Collectors`/
+  `Collector.of`/`StampedLock`/`ReentrantLock`/`CRC32`/`Point`/`TypeToken`/
+  `GsonHelper`), bounded SLF4J/Log4j/`LogUtils` logger sink, liftable Mixin
+  `CallbackInfo`/`CallbackInfoReturnable`, read-only host & AT/AW-widened fields
+  (`putfield`/`putstatic` on foreign fields rejected at verification), pure
+  declarative DFU (`DataResult`/`Codec`/`MapCodec`/`RecordCodecBuilder`/
+  `Products$P1..P16`), and bounded local exceptions (`Code.exception_table` +
+  `0xBF athrow` with declaration-order catch dispatch and fail-closed
+  `UncaughtException` quarantine). Hooks whose verified opcodes exceed WASM MVP
+  lowering execute zero-JVM through the bounded Tier-2 VM interpreter in
+  `src/wasm_host_bridge.rs` under the same fuel caps, block-write journaling, and
+  quarantine rollback. `tools/mod_tier_classifier.py` aligns client-only JAR,
+  client-only mixin, closed-world JVMS client/absent-optional-dep reachability,
+  and CFG-exact cold-branch deoptimization 1:1 with `auto_adapter.rs` /
+  `bytecode_subset_vm.rs` (zero package-name guessing; `--check-vm-sync` enforces
+  `199/199` opcode parity; audited 235-mod 1.21.1 census: **90.01% class / 95.05%
+  method** JVM avoidance across 51,542 classes and 371,063 methods, 52 zero-JVM
+  JARs, with all direct `reflection`/`io_net_process`/`unsafe`/`unliftable_mixin`/
+  `ThreadPoolExecutor` boundaries kept fail-closed in Tier 3).
 - Embedded JARs are reported and bounded; they are not executed natively.
 - Tag aliasing covers `c:` ↔ `forge:` / `neoforge:`; an arbitrary third-party
   namespace is only resolved when a datapack declares the alias.
