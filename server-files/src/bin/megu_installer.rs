@@ -429,7 +429,7 @@ fn auto_discover_sibling(explicit: &Option<PathBuf>, stem: &str) -> Option<PathB
     auto_discover_sibling_in(explicit, stem, &dirs)
 }
 
-const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.11";
+const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.12";
 const DEFAULT_GITHUB_REPO: &str = "nekomario28/megu-mc";
 
 /// The release lane this host auto-fetches, plus whether its archive also
@@ -7670,7 +7670,7 @@ mod tests {
     fn default_release_tag_matches_the_published_release() {
         // A stale tag makes a standalone installer download 404 archives for
         // the version it claims to install.
-        assert_eq!(DEFAULT_RELEASE_TAG, "v0.1.0-beta.11");
+        assert_eq!(DEFAULT_RELEASE_TAG, "v0.1.0-beta.12");
     }
 
     #[test]

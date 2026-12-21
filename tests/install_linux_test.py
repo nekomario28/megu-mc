@@ -18,7 +18,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_linux.sh"
-VERSION = "v0.1.0-beta.11"
+VERSION = "v0.1.0-beta.12"
 
 # The four universal bundles publish under versionless asset names; every
 # opt-in extra lane keeps the versioned per-target name.
@@ -649,7 +649,7 @@ class InstallLinuxLauncherArgsTest(unittest.TestCase):
         self.assertIn("Complete!", result.stdout)
         self.assertEqual(argv[0], "client", argv)
         self.assertIn("--no-runtime-data", argv)
-        self.assertIn("megu-v0.1.0-beta.11-linux-x64", " ".join(argv))
+        self.assertIn("megu-v0.1.0-beta.12-linux-x64", " ".join(argv))
         self.assert_flag_value(argv, "--bootstrap-jar", "/megu-bootstrapper.jar")
         self.assert_flag_value(argv, "--client-bin", "/megu-client-gpu")
 
