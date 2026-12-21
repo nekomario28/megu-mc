@@ -1,22 +1,20 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Megu (megu-mc) Linux installer — downloads the verified Linux release bundle,
-# checks SHA-256 digests before installing, stages binaries under ~/.local, and
-# runs megu-installer (Official Launcher profile by default, or prism/server).
+# checks SHA-256 digests, and registers `Megu (1.21.1)` as a version in the
+# Minecraft Launcher (or Prism Launcher). For normal version installs, nothing
+# outside the launcher profile is left behind; `--binaries-only` / `server` /
+# `portable` stage the CLI binaries under ~/.local.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh | sh
 #   sh tools/install_linux.sh [client|prism|server --dir <path>|uninstall|--binaries-only]
 #
-# Running with no arguments installs the Official Launcher profile as
-# multiplayer-only (`client --no-runtime-data`): a fresh machine has no 1.21.1
-# runtime data, and megu-installer refuses to install a client whose
-# singleplayer world cannot generate. Pass `--accept-eula
-# --download-vanilla-server` yourself for local singleplayer data.
-#
-# Nothing outside the launcher profile, the staged bundle under MEGU_INSTALL_DIR
-# and the ~/.local/bin symlinks is created: no Desktop entries, no menu items,
-# no PATH edits beyond that symlink directory.
+# Running with no arguments installs the Official Launcher version directly
+# (`client --no-runtime-data`) from a temporary directory that is deleted on
+# exit: no Desktop entries, no menu items, no ~/.local clutter, no PATH edits.
+# Pass `--accept-eula --download-vanilla-server` yourself for local
+# singleplayer server-data generation.
 #
 # Environment:
 #   MEGU_TARGET         Override the detected release target: linux-x64 or
@@ -46,14 +44,20 @@ need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
-# http_get <url> <output>: fetch a URL with curl when available, otherwise
-# wget (BusyBox wget on Alpine supports `-q -O <file> <url>`). Fails only when
-# neither tool exists or the download itself fails.
+# http_get <url> <output> [progress]: fetch a URL with curl when available,
+# otherwise wget (BusyBox wget on Alpine supports `-q -O <file> <url>`).
+# Shows a progress bar on interactive terminals for large archives so the
+# download never appears hung.
 http_get() {
     _url="$1"
     _out="$2"
+    _progress="${3:-}"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$_url" -o "$_out" && return 0
+        if [ "$_progress" = "progress" ] && [ -t 2 ]; then
+            curl -fL --progress-bar "$_url" -o "$_out" && return 0
+        else
+            curl -fsSL "$_url" -o "$_out" && return 0
+        fi
     fi
     if command -v wget >/dev/null 2>&1; then
         wget -q -O "$_out" "$_url" && return 0
@@ -134,22 +138,20 @@ BASE_URL="${MEGU_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/
 TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
 WORK="$(mktemp -d "$TMP_ROOT/megu-install.XXXXXXXX")"
 cleanup() {
-    rm -f "$WORK/$ARCHIVE" "$WORK/$CLIENT_ARCHIVE" "$WORK/$JAR" \
-        "$WORK/SHA256SUMS.txt" "$WORK/SHA256SUMS-all.txt" "$WORK/check.sums" 2>/dev/null || true
-    rmdir "$WORK" 2>/dev/null || true
+    rm -rf "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
-say "Downloading Megu ${VERSION} (${TARGET}) from ${BASE_URL} ..."
+say "Downloading Megu ${VERSION} (${TARGET}) ..."
 if ! http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}"; then
     # Older releases only published the SHA256SUMS-all.txt alias.
     SUMS="SHA256SUMS-all.txt"
     http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}" \
         || die "download failed: ${BASE_URL}/${SUMS}"
 fi
-http_get "${BASE_URL}/${ARCHIVE}" "${WORK}/${ARCHIVE}" || die "download failed: ${BASE_URL}/${ARCHIVE}"
+http_get "${BASE_URL}/${ARCHIVE}" "${WORK}/${ARCHIVE}" progress || die "download failed: ${BASE_URL}/${ARCHIVE}"
 if [ -n "$CLIENT_ARCHIVE" ]; then
-    http_get "${BASE_URL}/${CLIENT_ARCHIVE}" "${WORK}/${CLIENT_ARCHIVE}" || die "download failed: ${BASE_URL}/${CLIENT_ARCHIVE}"
+    http_get "${BASE_URL}/${CLIENT_ARCHIVE}" "${WORK}/${CLIENT_ARCHIVE}" progress || die "download failed: ${BASE_URL}/${CLIENT_ARCHIVE}"
 fi
 http_get "${BASE_URL}/${JAR}" "${WORK}/${JAR}" || die "download failed: ${BASE_URL}/${JAR}"
 
@@ -163,27 +165,47 @@ done
 (cd "$WORK" && sha256sum -c check.sums >/dev/null) \
     || die "SHA-256 verification failed"
 
-mkdir -p "$INSTALL_ROOT" "$BIN_DIR"
-tar -xzf "${WORK}/${ARCHIVE}" -C "$INSTALL_ROOT"
-BUNDLE_DIR="${INSTALL_ROOT}/megu-${VERSION}-${TARGET}"
+# Only stage persistent binaries under ~/.local for explicit CLI/server lanes;
+# normal launcher version installs extract in $WORK and leave zero clutter.
+STAGE_LOCAL=0
+case "${1:-client}" in
+    --binaries-only|server|portable) STAGE_LOCAL=1 ;;
+esac
+
+if [ "$STAGE_LOCAL" -eq 1 ]; then
+    EXTRACT_ROOT="$INSTALL_ROOT"
+    mkdir -p "$INSTALL_ROOT" "$BIN_DIR"
+else
+    EXTRACT_ROOT="$WORK"
+fi
+
+tar -xzf "${WORK}/${ARCHIVE}" -C "$EXTRACT_ROOT"
+BUNDLE_DIR="${EXTRACT_ROOT}/megu-${VERSION}-${TARGET}"
 [ -d "$BUNDLE_DIR" ] || die "expected extracted directory ${BUNDLE_DIR} not found"
 if [ -n "$CLIENT_ARCHIVE" ]; then
-    tar -xzf "${WORK}/${CLIENT_ARCHIVE}" -C "$INSTALL_ROOT"
-    CLIENT_BUNDLE_DIR="${INSTALL_ROOT}/megu-${VERSION}-${CLIENT_TARGET}"
+    tar -xzf "${WORK}/${CLIENT_ARCHIVE}" -C "$EXTRACT_ROOT"
+    CLIENT_BUNDLE_DIR="${EXTRACT_ROOT}/megu-${VERSION}-${CLIENT_TARGET}"
     [ -f "${CLIENT_BUNDLE_DIR}/megu-client-gpu" ] \
         || die "expected dynamic musl client ${CLIENT_BUNDLE_DIR}/megu-client-gpu not found"
     cp -f "${CLIENT_BUNDLE_DIR}/megu-client-gpu" "${BUNDLE_DIR}/megu-client-gpu"
 fi
 cp -f "${WORK}/${JAR}" "${BUNDLE_DIR}/${JAR}"
 
-for bin in megu megu-client-gpu megu-installer; do
-    if [ -f "${BUNDLE_DIR}/${bin}" ]; then
-        chmod 0755 "${BUNDLE_DIR}/${bin}"
-        ln -sf "${BUNDLE_DIR}/${bin}" "${BIN_DIR}/${bin}"
-    fi
-done
-
-say "Installed Megu binaries to ${BUNDLE_DIR} (linked in ${BIN_DIR})"
+if [ "$STAGE_LOCAL" -eq 1 ]; then
+    for bin in megu megu-client-gpu megu-installer; do
+        if [ -f "${BUNDLE_DIR}/${bin}" ]; then
+            chmod 0755 "${BUNDLE_DIR}/${bin}"
+            ln -sf "${BUNDLE_DIR}/${bin}" "${BIN_DIR}/${bin}"
+        fi
+    done
+    say "Installed Megu binaries to ${BUNDLE_DIR} (linked in ${BIN_DIR})"
+else
+    for bin in megu megu-client-gpu megu-installer; do
+        if [ -f "${BUNDLE_DIR}/${bin}" ]; then
+            chmod 0755 "${BUNDLE_DIR}/${bin}"
+        fi
+    done
+fi
 
 if [ "${1:-}" = "--binaries-only" ]; then
     say "Done (--binaries-only)."
@@ -250,7 +272,10 @@ case "$1" in
         ;;
 esac
 
-say "Running: megu-installer $*"
 "${BUNDLE_DIR}/megu-installer" "$@"
 
-say "Complete! Open the Minecraft Launcher and select 'Megu (1.21.1)'."
+case "$1" in
+    prism) say "Complete! Open Prism Launcher and launch the 'Megu (1.21.1)' instance." ;;
+    uninstall) say "Complete! Removed the 'Megu (1.21.1)' version from the Minecraft Launcher." ;;
+    *) say "Complete! Open the Minecraft Launcher and select 'Megu (1.21.1)'." ;;
+esac

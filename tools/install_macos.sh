@@ -44,12 +44,18 @@ die() {
     exit 1
 }
 
-# http_get <url> <output>: curl when present, otherwise wget.
+# http_get <url> <output> [progress]: curl when present, otherwise wget.
+# Shows a progress bar on interactive terminals for large archives.
 http_get() {
     _url="$1"
     _out="$2"
+    _progress="${3:-}"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$_url" -o "$_out" && return 0
+        if [ "$_progress" = "progress" ] && [ -t 2 ]; then
+            curl -fL --progress-bar "$_url" -o "$_out" && return 0
+        else
+            curl -fsSL "$_url" -o "$_out" && return 0
+        fi
     fi
     if command -v wget >/dev/null 2>&1; then
         wget -q -O "$_out" "$_url" && return 0
@@ -103,14 +109,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-say "Downloading Megu ${VERSION} (${TARGET}) from ${BASE_URL} ..."
+say "Downloading Megu ${VERSION} (${TARGET}) ..."
 if ! http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}"; then
     # Older releases only published the SHA256SUMS-all.txt alias.
     SUMS="SHA256SUMS-all.txt"
     http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}" \
         || die "download failed: ${BASE_URL}/${SUMS}"
 fi
-http_get "${BASE_URL}/${ARCHIVE}" "${WORK}/${ARCHIVE}" \
+http_get "${BASE_URL}/${ARCHIVE}" "${WORK}/${ARCHIVE}" progress \
     || die "download failed: ${BASE_URL}/${ARCHIVE}"
 http_get "${BASE_URL}/${JAR}" "${WORK}/${JAR}" \
     || die "download failed: ${BASE_URL}/${JAR}"
@@ -171,7 +177,6 @@ case "$1" in
         ;;
 esac
 
-say "Running: megu-installer $*"
 status=0
 "${BUNDLE_DIR}/megu-installer" "$@" || status=$?
 [ "$status" -eq 0 ] || die "megu-installer failed (exit ${status})"

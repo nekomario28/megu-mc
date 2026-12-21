@@ -3932,10 +3932,6 @@ fn ensure_client_facts(cli: &Cli, root: &Path) {
         return;
     }
     if cli.no_runtime_data {
-        eprintln!(
-            "megu-installer: note: client facts artifacts missing ({}) — skipped because --no-runtime-data was explicit",
-            missing.join(", ")
-        );
         return;
     }
     eprintln!(
@@ -4601,11 +4597,6 @@ fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     if cli.no_runtime_data {
-        eprintln!(
-            "megu-installer: warning: installing without integrated-singleplayer runtime data because --no-runtime-data was explicit (missing {})",
-            missing.join(", ")
-        );
-        ensure_client_facts(cli, root);
         return Ok(false);
     }
     if !cli.accept_eula {

@@ -693,6 +693,30 @@ class InstallLinuxLauncherArgsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(argv, ["uninstall"])
 
+    def test_bare_version_install_leaves_no_local_share_or_bin_clutter(self):
+        """Default version install must not dump binaries under ~/.local."""
+        with tempfile.TemporaryDirectory(prefix="megu-install-clean-") as tmp:
+            work = Path(tmp)
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            _write_release_fixture(
+                fixtures,
+                "linux-x64",
+                [
+                    ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
+                ],
+            )
+            result, _, _ = run_installer(
+                work, "x86_64", "Linux", "gnu", "curl", None, (), fixtures,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            home = work / "home"
+            self.assertFalse((home / ".local" / "share" / "megu").exists())
+            self.assertFalse((home / ".local" / "bin").exists())
+            self.assertTrue((home / ".minecraft" / "bin" / "megu-client-gpu").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
