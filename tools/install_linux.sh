@@ -16,6 +16,13 @@
 # Pass `--accept-eula --download-vanilla-server` yourself for local
 # singleplayer server-data generation.
 #
+# Launcher binaries in `~/.minecraft/bin` are replaced with a staged copy plus
+# `mv -f` (a rename), so upgrading while the old client is still running never
+# hits ETXTBSY and never leaves a half-written binary. Every run also removes
+# the `~/.local/share/megu/megu-v*` bundles and the `~/.local/bin` symlinks that
+# pre-beta.12 versions of this script created, leaving unrelated files and
+# symlinks pointing elsewhere untouched.
+#
 # Environment:
 #   MEGU_TARGET         Override the detected release target: linux-x64 or
 #                       linux-arm64 for the universal bundles, or an opt-in
@@ -42,6 +49,32 @@ die() {
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+# install_bin_atomic <src> <dst>: replace <dst> with <src> atomically.
+#
+# `cp -f` straight onto a binary that is currently executing fails with
+# ETXTBSY on Linux, which turns an in-place upgrade of a running client into a
+# hard install failure. Stage the new file beside the target and `mv -f` it
+# into place: rename(2) is atomic and never opens the busy inode.
+install_bin_atomic() {
+    _src="$1"
+    _dst="$2"
+    _tmp="${_dst}.megu-tmp.$$"
+    cp -f "$_src" "$_tmp" || { rm -f "$_tmp"; die "failed to stage ${_dst}"; }
+    chmod 0755 "$_tmp"
+    mv -f "$_tmp" "$_dst" || { rm -f "$_tmp"; die "failed to replace ${_dst}"; }
+}
+
+# symlink_target <link>: print the target of a symlink. `readlink` is in
+# coreutils and BusyBox but not in POSIX, so fall back to parsing `ls -ld`.
+symlink_target() {
+    if command -v readlink >/dev/null 2>&1; then
+        readlink "$1" 2>/dev/null || printf ''
+        return 0
+    fi
+    ls -ld "$1" 2>/dev/null | sed 's/^.* -> //' || printf ''
+    return 0
 }
 
 # http_get <url> <output> [progress]: fetch a URL with curl when available,
@@ -227,13 +260,11 @@ if [ "$1" = "client" ]; then
     # The static musl server bundle ships no GPU client binary; guard
     # the copy so musl users never hit a `cp` error mid-install.
     if [ -f "${BUNDLE_DIR}/megu-client-gpu" ]; then
-        cp -f "${BUNDLE_DIR}/megu-client-gpu" "${MC_DIR}/bin/megu-client-gpu"
-        chmod 0755 "${MC_DIR}/bin/megu-client-gpu"
+        install_bin_atomic "${BUNDLE_DIR}/megu-client-gpu" "${MC_DIR}/bin/megu-client-gpu"
     else
         say "note: megu-client-gpu not included in the ${TARGET} bundle; skipping GPU client copy"
     fi
-    cp -f "${BUNDLE_DIR}/megu" "${MC_DIR}/bin/megu"
-    chmod 0755 "${MC_DIR}/bin/megu"
+    install_bin_atomic "${BUNDLE_DIR}/megu" "${MC_DIR}/bin/megu"
 fi
 
 # Complete the client/prism invocation so a fresh machine installs in one
@@ -272,7 +303,36 @@ case "$1" in
         ;;
 esac
 
+# cleanup_legacy_local_links: erase the ~/.local footprint that installer
+# scripts up to v0.1.0-beta.12 created on *every* run, including plain version
+# installs that should leave nothing outside the launcher profile.
+#
+# Only two things are touched: symlinks in $BIN_DIR whose target lives inside
+# $INSTALL_ROOT (so a user's own `megu` link pointing at a distro package is
+# left alone), and the versioned megu-v* bundle directories under
+# $INSTALL_ROOT. A directory that still holds anything else survives, and a
+# non-symlink binary in $BIN_DIR is never removed.
+cleanup_legacy_local_links() {
+    for _bin in megu megu-client-gpu megu-installer; do
+        _link="${BIN_DIR}/${_bin}"
+        [ -L "$_link" ] || continue
+        _target="$(symlink_target "$_link")"
+        case "$_target" in
+            "${INSTALL_ROOT}"/*) rm -f "$_link" ;;
+        esac
+    done
+    if [ -d "$INSTALL_ROOT" ]; then
+        rm -rf "${INSTALL_ROOT}"/megu-v* 2>/dev/null || true
+        # Only removes the directory when the removal above left it empty.
+        rmdir "$INSTALL_ROOT" 2>/dev/null || true
+    fi
+}
+
 "${BUNDLE_DIR}/megu-installer" "$@"
+
+if [ "$STAGE_LOCAL" -eq 0 ]; then
+    cleanup_legacy_local_links
+fi
 
 case "$1" in
     prism) say "Complete! Open Prism Launcher and launch the 'Megu (1.21.1)' instance." ;;

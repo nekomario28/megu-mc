@@ -11,13 +11,16 @@
 #   -Prism               Register the version in Prism Launcher instead
 #   -MinecraftDir <dir>  Custom .minecraft directory (Official Launcher)
 #   -Uninstall           Remove `Megu (1.21.1)` from the Official Launcher and
-#                        delete the %LOCALAPPDATA%\megu tree plus the User PATH
-#                        entry that older versions of this script created
+#                        clean up the beta.11-era %LOCALAPPDATA%\megu layout
+#                        plus the User PATH entry older scripts added
 #
 # The launcher version is the only thing this script creates. It does not add
 # Desktop or Start Menu shortcuts, does not copy binaries to %LOCALAPPDATA%\megu,
 # and does not modify PATH: the bundle, the bootstrapper jar and the expansion
-# staging all live under a temporary directory removed on exit.
+# staging all live under a temporary directory removed on exit. Every run also
+# deletes the stale %LOCALAPPDATA%\megu binary layout and dead User PATH entry
+# that pre-beta.12 versions of this script created, so an upgrade leaves no
+# second installation behind.
 [CmdletBinding()]
 param(
     [string]$Version = 'v0.1.0-beta.12',
@@ -30,8 +33,14 @@ $ErrorActionPreference = 'Stop'
 $Repository = 'nekomario28/megu-mc'
 $JarName = 'megu-bootstrapper.jar'
 # Older script versions unpacked binaries here and prepended this directory to
-# the User PATH; -Uninstall removes both so nothing stale survives.
+# the User PATH; Remove-LegacyInstall removes both so nothing stale survives.
 $LegacyInstallRoot = Join-Path $env:LOCALAPPDATA 'megu'
+# The exact layout the beta.11-era script left behind (see this file at
+# aa818c512): binaries under current/ (PATH target), the rollback pair beside
+# it. Current Megu resolves %LOCALAPPDATA%\megu as its Windows cache root, so
+# only this layout is removed — never the whole tree.
+$LegacyInstallDirs = @('current', 'previous', 'rollback-staging')
+$LegacyInstallFiles = @('megu.exe', 'megu-client-gpu.exe', 'megu-installer.exe')
 
 function Write-Status([string]$Message) {
     Write-Host "[megu-install] $Message"
@@ -88,7 +97,6 @@ function Expand-ReleaseArchive([string]$ArchivePath) {
 }
 
 function Invoke-MeguInstaller([string]$InstallerExe, [string[]]$InstallerArgs) {
-    Write-Status "Running: megu-installer.exe $($InstallerArgs -join ' ')"
     & $InstallerExe @InstallerArgs
     if ($LASTEXITCODE -ne 0) {
         throw "megu-installer failed (exit code $LASTEXITCODE)."
@@ -110,7 +118,24 @@ function Remove-UserPathEntry([string]$Entry) {
 
 function Remove-LegacyInstall {
     $removed = @()
-    if (Test-Path -LiteralPath $LegacyInstallRoot) {
+    foreach ($name in $LegacyInstallDirs) {
+        $path = Join-Path $LegacyInstallRoot $name
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force
+            $removed += $path
+        }
+    }
+    foreach ($name in $LegacyInstallFiles) {
+        $path = Join-Path $LegacyInstallRoot $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Remove-Item -LiteralPath $path -Force
+            $removed += $path
+        }
+    }
+    # The root is only dropped once the legacy entries are gone and nothing
+    # else lives there, so a cache tree that current Megu still owns survives.
+    if ((Test-Path -LiteralPath $LegacyInstallRoot -PathType Container) -and
+        @(Get-ChildItem -LiteralPath $LegacyInstallRoot -Force).Count -eq 0) {
         Remove-Item -LiteralPath $LegacyInstallRoot -Recurse -Force
         $removed += $LegacyInstallRoot
     }
@@ -221,6 +246,10 @@ try {
     }
 
     Invoke-MeguInstaller $installerExe $installerArgs
+    # Upgrading from a beta.11-era script leaves the stale %LOCALAPPDATA%\megu
+    # binary layout and a dead User PATH entry behind; Remove-LegacyInstall is
+    # a silent no-op once they are gone and never recreates either.
+    Remove-LegacyInstall
 
     if ($Prism) {
         Write-Host "Complete! Open Prism Launcher and launch the 'Megu (1.21.1)' instance."

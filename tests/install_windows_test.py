@@ -53,6 +53,16 @@ class InstallWindowsScriptTest(unittest.TestCase):
         start = self.code.index(start_marker)
         return self.code[start:self.code.index(end_marker, start)]
 
+    def assert_order(self, region, first, second):
+        """`first` must be present in `region` and execute before `second`."""
+        self.assertIn(first, region)
+        self.assertIn(second, region)
+        self.assertLess(
+            region.index(first),
+            region.index(second),
+            f"{first!r} must run before {second!r}",
+        )
+
     def test_declares_license_and_pins_release_version(self):
         self.assertEqual(
             self.text.splitlines()[0],
@@ -135,30 +145,84 @@ class InstallWindowsScriptTest(unittest.TestCase):
             self.assertNotIn(forbidden, self.code)
 
     def test_install_does_not_touch_localappdata_or_path(self):
+        """The normal install path (fresh or upgrade) only ever *removes*
+        legacy artifacts: it must never mkdir %LOCALAPPDATA%\\megu and never
+        append to the User PATH."""
         install = self.branch(
             "Write-Status 'Verifying SHA-256 checksums ...'", "} finally {"
         )
         for forbidden in (
-            "LOCALAPPDATA",
             "SetEnvironmentVariable",
             "Add-UserPath",
-            "Remove-LegacyInstall",
-            "Remove-UserPathEntry",
-            "New-Item -ItemType Directory -Path $LegacyInstallRoot",
+            "New-Item",
+            "New-ItemProperty",
         ):
             self.assertNotIn(forbidden, install)
-
-    def test_path_mutation_exists_only_for_legacy_uninstall(self):
-        self.assertNotIn("Add-UserPath", self.code)
+        # Creating the legacy tree is forbidden anywhere in the script, and
+        # the only PATH write is the removal in Remove-UserPathEntry.
+        for forbidden in (
+            "New-Item -ItemType Directory -Path $LegacyInstallRoot",
+            "New-Item -Path $LegacyInstallRoot",
+            "Add-UserPath",
+        ):
+            self.assertNotIn(forbidden, self.code)
         self.assertEqual(self.code.count("SetEnvironmentVariable"), 1)
         self.assertIn(
-            "SetEnvironmentVariable", _function_body(self.code, "Remove-UserPathEntry")
+            "SetEnvironmentVariable",
+            _function_body(self.code, "Remove-UserPathEntry"),
+        )
+
+    def test_path_mutation_exists_only_for_legacy_uninstall(self):
+        """PATH mutation is strictly removal-only and only in
+        Remove-UserPathEntry, which runs from Remove-LegacyInstall."""
+        path_fn = _function_body(self.code, "Remove-UserPathEntry")
+        self.assertIn("SetEnvironmentVariable", path_fn)
+        self.assertNotIn("Add-UserPath", self.code)
+        self.assertEqual(self.code.count("SetEnvironmentVariable"), 1)
+        # Remove-UserPathEntry only ever rebuilds the PATH without the entry.
+        self.assertIn("$kept", path_fn)
+        self.assertNotIn("kept +=", path_fn)
+
+        install = self.branch(
+            "Write-Status 'Verifying SHA-256 checksums ...'", "} finally {"
+        )
+        self.assert_order(
+            install, "Invoke-MeguInstaller $installerExe $installerArgs",
+            "Remove-LegacyInstall",
         )
         uninstall = self.branch(
             "if ($Uninstall) {", "Write-Status 'Verifying SHA-256 checksums ...'"
         )
-        self.assertIn("Remove-LegacyInstall", uninstall)
+        self.assert_order(
+            uninstall, "Invoke-MeguInstaller $installerExe $installerArgs",
+            "Remove-LegacyInstall",
+        )
         self.assertIn("$LegacyInstallRoot", self.code)
+
+    def test_legacy_cleanup_removes_only_the_beta11_layout(self):
+        """%LOCALAPPDATA%\\megu is also where current Megu resolves its Windows
+        cache root, so the legacy sweep must be surgical: the beta.11 binary
+        layout goes, a non-empty root survives, and PATH is only ever cut."""
+        body = _function_body(self.code, "Remove-LegacyInstall")
+        for name in ("'current'", "'previous'", "'rollback-staging'"):
+            self.assertIn(name, self.code)
+        for name in (
+            "'megu.exe'", "'megu-client-gpu.exe'", "'megu-installer.exe'"
+        ):
+            self.assertIn(name, self.code)
+        # The root is removed only after an emptiness check, so a cache tree
+        # current Megu still owns is never destroyed.
+        guard = "Get-ChildItem -LiteralPath $LegacyInstallRoot -Force"
+        self.assertIn(guard, body)
+        self.assertIn("Remove-Item -LiteralPath $LegacyInstallRoot", body)
+        self.assertLess(
+            body.index(guard),
+            body.index("Remove-Item -LiteralPath $LegacyInstallRoot"),
+        )
+        # Nothing here creates the tree or grows PATH.
+        for forbidden in ("Add-UserPath", "New-Item"):
+            self.assertNotIn(forbidden, body)
+        self.assertIn("Remove-UserPathEntry", body)
 
     def test_uninstall_checks_the_installer_exit_code(self):
         uninstall = self.branch(

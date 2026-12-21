@@ -25,11 +25,13 @@ VERSION = "v0.1.0-beta.12"
 UNIFIED_TARGETS = ("linux-x64", "linux-arm64")
 
 # Real tools the script may invoke before it dies on the (failing) fake
-# download; resolved from the usual binary directories at probe time.
+# download; resolved from the usual binary directories at probe time. `mv`
+# backs the atomic binary replacement and `readlink`/`ls` the legacy symlink
+# inspection, so the sandboxed PATH must provide them too.
 REAL_TOOLS = (
     "sh", "env", "grep", "mktemp", "tar", "gzip", "awk", "sha256sum",
-    "mkdir", "cp", "ln", "chmod", "rm", "rmdir", "cat", "tr", "sed",
-    "dirname", "sleep", "test", "date",
+    "mkdir", "cp", "mv", "ln", "chmod", "rm", "rmdir", "cat", "tr", "sed",
+    "dirname", "sleep", "test", "date", "readlink", "ls",
 )
 TOOL_DIRS = ("/usr/bin", "/bin", "/usr/local/bin", "/sbin", "/usr/sbin")
 
@@ -303,6 +305,64 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             "megu-admin",
         ):
             self.assertNotIn(dropped, text)
+
+    def test_client_binaries_are_replaced_through_the_atomic_helper(self):
+        """`~/.minecraft/bin` copies must go through install_bin_atomic.
+
+        A `cp -f` over a running megu-client-gpu is an open-for-write on an
+        executing binary (ETXTBSY on Linux) and leaves a truncated file if it
+        dies midway; a staged copy plus `mv -f` is a single rename(2).
+        """
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("install_bin_atomic() {", text)
+        helper = text[
+            text.index("install_bin_atomic() {"):
+            text.index("symlink_target() {")
+        ]
+        self.assertIn('cp -f "$_src" "$_tmp"', helper)
+        self.assertIn('chmod 0755 "$_tmp"', helper)
+        self.assertIn('mv -f "$_tmp" "$_dst"', helper)
+        # Every megu-client-gpu / megu install into the launcher bin dir uses
+        # the helper, and none writes into that directory with a bare cp.
+        self.assertIn(
+            'install_bin_atomic "${BUNDLE_DIR}/megu-client-gpu" '
+            '"${MC_DIR}/bin/megu-client-gpu"',
+            text,
+        )
+        self.assertIn(
+            'install_bin_atomic "${BUNDLE_DIR}/megu" "${MC_DIR}/bin/megu"',
+            text,
+        )
+        self.assertNotIn('cp -f "${BUNDLE_DIR}/megu" "${MC_DIR}/bin/', text)
+        self.assertNotIn(
+            'cp -f "${BUNDLE_DIR}/megu-client-gpu" "${MC_DIR}/bin/', text
+        )
+
+    def test_legacy_local_cleanup_is_wired_after_a_successful_install(self):
+        """The ~/.local cleanup runs only after megu-installer succeeds, and
+        only for non-staging installs."""
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("cleanup_legacy_local_links() {", text)
+        invoke = text.index('"${BUNDLE_DIR}/megu-installer" "$@"')
+        cleanup = text.index("cleanup_legacy_local_links\n", invoke)
+        self.assertLess(invoke, cleanup)
+        self.assertIn(
+            'if [ "$STAGE_LOCAL" -eq 0 ]; then\n'
+            "    cleanup_legacy_local_links\nfi",
+            text,
+        )
+        # Only our own links (targets inside $INSTALL_ROOT) are removed; files
+        # and foreign symlinks survive, and the root dir is only rmdir'd.
+        body = text[
+            text.index("cleanup_legacy_local_links() {"):
+            text.index('"${BUNDLE_DIR}/megu-installer" "$@"')
+        ]
+        self.assertIn('[ -L "$_link" ] || continue', body)
+        self.assertIn('"${INSTALL_ROOT}"/*) rm -f "$_link"', body)
+        self.assertIn('rm -rf "${INSTALL_ROOT}"/megu-v*', body)
+        self.assertIn('rmdir "$INSTALL_ROOT"', body)
+        self.assertNotIn("rm -rf \"$BIN_DIR\"", body)
+        self.assertNotIn("rm -rf \"${BIN_DIR}\"", body)
 
     def test_glibc_hosts_select_the_universal_bundles(self):
         for uname_m, target in (
@@ -716,6 +776,93 @@ class InstallLinuxLauncherArgsTest(unittest.TestCase):
             self.assertFalse((home / ".local" / "share" / "megu").exists())
             self.assertFalse((home / ".local" / "bin").exists())
             self.assertTrue((home / ".minecraft" / "bin" / "megu-client-gpu").is_file())
+
+    def test_upgrade_replaces_existing_mc_binaries_and_cleans_legacy_local_install(self):
+        """Upgrading from a beta.11-era install swaps the launcher binaries in
+        place (atomic rename, so a running client never yields ETXTBSY) and
+        deletes only the ~/.local footprint this script family created."""
+        old = b"#!/bin/sh\necho v1\nexit 0\n"
+        new = b"#!/bin/sh\necho v2\nexit 0\n"
+        with tempfile.TemporaryDirectory(prefix="megu-install-upgrade-") as tmp:
+            work = Path(tmp)
+            home = work / "home"
+            mc_bin = home / ".minecraft" / "bin"
+            legacy_root = home / ".local" / "share" / "megu"
+            legacy_bundle = legacy_root / f"megu-v0.1.0-beta.11-linux-x64"
+            user_bin = home / ".local" / "bin"
+            for directory in (mc_bin, legacy_bundle, user_bin):
+                directory.mkdir(parents=True)
+            for name in ("megu-client-gpu", "megu"):
+                (mc_bin / name).write_bytes(old)
+                (mc_bin / name).chmod(0o755)
+            (legacy_bundle / "megu-client-gpu").write_bytes(old)
+            (legacy_bundle / "megu-client-gpu").chmod(0o755)
+            (legacy_bundle / "megu").write_bytes(old)
+            (legacy_bundle / "megu").chmod(0o755)
+            os.symlink(
+                legacy_bundle / "megu-client-gpu", user_bin / "megu-client-gpu"
+            )
+            os.symlink(legacy_bundle / "megu", user_bin / "megu-installer")
+            # Neither of these belongs to the installer: the user's own script
+            # and a `megu` link to a distro binary must both survive.
+            (user_bin / "my-tool").write_text(
+                "#!/bin/sh\nexit 0\n", encoding="utf-8"
+            )
+            os.symlink("/usr/local/bin/custom-megu", user_bin / "megu")
+            stale_inodes = {
+                name: (mc_bin / name).stat().st_ino
+                for name in ("megu-client-gpu", "megu")
+            }
+
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            _write_release_fixture(
+                fixtures,
+                "linux-x64",
+                [
+                    ("megu", new.decode(), 0o755),
+                    ("megu-client-gpu", new.decode(), 0o755),
+                    ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
+                ],
+            )
+            result, _, _ = run_installer(
+                work, "x86_64", "Linux", "gnu", "curl", None, (), fixtures,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("Complete!", result.stdout)
+
+            # The launcher binaries are the new build, executable.
+            self.assertEqual((mc_bin / "megu-client-gpu").read_bytes(), new)
+            self.assertEqual((mc_bin / "megu").read_bytes(), new)
+            self.assertTrue(os.access(mc_bin / "megu-client-gpu", os.X_OK))
+            self.assertTrue(os.access(mc_bin / "megu", os.X_OK))
+            # Replacement must be a rename, not a write through the existing
+            # inode: a busy (running) client rejects open-for-write with
+            # ETXTBSY, and an interrupted in-place write leaves a truncated
+            # binary behind. `cp -f` keeps the inode; `mv` swaps it.
+            for name, stale_inode in stale_inodes.items():
+                self.assertNotEqual(
+                    (mc_bin / name).stat().st_ino,
+                    stale_inode,
+                    f"{name} was overwritten in place instead of replaced",
+                )
+            # No staging files survive a completed atomic swap.
+            self.assertEqual(
+                [p.name for p in mc_bin.iterdir() if ".megu-tmp." in p.name], []
+            )
+
+            # The legacy ~/.local install is gone, including its symlinks.
+            self.assertFalse(legacy_root.exists())
+            self.assertFalse((user_bin / "megu-client-gpu").is_symlink())
+            self.assertFalse((user_bin / "megu-client-gpu").exists())
+            self.assertFalse((user_bin / "megu-installer").exists())
+
+            # Unrelated files and links are untouched.
+            self.assertTrue((user_bin / "my-tool").is_file())
+            self.assertFalse((user_bin / "my-tool").is_symlink())
+            self.assertEqual(
+                os.readlink(user_bin / "megu"), "/usr/local/bin/custom-megu"
+            )
 
 
 if __name__ == "__main__":

@@ -14,7 +14,8 @@
 #![deny(unsafe_code)]
 
 use megu_core::self_updater::{
-    ReleaseArch, ReleaseLane, ReleaseOs, TargetPlatform, UpdateComponent,
+    parse_release_list, ReleaseArch, ReleaseLane, ReleaseOs, SemVer, TargetPlatform,
+    UpdateComponent,
 };
 use megu_core::version::TargetVersion;
 use megu_server_files::installer::{
@@ -431,6 +432,10 @@ fn auto_discover_sibling(explicit: &Option<PathBuf>, stem: &str) -> Option<PathB
 
 const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.12";
 const DEFAULT_GITHUB_REPO: &str = "nekomario28/megu-mc";
+/// The bootstrapper JAR asset every release publishes alongside its bundles;
+/// the install stages it under `libraries/`, so a release without it cannot
+/// serve a client install.
+const BOOTSTRAPPER_JAR_ASSET: &str = "megu-bootstrapper.jar";
 
 /// The release lane this host auto-fetches, plus whether its archive also
 /// carries the GPU client.
@@ -597,6 +602,154 @@ fn download_release_file(url: &str, dest: &std::path::Path) -> Option<()> {
     wget_ok.then_some(())
 }
 
+/// The `curl.exe` Windows 10 1803+ ships in `System32`, which images that
+/// strip `PATH` still carry.
+#[cfg(windows)]
+fn bundled_curl() -> Option<PathBuf> {
+    std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("System32").join("curl.exe"))
+        .filter(|path| path.is_file())
+}
+
+/// Fetch the GitHub Releases API document into `dest` under a hard deadline.
+///
+/// Release discovery runs before every standalone install, so it must never
+/// hang behind an unreachable host or a rate-limited API: every attempt gives
+/// up within seconds and the caller falls back to
+/// [`DEFAULT_RELEASE_TAG`].
+fn download_api_json(url: &str, dest: &std::path::Path) -> Option<()> {
+    let try_curl = |program: &std::ffi::OsStr| -> bool {
+        std::process::Command::new(program)
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "10",
+                "-H",
+                "Accept: application/vnd.github+json",
+                url,
+                "-o",
+            ])
+            .arg(dest)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+            && dest.is_file()
+    };
+    if try_curl(std::ffi::OsStr::new("curl")) {
+        return Some(());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(curl_exe) = bundled_curl() {
+            if try_curl(curl_exe.as_os_str()) {
+                return Some(());
+            }
+        }
+    }
+    let wget_ok = std::process::Command::new("wget")
+        .args(["-q", "--timeout=5", "--tries=1", "-O"])
+        .arg(dest)
+        .arg(url)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    (wget_ok && dest.is_file()).then_some(())
+}
+
+/// The newest published release that can serve this host, or `None` when no
+/// release qualifies.
+///
+/// Drafts never count, a release below `fallback_tag` is never a candidate (an
+/// old installer must never downgrade a current install), and a release only
+/// qualifies when its asset list carries both this host's archive and the
+/// bootstrapper JAR the install stages. Malformed JSON — and a malformed
+/// `fallback_tag` — fail closed to `None`, so the caller keeps its fallback.
+fn pick_latest_release_tag(
+    releases_json: &str,
+    bundle: ReleaseBundle,
+    fallback_tag: &str,
+) -> Option<String> {
+    let fallback = SemVer::parse(fallback_tag).ok()?;
+    let releases = parse_release_list(releases_json).ok()?;
+    let mut best: Option<(SemVer, String)> = None;
+    for release in releases {
+        if release.draft || release.version < fallback {
+            continue;
+        }
+        let archive = bundle.archive_name(&release.tag);
+        let ships_archive = release.assets.iter().any(|asset| asset.name == archive);
+        let ships_jar = release
+            .assets
+            .iter()
+            .any(|asset| asset.name == BOOTSTRAPPER_JAR_ASSET);
+        if !ships_archive || !ships_jar {
+            continue;
+        }
+        let newer = match &best {
+            Some((version, _)) => release.version > *version,
+            None => true,
+        };
+        if newer {
+            best = Some((release.version, release.tag));
+        }
+    }
+    best.map(|(_, tag)| tag)
+}
+
+/// The release tag this install downloads: `MEGU_RELEASE_TAG` when pinned,
+/// otherwise the newest release that ships this host's bundle.
+///
+/// A standalone `megu-installer` re-run from `Downloads` months later used to
+/// reinstall [`DEFAULT_RELEASE_TAG`], so an old installer could never upgrade a
+/// current install. The published release list decides instead, and every
+/// failure mode (offline host, exhausted rate limit, malformed payload) falls
+/// back to that constant instead of failing the install.
+fn resolve_release_tag(repo: &str, bundle: ReleaseBundle, scratch_dir: &Path) -> String {
+    let pinned = std::env::var("MEGU_RELEASE_TAG")
+        .ok()
+        .map(|tag| tag.trim().to_owned())
+        .filter(|tag| !tag.is_empty());
+    if let Some(tag) = pinned {
+        return tag;
+    }
+    let api_path = scratch_dir.join("releases.json");
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    if download_api_json(&api_url, &api_path).is_none() {
+        eprintln!(
+            "[megu-installer] Release lookup failed: installing {DEFAULT_RELEASE_TAG} \
+             (set MEGU_RELEASE_TAG to pin another tag)"
+        );
+        return DEFAULT_RELEASE_TAG.to_owned();
+    }
+    let releases_json = match std::fs::read_to_string(&api_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!(
+                "[megu-installer] Release lookup failed: cannot read {}: {err}",
+                api_path.display()
+            );
+            return DEFAULT_RELEASE_TAG.to_owned();
+        }
+    };
+    match pick_latest_release_tag(&releases_json, bundle, DEFAULT_RELEASE_TAG) {
+        Some(tag) => {
+            if tag != DEFAULT_RELEASE_TAG {
+                eprintln!("[megu-installer] Newest published release is {tag}");
+            }
+            tag
+        }
+        None => {
+            eprintln!(
+                "[megu-installer] No release newer than {DEFAULT_RELEASE_TAG} ships this host's \
+                 bundle; installing {DEFAULT_RELEASE_TAG}"
+            );
+            DEFAULT_RELEASE_TAG.to_owned()
+        }
+    }
+}
+
 /// Whether a client/prism install should attempt the standalone release
 /// download: nothing to gain when `--no-profile` skips binary staging, and
 /// nothing to gain once both staged binaries were already discovered next to
@@ -614,7 +767,7 @@ fn should_auto_fetch_release_bundle(
     !no_profile && !(has_bootstrap_jar && has_client_bin)
 }
 
-/// Whether the auto-download may create `<base_dir>/megu-runtime`: the path
+/// Whether the auto-download may target `base_dir`'s install root: the path
 /// carries no `..` component, and every existing ancestor is a real directory
 /// rather than a symlink.
 ///
@@ -633,14 +786,62 @@ fn auto_fetch_root_is_safe(base_dir: &Path) -> bool {
     })
 }
 
+/// A fetched release bundle plus the private scratch directory that owns it.
+///
+/// The unpacked archive used to land in `<install root>/megu-runtime/`, so every
+/// upgrade left the previous 70 MB bundle behind, and under a Prism instances
+/// root that directory also showed up as a broken game instance tile. The
+/// scratch directory is deleted as soon as the install has copied the payloads
+/// to their final destinations.
+struct FetchedBundle {
+    /// Per-run temp directory holding the download and the unpacked bundle.
+    scratch_dir: PathBuf,
+    /// The unpacked `megu-<tag>-<target>/` directory inside `scratch_dir`.
+    bundle_dir: PathBuf,
+}
+
+impl Drop for FetchedBundle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.scratch_dir);
+    }
+}
+
+/// A per-run scratch directory, unique to this process.
+///
+/// The process id is the only identifier available here — the installer keeps
+/// no wall clock — so a directory a crashed earlier run with the same id left
+/// behind is cleared rather than reused.
+fn fetch_scratch_dir() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("megu-fetch-{}", std::process::id()));
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            eprintln!(
+                "[megu-installer] Auto-download skipped: cannot clear {}: {err}",
+                dir.display()
+            );
+            return None;
+        }
+    }
+    match std::fs::create_dir(&dir) {
+        Ok(()) => Some(dir),
+        Err(err) => {
+            eprintln!(
+                "[megu-installer] Auto-download skipped: cannot create {}: {err}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
 /// When `megu-installer` is run as a standalone downloaded executable (no local
 /// sibling `megu-client-gpu` / `megu-bootstrapper.jar` next to it),
-/// automatically fetch and verify the release bundle from GitHub Releases into
-/// `<base_dir>/megu-runtime/`. The caller decides whether to try via
-/// [`should_auto_fetch_release_bundle`]; the network is skipped outright when
-/// `MEGU_NO_AUTO_FETCH` or `MEGU_OFFLINE` is set, and never touched by unit
-/// tests.
-fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
+/// automatically fetch and verify the newest release bundle from GitHub
+/// Releases into a per-run temp directory the returned [`FetchedBundle`] owns.
+/// The caller decides whether to try via [`should_auto_fetch_release_bundle`];
+/// the network is skipped outright when `MEGU_NO_AUTO_FETCH` or `MEGU_OFFLINE`
+/// is set, and never touched by unit tests.
+fn auto_fetch_release_bundle(base_dir: &Path) -> Option<FetchedBundle> {
     if cfg!(test)
         || std::env::var_os("MEGU_NO_AUTO_FETCH").is_some()
         || std::env::var_os("MEGU_OFFLINE").is_some()
@@ -663,39 +864,47 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
         );
         return None;
     };
-    let target = bundle.target();
-    let tag = std::env::var("MEGU_RELEASE_TAG").unwrap_or_else(|_| DEFAULT_RELEASE_TAG.to_owned());
     let repo = std::env::var("MEGU_GITHUB_REPO").unwrap_or_else(|_| DEFAULT_GITHUB_REPO.to_owned());
-    let runtime_dir = base_dir.join("megu-runtime");
-    // The internal directory prefix stays `megu-<tag>-<target>/` in every lane,
-    // including the unversioned universal bundles.
-    let bundle_dir = runtime_dir.join(format!("megu-{tag}-{target}"));
-    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-    let client_name = format!("megu-client-gpu{exe_suffix}");
-    let jar_path = bundle_dir.join("megu-bootstrapper.jar");
-    // A lane without a client binary (static musl, FreeBSD, RISC-V) is
-    // recognised by the jar alone.
-    let bundle_complete = bundle_dir.is_dir()
-        && jar_path.is_file()
-        && (!bundle.ships_client || bundle_dir.join(&client_name).is_file());
-    if bundle_complete {
-        return Some(bundle_dir);
-    }
-    if let Err(err) = std::fs::create_dir_all(&runtime_dir) {
-        eprintln!(
-            "[megu-installer] Auto-download skipped: cannot create {}: {err}",
-            runtime_dir.display()
-        );
-        return None;
-    }
+    let scratch_dir = fetch_scratch_dir()?;
+    // Armed before the first network call: every early return below (checksum,
+    // download or extraction failure) drops the guard and removes the scratch
+    // directory with it, and a successful fetch hands ownership to the caller.
+    let mut fetched = FetchedBundle {
+        scratch_dir,
+        bundle_dir: PathBuf::new(),
+    };
+    let bundle_dir = fetch_release_bundle_into(&fetched.scratch_dir, bundle, &repo)?;
+    fetched.bundle_dir = bundle_dir;
+    Some(fetched)
+}
+
+/// Download, verify and unpack `bundle` into `scratch_dir`, returning the
+/// unpacked bundle directory.
+///
+/// `scratch_dir` belongs to the caller's [`FetchedBundle`], so nothing here
+/// leaves a cache behind: the pinned release is always fetched fresh, which is
+/// what makes a re-run upgrade to the newest published version instead of
+/// re-staging a copy left over from an earlier installer.
+fn fetch_release_bundle_into(
+    scratch_dir: &Path,
+    bundle: ReleaseBundle,
+    repo: &str,
+) -> Option<PathBuf> {
+    let target = bundle.target();
+    let tag = resolve_release_tag(repo, bundle, scratch_dir);
     let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
     let archive_name = bundle.archive_name(&tag);
     // New releases publish SHA256SUMS.txt; SHA256SUMS-all.txt remains as the
     // alias older tags used.
-    let sums_path = runtime_dir.join("SHA256SUMS.txt");
-    let sums_path_legacy = runtime_dir.join("SHA256SUMS-all.txt");
-    let archive_path = runtime_dir.join(&archive_name);
-    let dl_jar_path = runtime_dir.join("megu-bootstrapper.jar");
+    let sums_path = scratch_dir.join("SHA256SUMS.txt");
+    let sums_path_legacy = scratch_dir.join("SHA256SUMS-all.txt");
+    let archive_path = scratch_dir.join(&archive_name);
+    let dl_jar_path = scratch_dir.join(BOOTSTRAPPER_JAR_ASSET);
+    // The internal directory prefix stays `megu-<tag>-<target>/` in every lane,
+    // including the unversioned universal bundles.
+    let bundle_dir = scratch_dir.join(format!("megu-{tag}-{target}"));
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+    let client_name = format!("megu-client-gpu{exe_suffix}");
 
     eprintln!("[megu-installer] Downloading Megu {tag} ({target}) from GitHub Releases...");
     let sums_remote = if download_release_file(&format!("{base_url}/SHA256SUMS.txt"), &sums_path)
@@ -724,7 +933,7 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
     };
     for (remote, local) in [
         (archive_name.as_str(), &archive_path),
-        ("megu-bootstrapper.jar", &dl_jar_path),
+        (BOOTSTRAPPER_JAR_ASSET, &dl_jar_path),
     ] {
         let url = format!("{base_url}/{remote}");
         if download_release_file(&url, local).is_none() {
@@ -748,7 +957,7 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
     };
     for (fname, path) in [
         (archive_name.as_str(), &archive_path),
-        ("megu-bootstrapper.jar", &dl_jar_path),
+        (BOOTSTRAPPER_JAR_ASSET, &dl_jar_path),
     ] {
         let Some(expected) = parse_expected_sha256(&sums_text, fname) else {
             eprintln!(
@@ -772,10 +981,10 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
             return None;
         }
     }
-    if !extract_release_archive(&archive_path, &runtime_dir) || !bundle_dir.is_dir() {
+    if !extract_release_archive(&archive_path, scratch_dir) || !bundle_dir.is_dir() {
         eprintln!(
             "[megu-installer] Auto-download skipped: failed to extract {archive_name} into {}",
-            runtime_dir.display()
+            scratch_dir.display()
         );
         return None;
     }
@@ -790,9 +999,72 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
             .arg(&bundle_dir)
             .status();
     }
-    let _ = std::fs::copy(&dl_jar_path, &jar_path);
-    let _ = std::fs::remove_file(&archive_path);
+    let jar_path = bundle_dir.join(BOOTSTRAPPER_JAR_ASSET);
+    if let Err(err) = std::fs::copy(&dl_jar_path, &jar_path) {
+        eprintln!(
+            "[megu-installer] Auto-download skipped: cannot stage {}: {err}",
+            jar_path.display()
+        );
+        return None;
+    }
+    // A verified archive that still lacks the payload this lane pins is a
+    // broken release, not a lane to fall back from silently.
+    if bundle.ships_client && !bundle_dir.join(&client_name).is_file() {
+        eprintln!(
+            "[megu-installer] Auto-download skipped: {archive_name} carries no {client_name}"
+        );
+        return None;
+    }
     Some(bundle_dir)
+}
+
+/// Delete what older installer versions left in `<root>/megu-runtime`: the
+/// unpacked `megu-v*` bundles plus the checksum and JAR cache files, and then
+/// `megu-runtime` itself once it is empty.
+///
+/// The pinned vanilla artifacts (`server-1.21.1.jar`, `client-1.21.1.jar`,
+/// `blocks-1.21.1.json`, `client-mappings-1.21.1.txt`) and `generator/` are
+/// inputs the runtime-data lanes reuse, so they are never touched. Best effort:
+/// a locked or foreign entry simply survives to the next upgrade.
+fn prune_legacy_bundle_caches(root: &Path) {
+    let runtime_dir = root.join("megu-runtime");
+    let is_real_dir = std::fs::symlink_metadata(&runtime_dir)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_real_dir {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let stale_bundle = file_type.is_dir() && name.starts_with("megu-v");
+        let stale_cache = file_type.is_file()
+            && [
+                "SHA256SUMS.txt",
+                "SHA256SUMS-all.txt",
+                BOOTSTRAPPER_JAR_ASSET,
+            ]
+            .contains(&name);
+        if stale_bundle {
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else if stale_cache {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let empty = std::fs::read_dir(&runtime_dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false);
+    if empty {
+        let _ = std::fs::remove_dir(&runtime_dir);
+    }
 }
 
 /// Extract a release archive into `dest`, returning whether `dest` should now
@@ -842,56 +1114,174 @@ fn extract_release_archive(archive_path: &std::path::Path, dest: &std::path::Pat
     false
 }
 
+/// `<dest>` with `suffix` appended to its file name: the staging files live
+/// next to their destination, so the final rename stays inside one directory
+/// (and therefore atomic on every supported filesystem).
+fn sibling_name(dest: &Path, suffix: &str) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "megu".to_owned());
+    dest.with_file_name(format!("{name}.{suffix}"))
+}
+
+/// Copy `src` over `dest` so a reader only ever sees the old file or the new
+/// one, never a partial binary.
+///
+/// `std::fs::copy` straight onto the destination is not enough: replacing a
+/// running executable fails with `ETXTBSY` on Linux/macOS and with a sharing
+/// violation on Windows when the old `.exe` is open or read-only. The bytes
+/// therefore land in a sibling `<dest>.megu-tmp-<pid>` file (0755 on Unix) that
+/// is renamed into place; on Windows a locked destination is moved aside first
+/// and restored if the replace still fails, so an upgrade either replaces both
+/// binaries or reports why it could not.
+fn stage_binary_atomic(src: &Path, dest: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(dest)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(invalid_runtime(format!(
+            "refusing to overwrite symlink: {}",
+            dest.display()
+        )));
+    }
+    let Some(parent) = dest.parent() else {
+        return Err(invalid_runtime(format!(
+            "staged binary has no parent directory: {}",
+            dest.display()
+        )));
+    };
+    std::fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let tmp = sibling_name(dest, &format!("megu-tmp-{pid}"));
+    // A crashed earlier run may have left this process id's temp file behind.
+    let _ = std::fs::remove_file(&tmp);
+    let copied = (|| -> io::Result<()> {
+        let mut input = std::fs::File::open(src)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        io::copy(&mut input, &mut output)?;
+        Ok(())
+    })();
+    if let Err(err) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io::Error::new(
+            err.kind(),
+            format!("cannot stage {}: {err}", dest.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let marked = std::fs::metadata(&tmp).and_then(|meta| {
+            let mut permissions = meta.permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&tmp, permissions)
+        });
+        if let Err(err) = marked {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    match std::fs::rename(&tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                replace_locked_destination(
+                    &tmp,
+                    dest,
+                    &sibling_name(dest, &format!("megu-old-{pid}")),
+                    err,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&tmp);
+                Err(io::Error::new(
+                    err.kind(),
+                    format!("cannot replace {}: {err}", dest.display()),
+                ))
+            }
+        }
+    }
+}
+
+/// Replace a destination Windows refused to overwrite in place: the read-only
+/// attribute is cleared, the old file is moved aside, the staged file takes its
+/// place, and the old one is removed — restored if the replace still fails,
+/// which is the case while Megu is running and holds the image open.
+#[cfg(windows)]
+fn replace_locked_destination(
+    tmp: &Path,
+    dest: &Path,
+    old: &Path,
+    rename_err: io::Error,
+) -> io::Result<()> {
+    if let Ok(meta) = std::fs::metadata(dest) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(dest, permissions);
+        }
+    }
+    let _ = std::fs::remove_file(old);
+    let moved_aside = std::fs::rename(dest, old).is_ok();
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => {
+            if moved_aside {
+                let _ = std::fs::remove_file(old);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if moved_aside {
+                let _ = std::fs::rename(old, dest);
+            }
+            let _ = std::fs::remove_file(tmp);
+            Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "cannot replace {}: {err} (original error: {rename_err}; close Megu if it is running)",
+                    dest.display()
+                ),
+            ))
+        }
+    }
+}
+
 /// Stage `megu-client-gpu(.exe)` and sibling `megu(.exe)` into `<mc_dir>/bin/`
 /// so the Official Launcher (including Flatpak on Linux, macOS Dock, and
 /// Windows Store Launcher) and integrated singleplayer always find them inside
 /// `--gameDir/bin/` even after the user cleans their `Downloads` folder.
-fn stage_into_mc_bin_dir(mc_dir: &std::path::Path, client_bin: &PathBuf) -> Option<PathBuf> {
+///
+/// Fails loudly. Staging used to collapse every error into `None`, which left
+/// the caller pinning a downloaded temp path that was deleted moments later —
+/// the launcher then pointed at a binary that no longer existed.
+fn stage_into_mc_bin_dir(mc_dir: &Path, client_bin: &Path) -> io::Result<PathBuf> {
     let bin_dir = mc_dir.join("bin");
-    std::fs::create_dir_all(&bin_dir).ok()?;
-    let file_name = client_bin.file_name()?;
+    std::fs::create_dir_all(&bin_dir)?;
+    let Some(file_name) = client_bin.file_name() else {
+        return Err(invalid_runtime(format!(
+            "native client has no file name: {}",
+            client_bin.display()
+        )));
+    };
     let dest_client = bin_dir.join(file_name);
-    if client_bin != &dest_client {
-        if std::fs::symlink_metadata(&dest_client)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        std::fs::copy(client_bin, &dest_client).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&dest_client) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&dest_client, perms);
-            }
-        }
+    if client_bin != dest_client {
+        stage_binary_atomic(client_bin, &dest_client)?;
     }
     if let Some(parent) = client_bin.parent() {
         let srv_name = if cfg!(windows) { "megu.exe" } else { "megu" };
         let sibling_srv = parent.join(srv_name);
         let dest_srv = bin_dir.join(srv_name);
-        if sibling_srv.is_file()
-            && sibling_srv != dest_srv
-            && !std::fs::symlink_metadata(&dest_srv)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-        {
-            let _ = std::fs::copy(&sibling_srv, &dest_srv);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&dest_srv) {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    let _ = std::fs::set_permissions(&dest_srv, perms);
-                }
-            }
+        if sibling_srv.is_file() && sibling_srv != dest_srv {
+            stage_binary_atomic(&sibling_srv, &dest_srv)?;
         }
     }
-    Some(dest_client)
+    Ok(dest_client)
 }
 
 // ---------------------------------------------------------------------------
@@ -5215,13 +5605,18 @@ fn run(cli: &Cli) -> std::io::Result<()> {
             let mut bootstrap_jar =
                 auto_discover_sibling(&cli.bootstrap_jar, "megu-bootstrapper.jar");
             let mut client_bin = auto_discover_sibling(&cli.client_bin, "megu-client-gpu");
+            // Holds the per-run download scratch directory; it must outlive the
+            // install below so the staged JAR and client binary are copied out
+            // of it before its `Drop` deletes it.
+            let mut fetched = None;
             if should_auto_fetch_release_bundle(
                 cli.no_profile,
                 bootstrap_jar.is_some(),
                 client_bin.is_some(),
             ) {
-                if let Some(fetched_dir) = auto_fetch_release_bundle(&mc_dir) {
-                    let dirs = vec![fetched_dir];
+                fetched = auto_fetch_release_bundle(&mc_dir);
+                if let Some(bundle) = &fetched {
+                    let dirs = vec![bundle.bundle_dir.clone()];
                     if bootstrap_jar.is_none() {
                         bootstrap_jar = auto_discover_sibling_in(
                             &cli.bootstrap_jar,
@@ -5237,9 +5632,7 @@ fn run(cli: &Cli) -> std::io::Result<()> {
             }
             if !cli.no_profile {
                 if let Some(ref src_client) = client_bin {
-                    if let Some(staged) = stage_into_mc_bin_dir(&mc_dir, src_client) {
-                        client_bin = Some(staged);
-                    }
+                    client_bin = Some(stage_into_mc_bin_dir(&mc_dir, src_client)?);
                 }
             }
             let options = ClientInstallOptions {
@@ -5254,6 +5647,8 @@ fn run(cli: &Cli) -> std::io::Result<()> {
                 !cli.no_profile,
                 &installer::iso_utc_now(),
             )?;
+            drop(fetched);
+            prune_legacy_bundle_caches(&mc_dir);
             emit(cli, &mc_dir.display().to_string(), &report);
             Ok(())
         }
@@ -5269,13 +5664,18 @@ fn run(cli: &Cli) -> std::io::Result<()> {
             let mut bootstrap_jar =
                 auto_discover_sibling(&cli.bootstrap_jar, "megu-bootstrapper.jar");
             let mut client_bin = auto_discover_sibling(&cli.client_bin, "megu-client-gpu");
+            // Held past `install_prism`, exactly like the client lane: the
+            // instance copies the JAR and the native client before the scratch
+            // directory disappears.
+            let mut fetched = None;
             if should_auto_fetch_release_bundle(
                 cli.no_profile,
                 bootstrap_jar.is_some(),
                 client_bin.is_some(),
             ) {
-                if let Some(fetched_dir) = auto_fetch_release_bundle(&instances) {
-                    let dirs = vec![fetched_dir];
+                fetched = auto_fetch_release_bundle(&instances);
+                if let Some(bundle) = &fetched {
+                    let dirs = vec![bundle.bundle_dir.clone()];
                     if bootstrap_jar.is_none() {
                         bootstrap_jar = auto_discover_sibling_in(
                             &cli.bootstrap_jar,
@@ -5293,9 +5693,7 @@ fn run(cli: &Cli) -> std::io::Result<()> {
             // instance, so cleaning `Downloads` never breaks the Prism instance.
             if !cli.no_profile {
                 if let Some(ref src_client) = client_bin {
-                    if let Some(staged) = stage_into_mc_bin_dir(&runtime_root, src_client) {
-                        client_bin = Some(staged);
-                    }
+                    client_bin = Some(stage_into_mc_bin_dir(&runtime_root, src_client)?);
                 }
             }
             let options = ClientInstallOptions {
@@ -5305,6 +5703,8 @@ fn run(cli: &Cli) -> std::io::Result<()> {
                 client_sha256: cli.client_sha256.clone(),
             };
             let report = installer::install_prism(&instances, &options)?;
+            drop(fetched);
+            prune_legacy_bundle_caches(&instances);
             emit(cli, &instances.display().to_string(), &report);
             Ok(())
         }
@@ -7704,6 +8104,244 @@ mod tests {
             assert!(!auto_fetch_root_is_safe(&link));
             assert!(!auto_fetch_root_is_safe(&link.join("child")));
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One GitHub Releases API entry publishing exactly `assets`.
+    fn release_json(tag: &str, draft: bool, assets: &[&str]) -> String {
+        let assets = assets
+            .iter()
+            .map(|name| {
+                format!(
+                    "{{\"name\":\"{name}\",\"browser_download_url\":\"https://example.invalid/{name}\"}}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"tag_name\":\"{tag}\",\"draft\":{draft},\"assets\":[{assets}]}}")
+    }
+
+    /// The file name the client lane stages the server binary under; the client
+    /// name is copied verbatim from the payload.
+    fn staged_server_name() -> String {
+        portable_staged_name("megu")
+    }
+
+    /// The exact bytes [`staged_payload_dir`] wrote for one payload file.
+    fn payload_bytes(label: &str, name: &str) -> Vec<u8> {
+        format!("{label} {name}").into_bytes()
+    }
+
+    /// A source directory holding the three payloads an install consumes, each
+    /// file tagged with `label` so an upgrade can prove which one landed.
+    fn staged_payload_dir(root: &Path, label: &str) -> PathBuf {
+        let dir = root.join(label);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "megu-client-gpu".to_owned(),
+            staged_server_name(),
+            BOOTSTRAPPER_JAR_ASSET.to_owned(),
+        ] {
+            std::fs::write(dir.join(&name), payload_bytes(label, &name)).unwrap();
+        }
+        dir
+    }
+
+    /// A standalone installer re-run months later must install the newest
+    /// release, never the tag compiled into it and never an older one.
+    #[test]
+    fn pick_latest_release_tag_selects_newest_compatible_release_and_never_downgrades() {
+        let bundle = release_bundle_for("linux", "x86_64", "gnu").expect("host lane");
+        let archive = bundle.archive_name("v0.1.0-beta.14");
+        let complete = [archive.as_str(), BOOTSTRAPPER_JAR_ASSET];
+        let listing = format!(
+            "[{},{},{},{},{}]",
+            // A draft is invisible even when it is the highest tag.
+            release_json("v0.1.0-beta.17", true, &complete),
+            // Missing the bootstrapper JAR the install stages.
+            release_json("v0.1.0-beta.16", false, &[archive.as_str()]),
+            // Missing this host's archive.
+            release_json("v0.1.0-beta.15", false, &[BOOTSTRAPPER_JAR_ASSET]),
+            // Older than the fallback: never a downgrade target.
+            release_json("v0.1.0-beta.11", false, &complete),
+            release_json("v0.1.0-beta.14", false, &complete),
+        );
+        assert_eq!(
+            pick_latest_release_tag(&listing, bundle, "v0.1.0-beta.12").as_deref(),
+            Some("v0.1.0-beta.14")
+        );
+        // The fallback itself is an acceptable answer, and an older-only
+        // listing yields none at all rather than a downgrade.
+        let only_newer = format!("[{}]", release_json("v0.1.0-beta.14", false, &complete));
+        assert_eq!(
+            pick_latest_release_tag(&only_newer, bundle, "v0.1.0-beta.14").as_deref(),
+            Some("v0.1.0-beta.14")
+        );
+        let only_older = format!("[{}]", release_json("v0.1.0-beta.11", false, &complete));
+        assert_eq!(
+            pick_latest_release_tag(&only_older, bundle, "v0.1.0-beta.12"),
+            None
+        );
+        // A release that only publishes another lane's archive cannot serve
+        // this host: the opt-in lanes fetch a versioned asset name.
+        let freebsd = release_bundle_for("freebsd", "x86_64", "").expect("freebsd lane");
+        assert_eq!(
+            pick_latest_release_tag(&only_newer, freebsd, "v0.1.0-beta.12"),
+            None
+        );
+        // Malformed payloads fail closed instead of guessing a tag.
+        assert_eq!(
+            pick_latest_release_tag("not json", bundle, "v0.1.0-beta.12"),
+            None
+        );
+        assert_eq!(
+            pick_latest_release_tag("{}", bundle, "v0.1.0-beta.12"),
+            None
+        );
+    }
+
+    /// Upgrading an Official Launcher install replaces every staged payload and
+    /// removes the cache an older installer left behind, while the foreign
+    /// profile and the pinned vanilla artifacts survive.
+    #[test]
+    fn client_upgrade_replaces_old_binaries_jar_and_sha256_pin_and_prunes_legacy_bundles() {
+        let base = scratch_dir("client-upgrade");
+        let mc = base.join("mc");
+        let v1 = staged_payload_dir(&base, "v1");
+        let v2 = staged_payload_dir(&base, "v2");
+        std::fs::create_dir_all(&mc).unwrap();
+        let profiles = mc.join("launcher_profiles.json");
+        std::fs::write(
+            &profiles,
+            r#"{"profiles":{"vanilla":{"name":"Vanilla","lastVersionId":"1.21.1"}},"version":3}"#,
+        )
+        .unwrap();
+        // What an earlier installer version left in `megu-runtime`: an unpacked
+        // release bundle plus its checksum/JAR cache, next to the pinned vanilla
+        // artifacts the runtime-data lanes reuse.
+        let runtime = mc.join("megu-runtime");
+        let legacy = runtime.join("megu-v0.1.0-beta.11-linux-x64");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("megu-client-gpu"), b"stale client").unwrap();
+        std::fs::write(runtime.join("SHA256SUMS.txt"), b"stale sums").unwrap();
+        std::fs::write(runtime.join("SHA256SUMS-all.txt"), b"stale sums").unwrap();
+        std::fs::write(runtime.join(BOOTSTRAPPER_JAR_ASSET), b"stale jar").unwrap();
+        std::fs::write(runtime.join("server-1.21.1.jar"), b"vanilla server").unwrap();
+        std::fs::write(runtime.join("blocks-1.21.1.json"), b"[]").unwrap();
+        std::fs::create_dir_all(runtime.join("generator")).unwrap();
+
+        let install = |payload: &Path| {
+            let client = payload.join("megu-client-gpu");
+            let jar = payload.join(BOOTSTRAPPER_JAR_ASSET);
+            let cli = parse_cli(&[
+                "client",
+                "--minecraft-dir",
+                mc.to_str().unwrap(),
+                "--client-bin",
+                client.to_str().unwrap(),
+                "--bootstrap-jar",
+                jar.to_str().unwrap(),
+                "--no-runtime-data",
+            ]);
+            run(&cli).unwrap();
+        };
+        install(v1.as_path());
+        let client_name = "megu-client-gpu";
+        let server_name = staged_server_name();
+        let staged_client = mc.join("bin").join(client_name);
+        assert_eq!(
+            std::fs::read(&staged_client).unwrap(),
+            payload_bytes("v1", client_name)
+        );
+        install(v2.as_path());
+
+        // Every staged payload now reflects the newer release.
+        assert_eq!(
+            std::fs::read(&staged_client).unwrap(),
+            payload_bytes("v2", client_name)
+        );
+        assert_eq!(
+            std::fs::read(mc.join("bin").join(&server_name)).unwrap(),
+            payload_bytes("v2", &server_name)
+        );
+        assert_eq!(
+            std::fs::read(mc.join("libraries").join(installer::BOOTSTRAP_LIBRARY_REL)).unwrap(),
+            payload_bytes("v2", BOOTSTRAPPER_JAR_ASSET)
+        );
+        let version =
+            std::fs::read_to_string(mc.join("versions/megu-1.21.1/megu-1.21.1.json")).unwrap();
+        let sha = installer::sha256_hex(&payload_bytes("v2", client_name));
+        assert!(
+            version.contains(&format!("-Dmegu.clientSha256={sha}")),
+            "{version}"
+        );
+
+        // The foreign profile survives, and the stale cache is gone while the
+        // pinned vanilla artifacts and `generator/` are untouched.
+        let profiles_text = std::fs::read_to_string(&profiles).unwrap();
+        assert!(profiles_text.contains("\"vanilla\""), "{profiles_text}");
+        assert!(!legacy.exists(), "the legacy bundle must be pruned");
+        assert!(!runtime.join("SHA256SUMS.txt").exists());
+        assert!(!runtime.join("SHA256SUMS-all.txt").exists());
+        assert!(!runtime.join(BOOTSTRAPPER_JAR_ASSET).exists());
+        assert_eq!(
+            std::fs::read(runtime.join("server-1.21.1.jar")).unwrap(),
+            b"vanilla server"
+        );
+        assert!(runtime.join("blocks-1.21.1.json").is_file());
+        assert!(runtime.join("generator").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The Prism lane has the same upgrade contract: the in-instance binaries,
+    /// the library JAR and the patch's SHA-256 pin all follow the newer release.
+    #[test]
+    fn prism_upgrade_replaces_old_binaries_jar_and_patch_pin() {
+        let base = scratch_dir("prism-upgrade");
+        let instances = base.join("instances");
+        let v1 = staged_payload_dir(&base, "v1");
+        let v2 = staged_payload_dir(&base, "v2");
+
+        let install = |payload: &Path| {
+            let client = payload.join("megu-client-gpu");
+            let jar = payload.join(BOOTSTRAPPER_JAR_ASSET);
+            let cli = parse_cli(&[
+                "prism",
+                "--instances-dir",
+                instances.to_str().unwrap(),
+                "--client-bin",
+                client.to_str().unwrap(),
+                "--bootstrap-jar",
+                jar.to_str().unwrap(),
+                "--no-runtime-data",
+            ]);
+            run(&cli).unwrap();
+        };
+        install(v1.as_path());
+        install(v2.as_path());
+
+        let instance = instances.join("Megu-1.21.1");
+        let client_name = "megu-client-gpu";
+        let server_name = staged_server_name();
+        assert_eq!(
+            std::fs::read(instance.join(".minecraft/bin").join(client_name)).unwrap(),
+            payload_bytes("v2", client_name)
+        );
+        assert_eq!(
+            std::fs::read(instance.join(".minecraft/bin").join(&server_name)).unwrap(),
+            payload_bytes("v2", &server_name)
+        );
+        assert_eq!(
+            std::fs::read(instance.join("libraries/bootstrapper-1.0.0.jar")).unwrap(),
+            payload_bytes("v2", BOOTSTRAPPER_JAR_ASSET)
+        );
+        let patch =
+            std::fs::read_to_string(instance.join("patches/net.megu.bootstrapper.json")).unwrap();
+        let sha = installer::sha256_hex(&payload_bytes("v2", client_name));
+        assert!(
+            patch.contains(&format!("-Dmegu.clientSha256={sha}")),
+            "{patch}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
