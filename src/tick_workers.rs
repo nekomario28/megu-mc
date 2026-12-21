@@ -57,11 +57,11 @@ use crate::block_registry::{breg, BReg};
 use crate::worldgen::DimId;
 use crate::{
     block_at_cached_dim, block_at_dim, drowned_should_hide_in_water, enderman_stared_at,
-    entity_distance_sq, entity_spec_by_id, height_at_dim, item_in_tag, item_to_name,
-    live_mob_block_hit, live_mob_states, mob_drowning_submerged_dim, mob_in_lava_dim,
-    mob_in_water_dim, mob_passable, pet_follow_teleport_step, spider_is_hostile,
-    AiEntityPerception, Client, EntityMobCategory, LiveMobPlayer, Mob, MobBehaviorState,
-    PiglinBehavior, CHUNK_VERSION_SEQ,
+    entity_distance_sq, entity_eye_height_1211, entity_spec_by_id, height_at_dim, item_in_tag,
+    item_to_name, live_mob_block_hit, live_mob_states, mob_cell_solid_dim,
+    mob_drowning_submerged_dim, mob_in_lava_dim, mob_in_water_dim, pet_follow_teleport_step,
+    spider_is_hostile, AiEntityPerception, Client, EntityMobCategory, LiveMobPlayer, Mob,
+    MobBehaviorState, PiglinBehavior, CHUNK_VERSION_SEQ,
 };
 
 // ---------------------------------------------------------------------------
@@ -551,20 +551,14 @@ pub(crate) fn env_probe(dim: DimId, _reg: &BReg, etype: i64, pos: (f64, f64, f64
         pos.2.floor() as i32,
     ];
     let feet_state = block_at_cached_dim(dim, bx, by, bz);
-    // `Entity.getOnPos`'s cell above the feet: `Mob.checkInsideBlocks` asks
-    // whether it suffocates while the non-Overworld branch asks whether it
-    // blocks motion, so both consumers read this one cell.
-    let above_state = block_at_cached_dim(dim, bx, by + 1, bz);
+    let eye_h = f64::from(entity_eye_height_1211(etype));
     MobEnv {
         probe_pos: pos,
         feet_state,
         in_water: mob_in_water_dim(dim, etype, pos.0, pos.1, pos.2),
         in_lava: mob_in_lava_dim(dim, etype, pos.0, pos.1, pos.2),
         submerged: mob_drowning_submerged_dim(dim, etype, pos.0, pos.1, pos.2),
-        // `mob_cell_solid(pos.0, pos.1 + 1.0, pos.2)` is
-        // `!mob_passable(block_at_cached(that cell))`; the same cell, the same
-        // predicate, read on `dim`'s block view.
-        cell_solid: !mob_passable(above_state),
+        cell_solid: mob_cell_solid_dim(dim, pos.0, pos.1 + eye_h, pos.2),
         sky_height: height_at_dim(dim, bx, bz),
         sky_air2: block_at_cached_dim(dim, bx, by + 2, bz),
         below_block: block_at_dim(dim, bx, by - 1, bz),

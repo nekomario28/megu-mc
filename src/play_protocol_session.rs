@@ -1779,39 +1779,35 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         // `stream_chunks` + `enter_play_wire` + `PlayerLogin` handoff so the
         // main tick thread's `chunk_send_tick()` never races with raw-socket
         // streaming or blocks on `me.chunk_ack` during initial worldgen.
-        let others: Vec<Arc<Client>> = {
-            let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
-            cls.iter().cloned().collect()
-        };
         // The tab-list `player_info_update` entries for joiner and online
         // players already rode the pre-chunk burst; the ENTITY spawn stays
         // interest-gated — the sweep sends it only once the other player
         // enters visible range.
-        // Vanilla `PlayerList.placeNewPlayer` chat completions: the joiner
-        // gets `add` for every online name, everyone else `add` for theirs.
-        let names: Vec<String> = {
+        {
             let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
             cls.push(me.clone());
-            cls.iter().map(|c| c.name.clone()).collect()
-        };
+        }
         #[cfg(feature = "mod-suite")]
         if let Ok(cid) = u64::try_from(me.eid) {
             let _ = live_mod_emit_season_sync(cid, TICK_IDX.load(Ordering::Relaxed), 0.8);
         }
-        let (_, all_names) = encode_play_custom_chat_completions(0, &names);
-        let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-            0x18,
-            all_names,
-        );
-        let (_, joined_name) =
-            encode_play_custom_chat_completions(0, std::slice::from_ref(&me.name));
-        for c in others.iter() {
-            let _ = send_packet(
-                &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                0x18,
-                joined_name.clone(),
-            );
+        // Vanilla dedicated servers do not emit `ClientboundCustomChatCompletionsPacket`
+        // (0x18) on join unless custom completions are configured; player names
+        // are already carried by `PlayerInfoUpdate` (0x3e).
+        if let Ok(raw) = std::env::var("MEGU_CUSTOM_CHAT_COMPLETIONS") {
+            let extra: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !extra.is_empty() {
+                let (_, body) = encode_play_custom_chat_completions(0, &extra);
+                let _ = send_packet(
+                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    0x18,
+                    body,
+                );
+            }
         }
         // Match bossbar command lock order so a joining member receives one Add.
         let bar_packets: Vec<Vec<u8>> = {

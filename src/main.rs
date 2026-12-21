@@ -495,7 +495,7 @@ fn mob_apply_fall_landing(
     x: f64,
     y: f64,
     z: f64,
-    descent: f32,
+    _descent: f32,
     resets_fall: bool,
 ) {
     let bx = x.floor() as i32;
@@ -517,11 +517,13 @@ fn mob_apply_fall_landing(
         mob_reset_fall_distance(m.eid);
         return;
     }
+    // Vanilla `Entity.checkFallDamage` (`bsr.a(DZLdtc;Ljd;)V`): when `onGround`
+    // is true, `block.fallOn(..., this.fallDistance)` uses ONLY the distance
+    // accumulated on prior airborne ticks (`else if (dy < 0) fallDistance -= dy`),
+    // never adding the landing tick's final descent.
     let distance = {
         let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
-        let total = falls.get(&m.eid).copied().unwrap_or(0.0) + descent.max(0.0);
-        falls.remove(&m.eid);
-        total
+        falls.remove(&m.eid).unwrap_or(0.0)
     };
     if distance <= 0.0 {
         return;
@@ -5040,56 +5042,28 @@ fn is_water_cell(reg: &crate::block_registry::BReg, st: u32) -> bool {
 // into flowing lava makes cobblestone. Lava resting on soul_soil adjacent
 // to blue_ice solidifies into basalt[axis=y] (`LiquidBlock.shouldSpreadLiquid`).
 fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
+    solidify_on_contact_dim(DimId::Overworld, lx, ly, lz, lava_lvl)
+}
+
+fn note_fluid_contact_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let Some(reg) = breg() else {
-        return false;
+        return;
     };
-    let mut hit_water = false;
-    let mut hit_blue_ice = false;
-    // Vanilla `LiquidBlock.POSSIBLE_FLOW_DIRECTIONS`: UP + the 4 horizontal
-    // faces — DOWN is excluded (`LavaFluid.spreadTo(Direction.DOWN)` handles
-    // downward lava-onto-water solidification into `minecraft:stone`).
     for (dx, dy, dz) in [
+        (0, 0, 0),
         (1, 0, 0),
         (-1, 0, 0),
         (0, 1, 0),
+        (0, -1, 0),
         (0, 0, 1),
         (0, 0, -1),
     ] {
-        let nb = block_at(lx + dx, ly + dy, lz + dz);
-        if is_water_cell(reg, nb) {
-            hit_water = true;
-            break;
-        }
-        if reg.name_of(nb) == "minecraft:blue_ice" {
-            hit_blue_ice = true;
+        let (lx, ly, lz) = (x.wrapping_add(dx), y.wrapping_add(dy), z.wrapping_add(dz));
+        let st = block_at_dim(dim, lx, ly, lz);
+        if let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") {
+            solidify_on_contact_dim(dim, lx, ly, lz, lvl);
         }
     }
-    if hit_water {
-        // `LiquidBlock`'s lava-to-water contact: a source becomes obsidian, a
-        // flowing cell cobblestone.
-        let name = if lava_lvl == 0 {
-            "minecraft:obsidian"
-        } else {
-            "minecraft:cobblestone"
-        };
-        let Some(st) = block_state_named(reg, name) else {
-            return false;
-        };
-        set_block(lx, ly, lz, st);
-        note_block_update(lx, ly, lz, st);
-        return true;
-    }
-    if hit_blue_ice && reg.name_of(block_at(lx, ly - 1, lz)) == "minecraft:soul_soil" {
-        // Vanilla `LiquidBlock.shouldSpreadLiquid`: lava over `soul_soil` next
-        // to `blue_ice` on any non-down face solidifies into `basalt[axis=y]`.
-        let Some(st) = block_state_named(reg, "minecraft:basalt") else {
-            return false;
-        };
-        set_block(lx, ly, lz, st);
-        note_block_update(lx, ly, lz, st);
-        return true;
-    }
-    false
 }
 
 fn lava_tick() {
@@ -5607,7 +5581,13 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         }
         mob
     };
-    if let Some(edge) = nbt_slime_edge {
+    if let Some(edge) = nbt_slime_edge.or_else(|| {
+        if is_slime_kind {
+            spec.slime_size.map(|s| s as u32)
+        } else {
+            None
+        }
+    }) {
         attrs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5686,7 +5666,7 @@ fn insert_live_mob_entity(
         hp: Some(hp),
         slime_size,
         nbt: None,
-        broadcast: false,
+        broadcast: true,
         register_despawn: false,
     })
 }
@@ -6878,6 +6858,21 @@ fn mob_has_no_gravity(eid: i32) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .and_then(|t| t.get("NoGravity"))
+            .is_some_and(|t| match t {
+                ExecTag::Byte(b) => *b != 0,
+                ExecTag::Int(i) => *i != 0,
+                _ => false,
+            })
+    })
+}
+
+fn mob_has_no_ai(eid: i32) -> bool {
+    with_entity_key(eid, |key| {
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|t| t.get("NoAI"))
             .is_some_and(|t| match t {
                 ExecTag::Byte(b) => *b != 0,
                 ExecTag::Int(i) => *i != 0,
@@ -8463,6 +8458,36 @@ fn ignite_block_from_burning_projectile(
     false
 }
 
+fn button_plate_aabb(reg: &BReg, st: u32) -> ([f64; 3], [f64; 3]) {
+    let pressed = reg.get_prop(st, "powered").as_deref() == Some("true");
+    let face = reg.get_prop(st, "face");
+    let facing = reg.get_prop(st, "facing");
+    let d = if pressed { 1.0 / 16.0 } else { 2.0 / 16.0 };
+    let axis_x = matches!(facing.as_deref(), Some("east" | "west"));
+    match face.as_deref() {
+        Some("floor") => {
+            if axis_x {
+                ([6.0 / 16.0, 0.0, 5.0 / 16.0], [10.0 / 16.0, d, 11.0 / 16.0])
+            } else {
+                ([5.0 / 16.0, 0.0, 6.0 / 16.0], [11.0 / 16.0, d, 10.0 / 16.0])
+            }
+        }
+        Some("ceiling") => {
+            if axis_x {
+                ([6.0 / 16.0, 1.0 - d, 5.0 / 16.0], [10.0 / 16.0, 1.0, 11.0 / 16.0])
+            } else {
+                ([5.0 / 16.0, 1.0 - d, 6.0 / 16.0], [11.0 / 16.0, 1.0, 10.0 / 16.0])
+            }
+        }
+        _ => match facing.as_deref() {
+            Some("east") => ([0.0, 6.0 / 16.0, 5.0 / 16.0], [d, 10.0 / 16.0, 11.0 / 16.0]),
+            Some("west") => ([1.0 - d, 6.0 / 16.0, 5.0 / 16.0], [1.0, 10.0 / 16.0, 11.0 / 16.0]),
+            Some("south") => ([5.0 / 16.0, 6.0 / 16.0, 0.0], [11.0 / 16.0, 10.0 / 16.0, d]),
+            _ => ([5.0 / 16.0, 6.0 / 16.0, 1.0 - d], [11.0 / 16.0, 10.0 / 16.0, 1.0]),
+        },
+    }
+}
+
 fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     arrow_tick();
     let Some(reg) = breg() else { return };
@@ -8472,28 +8497,48 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
         let after = arrows().lock().unwrap_or_else(|e| e.into_inner());
         for a in after.iter() {
             let dim = entity_dim_of(a.eid);
-            let cell = [a.x, a.y, a.z].map(|coord| coord.floor() as i32);
-            // Vanilla `ButtonBlock.entityInside` / `checkPressed`: arrows press
-            // and hold `#minecraft:wooden_buttons` (not stone/metal buttons).
-            // An arrow sticking into the block face behind a wall button can
-            // sit right on the adjacent boundary, so check `cell` and any
-            // face-adjacent neighbor within 0.25 blocks of the arrow tip.
-            let candidates = [
-                cell,
-                [(a.x - 0.25).floor() as i32, cell[1], cell[2]],
-                [(a.x + 0.25).floor() as i32, cell[1], cell[2]],
-                [cell[0], (a.y - 0.25).floor() as i32, cell[2]],
-                [cell[0], (a.y + 0.25).floor() as i32, cell[2]],
-                [cell[0], cell[1], (a.z - 0.25).floor() as i32],
-                [cell[0], cell[1], (a.z + 0.25).floor() as i32],
-            ];
-            for c in candidates {
-                let st = block_at_dim(dim, c[0], c[1], c[2]);
-                if reg.in_tag(st, "minecraft:wooden_buttons")
-                    && reg.get_prop(st, "powered").as_deref() != Some("true")
-                    && !wooden_button_hits.contains(&(dim, c))
-                {
-                    wooden_button_hits.push((dim, c));
+            // Vanilla `ButtonBlock.checkPressed` (`dgi.d`): intersects the
+            // arrow's bounding box (`EntityType.ARROW`: 0.5 x 0.5) against
+            // `state.getShape(level, pos).bounds().move(pos)`.
+            let amin = [a.x - 0.25, a.y, a.z - 0.25];
+            let amax = [a.x + 0.25, a.y + 0.5, a.z + 0.25];
+            let x0 = amin[0].floor() as i32;
+            let x1 = amax[0].floor() as i32;
+            let y0 = amin[1].floor() as i32;
+            let y1 = amax[1].floor() as i32;
+            let z0 = amin[2].floor() as i32;
+            let z1 = amax[2].floor() as i32;
+            for cx in x0..=x1 {
+                for cy in y0..=y1 {
+                    for cz in z0..=z1 {
+                        let st = block_at_dim(dim, cx, cy, cz);
+                        if !reg.in_tag(st, "minecraft:wooden_buttons")
+                            || reg.get_prop(st, "powered").as_deref() == Some("true")
+                        {
+                            continue;
+                        }
+                        let (bmin, bmax) = button_plate_aabb(reg, st);
+                        let pmin = [
+                            f64::from(cx) + bmin[0],
+                            f64::from(cy) + bmin[1],
+                            f64::from(cz) + bmin[2],
+                        ];
+                        let pmax = [
+                            f64::from(cx) + bmax[0],
+                            f64::from(cy) + bmax[1],
+                            f64::from(cz) + bmax[2],
+                        ];
+                        if amin[0] < pmax[0]
+                            && amax[0] > pmin[0]
+                            && amin[1] < pmax[1]
+                            && amax[1] > pmin[1]
+                            && amin[2] < pmax[2]
+                            && amax[2] > pmin[2]
+                            && !wooden_button_hits.contains(&(dim, [cx, cy, cz]))
+                        {
+                            wooden_button_hits.push((dim, [cx, cy, cz]));
+                        }
+                    }
                 }
             }
         }
@@ -11113,8 +11158,7 @@ fn commit_live_mob_dimension(
         let mut magma_hit = false;
         let mut lava_cauldron_hit = false;
         if tick.is_multiple_of(server_ticks(10)) {
-            let eye_h = entity_spec_by_id(m.etype)
-                .map_or(1.0, |s| (f64::from(s.height) * 0.85).max(0.1));
+            let eye_h = f64::from(entity_eye_height_1211(m.etype));
             if !etype_is(m.etype, "ender_dragon")
                 && mob_env.cell_solid_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
                     mob_cell_solid_dim(dim, mp.0, mp.1 + eye_h, mp.2)
@@ -11239,7 +11283,9 @@ fn commit_live_mob_dimension(
             } else {
                 false
             };
-            let mut sun_burn = if skip_sun_burn {
+            let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
+            let wet_or_powder = in_water || raining || in_powder_snow;
+            let eligible = if skip_sun_burn || wet_or_powder {
                 false
             } else if etype_is(m.etype, "skeleton")
                 || etype_is(m.etype, "stray")
@@ -11256,6 +11302,19 @@ fn commit_live_mob_dimension(
                     && day
                     && sky_visible
                     && sky_light > 0.5
+            };
+            let mut sun_burn = if eligible {
+                let roll = (world_rng::next_u64() >> 40) as f32 / (1u32 << 24) as f32;
+                mob_is_sun_burn_tick(
+                    day,
+                    sky_visible,
+                    sky_light,
+                    wet_or_powder,
+                    has_helmet && !etype_is(m.etype, "phantom"),
+                    roll,
+                )
+            } else {
+                false
             };
             // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on,
             // vanilla's "sky visible" verdict is not enough — the sun ray the
@@ -20948,13 +21007,15 @@ fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
     }
 }
 
-/// `solidify_on_contact` for a non-Overworld dimension: identical contact
-/// rules, dimension-aware reads and writes.
+/// Dimension-aware fluid contact solidification (`LiquidBlock.shouldSpreadLiquid`):
+/// lava touching water on UP/horizontal turns to obsidian (source) or cobblestone
+/// (flowing); lava over `soul_soil` adjacent to `blue_ice` turns to `basalt`.
 fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
     let Some(reg) = breg() else {
         return false;
     };
-    let mut hit = false;
+    let mut hit_water = false;
+    let mut hit_blue_ice = false;
     for (dx, dy, dz) in [
         (1, 0, 0),
         (-1, 0, 0),
@@ -20962,25 +21023,37 @@ fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32)
         (0, 0, 1),
         (0, 0, -1),
     ] {
-        if is_water_cell(reg, block_at_dim(dim, lx + dx, ly + dy, lz + dz)) {
-            hit = true;
+        let nb = block_at_dim(dim, lx + dx, ly + dy, lz + dz);
+        if is_water_cell(reg, nb) {
+            hit_water = true;
             break;
         }
+        if reg.name_of(nb) == "minecraft:blue_ice" {
+            hit_blue_ice = true;
+        }
     }
-    if !hit {
-        return false;
+    if hit_water {
+        let name = if lava_lvl == 0 {
+            "minecraft:obsidian"
+        } else {
+            "minecraft:cobblestone"
+        };
+        let Some(st) = block_state_named(reg, name) else {
+            return false;
+        };
+        set_block_dim(dim, lx, ly, lz, st);
+        note_block_update_dim(dim, lx, ly, lz, st);
+        return true;
     }
-    let name = if lava_lvl == 0 {
-        "minecraft:obsidian"
-    } else {
-        "minecraft:cobblestone"
-    };
-    let Some(st) = block_state_named(reg, name) else {
-        return false;
-    };
-    set_block_dim(dim, lx, ly, lz, st);
-    note_block_update_dim(dim, lx, ly, lz, st);
-    true
+    if hit_blue_ice && reg.name_of(block_at_dim(dim, lx, ly - 1, lz)) == "minecraft:soul_soil" {
+        let Some(st) = block_state_named(reg, "minecraft:basalt") else {
+            return false;
+        };
+        set_block_dim(dim, lx, ly, lz, st);
+        note_block_update_dim(dim, lx, ly, lz, st);
+        return true;
+    }
+    false
 }
 
 fn dim_water_tick(dim: DimId) {
@@ -22646,13 +22719,10 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
                     (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs()
                 };
                 let direct_origin = manhattan(pos, origin) <= 1;
-                let near_wire = network.iter().any(|&w| manhattan(pos, w) <= 2);
-                let via_conductor = RsDir::ALL.into_iter().any(|dir| {
-                    let mid = pos.relative(dir);
-                    manhattan(mid, origin) == 1
-                        && reg.is_redstone_conductor(adapter.world.state_at(mid))
-                });
-                if !(direct_origin || near_wire || via_conductor) {
+                let changed_wire = network
+                    .iter()
+                    .any(|&w| adapter.world.writes.contains_key(&w) && manhattan(pos, w) <= 2);
+                if !(direct_origin || changed_wire) {
                     continue;
                 }
             }
@@ -24786,11 +24856,7 @@ fn try_live_block_placement(
             .get(&slot_idx)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
-        let mut p = vec![0u8];
-        write_varint(&mut p, i64::from(inv_state_next(c)));
-        p.extend_from_slice(&slot_idx.to_be_bytes());
-        p.extend_from_slice(&slot_wire(&stack));
-        let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
+        send_window0_slot(c, slot_idx, &stack);
         return true;
     }
     // Vanilla `Block.canPlace`/`Level.isUnobstructed`: a state whose collision
@@ -26242,6 +26308,7 @@ fn note_coral_dry_out(dim: DimId, x: i32, y: i32, z: i32) {
 }
 
 fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
+    note_fluid_contact_dim(dim, x, y, z);
     note_falling_dim(dim, x, y, z);
     note_fragile_supports_dim(dim, x, y, z);
     note_connected_shapes_dim(dim, x, y, z);

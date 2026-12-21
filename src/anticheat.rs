@@ -1847,11 +1847,7 @@ fn ac_consume_placed_item(me: &Client, held_slot: i16) {
         map_take(&mut inv, slot, 1);
         inv.get(&slot).cloned().unwrap_or_default()
     };
-    let mut packet = vec![0u8];
-    write_varint(&mut packet, i64::from(inv_state_next(me)));
-    packet.extend_from_slice(&slot.to_be_bytes());
-    packet.extend_from_slice(&slot_wire(&stack));
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, packet);
+    send_window0_slot(me, slot, &stack);
 }
 
 // ---------- anticheat_v2 packet-order & cadence observers ----------

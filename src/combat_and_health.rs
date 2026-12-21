@@ -1702,10 +1702,11 @@ fn melee_hit_damage_with_bonus(
 fn fire_aspect_duration_ticks(level: i64) -> i32 {
     server_ticks(80 * level.max(0) as u64) as i32
 }
-fn fire_tick_update(remaining: i32, tick: u64, fire_immune: bool) -> (i32, bool) {
-    let damage = remaining > 0
-        && tick.is_multiple_of(server_ticks(MOB_BURN_TICK_GT))
-        && !fire_immune;
+// Vanilla `Entity.baseTick` (`bsr.au`): fire deals 1 HP whenever
+// `remainingFireTicks % 20 == 0`, not on the global world tick modulo.
+fn fire_tick_update(remaining: i32, _tick: u64, fire_immune: bool) -> (i32, bool) {
+    let period = (server_ticks(MOB_BURN_TICK_GT) as i32).max(1);
+    let damage = remaining > 0 && remaining % period == 0 && !fire_immune;
     (remaining.saturating_sub(1).max(0), damage)
 }
 

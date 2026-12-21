@@ -3159,7 +3159,70 @@ fn broadcast<F: Fn(&Client) -> (i64, Vec<u8>)>(me_eid: i32, mk: F) {
     broadcast_in(&client_snapshot(), me_eid, mk)
 }
 
-/// The next container stateId for windows tracked by `inv_state_id`, wrapping
+/// Per-client non-window-0 menu stateId counters (e.g. `wid == 2` furnace,
+/// `wid == 3` crafting) so open container traffic never mutates window 0's
+/// `inv_state_id` (Vanilla `AbstractContainerMenu.stateId` is per-menu).
+fn menu_state_ids() -> &'static Mutex<HashMap<(i32, u8), i32>> {
+    static IDS: OnceLock<Mutex<HashMap<(i32, u8), i32>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn active_cursor_menu_wid(me: &Client) -> u8 {
+    if me.open_chest.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        1
+    } else if me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        2
+    } else if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+        3
+    } else {
+        0
+    }
+}
+
+fn menu_state_reset(me: &Client, wid: u8) {
+    if wid == 0 {
+        return;
+    }
+    menu_state_ids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((me.eid, wid), 0);
+}
+
+fn menu_state_clear_client(eid: i32) {
+    menu_state_ids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(client_eid, _), _| client_eid != eid);
+}
+
+fn menu_state_next(me: &Client, wid: u8) -> i32 {
+    let target = if wid == 0xff {
+        active_cursor_menu_wid(me)
+    } else {
+        wid
+    };
+    match target {
+        0 | 0xfe => inv_state_next(me),
+        1 => {
+            let mut sync = me.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = sync.as_mut() {
+                s.state_id = (s.state_id + 1) & 0x7fff;
+                s.state_id
+            } else {
+                inv_state_next(me)
+            }
+        }
+        other => {
+            let mut map = menu_state_ids().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry((me.eid, other)).or_insert(0);
+            *entry = (*entry + 1) & 0x7fff;
+            *entry
+        }
+    }
+}
+
+/// The next container stateId for window 0 (`inv_state_id`), wrapping
 /// like vanilla `AbstractContainerMenu.incrementStateId` (`& 0x7fff`).
 fn inv_state_next(me: &Client) -> i32 {
     (me.inv_state_id.fetch_add(1, Ordering::Relaxed) + 1) & 0x7fff
@@ -3169,13 +3232,19 @@ fn inv_state_next(me: &Client) -> i32 {
 /// authoritative counter for `wid`. Unknown windows are not validated.
 fn container_state_stale(me: &Client, wid: u8, click_state_id: i32) -> bool {
     let expected = match wid {
-        0 | 2 | 3 => me.inv_state_id.load(Ordering::Relaxed),
+        0 => me.inv_state_id.load(Ordering::Relaxed),
         1 => me
             .chest_sync
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |sync| sync.state_id),
+        2 | 3 => menu_state_ids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(me.eid, wid))
+            .copied()
+            .unwrap_or(0),
         _ => return false,
     };
     click_state_id != expected
@@ -3246,7 +3315,7 @@ fn resend_container_content(me: &Client, wid: u8) {
             let Some((dim, x, y, z)) = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) else {
                 return;
             };
-            write_varint(&mut q, i64::from(inv_state_next(me)));
+            write_varint(&mut q, i64::from(menu_state_next(me, 2)));
             write_varint(&mut q, 39);
             for stack in furnace_slot_snapshot_dim(dim, (x, y, z)) {
                 q.extend_from_slice(&slot_wire(&stack));
@@ -3257,7 +3326,7 @@ fn resend_container_content(me: &Client, wid: u8) {
         }
         3 => {
             let craft9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            write_varint(&mut q, i64::from(inv_state_next(me)));
+            write_varint(&mut q, i64::from(menu_state_next(me, 3)));
             write_varint(&mut q, 46);
             let result = craft3_result(&craft9).unwrap_or_default();
             q.extend_from_slice(&slot_wire(&result));
@@ -4838,16 +4907,7 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let gm_creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-        let reach = DIG_REACH_POLICY.server_block_acceptance(gm_creative);
-        let eye_y = client_eye_y(c, dim, px, py, pz);
-        let (ddx, ddy, ddz) = (
-            x as f64 + 0.5 - px,
-            y as f64 + 0.5 - eye_y,
-            z as f64 + 0.5 - pz,
-        );
-        if ddx * ddx + ddy * ddy + ddz * ddz > reach * reach {
+        if !can_interact_with_block(c, (x, y, z), 1.0) {
             *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
@@ -5020,6 +5080,7 @@ fn player_hotbar_menu_slots() -> std::ops::RangeInclusive<i16> {
         ..=i16::from(megu_core::slot_coords::PlayerMenuSlot::HOTBAR_LAST)
 }
 
+#[cfg(test)]
 const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
     megu_core::pose_ray::ReachPolicy::with_server_acceptance(
         megu_core::pose_ray::InteractionReach {
@@ -5030,6 +5091,7 @@ const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
         },
     );
 
+#[cfg(test)]
 const PLACEMENT_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
     megu_core::pose_ray::ReachPolicy::with_server_acceptance(
         megu_core::pose_ray::InteractionReach {
@@ -9169,21 +9231,15 @@ fn play_reconfigure_exchange(
             let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
             cls.iter().cloned().collect::<Vec<_>>()
         };
-        let (_, joined_name) =
-            encode_play_custom_chat_completions(0, std::slice::from_ref(&me.name));
         let pi = player_info_add(me);
         for c in cls_snapshot.iter() {
             let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, player_info_add(c));
             let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, pi.clone());
-            let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x18, joined_name.clone());
         }
-        let names = {
+        {
             let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
             cls.push(me.clone());
-            cls.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
-        };
-        let (_, all_names) = encode_play_custom_chat_completions(0, &names);
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x18, all_names);
+        }
     }
     let (dim, pos) = (
         *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
@@ -10398,8 +10454,9 @@ fn stream_chunks(
         sent.retain(|&c| window.contains(c));
     }
     // The centre update is not part of a batch, but it is the answer a view
-    // request waits for even when nothing new is to be sent.
-    if announce_center || previous.is_some_and(|old| old != window) {
+    // request waits for even when nothing new is to be sent. Only emit 0x54
+    // when the chunk center actually moved (radius-only changes use 0x55).
+    if announce_center || previous.is_some_and(|old| old.center != window.center) {
         let mut vp = Vec::new();
         write_varint(&mut vp, i64::from(window.center.0));
         write_varint(&mut vp, i64::from(window.center.1));
@@ -13549,7 +13606,7 @@ fn chunk_send_pass_locked(
     }
     // The centre update is not part of a batch, but it is the answer a view
     // request waits for even when nothing new is to be sent.
-    if announce_center || previous.is_some_and(|old| old != window) {
+    if announce_center || previous.is_some_and(|old| old.center != window.center) {
         let mut vp = Vec::new();
         write_varint(&mut vp, i64::from(window.center.0));
         write_varint(&mut vp, i64::from(window.center.1));
@@ -21489,6 +21546,30 @@ fn try_place_decoration(
     true
 }
 
+thread_local! {
+    /// Tracks window-0 `0x15` slot echoes emitted inside `with_inventory_resync`
+    /// so the post-handler diff never duplicates an already-emitted slot update.
+    static WINDOW0_SYNCED: std::cell::RefCell<Option<(i32, HashMap<i16, Stack>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn send_window0_slot(me: &Client, slot: i16, stack: &Stack) {
+    let mut packet = vec![0u8];
+    write_varint(&mut packet, i64::from(inv_state_next(me)));
+    packet.extend_from_slice(&slot.to_be_bytes());
+    packet.extend_from_slice(&slot_wire(stack));
+    if let Ok(mut sock) = me.sock.lock() {
+        let _ = send_packet(&mut sock, 0x15, packet);
+    }
+    WINDOW0_SYNCED.with(|cell| {
+        if let Some((eid, map)) = cell.borrow_mut().as_mut() {
+            if *eid == me.eid {
+                map.insert(slot, stack.clone());
+            }
+        }
+    });
+}
+
 /// Consume one item from the active hotbar hand in survival-like modes and
 /// echo the hand slot. Returns false when the hand is already empty.
 fn consume_one_held_item(me: &Client, held_slot: i16) -> bool {
@@ -21506,11 +21587,7 @@ fn consume_one_held_item(me: &Client, held_slot: i16) -> bool {
     }
     let stack = inv.get(&key).cloned().unwrap_or((0, 0, Vec::new()));
     drop(inv);
-    let mut packet = vec![0u8];
-    write_varint(&mut packet, i64::from(inv_state_next(me)));
-    packet.extend_from_slice(&key.to_be_bytes());
-    packet.extend_from_slice(&slot_wire(&stack));
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, packet);
+    send_window0_slot(me, key, &stack);
     true
 }
 
@@ -21522,21 +21599,46 @@ fn sync_inventory_changes(me: &Client, before: &HashMap<i16, Stack>, after: &Has
             continue;
         }
         let stack = after.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
-        let mut packet = vec![0u8];
-        write_varint(&mut packet, i64::from(inv_state_next(me)));
-        packet.extend_from_slice(&slot.to_be_bytes());
-        packet.extend_from_slice(&slot_wire(&stack));
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, packet);
+        send_window0_slot(me, slot, &stack);
     }
 }
 
 /// Snapshot `me.inv` around an interaction handler and echo every changed slot
-/// via `S2C_CONTAINER_SET_SLOT (0x15)` so no exit branch can leave ghost items.
+/// via `S2C_CONTAINER_SET_SLOT (0x15)` that was not already echoed with its
+/// final stack during `f`, so no exit branch can leave ghost items or emit
+/// duplicate slot echoes.
 fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
+    struct SyncGuard(Option<(i32, HashMap<i16, Stack>)>);
+    impl std::ops::Drop for SyncGuard {
+        fn drop(&mut self) {
+            WINDOW0_SYNCED.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
     let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let prev = WINDOW0_SYNCED.with(|cell| cell.borrow_mut().replace((me.eid, HashMap::new())));
+    let guard = SyncGuard(prev);
     let out = f();
+    let echoed = WINDOW0_SYNCED.with(|cell| {
+        cell.borrow_mut()
+            .take()
+            .map(|(_, map)| map)
+            .unwrap_or_default()
+    });
+    drop(guard);
     let after = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    sync_inventory_changes(me, &before, &after);
+    let slots: std::collections::BTreeSet<i16> = before.keys().chain(after.keys()).copied().collect();
+    for slot in slots {
+        if before.get(&slot) == after.get(&slot) {
+            continue;
+        }
+        let stack = after.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
+        if echoed.get(&slot) == Some(&stack) {
+            continue;
+        }
+        send_window0_slot(me, slot, &stack);
+    }
     out
 }
 
@@ -23867,22 +23969,14 @@ fn play_c2s_world_interaction_inner(
             }
             let mut instant_possible = true;
             if status == 0 || status == 2 {
-                // vanilla block_interaction_range: 4.5 survival / 5.0 creative
+                // Vanilla `ServerPlayerGameMode.handleBlockBreakAction`:
+                // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
                 let (px, py, pz, _, _, on_ground) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
                 let game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
                 let gm_creative = game_mode == 1;
-                let reach = DIG_REACH_POLICY.server_block_acceptance(gm_creative);
                 let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                // Canonical pose-aware eye: a crawling, sneaking or
-                // swimming branch miner reaches from `0.40`/`1.27`, not
-                // a hardcoded standing `py + 1.62`.
                 let eye_y = client_eye_y(&me, dim, px, py, pz);
-                let (ddx, ddy, ddz) = (
-                    x as f64 + 0.5 - px,
-                    y as f64 + 0.5 - eye_y,
-                    z as f64 + 0.5 - pz,
-                );
-                let in_range = ddx * ddx + ddy * ddy + ddz * ddz <= reach * reach;
+                let in_range = can_interact_with_block(&me, (x, y, z), 1.0);
                 let old = block_at_dim(dim, x, y, z);
                 let held = {
                     let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -23979,6 +24073,7 @@ fn play_c2s_world_interaction_inner(
                     &me.name,
                     client_permission_level(&me),
                 );
+                let mut dig_started = false;
                 if in_range && old != 0 && may_destroy && can_modify {
                     // `ServerPlayerGameMode`: an insta-minable block
                     // breaks on START_DESTROY_BLOCK — the insta-mine
@@ -24008,6 +24103,7 @@ fn play_c2s_world_interaction_inner(
                                 held_item: held.0,
                                 last_stage: -1,
                             });
+                            dig_started = true;
                         } else {
                             let started = me.dig.lock().unwrap_or_else(|e| e.into_inner()).and_then(|d| {
                                 if d.pos == (dim, x, y, z)
@@ -24056,10 +24152,12 @@ fn play_c2s_world_interaction_inner(
                 // outcome — a denied insta-mine START, an early FINISH,
                 // a claim or reach failure, a mod cancel — resyncs the
                 // authoritative block BEFORE the 0x05 sequence ack, so the
-                // client can never keep a phantom hole.
+                // client can never keep a phantom hole. An accepted non-instant
+                // START (`dig_started`) sends no 0x09 (Vanilla
+                // `ServerPlayerGameMode.handleBlockBreakAction`).
                 if break_cancelled {
                     ac_resync_block(&me, dim, (x, y, z));
-                } else if !break_now && old != 0 {
+                } else if !break_now && !dig_started && old != 0 {
                     note_block_update_dim(dim, x, y, z, old);
                 }
                 if break_now {
@@ -24113,23 +24211,11 @@ fn play_c2s_world_interaction_inner(
                 use_air_item_from_hand(&me, hotbar_slot, hand, seq);
                 return PlayPacketControl::Skip;
             }
-            // vanilla block_interaction_range: 4.5 survival / 5.0 creative
-            // (clicked block center vs eye) — gates placement AND
-            // block interactions (containers/signs/buckets all below).
-            // The eye is the canonical pose-aware height, never a raw
-            // foot-Y: placing ahead while crawling must not misfire.
+            // Vanilla `ServerGamePacketListenerImpl.handleUseItemOn`:
+            // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
             {
-                let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-                let reach = PLACEMENT_REACH_POLICY.server_block_acceptance(creative);
                 let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let eye_y = client_eye_y(&me, dim, px, py, pz);
-                let (rx, ry, rz) = (
-                    x as f64 + 0.5 - px,
-                    y as f64 + 0.5 - eye_y,
-                    z as f64 + 0.5 - pz,
-                );
-                if rx * rx + ry * ry + rz * rz > reach * reach {
+                if !can_interact_with_block(&me, (x, y, z), 1.0) {
                     // Rejected place: the client predicted the placement;
                     // resync the clicked cell before the ack so it never
                     // keeps a phantom block.
@@ -24720,6 +24806,7 @@ fn play_c2s_world_interaction_inner(
             if default_block_use && clicked == name_to_state("crafting_table").unwrap_or(u32::MAX) {
                 close_live_menu(&me, false, true);
                 *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                menu_state_reset(&me, 3);
                 let mut p = Vec::new();
                 write_varint(&mut p, 3); // windowId 3
                 write_varint(&mut p, 12); // crafting menu
@@ -24730,7 +24817,7 @@ fn play_c2s_world_interaction_inner(
                 // grid (slots 0..10) and the player's live inventory (slots 10..46).
                 let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut r = vec![3u8];
-                write_varint(&mut r, i64::from(inv_state_next(&me)));
+                write_varint(&mut r, i64::from(menu_state_next(&me, 3)));
                 write_varint(&mut r, 46);
                 for _ in 0..10 {
                     r.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
@@ -26822,6 +26909,7 @@ fn disconnect_cleanup_with_login(
         live_mount_forget(me_cleanup.eid);
         // A leaving holder drops every lead it held: detach the tethers at the
         // mobs (`0x59(target, -1)` + lead item), the same way mob death does.
+        menu_state_clear_client(me_cleanup.eid);
         detach_tethers_involving(me_cleanup.eid, None);
         // vanilla culls the destroy to this entity's trackers
         broadcast_seen_destroy(me_cleanup.eid);
@@ -26833,11 +26921,6 @@ fn disconnect_cleanup_with_login(
                 p.clone(),
             );
         }
-        // `PlayerList.remove` also drops the name from everyone's completion
-        // set — the `custom_chat_completions` remove complement to the join add.
-        let (_, gone_name) =
-            encode_play_custom_chat_completions(1, std::slice::from_ref(&me_cleanup.name));
-        broadcast_packet(me_cleanup.eid, 0x18, &gone_name);
         // The last online client list is empty: the snapshot above is the
         // world's final live state, and an idle server's periodic autosave
         // may never run again (the liveness floor counts online clients).

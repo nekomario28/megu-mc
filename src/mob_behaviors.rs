@@ -1167,6 +1167,22 @@ fn phantom_burns_in_sun(daytime: bool, sky_visible: bool, brightness: f32) -> bo
     daytime && sky_visible && brightness > 0.5
 }
 
+pub(crate) fn mob_is_sun_burn_tick(
+    daytime: bool,
+    sky_visible: bool,
+    brightness: f32,
+    wet_or_powder_snow: bool,
+    helmet: bool,
+    roll: f32,
+) -> bool {
+    daytime
+        && sky_visible
+        && !wet_or_powder_snow
+        && !helmet
+        && brightness > 0.5
+        && roll * 30.0 < (brightness - 0.4) * 2.0
+}
+
 fn drowned_should_hide_in_water(daytime: bool, in_water: bool) -> bool {
     daytime && in_water
 }
@@ -5652,6 +5668,9 @@ pub(crate) fn live_zombie_drown_tick() {
             .unwrap_or_else(|e| e.into_inner());
         stray_states.retain(|eid, _| alive.contains(eid));
         for mob in mobs_guard.iter() {
+            if mob_has_no_ai(mob.eid) {
+                continue;
+            }
             let spec_name = entity_spec_by_id(mob.etype).map(|spec| spec.name);
             if spec_name == Some("minecraft:skeleton") {
                 if let Some(rem) = stray_states.get_mut(&mob.eid) {

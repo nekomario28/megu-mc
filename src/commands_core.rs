@@ -8343,6 +8343,9 @@ fn run_command(me: Option<&Arc<Client>>, msg: &str, s: &mut Option<&Client>) {
     run_command_ctx(&ctx, msg, s);
 }
 fn command_allowed_for_player(cmd: &str, args: &[&str]) -> bool {
+    if cmd == "random" && args.first().copied() == Some("reset") {
+        return false;
+    }
     command_allowed_at_level(cmd, 0)
         || (cmd == "time" && matches!(args.first().copied(), Some("query" | "get")))
         // OPS-ADMIN-BUILTIN: `/megu claim` self-management is the one
@@ -10282,7 +10285,7 @@ fn native_command_dispatcher(
     // inside the loop's array reads as a root registration to
     // `tools/vanilla_parity_audit.py`.
     let list = done("list").then(done("uuids"));
-    for node in [help, list, time] {
+    for node in [help, list] {
         register(node);
     }
     register(done("me").then(message()));
@@ -10303,6 +10306,13 @@ fn native_command_dispatcher(
                 .then(literal("set").then(args("value"))),
         ),
     );
+    // Vanilla `RandomCommand.register` advertises `value` and `roll` at level 0
+    // (only `reset` requires level 2, which merges in from `COMMAND_SHAPES` below).
+    register(
+        literal("random")
+            .then(literal("value").then(args("range")))
+            .then(literal("roll").then(args("range"))),
+    );
     // `/server`/`/hub` stay dispatch-only at level 0 — the advertised
     // player-level tree is pinned by `brigadier_play_tree_and_completion_
     // respect_permissions`, and the hub commands parse through the
@@ -10310,6 +10320,9 @@ fn native_command_dispatcher(
     if level < 2 {
         return dispatcher;
     }
+    // Vanilla `TimeCommand.register` gates the entire `/time` root on
+    // `hasPermission(2)`.
+    register(time);
     // `/?` is the help alias the issue tracker asks for. It keeps the default
     // level-2 gate (the pinned `help_reports_specific_usage_and_alias_is_read_only`
     // contract), so only operators see it advertised.
@@ -13783,10 +13796,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
     let survival_mod_allowed = survival_mod
         && !command_allowed_for_source(cmd, level)
         && survival_mod_allows_command(input);
-    if !command_allowed_for_source(cmd, level)
-        && !command_allowed_for_player(cmd, &args)
-        && !mod_command_permitted(cmd, level)
-        && !survival_mod_allowed
+    let random_reset_denied =
+        cmd == "random" && args.first().copied() == Some("reset") && level < 2;
+    if random_reset_denied
+        || (!command_allowed_for_source(cmd, level)
+            && !command_allowed_for_player(cmd, &args)
+            && !mod_command_permitted(cmd, level)
+            && !survival_mod_allowed)
     {
         let reply = "You do not have permission to run that command";
         if let Some(client) = s {

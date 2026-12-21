@@ -381,8 +381,8 @@ pub(crate) fn required_permission_level(cmd: &str) -> u8 {
         // stops with it at whatever level started the function, and the
         // `return run` sub-command re-enters the dispatcher (which applies the
         // sub-command's own gate) rather than inheriting this one.
-        "help" | "list" | "me" | "msg" | "tell" | "w" | "teammsg" | "tm" | "trigger" | "server"
-        | "hub" | "return" => 0,
+        "help" | "list" | "me" | "msg" | "tell" | "w" | "teammsg" | "tm" | "trigger" | "random"
+        | "server" | "hub" | "return" => 0,
         "kick" | "ban" | "ban-ip" | "banlist" | "pardon" | "pardon-ip" | "op" | "deop"
         | "whitelist" | "setidletimeout" | "tick" | "debug" | "transfer" => 3,
         // `/reload` is `hasPermission(2)` — it lands on the default arm below.

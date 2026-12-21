@@ -3511,7 +3511,7 @@ def sc_mob_equipment_creative_break_snowball_bed_wire(ctx):
         while time.monotonic() < end and client.disconnected is None:
             ss = _block_states_at(client.events_since(b_bed), (12, 80, -18))
             if ss:
-                bed_state = ss[-1]
+                bed_state = ss[0]
                 break
             time.sleep(0.02)
     return {
@@ -16484,16 +16484,26 @@ def sc_phantom_and_drowned_burn_in_sunlight_vs_cave_spider_wire(ctx):
         client.command("summon minecraft:phantom 4919.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
         client.command("summon minecraft:drowned 4923.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
         client.command("summon minecraft:cave_spider 4927.5 79.0 -51.5 {NoAI:1b,Health:12.0f}")
-        time.sleep(1.5 if ctx.settle >= 0.1 else 0.06)
-
-        phantom_burned = _edge_run_for_key(
-            client, ctx,
-            "execute unless entity @e[type=minecraft:phantom,x=4919.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
-            expect="commands.seed.success")
-        drowned_burned = _edge_run_for_key(
-            client, ctx,
-            "execute unless entity @e[type=minecraft:drowned,x=4923.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
-            expect="commands.seed.success")
+        # Vanilla Mob.isSunBurnTick rolls ~4%/tick at full daylight; wait up to
+        # 5s (~100 ticks, >98.3% per mob) so neither Vanilla nor Megu flakes.
+        deadline = time.monotonic() + (5.0 if ctx.settle >= 0.1 else 0.12)
+        phantom_burned = None
+        drowned_burned = None
+        while True:
+            time.sleep(0.5 if ctx.settle >= 0.1 else 0.03)
+            if phantom_burned != "commands.seed.success":
+                phantom_burned = _edge_run_for_key(
+                    client, ctx,
+                    "execute unless entity @e[type=minecraft:phantom,x=4919.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+                    expect="commands.seed.success")
+            if drowned_burned != "commands.seed.success":
+                drowned_burned = _edge_run_for_key(
+                    client, ctx,
+                    "execute unless entity @e[type=minecraft:drowned,x=4923.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+                    expect="commands.seed.success")
+            if (phantom_burned == "commands.seed.success"
+                    and drowned_burned == "commands.seed.success") or time.monotonic() >= deadline:
+                break
         spider_safe = _edge_run_for_key(
             client, ctx,
             "execute if entity @e[type=minecraft:cave_spider,x=4927.5,y=79.5,z=-51.5,distance=..3,nbt={Health:12.0f}] run seed",

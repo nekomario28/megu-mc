@@ -422,7 +422,7 @@ fn operators_persist_and_gate_player_commands() {
     assert!(run(&player, "/time query daytime").starts_with("The time is "));
     assert_eq!(
         run(&player, "/help"),
-        "commands: help list time me msg tell w teammsg tm trigger"
+        "commands: help list me msg tell w teammsg tm trigger random"
     );
     // vanilla TimeArgument has a minimum of 0, so negative /time add is rejected
     assert_eq!(run(&console, "/time add -5"), "usage: /time add <ticks>");
@@ -584,9 +584,11 @@ fn brigadier_play_tree_and_completion_respect_permissions() {
         .collect();
     assert_eq!(
         names,
-        ["help", "list", "time", "me", "msg", "tell", "w", "teammsg", "tm", "trigger"]
+        ["help", "list", "me", "msg", "tell", "w", "teammsg", "tm", "trigger", "random"]
     );
-    assert!(basic.child("time").unwrap().child("set").is_none());
+    assert!(basic.child("time").is_none());
+    assert!(basic.child("random").unwrap().child("roll").is_some());
+    assert!(basic.child("random").unwrap().child("reset").is_none());
     assert!(admin
         .child("time")
         .unwrap()
@@ -594,6 +596,7 @@ fn brigadier_play_tree_and_completion_respect_permissions() {
         .unwrap()
         .child("ticks")
         .is_some());
+    assert!(admin.child("random").unwrap().child("reset").is_some());
     for root in [basic, admin] {
         assert!(!brigadier_wire::commands_payload(&root).unwrap().is_empty());
     }
@@ -613,7 +616,8 @@ fn brigadier_play_tree_and_completion_respect_permissions() {
     assert_eq!((response.start, response.length), (4, 2));
     assert_eq!(response.entries[0].text, "Fixture_Op");
     assert!(suggest("/op Fi", 0).entries.is_empty());
-    assert_eq!(suggest("time q", 0).entries[0].text, "query");
+    assert!(suggest("time q", 0).entries.is_empty());
+    assert_eq!(suggest("time q", 2).entries[0].text, "query");
     assert_eq!(suggest("/time set mi", 4).entries[0].text, "midnight");
     assert!(brigadier_wire::command_suggestions_response_payload(&response).is_ok());
     assert!(brigadier_wire::parse_command_suggestions_request(&[0, 5, b'/']).is_err());
@@ -1466,13 +1470,13 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
     let two_tree = command_tree_at_level(2);
     let three_tree = command_tree_at_level(3);
     let four_tree = command_tree_at_level(4);
-    for name in ["help", "list", "me", "msg", "teammsg", "tm", "trigger"] {
+    for name in ["help", "list", "me", "msg", "teammsg", "tm", "trigger", "random"] {
         assert!(none_tree.child(name).is_some(), "level0 missing {name}");
     }
-    for name in ["team", "tick", "locate", "random", "return", "recipe", "reload", "ban", "op", "stop"] {
+    for name in ["time", "team", "tick", "locate", "return", "recipe", "reload", "ban", "op", "stop"] {
         assert!(none_tree.child(name).is_none(), "level0 must not see {name}");
     }
-    for name in ["team", "locate", "random", "return", "recipe", "reload"] {
+    for name in ["time", "team", "locate", "random", "return", "recipe", "reload"] {
         assert!(two_tree.child(name).is_some(), "level2 missing {name}");
     }
     for name in ["ban", "pardon", "banlist", "whitelist", "kick", "op", "deop"] {
@@ -2002,4 +2006,182 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     lock_world_block_entities().remove(&key);
     *mobs().lock().unwrap_or_else(|e| e.into_inner()) = prev_mobs;
     bump_mob_death_epoch();
+}
+
+#[test]
+fn wave1_env_probe_glass_ceiling_and_eye_height_match_vanilla() {
+    let reg = breg().expect("breg");
+    let glass = name_to_state("glass").expect("glass");
+    let stone = name_to_state("stone").expect("stone");
+    let (bx, by, bz) = (512, 80, 512);
+    let prev = [
+        block_at_dim(DimId::Overworld, bx, by, bz),
+        block_at_dim(DimId::Overworld, bx, by + 1, bz),
+    ];
+    set_block_dim(DimId::Overworld, bx, by, bz, 0);
+    set_block_dim(DimId::Overworld, bx, by + 1, bz, glass);
+    let parrot = entity_spec_by_name("parrot").expect("parrot").id;
+    let env_glass = tick_workers::env_probe(
+        DimId::Overworld,
+        reg,
+        parrot,
+        (bx as f64 + 0.5, by as f64, bz as f64 + 0.5),
+    );
+    assert!(
+        !env_glass.cell_solid,
+        "glass ceiling above parrot must never trigger in_wall suffocation"
+    );
+    set_block_dim(DimId::Overworld, bx, by, bz, stone);
+    let env_stone = tick_workers::env_probe(
+        DimId::Overworld,
+        reg,
+        parrot,
+        (bx as f64 + 0.5, by as f64, bz as f64 + 0.5),
+    );
+    assert!(
+        env_stone.cell_solid,
+        "opaque stone overlapping parrot eye height must report cell_solid"
+    );
+    set_block_dim(DimId::Overworld, bx, by, bz, prev[0]);
+    set_block_dim(DimId::Overworld, bx, by + 1, bz, prev[1]);
+}
+
+#[test]
+fn wave1_data_entity_root_preserves_live_slime_size() {
+    let prev_mobs = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let slime_id = entity_spec_by_name("slime").expect("slime").id;
+    insert_live_mob(
+        slime_id,
+        DimId::Overworld,
+        (514.5, 80.0, 514.5, 0.0, 0.0),
+        4.0,
+        Some(SlimeSize::Medium),
+    );
+    let slime = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last()
+        .cloned()
+        .expect("inserted slime");
+    let exec_ent = ExecuteEntity::Mob(Arc::clone(&slime));
+    let root = data_entity_root(&exec_ent);
+    let ExecTag::Compound(fields) = root else {
+        panic!("expected compound root");
+    };
+    assert_eq!(
+        fields.get(&NbtString::text("Size")),
+        Some(&ExecTag::Int(1)),
+        "put_default must not overwrite prefilled Slime Size=1 with 0"
+    );
+    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = prev_mobs;
+    bump_mob_death_epoch();
+}
+
+#[test]
+fn wave1_fall_landing_on_honey_excludes_final_tick_descent() {
+    let honey = name_to_state("honey_block").expect("honey_block");
+    let (bx, by, bz) = (516, 78, 516);
+    let prev = [
+        block_at_dim(DimId::Overworld, bx, by, bz),
+        block_at_dim(DimId::Overworld, bx, by + 1, bz),
+    ];
+    set_block_dim(DimId::Overworld, bx, by, bz, honey);
+    set_block_dim(DimId::Overworld, bx, by + 1, bz, 0);
+    let villager = spawn_live_mob(
+        DimId::Overworld,
+        "minecraft:villager",
+        [bx as f64 + 0.5, by as f64 + 0.9375, bz as f64 + 0.5],
+        0.0,
+    )
+    .expect("villager");
+    let eid = villager.eid;
+    {
+        let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+        falls.insert(eid, 13.0);
+    }
+    mob_apply_fall_landing(
+        &villager,
+        DimId::Overworld,
+        bx as f64 + 0.5,
+        by as f64 + 0.9375,
+        bz as f64 + 0.5,
+        0.0625,
+        false,
+    );
+    let hp = *villager.hp.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        (hp - 18.0).abs() < 1e-4,
+        "13.0 accumulated fall onto honey (0.2x) must deal 2 HP (18.0 left), got {hp}"
+    );
+    mob_reset_fall_distance(eid);
+    set_block_dim(DimId::Overworld, bx, by, bz, prev[0]);
+    set_block_dim(DimId::Overworld, bx, by + 1, bz, prev[1]);
+}
+
+#[test]
+fn wave1_sun_burn_rng_and_button_plate_aabb_and_damageable_non_living() {
+    // Mob.isSunBurnTick: at brightness 1.0, (1.0 - 0.4) * 2 / 30 = 0.04.
+    assert!(mob_is_sun_burn_tick(true, true, 1.0, false, false, 0.039));
+    assert!(!mob_is_sun_burn_tick(true, true, 1.0, false, false, 0.041));
+    assert!(!mob_is_sun_burn_tick(true, true, 1.0, true, false, 0.0));
+    assert!(!mob_is_sun_burn_tick(true, true, 1.0, false, true, 0.0));
+    // Entity.baseTick: fire deals damage on `remainingFireTicks % 20 == 0`
+    // regardless of the global world tick modulo.
+    assert_eq!(fire_tick_update(160, 7, false), (159, true));
+    assert_eq!(fire_tick_update(159, 20, false), (158, false));
+
+    // ButtonBlock.checkPressed: wall west button is mounted on the east face
+    // (`WEST_AABB = box(14, 6, 5, 16, 10, 11)`).
+    let reg = breg().expect("breg");
+    let mut btn = name_to_state("oak_button").expect("oak_button");
+    btn = reg.with_prop(btn, "face", "wall");
+    btn = reg.with_prop(btn, "facing", "west");
+    btn = reg.with_prop(btn, "powered", "false");
+    let (bmin, bmax) = button_plate_aabb(reg, btn);
+    assert!(
+        (bmin[0] - 14.0 / 16.0).abs() < 1e-6 && (bmax[0] - 1.0).abs() < 1e-6,
+        "west wall button plate must occupy x in [14/16, 1.0]: {bmin:?}..{bmax:?}"
+    );
+    assert!(
+        !aabb_overlaps(([0.10, 0.35, 0.35], [0.60, 0.65, 0.65]), (bmin, bmax)),
+        "arrow in west half of cell must not press east-mounted wall button"
+    );
+    assert!(
+        aabb_overlaps(([0.80, 0.35, 0.35], [1.0, 0.65, 0.65]), (bmin, bmax)),
+        "arrow intersecting button plate AABB must press wooden button"
+    );
+
+    // /damage admits Vanilla-damageable non-living entities (end_crystal, boat, armor_stand)
+    // while keeping non-damageable technical entities (marker, text_display) excluded.
+    assert!(damage_target_accepts_hurt(entity_spec_by_name("end_crystal").unwrap().id));
+    assert!(damage_target_accepts_hurt(entity_spec_by_name("armor_stand").unwrap().id));
+    assert!(damage_target_accepts_hurt(entity_spec_by_name("boat").unwrap().id));
+    assert!(!damage_target_accepts_hurt(entity_spec_by_name("marker").unwrap().id));
+    assert!(!damage_target_accepts_hurt(entity_spec_by_name("text_display").unwrap().id));
+
+    // /random roll is level 0; /random reset requires level 2.
+    assert!(command_allowed_for_player("random", &["roll", "1..6"]));
+    assert!(!command_allowed_for_player("random", &["reset", "*"]));
+}
+
+#[test]
+fn wave1_synchronous_lava_water_contact_creates_obsidian() {
+    let water = name_to_state("water").expect("water");
+    let lava = name_to_state("lava").expect("lava");
+    let obsidian = name_to_state("obsidian").expect("obsidian");
+    let (bx, by, bz) = (520, 80, 520);
+    let prev = [
+        block_at_dim(DimId::Overworld, bx, by, bz),
+        block_at_dim(DimId::Overworld, bx + 1, by, bz),
+    ];
+    set_block_dim(DimId::Overworld, bx, by, bz, lava);
+    set_block_dim(DimId::Overworld, bx + 1, by, bz, water);
+    note_fluid_contact_dim(DimId::Overworld, bx + 1, by, bz);
+    assert_eq!(
+        block_at_dim(DimId::Overworld, bx, by, bz),
+        obsidian,
+        "placing water adjacent to lava source must synchronously solidify to obsidian"
+    );
+    set_block_dim(DimId::Overworld, bx, by, bz, prev[0]);
+    set_block_dim(DimId::Overworld, bx + 1, by, bz, prev[1]);
 }

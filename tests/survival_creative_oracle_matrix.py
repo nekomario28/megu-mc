@@ -427,28 +427,19 @@ def _snbt_entries(text):
     return entries
 
 
-def canonical_inv_slot(kind, slot):
+def canonical_inv_slot(_kind, slot):
     """Map a `/data get entity Inventory` Slot index to a functional location.
-    megu reports protocol window slots (hotbar 36-44, armor 5-8, offhand
-    45); vanilla reports its internal indices (hotbar 0-8, armor 36-39,
-    offhand 40). Both normalize to the same hotbar:/main:/armor:/offhand keys."""
-    if kind == "vanilla":
-        if 0 <= slot <= 8:
-            return f"hotbar:{slot}"
-        if 9 <= slot <= 35:
-            return f"main:{slot - 9}"
-        if 36 <= slot <= 39:
-            return f"armor:{slot - 36}"
-        if slot == 40 or slot == -106:
-            return "offhand"
-        return f"other:{slot}"
-    if 36 <= slot <= 44:
-        return f"hotbar:{slot - 36}"
+    Vanilla 1.21.1 and megu both serialize entity Inventory NBT with hotbar
+    0-8, main 9-35, armor 100-103 (or 36-39), and offhand -106 (or 40/150)."""
+    if 0 <= slot <= 8:
+        return f"hotbar:{slot}"
     if 9 <= slot <= 35:
         return f"main:{slot - 9}"
-    if 5 <= slot <= 8:
-        return f"armor:{slot - 5}"
-    if slot == 45:
+    if 100 <= slot <= 103:
+        return f"armor:{slot - 100}"
+    if 36 <= slot <= 39:
+        return f"armor:{slot - 36}"
+    if slot in (40, 150, -106):
         return "offhand"
     return f"other:{slot}"
 

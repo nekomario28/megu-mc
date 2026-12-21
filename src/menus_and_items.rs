@@ -939,13 +939,7 @@ fn inventory_slot_resync(me: &Client, slot: i16) {
         .get(&slot)
         .cloned()
         .unwrap_or((0, 0, Vec::new()));
-    let mut p = vec![0u8];
-    write_varint(&mut p, i64::from(inv_state_next(me)));
-    p.extend_from_slice(&slot.to_be_bytes());
-    p.extend_from_slice(&slot_wire(&st));
-    if let Ok(mut w) = me.sock.lock() {
-        let _ = send_packet(&mut w, 0x15, p);
-    }
+    send_window0_slot(me, slot, &st);
 }
 
 // resend the held slot to the owner after damage/break so the client
@@ -11177,19 +11171,32 @@ fn can_interact_with_block(c: &Client, pos: BlockPos, extra: f64) -> bool {
     // `double d = this.blockInteractionRange() + distance;`
     // `return new AABB(pos).distanceToSqr(this.getEyePosition()) < d * d;`
     // `Attributes.BLOCK_INTERACTION_RANGE` = 4.5, creative modifier `+0.5` -> 5.0.
-    let base = if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
-        5.0
-    } else {
-        4.5
+    let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let base = {
+        let attr = attr_effective_of(&c.name, "generic.block_interaction_range");
+        if attr > 0.0 {
+            if creative && (attr - 4.5).abs() < 1e-6 {
+                5.0
+            } else {
+                attr
+            }
+        } else if creative {
+            5.0
+        } else {
+            4.5
+        }
     };
-    let d = base + extra;
+    let d = (base + extra).max(0.0);
+    let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let eye = (px, client_eye_y(c, dim, px, py, pz), pz);
     let min = [f64::from(pos.0), f64::from(pos.1), f64::from(pos.2)];
     let max = [
         f64::from(pos.0 + 1),
         f64::from(pos.1 + 1),
         f64::from(pos.2 + 1),
     ];
-    aabb_dist_sq_to_point(min, max, client_eye_pos(c)) < d * d
+    aabb_dist_sq_to_point(min, max, eye) < d * d
 }
 /// 1.21.1 `ChestMenu.stillValid` (`cqc.b`) -> `Container.stillValidBlockEntity`
 /// (`bqk.a(Ldqh;Lcmx;F)` with `4.0f`) / `CompoundContainer.stillValid` (`bqj.a` checks
@@ -19340,11 +19347,13 @@ fn resync_slot(me: &Client, wid: u8, wslot: i16, st: &Stack) {
         }
         return;
     }
+    if wid == 0 {
+        send_window0_slot(me, wslot, st);
+        return;
+    }
+    let state_id = menu_state_next(me, wid);
     let mut p = vec![wid];
-    // The player inventory menu shares `inv_state_id` (wid 0/2/3 and the
-    // -1/-2 echoes); other windows keep their own counters (`send_chest_slot`
-    // for wid 1). Every packet consumes one `incrementStateId` like vanilla.
-    write_varint(&mut p, i64::from(inv_state_next(me)));
+    write_varint(&mut p, i64::from(state_id));
     p.extend_from_slice(&wslot.to_be_bytes());
     p.extend_from_slice(&slot_wire(st));
     if let Ok(mut w) = me.sock.lock() {
@@ -19998,6 +20007,7 @@ fn open_furnace_window_kind(
     slots: &[Stack; 3],
     kind: FurnaceKind,
 ) {
+    menu_state_reset(me, 2);
     let mut p = Vec::new();
     write_varint(&mut p, 2); // windowId 2 (chest uses 1)
     write_varint(&mut p, kind.menu_type());
@@ -20039,7 +20049,7 @@ fn furnace_slot_snapshot_dim(dim: DimId, pos: (i32, i32, i32)) -> [Stack; 3] {
 }
 fn furnace_push_items_snap(me: &Client, inv: &HashMap<i16, Stack>, slots: &[Stack; 3]) {
     let mut q = vec![2u8];
-    write_varint(&mut q, i64::from(inv_state_next(me)));
+    write_varint(&mut q, i64::from(menu_state_next(me, 2)));
     write_varint(&mut q, 39);
     for slot in slots {
         q.extend_from_slice(&slot_wire(slot));

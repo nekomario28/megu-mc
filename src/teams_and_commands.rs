@@ -3370,6 +3370,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     let existing_armor = fields.get(&NbtString::text("ArmorItems")).cloned();
     let existing_hand = fields.get(&NbtString::text("HandItems")).cloned();
     let existing_invuln = fields.get(&NbtString::text("Invulnerable")).cloned();
+    let prefilled_keys: std::collections::BTreeSet<NbtString> = fields.keys().cloned().collect();
     let mut put = |name: &str, value: ExecTag| {
         fields.insert(NbtString::text(name), value);
     };
@@ -3799,9 +3800,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 let mut put_default = |name: &str, default: ExecTag| {
                     if let Some(ov) = extra(name) {
                         put(name, ov.clone());
-                    } else if entity_defaults
-                        .is_none_or(|d| !d.contains_key(&NbtString::text(name)))
-                    {
+                    } else if !prefilled_keys.contains(&NbtString::text(name)) {
                         put(name, default);
                     }
                 };
@@ -8502,6 +8501,28 @@ fn broadcast_death_message(victim: &str, line: &[u8]) {
 /// <cause>]]`. The type, position and attacker clauses are validated like
 /// Vanilla's registry/entity arguments; the physical model (armor, totem,
 /// hurt animation) is the same whatever the declared source is.
+fn damage_target_accepts_hurt(etype: i64) -> bool {
+    entity_spec_by_id(etype).is_some_and(|s| {
+        if s.max_health > 0.0 {
+            return true;
+        }
+        entity_type_fact_row(s.name)
+            .and_then(|row| row.get("entity_class").map(J::str))
+            .is_some_and(|cls| {
+                matches!(
+                    cls,
+                    "net.minecraft.world.entity.boss.enderdragon.EndCrystal"
+                        | "net.minecraft.world.entity.vehicle.Boat"
+                        | "net.minecraft.world.entity.vehicle.ChestBoat"
+                        | "net.minecraft.world.entity.decoration.Painting"
+                        | "net.minecraft.world.entity.decoration.ItemFrame"
+                        | "net.minecraft.world.entity.decoration.GlowItemFrame"
+                        | "net.minecraft.world.entity.Interaction"
+                ) || cls.starts_with("net.minecraft.world.entity.vehicle.Minecart")
+            })
+    })
+}
+
 fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
     const USAGE: &str =
         "usage: /damage <target> <amount> [<damageType>] [at <pos>|by <entity> [from <cause>]]";
@@ -8700,7 +8721,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     continue;
                 }
             }
-            if !entity_spec_by_id(m.etype).is_some_and(|s| s.max_health > 0.0) {
+            if !damage_target_accepts_hurt(m.etype) {
                 continue;
             }
             if amt == 0.0 {
