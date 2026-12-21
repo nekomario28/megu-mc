@@ -121,10 +121,12 @@ def position_parts(packed):
 
 
 def item_meta(body):
-    """Set Entity Metadata carrying the item stack of a dropped entity."""
+    """Set Entity Metadata carrying the item stack of a dropped entity (or None for non-item metadata)."""
     reader = Reader(body)
     reader.varint()  # entity id
-    require(reader.number("B") == 8, "drop-meta-key")
+    key = reader.number("B")
+    if key != 8:
+        return None
     require(reader.varint() == 7, "drop-meta-type")
     count, item = reader.varint(), reader.varint()
     return (item, count)  # item first, as the slot tuples elsewhere in this file
@@ -146,7 +148,9 @@ def drain(client, seconds=1.0):
         elif pid == 0x12:
             out["closes"].append(body)
         elif pid == 0x58:
-            out["drops"].append(item_meta(body))
+            meta = item_meta(body)
+            if meta is not None:
+                out["drops"].append(meta)
         elif pid == 0x33:
             out["menus"].append(body)
     return out

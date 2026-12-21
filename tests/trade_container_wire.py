@@ -158,7 +158,10 @@ def run(game, rcon):
         # out of the 3.2 interact range before the packet is read.
         rcon.command(f"fill {mob_x - 1} {mob_y - 1} {mob_z - 1} "
                      f"{mob_x + 1} {mob_y - 1} {mob_z + 1} minecraft:stone")
-        rcon.command(f"summon minecraft:villager {mob_x} {mob_y} {mob_z} {{NoAI:1b,PersistenceRequired:1b}}")
+        rcon.command(
+            f'summon minecraft:villager {mob_x} {mob_y} {mob_z} '
+            '{NoAI:1b,PersistenceRequired:1b,VillagerData:{profession:"minecraft:farmer",level:1}}'
+        )
         client.move(mob_x + 0.5, mob_y, mob_z + 0.5)
 
         entity_id = None

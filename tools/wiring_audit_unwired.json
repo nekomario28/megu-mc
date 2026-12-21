@@ -28,11 +28,6 @@
       "date": "2026-11-27"
     },
     {
-      "module": "proto/src/chunk_hash_sync.rs",
-      "reason": "CKH1 chunk-hash synchronization is staged alpha sync infrastructure with no live server/client session consumer yet",
-      "date": "2026-11-27"
-    },
-    {
       "module": "proto/src/region_merkle_sync.rs",
       "reason": "RMK1/ZTR1 region Merkle synchronization is staged alpha-6 infrastructure with no live relay or world-sync consumer yet",
       "date": "2026-11-27"

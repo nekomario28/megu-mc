@@ -5374,6 +5374,11 @@ fn mob_damage_source_mitigated(
         && entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:witch")
     {
         raw * 0.15
+    } else if !flags.bypasses_invulnerability && etype_is(mob.etype, "ender_dragon") {
+        // Vanilla `EnderDragon.hurt(EnderDragonPart, DamageSource, float)`:
+        // head strikes deal full damage while body/wing/tail strikes pay
+        // `damage / 4 + 1`.
+        dragon_part_damage(dragon_combat_part_for_attacker(mob, source.cause), raw)
     } else {
         raw
     };
@@ -8191,7 +8196,86 @@ fn explosion_hurt_entities(
         );
         mob_apply_knockback_impulse(&mob, impulse);
     }
+    // Vanilla `Explosion.hurtEntities` + `ItemEntity.hurt`: item drops inside
+    // the blast sphere with line-of-sight exposure are destroyed except
+    // explosion-immune items (`#minecraft:explosions` / `minecraft:nether_star`).
+    if spec.damage_entities {
+        let drop_candidates: Vec<(i32, [f64; 3], i64)> = {
+            let ds = lk(drops());
+            ds.iter()
+                .filter(|d| entity_dim_of(d.eid) == dim)
+                .filter_map(|d| {
+                    let dist = ((d.x - ex).powi(2) + (d.y - ey).powi(2) + (d.z - ez).powi(2)).sqrt();
+                    let norm = dist / double_radius;
+                    (!norm.is_nan() && norm <= 1.0).then_some((d.eid, [d.x, d.y, d.z], d.item))
+                })
+                .collect()
+        };
+        let mut destroyed_drops = Vec::new();
+        for (eid, [dx, dy, dz], item_id) in drop_candidates {
+            if item_to_name(item_id).is_some_and(nether_star_ignores_explosions) {
+                continue;
+            }
+            let drop_box = Aabb::new(
+                [dx - 0.125, dy, dz - 0.125],
+                [dx + 0.125, dy + 0.25, dz + 0.125],
+            );
+            if seen_percent(spec.pos, drop_box, dim) > 0.0 {
+                destroyed_drops.push(eid);
+            }
+        }
+        if !destroyed_drops.is_empty() {
+            lk(drops()).retain(|d| !destroyed_drops.contains(&d.eid));
+            for eid in destroyed_drops {
+                clear_entity_dim(eid);
+                broadcast_seen_destroy(eid);
+            }
+        }
+    }
     impulses
+}
+
+/// Vanilla `EnderDragon.hurt(EnderDragonPart, ...)`: infer whether an attack
+/// landed on the dragon's head (front arc along facing yaw, or direct
+/// unattributed damage) versus its body/wing/tail hitbox.
+fn dragon_combat_part_for_attacker(mob: &Mob, cause_eid: Option<i32>) -> DragonCombatPart {
+    let Some(attacker_eid) = cause_eid else {
+        return DragonCombatPart::Head;
+    };
+    let attacker_pos = client_snapshot()
+        .iter()
+        .find(|c| c.eid == attacker_eid)
+        .map(|c| {
+            let (px, py, pz, ..) = *lk(&c.pos);
+            [px, py, pz]
+        })
+        .or_else(|| {
+            lk(mobs())
+                .iter()
+                .find(|m| m.eid == attacker_eid)
+                .map(|m| {
+                    let (mx, my, mz, ..) = *lk(&m.pos);
+                    [mx, my, mz]
+                })
+        });
+    let Some([ax, _, az]) = attacker_pos else {
+        return DragonCombatPart::Head;
+    };
+    let (mx, _, mz, yaw, _) = *lk(&mob.pos);
+    let dx = ax - mx;
+    let dz = az - mz;
+    let dist = dx.hypot(dz);
+    if dist < 1e-6 {
+        return DragonCombatPart::Head;
+    }
+    let rad = f64::from(yaw).to_radians();
+    let forward = [-rad.sin(), rad.cos()];
+    let dot = (dx * forward[0] + dz * forward[1]) / dist;
+    if dot >= 0.35 {
+        DragonCombatPart::Head
+    } else {
+        DragonCombatPart::Body
+    }
 }
 
 /// Whether the blast's damage source names a live player as its cause: the
@@ -8933,12 +9017,22 @@ fn live_mob_damage_player_typed(
 }
 
 fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, up: f64) {
+    let scaled_damage = if etype_is(mob.etype, "warden") {
+        let diff = DIFFICULTY.load(Ordering::Relaxed);
+        if diff == 0 {
+            0.0
+        } else {
+            warden_melee_damage(diff as u8)
+        }
+    } else {
+        diff_mob_dmg(amount)
+    };
     // Vanilla `blockUsingShield`: a blocking hit from a mob whose main hand
     // holds an axe (`LivingEntity.canDisableShield`) — or from a warden, which
     // overrides it to `true` — arms the 100-tick shield disable even though the
     // blocked hit itself still costs durability.
     if mob_can_disable_shield(mob) {
-        let mut ctx = shield_hit_ctx(player, pos, diff_mob_dmg(amount));
+        let mut ctx = shield_hit_ctx(player, pos, scaled_damage);
         ctx.attacker_can_disable = true;
         let eval = evaluate_shield_block(&ctx);
         if eval.blocked && *lk(&player.blocking) {
@@ -8970,7 +9064,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
     if !live_mob_damage_player_typed(
         player,
         pos,
-        diff_mob_dmg(amount),
+        scaled_damage,
         &DamageSource::new(attack_type).with_cause(mob.eid),
         Some(up),
     ) {
@@ -11851,6 +11945,190 @@ mod p1_combat_tests {
             panic!("warden behavior missing");
         };
         assert_eq!(warden.anger.entities.get(&33).copied(), Some(20));
+    }
+
+    #[test]
+    fn wave2_dragon_part_damage_scales_body_vs_head_through_mitigation() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let dragon_id = entity_spec_by_name("ender_dragon").expect("ender_dragon").id;
+        let dragon = test_mob_etype(9210, dragon_id);
+        // Facing +Z (yaw = 0): attacker at z=+5 is in front of the head; attacker at z=-5 hits the body.
+        *lk(&dragon.pos) = (0.0, 80.0, 0.0, 0.0, 0.0);
+        let front_attacker = test_mob_etype(9211, entity_spec_by_name("zombie").unwrap().id);
+        *lk(&front_attacker.pos) = (0.0, 80.0, 5.0, 0.0, 0.0);
+        let rear_attacker = test_mob_etype(9212, entity_spec_by_name("zombie").unwrap().id);
+        *lk(&rear_attacker.pos) = (0.0, 80.0, -5.0, 0.0, 0.0);
+        lk(mobs()).extend([dragon.clone(), front_attacker.clone(), rear_attacker.clone()]);
+
+        let head_hit = mob_damage_source_mitigated(
+            &dragon,
+            20.0,
+            &DamageSource::new("player_attack").with_cause(front_attacker.eid),
+            0,
+        );
+        let body_hit = mob_damage_source_mitigated(
+            &dragon,
+            20.0,
+            &DamageSource::new("player_attack").with_cause(rear_attacker.eid),
+            0,
+        );
+        assert!((head_hit - 20.0).abs() < 1e-4, "head hit pays full damage: {head_hit}");
+        assert!((body_hit - 6.0).abs() < 1e-4, "non-head hit pays 20/4 + 1 = 6: {body_hit}");
+    }
+
+    #[test]
+    fn wave2_explosion_preserves_nether_star_and_destroys_ordinary_drop() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let star_item = name_to_item("nether_star").expect("nether_star item");
+        let dirt_item = name_to_item("dirt").expect("dirt item");
+        let pos = [500.5, 180.5, 500.5];
+        let star_eid = NEXT_EID.fetch_add(1, Ordering::Relaxed);
+        let dirt_eid = NEXT_EID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut ds = lk(drops());
+            ds.push(Drop {
+                eid: star_eid,
+                x: pos[0] + 0.5,
+                y: pos[1],
+                z: pos[2],
+                item: star_item,
+                cnt: 1,
+                comps: Vec::new(),
+                age: 10,
+                target: None,
+                thrower: None,
+            });
+            ds.push(Drop {
+                eid: dirt_eid,
+                x: pos[0] - 0.5,
+                y: pos[1],
+                z: pos[2],
+                item: dirt_item,
+                cnt: 1,
+                comps: Vec::new(),
+                age: 10,
+                target: None,
+                thrower: None,
+            });
+        }
+        set_entity_dim(star_eid, DimId::Overworld);
+        set_entity_dim(dirt_eid, DimId::Overworld);
+        let spec = ExplosionSpec::new(
+            DimId::Overworld,
+            pos,
+            4.0,
+            ExplosionInteraction::Tnt,
+            DamageSource::new("explosion"),
+        );
+        let _ = explosion_hurt_entities(&spec, 4.0);
+        let surviving: Vec<i32> = lk(drops()).iter().map(|d| d.eid).collect();
+        assert!(surviving.contains(&star_eid), "nether star drop must survive explosions");
+        assert!(!surviving.contains(&dirt_eid), "ordinary dirt drop must be destroyed by explosion");
+        lk(drops()).retain(|d| d.eid != star_eid && d.eid != dirt_eid);
+        clear_entity_dim(star_eid);
+        clear_entity_dim(dirt_eid);
+    }
+
+    #[test]
+    fn wave2_warden_melee_and_darkness_pulse_run_on_live_seams() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let (client, mut rx) = client_pair();
+        let client = Arc::new(client);
+        *lk(&client.gm) = 0;
+        *lk(&client.pos) = (10.0, 80.0, 10.0, 0.0, 0.0, true);
+        *lk(&client.hp) = 20.0;
+        let warden_id = entity_spec_by_name("warden").expect("warden").id;
+        let warden = test_mob_etype(9220, warden_id);
+        *lk(&warden.pos) = (12.0, 80.0, 10.0, 0.0, 0.0);
+        lk(live_mob_states()).insert(warden.eid, LiveMobState::new(warden_id));
+
+        // 1. Warden darkness pulse at tick 120 grants darkness inside 20-block sphere.
+        let prev_tick = TICK.swap(120, Ordering::Relaxed);
+        let live_players = [LiveMobPlayer::new(&client)];
+        let ctx = MobBehaviorTickCtx {
+            dim: DimId::Overworld,
+            pos: [12.0, 80.0, 10.0],
+            hp: 500.0,
+            max_hp: 500.0,
+            in_water: false,
+            in_rain: false,
+            on_fire: false,
+            nearest_target: None,
+            rng_u64: 1,
+        };
+        if let Some(reg) = crate::block_registry::breg() {
+            let _ = live_mob_behavior_step(&warden, reg, ctx, None, &[], &live_players);
+        }
+        TICK.store(prev_tick, Ordering::Relaxed);
+        let darkness_id = name_to_effect("darkness").expect("darkness effect");
+        if crate::block_registry::breg().is_some() {
+            assert!(
+                lk(&client.effs).iter().any(|e| e.id == darkness_id && e.left > 0),
+                "warden darkness pulse at tick 120 must grant darkness to nearby survival player"
+            );
+        }
+        // Drain any 0x76 packet emitted by the pulse.
+        while read_packet(&mut rx, Instant::now() + Duration::from_millis(20)).is_some() {}
+
+        // 2. Warden melee deals difficulty-scaled damage (Easy 16 HP) through live_mob_melee.
+        let prev_diff = DIFFICULTY.swap(1, Ordering::Relaxed);
+        *lk(&client.hp) = 20.0;
+        *lk(&client.invulnerable) = 0;
+        live_mob_melee(&warden, &client, [12.0, 80.0, 10.0], 3.0, 0.35);
+        DIFFICULTY.store(prev_diff, Ordering::Relaxed);
+        let hp_after = *lk(&client.hp);
+        assert!(
+            (hp_after - 4.0).abs() < 1e-4,
+            "warden Easy melee must deal 16.0 HP leaving 4.0 HP, got {hp_after}"
+        );
+    }
+
+    #[test]
+    fn wave2_dragon_and_wither_live_bossbars_emit_add_update_and_remove() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        live_entity_bossbars().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let (client, mut rx) = client_pair();
+        let client = Arc::new(client);
+        *lk(&client.pos) = (0.0, 80.0, 0.0, 0.0, 0.0, true);
+        let wither_id = entity_spec_by_name("wither").expect("wither").id;
+        let wither = test_mob_etype(9230, wither_id);
+        *lk(&wither.pos) = (10.0, 80.0, 0.0, 0.0, 0.0);
+        *lk(&wither.hp) = 300.0;
+        let players = [LiveMobPlayer::new(&client)];
+
+        // Spawn -> Action 0 (Add) with translate key `entity.minecraft.wither` and PURPLE (5).
+        sync_live_entity_bossbars(&[wither.clone()], &players);
+        let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
+            .expect("wither bossbar Add packet");
+        assert_eq!(pid, 0x0a);
+        assert_eq!(body[16], 0, "first bossbar action must be Add (0)");
+        assert!(
+            body.windows(b"entity.minecraft.wither".len())
+                .any(|w| w == b"entity.minecraft.wither"),
+            "wither bossbar must carry translate key entity.minecraft.wither"
+        );
+
+        // Damage -> Action 2 (UpdateHealth) with 0.5 progress.
+        *lk(&wither.hp) = 150.0;
+        sync_live_entity_bossbars(&[wither.clone()], &players);
+        let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
+            .expect("wither bossbar UpdateHealth packet");
+        assert_eq!(pid, 0x0a);
+        assert_eq!(body[16], 2, "health change must emit UpdateHealth (2)");
+        let progress = f32::from_be_bytes(body[17..21].try_into().unwrap());
+        assert!((progress - 0.5).abs() < 1e-4, "expected 0.5 progress, got {progress}");
+
+        // Death -> Action 1 (Remove).
+        *lk(&wither.hp) = 0.0;
+        sync_live_entity_bossbars(&[wither], &players);
+        let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
+            .expect("wither bossbar Remove packet");
+        assert_eq!(pid, 0x0a);
+        assert_eq!(body[16], 1, "dead boss must emit Remove (1)");
     }
 }
 

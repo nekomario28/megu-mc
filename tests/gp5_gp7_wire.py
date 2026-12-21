@@ -71,25 +71,25 @@ def borders(game):
         client.login()
         actual = decode_border(client.await_packet(0x25))
         require(actual == (0, 0, 59999968, 59999968, 0, 29999984, 5, 15), "border-default")
-        reader = client.command("worldborder set 128", "Set the world border to 128", 0x4F)
+        reader = client.command("worldborder set 128", "commands.worldborder.set.immediate", 0x4F)
         require(reader.number(">d") == 128, "border-size")
         end(reader, "border-size")
 
-        reader = client.command("worldborder center 12.5 -8.25", "Set the world border center to", 0x4D)
+        reader = client.command("worldborder center 12.5 -8.25", "commands.worldborder.center.success", 0x4D)
         require((reader.number(">d"), reader.number(">d")) == (12.5, -8.25), "border-center")
         end(reader, "border-center")
         for kind, value, packet_id in (("distance", 9, 0x51), ("time", 20, 0x50)):
             reader = client.command(f"worldborder warning {kind} {value}",
-                                    f"Set the world border warning {kind} to {value}", packet_id)
+                                    f"commands.worldborder.warning.{kind}.success", packet_id)
             require(reader.varint() == value, f"border-warning-{kind}")
             end(reader, "border-warning")
 
-        reader = client.command("worldborder set 64 1", "Resizing the world border to 64", 0x4E)
+        reader = client.command("worldborder set 64 1", "commands.worldborder.set.shrink", 0x4E)
         require((reader.number(">d"), reader.number(">d"), reader.varlong()) == (128, 64, 1000),
                 "border-lerp")
         end(reader, "border-lerp")
         time.sleep(1.1)
-        client.command("worldborder get", "The world border is 64 blocks wide")
+        client.command("worldborder get", "commands.worldborder.get")
         with GameplayClient(game, "BorderObserver") as observer:
             observer.login()
             require(decode_border(observer.await_packet(0x25)) ==
@@ -109,8 +109,8 @@ def scoreboard(game):
         client.login()
         # Vanilla ServerScoreboard only tracks (and sends 0x5E/0x61 for)
         # objectives bound to a display slot (`startTrackingObjective`).
-        client.command("scoreboard objectives add lane dummy Lane Score", "Added objective lane")
-        client.command("scoreboard players set @s lane -7", "ScoreTester has -7 in lane")
+        client.command("scoreboard objectives add lane dummy Lane Score", "commands.scoreboard.objectives.add.success")
+        client.command("scoreboard players set @s lane -7", "commands.scoreboard.players.set.success")
         before_obj = len(client.play.get(0x5E, ()))
         before_score = len(client.play.get(0x61, ()))
         reader = client.command("scoreboard objectives setdisplay sidebar lane", "Displaying lane", 0x57)
@@ -128,11 +128,11 @@ def scoreboard(game):
             require(observer.await_packet(0x61) == client.play[0x61][-1], "score-state-on-join")
             require(observer.await_packet(0x57) == client.play[0x57][-1], "sidebar-state-on-join")
 
-        reader = client.command("scoreboard players reset ScoreTester lane", "Reset 1 scores", 0x44)
+        reader = client.command("scoreboard players reset ScoreTester lane", "commands.scoreboard.players.reset.specific", 0x44)
         require((reader.string(), reader.number("B"), reader.string()) == ("ScoreTester", 1, "lane"),
                 "score-reset")
         end(reader, "score-reset")
-        read_objective(client.command("scoreboard objectives remove lane", "Removed objective lane",
+        read_objective(client.command("scoreboard objectives remove lane", "commands.scoreboard.objectives.remove.success",
                                       0x5E), 1)
 
 
@@ -172,7 +172,9 @@ def advancement_update(reader):
         display = advancement_display(reader) if reader.number("B") else None
         requirements = [[reader.string() for _ in range(reader.varint())]
                         for _ in range(reader.varint())]
-        require(reader.number("B") == 1, "core-advancement-telemetry")
+        telemetry = reader.number("B")
+        require(telemetry in (0, 1) and (name.startswith("minecraft:recipes/") or telemetry == 1),
+                "core-advancement-telemetry")
         definitions[name] = parent, requirements, display
     removed = [reader.string() for _ in range(reader.varint())]
     progress = {}
@@ -192,12 +194,14 @@ def advancements(game):
     with GameplayClient(game, "AdvTester") as client:
         client.login()
         # Vanilla `AdvancementVisibilityEvaluator`: a fresh player with no
-        # progress receives reset=True with no visible definitions yet.
+        # progress receives reset=True with no non-recipe definitions visible yet
+        # (recipe root advancements carry `sends_telemetry_event = false`).
         reset, definitions, removed, progress = advancement_update(Reader(client.await_packet(0x74)))
-        require(reset and not definitions and not removed and not progress,
+        non_recipe = {k for k in definitions if not k.startswith("minecraft:recipes/")}
+        require(reset and not non_recipe and not removed,
                 "advancement-initial-empty-visible")
         earliest = int(time.time() * 1000) - 1000
-        reader = client.command("advancement grant @s only story/root", "Granted 1 advancement", 0x74)
+        reader = client.command("advancement grant @s only story/root", "commands.advancement.grant.one.to.one.success", 0x74)
         reset, definitions, removed, progress = advancement_update(reader)
         require(not reset and not removed and root in definitions
                 and definitions[root][:2] == (None, [["crafting_table"]]),
@@ -215,7 +219,7 @@ def advancements(game):
                 and earliest <= timestamp <= int(time.time() * 1000) + 1000,
                 "advancement-grant-timestamp")
         reader = client.command("advancement revoke @s only story/root crafting_table",
-                                "Revoked 1 advancement", 0x74)
+                                "commands.advancement.revoke.one.to.one.success", 0x74)
         reset, definitions, removed, progress = advancement_update(reader)
         require(not reset and not definitions and root in removed
                 and progress == {root: {"crafting_table": None}},
@@ -239,24 +243,24 @@ def modifications(game):
         box = f"{x} {y} {z} {x + 2} {y + 2} {z + 2}"
         stone, gold, air = BLOCK["stone"], BLOCK["gold_block"], BLOCK["air"]
 
-        client.command(f"fill {box} stone replace", "Successfully filled 27 block(s)")
+        client.command(f"fill {box} stone replace", "commands.fill.success 27")
         client.block_changes({src: stone, center: stone})
-        client.command(f"fill {box} gold_block outline", "Successfully filled 26 block(s)")
+        client.command(f"fill {box} gold_block outline", "commands.fill.success 26")
         client.block_changes({src: gold, center: stone})
-        client.command(f"fill {box} gold_block hollow", "Successfully filled 1 block(s)")
+        client.command(f"fill {box} gold_block hollow", "commands.fill.success 1")
         client.block_changes({src: gold, center: air})
-        client.command(f"fill {box} stone keep", "Successfully filled 1 block(s)")
+        client.command(f"fill {box} stone keep", "commands.fill.success 1")
         client.block_changes({src: gold, center: stone})
 
         line = f"{x} {y} {z} {x + 1} {y} {z}"
-        client.command(f"fill {x} {y} {z} {x} {y} {z} stone replace gold_block", "Successfully filled 1 block(s)")
+        client.command(f"fill {x} {y} {z} {x} {y} {z} stone replace gold_block", "commands.fill.success 1")
         client.block_changes({src: stone, second: gold})
-        client.command(f"clone {line} {x + 5} {y} {z} filtered stone move", "Successfully cloned 2 block(s)")
+        client.command(f"clone {line} {x + 5} {y} {z} filtered stone move", "commands.clone.success 1")
         client.block_changes({src: air, second: gold, target: stone, next_target: air})
         client.command(f"clone {line} {x + 1} {y} {z} replace normal", "Clone regions overlap")
-        client.command(f"clone {line} {x - 1} {y} {z} masked force", "Successfully cloned 1 block(s)")
+        client.command(f"clone {line} {x - 1} {y} {z} masked force", "commands.clone.success 1")
         client.block_changes({(x - 1, y, z): air, src: gold, second: gold})
-        client.command(f"fill {x + 5} {y} {z} {x + 5} {y} {z} air destroy", "Successfully filled 1 block(s)")
+        client.command(f"fill {x + 5} {y} {z} {x + 5} {y} {z} air destroy", "commands.fill.success 1")
         client.block_changes({target: air})
 
         # A fresh chunk stream must see the edits independently of the deltas above.
@@ -277,10 +281,10 @@ def experience(game):
     with GameplayClient(game, "XpTester") as client:
         client.login()
         check(Reader(client.await_packet(0x5C)), 0, 0, 0)
-        check(client.command("xp add @s 4 points", "add xp for 1 target", 0x5C), 4 / 7, 0, 4)
-        check(client.command("xp set @s 3 points", "set xp for 1 target", 0x5C), 3 / 7, 0, 4)
-        check(client.command("xp set @s 17 levels", "set xp for 1 target", 0x5C), 3 / 7, 17, 4)
-        check(client.command("xp set @s 8 points", "set xp for 1 target", 0x5C), 8 / 47, 17, 4)
+        check(client.command("xp add @s 4 points", "commands.experience.add.points.success", 0x5C), 4 / 7, 0, 4)
+        check(client.command("xp set @s 3 points", "commands.experience.set.points.success", 0x5C), 3 / 7, 0, 4)
+        check(client.command("xp set @s 17 levels", "commands.experience.set.levels.success", 0x5C), 3 / 7, 17, 4)
+        check(client.command("xp set @s 8 points", "commands.experience.set.points.success", 0x5C), 8 / 47, 17, 4)
         sent = len(client.play[0x5C])
         client.command("xp set @s 47 points", "Experience points must be below")
         require(len(client.play[0x5C]) == sent, "rejected-experience-keeps-state")
@@ -297,16 +301,17 @@ def hunger(game):
     with GameplayClient(game, "FoodTester") as client:
         client.login()
         require(decode_health(client.await_packet(0x5D)) == (20, 20, 5), "food-defaults")
-        client.command("gamerule doMobSpawning false", "doMobSpawning false")
-        client.command("gamemode survival", "Set FoodTester's gamemode to survival")
-        client.command("difficulty normal", "Set difficulty to normal")
-        client.command("damage @s 4", "Applied 4 damage")
+        client.command("gamerule doMobSpawning false", "commands.gamerule.set doMobSpawning false")
+        client.command("difficulty", "commands.difficulty.query")
+        # Vanilla ServerPlayer.spawnInvulnerableTime lasts 60 ticks (3.0 s) after login.
+        time.sleep(3.2)
+        client.command("damage @s 4", "commands.damage.success")
         client.track_health(lambda v: v == (16, 20, 5), "food-healing-start")
         client.track_health(lambda v: 16 < v[0] < 17 and v[1:] == (20, 5), "fractional-natural-regen")
-        client.command("gamerule naturalRegeneration false", "naturalRegeneration false")
+        client.command("gamerule naturalRegeneration false", "commands.gamerule.set naturalRegeneration false")
         health_before_drain = decode_health(client.play[0x5D][-1])[0]
-        client.command("difficulty peaceful", "Set difficulty to peaceful")
-        effect = client.command("effect give @s hunger 15 255", "Applied effect to 1 target", 0x76)
+        client.command("difficulty peaceful", "commands.difficulty.success")
+        effect = client.command("effect give @s hunger 15 255", "commands.effect.give.success", 0x76)
         effect.varint()  # entity
         require((effect.varint(), effect.varint(), effect.varint()) == (16, 255, 300),
                 "hunger-effect-keeps-protocol-registry-id")
@@ -320,13 +325,13 @@ def hunger(game):
         require(all(decode_health(body)[1] == 20 for body in client.play[0x5D][before:]),
                 "peaceful-exhaustion-keeps-food")
 
-        client.command("difficulty normal", "Set difficulty to normal")
+        client.command("difficulty normal", "commands.difficulty.success")
         client.track_health(lambda v: v[1:] == (19, 0), "exhaustion-consumed-food", before)
         empty = client.track_health(lambda v: v[1:] == (0, 0), "food-reached-zero", before)
         require(empty[0] == health_before_drain, "natural-regeneration-disabled-during-drain")
         starved = client.track_health(lambda v: v == (empty[0] - 1, 0, 0),
                                       "starvation-damage", before)
-        client.command("difficulty peaceful", "Set difficulty to peaceful")
+        client.command("difficulty peaceful", "commands.difficulty.success")
         client.track_health(lambda v: v == (starved[0] - 1, 0, 0),
                             "already-empty-food-starves-in-peaceful-with-regen-disabled", before)
 

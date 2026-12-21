@@ -2500,11 +2500,10 @@ fn tick_environment_players(
             frost_walker_freeze(c);
             // Vanilla `ServerPlayer.doTick` decrements `spawnInvulnerableTime`
             // every tick regardless of game mode (Creative/Spectator included).
-            let _ = c.spawn_invulnerable.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |v| (v > 0).then_some(v - 1),
-            );
+            let invul = c.spawn_invulnerable.load(Ordering::Relaxed);
+            if invul > 0 {
+                c.spawn_invulnerable.store(invul - 1, Ordering::Relaxed);
+            }
             if matches!(gm, 1 | 3) {
                 continue;
             }
@@ -5730,6 +5729,7 @@ fn new_live_mob(
 /// `discard_natural_hostiles`) clear them too.
 fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
     mob_reset_fall_distance(eid);
+    retire_entity_bossbar(eid);
     live_mob_ages()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -7662,7 +7662,15 @@ fn live_mob_behavior_step(
     {
         *mob.last_hit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
+    let mut dragon_wing_sweep: Option<[f64; 3]> = None;
+    let is_warden = matches!(behavior, MobBehaviorState::Warden(_));
     if let MobBehaviorState::EnderDragon(dragon) = behavior {
+        if !dragon.is_sitting()
+            && dragon.phase != DragonPhase::Dying
+            && tick.is_multiple_of(10)
+        {
+            dragon_wing_sweep = Some(ctx.pos);
+        }
         if ctx.dim == DimId::End {
             let perch = EnderDragonBehavior::perch(live_dragon_portal_y(ctx.dim));
             let waypoint = match dragon.phase {
@@ -7690,6 +7698,56 @@ fn live_mob_behavior_step(
         }
     }
     drop(states);
+    if let Some(wing_center) = dragon_wing_sweep {
+        for player in players {
+            if player.dim != ctx.dim || player.creative_or_spectator {
+                continue;
+            }
+            if let Some(impulse) =
+                dragon_wing_knockback(wing_center, [player.pos.0, player.pos.1, player.pos.2])
+            {
+                let pkt = velocity_pkt(
+                    player.client.eid,
+                    clamp_entity_velocity_i16(impulse[0]),
+                    clamp_entity_velocity_i16(impulse[1]),
+                    clamp_entity_velocity_i16(impulse[2]),
+                );
+                if let Ok(mut sock) = player.client.sock.lock() {
+                    let _ = send_packet(&mut sock, 0x5a, pkt.clone());
+                }
+                broadcast_seen_ex(player.client.eid, player.client.eid, |_| {
+                    (0x5a, pkt.clone())
+                });
+            }
+        }
+    }
+    if is_warden {
+        if let Some(darkness_id) = name_to_effect("darkness") {
+            let threshold = server_ticks(200) as i32;
+            for player in players {
+                if player.dim != ctx.dim || player.creative_or_spectator {
+                    continue;
+                }
+                let offset = [
+                    player.pos.0 - ctx.pos[0],
+                    player.pos.1 - ctx.pos[1],
+                    player.pos.2 - ctx.pos[2],
+                ];
+                if let Some(duration) = warden_darkness_pulse(tick, offset) {
+                    let already_long = player
+                        .client
+                        .effs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|e| e.id == darkness_id && e.left > threshold);
+                    if !already_long {
+                        w_be_grant_effect(player.client, darkness_id, 0, i32::from(duration));
+                    }
+                }
+            }
+        }
+    }
     if let Some(peek) = shulker_peek {
         sync_shulker_peek(mob.eid, peek);
     }
@@ -8229,6 +8287,145 @@ fn w1_evoker_fangs_tick() {
         });
     for eid in dead {
         broadcast_seen_destroy(eid);
+    }
+}
+
+struct LiveEntityBossbar {
+    id: String,
+    progress: f32,
+    viewers: HashSet<i32>,
+}
+
+fn live_entity_bossbars() -> &'static Mutex<EntityIntMap<LiveEntityBossbar>> {
+    static BARS: OnceLock<Mutex<EntityIntMap<LiveEntityBossbar>>> = OnceLock::new();
+    BARS.get_or_init(Mutex::default)
+}
+
+/// Vanilla `EndDragonFight` (`dxb`: PINK, PROGRESS, music + world fog) and
+/// `WitherBoss` (`ciu`: PURPLE, PROGRESS, darken screen) bossbar metadata.
+fn entity_bossbar_spec(etype: i64) -> Option<(&'static str, u8, u8, u8, f64)> {
+    if etype_is(etype, "ender_dragon") {
+        Some(("entity.minecraft.ender_dragon", 0, 0, 0x06, 192.0))
+    } else if etype_is(etype, "wither") {
+        Some(("entity.minecraft.wither", 5, 0, 0x01, 64.0))
+    } else {
+        None
+    }
+}
+
+fn retire_entity_bossbar(eid: i32) {
+    let removed = live_entity_bossbars()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    let Some(bar) = removed else {
+        return;
+    };
+    if bar.viewers.is_empty() {
+        return;
+    }
+    let pkt = entity_bossbar_pkt(&bar.id, 1, "", 0.0, 0, 0, 0);
+    for client in client_snapshot() {
+        if bar.viewers.contains(&client.eid) {
+            if let Ok(mut sock) = client.sock.lock() {
+                let _ = send_packet(&mut sock, 0x0a, pkt.clone());
+            }
+        }
+    }
+}
+
+/// Vanilla `EndDragonFight.updatePlayers` / `WitherBoss.startSeenByPlayer` +
+/// `stopSeenByPlayer` + `customServerAiStep`: sync live dragon/wither `0x0a`
+/// boss bars (add, health progress, and removal on death/despawn/out-of-range).
+fn sync_live_entity_bossbars(mobs_snap: &[Arc<Mob>], players: &[LiveMobPlayer<'_>]) {
+    let mut active_bosses: EntityIntMap<(f32, (&'static str, u8, u8, u8), HashSet<i32>)> =
+        EntityIntMap::default();
+    for mob in mobs_snap {
+        let Some((title_key, color, style, flags, radius)) = entity_bossbar_spec(mob.etype) else {
+            continue;
+        };
+        let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        if hp <= 0.0 {
+            continue;
+        }
+        let max_hp = entity_max_health_1211(mob.etype).max(1.0);
+        let progress = (hp / max_hp).clamp(0.0, 1.0);
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let whole_end = etype_is(mob.etype, "ender_dragon") && mob.dim == DimId::End;
+        let r2 = radius * radius;
+        let mut viewers = HashSet::new();
+        for p in players {
+            if p.dim != mob.dim {
+                continue;
+            }
+            if whole_end
+                || ((p.pos.0 - mx).powi(2) + (p.pos.1 - my).powi(2) + (p.pos.2 - mz).powi(2)) <= r2
+            {
+                viewers.insert(p.client.eid);
+            }
+        }
+        active_bosses.insert(mob.eid, (progress, (title_key, color, style, flags), viewers));
+    }
+
+    let mut sends: Vec<(i32, Vec<u8>)> = Vec::new();
+    {
+        let mut bars = live_entity_bossbars()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Remove bosses no longer alive.
+        bars.retain(|eid, bar| {
+            if active_bosses.contains_key(eid) {
+                return true;
+            }
+            let pkt = entity_bossbar_pkt(&bar.id, 1, "", 0.0, 0, 0, 0);
+            for &viewer in &bar.viewers {
+                sends.push((viewer, pkt.clone()));
+            }
+            false
+        });
+        for (eid, (progress, (title_key, color, style, flags), viewers)) in active_bosses {
+            let entry = bars.entry(eid).or_insert_with(|| LiveEntityBossbar {
+                id: format!("megu:entity_bossbar/{eid}"),
+                progress,
+                viewers: HashSet::new(),
+            });
+            let remove_pkt = entity_bossbar_pkt(&entry.id, 1, title_key, 0.0, color, style, flags);
+            for &old_viewer in &entry.viewers {
+                if !viewers.contains(&old_viewer) {
+                    sends.push((old_viewer, remove_pkt.clone()));
+                }
+            }
+            let add_pkt =
+                entity_bossbar_pkt(&entry.id, 0, title_key, progress, color, style, flags);
+            let progress_changed = (entry.progress - progress).abs() > 1e-4;
+            let update_pkt = if progress_changed {
+                Some(entity_bossbar_pkt(
+                    &entry.id, 2, title_key, progress, color, style, flags,
+                ))
+            } else {
+                None
+            };
+            for &viewer in &viewers {
+                if !entry.viewers.contains(&viewer) {
+                    sends.push((viewer, add_pkt.clone()));
+                } else if let Some(pkt) = &update_pkt {
+                    sends.push((viewer, pkt.clone()));
+                }
+            }
+            entry.progress = progress;
+            entry.viewers = viewers;
+        }
+    }
+
+    if sends.is_empty() {
+        return;
+    }
+    for (viewer_eid, pkt) in sends {
+        if let Some(player) = players.iter().find(|p| p.client.eid == viewer_eid) {
+            if let Ok(mut sock) = player.client.sock.lock() {
+                let _ = send_packet(&mut sock, 0x0a, pkt);
+            }
+        }
     }
 }
 
@@ -10076,6 +10273,7 @@ fn mob_tick() {
             mob_sound_state_prune(alive);
         }
         w1_evoker_fangs_tick();
+        sync_live_entity_bossbars(snap, &players);
         if players.is_empty() {
             return;
         }
@@ -11873,6 +12071,8 @@ fn commit_live_mob_dimension(
                     with_entity_key(m.eid, |key| {
                         attr_effective_of(key, "generic.attack_damage") as f32
                     })
+                } else if etype_is(m.etype, "warden") {
+                    warden_melee_damage(2)
                 } else if etype_is(m.etype, "iron_golem") {
                     15.0
                 } else if etype_is(m.etype, "wolf") {

@@ -1700,6 +1700,12 @@ impl AdvancementTracker {
         tick_time_ms: Option<i64>,
     ) -> (i64, Vec<u8>) {
         let mut adds = self.visible_definitions(player);
+        // Track only `self.definitions`-managed IDs in `sent_visible`: join-only
+        // `vanilla_tick_advancements()` (e.g. `minecraft:recipes/root`) live
+        // outside `self.definitions` and must never be spuriously removed by
+        // subsequent `take_delta` visibility diffs.
+        let managed_visible: std::collections::HashSet<&'static str> =
+            adds.iter().map(|d| d.id).collect();
         let mut progress = Vec::new();
         for &definition in &adds {
             if let Some(criteria) = self
@@ -1712,8 +1718,7 @@ impl AdvancementTracker {
             }
         }
         if let Some(now_ms) = tick_time_ms {
-            let mut present: std::collections::HashSet<&'static str> =
-                adds.iter().map(|d| d.id).collect();
+            let mut present = managed_visible.clone();
             for entry in vanilla_tick_advancements() {
                 let leaf_id = entry.chain.last().map(|d| d.id);
                 for &def in entry.chain {
@@ -1730,8 +1735,7 @@ impl AdvancementTracker {
                 }
             }
         }
-        self.sent_visible
-            .insert(player.to_owned(), adds.iter().map(|d| d.id).collect());
+        self.sent_visible.insert(player.to_owned(), managed_visible);
         let packet = AdvancementDelta {
             reset: true,
             added: adds,
@@ -9946,6 +9950,25 @@ mod world_mechanisms_tests {
             !text.contains("minecraft:adventure/root"),
             "unrelated trees stay hidden"
         );
+    }
+
+    #[test]
+    fn live_join_tick_advancements_are_not_removed_on_subsequent_grant() {
+        if core_advancements().is_empty() {
+            return;
+        }
+        let mut tracker = AdvancementTracker::default();
+        let _ = tracker.join_advancement_packet_live("Fresh", 1_000);
+        assert!(tracker.grant_only("Fresh", ROOT, 2_000) > 0);
+        let delta = tracker
+            .take_delta("Fresh", false)
+            .expect("granting root must emit delta");
+        assert!(
+            delta.removed.is_empty(),
+            "join-only tick advancements must not be removed on later grants: {:?}",
+            delta.removed
+        );
+        assert!(delta.added.iter().any(|d| d.id == ROOT));
     }
 
     #[test]

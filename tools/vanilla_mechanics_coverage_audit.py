@@ -466,22 +466,46 @@ def gamerule_registry(sources):
 
 
 def effect_registry(sources):
-    """The ``MobEffects`` declaration-order string array."""
+    """The ``MobEffects`` declaration-order registry (``VANILLA_EFFECT_FALLBACK``
+    ``[(&str, bool); 39]`` or legacy ``[&str; N]``)."""
+    best = []
     for source in sources:
         for item in source.items:
             if not re.search(r"(?i)effect", item.name):
                 continue
-            head = source.code[item.start:item.start + 300]
-            if not re.search(r"\[\s*&str\s*;|&\s*\[\s*&str\s*\]", head):
+            if re.search(r"(?i)damage", item.name):
                 continue
-            names = [value for value in item.strings if SNAKE.match(value)]
-            if len(names) >= 5:
-                return names
-    return []
+            head = source.code[item.start:item.start + 300]
+            if not re.search(
+                r"\[\s*(?:&str|\(\s*&str\s*,\s*bool\s*\))\s*;|"
+                r"&\s*\[\s*(?:&str|\(\s*&str\s*,\s*bool\s*\))\s*\]",
+                head,
+            ):
+                continue
+            names = [value.split(":")[-1] for value in item.strings
+                     if SNAKE.match(value.split(":")[-1])]
+            if len(names) > len(best):
+                best = names
+    return best
 
 
 def enchantment_registry(sources):
-    """``name -> id`` arms of the enchantment id map function."""
+    """``name -> id`` map from ``ENCHANT_SPECS`` or legacy ``enchant_id``."""
+    best = {}
+    for source in sources:
+        for item in source.items:
+            if not re.search(r"(?i)enchant.*spec", item.name):
+                continue
+            body = source.values[item.start:item.end]
+            mapping = {}
+            for match in re.finditer(
+                r'\bid\s*:\s*(-?\d+)\s*,\s*name\s*:\s*"([^"\\]+)"', body
+            ):
+                mapping[match.group(2).split(":")[-1]] = int(match.group(1))
+            if len(mapping) > len(best):
+                best = mapping
+    if best:
+        return best
     for source in sources:
         for fn in source.fns:
             if not re.search(r"(?i)^enchant(?:ment)?_?id$", fn.name):
@@ -490,9 +514,9 @@ def enchantment_registry(sources):
             mapping = {}
             for match in re.finditer(r'"([^"\\]+)"\s*=>\s*(-?\d+)', body):
                 mapping[match.group(1).split(":")[-1]] = int(match.group(2))
-            if len(mapping) >= 5:
-                return mapping
-    return {}
+            if len(mapping) > len(best):
+                best = mapping
+    return best
 
 
 # ---------------------------------------------------------------------------
@@ -758,7 +782,7 @@ def effect_numeric_handlers(sources, scanner, names):
     live = set()
     for source in sources:
         for fn in source.fns:
-            if "effect" not in fn.name.lower():
+            if not re.search(r"(?i)effect|effs?", fn.name):
                 continue
             if scanner.table_fn(source, fn, set(names)):
                 continue
@@ -822,6 +846,17 @@ def check_status_effects(sources, scanner):
 
 
 def enchant_numeric_handlers(sources, scanner, id_to_name):
+    const_ids = {}
+    for source in sources:
+        for item in source.items:
+            if not re.search(r"(?i)^ENCHANT_", item.name):
+                continue
+            body = source.code[item.start:item.end]
+            match = re.search(r"=\s*(-?\d+)\s*;", body)
+            if match:
+                val = int(match.group(1))
+                if val in id_to_name:
+                    const_ids[item.name] = id_to_name[val]
     live = set()
     for source in sources:
         for fn in source.fns:
@@ -840,6 +875,76 @@ def enchant_numeric_handlers(sources, scanner, id_to_name):
                         value = int(argument)
                         if value in id_to_name:
                             live.add(id_to_name[value])
+            for const_name, ench_name in const_ids.items():
+                if re.search(r"\b" + re.escape(const_name) + r"\b", body):
+                    live.add(ench_name)
+    return live
+
+
+def enchant_datapack_handlers(root, sources, scanner, names):
+    """Data-driven enchantments executed via live datapack enchantment/loot
+    evaluators (e.g. ``minecraft:attributes`` or loot-table ``apply_bonus`` /
+    ``enchanted_count_increase`` / ``random_chance_with_enchanted_bonus``)."""
+    live_literals = set()
+    const_strings = {}
+    for source in sources:
+        for item in source.items:
+            if len(item.strings) == 1:
+                const_strings[item.name] = item.strings[0]
+    for source in sources:
+        for s, _e, value in source.lits:
+            fn = enclosing(source.fns, s)
+            if fn is not None and scanner.fn_is_live(source, fn):
+                live_literals.add(value)
+                live_literals.add(value.split(":")[-1])
+        for fn in source.fns:
+            if not scanner.fn_is_live(source, fn):
+                continue
+            body = source.code[fn.start:fn.end]
+            for cname, cval in const_strings.items():
+                if cname in body:
+                    live_literals.add(cval)
+                    live_literals.add(cval.split(":")[-1])
+    live = set()
+    ench_dir = root / "datapacks/vanilla/data/minecraft/enchantment"
+    if ench_dir.is_dir():
+        for name in names:
+            path = ench_dir / f"{name}.json"
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            effects = data.get("effects")
+            if isinstance(effects, dict):
+                for eff_key in effects:
+                    if eff_key in live_literals:
+                        live.add(name)
+                        break
+    loot_dir = root / "datapacks/vanilla/data/minecraft/loot_table"
+    if loot_dir.is_dir():
+        loot_ops = {
+            "apply_bonus",
+            "enchanted_count_increase",
+            "random_chance_with_enchanted_bonus",
+            "table_bonus",
+        }
+        wired_ops = {op for op in loot_ops if op in live_literals}
+        if wired_ops:
+            for path in loot_dir.rglob("*.json"):
+                try:
+                    raw = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                if "enchantment" not in raw:
+                    continue
+                if not any(op in raw for op in wired_ops):
+                    continue
+                for match in re.finditer(r'"enchantment"\s*:\s*"(?:minecraft:)?([a-z0-9_]+)"', raw):
+                    ename = match.group(1)
+                    if ename in names:
+                        live.add(ename)
     return live
 
 
@@ -861,7 +966,7 @@ def split_arguments(text):
     return parts
 
 
-def check_enchantments(sources, scanner):
+def check_enchantments(sources, scanner, root=REPO_ROOT):
     mapping = enchantment_registry(sources)
     names = set(mapping)
     id_to_name = {value: key for key, value in mapping.items()}
@@ -877,6 +982,7 @@ def check_enchantments(sources, scanner):
                     break
     if mapping:
         live |= enchant_numeric_handlers(sources, scanner, id_to_name)
+        live |= enchant_datapack_handlers(root, sources, scanner, names)
     return sorted(names), live
 
 
@@ -912,6 +1018,14 @@ def waiver_names(waivers, category):
     return set()
 
 
+MIN_SCANNED_FLOOR = {
+    "unimplemented_damage_type": 40,
+    "unconsumed_gamerule": 50,
+    "unapplied_status_effect": 35,
+    "unapplied_enchantment": 40,
+}
+
+
 def audit(root):
     sources = load_sources(root)
     scanner = Scanner(sources)
@@ -920,13 +1034,19 @@ def audit(root):
         "unavailable_mob_ai_goal": check_mob_ai_goals,
         "unconsumed_gamerule": check_gamerules,
         "unapplied_status_effect": check_status_effects,
-        "unapplied_enchantment": check_enchantments,
+        "unapplied_enchantment": lambda srcs, sc: check_enchantments(srcs, sc, root),
     }
     waivers = load_waivers(root)
     report = {}
     for category in CATEGORIES:
         declared, live = checks[category](sources, scanner)
         declared_set = set(declared)
+        floor = MIN_SCANNED_FLOOR.get(category, 0)
+        if len(declared_set) < floor:
+            raise SystemExit(
+                f"vanilla-mechanics: {category} scanned only {len(declared_set)} "
+                f"entries (expected >= {floor}); registry extractor drifted"
+            )
         waived_all = waiver_names(waivers, category)
         gaps = declared_set - live
         waived = gaps & waived_all

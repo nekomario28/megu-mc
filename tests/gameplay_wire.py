@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import time
 from protocol767 import Client, ContractFailure, WIRE_BLOCKS, local_server, position, require, vint
 
 
@@ -12,8 +13,12 @@ def square(cx, cz):
 
 
 def exercise(game):
-    breakable = {st for b in WIRE_BLOCKS if b["boundingBox"] == "block" and 0 <= b["hardness"] < 50
-                 for st in range(b["minStateId"], b["maxStateId"] + 1)}
+    hardness_by_state = {
+        st: b["hardness"]
+        for b in WIRE_BLOCKS
+        if b["boundingBox"] == "block" and 0 <= b["hardness"] < 50
+        for st in range(b["minStateId"], b["maxStateId"] + 1)
+    }
     client = Client(game, "CliActor")
     try:
         with client:
@@ -35,10 +40,14 @@ def exercise(game):
             client.until(lambda *_: square(cx, cz) <= set(client.chunks), "return-window")
             x, z = math.floor(sx), math.floor(sz)
             y = next(y for y in range(min(math.floor(sy) - 1, 319), -65, -1)
-                     if client.block(x, y, z) in breakable)
+                     if client.block(x, y, z) in hardness_by_state)
             before = client.block(x, y, z)
+            hardness = hardness_by_state[before]
             client.move(sx, y + 1.0, sz)
             client.send(0x24, vint(0) + position(x, y, z) + bytes([1]) + vint(71))
+            if hardness > 0:
+                time.sleep(hardness * 1.5 + 0.25)
+                client.send(0x24, vint(2) + position(x, y, z) + bytes([1]) + vint(72))
             client.until(lambda _pid, _body: ((x, y, z), 0) in client.updates)
             assert client.block(x, y, z) == 0, "server's block update confirms the break"
             marker = "cli_gameplay_round_trip"

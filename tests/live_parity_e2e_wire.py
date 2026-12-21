@@ -349,7 +349,7 @@ def two_players(game, query):
     try:
         with alice, bob:
             alice.login(view=2)
-            alice.command("gamemode creative", "gamemode")
+            alice.command("gamemode creative", "commands.gamemode.success.self")
             creative_slot(alice, 36, STONE)
             creative_slot(alice, 37, WHEAT)
             bob.login(view=2)
@@ -361,13 +361,15 @@ def two_players(game, query):
             query_live(game, query, 2, ("Alice", "Bob"))
             print("PASS live 767 two players and spawn/hotbar SetEquipment 0x5b", flush=True)
 
-            alice.command("weather clear 30s", "Weather: clear")
-            alice.command("time add 1d", "Set the time to")
+            alice.command("weather clear 30s", "commands.weather.set.clear")
+            alice.command("time add 1d", "commands.time.set")
             alice.command("fillbiome 0 80 0 3 83 3 plains", "Changed biome of 1 cells")
             alice.command("forceload query", "forceloaded chunk(s)")
-            alice.command("ride Bob mount Alice", "Now riding")
-            alice.command("ride Bob dismount", "No longer riding")
-            alice.command("gamemode spectator", "gamemode")
+            alice.command("ride Bob mount Alice", "Players cannot be ridden")
+            alice.command("summon minecraft:pig 0.5 80 0.5", "commands.summon.success")
+            alice.command("ride Bob mount @e[type=minecraft:pig,limit=1]", "commands.ride.mount.success")
+            alice.command("ride Bob dismount", "commands.ride.dismount.success")
+            alice.command("gamemode spectator", "commands.gamemode.success.self")
             alice.command("spectate Bob", "Now spectating")
             check(bob.entity_id is not None, "bob-entity-id")
             if bob.entity_id not in alice.cameras:

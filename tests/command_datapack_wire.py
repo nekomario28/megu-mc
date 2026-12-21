@@ -359,14 +359,14 @@ def craft_cases(client, rcon):
 
 def player_cases(client, rcon=None, *, admin):
     if admin:
-        reply = client.command("time set 1234", "Set time to 1234")
-        check("player-admin-override-command-allowed", "Set time to 1234" in reply, reply)
-        readback = client.command("time query daytime", "The time is")
+        reply = client.command("time set 1234", "commands.time.set 1234")
+        check("player-admin-override-command-allowed", "commands.time.set 1234" in reply, reply)
+        readback = client.command("time query daytime", "commands.time.query")
         current = int(readback.split()[-1])
         check("player-admin-override-readback", 0 <= current - 1234 < 20, readback)
         return
-    for command, response in (("help", "commands:"), ("list", "players:"),
-                              ("time query daytime", "The time is")):
+    for command, response in (("help", "commands:"), ("list", "commands.list.players"),
+                              ("time query daytime", "commands.time.query")):
         actual = client.command(command, response)
         check("player-allow-" + command.replace(" ", "-"), response in actual, actual)
     prior_time = int(rcon.command("time query daytime").split()[-1])

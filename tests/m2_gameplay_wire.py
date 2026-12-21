@@ -124,46 +124,53 @@ def time_weather(game):
         client.until(lambda *_: any(day == 12345 for _, day in client.time_updates),
                      "time-set-update-0x64")
 
-        for text, expected in (("rain", 1), ("thunder", 1), ("clear", 2)):
-            before = len(client.weather_events)
-            expected_thunder = 1.0 if text == "thunder" else 0.0
-            command(client, "weather " + text)
-            client.until(
-                lambda *_, before=before, expected=expected, expected_thunder=expected_thunder: (
-                    any(code == expected for code, _ in client.weather_events[before:])
-                    and any(
-                        code == 8 and strength == expected_thunder
-                        for code, strength in client.weather_events[before:]
-                    )
-                ),
-                "weather-transition-0x22-" + text,
-            )
-            events = [ev for ev in client.weather_events[before:] if ev[0] != 7]
-            require(any(code == expected for code, _ in events),
-                    "weather-event-kind-" + text)
-            require(any(code == 8 and strength == expected_thunder
-                        for code, strength in events), "thunder-strength-" + text)
+        # Vanilla ServerLevel.advanceWeatherCycle ramps rainLevel/thunderLevel
+        # gradually (0.01/tick) and emits START/STOP_RAINING (1/2) on 0.2 crossing,
+        # RAIN_LEVEL_CHANGE (7), and THUNDER_LEVEL_CHANGE (8) only when thunderLevel moves.
+        before = len(client.weather_events)
+        command(client, "weather rain")
+        client.until(
+            lambda *_, before=before: (
+                any(code == 1 for code, _ in client.weather_events[before:])
+                and any(code == 7 and strength > 0.0 for code, strength in client.weather_events[before:])
+            ),
+            "weather-transition-0x22-rain",
+        )
 
         before = len(client.weather_events)
         command(client, "weather thunder")
         client.until(
-            lambda *_: (
-                any(ev == (8, 1.0) for ev in client.weather_events[before:])
-                and any(ev[0] == 1 for ev in client.weather_events[before:])
+            lambda *_, before=before: any(
+                code == 8 and strength > 0.0 for code, strength in client.weather_events[before:]
+            ),
+            "weather-transition-0x22-thunder",
+        )
+
+        before = len(client.weather_events)
+        command(client, "weather clear")
+        client.until(
+            lambda *_, before=before: (
+                any(code == 2 for code, _ in client.weather_events[before:])
+                and any(code == 8 and strength == 0.0 for code, strength in client.weather_events[before:])
+            ),
+            "weather-transition-0x22-clear",
+        )
+
+        before = len(client.weather_events)
+        command(client, "weather thunder")
+        client.until(
+            lambda *_, before=before: (
+                any(code == 1 for code, _ in client.weather_events[before:])
+                and any(code == 8 and strength > 0.0 for code, strength in client.weather_events[before:])
             ),
             "thunder-reenabled",
         )
-        post = client.weather_events[before:]
-        idx_thunder = next(i for i, ev in enumerate(post) if ev == (8, 1.0))
-        idx_rain = next(i for i, ev in enumerate(post) if ev[0] == 1)
-        require(idx_thunder < idx_rain, "thunder-event-order")
-        require(post[idx_thunder][1] == 1.0, "thunder-reenabled-strength")
 
         with M2Client(game, "M2Observer") as observer:
             login(observer)
             require(any(code == 1 for code, _ in observer.weather_events),
                     "login-rain-state")
-            require(any(code == 8 and strength == 1.0 for code, strength in observer.weather_events),
+            require(any(code == 8 and strength > 0.0 for code, strength in observer.weather_events),
                     "login-thunder-state")
             observer.until(lambda *_: any(day == 12345 for _, day in observer.time_updates),
                            "login-time-state")
@@ -230,7 +237,8 @@ def combat_and_respawn(game):
         command(attacker, "gamemode survival M2Victim")
         victim.move(*attacker.pos)
         attacker.move(*attacker.pos)
-        time.sleep(0.2)
+        # Vanilla ServerPlayer.spawnInvulnerableTime lasts 60 ticks (3.0 s) after login.
+        time.sleep(3.3)
         victim.until(lambda *_: bool(victim.health_updates) and victim.health_updates[-1] > 0,
                      "pvp-victim-initial-health")
         attacker.send(0x16, vint(victim.entity_id) + vint(1) + bytes([0]))

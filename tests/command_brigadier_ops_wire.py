@@ -20,7 +20,7 @@ from wire_smoke import port, rcon_frame, rcon_response, status
 COMMANDS = 0x11
 SUGGEST = 0x0B
 SUGGESTIONS = 0x10
-PUBLIC_COMMANDS = {"help", "list", "me", "msg", "tell", "time", "w",
+PUBLIC_COMMANDS = {"help", "list", "me", "msg", "random", "tell", "w",
                    "teammsg", "tm", "trigger"}
 PLAYER = "BrigadierProbe"
 SECRET = "local-brigadier-wire-test"
@@ -194,11 +194,8 @@ class CommandClient(Client):
 
 
 def assert_tree(tree, admin):
-    assert {"help", "list", "time"} <= tree.keys(), tree.keys()
+    assert {"help", "list", "random"} <= tree.keys(), tree.keys()
     assert tree["help"][1] and tree["list"][1]
-    time_subcommands = tree["time"][3]
-    assert {"query", "get"} <= time_subcommands.keys()
-    assert set(time_subcommands["query"][3]) == {"day", "daytime", "gametime"}
     if admin:
         assert {
             "op",
@@ -208,19 +205,26 @@ def assert_tree(tree, admin):
             "give",
             "scoreboard",
             "stop",
+            "time",
         } <= tree.keys()
+        time_subcommands = tree["time"][3]
+        assert {"query", "set"} <= time_subcommands.keys()
+        assert set(time_subcommands["query"][3]) == {"day", "daytime", "gametime"}
         assert tree["op"][3]["player"][:3] == (2, True, 5)
         assert set(tree["datapack"][3]) == {"list", "enable", "disable"}
         assert time_subcommands["set"][3]["ticks"][:3] == (2, True, 4)
     else:
         assert set(tree) == PUBLIC_COMMANDS, tree.keys()
-        assert set(time_subcommands) == {"query", "get"}
+        assert "time" not in tree
+        random_subcommands = tree["random"][3]
+        assert {"value", "roll"} <= random_subcommands.keys()
+        assert "reset" not in random_subcommands
 
 
 def assert_initial_permissions(client, rcon):
     assert_tree(client.initial_tree, False)
     assert client.suggest(1, "/") == (1, 0, PUBLIC_COMMANDS)
-    assert client.suggest(2, "time q") == (5, 1, {"query"})
+    assert client.suggest(2, "random v") == (7, 1, {"value"})
     assert client.suggest(3, "/time s")[2] == set()
     client.send(SUGGEST, vint(4) + string("/op ") + b"\0")
     assert client.suggest(5, "/hel") == (1, 3, {"help"})
@@ -236,7 +240,7 @@ def assert_initial_permissions(client, rcon):
     assert client.suggest(6, "/op Brig") == (4, 4, {PLAYER})
     assert client.suggest(7, "/time set mi") == (10, 2, {"midnight"})
     assert client.suggest(8, "/datapack d") == (10, 1, {"disable"})
-    client.apply_command("time set 12345", "Set time to 12345", 0x05)
+    client.apply_command("time set 12345", "commands.time.set 12345", 0x05)
     assert rcon_command(rcon, "time query gametime") == "The gametime is 12345"
 
 
@@ -351,7 +355,7 @@ def main(binary, root):
     with server(binary, root) as (game, rcon), CommandClient(game, PLAYER) as client:
         client.login()
         assert_tree(client.initial_tree, True)
-        client.apply_command("time set 23456", "Set time to 23456")
+        client.apply_command("time set 23456", "commands.time.set 23456")
         assert rcon_command(rcon, f"deop {PLAYER.lower()}").endswith(
             "no longer a server operator"
         )
@@ -364,7 +368,7 @@ def main(binary, root):
         (root / "ops.json").write_text(json.dumps([PLAYER]))
         assert rcon_command(rcon, "reload") == "Reloading! (1 pack(s))"
         assert_tree(client.next_tree(), True)
-        client.apply_command("time set 31337", "Set time to 31337")
+        client.apply_command("time set 31337", "commands.time.set 31337")
     print("command Brigadier, operators and ZIP datapacks protocol 767: PASS")
 
 

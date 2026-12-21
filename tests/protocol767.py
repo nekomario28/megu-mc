@@ -587,15 +587,20 @@ class Client:
             def _nbt_text(node):
                 if isinstance(node, str):
                     return node
+                if isinstance(node, (int, float)):
+                    return str(node)
                 if isinstance(node, dict):
                     if node.get("text"):
-                        return node["text"]
+                        return str(node["text"])
+                    key = str(node.get("translate", ""))
                     if "with" in node and isinstance(node["with"], list):
                         parts = [_nbt_text(item) for item in node["with"]]
                         joined = " ".join(p for p in parts if p)
+                        if key and joined:
+                            return f"{key} {joined}"
                         if joined:
                             return joined
-                    return node.get("translate", "")
+                    return key
                 return ""
             self.messages.append(_nbt_text(Reader(body).nbt()))
         elif pid == 0x1e:

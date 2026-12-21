@@ -2180,9 +2180,17 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 {
                     (*h).max(1.0)
                 } else {
+                    let after_part = if etype_is(m.etype, "ender_dragon") {
+                        dragon_part_damage(
+                            dragon_combat_part_for_attacker(m, Some(me.eid)),
+                            after_armor,
+                        )
+                    } else {
+                        after_armor
+                    };
                     mob_melee_mitigate(
                         m,
-                        after_armor,
+                        after_part,
                         enchant_level(&held.2, 4),
                     )
                 };
@@ -2233,6 +2241,22 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             .with_cause(m.eid)
                             .with_direct(m.eid);
                         let _ = player_hurt_apply(me, thorns_dmg, &thorns_src, Some(thorns_dmg));
+                    }
+                    // Vanilla `Guardian.hurt`: while spikes are extended
+                    // (`!isMoving`), direct melee attackers take 2 thorns damage.
+                    if etype_any(m.etype, &["guardian", "elder_guardian"]) {
+                        let spikes_extended = !w1_live_mob_ai()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&m.eid)
+                            .is_some_and(|ai| matches!(ai, W1LiveMobAi::Guardian(g) if g.moving));
+                        let spike_dmg = guardian_spikes_reflect_damage(spikes_extended, true);
+                        if spike_dmg > 0.0 {
+                            let spike_src = DamageSource::new("thorns")
+                                .with_cause(m.eid)
+                                .with_direct(m.eid);
+                            let _ = player_hurt_apply(me, spike_dmg, &spike_src, Some(spike_dmg));
+                        }
                     }
                 }
                 queue_mace_smash(me, &held, calc.mace_fall, m.eid, [mx2, my2, mz2]);

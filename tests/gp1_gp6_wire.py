@@ -60,7 +60,49 @@ class MobClient(Client):
             self.heads.add(r.varint())
         elif pid == 0x58:
             eid = r.varint()
-            self.metadata.setdefault(eid, set()).add(body[r.pos:])
+            entries = self.metadata.setdefault(eid, set())
+            while r.pos < len(body):
+                idx = r.number("B")
+                if idx == 0xff:
+                    break
+                kind = r.varint()
+                if kind == 0:  # Byte
+                    entries.add((idx, 0, r.number("B")))
+                elif kind == 1:  # VarInt
+                    entries.add((idx, 1, r.varint()))
+                elif kind == 2:  # VarLong
+                    entries.add((idx, 2, r.varlong()))
+                elif kind == 3:  # Float
+                    entries.add((idx, 3, r.number(">f")))
+                elif kind == 4:  # String
+                    entries.add((idx, 4, r.string()))
+                elif kind == 5:  # Text component (NBT)
+                    r.nbt()
+                elif kind == 6:  # Optional text component
+                    if r.number("B"):
+                        r.nbt()
+                elif kind == 8:  # Boolean
+                    entries.add((idx, 8, r.number("B")))
+                elif kind == 9:  # Rotations (3 floats)
+                    r.take(12)
+                elif kind == 10:  # Position (i64)
+                    r.take(8)
+                elif kind == 11:  # Optional position
+                    if r.number("B"):
+                        r.take(8)
+                elif kind in (12, 19, 20, 22, 23, 24, 25):  # VarInt-encoded enum/id
+                    r.varint()
+                elif kind == 13:  # Optional UUID
+                    if r.number("B"):
+                        r.take(16)
+                elif kind in (14, 15, 21):  # BlockState / Optional BlockState / Optional VarInt
+                    r.varint()
+                elif kind == 16:  # Compound NBT
+                    r.nbt()
+                elif kind == 18:  # Villager data (3 varints)
+                    r.varint(); r.varint(); r.varint()
+                else:
+                    break
         elif pid == 0x24:
             self.hurt.add(r.varint())
         elif pid == 0x5a:
@@ -84,7 +126,7 @@ class MobClient(Client):
 
     def summon(self, name, etype, x, z):
         before = set(self.spawns)
-        self.command(f"summon minecraft:{name} {x} {Y} {z}", f"Summoned minecraft:{name}")
+        self.command(f"summon minecraft:{name} {x} {Y} {z}", "commands.summon.success")
         self.until(lambda *_: any(eid not in before and kind == etype
                                   for eid, (kind, _) in self.spawns.items()),
                    "spawn-" + name)
@@ -132,13 +174,13 @@ def cow(client):
 
 def slime(client):
     eid = client.summon("slime", 93, -3.5, -3.5)
-    client.until(lambda *_: bytes([16, 1, 4, 255]) in client.metadata.get(eid, ()),
+    client.until(lambda *_: (16, 1, 4) in client.metadata.get(eid, ()),
                  "large-slime-size")
     client.kill(eid, "slime")
     children = lambda: [child for child, (kind, _) in client.spawns.items()
                         if child != eid and kind == 93]
     client.until(lambda *_: len(children()) >= 2 and all(
-        bytes([16, 1, 2, 255]) in client.metadata.get(child, ()) for child in children()),
+        (16, 1, 2) in client.metadata.get(child, ()) for child in children()),
         "slime-split-children-with-medium-size")
     require(2 <= len(children()) <= 4, "slime-split-count")
     print("GP-6 large slime split into medium slimes")
@@ -146,8 +188,12 @@ def slime(client):
 
 def enderman(client):
     x, z = -5.5, 5.5
-    eid = client.summon("enderman", 33, x, z)
     client.command(f"fill -7 {Y} 4 -5 {Y} 6 water")
+    client.until(lambda *_: any(
+        point == (math.floor(x), Y, math.floor(z)) and 80 <= state <= 95
+        for point, state in client.updates
+    ), "enderman-water-pool-placed")
+    eid = client.summon("enderman", 33, x, z)
 
     def escaped():
         last = (x, Y, z)
@@ -170,7 +216,7 @@ def blaze(client):
     initial = client.health
     client.hurt.discard(client.eid)
     eid = client.summon("blaze", 8, -4.5, 0.5)
-    client.until(lambda *_: bytes([16, 0, 1, 255]) in client.metadata.get(eid, ()),
+    client.until(lambda *_: (16, 0, 1) in client.metadata.get(eid, ()),
                  "blaze-charge-flag")
     client.until(lambda *_: any(kind == 94 for kind, _ in client.spawns.values()),
                  "blaze-small-fireball")

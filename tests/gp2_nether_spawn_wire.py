@@ -138,7 +138,7 @@ def exercise(game, rcon):
         client.observe(0.5)
         assert set(client.spawns) == seeds, "natural spawn despite the soul_sand_valley budget"
         command("kill @e[type=minecraft:strider]", "Killed 24")
-        command("difficulty peaceful", "peaceful")
+        command("difficulty peaceful", "Peaceful")
         command("gamerule doMobSpawning true", "true")
         start = game_tick()
         deadline = time.monotonic() + 45
@@ -151,7 +151,7 @@ def exercise(game, rcon):
         ), "natural Nether monster on Peaceful"
 
         seeds = set(client.spawns)
-        command("difficulty normal", "normal")
+        command("difficulty normal", "Normal")
         client.until(lambda *_: bool(set(client.spawns) - seeds), "natural Add Entity after removing charges")
         client.observe(5)
         natural = [spawn for eid, spawn in client.spawns.items() if eid not in seeds]

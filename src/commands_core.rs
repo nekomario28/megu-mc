@@ -6357,6 +6357,35 @@ fn bossbar_pkt(id: &str, action: u8, bar: Option<&Bossbar>) -> Vec<u8> {
     }
     p
 }
+/// Vanilla `ClientboundBossEventPacket` (`0x0a`) for entity-owned boss bars
+/// (`EndDragonFight` / `WitherBoss`): carries a translatable component title
+/// (`entity.minecraft.ender_dragon` / `entity.minecraft.wither`), progress,
+/// color, overlay, and flags keyed by a deterministic entity UUID.
+fn entity_bossbar_pkt(
+    id: &str,
+    action: u8,
+    title_key: &str,
+    progress: f32,
+    color: u8,
+    style: u8,
+    flags: u8,
+) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&bossbar_uuid(id));
+    write_varint(&mut p, action as i64);
+    match action {
+        0 => {
+            p.extend_from_slice(&translate_component_nbt(title_key));
+            p.extend_from_slice(&progress.clamp(0.0, 1.0).to_be_bytes());
+            write_varint(&mut p, color as i64);
+            write_varint(&mut p, style as i64);
+            p.push(flags);
+        }
+        2 => p.extend_from_slice(&progress.clamp(0.0, 1.0).to_be_bytes()),
+        _ => {}
+    }
+    p
+}
 fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
     const USAGE: &str = "usage: /bossbar add|remove|set|list|get";
     let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());

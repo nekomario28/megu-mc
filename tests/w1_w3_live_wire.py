@@ -222,12 +222,12 @@ def admission_and_console(binary, root):
                     .varint() > 0, "update-recipes-empty")
             decode_recipe_book(client.await_packet(0x41, contract="recipe-book-init"))
 
-            reader = client.command("team add red", "Created team red", 0x60)
+            reader = client.command("team add red", "commands.team.add.success", 0x60)
             require(decode_team(reader.data) == ("red", 0, []), "team-add-wire")
             ticking = len(client.play.get(0x71, ()))
-            reader = client.command("tick freeze", "Froze the game", 0x71, index=ticking)
+            reader = client.command("tick freeze", "commands.tick.status.frozen", 0x71, index=ticking)
             require(decode_ticking_state(reader.data)[1] is True, "tick-freeze-wire")
-            reader = client.command("tick unfreeze", "The game is no longer frozen",
+            reader = client.command("tick unfreeze", "commands.tick.status.running",
                                     0x71, index=ticking + 1)
             require(decode_ticking_state(reader.data)[1] is False, "tick-unfreeze-wire")
             # C2S 0x09 ClientCommand action 1 (Request Stats) -> S2C 0x04.

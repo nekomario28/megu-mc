@@ -22127,7 +22127,6 @@ fn sync_live_menu_mode(
                 if let Some(index) = result_slot {
                     if let Some(stack) = slots.get(index) {
                         if prev_container.get(index) != Some(stack) {
-                            session.state_id = (session.state_id + 1) & 0x7fff;
                             let packet = container_set_slot_wire(
                                 session.id,
                                 session.state_id,
@@ -36351,6 +36350,29 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             result.map(|result| result.level_cost),
             Ok(1),
             "the rename is affordable"
+        );
+    }
+
+    #[test]
+    fn full_menu_sync_keeps_single_state_id_across_contents_and_result_slot() {
+        let _guard = crate::world_guard();
+
+        let sword = name_to_item("iron_sword").expect("iron_sword");
+        let (client, mut receiver) = crate::effect_tests::client_pair();
+        let mut session = anvil_session((sword, 1, Vec::new()), Stack::default(), None);
+        sync_live_menu(&client, &mut session, false);
+        let initial_state = session.state_id;
+        let _ = synced_property(&mut receiver, session.id, 0);
+
+        let LiveMenu::Anvil(menu) = &mut session.menu else {
+            panic!("the session must stay an anvil menu")
+        };
+        assert!(menu.rename("Excalibur"));
+        sync_live_menu(&client, &mut session, false);
+        assert_eq!(
+            session.state_id,
+            (initial_state + 1) & 0x7fff,
+            "Full sync with changed result slot must advance state_id once, not twice"
         );
     }
 
