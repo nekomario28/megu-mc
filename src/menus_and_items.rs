@@ -17248,11 +17248,14 @@ fn use_live_block_entity(
 }
 
 fn live_block_entity_event((dim, x, y, z): DimBlockPos, event: i32, data: i32) {
-    let mut packet = event.to_be_bytes().to_vec();
-    write_pos(&mut packet, x, y, z);
-    packet.extend_from_slice(&data.to_be_bytes());
-    packet.push(0); // dimension-scoped event
-    broadcast_chunk_dim(dim, x >> 4, z >> 4, |_| (0x28, packet.clone()));
+    // Every block-entity event on this path (`CampfireBlockEntity` cooking
+    // sounds, `JukeboxBlockEntity` records, `VaultBlockEntity` activation,
+    // lecterns, beacons) is `ServerLevel.levelEvent(null, event, pos, data)`:
+    // `globalEvent=false` to same-dimension players inside vanilla's 64-block
+    // ring. It used to ride `broadcast_chunk_dim`, whose audience is the
+    // chunk holders of one column — a different, wider set than vanilla's
+    // radius, and the `0x28` payload's `globalEvent` byte was hand-pushed.
+    sync_local_world_event(dim, x, y, z, event, data, -1);
 }
 
 /// `ClientboundUpdateMobEffectPacket` (`0x76`) for beacon pulses: sets

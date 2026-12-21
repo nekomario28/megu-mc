@@ -2330,12 +2330,20 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
         }
         broadcast_seen_ex(player.eid, player.eid, |_| (0x5a, packet.clone()));
     }
+    // `MaceItem`'s smash: `levelEvent(null, 2013, pos, 750)` — the block-local
+    // mace event, so `globalEvent=false` on the 64-block ring regardless of the
+    // `globalSoundEvents` gamerule. The ring is measured from the block cell
+    // the smash centre falls in, the same coordinate the packet carries.
     let [x, y, z] = smash.center;
-    let mut event = 2013i32.to_be_bytes().to_vec();
-    write_pos(&mut event, x.floor() as i32, y.floor() as i32, z.floor() as i32);
-    event.extend_from_slice(&750i32.to_be_bytes());
-    event.push(0);
-    broadcast_near_packet(smash.dim, x, y, z, -1, 0x28, &event);
+    sync_local_world_event(
+        smash.dim,
+        x.floor() as i32,
+        y.floor() as i32,
+        z.floor() as i32,
+        2013,
+        750,
+        -1,
+    );
     if smash.level > 0 {
         // Vanilla `WindBurstEnchantment`: a knockback-only explosion of radius
         // 3.5 centered on the attacker, hitting every entity in range —
@@ -12404,14 +12412,21 @@ mod p5a_parity_tests {
         let _guard = crate::world_guard();
         let _g = FireGuard::new();
         let eid = 4244;
+        // Vanilla `Entity.baseTick` deals 1 HP whenever `remainingFireTicks % 20 == 0`
+        // before decrementing: starting at 80 ticks burns on tick 1 (80 -> 79),
+        // stays quiet across 79..=61, and burns again at 60 -> 59 (tick 21).
         ignite_mob(eid, server_ticks(80) as u32);
         let burn_interval = server_ticks(MOB_BURN_TICK_GT);
-        for tick in 1..burn_interval {
+        assert!(tick_mob_fire(eid, 1, false, false), "tick 1 (remaining=80)");
+        for tick in 2..=burn_interval {
             assert!(!tick_mob_fire(eid, tick, false, false), "tick {tick}");
         }
-        assert_eq!(mob_fire_ticks_of(eid), server_ticks(80) as u32 - 19);
-        assert!(tick_mob_fire(eid, burn_interval, false, false));
-        assert_eq!(mob_fire_ticks_of(eid), server_ticks(80) as u32 - 20);
+        assert_eq!(mob_fire_ticks_of(eid), server_ticks(80) as u32 - burn_interval as u32);
+        assert!(tick_mob_fire(eid, burn_interval + 1, false, false), "tick 21 (remaining=60)");
+        assert_eq!(
+            mob_fire_ticks_of(eid),
+            server_ticks(80) as u32 - burn_interval as u32 - 1
+        );
 
         // Fire-immune mobs (blaze, ghast, magma_cube, strider, wither,
         // wither_skeleton, zombified_piglin, warden, ender_dragon...) still

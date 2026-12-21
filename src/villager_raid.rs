@@ -2338,6 +2338,14 @@ const MAX_RAID_OMEN_LEVEL: u8 = 5;
 /// The radius `Raids.getNearbyRaid`/`getRaidAt` searches around a position —
 /// the same 96-block span the raid bossbar audience uses.
 const RAID_TRACKING_RADIUS: u16 = 96;
+/// `Raid.SECTION_RADIUS_FOR_FINDING_NEW_VILLAGE_CENTER`: the section cube
+/// `Raid.moveRaidCenterToNearbyVillageSection` searches when the raid centre is
+/// no longer inside a village, i.e. 2 sections (32 blocks) on each axis.
+const RAID_CENTER_SEARCH_SECTIONS: i32 = 2;
+/// The entity-ticking ring around a player: `ChunkLevel.ENTITY_TICKING_LEVEL`
+/// (31) is eight chunks inside the default view distance, so a village whose
+/// centre is further than 128 blocks from every player is not entity-ticking.
+const RAID_ENTITY_TICKING_RADIUS: u16 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RaidOmen {
@@ -2482,11 +2490,63 @@ impl Raid {
         self.roster.clear();
     }
 
+    /// `Raid.moveRaidCenterToNearbyVillageSection` (`coi.y()`): walk the section
+    /// cube around the centre (`SectionPos.cube(SectionPos.of(center), 2)`),
+    /// keep the sections that still hold a village
+    /// (`ServerLevel.isVillage(SectionPos)`, which is `isVillage(sectionPos.center())`),
+    /// and re-anchor on the middle of the nearest one
+    /// (`Comparator.comparingDouble(center::distSqr)`).
+    ///
+    /// The cube is walked with x varying fastest, which is the order
+    /// `SectionPos.cube`'s spliterator emits (`jf`), so an equidistant tie
+    /// resolves to the same section vanilla picks.
+    fn move_center_to_nearby_village_section(&mut self, pois: &PoiRegistry) {
+        let section = |axis: i32| axis.div_euclid(16);
+        let (sx, sy, sz) = (
+            section(self.center.0),
+            section(self.center.1),
+            section(self.center.2),
+        );
+        let mut nearest: Option<(i64, BlockPos)> = None;
+        for z in sz - RAID_CENTER_SEARCH_SECTIONS..=sz + RAID_CENTER_SEARCH_SECTIONS {
+            for y in sy - RAID_CENTER_SEARCH_SECTIONS..=sy + RAID_CENTER_SEARCH_SECTIONS {
+                for x in sx - RAID_CENTER_SEARCH_SECTIONS..=sx + RAID_CENTER_SEARCH_SECTIONS {
+                    let middle = (x * 16 + 8, y * 16 + 8, z * 16 + 8);
+                    if !pois.is_village(middle) {
+                        continue;
+                    }
+                    let distance = i64::from(middle.0 - self.center.0).pow(2)
+                        + i64::from(middle.1 - self.center.1).pow(2)
+                        + i64::from(middle.2 - self.center.2).pow(2);
+                    if nearest.is_none_or(|(best, _)| distance < best) {
+                        nearest = Some((distance, middle));
+                    }
+                }
+            }
+        }
+        if let Some((_, middle)) = nearest {
+            self.center = middle;
+        }
+    }
+
     // Call once per game tick. The caller counts surviving villagers in this village
     // and spawns or rewards entities in response to the returned event.
-    fn tick(&mut self, pois: &PoiRegistry, living_villagers: usize) -> Option<RaidEvent> {
+    //
+    // `entity_ticking` is `ServerLevel.isPositionEntityTicking(center)`: vanilla
+    // `Raid.tick` gates the whole ONGOING body on `active`, which it recomputes
+    // from `Level.hasChunkAt(center)` each tick. A raid whose village nobody is
+    // near therefore holds still — no `ticksActive`, no village question, no
+    // wave — instead of failing because its villagers and POIs are not loaded.
+    fn tick(
+        &mut self,
+        pois: &PoiRegistry,
+        living_villagers: usize,
+        entity_ticking: bool,
+    ) -> Option<RaidEvent> {
         match self.state {
             RaidState::Stopped => return None,
+            // `Raid.tick`'s celebration branch runs outside the `active` gate:
+            // a finished raid celebrates and stops on its own clock.
             RaidState::Victory | RaidState::Loss | RaidState::Celebrating => {
                 self.state = RaidState::Celebrating;
                 self.countdown -= 1;
@@ -2497,15 +2557,33 @@ impl Raid {
             }
             RaidState::InProgress => {}
         }
+        if !entity_ticking {
+            return None;
+        }
+
+        // `Raid.tick` re-anchors the raid on a neighbouring village section
+        // before it judges the village: breaking the beds a raid started from
+        // relocates the fight, it does not end it.
+        if !pois.is_village(self.center) {
+            self.move_center_to_nearby_village_section(pois);
+        }
+        if !pois.is_village(self.center) {
+            // Vanilla only declares LOSS for a raid that already spawned a
+            // wave; one that never started is stopped without an event.
+            if self.waves_spawned == 0 {
+                self.stop();
+                return None;
+            }
+            self.state = RaidState::Loss;
+            self.countdown = RAID_CELEBRATION_TICKS;
+            self.remaining.clear();
+            self.roster.clear();
+            return Some(RaidEvent::Loss);
+        }
 
         self.ticks_elapsed = self.ticks_elapsed.saturating_add(1);
 
-        if living_villagers == 0
-            || self.ticks_elapsed >= RAID_TIMEOUT_TICKS
-            || !pois
-                .claimed_near(self.origin)
-                .any(|(_, kind)| kind == PoiKind::Bed)
-        {
+        if living_villagers == 0 || self.ticks_elapsed >= RAID_TIMEOUT_TICKS {
             self.state = RaidState::Loss;
             self.countdown = RAID_CELEBRATION_TICKS;
             self.remaining.clear();
@@ -7052,7 +7130,7 @@ fn live_zombie_villager_cure_tick() {
                 });
                 bound_mob_effects(&mut effects);
             }
-            sync_world_event(dim, pos.0, pos.1, pos.2, 1027, 0);
+            sync_local_world_event(dim, pos.0, pos.1, pos.2, 1027, 0, -1);
         }
     }
 }
@@ -7889,6 +7967,33 @@ fn live_axolotl_kill_assist(killer: VillageUuid, clients: &[Arc<Client>]) {
     }
 }
 
+/// `ServerLevel.isPositionEntityTicking(center)` for a raid centre — the
+/// question `Raid.tick` asks as `Level.hasChunkAt(center)` before it touches any
+/// raid state.
+///
+/// A chunk only ticks its entities while a player holds it in the
+/// entity-ticking ring (`ChunkLevel.ENTITY_TICKING_LEVEL`, eight chunks at the
+/// default view distance), and a player inside that ring always keeps the
+/// centre chunk loaded and full. So "a same-dimension player within eight
+/// chunks" answers both halves of the bytecode's question without a second
+/// chunk-residency source: a village nobody is near is paused, one with a
+/// player standing in it ticks.
+fn live_raid_area_entity_ticking(
+    clients: &[Arc<Client>],
+    dim: DimId,
+    center: BlockPos,
+) -> bool {
+    clients.iter().any(|client| {
+        let (cdim, x, y, z, ..) = client_dim_pos(client);
+        cdim == dim
+            && villager_within(
+                (x.floor() as i32, y.floor() as i32, z.floor() as i32),
+                center,
+                RAID_ENTITY_TICKING_RADIUS,
+            )
+    })
+}
+
 /// Per-game-tick raid step: count raider deaths as wave defeats, advance the
 /// raid, spawn waves, grant Hero of the Village on victory, and keep the
 /// bossbar mirroring the raid.
@@ -7917,6 +8022,25 @@ fn live_raid_step() {
             live_apply_bell_glowing(dim, bell, now);
         }
     }
+    // `Raid.tick`'s `active` recomputation: a raid whose village is not
+    // entity-ticking is held still, and `Raid.updateRaiders` does not run, so
+    // members that are merely out of sight keep their wave slot.
+    let ticking: HashMap<(DimId, BlockPos), bool> = village_lock(saved_raids())
+        .iter()
+        .map(|(dim, raid)| {
+            (
+                (*dim, raid.center),
+                live_raid_area_entity_ticking(&clients, *dim, raid.center),
+            )
+        })
+        .collect();
+    let paused = |dim: DimId, center: BlockPos| -> bool {
+        // A raider whose raid is gone keeps the old disposition: it is still
+        // scanned and dropped, so a stopped raid cannot leave tracking behind.
+        ticking
+            .get(&(dim, center))
+            .is_some_and(|entity_ticking| !entity_ticking)
+    };
     // Vanilla `Raid.updateRaiders`: a member that actually died
     // (`Raider.die` → `removeFromRaid(_, false)`) counts as defeated; one
     // that only left the raid — wrong dimension, 112+ blocks from the raid
@@ -7941,6 +8065,12 @@ fn live_raid_step() {
         }
         for (&eid, &(dim, center, raider)) in tracked.iter() {
             if pending.iter().any(|(pending_eid, ..)| *pending_eid == eid) {
+                continue;
+            }
+            // `Raid.updateRaiders` runs only on an active raid. While the
+            // village is not entity-ticking its members are left untouched, so
+            // walking away cannot mark a raider dead, out of bounds, or gone.
+            if paused(dim, center) {
                 continue;
             }
             let mob = mob_list.iter().find(|mob| mob.eid == eid);
@@ -7976,9 +8106,10 @@ fn live_raid_step() {
     }
     // Keep the raid advance and its actual mobs in the same save transaction,
     // but release the raid registry before any spawn or network update.
-    let (events, horns, ended) = with_save_guard(|| {
+    let (events, horns, ended, moved) = with_save_guard(|| {
         let mut raids = village_lock(saved_raids());
         let mut events = Vec::new();
+        let mut moved: Vec<(DimId, BlockPos, BlockPos)> = Vec::new();
         if !defeated.is_empty() || !removed.is_empty() {
             let mut tracked = village_lock(live_raid_mobs());
             for (eid, dim, center, raider) in removed {
@@ -8038,9 +8169,21 @@ fn live_raid_step() {
                 total.max(1)
             });
             let living = living_villagers_near(*dim, raid.center);
-            let event = with_village_pois(*dim, |pois| raid.tick(pois, living));
+            let entity_ticking = !paused(*dim, raid.center);
+            let before = raid.center;
+            let event = with_village_pois(*dim, |pois| raid.tick(pois, living, entity_ticking));
+            if raid.center != before {
+                moved.push((*dim, before, raid.center));
+            }
             if raid.state != RaidState::Stopped {
-                events.push((*dim, raid.center, raid.regular_waves, raid.remaining.len() as i32, event));
+                events.push((
+                    *dim,
+                    raid.center,
+                    raid.regular_waves,
+                    raid.remaining.len() as i32,
+                    event,
+                    entity_ticking,
+                ));
             }
         }
         let ended: Vec<(DimId, BlockPos)> = raids
@@ -8061,7 +8204,7 @@ fn live_raid_step() {
         raids.retain(|(_, raid)| raid.state != RaidState::Stopped);
         drop(raids);
         let mut horns = Vec::new();
-        for (dim, center, regular_waves, count, event) in &mut events {
+        for (dim, center, regular_waves, count, event, _) in &mut events {
             let Some(RaidEvent::SpawnWave(wave)) = event else {
                 continue;
             };
@@ -8076,15 +8219,44 @@ fn live_raid_step() {
             }
             horns.extend(horn);
         }
-        (events, horns, ended)
+        (events, horns, ended, moved)
     });
+    // A raid that re-anchored on a neighbouring village section carries its
+    // volatile wave state to the new centre: the tracked raiders, the wave
+    // denominator and the bossbar are all keyed by it.
+    for (dim, before, after) in moved {
+        let mut totals = village_lock(live_raid_wave_totals());
+        if let Some(total) = totals.remove(&(dim, before)) {
+            totals.insert((dim, after), total);
+        }
+        drop(totals);
+        for (_, tracked) in village_lock(live_raid_mobs()).iter_mut() {
+            if tracked.0 == dim && tracked.1 == before {
+                tracked.1 = after;
+            }
+        }
+        for (_, captain) in village_lock(live_raid_captains()).iter_mut() {
+            if *captain == (dim, before) {
+                *captain = (dim, after);
+            }
+        }
+        live_raid_bossbar_write(dim, before, 0, 1, &clients);
+    }
     for killer in assist_killers {
         live_axolotl_kill_assist(killer, &clients);
     }
     for eid in horns {
         broadcast_entity_sound(eid, "minecraft:event.raid.horn", 6);
     }
-    for (dim, center, _, count, event) in events {
+    for (dim, center, _, count, event, entity_ticking) in events {
+        if !entity_ticking {
+            // `Raid.tick`'s `bl != this.active` edge hides the event bar, and
+            // the paused raid stops writing progress. Removing the bar keeps
+            // the bar registry clean, and the next active tick adds it back
+            // with the current wave progress for whoever returned.
+            live_raid_bossbar_write(dim, center, 0, 1, &clients);
+            continue;
+        }
         match event {
             Some(RaidEvent::Victory {
                 participants,
@@ -11418,9 +11590,9 @@ mod villager_raid_tests {
 
     fn next_wave(raid: &mut Raid, pois: &PoiRegistry) -> RaidWave {
         for _ in 1..300 {
-            assert_eq!(raid.tick(pois, 1), None);
+            assert_eq!(raid.tick(pois, 1, true), None);
         }
-        let Some(RaidEvent::SpawnWave(wave)) = raid.tick(pois, 1) else {
+        let Some(RaidEvent::SpawnWave(wave)) = raid.tick(pois, 1, true) else {
             panic!("expected the next wave on the 300th tick");
         };
         wave
@@ -11526,7 +11698,7 @@ mod villager_raid_tests {
                     let captain = wave.captain.expect("each wave has a banner captain");
                     assert!(wave.raiders().any(|(id, _)| id == captain));
                     for _ in 0..301 {
-                        assert_eq!(raid.tick(&pois, 1), None);
+                        assert_eq!(raid.tick(&pois, 1, true), None);
                     }
                     let mut counts = [0; 5];
                     for (raider, kind) in wave.raiders() {
@@ -11537,7 +11709,7 @@ mod villager_raid_tests {
                     assert_eq!(counts, wave.counts);
                 }
                 assert_eq!(
-                    raid.tick(&pois, 1),
+                    raid.tick(&pois, 1, true),
                     Some(RaidEvent::Victory {
                         participants: vec![PLAYER, OTHER_PLAYER],
                         effect: HeroOfTheVillage {
@@ -11547,13 +11719,13 @@ mod villager_raid_tests {
                     })
                 );
                 assert_eq!(raid.state, RaidState::Victory);
-                assert_eq!(raid.tick(&pois, 1), None);
+                assert_eq!(raid.tick(&pois, 1, true), None);
                 assert_eq!(raid.state, RaidState::Celebrating);
                 for _ in 1..600 {
-                    assert_eq!(raid.tick(&pois, 1), None);
+                    assert_eq!(raid.tick(&pois, 1, true), None);
                 }
                 assert_eq!(raid.state, RaidState::Stopped);
-                assert_eq!(raid.tick(&pois, 1), None);
+                assert_eq!(raid.tick(&pois, 1, true), None);
             }
         }
     }
@@ -11568,17 +11740,17 @@ mod villager_raid_tests {
                 assert!(no_villagers.record_defeat(id, None));
             }
         }
-        assert_eq!(no_villagers.tick(&pois, 0), Some(RaidEvent::Loss));
+        assert_eq!(no_villagers.tick(&pois, 0, true), Some(RaidEvent::Loss));
         assert_eq!(no_villagers.state, RaidState::Loss);
 
         let mut no_beds = start_raid(&pois, RaidDifficulty::Easy, 1);
         let wave = next_wave(&mut no_beds, &pois);
         pois.remove(BED);
         pois.register(BED, PoiKind::Bed);
-        assert_eq!(no_beds.tick(&pois, 1), Some(RaidEvent::Loss));
+        assert_eq!(no_beds.tick(&pois, 1, true), Some(RaidEvent::Loss));
         assert_eq!(no_beds.state, RaidState::Loss);
         assert!(!no_beds.record_defeat(wave.raiders().next().unwrap().0, Some(PLAYER)));
-        assert_eq!(no_beds.tick(&pois, 1), None);
+        assert_eq!(no_beds.tick(&pois, 1, true), None);
         assert_eq!(no_beds.state, RaidState::Celebrating);
     }
 
@@ -11587,8 +11759,110 @@ mod villager_raid_tests {
         let (pois, _) = village();
         let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         raid.ticks_elapsed = RAID_TIMEOUT_TICKS - 1;
-        assert_eq!(raid.tick(&pois, 1), Some(RaidEvent::Loss));
+        assert_eq!(raid.tick(&pois, 1, true), Some(RaidEvent::Loss));
         assert_eq!(raid.state, RaidState::Loss);
+    }
+
+    /// `Raid.tick` returns before `ticksActive` and before it judges the
+    /// village while `active` is false, so a village nobody is near freezes the
+    /// whole raid instead of failing it.
+    #[test]
+    fn a_raid_pauses_while_its_village_is_not_entity_ticking_and_resumes_the_same_wave() {
+        let (pois, _) = village();
+        let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
+        let wave = next_wave(&mut raid, &pois);
+        let (elapsed, countdown) = (raid.ticks_elapsed, raid.countdown);
+        let raiders: Vec<RaidRaiderId> = wave.raiders().map(|(id, _)| id).collect();
+        // Six hundred ticks with the chunks unloaded and no villager in sight:
+        // no wave spawn, no Loss, and a stopped raid clock.
+        for _ in 0..600 {
+            assert_eq!(raid.tick(&pois, 0, false), None);
+        }
+        assert_eq!(raid.state, RaidState::InProgress);
+        assert_eq!(raid.ticks_elapsed, elapsed);
+        assert_eq!(raid.countdown, countdown);
+        assert_eq!(raid.remaining.len(), raiders.len());
+
+        // A returning player resumes on the vanilla tick with the same wave.
+        assert_eq!(raid.tick(&pois, 1, true), None);
+        assert_eq!(raid.ticks_elapsed, elapsed + 1);
+        assert_eq!(raid.remaining.len(), raiders.len());
+        for raider in &raiders {
+            assert!(raid.record_defeat(*raider, None));
+        }
+        for _ in 1..300 {
+            assert_eq!(raid.tick(&pois, 1, true), None);
+        }
+        let advanced = raid.tick(&pois, 1, true);
+        let Some(RaidEvent::SpawnWave(second)) = advanced else {
+            panic!("the resumed raid should advance to wave two, got {advanced:?}");
+        };
+        assert_eq!(second.number, 2);
+        assert_eq!(raid.state, RaidState::InProgress);
+    }
+
+    /// `Raid.moveRaidCenterToNearbyVillageSection`: losing the bed the raid was
+    /// anchored on moves the centre to the nearest section that still holds a
+    /// village instead of declaring Loss.
+    #[test]
+    fn a_raid_re_anchors_on_a_neighbouring_village_section_before_it_can_lose() {
+        let (mut pois, mut villager) = village();
+        let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
+        let _wave = next_wave(&mut raid, &pois);
+        let original = raid.center;
+        pois.remove(BED);
+        // A single surviving bed two sections out is still the same village.
+        let survivor = (original.0 + 32, original.1, original.2);
+        pois.register(survivor, PoiKind::Bed);
+        assert!(villager.claim_poi(&mut pois, survivor));
+        assert!(!pois.is_village(original), "the raided section lost its bed");
+        assert!(pois.is_village((survivor.0 - 16, survivor.1, survivor.2 + 8)));
+
+        assert_eq!(raid.tick(&pois, 1, true), None);
+        assert_eq!(raid.state, RaidState::InProgress);
+        assert_ne!(raid.center, original);
+        assert!(pois.is_village(raid.center));
+        // The new centre is the middle of a section inside the vanilla
+        // two-section cube around the old one.
+        for axis in [raid.center.0, raid.center.1, raid.center.2] {
+            assert_eq!(axis.rem_euclid(16), 8, "{:?} is not a section middle", raid.center);
+        }
+        let section = |axis: i32| axis.div_euclid(16);
+        for (new, old) in [
+            (raid.center.0, original.0),
+            (raid.center.1, original.1),
+            (raid.center.2, original.2),
+        ] {
+            assert!(
+                section(new).abs_diff(section(old)) <= RAID_CENTER_SEARCH_SECTIONS as u32,
+                "{new} is outside the search cube around {old}"
+            );
+        }
+    }
+
+    /// Destroying every village POI while the chunks are loaded is still the
+    /// vanilla defeat — but only for a raid that already spawned a wave.
+    #[test]
+    fn a_raid_without_a_village_loses_once_a_wave_spawned_and_stops_before_that() {
+        let (mut pois, _) = village();
+        let mut started = start_raid(&pois, RaidDifficulty::Easy, 1);
+        let _wave = next_wave(&mut started, &pois);
+        for pos in [BED, JOB_SITE, BELL] {
+            pois.remove(pos);
+        }
+        assert_eq!(started.tick(&pois, 1, true), Some(RaidEvent::Loss));
+        assert_eq!(started.state, RaidState::Loss);
+
+        // `Raid.tick` stops a raid that never spawned a group instead of
+        // reporting a defeat nobody fought.
+        let (mut unstarted_pois, _) = village();
+        let mut unstarted = start_raid(&unstarted_pois, RaidDifficulty::Easy, 1);
+        for pos in [BED, JOB_SITE, BELL] {
+            unstarted_pois.remove(pos);
+        }
+        assert_eq!(unstarted.waves_spawned, 0);
+        assert_eq!(unstarted.tick(&unstarted_pois, 1, true), None);
+        assert_eq!(unstarted.state, RaidState::Stopped);
     }
 
     #[test]
@@ -11654,7 +11928,7 @@ mod villager_raid_tests {
 
             for number in 1..=raid.total_waves {
                 raid.countdown = 1;
-                let Some(RaidEvent::SpawnWave(wave)) = raid.tick(&pois, 1) else {
+                let Some(RaidEvent::SpawnWave(wave)) = raid.tick(&pois, 1, true) else {
                     panic!("expected wave {number}");
                 };
                 assert_eq!(wave.number, number);
@@ -11665,7 +11939,7 @@ mod villager_raid_tests {
                 }
             }
             assert_eq!(
-                raid.tick(&pois, 1),
+                raid.tick(&pois, 1, true),
                 Some(RaidEvent::Victory {
                     participants: vec![PLAYER],
                     effect: HeroOfTheVillage {
@@ -12385,6 +12659,26 @@ mod villager_raid_tests {
         let (pois, _) = village();
         let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         let center = raid.center;
+        village_lock(live_pois()).insert(DimId::Overworld, pois);
+        let villager_etype = name_to_etype("villager").unwrap();
+        let villager_spec = entity_spec_by_name("villager").unwrap();
+        let villager_mob = new_live_mob(
+            villager_etype,
+            DimId::Overworld,
+            (
+                center.0 as f64 + 0.5,
+                center.1 as f64,
+                center.2 as f64 + 0.5,
+                0.0,
+                0.0,
+            ),
+            villager_spec.max_health,
+            None,
+        );
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(villager_mob);
         let died = RaidRaiderId { wave: 1, slot: 0 };
         let vanished = RaidRaiderId { wave: 1, slot: 1 };
         let far = RaidRaiderId { wave: 1, slot: 2 };
@@ -12469,6 +12763,142 @@ mod villager_raid_tests {
             Some(&3)
         );
         assert!(village_lock(live_raid_mobs()).is_empty());
+    }
+
+    /// `Raid.tick`'s `active` gate end to end: a player who walks away pauses
+    /// the raid and hides its bar, the raiders that were out of sight keep their
+    /// wave slots (`Raid.updateRaiders` only runs on an active raid), and a
+    /// returning player gets the one bar back instead of a second copy.
+    #[test]
+    fn live_raid_pauses_away_from_the_village_and_resyncs_one_bar_on_return() {
+        let _guard = crate::world_guard();
+        let _fixture = LiveRaidFixture::new();
+        let bars_before: Vec<String> = village_lock(bossbars()).keys().cloned().collect();
+        let (pois, _) = village();
+        let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
+        let center = raid.center;
+        let stayed = RaidRaiderId { wave: 1, slot: 0 };
+        // A wave is in flight, so the raid body runs the wave state machine
+        // rather than spawning one.
+        raid.waves_spawned = 1;
+        raid.countdown = RAID_WAVE_COUNTDOWN;
+        raid.remaining.insert(stayed);
+        raid.roster.insert(stayed, ([9; 16], false));
+        let elapsed = raid.ticks_elapsed;
+        // The live registry has to hold the village this raid stands in: a
+        // claimed bed in its own section, and a villager to keep it alive.
+        {
+            let mut registries = village_lock(live_pois());
+            let live = registries.entry(DimId::Overworld).or_default();
+            live.register(BED, PoiKind::Bed);
+            assert!(live.claim(BED, PLAYER));
+        }
+        let villager_etype = name_to_etype("villager").unwrap();
+        let villager_spec = entity_spec_by_name("villager").unwrap();
+        let villager = new_live_mob(
+            villager_etype,
+            DimId::Overworld,
+            (
+                center.0 as f64 + 1.5,
+                center.1 as f64,
+                center.2 as f64 + 0.5,
+                0.0,
+                0.0,
+            ),
+            villager_spec.max_health,
+            None,
+        );
+        let pillager = name_to_etype("pillager").unwrap();
+        let spec = entity_spec_by_name("pillager").unwrap();
+        let raider = new_live_mob(
+            pillager,
+            DimId::Overworld,
+            (
+                center.0 as f64 + 1.5,
+                center.1 as f64,
+                center.2 as f64 + 0.5,
+                0.0,
+                0.0,
+            ),
+            spec.max_health,
+            None,
+        );
+        {
+            let mut mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            mob_list.push(Arc::clone(&villager));
+            mob_list.push(Arc::clone(&raider));
+        }
+        village_lock(live_raid_mobs()).insert(raider.eid, (DimId::Overworld, center, stayed));
+        village_lock(saved_raids()).push((DimId::Overworld, raid));
+        village_lock(live_raid_wave_totals()).insert((DimId::Overworld, center), 1);
+        let bar_id = live_raid_bar_id(DimId::Overworld, center);
+
+        // The player walks four hundred blocks out: the village stops ticking.
+        let (client, _receiver) = effect_tests::client_pair();
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            center.0 as f64 + 400.0,
+            center.1 as f64,
+            center.2 as f64 + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let client = Arc::new(client);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&client));
+        for _ in 0..40 {
+            live_raid_step();
+        }
+        {
+            let raids = village_lock(saved_raids());
+            let (_, raid) = raids.first().expect("the raid must survive the walk");
+            assert_eq!(raid.state, RaidState::InProgress);
+            assert_eq!(raid.ticks_elapsed, elapsed, "a paused raid does not tick");
+        }
+        assert_eq!(
+            village_lock(live_raid_mobs()).len(),
+            1,
+            "an out-of-sight raider keeps its wave slot"
+        );
+        assert_eq!(
+            village_lock(live_raid_wave_totals()).get(&(DimId::Overworld, center)),
+            Some(&1)
+        );
+        assert!(
+            !village_lock(bossbars()).contains_key(&bar_id),
+            "a paused raid leaves no bar behind"
+        );
+
+        // Returning to the village resumes the raid and re-adds exactly one bar.
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            center.0 as f64 + 0.5,
+            center.1 as f64,
+            center.2 as f64 + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        live_raid_step();
+        {
+            let raids = village_lock(saved_raids());
+            let (_, raid) = raids.first().expect("the raid resumes");
+            assert_eq!(raid.ticks_elapsed, elapsed + 1);
+            assert_eq!(raid.remaining.len(), 1);
+        }
+        let bars = village_lock(bossbars());
+        assert!(bars.contains_key(&bar_id), "the returned player gets the bar");
+        assert_eq!(
+            bars.keys().filter(|id| **id == bar_id).count(),
+            1,
+            "the bar is never duplicated"
+        );
+        drop(bars);
+        {
+            let mut bars = village_lock(bossbars());
+            bars.retain(|id, _| bars_before.contains(id));
+        }
     }
 }
 

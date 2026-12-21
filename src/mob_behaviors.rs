@@ -820,6 +820,30 @@ struct EnderDragonBehavior {
     charge_recovery: u8,
     death_landed: bool,
     previously_killed: bool,
+    /// `EndDragonFight.getCrystalsAlive()`: the anchored crystal list
+    /// `DragonTick` carries is the same set the end fight counts, so the
+    /// closest-node and path searches below can branch on it exactly as
+    /// `EnderDragon.findClosestNode`/`findPath` do.
+    crystals_alive: u32,
+    /// Vanilla's 24-node End island graph (`EnderDragon.nodes` +
+    /// `EnderDragon.nodeAdjacency`).
+    flight: DragonFlightGraph,
+    /// Island surface `flight` was built from; a moved podium rebuilds it.
+    flight_surface_y: Option<i32>,
+    /// `DragonHoldingPatternPhase.currentPath` reduced to the node coordinates
+    /// `Path.getNextNodePos()` returns, plus the `Path.nextNodeIndex` cursor.
+    path: Vec<[i32; 3]>,
+    path_cursor: usize,
+    /// The phase's `targetLocation`: the node the dragon steers at.
+    target_location: Option<[f64; 3]>,
+    /// `DragonHoldingPatternPhase.clockwise` and
+    /// `DragonStrafePlayerPhase.holdingPatternClockwise`: one orbit direction
+    /// shared by the phases that circle the island.
+    clockwise: bool,
+    /// `DragonTakeoffPhase.firstTick`.
+    first_takeoff_tick: bool,
+    /// `Path.isDone()`: the phase path has consumed its final node.
+    path_complete: bool,
 }
 
 impl EnderDragonBehavior {
@@ -837,6 +861,17 @@ impl EnderDragonBehavior {
             charge_recovery: 0,
             death_landed: false,
             previously_killed,
+            crystals_alive: 0,
+            // Rebuilt from the real island surface the first time a caller
+            // names one; the flat placeholder never flies.
+            flight: DragonFlightGraph::vanilla(0),
+            flight_surface_y: None,
+            path: Vec::new(),
+            path_cursor: 0,
+            target_location: None,
+            clockwise: false,
+            first_takeoff_tick: false,
+            path_complete: false,
         }
     }
 
@@ -845,6 +880,13 @@ impl EnderDragonBehavior {
         self.phase_ticks = 0;
         self.charge_target = None;
         self.charge_recovery = 0;
+        // Every path phase's `begin()` drops the path and the steering target;
+        // `DragonTakeoffPhase.begin()` also arms `firstTick`.
+        self.path.clear();
+        self.path_cursor = 0;
+        self.target_location = None;
+        self.path_complete = false;
+        self.first_takeoff_tick = phase == DragonPhase::Takeoff;
         if phase == DragonPhase::SittingFlaming {
             self.flame_count = self.flame_count.saturating_add(1);
         }
@@ -895,6 +937,12 @@ impl EnderDragonBehavior {
         if self.phase == DragonPhase::Dead {
             return None;
         }
+        self.crystals_alive = input.crystals.len() as u32;
+        // The phase machine advances on `Path.isDone()`. `current_waypoint`
+        // maintains that answer from the real node path; the caller's
+        // `path_complete` stays as an independent trigger until it is wired to
+        // the same path, and either one finishing the phase is enough.
+        let path_complete = input.path_complete || self.path_complete;
         let from_perch = mob_behavior_delta(Self::perch(input.portal_y), input.position);
         let near_perch = mob_behavior_dot(from_perch, from_perch) <= 1.0;
         if self.phase == DragonPhase::Dying {
@@ -933,7 +981,7 @@ impl EnderDragonBehavior {
 
         self.phase_ticks = self.phase_ticks.saturating_add(1);
         match self.phase {
-            DragonPhase::HoldingPattern if input.path_complete => {
+            DragonPhase::HoldingPattern if path_complete => {
                 self.strafe_charge = 0;
                 self.strafe_target = input.strafe_target;
                 self.set_phase(if self.strafe_target.is_some() {
@@ -943,7 +991,7 @@ impl EnderDragonBehavior {
                 });
             }
             DragonPhase::StrafePlayer => {
-                if input.strafe_target != self.strafe_target || input.path_complete {
+                if input.strafe_target != self.strafe_target || path_complete {
                     self.set_phase(DragonPhase::LandingApproach);
                 } else if let Some(target) = self.strafe_target {
                     if input.strafe_aligned {
@@ -957,7 +1005,7 @@ impl EnderDragonBehavior {
                     }
                 }
             }
-            DragonPhase::LandingApproach if input.path_complete => {
+            DragonPhase::LandingApproach if path_complete => {
                 self.set_phase(DragonPhase::Landing)
             }
             DragonPhase::Landing if near_perch => {
@@ -1014,12 +1062,444 @@ impl EnderDragonBehavior {
                     self.set_phase(DragonPhase::HoldingPattern);
                 }
             }
-            DragonPhase::Takeoff if input.path_complete => {
+            DragonPhase::Takeoff if path_complete => {
                 self.set_phase(DragonPhase::HoldingPattern)
             }
             _ => {}
         }
         None
+    }
+}
+
+/// `EnderDragon.nodes.length` / `nodeAdjacency.length`.
+const DRAGON_NODE_COUNT: usize = 24;
+
+/// `EnderDragon.nodeAdjacency` (`cia.findClosestNode()` constant pool, offsets
+/// 259..492 of the pinned 1.21.1 jar): bit `n` of entry `i` joins node `i` to
+/// node `n`, and `EnderDragon.findPath` walks exactly these edges.
+///
+/// This is vanilla's own hand-authored topology, carried verbatim. It is not
+/// derivable from the node geometry: nodes 1 and 2 both join inner node 13,
+/// node 12 joins inner nodes 13 and 19, and the inner ring's links to the
+/// centre ring skip by two. Deriving it from a radius threshold would reproduce
+/// a different graph, so the artifact is the only source.
+const DRAGON_NODE_ADJACENCY: [u32; DRAGON_NODE_COUNT] = [
+    6146, 8197, 8202, 16404, 32808, 32848, 65696, 131392, 131712, 263424, 526848, 525313, 1581057,
+    3166214, 2138120, 6373424, 4358208, 12910976, 9044480, 9706496, 15216640, 13688832, 11763712,
+    8257536,
+];
+
+/// `Math.max(this.level().getSeaLevel() + 10, ...)` for nodes that sit on the
+/// island floor: the End's dimension minimum is 0 and its sea level 63, so
+/// every node height floors at 73.
+const DRAGON_NODE_MIN_Y: i32 = 73;
+
+fn dragon_node_distance_sq(from: [i32; 3], to: [i32; 3]) -> i32 {
+    let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    delta.iter().map(|axis| axis * axis).sum()
+}
+
+/// `Pathfinder.Node.distanceTo` (`epq.a(Lepq;)F`): `Mth.sqrt` of the squared
+/// integer delta, in `float` like the bytecode.
+fn dragon_node_distance(from: [i32; 3], to: [i32; 3]) -> f32 {
+    (dragon_node_distance_sq(from, to) as f32).sqrt()
+}
+
+/// Vanilla `EnderDragon`'s 24-node End island flight graph.
+///
+/// The four path phases (`DragonHoldingPatternPhase`,
+/// `DragonLandingApproachPhase`, `DragonTakeoffPhase`,
+/// `DragonStrafePlayerPhase`) all navigate this ring through
+/// `findClosestNode`/`findPath`; nothing else in the fight owns the island
+/// geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragonFlightGraph {
+    nodes: [[i32; 3]; DRAGON_NODE_COUNT],
+    adjacency: [u32; DRAGON_NODE_COUNT],
+}
+
+impl DragonFlightGraph {
+    /// `EnderDragon.findClosestNode()`'s node construction (offsets 9..258).
+    ///
+    /// Rings and heights are vanilla: twelve outer nodes at radius 60 and
+    /// `Math.PI / 12` (30-degree) steps, eight inner nodes at radius 40 and
+    /// `Math.PI / 8` (45-degree) steps, four centre nodes at radius 20 and
+    /// `Math.PI / 4` (90-degree) steps — each at
+    /// `2 * (-PI + step * index)`, floored in `float`. Heights are
+    /// `max(seaLevel + 10, island surface + offset)` with vanilla's offsets:
+    /// +5 on the outer ring, +15 on the inner ring, +5 on the centre ring.
+    ///
+    /// `surface_y` is the island surface at the podium. Vanilla samples
+    /// `Level.getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, (x, 0, z))` once per
+    /// node; the Megu seam carries one island surface, so every node shares it.
+    /// The knob is named `surface_y` rather than folded in so a caller that
+    /// later carries a per-node heightmap only has to pass the samples.
+    fn vanilla(surface_y: i32) -> Self {
+        let nodes = std::array::from_fn(|index| {
+            let (radius, step, ring_index, height_offset) = match index {
+                0..=11 => (60.0_f32, std::f32::consts::PI / 12.0, index as f32, 5),
+                12..=19 => (40.0_f32, std::f32::consts::PI / 8.0, (index - 12) as f32, 15),
+                _ => (20.0_f32, std::f32::consts::PI / 4.0, (index - 20) as f32, 5),
+            };
+            let angle = 2.0 * (-std::f32::consts::PI + step * ring_index);
+            [
+                (radius * angle.cos()).floor() as i32,
+                DRAGON_NODE_MIN_Y.max(surface_y + height_offset),
+                (radius * angle.sin()).floor() as i32,
+            ]
+        });
+        Self {
+            nodes,
+            adjacency: DRAGON_NODE_ADJACENCY,
+        }
+    }
+
+    fn edge(&self, from: usize, to: usize) -> bool {
+        self.adjacency[from] & (1 << to) != 0
+    }
+
+    /// `EnderDragon.findClosestNode(double, double, double)` (667:686): the
+    /// nearest node to the floored position, scanning from node 12 once the
+    /// fight has no live crystals left (vanilla starts the sweep at 12 so a
+    /// crystal-less dragon only uses the inner and centre rings).
+    fn find_closest_node(&self, position: [f64; 3], crystals_alive: u32) -> usize {
+        let mut best = 10_000.0_f32;
+        let mut closest = 0;
+        let target = position.map(|axis| axis.floor() as i32);
+        let first = if crystals_alive == 0 { 12 } else { 0 };
+        for index in first..DRAGON_NODE_COUNT {
+            let distance = dragon_node_distance_sq(self.nodes[index], target) as f32;
+            if distance < best {
+                best = distance;
+                closest = index;
+            }
+        }
+        closest
+    }
+
+    /// `EnderDragon.findPath(int, int, Node)` (691:775) and
+    /// `EnderDragon.reconstructPath` (779:786): A* over `nodeAdjacency`,
+    /// returning the node coordinates from `start` to `target`. `final_node` is
+    /// the phase's steering point when it is not a node (the landing approach
+    /// steers at the podium), appended past the target node exactly as
+    /// `end.cameFrom = node; end = node` does.
+    fn find_path(
+        &self,
+        start: usize,
+        target: usize,
+        final_node: Option<[i32; 3]>,
+        crystals_alive: u32,
+    ) -> Option<Vec<[i32; 3]>> {
+        let mut g = [0.0_f32; DRAGON_NODE_COUNT];
+        let mut h = [0.0_f32; DRAGON_NODE_COUNT];
+        let mut f = [0.0_f32; DRAGON_NODE_COUNT];
+        let mut came_from = [None::<usize>; DRAGON_NODE_COUNT];
+        let mut closed = [false; DRAGON_NODE_COUNT];
+        let end = target;
+        h[start] = dragon_node_distance(self.nodes[start], self.nodes[end]);
+        f[start] = h[start];
+        let mut open = vec![start];
+        let mut best = start;
+        let first = if crystals_alive == 0 { 12 } else { 0 };
+        while !open.is_empty() {
+            // `BinaryHeap.poll()`: lowest `f`, with the lowest node index
+            // breaking a tie so the search stays deterministic.
+            let Some(picked) = open
+                .iter()
+                .enumerate()
+                .min_by(|(left_index, left), (right_index, right)| {
+                    f[**left]
+                        .total_cmp(&f[**right])
+                        .then_with(|| left_index.cmp(right_index))
+                })
+                .map(|(position, _)| position)
+            else {
+                break;
+            };
+            let current = open.remove(picked);
+            if current == end {
+                return Some(self.reconstruct_path(end, &came_from, final_node));
+            }
+            if dragon_node_distance(self.nodes[current], self.nodes[end])
+                < dragon_node_distance(self.nodes[best], self.nodes[end])
+            {
+                best = current;
+            }
+            closed[current] = true;
+            for next in first..DRAGON_NODE_COUNT {
+                if !self.edge(current, next) || closed[next] {
+                    continue;
+                }
+                let cost = g[current] + dragon_node_distance(self.nodes[current], self.nodes[next]);
+                if open.contains(&next) && cost >= g[next] {
+                    continue;
+                }
+                came_from[next] = Some(current);
+                g[next] = cost;
+                h[next] = dragon_node_distance(self.nodes[next], self.nodes[end]);
+                f[next] = g[next] + h[next];
+                if !open.contains(&next) {
+                    open.push(next);
+                }
+            }
+        }
+        if best == start {
+            return None;
+        }
+        // Vanilla logs "Failed to find path from {} to {}" and flies the best
+        // partial path instead of freezing.
+        Some(self.reconstruct_path(best, &came_from, final_node))
+    }
+
+    fn reconstruct_path(
+        &self,
+        end: usize,
+        came_from: &[Option<usize>; DRAGON_NODE_COUNT],
+        final_node: Option<[i32; 3]>,
+    ) -> Vec<[i32; 3]> {
+        let mut path = Vec::with_capacity(DRAGON_NODE_COUNT + 1);
+        if let Some(node) = final_node {
+            path.push(node);
+        }
+        let mut current = end;
+        for _ in 0..DRAGON_NODE_COUNT {
+            path.push(self.nodes[current]);
+            match came_from[current] {
+                Some(previous) => current = previous,
+                None => break,
+            }
+        }
+        path.reverse();
+        path
+    }
+}
+
+/// `DragonHoldingPatternPhase.findNewTarget` ring wrap: with a live fight the
+/// orbit stays on the outer ring (`j %= 12`); without one it wraps onto the
+/// inner ring (`j = (j - 12) & 7; j += 12`).
+fn dragon_holding_orbit_node(node: i32, has_fight: bool) -> usize {
+    if has_fight {
+        node.rem_euclid(12) as usize
+    } else {
+        (((node - 12) & 7) + 12) as usize
+    }
+}
+
+/// `DragonTakeoffPhase.findNewTarget` ring wrap: a fight with live crystals
+/// keeps the outward path on the outer ring, otherwise it lands on the inner
+/// ring (`DragonTakeoffPhase` tests `getCrystalsAlive() > 0`, not `>= 0`).
+fn dragon_takeoff_orbit_node(node: i32, has_fight: bool, crystals_alive: u32) -> usize {
+    if has_fight && crystals_alive > 0 {
+        node.rem_euclid(12) as usize
+    } else {
+        (((node - 12) & 7) + 12) as usize
+    }
+}
+
+impl EnderDragonBehavior {
+    /// The phase path navigator: the waypoint the dragon should fly at this
+    /// tick, maintained from vanilla's 24-node End island graph.
+    ///
+    /// Mirrors the four path phases' `doServerTick`/`findNewTarget`/
+    /// `navigateToNextPathNode` triples: a phase re-path happens only once its
+    /// current path is exhausted, and the steering target is the next node
+    /// (`Path.getNextNodePos()`) with vanilla's
+    /// `y + random.nextFloat() * 20` lift. Reaching a target (`distanceSqr`
+    /// outside `[100, 22500]`, or any collision) advances the path by one node.
+    ///
+    /// `portal_y` is the End podium height: it names the island surface the
+    /// node heights are built from, and the perch the landing/takeoff phases
+    /// steer at. `nearest_target` is the nearest player position, which the
+    /// landing approach and the strafe phase aim with.
+    ///
+    /// Phase transitions stay with `tick`: this only reports
+    /// `path_complete` (vanilla's `Path.isDone()`) through the
+    /// `path_complete` field, which `tick` already acts on. Fields that do not
+    /// fly a path answer their own target, or none at all.
+    pub(crate) fn current_waypoint(
+        &mut self,
+        pos: [f64; 3],
+        portal_y: i32,
+        nearest_target: Option<[f64; 3]>,
+    ) -> Option<[f64; 3]> {
+        match self.phase {
+            DragonPhase::Dead => return None,
+            // `DragonLandingPhase`/`DragonDeathPhase.getFlyTargetLocation`
+            // answer the podium column itself, not a node path.
+            DragonPhase::Landing | DragonPhase::Dying => return Some(Self::perch(portal_y)),
+            // `AbstractDragonSittingPhase` has no fly target: a sitting dragon
+            // holds the perch.
+            DragonPhase::SittingFlaming
+            | DragonPhase::SittingScanning
+            | DragonPhase::SittingAttacking => return None,
+            DragonPhase::ChargingPlayer => return self.charge_target,
+            _ => {}
+        }
+        self.ensure_flight_graph(portal_y);
+        let reached = self.target_location.is_none_or(|target| {
+            let delta = mob_behavior_delta(pos, target);
+            !(100.0..=22_500.0).contains(&mob_behavior_dot(delta, delta))
+        });
+        match self.phase {
+            DragonPhase::Takeoff => {
+                if self.first_takeoff_tick {
+                    self.first_takeoff_tick = false;
+                    self.find_new_target(pos, portal_y, nearest_target);
+                } else if reached {
+                    // `DragonTakeoffPhase.doServerTick`: ten blocks clear of
+                    // the podium hands the dragon back to the holding pattern.
+                    let perch = mob_behavior_delta(pos, Self::perch(portal_y));
+                    if mob_behavior_dot(perch, perch) > 100.0 {
+                        self.path_complete = true;
+                        return self.target_location;
+                    }
+                    self.find_new_target(pos, portal_y, nearest_target);
+                }
+            }
+            _ => {
+                if reached {
+                    self.find_new_target(pos, portal_y, nearest_target);
+                }
+            }
+        }
+        self.target_location
+    }
+
+    fn ensure_flight_graph(&mut self, surface_y: i32) {
+        if self.flight_surface_y == Some(surface_y) {
+            return;
+        }
+        self.flight = DragonFlightGraph::vanilla(surface_y);
+        self.flight_surface_y = Some(surface_y);
+        self.path.clear();
+        self.path_cursor = 0;
+        self.target_location = None;
+        self.path_complete = false;
+    }
+
+    /// Each path phase's `findNewTarget`: re-path only when the current path is
+    /// done, then take the next node.
+    fn find_new_target(
+        &mut self,
+        pos: [f64; 3],
+        portal_y: i32,
+        nearest_target: Option<[f64; 3]>,
+    ) {
+        if self.path.is_empty() || self.path_cursor >= self.path.len() {
+            match self.phase {
+                DragonPhase::LandingApproach => {
+                    self.build_landing_approach_path(pos, portal_y, nearest_target)
+                }
+                DragonPhase::Takeoff => self.build_takeoff_path(pos, portal_y),
+                // `DragonStrafePlayerPhase.findNewTarget` and
+                // `DragonHoldingPatternPhase.findNewTarget` share the orbit
+                // walk; the holding pattern is the fallback for any phase that
+                // still steers a path.
+                _ => self.build_orbit_path(pos),
+            }
+        }
+        self.navigate_to_next_path_node();
+    }
+
+    fn build_orbit_path(&mut self, pos: [f64; 3]) {
+        let start = self
+            .flight
+            .find_closest_node(pos, self.crystals_alive);
+        let mut target = start as i32;
+        if world_rng::next_below(8) == 0 {
+            self.clockwise = !self.clockwise;
+            target += 6;
+        }
+        target += if self.clockwise { 1 } else { -1 };
+        // Every dragon this unit drives belongs to a live end fight, so the
+        // holding pattern's `dragonFight != null` branch is the live one.
+        let target = dragon_holding_orbit_node(target, true);
+        self.set_path(start, target, None);
+    }
+
+    fn build_landing_approach_path(
+        &mut self,
+        pos: [f64; 3],
+        portal_y: i32,
+        nearest_target: Option<[f64; 3]>,
+    ) {
+        let start = self
+            .flight
+            .find_closest_node(pos, self.crystals_alive);
+        let target = match nearest_target {
+            // `DragonLandingApproachPhase.findNewTarget`: the approach node is
+            // the node nearest `-normalize(player(x, 0, z)) * 40, 105, ...`.
+            Some(target) => {
+                let heading = mob_behavior_unit([target[0], 0.0, target[2]]);
+                self.flight.find_closest_node(
+                    [-heading[0] * 40.0, 105.0, -heading[2] * 40.0],
+                    self.crystals_alive,
+                )
+            }
+            None => self.flight.find_closest_node(
+                [40.0, f64::from(portal_y), 0.0],
+                self.crystals_alive,
+            ),
+        };
+        // The final node is the podium column the landing phase then descends.
+        self.set_path(start, target, Some([0, portal_y, 0]));
+    }
+
+    fn build_takeoff_path(&mut self, pos: [f64; 3], portal_y: i32) {
+        let start = self
+            .flight
+            .find_closest_node(pos, self.crystals_alive);
+        // `DragonTakeoffPhase.findNewTarget` reads `getHeadLookVector(1.0F)`.
+        // The dragon's rotation lives in the mob movement state, not in this
+        // unit, so the takeoff aims along the podium-to-dragon bearing, which
+        // is the same outward heading the look vector carries while the dragon
+        // climbs off the perch.
+        let perch = Self::perch(portal_y);
+        let look = mob_behavior_unit([
+            pos[0] - perch[0],
+            0.0,
+            pos[2] - perch[2],
+        ]);
+        let target = self.flight.find_closest_node(
+            [-look[0] * 40.0, 105.0, -look[2] * 40.0],
+            self.crystals_alive,
+        );
+        let target = dragon_takeoff_orbit_node(target as i32, true, self.crystals_alive);
+        self.set_path(start, target, None);
+    }
+
+    fn set_path(&mut self, start: usize, target: usize, final_node: Option<[i32; 3]>) {
+        self.path = self
+            .flight
+            .find_path(start, target, final_node, self.crystals_alive)
+            .unwrap_or_default();
+        self.path_cursor = 0;
+        self.path_complete = false;
+    }
+
+    /// `navigateToNextPathNode`: consume the next node and turn it into the
+    /// steering target with vanilla's random vertical lift.
+    fn navigate_to_next_path_node(&mut self) {
+        // `DragonTakeoffPhase.navigateToNextPathNode` advances once before it
+        // reads the node, so a takeoff spends two nodes per call.
+        if self.phase == DragonPhase::Takeoff {
+            self.path_cursor = self.path_cursor.saturating_add(1);
+        }
+        if self.path_cursor >= self.path.len() {
+            self.path_complete = true;
+            return;
+        }
+        let node = self.path[self.path_cursor];
+        self.path_cursor += 1;
+        self.path_complete = self.path_cursor >= self.path.len();
+        // `do { e = (float)y + random.nextFloat() * 20.0F } while (e < y)`:
+        // the draw is non-negative, so the loop never repeats.
+        let lift = world_rng::next_f64() as f32 * 20.0;
+        self.target_location = Some([
+            f64::from(node[0]),
+            f64::from(node[1] as f32 + lift),
+            f64::from(node[2]),
+        ]);
     }
 }
 
@@ -7801,6 +8281,415 @@ mod mob_behaviors_tests {
             assert_eq!(dragon.tick(tick), None);
         }
         assert_eq!(dragon.phase, DragonPhase::HoldingPattern);
+    }
+
+    /// `EnderDragon.findClosestNode()`'s node table, evaluated from the vanilla
+    /// `float` expression (`2.0f * (-PI + step * index)`, `Mth.cos`/`Mth.sin`,
+    /// `Mth.floor`) for an island surface at 65: the outer and centre rings
+    /// floor at `max(63 + 10, 65 + 5) = 73` and the inner ring at
+    /// `max(73, 65 + 15) = 80`.
+    const VANILLA_DRAGON_NODES: [[i32; 3]; DRAGON_NODE_COUNT] = [
+        [60, 73, -1],
+        [51, 73, 29],
+        [29, 73, 51],
+        [0, 73, 60],
+        [-30, 73, 51],
+        [-52, 73, 30],
+        [-60, 73, 0],
+        [-52, 73, -31],
+        [-31, 73, -52],
+        [-1, 73, -60],
+        [29, 73, -52],
+        [51, 73, -30],
+        [40, 80, -1],
+        [28, 80, 28],
+        [0, 80, 40],
+        [-29, 80, 28],
+        [-40, 80, 0],
+        [-29, 80, -29],
+        [-1, 80, -40],
+        [28, 80, -29],
+        [20, 73, -1],
+        [0, 73, 20],
+        [-20, 73, 0],
+        [-1, 73, -20],
+    ];
+
+    fn dragon_node_id(graph: &DragonFlightGraph, node: [i32; 3]) -> usize {
+        graph
+            .nodes
+            .iter()
+            .position(|candidate| *candidate == node)
+            .unwrap_or_else(|| panic!("{node:?} is not a vanilla node"))
+    }
+
+    /// The node a flying waypoint belongs to. `navigateToNextPathNode` lifts the
+    /// node height by `random.nextFloat() * 20`, so only the horizontal
+    /// coordinates identify the node.
+    fn dragon_node_at(graph: &DragonFlightGraph, waypoint: [f64; 3]) -> usize {
+        let x = waypoint[0].floor() as i32;
+        let z = waypoint[2].floor() as i32;
+        graph
+            .nodes
+            .iter()
+            .position(|node| node[0] == x && node[2] == z)
+            .unwrap_or_else(|| panic!("{waypoint:?} is not over a vanilla node"))
+    }
+
+    #[test]
+    fn ender_dragon_flight_graph_matches_the_vanilla_node_ring_and_adjacency() {
+        let graph = DragonFlightGraph::vanilla(65);
+        assert_eq!(graph.nodes, VANILLA_DRAGON_NODES);
+        assert_eq!(graph.adjacency, DRAGON_NODE_ADJACENCY);
+
+        // Radii are 60 / 40 / 20; flooring a float cosine never moves a node
+        // more than one block off its ring.
+        for (index, node) in graph.nodes.iter().enumerate() {
+            let radius = match index {
+                0..=11 => 60.0,
+                12..=19 => 40.0,
+                _ => 20.0,
+            };
+            let horizontal = f64::from(node[0]).hypot(f64::from(node[2]));
+            assert!(
+                (horizontal - radius).abs() <= 1.5,
+                "node {index} sits {horizontal} from the axis, not {radius}"
+            );
+        }
+        // Angles step at 30 / 45 / 90 degrees (`TAU / count`): neighbouring
+        // ring nodes are one `2 * radius * sin(step / 2)` chord apart.
+        for (ring, count, radius, step) in [
+            (0_usize, 12_usize, 60.0_f64, std::f64::consts::TAU / 12.0),
+            (12, 8, 40.0, std::f64::consts::TAU / 8.0),
+            (20, 4, 20.0, std::f64::consts::TAU / 4.0),
+        ] {
+            let chord = 2.0 * radius * (step / 2.0).sin();
+            for offset in 0..count {
+                let from = graph.nodes[ring + offset];
+                let to = graph.nodes[ring + (offset + 1) % count];
+                let measured = f64::from(to[0] - from[0]).hypot(f64::from(to[2] - from[2]));
+                assert!(
+                    (measured - chord).abs() <= 2.0,
+                    "ring {ring} chord {measured} is not close to {chord}"
+                );
+            }
+        }
+
+        // Degrees, symmetry and the mask shape vanilla hard-codes.
+        let mut degrees = Vec::new();
+        for from in 0..DRAGON_NODE_COUNT {
+            let neighbours: Vec<usize> = (0..DRAGON_NODE_COUNT)
+                .filter(|to| graph.edge(from, *to))
+                .collect();
+            degrees.push(neighbours.len());
+            for to in neighbours {
+                assert!(
+                    graph.edge(to, from),
+                    "vanilla adjacency is symmetric, but {from} -> {to} has no reverse edge"
+                );
+            }
+        }
+        assert_eq!(
+            degrees,
+            vec![3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 6, 4, 6, 4, 6, 4, 6, 6, 6, 6, 6]
+        );
+        // The outer ring is a 12-cycle that also joins the inner ring.
+        assert_eq!(
+            (0..DRAGON_NODE_COUNT)
+                .filter(|to| graph.edge(0, *to))
+                .collect::<Vec<_>>(),
+            vec![1, 11, 12]
+        );
+        // Node 12 is the inner ring's outer joint; the centre ring joins every
+        // inner node its two halves touch.
+        assert_eq!(
+            (0..DRAGON_NODE_COUNT)
+                .filter(|to| graph.edge(12, *to))
+                .collect::<Vec<_>>(),
+            vec![0, 13, 19, 20]
+        );
+        assert_eq!(
+            (0..DRAGON_NODE_COUNT)
+                .filter(|to| graph.edge(20, *to))
+                .collect::<Vec<_>>(),
+            vec![12, 13, 19, 21, 22, 23]
+        );
+    }
+
+    #[test]
+    fn ender_dragon_find_path_returns_the_vanilla_node_chains() {
+        let graph = DragonFlightGraph::vanilla(65);
+        let chain = |path: Option<Vec<[i32; 3]>>| -> Vec<usize> {
+            path.expect("the vanilla graph is connected")
+                .iter()
+                .map(|node| dragon_node_id(&graph, *node))
+                .collect()
+        };
+        // Outer ring to centre ring, inner to centre, around the outer ring,
+        // and the wraparound through the inner ring.
+        assert_eq!(chain(graph.find_path(0, 20, None, 1)), vec![0, 12, 20]);
+        assert_eq!(chain(graph.find_path(12, 20, None, 1)), vec![12, 20]);
+        assert_eq!(chain(graph.find_path(5, 9, None, 1)), vec![5, 6, 7, 8, 9]);
+        assert_eq!(chain(graph.find_path(0, 19, None, 1)), vec![0, 12, 19]);
+        assert_eq!(chain(graph.find_path(23, 0, None, 1)), vec![23, 20, 12, 0]);
+        assert_eq!(chain(graph.find_path(3, 17, None, 1)), vec![3, 14, 21, 22, 17]);
+        // A path to itself is the node, and the landing approach's podium node
+        // is appended past the target node.
+        assert_eq!(chain(graph.find_path(21, 21, None, 1)), vec![21]);
+        assert_eq!(
+            graph.find_path(0, 20, Some([0, 65, 0]), 1),
+            Some(vec![
+                VANILLA_DRAGON_NODES[0],
+                VANILLA_DRAGON_NODES[12],
+                VANILLA_DRAGON_NODES[20],
+                [0, 65, 0]
+            ])
+        );
+
+        // Every returned chain walks real edges, starts and ends where it
+        // should, and every node reaches every other node.
+        for start in 0..DRAGON_NODE_COUNT {
+            for target in 0..DRAGON_NODE_COUNT {
+                let path = graph
+                    .find_path(start, target, None, 1)
+                    .expect("every node reaches every node");
+                assert_eq!(path.first(), Some(&graph.nodes[start]), "{start} -> {target}");
+                assert_eq!(path.last(), Some(&graph.nodes[target]), "{start} -> {target}");
+                for pair in path.windows(2) {
+                    let from = dragon_node_id(&graph, pair[0]);
+                    let to = dragon_node_id(&graph, pair[1]);
+                    assert!(graph.edge(from, to), "{start} -> {target} walks {from} -> {to}");
+                }
+            }
+        }
+        // Without live crystals the search only expands from node 12, so the
+        // path walks the inner ring before it reaches an outer node.
+        assert!(graph.find_path(12, 20, None, 0).is_some());
+    }
+
+    #[test]
+    fn ender_dragon_closest_node_respects_the_crystal_ring_gate() {
+        let graph = DragonFlightGraph::vanilla(65);
+        for (index, node) in graph.nodes.iter().enumerate() {
+            let position = [
+                f64::from(node[0]) + 0.5,
+                f64::from(node[1]),
+                f64::from(node[2]) + 0.5,
+            ];
+            assert_eq!(graph.find_closest_node(position, 1), index);
+        }
+        // `findClosestNode` sweeps from node 12 once the fight has no live
+        // crystals, so an outer-ring position answers an inner node.
+        let outer = graph.nodes[6];
+        let position = [
+            f64::from(outer[0]) + 0.5,
+            f64::from(outer[1]),
+            f64::from(outer[2]) + 0.5,
+        ];
+        assert!(graph.find_closest_node(position, 0) >= 12);
+        assert_eq!(graph.find_closest_node(position, 1), 6);
+    }
+
+    #[test]
+    fn ender_dragon_orbit_ring_wrap_matches_holding_and_takeoff_phases() {
+        // `DragonHoldingPatternPhase.findNewTarget`: with a fight the orbit
+        // stays on the outer ring (`j %= 12`, negative values wrapped up).
+        assert_eq!(dragon_holding_orbit_node(12, true), 0);
+        assert_eq!(dragon_holding_orbit_node(25, true), 1);
+        assert_eq!(dragon_holding_orbit_node(-1, true), 11);
+        // Without one it wraps onto the inner ring (`((j - 12) & 7) + 12`).
+        assert_eq!(dragon_holding_orbit_node(11, false), 19);
+        assert_eq!(dragon_holding_orbit_node(20, false), 12);
+        // `DragonTakeoffPhase.findNewTarget` tests `getCrystalsAlive() > 0`.
+        assert_eq!(dragon_takeoff_orbit_node(16, true, 1), 4);
+        assert_eq!(dragon_takeoff_orbit_node(25, true, 3), 1);
+        assert_eq!(dragon_takeoff_orbit_node(16, true, 0), 16);
+    }
+
+    #[test]
+    fn ender_dragon_holding_pattern_orbits_the_node_graph() {
+        let saved_rng = world_rng::saved_state();
+        world_rng::seed(1_721);
+        let portal_y = 80;
+        let graph = DragonFlightGraph::vanilla(portal_y);
+        let mut dragon = EnderDragonBehavior::new(false);
+        // A live end fight still has crystals, so the sweep starts at node 0.
+        dragon.crystals_alive = 1;
+        let mut cursor = [60.5, f64::from(VANILLA_DRAGON_NODES[0][1]) + 12.0, -0.5];
+        let mut first = None;
+        let mut visited = Vec::new();
+        for step in 0..8 {
+            let waypoint = dragon
+                .current_waypoint(cursor, portal_y, None)
+                .expect("the holding pattern always has a waypoint");
+            let id = dragon_node_at(&graph, waypoint);
+            visited.push(id);
+            first.get_or_insert(id);
+            if step == 0 {
+                // The orbit target sits on the outer ring and the path starts
+                // at the node the dragon is closest to.
+                assert_eq!(dragon.path.first(), Some(&graph.nodes[0]));
+                let target = dragon_node_id(&graph, *dragon.path.last().expect("orbit path"));
+                assert!(
+                    target < 12,
+                    "holding pattern target {target} is not on the outer ring"
+                );
+                for pair in dragon.path.windows(2) {
+                    let from = dragon_node_id(&graph, pair[0]);
+                    let to = dragon_node_id(&graph, pair[1]);
+                    assert!(graph.edge(from, to), "holding path walks {from} -> {to}");
+                }
+            }
+            // Flying to the waypoint is what advances the path by one node.
+            cursor = waypoint;
+            if dragon.path_complete {
+                break;
+            }
+        }
+        assert_eq!(
+            first.expect("a first waypoint"),
+            0,
+            "the dragon starts at node 0, so the first node is node 0"
+        );
+        assert!(!visited.is_empty());
+        // Path completion hands the phase machine the vanilla transition: with
+        // no strafe target the holding pattern picks the landing approach.
+        assert!(dragon.path_complete, "walking the path completes it");
+        assert_eq!(dragon.tick(dragon_tick(&[])), None);
+        assert_eq!(dragon.phase, DragonPhase::LandingApproach);
+        assert!(!dragon.path_complete, "a phase change starts a fresh path");
+
+        // `random.nextInt(8) == 0` reverses the orbit (`clockwise`), and the two
+        // directions take opposite ring steps. The phase's own first draw is
+        // the same `next_below(8)`, so replaying the stream pins the arithmetic
+        // instead of hoping the roll lands.
+        let state = world_rng::saved_state();
+        let draw = world_rng::next_below(8);
+        world_rng::restore(state);
+        let was_clockwise = dragon.clockwise;
+        dragon.set_phase(DragonPhase::HoldingPattern);
+        dragon.crystals_alive = 1;
+        assert!(dragon.current_waypoint(cursor, portal_y, None).is_some());
+        assert_eq!(
+            dragon.clockwise != was_clockwise,
+            draw == 0,
+            "a zero draw must reverse the orbit"
+        );
+        let start_node = dragon_node_id(&graph, dragon.path[0]) as i32;
+        let target = dragon_node_id(&graph, *dragon.path.last().expect("orbit path")) as i32;
+        let mut stepped = start_node;
+        if draw == 0 {
+            stepped += 6;
+        }
+        stepped += if dragon.clockwise { 1 } else { -1 };
+        assert_eq!(target, dragon_holding_orbit_node(stepped, true) as i32);
+        assert!(target < 12, "orbit target {target} left the outer ring");
+        world_rng::restore(saved_rng);
+    }
+
+    #[test]
+    fn ender_dragon_landing_approach_paths_to_the_podium_column() {
+        let saved_rng = world_rng::saved_state();
+        let portal_y = 80;
+        let graph = DragonFlightGraph::vanilla(portal_y);
+        let mut dragon = EnderDragonBehavior::new(false);
+        dragon.crystals_alive = 1;
+        dragon.set_phase(DragonPhase::LandingApproach);
+        let player = [100.0, f64::from(portal_y), 0.0];
+        let mut cursor = [0.5, f64::from(portal_y), 120.5];
+        assert!(dragon
+            .current_waypoint(cursor, portal_y, Some(player))
+            .is_some());
+        // The approach path ends on the podium column, the extra final node
+        // vanilla attaches to the target node.
+        assert_eq!(dragon.path.last(), Some(&[0, portal_y, 0]));
+        assert!(dragon.path.len() >= 3, "{:?}", dragon.path);
+        for pair in dragon.path.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            if to == [0, portal_y, 0] {
+                continue;
+            }
+            let from = dragon_node_id(&graph, from);
+            let to = dragon_node_id(&graph, to);
+            assert!(graph.edge(from, to), "approach path walks {from} -> {to}");
+        }
+        for _ in 0..8 {
+            if dragon.path_complete {
+                break;
+            }
+            cursor = dragon
+                .current_waypoint(cursor, portal_y, Some(player))
+                .expect("approach waypoint");
+        }
+        assert!(dragon.path_complete, "the approach path completes");
+        assert_eq!(dragon.tick(dragon_tick(&[])), None);
+        assert_eq!(dragon.phase, DragonPhase::Landing);
+        world_rng::restore(saved_rng);
+    }
+
+    #[test]
+    fn ender_dragon_takeoff_climbs_from_the_centre_ring_to_the_outer_ring() {
+        let saved_rng = world_rng::saved_state();
+        let portal_y = 80;
+        let graph = DragonFlightGraph::vanilla(portal_y);
+        let mut dragon = EnderDragonBehavior::new(false);
+        dragon.crystals_alive = 1;
+        dragon.set_phase(DragonPhase::Takeoff);
+        assert!(dragon.first_takeoff_tick);
+        let perch_side = [20.0, f64::from(portal_y), 0.0];
+        assert!(dragon
+            .current_waypoint(perch_side, portal_y, None)
+            .is_some());
+        assert!(!dragon.first_takeoff_tick, "the first takeoff tick re-paths");
+        assert_eq!(dragon_node_id(&graph, dragon.path[0]), 20);
+        let target = dragon_node_id(&graph, *dragon.path.last().expect("takeoff path"));
+        assert!(
+            target < 12,
+            "a crystal-fed takeoff climbs to the outer ring, got {target}"
+        );
+
+        // The same takeoff without live crystals wraps onto the inner ring,
+        // because `DragonTakeoffPhase` tests `getCrystalsAlive() > 0`.
+        let mut bare = EnderDragonBehavior::new(false);
+        bare.set_phase(DragonPhase::Takeoff);
+        assert!(bare.current_waypoint(perch_side, portal_y, None).is_some());
+        let target = dragon_node_id(&graph, *bare.path.last().expect("takeoff path"));
+        assert!(
+            (12..20).contains(&target),
+            "a crystal-less takeoff wraps onto the inner ring, got {target}"
+        );
+
+        // Ten blocks clear of the podium hands the dragon to the holding
+        // pattern; until then the takeoff path keeps steering it.
+        let mut climbing = EnderDragonBehavior::new(false);
+        climbing.set_phase(DragonPhase::Takeoff);
+        let mut cursor = perch_side;
+        for _ in 0..8 {
+            cursor = climbing
+                .current_waypoint(cursor, portal_y, None)
+                .expect("takeoff waypoint");
+            if climbing.path_complete {
+                break;
+            }
+        }
+        assert!(climbing.path_complete);
+        assert_eq!(climbing.tick(dragon_tick(&[])), None);
+        assert_eq!(climbing.phase, DragonPhase::HoldingPattern);
+        world_rng::restore(saved_rng);
+    }
+
+    #[test]
+    fn ender_dragon_flight_graph_rebuilds_when_the_island_surface_moves() {
+        let saved_rng = world_rng::saved_state();
+        let mut dragon = EnderDragonBehavior::new(false);
+        dragon.crystals_alive = 1;
+        let _ = dragon.current_waypoint([60.5, 78.0, -0.5], 65, None);
+        assert_eq!(dragon.flight.nodes[0][1], 73);
+        assert!(!dragon.path.is_empty());
+        let _ = dragon.current_waypoint([60.5, 78.0, -0.5], 90, None);
+        assert_eq!(dragon.flight.nodes[0][1], 95);
+        assert_eq!(dragon.flight_surface_y, Some(90));
+        world_rng::restore(saved_rng);
     }
 
     #[test]

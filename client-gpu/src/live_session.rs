@@ -2070,64 +2070,38 @@ fn firework_is_far(camera: Option<[f64; 3]>, pos: [f64; 3]) -> bool {
     squared >= FAR_BLAST_DISTANCE_SQUARED
 }
 
-/// `level_event` id → `(sound name, source category, volume, pitch)` —
-/// the sound half of vanilla `LevelEventHandler`. Category follows the
-/// vanilla source table (4 blocks, 5 hostile, 6 neutral, 7 players);
-/// the block-break id `2001` is handled separately by the caller since
-/// its `data` field carries a block-state id.
-fn level_event_sound(event: i32, _data: i32) -> Option<(&'static str, i32, f32, f32)> {
-    Some(match event {
-        1000 => ("minecraft:block.dispenser.dispense", 4, 1.0, 1.0),
-        1001 => ("minecraft:block.dispenser.fail", 4, 1.0, 1.0),
-        1002 => ("minecraft:block.dispenser.launch", 4, 1.0, 1.0),
-        1003 => ("minecraft:entity.endereye.launch", 6, 1.0, 1.0),
-        1004 => ("minecraft:entity.firework_rocket.launch", 8, 1.0, 1.0),
-        1005 => ("minecraft:block.iron_door.open", 4, 1.0, 1.0),
-        1006 => ("minecraft:block.wooden_door.open", 4, 1.0, 1.0),
-        1007 => ("minecraft:block.wooden_trapdoor.open", 4, 1.0, 1.0),
-        1008 => ("minecraft:block.fence_gate.open", 4, 1.0, 1.0),
-        1009 => ("minecraft:block.fire.extinguish", 4, 1.0, 1.0),
-        1011 => ("minecraft:block.iron_door.close", 4, 1.0, 1.0),
-        1012 => ("minecraft:block.wooden_door.close", 4, 1.0, 1.0),
-        1013 => ("minecraft:block.wooden_trapdoor.close", 4, 1.0, 1.0),
-        1014 => ("minecraft:block.fence_gate.close", 4, 1.0, 1.0),
-        1015 => ("minecraft:entity.ghast.warn", 5, 1.0, 1.0),
-        1016 => ("minecraft:entity.ghast.shoot", 5, 1.0, 1.0),
-        1017 => ("minecraft:entity.ender_dragon.shoot", 5, 1.0, 1.0),
-        1018 => ("minecraft:entity.blaze.shoot", 5, 1.0, 1.0),
-        1019 => ("minecraft:entity.zombie.attack_wooden_door", 5, 1.0, 1.0),
-        1020 => ("minecraft:entity.zombie.attack_iron_door", 5, 1.0, 1.0),
-        1021 => ("minecraft:entity.zombie.break_wooden_door", 5, 1.0, 1.0),
-        1022 => ("minecraft:entity.wither.break_block", 5, 1.0, 1.0),
-        1023 => ("minecraft:entity.wither.spawn", 5, 1.0, 1.0),
-        1024 => ("minecraft:entity.wither.shoot", 5, 1.0, 1.0),
-        1025 => ("minecraft:entity.bat.takeoff", 6, 1.0, 1.0),
-        1026 => ("minecraft:entity.zombie.infect", 5, 1.0, 1.0),
-        1027 => ("minecraft:entity.zombie_villager.converted", 6, 1.0, 1.0),
-        1028 => ("minecraft:entity.ender_dragon.death", 5, 1.0, 1.0),
-        1029 => ("minecraft:block.anvil.destroy", 4, 1.0, 1.0),
-        1030 => ("minecraft:block.anvil.use", 4, 1.0, 1.0),
-        1031 => ("minecraft:block.anvil.land", 4, 1.0, 1.0),
-        1032 => ("minecraft:block.portal.travel", 7, 1.0, 1.0),
-        1033 => ("minecraft:block.chorus_flower.grow", 4, 1.0, 1.0),
-        1034 => ("minecraft:block.chorus_flower.death", 4, 1.0, 1.0),
-        1035 => ("minecraft:block.brewing_stand.brew", 4, 1.0, 1.0),
-        1036 => ("minecraft:block.iron_trapdoor.close", 4, 1.0, 1.0),
-        1037 => ("minecraft:block.iron_trapdoor.open", 4, 1.0, 1.0),
-        1039 => ("minecraft:entity.phantom.bite", 5, 1.0, 1.0),
-        1041 => ("minecraft:entity.zombie.converted_to_drowned", 5, 1.0, 1.0),
-        1042 => ("minecraft:block.grindstone.use", 4, 1.0, 1.0),
-        1043 => ("minecraft:item.book.page_turn", 6, 1.0, 1.0),
-        1044 => ("minecraft:block.smithing_table.use", 4, 1.0, 1.0),
-        1047 => ("minecraft:item.bone_meal.use", 4, 1.0, 1.0),
-        1501 => ("minecraft:block.lava.extinguish", 4, 1.0, 1.0),
-        1502 => ("minecraft:block.redstone_torch.burnout", 4, 1.0, 1.0),
-        1503 => ("minecraft:block.end_portal_frame.fill", 4, 1.0, 1.0),
-        2002 => ("minecraft:entity.splash_potion.break", 6, 1.0, 1.0),
-        2003 => ("minecraft:entity.endereye.death", 6, 1.0, 1.0),
-        2008 => ("minecraft:entity.dragon_fireball.explode", 5, 1.0, 1.0),
-        _ => return None,
-    })
+/// One level-event float: the literal the case pushed, or the term it computed.
+///
+/// `None` means the fact is not this call's to invent — a row whose floats
+/// belong to another owner, or a term that needs a scalar this call did not
+/// have.
+fn level_event_scalar(
+    literal: Option<f32>,
+    term: Option<&megu_client::level_event_sounds::FloatTerm>,
+    draw: &mut dyn FnMut() -> f32,
+    group: Option<(f32, f32)>,
+) -> Option<f32> {
+    match (literal, term) {
+        (Some(value), _) => Some(value),
+        (None, Some(term)) => term.eval(draw, group),
+        (None, None) => None,
+    }
+}
+
+/// The sound one `SoundType` member names, `None` for a member the group has no
+/// event for.
+fn block_group_sound<'a>(
+    group: &'a crate::block_sound_facts::BlockSoundGroup,
+    member: &str,
+) -> Option<&'a str> {
+    match member {
+        "break" => Some(group.break_sound.as_str()),
+        "place" => Some(group.place_sound.as_str()),
+        "step" => Some(group.step_sound.as_str()),
+        "hit" => Some(group.hit_sound.as_str()),
+        "fall" => Some(group.fall_sound.as_str()),
+        _ => None,
+    }
 }
 
 /// Pitch the `explode` packet's sound plays at. Vanilla draws
@@ -16087,8 +16061,11 @@ impl LiveSession {
     /// `level_event` id → spatial sound (+ the tactile spark burst for
     /// the block-break family). The bounded record queue in
     /// [`WorldState::level_events`](megu_client::world::WorldState) keeps
-    /// the history; this is the live feedback half. Ids follow the
-    /// vanilla `LevelEvent` ordinals.
+    /// the history; this is the live feedback half.
+    ///
+    /// The sound itself is not decided here: `WorldState` already projected the
+    /// id's row from `assets/level_event_sounds_1211.json` onto this packet, so
+    /// this only plays the cue the vanilla `LevelRenderer` case describes.
     fn apply_level_event(&mut self, event: i32, pos: [i32; 3], data: i32) {
         let center = [
             pos[0] as f32 + 0.5,
@@ -16096,65 +16073,44 @@ impl LiveSession {
             pos[2] as f32 + 0.5,
         ];
         if event == 2001 {
-            // Block break: `data` is the destroyed block-state id. Vanilla's
-            // `LevelRenderer` 2001 path reads the state's `SoundType` and
-            // plays `break` at the group's volume with the pitch jittered
-            // into `pitch * [0.8, 1.2)`; a name outside the vanilla table
-            // (modded block, missing artifact) takes the documented
-            // stone-break no-fact path.
-            let state = data.max(0) as u32;
-            let group = state_block_name(&self.world, self.mod_registry.as_ref(), state)
-                .and_then(block_sound_group_fact);
-            let jitter = {
-                let seed = self.next_particle_seed(center.map(f64::from));
-                ((seed >> 40) as f32 / 16777216.0) * 0.4 + 0.8
-            };
-            let (sound, volume, pitch) = match group {
-                Some(group) => (
-                    format!("minecraft:{}", group.break_sound),
-                    group.volume,
-                    group.pitch * jitter,
-                ),
-                None => ("minecraft:block.stone.break".to_string(), 1.0, jitter),
-            };
-            self.emit_effect_sound(&sound, 4, volume, pitch, center);
+            // Block break: `data` is the destroyed block-state id.
             // `ClientLevel.addDestroyBlockEffect` is a one-liner into
             // `ParticleEngine.destroy(pos, state)`: the state's own shape boxes
             // seed a `0.25`-block lattice of `TerrainParticle`s. Megu spawned a
             // fixed `OreOrStone` spark burst here instead
             // (`audit/gfx-particles-effects-jar-audit-20261129.md` BP-1).
+            let state = data.max(0) as u32;
             let mut boxes = Vec::new();
             self.world
                 .blocks
                 .push_collision_aabbs(state, pos[0], pos[1], pos[2], &mut boxes);
-            if boxes.is_empty() {
-                // Air, or a state with no shape of its own: vanilla's
-                // `forAllBoxes` visits nothing either.
-                return;
+            if !boxes.is_empty() {
+                let shapes: Vec<[f64; 6]> = boxes
+                    .iter()
+                    .map(|aabb| {
+                        // `VoxelShape.forAllBoxes` yields block-space boxes; the
+                        // table returns them already offset by `pos`.
+                        let origin = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
+                        [
+                            aabb.min[0] - origin[0],
+                            aabb.min[1] - origin[1],
+                            aabb.min[2] - origin[2],
+                            aabb.max[0] - origin[0],
+                            aabb.max[1] - origin[1],
+                            aabb.max[2] - origin[2],
+                        ]
+                    })
+                    .collect();
+                if self.within_simulation_distance(f64::from(pos[0]), f64::from(pos[2])) {
+                    let sprite = self.block_particle_sprite(state);
+                    let seed = self.next_particle_seed(center.map(f64::from));
+                    self.vanilla_particles
+                        .spawn_terrain_destroy(state, pos, &shapes, sprite, seed);
+                }
             }
-            let shapes: Vec<[f64; 6]> = boxes
-                .iter()
-                .map(|aabb| {
-                    // `VoxelShape.forAllBoxes` yields block-space boxes; the
-                    // table returns them already offset by `pos`.
-                    let origin = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
-                    [
-                        aabb.min[0] - origin[0],
-                        aabb.min[1] - origin[1],
-                        aabb.min[2] - origin[2],
-                        aabb.max[0] - origin[0],
-                        aabb.max[1] - origin[1],
-                        aabb.max[2] - origin[2],
-                    ]
-                })
-                .collect();
-            if self.within_simulation_distance(f64::from(pos[0]), f64::from(pos[2])) {
-                let sprite = self.block_particle_sprite(state);
-                let seed = self.next_particle_seed(center.map(f64::from));
-                self.vanilla_particles
-                    .spawn_terrain_destroy(state, pos, &shapes, sprite, seed);
-            }
-            return;
+            // The break sound is the case's own, played whether or not the
+            // scattered state has a shape to draw (a state with no boxes is
+            // air, and vanilla's `forAllBoxes` visits nothing).
         }
         if matches!(event, 1505 | 2005) {
             self.on_tree_shake(center, None, (data.max(1) as f32 / 20.0).clamp(0.2, 1.0));
@@ -16168,9 +16124,60 @@ impl LiveSession {
                 seed_tick: tick,
             });
         }
-        if let Some((name, category, volume, pitch)) = level_event_sound(event, data) {
-            self.emit_effect_sound(name, category, volume, pitch, center);
-        }
+        self.play_level_event_sound(event);
+    }
+
+    /// Play the sound `WorldState` queued for one `level_event`, resolved from
+    /// `assets/level_event_sounds_1211.json`.
+    ///
+    /// The row names the sound, the source category and the two floats: a
+    /// pushed literal, or a term evaluated here with the client's own random
+    /// source. A `block_sound_group:` row names the destroyed block state
+    /// (`data`) instead, and its terms read that state's `SoundType` scalars —
+    /// the vanilla `2001` case's `(volume + 1) / 2` and `pitch * 0.8`.
+    fn play_level_event_sound(&mut self, event: i32) {
+        let cue = loop {
+            let Some(queued) = self.world.level_event_sound_cues.pop_front() else {
+                return;
+            };
+            if queued.event == event {
+                break queued;
+            }
+        };
+        let group = cue
+            .block_sound_group
+            .as_deref()
+            .and_then(|_| {
+                state_block_name(&self.world, self.mod_registry.as_ref(), cue.data.max(0) as u32)
+            })
+            .and_then(block_sound_group_fact);
+        let name = match (cue.name.as_deref(), cue.block_sound_group.as_deref(), group) {
+            (Some(name), _, _) => Some(name.to_owned()),
+            (None, Some(member), Some(group)) => {
+                block_group_sound(group, member).map(|sound| format!("minecraft:{sound}"))
+            }
+            _ => None,
+        };
+        let Some(name) = name else {
+            return;
+        };
+        // A row that names a sound also names the source it plays on; the
+        // ordinal is the wire category id.
+        let Some(category) = cue.source_id.map(i32::from) else {
+            return;
+        };
+        let scalars = group.map(|group| (group.volume, group.pitch));
+        let mut seed = self.next_particle_seed(cue.center.map(f64::from));
+        let mut draw = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            vanilla_particle_unit(seed)
+        };
+        let volume = level_event_scalar(cue.volume, cue.volume_term.as_ref(), &mut draw, scalars);
+        let pitch = level_event_scalar(cue.pitch, cue.pitch_term.as_ref(), &mut draw, scalars);
+        let (Some(volume), Some(pitch)) = (volume, pitch) else {
+            return;
+        };
+        self.emit_effect_sound(&name, category, volume, pitch, cue.center);
     }
 
     /// `block_event` → spatial sound resolved from the block actually
@@ -26808,19 +26815,36 @@ mod tests {
         assert!(live.vanilla_particles.is_empty());
     }
 
-    /// The synthesized sound tables stay pinned to the vanilla ordinals.
+    /// The level-event sound half is the generated artifact rather than a list
+    /// typed here: a case the pinned jar dispatches resolves, and the ids it
+    /// retired stay absent.
+    #[test]
+    fn level_event_sounds_come_from_the_artifact() {
+        let Some(facts) = megu_client::level_event_sounds::active() else {
+            assert!(
+                megu_client::level_event_sounds::missing_reason().is_some(),
+                "absent level-event facts state why"
+            );
+            return;
+        };
+        assert_eq!(
+            facts.event(1000).and_then(|row| row.sound.as_deref()),
+            Some("block.dispenser.dispense")
+        );
+        assert!(
+            facts.event(1006).is_none(),
+            "1.21.1 retired the door ids; they travel as sound_effect packets"
+        );
+        assert_eq!(
+            facts.event(2002).map(|row| row.sound.is_none()),
+            Some(true),
+            "the splash-potion case owns no constant sound"
+        );
+    }
+
+    /// The remaining synthesized tables stay pinned to the vanilla ordinals.
     #[test]
     fn synthesized_sound_tables_cover_the_vanilla_ids() {
-        assert_eq!(
-            level_event_sound(1006, 0).map(|(n, _, _, _)| n),
-            Some("minecraft:block.wooden_door.open")
-        );
-        assert_eq!(
-            level_event_sound(2002, 0).map(|(n, _, _, _)| n),
-            Some("minecraft:entity.splash_potion.break")
-        );
-        assert!(level_event_sound(999, 0).is_none());
-
         assert_eq!(
             block_event_sound("minecraft:piston", 0, 0),
             Some("minecraft:block.piston.extend")

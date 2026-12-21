@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pinned per-block `friction`: artifact anchors, pin parity, parser shapes.
+"""Pinned per-block `friction` and `redstoneComponent`: artifact anchors, pin parity,
+parser shapes.
 
-The column this file guards is `BlockBehaviour.getFriction()`, the value
+The first column this file guards is `BlockBehaviour.getFriction()`, the value
 `BlockBehaviour.Properties.friction(...)` sets and `Entity.move` multiplies the
 horizontal delta by. Vanilla leaves it at the builder's own `0.6F` for every
 block except ice, packed ice, frosted ice, blue ice and slime, so the anchors
@@ -11,15 +12,23 @@ membership of the override set, and the two neighbours on the same builder
 (`getSpeedFactor` for soul sand/honey, `getJumpFactor` for honey) that must not
 be what this column reads.
 
+The second is `redstoneComponent`, the fact the server's redstone gate reads: it
+is `BlockStateBase.isSignalSource()` (resolved by anchor answers) plus membership
+of the jar's redstone device classes (resolved as the nearest common ancestor of
+each family's registered witness blocks). The anchors pin both sides of the
+boundary, because the boundary is the point: a comparator-readable container
+(`chest`, `barrel`, `furnace`) lets a comparator read it but reacts to nothing, so
+its placement must not wake a redstone pass.
+
 Groups are separated by what they need:
 
   ArtifactFacts    the generated artifact alone. Skips with a printed reason in a
                    checkout that carries no generated data.
   PinParity        the tracked digest manifest against the artifact. No jar.
-  ParserShapes     synthetic oracle rows. Proves a row without the column, or a
-                   value outside the vanilla range, fails instead of being
-                   absorbed as the `0.6` default — the difference between a
-                   measured column and a plausible one.
+  ParserShapes     synthetic oracle rows. Proves a row without a column, or a
+                   value outside the vanilla range or not a boolean, fails instead
+                   of being absorbed as the `0.6`/`false` default — the difference
+                   between a measured column and a plausible one.
   GeneratorParity  the pinned 1.21.1 server jar. Regenerates the artifact and
                    compares the bytes, so the table cannot drift from the oracle
                    that produced it. Skips with a printed reason without the jar.
@@ -75,11 +84,13 @@ def behaviour_row(**overrides):
         "friction": "0.6",
         "openSound": "-",
         "closeSound": "-",
+        "redstoneComponent": "false",
     }
     fields.update(overrides)
     return "\t".join(["B", fields["name"], fields["push"], fields["instrument"],
                       fields["blockEntityType"], fields["slots"], fields["friction"],
-                      fields["openSound"], fields["closeSound"]])
+                      fields["openSound"], fields["closeSound"],
+                      fields["redstoneComponent"]])
 
 
 def parse_rows(*rows, blocks=("stone", "ice"), proto_items=()):
@@ -147,6 +158,36 @@ class ArtifactFacts(unittest.TestCase):
             self.assertEqual(self.rows[name].get("openSound"), open_sound, name)
             self.assertEqual(self.rows[name].get("closeSound"), close_sound, name)
 
+    def test_the_redstone_component_column_covers_vanilla_devices(self):
+        # `BlockStateBase.isSignalSource()`: every block whose state emits a signal.
+        for name in ("redstone_wire", "redstone_block", "redstone_torch",
+                     "redstone_wall_torch", "lever", "repeater", "comparator", "observer",
+                     "daylight_detector", "target", "sculk_sensor", "calibrated_sculk_sensor",
+                     "tripwire_hook", "lightning_rod", "jukebox", "lectern", "trapped_chest",
+                     "detector_rail", "oak_button", "oak_pressure_plate",
+                     "heavy_weighted_pressure_plate"):
+            self.assertTrue(self.rows[name]["redstoneComponent"], name)
+        # The redstone device classes: the reactive half vanilla's signal hooks do not answer
+        # for, resolved here from witness blocks rather than from a block-name list.
+        for name in ("redstone_lamp", "piston", "sticky_piston", "powered_rail",
+                     "activator_rail", "hopper", "dispenser", "dropper", "crafter",
+                     "note_block", "tnt", "bell", "tripwire", "structure_block",
+                     "command_block", "repeating_command_block", "chain_command_block",
+                     "copper_bulb", "exposed_copper_bulb", "waxed_weathered_copper_bulb",
+                     "oak_door", "iron_door", "oak_trapdoor", "oak_fence_gate", "big_dripleaf"):
+            self.assertTrue(self.rows[name]["redstoneComponent"], name)
+
+    def test_the_redstone_component_column_keeps_plain_blocks_and_containers_out(self):
+        # A container a comparator can read (`hasAnalogOutputSignal`) is not a redstone device:
+        # nothing about it reacts to or carries a signal, so it must not wake a redstone pass.
+        for name in ("stone", "dirt", "oak_planks", "air", "water", "glass", "oak_log", "sand",
+                     "chest", "ender_chest", "barrel", "furnace", "brewing_stand", "cake",
+                     "composter", "cauldron", "beehive", "bee_nest", "shulker_box",
+                     "decorated_pot", "chiseled_bookshelf", "respawn_anchor",
+                     "end_portal_frame", "ice", "frosted_ice", "sponge", "cactus", "rail",
+                     "piston_head", "moving_piston"):
+            self.assertFalse(self.rows[name]["redstoneComponent"], name)
+
 
 class PinParity(unittest.TestCase):
     """The tracked manifest is exactly what the generator writes for this artifact."""
@@ -163,7 +204,8 @@ class PinParity(unittest.TestCase):
 
 
 class ParserShapes(unittest.TestCase):
-    """A malformed friction column fails the export instead of defaulting silently."""
+    """A malformed friction or redstoneComponent column fails the export instead of
+    defaulting silently."""
 
     def test_parser_keeps_the_friction_column(self):
         facts = parse_rows(behaviour_row(name="stone"),
@@ -187,6 +229,25 @@ class ParserShapes(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_rows(behaviour_row(friction="slippery"),
                        behaviour_row(name="ice", instrument="chime"))
+
+    def test_parser_keeps_the_redstone_component_column(self):
+        facts = parse_rows(behaviour_row(name="stone"),
+                           behaviour_row(name="oak_door", instrument="bass",
+                                         redstoneComponent="true"),
+                           blocks=("stone", "oak_door"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertFalse(rows["stone"]["redstoneComponent"])
+        self.assertTrue(rows["oak_door"]["redstoneComponent"])
+
+    def test_parser_rejects_a_row_without_the_redstone_component_column(self):
+        short = "\t".join(behaviour_row(name="stone").split("\t")[:9])
+        with self.assertRaises(SystemExit):
+            parse_rows(short)
+
+    def test_parser_rejects_a_redstone_component_that_is_not_a_boolean(self):
+        for value in ("yes", "1", ""):
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(redstoneComponent=value))
 
 
 class GeneratorParity(unittest.TestCase):

@@ -6333,7 +6333,8 @@ mod d2_d3_pack_layer_tests {
 // Pinned block/item behaviour facts (`assets/block_behaviour_facts_1211.json`).
 //
 // Vanilla owns these facts in code, not in a datapack: `BlockBehaviour.Properties
-// .pushReaction(...)`/`.instrument(...)`/`.friction(...)`, the `BlockEntityType`
+// .pushReaction(...)`/`.instrument(...)`/`.friction(...)`, `BlockStateBase.isSignalSource()`
+// and the redstone device classes, the `BlockEntityType`
 // valid-block sets, the `Container` a block entity type creates, the `FoodProperties`
 // an item's `food` component default carries, `ComposterBlock.COMPOSTABLES` and
 // `AbstractFurnaceBlockEntity.getFuel()`. The server used to spell each of them as a
@@ -6349,12 +6350,13 @@ static BLOCK_BEHAVIOUR_FACTS: OnceLock<Option<BlockBehaviourFacts>> = OnceLock::
 /// The generator, pinned in the artifact header so a hand-written or stale file is
 /// rejected instead of being read as data.
 const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
-/// Format and extractor versions the loader understands. The `friction` column is
-/// additive — a row without it still loads and answers the builder's own default — so
-/// `format` stays 1; `extractor_version` moves to 2 so an artifact written before the
-/// column existed cannot pass as one whose every block carries default friction.
+/// Format and extractor versions the loader understands. The `friction`,
+/// `openSound`/`closeSound` and `redstoneComponent` columns are additive — a row without
+/// them still loads and answers the builder default, "no sound" and "not a redstone
+/// device" — so `format` stays 1; `extractor_version` moves with each column so an
+/// artifact written before one existed cannot pass as one whose every block carries it.
 const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
-const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 4;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 5;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -6394,6 +6396,13 @@ pub(crate) struct BlockBehaviourFact {
     pub(crate) open_sound: Option<&'static str>,
     /// The matching `OPEN -> false` sound.
     pub(crate) close_sound: Option<&'static str>,
+    /// The block participates in redstone: `BlockStateBase.isSignalSource()` answered true,
+    /// or the block is a member of one of the jar's redstone device classes (door, trapdoor,
+    /// fence gate, piston, rail, bulb, hopper, dispenser/dropper, crafter, note block, TNT,
+    /// lamp, bell, tripwire, structure block, command blocks, big dripleaf). A container a
+    /// comparator can read but nothing else reacts to (`chest`, `barrel`, `furnace`, ...) is
+    /// not a device, so its placement does not wake a redstone pass.
+    pub(crate) redstone_component: bool,
 }
 
 /// The per-item behaviour facts a consumer needs.
@@ -6449,6 +6458,18 @@ impl BlockBehaviourFacts {
             .unwrap_or(BEHAVIOUR_FACTS_DEFAULT_FRICTION)
     }
 
+    /// Whether the block participates in redstone, for a block id that is bare or
+    /// `minecraft:`-prefixed.
+    ///
+    /// `false` means the artifact has no device fact for the id: a modded block (the
+    /// artifact only carries vanilla blocks), or a block that is not a redstone source,
+    /// conductor, diode or reactive device. Callers use this to decide whether a block
+    /// write can move a redstone network, so a block the artifact does not carry — and a
+    /// missing artifact — must answer `false` rather than waking a pass for every edit.
+    pub(crate) fn is_redstone_component(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.redstone_component)
+    }
+
     /// Parse one artifact document. Header fields are checked here, not at the call
     /// site, so every consumer gets the same fail-closed answer.
     fn parse(bytes: &[u8]) -> Result<BlockBehaviourFacts, String> {
@@ -6500,6 +6521,10 @@ impl BlockBehaviourFacts {
                 friction,
                 open_sound: behaviour_text(row, "openSound").map(leak_str),
                 close_sound: behaviour_text(row, "closeSound").map(leak_str),
+                // Additive like `friction`: a row written before the column existed answers
+                // `false`, which is the answer for "not a vanilla redstone device" that a
+                // consumer may act on, never a signal to wake a pass.
+                redstone_component: crate::json::jbool(row, "redstoneComponent", false),
             };
             if blocks.insert(leak_str(name), fact).is_some() {
                 return Err("artifact repeats a block name".to_string());
@@ -6641,12 +6666,12 @@ pub(crate) fn block_behaviour_facts_test_ready() -> bool {
 mod block_behaviour_facts_tests {
     use super::*;
 
-    /// A minimal provenance-valid document with two blocks and two items, used to prove
+    /// A minimal provenance-valid document with three blocks and two items, used to prove
     /// the loader's header and key handling without the generated artifact. Only `stone`
-    /// carries `friction`, so the same document pins both the column and the answer for a
-    /// row written before it existed.
+    /// carries `friction` and only `oak_door` carries `redstoneComponent`, so the same
+    /// document pins each column and the answer for a row written before it existed.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":4,
+        r#"{"format":1,"extractor_version":5,
             "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "blocks":[
@@ -6656,7 +6681,8 @@ mod block_behaviour_facts_tests {
                "blockEntityType":"minecraft:chest","containerSlots":27},
               {"name":"oak_door","pushReaction":"normal","instrument":"bass",
                "blockEntityType":null,"containerSlots":0,
-               "openSound":"block.wooden_door.open","closeSound":"block.wooden_door.close"}],
+               "openSound":"block.wooden_door.open","closeSound":"block.wooden_door.close",
+               "redstoneComponent":true}],
             "items":[
               {"name":"apple","nutrition":4,"saturation":2.4,"composterChance":0.65,
                "burnTicks":0},
@@ -6713,6 +6739,19 @@ mod block_behaviour_facts_tests {
         let edited = fixture().replace("\"friction\":0.98", "\"friction\":1.5");
         assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
                 "friction above 1 is not a BlockBehaviour property");
+    }
+
+    #[test]
+    fn facts_loader_reads_the_redstone_component_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        assert!(facts.is_redstone_component("oak_door"));
+        assert!(facts.is_redstone_component("minecraft:oak_door"));
+        // A row written before the column existed, and a container a comparator can read,
+        // both answer "not a device" — the answer the redstone gate must not wake a pass on.
+        assert!(!facts.is_redstone_component("stone"));
+        assert!(!facts.is_redstone_component("chest"));
+        // A modded id has no vanilla fact at all.
+        assert!(!facts.is_redstone_component("create:oak_door"));
     }
 
     #[test]
@@ -6794,6 +6833,47 @@ mod block_behaviour_facts_tests {
         // The default is not a substitute for a block the artifact does carry.
         assert_eq!(facts.explicit_friction_of("not_a_block"), None);
         assert_eq!(facts.friction_of("not_a_block"), BEHAVIOUR_FACTS_DEFAULT_FRICTION);
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_redstone_components() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `BlockStateBase.isSignalSource()`: every block whose state emits a signal.
+        for block in ["redstone_wire", "redstone_block", "redstone_torch", "redstone_wall_torch",
+                      "lever", "repeater", "comparator", "observer", "daylight_detector",
+                      "target", "sculk_sensor", "calibrated_sculk_sensor", "tripwire_hook",
+                      "lightning_rod", "jukebox", "lectern", "trapped_chest", "detector_rail",
+                      "oak_button", "stone_button", "polished_blackstone_button",
+                      "oak_pressure_plate", "stone_pressure_plate",
+                      "light_weighted_pressure_plate", "heavy_weighted_pressure_plate"] {
+            assert!(facts.is_redstone_component(block), "{block} emits a signal");
+        }
+        // The redstone device classes: every door, trapdoor, gate, piston, rail, bulb, hopper,
+        // dispenser/dropper, crafter, note block, TNT, lamp, bell, tripwire, structure and
+        // command block, and big dripleaf.
+        for block in ["redstone_lamp", "piston", "sticky_piston", "powered_rail",
+                      "activator_rail", "hopper", "dispenser", "dropper", "crafter",
+                      "note_block", "tnt", "bell", "tripwire", "structure_block",
+                      "command_block", "repeating_command_block", "chain_command_block",
+                      "copper_bulb", "exposed_copper_bulb", "oxidized_copper_bulb",
+                      "waxed_weathered_copper_bulb", "oak_door", "iron_door",
+                      "waxed_oxidized_copper_door", "crimson_door", "oak_trapdoor",
+                      "iron_trapdoor", "oak_fence_gate", "bamboo_fence_gate", "big_dripleaf"] {
+            assert!(facts.is_redstone_component(block), "{block} is a redstone device");
+        }
+        // Plain blocks and comparator-readable containers are not devices: their placement
+        // must not wake a redstone pass.
+        for block in ["stone", "dirt", "oak_planks", "air", "water", "glass", "oak_log", "sand",
+                      "chest", "ender_chest", "barrel", "furnace", "brewing_stand", "cake",
+                      "composter", "cauldron", "beehive", "bee_nest", "shulker_box",
+                      "decorated_pot", "chiseled_bookshelf", "respawn_anchor",
+                      "end_portal_frame", "ice", "frosted_ice", "sponge", "cactus", "rail",
+                      "piston_head", "moving_piston"] {
+            assert!(!facts.is_redstone_component(block), "{block} is not a redstone device");
+        }
     }
 
     #[test]

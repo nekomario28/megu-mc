@@ -1305,7 +1305,10 @@ fn is_vanilla_solid(shapes: &[LocalBox], collision_shapes: &[u16]) -> bool {
     min_y.is_finite() && (max_y - min_y >= 0.7291666666666666 || max_y >= 1.0)
 }
 
-fn world_asset_file(filename: &str) -> Option<std::path::PathBuf> {
+/// Discover one generated `assets/*_1211.json` table beside the checkout, the
+/// installed binary or `MEGU_ASSETS_DIR`. Shared with the sibling facts
+/// readers so every artifact resolves through the same search order.
+pub(crate) fn world_asset_file(filename: &str) -> Option<std::path::PathBuf> {
     if let Ok(dir) = std::env::var("MEGU_ASSETS_DIR") {
         if !dir.trim().is_empty() {
             let p = std::path::PathBuf::from(dir).join(filename);
@@ -4524,6 +4527,11 @@ pub struct WorldState {
     /// effect channel (block-break particles 2001, sounds, ...) kept
     /// bounded for the effect renderer like [`Self::block_events`].
     pub level_events: VecDeque<(i32, [i32; 3], i32, bool)>,
+    /// Sounds the vanilla `LevelRenderer` cases for those `level_event`s start,
+    /// resolved through `assets/level_event_sounds_1211.json` and drained by the
+    /// session's audio runtime. The visual queue above stays the effect
+    /// channel; this one carries only what a mixer plays.
+    pub level_event_sound_cues: VecDeque<crate::level_event_sounds::LevelEventSoundCue>,
     /// Recent `level_particles` spawn records kept bounded the
     /// same way; the particle stage drains them when it lands.
     pub level_particles: VecDeque<LevelParticleSpawn>,
@@ -4910,6 +4918,7 @@ impl WorldState {
             entity_links: BTreeMap::new(),
             block_events: VecDeque::new(),
             level_events: VecDeque::new(),
+            level_event_sound_cues: VecDeque::new(),
             level_particles: VecDeque::new(),
             level_particle_options: VecDeque::new(),
             item_pickups: VecDeque::new(),
@@ -5201,6 +5210,7 @@ impl WorldState {
         self.entity_links.clear();
         self.block_events.clear();
         self.level_events.clear();
+        self.level_event_sound_cues.clear();
         self.level_particles.clear();
         self.level_particle_options.clear();
         self.item_pickups.clear();
@@ -6964,6 +6974,25 @@ impl WorldState {
         )
     }
 
+    /// Queue the sound one `level_event` starts, resolved through
+    /// `assets/level_event_sounds_1211.json`.
+    ///
+    /// Vanilla owner: the `LevelRenderer.levelEvent`/`globalLevelEvent` switch
+    /// case for this id, which pushes the `SoundEvents` entry (or reads the
+    /// destroyed state's `SoundType`), the `SoundSource` and the two floats
+    /// `SoundManager.play` receives. Megu owner: this queue — the row for the
+    /// id, projected onto the block the packet named — so no consumer carries a
+    /// per-id table, and an id the pinned jar does not dispatch queues nothing.
+    fn push_level_event_sound_cue(&mut self, event: i32, pos: [i32; 3], data: i32, global: bool) {
+        let Some(facts) = crate::level_event_sounds::active() else {
+            return;
+        };
+        let Some(cue) = facts.cue(event, pos, data, global) else {
+            return;
+        };
+        push_bounded(&mut self.level_event_sound_cues, cue, 64);
+    }
+
     /// Project a retained `level_event` into the typed visual enum.
     pub fn visual_level_events(
         &self,
@@ -7319,11 +7348,14 @@ impl WorldState {
                 pos,
                 data,
                 disable_relative_volume,
-            } => push_bounded(
-                &mut self.level_events,
-                (*event, *pos, *data, *disable_relative_volume),
-                64,
-            ),
+            } => {
+                push_bounded(
+                    &mut self.level_events,
+                    (*event, *pos, *data, *disable_relative_volume),
+                    64,
+                );
+                self.push_level_event_sound_cue(*event, *pos, *data, *disable_relative_volume);
+            }
             PlayEvent::LevelParticles {
                 particle_id,
                 long_distance,
@@ -10528,6 +10560,77 @@ mod tests {
             );
         }
         facts
+    }
+
+    /// The level-event sound facts are a local generator output too, so a
+    /// checkout without them prints why these assertions skip.
+    fn level_event_sounds_present() -> bool {
+        if crate::level_event_sounds::active().is_some() {
+            return true;
+        }
+        eprintln!(
+            "skip: {}",
+            crate::level_event_sounds::missing_reason().unwrap_or("level event sound facts absent")
+        );
+        false
+    }
+
+    /// Applying a `level_event` keeps the visual record *and* queues the sound
+    /// the vanilla `LevelRenderer` case plays at the block centre.
+    #[test]
+    fn level_event_queues_the_vanilla_sound_cue() {
+        if !level_event_sounds_present() {
+            return;
+        }
+        let mut world = WorldState::new(
+            DimensionMeta {
+                name: "megu:test_snapshot".to_string(),
+                min_y: 0,
+                height: 16,
+                has_skylight: false,
+            },
+            BlockTable::builtin(),
+        );
+        world
+            .apply_play_event(&PlayEvent::LevelEvent {
+                event: 1030,
+                pos: [2, 70, -3],
+                data: 0,
+                disable_relative_volume: false,
+            })
+            .expect("a level_event applies");
+        // The effect channel is untouched: the renderer still sees the record.
+        assert_eq!(world.level_events.len(), 1);
+        assert_eq!(world.level_events.front().map(|row| row.0), Some(1030));
+        let cue = world
+            .level_event_sound_cues
+            .front()
+            .expect("the anvil case queues its sound");
+        assert_eq!(cue.event, 1030);
+        assert_eq!(cue.center, [2.5, 70.5, -2.5]);
+        assert_eq!(cue.name.as_deref(), Some("minecraft:block.anvil.use"));
+        assert_eq!(cue.source.as_deref(), Some("BLOCKS"));
+        assert_eq!(cue.source_id, Some(4));
+        assert_eq!(cue.volume, Some(1.0));
+        assert!(cue.pitch.is_none());
+        let mut mid = || 0.5;
+        assert_eq!(
+            cue.pitch_term
+                .as_ref()
+                .and_then(|term| term.eval(&mut mid, None)),
+            Some(0.95)
+        );
+        // An id the pinned jar does not dispatch queues nothing at all.
+        let before = world.level_event_sound_cues.len();
+        world
+            .apply_play_event(&PlayEvent::LevelEvent {
+                event: 1006,
+                pos: [0, 70, 0],
+                data: 0,
+                disable_relative_volume: false,
+            })
+            .expect("a retired id still applies as a visual record");
+        assert_eq!(world.level_event_sound_cues.len(), before);
     }
 
     #[test]

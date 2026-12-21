@@ -15,6 +15,7 @@ pub mod friends_store;
 pub mod hardware_profile;
 pub mod integrated;
 pub mod kinetic_sync;
+pub mod level_event_sounds;
 pub mod lod;
 pub mod mod_assets_meta;
 pub mod online_auth;

@@ -81,6 +81,7 @@ python3 tests/block_behaviour_facts_test.py
 python3 tests/item_facts_test.py
 python3 tests/potion_facts_test.py
 python3 tests/sound_facts_test.py
+python3 tests/level_event_sounds_test.py
 python3 tests/component_wire_oracle_test.py
 # `set_entity_data` is the packet whose layout nothing on the wire names: the
 # client resolves the index and the serializer against a per-class table, so a

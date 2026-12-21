@@ -28,6 +28,13 @@ The facts, and the vanilla object each one is read from by
   openSound          the `BlockSetType`/`WoodType` sound event a DoorBlock/TrapDoorBlock/
   closeSound         FenceGateBlock neighborChanged plays when its OPEN flips (null for
                      every other block)
+  redstoneComponent  BlockStateBase.isSignalSource() (vanilla's own "this state emits a
+                     redstone signal"), or membership of a redstone device class resolved as
+                     the nearest common ancestor of the family's witness blocks (door,
+                     trapdoor, fence gate, piston, rail, bulb, hopper, dispenser/dropper,
+                     crafter, note block, TNT, lamp, bell, tripwire, structure block, command
+                     blocks, big dripleaf). A container a comparator can read but nothing
+                     else reacts to (chest, barrel, furnace, ...) is not a device.
   nutrition          FoodProperties.nutrition() from the item's DataComponents.FOOD
   saturation         FoodProperties.saturation(), already nutrition * modifier * 2
   composterChance    ComposterBlock.COMPOSTABLES' value for the item
@@ -69,11 +76,12 @@ EXTRACTOR = "tools/block_behaviour_facts.py"
 # 2: the block rows carry `friction`. 3: the block rows carry `openSound`/`closeSound`
 # (the `BlockSetType`/`WoodType` powerable sounds). 4: `openSound`/`closeSound` also cover
 # `ButtonBlock`, `BasePressurePlateBlock` (`BlockSetType` click on/off), and container
-# blocks (`ChestBlock`, `EnderChestBlock`, `BarrelBlock`, `ShulkerBoxBlock`). The artifact
-# `format` stays 1 because the columns are additive and a reader may omit them; the
-# extractor version moves so a stale artifact that predates a column is distinguishable
-# from a current one.
-EXTRACTOR_VERSION = 4
+# blocks (`ChestBlock`, `EnderChestBlock`, `BarrelBlock`, `ShulkerBoxBlock`). 5: the block
+# rows carry `redstoneComponent` (`BlockStateBase.isSignalSource()` plus redstone device
+# class membership). The artifact `format` stays 1 because the columns are additive and a
+# reader may omit them; the extractor version moves so a stale artifact that predates a
+# column is distinguishable from a current one.
+EXTRACTOR_VERSION = 5
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -94,6 +102,9 @@ DERIVATION = {
         "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
         "server jar's live registries: Block.BLOCK_STATE_REGISTRY for the state fields, "
         "BlockBehaviour.getFriction() for the friction column, "
+        "BlockStateBase.isSignalSource() plus the vanilla redstone device classes (the "
+        "nearest common ancestor of each family's registered witness blocks) for "
+        "redstoneComponent, "
         "the DoorBlock/TrapDoorBlock/ButtonBlock/BasePressurePlateBlock BlockSetType, "
         "FenceGateBlock WoodType, and container block SoundEvents for openSound/closeSound, "
         "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
@@ -158,10 +169,10 @@ def parse(rows, blocks, proto_items):
     for row in rows.splitlines():
         fields = row.split("\t")
         if fields[0] == "B":
-            if len(fields) != 9:
+            if len(fields) != 10:
                 fail("invalid block row: " + row)
             (_, name, push, instrument, entity_type, slots, friction,
-             open_sound, close_sound) = fields
+             open_sound, close_sound, redstone) = fields
             if name in by_block:
                 fail("duplicate block row: " + name)
             if push.lower() not in PUSH_REACTIONS:
@@ -181,6 +192,8 @@ def parse(rows, blocks, proto_items):
             for label, sound in (("openSound", open_sound), ("closeSound", close_sound)):
                 if sound != "-" and not sound.startswith("block."):
                     fail(f"{name}: unexpected {label} {sound}")
+            if redstone not in ("true", "false"):
+                fail(f"{name}: unexpected redstoneComponent {redstone}")
             by_block[name] = {
                 "name": name,
                 "pushReaction": push.lower(),
@@ -190,6 +203,7 @@ def parse(rows, blocks, proto_items):
                 "friction": block_friction,
                 "openSound": None if open_sound == "-" else open_sound,
                 "closeSound": None if close_sound == "-" else close_sound,
+                "redstoneComponent": redstone == "true",
             }
         elif fields[0] == "I":
             if len(fields) != 7:

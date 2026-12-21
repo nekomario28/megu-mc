@@ -14553,16 +14553,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             }
             if mode == "destroy" && !old_is_air {
                 set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
-                // vanilla destroyBlock: LevelEvent 2001 (break particles + sound)
-                // then the block's item drop under doTileDrops.
-                let mut p = Vec::new();
-                p.extend_from_slice(&2001i32.to_be_bytes());
-                write_pos(&mut p, x, y, z);
-                p.extend_from_slice(&(old as i32).to_be_bytes());
-                p.push(0);
-                broadcast_near(dim, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, -1, |_c| {
-                    (0x28, p.clone())
-                });
+                // vanilla `destroyBlock`: `levelEvent(null, 2001, pos,
+                // Block.getRawIdFromState(old))` — a local level event, so
+                // `globalEvent=false` on the 64-block ring whatever
+                // `globalSoundEvents` says — then the block's item drop under
+                // doTileDrops.
+                sync_local_world_event(dim, x, y, z, 2001, old as i32, -1);
                 if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
                     let remaining = {
                         let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -19088,7 +19084,6 @@ mod w_brig_tests {
         "particle",
         "place",
         "playsound",
-        "random",
         "recipe",
         "return",
         "ride",
@@ -19106,6 +19101,7 @@ mod w_brig_tests {
         "teleport",
         "tellraw",
         "tick",
+        "time",
         "title",
         "tp",
         "worldborder",
@@ -23223,6 +23219,7 @@ mod w26_player_commands_tests {
     #[cfg(megu_vanilla_data)]
     #[test]
     fn w66_entity_and_block_entity_parity() {
+        let _guard = crate::world_guard();
         let ctx = CmdCtx {
             me: None,
             x: 0.0,

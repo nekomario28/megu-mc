@@ -4198,7 +4198,8 @@ mod pipeline_tests {
         }
         let _guard = crate::worldgen::lock_gen_for_tests();
         assert!(crate::worldgen::init(7, crate::name_to_state));
-        crate::worldgen::register_beard_resolver(resolver);
+        let _beard_guard =
+            crate::worldgen::beard_resolver_test_guard::BeardResolverGuard::install(resolver);
         // Chunk (0,0) asks for (1,0) while resolving, which used to leave a cache entry
         // without beard data; the direct read must rebuild it.
         let first = crate::worldgen::chunk_cols(0, 0).expect("columns");
@@ -7080,7 +7081,10 @@ mod cold_starts_rank_tests {
         use crate::worldgen::{Gen, NoisePreset};
         let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
-        crate::feature::register_beard_resolver();
+        let _beard_guard =
+            crate::worldgen::beard_resolver_test_guard::BeardResolverGuard::install(
+                super::beard_resolver,
+            );
 
         let round_a = crate::feature::starts_round_begin();
         let mut g_cold = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)

@@ -179,8 +179,9 @@ def run(game, rcon):
             if etype == 113:  # minecraft:villager in the protocol-767 entity registry
                 entity_id = eid
         merchant_window, cost_item, cost_count, result_item = open_and_read_offers(client, entity_id)
-        # Trade selection fills the input slot from this exact wire-reported cost.
-        set_creative(client, 36, cost_item, max(cost_count, 20))
+        # Trade selection fills the input slot with the exact single-trade cost
+        # so one quick-move consumes slot 0 and clears result slot 2.
+        set_creative(client, 36, cost_item, cost_count)
         client.send(0x2d, vint(0))
         trade_state = merchant_state_id(client, merchant_window)
         # Merchant result slot 2 performs the selected trade; inventory updates

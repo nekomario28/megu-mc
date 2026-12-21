@@ -1769,16 +1769,20 @@ fn weather_import_external() {
         thunder.min(i32::MAX as u64) as i32,
         raining,
         thundering,
-    );
+    )
+    .with_prepared_levels();
+    let rain_level = imported.rain_level();
+    let thunder_level = imported.thunder_level();
     {
         let mut w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
         *w = imported;
     }
-    // The levels are not persisted: vanilla re-ramps them from 0.0 on load.
+    // Mirror `ServerLevel.prepareWeather()`'s loaded levels so join sync and
+    // `/weather clear` agree on the 0.2 rain-visibility crossing.
     MIRROR_RAIN.store(rain, Ordering::Relaxed);
     MIRROR_THUNDER.store(thunder, Ordering::Relaxed);
-    RAIN_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    THUNDER_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    RAIN_LEVEL_BITS.store(rain_level.to_bits(), Ordering::Relaxed);
+    THUNDER_LEVEL_BITS.store(thunder_level.to_bits(), Ordering::Relaxed);
 }
 
 /// `/weather clear|rain|thunder [duration]` — the `setWeatherParameters` twin:
@@ -5587,11 +5591,16 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         None
     };
     let slime_size = spec.slime_size.or_else(|| {
-        nbt_slime_edge.map(|edge| match edge {
-            1 => SlimeSize::Small,
-            2 => SlimeSize::Medium,
-            _ => SlimeSize::Large,
-        })
+        nbt_slime_edge
+            .map(|edge| match edge {
+                1 => SlimeSize::Small,
+                2 => SlimeSize::Medium,
+                _ => SlimeSize::Large,
+            })
+            // Vanilla `Slime.<init>` starts at size 1 (`Size: 0`); `/summon`
+            // with an explicit NBT compound skips `finalizeSpawn`, so an
+            // omitted `Size` stays `SlimeSize::Small`.
+            .or_else(|| (is_slime_kind && spec.nbt.is_some()).then_some(SlimeSize::Small))
     });
     let hp = spec.hp.unwrap_or_else(|| {
         spec.nbt
@@ -7726,20 +7735,11 @@ fn live_mob_behavior_step(
             dragon_wing_sweep = Some(ctx.pos);
         }
         if ctx.dim == DimId::End {
-            let perch = EnderDragonBehavior::perch(live_dragon_portal_y(ctx.dim));
-            let waypoint = match dragon.phase {
-                DragonPhase::LandingApproach => Some([perch[0], perch[1] + 12.0, perch[2]]),
-                DragonPhase::Landing | DragonPhase::Dying => Some(perch),
-                DragonPhase::HoldingPattern | DragonPhase::Takeoff => {
-                    let angle = f64::from(dragon.phase_ticks) * 0.035;
-                    Some([24.0 * angle.cos(), perch[1] + 16.0, 24.0 * angle.sin()])
-                }
-                DragonPhase::ChargingPlayer => dragon.charge_target,
-                DragonPhase::StrafePlayer => ctx
-                    .nearest_target
-                    .map(|target| [target.pos[0], target.pos[1] + 8.0, target.pos[2]]),
-                _ => None,
-            };
+            let waypoint = dragon.current_waypoint(
+                ctx.pos,
+                live_dragon_portal_y(ctx.dim),
+                ctx.nearest_target.map(|target| target.pos),
+            );
             if let Some(waypoint) = waypoint {
                 let delta = mob_behavior_delta(ctx.pos, waypoint);
                 let length = mob_behavior_dot(delta, delta).sqrt();
@@ -8136,6 +8136,8 @@ fn apply_live_mob_effects(
             }
             OpenEndExitPortal { spawn_egg, xp } if dim == DimId::End => {
                 let y = live_dragon_portal_y(dim);
+                // Vanilla `EnderDragon.tickDeath`: `level.globalLevelEvent(1028, pos, 0)`.
+                sync_world_event(dim, 0, y, 0, 1028, 0);
                 let portal = name_to_state("end_portal").expect("block registry has end_portal");
                 let first = block_at_dim(dim, 1, y, 0) != portal;
                 let rewards = DragonFightRewards {
@@ -22600,51 +22602,21 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     }
 }
 
+/// Whether a block state participates in redstone.
+///
+/// The fact comes from `assets/block_behaviour_facts_1211.json`: vanilla's own
+/// `BlockStateBase.isSignalSource()` answer plus membership of the jar's redstone device
+/// classes (door, trapdoor, fence gate, piston, rail, bulb, hopper, dispenser/dropper,
+/// crafter, note block, TNT, lamp, bell, tripwire, structure and command blocks, big
+/// dripleaf), extracted by `tools/block_behaviour_facts.py`. A container a comparator can
+/// read but nothing else reacts to (`chest`, `barrel`, `furnace`, ...) is not a device, so
+/// its placement does not wake a redstone pass.
+///
+/// A block outside the vanilla artifact — a modded id — answers `false`, and so does every
+/// block when the artifact did not load; both mean "no redstone fact", which the gate must
+/// not read as "wake a pass".
 fn redstone_component(reg: &BReg, state: u32) -> bool {
-    let name = reg.name_of(state);
-    matches!(
-        name,
-        "minecraft:redstone_wire"
-            | "minecraft:redstone_block"
-            | "minecraft:redstone_torch"
-            | "minecraft:redstone_wall_torch"
-            | "minecraft:lever"
-            | "minecraft:repeater"
-            | "minecraft:comparator"
-            | "minecraft:redstone_lamp"
-            | "minecraft:observer"
-            | "minecraft:hopper"
-            | "minecraft:dispenser"
-            | "minecraft:dropper"
-            | "minecraft:daylight_detector"
-            | "minecraft:piston"
-            | "minecraft:sticky_piston"
-            | "minecraft:tnt"
-            | "minecraft:note_block"
-            | "minecraft:tripwire_hook"
-            | "minecraft:tripwire"
-            | "minecraft:trapped_chest"
-            | "minecraft:crafter"
-            | "minecraft:lectern"
-            | "minecraft:lightning_rod"
-            | "minecraft:jukebox"
-            | "minecraft:sculk_sensor"
-            | "minecraft:calibrated_sculk_sensor"
-            | "minecraft:bell"
-            | "minecraft:powered_rail"
-            | "minecraft:activator_rail"
-            | "minecraft:detector_rail"
-            | "minecraft:structure_block"
-            | "minecraft:command_block"
-            | "minecraft:repeating_command_block"
-            | "minecraft:chain_command_block"
-    ) || name.ends_with("copper_bulb")
-        || is_target_name(name)
-        || reg.in_tag(state, "minecraft:buttons")
-        || reg.in_tag(state, "minecraft:pressure_plates")
-        || reg.in_tag(state, "minecraft:doors")
-        || reg.in_tag(state, "minecraft:trapdoors")
-        || reg.in_tag(state, "minecraft:fence_gates")
+    block_behaviour_facts().is_some_and(|facts| facts.is_redstone_component(reg.name_of(state)))
 }
 
 fn nearby_redstone(reg: &BReg, dim: DimId, RsPos(x, y, z): RsPos) -> bool {
@@ -39650,6 +39622,14 @@ mod sky_tower_parity_tests {
                 (mp.1 - sy) as f32,
             ));
             let descent = (mp.1 - sy) as f32;
+            if !resets_fall && descent > 0.0 {
+                mob_fall_distances()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(m.eid)
+                    .and_modify(|dist| *dist += descent)
+                    .or_insert(descent);
+            }
             mob_apply_fall_landing(m, m.dim, mp.0, sy, mp.2, descent, resets_fall);
             mp.1 = sy;
             return landing;
@@ -48825,11 +48805,51 @@ mod w10_root_parity_main_tests {
             "minecraft:copper_bulb",
             "minecraft:oxidized_copper_bulb",
             "minecraft:waxed_weathered_copper_bulb",
+            // The device classes the retired hand-written list reached through block tags,
+            // plus the families it never carried at all.
+            "minecraft:oak_button",
+            "minecraft:iron_door",
+            "minecraft:oak_trapdoor",
+            "minecraft:crimson_fence_gate",
+            "minecraft:redstone_lamp",
+            "minecraft:piston",
+            "minecraft:sticky_piston",
+            "minecraft:note_block",
+            "minecraft:tnt",
+            "minecraft:bell",
+            "minecraft:powered_rail",
+            "minecraft:activator_rail",
+            "minecraft:detector_rail",
+            "minecraft:structure_block",
+            "minecraft:command_block",
+            "minecraft:chain_command_block",
+            "minecraft:big_dripleaf",
         ] {
             let st = reg.state_of(name, None);
             assert!(
                 redstone_component(reg, st),
                 "{name} must be recognized as a redstone component"
+            );
+        }
+        // A comparator-readable container is not a redstone device: nothing about it reacts to
+        // or carries a signal, so its placement must not wake a redstone pass.
+        for name in [
+            "minecraft:stone",
+            "minecraft:dirt",
+            "minecraft:oak_planks",
+            "minecraft:air",
+            "minecraft:water",
+            "minecraft:chest",
+            "minecraft:ender_chest",
+            "minecraft:barrel",
+            "minecraft:furnace",
+            "minecraft:brewing_stand",
+            "minecraft:shulker_box",
+        ] {
+            let st = reg.state_of(name, None);
+            assert!(
+                !redstone_component(reg, st),
+                "{name} must not be recognized as a redstone component"
             );
         }
     }

@@ -1881,6 +1881,13 @@ fn enable_conn_encryption(s: &TcpStream, secret: &[u8; 16]) {
 struct PlayWireState {
     poses: HashMap<i32, TrackedWirePose>,
     chunk_delivery: connection_limits::ChunkDelivery,
+    /// The chunk centre this connection's client was last told through
+    /// `ClientboundSetChunkCacheCenterPacket` (`0x54`). Vanilla `ChunkMap.move`
+    /// announces the section the player landed on, once; every Megu delivery
+    /// pass runs the same check through
+    /// [`announce_chunk_cache_center`] against this record instead of
+    /// re-deriving "did the centre move?" per call site.
+    chunk_center: Option<(i32, i32)>,
 }
 
 struct TrackedWirePose {
@@ -2057,6 +2064,10 @@ impl PlayWireState {
             0x47 => {
                 self.poses.clear();
                 self.chunk_delivery.reset_window();
+                // The client accepted a respawn in a new dimension: its chunk
+                // cache is empty again, so the centre has to be re-announced
+                // even when the player lands in the chunk it came from.
+                self.chunk_center = None;
             }
             _ => {}
         }
@@ -2630,6 +2641,11 @@ impl Client {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         state.compression = compression;
         state.play = Some(PlayWireState {
+            // The join burst already announced the spawn/rejoin chunk: the
+            // `placeNewPlayer` `0x54` goes out before the initial stream, for
+            // the same chunk the initial window centres on. Adopting that
+            // centre keeps the first delivery pass from repeating it.
+            chunk_center: chunk_delivery.window().map(|window| window.center),
             chunk_delivery,
             ..PlayWireState::default()
         });
@@ -5577,14 +5593,15 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     if replacement != 0 {
         schedule_water_source_tick(dim, (x, y, z));
     }
-    // `World.breakBlock` -> `syncWorldEvent(2001, pos, Block.getRawIdFromState
+    // `World.breakBlock` -> `levelEvent(null, 2001, pos, Block.getRawIdFromState
     // (state))`: the client turns the level event into the break particles and
     // the `SoundType.getBreakSound()` event, so the server only has to carry
-    // the destroyed state's id. Every early return above already mirrors the
-    // vanilla predicates that keep `breakBlock` from running, and air is never
-    // a break target.
+    // the destroyed state's id. It is a *local* event — `globalEvent=false`
+    // whatever the `globalSoundEvents` gamerule says. Every early return above
+    // already mirrors the vanilla predicates that keep `breakBlock` from
+    // running, and air is never a break target.
     if !block_registry::breg().is_some_and(|reg| reg.is_air(old)) {
-        sync_world_event(dim, x, y, z, 2001, old as i32);
+        sync_local_world_event(dim, x, y, z, 2001, old as i32, -1);
     }
     // `BeehiveBlock.playerDestroy`: Silk Touch keeps the occupants inside the
     // dropped item, otherwise `emptyAllLivingFromHive` releases every occupant
@@ -7451,14 +7468,14 @@ fn level_event_packet(event: i32, x: i32, y: i32, z: i32, data: i32, global: boo
     p
 }
 
-/// `ServerWorld.syncWorldEvent`/`syncGlobalEvent`: the `globalSoundEvents`
-/// gamerule picks the audience — on, every online player gets the packet with
-/// `globalEvent=true` (vanilla `broadcastAll` reaches every dimension); off,
-/// same-dimension players inside the vanilla 64-block level-event radius get it
-/// with `globalEvent=false`. `me_eid` is not a parameter because a level event
-/// is a world fact, not a player-targeted one; callers that must spare one
-/// recipient build the packet through [`level_event_packet`] and
-/// [`broadcast_near`] themselves.
+/// `ServerLevel.globalLevelEvent` behind `syncWorldEvent`/`syncGlobalEvent`:
+/// the `globalSoundEvents` gamerule picks the audience — on, every online
+/// player gets the packet with `globalEvent=true` (vanilla `broadcastAll`
+/// reaches every dimension); off, same-dimension players inside the vanilla
+/// 64-block level-event radius get it with `globalEvent=false`. `me_eid` is not
+/// a parameter because a level event is a world fact, not a player-targeted
+/// one; a caller that must spare one recipient, or that owns a *local* event,
+/// goes through [`sync_local_world_event`].
 pub(crate) fn sync_world_event(dim: DimId, x: i32, y: i32, z: i32, event: i32, data: i32) {
     if gamerule_live_value("globalSoundEvents") != 0 {
         let p = level_event_packet(event, x, y, z, data, true);
@@ -7470,6 +7487,39 @@ pub(crate) fn sync_world_event(dim: DimId, x: i32, y: i32, z: i32, event: i32, d
     // centre a sound packet would use.
     let p = level_event_packet(event, x, y, z, data, false);
     broadcast_near_packet(dim, f64::from(x), f64::from(y), f64::from(z), -1, 0x28, &p);
+}
+
+/// `ServerLevel.levelEvent(excludePlayer, event, pos, data)`: a *local* level
+/// event (`2001` block break, `2013` mace smash, `2002`/`2007` splash potion,
+/// `1505` bone meal, `1000` dispenser, `1030` anvil, and the block-entity
+/// events) is `globalEvent=false` unconditionally — vanilla builds the packet
+/// with the literal `false` and hands it to
+/// `PlayerList.broadcast(exclude, x, y, z, 64.0, dimension, packet)`, so the
+/// `globalSoundEvents` gamerule never widens it. `globalEvent=true` belongs to
+/// [`sync_world_event`] alone (`1023` wither spawn, `1028` dragon death, `1038`
+/// end portal), where vanilla's `globalLevelEvent` is the owner.
+///
+/// `exclude_eid` is vanilla's `excludePlayer` eid — the one client that must
+/// not see the event — or `-1` for none.
+pub(crate) fn sync_local_world_event(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    event: i32,
+    data: i32,
+    exclude_eid: i32,
+) {
+    let p = level_event_packet(event, x, y, z, data, false);
+    broadcast_near_packet(
+        dim,
+        f64::from(x),
+        f64::from(y),
+        f64::from(z),
+        exclude_eid,
+        0x28,
+        &p,
+    );
 }
 
 /// The `SoundType` facts for the block a state id names, from the pinned
@@ -10334,6 +10384,38 @@ fn stream_chunk_frames_sync(
     !failed
 }
 
+/// `ChunkMap.move`'s `ClientboundSetChunkCacheCenterPacket` (`0x54`): vanilla
+/// announces the section the player landed on, once per section change — a
+/// view-radius change (`set_chunk_cache_radius`, `0x55`) or a repeated pass for
+/// a centre already on the wire emits nothing. The per-connection record on
+/// [`PlayWireState`] is what makes "already announced" answerable across the
+/// join burst, the raw pre-play stream and the per-tick pump, instead of each
+/// call site re-deriving it from the previous window.
+///
+/// Returns `false` only when the socket rejected the frame; `true` covers both
+/// "sent now" and "this connection already knows that centre".
+fn announce_chunk_cache_center(sock: &mut ChunkSock<'_>, center: (i32, i32)) -> bool {
+    let known = sock.with(|s| with_play_wire(s, |play| play.chunk_center == Some(center)))
+        == Some(true);
+    if known {
+        return true;
+    }
+    let mut vp = Vec::new();
+    write_varint(&mut vp, i64::from(center.0));
+    write_varint(&mut vp, i64::from(center.1));
+    // One lock order per write: socket first, then the wire state (the same
+    // order the window bookkeeping above already takes). The centre is
+    // recorded only after the frame is accepted, so a failed write leaves the
+    // announcement pending for the retry pass.
+    sock.with(|s| {
+        if send_packet(s, 0x54, vp).is_err() {
+            return false;
+        }
+        let _ = with_play_wire(s, |play| play.chunk_center = Some(center));
+        true
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_chunks(
     sock: &mut ChunkSock<'_>,
@@ -10438,13 +10520,12 @@ fn stream_chunks(
         sent.retain(|&c| window.contains(c));
     }
     // The centre update is not part of a batch, but it is the answer a view
-    // request waits for even when nothing new is to be sent. Only emit 0x54
-    // when the chunk center actually moved (radius-only changes use 0x55).
+    // request waits for even when nothing new is to be sent. The window moving
+    // is the trigger; whether the client still needs the frame is decided by
+    // the per-connection record, so a pass for the centre the join burst
+    // already announced sends nothing (radius-only changes use 0x55).
     if announce_center || previous.is_some_and(|old| old.center != window.center) {
-        let mut vp = Vec::new();
-        write_varint(&mut vp, i64::from(window.center.0));
-        write_varint(&mut vp, i64::from(window.center.1));
-        if sock.with(|s| send_packet(s, 0x54, vp)).is_err() {
+        if !announce_chunk_cache_center(sock, window.center) {
             return;
         }
     }
@@ -13589,12 +13670,11 @@ fn chunk_send_pass_locked(
         sent.retain(|&c| window.contains(c));
     }
     // The centre update is not part of a batch, but it is the answer a view
-    // request waits for even when nothing new is to be sent.
+    // request waits for even when nothing new is to be sent. Same per-
+    // connection record as the initial stream: the join burst already put this
+    // chunk on the wire, so the first tick pass for it is a no-op.
     if announce_center || previous.is_some_and(|old| old.center != window.center) {
-        let mut vp = Vec::new();
-        write_varint(&mut vp, i64::from(window.center.0));
-        write_varint(&mut vp, i64::from(window.center.1));
-        if sock.with(|s| send_packet(s, 0x54, vp)).is_err() {
+        if !announce_chunk_cache_center(sock, window.center) {
             return true;
         }
     }
@@ -21533,7 +21613,9 @@ fn try_place_decoration(
 thread_local! {
     /// Tracks window-0 `0x15` slot echoes emitted inside `with_inventory_resync`
     /// so the post-handler diff never duplicates an already-emitted slot update.
-    static WINDOW0_SYNCED: std::cell::RefCell<Option<(i32, HashMap<i16, Stack>)>> =
+    /// Scoped strictly to one call frame (`SyncGuard` restores on drop) and
+    /// bounded by the 46 window-0 slots.
+    static WINDOW0_SYNCED: std::cell::RefCell<Option<(i32, Vec<(i16, Stack)>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -21546,9 +21628,13 @@ fn send_window0_slot(me: &Client, slot: i16, stack: &Stack) {
         let _ = send_packet(&mut sock, 0x15, packet);
     }
     WINDOW0_SYNCED.with(|cell| {
-        if let Some((eid, map)) = cell.borrow_mut().as_mut() {
+        if let Some((eid, entries)) = cell.borrow_mut().as_mut() {
             if *eid == me.eid {
-                map.insert(slot, stack.clone());
+                if let Some((_, existing)) = entries.iter_mut().find(|(s, _)| *s == slot) {
+                    *existing = stack.clone();
+                } else {
+                    entries.push((slot, stack.clone()));
+                }
             }
         }
     });
@@ -21592,7 +21678,7 @@ fn sync_inventory_changes(me: &Client, before: &HashMap<i16, Stack>, after: &Has
 /// final stack during `f`, so no exit branch can leave ghost items or emit
 /// duplicate slot echoes.
 fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
-    struct SyncGuard(Option<(i32, HashMap<i16, Stack>)>);
+    struct SyncGuard(Option<(i32, Vec<(i16, Stack)>)>);
     impl std::ops::Drop for SyncGuard {
         fn drop(&mut self) {
             WINDOW0_SYNCED.with(|cell| {
@@ -21601,13 +21687,13 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
         }
     }
     let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let prev = WINDOW0_SYNCED.with(|cell| cell.borrow_mut().replace((me.eid, HashMap::new())));
+    let prev = WINDOW0_SYNCED.with(|cell| cell.borrow_mut().replace((me.eid, Vec::new())));
     let guard = SyncGuard(prev);
     let out = f();
     let echoed = WINDOW0_SYNCED.with(|cell| {
         cell.borrow_mut()
             .take()
-            .map(|(_, map)| map)
+            .map(|(_, entries)| entries)
             .unwrap_or_default()
     });
     drop(guard);
@@ -21618,7 +21704,11 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
             continue;
         }
         let stack = after.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
-        if echoed.get(&slot) == Some(&stack) {
+        if echoed
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .is_some_and(|(_, st)| st == &stack)
+        {
             continue;
         }
         send_window0_slot(me, slot, &stack);
@@ -25593,10 +25683,11 @@ mod gamemode_interaction_tests {
         assert!(!skip_block_use(&me, 0));
     }
 
-    /// `World.breakBlock` -> `syncWorldEvent(2001, pos, Block.getRawIdFromState
-    /// (state))`: the confirmed break emits the level event the client turns
-    /// into the `SoundType.break` sound and the debris lattice — the server
-    /// only carries the destroyed state's id on packet 0x28.
+    /// `World.breakBlock` -> `levelEvent(null, 2001, pos,
+    /// Block.getRawIdFromState(state))`: the confirmed break emits the level
+    /// event the client turns into the `SoundType.break` sound and the debris
+    /// lattice — the server only carries the destroyed state's id on packet
+    /// 0x28, and the event is local (`globalEvent=false`).
     #[test]
     #[cfg(megu_vanilla_data)]
     fn block_break_emits_the_2001_level_event_with_the_state_id() {
@@ -25609,13 +25700,13 @@ mod gamemode_interaction_tests {
         let me = Arc::new(me);
         *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         let (x, y, z) = (2, 70, 4);
-        // Stand next to the cell so the 64-block `broadcast_near` audience
-        // (the `globalSoundEvents`-off path) reaches this client either way.
+        // Stand next to the cell so the 64-block `sync_local_world_event` ring
+        // reaches this client.
         *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
             (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
         let stone = name_to_state("stone").unwrap();
         set_block(x, y, z, stone);
-        // Register only for the break: `sync_world_event` fans out over
+        // Register only for the break: the local ring still fans out over
         // `clients()`, and the setup write above must not leak frames into
         // the read loop.
         let _registered = ClientRegistration::add(&me);
@@ -25656,6 +25747,83 @@ mod gamemode_interaction_tests {
         assert_eq!(&p[12..16], &12345i32.to_be_bytes());
         assert_eq!(p[16], 1);
         assert_eq!(level_event_packet(1000, 0, 0, 0, 0, false).len(), 17);
+    }
+
+    /// `ServerLevel.globalLevelEvent` vs `ServerLevel.levelEvent`: the
+    /// `globalSoundEvents` gamerule owns the *global* half only. Switched on,
+    /// [`sync_world_event`] (`1023` wither spawn, `1028` dragon death, `1038`
+    /// end portal) sends `globalEvent=true` to every player, while
+    /// [`sync_local_world_event`] — `2001` break, `2013` mace smash, `1505` bone
+    /// meal, the block-entity events — keeps `globalEvent=false` on the
+    /// 64-block ring. Switched off, both ride the local ring.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn local_level_events_never_set_the_global_flag() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = world_guard();
+        let (me, mut peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let (x, y, z) = (2, 70, 4);
+        // Close enough for the 64-block ring in both branches.
+        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
+        let _registered = ClientRegistration::add(&me);
+        let previous_rule = command_gamerules()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("globalSoundEvents", 1);
+        sync_world_event(DimId::Overworld, x, y, z, 1023, 0);
+        sync_local_world_event(DimId::Overworld, x, y, z, 2001, 7, -1);
+        // The rule off: both events ride the local ring.
+        command_gamerules()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("globalSoundEvents", 0);
+        sync_world_event(DimId::Overworld, x, y, z, 1023, 0);
+        sync_local_world_event(DimId::Overworld, x, y, z, 2001, 7, -1);
+        // Restore the rule before any assertion can unwind: a failing test must
+        // not leave the gamerule switched for the tests that follow it.
+        {
+            let mut rules = command_gamerules()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = match previous_rule {
+                Some(value) => rules.insert("globalSoundEvents", value),
+                None => rules.remove("globalSoundEvents"),
+            };
+        }
+        peer.set_read_timeout(Some(Duration::from_millis(200))).ok();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = peer.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.len() >= 4 * 19 {
+                break;
+            }
+        }
+        let mut events = Vec::new();
+        let mut cursor = raw.as_slice();
+        while !cursor.is_empty() {
+            let len = read_varint(&mut cursor).expect("packet length varint") as usize;
+            assert!(cursor.len() >= len, "truncated frame in test stream");
+            let mut frame = &cursor[..len];
+            cursor = &cursor[len..];
+            let id = read_varint(&mut frame).expect("packet id varint");
+            assert_eq!(id, 0x28, "only level events are expected, got {id:#x}");
+            assert_eq!(frame.len(), 17, "level event body is fixed width");
+            events.push((
+                i32::from_be_bytes(frame[0..4].try_into().unwrap()),
+                frame[16],
+            ));
+        }
+        assert_eq!(
+            events,
+            vec![(1023, 1), (2001, 0), (1023, 0), (2001, 0)],
+            "a local level event never sets globalEvent, whatever the rule says"
+        );
     }
 }
 
@@ -30875,6 +31043,47 @@ mod fix_tame_rejoin_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&uuid);
+    }
+
+    /// `PlayerList.placeNewPlayer` announces the spawn (or saved) chunk with
+    /// `0x54` before the first chunk frame, and `enter_play_wire` adopts that
+    /// centre. The initial delivery pass for the same chunk, and any later pass
+    /// for a centre the client already holds, therefore emit nothing — only a
+    /// genuinely new chunk reaches the wire, exactly as `ChunkMap.move` sends
+    /// `ClientboundSetChunkCacheCenterPacket` once per section change.
+    #[test]
+    fn chunk_cache_center_is_announced_once_per_chunk() {
+        // Touches process-global socket state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let (client, mut peer) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        // A rejoin at (1000.5, -640.2) centres chunk (62, -41) — the centre the
+        // join burst's `0x54` spelled out, and the window the initial stream
+        // reported.
+        let window = initial_chunk_window(1000.5, -640.2);
+        assert_eq!(window.center, (62, -41));
+        let mut delivery = connection_limits::ChunkDelivery::default();
+        delivery.note_window(window);
+        client.enter_play_wire(None, delivery);
+        let mut sock = ChunkSock::Locked(&client.sock);
+        // Already on the wire, twice over: both passes are silent.
+        assert!(announce_chunk_cache_center(&mut sock, window.center));
+        assert!(announce_chunk_cache_center(&mut sock, window.center));
+        // A real move announces the new centre once; its repeat is silent.
+        assert!(announce_chunk_cache_center(&mut sock, (63, -41)));
+        assert!(announce_chunk_cache_center(&mut sock, (63, -41)));
+        let mut frames = Vec::new();
+        while let Some(frame) = read_packet(&mut peer, Instant::now() + Duration::from_millis(200)) {
+            frames.push(frame);
+        }
+        let mut expected = Vec::new();
+        write_varint(&mut expected, 63);
+        write_varint(&mut expected, -41);
+        assert_eq!(
+            frames,
+            vec![(0x54, expected)],
+            "one centre change, one 0x54 — no consecutive duplicate for (cx, cz)"
+        );
     }
 
     #[test]

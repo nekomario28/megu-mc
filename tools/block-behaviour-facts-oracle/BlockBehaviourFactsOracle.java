@@ -28,6 +28,10 @@ import java.util.*;
  *   <li>{@code friction} — {@code BlockBehaviour.getFriction()}, the value
  *       {@code BlockBehaviour.Properties.friction(...)} sets and {@code Entity.move} reads as
  *       the ground friction. Blocks that never set one answer the builder's own {@code 0.6F}.</li>
+ *   <li>{@code redstoneComponent} — {@code BlockStateBase.isSignalSource()} (vanilla's own
+ *       "this state emits a redstone signal") OR membership of a redstone device class, whose
+ *       identity is the nearest common ancestor of the registered blocks each family must
+ *       cover. See the {@code redstone components} section for the exact families.</li>
  *   <li>{@code nutrition}/{@code saturation} — the {@code FoodProperties} record the item's
  *       {@code DataComponents.FOOD} default carries.</li>
  *   <li>{@code composterChance} — {@code ComposterBlock.COMPOSTABLES}'s value for the item.</li>
@@ -44,7 +48,7 @@ import java.util.*;
  * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity) are spelled here.
  *
  * <p>Row format: {@code B TAB name TAB pushReaction TAB instrument TAB blockEntityType[-]
- * TAB containerSlots TAB friction} and
+ * TAB containerSlots TAB friction TAB openSound[-] TAB closeSound[-] TAB redstoneComponent} and
  * {@code I TAB protocolId TAB name TAB nutrition[-] TAB saturation[-] TAB composterChance[-]
  * TAB burnTicks[-]}. Item rows are emitted in {@code Item.getId} order, i.e. the protocol item
  * registry order, so the extractor can check the exported ids are dense.
@@ -62,6 +66,72 @@ public class BlockBehaviourFactsOracle {
     };
     static final int BLOCK_COUNT = 1060;
     static final int ITEM_COUNT = 1333;
+    /**
+     * The registered blocks each redstone device family must cover. The family class is the
+     * nearest common ancestor of these witnesses, so a witness list that stops describing the
+     * family (a reshuffled hierarchy) resolves to a wider or narrower class and fails the counts
+     * below instead of silently mislabelling blocks.
+     */
+    static final String[][] REDSTONE_DEVICE_FAMILIES = {
+        {"bell", "bell"},
+        {"big_dripleaf", "big_dripleaf"},
+        {"copper_bulb", "copper_bulb", "waxed_copper_bulb"},
+        {"command_block", "command_block", "repeating_command_block", "chain_command_block"},
+        {"crafter", "crafter"},
+        {"dispenser", "dispenser", "dropper"},
+        {"door", "oak_door", "iron_door", "waxed_copper_door"},
+        {"fence_gate", "oak_fence_gate", "crimson_fence_gate"},
+        {"hopper", "hopper"},
+        {"note_block", "note_block"},
+        {"piston", "piston", "sticky_piston"},
+        {"rail", "powered_rail", "activator_rail"},
+        {"redstone_lamp", "redstone_lamp"},
+        {"structure_block", "structure_block"},
+        {"tnt", "tnt"},
+        {"trapdoor", "oak_trapdoor", "iron_trapdoor", "waxed_copper_trapdoor"},
+        {"tripwire", "tripwire"},
+    };
+    /**
+     * Blocks the derived column must answer {@code true} for: every vanilla signal source, diode,
+     * powered device and redstone terminal. The first group is what the retired hand-written Rust
+     * list carried by name; the rest is the coverage that list only reached through block tags
+     * (`#minecraft:doors`, `#minecraft:buttons`, ...) or missed entirely.
+     */
+    static final String[] REDSTONE_COMPONENT_ANCHORS = {
+        "redstone_wire", "redstone_block", "redstone_torch", "redstone_wall_torch", "lever",
+        "repeater", "comparator", "redstone_lamp", "observer", "hopper", "dispenser", "dropper",
+        "daylight_detector", "piston", "sticky_piston", "tnt", "note_block", "tripwire_hook",
+        "tripwire", "trapped_chest", "crafter", "lectern", "lightning_rod", "jukebox",
+        "sculk_sensor", "calibrated_sculk_sensor", "bell", "powered_rail", "activator_rail",
+        "detector_rail", "structure_block", "command_block", "repeating_command_block",
+        "chain_command_block", "copper_bulb", "exposed_copper_bulb", "weathered_copper_bulb",
+        "oxidized_copper_bulb", "waxed_copper_bulb", "waxed_exposed_copper_bulb",
+        "waxed_weathered_copper_bulb", "waxed_oxidized_copper_bulb", "target", "oak_button",
+        "stone_button", "polished_blackstone_button", "oak_pressure_plate",
+        "stone_pressure_plate", "light_weighted_pressure_plate",
+        "heavy_weighted_pressure_plate", "oak_door", "iron_door", "waxed_copper_door",
+        "oak_trapdoor", "iron_trapdoor", "oak_fence_gate", "crimson_fence_gate", "big_dripleaf",
+    };
+    /**
+     * Blocks the derived column must answer {@code false} for. The `hasAnalogOutputSignal` group
+     * is the boundary that matters: those blocks let a comparator *read* them, but they are not
+     * redstone devices — nothing about them reacts to or carries a signal — so a redstone pass
+     * must not be woken by their placement. `stone`/`water`/`ice`/`sponge` override
+     * `neighborChanged` for support and fluid upkeep, not for redstone.
+     */
+    static final String[] REDSTONE_NEUTRAL_ANCHORS = {
+        "stone", "dirt", "oak_planks", "air", "water", "glass", "oak_log", "sand", "chest",
+        "ender_chest", "barrel", "furnace", "brewing_stand", "cake", "composter", "cauldron",
+        "beehive", "bee_nest", "shulker_box", "decorated_pot", "chiseled_bookshelf",
+        "respawn_anchor", "end_portal_frame", "ice", "frosted_ice", "sponge", "cactus", "rail",
+        "piston_head", "moving_piston", "crafting_table", "enchanting_table", "white_bed",
+    };
+    /** Whole-column and per-family counts; a widened family or hook fails these, not a reader. */
+    static final int REDSTONE_COMPONENT_COUNT = 123;
+    static final String[][] REDSTONE_FAMILY_COUNTS = {
+        {"_button", "13"}, {"_door", "20"}, {"_fence_gate", "11"}, {"_trapdoor", "20"},
+        {"_pressure_plate", "15"}, {"copper_bulb", "8"},
+    };
 
     public static void main(String[] args) throws Exception {
         Class.forName("ab").getMethod("a").invoke(null);   // SharedConstants.tryDetectVersion
@@ -217,6 +287,28 @@ public class BlockBehaviourFactsOracle {
             } else if (shulkerBoxClass.isInstance(block)) {
                 powerableSounds.put(name, shulkerBoxSoundPair);
             }
+        }
+
+        // ---- redstone components ----
+        // "Does this block participate in redstone" is behaviour on the block class, not a block
+        // tag: `BlockStateBase.isSignalSource()` answers for every block that emits a signal
+        // (`redstone_wire`, the torches, diode gates, lever/buttons/plates, the sensors, targets,
+        // detector rails, the tripwire hook, lightning rod, jukebox, lectern, trapped chest, ...),
+        // and the blocks that *react* to a signal are the members of the device classes below.
+        // Both halves are read from the jar: the hook by the answers it gives on anchor blocks (the
+        // same way `friction` is resolved), each device family by the nearest common ancestor of
+        // its witness blocks, so a shifted field or a reshuffled hierarchy fails the anchors
+        // instead of writing a plausible column. `hasAnalogOutputSignal` is deliberately not part
+        // of the predicate: a chest, a barrel or a furnace lets a comparator read it but is not a
+        // redstone device, and waking a redstone pass around every container edit is not vanilla.
+        Method signalSource = signalSourceHook(stateBase, blocksByName, defaultState);
+        List<Class<?>> deviceFamilies = redstoneDeviceFamilies(blocksByName, blockClass);
+        Set<String> redstoneComponents = new LinkedHashSet<>();
+        for (Map.Entry<String, Object> entry : blocksByName.entrySet()) {
+            Object block = entry.getValue();
+            if ((boolean) signalSource.invoke(defaultState.invoke(block))
+                    || memberOf(deviceFamilies, block))
+                redstoneComponents.add(entry.getKey());
         }
 
         // ---- block entity types: valid-block sets, their registry ids, container size ----
@@ -461,6 +553,22 @@ public class BlockBehaviourFactsOracle {
         require("block.barrel.open".equals(powerableSounds.get("barrel")[0]), "barrel open");
         require("block.shulker_box.close".equals(powerableSounds.get("shulker_box")[1]), "shulker_box close");
         require(!powerableSounds.containsKey("stone"), "stone has no powerable sound");
+        // Redstone components: the predicate is pinned from both sides, so neither a widened hook
+        // (a conductor that answers `isSignalSource`) nor a family resolved to a generic base
+        // (`DirectionalBlock` for doors) can pass.
+        for (String name : REDSTONE_COMPONENT_ANCHORS)
+            require(redstoneComponents.contains(name), name + " must be a redstone component");
+        for (String name : REDSTONE_NEUTRAL_ANCHORS)
+            require(!redstoneComponents.contains(name), name + " must not be a redstone component");
+        require(redstoneComponents.size() == REDSTONE_COMPONENT_COUNT,
+                "redstone components " + redstoneComponents.size()
+                        + ", expected " + REDSTONE_COMPONENT_COUNT);
+        for (String[] family : REDSTONE_FAMILY_COUNTS) {
+            int expected = Integer.parseInt(family[1]);
+            long found = redstoneComponents.stream().filter(n -> n.endsWith(family[0])).count();
+            require(found == expected, family[0] + " redstone components " + found
+                    + ", expected " + expected);
+        }
 
         List<String> rows = new ArrayList<>();
         for (Map.Entry<String, Object> entry : states.entrySet()) {
@@ -470,7 +578,8 @@ public class BlockBehaviourFactsOracle {
                     + "\t" + containerSlots.getOrDefault(name, 0)
                     + "\t" + friction(blocksByName, name)
                     + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[0])
-                    + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[1]));
+                    + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[1])
+                    + "\t" + (redstoneComponents.contains(name) ? "true" : "false"));
         }
         for (int id = 0; id < ITEM_COUNT; id++) {
             Object[] f = itemFacts.get(items[id]);
@@ -483,6 +592,89 @@ public class BlockBehaviourFactsOracle {
     }
 
     static final Map<String, Object[]> itemFacts = new HashMap<>();
+
+    /**
+     * {@code BlockStateBase.isSignalSource()}, the hook vanilla's signal queries ask before they
+     * read a signal out of a state. Resolved by the answers only a signal source gives:
+     * {@code redstone_block}, {@code lever}, {@code redstone_torch}, {@code redstone_wire},
+     * {@code oak_pressure_plate}, {@code trapped_chest}, {@code jukebox} and {@code lectern}
+     * answer true while {@code stone}, {@code chest}, {@code oak_door} and {@code tnt} answer
+     * false. The neighbouring state booleans (`isAir`, `isRandomlyTicking`, `canOcclude`, ...)
+     * all fail that split, and a second hook passing it fails the run.
+     */
+    static Method signalSourceHook(Class<?> stateBase, Map<String, Object> blocksByName,
+            Method defaultState) throws Exception {
+        Method found = null;
+        for (Method method : stateBase.getDeclaredMethods()) {
+            if (method.getParameterCount() != 0 || method.getReturnType() != boolean.class)
+                continue;
+            method.setAccessible(true);
+            if (!answersState(method, blocksByName, defaultState, "redstone_block", true)
+                    || !answersState(method, blocksByName, defaultState, "lever", true)
+                    || !answersState(method, blocksByName, defaultState, "redstone_torch", true)
+                    || !answersState(method, blocksByName, defaultState, "redstone_wire", true)
+                    || !answersState(method, blocksByName, defaultState, "oak_pressure_plate", true)
+                    || !answersState(method, blocksByName, defaultState, "trapped_chest", true)
+                    || !answersState(method, blocksByName, defaultState, "jukebox", true)
+                    || !answersState(method, blocksByName, defaultState, "lectern", true)
+                    || !answersState(method, blocksByName, defaultState, "stone", false)
+                    || !answersState(method, blocksByName, defaultState, "chest", false)
+                    || !answersState(method, blocksByName, defaultState, "oak_door", false)
+                    || !answersState(method, blocksByName, defaultState, "tnt", false))
+                continue;
+            require(found == null, "ambiguous isSignalSource: "
+                    + (found == null ? "" : found.getName()) + " and " + method.getName());
+            found = method;
+        }
+        require(found != null, "no state hook answers the isSignalSource anchors");
+        return found;
+    }
+
+    static boolean answersState(Method hook, Map<String, Object> blocksByName, Method defaultState,
+            String name, boolean expected) throws Exception {
+        Object block = blocksByName.get(name);
+        require(block != null, "no block " + name);
+        return (boolean) hook.invoke(defaultState.invoke(block)) == expected;
+    }
+
+    /** One device class per redstone family, from the witnesses in the table above. */
+    static List<Class<?>> redstoneDeviceFamilies(Map<String, Object> blocksByName,
+            Class<?> blockClass) {
+        List<Class<?>> families = new ArrayList<>();
+        for (String[] family : REDSTONE_DEVICE_FAMILIES) {
+            List<Class<?>> witnesses = new ArrayList<>();
+            for (int i = 1; i < family.length; i++) {
+                Object block = blocksByName.get(family[i]);
+                require(block != null, "no redstone witness " + family[i]);
+                witnesses.add(block.getClass());
+            }
+            Class<?> device = nearestCommonAncestor(witnesses);
+            require(device != blockClass, family[0] + " witnesses share no device class");
+            families.add(device);
+        }
+        return families;
+    }
+
+    static boolean memberOf(List<Class<?>> families, Object block) {
+        for (Class<?> family : families)
+            if (family.isInstance(block))
+                return true;
+        return false;
+    }
+
+    /** The most specific class assignable from every witness. */
+    static Class<?> nearestCommonAncestor(List<Class<?>> witnesses) {
+        for (Class<?> candidate = witnesses.get(0); candidate != null;
+                candidate = candidate.getSuperclass()) {
+            boolean covers = true;
+            for (Class<?> witness : witnesses)
+                if (!candidate.isAssignableFrom(witness))
+                    covers = false;
+            if (covers)
+                return candidate;
+        }
+        throw new IllegalStateException("no common ancestor");
+    }
 
     /**
      * {@code BlockBehaviour.getFriction()}, found by its answers rather than by its obfuscated

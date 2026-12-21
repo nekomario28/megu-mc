@@ -3615,7 +3615,20 @@ fn the_production_arrow_loop_decays_horizontal_velocity() {
 fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
     let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_water_queue = std::mem::replace(
+        &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
+        tick_queue::TickQueue::new(),
+    );
+    let old_backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
     let old_forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_block_ticks = std::mem::replace(
+        &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
+        scheduled_ticks::ScheduledTicks::new(),
+    );
+    let old_fluid_owner = std::mem::replace(
+        &mut *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()),
+        GeneratedFluidOwner::new(),
+    );
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
@@ -3633,9 +3646,14 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     let src = name_to_state("water").unwrap_or(80);
     // Snapshot the column so the test can put it back: leaving flooded cells in
     // the shared world makes any later test that reads the world order-dependent.
-    // The trace is also restricted to this column, so unrelated world content
-    // cannot leak into it.
+    // Clear the column to air first so a prior test's residue in (0, 105..=151, 0)
+    // cannot pre-populate the falling water column.
     let original: Vec<(i32, u32)> = (105..=151).map(|y| (y, block_at(0, y, 0))).collect();
+    for cy in 105..=151 {
+        if block_at(0, cy, 0) != 0 {
+            set_block(0, cy, 0, 0);
+        }
+    }
     set_block(0, y, 0, src);
     // Record the water cells and their levels after each tick.
     let mut trace: Vec<Vec<(i32, i32, i32, u32)>> = Vec::new();
@@ -3667,7 +3685,11 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
         set_block(0, y, 0, st);
     }
     *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
+    *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_water_queue;
+    *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+    *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_block_ticks;
+    *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()) = old_fluid_owner;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3778,6 +3800,15 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
 fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
     let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_lava_queue = std::mem::replace(
+        &mut *lava_queue().lock().unwrap_or_else(|e| e.into_inner()),
+        tick_queue::TickQueue::new(),
+    );
+    let old_backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_fluid_owner = std::mem::replace(
+        &mut *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()),
+        GeneratedFluidOwner::new(),
+    );
     let old_forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
@@ -3785,10 +3816,23 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     forceloaded().lock().unwrap_or_else(|e| e.into_inner()).insert((0, 0));
     refresh_hot();
     // High enough that the test never reaches terrain whatever worldgen state
-    // another test leaves behind.
+    // another test leaves behind. Snapshot the full 7x7 horizontal spread footprint
+    // (`lava_slope_find_distance` = 3) so sideways arms that pour downward never
+    // leak into later tests at `(0, 150, 0)`.
     let top = 150;
     let src = name_to_state("lava").unwrap_or(96);
-    let original: Vec<(i32, u32)> = (95..=151).map(|y| (y, block_at(0, y, 0))).collect();
+    let mut original: Vec<(i32, i32, i32, u32)> = Vec::new();
+    for dx in -3..=3 {
+        for dz in -3..=3 {
+            for y in 95..=151 {
+                let st = block_at(dx, y, dz);
+                original.push((dx, y, dz, st));
+                if st != 0 {
+                    set_block(dx, y, dz, 0);
+                }
+            }
+        }
+    }
     set_block(0, top, 0, src);
     let mut trace: Vec<(u64, Vec<u32>)> = Vec::new();
     let mut last: Vec<u32> = Vec::new();
@@ -3801,10 +3845,15 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
             last = col;
         }
     }
-    for (y, st) in original {
-        set_block(0, y, 0, st);
+    for (dx, y, dz, st) in original {
+        if block_at(dx, y, dz) != st {
+            set_block(dx, y, dz, st);
+        }
     }
     *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
+    *lava_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_lava_queue;
+    *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
+    *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()) = old_fluid_owner;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);

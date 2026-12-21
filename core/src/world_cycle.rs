@@ -341,6 +341,20 @@ impl VanillaWeatherState {
         }
     }
 
+    /// Vanilla `ServerLevel.prepareWeather()`: a loaded world whose persisted
+    /// flags say `raining` (and `thundering`) starts at full intensity (`1.0`),
+    /// matching the `1.0` level packets sent on player join.
+    #[must_use]
+    pub const fn with_prepared_levels(mut self) -> Self {
+        if self.raining {
+            self.rain_level = 1.0;
+            if self.thundering {
+                self.thunder_level = 1.0;
+            }
+        }
+        self
+    }
+
     /// `/weather clear [duration]`: `setWeatherParameters(duration, 0, false,
     /// false)`.
     /// Note that the cleared flags and the pinned timers mean precipitation

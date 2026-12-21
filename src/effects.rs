@@ -1622,6 +1622,15 @@ mod tests {
 
     #[test]
     fn v1211_poison_and_wither_respect_absorption_and_resistance() {
+        let _guard = crate::world_guard();
+        let prev_diff = crate::DIFFICULTY.swap(2, std::sync::atomic::Ordering::Relaxed);
+        struct DiffRestore(u8);
+        impl std::ops::Drop for DiffRestore {
+            fn drop(&mut self) {
+                crate::DIFFICULTY.store(self.0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _diff_guard = DiffRestore(prev_diff);
         let (client, _receiver) = crate::effect_tests::client_pair();
         // Poison drains Absorption before real health.
         *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;

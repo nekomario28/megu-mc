@@ -1280,7 +1280,7 @@ fn feature_order_asset_valid(path: &Path) -> bool {
 
 /// `assets/block_behaviour_facts_1211.json`: the pinned per-block/item registry
 /// facts the server reads for push reaction, note-block instrument, container
-/// size, food, compost and furnace fuel.
+/// size, redstone participation, food, compost and furnace fuel.
 ///
 /// The header is provenance, not decoration: an artifact from another generator
 /// or another jar is not read as data. Both sections and their required columns
@@ -1300,7 +1300,7 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         return false;
     };
     if asset.get("format").and_then(Json::as_f64) != Some(1.0)
-        || asset.get("extractor_version").and_then(Json::as_f64) != Some(4.0)
+        || asset.get("extractor_version").and_then(Json::as_f64) != Some(5.0)
         || asset.get("generated_by").and_then(Json::as_str) != Some(BEHAVIOUR_FACTS_GENERATOR)
         || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
         || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
@@ -1333,6 +1333,7 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
             || !column("instrument")
             || slots.is_none_or(|slots| !(0.0..=64.0).contains(&slots) || slots.fract() != 0.0)
             || friction.is_none_or(|friction| !(0.0..=1.0).contains(&friction))
+            || block.get("redstoneComponent").and_then(Json::as_bool).is_none()
         {
             return false;
         }
@@ -6345,7 +6346,7 @@ mod tests {
     /// generator and jar, and both sections carry the registry row counts.
     fn behaviour_facts_json() -> String {
         let mut out = String::from(
-            "{\"format\":1,\"extractor_version\":4,\"generated_by\":\
+            "{\"format\":1,\"extractor_version\":5,\"generated_by\":\
              \"tools/block_behaviour_facts.py\",\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_SERVER_SHA1);
@@ -6357,7 +6358,8 @@ mod tests {
             out.push_str(&format!(
                 "{{\"name\":\"block{index}\",\"pushReaction\":\"normal\",\
                  \"instrument\":\"harp\",\"blockEntityType\":null,\"containerSlots\":0,\
-                 \"friction\":0.6,\"openSound\":null,\"closeSound\":null}}"
+                 \"friction\":0.6,\"openSound\":null,\"closeSound\":null,\
+                 \"redstoneComponent\":false}}"
             ));
         }
         out.push_str("],\"items\":[");
@@ -6999,9 +7001,10 @@ mod tests {
             vec!["assets/block_behaviour_facts_1211.json"]
         );
 
-        // Extractor version 2 always emits the friction column (1,060 of
-        // 1,060 blocks in the pinned artifact), so a version-2 artifact
-        // without it is foreign or truncated, not additive.
+        // Extractor version 5 always emits the friction and redstoneComponent
+        // columns (1,060 of 1,060 blocks in the pinned artifact), so a
+        // version-5 artifact without one is foreign or truncated, not
+        // additive.
         std::fs::write(
             &path,
             behaviour_facts_json().replace(",\"friction\":0.6", ""),
@@ -7010,13 +7013,24 @@ mod tests {
         assert_eq!(
             missing_runtime_data(&root),
             vec!["assets/block_behaviour_facts_1211.json"],
-            "extractor version 2 without the friction column"
+            "extractor version 5 without the friction column"
+        );
+        std::fs::write(
+            &path,
+            behaviour_facts_json().replace(",\"redstoneComponent\":false", ""),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/block_behaviour_facts_1211.json"],
+            "extractor version 5 without the redstoneComponent column"
         );
 
         for (name, broken) in [
-            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":4", "\"extractor_version\":3", 1)),
+            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":5", "\"extractor_version\":4", 1)),
             ("out-of-range friction", behaviour_facts_json().replacen("\"friction\":0.6", "\"friction\":1.5", 1)),
             ("unpaired openSound", behaviour_facts_json().replacen("\"openSound\":null", "\"openSound\":\"block.wooden_door.open\"", 1)),
+            ("non-boolean redstoneComponent", behaviour_facts_json().replacen("\"redstoneComponent\":false", "\"redstoneComponent\":\"no\"", 1)),
         ] {
             std::fs::write(&path, broken).unwrap();
             assert_eq!(

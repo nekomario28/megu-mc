@@ -13303,7 +13303,24 @@ mod raid_save_regression_tests {
             }
         }
 
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            center.0 as f64 + 0.5,
+            center.1 as f64,
+            center.2 as f64 + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let saved_clients = {
+            let mut list = clients().lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::take(&mut *list);
+            list.push(Arc::new(client));
+            prev
+        };
+
         live_raid_step();
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
 
         let raids = saved_raids().lock().unwrap_or_else(|e| e.into_inner());
         let (_, raid) = raids

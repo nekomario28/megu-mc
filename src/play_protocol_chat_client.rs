@@ -384,6 +384,11 @@ fn play_c2s_client_information(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
             &mut me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner()),
             window_batch(*cx.view),
         );
+        // A view-distance change resets the remembered chunk-cache centre so
+        // shrinking the window still emits `0x54` as the barrier packet.
+        if let Ok(sock) = me.sock.lock() {
+            let _ = with_play_wire(&sock, |play| play.chunk_center = None);
+        }
         *cx.retry_chunks = pump_client_chunks(&me, true);
     }
     // The full record is stored, not just the view distance, and the two

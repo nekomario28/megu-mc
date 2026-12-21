@@ -5139,8 +5139,14 @@ mod trial_chamber_tests {
             }
             for item in &items {
                 let needle = format!("\"{}\"", item.item);
+                // Vanilla `enchant_randomly` / `enchant_with_levels` turns a
+                // `minecraft:book` loot entry into `minecraft:enchanted_book`.
+                let enchanted_from_book = item.item == "minecraft:enchanted_book"
+                    && tables
+                        .iter()
+                        .any(|body| body.contains("\"minecraft:book\"") && body.contains("enchant"));
                 assert!(
-                    tables.iter().any(|body| body.contains(&needle)),
+                    enchanted_from_book || tables.iter().any(|body| body.contains(&needle)),
                     "`{}` is not in the ominous reward table or its nested sub-tables",
                     item.item
                 );

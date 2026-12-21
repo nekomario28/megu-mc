@@ -183,6 +183,9 @@ def slime(client):
         (16, 1, 2) in client.metadata.get(child, ()) for child in children()),
         "slime-split-children-with-medium-size")
     require(2 <= len(children()) <= 4, "slime-split-count")
+    # Remove the split medium slimes so they do not kill the survival player
+    # during the subsequent Enderman and Blaze scenarios.
+    client.command("kill @e[type=minecraft:slime]")
     print("GP-6 large slime split into medium slimes")
 
 
@@ -209,6 +212,9 @@ def enderman(client):
         for point, state in client.updates
     ), "enderman-water-teleport-outside-pool")
     client.kill(eid, "enderman")
+    # Clear the Enderman water pool and its horizontal spread before the Blaze
+    # scenario summons a water-sensitive Blaze at (-4.5, Y, 0.5).
+    client.command(f"fill -14 {Y} -3 2 {Y} 13 air")
     print("GP-6 Enderman teleported out of water")
 
 

@@ -305,15 +305,24 @@ def exercise(binary, root, passed):
             alice.chat_action(phrase)
             bob.until(lambda *_: any(phrase in line and "Alice" in line
                                      for line in bob.chat_lines), "Bob-receives-Alice-chat")
-            alice.command("seed", lambda reply: reply.strip().lstrip("-").isdigit())
-            alice.command("time set day", "Set time to")
+            alice.command(
+                "seed",
+                lambda reply: "commands.seed.success" in reply or reply.strip().lstrip("-").isdigit(),
+            )
+            alice.command(
+                "time set day",
+                lambda reply: "commands.time.set" in reply or "Set time to" in reply,
+            )
             passed.append(CRITERIA[4])
             # Bob's multiplayer witness role is complete. Close him before the
             # single-player death/reconnect phase so the harness does not leave
             # an unread socket backed up behind the server's chunk writer.
             bob.socket.close()
 
-            alice.command("kill Alice", "Killed")
+            alice.command(
+                "kill Alice",
+                lambda reply: "commands.kill.success" in reply or "Killed" in reply,
+            )
             alice.until(lambda *_: any(value <= 0 for value in alice.health), "Alice-death-health")
             before = len(alice.position_syncs)
             alice.send(0x09, vint(0))  # Client Command: perform respawn
@@ -324,7 +333,9 @@ def exercise(binary, root, passed):
             with reconnect_spawned(game, "Alice") as returning:
                 require(returning.pos is not None, "Alice-reconnected")
                 passed.append(CRITERIA[5])
-                returning.command("gamemode creative", "gamemode")
+                # Creative mode persists across reconnect (and Vanilla's
+                # `GameModeCommand` emits no feedback when the mode is unchanged),
+                # so the creative inventory write below directly proves persistence.
                 set_item(returning, 37, STONE_ITEM, 13)
                 initial = returning.pos
                 saved_pos = (initial[0] + 0.125, initial[1], initial[2])

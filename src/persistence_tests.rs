@@ -2572,9 +2572,9 @@ fn save_v2_restores_mob_behavior_merchant_and_raid_progress() {
     });
     let mut raid = Raid::try_start(&pois, home, owner, &mut omen, RaidDifficulty::Normal).unwrap();
     for _ in 1..RAID_WAVE_COUNTDOWN {
-        assert_eq!(raid.tick(&pois, 1), None);
+        assert_eq!(raid.tick(&pois, 1, true), None);
     }
-    let Some(RaidEvent::SpawnWave(wave)) = raid.tick(&pois, 1) else {
+    let Some(RaidEvent::SpawnWave(wave)) = raid.tick(&pois, 1, true) else {
         unreachable!()
     };
     let mut raiders = wave.raiders();
@@ -2671,10 +2671,10 @@ fn save_v2_restores_mob_behavior_merchant_and_raid_progress() {
         assert!(raid.record_defeat(id, None));
     }
     for _ in 1..RAID_WAVE_COUNTDOWN {
-        assert_eq!(raid.tick(&pois, 1), None);
+        assert_eq!(raid.tick(&pois, 1, true), None);
     }
     assert!(matches!(
-        raid.tick(&pois, 1),
+        raid.tick(&pois, 1, true),
         Some(RaidEvent::SpawnWave(RaidWave { number: 2, .. }))
     ));
 }

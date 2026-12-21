@@ -2686,6 +2686,35 @@ pub(crate) fn global_beard_resolver() -> Option<BeardResolver> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) mod beard_resolver_test_guard {
+    use super::{BeardResolver, GLOBAL_BEARD_RESOLVER};
+
+    /// RAII guard for tests that install a process-wide beard resolver:
+    /// restores the previous resolver on drop so subsequent unbearded terrain
+    /// fixture tests never inherit structure bearding.
+    pub(crate) struct BeardResolverGuard(Option<BeardResolver>);
+
+    impl BeardResolverGuard {
+        pub(crate) fn install(resolver: BeardResolver) -> Self {
+            let mut slot = GLOBAL_BEARD_RESOLVER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = *slot;
+            *slot = Some(resolver);
+            Self(prev)
+        }
+    }
+
+    impl Drop for BeardResolverGuard {
+        fn drop(&mut self) {
+            *GLOBAL_BEARD_RESOLVER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self.0;
+        }
+    }
+}
+
 #[derive(Clone)]
 enum SV {
     V(f32),
