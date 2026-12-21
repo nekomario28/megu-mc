@@ -45,11 +45,13 @@ Megu is an open-source, clean-room reimplementation of **Minecraft: Java Edition
 
 Prebuilt installers and universal bundles (`megu`, `megu-client-gpu`, `megu-installer`) are published on **[megu.megumin.tech/#downloads](https://megu.megumin.tech/#downloads)** and **[GitHub Releases](https://github.com/nekomario28/megu-mc/releases)** alongside `SHA256SUMS.txt`:
 
+Running the installer or the one-line command registers **`Megu (1.21.1)`** as a version in the Minecraft Launcher, so you just pick it and click Play — no Java, no Python, nothing else to install.
+
 | Platform | Installer / Command | Universal Bundle |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-windows-x64.exe) (`gui` for GUI) | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-windows-x64.zip) |
-| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-macos-universal.tar.gz) |
-| **Linux (x64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-linux-x64.tar.gz) |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-windows-x64.exe) · `irm https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_windows.ps1 \| iex` | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-windows-x64.zip) |
+| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-macos-universal) · `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_macos.sh \| sh` | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-macos-universal.tar.gz) |
+| **Linux (x64, glibc)** | [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-linux-x64) · `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-linux-x64.tar.gz) |
 | **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-linux-arm64.tar.gz) |
 | **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-prism-1.21.1.zip) | Bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-integrated.jar) |
 

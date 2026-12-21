@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Architecture/libc/HTTP-tool selection checks for tools/install_linux.sh.
 
 Runs the installer under a fully controlled PATH: fake `uname`, `ldd`, `curl`
@@ -106,6 +107,28 @@ case "$url" in
 esac
 """
 
+# A bundle-installed megu-installer that records its own argv, one argument
+# per line, so the tests can prove exactly what the wrapper script forwarded
+# (and that it never repeats a flag the installer rejects as a duplicate).
+FAKE_ARGV_INSTALLER = """#!/bin/sh
+for arg in "$@"; do
+    printf '%s\\n' "$arg"
+done > "$INSTALLER_ARGV_LOG"
+exit 0
+"""
+
+# Flags that make megu-installer generate or consume 1.21.1 runtime data; it
+# rejects them combined with --no-runtime-data, so the wrapper only adds
+# --no-runtime-data when none of these is present. Value-taking flags carry a
+# sample path.
+RUNTIME_DATA_ARGS = (
+    ("--accept-eula",),
+    ("--download-vanilla-server",),
+    ("--vanilla-server-jar", "/tmp/vanilla-server.jar"),
+    ("--vanilla-client-jar", "/tmp/vanilla-client.jar"),
+    ("--no-runtime-data",),
+)
+
 
 def _link_real_tools(bin_dir):
     for tool in REAL_TOOLS:
@@ -169,6 +192,73 @@ def _write_release_fixture(fixture_dir, target, binaries):
     (fixture_dir / "SHA256SUMS-all.txt").write_text(text, encoding="utf-8")
 
 
+def run_installer(
+    work,
+    uname_m,
+    uname_s,
+    libc,
+    downloader,
+    megu_target,
+    installer_args,
+    fixtures,
+    env_extra=None,
+):
+    """Run tools/install_linux.sh inside `work` with a fully faked PATH."""
+    bin_dir = work / "bin"
+    bin_dir.mkdir()
+    for name, body in (("uname", FAKE_UNAME), ("ldd", FAKE_LDD)):
+        path = bin_dir / name
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+    if downloader in ("curl", "both"):
+        path = bin_dir / "curl"
+        path.write_text(FAKE_CURL, encoding="utf-8")
+        path.chmod(0o755)
+    if downloader in ("wget", "both"):
+        path = bin_dir / "wget"
+        path.write_text(FAKE_WGET, encoding="utf-8")
+        path.chmod(0o755)
+    _link_real_tools(bin_dir)
+
+    curl_log = work / "curl.log"
+    wget_log = work / "wget.log"
+    env = {
+        "PATH": str(bin_dir),
+        "HOME": str(work / "home"),
+        "CURL_LOG": str(curl_log),
+        "WGET_LOG": str(wget_log),
+        "FAKE_UNAME_M": uname_m,
+        "FAKE_UNAME_S": uname_s,
+        "FAKE_LIBC_STRING": "musl libc" if libc == "musl" else "GNU libc",
+        "FAKE_LIBC_VERSION": "1.2.5" if libc == "musl" else "2.35",
+    }
+    if megu_target is not None:
+        env["MEGU_TARGET"] = megu_target
+    if fixtures is not None:
+        env["FIXTURE_DIR"] = str(fixtures)
+    if env_extra:
+        env.update(env_extra)
+    result = subprocess.run(
+        ["sh", str(INSTALLER), *installer_args],
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=15,
+    )
+    curl_requests = (
+        curl_log.read_text(encoding="utf-8").splitlines()
+        if curl_log.exists()
+        else []
+    )
+    wget_requests = (
+        wget_log.read_text(encoding="utf-8").splitlines()
+        if wget_log.exists()
+        else []
+    )
+    return result, curl_requests, wget_requests
+
+
 class InstallLinuxArchitectureTest(unittest.TestCase):
     def probe(
         self,
@@ -180,6 +270,7 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
         installer_args=("--binaries-only",),
         fixtures=None,
         work=None,
+        env_extra=None,
     ):
         """Run the installer; return (result, curl_requests, wget_requests).
 
@@ -189,78 +280,17 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
         sandbox dir alive for post-run filesystem assertions.
         """
         if work is None:
-            with tempfile.TemporaryDirectory(prefix="megu-install-arch-") as tmp:
-                return self._probe(
+            with tempfile.TemporaryDirectory(
+                prefix="megu-install-arch-"
+            ) as tmp:
+                return run_installer(
                     Path(tmp), uname_m, uname_s, libc, downloader,
-                    megu_target, installer_args, fixtures,
+                    megu_target, installer_args, fixtures, env_extra,
                 )
-        return self._probe(
+        return run_installer(
             Path(work), uname_m, uname_s, libc, downloader,
-            megu_target, installer_args, fixtures,
+            megu_target, installer_args, fixtures, env_extra,
         )
-
-    def _probe(
-        self,
-        work,
-        uname_m,
-        uname_s,
-        libc,
-        downloader,
-        megu_target,
-        installer_args,
-        fixtures,
-    ):
-        bin_dir = work / "bin"
-        bin_dir.mkdir()
-        for name, body in (("uname", FAKE_UNAME), ("ldd", FAKE_LDD)):
-            path = bin_dir / name
-            path.write_text(body, encoding="utf-8")
-            path.chmod(0o755)
-        if downloader in ("curl", "both"):
-            path = bin_dir / "curl"
-            path.write_text(FAKE_CURL, encoding="utf-8")
-            path.chmod(0o755)
-        if downloader in ("wget", "both"):
-            path = bin_dir / "wget"
-            path.write_text(FAKE_WGET, encoding="utf-8")
-            path.chmod(0o755)
-        _link_real_tools(bin_dir)
-
-        curl_log = work / "curl.log"
-        wget_log = work / "wget.log"
-        env = {
-            "PATH": str(bin_dir),
-            "HOME": str(work / "home"),
-            "CURL_LOG": str(curl_log),
-            "WGET_LOG": str(wget_log),
-            "FAKE_UNAME_M": uname_m,
-            "FAKE_UNAME_S": uname_s,
-            "FAKE_LIBC_STRING": "musl libc" if libc == "musl" else "GNU libc",
-            "FAKE_LIBC_VERSION": "1.2.5" if libc == "musl" else "2.35",
-        }
-        if megu_target is not None:
-            env["MEGU_TARGET"] = megu_target
-        if fixtures is not None:
-            env["FIXTURE_DIR"] = str(fixtures)
-        result = subprocess.run(
-            ["sh", str(INSTALLER), *installer_args],
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=15,
-        )
-        curl_requests = (
-            curl_log.read_text(encoding="utf-8").splitlines()
-            if curl_log.exists()
-            else []
-        )
-        wget_requests = (
-            wget_log.read_text(encoding="utf-8").splitlines()
-            if wget_log.exists()
-            else []
-        )
-        return result, curl_requests, wget_requests
 
     def test_installer_links_only_the_three_slim_release_binaries(self):
         text = INSTALLER.read_text(encoding="utf-8")
@@ -558,6 +588,110 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             self.assertTrue(gpu_client.is_file())
             self.assertTrue(os.access(gpu_client, os.X_OK))
             self.assertTrue((mc_bin / "megu").is_file())
+
+
+class InstallLinuxLauncherArgsTest(unittest.TestCase):
+    """What the wrapper forwards to megu-installer.
+
+    The bundle's megu-installer is a fake that records its own argv, so these
+    pin the single-command install path: a bare `sh install_linux.sh` must
+    reach the installer as an explicit multiplayer-only client install, and an
+    explicit runtime-data request must never be shadowed (megu-installer
+    rejects --no-runtime-data combined with those flags).
+    """
+
+    def install(self, *installer_args, gpu_client=True):
+        """Return (result, argv forwarded to megu-installer)."""
+        with tempfile.TemporaryDirectory(prefix="megu-install-args-") as tmp:
+            work = Path(tmp)
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            binaries = [
+                ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                ("megu-installer", FAKE_ARGV_INSTALLER, 0o755),
+            ]
+            if gpu_client:
+                binaries.append(
+                    ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755)
+                )
+            _write_release_fixture(fixtures, "linux-x64", binaries)
+            argv_log = work / "installer-argv.log"
+            result, _curl, _wget = run_installer(
+                work,
+                "x86_64",
+                "Linux",
+                "gnu",
+                "curl",
+                None,
+                installer_args,
+                fixtures,
+                {"INSTALLER_ARGV_LOG": str(argv_log)},
+            )
+            argv = (
+                argv_log.read_text(encoding="utf-8").splitlines()
+                if argv_log.exists()
+                else []
+            )
+            return result, argv
+
+    def assert_flag_value(self, argv, flag, suffix):
+        self.assertEqual(argv.count(flag), 1, argv)
+        value = argv[argv.index(flag) + 1]
+        self.assertTrue(
+            value.endswith(suffix), f"{flag} -> {value!r} lacks {suffix!r}"
+        )
+
+    def test_bare_invocation_installs_verified_multiplayer_client(self):
+        """No arguments on a fresh machine must not fail closed on missing
+        runtime data, and must use the bundle's own jar and GPU client."""
+        result, argv = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Complete!", result.stdout)
+        self.assertEqual(argv[0], "client", argv)
+        self.assertIn("--no-runtime-data", argv)
+        self.assertIn("megu-v0.1.0-beta.11-linux-x64", " ".join(argv))
+        self.assert_flag_value(argv, "--bootstrap-jar", "/megu-bootstrapper.jar")
+        self.assert_flag_value(argv, "--client-bin", "/megu-client-gpu")
+
+    def test_explicit_runtime_data_flags_are_not_shadowed(self):
+        """megu-installer rejects --no-runtime-data together with any
+        runtime-data flag, so the wrapper must not add it."""
+        for flags in RUNTIME_DATA_ARGS:
+            with self.subTest(flags=flags):
+                result, argv = self.install("client", *flags)
+                self.assertEqual(
+                    result.returncode, 0, result.stderr + result.stdout
+                )
+                self.assertEqual(argv[0], "client", argv)
+                if "--no-runtime-data" in flags:
+                    self.assertEqual(argv.count("--no-runtime-data"), 1, argv)
+                else:
+                    self.assertNotIn("--no-runtime-data", argv)
+
+    def test_prism_installs_multiplayer_only(self):
+        result, argv = self.install("prism")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(argv[0], "prism", argv)
+        self.assertIn("--no-runtime-data", argv)
+        self.assert_flag_value(argv, "--bootstrap-jar", "/megu-bootstrapper.jar")
+
+    def test_user_supplied_jar_and_client_bin_are_not_duplicated(self):
+        """megu-installer rejects duplicate options, so an explicit
+        --bootstrap-jar/--client-bin must win untouched."""
+        result, argv = self.install(
+            "client", "--bootstrap-jar", "/tmp/custom.jar",
+            "--client-bin", "/tmp/custom-client",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assert_flag_value(argv, "--bootstrap-jar", "/tmp/custom.jar")
+        self.assert_flag_value(argv, "--client-bin", "/tmp/custom-client")
+        self.assertIn("--no-runtime-data", argv)
+
+    def test_uninstall_is_forwarded_untouched(self):
+        """uninstall does not accept --no-runtime-data."""
+        result, argv = self.install("uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(argv, ["uninstall"])
 
 
 if __name__ == "__main__":

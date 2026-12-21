@@ -45,11 +45,13 @@ Megu は、**Minecraft: Java Edition 1.21.1** のオープンソース・クリ�
 
 インストーラとユニバーサルバンドル（`megu`・`megu-client-gpu`・`megu-installer`）は **[megu.megumin.tech/#downloads](https://megu.megumin.tech/#downloads)** と **[GitHub Releases](https://github.com/nekomario28/megu-mc/releases)** で `SHA256SUMS.txt` とともに公開しています：
 
+インストーラまたはワンライナーを実行すると、Minecraft ランチャーに **`Megu (1.21.1)`** がバージョンとして登録されます。あとはそれを選んで Play するだけです（Java・Python その他の導入は不要）。
+
 | プラットフォーム | インストーラ / コマンド | ユニバーサルバンドル |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-windows-x64.exe)（`gui` で GUI） | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-windows-x64.zip) |
-| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-macos-universal.tar.gz) |
-| **Linux (x64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-linux-x64.tar.gz) |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-windows-x64.exe) · `irm https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_windows.ps1 \| iex` | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-windows-x64.zip) |
+| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-macos-universal) · `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_macos.sh \| sh` | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-macos-universal.tar.gz) |
+| **Linux (x64, glibc)** | [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-linux-x64) · `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-linux-x64.tar.gz) |
 | **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-linux-arm64.tar.gz) |
 | **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-prism-1.21.1.zip) | ブリッジ Mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.11/megu-integrated.jar) |
 

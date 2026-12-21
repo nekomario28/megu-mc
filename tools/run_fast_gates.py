@@ -114,6 +114,8 @@ GATES = (
     "tests/megu_port_mod_test.py",
     "tests/xplat_packaging_test.py",
     "tests/install_linux_test.py",
+    "tests/install_macos_test.py",
+    "tests/install_windows_test.py",
     "tests/startup_bench_test.py",
     "tests/cf5_pixel_proof_test.py",
     "tests/client_visual_smoke_test.py",

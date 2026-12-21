@@ -201,7 +201,7 @@
       <!-- Client Panel -->
       <div class="dl-panel active" id="panel-client" role="tabpanel" aria-labelledby="tab-client">
         <p class="panel-lead" data-i18n="dl_client_body">
-          megu-installer needs no Java. It registers the Megu (1.21.1) profile in the Official Launcher and stages megu-client-gpu. Windows requires Windows 10/11; macOS requires macOS 11 or later.
+          No Java or Python needed. Installs Megu (1.21.1) directly as a version in the Minecraft Launcher (or Prism Launcher) — just run once, open the launcher, and click Play. Windows requires Windows 10/11 or newer; macOS requires macOS 11 or later.
         </p>
 
         <div class="dl-primary-row">
@@ -218,12 +218,16 @@
 
         <div class="cmd-grid">
           <div class="cmd-item">
-            <span class="cmd-label">Linux</span>
-            <pre class="code"><button type="button" class="copy-btn">copy</button><code>curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh | sh</code></pre>
-          </div>
-          <div class="cmd-item">
             <span class="cmd-label">Windows (PowerShell)</span>
             <pre class="code"><button type="button" class="copy-btn">copy</button><code>irm https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_windows.ps1 | iex</code></pre>
+          </div>
+          <div class="cmd-item">
+            <span class="cmd-label">macOS</span>
+            <pre class="code"><button type="button" class="copy-btn">copy</button><code>curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_macos.sh | sh</code></pre>
+          </div>
+          <div class="cmd-item">
+            <span class="cmd-label">Linux</span>
+            <pre class="code"><button type="button" class="copy-btn">copy</button><code>curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh | sh</code></pre>
           </div>
         </div>
 
@@ -609,7 +613,7 @@ tar -xzf "${ARCHIVE}"
       tab_client: "クライアント",
       tab_server: "サーバー",
       tab_modcheck: "Mod / CLI",
-      dl_client_body: "megu-installer は Java 不要です。公式ランチャーへ Megu (1.21.1) プロファイルを登録し、megu-client-gpu を配置します。Windows 10/11・macOS 11 以降が必要です。",
+      dl_client_body: "Java・Python 不要。Minecraft 公式ランチャー（または Prism Launcher）にバージョン「Megu (1.21.1)」を直接追加します。1 回実行してランチャーから起動するだけ。Windows 10/11・macOS 11 以降対応。",
       dl_releases_btn: "この端末向けの推奨版",
       dl_prism_zip_btn: "Prism Launcher (.zip)",
       dl_all_releases_btn: "全リリース一覧 ↗",

@@ -8,6 +8,16 @@
 #   curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh | sh
 #   sh tools/install_linux.sh [client|prism|server --dir <path>|uninstall|--binaries-only]
 #
+# Running with no arguments installs the Official Launcher profile as
+# multiplayer-only (`client --no-runtime-data`): a fresh machine has no 1.21.1
+# runtime data, and megu-installer refuses to install a client whose
+# singleplayer world cannot generate. Pass `--accept-eula
+# --download-vanilla-server` yourself for local singleplayer data.
+#
+# Nothing outside the launcher profile, the staged bundle under MEGU_INSTALL_DIR
+# and the ~/.local/bin symlinks is created: no Desktop entries, no menu items,
+# no PATH edits beyond that symlink directory.
+#
 # Environment:
 #   MEGU_TARGET         Override the detected release target: linux-x64 or
 #                       linux-arm64 for the universal bundles, or an opt-in
@@ -203,6 +213,42 @@ if [ "$1" = "client" ]; then
     cp -f "${BUNDLE_DIR}/megu" "${MC_DIR}/bin/megu"
     chmod 0755 "${MC_DIR}/bin/megu"
 fi
+
+# Complete the client/prism invocation so a fresh machine installs in one
+# command. megu-installer fails closed when 1.21.1 runtime data is absent
+# (it never silently installs a singleplayer-less client), so default to the
+# explicit multiplayer-only flag unless the user asked for runtime data
+# themselves. The bootstrapper jar and the GPU client ship inside this same
+# verified bundle, so hand their paths over instead of making the user hunt
+# for them.
+case "$1" in
+    client|prism)
+        _mode="$1"
+        shift
+        _runtime=0
+        _jar=0
+        _client=0
+        for _arg in "$@"; do
+            case "$_arg" in
+                --accept-eula|--download-vanilla-server|--vanilla-server-jar|--vanilla-client-jar|--no-runtime-data)
+                    _runtime=1
+                    ;;
+                --bootstrap-jar) _jar=1 ;;
+                --client-bin) _client=1 ;;
+            esac
+        done
+        set -- "$_mode" "$@"
+        if [ "$_runtime" -eq 0 ]; then
+            set -- "$@" --no-runtime-data
+        fi
+        if [ "$_jar" -eq 0 ]; then
+            set -- "$@" --bootstrap-jar "${BUNDLE_DIR}/${JAR}"
+        fi
+        if [ "$_client" -eq 0 ] && [ -f "${BUNDLE_DIR}/megu-client-gpu" ]; then
+            set -- "$@" --client-bin "${BUNDLE_DIR}/megu-client-gpu"
+        fi
+        ;;
+esac
 
 say "Running: megu-installer $*"
 "${BUNDLE_DIR}/megu-installer" "$@"

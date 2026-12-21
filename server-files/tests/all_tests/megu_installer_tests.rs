@@ -50,6 +50,7 @@ impl Drop for Scratch {
 fn run_installer(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_megu-installer"))
         .args(args)
+        .env("MEGU_NO_AUTO_FETCH", "1")
         .output()
         .expect("run megu-installer")
 }

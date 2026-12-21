@@ -25,6 +25,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -35,6 +36,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /** Launcher entry point for the native client, pure-Java integrated server bridge, and Official Launcher self-installer. */
 public final class Main {
@@ -1404,24 +1407,57 @@ public final class Main {
         return null;
     }
 
-    private static String releaseTarget() throws IOException {
+    /** The release lane this host runs: linux, macos, or windows. */
+    private static String releaseOs() throws IOException {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String platform;
         if (os.startsWith("linux")) {
-            platform = "linux";
-        } else if (os.startsWith("mac") || os.equals("darwin")) {
-            platform = "macos";
-        } else if (os.startsWith("windows")) {
-            platform = "windows";
-        } else {
-            throw new IOException("no native client release for OS " + os);
+            return "linux";
         }
-        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-        return platform + "-" + switch (arch) {
+        if (os.startsWith("mac") || os.equals("darwin")) {
+            return "macos";
+        }
+        if (os.startsWith("windows")) {
+            return "windows";
+        }
+        throw new IOException("no native client release for OS " + os);
+    }
+
+    private static String releaseArch() throws IOException {
+        String reported = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        return switch (reported) {
             case "amd64", "x86_64", "x64" -> "x86_64";
             case "aarch64", "arm64" -> "arm64";
-            default -> throw new IOException("no native client release for architecture " + arch);
+            default -> throw new IOException("no native client release for architecture " + reported);
         };
+    }
+
+    /** The unversioned universal bundle a tag release publishes for a lane, if it publishes one. */
+    private static String universalArchive(String os, String arch) {
+        if ("macos".equals(os)) {
+            return "megu-macos-universal.tar.gz";
+        }
+        if ("linux".equals(os)) {
+            return "x86_64".equals(arch) ? "megu-linux-x64.tar.gz" : "megu-linux-arm64.tar.gz";
+        }
+        if ("windows".equals(os) && "x86_64".equals(arch)) {
+            return "megu-windows-x64.zip";
+        }
+        // Windows ARM64 is an opt-in extra lane: it ships only its per-target tarball.
+        return null;
+    }
+
+    /** Published archives for a lane, most authoritative first. */
+    private static List<String> archiveNames(String os, String arch, String tag) {
+        List<String> names = new ArrayList<>();
+        // A tag release publishes four unversioned universal bundles; the
+        // versioned per-target tarball survives for the extra lanes (Windows
+        // ARM64) and for older tags.
+        String universal = universalArchive(os, arch);
+        if (universal != null) {
+            names.add(universal);
+        }
+        names.add("megu-" + tag + "-" + os + "-" + arch + ".tar.gz");
+        return names;
     }
 
     private record Release(URI base, String tag) {}
@@ -1539,7 +1575,8 @@ public final class Main {
         }
     }
 
-    private static String archiveChecksum(String checksums, String archiveName) throws IOException {
+    /** The single SHA-256 {@code checksums} lists for {@code archiveName}, or null when absent. */
+    private static String listedArchiveChecksum(String checksums, String archiveName) throws IOException {
         String found = null;
         for (String line : checksums.split("\\R")) {
             var match = CHECKSUM_LINE.matcher(line);
@@ -1550,10 +1587,23 @@ public final class Main {
                 found = match.group(1);
             }
         }
-        if (found == null) {
-            throw new IOException("missing SHA-256 in SHA256SUMS-all.txt for " + archiveName);
-        }
         return found;
+    }
+
+    /** A published release archive together with the SHA-256 its release lists for it. */
+    private record PublishedArchive(String name, String sha256) {}
+
+    /** Resolves the first candidate archive the release actually published, fail-closed otherwise. */
+    private static PublishedArchive publishedArchive(String checksums, List<String> candidates)
+            throws IOException {
+        for (String name : candidates) {
+            String sha256 = listedArchiveChecksum(checksums, name);
+            if (sha256 != null) {
+                return new PublishedArchive(name, sha256);
+            }
+        }
+        throw new IOException("missing SHA-256 in SHA256SUMS-all.txt for "
+                + String.join(" or ", candidates));
     }
 
     private static void downloadArchive(URI uri, boolean loopback, Path part, String expected)
@@ -1591,8 +1641,9 @@ public final class Main {
     }
 
     private static Path bootstrapNativeClient(String gameDir, String clientSha256) throws IOException {
-        String target = releaseTarget();
-        String suffix = target.startsWith("windows-") ? ".exe" : "";
+        String os = releaseOs();
+        String arch = releaseArch();
+        String suffix = "windows".equals(os) ? ".exe" : "";
         String clientName = "megu-client-gpu" + suffix;
         String serverName = "megu" + suffix;
         Path bin = resolveMinecraftDir(gameDir).resolve("bin").toAbsolutePath().normalize();
@@ -1613,15 +1664,15 @@ public final class Main {
             for (int i = 0; i < candidates.size(); i++) {
                 Release release = candidates.get(i);
                 boolean loopback = override != null && "http".equalsIgnoreCase(release.base().getScheme());
-                String archiveName = "megu-" + release.tag() + "-" + target + ".tar.gz";
-                System.err.println("[megu] Downloading native client " + archiveName + " ...");
                 String sums = releaseChecksums(release, loopback, i + 1 < candidates.size());
                 if (sums == null) {
                     continue;
                 }
-                String expected = archiveChecksum(sums, archiveName);
-                return installNativeArchive(bin, clientName, serverName, release.base().resolve(archiveName),
-                        loopback, expected, clientSha256);
+                PublishedArchive archive =
+                        publishedArchive(sums, archiveNames(os, arch, release.tag()));
+                System.err.println("[megu] Downloading native client " + archive.name() + " ...");
+                return installNativeArchive(bin, clientName, serverName,
+                        release.base().resolve(archive.name()), loopback, archive.sha256(), clientSha256);
             }
             throw new IOException("no checksums found for a native Megu release");
         }
@@ -1629,6 +1680,7 @@ public final class Main {
 
     private static Path installNativeArchive(Path bin, String clientName, String serverName, URI archive,
             boolean loopback, String expected, String clientSha256) throws IOException {
+        String archiveName = archive.getPath().substring(archive.getPath().lastIndexOf('/') + 1);
         Path client = bin.resolve(clientName);
         Path server = bin.resolve(serverName);
         for (Path dest : List.of(client, server)) {
@@ -1641,9 +1693,8 @@ public final class Main {
         try {
             Path archivePart = staging.resolve("archive.part");
             downloadArchive(archive, loopback, archivePart, expected);
-            System.err.println("[megu] Verified SHA-256 for " + archive.getPath().substring(
-                    archive.getPath().lastIndexOf('/') + 1));
-            extractNativeArchive(archivePart, staging, Set.of(clientName, serverName));
+            System.err.println("[megu] Verified SHA-256 for " + archiveName);
+            extractNativeArchive(archivePart, staging, Set.of(clientName, serverName), archiveName);
             Path clientPart = staging.resolve(clientName + ".part");
             Path serverPart = staging.resolve(serverName + ".part");
             verifySha256(clientPart, clientSha256);
@@ -1653,13 +1704,102 @@ public final class Main {
             }
             Files.move(serverPart, server, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             Files.move(clientPart, client, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            clearMacQuarantine(List.of(server, client));
             return client;
         } finally {
             deleteTree(staging);
         }
     }
 
-    private static void extractNativeArchive(Path archive, Path staging, Set<String> wanted) throws IOException {
+    /** macOS refuses to exec a binary carrying com.apple.quarantine, so drop the flag best-effort. */
+    private static void clearMacQuarantine(List<Path> binaries) {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.startsWith("mac") && !os.equals("darwin")) {
+            return;
+        }
+        for (Path binary : binaries) {
+            try {
+                // xattr exits non-zero for a file without the attribute: that is
+                // the already-clean case, not a launch failure.
+                new ProcessBuilder("xattr", "-d", "com.apple.quarantine", binary.toString())
+                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD)
+                        .start()
+                        .waitFor(10, TimeUnit.SECONDS);
+            } catch (IOException error) {
+                System.err.println("[megu] warning: could not clear the macOS quarantine flag on "
+                        + binary.getFileName() + ": " + error.getMessage());
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    /** Dispatches on the published archive container: Windows ships .zip, every other lane tar.gz. */
+    private static void extractNativeArchive(Path archive, Path staging, Set<String> wanted,
+            String archiveName) throws IOException {
+        if (archiveName.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            extractZipArchive(archive, staging, wanted);
+        } else {
+            extractTarArchive(archive, staging, wanted);
+        }
+    }
+
+    /** Fail-closed .zip extraction: same traversal, size and completeness rules as the tar path. */
+    private static void extractZipArchive(Path archive, Path staging, Set<String> wanted) throws IOException {
+        long expanded = 0;
+        Set<String> extracted = new HashSet<>();
+        try (var input = new ZipInputStream(Files.newInputStream(archive), StandardCharsets.UTF_8)) {
+            for (ZipEntry entry = input.getNextEntry(); entry != null; entry = input.getNextEntry()) {
+                String path = entry.getName();
+                if (path == null || path.isEmpty() || path.startsWith("/") || path.startsWith("\\")
+                        || path.contains("\\") || path.contains(":") || path.contains("..")) {
+                    throw new IOException("unsafe path in native zip");
+                }
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                if (entry.getSize() > MAX_ARCHIVE_BYTES) {
+                    throw new IOException("oversized entry in native zip");
+                }
+                String name = path.substring(path.lastIndexOf('/') + 1);
+                if (!wanted.contains(name)) {
+                    continue;
+                }
+                if (!extracted.add(name)) {
+                    throw new IOException("duplicate entry in native zip: " + name);
+                }
+                long size = 0;
+                try (var output = Files.newOutputStream(staging.resolve(name + ".part"),
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        size += count;
+                        expanded += count;
+                        if (size > MAX_ARCHIVE_BYTES) {
+                            throw new IOException("oversized entry in native zip");
+                        }
+                        if (expanded > MAX_TAR_BYTES) {
+                            throw new IOException("expanded native zip exceeds 512 MiB");
+                        }
+                        output.write(buffer, 0, count);
+                    }
+                }
+                if (size == 0) {
+                    throw new IOException("empty binary in native archive: " + name);
+                }
+            }
+        }
+        for (String name : wanted) {
+            if (!extracted.contains(name)) {
+                throw new IOException("native archive missing " + name);
+            }
+        }
+    }
+
+    private static void extractTarArchive(Path archive, Path staging, Set<String> wanted) throws IOException {
         try (var compressed = Files.newInputStream(archive);
                 var input = new GZIPInputStream(compressed, 64 * 1024)) {
             long expanded = 0;

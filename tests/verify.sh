@@ -293,6 +293,8 @@ python3 tools/security_invariants_audit.py
 python3 tests/security_invariants_test.py
 python3 tests/docker_entrypoint_test.py
 python3 tests/install_linux_test.py
+python3 tests/install_macos_test.py
+python3 tests/install_windows_test.py
 python3 tests/installer_cross_os_test.py
 python3 tests/item_interaction_audit_test.py
 python3 tests/neoforge_s1s4_boundary_test.py

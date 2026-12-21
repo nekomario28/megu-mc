@@ -25,9 +25,14 @@ import zipfile
 import tomllib
 
 from wire_smoke import status
+# The published universal bundle names, verified against .github/workflows/release.yml.
+from release_workflow_test import PUBLIC_BUNDLES
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Forces the Windows release lane so the .zip archive path is exercised on
+# a POSIX host (the launcher reads the OS lane from these properties).
+WINDOWS_LANE = ("-Dos.name=Windows 11", "-Dos.arch=amd64")
 JAVA_EXECUTABLE = (
     shutil.which("java")
     or str(Path(tempfile.gettempdir()) / "megu-test-jdk" / "bin" /
@@ -293,20 +298,59 @@ with socket.socket() as listener:
                 tar.addfile(extra)
         return data.getvalue()
 
-    @contextmanager
-    def local_release(self, archive=None, *, checksums=None, tag="v0.1.0-beta.3", archive_redirect=None):
+    def host_lane(self):
+        """The (os, arch) release lane the launcher resolves for this host."""
         arch = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "arm64",
                 "aarch64": "arm64"}.get(platform.machine().lower())
         target = {"Linux": "linux", "Darwin": "macos"}.get(platform.system())
         if arch is None or target is None:
             self.skipTest("requires a release target that runs POSIX executable stubs")
+        return target, arch
+
+    def universal_bundle(self, family, arch):
+        """The unversioned universal bundle the release publishes for a lane."""
+        if family == "macos":
+            return PUBLIC_BUNDLES["macos-universal"]
+        return PUBLIC_BUNDLES[f"{family}-{'x64' if arch == 'x86_64' else 'arm64'}"]
+
+    def zip_archive(self, members=None, extra=()):
+        """A Windows-shaped .zip bundle: exe binaries plus any extra entries."""
+        entries = members if members is not None else [
+            ("megu-test-windows-x64/megu-client-gpu.exe", self.stub),
+            ("megu-test-windows-x64/megu.exe", self.server)]
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for name, source in entries:
+                bundle.writestr(name, source.read_bytes())
+            for name, payload in extra:
+                bundle.writestr(name, payload)
+        return data.getvalue()
+
+    def oversized_zip_archive(self):
+        """A .zip whose only entry expands past the 256 MiB per-entry bound."""
+        data = io.BytesIO()
+        chunk = b"\0" * (1024 * 1024)
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as bundle:
+            entry = zipfile.ZipInfo("megu-test-windows-x64/megu-client-gpu.exe")
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            with bundle.open(entry, "w") as handle:
+                for _ in range(257):
+                    handle.write(chunk)
+        return data.getvalue()
+
+    @contextmanager
+    def local_release(self, archive=None, *, checksums=None, tag="v0.1.0-beta.3",
+                      archive_redirect=None, archive_name=None, assets=None):
+        target, arch = self.host_lane()
         archive = self.release_archive() if archive is None else archive
-        name = f"megu-{tag}-{target}-{arch}.tar.gz"
+        name = archive_name or f"megu-{tag}-{target}-{arch}.tar.gz"
         sums_path = f"/releases/download/{tag}/SHA256SUMS-all.txt"
         archive_path = f"/releases/download/{tag}/{name}"
         if checksums is None:
             checksums = f"{hashlib.sha256(archive).hexdigest()}  {{name}}\n"
         routes = {sums_path: checksums.format(name=name).encode(), archive_path: archive}
+        for asset, body in (assets or {}).items():
+            routes[f"/releases/download/{tag}/{asset}"] = body
         requests = []
 
         class ReleaseHandler(BaseHTTPRequestHandler):
@@ -354,10 +398,10 @@ with socket.socket() as listener:
                        "MEGU_NO_AUTO_FETCH": "0", "MEGU_RELEASE_BASE_URL": base_url,
                        "PATH": str(self.native_path), **(extra_env or {})})
 
-    def assert_no_staged_binaries(self, game):
+    def assert_no_staged_binaries(self, game, suffix=""):
         bin_dir = game / "bin"
-        self.assertFalse((bin_dir / "megu-client-gpu").exists())
-        self.assertFalse((bin_dir / "megu").exists())
+        self.assertFalse((bin_dir / f"megu-client-gpu{suffix}").exists())
+        self.assertFalse((bin_dir / f"megu{suffix}").exists())
         self.assertFalse(list(bin_dir.glob(".megu-bootstrap-*")))
         self.assertFalse(list(bin_dir.glob("*.part")))
 
@@ -478,6 +522,122 @@ with socket.socket() as listener:
             self.assertIn("oversized entry in native tar", result.stderr)
             self.assertEqual(requests, expected)
             self.assert_no_staged_binaries(game)
+
+    def test_prism_bootstrap_prefers_the_published_universal_bundle(self):
+        game = self.root / self._testMethodName / "minecraft"
+        lane, arch = self.host_lane()
+        tag = "v0.1.0-beta.3"
+        universal = self.universal_bundle(lane, arch)
+        legacy = f"megu-{tag}-{lane}-{arch}.tar.gz"
+        archive = self.release_archive()
+        # A real SHA256SUMS-all.txt lists every published asset. The launcher
+        # must fetch the unversioned universal bundle, never the legacy tarball.
+        legacy_body = b"legacy per-target tarball"
+        checksums = (f"{hashlib.sha256(archive).hexdigest()}  {universal}\n"
+                     f"{hashlib.sha256(legacy_body).hexdigest()}  {legacy}\n")
+        with self.local_release(archive, checksums=checksums, tag=tag,
+                                archive_name=universal,
+                                assets={legacy: legacy_body}) as (url, requests, expected):
+            result, log = self.prism_java(game, url, extra_env={"TEST_NATIVE_EXIT": "41"})
+            self.assertEqual(result.returncode, 41, result.stderr)
+            self.assertIn(f"Downloading native client {universal}", result.stderr)
+            self.assertIn(f"Verified SHA-256 for {universal}", result.stderr)
+            self.assertEqual(requests, expected)
+            self.assertIn("--username", json.loads(log.read_text()))
+            for name, source in (("megu-client-gpu", self.stub), ("megu", self.server)):
+                installed = game / "bin" / name
+                self.assertEqual(installed.read_bytes(), source.read_bytes())
+                self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX executable stubs")
+    def test_prism_bootstrap_windows_zip_installs_exe_binaries(self):
+        game = self.root / self._testMethodName / "minecraft"
+        bundle = PUBLIC_BUNDLES["windows-x64"]
+        archive = self.zip_archive()
+        checksums = f"{hashlib.sha256(archive).hexdigest()}  {bundle}\n"
+        with self.local_release(archive, checksums=checksums,
+                                archive_name=bundle) as (url, requests, expected):
+            result, log = self.prism_java(game, url, jvm=WINDOWS_LANE,
+                                          extra_env={"TEST_NATIVE_EXIT": "23"})
+            self.assertEqual(result.returncode, 23, result.stderr)
+            self.assertIn(f"Downloading native client {bundle}", result.stderr)
+            self.assertIn(f"Verified SHA-256 for {bundle}", result.stderr)
+            self.assertIn("Launching megu-client-gpu.exe", result.stderr)
+            self.assertEqual(requests, expected)
+            self.assertIn("--username", json.loads(log.read_text()))
+            for name, source in (("megu-client-gpu.exe", self.stub),
+                                 ("megu.exe", self.server)):
+                installed = game / "bin" / name
+                self.assertEqual(installed.read_bytes(), source.read_bytes())
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX executable stubs")
+    def test_prism_bootstrap_rejects_unsafe_zip_members(self):
+        game = self.root / self._testMethodName / "minecraft"
+        bundle = PUBLIC_BUNDLES["windows-x64"]
+        for name in ("../evil", "/evil", "megu-test-windows-x64/../evil"):
+            with self.subTest(entry=name):
+                archive = self.zip_archive(extra=[(name, b"payload")])
+                checksums = f"{hashlib.sha256(archive).hexdigest()}  {bundle}\n"
+                with self.local_release(archive, checksums=checksums,
+                                        archive_name=bundle) as (url, requests, expected):
+                    result, _ = self.prism_java(game, url, jvm=WINDOWS_LANE)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("unsafe path in native zip", result.stderr)
+                    self.assertEqual(requests, expected)
+                    self.assert_no_staged_binaries(game, ".exe")
+                    self.assertFalse((game.parent / "evil").exists())
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX executable stubs")
+    def test_prism_bootstrap_rejects_incomplete_and_oversized_zip_bundles(self):
+        bundle = PUBLIC_BUNDLES["windows-x64"]
+        game = self.root / self._testMethodName / "incomplete" / "minecraft"
+        incomplete = self.zip_archive(
+            members=[("megu-test-windows-x64/megu-client-gpu.exe", self.stub)])
+        checksums = f"{hashlib.sha256(incomplete).hexdigest()}  {bundle}\n"
+        with self.local_release(incomplete, checksums=checksums,
+                                archive_name=bundle) as (url, requests, expected):
+            result, _ = self.prism_java(game, url, jvm=WINDOWS_LANE)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("native archive missing megu.exe", result.stderr)
+            self.assertEqual(requests, expected)
+            self.assert_no_staged_binaries(game, ".exe")
+
+        game = self.root / self._testMethodName / "oversized" / "minecraft"
+        oversized = self.oversized_zip_archive()
+        checksums = f"{hashlib.sha256(oversized).hexdigest()}  {bundle}\n"
+        with self.local_release(oversized, checksums=checksums,
+                                archive_name=bundle) as (url, requests, expected):
+            result, _ = self.prism_java(game, url, jvm=WINDOWS_LANE)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("oversized entry in native zip", result.stderr)
+            self.assertEqual(requests, expected)
+            self.assert_no_staged_binaries(game, ".exe")
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX executable stubs")
+    def test_prism_bootstrap_clears_the_macos_quarantine_flag(self):
+        game = self.root / self._testMethodName / "minecraft"
+        tools = self.root / self._testMethodName / "tool-path"
+        tools.mkdir(parents=True)
+        (tools / "python3").symlink_to(sys.executable)
+        log = tools / "xattr.log"
+        xattr = tools / "xattr"
+        # xattr exits 1 for a file without the attribute: the launcher must
+        # treat that as already-clean and still launch.
+        xattr.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexit 1\n')
+        xattr.chmod(0o755)
+        bundle = PUBLIC_BUNDLES["macos-universal"]
+        archive = self.release_archive()
+        checksums = f"{hashlib.sha256(archive).hexdigest()}  {bundle}\n"
+        with self.local_release(archive, checksums=checksums,
+                                archive_name=bundle) as (url, requests, expected):
+            result, _ = self.prism_java(game, url, jvm=("-Dos.name=Mac OS X",),
+                                        extra_env={"PATH": str(tools)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Verified SHA-256 for {bundle}", result.stderr)
+            self.assertEqual(requests, expected)
+            self.assertEqual(log.read_text().splitlines(), [
+                f"-d com.apple.quarantine {game / 'bin' / 'megu'}",
+                f"-d com.apple.quarantine {game / 'bin' / 'megu-client-gpu'}"])
 
     def test_prism_bootstrap_rejects_non_loopback_redirect(self):
         game = self.root / self._testMethodName / "minecraft"
