@@ -875,13 +875,27 @@ const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
         self.assertEqual(res_ok["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM, res_ok)
         self.assertEqual(res_ok["tier2_arena_value_objects_promoted"], 1, res_ok)
 
-        # 2. Fail-closed: catching forbidden java/io/IOException stays Tier-3 (`io_net_process`)
+        # 2a. Positive (Wave 4 in-memory stream parity): catching java/io/IOException is Tier-2
         def setup_simple(add_cls, add_mref, add_imref):
             return b"\x03\xac\x57\x04\xac"
 
-        def exc_forbidden(add_cls):
+        def exc_in_mem_io(add_cls):
             io_cls = add_cls("java/io/IOException")
             return [(0, 2, 2, io_cls)]
+
+        jar_io_ok = self.tmp / "exc_in_mem_io_ok.jar"
+        with zipfile.ZipFile(jar_io_ok, "w") as zf:
+            zf.writestr(
+                "com/example/ExcInMemIoOk.class",
+                build_class("com/example/ExcInMemIoOk", "run", "()I", setup_simple, exc_in_mem_io),
+            )
+        res_io_ok = mod_tier_classifier.classify_jar(jar_io_ok)
+        self.assertEqual(res_io_ok["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM, res_io_ok)
+
+        # 2b. Fail-closed: catching forbidden OS class java/lang/Runtime stays Tier-3 (`io_net_process`)
+        def exc_forbidden(add_cls):
+            rt_cls = add_cls("java/lang/Runtime")
+            return [(0, 2, 2, rt_cls)]
 
         jar_forb = self.tmp / "exc_forbidden_catch.jar"
         with zipfile.ZipFile(jar_forb, "w") as zf:
@@ -1159,6 +1173,148 @@ const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
         self.assertEqual(res_mix[mod_tier_classifier.TIER1_DATA_DRIVEN], 1, res_mix)
         self.assertEqual(res_mix[mod_tier_classifier.TIER3_MINIMAL_JVM], 1, res_mix)
         self.assertFalse(res_mix["loader_hints"]["client_only_jar"])
+
+    def test_wave6_to_8_pure_intrinsics_hybrid_dispatch_and_fail_closed(self) -> None:
+        """Wave 6-8 pure intrinsics & hybrid dispatch promote cleanly; reflection/IO stay Tier-3."""
+        def build_raw_class(
+            this_class: str,
+            method_name: str,
+            method_desc: str,
+            code_builder,
+            *,
+            interfaces: tuple[str, ...] = (),
+            access_flags: int = 0x0021,
+            method_flags: int = 0x0009,
+        ) -> bytes:
+            cp: list[bytes] = []
+
+            def add_utf8(s: str) -> int:
+                raw = s.encode("utf-8")
+                cp.append(b"\x01" + struct.pack(">H", len(raw)) + raw)
+                return len(cp)
+
+            def add_cls(name: str) -> int:
+                u = add_utf8(name)
+                cp.append(b"\x07" + struct.pack(">H", u))
+                return len(cp)
+
+            def add_nat(n: str, d: str) -> int:
+                nu = add_utf8(n)
+                du = add_utf8(d)
+                cp.append(b"\x0c" + struct.pack(">HH", nu, du))
+                return len(cp)
+
+            def add_fref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x09" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_mref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0a" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            def add_imref(o: str, n: str, d: str) -> int:
+                c = add_cls(o)
+                nt = add_nat(n, d)
+                cp.append(b"\x0b" + struct.pack(">HH", c, nt))
+                return len(cp)
+
+            this_idx = add_cls(this_class)
+            super_idx = add_cls("java/lang/Object")
+            if_idxs = [add_cls(i) for i in interfaces]
+            code_idx = add_utf8("Code")
+            mname_idx = add_utf8(method_name)
+            mdesc_idx = add_utf8(method_desc)
+            code_bytes = code_builder(add_cls, add_fref, add_mref, add_imref) if code_builder is not None else None
+
+            buf = bytearray()
+            buf += struct.pack(">IHHH", 0xCAFEBABE, 0, 65, len(cp) + 1)
+            for item in cp:
+                buf += item
+            buf += struct.pack(">HHHH", access_flags, this_idx, super_idx, len(if_idxs))
+            for ii in if_idxs:
+                buf += struct.pack(">H", ii)
+            buf += struct.pack(">HH", 0, 1)
+            if code_bytes is None:
+                buf += struct.pack(">HHHH", method_flags, mname_idx, mdesc_idx, 0)
+            else:
+                body = struct.pack(">HHI", 6, 4, len(code_bytes)) + code_bytes + struct.pack(">HH", 0, 0)
+                buf += struct.pack(">HHHH", method_flags, mname_idx, mdesc_idx, 1)
+                buf += struct.pack(">HI", code_idx, len(body)) + body
+            buf += struct.pack(">H", 0)
+            return bytes(buf)
+
+        # 1. Pure Wave 8 intrinsics (Point + CRC32 + SimpleEntry + Month + ChronoUnit + TypeToken + ITE) -> Tier-2
+        def setup_wave8_pure(add_cls, add_fref, add_mref, add_imref):
+            pt = add_cls("java/awt/Point")
+            pt_init = add_mref("java/awt/Point", "<init>", "(II)V")
+            pt_x = add_fref("java/awt/Point", "x", "I")
+            crc = add_cls("java/util/zip/CRC32")
+            crc_init = add_mref("java/util/zip/CRC32", "<init>", "()V")
+            crc_val = add_mref("java/util/zip/CRC32", "getValue", "()J")
+            month_jan = add_fref("java/time/Month", "JANUARY", "Ljava/time/Month;")
+            month_val = add_mref("java/time/Month", "getValue", "()I")
+            tt_get = add_mref("com/google/gson/reflect/TypeToken", "get", "(Ljava/lang/Class;)Lcom/google/gson/reflect/TypeToken;")
+            str_cls = add_cls("java/lang/String")
+            return (
+                b"\xbb" + struct.pack(">H", pt) + b"\x59\x04\x05\xb7" + struct.pack(">H", pt_init)
+                + b"\xb4" + struct.pack(">H", pt_x) + b"\x57"
+                + b"\xbb" + struct.pack(">H", crc) + b"\x59\xb7" + struct.pack(">H", crc_init)
+                + b"\xb6" + struct.pack(">H", crc_val) + b"\x58"
+                + b"\xb2" + struct.pack(">H", month_jan) + b"\xb6" + struct.pack(">H", month_val) + b"\x57"
+                + b"\x13" + struct.pack(">H", str_cls) + b"\xb8" + struct.pack(">H", tt_get) + b"\x57"
+                + b"\xb1"
+            )
+
+        jar_pure = self.tmp / "wave8_pure.jar"
+        with zipfile.ZipFile(jar_pure, "w") as zf:
+            zf.writestr(
+                "com/example/Wave8Pure.class",
+                build_raw_class("com/example/Wave8Pure", "run", "()V", setup_wave8_pure),
+            )
+        res_pure = mod_tier_classifier.classify_jar(jar_pure)
+        self.assertEqual(res_pure["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM, res_pure)
+
+        # 2. Hybrid dispatch: caller invokes interface with 1 Tier-2 impl + 1 Tier-3 (FileInputStream) impl
+        # -> caller stays Tier-2, while BadImpl stays fail-closed Tier-3!
+        def setup_good_impl(add_cls, add_fref, add_mref, add_imref):
+            return b"\x10\x2a\xac"
+
+        def setup_bad_impl(add_cls, add_fref, add_mref, add_imref):
+            fis = add_cls("java/io/FileInputStream")
+            fis_init = add_mref("java/io/FileInputStream", "<init>", "(Ljava/lang/String;)V")
+            return b"\xbb" + struct.pack(">H", fis) + b"\x59\x01\xb7" + struct.pack(">H", fis_init) + b"\x57\x03\xac"
+
+        def setup_caller(add_cls, add_fref, add_mref, add_imref):
+            im = add_imref("com/example/Calc", "calc", "()I")
+            return b"\x2a\xb9" + struct.pack(">H", im) + b"\x01\x00\xac"
+
+        jar_hybrid = self.tmp / "wave6_hybrid.jar"
+        with zipfile.ZipFile(jar_hybrid, "w") as zf:
+            zf.writestr(
+                "com/example/Calc.class",
+                build_raw_class("com/example/Calc", "calc", "()I", None, access_flags=0x0601, method_flags=0x0401),
+            )
+            zf.writestr(
+                "com/example/GoodImpl.class",
+                build_raw_class("com/example/GoodImpl", "calc", "()I", setup_good_impl, interfaces=("com/example/Calc",), method_flags=0x0001),
+            )
+            zf.writestr(
+                "com/example/BadImpl.class",
+                build_raw_class("com/example/BadImpl", "calc", "()I", setup_bad_impl, interfaces=("com/example/Calc",), method_flags=0x0001),
+            )
+            zf.writestr(
+                "com/example/Caller.class",
+                build_raw_class("com/example/Caller", "call", "(Lcom/example/Calc;)I", setup_caller),
+            )
+        res_hybrid = mod_tier_classifier.classify_jar(jar_hybrid)
+        # Calc (Tier-1 marker/abstract iface) + GoodImpl (Tier-2) + Caller (Tier-2) vs BadImpl (Tier-3)!
+        self.assertEqual(res_hybrid[mod_tier_classifier.TIER3_MINIMAL_JVM], 1, res_hybrid)
+        self.assertEqual(res_hybrid[mod_tier_classifier.TIER2_ZERO_JVM_WASM], 2, res_hybrid)
+        self.assertIn("io_net_process", dict(res_hybrid["top_blockers"]))
 
 
 if __name__ == "__main__":

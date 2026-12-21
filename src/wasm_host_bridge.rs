@@ -79,7 +79,7 @@ use megu_wasm_mod_runtime::{
 };
 use mod_adapter_core::bytecode_subset_vm::{
     execute_verified_wide_method, HostCallKind, ModFieldRef, ModHostCall, SubsetVmHost,
-    VerifiedMethod, VmError, VmValue, WideSubsetVmHost, WideValue, DEFAULT_FUEL,
+    VerifiedClassPool, VerifiedMethod, VmError, VmValue, WideSubsetVmHost, WideValue, DEFAULT_FUEL,
 };
 use mod_adapter_core::mixin_lifter::StandardEventHook;
 use mod_adapter_core::tier2_wasm_pipeline::{
@@ -1799,6 +1799,10 @@ fn load_mod_file(compiler: &Tier2ModCompiler, path: &Path, runtime: &mut Tier2Ru
     // The cache identity includes the archive hash, so a rebuilt JAR invalidates
     // its modules instead of silently serving stale code.
     let jar_sha256 = megu_core::crypto::sha256(&bytes);
+    let mut jar_pool = VerifiedClassPool::new();
+    for (_, class_bytes) in &classes {
+        jar_pool.insert_bytes_lenient(class_bytes.as_slice());
+    }
     let mut hooks_loaded = 0u64;
     let mut escalated = false;
     for (class_path, class_bytes) in &classes {
@@ -1814,10 +1818,13 @@ fn load_mod_file(compiler: &Tier2ModCompiler, path: &Path, runtime: &mut Tier2Ru
         if plan.hooks().is_empty() {
             continue;
         }
-        let report = match compiler.compile(&Tier2CompileRequest {
-            class_bytes: class_bytes.as_slice(),
-            jar_sha256,
-        }) {
+        let report = match compiler.compile_with_pool(
+            &Tier2CompileRequest {
+                class_bytes: class_bytes.as_slice(),
+                jar_sha256,
+            },
+            &jar_pool,
+        ) {
             Ok(report) => report,
             Err(error) => {
                 eprintln!("[tier2-wasm] {file_name}: {class_path}: compile failed: {error}");

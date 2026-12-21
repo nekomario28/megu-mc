@@ -62,6 +62,22 @@ public final class ShimCheck {
         "Redirect", "Overwrite", "ModifyVariable", "ModifyArg", "ModifyConstant", "ModifyExpressionValue",
         "WrapOperation", "ModifyReturnValue", "WrapWithCondition");
     private static final String[] PREFIXES = {"net/minecraft/", "net/neoforged/", "com/mojang/brigadier/"};
+    private static final String[] RUNTIME_STDLIB_PREFIXES = {
+        "com/google/gson/",
+        "com/google/common/",
+        "it/unimi/dsi/fastutil/",
+        "org/joml/",
+        "org/apache/commons/lang3/",
+        "com/mojang/serialization/",
+        "com/mojang/datafixers/",
+        "com/mojang/authlib/",
+        "com/mojang/logging/",
+        "com/mojang/math/",
+    };
+    private static boolean runtimeStdlibClass(String owner) {
+        for (String prefix : RUNTIME_STDLIB_PREFIXES) if (owner.startsWith(prefix)) return true;
+        return false;
+    }
     private static final String S3_BRIDGE = "net/megu/neoforge/DirectBatchBridge";
     private static final String S4_NETWORK = "net/megu/neoforge/S4NetworkBridge";
     private static final String S4_CAPABILITY = "net/megu/neoforge/S4CapabilityBridge";
@@ -998,13 +1014,17 @@ public final class ShimCheck {
             }
             Map<String, Object> classes = Json.object(data.get("classes"));
             for (var entry : classes.entrySet()) {
-                if (!auditedClass(entry.getKey()) || internalBridge(entry.getKey())) {
-                    throw new IOException("Invalid surface class: " + entry.getKey());
-                }
                 Map<String, Object> members = Json.object(entry.getValue());
                 String backing = members.get("backing") instanceof String text ? text : "backed_core";
+                boolean validOwner = auditedClass(entry.getKey())
+                    || ("bytecode_verified_pure".equals(backing) && runtimeStdlibClass(entry.getKey()))
+                    || ("signature_only_unbacked".equals(backing) && runtimeStdlibClass(entry.getKey()));
+                if (!validOwner || internalBridge(entry.getKey())) {
+                    throw new IOException("Invalid surface class: " + entry.getKey());
+                }
                 if (!"backed_core".equals(backing)
                     && !"generated_pure".equals(backing)
+                    && !"bytecode_verified_pure".equals(backing)
                     && !"generated_delegating".equals(backing)
                     && !"signature_only_unbacked".equals(backing)) {
                     throw new IOException("Invalid surface backing for " + entry.getKey() + ": " + backing);

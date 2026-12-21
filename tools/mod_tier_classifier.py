@@ -37,10 +37,11 @@ per-JAR tier, whether that JAR needs a JRE at all, and the exact
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
+import io
 import json
 from pathlib import Path
 import re
@@ -132,21 +133,154 @@ _STD_THROWABLE_CTORS: frozenset[str] = frozenset({
     "(Ljava/lang/String;Ljava/lang/Throwable;)V",
 })
 BUILTIN_ARENA_CONSTRUCTORS: dict[str, frozenset[str]] = {
+    "java/lang/Object": frozenset({"()V"}),
+    "java/lang/ThreadLocal": frozenset({"()V"}),
+    "java/lang/ref/WeakReference": frozenset({"(Ljava/lang/Object;)V"}),
+    "java/lang/ref/SoftReference": frozenset({"(Ljava/lang/Object;)V"}),
+    "java/lang/String": frozenset({
+        "()V",
+        "(Ljava/lang/String;)V",
+        "([C)V",
+        "([CII)V",
+        "([III)V",
+        "([B)V",
+        "([BII)V",
+        "([BLjava/nio/charset/Charset;)V",
+        "([BIILjava/nio/charset/Charset;)V",
+        "([BLjava/lang/String;)V",
+        "([BIILjava/lang/String;)V",
+        "(Ljava/lang/StringBuilder;)V",
+        "(Ljava/lang/StringBuffer;)V",
+    }),
     "java/util/ArrayList": frozenset({"()V", "(I)V", "(Ljava/util/Collection;)V"}),
-    "java/util/LinkedList": frozenset({"()V", "(Ljava/util/Collection;)V"}),
-    "java/util/HashMap": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Map;)V"}),
-    "java/util/LinkedHashMap": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Map;)V"}),
+    "java/util/Vector": frozenset({"()V", "(I)V", "(II)V", "(Ljava/util/Collection;)V"}),
+    "java/util/Stack": frozenset({"()V"}),
+    "com/google/gson/JsonParser": frozenset({"()V"}),
+    "java/util/LinkedList": frozenset({"()V", "(Ljava/util/Collection;)V", "([Ljava/lang/Object;)V"}),
+    "java/util/concurrent/CopyOnWriteArrayList": frozenset({"()V", "(Ljava/util/Collection;)V", "([Ljava/lang/Object;)V"}),
+    "java/util/HashMap": frozenset({"()V", "(I)V", "(IF)V", "(IFI)V", "(Ljava/util/Map;)V"}),
+    "java/util/LinkedHashMap": frozenset({"()V", "(I)V", "(IF)V", "(IFZ)V", "(IFI)V", "(Ljava/util/Map;)V"}),
+    "java/util/IdentityHashMap": frozenset({"()V", "(I)V", "(IF)V", "(IFI)V", "(Ljava/util/Map;)V"}),
+    "java/util/WeakHashMap": frozenset({"()V", "(I)V", "(IF)V", "(IFI)V", "(Ljava/util/Map;)V"}),
+    "java/util/concurrent/ConcurrentHashMap": frozenset({"()V", "(I)V", "(IF)V", "(IFI)V", "(Ljava/util/Map;)V"}),
+    "java/util/TreeMap": frozenset({"()V", "(Ljava/util/Comparator;)V", "(Ljava/util/Map;)V", "(Ljava/util/SortedMap;)V"}),
+    "java/util/concurrent/ConcurrentSkipListMap": frozenset({"()V", "(Ljava/util/Comparator;)V", "(Ljava/util/Map;)V", "(Ljava/util/SortedMap;)V"}),
+    "java/util/EnumMap": frozenset({"(Ljava/lang/Class;)V", "(Ljava/util/EnumMap;)V", "(Ljava/util/Map;)V"}),
     "java/util/HashSet": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Collection;)V"}),
     "java/util/LinkedHashSet": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Collection;)V"}),
+    "java/util/concurrent/CopyOnWriteArraySet": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Collection;)V"}),
+    "java/util/TreeSet": frozenset({"()V", "(Ljava/util/Comparator;)V", "(Ljava/util/Collection;)V", "(Ljava/util/SortedSet;)V"}),
+    "java/util/concurrent/ConcurrentSkipListSet": frozenset({"()V", "(Ljava/util/Comparator;)V", "(Ljava/util/Collection;)V", "(Ljava/util/SortedSet;)V"}),
+    "java/util/ArrayDeque": frozenset({"()V", "(I)V", "(Ljava/util/Collection;)V", "(Ljava/util/Comparator;)V", "(ILjava/util/Comparator;)V"}),
+    "java/util/PriorityQueue": frozenset({"()V", "(I)V", "(Ljava/util/Collection;)V", "(Ljava/util/Comparator;)V", "(ILjava/util/Comparator;)V"}),
+    "java/util/concurrent/ConcurrentLinkedQueue": frozenset({"()V", "(I)V", "(Ljava/util/Collection;)V", "(Ljava/util/Comparator;)V", "(ILjava/util/Comparator;)V"}),
+    "java/util/concurrent/ConcurrentLinkedDeque": frozenset({"()V", "(I)V", "(Ljava/util/Collection;)V", "(Ljava/util/Comparator;)V", "(ILjava/util/Comparator;)V"}),
+    "java/util/BitSet": frozenset({"()V", "(I)V"}),
+    "java/util/StringJoiner": frozenset({"(Ljava/lang/CharSequence;)V", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)V"}),
+    "java/util/Random": frozenset({"()V", "(J)V"}),
+    "java/util/UUID": frozenset({"(JJ)V"}),
+    "java/math/BigInteger": frozenset({"(Ljava/lang/String;)V", "(Ljava/lang/String;I)V", "([B)V"}),
+    "java/math/BigDecimal": frozenset({
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/math/MathContext;)V",
+        "([C)V",
+        "([CII)V",
+        "(D)V",
+        "(I)V",
+        "(J)V",
+        "(Ljava/math/BigInteger;)V",
+    }),
+    "java/math/MathContext": frozenset({"(I)V", "(ILjava/math/RoundingMode;)V", "(Ljava/lang/String;)V"}),
+    "java/util/Observable": frozenset({"()V"}),
+    "java/util/Hashtable": frozenset({"()V", "(I)V", "(IF)V", "(Ljava/util/Map;)V"}),
+    "java/util/Properties": frozenset({"()V", "(I)V", "(Ljava/util/Properties;)V"}),
+    "java/util/concurrent/atomic/AtomicInteger": frozenset({"()V", "(I)V"}),
+    "java/util/concurrent/atomic/AtomicLong": frozenset({"()V", "(J)V"}),
+    "java/util/concurrent/atomic/AtomicBoolean": frozenset({"()V", "(Z)V"}),
+    "java/util/concurrent/atomic/AtomicReference": frozenset({"()V", "(Ljava/lang/Object;)V"}),
+    "java/util/concurrent/atomic/LongAdder": frozenset({"()V"}),
+    "java/util/concurrent/atomic/DoubleAdder": frozenset({"()V"}),
+    "com/google/gson/reflect/TypeToken": frozenset({"()V"}),
+    "java/io/ByteArrayInputStream": frozenset({"([B)V", "([BII)V"}),
+    "java/io/ByteArrayOutputStream": frozenset({"()V", "(I)V"}),
+    "java/io/DataInputStream": frozenset({"(Ljava/io/InputStream;)V"}),
+    "java/io/DataOutputStream": frozenset({"(Ljava/io/OutputStream;)V"}),
+    "java/io/StringWriter": frozenset({"()V", "(I)V"}),
+    "java/io/StringReader": frozenset({"(Ljava/lang/String;)V"}),
+    "java/io/BufferedReader": frozenset({"(Ljava/io/Reader;)V", "(Ljava/io/Reader;I)V"}),
+    "java/io/BufferedWriter": frozenset({"(Ljava/io/Writer;)V", "(Ljava/io/Writer;I)V"}),
+    "java/io/InputStreamReader": frozenset({
+        "(Ljava/io/InputStream;)V",
+        "(Ljava/io/InputStream;Ljava/lang/String;)V",
+        "(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V",
+        "(Ljava/io/InputStream;Ljava/nio/charset/CharsetDecoder;)V",
+    }),
+    "java/io/OutputStreamWriter": frozenset({
+        "(Ljava/io/OutputStream;)V",
+        "(Ljava/io/OutputStream;Ljava/lang/String;)V",
+        "(Ljava/io/OutputStream;Ljava/nio/charset/Charset;)V",
+        "(Ljava/io/OutputStream;Ljava/nio/charset/CharsetEncoder;)V",
+    }),
+    "java/io/BufferedInputStream": frozenset({"(Ljava/io/InputStream;)V", "(Ljava/io/InputStream;I)V"}),
+    "java/io/BufferedOutputStream": frozenset({"(Ljava/io/OutputStream;)V", "(Ljava/io/OutputStream;I)V"}),
+    "java/io/FilterInputStream": frozenset({"(Ljava/io/InputStream;)V"}),
+    "java/io/FilterOutputStream": frozenset({"(Ljava/io/OutputStream;)V"}),
+    "java/io/PrintWriter": frozenset({
+        "(Ljava/io/Writer;)V",
+        "(Ljava/io/Writer;Z)V",
+        "(Ljava/io/OutputStream;)V",
+        "(Ljava/io/OutputStream;Z)V",
+        "(Ljava/io/OutputStream;ZLjava/nio/charset/Charset;)V",
+    }),
+    "java/io/PrintStream": frozenset({
+        "(Ljava/io/OutputStream;)V",
+        "(Ljava/io/OutputStream;Z)V",
+        "(Ljava/io/OutputStream;ZLjava/lang/String;)V",
+        "(Ljava/io/OutputStream;ZLjava/nio/charset/Charset;)V",
+    }),
+    "java/io/IOException": _STD_THROWABLE_CTORS,
+    "java/io/EOFException": _STD_THROWABLE_CTORS,
+    "java/io/FileNotFoundException": _STD_THROWABLE_CTORS,
+    "java/io/UncheckedIOException": _STD_THROWABLE_CTORS,
+    "java/io/UnsupportedEncodingException": _STD_THROWABLE_CTORS,
+    "java/io/UTFDataFormatException": _STD_THROWABLE_CTORS,
+    "io/netty/handler/codec/DecoderException": _STD_THROWABLE_CTORS,
+    "io/netty/handler/codec/EncoderException": _STD_THROWABLE_CTORS,
+    "io/netty/handler/codec/CodecException": _STD_THROWABLE_CTORS,
+    "java/util/GregorianCalendar": frozenset({"()V", "(III)V", "(IIIII)V", "(IIIIII)V", "(Ljava/util/TimeZone;)V", "(Ljava/util/Locale;)V", "(Ljava/util/TimeZone;Ljava/util/Locale;)V"}),
+    "oshi/util/tuples/Pair": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;)V"}),
+    "oshi/util/tuples/Triplet": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"}),
+    "oshi/util/tuples/Quartet": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"}),
+    "oshi/util/tuples/Quintet": frozenset({"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"}),
+    "java/lang/ThreadLocal": frozenset({"()V"}),
+    "java/lang/ArrayIndexOutOfBoundsException": _STD_THROWABLE_CTORS | frozenset({"(I)V"}),
+    "java/lang/StringIndexOutOfBoundsException": _STD_THROWABLE_CTORS | frozenset({"(I)V"}),
+    "java/util/ConcurrentModificationException": _STD_THROWABLE_CTORS,
+    "java/lang/NegativeArraySizeException": _STD_THROWABLE_CTORS,
+    "java/lang/ArrayStoreException": _STD_THROWABLE_CTORS,
+    "java/lang/IllegalMonitorStateException": _STD_THROWABLE_CTORS,
+    "java/lang/SecurityException": _STD_THROWABLE_CTORS,
+    "java/lang/IllegalAccessError": _STD_THROWABLE_CTORS,
+    "java/lang/NoSuchMethodError": _STD_THROWABLE_CTORS,
+    "java/lang/AbstractMethodError": _STD_THROWABLE_CTORS,
+    "java/lang/IncompatibleClassChangeError": _STD_THROWABLE_CTORS,
+    "com/mojang/authlib/GameProfile": frozenset({"(Ljava/util/UUID;Ljava/lang/String;)V"}),
     "java/lang/StringBuilder": frozenset({
         "()V",
         "(I)V",
         "(Ljava/lang/String;)V",
         "(Ljava/lang/CharSequence;)V",
     }),
-    "java/lang/Throwable": _STD_THROWABLE_CTORS,
-    "java/lang/Exception": _STD_THROWABLE_CTORS,
-    "java/lang/RuntimeException": _STD_THROWABLE_CTORS,
+    "java/lang/StringBuffer": frozenset({
+        "()V",
+        "(I)V",
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/CharSequence;)V",
+    }),
+    "java/lang/Throwable": _STD_THROWABLE_CTORS | frozenset({"(Ljava/lang/String;Ljava/lang/Throwable;ZZ)V"}),
+    "java/lang/Exception": _STD_THROWABLE_CTORS | frozenset({"(Ljava/lang/String;Ljava/lang/Throwable;ZZ)V"}),
+    "java/lang/RuntimeException": _STD_THROWABLE_CTORS | frozenset({"(Ljava/lang/String;Ljava/lang/Throwable;ZZ)V"}),
+    "java/lang/Error": _STD_THROWABLE_CTORS | frozenset({"(Ljava/lang/String;Ljava/lang/Throwable;ZZ)V"}),
     "java/lang/IllegalArgumentException": _STD_THROWABLE_CTORS,
     "java/lang/IllegalStateException": _STD_THROWABLE_CTORS,
     "java/lang/NullPointerException": _STD_THROWABLE_CTORS,
@@ -156,7 +290,123 @@ BUILTIN_ARENA_CONSTRUCTORS: dict[str, frozenset[str]] = {
     "java/lang/ClassCastException": _STD_THROWABLE_CTORS,
     "java/lang/NumberFormatException": _STD_THROWABLE_CTORS,
     "java/lang/MatchException": _STD_THROWABLE_CTORS,
+    "java/lang/ClassNotFoundException": _STD_THROWABLE_CTORS,
+    "java/lang/IllegalAccessException": _STD_THROWABLE_CTORS,
     "java/util/NoSuchElementException": _STD_THROWABLE_CTORS,
+    "java/lang/reflect/InvocationTargetException": _STD_THROWABLE_CTORS | frozenset({"(Ljava/lang/Throwable;Ljava/lang/String;)V"}),
+    "java/lang/reflect/UndeclaredThrowableException": _STD_THROWABLE_CTORS | frozenset({"(Ljava/lang/Throwable;Ljava/lang/String;)V"}),
+    "java/nio/channels/ClosedChannelException": _STD_THROWABLE_CTORS,
+    "java/nio/channels/ClosedByInterruptException": _STD_THROWABLE_CTORS,
+    "java/nio/channels/AsynchronousCloseException": _STD_THROWABLE_CTORS,
+    "java/io/InterruptedIOException": _STD_THROWABLE_CTORS,
+    "java/io/CharConversionException": _STD_THROWABLE_CTORS,
+    "java/io/SyncFailedException": _STD_THROWABLE_CTORS,
+    "java/nio/charset/CharacterCodingException": _STD_THROWABLE_CTORS,
+    "java/nio/charset/MalformedInputException": _STD_THROWABLE_CTORS | frozenset({"(I)V"}),
+    "java/nio/charset/UnmappableCharacterException": _STD_THROWABLE_CTORS | frozenset({"(I)V"}),
+    "java/net/MalformedURLException": _STD_THROWABLE_CTORS,
+    "java/net/SocketTimeoutException": _STD_THROWABLE_CTORS,
+    "java/net/SocketException": _STD_THROWABLE_CTORS,
+    "java/net/ConnectException": _STD_THROWABLE_CTORS,
+    "java/net/UnknownHostException": _STD_THROWABLE_CTORS,
+    "java/lang/OutOfMemoryError": _STD_THROWABLE_CTORS,
+    "java/lang/StackOverflowError": _STD_THROWABLE_CTORS,
+    "java/lang/NoClassDefFoundError": _STD_THROWABLE_CTORS,
+    "java/lang/ExceptionInInitializerError": _STD_THROWABLE_CTORS,
+    "java/lang/LinkageError": _STD_THROWABLE_CTORS,
+    "java/lang/VirtualMachineError": _STD_THROWABLE_CTORS,
+    "java/lang/UnsatisfiedLinkError": _STD_THROWABLE_CTORS,
+    "java/lang/NoSuchFieldError": _STD_THROWABLE_CTORS,
+    "java/lang/ClassFormatError": _STD_THROWABLE_CTORS,
+    "java/lang/VerifyError": _STD_THROWABLE_CTORS,
+    "java/lang/BootstrapMethodError": _STD_THROWABLE_CTORS,
+    "java/sql/SQLException": frozenset({
+        "()V",
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;I)V",
+        "(Ljava/lang/Throwable;)V",
+        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V",
+        "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/Throwable;)V",
+    }),
+    "java/sql/SQLFeatureNotSupportedException": frozenset({
+        "()V",
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;I)V",
+        "(Ljava/lang/Throwable;)V",
+        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V",
+        "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/Throwable;)V",
+    }),
+    "java/util/AbstractMap$SimpleEntry": frozenset({
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        "(Ljava/util/Map$Entry;)V",
+    }),
+    "java/util/AbstractMap$SimpleImmutableEntry": frozenset({
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        "(Ljava/util/Map$Entry;)V",
+    }),
+    "java/awt/Point": frozenset({"()V", "(II)V", "(Ljava/awt/Point;)V"}),
+    "java/util/zip/CRC32": frozenset({"()V"}),
+    "java/util/Locale": frozenset({
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+    }),
+    "com/google/gson/GsonBuilder": frozenset({"()V"}),
+    "com/google/gson/Gson": frozenset({"()V"}),
+    "java/util/concurrent/CompletableFuture": frozenset({"()V"}),
+    "java/util/concurrent/locks/ReentrantLock": frozenset({"()V", "(Z)V"}),
+    "java/util/concurrent/locks/ReentrantReadWriteLock": frozenset({"()V", "(Z)V"}),
+    "java/awt/Color": frozenset({
+        "(I)V",
+        "(IZ)V",
+        "(III)V",
+        "(IIII)V",
+        "(FFF)V",
+        "(FFFF)V",
+    }),
+    "java/text/DecimalFormat": frozenset({
+        "()V",
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/text/DecimalFormatSymbols;)V",
+    }),
+    "java/text/SimpleDateFormat": frozenset({"()V", "(Ljava/lang/String;)V", "(Ljava/lang/String;Ljava/util/Locale;)V"}),
+    "java/util/Date": frozenset({"()V", "(J)V"}),
+    "java/net/URI": frozenset({
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+    }),
+    "java/net/URISyntaxException": frozenset({
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;I)V",
+    }),
+    "com/google/common/util/concurrent/AtomicDouble": frozenset({"()V", "(D)V"}),
+    "java/util/regex/PatternSyntaxException": frozenset({"(Ljava/lang/String;Ljava/lang/String;I)V"}),
+    "java/util/concurrent/ExecutionException": _STD_THROWABLE_CTORS,
+    "java/util/concurrent/TimeoutException": _STD_THROWABLE_CTORS,
+    "java/util/concurrent/CancellationException": _STD_THROWABLE_CTORS,
+    "java/util/concurrent/CompletionException": _STD_THROWABLE_CTORS,
+    "java/util/concurrent/RejectedExecutionException": _STD_THROWABLE_CTORS,
+    "java/util/MissingResourceException": frozenset({
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+    }),
+    "java/text/MessageFormat": frozenset({
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/util/Locale;)V",
+    }),
+    "io/netty/util/concurrent/FastThreadLocal": frozenset({"()V"}),
+    "com/google/common/collect/ImmutableList$Builder": frozenset({"()V", "(I)V"}),
+    "com/google/common/collect/ImmutableSet$Builder": frozenset({"()V", "(I)V"}),
+    "com/google/common/collect/ImmutableMap$Builder": frozenset({"()V", "(I)V"}),
+    "com/google/common/collect/ImmutableBiMap$Builder": frozenset({"()V", "(I)V"}),
+    "com/google/common/collect/ImmutableSortedSet$Builder": frozenset({"(Ljava/util/Comparator;)V"}),
+    "com/google/common/collect/ImmutableSortedMap$Builder": frozenset({"(Ljava/util/Comparator;)V"}),
     "java/lang/AssertionError": frozenset({
         "()V",
         "(Ljava/lang/Object;)V",
@@ -263,20 +513,75 @@ ALLOWLISTED_SAM_METHODS: frozenset[tuple[str, str, str]] = frozenset({
     ("java/util/function/BiFunction", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
     ("java/util/function/BinaryOperator", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
     ("java/util/Comparator", "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"),
+    ("com/google/common/base/Supplier", "get", "()Ljava/lang/Object;"),
+    ("com/google/common/base/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("com/google/common/base/Predicate", "apply", "(Ljava/lang/Object;)Z"),
+    ("com/google/common/base/Predicate", "test", "(Ljava/lang/Object;)Z"),
+    ("net/minecraft/util/TimeSource$NanoTimeSource", "getAsLong", "()J"),
+    ("org/apache/logging/log4j/util/TriConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"),
 })
 
 _COLLECTION_OWNERS = frozenset({
+    "java/util/AbstractCollection",
+    "java/util/AbstractList",
+    "java/util/AbstractSequentialList",
+    "java/util/AbstractSet",
+    "java/util/AbstractQueue",
     "java/util/List",
     "java/util/ArrayList",
     "java/util/LinkedList",
+    "java/util/Vector",
+    "java/util/Stack",
+    "java/util/concurrent/CopyOnWriteArrayList",
     "java/util/Set",
     "java/util/HashSet",
     "java/util/LinkedHashSet",
+    "java/util/TreeSet",
+    "java/util/SortedSet",
+    "java/util/NavigableSet",
     "java/util/EnumSet",
+    "java/util/concurrent/CopyOnWriteArraySet",
+    "java/util/concurrent/ConcurrentSkipListSet",
+    "java/util/concurrent/ConcurrentHashMap$KeySetView",
+    "java/util/Queue",
+    "java/util/Deque",
+    "java/util/ArrayDeque",
+    "java/util/PriorityQueue",
+    "java/util/concurrent/ConcurrentLinkedQueue",
+    "java/util/concurrent/ConcurrentLinkedDeque",
     "java/util/Collection",
+    "java/lang/Iterable",
 })
-_LIST_OWNERS = frozenset({"java/util/List", "java/util/ArrayList", "java/util/LinkedList"})
-_MAP_OWNERS = frozenset({"java/util/Map", "java/util/HashMap", "java/util/LinkedHashMap"})
+_LIST_OWNERS = frozenset({
+    "java/util/AbstractList",
+    "java/util/AbstractSequentialList",
+    "java/util/List",
+    "java/util/ArrayList",
+    "java/util/LinkedList",
+    "java/util/Vector",
+    "java/util/Stack",
+    "java/util/concurrent/CopyOnWriteArrayList",
+})
+_MAP_OWNERS = frozenset({
+    "java/util/AbstractMap",
+    "java/util/Map",
+    "java/util/HashMap",
+    "java/util/LinkedHashMap",
+    "java/util/TreeMap",
+    "java/util/SortedMap",
+    "java/util/NavigableMap",
+    "java/util/EnumMap",
+    "java/util/IdentityHashMap",
+    "java/util/WeakHashMap",
+    "java/util/Hashtable",
+    "java/util/Properties",
+    "java/util/concurrent/ConcurrentMap",
+    "java/util/concurrent/ConcurrentHashMap",
+    "java/util/concurrent/ConcurrentSkipListMap",
+    "com/google/common/collect/BiMap",
+    "com/google/common/collect/HashBiMap",
+    "com/google/common/collect/ImmutableBiMap",
+})
 _THROWABLE_OWNERS = frozenset({
     "java/lang/Throwable",
     "java/lang/Exception",
@@ -286,19 +591,80 @@ _THROWABLE_OWNERS = frozenset({
     "java/lang/NullPointerException",
     "java/lang/UnsupportedOperationException",
     "java/lang/IndexOutOfBoundsException",
+    "java/lang/ArrayIndexOutOfBoundsException",
+    "java/lang/StringIndexOutOfBoundsException",
     "java/lang/ArithmeticException",
     "java/lang/ClassCastException",
     "java/lang/NumberFormatException",
+    "java/lang/NegativeArraySizeException",
+    "java/lang/ArrayStoreException",
+    "java/lang/IllegalMonitorStateException",
+    "java/lang/SecurityException",
     "java/lang/MatchException",
+    "java/lang/ClassNotFoundException",
+    "java/lang/IllegalAccessException",
+    "java/util/ConcurrentModificationException",
     "java/util/NoSuchElementException",
+    "java/io/IOException",
+    "java/io/EOFException",
+    "java/io/FileNotFoundException",
+    "java/io/UncheckedIOException",
+    "java/io/UnsupportedEncodingException",
+    "java/io/UTFDataFormatException",
+    "java/io/InterruptedIOException",
+    "java/io/CharConversionException",
+    "java/io/SyncFailedException",
+    "java/nio/charset/CharacterCodingException",
+    "java/nio/charset/MalformedInputException",
+    "java/nio/charset/UnmappableCharacterException",
+    "java/nio/channels/ClosedChannelException",
+    "java/nio/channels/ClosedByInterruptException",
+    "java/nio/channels/AsynchronousCloseException",
+    "java/net/MalformedURLException",
+    "java/net/SocketTimeoutException",
+    "java/net/SocketException",
+    "java/net/ConnectException",
+    "java/net/UnknownHostException",
+    "java/sql/SQLException",
+    "java/sql/SQLFeatureNotSupportedException",
+    "java/lang/reflect/InvocationTargetException",
+    "java/lang/reflect/UndeclaredThrowableException",
+    "java/lang/OutOfMemoryError",
+    "java/lang/StackOverflowError",
+    "java/lang/NoClassDefFoundError",
+    "java/lang/ExceptionInInitializerError",
+    "java/lang/LinkageError",
+    "java/lang/VirtualMachineError",
+    "java/lang/UnsatisfiedLinkError",
+    "java/lang/NoSuchFieldError",
+    "java/lang/ClassFormatError",
+    "java/lang/VerifyError",
+    "java/lang/BootstrapMethodError",
+    "io/netty/handler/codec/DecoderException",
+    "io/netty/handler/codec/EncoderException",
+    "io/netty/handler/codec/CodecException",
     "java/lang/Error",
     "java/lang/AssertionError",
+    "java/lang/IllegalAccessError",
+    "java/lang/NoSuchMethodError",
+    "java/lang/AbstractMethodError",
+    "java/lang/IncompatibleClassChangeError",
+    "java/net/URISyntaxException",
+    "java/util/regex/PatternSyntaxException",
+    "java/util/MissingResourceException",
+    "java/util/concurrent/ExecutionException",
+    "java/util/concurrent/TimeoutException",
+    "java/util/concurrent/CancellationException",
+    "java/util/concurrent/CompletionException",
+    "java/util/concurrent/RejectedExecutionException",
 })
 
 _COLLECTION_INSTANCE_METHODS = frozenset({
     ("add", "(Ljava/lang/Object;)Z"),
     ("addAll", "(Ljava/util/Collection;)Z"),
     ("remove", "(Ljava/lang/Object;)Z"),
+    ("removeAll", "(Ljava/util/Collection;)Z"),
+    ("retainAll", "(Ljava/util/Collection;)Z"),
     ("size", "()I"),
     ("isEmpty", "()Z"),
     ("contains", "(Ljava/lang/Object;)Z"),
@@ -306,10 +672,12 @@ _COLLECTION_INSTANCE_METHODS = frozenset({
     ("iterator", "()Ljava/util/Iterator;"),
     ("stream", "()Ljava/util/stream/Stream;"),
     ("parallelStream", "()Ljava/util/stream/Stream;"),
+    ("spliterator", "()Ljava/util/Spliterator;"),
     ("forEach", "(Ljava/util/function/Consumer;)V"),
     ("removeIf", "(Ljava/util/function/Predicate;)Z"),
     ("toArray", "()[Ljava/lang/Object;"),
     ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;"),
+    ("toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;"),
     ("equals", "(Ljava/lang/Object;)Z"),
     ("hashCode", "()I"),
     ("toString", "()Ljava/lang/String;"),
@@ -323,6 +691,30 @@ _LIST_INSTANCE_METHODS = frozenset({
     ("lastIndexOf", "(Ljava/lang/Object;)I"),
     ("subList", "(II)Ljava/util/List;"),
     ("sort", "(Ljava/util/Comparator;)V"),
+    ("getFirst", "()Ljava/lang/Object;"),
+    ("getLast", "()Ljava/lang/Object;"),
+    ("removeFirst", "()Ljava/lang/Object;"),
+    ("removeLast", "()Ljava/lang/Object;"),
+    ("addFirst", "(Ljava/lang/Object;)V"),
+    ("addLast", "(Ljava/lang/Object;)V"),
+    ("addAll", "(ILjava/util/Collection;)Z"),
+    ("replaceAll", "(Ljava/util/function/UnaryOperator;)V"),
+    ("reversed", "()Ljava/util/List;"),
+    ("reversed", "()Ljava/util/SequencedCollection;"),
+    ("reversed", "()Ljava/util/Deque;"),
+    ("peek", "()Ljava/lang/Object;"),
+    ("peekFirst", "()Ljava/lang/Object;"),
+    ("peekLast", "()Ljava/lang/Object;"),
+    ("element", "()Ljava/lang/Object;"),
+    ("poll", "()Ljava/lang/Object;"),
+    ("pollFirst", "()Ljava/lang/Object;"),
+    ("pollLast", "()Ljava/lang/Object;"),
+    ("pop", "()Ljava/lang/Object;"),
+    ("remove", "()Ljava/lang/Object;"),
+    ("push", "(Ljava/lang/Object;)V"),
+    ("offer", "(Ljava/lang/Object;)Z"),
+    ("offerFirst", "(Ljava/lang/Object;)Z"),
+    ("offerLast", "(Ljava/lang/Object;)Z"),
 })
 _MAP_INSTANCE_METHODS = frozenset({
     ("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
@@ -348,7 +740,16 @@ _MAP_INSTANCE_METHODS = frozenset({
 })
 _THROWABLE_INSTANCE_METHODS = frozenset({
     ("getMessage", "()Ljava/lang/String;"),
+    ("getLocalizedMessage", "()Ljava/lang/String;"),
     ("getCause", "()Ljava/lang/Throwable;"),
+    ("initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;"),
+    ("addSuppressed", "(Ljava/lang/Throwable;)V"),
+    ("getSuppressed", "()[Ljava/lang/Throwable;"),
+    ("printStackTrace", "()V"),
+    ("printStackTrace", "(Ljava/io/PrintStream;)V"),
+    ("printStackTrace", "(Ljava/io/PrintWriter;)V"),
+    ("getStackTrace", "()[Ljava/lang/StackTraceElement;"),
+    ("fillInStackTrace", "()Ljava/lang/Throwable;"),
     ("toString", "()Ljava/lang/String;"),
 })
 
@@ -554,6 +955,7 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (False, "java/util/stream/Stream", "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;"),
     (False, "java/util/stream/Stream", "reduce", "(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;"),
     (False, "java/util/stream/Stream", "reduce", "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;"),
+    (False, "java/util/stream/Stream", "reduce", "(Ljava/lang/Object;Ljava/util/function/BiFunction;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;"),
     (False, "java/util/stream/Stream", "min", "(Ljava/util/Comparator;)Ljava/util/Optional;"),
     (False, "java/util/stream/Stream", "max", "(Ljava/util/Comparator;)Ljava/util/Optional;"),
     (False, "java/util/stream/IntStream", "map", "(Ljava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;"),
@@ -562,6 +964,11 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (False, "java/util/stream/IntStream", "mapToObj", "(Ljava/util/function/IntFunction;)Ljava/util/stream/Stream;"),
     (False, "java/util/stream/IntStream", "sum", "()I"),
     (False, "java/util/stream/IntStream", "count", "()J"),
+    (False, "java/util/stream/IntStream", "max", "()Ljava/util/OptionalInt;"),
+    (False, "java/util/stream/IntStream", "min", "()Ljava/util/OptionalInt;"),
+    (False, "java/util/stream/IntStream", "average", "()Ljava/util/OptionalDouble;"),
+    (False, "java/util/stream/IntStream", "findFirst", "()Ljava/util/OptionalInt;"),
+    (False, "java/util/stream/IntStream", "findAny", "()Ljava/util/OptionalInt;"),
     (False, "java/util/stream/IntStream", "toArray", "()[I"),
     (False, "java/util/stream/IntStream", "anyMatch", "(Ljava/util/function/IntPredicate;)Z"),
     (False, "java/util/stream/IntStream", "allMatch", "(Ljava/util/function/IntPredicate;)Z"),
@@ -612,6 +1019,27 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
             "(Ljava/lang/String;Ljava/lang/Throwable;)V",
             "(Ljava/lang/Object;Ljava/lang/Throwable;)V",
             "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Lorg/slf4j/Marker;Ljava/lang/String;)V",
+            "(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V",
+            "(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Lorg/slf4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V",
+            "(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V",
+            "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V",
+            "(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V",
+            "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V",
+            "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V",
+            "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V",
+            "(Lorg/apache/logging/log4j/util/Supplier;)V",
+            "(Ljava/lang/String;[Lorg/apache/logging/log4j/util/Supplier;)V",
         )
     ],
     *[
@@ -620,10 +1048,38 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
             "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;)V",
             "(Lorg/apache/logging/log4j/Level;Ljava/lang/Object;)V",
             "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;Ljava/lang/Object;)V",
+            "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
             "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;[Ljava/lang/Object;)V",
             "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;Ljava/lang/Throwable;)V",
+            "(Lorg/apache/logging/log4j/Level;Ljava/lang/Object;Ljava/lang/Throwable;)V",
+            "(Lorg/apache/logging/log4j/Level;Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V",
+            "(Lorg/apache/logging/log4j/Level;Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V",
+            "(Lorg/apache/logging/log4j/Level;Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V",
         )
     ],
+    (False, "org/apache/logging/log4j/Logger", "printf", "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;[Ljava/lang/Object;)V"),
+    (False, "org/apache/logging/log4j/Logger", "catching", "(Ljava/lang/Throwable;)V"),
+    (False, "org/apache/logging/log4j/Logger", "catching", "(Lorg/apache/logging/log4j/Level;Ljava/lang/Throwable;)V"),
+    (False, "org/apache/logging/log4j/Logger", "throwing", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;"),
+    (False, "org/apache/logging/log4j/Logger", "throwing", "(Lorg/apache/logging/log4j/Level;Ljava/lang/Throwable;)Ljava/lang/Throwable;"),
+    (False, "org/apache/logging/log4j/Logger", "isEnabled", "(Lorg/apache/logging/log4j/Level;)Z"),
+    (False, "org/apache/logging/log4j/Logger", "isEnabled", "(Lorg/apache/logging/log4j/Level;Lorg/apache/logging/log4j/Marker;)Z"),
+    (True, "org/apache/logging/log4j/MarkerManager", "getMarker", "(Ljava/lang/String;)Lorg/apache/logging/log4j/Marker;"),
+    (False, "org/apache/logging/log4j/Marker", "getName", "()Ljava/lang/String;"),
+    *[
+        (False, "org/slf4j/Logger", m, "()Lorg/slf4j/spi/LoggingEventBuilder;")
+        for m in ("atInfo", "atWarn", "atError", "atDebug", "atTrace")
+    ],
+    (False, "org/slf4j/Logger", "atLevel", "(Lorg/slf4j/event/Level;)Lorg/slf4j/spi/LoggingEventBuilder;"),
+    (False, "org/slf4j/Logger", "isEnabledForLevel", "(Lorg/slf4j/event/Level;)Z"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "log", "(Ljava/lang/String;)V"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "log", "(Ljava/lang/String;Ljava/lang/Object;)V"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "log", "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "log", "(Ljava/lang/String;[Ljava/lang/Object;)V"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "setCause", "(Ljava/lang/Throwable;)Lorg/slf4j/spi/LoggingEventBuilder;"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "addArgument", "(Ljava/lang/Object;)Lorg/slf4j/spi/LoggingEventBuilder;"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "addKeyValue", "(Ljava/lang/String;Ljava/lang/Object;)Lorg/slf4j/spi/LoggingEventBuilder;"),
+    (False, "org/slf4j/spi/LoggingEventBuilder", "addMarker", "(Lorg/slf4j/Marker;)Lorg/slf4j/spi/LoggingEventBuilder;"),
     *[
         (False, owner, m, "()Z")
         for owner in ("org/slf4j/Logger", "org/apache/logging/log4j/Logger")
@@ -727,17 +1183,1351 @@ PURE_JDK_INTRINSICS: frozenset[tuple[bool, str, str, str]] = frozenset({
     (True, "com/google/common/collect/Maps", "newHashMap", "()Ljava/util/HashMap;"),
     (True, "com/google/common/collect/Maps", "newLinkedHashMap", "()Ljava/util/LinkedHashMap;"),
     (True, "com/google/common/collect/Maps", "newHashMapWithExpectedSize", "(I)Ljava/util/HashMap;"),
+    # --- Pure bounded java/util/logging/Logger sink + Logger.getName ---
+    (True, "java/util/logging/Logger", "getLogger", "(Ljava/lang/String;)Ljava/util/logging/Logger;"),
+    *[
+        (False, "java/util/logging/Logger", lvl, desc)
+        for lvl in ("info", "warning", "severe", "config", "fine", "finer", "finest")
+        for desc in ("(Ljava/lang/String;)V", "(Ljava/util/function/Supplier;)V")
+    ],
+    (False, "java/util/logging/Logger", "log", "(Ljava/util/logging/Level;Ljava/lang/String;)V"),
+    (False, "java/util/logging/Logger", "log", "(Ljava/util/logging/Level;Ljava/util/function/Supplier;)V"),
+    (False, "java/util/logging/Logger", "log", "(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/Object;)V"),
+    (False, "java/util/logging/Logger", "log", "(Ljava/util/logging/Level;Ljava/lang/String;[Ljava/lang/Object;)V"),
+    (False, "java/util/logging/Logger", "log", "(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;)V"),
+    (False, "java/util/logging/Logger", "isLoggable", "(Ljava/util/logging/Level;)Z"),
+    (False, "java/util/logging/Logger", "getName", "()Ljava/lang/String;"),
+    (False, "org/slf4j/Logger", "getName", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/Logger", "getName", "()Ljava/lang/String;"),
+    # --- Pure bounded net/minecraft/Util intrinsics (never IO/threadpool/process) ---
+    (True, "net/minecraft/Util", "make", "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;"),
+    (True, "net/minecraft/Util", "make", "(Ljava/util/function/Supplier;)Ljava/lang/Object;"),
+    (True, "net/minecraft/Util", "makeDescriptionId", "(Ljava/lang/String;Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/String;"),
+    (True, "net/minecraft/Util", "copyAndAdd", "(Ljava/util/List;Ljava/lang/Object;)Ljava/util/List;"),
+    (True, "net/minecraft/Util", "toMutableList", "()Ljava/util/stream/Collector;"),
+    (True, "net/minecraft/Util", "getMillis", "()J"),
+    (True, "net/minecraft/Util", "getNanos", "()J"),
+    (True, "net/minecraft/Util", "getEpochMillis", "()J"),
+    # --- Hook-local single-threaded ThreadLocal, Weak/SoftReference, ConcurrentHashMap.newKeySet, GameProfile ---
+    (True, "java/lang/ThreadLocal", "withInitial", "(Ljava/util/function/Supplier;)Ljava/lang/ThreadLocal;"),
+    (False, "java/lang/ThreadLocal", "get", "()Ljava/lang/Object;"),
+    (False, "java/lang/ThreadLocal", "set", "(Ljava/lang/Object;)V"),
+    (False, "java/lang/ThreadLocal", "remove", "()V"),
+    *[
+        (False, cls, "get", "()Ljava/lang/Object;")
+        for cls in ("java/lang/ref/Reference", "java/lang/ref/WeakReference", "java/lang/ref/SoftReference")
+    ],
+    *[
+        (False, cls, "clear", "()V")
+        for cls in ("java/lang/ref/Reference", "java/lang/ref/WeakReference", "java/lang/ref/SoftReference")
+    ],
+    (True, "java/util/concurrent/ConcurrentHashMap", "newKeySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;"),
+    (True, "java/util/concurrent/ConcurrentHashMap", "newKeySet", "(I)Ljava/util/concurrent/ConcurrentHashMap$KeySetView;"),
+    (False, "com/mojang/authlib/GameProfile", "getId", "()Ljava/util/UUID;"),
+    (False, "com/mojang/authlib/GameProfile", "getName", "()Ljava/lang/String;"),
+    (False, "com/mojang/authlib/GameProfile", "isComplete", "()Z"),
+    # --- Pure JDK functional combinators ---
+    (True, "java/util/function/Function", "identity", "()Ljava/util/function/Function;"),
+    (True, "java/util/function/UnaryOperator", "identity", "()Ljava/util/function/UnaryOperator;"),
+    (True, "java/util/function/Predicate", "not", "(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;"),
+    (False, "java/util/function/Predicate", "negate", "()Ljava/util/function/Predicate;"),
+    (False, "java/util/function/Predicate", "and", "(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;"),
+    (False, "java/util/function/Predicate", "or", "(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;"),
+    (False, "java/util/function/Function", "andThen", "(Ljava/util/function/Function;)Ljava/util/function/Function;"),
+    (False, "java/util/function/Function", "compose", "(Ljava/util/function/Function;)Ljava/util/function/Function;"),
+    (False, "java/util/function/Consumer", "andThen", "(Ljava/util/function/Consumer;)Ljava/util/function/Consumer;"),
+    # --- Pure Util.fixedSize / createIndexLookup + DatagenModLoader.isRunningDataGen ---
+    (True, "net/minecraft/Util", "fixedSize", "(Ljava/util/List;I)Lcom/mojang/serialization/DataResult;"),
+    (True, "net/minecraft/Util", "fixedSize", "(Ljava/util/stream/IntStream;I)Lcom/mojang/serialization/DataResult;"),
+    (True, "net/minecraft/Util", "createIndexLookup", "(Ljava/util/List;)Ljava/util/function/ToIntFunction;"),
+    (True, "net/minecraft/Util", "allOf", "(Ljava/util/List;)Ljava/util/function/Predicate;"),
+    (True, "net/minecraft/Util", "anyOf", "(Ljava/util/List;)Ljava/util/function/Predicate;"),
+    (True, "net/neoforged/neoforge/data/loading/DatagenModLoader", "isRunningDataGen", "()Z"),
+    (True, "org/slf4j/MarkerFactory", "getMarker", "(Ljava/lang/String;)Lorg/slf4j/Marker;"),
+    (True, "org/slf4j/MarkerFactory", "getDetachedMarker", "(Ljava/lang/String;)Lorg/slf4j/Marker;"),
+    (False, "org/slf4j/Marker", "getName", "()Ljava/lang/String;"),
+    (True, "java/util/Map", "entry", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map$Entry;"),
+    (True, "org/apache/commons/lang3/StringEscapeUtils", "escapeJava", "(Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "org/apache/commons/lang3/StringEscapeUtils", "unescapeJava", "(Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "io/netty/util/AttributeKey", "valueOf", "(Ljava/lang/String;)Lio/netty/util/AttributeKey;"),
+    (True, "io/netty/util/AttributeKey", "newInstance", "(Ljava/lang/String;)Lio/netty/util/AttributeKey;"),
+    (True, "io/netty/util/AttributeKey", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Lio/netty/util/AttributeKey;"),
+    (False, "io/netty/util/AttributeKey", "name", "()Ljava/lang/String;"),
+    (False, "io/netty/util/AttributeKey", "id", "()I"),
+    (False, "com/mojang/serialization/Codec", "validate", "(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;"),
+    (False, "com/mojang/serialization/codecs/PrimitiveCodec", "validate", "(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;"),
+    (False, "com/mojang/serialization/MapCodec", "validate", "(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;"),
+    # --- Pure IEEE-754 org/joml/Math intrinsics ---
+    (True, "org/joml/Math", "abs", "(F)F"),
+    (True, "org/joml/Math", "abs", "(D)D"),
+    (True, "org/joml/Math", "abs", "(I)I"),
+    (True, "org/joml/Math", "min", "(FF)F"),
+    (True, "org/joml/Math", "min", "(DD)D"),
+    (True, "org/joml/Math", "min", "(II)I"),
+    (True, "org/joml/Math", "max", "(FF)F"),
+    (True, "org/joml/Math", "max", "(DD)D"),
+    (True, "org/joml/Math", "max", "(II)I"),
+    (True, "org/joml/Math", "clamp", "(FFF)F"),
+    (True, "org/joml/Math", "clamp", "(DDD)D"),
+    (True, "org/joml/Math", "clamp", "(III)I"),
+    (True, "org/joml/Math", "sin", "(F)F"),
+    (True, "org/joml/Math", "sin", "(D)D"),
+    (True, "org/joml/Math", "cos", "(F)F"),
+    (True, "org/joml/Math", "cos", "(D)D"),
+    (True, "org/joml/Math", "cosFromSin", "(FF)F"),
+    (True, "org/joml/Math", "cosFromSin", "(DD)D"),
+    (True, "org/joml/Math", "tan", "(F)F"),
+    (True, "org/joml/Math", "tan", "(D)D"),
+    (True, "org/joml/Math", "asin", "(F)F"),
+    (True, "org/joml/Math", "asin", "(D)D"),
+    (True, "org/joml/Math", "acos", "(F)F"),
+    (True, "org/joml/Math", "acos", "(D)D"),
+    (True, "org/joml/Math", "safeAsin", "(F)F"),
+    (True, "org/joml/Math", "safeAsin", "(D)D"),
+    (True, "org/joml/Math", "safeAcos", "(F)F"),
+    (True, "org/joml/Math", "safeAcos", "(D)D"),
+    (True, "org/joml/Math", "atan2", "(FF)F"),
+    (True, "org/joml/Math", "atan2", "(DD)D"),
+    (True, "org/joml/Math", "fastAtan2", "(DD)D"),
+    (True, "org/joml/Math", "sqrt", "(F)F"),
+    (True, "org/joml/Math", "sqrt", "(D)D"),
+    (True, "org/joml/Math", "invsqrt", "(F)F"),
+    (True, "org/joml/Math", "invsqrt", "(D)D"),
+    (True, "org/joml/Math", "fma", "(FFF)F"),
+    (True, "org/joml/Math", "fma", "(DDD)D"),
+    (True, "org/joml/Math", "lerp", "(FFF)F"),
+    (True, "org/joml/Math", "lerp", "(DDD)D"),
+    (True, "org/joml/Math", "floor", "(F)F"),
+    (True, "org/joml/Math", "floor", "(D)D"),
+    (True, "org/joml/Math", "ceil", "(F)F"),
+    (True, "org/joml/Math", "ceil", "(D)D"),
+    (True, "org/joml/Math", "round", "(F)I"),
+    (True, "org/joml/Math", "round", "(D)J"),
+    (True, "org/joml/Math", "roundHalfDown", "(F)I"),
+    (True, "org/joml/Math", "roundHalfDown", "(D)I"),
+    (True, "org/joml/Math", "roundHalfEven", "(F)I"),
+    (True, "org/joml/Math", "roundHalfEven", "(D)I"),
+    (True, "org/joml/Math", "roundHalfUp", "(F)I"),
+    (True, "org/joml/Math", "roundHalfUp", "(D)I"),
+    (True, "org/joml/Math", "roundUsing", "(FI)I"),
+    (True, "org/joml/Math", "roundUsing", "(DI)I"),
+    (True, "org/joml/Math", "toRadians", "(F)F"),
+    (True, "org/joml/Math", "toRadians", "(D)D"),
+    (True, "org/joml/Math", "toDegrees", "(D)D"),
+    (True, "org/joml/Math", "exp", "(D)D"),
+    (True, "org/joml/Math", "signum", "(F)F"),
+    (True, "org/joml/Math", "signum", "(D)D"),
+    (True, "org/joml/Math", "signum", "(I)I"),
+    (True, "org/joml/Math", "signum", "(J)I"),
+    (True, "org/joml/Math", "isFinite", "(F)Z"),
+    (True, "org/joml/Math", "isFinite", "(D)Z"),
+    (True, "org/joml/Math", "absEqualsOne", "(F)Z"),
+    (True, "org/joml/Math", "absEqualsOne", "(D)Z"),
+    (False, "org/joml/Matrix4f", "getRowColumn", "(II)F"),
+    (False, "org/joml/Matrix4f", "setRowColumn", "(IIF)Lorg/joml/Matrix4f;"),
+    (False, "org/joml/Matrix4f", "get", "(II)F"),
+    (False, "org/joml/Matrix4f", "set", "(IIF)Lorg/joml/Matrix4f;"),
+    # Pure in-memory `java/util/Properties` (NEVER IO load/store/save/loadFromXML)
+    (False, "java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;"),
+    (False, "java/util/Properties", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+    (False, "java/util/Properties", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;"),
+    (False, "java/util/Properties", "stringPropertyNames", "()Ljava/util/Set;"),
+    (False, "java/math/MathContext", "getPrecision", "()I"),
+    (False, "java/math/MathContext", "getRoundingMode", "()Ljava/math/RoundingMode;"),
+    # --- Pure java/time/Duration & java/util/concurrent/TimeUnit ---
+    (True, "java/time/Duration", "ofNanos", "(J)Ljava/time/Duration;"),
+    (True, "java/time/Duration", "ofMillis", "(J)Ljava/time/Duration;"),
+    (True, "java/time/Duration", "ofSeconds", "(J)Ljava/time/Duration;"),
+    (True, "java/time/Duration", "ofSeconds", "(JJ)Ljava/time/Duration;"),
+    (True, "java/time/Duration", "ofMinutes", "(J)Ljava/time/Duration;"),
+    (True, "java/time/Duration", "ofHours", "(J)Ljava/time/Duration;"),
+    (True, "java/time/Duration", "ofDays", "(J)Ljava/time/Duration;"),
+    (False, "java/time/Duration", "toNanos", "()J"),
+    (False, "java/time/Duration", "toMillis", "()J"),
+    (False, "java/time/Duration", "toSeconds", "()J"),
+    (False, "java/time/Duration", "getSeconds", "()J"),
+    (False, "java/time/Duration", "toMinutes", "()J"),
+    (False, "java/time/Duration", "toHours", "()J"),
+    (False, "java/time/Duration", "toDays", "()J"),
+    (False, "java/time/Duration", "getNano", "()I"),
+    (False, "java/time/Duration", "isZero", "()Z"),
+    (False, "java/time/Duration", "isNegative", "()Z"),
+    (False, "java/time/Duration", "toString", "()Ljava/lang/String;"),
+    *[
+        (False, "java/util/concurrent/TimeUnit", m, "(J)J")
+        for m in ("toNanos", "toMicros", "toMillis", "toSeconds", "toMinutes", "toHours", "toDays")
+    ],
+    (False, "java/util/concurrent/TimeUnit", "convert", "(JLjava/util/concurrent/TimeUnit;)J"),
+    # --- Pure in-memory Netty ByteBuf / Unpooled (backed by ExtPureOp) ---
+    (True, "io/netty/buffer/Unpooled", "buffer", "(I)Lio/netty/buffer/ByteBuf;"),
+    (True, "io/netty/buffer/Unpooled", "wrappedBuffer", "([B)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "readableBytes", "()I"),
+    (False, "io/netty/buffer/ByteBuf", "capacity", "()I"),
+    (False, "io/netty/buffer/ByteBuf", "readerIndex", "()I"),
+    (False, "io/netty/buffer/ByteBuf", "readerIndex", "(I)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writerIndex", "()I"),
+    (False, "io/netty/buffer/ByteBuf", "writerIndex", "(I)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "array", "()[B"),
+    (False, "io/netty/buffer/ByteBuf", "readByte", "()B"),
+    (False, "io/netty/buffer/ByteBuf", "readShort", "()S"),
+    (False, "io/netty/buffer/ByteBuf", "readInt", "()I"),
+    (False, "io/netty/buffer/ByteBuf", "readLong", "()J"),
+    (False, "io/netty/buffer/ByteBuf", "readFloat", "()F"),
+    (False, "io/netty/buffer/ByteBuf", "readDouble", "()D"),
+    (False, "io/netty/buffer/ByteBuf", "readBytes", "([B)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeByte", "(I)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeShort", "(I)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeInt", "(I)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeLong", "(J)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeFloat", "(F)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeDouble", "(D)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeBytes", "([B)Lio/netty/buffer/ByteBuf;"),
+    (False, "io/netty/buffer/ByteBuf", "writeBytes", "([BII)Lio/netty/buffer/ByteBuf;"),
+    # --- Pure SequencedCollection / Queue / Deque owners ---
+    *[
+        (False, cls, m, d)
+        for cls in (
+            "java/util/SequencedCollection",
+            "java/util/PriorityQueue",
+            "java/util/concurrent/ConcurrentLinkedQueue",
+            "java/util/concurrent/ConcurrentLinkedDeque",
+        )
+        for (m, d) in (
+            ("getFirst", "()Ljava/lang/Object;"),
+            ("getLast", "()Ljava/lang/Object;"),
+            ("removeFirst", "()Ljava/lang/Object;"),
+            ("removeLast", "()Ljava/lang/Object;"),
+            ("addFirst", "(Ljava/lang/Object;)V"),
+            ("addLast", "(Ljava/lang/Object;)V"),
+            ("peek", "()Ljava/lang/Object;"),
+            ("peekFirst", "()Ljava/lang/Object;"),
+            ("peekLast", "()Ljava/lang/Object;"),
+            ("element", "()Ljava/lang/Object;"),
+            ("poll", "()Ljava/lang/Object;"),
+            ("pollFirst", "()Ljava/lang/Object;"),
+            ("pollLast", "()Ljava/lang/Object;"),
+            ("pop", "()Ljava/lang/Object;"),
+            ("remove", "()Ljava/lang/Object;"),
+            ("push", "(Ljava/lang/Object;)V"),
+            ("offer", "(Ljava/lang/Object;)Z"),
+            ("offerFirst", "(Ljava/lang/Object;)Z"),
+            ("offerLast", "(Ljava/lang/Object;)Z"),
+            ("reversed", "()Ljava/util/List;"),
+            ("reversed", "()Ljava/util/SequencedCollection;"),
+            ("reversed", "()Ljava/util/Deque;"),
+        )
+    ],
+    # --- java/util/Map.ofEntries ---
+    (True, "java/util/Map", "ofEntries", "([Ljava/util/Map$Entry;)Ljava/util/Map;"),
+    # --- Bounded non-reflective java/lang/StackWalker ---
+    (True, "java/lang/StackWalker", "getInstance", "()Ljava/lang/StackWalker;"),
+    (True, "java/lang/StackWalker", "getInstance", "(Ljava/lang/StackWalker$Option;)Ljava/lang/StackWalker;"),
+    (True, "java/lang/StackWalker", "getInstance", "(Ljava/util/Set;)Ljava/lang/StackWalker;"),
+    (False, "java/lang/StackWalker", "getCallerClass", "()Ljava/lang/Class;"),
+    # --- Bounded static JAR-manifest java/util/ServiceLoader (load checked separately!) ---
+    (False, "java/util/ServiceLoader", "findFirst", "()Ljava/util/Optional;"),
+    (False, "java/util/ServiceLoader", "iterator", "()Ljava/util/Iterator;"),
+    (False, "java/util/ServiceLoader", "stream", "()Ljava/util/stream/Stream;"),
+    (False, "java/util/ServiceLoader$Provider", "get", "()Ljava/lang/Object;"),
+    (False, "java/util/ServiceLoader$Provider", "type", "()Ljava/lang/Class;"),
+    # --- Bounded hook-local Guava CacheBuilder / Cache / LoadingCache / CacheLoader ---
+    (True, "com/google/common/cache/CacheBuilder", "newBuilder", "()Lcom/google/common/cache/CacheBuilder;"),
+    (True, "com/google/common/cache/CacheLoader", "from", "(Lcom/google/common/base/Function;)Lcom/google/common/cache/CacheLoader;"),
+    (True, "com/google/common/cache/CacheLoader", "from", "(Ljava/util/function/Function;)Lcom/google/common/cache/CacheLoader;"),
+    *[
+        (False, "com/google/common/cache/CacheBuilder", m, "()Lcom/google/common/cache/CacheBuilder;")
+        for m in ("weakKeys", "weakValues", "softValues", "recordStats")
+    ],
+    (False, "com/google/common/cache/CacheBuilder", "initialCapacity", "(I)Lcom/google/common/cache/CacheBuilder;"),
+    (False, "com/google/common/cache/CacheBuilder", "concurrencyLevel", "(I)Lcom/google/common/cache/CacheBuilder;"),
+    (False, "com/google/common/cache/CacheBuilder", "maximumSize", "(J)Lcom/google/common/cache/CacheBuilder;"),
+    (False, "com/google/common/cache/CacheBuilder", "maximumWeight", "(J)Lcom/google/common/cache/CacheBuilder;"),
+    *[
+        (False, "com/google/common/cache/CacheBuilder", m, "(Ljava/time/Duration;)Lcom/google/common/cache/CacheBuilder;")
+        for m in ("expireAfterWrite", "expireAfterAccess", "refreshAfterWrite")
+    ],
+    *[
+        (False, "com/google/common/cache/CacheBuilder", m, "(JLjava/util/concurrent/TimeUnit;)Lcom/google/common/cache/CacheBuilder;")
+        for m in ("expireAfterWrite", "expireAfterAccess", "refreshAfterWrite")
+    ],
+    (False, "com/google/common/cache/CacheBuilder", "build", "()Lcom/google/common/cache/Cache;"),
+    (False, "com/google/common/cache/CacheBuilder", "build", "(Lcom/google/common/cache/CacheLoader;)Lcom/google/common/cache/LoadingCache;"),
+    *[
+        (False, cls, m, d)
+        for cls in ("com/google/common/cache/Cache", "com/google/common/cache/LoadingCache")
+        for (m, d) in (
+            ("getIfPresent", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            ("get", "(Ljava/lang/Object;Ljava/util/concurrent/Callable;)Ljava/lang/Object;"),
+            ("put", "(Ljava/lang/Object;Ljava/lang/Object;)V"),
+            ("putAll", "(Ljava/util/Map;)V"),
+            ("invalidate", "(Ljava/lang/Object;)V"),
+            ("invalidateAll", "()V"),
+            ("invalidateAll", "(Ljava/lang/Iterable;)V"),
+            ("size", "()J"),
+            ("asMap", "()Ljava/util/concurrent/ConcurrentMap;"),
+            ("cleanUp", "()V"),
+        )
+    ],
+    (False, "com/google/common/cache/LoadingCache", "get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "com/google/common/cache/LoadingCache", "getUnchecked", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "com/google/common/cache/LoadingCache", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    # --- Slice 4A RuntimeStdOp intrinsics (1:1 mirror of bytecode_subset_vm.rs) ---
+    # 1. Bounded Gson / GsonBuilder
+    (False, "com/google/gson/GsonBuilder", "setPrettyPrinting", "()Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "disableHtmlEscaping", "()Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "serializeNulls", "()Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "setLenient", "()Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "enableComplexMapKeySerialization", "()Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "excludeFieldsWithoutExposeAnnotation", "()Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "registerTypeAdapter", "(Ljava/lang/reflect/Type;Ljava/lang/Object;)Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "registerTypeHierarchyAdapter", "(Ljava/lang/Class;Ljava/lang/Object;)Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "registerTypeAdapterFactory", "(Lcom/google/gson/TypeAdapterFactory;)Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "setFieldNamingPolicy", "(Lcom/google/gson/FieldNamingPolicy;)Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "setDateFormat", "(Ljava/lang/String;)Lcom/google/gson/GsonBuilder;"),
+    (False, "com/google/gson/GsonBuilder", "create", "()Lcom/google/gson/Gson;"),
+    (False, "com/google/gson/Gson", "toJson", "(Lcom/google/gson/JsonElement;)Ljava/lang/String;"),
+    (False, "com/google/gson/Gson", "toJson", "(Ljava/lang/Object;)Ljava/lang/String;"),
+    (False, "com/google/gson/Gson", "toJson", "(Ljava/lang/Object;Ljava/lang/Appendable;)V"),
+    (False, "com/google/gson/Gson", "toJson", "(Lcom/google/gson/JsonElement;Ljava/lang/Appendable;)V"),
+    (False, "com/google/gson/Gson", "toJsonTree", "(Ljava/lang/Object;)Lcom/google/gson/JsonElement;"),
+    (False, "com/google/gson/Gson", "fromJson", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"),
+    (False, "com/google/gson/Gson", "fromJson", "(Lcom/google/gson/JsonElement;Ljava/lang/Class;)Ljava/lang/Object;"),
+    (False, "com/google/gson/Gson", "fromJson", "(Ljava/io/Reader;Ljava/lang/Class;)Ljava/lang/Object;"),
+    (False, "com/google/gson/Gson", "fromJson", "(Ljava/lang/String;Ljava/lang/reflect/Type;)Ljava/lang/Object;"),
+    (False, "com/google/gson/Gson", "fromJson", "(Lcom/google/gson/JsonElement;Ljava/lang/reflect/Type;)Ljava/lang/Object;"),
+    (False, "com/google/gson/Gson", "fromJson", "(Ljava/io/Reader;Ljava/lang/reflect/Type;)Ljava/lang/Object;"),
+    # 2. Synchronous CompletableFuture / CompletionStage / Future
+    (True, "java/util/concurrent/CompletableFuture", "completedFuture", "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;"),
+    (True, "java/util/concurrent/CompletableFuture", "completedStage", "(Ljava/lang/Object;)Ljava/util/concurrent/CompletionStage;"),
+    (True, "java/util/concurrent/CompletableFuture", "failedFuture", "(Ljava/lang/Throwable;)Ljava/util/concurrent/CompletableFuture;"),
+    (True, "java/util/concurrent/CompletableFuture", "failedStage", "(Ljava/lang/Throwable;)Ljava/util/concurrent/CompletionStage;"),
+    (True, "java/util/concurrent/CompletableFuture", "allOf", "([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;"),
+    (True, "java/util/concurrent/CompletableFuture", "anyOf", "([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;"),
+    *[
+        (False, cls, m, d)
+        for cls in (
+            "java/util/concurrent/CompletableFuture",
+            "java/util/concurrent/CompletionStage",
+            "java/util/concurrent/Future",
+        )
+        for (m, d) in (
+            ("get", "()Ljava/lang/Object;"),
+            ("get", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;"),
+            ("join", "()Ljava/lang/Object;"),
+            ("getNow", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            ("isDone", "()Z"),
+            ("isCancelled", "()Z"),
+            ("isCompletedExceptionally", "()Z"),
+            ("complete", "(Ljava/lang/Object;)Z"),
+            ("completeExceptionally", "(Ljava/lang/Throwable;)Z"),
+            ("cancel", "(Z)Z"),
+            ("thenApply", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;"),
+            ("thenApply", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;"),
+            ("thenAccept", "(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;"),
+            ("thenAccept", "(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;"),
+            ("thenRun", "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;"),
+            ("thenRun", "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;"),
+            ("thenCompose", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;"),
+            ("thenCompose", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;"),
+            ("thenCombine", "(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;"),
+            ("thenCombine", "(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;"),
+            ("exceptionally", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;"),
+            ("exceptionally", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;"),
+            ("handle", "(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;"),
+            ("handle", "(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;"),
+            ("whenComplete", "(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;"),
+            ("whenComplete", "(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;"),
+            ("toCompletableFuture", "()Ljava/util/concurrent/CompletableFuture;"),
+        )
+    ],
+    # 3. Collectors extended + LongStream / DoubleStream
+    (True, "java/util/stream/Collectors", "toMap", "(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;Ljava/util/function/Supplier;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;Ljava/util/function/Supplier;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "mapping", "(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "partitioningBy", "(Ljava/util/function/Predicate;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "partitioningBy", "(Ljava/util/function/Predicate;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "toCollection", "(Ljava/util/function/Supplier;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "toUnmodifiableMap", "(Ljava/util/function/Function;Ljava/util/function/Function;)Ljava/util/stream/Collector;"),
+    (True, "java/util/stream/Collectors", "toUnmodifiableMap", "(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;"),
+    (False, "java/util/stream/Stream", "mapToLong", "(Ljava/util/function/ToLongFunction;)Ljava/util/stream/LongStream;"),
+    (False, "java/util/stream/Stream", "mapToDouble", "(Ljava/util/function/ToDoubleFunction;)Ljava/util/stream/DoubleStream;"),
+    (True, "java/util/Arrays", "stream", "([J)Ljava/util/stream/LongStream;"),
+    (True, "java/util/Arrays", "stream", "([D)Ljava/util/stream/DoubleStream;"),
+    (True, "java/util/stream/LongStream", "empty", "()Ljava/util/stream/LongStream;"),
+    (True, "java/util/stream/LongStream", "of", "(J)Ljava/util/stream/LongStream;"),
+    (True, "java/util/stream/LongStream", "of", "([J)Ljava/util/stream/LongStream;"),
+    (True, "java/util/stream/LongStream", "range", "(JJ)Ljava/util/stream/LongStream;"),
+    (True, "java/util/stream/LongStream", "rangeClosed", "(JJ)Ljava/util/stream/LongStream;"),
+    (False, "java/util/stream/LongStream", "map", "(Ljava/util/function/LongUnaryOperator;)Ljava/util/stream/LongStream;"),
+    (False, "java/util/stream/LongStream", "filter", "(Ljava/util/function/LongPredicate;)Ljava/util/stream/LongStream;"),
+    (False, "java/util/stream/LongStream", "boxed", "()Ljava/util/stream/Stream;"),
+    (False, "java/util/stream/LongStream", "mapToObj", "(Ljava/util/function/LongFunction;)Ljava/util/stream/Stream;"),
+    (False, "java/util/stream/LongStream", "sum", "()J"),
+    (False, "java/util/stream/LongStream", "count", "()J"),
+    (False, "java/util/stream/LongStream", "toArray", "()[J"),
+    (False, "java/util/stream/LongStream", "anyMatch", "(Ljava/util/function/LongPredicate;)Z"),
+    (False, "java/util/stream/LongStream", "allMatch", "(Ljava/util/function/LongPredicate;)Z"),
+    (False, "java/util/stream/LongStream", "noneMatch", "(Ljava/util/function/LongPredicate;)Z"),
+    (False, "java/util/stream/LongStream", "forEach", "(Ljava/util/function/LongConsumer;)V"),
+    (False, "java/util/stream/LongStream", "forEachOrdered", "(Ljava/util/function/LongConsumer;)V"),
+    (True, "java/util/stream/DoubleStream", "empty", "()Ljava/util/stream/DoubleStream;"),
+    (True, "java/util/stream/DoubleStream", "of", "(D)Ljava/util/stream/DoubleStream;"),
+    (True, "java/util/stream/DoubleStream", "of", "([D)Ljava/util/stream/DoubleStream;"),
+    (False, "java/util/stream/DoubleStream", "map", "(Ljava/util/function/DoubleUnaryOperator;)Ljava/util/stream/DoubleStream;"),
+    (False, "java/util/stream/DoubleStream", "filter", "(Ljava/util/function/DoublePredicate;)Ljava/util/stream/DoubleStream;"),
+    (False, "java/util/stream/DoubleStream", "boxed", "()Ljava/util/stream/Stream;"),
+    (False, "java/util/stream/DoubleStream", "mapToObj", "(Ljava/util/function/DoubleFunction;)Ljava/util/stream/Stream;"),
+    (False, "java/util/stream/DoubleStream", "sum", "()D"),
+    (False, "java/util/stream/DoubleStream", "count", "()J"),
+    (False, "java/util/stream/DoubleStream", "toArray", "()[D"),
+    (False, "java/util/stream/DoubleStream", "anyMatch", "(Ljava/util/function/DoublePredicate;)Z"),
+    (False, "java/util/stream/DoubleStream", "allMatch", "(Ljava/util/function/DoublePredicate;)Z"),
+    (False, "java/util/stream/DoubleStream", "noneMatch", "(Ljava/util/function/DoublePredicate;)Z"),
+    (False, "java/util/stream/DoubleStream", "forEach", "(Ljava/util/function/DoubleConsumer;)V"),
+    (False, "java/util/stream/DoubleStream", "forEachOrdered", "(Ljava/util/function/DoubleConsumer;)V"),
+    # 4. Guava HashBiMap / BiMap / ImmutableBiMap
+    (True, "com/google/common/collect/HashBiMap", "create", "()Lcom/google/common/collect/HashBiMap;"),
+    (True, "com/google/common/collect/HashBiMap", "create", "(I)Lcom/google/common/collect/HashBiMap;"),
+    (True, "com/google/common/collect/HashBiMap", "create", "(Ljava/util/Map;)Lcom/google/common/collect/HashBiMap;"),
+    (True, "com/google/common/collect/ImmutableBiMap", "of", "()Lcom/google/common/collect/ImmutableBiMap;"),
+    (True, "com/google/common/collect/ImmutableBiMap", "copyOf", "(Ljava/util/Map;)Lcom/google/common/collect/ImmutableBiMap;"),
+    *[
+        (False, cls, m, d)
+        for cls in (
+            "com/google/common/collect/BiMap",
+            "com/google/common/collect/HashBiMap",
+            "com/google/common/collect/ImmutableBiMap",
+        )
+        for (m, d) in (
+            ("inverse", "()Lcom/google/common/collect/BiMap;"),
+            ("inverse", "()Lcom/google/common/collect/ImmutableBiMap;"),
+            ("forcePut", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            ("values", "()Ljava/util/Set;"),
+            ("values", "()Lcom/google/common/collect/ImmutableSet;"),
+        )
+    ],
+    # 5. Kotlin ClassToken Reflection & JvmClassMappingKt & KClass
+    (True, "kotlin/jvm/internal/Reflection", "getOrCreateKotlinClass", "(Ljava/lang/Class;)Lkotlin/reflect/KClass;"),
+    (True, "kotlin/jvm/internal/Reflection", "getOrCreateKotlinPackage", "(Ljava/lang/Class;)Lkotlin/reflect/KDeclarationContainer;"),
+    (True, "kotlin/jvm/internal/Reflection", "getOrCreateKotlinPackage", "(Ljava/lang/Class;Ljava/lang/String;)Lkotlin/reflect/KDeclarationContainer;"),
+    (True, "kotlin/jvm/JvmClassMappingKt", "getJavaClass", "(Lkotlin/reflect/KClass;)Ljava/lang/Class;"),
+    (True, "kotlin/jvm/JvmClassMappingKt", "getJavaObjectType", "(Lkotlin/reflect/KClass;)Ljava/lang/Class;"),
+    (True, "kotlin/jvm/JvmClassMappingKt", "getJavaPrimitiveType", "(Lkotlin/reflect/KClass;)Ljava/lang/Class;"),
+    (True, "kotlin/jvm/JvmClassMappingKt", "getKotlinClass", "(Ljava/lang/Class;)Lkotlin/reflect/KClass;"),
+    (False, "kotlin/reflect/KClass", "getSimpleName", "()Ljava/lang/String;"),
+    (False, "kotlin/reflect/KClass", "getQualifiedName", "()Ljava/lang/String;"),
+    (False, "kotlin/reflect/KClass", "isInstance", "(Ljava/lang/Object;)Z"),
+    (False, "kotlin/reflect/KClass", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "kotlin/reflect/KClass", "hashCode", "()I"),
+    (False, "kotlin/reflect/KClass", "toString", "()Ljava/lang/String;"),
+    # 6. Pure net/minecraft/Util leaves
+    (True, "net/minecraft/Util", "pauseInIde", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;"),
+    (True, "net/minecraft/Util", "logAndPauseIfInIde", "(Ljava/lang/String;)V"),
+    (True, "net/minecraft/Util", "logAndPauseIfInIde", "(Ljava/lang/String;Ljava/lang/Throwable;)V"),
+    (True, "net/minecraft/Util", "memoize", "(Ljava/util/function/Function;)Ljava/util/function/Function;"),
+    (True, "net/minecraft/Util", "memoize", "(Ljava/util/function/BiFunction;)Ljava/util/function/BiFunction;"),
+    (True, "net/minecraft/Util", "getOrElse", "(Ljava/util/Optional;Ljava/lang/Object;)Ljava/lang/Object;"),
+    (True, "net/minecraft/Util", "copyAndPut", "(Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;"),
+    (True, "net/minecraft/Util", "mapValues", "(Ljava/util/Map;Ljava/util/function/Function;)Ljava/util/Map;"),
+    (True, "net/minecraft/Util", "prefix", "(Ljava/lang/String;Ljava/util/function/Consumer;)Ljava/util/function/Consumer;"),
+    # 7. Read-only Thread.currentThread() + Single-thread ReentrantLock / ReadWriteLock
+    (True, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;"),
+    (False, "java/lang/Thread", "getName", "()Ljava/lang/String;"),
+    (False, "java/lang/Thread", "getId", "()J"),
+    (False, "java/lang/Thread", "threadId", "()J"),
+    (False, "java/lang/Thread", "isAlive", "()Z"),
+    (False, "java/lang/Thread", "isInterrupted", "()Z"),
+    (False, "java/lang/Thread", "isDaemon", "()Z"),
+    (False, "java/lang/Thread", "getPriority", "()I"),
+    (False, "java/lang/Thread", "getStackTrace", "()[Ljava/lang/StackTraceElement;"),
+    *[
+        (False, cls, m, d)
+        for cls in (
+            "java/util/concurrent/locks/Lock",
+            "java/util/concurrent/locks/ReentrantLock",
+            "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock",
+            "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock",
+        )
+        for (m, d) in (
+            ("lock", "()V"),
+            ("lockInterruptibly", "()V"),
+            ("tryLock", "()Z"),
+            ("tryLock", "(JLjava/util/concurrent/TimeUnit;)Z"),
+            ("unlock", "()V"),
+            ("isHeldByCurrentThread", "()Z"),
+            ("isLocked", "()Z"),
+            ("getHoldCount", "()I"),
+        )
+    ],
+    (False, "java/util/concurrent/locks/ReadWriteLock", "readLock", "()Ljava/util/concurrent/locks/Lock;"),
+    (False, "java/util/concurrent/locks/ReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/Lock;"),
+    (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "readLock", "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;"),
+    (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;"),
+    (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "readLock", "()Ljava/util/concurrent/locks/Lock;"),
+    (False, "java/util/concurrent/locks/ReentrantReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/Lock;"),
+    # 8. StackTraceElement + Log4j MessageFactory / Message + Object.clone
+    (False, "java/lang/StackTraceElement", "getClassName", "()Ljava/lang/String;"),
+    (False, "java/lang/StackTraceElement", "getMethodName", "()Ljava/lang/String;"),
+    (False, "java/lang/StackTraceElement", "getFileName", "()Ljava/lang/String;"),
+    (False, "java/lang/StackTraceElement", "getLineNumber", "()I"),
+    (False, "java/lang/StackTraceElement", "isNativeMethod", "()Z"),
+    (False, "java/lang/StackTraceElement", "toString", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/Logger", "getMessageFactory", "()Lorg/apache/logging/log4j/message/MessageFactory;"),
+    (False, "org/apache/logging/log4j/message/MessageFactory", "newMessage", "(Ljava/lang/String;[Ljava/lang/Object;)Lorg/apache/logging/log4j/message/Message;"),
+    (False, "org/apache/logging/log4j/message/MessageFactory", "newMessage", "(Ljava/lang/String;)Lorg/apache/logging/log4j/message/Message;"),
+    (False, "org/apache/logging/log4j/message/MessageFactory", "newMessage", "(Ljava/lang/Object;)Lorg/apache/logging/log4j/message/Message;"),
+    (False, "org/apache/logging/log4j/message/Message", "getFormattedMessage", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/message/Message", "getFormat", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/message/Message", "getParameters", "()[Ljava/lang/Object;"),
+    (False, "java/lang/Object", "clone", "()Ljava/lang/Object;"),
+    # 9. Pure ARGB java/awt/Color value object
+    (False, "java/awt/Color", "getRGB", "()I"),
+    (False, "java/awt/Color", "getRed", "()I"),
+    (False, "java/awt/Color", "getGreen", "()I"),
+    (False, "java/awt/Color", "getBlue", "()I"),
+    (False, "java/awt/Color", "getAlpha", "()I"),
+    (False, "java/awt/Color", "brighter", "()Ljava/awt/Color;"),
+    (False, "java/awt/Color", "darker", "()Ljava/awt/Color;"),
+    (False, "java/awt/Color", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/awt/Color", "hashCode", "()I"),
+    (False, "java/awt/Color", "toString", "()Ljava/lang/String;"),
+    (True, "java/awt/Color", "HSBtoRGB", "(FFF)I"),
+    (True, "java/awt/Color", "getHSBColor", "(FFF)Ljava/awt/Color;"),
+    (True, "java/awt/Color", "RGBtoHSB", "(III[F)[F"),
+    (True, "java/awt/Color", "decode", "(Ljava/lang/String;)Ljava/awt/Color;"),
+    # 10. Pure formatting: NumberFormat / DecimalFormat / SimpleDateFormat / Date
+    (True, "java/text/NumberFormat", "getInstance", "()Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getInstance", "(Ljava/util/Locale;)Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getNumberInstance", "()Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getNumberInstance", "(Ljava/util/Locale;)Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getIntegerInstance", "()Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getIntegerInstance", "(Ljava/util/Locale;)Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getPercentInstance", "()Ljava/text/NumberFormat;"),
+    (True, "java/text/NumberFormat", "getPercentInstance", "(Ljava/util/Locale;)Ljava/text/NumberFormat;"),
+    *[
+        (False, cls, m, d)
+        for cls in ("java/text/NumberFormat", "java/text/DecimalFormat")
+        for (m, d) in (
+            ("format", "(D)Ljava/lang/String;"),
+            ("format", "(J)Ljava/lang/String;"),
+            ("format", "(Ljava/lang/Object;)Ljava/lang/String;"),
+            ("setMaximumFractionDigits", "(I)V"),
+            ("setMinimumFractionDigits", "(I)V"),
+            ("setMaximumIntegerDigits", "(I)V"),
+            ("setMinimumIntegerDigits", "(I)V"),
+            ("setGroupingUsed", "(Z)V"),
+            ("isGroupingUsed", "()Z"),
+            ("setRoundingMode", "(Ljava/math/RoundingMode;)V"),
+            ("applyPattern", "(Ljava/lang/String;)V"),
+        )
+    ],
+    *[
+        (False, cls, "format", "(Ljava/util/Date;)Ljava/lang/String;")
+        for cls in ("java/text/DateFormat", "java/text/SimpleDateFormat")
+    ],
+    (False, "java/util/Date", "getTime", "()J"),
+    (False, "java/util/Date", "setTime", "(J)V"),
+    (False, "java/util/Date", "before", "(Ljava/util/Date;)Z"),
+    (False, "java/util/Date", "after", "(Ljava/util/Date;)Z"),
+    (False, "java/util/Date", "compareTo", "(Ljava/util/Date;)I"),
+    (False, "java/util/Date", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/util/Date", "hashCode", "()I"),
+    (False, "java/util/Date", "toString", "()Ljava/lang/String;"),
+    # 11. Pure Enum.getDeclaringClass, ListIterator, JsonParser, Unpooled.buffer, ServiceLoader.stream/Provider, Dist
+    (False, "java/lang/Enum", "getDeclaringClass", "()Ljava/lang/Class;"),
+    (False, "java/util/ListIterator", "hasNext", "()Z"),
+    (False, "java/util/ListIterator", "next", "()Ljava/lang/Object;"),
+    (False, "java/util/ListIterator", "remove", "()V"),
+    *[
+        (False, cls, "listIterator", d)
+        for cls in (
+            "java/util/List",
+            "java/util/ArrayList",
+            "java/util/LinkedList",
+            "java/util/Vector",
+            "java/util/Stack",
+            "java/util/AbstractList",
+            "java/util/concurrent/CopyOnWriteArrayList",
+        )
+        for d in ("()Ljava/util/ListIterator;", "(I)Ljava/util/ListIterator;")
+    ],
+    (True, "com/google/gson/JsonParser", "parseString", "(Ljava/lang/String;)Lcom/google/gson/JsonElement;"),
+    (True, "com/google/gson/JsonParser", "parseReader", "(Ljava/io/Reader;)Lcom/google/gson/JsonElement;"),
+    (False, "com/google/gson/JsonParser", "parse", "(Ljava/lang/String;)Lcom/google/gson/JsonElement;"),
+    (False, "com/google/gson/JsonParser", "parse", "(Ljava/io/Reader;)Lcom/google/gson/JsonElement;"),
+    (True, "io/netty/buffer/Unpooled", "buffer", "()Lio/netty/buffer/ByteBuf;"),
+    (True, "io/netty/buffer/Unpooled", "buffer", "(I)Lio/netty/buffer/ByteBuf;"),
+    (True, "io/netty/buffer/Unpooled", "buffer", "(II)Lio/netty/buffer/ByteBuf;"),
+    (True, "io/netty/buffer/Unpooled", "wrappedBuffer", "([B)Lio/netty/buffer/ByteBuf;"),
+    (False, "java/util/ServiceLoader", "findFirst", "()Ljava/util/Optional;"),
+    (False, "java/util/ServiceLoader", "iterator", "()Ljava/util/Iterator;"),
+    (False, "java/util/ServiceLoader", "stream", "()Ljava/util/stream/Stream;"),
+    (False, "java/util/ServiceLoader$Provider", "get", "()Ljava/lang/Object;"),
+    (False, "java/util/ServiceLoader$Provider", "type", "()Ljava/lang/Class;"),
+    (False, "net/neoforged/api/distmarker/Dist", "isClient", "()Z"),
+    (False, "net/neoforged/api/distmarker/Dist", "isDedicatedServer", "()Z"),
+    (False, "net/minecraftforge/api/distmarker/Dist", "isClient", "()Z"),
+    (False, "net/minecraftforge/api/distmarker/Dist", "isDedicatedServer", "()Z"),
+    # 12. Wave 2: Apache Commons Validate, oshi Pair/Triplet, Calendar/TimeZone, ServiceLoader(Class,ClassLoader)
+    (True, "org/apache/commons/lang3/Validate", "notNull", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (True, "org/apache/commons/lang3/Validate", "notNull", "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"),
+    (True, "org/apache/commons/lang3/Validate", "isTrue", "(Z)V"),
+    (True, "org/apache/commons/lang3/Validate", "isTrue", "(ZLjava/lang/String;J)V"),
+    (True, "org/apache/commons/lang3/Validate", "isTrue", "(ZLjava/lang/String;D)V"),
+    (True, "org/apache/commons/lang3/Validate", "isTrue", "(ZLjava/lang/String;[Ljava/lang/Object;)V"),
+    (True, "org/apache/commons/lang3/Validate", "notEmpty", "(Ljava/lang/CharSequence;)Ljava/lang/CharSequence;"),
+    (True, "org/apache/commons/lang3/Validate", "notEmpty", "(Ljava/lang/CharSequence;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/CharSequence;"),
+    (True, "org/apache/commons/lang3/Validate", "notEmpty", "(Ljava/util/Collection;)Ljava/util/Collection;"),
+    (True, "org/apache/commons/lang3/Validate", "notEmpty", "(Ljava/util/Collection;Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Collection;"),
+    (True, "org/apache/commons/lang3/Validate", "notEmpty", "(Ljava/util/Map;)Ljava/util/Map;"),
+    (True, "org/apache/commons/lang3/Validate", "notEmpty", "([Ljava/lang/Object;)[Ljava/lang/Object;"),
+    (True, "org/apache/commons/lang3/Validate", "notBlank", "(Ljava/lang/CharSequence;)Ljava/lang/CharSequence;"),
+    (True, "org/apache/commons/lang3/Validate", "notBlank", "(Ljava/lang/CharSequence;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/CharSequence;"),
+    (True, "org/apache/commons/lang3/Validate", "validState", "(Z)V"),
+    (True, "org/apache/commons/lang3/Validate", "validState", "(ZLjava/lang/String;[Ljava/lang/Object;)V"),
+    (True, "org/apache/commons/lang3/Validate", "inclusiveBetween", "(JJJ)V"),
+    (True, "org/apache/commons/lang3/Validate", "inclusiveBetween", "(JJJLjava/lang/String;)V"),
+    (True, "org/apache/commons/lang3/Validate", "inclusiveBetween", "(DDD)V"),
+    (True, "org/apache/commons/lang3/Validate", "inclusiveBetween", "(DDDLjava/lang/String;)V"),
+    (True, "org/apache/commons/lang3/Validate", "exclusiveBetween", "(JJJ)V"),
+    (True, "org/apache/commons/lang3/Validate", "exclusiveBetween", "(DDD)V"),
+    (True, "org/apache/commons/lang3/Validate", "finite", "(D)V"),
+    (True, "org/apache/commons/lang3/Validate", "finite", "(DLjava/lang/String;[Ljava/lang/Object;)V"),
+    (True, "org/apache/commons/lang3/Validate", "notNaN", "(D)V"),
+    (True, "org/apache/commons/lang3/Validate", "notNaN", "(DLjava/lang/String;[Ljava/lang/Object;)V"),
+    (True, "org/apache/commons/lang3/Validate", "noNullElements", "(Ljava/lang/Iterable;)Ljava/lang/Iterable;"),
+    (True, "org/apache/commons/lang3/Validate", "noNullElements", "([Ljava/lang/Object;)[Ljava/lang/Object;"),
+    (True, "org/apache/commons/lang3/Validate", "validIndex", "(Ljava/util/Collection;I)Ljava/util/Collection;"),
+    (True, "org/apache/commons/lang3/Validate", "validIndex", "([Ljava/lang/Object;I)[Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Pair", "getA", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Pair", "getB", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Triplet", "getA", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Triplet", "getB", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Triplet", "getC", "()Ljava/lang/Object;"),
+    (True, "java/util/Calendar", "getInstance", "()Ljava/util/Calendar;"),
+    (True, "java/util/Calendar", "getInstance", "(Ljava/util/TimeZone;)Ljava/util/Calendar;"),
+    (True, "java/util/Calendar", "getInstance", "(Ljava/util/Locale;)Ljava/util/Calendar;"),
+    (True, "java/util/Calendar", "getInstance", "(Ljava/util/TimeZone;Ljava/util/Locale;)Ljava/util/Calendar;"),
+    (False, "java/util/Calendar", "get", "(I)I"),
+    (False, "java/util/Calendar", "set", "(II)V"),
+    (False, "java/util/Calendar", "set", "(III)V"),
+    (False, "java/util/Calendar", "set", "(IIIIII)V"),
+    (False, "java/util/Calendar", "getTimeInMillis", "()J"),
+    (False, "java/util/Calendar", "setTimeInMillis", "(J)V"),
+    (False, "java/util/Calendar", "getTime", "()Ljava/util/Date;"),
+    (False, "java/util/Calendar", "setTime", "(Ljava/util/Date;)V"),
+    (False, "java/util/Calendar", "add", "(II)V"),
+    (False, "java/util/Calendar", "setTimeZone", "(Ljava/util/TimeZone;)V"),
+    (True, "java/util/TimeZone", "getTimeZone", "(Ljava/lang/String;)Ljava/util/TimeZone;"),
+    (True, "java/util/TimeZone", "getDefault", "()Ljava/util/TimeZone;"),
+    (False, "java/util/TimeZone", "getID", "()Ljava/lang/String;"),
+    # Wave 3: MapCodec.recursive, Util.fetchChoiceType, StreamSupport/Spliterators,
+    # StringBuilder/StringBuffer full sub-ops, Apache Commons Lang3 ArrayUtils
+    (True, "com/mojang/serialization/MapCodec", "recursive", "(Ljava/lang/String;Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;"),
+    (True, "net/minecraft/Util", "fetchChoiceType", "(Lcom/mojang/datafixers/DSL$TypeReference;Ljava/lang/String;)Lcom/mojang/datafixers/types/Type;"),
+    (True, "java/util/stream/StreamSupport", "stream", "(Ljava/util/Spliterator;Z)Ljava/util/stream/Stream;"),
+    (True, "java/util/Spliterators", "emptySpliterator", "()Ljava/util/Spliterator;"),
+    (True, "java/util/Spliterators", "spliteratorUnknownSize", "(Ljava/util/Iterator;I)Ljava/util/Spliterator;"),
+    *[
+        (False, cls, m, d)
+        for cls in ("java/lang/StringBuilder", "java/lang/StringBuffer")
+        for m, d in (
+            ("append", f"(Ljava/lang/CharSequence;II)L{cls};"),
+            ("append", f"([C)L{cls};"),
+            ("append", f"([CII)L{cls};"),
+            ("append", f"(Ljava/lang/String;)L{cls};"),
+            ("append", f"(Ljava/lang/Object;)L{cls};"),
+            ("append", f"(Ljava/lang/CharSequence;)L{cls};"),
+            ("append", f"(Z)L{cls};"),
+            ("append", f"(C)L{cls};"),
+            ("append", f"(I)L{cls};"),
+            ("append", f"(J)L{cls};"),
+            ("append", f"(F)L{cls};"),
+            ("append", f"(D)L{cls};"),
+            ("appendCodePoint", f"(I)L{cls};"),
+            ("delete", f"(II)L{cls};"),
+            ("deleteCharAt", f"(I)L{cls};"),
+            ("replace", f"(IILjava/lang/String;)L{cls};"),
+            ("insert", f"(ILjava/lang/String;)L{cls};"),
+            ("insert", f"(ILjava/lang/Object;)L{cls};"),
+            ("insert", f"(ILjava/lang/CharSequence;)L{cls};"),
+            ("insert", f"(IC)L{cls};"),
+            ("insert", f"(II)L{cls};"),
+            ("insert", f"(IZ)L{cls};"),
+            ("reverse", f"()L{cls};"),
+            ("charAt", "(I)C"),
+            ("setCharAt", "(IC)V"),
+            ("substring", "(I)Ljava/lang/String;"),
+            ("substring", "(II)Ljava/lang/String;"),
+            ("indexOf", "(Ljava/lang/String;)I"),
+            ("lastIndexOf", "(Ljava/lang/String;)I"),
+            ("toString", "()Ljava/lang/String;"),
+            ("length", "()I"),
+            ("isEmpty", "()Z"),
+            ("setLength", "(I)V"),
+        )
+    ],
+    *[
+        (True, "org/apache/commons/lang3/ArrayUtils", m, d)
+        for m, d in (
+            ("add", "([Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;"),
+            ("add", "([II)[I"), ("add", "([BB)[B"), ("add", "([SS)[S"),
+            ("add", "([CC)[C"), ("add", "([ZZ)[Z"), ("add", "([FF)[F"),
+            ("add", "([JJ)[J"), ("add", "([DD)[D"),
+            ("addAll", "([Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;"),
+            ("addAll", "([I[I)[I"), ("addAll", "([B[B)[B"), ("addAll", "([S[S)[S"),
+            ("addAll", "([C[C)[C"), ("addAll", "([Z[Z)[Z"), ("addAll", "([F[F)[F"),
+            ("addAll", "([J[J)[J"), ("addAll", "([D[D)[D"),
+            ("indexOf", "([Ljava/lang/Object;Ljava/lang/Object;)I"),
+            ("indexOf", "([II)I"), ("indexOf", "([BB)I"), ("indexOf", "([SS)I"),
+            ("indexOf", "([CC)I"), ("indexOf", "([ZZ)I"), ("indexOf", "([FF)I"),
+            ("indexOf", "([JJ)I"), ("indexOf", "([DD)I"),
+            ("contains", "([Ljava/lang/Object;Ljava/lang/Object;)Z"),
+            ("contains", "([II)Z"), ("contains", "([BB)Z"), ("contains", "([SS)Z"),
+            ("contains", "([CC)Z"), ("contains", "([ZZ)Z"), ("contains", "([FF)Z"),
+            ("contains", "([JJ)Z"), ("contains", "([DD)Z"),
+            ("remove", "([Ljava/lang/Object;I)[Ljava/lang/Object;"),
+            ("remove", "([II)[I"), ("remove", "([BI)[B"), ("remove", "([SI)[S"),
+            ("remove", "([CI)[C"), ("remove", "([ZI)[Z"), ("remove", "([FI)[F"),
+            ("remove", "([JI)[J"), ("remove", "([DI)[D"),
+            ("removeElement", "([Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;"),
+            ("removeElement", "([II)[I"), ("removeElement", "([BB)[B"), ("removeElement", "([SS)[S"),
+            ("removeElement", "([CC)[C"), ("removeElement", "([ZZ)[Z"), ("removeElement", "([FF)[F"),
+            ("removeElement", "([JJ)[J"), ("removeElement", "([DD)[D"),
+            ("subarray", "([Ljava/lang/Object;II)[Ljava/lang/Object;"),
+            ("subarray", "([III)[I"), ("subarray", "([BII)[B"), ("subarray", "([SII)[S"),
+            ("subarray", "([CII)[C"), ("subarray", "([ZII)[Z"), ("subarray", "([FII)[F"),
+            ("subarray", "([JII)[J"), ("subarray", "([DII)[D"),
+            ("reverse", "([Ljava/lang/Object;)V"),
+            ("reverse", "([I)V"), ("reverse", "([B)V"), ("reverse", "([S)V"),
+            ("reverse", "([C)V"), ("reverse", "([Z)V"), ("reverse", "([F)V"),
+            ("reverse", "([J)V"), ("reverse", "([D)V"),
+            ("toObject", "([I)[Ljava/lang/Integer;"), ("toObject", "([B)[Ljava/lang/Byte;"),
+            ("toObject", "([S)[Ljava/lang/Short;"), ("toObject", "([C)[Ljava/lang/Character;"),
+            ("toObject", "([Z)[Ljava/lang/Boolean;"), ("toObject", "([F)[Ljava/lang/Float;"),
+            ("toObject", "([J)[Ljava/lang/Long;"), ("toObject", "([D)[Ljava/lang/Double;"),
+            ("toPrimitive", "([Ljava/lang/Integer;)[I"), ("toPrimitive", "([Ljava/lang/Byte;)[B"),
+            ("toPrimitive", "([Ljava/lang/Short;)[S"), ("toPrimitive", "([Ljava/lang/Character;)[C"),
+            ("toPrimitive", "([Ljava/lang/Boolean;)[Z"), ("toPrimitive", "([Ljava/lang/Float;)[F"),
+            ("toPrimitive", "([Ljava/lang/Long;)[J"), ("toPrimitive", "([Ljava/lang/Double;)[D"),
+            ("clone", "([Ljava/lang/Object;)[Ljava/lang/Object;"),
+            ("clone", "([I)[I"), ("clone", "([B)[B"), ("clone", "([S)[S"),
+            ("clone", "([C)[C"), ("clone", "([Z)[Z"), ("clone", "([F)[F"),
+            ("clone", "([J)[J"), ("clone", "([D)[D"),
+            ("isEmpty", "([Ljava/lang/Object;)Z"), ("isEmpty", "([I)Z"), ("isEmpty", "([B)Z"),
+            ("isEmpty", "([S)Z"), ("isEmpty", "([C)Z"), ("isEmpty", "([Z)Z"),
+            ("isEmpty", "([F)Z"), ("isEmpty", "([J)Z"), ("isEmpty", "([D)Z"),
+            ("isNotEmpty", "([Ljava/lang/Object;)Z"), ("isNotEmpty", "([I)Z"), ("isNotEmpty", "([B)Z"),
+            ("isNotEmpty", "([S)Z"), ("isNotEmpty", "([C)Z"), ("isNotEmpty", "([Z)Z"),
+            ("isNotEmpty", "([F)Z"), ("isNotEmpty", "([J)Z"), ("isNotEmpty", "([D)Z"),
+        )
+    ],
+    # Wave 4: Oshi Quartet/Quintet, BreakIterator, joptsimple Strings, Util shuffle/random/iterable,
+    # ThreadLocal, ArrayList capacity, ListIterator bidirectional ops, Optional.or, Stream builder/generate,
+    # DateTimeFormatter.
+    (False, "oshi/util/tuples/Quartet", "getA", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quartet", "getB", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quartet", "getC", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quartet", "getD", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quintet", "getA", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quintet", "getB", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quintet", "getC", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quintet", "getD", "()Ljava/lang/Object;"),
+    (False, "oshi/util/tuples/Quintet", "getE", "()Ljava/lang/Object;"),
+    (True, "java/text/BreakIterator", "getLineInstance", "()Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getLineInstance", "(Ljava/util/Locale;)Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getWordInstance", "()Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getWordInstance", "(Ljava/util/Locale;)Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getCharacterInstance", "()Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getCharacterInstance", "(Ljava/util/Locale;)Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getSentenceInstance", "()Ljava/text/BreakIterator;"),
+    (True, "java/text/BreakIterator", "getSentenceInstance", "(Ljava/util/Locale;)Ljava/text/BreakIterator;"),
+    (False, "java/text/BreakIterator", "setText", "(Ljava/lang/String;)V"),
+    (False, "java/text/BreakIterator", "first", "()I"),
+    (False, "java/text/BreakIterator", "last", "()I"),
+    (False, "java/text/BreakIterator", "next", "()I"),
+    (False, "java/text/BreakIterator", "next", "(I)I"),
+    (False, "java/text/BreakIterator", "previous", "()I"),
+    (False, "java/text/BreakIterator", "current", "()I"),
+    (False, "java/text/BreakIterator", "following", "(I)I"),
+    (False, "java/text/BreakIterator", "preceding", "(I)I"),
+    (False, "java/text/BreakIterator", "isBoundary", "(I)Z"),
+    (True, "joptsimple/internal/Strings", "repeat", "(CI)Ljava/lang/String;"),
+    (True, "joptsimple/internal/Strings", "isNullOrEmpty", "(Ljava/lang/String;)Z"),
+    (True, "joptsimple/internal/Strings", "join", "(Ljava/lang/Iterable;Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "joptsimple/internal/Strings", "join", "([Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "net/minecraft/Util", "shuffle", "(Ljava/util/List;Lnet/minecraft/util/RandomSource;)V"),
+    (True, "net/minecraft/Util", "shuffledCopy", "([Ljava/lang/Object;Lnet/minecraft/util/RandomSource;)Ljava/util/List;"),
+    (True, "net/minecraft/Util", "shuffledCopy", "(Lit/unimi/dsi/fastutil/objects/ObjectArrayList;Lnet/minecraft/util/RandomSource;)Ljava/util/List;"),
+    (True, "net/minecraft/Util", "getRandom", "(Ljava/util/List;Lnet/minecraft/util/RandomSource;)Ljava/lang/Object;"),
+    (True, "net/minecraft/Util", "getRandom", "([Ljava/lang/Object;Lnet/minecraft/util/RandomSource;)Ljava/lang/Object;"),
+    (True, "net/minecraft/Util", "getRandomSafe", "(Ljava/util/List;Lnet/minecraft/util/RandomSource;)Ljava/util/Optional;"),
+    (True, "net/minecraft/Util", "findNextInIterable", "(Ljava/lang/Iterable;Ljava/lang/Object;)Ljava/lang/Object;"),
+    (True, "net/minecraft/Util", "findPreviousInIterable", "(Ljava/lang/Iterable;Ljava/lang/Object;)Ljava/lang/Object;"),
+    (True, "java/lang/ThreadLocal", "withInitial", "(Ljava/util/function/Supplier;)Ljava/lang/ThreadLocal;"),
+    (False, "java/lang/ThreadLocal", "get", "()Ljava/lang/Object;"),
+    (False, "java/lang/ThreadLocal", "set", "(Ljava/lang/Object;)V"),
+    (False, "java/lang/ThreadLocal", "remove", "()V"),
+    (False, "java/util/ArrayList", "trimToSize", "()V"),
+    (False, "java/util/ArrayList", "ensureCapacity", "(I)V"),
+    (False, "java/util/ListIterator", "set", "(Ljava/lang/Object;)V"),
+    (False, "java/util/ListIterator", "add", "(Ljava/lang/Object;)V"),
+    (False, "java/util/ListIterator", "hasPrevious", "()Z"),
+    (False, "java/util/ListIterator", "previous", "()Ljava/lang/Object;"),
+    (False, "java/util/ListIterator", "nextIndex", "()I"),
+    (False, "java/util/ListIterator", "previousIndex", "()I"),
+    (False, "java/util/Optional", "or", "(Ljava/util/function/Supplier;)Ljava/util/Optional;"),
+    (True, "java/util/stream/Stream", "builder", "()Ljava/util/stream/Stream$Builder;"),
+    (False, "java/util/stream/Stream$Builder", "add", "(Ljava/lang/Object;)Ljava/util/stream/Stream$Builder;"),
+    (False, "java/util/stream/Stream$Builder", "accept", "(Ljava/lang/Object;)V"),
+    (False, "java/util/stream/Stream$Builder", "build", "()Ljava/util/stream/Stream;"),
+    (True, "java/util/stream/Stream", "generate", "(Ljava/util/function/Supplier;)Ljava/util/stream/Stream;"),
+    (True, "java/time/format/DateTimeFormatter", "ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;"),
+    (True, "java/time/format/DateTimeFormatter", "ofPattern", "(Ljava/lang/String;Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;"),
+    (False, "java/time/format/DateTimeFormatter", "format", "(Ljava/time/temporal/TemporalAccessor;)Ljava/lang/String;"),
+    # Wave 5: Closed-JAR ResourceBundle, Guava AtomicDouble, Util.isSymmetrical, safe Connection queries,
+    # Throwable.setStackTrace, Map$Entry comparators/setValue, Functional combinators, Stream iter/spliterator,
+    # Collection.containsAll, Map.replaceAll, Format.format, org/slf4j/event/Level, Kotlin Intrinsics, DistExecutor.
+    (True, "java/util/ResourceBundle", "getBundle", "(Ljava/lang/String;)Ljava/util/ResourceBundle;"),
+    (True, "java/util/ResourceBundle", "getBundle", "(Ljava/lang/String;Ljava/util/Locale;)Ljava/util/ResourceBundle;"),
+    (True, "java/util/ResourceBundle", "getBundle", "(Ljava/lang/String;Ljava/util/Locale;Ljava/lang/ClassLoader;)Ljava/util/ResourceBundle;"),
+    (False, "java/util/ResourceBundle", "getString", "(Ljava/lang/String;)Ljava/lang/String;"),
+    (False, "java/util/ResourceBundle", "containsKey", "(Ljava/lang/String;)Z"),
+    (False, "java/util/ResourceBundle", "keySet", "()Ljava/util/Set;"),
+    (False, "java/util/ResourceBundle", "getObject", "(Ljava/lang/String;)Ljava/lang/Object;"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "get", "()D"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "doubleValue", "()D"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "set", "(D)V"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "lazySet", "(D)V"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "getAndSet", "(D)D"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "addAndGet", "(D)D"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "getAndAdd", "(D)D"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "compareAndSet", "(DD)Z"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "weakCompareAndSet", "(DD)Z"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "intValue", "()I"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "longValue", "()J"),
+    (False, "com/google/common/util/concurrent/AtomicDouble", "floatValue", "()F"),
+    (True, "net/minecraft/Util", "isSymmetrical", "(IILjava/util/List;)Z"),
+    (False, "net/minecraft/network/Connection", "isConnected", "()Z"),
+    (False, "net/minecraft/network/Connection", "isMemoryConnection", "()Z"),
+    (False, "net/minecraft/network/Connection", "isEncrypted", "()Z"),
+    (False, "net/minecraft/network/Connection", "getReceiving", "()Lnet/minecraft/network/protocol/PacketFlow;"),
+    (False, "net/minecraft/network/Connection", "getSending", "()Lnet/minecraft/network/protocol/PacketFlow;"),
+    (False, "net/minecraft/network/Connection", "isConnecting", "()Z"),
+    *[
+        (False, cls, "setStackTrace", "([Ljava/lang/StackTraceElement;)V")
+        for cls in ("java/lang/Throwable", "java/lang/Exception", "java/lang/RuntimeException")
+    ],
+    (True, "java/util/Map$Entry", "comparingByKey", "()Ljava/util/Comparator;"),
+    (True, "java/util/Map$Entry", "comparingByValue", "()Ljava/util/Comparator;"),
+    (True, "java/util/Map$Entry", "comparingByKey", "(Ljava/util/Comparator;)Ljava/util/Comparator;"),
+    (True, "java/util/Map$Entry", "comparingByValue", "(Ljava/util/Comparator;)Ljava/util/Comparator;"),
+    (False, "java/util/Map$Entry", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "java/util/function/Predicate", "negate", "()Ljava/util/function/Predicate;"),
+    (False, "java/util/function/Predicate", "and", "(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;"),
+    (False, "java/util/function/Predicate", "or", "(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;"),
+    (True, "java/util/function/Predicate", "not", "(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;"),
+    (True, "java/util/function/Predicate", "isEqual", "(Ljava/lang/Object;)Ljava/util/function/Predicate;"),
+    *[
+        (False, cls, m, "(Ljava/util/function/Function;)Ljava/util/function/Function;")
+        for cls in ("java/util/function/Function", "java/util/function/UnaryOperator")
+        for m in ("andThen", "compose")
+    ],
+    (False, "java/util/function/Consumer", "andThen", "(Ljava/util/function/Consumer;)Ljava/util/function/Consumer;"),
+    (False, "java/util/function/BiConsumer", "andThen", "(Ljava/util/function/BiConsumer;)Ljava/util/function/BiConsumer;"),
+    (False, "java/util/function/BiPredicate", "negate", "()Ljava/util/function/BiPredicate;"),
+    (False, "java/util/function/BiPredicate", "and", "(Ljava/util/function/BiPredicate;)Ljava/util/function/BiPredicate;"),
+    (False, "java/util/function/BiPredicate", "or", "(Ljava/util/function/BiPredicate;)Ljava/util/function/BiPredicate;"),
+    *[
+        (False, cls, "iterator", d)
+        for cls in (
+            "java/util/stream/Stream",
+            "java/util/stream/BaseStream",
+            "java/util/stream/IntStream",
+            "java/util/stream/LongStream",
+            "java/util/stream/DoubleStream",
+        )
+        for d in (
+            "()Ljava/util/Iterator;",
+            "()Ljava/util/PrimitiveIterator$OfInt;",
+            "()Ljava/util/PrimitiveIterator$OfLong;",
+            "()Ljava/util/PrimitiveIterator$OfDouble;",
+        )
+    ],
+    *[
+        (False, cls, "spliterator", d)
+        for cls in (
+            "java/util/stream/Stream",
+            "java/util/stream/BaseStream",
+            "java/util/stream/IntStream",
+            "java/util/stream/LongStream",
+            "java/util/stream/DoubleStream",
+        )
+        for d in (
+            "()Ljava/util/Spliterator;",
+            "()Ljava/util/Spliterator$OfInt;",
+            "()Ljava/util/Spliterator$OfLong;",
+            "()Ljava/util/Spliterator$OfDouble;",
+        )
+    ],
+    *[
+        (False, cls, "containsAll", "(Ljava/util/Collection;)Z")
+        for cls in (
+            "java/util/Collection",
+            "java/util/AbstractCollection",
+            "java/util/AbstractList",
+            "java/util/AbstractSet",
+            "java/util/List",
+            "java/util/ArrayList",
+            "java/util/LinkedList",
+            "java/util/Set",
+            "java/util/HashSet",
+            "java/util/LinkedHashSet",
+            "java/util/TreeSet",
+        )
+    ],
+    *[
+        (False, cls, "replaceAll", "(Ljava/util/function/BiFunction;)V")
+        for cls in (
+            "java/util/Map",
+            "java/util/AbstractMap",
+            "java/util/HashMap",
+            "java/util/LinkedHashMap",
+            "java/util/TreeMap",
+            "java/util/concurrent/ConcurrentHashMap",
+            "java/util/concurrent/ConcurrentMap",
+        )
+    ],
+    *[
+        (False, cls, "format", "(Ljava/lang/Object;)Ljava/lang/String;")
+        for cls in (
+            "java/text/Format",
+            "java/text/NumberFormat",
+            "java/text/DecimalFormat",
+            "java/text/DateFormat",
+            "java/text/SimpleDateFormat",
+        )
+    ],
+    (True, "org/slf4j/event/Level", "values", "()[Lorg/slf4j/event/Level;"),
+    (True, "org/slf4j/event/Level", "valueOf", "(Ljava/lang/String;)Lorg/slf4j/event/Level;"),
+    (True, "org/slf4j/event/Level", "intToLevel", "(I)Lorg/slf4j/event/Level;"),
+    (False, "org/slf4j/event/Level", "toInt", "()I"),
+    (False, "org/slf4j/event/Level", "ordinal", "()I"),
+    (False, "org/slf4j/event/Level", "name", "()Ljava/lang/String;"),
+    (False, "org/slf4j/event/Level", "toString", "()Ljava/lang/String;"),
+    (True, "kotlin/jvm/internal/Intrinsics", "throwUninitializedPropertyAccessException", "(Ljava/lang/String;)V"),
+    *[
+        (True, cls, m, d)
+        for cls in ("net/minecraftforge/fml/DistExecutor", "net/neoforged/fml/DistExecutor")
+        for m in ("unsafeRunWhenOn", "safeRunWhenOn", "runWhenOn")
+        for d in (
+            "(Lnet/minecraftforge/api/distmarker/Dist;Ljava/util/function/Supplier;)V",
+            "(Lnet/neoforged/api/distmarker/Dist;Ljava/util/function/Supplier;)V",
+        )
+    ],
+    # Wave 5E: Netty FastThreadLocal
+    (False, "io/netty/util/concurrent/FastThreadLocal", "get", "()Ljava/lang/Object;"),
+    (False, "io/netty/util/concurrent/FastThreadLocal", "set", "(Ljava/lang/Object;)V"),
+    (False, "io/netty/util/concurrent/FastThreadLocal", "remove", "()V"),
+    # Wave 5E: Guava ImmutableList/Set/Map/BiMap/Sorted* Builders
+    (True, "com/google/common/collect/ImmutableList", "builder", "()Lcom/google/common/collect/ImmutableList$Builder;"),
+    (True, "com/google/common/collect/ImmutableList", "builderWithExpectedSize", "(I)Lcom/google/common/collect/ImmutableList$Builder;"),
+    (True, "com/google/common/collect/ImmutableSet", "builder", "()Lcom/google/common/collect/ImmutableSet$Builder;"),
+    (True, "com/google/common/collect/ImmutableSet", "builderWithExpectedSize", "(I)Lcom/google/common/collect/ImmutableSet$Builder;"),
+    (True, "com/google/common/collect/ImmutableSortedSet", "naturalOrder", "()Lcom/google/common/collect/ImmutableSortedSet$Builder;"),
+    (True, "com/google/common/collect/ImmutableSortedSet", "reverseOrder", "()Lcom/google/common/collect/ImmutableSortedSet$Builder;"),
+    (True, "com/google/common/collect/ImmutableSortedSet", "orderedBy", "(Ljava/util/Comparator;)Lcom/google/common/collect/ImmutableSortedSet$Builder;"),
+    (True, "com/google/common/collect/ImmutableMap", "builder", "()Lcom/google/common/collect/ImmutableMap$Builder;"),
+    (True, "com/google/common/collect/ImmutableMap", "builderWithExpectedSize", "(I)Lcom/google/common/collect/ImmutableMap$Builder;"),
+    (True, "com/google/common/collect/ImmutableBiMap", "builder", "()Lcom/google/common/collect/ImmutableBiMap$Builder;"),
+    (True, "com/google/common/collect/ImmutableBiMap", "builderWithExpectedSize", "(I)Lcom/google/common/collect/ImmutableBiMap$Builder;"),
+    (True, "com/google/common/collect/ImmutableSortedMap", "naturalOrder", "()Lcom/google/common/collect/ImmutableSortedMap$Builder;"),
+    (True, "com/google/common/collect/ImmutableSortedMap", "reverseOrder", "()Lcom/google/common/collect/ImmutableSortedMap$Builder;"),
+    (True, "com/google/common/collect/ImmutableSortedMap", "orderedBy", "(Ljava/util/Comparator;)Lcom/google/common/collect/ImmutableSortedMap$Builder;"),
+    *[
+        (False, cls, "add", f"(Ljava/lang/Object;)L{ret};")
+        for cls in (
+            "com/google/common/collect/ImmutableList$Builder",
+            "com/google/common/collect/ImmutableSet$Builder",
+            "com/google/common/collect/ImmutableSortedSet$Builder",
+            "com/google/common/collect/ImmutableCollection$Builder",
+            "com/google/common/collect/ImmutableCollection$ArrayBasedBuilder",
+        )
+        for ret in (
+            "com/google/common/collect/ImmutableList$Builder",
+            "com/google/common/collect/ImmutableSet$Builder",
+            "com/google/common/collect/ImmutableSortedSet$Builder",
+            "com/google/common/collect/ImmutableCollection$Builder",
+            "com/google/common/collect/ImmutableCollection$ArrayBasedBuilder",
+        )
+    ],
+    *[
+        (False, cls, m, f"({arg})L{ret};")
+        for cls in (
+            "com/google/common/collect/ImmutableList$Builder",
+            "com/google/common/collect/ImmutableSet$Builder",
+            "com/google/common/collect/ImmutableSortedSet$Builder",
+            "com/google/common/collect/ImmutableCollection$Builder",
+            "com/google/common/collect/ImmutableCollection$ArrayBasedBuilder",
+        )
+        for m in ("add", "addAll")
+        for arg in ("[Ljava/lang/Object;", "Ljava/lang/Iterable;", "Ljava/util/Iterator;")
+        for ret in (
+            "com/google/common/collect/ImmutableList$Builder",
+            "com/google/common/collect/ImmutableSet$Builder",
+            "com/google/common/collect/ImmutableSortedSet$Builder",
+            "com/google/common/collect/ImmutableCollection$Builder",
+        )
+    ],
+    *[
+        (False, cls, "put", f"(Ljava/lang/Object;Ljava/lang/Object;)L{ret};")
+        for cls in (
+            "com/google/common/collect/ImmutableMap$Builder",
+            "com/google/common/collect/ImmutableBiMap$Builder",
+            "com/google/common/collect/ImmutableSortedMap$Builder",
+        )
+        for ret in (
+            "com/google/common/collect/ImmutableMap$Builder",
+            "com/google/common/collect/ImmutableBiMap$Builder",
+            "com/google/common/collect/ImmutableSortedMap$Builder",
+        )
+    ],
+    *[
+        (False, cls, m, f"({arg})L{ret};")
+        for cls in (
+            "com/google/common/collect/ImmutableMap$Builder",
+            "com/google/common/collect/ImmutableBiMap$Builder",
+            "com/google/common/collect/ImmutableSortedMap$Builder",
+        )
+        for m in ("put", "putAll")
+        for arg in ("Ljava/util/Map$Entry;", "Ljava/util/Map;", "Ljava/lang/Iterable;")
+        for ret in (
+            "com/google/common/collect/ImmutableMap$Builder",
+            "com/google/common/collect/ImmutableBiMap$Builder",
+            "com/google/common/collect/ImmutableSortedMap$Builder",
+        )
+    ],
+    *[
+        (False, cls, m, f"()L{ret};")
+        for cls in (
+            "com/google/common/collect/ImmutableList$Builder",
+            "com/google/common/collect/ImmutableSet$Builder",
+            "com/google/common/collect/ImmutableSortedSet$Builder",
+            "com/google/common/collect/ImmutableCollection$Builder",
+            "com/google/common/collect/ImmutableMap$Builder",
+            "com/google/common/collect/ImmutableBiMap$Builder",
+            "com/google/common/collect/ImmutableSortedMap$Builder",
+        )
+        for m in ("build", "buildOrThrow", "buildKeepingLast")
+        for ret in (
+            "com/google/common/collect/ImmutableList",
+            "com/google/common/collect/ImmutableSet",
+            "com/google/common/collect/ImmutableSortedSet",
+            "com/google/common/collect/ImmutableCollection",
+            "com/google/common/collect/ImmutableMap",
+            "com/google/common/collect/ImmutableBiMap",
+            "com/google/common/collect/ImmutableSortedMap",
+        )
+    ],
+    # Wave 5E: org/apache/logging/log4j/Level & StandardLevel
+    (True, "org/apache/logging/log4j/Level", "values", "()[Lorg/apache/logging/log4j/Level;"),
+    (True, "org/apache/logging/log4j/spi/StandardLevel", "values", "()[Lorg/apache/logging/log4j/spi/StandardLevel;"),
+    (True, "org/apache/logging/log4j/Level", "valueOf", "(Ljava/lang/String;)Lorg/apache/logging/log4j/Level;"),
+    (True, "org/apache/logging/log4j/Level", "toLevel", "(Ljava/lang/String;)Lorg/apache/logging/log4j/Level;"),
+    (True, "org/apache/logging/log4j/Level", "getLevel", "(Ljava/lang/String;)Lorg/apache/logging/log4j/Level;"),
+    (True, "org/apache/logging/log4j/Level", "toLevel", "(Ljava/lang/String;Lorg/apache/logging/log4j/Level;)Lorg/apache/logging/log4j/Level;"),
+    (True, "org/apache/logging/log4j/spi/StandardLevel", "valueOf", "(Ljava/lang/String;)Lorg/apache/logging/log4j/spi/StandardLevel;"),
+    (True, "org/apache/logging/log4j/spi/StandardLevel", "getStandardLevel", "(I)Lorg/apache/logging/log4j/spi/StandardLevel;"),
+    (False, "org/apache/logging/log4j/Level", "intLevel", "()I"),
+    (False, "org/apache/logging/log4j/spi/StandardLevel", "intLevel", "()I"),
+    (False, "org/apache/logging/log4j/Level", "name", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/Level", "toString", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/spi/StandardLevel", "name", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/spi/StandardLevel", "toString", "()Ljava/lang/String;"),
+    (False, "org/apache/logging/log4j/Level", "isMoreSpecificThan", "(Lorg/apache/logging/log4j/Level;)Z"),
+    (False, "org/apache/logging/log4j/Level", "isLessSpecificThan", "(Lorg/apache/logging/log4j/Level;)Z"),
+    (False, "org/apache/logging/log4j/Level", "isInRange", "(Lorg/apache/logging/log4j/Level;Lorg/apache/logging/log4j/Level;)Z"),
+    (False, "org/apache/logging/log4j/Level", "getStandardLevel", "()Lorg/apache/logging/log4j/spi/StandardLevel;"),
+    # Wave 5E: java/text/MessageFormat
+    (True, "java/text/MessageFormat", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"),
+    (False, "java/text/MessageFormat", "format", "(Ljava/lang/Object;)Ljava/lang/String;"),
+    (False, "java/text/MessageFormat", "format", "([Ljava/lang/Object;)Ljava/lang/String;"),
+    # Wave 5E: Pure java/time value types
+    (True, "java/time/Instant", "now", "()Ljava/time/Instant;"),
+    (True, "java/time/ZonedDateTime", "now", "()Ljava/time/ZonedDateTime;"),
+    (True, "java/time/OffsetDateTime", "now", "()Ljava/time/OffsetDateTime;"),
+    (True, "java/time/LocalDateTime", "now", "()Ljava/time/LocalDateTime;"),
+    (True, "java/time/LocalDate", "now", "()Ljava/time/LocalDate;"),
+    (True, "java/time/LocalTime", "now", "()Ljava/time/LocalTime;"),
+    (True, "java/time/ZoneId", "systemDefault", "()Ljava/time/ZoneId;"),
+    (True, "java/time/ZoneId", "of", "(Ljava/lang/String;)Ljava/time/ZoneId;"),
+    (True, "java/time/ZoneOffset", "of", "(Ljava/lang/String;)Ljava/time/ZoneOffset;"),
+    (True, "java/time/ZoneOffset", "ofTotalSeconds", "(I)Ljava/time/ZoneOffset;"),
+    (True, "java/time/Instant", "parse", "(Ljava/lang/CharSequence;)Ljava/time/Instant;"),
+    (True, "java/time/ZonedDateTime", "parse", "(Ljava/lang/CharSequence;)Ljava/time/ZonedDateTime;"),
+    (True, "java/time/OffsetDateTime", "parse", "(Ljava/lang/CharSequence;)Ljava/time/OffsetDateTime;"),
+    (True, "java/time/LocalDateTime", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDateTime;"),
+    (True, "java/time/LocalDate", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDate;"),
+    (True, "java/time/LocalTime", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalTime;"),
+    (True, "java/time/ZonedDateTime", "now", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    (True, "java/time/OffsetDateTime", "now", "(Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;"),
+    (True, "java/time/LocalDateTime", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;"),
+    (True, "java/time/LocalDate", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalDate;"),
+    (True, "java/time/LocalTime", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalTime;"),
+    (True, "java/time/Instant", "ofEpochMilli", "(J)Ljava/time/Instant;"),
+    (True, "java/time/Instant", "ofEpochSecond", "(J)Ljava/time/Instant;"),
+    (False, "java/time/ZonedDateTime", "toInstant", "()Ljava/time/Instant;"),
+    (False, "java/time/OffsetDateTime", "toInstant", "()Ljava/time/Instant;"),
+    (False, "java/time/chrono/ChronoZonedDateTime", "toInstant", "()Ljava/time/Instant;"),
+    (False, "java/time/ZonedDateTime", "toLocalDateTime", "()Ljava/time/LocalDateTime;"),
+    (False, "java/time/OffsetDateTime", "toLocalDateTime", "()Ljava/time/LocalDateTime;"),
+    (False, "java/time/ZonedDateTime", "toLocalDate", "()Ljava/time/LocalDate;"),
+    (False, "java/time/OffsetDateTime", "toLocalDate", "()Ljava/time/LocalDate;"),
+    (False, "java/time/LocalDateTime", "toLocalDate", "()Ljava/time/LocalDate;"),
+    (False, "java/time/ZonedDateTime", "toLocalTime", "()Ljava/time/LocalTime;"),
+    (False, "java/time/OffsetDateTime", "toLocalTime", "()Ljava/time/LocalTime;"),
+    (False, "java/time/LocalDateTime", "toLocalTime", "()Ljava/time/LocalTime;"),
+    (False, "java/time/ZonedDateTime", "toOffsetDateTime", "()Ljava/time/OffsetDateTime;"),
+    (False, "java/time/ZonedDateTime", "getZone", "()Ljava/time/ZoneId;"),
+    (False, "java/time/ZonedDateTime", "getOffset", "()Ljava/time/ZoneOffset;"),
+    (False, "java/time/OffsetDateTime", "getOffset", "()Ljava/time/ZoneOffset;"),
+    (False, "java/time/ZoneId", "getId", "()Ljava/lang/String;"),
+    (False, "java/time/ZoneOffset", "getId", "()Ljava/lang/String;"),
+    (False, "java/time/Instant", "atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    (False, "java/time/Instant", "atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;"),
+    (False, "java/time/LocalDateTime", "atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    (False, "java/time/LocalDateTime", "atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;"),
+    (False, "java/time/ZonedDateTime", "withZoneSameInstant", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    (False, "java/time/ZonedDateTime", "withZoneSameLocal", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    *[
+        (False, cls, "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;")
+        for cls in (
+            "java/time/ZonedDateTime",
+            "java/time/OffsetDateTime",
+            "java/time/LocalDateTime",
+            "java/time/LocalDate",
+            "java/time/LocalTime",
+        )
+    ],
+    (False, "java/time/Instant", "toEpochMilli", "()J"),
+    (False, "java/time/Instant", "getEpochSecond", "()J"),
+    (False, "java/time/ZonedDateTime", "toEpochSecond", "()J"),
+    (False, "java/time/OffsetDateTime", "toEpochSecond", "()J"),
+    (False, "java/time/chrono/ChronoZonedDateTime", "toEpochSecond", "()J"),
+    (False, "java/time/LocalDate", "toEpochDay", "()J"),
+    *[
+        (False, cls, m, "()I")
+        for cls in (
+            "java/time/Instant",
+            "java/time/ZonedDateTime",
+            "java/time/OffsetDateTime",
+            "java/time/LocalDateTime",
+            "java/time/LocalDate",
+            "java/time/LocalTime",
+            "java/time/ZoneOffset",
+        )
+        for m in (
+            "getNano",
+            "getYear",
+            "getMonthValue",
+            "getDayOfMonth",
+            "getHour",
+            "getMinute",
+            "getSecond",
+            "getTotalSeconds",
+        )
+    ],
+    (True, "java/time/ZonedDateTime", "ofInstant", "(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    (True, "java/time/LocalDateTime", "ofInstant", "(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/LocalDateTime;"),
+    (True, "java/time/OffsetDateTime", "ofInstant", "(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;"),
+    (True, "java/time/LocalDate", "ofInstant", "(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/LocalDate;"),
+    (True, "java/time/ZonedDateTime", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/ZonedDateTime;"),
+    (True, "java/time/LocalDateTime", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDateTime;"),
+    (True, "java/time/LocalDate", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDate;"),
+    (True, "java/time/LocalDate", "of", "(III)Ljava/time/LocalDate;"),
+    (True, "java/time/LocalTime", "of", "(III)Ljava/time/LocalTime;"),
+    # Wave 5E: Stream.collect(Supplier, BiConsumer, BiConsumer) & Collectors.collectingAndThen
+    (False, "java/util/stream/Stream", "collect", "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;)Ljava/lang/Object;"),
+    (True, "java/util/stream/Collectors", "collectingAndThen", "(Ljava/util/stream/Collector;Ljava/util/function/Function;)Ljava/util/stream/Collector;"),
+    # Wave 6: Read-only SecureJar metadata, URLDecoder/URLEncoder, Stream.close,
+    # Iterator.forEachRemaining, IntStream.distinct/reduce, Duration.parse,
+    # LocalDate.atStartOfDay, Observable, Properties.load, Fabric TriState.
+    (False, "cpw/mods/jarhandling/SecureJar", "moduleDataProvider", "()Lcpw/mods/jarhandling/SecureJar$ModuleDataProvider;"),
+    (False, "cpw/mods/jarhandling/SecureJar", "name", "()Ljava/lang/String;"),
+    (False, "cpw/mods/jarhandling/SecureJar", "getPackages", "()Ljava/util/Set;"),
+    (False, "cpw/mods/jarhandling/SecureJar", "hasSecurityData", "()Z"),
+    (False, "cpw/mods/jarhandling/SecureJar$ModuleDataProvider", "name", "()Ljava/lang/String;"),
+    (False, "cpw/mods/jarhandling/SecureJar$ModuleDataProvider", "uri", "()Ljava/net/URI;"),
+    (False, "java/util/stream/Stream", "close", "()V"),
+    (False, "java/util/stream/BaseStream", "close", "()V"),
+    (False, "java/util/stream/IntStream", "close", "()V"),
+    (False, "java/util/stream/LongStream", "close", "()V"),
+    (False, "java/util/stream/DoubleStream", "close", "()V"),
+    (False, "java/util/Iterator", "forEachRemaining", "(Ljava/util/function/Consumer;)V"),
+    (False, "java/util/stream/IntStream", "distinct", "()Ljava/util/stream/IntStream;"),
+    (False, "java/util/stream/IntStream", "reduce", "(Ljava/util/function/IntBinaryOperator;)Ljava/util/OptionalInt;"),
+    (False, "java/util/stream/IntStream", "reduce", "(ILjava/util/function/IntBinaryOperator;)I"),
+    (True, "java/time/Duration", "parse", "(Ljava/lang/CharSequence;)Ljava/time/Duration;"),
+    (False, "java/time/LocalDate", "atStartOfDay", "()Ljava/time/LocalDateTime;"),
+    (False, "java/time/LocalDate", "atStartOfDay", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;"),
+    (False, "java/util/Observable", "addObserver", "(Ljava/util/Observer;)V"),
+    (False, "java/util/Observable", "deleteObserver", "(Ljava/util/Observer;)V"),
+    (False, "java/util/Observable", "deleteObservers", "()V"),
+    (False, "java/util/Observable", "setChanged", "()V"),
+    (False, "java/util/Observable", "clearChanged", "()V"),
+    (False, "java/util/Observable", "notifyObservers", "()V"),
+    (False, "java/util/Observable", "notifyObservers", "(Ljava/lang/Object;)V"),
+    (False, "java/util/Observable", "countObservers", "()I"),
+    (False, "java/util/Observable", "hasChanged", "()Z"),
+    (False, "java/util/Properties", "load", "(Ljava/io/InputStream;)V"),
+    (False, "java/util/Properties", "load", "(Ljava/io/Reader;)V"),
+    (True, "net/fabricmc/fabric/api/util/TriState", "of", "(Z)Lnet/fabricmc/fabric/api/util/TriState;"),
+    (True, "net/fabricmc/fabric/api/util/TriState", "of", "(Ljava/lang/Boolean;)Lnet/fabricmc/fabric/api/util/TriState;"),
+    (False, "net/fabricmc/fabric/api/util/TriState", "get", "()Z"),
+    (False, "net/fabricmc/fabric/api/util/TriState", "orElse", "(Z)Z"),
+    (False, "net/fabricmc/fabric/api/util/TriState", "orElseGet", "(Ljava/util/function/BooleanSupplier;)Z"),
+    # Wave 7: Kotlin JDK7+ addSuppressed, Gson TypeToken, LongAdder/DoubleAdder,
+    # Map.compute, ServiceLoader.forEach, LocalDate.getDayOfWeek.
+    (False, "kotlin/internal/PlatformImplementations", "addSuppressed", "(Ljava/lang/Throwable;Ljava/lang/Throwable;)V"),
+    (True, "kotlin/ExceptionsKt", "addSuppressed", "(Ljava/lang/Throwable;Ljava/lang/Throwable;)V"),
+    (True, "kotlin/ExceptionsKt__ExceptionsKt", "addSuppressed", "(Ljava/lang/Throwable;Ljava/lang/Throwable;)V"),
+    (True, "com/google/gson/reflect/TypeToken", "get", "(Ljava/lang/Class;)Lcom/google/gson/reflect/TypeToken;"),
+    (True, "com/google/gson/reflect/TypeToken", "get", "(Ljava/lang/reflect/Type;)Lcom/google/gson/reflect/TypeToken;"),
+    (False, "com/google/gson/reflect/TypeToken", "getRawType", "()Ljava/lang/Class;"),
+    (False, "com/google/gson/reflect/TypeToken", "getType", "()Ljava/lang/reflect/Type;"),
+    (True, "com/google/gson/reflect/TypeToken", "getParameterized", "(Ljava/lang/reflect/Type;[Ljava/lang/reflect/Type;)Lcom/google/gson/reflect/TypeToken;"),
+    (False, "java/util/concurrent/atomic/LongAdder", "increment", "()V"),
+    (False, "java/util/concurrent/atomic/LongAdder", "decrement", "()V"),
+    (False, "java/util/concurrent/atomic/LongAdder", "reset", "()V"),
+    (False, "java/util/concurrent/atomic/LongAdder", "add", "(J)V"),
+    (False, "java/util/concurrent/atomic/LongAdder", "sum", "()J"),
+    (False, "java/util/concurrent/atomic/LongAdder", "sumThenReset", "()J"),
+    (False, "java/util/concurrent/atomic/LongAdder", "longValue", "()J"),
+    (False, "java/util/concurrent/atomic/LongAdder", "intValue", "()I"),
+    (False, "java/util/concurrent/atomic/LongAdder", "floatValue", "()F"),
+    (False, "java/util/concurrent/atomic/LongAdder", "doubleValue", "()D"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "reset", "()V"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "add", "(D)V"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "sum", "()D"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "sumThenReset", "()D"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "doubleValue", "()D"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "longValue", "()J"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "intValue", "()I"),
+    (False, "java/util/concurrent/atomic/DoubleAdder", "floatValue", "()F"),
+    *[
+        (False, m_owner, "compute", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;")
+        for m_owner in (
+            "java/util/Map", "java/util/AbstractMap", "java/util/HashMap", "java/util/LinkedHashMap",
+            "java/util/TreeMap", "java/util/EnumMap", "java/util/IdentityHashMap",
+            "java/util/concurrent/ConcurrentHashMap", "java/util/concurrent/ConcurrentMap",
+        )
+    ],
+    (False, "java/util/ServiceLoader", "forEach", "(Ljava/util/function/Consumer;)V"),
+    (False, "java/time/LocalDate", "getDayOfWeek", "()Ljava/time/DayOfWeek;"),
+    # Wave 8: pure Throwable wrappers, SimpleEntry, Stream.mapMulti, TemporalAmount, Month,
+    # ChronoUnit, java/awt/Point, pure CRC32, Gson.toJson(Type), GsonHelper.parse/fromJson.
+    (False, "java/lang/reflect/InvocationTargetException", "getTargetException", "()Ljava/lang/Throwable;"),
+    (False, "java/lang/reflect/UndeclaredThrowableException", "getUndeclaredThrowable", "()Ljava/lang/Throwable;"),
+    (False, "java/util/AbstractMap$SimpleEntry", "getKey", "()Ljava/lang/Object;"),
+    (False, "java/util/AbstractMap$SimpleEntry", "getValue", "()Ljava/lang/Object;"),
+    (False, "java/util/AbstractMap$SimpleEntry", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "java/util/AbstractMap$SimpleImmutableEntry", "getKey", "()Ljava/lang/Object;"),
+    (False, "java/util/AbstractMap$SimpleImmutableEntry", "getValue", "()Ljava/lang/Object;"),
+    (False, "java/util/AbstractMap$SimpleImmutableEntry", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    (False, "java/util/stream/Stream", "mapMulti", "(Ljava/util/function/BiConsumer;)Ljava/util/stream/Stream;"),
+    *[
+        (False, ta_cls, "getUnits", "()Ljava/util/List;")
+        for ta_cls in ("java/time/temporal/TemporalAmount", "java/time/Duration", "java/time/Period")
+    ],
+    *[
+        (False, ta_cls, "get", "(Ljava/time/temporal/TemporalUnit;)J")
+        for ta_cls in ("java/time/temporal/TemporalAmount", "java/time/Duration", "java/time/Period")
+    ],
+    (False, "java/time/Month", "getValue", "()I"),
+    (False, "java/time/Month", "ordinal", "()I"),
+    (False, "java/time/Month", "name", "()Ljava/lang/String;"),
+    (False, "java/time/Month", "toString", "()Ljava/lang/String;"),
+    (True, "java/time/Month", "of", "(I)Ljava/time/Month;"),
+    (True, "java/time/Month", "values", "()[Ljava/time/Month;"),
+    (True, "java/time/Month", "valueOf", "(Ljava/lang/String;)Ljava/time/Month;"),
+    (False, "java/time/temporal/ChronoUnit", "ordinal", "()I"),
+    (False, "java/time/temporal/ChronoUnit", "name", "()Ljava/lang/String;"),
+    (False, "java/time/temporal/ChronoUnit", "toString", "()Ljava/lang/String;"),
+    (False, "java/time/temporal/ChronoUnit", "getDuration", "()Ljava/time/Duration;"),
+    (False, "java/time/temporal/TemporalUnit", "getDuration", "()Ljava/time/Duration;"),
+    (True, "java/time/temporal/ChronoUnit", "values", "()[Ljava/time/temporal/ChronoUnit;"),
+    (True, "java/time/temporal/ChronoUnit", "valueOf", "(Ljava/lang/String;)Ljava/time/temporal/ChronoUnit;"),
+    (False, "java/time/temporal/ChronoUnit", "isDateBased", "()Z"),
+    (False, "java/time/temporal/TemporalUnit", "isDateBased", "()Z"),
+    (False, "java/time/temporal/ChronoUnit", "isTimeBased", "()Z"),
+    (False, "java/time/temporal/TemporalUnit", "isTimeBased", "()Z"),
+    (False, "java/awt/Point", "getX", "()D"),
+    (False, "java/awt/Point", "getY", "()D"),
+    (False, "java/awt/Point", "move", "(II)V"),
+    (False, "java/awt/Point", "translate", "(II)V"),
+    (False, "java/awt/Point", "setLocation", "(II)V"),
+    (False, "java/awt/Point", "setLocation", "(Ljava/awt/Point;)V"),
+    (False, "java/util/zip/CRC32", "update", "(I)V"),
+    (False, "java/util/zip/CRC32", "update", "([B)V"),
+    (False, "java/util/zip/CRC32", "update", "([BII)V"),
+    (False, "java/util/zip/CRC32", "getValue", "()J"),
+    (False, "java/util/zip/CRC32", "reset", "()V"),
+    (False, "java/util/zip/Checksum", "update", "(I)V"),
+    (False, "java/util/zip/Checksum", "update", "([B)V"),
+    (False, "java/util/zip/Checksum", "update", "([BII)V"),
+    (False, "java/util/zip/Checksum", "getValue", "()J"),
+    (False, "java/util/zip/Checksum", "reset", "()V"),
+    (False, "com/google/gson/Gson", "toJson", "(Ljava/lang/Object;Ljava/lang/reflect/Type;)Ljava/lang/String;"),
+    (True, "net/minecraft/util/GsonHelper", "parse", "(Ljava/io/Reader;)Lcom/google/gson/JsonObject;"),
+    (True, "net/minecraft/util/GsonHelper", "parse", "(Ljava/lang/String;)Lcom/google/gson/JsonObject;"),
+    (True, "net/minecraft/util/GsonHelper", "fromJson", "(Lcom/google/gson/Gson;Ljava/io/Reader;Ljava/lang/Class;)Ljava/lang/Object;"),
+    (True, "net/minecraft/util/GsonHelper", "fromJson", "(Lcom/google/gson/Gson;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"),
 })
 
 NON_REFLECTIVE_CLASS_METHODS: frozenset[tuple[bool, str, str, str]] = frozenset({
+    (False, "java/lang/Class", "isAnnotationPresent", "(Ljava/lang/Class;)Z"),
+    (False, "java/lang/Class", "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;"),
+    (False, "java/lang/Class", "getDeclaredAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;"),
+    (False, "java/lang/Class", "getAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;"),
+    (False, "java/lang/Class", "getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;"),
     (False, "java/lang/Class", "getName", "()Ljava/lang/String;"),
     (False, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;"),
+    (False, "java/lang/Class", "getCanonicalName", "()Ljava/lang/String;"),
+    (False, "java/lang/Class", "getTypeName", "()Ljava/lang/String;"),
+    (False, "java/lang/Class", "getPackageName", "()Ljava/lang/String;"),
+    (False, "java/lang/Class", "getPackage", "()Ljava/lang/Package;"),
+    (False, "java/lang/Class", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;"),
+    (False, "java/lang/ClassLoader", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;"),
+    (False, "java/lang/Package", "getName", "()Ljava/lang/String;"),
+    (False, "java/lang/Class", "getClassLoader", "()Ljava/lang/ClassLoader;"),
+    (False, "java/lang/Class", "getModifiers", "()I"),
     (False, "java/lang/Class", "isInstance", "(Ljava/lang/Object;)Z"),
     (False, "java/lang/Class", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;"),
     (False, "java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z"),
     (False, "java/lang/Class", "isEnum", "()Z"),
     (False, "java/lang/Class", "isPrimitive", "()Z"),
+    (False, "java/lang/Class", "isArray", "()Z"),
+    (False, "java/lang/Class", "isInterface", "()Z"),
+    (False, "java/lang/Class", "isRecord", "()Z"),
+    (False, "java/lang/Class", "isAnonymousClass", "()Z"),
+    (False, "java/lang/Class", "isLocalClass", "()Z"),
+    (False, "java/lang/Class", "isMemberClass", "()Z"),
+    (False, "java/lang/Class", "isSynthetic", "()Z"),
+    (False, "java/lang/Class", "isAnnotation", "()Z"),
+    (False, "java/lang/Class", "getDeclaringClass", "()Ljava/lang/Class;"),
+    (False, "java/lang/Class", "getEnclosingClass", "()Ljava/lang/Class;"),
     (False, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;"),
+    (False, "java/lang/Class", "getComponentType", "()Ljava/lang/Class;"),
+    (False, "java/lang/Class", "getSuperclass", "()Ljava/lang/Class;"),
+    (False, "java/lang/Class", "getInterfaces", "()[Ljava/lang/Class;"),
+    (False, "java/lang/Class", "desiredAssertionStatus", "()Z"),
+    (False, "java/lang/Class", "asSubclass", "(Ljava/lang/Class;)Ljava/lang/Class;"),
+    (False, "java/lang/Class", "toString", "()Ljava/lang/String;"),
+    (False, "java/lang/Class", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/lang/Class", "hashCode", "()I"),
+    (False, "java/lang/Class", "getClass", "()Ljava/lang/Class;"),
 })
 
 
@@ -790,8 +2580,353 @@ def _is_products_apply(owner: str, name: str, desc: str) -> bool:
     )
 
 
+_SAFE_GRANULAR_SYSTEM_METHODS: frozenset[str] = frozenset({
+    "arraycopy",
+    "identityHashCode",
+    "currentTimeMillis",
+    "nanoTime",
+    "lineSeparator",
+    "getProperty",
+})
+_SAFE_GRANULAR_RUNTIME_METHODS: frozenset[tuple[bool, str, str]] = frozenset({
+    (True, "getRuntime", "()Ljava/lang/Runtime;"),
+    (False, "availableProcessors", "()I"),
+    (False, "maxMemory", "()J"),
+    (False, "totalMemory", "()J"),
+    (False, "freeMemory", "()J"),
+})
+_SAFE_GRANULAR_PATH_METHODS: frozenset[tuple[bool, str, str, str]] = frozenset({
+    (True, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;"),
+    (True, "java/nio/file/Paths", "get", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "resolve", "(Ljava/nio/file/Path;)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "resolveSibling", "(Ljava/lang/String;)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "resolveSibling", "(Ljava/nio/file/Path;)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "getParent", "()Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "getFileName", "()Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "getRoot", "()Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "normalize", "()Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "toAbsolutePath", "()Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "relativize", "(Ljava/nio/file/Path;)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "startsWith", "(Ljava/lang/String;)Z"),
+    (False, "java/nio/file/Path", "startsWith", "(Ljava/nio/file/Path;)Z"),
+    (False, "java/nio/file/Path", "endsWith", "(Ljava/lang/String;)Z"),
+    (False, "java/nio/file/Path", "endsWith", "(Ljava/nio/file/Path;)Z"),
+    (False, "java/nio/file/Path", "isAbsolute", "()Z"),
+    (False, "java/nio/file/Path", "getNameCount", "()I"),
+    (False, "java/nio/file/Path", "getName", "(I)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "subpath", "(II)Ljava/nio/file/Path;"),
+    (False, "java/nio/file/Path", "compareTo", "(Ljava/nio/file/Path;)I"),
+    (False, "java/nio/file/Path", "compareTo", "(Ljava/lang/Object;)I"),
+    (False, "java/nio/file/Path", "toString", "()Ljava/lang/String;"),
+    (False, "java/nio/file/Path", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/nio/file/Path", "hashCode", "()I"),
+})
+_SAFE_GRANULAR_REFLECT_ARRAY_METHODS: frozenset[str] = frozenset({
+    "newInstance",
+    "getLength",
+    "get",
+    "getBoolean",
+    "getByte",
+    "getChar",
+    "getShort",
+    "getInt",
+    "getLong",
+    "getFloat",
+    "getDouble",
+    "set",
+    "setBoolean",
+    "setByte",
+    "setChar",
+    "setShort",
+    "setInt",
+    "setLong",
+    "setFloat",
+    "setDouble",
+})
+_SAFE_GRANULAR_REFLECT_MODIFIER_METHODS: frozenset[str] = frozenset({
+    "isPublic",
+    "isPrivate",
+    "isProtected",
+    "isStatic",
+    "isFinal",
+    "isSynchronized",
+    "isVolatile",
+    "isTransient",
+    "isNative",
+    "isInterface",
+    "isAbstract",
+    "isStrict",
+})
+_SAFE_PURE_IN_MEMORY_IO_OWNERS: frozenset[str] = frozenset({
+    "java/io/ByteArrayInputStream",
+    "java/io/ByteArrayOutputStream",
+    "java/io/DataInputStream",
+    "java/io/DataOutputStream",
+    "java/io/DataInput",
+    "java/io/DataOutput",
+    "java/io/StringWriter",
+    "java/io/StringReader",
+    "java/io/InputStream",
+    "java/io/OutputStream",
+    "java/io/Reader",
+    "java/io/Writer",
+    "java/io/BufferedReader",
+    "java/io/BufferedWriter",
+    "java/io/InputStreamReader",
+    "java/io/OutputStreamWriter",
+    "java/io/BufferedInputStream",
+    "java/io/BufferedOutputStream",
+    "java/io/FilterInputStream",
+    "java/io/FilterOutputStream",
+    "java/io/PrintWriter",
+    "java/io/PrintStream",
+    "java/io/Serializable",
+    "java/io/Externalizable",
+    "java/io/Closeable",
+    "java/io/Flushable",
+    "java/io/IOException",
+    "java/io/EOFException",
+    "java/io/FileNotFoundException",
+    "java/io/UncheckedIOException",
+    "java/io/UTFDataFormatException",
+    "java/io/UnsupportedEncodingException",
+    "java/io/NotSerializableException",
+    "java/io/InvalidObjectException",
+    "java/io/ObjectStreamException",
+    "java/io/InterruptedIOException",
+    "java/io/CharConversionException",
+    "java/io/SyncFailedException",
+    "java/nio/charset/CharacterCodingException",
+    "java/nio/charset/MalformedInputException",
+    "java/nio/charset/UnmappableCharacterException",
+    "java/nio/channels/ClosedChannelException",
+    "java/nio/channels/ClosedByInterruptException",
+    "java/nio/channels/AsynchronousCloseException",
+    "java/net/MalformedURLException",
+    "java/net/SocketTimeoutException",
+    "java/net/SocketException",
+    "java/net/ConnectException",
+    "java/net/UnknownHostException",
+    "java/sql/SQLException",
+    "java/sql/SQLFeatureNotSupportedException",
+    "java/lang/reflect/InvocationTargetException",
+    "java/lang/reflect/UndeclaredThrowableException",
+})
+_SAFE_PURE_NIO_OWNERS: frozenset[str] = frozenset({
+    "java/nio/ByteBuffer",
+    "java/nio/Buffer",
+    "java/nio/ByteOrder",
+    "java/nio/CharBuffer",
+    "java/nio/IntBuffer",
+    "java/nio/LongBuffer",
+    "java/nio/FloatBuffer",
+    "java/nio/DoubleBuffer",
+    "java/nio/ShortBuffer",
+    "java/nio/charset/StandardCharsets",
+    "java/nio/charset/Charset",
+})
+_SAFE_PURE_JDK_LEAF_OWNERS: frozenset[str] = frozenset({
+    "java/util/UUID",
+    "java/util/Base64",
+    "java/util/Base64$Encoder",
+    "java/util/Base64$Decoder",
+    "java/util/regex/Pattern",
+    "java/util/regex/Matcher",
+    "java/util/BitSet",
+    "java/util/StringJoiner",
+    "java/util/OptionalInt",
+    "java/util/OptionalLong",
+    "java/util/OptionalDouble",
+    "java/util/Calendar",
+    "java/util/GregorianCalendar",
+    "java/util/TimeZone",
+    "java/util/Queue",
+    "java/util/Deque",
+    "java/util/ArrayDeque",
+    "java/util/TreeSet",
+    "java/util/TreeMap",
+    "java/util/EnumMap",
+    "java/util/IdentityHashMap",
+    "java/util/SortedSet",
+    "java/util/NavigableSet",
+    "java/util/SortedMap",
+    "java/util/NavigableMap",
+    "java/util/Locale",
+    "java/util/Comparator",
+    "java/util/Objects",
+    "java/util/Arrays",
+    "java/util/Collections",
+    "java/util/concurrent/atomic/AtomicInteger",
+    "java/util/concurrent/atomic/AtomicLong",
+    "java/util/concurrent/atomic/AtomicBoolean",
+    "java/util/concurrent/atomic/AtomicReference",
+    "java/math/BigInteger",
+    "java/math/BigDecimal",
+    "java/math/RoundingMode",
+    "java/lang/StrictMath",
+    "java/lang/Number",
+    "java/lang/Character",
+    "java/lang/Byte",
+    "java/lang/Short",
+    "java/lang/Integer",
+    "java/lang/Long",
+    "java/lang/Float",
+    "java/lang/Double",
+    "java/lang/Boolean",
+    "java/lang/String",
+    "java/lang/CharSequence",
+    "java/lang/StringBuffer",
+    "java/lang/Comparable",
+    "java/lang/Appendable",
+    "java/lang/AutoCloseable",
+}) | _SAFE_PURE_IN_MEMORY_IO_OWNERS | _SAFE_PURE_NIO_OWNERS
+
+
+_SAFE_GRANULAR_URI_METHODS: frozenset[tuple[bool, str, str, str]] = frozenset({
+    (True, "java/net/URI", "create", "(Ljava/lang/String;)Ljava/net/URI;"),
+    (False, "java/net/URI", "getScheme", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getHost", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getPort", "()I"),
+    (False, "java/net/URI", "getPath", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getRawPath", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getQuery", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getRawQuery", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getFragment", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getSchemeSpecificPart", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "getAuthority", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "isAbsolute", "()Z"),
+    (False, "java/net/URI", "isOpaque", "()Z"),
+    (False, "java/net/URI", "normalize", "()Ljava/net/URI;"),
+    (False, "java/net/URI", "toASCIIString", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "resolve", "(Ljava/lang/String;)Ljava/net/URI;"),
+    (False, "java/net/URI", "resolve", "(Ljava/net/URI;)Ljava/net/URI;"),
+    (False, "java/net/URI", "relativize", "(Ljava/net/URI;)Ljava/net/URI;"),
+    (False, "java/net/URI", "compareTo", "(Ljava/net/URI;)I"),
+    (False, "java/net/URI", "compareTo", "(Ljava/lang/Object;)I"),
+    (False, "java/net/URI", "toString", "()Ljava/lang/String;"),
+    (False, "java/net/URI", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "java/net/URI", "hashCode", "()I"),
+})
+
+_SAFE_GRANULAR_ASM_TYPE_METHODS: frozenset[tuple[bool, str, str, str]] = frozenset({
+    (True, "org/objectweb/asm/Type", "getType", "(Ljava/lang/Class;)Lorg/objectweb/asm/Type;"),
+    (True, "org/objectweb/asm/Type", "getType", "(Ljava/lang/String;)Lorg/objectweb/asm/Type;"),
+    (True, "org/objectweb/asm/Type", "getObjectType", "(Ljava/lang/String;)Lorg/objectweb/asm/Type;"),
+    (True, "org/objectweb/asm/Type", "getInternalName", "(Ljava/lang/Class;)Ljava/lang/String;"),
+    (True, "org/objectweb/asm/Type", "getDescriptor", "(Ljava/lang/Class;)Ljava/lang/String;"),
+    (False, "org/objectweb/asm/Type", "getInternalName", "()Ljava/lang/String;"),
+    (False, "org/objectweb/asm/Type", "getDescriptor", "()Ljava/lang/String;"),
+    (False, "org/objectweb/asm/Type", "getClassName", "()Ljava/lang/String;"),
+    (False, "org/objectweb/asm/Type", "getSort", "()I"),
+    (False, "org/objectweb/asm/Type", "getSize", "()I"),
+    (False, "org/objectweb/asm/Type", "getDimensions", "()I"),
+    (False, "org/objectweb/asm/Type", "getElementType", "()Lorg/objectweb/asm/Type;"),
+    (True, "org/objectweb/asm/Type", "getReturnType", "(Ljava/lang/String;)Lorg/objectweb/asm/Type;"),
+    (False, "org/objectweb/asm/Type", "getReturnType", "()Lorg/objectweb/asm/Type;"),
+    (True, "org/objectweb/asm/Type", "getArgumentTypes", "(Ljava/lang/String;)[Lorg/objectweb/asm/Type;"),
+    (False, "org/objectweb/asm/Type", "getArgumentTypes", "()[Lorg/objectweb/asm/Type;"),
+    (True, "org/objectweb/asm/Type", "getMethodDescriptor", "(Lorg/objectweb/asm/Type;[Lorg/objectweb/asm/Type;)Ljava/lang/String;"),
+    (False, "org/objectweb/asm/Type", "toString", "()Ljava/lang/String;"),
+    (False, "org/objectweb/asm/Type", "equals", "(Ljava/lang/Object;)Z"),
+    (False, "org/objectweb/asm/Type", "hashCode", "()I"),
+})
+
+_SAFE_GRANULAR_CONSTRUCTIBLE_OWNERS: frozenset[str] = frozenset({
+    "java/net/URI",
+    "java/net/URISyntaxException",
+    "org/objectweb/asm/Type",
+})
+
+
+def _canon_shaded_guava(owner: str) -> str:
+    """Canonicalize SpongePowered-shaded Guava & MixinExtras-shaded ArrayUtils without touching `org/spongepowered/asm/*`."""
+    if owner == "com/llamalad7/mixinextras/lib/apache/commons/ArrayUtils":
+        return "org/apache/commons/lang3/ArrayUtils"
+    if owner.startswith("org/spongepowered/include/com/google/common/"):
+        return owner[len("org/spongepowered/include/") :]
+    return owner
+
+
+def _canon_shaded_guava_desc(desc: str) -> str:
+    if "Lorg/spongepowered/include/com/google/common/" in desc:
+        return desc.replace("Lorg/spongepowered/include/com/google/common/", "Lcom/google/common/")
+    return desc
+
+
+_SAFE_GRANULAR_URL_CODEC_METHODS: frozenset[tuple[bool, str, str, str]] = frozenset({
+    (True, "java/net/URLDecoder", "decode", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "java/net/URLDecoder", "decode", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;"),
+    (True, "java/net/URLEncoder", "encode", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+    (True, "java/net/URLEncoder", "encode", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;"),
+})
+
+
+def _is_safe_granular_call(is_static: bool, owner: str, name: str, desc: str) -> bool:
+    """Granular safe pure-JDK calls on otherwise security-bounded owners (Slice 1 + Wave 4/5/6 parity)."""
+    if (is_static, owner, name, desc) in NON_REFLECTIVE_CLASS_METHODS:
+        return True
+    if (is_static, owner, name, desc) in _SAFE_GRANULAR_URI_METHODS:
+        return True
+    if (is_static, owner, name, desc) in _SAFE_GRANULAR_URL_CODEC_METHODS:
+        return True
+    if (is_static, owner, name, desc) in _SAFE_GRANULAR_ASM_TYPE_METHODS:
+        return True
+    if owner == "java/net/URISyntaxException" and not is_static and (name, desc) in _THROWABLE_INSTANCE_METHODS:
+        return True
+    if owner == "java/lang/System" and is_static and name in _SAFE_GRANULAR_SYSTEM_METHODS:
+        return True
+    if owner == "java/lang/Runtime" and (is_static, name, desc) in _SAFE_GRANULAR_RUNTIME_METHODS:
+        return True
+    if (is_static, owner, name, desc) in _SAFE_GRANULAR_PATH_METHODS:
+        return True
+    if owner == "java/lang/reflect/Array" and is_static and name in _SAFE_GRANULAR_REFLECT_ARRAY_METHODS:
+        return True
+    if owner == "java/lang/reflect/Modifier" and is_static and name in _SAFE_GRANULAR_REFLECT_MODIFIER_METHODS:
+        return True
+    if owner in _SAFE_PURE_IN_MEMORY_IO_OWNERS or owner in _SAFE_PURE_NIO_OWNERS:
+        return True
+    return False
+
+
+def _is_safe_granular_owner(owner: str) -> bool:
+    """Owners exempt from broad package-level `io_net_process`/`reflection` blocks (pure in-memory leaves)."""
+    return (
+        owner in _SAFE_PURE_IN_MEMORY_IO_OWNERS
+        or owner in _SAFE_PURE_NIO_OWNERS
+        or owner == "java/lang/reflect/Type"
+    )
+
+
+def _is_safe_type_check_target(base: str) -> bool:
+    """1:1 mirror of `is_safe_type_check_target` in `bytecode_subset_vm.rs`."""
+    return (
+        base
+        in (
+            "java/lang/Class",
+            "java/lang/ClassLoader",
+            "java/lang/Package",
+            "java/lang/reflect/Type",
+            "java/nio/file/Path",
+            "java/net/URI",
+            "java/net/URISyntaxException",
+            "org/objectweb/asm/Type",
+        )
+        or _is_safe_granular_owner(base)
+    )
+
+
 def _is_pure_jdk_intrinsic(is_static: bool, owner: str, name: str, desc: str) -> bool:
+    owner = _canon_shaded_guava(owner)
+    desc = _canon_shaded_guava_desc(desc)
     if (is_static, owner, name, desc) in PURE_JDK_INTRINSICS:
+        return True
+    if _is_safe_granular_call(is_static, owner, name, desc):
+        return True
+    if owner in _SAFE_PURE_JDK_LEAF_OWNERS:
+        # Never allow Object wait/notify/finalize even if inherited
+        if name in ("wait", "notify", "notifyAll", "finalize"):
+            return False
         return True
     if not is_static:
         if owner in _COLLECTION_OWNERS and (name, desc) in _COLLECTION_INSTANCE_METHODS:
@@ -805,6 +2940,58 @@ def _is_pure_jdk_intrinsic(is_static: bool, owner: str, name: str, desc: str) ->
         if owner == "com/mojang/serialization/codecs/RecordCodecBuilder$Instance" and name == "group":
             return _count_dfu_app_params(desc) is not None
         if _is_products_apply(owner, name, desc):
+            return True
+        # 1:1 mirror of `RuntimeStdOp::LoggerLogN(2..=12)` & `LoggerIsEnabledArg`
+        if owner in ("org/slf4j/Logger", "org/apache/logging/log4j/Logger"):
+            if name in ("isDebugEnabled", "isTraceEnabled", "isInfoEnabled", "isWarnEnabled", "isErrorEnabled", "isFatalEnabled", "isEnabled") and desc in (
+                "(Lorg/slf4j/Marker;)Z",
+                "(Lorg/apache/logging/log4j/Marker;)Z",
+                "(Lorg/apache/logging/log4j/Level;)Z",
+            ):
+                return True
+            if name in ("trace", "debug", "info", "warn", "error", "fatal", "log") and desc.startswith("(") and desc.endswith(")V"):
+                params = desc[1:-2]
+                count = 1  # receiver
+                i = 0
+                ok = True
+                while i < len(params):
+                    ch = params[i]
+                    if ch == "[":
+                        i += 1
+                        continue
+                    if ch == "L":
+                        semi = params.find(";", i + 1)
+                        if semi < 0:
+                            ok = False
+                            break
+                        count += 1
+                        i = semi + 1
+                    elif ch in "ZBCSIF":
+                        count += 1
+                        i += 1
+                    else:
+                        ok = False
+                        break
+                if ok and 2 <= count <= 12:
+                    return True
+        if (
+            _classify_symbol_security(owner) is None
+            and owner.startswith((
+                "java/util/",
+                "java/lang/",
+                "java/time/",
+                "java/text/",
+                "com/google/common/",
+                "com/mojang/serialization/",
+            ))
+            and (name, desc)
+            in (
+                ("equals", "(Ljava/lang/Object;)Z"),
+                ("hashCode", "()I"),
+                ("toString", "()Ljava/lang/String;"),
+                ("getClass", "()Ljava/lang/Class;"),
+            )
+        ):
             return True
         return False
     if owner == "java/util/List" and name == "of":
@@ -847,7 +3034,43 @@ HOST_READONLY_FIELDS: frozenset[tuple[str, str, str]] = frozenset({
 PURE_STATIC_CONST_FIELDS: frozenset[tuple[str, str, str]] = frozenset({
     ("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;"),
     ("java/lang/Boolean", "FALSE", "Ljava/lang/Boolean;"),
+    ("java/lang/Boolean", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Byte", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Short", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Character", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Integer", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Long", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Float", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Double", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/Void", "TYPE", "Ljava/lang/Class;"),
+    ("java/lang/System", "out", "Ljava/io/PrintStream;"),
+    ("java/lang/System", "err", "Ljava/io/PrintStream;"),
     ("java/util/Locale", "ROOT", "Ljava/util/Locale;"),
+    ("java/util/Locale", "US", "Ljava/util/Locale;"),
+    ("java/util/Locale", "ENGLISH", "Ljava/util/Locale;"),
+    ("java/util/Locale", "UK", "Ljava/util/Locale;"),
+    ("java/util/Locale", "CANADA", "Ljava/util/Locale;"),
+    ("java/util/Locale", "GERMAN", "Ljava/util/Locale;"),
+    ("java/util/Locale", "FRENCH", "Ljava/util/Locale;"),
+    ("java/util/Locale", "JAPANESE", "Ljava/util/Locale;"),
+    ("java/util/Locale", "CHINESE", "Ljava/util/Locale;"),
+    ("java/nio/charset/StandardCharsets", "UTF_8", "Ljava/nio/charset/Charset;"),
+    ("java/nio/charset/StandardCharsets", "US_ASCII", "Ljava/nio/charset/Charset;"),
+    ("java/nio/charset/StandardCharsets", "ISO_8859_1", "Ljava/nio/charset/Charset;"),
+    ("java/nio/charset/StandardCharsets", "UTF_16", "Ljava/nio/charset/Charset;"),
+    ("java/nio/charset/StandardCharsets", "UTF_16BE", "Ljava/nio/charset/Charset;"),
+    ("java/nio/charset/StandardCharsets", "UTF_16LE", "Ljava/nio/charset/Charset;"),
+    ("java/nio/ByteOrder", "BIG_ENDIAN", "Ljava/nio/ByteOrder;"),
+    ("java/nio/ByteOrder", "LITTLE_ENDIAN", "Ljava/nio/ByteOrder;"),
+    ("java/math/BigInteger", "ZERO", "Ljava/math/BigInteger;"),
+    ("java/math/BigInteger", "ONE", "Ljava/math/BigInteger;"),
+    ("java/math/BigInteger", "TWO", "Ljava/math/BigInteger;"),
+    ("java/math/BigInteger", "TEN", "Ljava/math/BigInteger;"),
+    ("java/math/BigDecimal", "ZERO", "Ljava/math/BigDecimal;"),
+    ("java/math/BigDecimal", "ONE", "Ljava/math/BigDecimal;"),
+    ("java/math/BigDecimal", "TEN", "Ljava/math/BigDecimal;"),
+    ("java/util/Comparator", "naturalOrder", "Ljava/util/Comparator;"),
+    ("java/lang/String", "CASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;"),
     ("kotlin/Unit", "INSTANCE", "Lkotlin/Unit;"),
     ("java/util/Collections", "EMPTY_LIST", "Ljava/util/List;"),
     ("java/util/Collections", "EMPTY_SET", "Ljava/util/Set;"),
@@ -867,11 +3090,105 @@ PURE_STATIC_CONST_FIELDS: frozenset[tuple[str, str, str]] = frozenset({
         ("org/apache/logging/log4j/Level", lvl, "Lorg/apache/logging/log4j/Level;")
         for lvl in ("OFF", "FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE", "ALL")
     ],
+    *[
+        ("org/slf4j/event/Level", lvl, "Lorg/slf4j/event/Level;")
+        for lvl in ("ERROR", "WARN", "INFO", "DEBUG", "TRACE")
+    ],
+    *[
+        ("java/util/logging/Level", lvl, "Ljava/util/logging/Level;")
+        for lvl in ("SEVERE", "WARNING", "INFO", "CONFIG", "FINE", "FINER", "FINEST", "ALL", "OFF")
+    ],
+    ("net/minecraft/Util", "NIL_UUID", "Ljava/util/UUID;"),
+    ("net/minecraft/Util", "timeSource", "Ljava/util/function/LongSupplier;"),
+    ("net/minecraft/Util", "timeSource", "Lnet/minecraft/util/TimeSource$NanoTimeSource;"),
+    ("java/math/MathContext", "UNLIMITED", "Ljava/math/MathContext;"),
+    ("java/math/MathContext", "DECIMAL32", "Ljava/math/MathContext;"),
+    ("java/math/MathContext", "DECIMAL64", "Ljava/math/MathContext;"),
+    ("java/math/MathContext", "DECIMAL128", "Ljava/math/MathContext;"),
+    *[
+        ("java/math/RoundingMode", rm, "Ljava/math/RoundingMode;")
+        for rm in ("UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN", "UNNECESSARY")
+    ],
+    *[
+        ("java/util/Calendar", fld, "I")
+        for fld in (
+            "ERA", "YEAR", "MONTH", "WEEK_OF_YEAR", "WEEK_OF_MONTH", "DATE",
+            "DAY_OF_MONTH", "DAY_OF_YEAR", "DAY_OF_WEEK", "DAY_OF_WEEK_IN_MONTH",
+            "AM_PM", "HOUR", "HOUR_OF_DAY", "MINUTE", "SECOND", "MILLISECOND",
+            "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+            "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
+            "SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY",
+        )
+    ],
+    ("java/time/Duration", "ZERO", "Ljava/time/Duration;"),
+    *[
+        ("java/util/concurrent/TimeUnit", unit, "Ljava/util/concurrent/TimeUnit;")
+        for unit in ("NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS")
+    ],
+    *[
+        ("java/lang/StackWalker$Option", opt, "Ljava/lang/StackWalker$Option;")
+        for opt in ("RETAIN_CLASS_REFERENCE", "SHOW_REFLECT_FRAMES", "SHOW_HIDDEN_FRAMES")
+    ],
+    *[
+        ("java/awt/Color", name, "Ljava/awt/Color;")
+        for name in (
+            "WHITE", "white", "LIGHT_GRAY", "lightGray", "GRAY", "gray",
+            "DARK_GRAY", "darkGray", "BLACK", "black", "RED", "red",
+            "PINK", "pink", "ORANGE", "orange", "YELLOW", "yellow",
+            "GREEN", "green", "MAGENTA", "magenta", "CYAN", "cyan", "BLUE", "blue",
+        )
+    ],
+    *[
+        ("java/nio/charset/CodingErrorAction", act, "Ljava/nio/charset/CodingErrorAction;")
+        for act in ("IGNORE", "REPLACE", "REPORT")
+    ],
+    *[
+        ("com/mojang/serialization/Codec", c, "Lcom/mojang/serialization/Codec;")
+        for c in ("BOOL", "BYTE", "SHORT", "INT", "LONG", "FLOAT", "DOUBLE", "STRING", "BYTE_BUFFER", "INT_STREAM", "LONG_STREAM")
+    ],
+    *[
+        ("org/objectweb/asm/Type", t, "Lorg/objectweb/asm/Type;")
+        for t in (
+            "VOID_TYPE", "BOOLEAN_TYPE", "CHAR_TYPE", "BYTE_TYPE", "SHORT_TYPE",
+            "INT_TYPE", "FLOAT_TYPE", "LONG_TYPE", "DOUBLE_TYPE",
+        )
+    ],
+    *[
+        ("java/time/format/DateTimeFormatter", fmt, "Ljava/time/format/DateTimeFormatter;")
+        for fmt in (
+            "ISO_LOCAL_DATE", "ISO_OFFSET_DATE", "ISO_DATE",
+            "ISO_LOCAL_TIME", "ISO_OFFSET_TIME", "ISO_TIME",
+            "ISO_LOCAL_DATE_TIME", "ISO_OFFSET_DATE_TIME", "ISO_ZONED_DATE_TIME",
+            "ISO_DATE_TIME", "ISO_ORDINAL_DATE", "ISO_WEEK_DATE",
+            "ISO_INSTANT", "BASIC_ISO_DATE", "RFC_1123_DATE_TIME",
+        )
+    ],
+    ("java/time/ZoneOffset", "UTC", "Ljava/time/ZoneOffset;"),
+    ("java/time/Instant", "EPOCH", "Ljava/time/Instant;"),
+    ("net/fabricmc/fabric/api/util/TriState", "FALSE", "Lnet/fabricmc/fabric/api/util/TriState;"),
+    ("net/fabricmc/fabric/api/util/TriState", "TRUE", "Lnet/fabricmc/fabric/api/util/TriState;"),
+    ("net/fabricmc/fabric/api/util/TriState", "DEFAULT", "Lnet/fabricmc/fabric/api/util/TriState;"),
+    *[
+        ("java/time/Month", m, "Ljava/time/Month;")
+        for m in (
+            "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+            "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
+        )
+    ],
+    *[
+        ("java/time/temporal/ChronoUnit", u, "Ljava/time/temporal/ChronoUnit;")
+        for u in (
+            "NANOS", "MICROS", "MILLIS", "SECONDS", "MINUTES", "HOURS", "HALF_DAYS",
+            "DAYS", "WEEKS", "MONTHS", "YEARS", "DECADES", "CENTURIES", "MILLENNIA",
+            "ERAS", "FOREVER",
+        )
+    ],
 })
 
 VALID_SHIM_BACKINGS: frozenset[str] = frozenset({
     "backed_core",
     "generated_pure",
+    "bytecode_verified_pure",
     "generated_delegating",
     "signature_only_unbacked",
 })
@@ -1144,6 +3461,62 @@ def default_tier2_policy() -> Tier2Policy:
     return Tier2Policy.from_data()
 
 
+def _load_surface_metadata(
+    surface_paths: Iterable[Path],
+) -> tuple[
+    dict[str, dict[str, set[str]]],
+    frozenset[str],
+    dict[str, tuple[str | None, tuple[str, ...]]],
+    frozenset[str],
+]:
+    """Load merged backed surface, strict `bytecode_verified_pure` owner set, hierarchy, and client-only classes.
+
+    A class that only has `bytecode_verified_pure` backing (and is NOT also
+    `backed_core`, `generated_pure`, or `generated_delegating`) is placed in
+    `strict_method_owners` so that ONLY its bytecode-verified safe methods are
+    permitted — any tainted method excluded by `gen_shim_surface.py` fails closed.
+    """
+    merged: dict[str, dict[str, set[str]]] = {}
+    broad_backed: set[str] = set()
+    verified_only: set[str] = set()
+    hierarchy: dict[str, tuple[str | None, tuple[str, ...]]] = {}
+    client_only_classes: set[str] = set()
+
+    for path in surface_paths:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        for co in raw.get("client_only_classes", []):
+            if isinstance(co, str) and co:
+                client_only_classes.add(co)
+        for cls_name, spec in raw.get("classes", {}).items():
+            backing = spec.get("backing", "backed_core")
+            if backing not in VALID_SHIM_BACKINGS:
+                raise ValueError(f"{path}: class {cls_name} has invalid backing {backing!r}")
+            sup = spec.get("super") if isinstance(spec.get("super"), str) else None
+            ifaces = tuple(i for i in spec.get("interfaces", []) if isinstance(i, str))
+            if cls_name in hierarchy:
+                prev_sup, prev_ifaces = hierarchy[cls_name]
+                hierarchy[cls_name] = (
+                    prev_sup or sup,
+                    tuple(sorted(set(prev_ifaces) | set(ifaces))),
+                )
+            elif sup is not None or ifaces:
+                hierarchy[cls_name] = (sup, ifaces)
+
+            if backing == "signature_only_unbacked":
+                continue
+            slot = merged.setdefault(cls_name, {"methods": set(), "fields": set(), "at_fields": set()})
+            slot["methods"] |= set(spec.get("methods", []))
+            slot["fields"] |= set(spec.get("fields", []))
+            slot["at_fields"] |= set(spec.get("at_fields", []))
+            if backing == "bytecode_verified_pure":
+                verified_only.add(cls_name)
+            else:
+                broad_backed.add(cls_name)
+
+    strict_method_owners = frozenset(verified_only - broad_backed)
+    return merged, strict_method_owners, hierarchy, frozenset(client_only_classes)
+
+
 @dataclass(frozen=True)
 class Tier2Policy:
     """The Tier-2 contract this run classifies against."""
@@ -1154,6 +3527,12 @@ class Tier2Policy:
     vm_source: Path
     surface_paths: tuple[Path, ...]
     arena_constructible_classes: frozenset[str] = frozenset()
+    strict_method_owners: frozenset[str] = frozenset()
+    surface_methods: dict[str, frozenset[str]] = field(default_factory=dict)
+    surface_fields: dict[str, frozenset[str]] = field(default_factory=dict)
+    surface_at_fields: dict[str, frozenset[str]] = field(default_factory=dict)
+    surface_hierarchy: dict[str, tuple[str | None, tuple[str, ...]]] = field(default_factory=dict)
+    surface_client_only_classes: frozenset[str] = frozenset()
 
     @classmethod
     def from_data(
@@ -1163,7 +3542,7 @@ class Tier2Policy:
     ) -> Tier2Policy:
         paths = tuple(surface_paths) if surface_paths is not None else tuple(SHIM_SURFACES.values())
         allowed = tier2_allowed_opcodes(vm_source)
-        surface = load_tier2_host_surface(paths)
+        surface, strict_owners, hierarchy, surface_client_only = _load_surface_metadata(paths)
         surface_ctors = frozenset(
             owner
             for owner, spec in surface.items()
@@ -1181,7 +3560,131 @@ class Tier2Policy:
             vm_source=vm_source,
             surface_paths=paths,
             arena_constructible_classes=ARENA_VALUE_CLASSES | surface_ctors,
+            strict_method_owners=strict_owners,
+            surface_methods={k: frozenset(v["methods"]) for k, v in surface.items()},
+            surface_fields={k: frozenset(v["fields"]) for k, v in surface.items()},
+            surface_at_fields={k: frozenset(v["at_fields"]) for k, v in surface.items()},
+            surface_hierarchy=hierarchy,
+            surface_client_only_classes=surface_client_only,
         )
+
+    def allows_surface_field(self, owner: str, fname: str, fdesc: str, *, allow_at: bool = True) -> bool:
+        """Check whether `(owner, fname, fdesc)` is a surface-backed field (public/protected, or AT-widened when `allow_at=True`) on any safe owner."""
+        owner = _canon_shaded_guava(owner)
+        if owner not in self.safe_owners:
+            return False
+        sig = f"{fname}:{fdesc}"
+        visited: set[str] = set()
+        q: deque[str] = deque([owner])
+        while q:
+            cur = q.popleft()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if sig in self.surface_fields.get(cur, ()):
+                return True
+            if allow_at and sig in self.surface_at_fields.get(cur, ()):
+                return True
+            sup, ifaces = self.surface_hierarchy.get(cur, (None, ()))
+            if sup:
+                q.append(sup)
+            for ifc in ifaces:
+                q.append(ifc)
+        return False
+
+    def has_surface_field_name(self, owner: str, fname: str, *, allow_at: bool = True) -> bool:
+        """Check whether `(owner, fname)` exists on a backed surface class (for constant-target ObfuscationReflectionHelper)."""
+        owner = _canon_shaded_guava(owner)
+        if owner not in self.safe_owners:
+            return False
+        prefix = f"{fname}:"
+        if any(f.startswith(prefix) for f in self.surface_fields.get(owner, ())):
+            return True
+        if allow_at and any(f.startswith(prefix) for f in self.surface_at_fields.get(owner, ())):
+            return True
+        return False
+
+    def is_backed_mutable_surface_owner(self, owner: str) -> bool:
+        """1:1 mirror of `is_backed_mutable_surface_owner` in `bytecode_subset_vm.rs`."""
+        owner = _canon_shaded_guava(owner)
+        if owner not in self.safe_owners:
+            return False
+        if owner in (
+            "net/minecraft/world/entity/player/Abilities",
+            "net/minecraft/world/food/FoodData",
+            "net/minecraft/world/inventory/Slot",
+            "net/minecraft/world/level/Level",
+            "net/minecraft/core/BlockPos$MutableBlockPos",
+            "net/minecraft/server/network/ServerGamePacketListenerImpl",
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "org/joml/Vector2f",
+            "org/joml/Vector2d",
+            "org/joml/Vector2i",
+            "org/joml/Vector3f",
+            "org/joml/Vector3d",
+            "org/joml/Vector3i",
+            "org/joml/Vector4f",
+            "org/joml/Vector4d",
+            "org/joml/Quaternionf",
+            "org/joml/Quaterniond",
+            "org/joml/Matrix3f",
+            "org/joml/Matrix4f",
+            "org/joml/Matrix3d",
+            "org/joml/Matrix4d",
+        ) or owner.startswith("kotlin/jvm/internal/Ref$"):
+            return True
+        visited: set[str] = set()
+        q: deque[str] = deque([owner])
+        while q:
+            cur = q.popleft()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur == "net/minecraft/world/entity/Entity":
+                return True
+            sup, ifaces = self.surface_hierarchy.get(cur, (None, ()))
+            if sup:
+                q.append(sup)
+            for ifc in ifaces:
+                q.append(ifc)
+        return False
+
+    def allows_surface_method(self, owner: str, mname: str, mdesc: str) -> bool:
+        """Check whether `(owner, mname, mdesc)` is backed by the Tier-2 host/verified surface."""
+        owner = _canon_shaded_guava(owner)
+        mdesc = _canon_shaded_guava_desc(mdesc)
+        if owner not in self.safe_owners:
+            return False
+        if owner not in self.strict_method_owners:
+            return True
+        if mname in ("equals", "hashCode", "toString", "getClass"):
+            return True
+        sig = f"{mname}{mdesc}"
+        visited: set[str] = set()
+        q: deque[str] = deque([owner])
+        while q:
+            cur = q.popleft()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur in self.safe_owners and cur not in self.strict_method_owners:
+                return True
+            if sig in self.surface_methods.get(cur, ()):
+                return True
+            if (
+                cur != owner
+                and (
+                    _is_pure_jdk_intrinsic(False, cur, mname, mdesc)
+                    or (cur, mname, mdesc) in ALLOWLISTED_SAM_METHODS
+                )
+            ):
+                return True
+            sup, ifaces = self.surface_hierarchy.get(cur, (None, ()))
+            if sup:
+                q.append(sup)
+            for ifc in ifaces:
+                q.append(ifc)
+        return False
 
     def summary(self) -> dict[str, Any]:
         """Deterministic, self-describing policy block for the JSON report."""
@@ -1226,6 +3729,7 @@ UNLIFTABLE_MIXIN_ANNOTATIONS = {
 
 CLIENT_ONLY_ANNOTATIONS = frozenset({
     "Lnet/neoforged/api/distmarker/OnlyIn;",
+    "Lnet/minecraftforge/api/distmarker/OnlyIn;",
     "Lnet/fabricmc/api/Environment;",
 })
 
@@ -1355,6 +3859,9 @@ class ParsedClass:
     referenced_methods: set[tuple[str, str, str]]
     referenced_fields: set[tuple[str, str, str]]
     bootstrap_methods: list[tuple[int, list[int]]] = field(default_factory=list)
+    interfaces: list[str] = field(default_factory=list)
+    mixin_targets: list[str] = field(default_factory=list)
+    declared_fields: list[tuple[int, str, str]] = field(default_factory=list)
 
 
 def _cp_utf8(cp: list[Any], idx: int) -> str:
@@ -1381,43 +3888,140 @@ def _cp_member_ref(cp: list[Any], idx: int) -> tuple[str, str, str]:
     return (_cp_class_name(cp, class_idx), _cp_utf8(cp, name_idx), _cp_utf8(cp, desc_idx))
 
 
-def _skip_element_value(cur: _Cursor) -> None:
+_DIST_ARRAY_CLIENT_ANNOTATIONS = {
+    "Lnet/neoforged/fml/common/EventBusSubscriber;": "value",
+    "Lnet/minecraftforge/fml/common/Mod$EventBusSubscriber;": "value",
+    "Lnet/neoforged/fml/common/Mod;": "dist",
+}
+
+
+def _extract_descriptor_types(desc: str) -> list[str]:
+    """Return all internal class names (`Lfoo/Bar;` -> `foo/Bar`) inside a JVM descriptor."""
+    out: list[str] = []
+    i = 0
+    n = len(desc)
+    while i < n:
+        if desc[i] == "L":
+            semi = desc.find(";", i + 1)
+            if semi == -1:
+                break
+            out.append(desc[i + 1 : semi])
+            i = semi + 1
+        else:
+            i += 1
+    return out
+
+
+def _read_element_values(
+    cur: _Cursor,
+    cp: list[Any] | None = None,
+    *,
+    collect_enums: list[str] | None = None,
+    collect_classes: list[str] | None = None,
+    collect_strings: list[str] | None = None,
+) -> None:
     tag = chr(cur.u1("element_value tag"))
-    if tag in "BCDFIJSZs":
+    if tag == "s":
+        idx = cur.u2("const_value_index")
+        if cp is not None and collect_strings is not None:
+            collect_strings.append(_cp_utf8(cp, idx))
+    elif tag in "BCDFIJSZ":
         cur.skip(2, "const_value_index")
     elif tag == "e":
-        cur.skip(4, "enum_const_value")
+        cur.skip(2, "enum_type_name_index")
+        const_idx = cur.u2("enum_const_name_index")
+        if cp is not None and collect_enums is not None:
+            collect_enums.append(_cp_utf8(cp, const_idx))
     elif tag == "c":
-        cur.skip(2, "class_info_index")
+        cidx = cur.u2("class_info_index")
+        if cp is not None and collect_classes is not None:
+            raw = _cp_utf8(cp, cidx)
+            if raw.startswith("L") and raw.endswith(";"):
+                collect_classes.append(raw[1:-1])
+            elif raw:
+                collect_classes.append(raw)
     elif tag == "@":
         _read_annotation_descriptor(cur, None)
     elif tag == "[":
         num = cur.u2("array_value num_values")
         for _ in range(num):
-            _skip_element_value(cur)
+            _read_element_values(
+                cur,
+                cp,
+                collect_enums=collect_enums,
+                collect_classes=collect_classes,
+                collect_strings=collect_strings,
+            )
     else:
         raise ClassParseError(f"unknown annotation element_value tag {tag!r}")
 
 
-def _read_annotation_descriptor(cur: _Cursor, cp: list[Any] | None) -> str | None:
+def _read_annotation_descriptor(
+    cur: _Cursor,
+    cp: list[Any] | None,
+    mixin_targets_out: list[str] | None = None,
+) -> list[str]:
     type_idx = cur.u2("annotation type_index")
     num_pairs = cur.u2("annotation num_element_value_pairs")
+    desc = _cp_utf8(cp, type_idx) if cp is not None else None
+    is_dist_ann = desc in CLIENT_ONLY_ANNOTATIONS
+    dist_param = _DIST_ARRAY_CLIENT_ANNOTATIONS.get(desc) if desc is not None else None
+    is_mixin_ann = desc == "Lorg/spongepowered/asm/mixin/Mixin;"
+    enum_vals: list[str] = []
+    dist_enum_vals: list[str] = []
+    mixin_cls: list[str] = []
+    mixin_strs: list[str] = []
     for _ in range(num_pairs):
-        cur.skip(2, "element_name_index")
-        _skip_element_value(cur)
-    if cp is not None:
-        return _cp_utf8(cp, type_idx)
-    return None
+        name_idx = cur.u2("element_name_index")
+        ename = _cp_utf8(cp, name_idx) if cp is not None else ""
+        if is_dist_ann:
+            _read_element_values(cur, cp, collect_enums=enum_vals)
+        elif dist_param is not None and ename == dist_param:
+            _read_element_values(cur, cp, collect_enums=dist_enum_vals)
+        elif is_mixin_ann and ename == "value":
+            _read_element_values(cur, cp, collect_classes=mixin_cls)
+        elif is_mixin_ann and ename == "targets":
+            _read_element_values(cur, cp, collect_strings=mixin_strs)
+        else:
+            _read_element_values(cur, None)
+    if desc is None:
+        return []
+    if is_dist_ann and enum_vals and "CLIENT" not in enum_vals:
+        # e.g. @OnlyIn(Dist.DEDICATED_SERVER) or @Environment(EnvType.SERVER)
+        return []
+    out = [desc]
+    # NeoForge `@Mod(dist = Dist.CLIENT)` marks the entire class client-only, whereas
+    # `@EventBusSubscriber(value = Dist.CLIENT)` ONLY disables auto-registration of
+    # `@SubscribeEvent` handlers on a dedicated server (common Block/Item classes like
+    # `TrackBlockItem` carry it while executing server gameplay methods!).
+    if dist_param is not None and dist_enum_vals and set(dist_enum_vals) == {"CLIENT"}:
+        if desc == "Lnet/neoforged/fml/common/Mod;":
+            out.append("Lnet/neoforged/api/distmarker/OnlyIn;")
+        else:
+            out.append("__MEGU_CLIENT_EVENT_SUBSCRIBER__")
+    if is_mixin_ann and mixin_targets_out is not None:
+        for c in mixin_cls:
+            mixin_targets_out.append(c)
+        for s in mixin_strs:
+            cleaned = s.strip()
+            if cleaned.startswith("L") and cleaned.endswith(";"):
+                cleaned = cleaned[1:-1]
+            cleaned = cleaned.replace(".", "/")
+            if cleaned:
+                mixin_targets_out.append(cleaned)
+    return out
 
 
-def _parse_annotations_attr(payload: bytes, cp: list[Any]) -> list[str]:
+def _parse_annotations_attr(
+    payload: bytes,
+    cp: list[Any],
+    mixin_targets_out: list[str] | None = None,
+) -> list[str]:
     cur = _Cursor(payload)
     count = cur.u2("num_annotations")
     out: list[str] = []
     for _ in range(count):
-        desc = _read_annotation_descriptor(cur, cp)
-        if desc is not None:
-            out.append(desc)
+        out.extend(_read_annotation_descriptor(cur, cp, mixin_targets_out=mixin_targets_out))
     return out
 
 
@@ -1488,11 +4092,15 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
     super_class = _cp_class_name(cp, super_idx) if super_idx != 0 else ""
 
     interfaces_count = cur.u2("interfaces_count")
-    cur.skip(interfaces_count * 2, "interfaces")
+    interfaces = [_cp_class_name(cp, cur.u2("interface")) for _ in range(interfaces_count)]
 
     fields_count = cur.u2("fields_count")
+    declared_fields: list[tuple[int, str, str]] = []
     for _ in range(fields_count):
-        cur.skip(6, "field header")
+        f_flags = cur.u2("field access_flags")
+        f_name = _cp_utf8(cp, cur.u2("field name_index"))
+        f_desc = _cp_utf8(cp, cur.u2("field descriptor_index"))
+        declared_fields.append((f_flags, f_name, f_desc))
         attr_count = cur.u2("field attributes_count")
         for _ in range(attr_count):
             cur.skip(2, "field attr name")
@@ -1545,13 +4153,14 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
 
     class_attrs = cur.u2("class attributes_count")
     class_annos: list[str] = []
+    mixin_targets: list[str] = []
     bootstrap_methods: list[tuple[int, list[int]]] = []
     for _ in range(class_attrs):
         attr_name = _cp_utf8(cp, cur.u2("class attr name"))
         attr_len = cur.u4("class attr length")
         payload = cur.take(attr_len, "class attr payload")
         if attr_name in ("RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"):
-            class_annos.extend(_parse_annotations_attr(payload, cp))
+            class_annos.extend(_parse_annotations_attr(payload, cp, mixin_targets_out=mixin_targets))
         elif attr_name == "BootstrapMethods":
             bc = _Cursor(payload)
             num_bsm = bc.u2("num_bootstrap_methods")
@@ -1592,18 +4201,89 @@ def parse_class_bytes(data: bytes) -> ParsedClass:
         referenced_methods=referenced_methods,
         referenced_fields=referenced_fields,
         bootstrap_methods=bootstrap_methods,
+        interfaces=interfaces,
+        mixin_targets=mixin_targets,
+        declared_fields=declared_fields,
+    )
+
+
+CLIENT_ONLY_OWNER_PREFIXES: tuple[str, ...] = (
+    "net/minecraft/client/",
+    "com/mojang/blaze3d/",
+    "com/mojang/realmsclient/",
+    "org/lwjgl/",
+    "net/neoforged/neoforge/client/",
+    "net/neoforged/fml/client/",
+    "net/minecraftforge/client/",
+    "net/fabricmc/fabric/api/client/",
+    "net/fabricmc/fabric/mixin/client/",
+    "me/jellysquid/mods/sodium/client/",
+    "net/caffeinemc/mods/sodium/client/",
+    "net/irisshaders/iris/",
+)
+CLIENT_ONLY_ROOT_CLASSES: frozenset[str] = frozenset({
+    "net/fabricmc/api/ClientModInitializer",
+})
+DATAGEN_OWNER_PREFIXES: tuple[str, ...] = (
+    "net/minecraft/data/",
+    "net/neoforged/neoforge/common/data/",
+    "net/neoforged/neoforge/data/event/",
+    "net/neoforged/neoforge/client/model/generators/",
+    "net/minecraft/gametest/",
+)
+DATAGEN_ROOT_CLASSES: frozenset[str] = frozenset({
+    "net/minecraft/data/DataProvider",
+    "net/fabricmc/fabric/api/datagen/v1/DataGeneratorEntrypoint",
+    "com/tterrag/registrate/providers/RegistrateProvider",
+})
+_SUBSCRIBE_EVENT_ANNOTATIONS: frozenset[str] = frozenset({
+    "Lnet/neoforged/bus/api/SubscribeEvent;",
+    "Lnet/minecraftforge/eventbus/api/SubscribeEvent;",
+})
+
+_CONDITIONAL_BRANCH_OPCODES: frozenset[int] = frozenset({
+    0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E,  # ifeq..ifle
+    0x9F, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4,  # if_icmp*
+    0xA5, 0xA6,  # if_acmp*
+    0xAA, 0xAB,  # tableswitch, lookupswitch
+    0xC6, 0xC7,  # ifnull, ifnonnull
+})
+
+# Bounded nested Jar-in-Jar safety limits (NeoForge META-INF/jarjar, Fabric META-INF/jars)
+MAX_JARJAR_DEPTH = 3
+MAX_JARJAR_ENTRIES = 64
+MAX_JARJAR_BYTES = 64 * 1024 * 1024
+
+
+def _is_client_only_owner(owner: str, extra_client_classes: set[str] | frozenset[str] = frozenset()) -> bool:
+    if owner.startswith("net/neoforged/neoforge/client/model/generators/"):
+        return False
+    # NeoForge `ModelData` / `ModelProperty` live under `client/model/data/`
+    # for historical reasons but are exposed on common `BlockEntity.getModelData()`.
+    if owner.startswith("net/neoforged/neoforge/client/model/data/"):
+        return False
+    return (
+        owner in extra_client_classes
+        or owner in CLIENT_ONLY_ROOT_CLASSES
+        or owner.startswith(CLIENT_ONLY_OWNER_PREFIXES)
+    )
+
+
+def _is_datagen_only_owner(owner: str, extra_datagen_classes: set[str] | frozenset[str] = frozenset()) -> bool:
+    if owner == "net/minecraft/data/recipes/RecipeCategory" or owner.startswith("net/minecraft/data/worldgen/"):
+        return False
+    return (
+        owner in extra_datagen_classes
+        or owner in DATAGEN_ROOT_CLASSES
+        or owner.startswith(DATAGEN_OWNER_PREFIXES)
+        or "/datafix/" in f"/{owner}/"
+        or "/gametest/" in f"/{owner}/"
     )
 
 
 def _is_client_or_non_gameplay_class(parsed: ParsedClass) -> bool:
     name = parsed.this_class
-    if (
-        "/client/" in f"/{name}/"
-        or name.startswith("net/minecraft/client/")
-        or "/datafix/" in f"/{name}/"
-        or "/gametest/" in f"/{name}/"
-        or "/datagen/" in f"/{name}/"
-    ):
+    if _is_client_only_owner(name) or _is_datagen_only_owner(name):
         return True
     if any(anno in CLIENT_ONLY_ANNOTATIONS for anno in parsed.annotations):
         return True
@@ -1617,6 +4297,8 @@ def _is_client_or_non_gameplay_class(parsed: ParsedClass) -> bool:
 
 
 def _classify_symbol_security(owner: str) -> str | None:
+    if _is_safe_granular_owner(owner):
+        return None
     outer = owner.split("$", 1)[0]
     if outer in REFLECTION_EXACT or any(owner.startswith(p) for p in REFLECTION_PREFIXES):
         return "reflection"
@@ -1645,101 +4327,559 @@ def _validate_invokedynamic(
     cp_idx: int,
     mod_classes: set[str],
     policy: Tier2Policy,
-) -> str | None:
+    pool_calls_out: set[tuple[str, str]] | None = None,
+    pool_clinit_out: set[str] | None = None,
+    client_classes: set[str] | frozenset[str] = frozenset(),
+    datagen_classes: set[str] | frozenset[str] = frozenset(),
+    saw_branch: bool = False,
+) -> tuple[str | None, int]:
     """Validate one `0xBA invokedynamic` site against the VM's bounded allowlist.
 
-    Returns `None` when the Rust VM (`decode_invoke_dynamic`) accepts the
-    bootstrap factory, or a precise Tier-3 blocker label otherwise.
+    Returns `(blocker_or_None, client_trap_count)`.
     """
     cp = parsed.cp
     if cp_idx <= 0 or cp_idx >= len(cp) or cp[cp_idx] is None or cp[cp_idx][0] != CP_INVOKE_DYNAMIC:
-        return "invokedynamic_non_trivial"
+        return "invokedynamic_non_trivial", 0
     _, bsm_idx, nat_idx = cp[cp_idx]
     if bsm_idx < 0 or bsm_idx >= len(parsed.bootstrap_methods):
-        return "invokedynamic_non_trivial"
+        return "invokedynamic_non_trivial", 0
     if nat_idx <= 0 or nat_idx >= len(cp) or cp[nat_idx] is None or cp[nat_idx][0] != CP_NAME_AND_TYPE:
-        return "invokedynamic_non_trivial"
+        return "invokedynamic_non_trivial", 0
     _, cs_name_idx, _cs_desc_idx = cp[nat_idx]
     cs_name = _cp_utf8(cp, cs_name_idx)
 
     bsm_ref, bsm_args = parsed.bootstrap_methods[bsm_idx]
     if bsm_ref <= 0 or bsm_ref >= len(cp) or cp[bsm_ref] is None or cp[bsm_ref][0] != CP_METHOD_HANDLE:
-        return "invokedynamic_non_trivial"
+        return "invokedynamic_non_trivial", 0
     _, ref_kind, ref_idx = cp[bsm_ref]
     if ref_kind != 6:  # REF_invokeStatic
-        return "invokedynamic_non_trivial"
+        return "invokedynamic_non_trivial", 0
     try:
         bsm_owner, bsm_name, _bsm_desc = _cp_member_ref(cp, ref_idx)
     except ClassParseError:
-        return "invokedynamic_non_trivial"
+        return "invokedynamic_non_trivial", 0
 
     if bsm_owner == "java/lang/invoke/StringConcatFactory" and bsm_name in (
         "makeConcatWithConstants",
         "makeConcat",
     ):
-        return None
+        return None, 0
 
     if bsm_owner == "java/lang/runtime/ObjectMethods" and bsm_name == "bootstrap":
         if cs_name in ("toString", "hashCode", "equals") and len(bsm_args) >= 2:
             try:
                 rec_cls = _cp_class_name(cp, bsm_args[0])
             except ClassParseError:
-                return "invokedynamic_non_trivial"
+                return "invokedynamic_non_trivial", 0
             if rec_cls == parsed.this_class:
-                return None
-        return "invokedynamic_non_trivial"
+                return None, 0
+        return "invokedynamic_non_trivial", 0
+
+    if bsm_owner == "java/lang/runtime/SwitchBootstraps" and bsm_name in (
+        "typeSwitch",
+        "enumSwitch",
+    ):
+        return None, 0
 
     if bsm_owner == "java/lang/invoke/LambdaMetafactory" and bsm_name in (
         "metafactory",
         "altMetafactory",
     ):
         if len(bsm_args) < 3:
-            return "invokedynamic_non_trivial"
+            return "invokedynamic_non_trivial", 0
         if bsm_name == "altMetafactory" and len(bsm_args) >= 4:
             flag_entry = cp[bsm_args[3]] if 0 < bsm_args[3] < len(cp) else None
             if flag_entry is not None and flag_entry[0] == CP_INTEGER and (flag_entry[1] & 1) != 0:
-                return "invokedynamic_non_trivial"
+                return "invokedynamic_non_trivial", 0
         impl_mh = cp[bsm_args[1]] if 0 < bsm_args[1] < len(cp) else None
         if impl_mh is None or impl_mh[0] != CP_METHOD_HANDLE:
-            return "invokedynamic_non_trivial"
+            return "invokedynamic_non_trivial", 0
         _, impl_kind, impl_ref = impl_mh
         if not (5 <= impl_kind <= 9):
-            return "invokedynamic_non_trivial"
+            return "invokedynamic_non_trivial", 0
         try:
             impl_owner, impl_name, impl_desc = _cp_member_ref(cp, impl_ref)
         except ClassParseError:
-            return "invokedynamic_non_trivial"
+            return "invokedynamic_non_trivial", 0
+        impl_owner = _canon_shaded_guava(impl_owner)
         impl_is_static = impl_kind == 6
-        if (impl_is_static, impl_owner, impl_name, impl_desc) in NON_REFLECTIVE_CLASS_METHODS:
-            return None
+        if _is_datagen_only_owner(impl_owner, datagen_classes) or _descriptor_mentions_datagen_only(
+            impl_desc, datagen_classes
+        ):
+            # Datagen method references / builder callbacks (e.g. Registrate `.blockstate(AssetLookup::...)`)
+            # never execute on a gameplay server; VerifiedClassPool lowers them to `Insn::ClientOnlyTrap`.
+            return None, 1
+        if _is_client_only_owner(impl_owner, client_classes):
+            if saw_branch:
+                return None, 1
+            return f"client_only_unconditional:{impl_owner}", 0
+        if _is_safe_granular_call(impl_is_static, impl_owner, impl_name, impl_desc):
+            return None, 0
+        if impl_kind == 8 and impl_name == "<init>" and impl_owner in BUILTIN_ARENA_CONSTRUCTORS:
+            if impl_desc in BUILTIN_ARENA_CONSTRUCTORS[impl_owner]:
+                return None, 0
+            return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}", 0
         sec = _classify_symbol_security(impl_owner)
         if sec:
-            return sec
+            return sec, 0
         if _is_pure_jdk_intrinsic(impl_is_static, impl_owner, impl_name, impl_desc):
-            return None
+            return None, 0
+        if not impl_is_static and (impl_owner, impl_name, impl_desc) in ALLOWLISTED_SAM_METHODS:
+            return None, 0
         if impl_kind == 8 and impl_name == "<init>":
             if impl_owner in BUILTIN_ARENA_CONSTRUCTORS:
                 if impl_desc in BUILTIN_ARENA_CONSTRUCTORS[impl_owner]:
-                    return None
-                return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}"
-            if impl_owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes) or impl_owner in mod_classes:
-                return None
-        if _is_tier2_host_owner(impl_owner, parsed.this_class, mod_classes, policy):
+                    return None, 0
+                return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}", 0
+            if impl_owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
+                if impl_owner in policy.strict_method_owners and not policy.allows_surface_method(
+                    impl_owner, impl_name, impl_desc
+                ):
+                    return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}", 0
+                return None, 0
+            if impl_owner in mod_classes:
+                if pool_calls_out is not None:
+                    pool_calls_out.add((impl_owner, f"{impl_name}{impl_desc}"))
+                if pool_clinit_out is not None:
+                    pool_clinit_out.add(impl_owner)
+                return None, 0
+        if impl_owner == parsed.this_class or impl_owner in mod_classes:
+            if pool_calls_out is not None:
+                pool_calls_out.add((impl_owner, f"{impl_name}{impl_desc}"))
+            if pool_clinit_out is not None and impl_owner != parsed.this_class:
+                pool_clinit_out.add(impl_owner)
+            return None, 0
+        if policy.allows_surface_method(impl_owner, impl_name, impl_desc):
+            return None, 0
+        return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}", 0
+
+    return f"invokedynamic_non_trivial:{bsm_owner}.{bsm_name}", 0
+
+
+@dataclass
+class _MethodScanFacts:
+    tier: str
+    blockers: list[str]
+    used_arena: bool
+    client_traps: int
+    pool_calls: set[tuple[str, str]]
+    pool_clinit_deps: set[str]
+    service_loader_targets: set[str] = field(default_factory=set)
+    guarded_pool_calls: set[tuple[str, str]] = field(default_factory=set)
+
+
+_DESCRIPTOR_CLASS_RE = re.compile(r"L([^;]+);")
+
+
+def _descriptor_mentions_client_only(
+    descriptor: str,
+    client_classes: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    for m in _DESCRIPTOR_CLASS_RE.finditer(descriptor):
+        if _is_client_only_owner(m.group(1), client_classes):
+            return True
+    return False
+
+
+def _descriptor_mentions_datagen_only(
+    descriptor: str,
+    datagen_classes: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    for m in _DESCRIPTOR_CLASS_RE.finditer(descriptor):
+        if _is_datagen_only_owner(m.group(1), datagen_classes):
+            return True
+    return False
+
+
+def _raw_jvm_insn_len(code: bytes, pc: int) -> int | None:
+    """Raw JVMS instruction width at `pc` (1:1 mirror of `raw_jvm_insn_len` in `bytecode_subset_vm.rs`)."""
+    n = len(code)
+    if pc >= n:
+        return None
+    op = code[pc]
+    if op == 0xaa:
+        pad = (4 - ((pc + 1) % 4)) % 4
+        base = pc + 1 + pad
+        if base + 12 > n:
             return None
-        return f"invokedynamic_lambda_target:{impl_owner}.{impl_name}"
+        _def, lo, hi = struct.unpack(">iii", code[base : base + 12])
+        if hi < lo or (hi - lo + 1) > 4096:
+            return None
+        total = (base + 12 + (hi - lo + 1) * 4) - pc
+        return total if pc + total <= n else None
+    if op == 0xab:
+        pad = (4 - ((pc + 1) % 4)) % 4
+        base = pc + 1 + pad
+        if base + 8 > n:
+            return None
+        _def, npairs = struct.unpack(">ii", code[base : base + 8])
+        if npairs < 0 or npairs > 4096:
+            return None
+        total = (base + 8 + npairs * 8) - pc
+        return total if pc + total <= n else None
+    if op == 0xc4:
+        if pc + 1 >= n:
+            return None
+        total = 6 if code[pc + 1] == 0x84 else 4
+        return total if pc + total <= n else None
+    oplen = OPCODE_OPERAND_LEN.get(op, 0)
+    total = 1 + oplen
+    return total if pc + total <= n else None
 
-    return f"invokedynamic_non_trivial:{bsm_owner}.{bsm_name}"
+
+def _count_descriptor_params_and_ret(desc: str) -> tuple[int, bool] | None:
+    if not desc.startswith("("):
+        return None
+    close = desc.find(")")
+    if close < 0 or close + 1 >= len(desc):
+        return None
+    params = desc[1:close]
+    count = 0
+    i = 0
+    while i < len(params):
+        ch = params[i]
+        if ch == "[":
+            i += 1
+            continue
+        if ch == "L":
+            semi = params.find(";", i + 1)
+            if semi < 0:
+                return None
+            count += 1
+            i = semi + 1
+        elif ch in "ZBCSIFJD":
+            count += 1
+            i += 1
+        else:
+            return None
+    return count, desc[close + 1 :] != "V"
 
 
-def _scan_method(
+def _compute_dedicated_server_live_offsets(
+    code: bytes,
+    cp: list[Any],
+    exception_table: tuple[tuple[int, int, int, str | None], ...],
+) -> set[int] | None:
+    """1:1 mirror of `compute_dedicated_server_live_offsets` in `bytecode_subset_vm.rs`.
+
+    Returns the set of dedicated-server-reachable bytecode offsets when at least one
+    `Dist` / `FMLEnvironment.dist` / `FMLLoader.getDist()` / `DatagenModLoader.isRunningDataGen()`
+    branch is proven constant; returns `None` otherwise so normal methods pay zero overhead.
+    """
+    n = len(code)
+    has_probe = False
+    scan = 0
+    while scan < n:
+        w = _raw_jvm_insn_len(code, scan)
+        if w is None:
+            return None
+        op = code[scan]
+        if op in (0xb2, 0xb6, 0xb8) and scan + 2 < n:
+            idx = struct.unpack(">H", code[scan + 1 : scan + 3])[0]
+            try:
+                cls, name, _ = _cp_member_ref(cp, idx)
+            except ClassParseError:
+                cls, name = "", ""
+            if op == 0xb2 and (cls, name) in (
+                ("net/neoforged/fml/loading/FMLEnvironment", "dist"),
+                ("net/minecraftforge/fml/loading/FMLEnvironment", "dist"),
+                ("net/neoforged/api/distmarker/Dist", "CLIENT"),
+                ("net/neoforged/api/distmarker/Dist", "DEDICATED_SERVER"),
+                ("net/minecraftforge/api/distmarker/Dist", "CLIENT"),
+                ("net/minecraftforge/api/distmarker/Dist", "DEDICATED_SERVER"),
+            ):
+                has_probe = True
+                break
+            if op in (0xb6, 0xb8) and (cls, name) in (
+                ("net/neoforged/neoforge/data/loading/DatagenModLoader", "isRunningDataGen"),
+                ("net/minecraftforge/data/loading/DatagenModLoader", "isRunningDataGen"),
+                ("net/neoforged/fml/loading/FMLLoader", "getDist"),
+                ("net/minecraftforge/fml/loading/FMLLoader", "getDist"),
+            ):
+                has_probe = True
+                break
+        scan += w
+    if not has_probe:
+        return None
+
+    # Symbolic tags: 0=Unknown, 1=DistServer, 2=DistClient, 3=BoolTrue, 4=BoolFalse
+    UNK, DIST_SRV, DIST_CLI, B_TRUE, B_FALSE = 0, 1, 2, 3, 4
+    live: set[int] = set()
+    branch_consensus: dict[int, bool | None] = {}
+    visited: dict[int, list[int]] = {}
+    worklist: deque[tuple[int, list[int]]] = deque([(0, [])])
+    activated_handlers: set[int] = set()
+    steps = 0
+
+    while worklist:
+        pc, stk = worklist.popleft()
+        steps += 1
+        if steps > 16384 or pc < 0 or pc >= n:
+            return None
+        prev = visited.get(pc)
+        if prev is None:
+            visited[pc] = list(stk)
+        elif len(prev) != len(stk):
+            if not prev:
+                continue
+            visited[pc] = []
+            stk = []
+        else:
+            diff = False
+            for i in range(len(prev)):
+                m = prev[i] if prev[i] == stk[i] else UNK
+                if m != prev[i]:
+                    prev[i] = m
+                    diff = True
+            if not diff:
+                continue
+            stk = list(prev)
+
+        live.add(pc)
+        for hi, (sp, ep, hp, _catch) in enumerate(exception_table):
+            if sp <= pc < ep and hi not in activated_handlers:
+                activated_handlers.add(hi)
+                worklist.append((hp, [UNK]))
+
+        w = _raw_jvm_insn_len(code, pc)
+        if w is None:
+            return None
+        op = code[pc]
+        nxt = pc + w
+
+        if op in (0x99, 0x9a, 0xa5, 0xa6):
+            rel = struct.unpack(">h", code[pc + 1 : pc + 3])[0]
+            tgt = pc + rel
+            if tgt < 0 or tgt >= n:
+                return None
+            proven: bool | None = None
+            if op == 0x99:
+                top = stk.pop() if stk else UNK
+                proven = True if top == B_FALSE else (False if top == B_TRUE else None)
+            elif op == 0x9a:
+                top = stk.pop() if stk else UNK
+                proven = False if top == B_FALSE else (True if top == B_TRUE else None)
+            else:
+                b = stk.pop() if stk else UNK
+                a = stk.pop() if stk else UNK
+                eq: bool | None = None
+                if (a, b) in ((DIST_SRV, DIST_CLI), (DIST_CLI, DIST_SRV)):
+                    eq = False
+                elif (a, b) in ((DIST_SRV, DIST_SRV), (DIST_CLI, DIST_CLI)):
+                    eq = True
+                if eq is not None:
+                    proven = eq if op == 0xa5 else (not eq)
+            if pc not in branch_consensus:
+                branch_consensus[pc] = proven
+            elif branch_consensus[pc] != proven:
+                branch_consensus[pc] = None
+            decision = branch_consensus[pc]
+            if decision is True:
+                worklist.append((tgt, stk))
+            elif decision is False:
+                if nxt < n:
+                    worklist.append((nxt, stk))
+            else:
+                worklist.append((tgt, list(stk)))
+                if nxt < n:
+                    worklist.append((nxt, stk))
+            continue
+
+        if op == 0xa7:
+            tgt = pc + struct.unpack(">h", code[pc + 1 : pc + 3])[0]
+            if tgt < 0 or tgt >= n:
+                return None
+            worklist.append((tgt, stk))
+            continue
+        if op == 0xc8:
+            tgt = pc + struct.unpack(">i", code[pc + 1 : pc + 5])[0]
+            if tgt < 0 or tgt >= n:
+                return None
+            worklist.append((tgt, stk))
+            continue
+        if op in (0x9b, 0x9c, 0x9d, 0x9e, 0xc6, 0xc7):
+            if stk:
+                stk.pop()
+            tgt = pc + struct.unpack(">h", code[pc + 1 : pc + 3])[0]
+            if tgt < 0 or tgt >= n:
+                return None
+            worklist.append((tgt, list(stk)))
+            if nxt < n:
+                worklist.append((nxt, stk))
+            continue
+        if op in (0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4):
+            if stk:
+                stk.pop()
+            if stk:
+                stk.pop()
+            tgt = pc + struct.unpack(">h", code[pc + 1 : pc + 3])[0]
+            if tgt < 0 or tgt >= n:
+                return None
+            worklist.append((tgt, list(stk)))
+            if nxt < n:
+                worklist.append((nxt, stk))
+            continue
+        if op == 0xaa:
+            if stk:
+                stk.pop()
+            pad = (4 - ((pc + 1) % 4)) % 4
+            base = pc + 1 + pad
+            deft, lo, hi = struct.unpack(">iii", code[base : base + 12])
+            for rel in (deft, *(struct.unpack(">i", code[base + 12 + i * 4 : base + 16 + i * 4])[0] for i in range(hi - lo + 1))):
+                tgt = pc + rel
+                if tgt < 0 or tgt >= n:
+                    return None
+                worklist.append((tgt, list(stk)))
+            continue
+        if op == 0xab:
+            if stk:
+                stk.pop()
+            pad = (4 - ((pc + 1) % 4)) % 4
+            base = pc + 1 + pad
+            deft, npairs = struct.unpack(">ii", code[base : base + 8])
+            for rel in (deft, *(struct.unpack(">i", code[base + 8 + i * 8 + 4 : base + 12 + i * 8 + 4])[0] for i in range(npairs))):
+                tgt = pc + rel
+                if tgt < 0 or tgt >= n:
+                    return None
+                worklist.append((tgt, list(stk)))
+            continue
+        if op in (0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xbf):
+            continue
+
+        if op == 0xb2:
+            idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
+            try:
+                cls, name, _ = _cp_member_ref(cp, idx)
+            except ClassParseError:
+                cls, name = "", ""
+            if (cls, name) in (
+                ("net/neoforged/fml/loading/FMLEnvironment", "dist"),
+                ("net/minecraftforge/fml/loading/FMLEnvironment", "dist"),
+                ("net/neoforged/api/distmarker/Dist", "DEDICATED_SERVER"),
+                ("net/minecraftforge/api/distmarker/Dist", "DEDICATED_SERVER"),
+            ):
+                stk.append(DIST_SRV)
+            elif (cls, name) in (
+                ("net/neoforged/api/distmarker/Dist", "CLIENT"),
+                ("net/minecraftforge/api/distmarker/Dist", "CLIENT"),
+            ):
+                stk.append(DIST_CLI)
+            else:
+                stk.append(UNK)
+        elif op in (0xb6, 0xb7, 0xb8, 0xb9):
+            idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
+            try:
+                cls, name, desc = _cp_member_ref(cp, idx)
+            except ClassParseError:
+                stk.clear()
+                cls, name, desc = "", "", ""
+            pr = _count_descriptor_params_and_ret(desc) if desc else None
+            if pr is None:
+                stk.clear()
+            else:
+                nparams, has_ret = pr
+                for _ in range(nparams):
+                    if stk:
+                        stk.pop()
+                recv = None if op == 0xb8 else (stk.pop() if stk else UNK)
+                if has_ret:
+                    if cls in ("net/neoforged/api/distmarker/Dist", "net/minecraftforge/api/distmarker/Dist") and name == "isClient" and recv == DIST_SRV:
+                        stk.append(B_FALSE)
+                    elif cls in ("net/neoforged/api/distmarker/Dist", "net/minecraftforge/api/distmarker/Dist") and name == "isDedicatedServer" and recv == DIST_SRV:
+                        stk.append(B_TRUE)
+                    elif cls in ("net/neoforged/neoforge/data/loading/DatagenModLoader", "net/minecraftforge/data/loading/DatagenModLoader") and name == "isRunningDataGen":
+                        stk.append(B_FALSE)
+                    elif cls in ("net/neoforged/fml/loading/FMLLoader", "net/minecraftforge/fml/loading/FMLLoader") and name == "getDist":
+                        stk.append(DIST_SRV)
+                    else:
+                        stk.append(UNK)
+        elif op == 0x57:
+            if stk:
+                stk.pop()
+        elif op == 0x59:
+            stk.append(stk[-1] if stk else UNK)
+        elif (0x01 <= op <= 0x2d) or op == 0xbb:
+            stk.append(UNK)
+        elif 0x2e <= op <= 0x35:
+            if stk:
+                stk.pop()
+            if stk:
+                stk.pop()
+            stk.append(UNK)
+        elif (0x36 <= op <= 0x4e) or op in (0xb3, 0xc2, 0xc3):
+            if stk:
+                stk.pop()
+        elif 0x4f <= op <= 0x56:
+            for _ in range(3):
+                if stk:
+                    stk.pop()
+        elif op == 0xb5:
+            if stk:
+                stk.pop()
+            if stk:
+                stk.pop()
+        else:
+            stk.clear()
+        if nxt < n:
+            worklist.append((nxt, stk))
+
+    if not any(v is not None for v in branch_consensus.values()):
+        return None
+    return live
+
+
+def _is_safe_constant_private_field(
+    target_class: str,
+    field_name: str,
+    is_write: bool,
+    policy: Tier2Policy,
+) -> bool:
+    """1:1 mirror of `is_safe_constant_private_field` in `bytecode_subset_vm.rs`."""
+    if _classify_symbol_security(target_class) is not None:
+        return False
+    explicit_rw = (
+        ("net/minecraft/world/level/block/state/BlockBehaviour$Properties", "drops"),
+        ("net/minecraft/server/network/ServerGamePacketListenerImpl", "aboveGroundTickCount"),
+        ("net/minecraft/server/network/ServerGamePacketListenerImpl", "aboveGroundVehicleTickCount"),
+    )
+    if (target_class, field_name) in explicit_rw:
+        return True
+    if is_write:
+        return False
+    return policy.has_surface_field_name(target_class, field_name, allow_at=True)
+
+
+def _scan_method_detailed(
     parsed: ParsedClass,
     method: ParsedMethod,
-    mod_classes: set[str],
+    pool_classes: set[str],
     policy: Tier2Policy,
-) -> tuple[str, list[str], bool]:
-    """Classify one method -> (tier, blockers, used_arena_value_object)."""
+    client_classes: set[str] | frozenset[str] = frozenset(),
+    datagen_classes: set[str] | frozenset[str] = frozenset(),
+) -> _MethodScanFacts:
+    """Scan one method for direct blockers + multi-class pool call-graph dependencies."""
     blockers: list[str] = []
     used_arena = False
+    client_traps = 0
+    pool_calls: set[tuple[str, str]] = set()
+    guarded_pool_calls: set[tuple[str, str]] = set()
+    pool_clinit_deps: set[str] = set()
+    service_loader_targets: set[str] = set()
+
+    # JVMS §5.4.3: a method annotated `@OnlyIn(Dist.CLIENT)` / `@Environment(EnvType.CLIENT)`
+    # or whose parameter/return descriptor mentions a Dist.CLIENT-only or datagen-only class
+    # can never be legitimately invoked on a dedicated gameplay server; VerifiedClassPool lowers
+    # it to a fail-closed `Insn::ClientOnlyTrap` rather than poisoning server methods on the class.
+    if (
+        any(anno in CLIENT_ONLY_ANNOTATIONS for anno in method.annotations)
+        or (
+            "__MEGU_CLIENT_EVENT_SUBSCRIBER__" in parsed.annotations
+            and any(anno in _SUBSCRIBE_EVENT_ANNOTATIONS for anno in method.annotations)
+        )
+        or _descriptor_mentions_client_only(method.descriptor, client_classes)
+        or _descriptor_mentions_datagen_only(method.descriptor, datagen_classes)
+    ):
+        return _MethodScanFacts(TIER2_ZERO_JVM_WASM, [], False, 1, pool_calls, pool_clinit_deps)
 
     for anno in method.annotations:
         if anno in UNLIFTABLE_MIXIN_ANNOTATIONS:
@@ -1749,8 +4889,8 @@ def _scan_method(
         blockers.append("native_method")
     if method.code is None:
         if blockers:
-            return (TIER3_MINIMAL_JVM, blockers, False)
-        return (TIER1_DATA_DRIVEN, [], False)
+            return _MethodScanFacts(TIER3_MINIMAL_JVM, blockers, False, 0, pool_calls, pool_clinit_deps)
+        return _MethodScanFacts(TIER1_DATA_DRIVEN, [], False, 0, pool_calls, pool_clinit_deps)
 
     if method.exception_table_len > 0:
         if 0xbf not in policy.allowed_opcodes:
@@ -1763,16 +4903,87 @@ def _scan_method(
                 if start_pc >= end_pc or end_pc > code_len or handler_pc >= code_len:
                     blockers.append("exception_handler_malformed")
                     break
-                if catch_cls is not None:
+                if catch_cls is not None and catch_cls not in _SAFE_GRANULAR_CONSTRUCTIBLE_OWNERS:
                     sec = _classify_symbol_security(catch_cls)
                     if sec:
                         blockers.append(sec)
 
     code = method.code
     n = len(code)
+    live_offsets = _compute_dedicated_server_live_offsets(code, parsed.cp, method.exception_table)
+    # Pre-scan branch targets for basic-block boundaries (1:1 mirror of `verify_constant_obf_reflection`).
+    branch_target_pcs: set[int] = set()
+    scan_pc = 0
+    while scan_pc < n:
+        sw = _raw_jvm_insn_len(code, scan_pc)
+        if sw is None:
+            break
+        sop = code[scan_pc]
+        if sop in _CONDITIONAL_BRANCH_OPCODES or sop == 0xa7:
+            branch_target_pcs.add(scan_pc + struct.unpack(">h", code[scan_pc + 1 : scan_pc + 3])[0])
+        elif sop == 0xc8:
+            branch_target_pcs.add(scan_pc + struct.unpack(">i", code[scan_pc + 1 : scan_pc + 5])[0])
+        scan_pc += sw
+
     pc = 0
+    # Deferred synthetic lambdas (`ACC_SYNTHETIC` + `lambda$...`, e.g. `DistExecutor.safeRunForDist`
+    # or `CreateRegistrate.customRenderedItem(() -> ClientModel::new)`) are only invoked if their
+    # caller takes the client branch; lowering client/datagen sites inside them to `Insn::ClientOnlyTrap`
+    # matches `bytecode_subset_vm.rs` 1:1 and remains strictly fail-closed if ever invoked on server.
+    # Authoritative Vanilla 1.21.1 / NeoForge 21.1.172 dedicated-server-dead client
+    # rendering callbacks: dedicated server never invokes these overrides, and Rust VM
+    # lowers any client-only API references inside them to fail-closed `Insn::ClientOnlyTrap`
+    # (hard security blockers like reflection/IO/unsafe inside them STILL fail closed).
+    _SERVER_DEAD_CLIENT_CALLBACKS = {
+        (
+            "animateTick",
+            "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)V",
+        ),
+        (
+            "appendHoverText",
+            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/Item$TooltipContext;Ljava/util/List;Lnet/minecraft/world/item/TooltipFlag;)V",
+        ),
+        ("initializeClient", "(Ljava/util/function/Consumer;)V"),
+        ("getModelData", "()Lnet/neoforged/neoforge/client/model/data/ModelData;"),
+        ("getRenderBoundingBox", "()Lnet/minecraft/world/phys/AABB;"),
+        ("getTooltipImage", "(Lnet/minecraft/world/item/ItemStack;)Ljava/util/Optional;"),
+    }
+    saw_branch = (
+        ((method.access_flags & 0x1000) != 0 and method.name.startswith("lambda$"))
+        or (method.name, method.descriptor) in _SERVER_DEAD_CLIENT_CALLBACKS
+    )
+    last_ldc_class: str | None = None
+    last_ldc_string: str | None = None
+    prev_was_dist_client = False
+    # Basic-block instruction history for constant-target ObfuscationReflectionHelper verification:
+    # elements are `(op, ldc_class_or_None, ldc_str_or_None)`.
+    bb_history: list[tuple[int, str | None, str | None]] = []
     while pc < n:
         op = code[pc]
+        if pc in branch_target_pcs:
+            bb_history.clear()
+        if live_offsets is not None and pc not in live_offsets:
+            # Dedicated-server dead-branch proof (Wave 5): bytecode unreachable on
+            # dedicated server lowers to fail-closed `Insn::ClientOnlyTrap`.
+            w_dead = _raw_jvm_insn_len(code, pc)
+            if w_dead is None:
+                raise ClassParseError(f"truncated dead opcode 0x{op:02x} at {pc}")
+            client_traps += 1
+            last_ldc_class = None
+            last_ldc_string = None
+            prev_was_dist_client = False
+            bb_history.clear()
+            pc += w_dead
+            continue
+
+        if op in _CONDITIONAL_BRANCH_OPCODES:
+            saw_branch = True
+            last_ldc_class = None
+            last_ldc_string = None
+        elif op not in (0x12, 0x13, 0xb8):
+            last_ldc_class = None
+            if op not in (0x01, 0x03, 0x04):
+                last_ldc_string = None
         if op not in policy.allowed_opcodes:
             reason = policy.blocker_reasons.get(op)
             blockers.append(reason or f"unsupported_opcode:0x{op:02x}")
@@ -1785,6 +4996,8 @@ def _scan_method(
             _default, low, high = struct.unpack(">iii", code[off : off + 12])
             if high < low or (high - low + 1) > 4096:
                 raise ClassParseError(f"malformed tableswitch bounds {low}..{high}")
+            prev_was_dist_client = False
+            bb_history.clear()
             pc = off + 12 + (high - low + 1) * 4
             continue
         if op == 0xab:  # lookupswitch
@@ -1795,12 +5008,16 @@ def _scan_method(
             _default, npairs = struct.unpack(">ii", code[off : off + 8])
             if npairs < 0 or npairs > 4096:
                 raise ClassParseError(f"malformed lookupswitch npairs {npairs}")
+            prev_was_dist_client = False
+            bb_history.clear()
             pc = off + 8 + npairs * 8
             continue
         if op == 0xc4:  # wide
             if pc + 1 >= n:
                 raise ClassParseError(f"truncated wide at {pc}")
             sub = code[pc + 1]
+            prev_was_dist_client = False
+            bb_history.append((op, None, None))
             pc += 6 if sub == 0x84 else 4
             continue
 
@@ -1808,57 +5025,212 @@ def _scan_method(
         if pc + 1 + oplen > n:
             raise ClassParseError(f"truncated opcode 0x{op:02x} at {pc}")
 
+        cur_ldc_cls: str | None = None
+        cur_ldc_str: str | None = None
+        cur_is_dist_client = False
+
         if op in (0x12, 0x13):  # ldc, ldc_w
             idx = code[pc + 1] if op == 0x12 else struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             if 0 < idx < len(parsed.cp) and parsed.cp[idx] is not None and parsed.cp[idx][0] == CP_CLASS:
                 target = _cp_class_name(parsed.cp, idx)
+                last_ldc_class = target
+                last_ldc_string = None
+                cur_ldc_cls = target
                 base = _strip_array_base_class(target)
-                if base is not None:
+                if (
+                    base is not None
+                    and base != "java/lang/Class"
+                    and base not in _SAFE_GRANULAR_CONSTRUCTIBLE_OWNERS
+                    and not _is_client_only_owner(base, client_classes)
+                    and not _is_datagen_only_owner(base, datagen_classes)
+                ):
                     sec = _classify_symbol_security(base)
                     if sec:
                         blockers.append(sec)
+            elif 0 < idx < len(parsed.cp) and parsed.cp[idx] is not None and parsed.cp[idx][0] == CP_STRING:
+                last_ldc_class = None
+                last_ldc_string = _cp_utf8(parsed.cp, parsed.cp[idx][1])
+                cur_ldc_str = last_ldc_string
+            else:
+                last_ldc_class = None
+                last_ldc_string = None
         elif op in (0xb2, 0xb3, 0xb4, 0xb5):  # field access
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             owner, fname, fdesc = _cp_member_ref(parsed.cp, idx)
-            sec = _classify_symbol_security(owner)
-            if sec:
-                blockers.append(sec)
-            elif owner != parsed.this_class and owner not in mod_classes:
-                # Reading a well-known static (`Direction.NORTH`, `ItemStack.EMPTY`,
-                # `Boolean.TRUE`, `Codec.INT`, `Locale.ROOT`, `kotlin.Unit.INSTANCE`)
-                # or a backed read-only value field (`Level.isClientSide`, `Level.random`,
-                # `Abilities.instabuild`, `Vec3.*`, `AABB.*`) is allowed; writing is not.
-                if not (
-                    (op == 0xb2 and (owner in policy.safe_owners or (owner, fname, fdesc) in PURE_STATIC_CONST_FIELDS))
-                    or (op == 0xb4 and (owner, fname, fdesc) in HOST_READONLY_FIELDS)
-                ):
-                    blockers.append(f"foreign_field_access:{owner}.{fname}")
+            owner = _canon_shaded_guava(owner)
+            if (
+                op == 0xb2
+                and owner in ("net/neoforged/api/distmarker/Dist", "net/minecraftforge/api/distmarker/Dist")
+                and fname == "CLIENT"
+            ):
+                cur_is_dist_client = True
+            if _is_client_only_owner(owner, client_classes) or (
+                _is_datagen_only_owner(owner, datagen_classes)
+                and not (op == 0xb2 and owner in pool_classes)
+            ):
+                if saw_branch:
+                    client_traps += 1
+                else:
+                    blockers.append(f"client_only_unconditional:{owner}")
+            elif op == 0xb2 and (owner, fname, fdesc) in PURE_STATIC_CONST_FIELDS:
+                pass
+            elif op in (0xb4, 0xb5) and owner == "java/awt/Point" and fname in ("x", "y") and fdesc == "I":
+                pass
+            else:
+                sec = _classify_symbol_security(owner)
+                if sec:
+                    blockers.append(sec)
+                elif owner == parsed.this_class:
+                    pass
+                elif owner in pool_classes:
+                    pool_clinit_deps.add(owner)
+                else:
+                    surface_has_field = policy.allows_surface_field(owner, fname, fdesc)
+                    surface_has_public_field = (
+                        op == 0xb5
+                        and (
+                            (
+                                policy.is_backed_mutable_surface_owner(owner)
+                                and policy.allows_surface_field(owner, fname, fdesc, allow_at=False)
+                            )
+                            or _is_safe_constant_private_field(owner, fname, True, policy)
+                        )
+                    )
+                    if not (
+                        (
+                            op == 0xb2
+                            and owner in policy.safe_owners
+                            and (owner not in policy.strict_method_owners or surface_has_field)
+                        )
+                        or (op == 0xb4 and (owner, fname, fdesc) in HOST_READONLY_FIELDS)
+                        or (op == 0xb4 and surface_has_field)
+                        or surface_has_public_field
+                    ):
+                        blockers.append(f"foreign_field_access:{owner}.{fname}")
         elif op in (0xb6, 0xb7, 0xb8, 0xb9):  # invoke*
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             owner, mname, mdesc = _cp_member_ref(parsed.cp, idx)
-            if (op == 0xb8, owner, mname, mdesc) in NON_REFLECTIVE_CLASS_METHODS:
+            owner = _canon_shaded_guava(owner)
+            if (
+                op == 0xb8
+                and owner
+                in (
+                    "net/neoforged/fml/util/ObfuscationReflectionHelper",
+                    "net/minecraftforge/fml/util/ObfuscationReflectionHelper",
+                )
+                and (
+                    (mname == "getPrivateValue" and mdesc == "(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;")
+                    or (mname == "setPrivateValue" and mdesc == "(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V")
+                )
+            ):
+                # 1:1 mirror of `verify_constant_obf_reflection`: ONLY compile-time
+                # constant `Class` + `String` targeting an allowlisted safe field is accepted.
+                is_write = mname == "setPrivateValue"
+                fld_name = bb_history[-1][2] if bb_history else None
+                tgt_cls: str | None = None
+                if fld_name is not None:
+                    for h_op, h_cls, _h_str in reversed(bb_history[-17:-1]):
+                        if h_cls is not None:
+                            tgt_cls = h_cls
+                            break
+                        if h_op in _CONDITIONAL_BRANCH_OPCODES or h_op in (0xa7, 0xc8, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xbf):
+                            break
+                if tgt_cls is not None and fld_name is not None and _is_safe_constant_private_field(tgt_cls, fld_name, is_write, policy):
+                    used_arena = True
+                else:
+                    blockers.append("reflection")
+                last_ldc_string = None
+                last_ldc_class = None
+            elif (
+                op == 0xb8
+                and owner == "java/lang/Class"
+                and mname == "forName"
+                and mdesc
+                in (
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                )
+            ):
+                # Closed-pool static constant `Class.forName("...")` (1:1 mirror of
+                # `RuntimeStdOp::ClassForName1` / `ClassForName3`): ONLY compile-time
+                # constant non-forbidden class literals are accepted; dynamic names or
+                # forbidden security targets fail closed with `"reflection"`.
+                if last_ldc_string is None:
+                    blockers.append("reflection")
+                else:
+                    target_internal = last_ldc_string.replace(".", "/")
+                    base = _strip_array_base_class(target_internal)
+                    if base is not None and _classify_symbol_security(base) is not None:
+                        blockers.append("reflection")
+                    else:
+                        used_arena = True
+                last_ldc_string = None
+                last_ldc_class = None
+            elif (
+                op == 0xb8
+                and owner == "java/util/ServiceLoader"
+                and mname == "load"
+                and mdesc
+                in (
+                    "(Ljava/lang/Class;)Ljava/util/ServiceLoader;",
+                    "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;",
+                )
+            ):
+                service_loader_targets.add(last_ldc_class or "*")
                 used_arena = True
+                last_ldc_class = None
+            elif owner.startswith("["):
+                if mname in ("clone", "equals", "hashCode", "toString", "getClass"):
+                    used_arena = True
+                else:
+                    blockers.append(f"unmapped_symbol:{owner}.{mname}")
+            elif _is_client_only_owner(owner, client_classes) or _is_datagen_only_owner(owner, datagen_classes):
+                if saw_branch:
+                    client_traps += 1
+                else:
+                    blockers.append(f"client_only_unconditional:{owner}")
+            elif _is_safe_granular_call(op == 0xb8, owner, mname, mdesc):
+                used_arena = True
+            elif op == 0xb7 and mname == "<init>" and _canon_shaded_guava(owner) in BUILTIN_ARENA_CONSTRUCTORS:
+                if _canon_shaded_guava_desc(mdesc) in BUILTIN_ARENA_CONSTRUCTORS[_canon_shaded_guava(owner)]:
+                    used_arena = True
+                else:
+                    blockers.append(f"unmapped_symbol:{owner}.{mname}")
             else:
                 sec = _classify_symbol_security(owner)
                 if sec:
                     blockers.append(sec)
                 elif op == 0xb7 and mname == "<init>" and (
-                    (owner in ("java/lang/Object", "java/lang/Record") and mdesc == "()V")
+                    (
+                        owner
+                        in (
+                            "java/lang/Object",
+                            "java/lang/Record",
+                            "java/util/AbstractCollection",
+                            "java/util/AbstractList",
+                            "java/util/AbstractSequentialList",
+                            "java/util/AbstractSet",
+                            "java/util/AbstractMap",
+                            "java/util/AbstractQueue",
+                        )
+                        and mdesc == "()V"
+                    )
                     or (owner == "java/lang/Enum" and mdesc == "(Ljava/lang/String;I)V")
                     or (owner == "kotlin/jvm/internal/Lambda" and mdesc == "(I)V")
                 ):
                     pass
-                elif op == 0xb7 and mname == "<init>" and owner in BUILTIN_ARENA_CONSTRUCTORS:
-                    if mdesc in BUILTIN_ARENA_CONSTRUCTORS[owner]:
-                        used_arena = True
-                    else:
-                        blockers.append(f"unmapped_symbol:{owner}.{mname}")
                 elif op == 0xb7 and mname == "<init>" and owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
-                    used_arena = True
+                    if owner in policy.strict_method_owners and not policy.allows_surface_method(
+                        owner, mname, mdesc
+                    ):
+                        blockers.append(f"unmapped_symbol:{owner}.{mname}")
+                    else:
+                        used_arena = True
                 elif _is_pure_jdk_intrinsic(op == 0xb8, owner, mname, mdesc):
                     used_arena = used_arena or owner in (
                         _COLLECTION_OWNERS
                         | _MAP_OWNERS
+                        | _SAFE_PURE_JDK_LEAF_OWNERS
                         | {
                             "java/lang/StringBuilder",
                             "java/util/Optional",
@@ -1867,11 +5239,15 @@ def _scan_method(
                             "java/util/EnumSet",
                             "java/util/stream/Stream",
                             "java/util/stream/IntStream",
+                            "java/util/stream/LongStream",
+                            "java/util/stream/DoubleStream",
                             "java/util/stream/Collectors",
                             "org/slf4j/LoggerFactory",
                             "org/slf4j/Logger",
                             "org/apache/logging/log4j/LogManager",
                             "org/apache/logging/log4j/Logger",
+                            "org/apache/logging/log4j/message/MessageFactory",
+                            "org/apache/logging/log4j/message/Message",
                             "com/mojang/logging/LogUtils",
                             "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
                             "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
@@ -1879,49 +5255,180 @@ def _scan_method(
                             "com/mojang/serialization/Codec",
                             "com/mojang/serialization/MapCodec",
                             "com/mojang/serialization/codecs/RecordCodecBuilder",
+                            "com/google/gson/Gson",
+                            "com/google/gson/GsonBuilder",
+                            "java/util/concurrent/CompletableFuture",
+                            "java/util/concurrent/CompletionStage",
+                            "java/util/concurrent/Future",
+                            "java/util/concurrent/locks/Lock",
+                            "java/util/concurrent/locks/ReentrantLock",
+                            "java/util/concurrent/locks/ReadWriteLock",
+                            "java/util/concurrent/locks/ReentrantReadWriteLock",
+                            "java/awt/Color",
+                            "java/text/NumberFormat",
+                            "java/text/DecimalFormat",
+                            "java/text/DateFormat",
+                            "java/text/SimpleDateFormat",
+                            "java/util/Date",
+                            "java/lang/Thread",
+                            "java/lang/StackTraceElement",
+                            "java/util/ResourceBundle",
+                            "com/google/common/util/concurrent/AtomicDouble",
+                            "java/net/URI",
+                            "org/objectweb/asm/Type",
                         }
                     )
                 elif op in (0xb6, 0xb9) and (owner, mname, mdesc) in ALLOWLISTED_SAM_METHODS:
                     pass
-                elif not _is_tier2_host_owner(owner, parsed.this_class, mod_classes, policy):
+                elif owner == parsed.this_class or owner in pool_classes:
+                    call_target = (owner, f"{mname}{mdesc}")
+                    if saw_branch:
+                        guarded_pool_calls.add(call_target)
+                    else:
+                        pool_calls.add(call_target)
+                    if owner != parsed.this_class:
+                        pool_clinit_deps.add(owner)
+                elif policy.allows_surface_method(owner, mname, mdesc):
+                    pass
+                else:
                     blockers.append(f"unmapped_symbol:{owner}.{mname}")
         elif op == 0xba:  # invokedynamic
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             if op in policy.allowed_opcodes:
-                indy_blocker = _validate_invokedynamic(parsed, idx, mod_classes, policy)
-                if indy_blocker is not None:
-                    blockers.append(indy_blocker)
+                # 1:1 mirror of `is_dead_client_dist_executor_lambda`:
+                # `getstatic Dist.CLIENT` -> `invokedynamic` -> `invokestatic DistExecutor.*RunWhenOn`.
+                is_dead_dist_exec_lambda = False
+                nxt_pc = pc + 1 + oplen
+                if prev_was_dist_client and nxt_pc + 2 < n and code[nxt_pc] == 0xb8:
+                    nxt_idx = struct.unpack(">H", code[nxt_pc + 1 : nxt_pc + 3])[0]
+                    try:
+                        n_owner, n_name, n_desc = _cp_member_ref(parsed.cp, nxt_idx)
+                    except ClassParseError:
+                        n_owner, n_name, n_desc = "", "", ""
+                    if (
+                        n_owner in ("net/minecraftforge/fml/DistExecutor", "net/neoforged/fml/DistExecutor")
+                        and n_name in ("unsafeRunWhenOn", "safeRunWhenOn", "runWhenOn")
+                        and n_desc
+                        in (
+                            "(Lnet/minecraftforge/api/distmarker/Dist;Ljava/util/function/Supplier;)V",
+                            "(Lnet/neoforged/api/distmarker/Dist;Ljava/util/function/Supplier;)V",
+                        )
+                    ):
+                        is_dead_dist_exec_lambda = True
+                if is_dead_dist_exec_lambda:
+                    client_traps += 1
+                else:
+                    indy_blocker, indy_traps = _validate_invokedynamic(
+                        parsed,
+                        idx,
+                        pool_classes,
+                        policy,
+                        pool_calls_out=guarded_pool_calls,
+                        pool_clinit_out=pool_clinit_deps,
+                        client_classes=client_classes,
+                        datagen_classes=datagen_classes,
+                        saw_branch=saw_branch,
+                    )
+                    client_traps += indy_traps
+                    if indy_blocker is not None:
+                        blockers.append(indy_blocker)
         elif op == 0xbb:  # new
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
-            owner = _cp_class_name(parsed.cp, idx)
-            sec = _classify_symbol_security(owner)
-            if sec:
-                blockers.append(sec)
-            elif owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
+            owner = _canon_shaded_guava(_cp_class_name(parsed.cp, idx))
+            if _is_client_only_owner(owner, client_classes) or _is_datagen_only_owner(owner, datagen_classes):
+                if saw_branch:
+                    client_traps += 1
+                else:
+                    blockers.append(f"client_only_unconditional:{owner}")
+            elif owner in _SAFE_GRANULAR_CONSTRUCTIBLE_OWNERS and owner in BUILTIN_ARENA_CONSTRUCTORS:
                 used_arena = True
             else:
-                blockers.append(f"object_allocation:{owner}")
-        elif op == 0xbc:  # newarray
+                sec = _classify_symbol_security(owner)
+                if sec:
+                    blockers.append(sec)
+                elif owner in (ARENA_VALUE_CLASSES | policy.arena_constructible_classes):
+                    used_arena = True
+                elif owner == parsed.this_class or owner in pool_classes:
+                    # Bounded Multi-Class Closure VM (`NewPoolObject`, Slice 2 parity)
+                    used_arena = True
+                    if owner != parsed.this_class:
+                        pool_clinit_deps.add(owner)
+                else:
+                    blockers.append(f"object_allocation:{owner}")
+        elif op in (0xbc, 0xc5):  # newarray, multianewarray
             used_arena = True
+            if op == 0xc5:
+                idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
+                target = _cp_class_name(parsed.cp, idx)
+                base = _strip_array_base_class(target)
+                if (
+                    base is not None
+                    and not _is_safe_type_check_target(base)
+                    and not _is_client_only_owner(base, client_classes)
+                    and not _is_datagen_only_owner(base, datagen_classes)
+                ):
+                    sec = _classify_symbol_security(base)
+                    if sec:
+                        blockers.append(sec)
         elif op in (0xbd, 0xc0, 0xc1):  # anewarray, checkcast, instanceof
             if op == 0xbd:
                 used_arena = True
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
             target = _cp_class_name(parsed.cp, idx)
             base = _strip_array_base_class(target)
-            if base is not None:
+            if (
+                base is not None
+                and not _is_safe_type_check_target(base)
+                and not _is_client_only_owner(base, client_classes)
+                and not _is_datagen_only_owner(base, datagen_classes)
+            ):
                 sec = _classify_symbol_security(base)
                 if sec:
                     blockers.append(sec)
 
+        prev_was_dist_client = cur_is_dist_client
+        if op in _CONDITIONAL_BRANCH_OPCODES or op in (0xa7, 0xc8, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xbf):
+            bb_history.clear()
+        else:
+            bb_history.append((op, cur_ldc_cls, cur_ldc_str))
+            if len(bb_history) > 20:
+                bb_history.pop(0)
         pc += 1 + oplen
 
     if blockers:
-        # Deduplicate preserving order
         seen: set[str] = set()
         unique = [b for b in blockers if not (b in seen or seen.add(b))]
-        return (TIER3_MINIMAL_JVM, unique, used_arena)
-    return (TIER2_ZERO_JVM_WASM, [], used_arena)
+        return _MethodScanFacts(
+            TIER3_MINIMAL_JVM,
+            unique,
+            used_arena,
+            client_traps,
+            pool_calls,
+            pool_clinit_deps,
+            service_loader_targets,
+            guarded_pool_calls,
+        )
+    return _MethodScanFacts(
+        TIER2_ZERO_JVM_WASM,
+        [],
+        used_arena,
+        client_traps,
+        pool_calls,
+        pool_clinit_deps,
+        service_loader_targets,
+        guarded_pool_calls,
+    )
+
+
+def _scan_method(
+    parsed: ParsedClass,
+    method: ParsedMethod,
+    mod_classes: set[str],
+    policy: Tier2Policy,
+) -> tuple[str, list[str], bool]:
+    """Classify one method -> (tier, blockers, used_arena_value_object)."""
+    facts = _scan_method_detailed(parsed, method, mod_classes, policy)
+    return (facts.tier, facts.blockers, facts.used_arena)
 
 
 def compute_jlink_modules(referenced_classes: set[str]) -> list[str]:
@@ -1936,10 +5443,10 @@ def compute_jlink_modules(referenced_classes: set[str]) -> list[str]:
 
 def _detect_client_only_metadata(
     zf: zipfile.ZipFile,
-) -> tuple[bool, set[str]]:
+) -> tuple[bool, set[str], bool]:
     """Mirror `ecosystem_compat.rs` / `auto_adapter.rs` authoritative client-only detection.
 
-    Returns `(is_client_only_jar, client_only_mixin_internal_classes)`.
+    Returns `(is_client_only_jar, client_only_mixin_internal_classes, has_common_mixins)`.
     Never uses heuristic package guesses — reads only loader manifests
     (`fabric.mod.json`, `META-INF/neoforge.mods.toml`, `META-INF/mods.toml`)
     and `*.mixins.json` `"client"` arrays.
@@ -2003,35 +5510,110 @@ def _detect_client_only_metadata(
                     if isinstance(item, str) and item:
                         target_set.add(f"{prefix}/{item.replace('.', '/')}")
 
-    return is_client_only_jar, client_mixins - common_mixins
+    return is_client_only_jar, client_mixins - common_mixins, common_mixins
 
 
-def classify_jar(
-    jar_path: Path,
-    shim_surface: dict[str, dict[str, set[str]]] | None = None,
-    policy: Tier2Policy | None = None,
-) -> dict[str, Any]:
-    """Classify one mod JAR without launching a JVM."""
-    policy = policy if policy is not None else default_tier2_policy()
-    tier1_classes = 0
-    tier2_classes = 0
-    tier2_arena_promoted = 0
-    tier3_classes = 0
+@dataclass
+class _ExtractedJarBundle:
+    jar_path: Path
+    is_client_only_jar: bool
+    client_only_mixins: set[str]
+    common_mixins: set[str]
+    own_classes: list[tuple[str, ParsedClass]]
+    embedded_classes: list[ParsedClass]
+    embedded_jar_count: int
+    parse_errors: list[dict[str, str]]
+    data_entries: int
+    asset_entries: int
+    has_neoforge_toml: bool
+    has_fabric_json: bool
+    service_providers: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _parse_service_manifest(raw: bytes) -> list[str]:
+    out: list[str] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        internal = cleaned.replace(".", "/")
+        if internal not in out and len(out) < 64:
+            out.append(internal)
+    return out
+
+
+def _read_nested_jarjar(
+    zf: zipfile.ZipFile,
+    embedded_out: list[ParsedClass],
+    embedded_client_out: set[str],
+    services_out: dict[str, list[str]],
+    state: dict[str, int],
+    depth: int = 0,
+) -> None:
+    """Recursively unpack bounded Jar-in-Jar archives (`META-INF/jarjar/`, `META-INF/jars/`)."""
+    if depth >= MAX_JARJAR_DEPTH:
+        return
+    for info in zf.infolist():
+        name = info.filename
+        if not name.endswith(".jar"):
+            continue
+        if not (name.startswith("META-INF/jarjar/") or name.startswith("META-INF/jars/")):
+            continue
+        if state["jars"] >= MAX_JARJAR_ENTRIES:
+            return
+        if info.file_size <= 0 or state["bytes"] + info.file_size > MAX_JARJAR_BYTES:
+            continue
+        try:
+            raw_jar = zf.read(info)
+        except Exception:
+            continue
+        state["jars"] += 1
+        state["bytes"] += len(raw_jar)
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_jar), "r") as inner_zf:
+                inner_client_jar, inner_client_mixins, _ = _detect_client_only_metadata(inner_zf)
+                embedded_client_out.update(inner_client_mixins)
+                for inner_info in inner_zf.infolist():
+                    iname = inner_info.filename
+                    if iname.startswith("META-INF/services/") and not iname.endswith("/"):
+                        svc = iname[len("META-INF/services/") :].strip().replace(".", "/")
+                        if svc and "/" in svc and inner_info.file_size <= 65536:
+                            slot = services_out.setdefault(svc, [])
+                            for impl in _parse_service_manifest(inner_zf.read(inner_info)):
+                                if impl not in slot and len(slot) < 64:
+                                    slot.append(impl)
+                        continue
+                    if not iname.endswith(".class") or iname.startswith("META-INF/versions/"):
+                        continue
+                    try:
+                        parsed = parse_class_bytes(inner_zf.read(inner_info))
+                    except ClassParseError:
+                        continue
+                    embedded_out.append(parsed)
+                    if inner_client_jar:
+                        embedded_client_out.add(parsed.this_class)
+                _read_nested_jarjar(
+                    inner_zf, embedded_out, embedded_client_out, services_out, state, depth + 1
+                )
+        except zipfile.BadZipFile:
+            continue
+
+
+def _extract_jar_bundle(jar_path: Path) -> tuple[_ExtractedJarBundle, set[str]]:
+    own_classes: list[tuple[str, ParsedClass]] = []
+    embedded_classes: list[ParsedClass] = []
+    embedded_client_classes: set[str] = set()
+    service_providers: dict[str, list[str]] = {}
     parse_errors: list[dict[str, str]] = []
-    blocker_counts: Counter[str] = Counter()
-    tier3_jdk_refs: set[str] = set()
-    tier3_class_details: list[dict[str, Any]] = []
-    covered_mc_symbols: Counter[str] = Counter()
-    missing_mc_symbols: Counter[str] = Counter()
-
-    parsed_classes: list[tuple[str, ParsedClass]] = []
     data_entries = 0
     asset_entries = 0
     has_neoforge_toml = False
     has_fabric_json = False
+    jarjar_state = {"jars": 0, "bytes": 0}
 
     with zipfile.ZipFile(jar_path, "r") as zf:
-        is_client_only_jar, client_only_mixins = _detect_client_only_metadata(zf)
+        is_client_only_jar, client_only_mixins, common_mixins = _detect_client_only_metadata(zf)
+        has_common_mixins = bool(common_mixins)
         for info in zf.infolist():
             name = info.filename
             if name.startswith("data/"):
@@ -2042,24 +5624,716 @@ def classify_jar(
                 has_neoforge_toml = True
             elif name == "fabric.mod.json":
                 has_fabric_json = True
+            elif name.startswith("META-INF/services/") and not name.endswith("/"):
+                svc = name[len("META-INF/services/") :].strip().replace(".", "/")
+                if svc and "/" in svc and info.file_size <= 65536:
+                    slot = service_providers.setdefault(svc, [])
+                    for impl in _parse_service_manifest(zf.read(info)):
+                        if impl not in slot and len(slot) < 64:
+                            slot.append(impl)
+                continue
             if not name.endswith(".class") or name.startswith("META-INF/versions/"):
                 continue
             raw_bytes = zf.read(info)
             try:
                 parsed = parse_class_bytes(raw_bytes)
-                parsed_classes.append((name, parsed))
+                own_classes.append((name, parsed))
             except ClassParseError as exc:
                 parse_errors.append({"entry": name, "error": str(exc)})
-                tier3_classes += 1
-                blocker_counts["malformed_class"] += 1
+        _read_nested_jarjar(
+            zf, embedded_classes, embedded_client_classes, service_providers, jarjar_state, 0
+        )
 
-    mod_class_names = {p.this_class for _, p in parsed_classes}
+    # Authoritative NeoForge whole-JAR client check: if EVERY `@Mod` entrypoint in the JAR
+    # explicitly carries `@Mod(dist = Dist.CLIENT)` and the JAR declares ZERO common/server
+    # mixins, FML never constructs any mod entrypoint on a dedicated server. Dual-side mods
+    # carry at least one common `@Mod` class (or common mixins) and stay common.
+    if not is_client_only_jar and not has_common_mixins and own_classes:
+        mod_entries = [
+            p for _, p in own_classes if "Lnet/neoforged/fml/common/Mod;" in p.annotations
+        ]
+        if mod_entries and all(
+            "Lnet/neoforged/api/distmarker/OnlyIn;" in p.annotations for p in mod_entries
+        ):
+            is_client_only_jar = True
 
-    for entry_name, parsed in parsed_classes:
+    bundle = _ExtractedJarBundle(
+        jar_path=jar_path,
+        is_client_only_jar=is_client_only_jar,
+        client_only_mixins=client_only_mixins,
+        common_mixins=common_mixins,
+        own_classes=own_classes,
+        embedded_classes=embedded_classes,
+        embedded_jar_count=jarjar_state["jars"],
+        parse_errors=parse_errors,
+        data_entries=data_entries,
+        asset_entries=asset_entries,
+        has_neoforge_toml=has_neoforge_toml,
+        has_fabric_json=has_fabric_json,
+        service_providers=service_providers,
+    )
+    return bundle, embedded_client_classes
+
+
+@dataclass
+class _ClosureAnalysis:
+    client_classes: set[str]
+    datagen_classes: set[str]
+    method_facts: dict[tuple[str, str], _MethodScanFacts]
+    tainted_methods: dict[tuple[str, str], list[str]]  # (cls, sig) -> blockers (direct + transitive)
+
+
+def _analyze_closure(
+    bundles: list[_ExtractedJarBundle],
+    extra_client_seed: set[str],
+    policy: Tier2Policy,
+) -> _ClosureAnalysis:
+    """Strict method-level transitive closure across JAR(s) + Jar-in-Jar + surface.
+
+    1. Builds unified class pool (`pool_by_name`) and inheritance graph (`super_class`
+       + `interfaces` + `policy.surface_hierarchy`).
+    2. Computes JVMS transitive Client-only and Datagen Tier-1 inheritance sets.
+    3. Scans every concrete method locally for direct blockers & pool call-graph edges.
+    4. Runs reverse-BFS taint propagation across the resolved call graph + `<clinit>()V`
+       dependencies so any poisoned helper method or class initializer transitively
+       rejects every caller method to Tier-3.
+    """
+    pool_by_name: dict[str, ParsedClass] = {}
+    client_classes: set[str] = set(extra_client_seed) | set(policy.surface_client_only_classes)
+    datagen_classes: set[str] = set()
+
+    for bundle in bundles:
+        for _, p in bundle.own_classes:
+            pool_by_name.setdefault(p.this_class, p)
+            if (
+                bundle.is_client_only_jar
+                or p.this_class in bundle.client_only_mixins
+                or p.this_class.split("$", 1)[0] in bundle.client_only_mixins
+                or _is_client_only_owner(p.this_class)
+                or any(a in CLIENT_ONLY_ANNOTATIONS for a in p.annotations)
+            ):
+                client_classes.add(p.this_class)
+            if _is_datagen_only_owner(p.this_class):
+                datagen_classes.add(p.this_class)
+        for p in bundle.embedded_classes:
+            pool_by_name.setdefault(p.this_class, p)
+            if (
+                _is_client_only_owner(p.this_class)
+                or any(a in CLIENT_ONLY_ANNOTATIONS for a in p.annotations)
+            ):
+                client_classes.add(p.this_class)
+            if _is_datagen_only_owner(p.this_class):
+                datagen_classes.add(p.this_class)
+
+    # Step 1: JVMS transitive Client-only & Datagen inheritance over `super_class` + `interfaces`
+    # + `policy.surface_hierarchy` (zero package-name guessing).
+    def parents_of(cname: str) -> Iterable[str]:
+        p = pool_by_name.get(cname)
+        if p is not None:
+            if p.super_class:
+                yield p.super_class
+            yield from p.interfaces
+        sup, ifaces = policy.surface_hierarchy.get(cname, (None, ()))
+        if sup:
+            yield sup
+        yield from ifaces
+
+    # Fixed-point inheritance + `@Mixin(ClientTarget)` + all-client-signature propagation
+    # across `pool_by_name` (100% JVMS/NeoForge metadata-driven; zero package-name guessing).
+    changed = True
+    while changed:
+        changed = False
+        for cname, p in pool_by_name.items():
+            if cname not in client_classes:
+                # 1. JVMS §5.3.5 super_class / interface inheritance
+                if any(_is_client_only_owner(par, client_classes) for par in parents_of(cname)):
+                    client_classes.add(cname)
+                    changed = True
+                    continue
+                # 2. `@Mixin` whose declared target classes are ALL client-only
+                #    (never applied on a dedicated server where target classes do not exist)
+                if p.mixin_targets and all(_is_client_only_owner(t, client_classes) for t in p.mixin_targets):
+                    client_classes.add(cname)
+                    changed = True
+                    continue
+                # 3. Standalone concrete helper class (`super_class` is Object/Record,
+                #    no `<clinit>`) whose EVERY non-`<init>` method descriptor directly
+                #    mentions a client-only type (e.g. client context helpers taking
+                #    `BlockEntityRendererProvider`/`PoseStack`/`Screen`/`Minecraft`).
+                #    Server subclasses (`Block`/`Item`/`BlockEntity` like `TrackBlockItem`)
+                #    that only override an optional client hook are NEVER classified client-only.
+                non_init = [m for m in p.methods if m.name not in ("<init>", "<clinit>")]
+                has_clinit = any(m.name == "<clinit>" for m in p.methods)
+                if (
+                    (p.access_flags & ACC_INTERFACE) == 0
+                    and p.super_class in ("", "java/lang/Object", "java/lang/Record")
+                    and non_init
+                    and not has_clinit
+                    and all(
+                        any(_is_client_only_owner(t, client_classes) for t in _extract_descriptor_types(m.descriptor))
+                        for m in non_init
+                    )
+                ):
+                    client_classes.add(cname)
+                    changed = True
+                    continue
+                # 3b. Pure standalone `@EventBusSubscriber(Dist.CLIENT)` listener class
+                #     (extends Object and every non-<init>/<clinit> method is `@SubscribeEvent`
+                #     or already client-only — never common Block/Item subclasses).
+                if (
+                    "__MEGU_CLIENT_EVENT_SUBSCRIBER__" in p.annotations
+                    and (p.access_flags & ACC_INTERFACE) == 0
+                    and p.super_class in ("", "java/lang/Object")
+                    and non_init
+                    and all(
+                        any(a in _SUBSCRIBE_EVENT_ANNOTATIONS or a in CLIENT_ONLY_ANNOTATIONS for a in m.annotations)
+                        or any(_is_client_only_owner(t, client_classes) for t in _extract_descriptor_types(m.descriptor))
+                        for m in non_init
+                    )
+                ):
+                    client_classes.add(cname)
+                    changed = True
+                    continue
+                # 3c. Pure client-only static holder class (e.g. `ModAnimations` /
+                #     `PartialModel` / `RenderType` constant holders): extends Object/Record,
+                #     implements no non-client server interface, has no non-client gameplay
+                #     methods, declares at least one field, and EVERY declared field descriptor
+                #     directly references a client-only type.
+                non_synthetic_fields = [
+                    (fl, fn, fd)
+                    for fl, fn, fd in p.declared_fields
+                    if (fl & 0x1000) == 0  # skip ACC_SYNTHETIC
+                ]
+                has_server_interface = any(
+                    ifc in policy.safe_owners and not _is_client_only_owner(ifc, client_classes)
+                    for ifc in p.interfaces
+                )
+                if (
+                    (p.access_flags & ACC_INTERFACE) == 0
+                    and p.super_class in ("", "java/lang/Object", "java/lang/Record")
+                    and not has_server_interface
+                    and non_synthetic_fields
+                    and all(
+                        any(_is_client_only_owner(t, client_classes) for t in _extract_descriptor_types(fd))
+                        for _, _, fd in non_synthetic_fields
+                    )
+                    and all(
+                        any(_is_client_only_owner(t, client_classes) for t in _extract_descriptor_types(m.descriptor))
+                        for m in non_init
+                    )
+                ):
+                    client_classes.add(cname)
+                    changed = True
+                    continue
+                # 4. Inner / anonymous / lambda helper class whose enclosing outer class
+                #    is already authoritatively client-only (JVMS inner-class ownership),
+                #    EXCEPT static nested types implementing a common server gameplay type
+                #    (e.g. `CannonFireParticle$Options implements ParticleOptions`).
+                if "$" in cname:
+                    outer = cname.rsplit("$", 1)[0]
+                    has_server_parent = any(
+                        par in policy.safe_owners
+                        and not _is_client_only_owner(par, client_classes)
+                        and par not in ("java/lang/Object", "java/lang/Record")
+                        for par in parents_of(cname)
+                    )
+                    if outer in client_classes and not has_server_parent:
+                        client_classes.add(cname)
+                        changed = True
+                        continue
+            if cname not in datagen_classes and cname not in client_classes:
+                # A class implementing `DataProvider` that carries server-loaded static
+                # registry fields (e.g. `RegistrateDataProvider.TYPES` / `TAG_TYPES`) stays
+                # a normal pool class: its datagen-descriptor methods (`<init>(GatherDataEvent)`
+                # / `run(CachedOutput)`) still lower to fail-closed `ClientOnlyTrap`, while its
+                # pure `<clinit>` verifies in Tier-2 without poisoning common callers.
+                has_server_static_fields = any(
+                    (fl & 0x0008) != 0  # ACC_STATIC
+                    and (fl & 0x1000) == 0  # not ACC_SYNTHETIC
+                    and not any(_is_datagen_only_owner(t, datagen_classes) for t in _extract_descriptor_types(fd))
+                    and not any(_is_client_only_owner(t, client_classes) for t in _extract_descriptor_types(fd))
+                    for fl, _, fd in p.declared_fields
+                )
+                if (
+                    any(_is_datagen_only_owner(par, datagen_classes) for par in parents_of(cname))
+                    and not (
+                        "net/minecraft/data/DataProvider" in p.interfaces
+                        and has_server_static_fields
+                    )
+                ):
+                    datagen_classes.add(cname)
+                    changed = True
+
+    # Build subtype index & method index on `pool_by_name`
+    pool_classes = set(pool_by_name.keys())
+    subtypes: dict[str, list[str]] = {}
+    methods_by_class: dict[str, dict[str, ParsedMethod]] = {}
+    for cname, p in pool_by_name.items():
+        methods_by_class[cname] = {f"{m.name}{m.descriptor}": m for m in p.methods}
+        # `@Mixin` classes are never runtime subclasses of their declared superclass.
+        if "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations:
+            continue
+        if p.super_class and p.super_class in pool_by_name:
+            subtypes.setdefault(p.super_class, []).append(cname)
+        for ifc in p.interfaces:
+            if ifc in pool_by_name:
+                subtypes.setdefault(ifc, []).append(cname)
+
+    # Step 2: Local per-method bytecode scan for every non-Tier-1 pool class
+    method_facts: dict[tuple[str, str], _MethodScanFacts] = {}
+    direct_blockers: dict[tuple[str, str], list[str]] = {}
+
+    for cname, p in pool_by_name.items():
+        if cname in client_classes or cname in datagen_classes:
+            continue
+        cls_anno_blockers = [
+            f"unliftable_mixin:{UNLIFTABLE_MIXIN_ANNOTATIONS[a]}"
+            for a in p.annotations
+            if a in UNLIFTABLE_MIXIN_ANNOTATIONS
+        ]
+        for m in p.methods:
+            sig = f"{m.name}{m.descriptor}"
+            node = (cname, sig)
+            facts = _scan_method_detailed(
+                p, m, pool_classes, policy, client_classes, datagen_classes
+            )
+            method_facts[node] = facts
+            b_list = list(cls_anno_blockers) + list(facts.blockers)
+            if b_list:
+                direct_blockers[node] = b_list
+
+    # Helper: resolve `(owner, sig)` upward inside `pool_by_name`
+    resolve_cache: dict[tuple[str, str], tuple[str, ParsedMethod] | None] = {}
+
+    def resolve_pool_up(owner: str, sig: str) -> tuple[str, ParsedMethod] | None:
+        key = (owner, sig)
+        if key in resolve_cache:
+            return resolve_cache[key]
+        visited: set[str] = set()
+        q: deque[str] = deque([owner])
+        found: tuple[str, ParsedMethod] | None = None
+        while q:
+            cur = q.popleft()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            cmap = methods_by_class.get(cur)
+            if cmap is None:
+                continue
+            m = cmap.get(sig)
+            if m is not None:
+                found = (cur, m)
+                break
+            p = pool_by_name[cur]
+            if p.super_class in pool_by_name:
+                q.append(p.super_class)
+            for ifc in p.interfaces:
+                if ifc in pool_by_name:
+                    q.append(ifc)
+        resolve_cache[key] = found
+        return found
+
+    # Helper: resolve downward concrete overrides for an abstract/interface pool method
+    impls_cache: dict[tuple[str, str], list[tuple[str, str]]] = {}
+
+    def pool_implementors(owner: str, sig: str) -> list[tuple[str, str]]:
+        key = (owner, sig)
+        if key in impls_cache:
+            return impls_cache[key]
+        visited: set[str] = set()
+        q: deque[str] = deque(subtypes.get(owner, ()))
+        out: list[tuple[str, str]] = []
+        while q:
+            cur = q.popleft()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur in client_classes or cur in datagen_classes:
+                continue
+            m = methods_by_class.get(cur, {}).get(sig)
+            if m is not None and m.code is not None:
+                out.append((cur, sig))
+            for sub in subtypes.get(cur, ()):
+                q.append(sub)
+        impls_cache[key] = out
+        return out
+
+    # Step 3: Build reverse dependency graph across pool methods + `<clinit>()V`
+    # Separate unguarded (`saw_branch == False`) vs branch-guarded / deferred-lambda
+    # (`saw_branch == True`) edges so pure `client_only_unconditional` helpers stop
+    # cleanly at a branch guard (matching `VerifiedClassPool` + `Insn::ClientOnlyTrap`),
+    # while ALL hard security/unmapped blockers still propagate across every edge fail-closed.
+    unguarded_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    guarded_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    # Cross-class `<clinit>` edges propagate ONLY for `client_tainted` (a Dist.CLIENT
+    # `<clinit>` cannot even bootstrap on a dedicated server), whereas server-bootable
+    # classes with Tier-3 `<clinit>` stay Tier-3 themselves and export read-only
+    # `frozen_statics` snapshots to Tier-2 callers (1:1 with `VerifiedClassPool::frozen_statics`).
+    client_clinit_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    iface_callers: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    guarded_iface_callers: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    iface_impl_map: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    impl_to_ifaces: dict[tuple[str, str], list[tuple[str, str]]] = {}
+
+    def add_dep(caller: tuple[str, str], callee: tuple[str, str], guarded: bool = False) -> None:
+        if caller != callee:
+            if guarded:
+                guarded_rev_deps.setdefault(callee, set()).add(caller)
+            else:
+                unguarded_rev_deps.setdefault(callee, set()).add(caller)
+
+    # Build static JAR-manifest `META-INF/services/` index per bundle & across pool.
+    pool_service_providers: dict[str, list[str]] = {}
+    class_bundle_services: dict[str, dict[str, list[str]]] = {}
+    for bundle in bundles:
+        for svc, impls in bundle.service_providers.items():
+            slot = pool_service_providers.setdefault(svc, [])
+            for imp in impls:
+                if imp not in slot:
+                    slot.append(imp)
+        for _, p in bundle.own_classes:
+            class_bundle_services.setdefault(p.this_class, bundle.service_providers)
+        for p in bundle.embedded_classes:
+            class_bundle_services.setdefault(p.this_class, bundle.service_providers)
+
+    for (cname, sig), facts in method_facts.items():
+        node = (cname, sig)
+        # Same-class `<clinit>()V` dependency (JVMS §5.5)
+        if sig != "<clinit>()V" and "<clinit>()V" in methods_by_class.get(cname, {}):
+            add_dep(node, (cname, "<clinit>()V"), guarded=False)
+        # Cross-class `<clinit>()V` dependencies:
+        # - For `client_tainted` (Dist.CLIENT `<clinit>` that crashes dedicated server boot):
+        #   unguarded cross-class `<clinit>` references propagate client taint fail-closed.
+        # - For server-bootable `hard_tainted` `<clinit>` (reflection/IO/threads at mod startup):
+        #   the owning class itself remains Tier-3 (via same-class `<clinit>` above) and exports
+        #   boot-frozen static field snapshots (`VerifiedClassPool::frozen_statics`) to Tier-2.
+        unguarded_owners = {owner for owner, _ in facts.pool_calls}
+        for dep_cls in facts.pool_clinit_deps:
+            if "<clinit>()V" in methods_by_class.get(dep_cls, {}):
+                is_guarded_clinit = dep_cls not in unguarded_owners and any(
+                    owner == dep_cls for owner, _ in facts.guarded_pool_calls
+                )
+                if not is_guarded_clinit:
+                    client_clinit_rev_deps.setdefault((dep_cls, "<clinit>()V"), set()).add(node)
+        # Static JAR-manifest `ServiceLoader.load(Class)` provider closure (1:1 with
+        # `VerifiedClassPool::verify_method_hybrid`: exact target requires all its
+        # providers to verify; wildcard `ServiceLoader.load(param)` is polymorphic
+        # over the runtime `ClassToken` and requires >=1 verified Tier-2 provider).
+        for svc_target in facts.service_loader_targets:
+            if svc_target != "*":
+                providers = pool_service_providers.get(svc_target)
+                if not providers:
+                    if svc_target not in pool_classes:
+                        direct_blockers.setdefault(node, []).append(
+                            "unmapped_symbol:java/util/ServiceLoader.load"
+                        )
+                    continue
+                for impl_cls in providers:
+                    if impl_cls in client_classes or impl_cls in datagen_classes:
+                        continue
+                    if impl_cls not in pool_classes or "<init>()V" not in methods_by_class.get(impl_cls, {}):
+                        direct_blockers.setdefault(node, []).append(
+                            "unmapped_symbol:java/util/ServiceLoader.load"
+                        )
+                        continue
+                    add_dep(node, (impl_cls, "<init>()V"), guarded=False)
+                    if "<clinit>()V" in methods_by_class.get(impl_cls, {}):
+                        add_dep(node, (impl_cls, "<clinit>()V"), guarded=False)
+            else:
+                b_svcs = class_bundle_services.get(cname) or {}
+                if not b_svcs:
+                    direct_blockers.setdefault(node, []).append(
+                        "unmapped_symbol:java/util/ServiceLoader.load"
+                    )
+                    continue
+                svc_candidates: list[tuple[str, str]] = []
+                for providers in b_svcs.values():
+                    for impl_cls in providers:
+                        if impl_cls in client_classes or impl_cls in datagen_classes:
+                            continue
+                        if impl_cls in pool_classes and "<init>()V" in methods_by_class.get(impl_cls, {}):
+                            svc_candidates.append((impl_cls, "<init>()V"))
+                if not svc_candidates:
+                    direct_blockers.setdefault(node, []).append(
+                        "unmapped_symbol:java/util/ServiceLoader.load"
+                    )
+                    continue
+                # Register as a polymorphic hybrid dispatch site (reuses `iface_impl_map`):
+                # `node` stays Tier-2 as long as >=1 provider `<init>()V` verifies in Tier-2,
+                # and runtime `ServiceLoader.load(unverifiedSvc)` returns `Tier3DispatchFallback`.
+                skey = (f"__service_loader__:{cname}", sig)
+                iface_impl_map[skey] = svc_candidates
+                for cand in svc_candidates:
+                    impl_to_ifaces.setdefault(cand, []).append(skey)
+                iface_callers.setdefault(skey, set()).add(node)
+        # Method call dependencies (unguarded + branch-guarded/deferred)
+        for is_guarded, call_set in ((False, facts.pool_calls), (True, facts.guarded_pool_calls)):
+            for callee_owner, callee_sig in call_set:
+                if callee_owner in client_classes or callee_owner in datagen_classes:
+                    continue
+                resolved = resolve_pool_up(callee_owner, callee_sig)
+                if resolved is not None:
+                    decl_cls, decl_m = resolved
+                    if decl_cls in client_classes or decl_cls in datagen_classes:
+                        continue
+                    if decl_m.code is not None:
+                        add_dep(node, (decl_cls, callee_sig), guarded=is_guarded)
+                    else:
+                        ikey = (decl_cls, callee_sig)
+                        if is_guarded:
+                            guarded_iface_callers.setdefault(ikey, set()).add(node)
+                        else:
+                            iface_callers.setdefault(ikey, set()).add(node)
+                        if ikey not in iface_impl_map:
+                            impls = pool_implementors(decl_cls, callee_sig)
+                            iface_impl_map[ikey] = impls
+                            for impl_node in impls:
+                                impl_to_ifaces.setdefault(impl_node, []).append(ikey)
+                else:
+                    callee_p = pool_by_name.get(callee_owner)
+                    if callee_p is None:
+                        continue
+                    mname, mdesc = callee_sig.split("(", 1)
+                    mdesc = "(" + mdesc
+                    inherited_ok = False
+                    visited_ext: set[str] = set()
+                    eq: deque[str] = deque([callee_owner])
+                    while eq:
+                        cur = eq.popleft()
+                        if cur in visited_ext:
+                            continue
+                        visited_ext.add(cur)
+                        if cur not in pool_by_name:
+                            if (
+                                policy.allows_surface_method(cur, mname, mdesc)
+                                or _is_pure_jdk_intrinsic(False, cur, mname, mdesc)
+                                or _is_pure_jdk_intrinsic(True, cur, mname, mdesc)
+                                or (cur, mname, mdesc) in ALLOWLISTED_SAM_METHODS
+                                or (
+                                    cur in ("java/lang/Object", "java/lang/Record", "java/lang/Enum")
+                                    and mname in ("equals", "hashCode", "toString", "getClass", "clone", "name", "ordinal", "compareTo", "<init>")
+                                )
+                            ):
+                                inherited_ok = True
+                                break
+                        for par in parents_of(cur):
+                            eq.append(par)
+                    if not inherited_ok:
+                        direct_blockers.setdefault(node, []).append(
+                            f"unmapped_symbol:{callee_owner}.{mname}"
+                        )
+
+    # Step 4: Two-channel reverse-BFS fixed-point taint propagation:
+    # - Channel 1 (`hard_tainted`): ALL non-client blockers (`reflection`, `io_net_process`,
+    #   `unsafe`, `unmapped_symbol`, `unliftable_mixin`, disallowed opcode, ...) propagate
+    #   across BOTH unguarded and branch-guarded/deferred edges (strictly fail-closed).
+    # - Channel 2 (`client_tainted`): pure `client_only_unconditional:*` traps propagate
+    #   ONLY across unguarded edges; a branch-guarded or deferred-lambda caller executes
+    #   `Insn::ClientOnlyTrap` fail-closed if that branch is ever entered at runtime.
+    hard_tainted: dict[tuple[str, str], list[str]] = {}
+    client_tainted: dict[tuple[str, str], list[str]] = {}
+    for node, reasons in direct_blockers.items():
+        hard_reasons = [r for r in reasons if not r.startswith("client_only_unconditional:")]
+        if hard_reasons:
+            hard_tainted[node] = list(hard_reasons)
+        else:
+            client_tainted[node] = list(reasons)
+
+    # Pass 4a: Hard taint across ALL edges (unguarded + guarded)
+    q_hard: deque[tuple[str, str]] = deque(hard_tainted.keys())
+    while q_hard:
+        bad_node = q_hard.popleft()
+        root_reason = hard_tainted[bad_node][0]
+        prop_reason = (
+            root_reason
+            if root_reason.startswith("transitive_pool:")
+            else f"transitive_pool:{root_reason}"
+        )
+        for caller in unguarded_rev_deps.get(bad_node, ()):
+            if caller not in hard_tainted:
+                hard_tainted[caller] = [prop_reason]
+                q_hard.append(caller)
+        for caller in guarded_rev_deps.get(bad_node, ()):
+            if caller not in hard_tainted:
+                hard_tainted[caller] = [prop_reason]
+                q_hard.append(caller)
+        if bad_node in impl_to_ifaces:
+            # Wave 6 Per-Method Hybrid Dispatch (1:1 with `VerifiedClassPool::verify_method_hybrid`):
+            # An unverified interface/virtual override NEVER back-poisons unrelated `<init>`
+            # constructors of its declaring class; instead, callers of the polymorphic site stay
+            # Tier-2 whenever >= 1 concrete implementor verifies, and runtime dispatch hitting an
+            # unverified override rolls back hook-local writes with `VmError::Tier3DispatchFallback`.
+            for ikey in impl_to_ifaces[bad_node]:
+                impls = iface_impl_map.get(ikey, ())
+                if impls and all(n in hard_tainted for n in impls):
+                    for caller in iface_callers.get(ikey, set()) | guarded_iface_callers.get(ikey, set()):
+                        if caller not in hard_tainted:
+                            hard_tainted[caller] = [prop_reason]
+                            q_hard.append(caller)
+
+    # Pass 4b: Pure client-only unconditional trap taint across UNGUARDED edges only
+    q_client: deque[tuple[str, str]] = deque(
+        n for n in client_tainted if n not in hard_tainted
+    )
+    while q_client:
+        bad_node = q_client.popleft()
+        root_reason = client_tainted[bad_node][0]
+        prop_reason = (
+            root_reason
+            if root_reason.startswith("transitive_pool:")
+            else f"transitive_pool:{root_reason}"
+        )
+        for caller in unguarded_rev_deps.get(bad_node, set()) | client_clinit_rev_deps.get(bad_node, set()):
+            if caller not in hard_tainted and caller not in client_tainted:
+                client_tainted[caller] = [prop_reason]
+                q_client.append(caller)
+        if bad_node in impl_to_ifaces:
+            for ikey in impl_to_ifaces[bad_node]:
+                impls = iface_impl_map.get(ikey, ())
+                if impls and all(n in hard_tainted or n in client_tainted for n in impls):
+                    for caller in iface_callers.get(ikey, ()):
+                        if caller not in hard_tainted and caller not in client_tainted:
+                            client_tainted[caller] = [prop_reason]
+                            q_client.append(caller)
+
+    # Pass 4c (Wave 6/7): JVMS body-proven client-only class closure (ZERO package-name guessing).
+    # Excludes all `@Mixin` classes AND all classes declared in `mixins.json` common/server arrays.
+    # A class with ZERO hard blockers is JVMS-proven client-only when:
+    #  (a) JVMS §5.5: `<clinit>()V` unconditionally traps on `Dist.CLIENT`, OR
+    #  (b) Every non-trivial live method unconditionally traps on `Dist.CLIENT`, OR
+    #  (c) JVMS §4.10.1.9: non-abstract class declaring >=1 `<init>`, EVERY `<init>` unconditionally
+    #      traps on `Dist.CLIENT`, and ZERO non-client `static` methods exist.
+    all_common_mixins: set[str] = set()
+    for b in bundles:
+        all_common_mixins.update(b.common_mixins)
+
+    body_client_added: set[str] = set()
+    for cname, p in pool_by_name.items():
+        if cname in client_classes or cname in datagen_classes or cname in all_common_mixins:
+            continue
         if (
-            is_client_only_jar
-            or parsed.this_class in client_only_mixins
-            or parsed.this_class.split("$", 1)[0] in client_only_mixins
+            "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations
+            or any(a in UNLIFTABLE_MIXIN_ANNOTATIONS for a in p.annotations)
+        ):
+            continue
+        live_methods = [
+            m
+            for m in p.methods
+            if m.code is not None
+            and not (m.name == "<init>" and m.descriptor == "()V" and len(m.code) <= 5)
+        ]
+        if not live_methods:
+            continue
+        live_sigs = [f"{m.name}{m.descriptor}" for m in live_methods]
+        if any((cname, sig) in hard_tainted for sig in live_sigs):
+            continue
+        clinit_client = (cname, "<clinit>()V") in client_tainted
+        all_live_client = all((cname, sig) in client_tainted for sig in live_sigs)
+        ctors = [m for m in p.methods if m.name == "<init>" and m.code is not None]
+        has_server_static = any(
+            (m.access_flags & 0x0008) != 0
+            and m.name != "<clinit>"
+            and (cname, f"{m.name}{m.descriptor}") not in client_tainted
+            for m in live_methods
+        )
+        all_ctors_client = (
+            (p.access_flags & (ACC_INTERFACE | 0x0400)) == 0  # non-interface, non-abstract
+            and bool(ctors)
+            and all((cname, f"{m.name}{m.descriptor}") in client_tainted for m in ctors)
+            and not has_server_static
+        )
+        if clinit_client or all_live_client or all_ctors_client:
+            body_client_added.add(cname)
+    if body_client_added:
+        client_classes.update(body_client_added)
+        inner_changed = True
+        while inner_changed:
+            inner_changed = False
+            for cname, p in pool_by_name.items():
+                if (
+                    cname in client_classes
+                    or cname in datagen_classes
+                    or cname in all_common_mixins
+                    or "$" not in cname
+                ):
+                    continue
+                if (
+                    "Lorg/spongepowered/asm/mixin/Mixin;" in p.annotations
+                    or any(a in UNLIFTABLE_MIXIN_ANNOTATIONS for a in p.annotations)
+                ):
+                    continue
+                outer = cname.rsplit("$", 1)[0]
+                if outer not in client_classes:
+                    continue
+                has_hard = any(
+                    (cname, f"{m.name}{m.descriptor}") in hard_tainted
+                    for m in p.methods
+                    if m.code is not None
+                )
+                if has_hard:
+                    continue
+                has_server_parent = any(
+                    par in policy.safe_owners
+                    and not _is_client_only_owner(par, client_classes)
+                    and par not in ("java/lang/Object", "java/lang/Record")
+                    for par in parents_of(cname)
+                )
+                if not has_server_parent:
+                    client_classes.add(cname)
+                    inner_changed = True
+
+    # Whole-JAR client-only `@Mod` proof (zero data entries, zero common mixins, zero
+    # ServiceLoader providers, >=1 `@Mod` entrypoint, and EVERY `@Mod` entrypoint is in
+    # `client_classes`): dedicated server cannot construct or initialize any entrypoint.
+    for b in bundles:
+        if b.is_client_only_jar or b.data_entries > 0 or b.common_mixins or b.service_providers:
+            continue
+        mod_entries = [
+            p
+            for _, p in b.own_classes
+            if "Lnet/neoforged/fml/common/Mod;" in p.annotations
+            or "Lnet/minecraftforge/fml/common/Mod;" in p.annotations
+        ]
+        if mod_entries and all(p.this_class in client_classes for p in mod_entries):
+            b.is_client_only_jar = True
+
+    tainted_methods: dict[tuple[str, str], list[str]] = {}
+    tainted_methods.update(client_tainted)
+    tainted_methods.update(hard_tainted)
+
+    return _ClosureAnalysis(
+        client_classes=client_classes,
+        datagen_classes=datagen_classes,
+        method_facts=method_facts,
+        tainted_methods=tainted_methods,
+    )
+
+
+def _score_jar_bundle(
+    bundle: _ExtractedJarBundle,
+    closure: _ClosureAnalysis,
+    shim_surface: dict[str, dict[str, set[str]]] | None,
+) -> dict[str, Any]:
+    tier1_classes = 0
+    tier2_classes = 0
+    tier2_arena_promoted = 0
+    tier2_client_trapped_classes = 0
+    tier2_client_trap_sites = 0
+    tier3_classes = len(bundle.parse_errors)
+    blocker_counts: Counter[str] = Counter()
+    if bundle.parse_errors:
+        blocker_counts["malformed_class"] += len(bundle.parse_errors)
+    tier3_jdk_refs: set[str] = set()
+    tier3_class_details: list[dict[str, Any]] = []
+    covered_mc_symbols: Counter[str] = Counter()
+    missing_mc_symbols: Counter[str] = Counter()
+
+    for entry_name, parsed in bundle.own_classes:
+        cname = parsed.this_class
+        if (
+            bundle.is_client_only_jar
+            or cname in closure.client_classes
+            or cname in closure.datagen_classes
             or _is_client_or_non_gameplay_class(parsed)
         ):
             tier1_classes += 1
@@ -2071,17 +6345,28 @@ def classify_jar(
                 class_blockers.append(f"unliftable_mixin:{UNLIFTABLE_MIXIN_ANNOTATIONS[anno]}")
 
         class_used_arena = False
+        class_client_traps = 0
         has_live_code = False
         for method in parsed.methods:
-            if method.name == "<init>" and method.descriptor == "()V" and method.code is not None and len(method.code) <= 5:
+            if (
+                method.name == "<init>"
+                and method.descriptor == "()V"
+                and method.code is not None
+                and len(method.code) <= 5
+            ):
                 continue
-            m_tier, m_blockers, m_arena = _scan_method(parsed, method, mod_class_names, policy)
+            sig = f"{method.name}{method.descriptor}"
+            node = (cname, sig)
+            facts = closure.method_facts.get(node)
             if method.code is not None:
                 has_live_code = True
-            if m_arena:
-                class_used_arena = True
-            if m_tier == TIER3_MINIMAL_JVM:
-                class_blockers.extend(m_blockers)
+            if facts is not None:
+                if facts.used_arena:
+                    class_used_arena = True
+                class_client_traps += facts.client_traps
+            taint = closure.tainted_methods.get(node)
+            if taint:
+                class_blockers.extend(taint)
 
         if not has_live_code and not class_blockers:
             tier1_classes += 1
@@ -2091,6 +6376,9 @@ def classify_jar(
             tier2_classes += 1
             if class_used_arena:
                 tier2_arena_promoted += 1
+            if class_client_traps > 0:
+                tier2_client_trapped_classes += 1
+                tier2_client_trap_sites += class_client_traps
             continue
 
         tier3_classes += 1
@@ -2100,7 +6388,7 @@ def classify_jar(
             blocker_counts[b] += 1
         tier3_jdk_refs.update(parsed.referenced_classes)
         tier3_class_details.append({
-            "class": parsed.this_class,
+            "class": cname,
             "entry": entry_name,
             "blockers": unique_blockers[:12],
         })
@@ -2128,8 +6416,6 @@ def classify_jar(
     total_classes = tier1_classes + tier2_classes + tier3_classes
     avoiding_jvm = tier1_classes + tier2_classes
     avoid_pct = 100.0 if total_classes == 0 else round((avoiding_jvm / total_classes) * 100.0, 2)
-    # A JAR needs the minimal JVM iff a Tier-3 class needs one, and the module
-    # closure is the exact set those classes reference (audit P1-12).
     required_modules = compute_jlink_modules(tier3_jdk_refs) if tier3_classes > 0 else []
     if tier3_classes > 0:
         jar_tier = TIER3_MINIMAL_JVM
@@ -2139,25 +6425,28 @@ def classify_jar(
         jar_tier = TIER1_DATA_DRIVEN
 
     return {
-        "jar": str(jar_path),
+        "jar": str(bundle.jar_path),
         "tier": jar_tier,
         "needs_jre": bool(required_modules),
         "required_jvm_modules": required_modules,
         "loader_hints": {
-            "neoforge_toml": has_neoforge_toml,
-            "fabric_json": has_fabric_json,
-            "client_only_jar": is_client_only_jar,
-            "data_entries": data_entries,
-            "asset_entries": asset_entries,
+            "neoforge_toml": bundle.has_neoforge_toml,
+            "fabric_json": bundle.has_fabric_json,
+            "client_only_jar": bundle.is_client_only_jar,
+            "jarjar_embedded_jars": bundle.embedded_jar_count,
+            "data_entries": bundle.data_entries,
+            "asset_entries": bundle.asset_entries,
         },
         "total_classes": total_classes,
         TIER1_DATA_DRIVEN: tier1_classes,
         TIER2_ZERO_JVM_WASM: tier2_classes,
         "tier2_arena_value_objects_promoted": tier2_arena_promoted,
+        "tier2_client_only_trapped_classes": tier2_client_trapped_classes,
+        "tier2_client_only_trap_sites": tier2_client_trap_sites,
         TIER3_MINIMAL_JVM: tier3_classes,
         "jvm_avoidance_percent": avoid_pct,
         "top_blockers": blocker_counts.most_common(20),
-        "parse_errors": parse_errors,
+        "parse_errors": bundle.parse_errors,
         "tier3_classes": tier3_class_details[:50],
         "shim_surface_diff": {
             "covered_symbol_refs": sum(covered_mc_symbols.values()),
@@ -2168,12 +6457,25 @@ def classify_jar(
     }
 
 
+def classify_jar(
+    jar_path: Path,
+    shim_surface: dict[str, dict[str, set[str]]] | None = None,
+    policy: Tier2Policy | None = None,
+) -> dict[str, Any]:
+    """Classify one mod JAR (including nested Jar-in-Jar closure) without launching a JVM."""
+    policy = policy if policy is not None else default_tier2_policy()
+    bundle, embedded_client = _extract_jar_bundle(jar_path)
+    closure = _analyze_closure([bundle], embedded_client, policy)
+    return _score_jar_bundle(bundle, closure, shim_surface)
+
+
 def count_surface_backings(surface_path: Path) -> dict[str, int]:
     """Count classes per backing tier in one `shim-surface.json`."""
     raw = json.loads(surface_path.read_text(encoding="utf-8"))
     counts = {
         "backed_core": 0,
         "generated_pure": 0,
+        "bytecode_verified_pure": 0,
         "generated_delegating": 0,
         "signature_only_unbacked": 0,
     }
@@ -2190,7 +6492,7 @@ def classify_paths(
     surface_path: Path | None = DEFAULT_SURFACE,
     policy: Tier2Policy | None = None,
 ) -> dict[str, Any]:
-    """Classify one or more JAR files or directories of JARs."""
+    """Classify one or more JAR files or directories of JARs with companion-mod closure."""
     shim_surface = (
         load_shim_surface(surface_path)
         if surface_path is not None and surface_path.is_file()
@@ -2210,6 +6512,9 @@ def classify_paths(
             extra_surfaces = [
                 p for p in SHIM_SURFACES.values() if p.resolve() != surface_path.resolve()
             ]
+            fabric_gen = ROOT / "compat" / "fabric-probe" / ".build" / "generated" / "shim-surface.json"
+            if fabric_gen.is_file() and fabric_gen.resolve() != surface_path.resolve():
+                extra_surfaces.insert(0, fabric_gen)
             policy = Tier2Policy.from_data(surface_paths=(surface_path, *extra_surfaces))
         else:
             policy = default_tier2_policy()
@@ -2222,7 +6527,15 @@ def classify_paths(
         else:
             raise FileNotFoundError(f"path not found: {item}")
 
-    reports = [classify_jar(jar, shim_surface, policy) for jar in jars]
+    bundles: list[_ExtractedJarBundle] = []
+    all_embedded_client: set[str] = set()
+    for jar in jars:
+        bundle, emb_client = _extract_jar_bundle(jar)
+        bundles.append(bundle)
+        all_embedded_client.update(emb_client)
+
+    closure = _analyze_closure(bundles, all_embedded_client, policy)
+    reports = [_score_jar_bundle(bundle, closure, shim_surface) for bundle in bundles]
     total_classes = sum(r["total_classes"] for r in reports)
     classes_by_tier = {
         TIER1_DATA_DRIVEN: sum(r[TIER1_DATA_DRIVEN] for r in reports),
@@ -2230,6 +6543,8 @@ def classify_paths(
         TIER3_MINIMAL_JVM: sum(r[TIER3_MINIMAL_JVM] for r in reports),
     }
     tier2_arena = sum(r["tier2_arena_value_objects_promoted"] for r in reports)
+    tier2_client_trapped = sum(r["tier2_client_only_trapped_classes"] for r in reports)
+    tier2_client_trap_sites = sum(r["tier2_client_only_trap_sites"] for r in reports)
     jars_by_tier = {tier: 0 for tier in TIER_RANK}
     for r in reports:
         jars_by_tier[r["tier"]] += 1
@@ -2264,6 +6579,8 @@ def classify_paths(
         "total_classes": total_classes,
         "classes_by_tier": classes_by_tier,
         "tier2_arena_value_objects_promoted": tier2_arena,
+        "tier2_client_only_trapped_classes": tier2_client_trapped,
+        "tier2_client_only_trap_sites": tier2_client_trap_sites,
         "jvm_avoidance_percent": avoid_pct,
         "top_blockers": agg_blockers.most_common(25),
         "top_missing_shim_symbols": agg_missing.most_common(40),

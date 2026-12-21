@@ -70,7 +70,8 @@ use crate::auto_adapter::AdaptationTier;
 use crate::bytecode_subset_vm::{
     emit_wasm_from_verified, parse_class_methods, parse_method_descriptor, scan_method_opcodes,
     tier2_lowerable_opcode, tier2_supported_opcode, verify_wide_method, EmittedWasmModule,
-    ParsedClassMethods, VerifiedMethod, VmError, WasmEmitOptions, WasmImportAbi, WideType,
+    ParsedClassMethods, VerifiedClassPool, VerifiedMethod, VmError, WasmEmitOptions, WasmImportAbi,
+    WideType,
 };
 use crate::tier2_arena_cache::{
     extract_static_bus_subscriptions, ArenaBudget, ArenaError, ArenaHandle, ArenaValue, CacheError,
@@ -1148,6 +1149,27 @@ impl Tier2ModCompiler {
         &self,
         request: &Tier2CompileRequest<'_>,
     ) -> Result<Tier2CompileReport, Tier2PipelineError> {
+        self.compile_inner(request, None)
+    }
+
+    /// Compile one mod class with a multi-class [`VerifiedClassPool`] holding
+    /// the sibling classes from the same mod JAR (plus nested Jar-in-Jar
+    /// libraries). Hooks whose single-class WASM lowering fails because they
+    /// invoke verified sibling helpers or pool POJOs are transitively verified
+    /// via [`VerifiedClassPool::verify_method_closure`] and dispatched zero-JVM.
+    pub fn compile_with_pool(
+        &self,
+        request: &Tier2CompileRequest<'_>,
+        pool: &VerifiedClassPool,
+    ) -> Result<Tier2CompileReport, Tier2PipelineError> {
+        self.compile_inner(request, Some(pool))
+    }
+
+    fn compile_inner(
+        &self,
+        request: &Tier2CompileRequest<'_>,
+        pool: Option<&VerifiedClassPool>,
+    ) -> Result<Tier2CompileReport, Tier2PipelineError> {
         let plan = self.plan(request.class_bytes)?;
         let class = parse_class_methods(request.class_bytes)?;
         let mut diagnostics = Vec::new();
@@ -1166,7 +1188,8 @@ impl Tier2ModCompiler {
             // a late verification or run-time failure (audit P0-6). When the
             // bounded Tier-2 VM interpreter backend is enabled, opcodes that
             // are in `TIER2_SUPPORTED_OPCODES` (`decoded_but_not_lowered`) are
-            // verified with `verify_wide_method` and dispatched zero-JVM.
+            // verified with `verify_wide_method` (or transitive pool closure)
+            // and dispatched zero-JVM.
             if let Err(reason) = opcode_gate(&class, target) {
                 if self.allow_vm_interpreter
                     && matches!(
@@ -1177,7 +1200,7 @@ impl Tier2ModCompiler {
                         }
                     )
                 {
-                    match verify_hook(&class, target) {
+                    match verify_hook_with_pool(&class, target, pool) {
                         Ok(verified) => {
                             hooks.push(Tier2CompiledHook {
                                 subscription: target.subscription.clone(),
@@ -1224,7 +1247,28 @@ impl Tier2ModCompiler {
                 Err(Tier3EscalationReason::WasmLoweringFailed { .. })
                     if self.allow_vm_interpreter =>
                 {
-                    match verify_hook(&class, target) {
+                    match verify_hook_with_pool(&class, target, pool) {
+                        Ok(verified) => {
+                            hooks.push(Tier2CompiledHook {
+                                subscription: target.subscription.clone(),
+                                class_name: target.class_name.clone(),
+                                method_name: target.method_name.clone(),
+                                method_descriptor: target.method_descriptor.clone(),
+                                export_name: entry.export_name.to_string(),
+                                wasm_bytes: Vec::new(),
+                                required_imports: Vec::new(),
+                                cache_hit: false,
+                                verified_vm: Some(verified),
+                                instance_method,
+                            });
+                        }
+                        Err(verify_err) => escalations.push(verify_err),
+                    }
+                }
+                Err(Tier3EscalationReason::HandlerVerificationFailed { .. })
+                    if self.allow_vm_interpreter && pool.is_some() =>
+                {
+                    match verify_hook_with_pool(&class, target, pool) {
                         Ok(verified) => {
                             hooks.push(Tier2CompiledHook {
                                 subscription: target.subscription.clone(),
@@ -1396,17 +1440,33 @@ fn opcode_gate(
     Ok(())
 }
 
+/// Statically verify one hook against the widened fail-closed subset,
+/// optionally resolving transitive multi-class helper calls through `pool`.
+fn verify_hook_with_pool(
+    class: &ParsedClassMethods,
+    target: &Tier2HookTarget,
+    pool: Option<&VerifiedClassPool>,
+) -> Result<VerifiedMethod, Tier3EscalationReason> {
+    let result = match pool {
+        Some(p) if p.get(&class.class_name).is_some() => p.verify_method_closure(
+            &class.class_name,
+            &target.method_name,
+            &target.method_descriptor,
+        ),
+        _ => verify_wide_method(class, &target.method_name, &target.method_descriptor),
+    };
+    result.map_err(|error| Tier3EscalationReason::HandlerVerificationFailed {
+        handler: target.escalation_handler(),
+        error: Box::new(error),
+    })
+}
+
 /// Statically verify one hook against the widened fail-closed subset.
 fn verify_hook(
     class: &ParsedClassMethods,
     target: &Tier2HookTarget,
 ) -> Result<VerifiedMethod, Tier3EscalationReason> {
-    verify_wide_method(class, &target.method_name, &target.method_descriptor).map_err(|error| {
-        Tier3EscalationReason::HandlerVerificationFailed {
-            handler: target.escalation_handler(),
-            error: Box::new(error),
-        }
-    })
+    verify_hook_with_pool(class, target, None)
 }
 
 /// Lower one verified hook to its ABI entry under the rev-3 import contract.
@@ -1895,18 +1955,18 @@ mod tests {
 
         let code = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
 
-        // A hook whose body is `monitorenter` (0xC2, outside the table).
+        // A hook whose body is deprecated `jsr` (0xA8, outside the 199-opcode table).
         let assembler = ClassAssembler::new("net/example/Gate");
         let bytes = assembler.finish(&[MethodSpec::static_method(
             "onTick",
             "(I)V",
             1,
             0,
-            code(&[&[0xC2], &[0xB1]]),
+            code(&[&[0xA8, 0x00, 0x03], &[0xB1]]),
         )]);
         let class = parse_class_methods(&bytes).expect("parse");
         let target = hook_target("onTick", "(I)V");
-        let reason = opcode_gate(&class, &target).expect_err("monitorenter is outside the table");
+        let reason = opcode_gate(&class, &target).expect_err("jsr is outside the table");
         match reason {
             Tier3EscalationReason::UnsupportedOpcode {
                 opcode,
@@ -1914,7 +1974,7 @@ mod tests {
                 decoded_but_not_lowered,
                 ..
             } => {
-                assert_eq!(opcode, 0xC2);
+                assert_eq!(opcode, 0xA8);
                 assert_eq!(offset, 0);
                 assert!(!decoded_but_not_lowered);
             }
