@@ -94,8 +94,10 @@ const ASCII_PNG_ENTRY: &str = "assets/minecraft/textures/font/ascii.png";
 /// Bound on an `indexes/*.json` asset index read — real indexes are a
 /// few hundred KB; anything larger is not a font manifest.
 const MAX_INDEX_JSON_BYTES: u64 = 32 * 1024 * 1024;
-/// Bound on a single `.hex` object read — the real Unifont packs are
-/// well under 8 MiB (which `GlyphAtlas::load_unifont_hex` re-checks).
+/// Bound on a single `.hex` object read — a full Unifont pack (BMP plus the
+/// `upper` supplementary planes, several MB) sits well under this. The art
+/// loader's own bound (`megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES`) is the same
+/// size, so a readable pack is never rejected as too large after the read.
 const MAX_HEX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_CANDIDATES: usize = 64;
 
@@ -974,8 +976,18 @@ fn hex_nibble(b: u8) -> Option<u32> {
 
 fn parse_unihex_line(line: &str) -> Option<(u32, i32, i32)> {
     let (cp_text, bits) = line.trim().split_once(':')?;
-    if cp_text.len() < 4 || cp_text.len() > 6 { return None; }
+    // Vanilla `fls.a(InputStream, fls$h)` spells a codepoint with exactly 4, 5
+    // or 6 hex digits — the BMP, plane 1 and plane 2/16 forms — so a
+    // supplementary-plane glyph measures exactly like a BMP one. A value no
+    // `char` can hold (a UTF-16 surrogate or one past `10FFFF`) contributes no
+    // metric: nothing in Megu can address it, and a metric is only meaningful
+    // for a codepoint the pen can actually be asked to draw. The art loader
+    // (`GlyphAtlas::load_unifont_hex_with_overrides`) rejects such a line as
+    // malformed pack input; this pass has no error channel, so it skips it —
+    // both passes agree that the codepoint never reaches a renderer.
+    if !(4..=6).contains(&cp_text.len()) { return None; }
     let cp = u32::from_str_radix(cp_text, 16).ok()?;
+    if char::from_u32(cp).is_none() { return None; }
     // One owner for the accepted row classes: `megu_ui::font_cjk` decides which
     // hex lengths are a Vanilla row class and how many pixels a row spans, so
     // this metric pass cannot accept a line the art loader rejects — or reject
@@ -1088,7 +1100,7 @@ pub fn compute_vanilla_font_metrics(definition: &VanillaFontDefinition, chain: &
             }
             VanillaFontProviderKind::Unihex { hex_file, size_overrides } => {
                 if let Some(logical) = direct_logical_path(hex_file) {
-                    if let Some(bytes) = chain.read_asset(&logical, 32 * 1024 * 1024) {
+                    if let Some(bytes) = chain.read_asset(&logical, MAX_HEX_OBJECT_BYTES) {
                         unihex_metrics(&mut metrics, &bytes, size_overrides, provider_rank);
                     }
                 }
@@ -1447,7 +1459,7 @@ fn load_unihex_fonts(
             continue;
         };
         let Some(logical) = direct_logical_path(hex_file) else { continue; };
-        let Some(bytes) = chain.read_asset(&logical, 32 * 1024 * 1024) else { continue; };
+        let Some(bytes) = chain.read_asset(&logical, MAX_HEX_OBJECT_BYTES) else { continue; };
         let overrides = unihex_ink_overrides(size_overrides);
         for text in hex_payloads(&bytes) {
             let Ok(pack) = GlyphAtlas::load_unifont_hex_with_overrides(&text, &overrides) else {
@@ -2488,6 +2500,82 @@ mod tests {
         assert_eq!(parse_unihex_line(&hex_line(0x4E04, "FF00F")), None);
         assert_eq!(parse_unihex_line("4E0:FF"), None);
         assert_eq!(parse_unihex_line("1004E:FF"), None);
+    }
+
+    /// `fls.a(InputStream, fls$h)` spells a codepoint with 4, 5 or 6 hex
+    /// digits, so a supplementary-plane glyph — a plane-1 emoji, a plane-2
+    /// CJK Ext-B ideograph, a plane-16 private-use codepoint — measures exactly
+    /// like the same art at a BMP codepoint, and the art loader accepts the very
+    /// same line.
+    #[test]
+    fn unihex_lines_accept_every_unicode_plane() {
+        let art = "FFFF";
+        for (cp, advance) in [
+            (0x4E00u32, 9.0f32),
+            (0x1F600, 9.0),  // emoji, 5-digit form
+            (0x2000B, 9.0),  // CJK Extension B, 5-digit form
+            (0x10FFFD, 9.0), // plane 16 private use, 6-digit form
+        ] {
+            let line = hex_line(cp, art);
+            let (parsed, left, right) =
+                parse_unihex_line(&line).unwrap_or_else(|| panic!("{cp:X} must parse"));
+            assert_eq!(parsed, cp, "{cp:X} keeps its full value, not a truncated one");
+            assert_eq!((left, right), (0, 15), "{cp:X} is full-bleed 16-px art");
+            assert_eq!(unihex_advance(left, right), advance, "{cp:X}: span / 2 + 1");
+
+            // The metric pass and the art pass must accept the same lines: a
+            // codepoint one of them drops is either a metric with no glyph or a
+            // glyph the pen never reaches.
+            let c = char::from_u32(cp).expect("scalar codepoint");
+            let atlas = megu_ui::font_cjk::GlyphAtlas::load_unifont_hex(&format!("{line}\n"))
+                .unwrap_or_else(|e| panic!("the art loader must accept {cp:X}: {e}"));
+            assert_eq!(atlas.unihex_advance(c), Some(advance as u32), "{cp:X} advance");
+            assert_eq!(
+                atlas.unifont_glyph(c).map(|g| g.ink),
+                Some(Some(megu_ui::font_cjk::UnihexInkSpan { left: 0, right: 15 })),
+                "{cp:X} ink span"
+            );
+        }
+    }
+
+    /// The `.hex` size bound is owned by two crates: this one reads an object
+    /// with [`MAX_HEX_OBJECT_BYTES`], the art crate accepts
+    /// `megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES`. They must stay ordered —
+    /// reading a pack and then rejecting it as too large is a whole pack lost
+    /// (tofu for every CJK string), not a partial font.
+    #[test]
+    fn hex_object_bound_never_exceeds_the_art_loader_bound() {
+        assert!(
+            megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES <= MAX_HEX_OBJECT_BYTES,
+            "the art loader accepts {} bytes but the client reads {}",
+            megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES,
+            MAX_HEX_OBJECT_BYTES
+        );
+    }
+
+    /// A codepoint no `char` can hold contributes no metric: a UTF-16 surrogate
+    /// or a value past `10FFFF` is spellable in a `.hex` file but can never be
+    /// drawn, so it never enters the table the pen measures with (the art
+    /// loader fails such a pack as malformed).
+    #[test]
+    fn unihex_lines_reject_non_scalar_codepoints() {
+        for written in ["D800", "DFFF", "110000", "FFFFFF"] {
+            assert_eq!(
+                parse_unihex_line(&format!("{written}:{}", "FFFF".repeat(16))),
+                None,
+                "{written} is no Unicode scalar value"
+            );
+        }
+        // The scalars on both sides of each hole still measure.
+        for cp in [0xD7FFu32, 0xE000, 0xFFFD, 0x10FFFF] {
+            assert!(
+                parse_unihex_line(&hex_line(cp, "FFFF")).is_some(),
+                "{cp:X} is a scalar"
+            );
+        }
+        // A 1-3 digit spelling is the `IllegalArgumentException` arm of
+        // `fls.a`, not a codepoint form.
+        assert_eq!(parse_unihex_line(&format!("4E0:{}", "FFFF".repeat(16))), None);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use megu_core::dye_and_items::{equip_slot, EquipSlot};
 use megu_core::hash::crc32_ieee;
 
 use crate::player_skins::{normalize_skin_to_64x64, ResolvedPlayerSkin};
-use crate::vanilla_atlas_extras::VanillaAtlasExtras;
+use crate::vanilla_atlas_extras::{recolor_armor_trim, VanillaAtlasExtras};
 use crate::vanilla_jar::{
     ber_palette_names, ber_texture_path_for_name, entity_texture_path_for_id,
     load_vanilla_entity_atlas_from_jar_bytes, VanillaEntityTextureAtlas, MAX_MOB_VARIANT_WIRE_ID,
@@ -46,6 +46,23 @@ const WOODS: [&str; 11] = [
 pub enum EntityOverlayKind {
     ArmorLayer1,
     ArmorLayer2,
+    /// `HumanoidArmorLayer.renderTrim` (`gol.a(jm,…)` offsets 0-74) over the
+    /// **head** armor model: the trimmed piece's own pattern sprite, painted
+    /// after its armor sheet on the same slot-filtered model.
+    ///
+    /// Vanilla walks `CHEST, LEGS, FEET, HEAD` and re-renders
+    /// `getArmorModel(slot)` per piece, so two trim patterns on one wearer
+    /// never share a model: a `coast` diamond helmet and a `sentry` gold
+    /// chestplate are two draws, each over its own slot's shells. The kind is
+    /// per slot for exactly that reason — a layer-1-wide kind would let the
+    /// helmet's pattern sprite paint the chestplate's shells.
+    ArmorTrimHead,
+    /// [`Self::ArmorTrimHead`] over the chest model (torso + arms).
+    ArmorTrimChest,
+    /// [`Self::ArmorTrimHead`] over the **layer-2** leggings model.
+    ArmorTrimLegs,
+    /// [`Self::ArmorTrimHead`] over the boots model.
+    ArmorTrimFeet,
     SheepWool,
     CreeperCharge,
     EmissiveEyes,
@@ -141,6 +158,48 @@ impl EquipmentItem {
 /// `DyedItemColor.getOrDefault(stack, -6265536)`.
 pub const VANILLA_DYED_ARMOR_DEFAULT_TINT: [f32; 3] = [160.0 / 255.0, 101.0 / 255.0, 64.0 / 255.0];
 
+/// The `minecraft:trim` component's two `Holder`s, as the wire carries them.
+///
+/// Vanilla `ArmorTrim` is `(Holder<TrimMaterial>, Holder<TrimPattern>)`, and a
+/// synced holder is a `VarInt` registry id. The ids stay unresolved here for
+/// the same reason `PaintingVariant` ids do: the *names* are the synced
+/// registry's ordering, which [`RuntimeEntityAppearanceAtlas`] owns through the
+/// jar's `trim_material/` and `trim_pattern/` datapack entries. Re-parsing an
+/// item id or a pattern name at the transport seam would be a second, drifting
+/// ordering.
+///
+/// Debt: an **inline** holder (registry id `0` plus the full definition) is not
+/// decoded. `TrimMaterial`'s inline payload ends in a `Component` description
+/// this crate has no NBT walker for, and mis-skipping it would desync the
+/// pattern holder behind it, so such a piece renders its armor and no trim —
+/// the observable soft skip rather than a guessed sprite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArmorTrim {
+    /// `minecraft:trim_material` registry id of the trim material.
+    pub material: i32,
+    /// `minecraft:trim_pattern` registry id of the trim pattern.
+    pub pattern: i32,
+}
+
+/// The worn `minecraft:trim` facts per armor wire slot.
+///
+/// `HumanoidArmorLayer.renderTrim` runs per *piece*, so the four slots are
+/// independent: a wearer may carry four different pattern × material pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntityArmorTrims {
+    pub head: Option<ArmorTrim>,
+    pub chest: Option<ArmorTrim>,
+    pub legs: Option<ArmorTrim>,
+    pub feet: Option<ArmorTrim>,
+}
+
+impl EntityArmorTrims {
+    /// `true` when no worn piece carries a trim.
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none() && self.chest.is_none() && self.legs.is_none() && self.feet.is_none()
+    }
+}
+
 /// Vanilla equipment slots relevant to armor-layer rendering, in the armor
 /// pass order `CHEST, LEGS, FEET, HEAD` that `HumanoidArmorLayer` walks.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -220,6 +279,10 @@ pub struct EntityAppearanceQuery<'a> {
     /// Vanilla level 1..=5 (`stone`..`emerald` badges); zero means novice.
     pub villager_level: u8,
     pub equipment: EntityEquipmentSlots,
+    /// Worn `minecraft:trim` facts per armor slot — `HumanoidArmorLayer`'s
+    /// second pass over each trimmed piece. Empty means "no trim facts
+    /// transported", which stages no trim overlay at all.
+    pub armor_trims: EntityArmorTrims,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,6 +338,71 @@ struct PackedComposite {
     png: Vec<u8>,
 }
 
+/// One `minecraft:trim_material` registry entry, in registry order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrimMaterialEntry {
+    /// `asset_name` — the `paletted_permutations` suffix a trim sheet is
+    /// re-emitted under (`trims/models/armor/<pattern>_<asset_name>`).
+    asset_name: String,
+    /// `override_armor_materials`: equipment-asset id -> override suffix. An
+    /// iron trim on iron armor paints `iron_darker`, an iron trim on diamond
+    /// armor `iron`.
+    overrides: BTreeMap<String, String>,
+}
+
+/// Everything the `armor_trims` palette permutation needs, read from data the
+/// install already ships.
+///
+/// * `materials` / `patterns` — the jar's `data/minecraft/trim_material/*.json`
+///   and `trim_pattern/*.json` registry entries. [`VanillaOfficialExtras`]
+///   indexes them into a `BTreeMap`, whose order is the datapack path order —
+///   the order the synced registry assigns ids by, exactly like the
+///   `painting_variant` catalog next door.
+/// * `palettes` — the atlas's own `paletted_permutations` suffix list
+///   (`world_facts::atlas_permutations("armor_trims")`), keyed to the palette
+///   pixels [`VanillaAtlasExtras`] decoded.
+/// * `sheets` — the per-pattern trim model sheets, recoloured at materialisation
+///   time by [`recolor_armor_trim`].
+///
+/// Nothing here is a compiled-in pattern, material or palette stop.
+#[derive(Clone, Debug, Default)]
+struct ArmorTrimCatalog {
+    materials: Vec<TrimMaterialEntry>,
+    patterns: Vec<String>,
+    /// `trims/color_palettes/trim_palette.png` — the palette key every trim
+    /// sheet's texels are matched against before the material palette replaces
+    /// them.
+    palette_key: Vec<u8>,
+    /// material sprite suffix -> material palette RGBA.
+    palettes: BTreeMap<String, Vec<u8>>,
+    /// `(pattern, leggings)` -> the trim model sheet to recolour.
+    sheets: BTreeMap<(String, bool), TexturePixels>,
+}
+
+impl ArmorTrimCatalog {
+    /// `true` when a palette permutation can actually be run.
+    fn can_synthesize(&self) -> bool {
+        !self.palette_key.is_empty() && !self.palettes.is_empty() && !self.sheets.is_empty()
+    }
+}
+
+/// The `palette_key` of `assets/minecraft/atlases/armor_trims.json`: the trim
+/// atlas is one `paletted_permutations` source whose base palette is
+/// `trims/color_palettes/trim_palette` and whose permutations are the material
+/// palettes beside it. This is the single vanilla asset id the atlas document
+/// names as its key — the permutations it enumerates are data, not this.
+const ARMOR_TRIM_PALETTE_KEY: &str = "trim_palette";
+
+/// Ceiling on lazily synthesized trim sprites.
+///
+/// A trim sprite is only synthesized for a pattern × material × model triple
+/// somebody actually wears, so a session converges on a handful. The bound
+/// exists because the entity atlas is re-packed and re-uploaded per
+/// materialisation: an adversarial `minecraft:trim` component could otherwise
+/// ask for the whole 18 × 14 × 2 macro (~4 MB of atlas VRAM) and a rebuild
+/// every frame.
+const MAX_ARMOR_TRIM_SPRITES: usize = 64;
+
 /// Extended entity/player appearance atlas with explicit upload revisioning.
 ///
 /// `revision` starts at zero for the initially constructed atlas and increments
@@ -296,6 +424,31 @@ pub struct RuntimeEntityAppearanceAtlas {
     /// whose datapack path order is the registry order the synced
     /// `minecraft:painting_variant` registry assigns ids by.
     painting_variants: Vec<String>,
+    /// `HumanoidArmorLayer.renderTrim`'s pattern/material registries, palettes
+    /// and trim model sheets — the inputs one worn trim sprite's palette
+    /// permutation runs over.
+    armor_trims: ArmorTrimCatalog,
+    /// Trim sprites synthesized so far, bounded by
+    /// [`MAX_ARMOR_TRIM_SPRITES`].
+    materialized_armor_trims: usize,
+    /// `trims/models/armor/...` keys synthesized since the last
+    /// [`Self::flush_armor_trims`] — the batch one re-pack pays for.
+    staged_armor_trims: Vec<String>,
+    /// Keys the packed atlas could not address and that are therefore retired.
+    ///
+    /// Re-staging one would re-pack the atlas every refresh forever, so the
+    /// retirement is permanent for this atlas instance: the composite binning
+    /// depends on the whole catalog's area, which a later player skin or
+    /// resource-pack reload can change, but the cost of re-testing a retired
+    /// key is an atlas re-pack and a full re-resolve of every entity. The note
+    /// in [`Self::flush_armor_trims`] is the observable record instead.
+    dropped_armor_trims: BTreeSet<String>,
+    /// Whether the "armor trim sprites exceed the bound" note was already
+    /// reported — the observable record of the bounded path.
+    armor_trim_bound_reported: bool,
+    /// Whether the "packed atlas cannot address a trim sprite" note was already
+    /// reported — the observable record of the carrier-cap drop.
+    armor_trim_dropped_reported: bool,
     /// Composite-catalog entries `official_composite_catalog` could not
     /// resolve from the official extras or atlas extras and filled with
     /// `procedural_texture` — the observable count of the placeholder path.
@@ -347,6 +500,7 @@ impl RuntimeEntityAppearanceAtlas {
                  variants, paintings and glints render procedural placeholders"
             );
         }
+        let armor_trims = armor_trim_catalog(extras, atlas_extras);
         let mut out = Self {
             atlas: base_atlas.clone(),
             revision: 0,
@@ -356,6 +510,12 @@ impl RuntimeEntityAppearanceAtlas {
             dynamic_players: BTreeMap::new(),
             texture_uvs: BTreeMap::new(),
             painting_variants: painting_variant_assets(extras),
+            armor_trims,
+            materialized_armor_trims: 0,
+            staged_armor_trims: Vec::new(),
+            dropped_armor_trims: BTreeSet::new(),
+            armor_trim_bound_reported: false,
+            armor_trim_dropped_reported: false,
             procedural_composites,
         };
         out.rebuild_atlas();
@@ -955,7 +1115,8 @@ impl RuntimeEntityAppearanceAtlas {
 
     /// Vanilla `HumanoidArmorLayer.render` for every worn piece: layer 1 for
     /// head/chest/feet and layer 2 for the legs, the dyeable `_overlay` layer
-    /// when the material ships one, and — when `ItemStack.hasFoil()` — the
+    /// when the material ships one, `renderTrim`'s pattern sprite when the
+    /// stack carries `minecraft:trim`, and — when `ItemStack.hasFoil()` — the
     /// `ARMOR_ENTITY_GLINT` pass over the same mesh with
     /// `misc/enchanted_glint_entity.png`.
     fn push_equipment_overlays(
@@ -964,30 +1125,39 @@ impl RuntimeEntityAppearanceAtlas {
         out: &mut EntityVisualLayers,
     ) {
         let equipment = &query.equipment;
-        for (item, layer, slot, kind) in [
+        let trims = &query.armor_trims;
+        for (item, trim, layer, slot, kind, trim_kind) in [
             (
                 equipment.head.as_ref(),
+                trims.head,
                 1,
                 EquipSlot::Head,
                 EntityOverlayKind::ArmorLayer1,
+                EntityOverlayKind::ArmorTrimHead,
             ),
             (
                 equipment.chest.as_ref(),
+                trims.chest,
                 1,
                 EquipSlot::Chest,
                 EntityOverlayKind::ArmorLayer1,
+                EntityOverlayKind::ArmorTrimChest,
             ),
             (
                 equipment.legs.as_ref(),
+                trims.legs,
                 2,
                 EquipSlot::Legs,
                 EntityOverlayKind::ArmorLayer2,
+                EntityOverlayKind::ArmorTrimLegs,
             ),
             (
                 equipment.feet.as_ref(),
+                trims.feet,
                 1,
                 EquipSlot::Feet,
                 EntityOverlayKind::ArmorLayer1,
+                EntityOverlayKind::ArmorTrimFeet,
             ),
         ] {
             let Some(item) = item else { continue };
@@ -1014,6 +1184,23 @@ impl RuntimeEntityAppearanceAtlas {
                     inflate + 0.005,
                 );
             }
+            // `HumanoidArmorLayer.renderTrim` (`gol.a(jm,…)`): the trimmed
+            // piece re-renders its own slot model a second time with the
+            // pre-paletted pattern sprite. The sprite is already the trim
+            // colour — vanilla writes no vertex colour here — and the geometry
+            // is the rig's `renderTrim` shell, which carries
+            // `ARMOR_TRIM_SHELL_OFFSET` rather than a staging inflate.
+            if let Some(trim) = trim {
+                if let Some(uv) = self.armor_trim_uv(&trim, &asset, layer == 2) {
+                    out.overlays.push(EntityOverlayLayer {
+                        uv,
+                        tint: [1.0, 1.0, 1.0],
+                        emissive: false,
+                        inflated: 0.0,
+                        kind: trim_kind,
+                    });
+                }
+            }
             if item.glint {
                 // The foil is recorded, not painted: `enchanted_glint_entity`
                 // has no texels below `GLINT_DISCARD_ALPHA` to discard and no
@@ -1021,6 +1208,182 @@ impl RuntimeEntityAppearanceAtlas {
                 out.armor_glint = true;
             }
         }
+    }
+
+    /// Stage `HumanoidArmorLayer.renderTrim`'s sprite for every worn trimmed
+    /// piece of one entity, so the read-only resolver can bind them after
+    /// [`Self::flush_armor_trims`].
+    ///
+    /// The palette permutation is the one the `armor_trims` atlas performs:
+    /// each texel of the pattern's model sheet that matches a `trim_palette`
+    /// stop becomes the material palette's colour at that stop
+    /// ([`recolor_armor_trim`]). Vanilla resolves all 18 × 14 × 2 sprites up
+    /// front because its atlas is one stitched texture; this atlas is built
+    /// from a packed archive, so a sprite is synthesized the first time
+    /// somebody wears that pattern × material × model triple — an untrimmed or
+    /// bare world therefore pays nothing, and [`MAX_ARMOR_TRIM_SPRITES`] bounds
+    /// the total.
+    ///
+    /// Nothing is re-packed here: a refresh stages every worn piece of every
+    /// entity and flushes once, so a wearer with four different trims costs one
+    /// re-pack per refresh rather than one per sprite.
+    pub fn stage_worn_armor_trims(
+        &mut self,
+        equipment: &EntityEquipmentSlots,
+        trims: &EntityArmorTrims,
+    ) -> usize {
+        let mut staged = 0usize;
+        for (item, trim, slot) in [
+            (equipment.head.as_ref(), trims.head, EquipSlot::Head),
+            (equipment.chest.as_ref(), trims.chest, EquipSlot::Chest),
+            (equipment.legs.as_ref(), trims.legs, EquipSlot::Legs),
+            (equipment.feet.as_ref(), trims.feet, EquipSlot::Feet),
+        ] {
+            let (Some(item), Some(trim)) = (item, trim) else {
+                continue;
+            };
+            let Some(asset) = self.armor_asset(&item.item_name, slot) else {
+                continue;
+            };
+            let leggings = slot == EquipSlot::Legs;
+            staged += usize::from(self.stage_armor_trim(&trim, &asset, leggings));
+        }
+        staged
+    }
+
+    /// Synthesize one trim sprite into the packed catalog, without re-packing.
+    ///
+    /// `true` only when a new sprite was synthesized. A triple whose sheet,
+    /// palette or registry entry is missing answers `false` and stages no trim
+    /// overlay: the piece keeps its armor rather than painting a guessed or
+    /// skin-coloured shell.
+    pub fn stage_armor_trim(
+        &mut self,
+        trim: &ArmorTrim,
+        armor_asset: &str,
+        leggings: bool,
+    ) -> bool {
+        let Some((pattern, material)) = self.armor_trim_facts(trim, armor_asset) else {
+            return false;
+        };
+        let key = armor_trim_sprite_key(&pattern, &material, leggings);
+        if self.texture_uvs.contains_key(&key)
+            || self.staged_armor_trims.contains(&key)
+            || self.dropped_armor_trims.contains(&key)
+        {
+            return false;
+        }
+        if self.materialized_armor_trims + self.staged_armor_trims.len() >= MAX_ARMOR_TRIM_SPRITES {
+            if !self.armor_trim_bound_reported {
+                self.armor_trim_bound_reported = true;
+                eprintln!(
+                    "megu-client: entity appearance: armor trim sprites capped at \
+                     {MAX_ARMOR_TRIM_SPRITES}; further trimmed pieces render their armor \
+                     with no trim overlay"
+                );
+            }
+            return false;
+        }
+        let Some(pixels) = self.synthesize_armor_trim(&pattern, &material, leggings) else {
+            return false;
+        };
+        self.composite_sources.insert(key.clone(), pixels);
+        self.staged_armor_trims.push(key);
+        true
+    }
+
+    /// Re-pack the atlas once for everything [`Self::stage_armor_trim`] added
+    /// since the last flush, and return how many sprites the atlas can now
+    /// address.
+    ///
+    /// A re-pack moves every composite placement, so this bumps the revision
+    /// and marks the atlas dirty even when no staged sprite survived: the
+    /// caller must re-upload before anything resolves against the new UVs.
+    pub fn flush_armor_trims(&mut self) -> usize {
+        if self.staged_armor_trims.is_empty() {
+            return 0;
+        }
+        let staged = std::mem::take(&mut self.staged_armor_trims);
+        self.rebuild_atlas();
+        let mut materialized = 0usize;
+        let mut dropped = 0usize;
+        for key in staged {
+            if self.texture_uvs.contains_key(&key) {
+                materialized += 1;
+            } else {
+                // `pack_composite_entries`' carrier-count cap can drop a
+                // composite entry. Retrying it every refresh would re-pack the
+                // atlas forever, so the key is retired here and refused by
+                // `stage_armor_trim` from now on.
+                self.composite_sources.remove(&key);
+                self.dropped_armor_trims.insert(key);
+                dropped += 1;
+            }
+        }
+        if dropped > 0 && !self.armor_trim_dropped_reported {
+            self.armor_trim_dropped_reported = true;
+            eprintln!(
+                "megu-client: entity appearance: the packed entity atlas could not address \
+                 {dropped} armor trim sprite(s); those pieces render their armor with no \
+                 trim overlay"
+            );
+        }
+        self.materialized_armor_trims = self.materialized_armor_trims.saturating_add(materialized);
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        materialized
+    }
+
+    /// The atlas window of a worn piece's `renderTrim` sprite, or `None` when
+    /// the install carries no such sprite (see [`Self::stage_armor_trim`]).
+    fn armor_trim_uv(
+        &self,
+        trim: &ArmorTrim,
+        armor_asset: &str,
+        leggings: bool,
+    ) -> Option<[f32; 4]> {
+        let (pattern, material) = self.armor_trim_facts(trim, armor_asset)?;
+        self.texture_uv(&armor_trim_sprite_key(&pattern, &material, leggings))
+    }
+
+    /// The `(pattern asset id, material asset name)` a trimmed piece paints.
+    ///
+    /// The material is the trim material's `asset_name` unless
+    /// `trim_material/<material>.json` overrides it for this equipment asset
+    /// (`override_armor_materials`: `minecraft:iron` -> `iron_darker`), which is
+    /// why the worn armor's asset stem is an input. Both lookups are registry
+    /// ids resolved through the catalog's datapack order.
+    fn armor_trim_facts(&self, trim: &ArmorTrim, armor_asset: &str) -> Option<(String, String)> {
+        let material = self
+            .armor_trims
+            .materials
+            .get(usize::try_from(trim.material).ok()?)?;
+        let pattern = self
+            .armor_trims
+            .patterns
+            .get(usize::try_from(trim.pattern).ok()?)?;
+        let material = material
+            .overrides
+            .get(armor_asset)
+            .unwrap_or(&material.asset_name);
+        (!pattern.is_empty() && !material.is_empty()).then(|| (pattern.clone(), material.clone()))
+    }
+
+    /// Run the `armor_trims` palette permutation for one triple.
+    fn synthesize_armor_trim(
+        &self,
+        pattern: &str,
+        material: &str,
+        leggings: bool,
+    ) -> Option<TexturePixels> {
+        if !self.armor_trims.can_synthesize() {
+            return None;
+        }
+        let key = (pattern.to_owned(), leggings);
+        let sheet = self.armor_trims.sheets.get(&key)?;
+        let palette = self.armor_trims.palettes.get(material)?;
+        let rgba = recolor_armor_trim(&sheet.rgba, &self.armor_trims.palette_key, palette)?;
+        TexturePixels::new(sheet.width, sheet.height, rgba)
     }
 
     /// The armor layer asset stem for a worn item, resolved against the armor
@@ -1293,6 +1656,14 @@ pub fn resolve_armor_trim_sprite_id(pattern: &str, material: &str, leggings: boo
     }
     let layer = if leggings { "_leggings" } else { "" };
     format!("minecraft:trims/models/armor/{pattern}{layer}_{material}")
+}
+
+/// The canonical atlas key of one `renderTrim` sprite — the form
+/// [`RuntimeEntityAppearanceAtlas::texture_uv`] resolves and
+/// `composite_sources` is packed under, so the synthesized sprite and the
+/// resolver's lookup always name the same entry.
+fn armor_trim_sprite_key(pattern: &str, material: &str, leggings: bool) -> String {
+    lookup_key(&resolve_armor_trim_sprite_id(pattern, material, leggings))
 }
 
 /// `LayerDefinitions.<clinit>` (`fyh` offsets 13-34): `HumanoidArmorLayer` holds
@@ -1808,6 +2179,90 @@ fn painting_variant_assets(extras: &VanillaOfficialExtras) -> Vec<String> {
         .collect()
 }
 
+/// The `armor_trims` palette-permutation inputs, from the install's own data.
+///
+/// `trim_material/` and `trim_pattern/` come from the jar's
+/// `data/minecraft/` catalog in `BTreeMap` order — the datapack path order the
+/// synced registries assign ids by, the same rule
+/// [`painting_variant_assets`] documents. The sheet and palette *pixels* come
+/// from the shared atlas-extras loader, and the material suffix list from the
+/// `armor_trims` atlas document's own `paletted_permutations` entry, so a
+/// resource pack that adds a trim material ships its palette with no code
+/// change. A host with no jar resolves an empty catalog, which stages no trim
+/// overlay instead of an invented one.
+///
+/// Debt: [`VanillaAtlasExtras`] does not expose per-key provenance, so a trim
+/// sheet that fell back to that loader's procedural placeholder would be
+/// recoloured as-is; its own `notes`/`fallback_count` census is the observable
+/// record of that path, and the fix belongs to that loader.
+fn armor_trim_catalog(
+    extras: &VanillaOfficialExtras,
+    atlas_extras: Option<&VanillaAtlasExtras>,
+) -> ArmorTrimCatalog {
+    let mut catalog = ArmorTrimCatalog::default();
+    for (key, value) in &extras.registries.raw {
+        if let Some(stem) = key
+            .strip_prefix("trim_material/")
+            .and_then(|key| key.strip_suffix(".json"))
+        {
+            let asset_name = value
+                .get("asset_name")
+                .and_then(|asset| asset.as_str())
+                .unwrap_or(stem);
+            let overrides = value
+                .get("override_armor_materials")
+                .and_then(|map| map.as_object())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|(armor, name)| {
+                            Some((normalize_token(armor), normalize_token(name.as_str()?)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            catalog.materials.push(TrimMaterialEntry {
+                asset_name: normalize_token(asset_name),
+                overrides,
+            });
+        } else if let Some(stem) = key
+            .strip_prefix("trim_pattern/")
+            .and_then(|key| key.strip_suffix(".json"))
+        {
+            let asset = value
+                .get("asset_id")
+                .and_then(|asset| asset.as_str())
+                .unwrap_or(stem);
+            catalog.patterns.push(normalize_token(asset));
+        }
+    }
+    let Some(atlas_extras) = atlas_extras else {
+        return catalog;
+    };
+    let Some(palette) = atlas_extras.trim_palette(ARMOR_TRIM_PALETTE_KEY) else {
+        return catalog;
+    };
+    catalog.palette_key = palette.rgba.clone();
+    for material in world_facts::atlas_permutations("armor_trims") {
+        if let Some(palette) = atlas_extras.trim_palette(material) {
+            catalog
+                .palettes
+                .insert(normalize_token(material), palette.rgba.clone());
+        }
+    }
+    for pattern in &catalog.patterns {
+        for leggings in [false, true] {
+            let sheet = atlas_extras.armor_trim(pattern, leggings).and_then(|image| {
+                TexturePixels::new(image.width, image.height, image.rgba.clone())
+            });
+            if let Some(sheet) = sheet {
+                catalog.sheets.insert((pattern.clone(), leggings), sheet);
+            }
+        }
+    }
+    catalog
+}
+
 fn pack_composite_entries(
     entries: &BTreeMap<String, TexturePixels>,
     carrier_count: usize,
@@ -1995,6 +2450,11 @@ fn lookup_key(key: &str) -> String {
         .replace('\\', "/")
         .trim_start_matches(TEXTURE_PREFIX)
         .trim_start_matches("textures/")
+        // A sprite id (`resolve_armor_trim_sprite_id`'s
+        // `minecraft:trims/models/armor/...`, a registry asset id) names the
+        // same member as its canonical `textures/`-relative path; the
+        // namespace is the prefix, not part of the key.
+        .trim_start_matches("minecraft:")
         .to_owned();
     if !key.ends_with(".png") {
         key.push_str(".png");
@@ -2006,6 +2466,10 @@ fn lookup_key(key: &str) -> String {
         || key.starts_with("block/")
         || key.starts_with("item/")
         || key.starts_with("painting/")
+        // `trims/` is its own atlas (`armor_trims`), not an `entity/` member:
+        // `resolve_armor_trim_sprite_id` emits `trims/models/armor/...` and the
+        // sprite is packed under that key.
+        || key.starts_with("trims/")
     {
         key
     } else {
@@ -2517,5 +2981,383 @@ mod tests {
         assert!(armor_inflation(2) < armor_inflation(1));
         assert_eq!(armor_inflation(1), 0.0625);
         assert_eq!(armor_inflation(2), 0.03125);
+    }
+
+    // -----------------------------------------------------------------------
+    // `HumanoidArmorLayer.renderTrim`
+    // -----------------------------------------------------------------------
+
+    /// The graphics artifact the `armor_trims` palette list comes from,
+    /// installed the way production installs it
+    /// (`VanillaRuntimeAssets::load_runtime_assets` walks the same `assets/`).
+    /// Idempotent — whoever asks first wins.
+    #[cfg(megu_vanilla_data)]
+    fn install_graphics_facts() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        megu_client::visual_facts::install_from_assets_dir(&assets)
+            .expect("assets/vanilla_graphics_facts_1211.json must be generated");
+    }
+
+    /// A synthetic client JAR carrying the two things the trim pipeline reads
+    /// from the install:
+    ///
+    /// * `textures/models/armor/<material>_layer_<n>.png` — the armor sheets
+    ///   `armor_asset` resolves a worn piece against (and the sprite source the
+    ///   trim layer overrides the material of).
+    /// * `data/minecraft/trim_pattern|trim_material/*.json` — the two registries
+    ///   the holder ids index. `BTreeMap` path order is the id order, so
+    ///   patterns are `coast` = 0, `sentry` = 1 and materials
+    ///   `diamond` = 0, `gold` = 1, `iron` = 2.
+    #[cfg(megu_vanilla_data)]
+    fn trim_test_extras() -> VanillaOfficialExtras {
+        let solid = |rgba: [u8; 4]| {
+            let mut pixels = Vec::with_capacity(64 * 32 * 4);
+            for _ in 0..64 * 32 {
+                pixels.extend_from_slice(&rgba);
+            }
+            encode_png_rgba(64, 32, &pixels).expect("armor sheet encodes")
+        };
+        let diamond = solid([120, 220, 230, 255]);
+        let gold = solid([230, 190, 60, 255]);
+        let pattern =
+            |asset_id: &str| format!(r#"{{"asset_id":"minecraft:{asset_id}"}}"#).into_bytes();
+        let material = |asset_name: &str, override_key: Option<&str>, overridden: &str| {
+            match override_key {
+                Some(armor) => format!(
+                    r#"{{"asset_name":"{asset_name}","override_armor_materials":{{"minecraft:{armor}":"{overridden}"}}}}"#
+                ),
+                None => format!(r#"{{"asset_name":"{asset_name}"}}"#),
+            }
+            .into_bytes()
+        };
+        let coast = pattern("coast");
+        let sentry = pattern("sentry");
+        let diamond_material = material("diamond", None, "");
+        let gold_material = material("gold", None, "");
+        let iron_material = material("iron", Some("iron"), "iron_darker");
+        let jar = build_stored_zip(&[
+            (
+                "assets/minecraft/textures/models/armor/diamond_layer_1.png",
+                diamond.as_slice(),
+            ),
+            (
+                "assets/minecraft/textures/models/armor/gold_layer_2.png",
+                gold.as_slice(),
+            ),
+            ("data/minecraft/trim_pattern/coast.json", coast.as_slice()),
+            ("data/minecraft/trim_pattern/sentry.json", sentry.as_slice()),
+            (
+                "data/minecraft/trim_material/diamond.json",
+                diamond_material.as_slice(),
+            ),
+            (
+                "data/minecraft/trim_material/gold.json",
+                gold_material.as_slice(),
+            ),
+            (
+                "data/minecraft/trim_material/iron.json",
+                iron_material.as_slice(),
+            ),
+        ]);
+        static NEXT_JAR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "megu-armor-trim-{}-{}.jar",
+            std::process::id(),
+            NEXT_JAR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, jar).expect("trim fixture jar written");
+        let extras = VanillaOfficialExtras::load(Some(&path), None, "17");
+        let _ = std::fs::remove_file(&path);
+        extras
+    }
+
+    /// `true` for the four `renderTrim` layer kinds.
+    #[cfg(megu_vanilla_data)]
+    fn is_armor_trim_overlay(kind: EntityOverlayKind) -> bool {
+        matches!(
+            kind,
+            EntityOverlayKind::ArmorTrimHead
+                | EntityOverlayKind::ArmorTrimChest
+                | EntityOverlayKind::ArmorTrimLegs
+                | EntityOverlayKind::ArmorTrimFeet
+        )
+    }
+
+    #[cfg(megu_vanilla_data)]
+    fn trimmed_equipment() -> (EntityEquipmentSlots, EntityArmorTrims) {
+        (
+            EntityEquipmentSlots {
+                head: Some(EquipmentItem::new("minecraft:diamond_helmet")),
+                legs: Some(EquipmentItem::new("minecraft:golden_leggings")),
+                ..Default::default()
+            },
+            EntityArmorTrims {
+                head: Some(ArmorTrim {
+                    material: 0,
+                    pattern: 0,
+                }),
+                legs: Some(ArmorTrim {
+                    material: 1,
+                    pattern: 1,
+                }),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The `minecraft:trim` component carries **registry ids**, so the sprite a
+    /// piece paints is the id pair resolved through the two trim registries —
+    /// and the material half also passes through the worn armor's
+    /// `override_armor_materials` entry. A wearer mixing patterns and materials
+    /// across slots must resolve a different pair per slot; a single dedup'd
+    /// "the trim sheet" would paint one pattern on every trimmed piece.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn armor_trim_facts_resolve_per_slot_through_the_trim_registries() {
+        let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let atlas = RuntimeEntityAppearanceAtlas::new(&base, &trim_test_extras());
+
+        let coast_diamond = ArmorTrim {
+            material: 0,
+            pattern: 0,
+        };
+        let sentry_gold = ArmorTrim {
+            material: 1,
+            pattern: 1,
+        };
+        let iron_coast = ArmorTrim {
+            material: 2,
+            pattern: 0,
+        };
+
+        // Registry ids follow the datapack path order the synced registries use.
+        assert_eq!(
+            atlas.armor_trim_facts(&coast_diamond, "diamond"),
+            Some(("coast".to_owned(), "diamond".to_owned())),
+            "coast (pattern 0) in diamond (material 0)"
+        );
+        assert_eq!(
+            atlas.armor_trim_facts(&sentry_gold, "gold"),
+            Some(("sentry".to_owned(), "gold".to_owned())),
+            "sentry (pattern 1) in gold (material 1) — the leggings of the same wearer"
+        );
+        // `trim_material/iron.json` overrides the iron armor material, so an
+        // iron trim on iron armor reads the darker palette — and the same trim
+        // on diamond armor does not.
+        assert_eq!(
+            atlas
+                .armor_trim_facts(&iron_coast, "iron")
+                .map(|(_, material)| material),
+            Some("iron_darker".to_owned())
+        );
+        assert_eq!(
+            atlas
+                .armor_trim_facts(&iron_coast, "diamond")
+                .map(|(_, material)| material),
+            Some("iron".to_owned())
+        );
+        // An id the registry does not hold resolves nothing.
+        let unknown = ArmorTrim {
+            material: 7,
+            pattern: 0,
+        };
+        let negative = ArmorTrim {
+            material: -1,
+            pattern: 0,
+        };
+        assert_eq!(atlas.armor_trim_facts(&unknown, "diamond"), None);
+        assert_eq!(atlas.armor_trim_facts(&negative, "diamond"), None);
+
+        // The atlas key the packed sprite and the resolver both name.
+        assert_eq!(
+            armor_trim_sprite_key("coast", "diamond", false),
+            "trims/models/armor/coast_diamond.png"
+        );
+        assert_eq!(
+            armor_trim_sprite_key("sentry", "gold", true),
+            "trims/models/armor/sentry_leggings_gold.png"
+        );
+    }
+
+    /// End to end: two different trims on one wearer stage two overlays, each
+    /// with its own sprite and on its own slot's model.
+    ///
+    /// Red-on-old: before the trim lane existed these quads were drawn by the
+    /// **base entity row** with the wearer's skin texture — the armor-trim skin
+    /// bleed — and the resolved sprite never reached a draw at all.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn mixed_trims_stage_one_overlay_per_trimmed_slot() {
+        install_graphics_facts();
+        let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let extras = trim_test_extras();
+        let atlas_extras = VanillaAtlasExtras::fallback();
+        let mut atlas = RuntimeEntityAppearanceAtlas::new_with_atlas_extras(
+            &base,
+            &extras,
+            Some(&atlas_extras),
+        );
+        let (equipment, trims) = trimmed_equipment();
+        let query = EntityAppearanceQuery {
+            entity_name: Some("minecraft:zombie"),
+            equipment: equipment.clone(),
+            armor_trims: trims,
+            ..EntityAppearanceQuery::default()
+        };
+
+        // The sprite is synthesized on first wear, so nothing stages before it
+        // exists — that is the soft skip, not a skin-coloured shell.
+        assert!(
+            atlas
+                .resolve_entity(&query)
+                .overlays
+                .iter()
+                .all(|layer| !is_armor_trim_overlay(layer.kind)),
+            "no trim sprite is packed yet"
+        );
+
+        let revision = atlas.revision();
+        assert_eq!(
+            atlas.stage_worn_armor_trims(&equipment, &trims),
+            2,
+            "one staged sprite per trimmed piece"
+        );
+        assert_eq!(
+            atlas.revision(),
+            revision,
+            "staging alone does not re-pack the atlas"
+        );
+        assert_eq!(
+            atlas.flush_armor_trims(),
+            2,
+            "one re-pack materializes the whole worn set"
+        );
+        assert!(
+            atlas.revision() > revision,
+            "the re-pack re-uploads the atlas"
+        );
+
+        let layers = atlas.resolve_entity(&query);
+        let trim_kinds: Vec<EntityOverlayKind> = layers
+            .overlays
+            .iter()
+            .filter(|layer| is_armor_trim_overlay(layer.kind))
+            .map(|layer| layer.kind)
+            .collect();
+        assert_eq!(
+            trim_kinds,
+            vec![
+                EntityOverlayKind::ArmorTrimHead,
+                EntityOverlayKind::ArmorTrimLegs
+            ],
+            "one overlay per trimmed piece, each on its own slot's model"
+        );
+        let head = layers
+            .overlays
+            .iter()
+            .find(|layer| layer.kind == EntityOverlayKind::ArmorTrimHead)
+            .expect("helmet trim");
+        assert_eq!(
+            Some(head.uv),
+            atlas.texture_uv("minecraft:trims/models/armor/coast_diamond"),
+            "the helmet binds its own coast/diamond sprite"
+        );
+        let legs = layers
+            .overlays
+            .iter()
+            .find(|layer| layer.kind == EntityOverlayKind::ArmorTrimLegs)
+            .expect("leggings trim");
+        assert_eq!(
+            Some(legs.uv),
+            atlas.texture_uv("minecraft:trims/models/armor/sentry_leggings_gold"),
+            "the leggings bind the layer-2 model's sentry/gold sprite"
+        );
+        assert_ne!(head.uv, legs.uv, "two patterns, two sprites");
+        // The sprite is already the trim colour: vanilla writes no vertex
+        // colour on `renderTrim`.
+        assert_eq!(head.tint, [1.0; 3]);
+        assert_eq!(legs.tint, [1.0; 3]);
+
+        // The worn set is already packed, so a refresh is free.
+        assert_eq!(atlas.stage_worn_armor_trims(&equipment, &trims), 0);
+        assert_eq!(atlas.flush_armor_trims(), 0);
+        assert_eq!(atlas.revision(), revision + 1);
+    }
+
+    /// A trim whose palette permutation cannot run stages **nothing** — the
+    /// piece keeps its armor layer instead of painting a skin-coloured or
+    /// placeholder shell where the trim belongs.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn a_trim_with_no_sprite_soft_skips_instead_of_painting_the_skin() {
+        let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let extras = trim_test_extras();
+        // No atlas extras: the install carries no `trims/` sheets or palettes.
+        let mut atlas = RuntimeEntityAppearanceAtlas::new(&base, &extras);
+        let (equipment, trims) = trimmed_equipment();
+        let query = EntityAppearanceQuery {
+            entity_name: Some("minecraft:zombie"),
+            equipment: equipment.clone(),
+            armor_trims: trims,
+            ..EntityAppearanceQuery::default()
+        };
+        assert!(!atlas.armor_trims.can_synthesize());
+        assert_eq!(atlas.stage_worn_armor_trims(&equipment, &trims), 0);
+        assert_eq!(atlas.flush_armor_trims(), 0);
+
+        let layers = atlas.resolve_entity(&query);
+        assert!(
+            layers
+                .overlays
+                .iter()
+                .all(|layer| !is_armor_trim_overlay(layer.kind)),
+            "an unsynthesizable trim stages no overlay"
+        );
+        assert!(
+            layers
+                .overlays
+                .iter()
+                .any(|layer| layer.kind == EntityOverlayKind::ArmorLayer1),
+            "the helmet still paints its armor sheet"
+        );
+    }
+
+    /// An untrimmed wearer stages no trim overlay and materializes nothing:
+    /// `HumanoidArmorLayer.renderTrim` only runs for a stack carrying
+    /// `minecraft:trim`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn untrimmed_armor_stages_no_trim_overlay() {
+        install_graphics_facts();
+        let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let extras = trim_test_extras();
+        let atlas_extras = VanillaAtlasExtras::fallback();
+        let mut atlas = RuntimeEntityAppearanceAtlas::new_with_atlas_extras(
+            &base,
+            &extras,
+            Some(&atlas_extras),
+        );
+        let (equipment, _) = trimmed_equipment();
+        let trims = EntityArmorTrims::default();
+        assert!(trims.is_empty());
+
+        assert_eq!(atlas.stage_worn_armor_trims(&equipment, &trims), 0);
+        assert_eq!(atlas.flush_armor_trims(), 0);
+        let revision = atlas.revision();
+        let layers = atlas.resolve_entity(&EntityAppearanceQuery {
+            entity_name: Some("minecraft:zombie"),
+            equipment,
+            armor_trims: trims,
+            ..EntityAppearanceQuery::default()
+        });
+        assert!(
+            layers
+                .overlays
+                .iter()
+                .all(|layer| !is_armor_trim_overlay(layer.kind)),
+            "no trim facts, no trim draw"
+        );
+        assert_eq!(atlas.revision(), revision, "the atlas was never touched");
+        assert_eq!(atlas.materialized_armor_trims, 0);
     }
 }

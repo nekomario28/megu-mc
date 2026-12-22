@@ -2298,10 +2298,11 @@ fn unifont_loader_fails_closed_on_bad_input() {
         "0041:FF",                                // wrong length
         "0041:0000000018242442427E4242424200000", // 33 digits
         "ZZZZ:0000000018242442427E424242420000",  // non-hex codepoint
-        "10000:0000000018242442427E424242420000", // above BMP
+        "D800:0000000018242442427E424242420000",  // UTF-16 surrogate (non-scalar)
+        "110000:0000000018242442427E424242420000", // above U+10FFFF
         "0041:0000000018242442427G424242420000",  // non-hex digit
         "0041:0000000018242442427E424242420000\n0041:0000000018242442427E424242420000", // duplicate
-        &format!("{:200}", 'x'),                  // line over the 96-char bound
+        &format!("{:200}", 'x'),                  // line over the 135-char bound
     ];
     for input in bad {
         assert!(
@@ -2309,8 +2310,11 @@ fn unifont_loader_fails_closed_on_bad_input() {
             "accepted malformed input {input:?}"
         );
     }
-    // Oversized whole input (bound is 8 MiB).
-    let huge = "0041:0000000018242442427E424242420000\n".repeat(300_000);
+    // Supplementary-plane scalar values (5–6 hex digits, e.g. emoji & CJK Ext-B)
+    // are valid in vanilla 1.21.1 UnihexProvider and must load cleanly.
+    assert!(GlyphAtlas::load_unifont_hex("10000:0000000018242442427E424242420000").is_ok());
+    // Oversized whole input (bound is 16 MiB).
+    let huge = "0041:0000000018242442427E424242420000\n".repeat(500_000);
     assert!(GlyphAtlas::load_unifont_hex(&huge).is_err());
 }
 

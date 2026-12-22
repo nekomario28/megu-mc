@@ -6243,17 +6243,47 @@ pub fn is_fullwidth_codepoint(cp: u32) -> bool {
 // External Unifont .hex font pack loading
 // ---------------------------------------------------------------------------
 
-/// Largest `.hex` pack accepted: 8 MiB covers real GNU Unifont files
-/// (~2–5 MB) with headroom while bounding memory for hostile inputs.
-pub const MAX_UNIFONT_HEX_BYTES: usize = 8 * 1024 * 1024;
-/// Most glyphs a pack may define (the whole BMP plus slack).
-pub const MAX_UNIFONT_GLYPHS: usize = 65_536;
+/// Largest `.hex` pack accepted: 16 MiB holds a full GNU Unifont `all` file —
+/// the BMP plus the `upper` supplementary planes, several MB of records — and
+/// third-party "complete" packs that add Plane 2 CJK Extension B, while still
+/// bounding memory for hostile input (~16 MiB of text plus at most
+/// [`MAX_UNIFONT_GLYPHS`] glyph records). It is deliberately the same bound the
+/// client reads a `.hex` object with
+/// (`megu_client_gpu::vanilla_font::MAX_HEX_OBJECT_BYTES`), so a pack that
+/// loaded off disk can never be dropped here for its size alone: dropping it is
+/// not a partial font, it is *no* CJK art — tofu for every CJK string.
+pub const MAX_UNIFONT_HEX_BYTES: usize = 16 * 1024 * 1024;
+/// Most glyphs a pack may define: every Unicode scalar value of planes 0–2
+/// (`0x0000..=0x2FFFF`, 196,608 codepoints — the BMP plus the supplementary
+/// and ideographic planes GNU Unifont's `upper` files cover) with a third of
+/// headroom, so a full Unifont pack is never rejected for its glyph count.
+///
+/// Vanilla 1.21.1 `UnihexProvider` has no glyph-count limit at all, so this is
+/// a Megu resource bound, not a copied vanilla constant: it must stay strictly
+/// bounded (a hostile archive may not allocate an unbounded map) while never
+/// being the reason a real pack is dropped — a dropped pack is not a partial
+/// font, it is *no* CJK art, i.e. tofu for every CJK string on screen.
+pub const MAX_UNIFONT_GLYPHS: usize = 262_144;
+/// Smallest legal record including its newline: four codepoint digits, the
+/// `:`, and a 32-nibble (8-px) row. The widest row class and the codepoint
+/// digit window are bounded separately, so no legal record can be shorter than
+/// this — `MAX_UNIFONT_HEX_BYTES / MIN_UNIFONT_RECORD` is therefore the most
+/// glyphs a pack inside the byte bound can define.
+pub const MIN_UNIFONT_RECORD: usize = 4 + 1 + 32 + 1;
 /// Longest accepted source line: `FFFFFF:` (7) plus the widest vanilla row
 /// class — 128 hex digits for a 32-px glyph — is 135 chars. Vanilla bounds no
 /// line at all, so this only stops hostile input; it must not be tighter than
 /// the widest class `UnihexProvider` accepts, or a legal 96/128-nibble line
 /// would reject the whole pack.
 const MAX_UNIFONT_LINE: usize = 7 + 4 * 32;
+
+/// `true` when a pack that already defined `count` glyphs may not define one
+/// more — the single owner of [`MAX_UNIFONT_GLYPHS`]'s boundary, so the loader
+/// and the tests that bound it cannot disagree about which side of the limit a
+/// count sits on.
+pub fn unifont_glyph_cap_reached(count: usize) -> bool {
+    count >= MAX_UNIFONT_GLYPHS
+}
 
 /// A rejected `.hex` pack: line number (1-based, 0 = whole-file limits) and
 /// a static reason. Everything is checked before use, so loading either
@@ -6851,15 +6881,17 @@ impl GlyphAtlas {
     }
 
     /// Parse a GNU Unifont `.hex` pack: one `CODEPOINT:HEXBITS` record per
-    /// line where `HEXBITS` is 32, 64, 96 or 128 nibbles — Vanilla
-    /// `UnihexProvider`'s 8-, 16-, 24- and 32-px row classes, all 16 rows tall
+    /// line where `CODEPOINT` is written with 4, 5 or 6 hex digits — Vanilla
+    /// `fls.a(InputStream, fls$h)`'s `len == 4 || len == 5 || len == 6` — and
+    /// `HEXBITS` is 32, 64, 96 or 128 nibbles — Vanilla `UnihexProvider`'s
+    /// 8-, 16-, 24- and 32-px row classes, all 16 rows tall
     /// ([`unihex_row_pixels`]). Rows are big-endian bit strings exactly like the
     /// built-ins. Blank lines are skipped; every other deviation — bad digits,
-    /// a hex length outside those four classes, an out-of-BMP codepoint,
-    /// duplicate entry, oversized input — is a hard error, matching the
-    /// `IllegalArgumentException`s `fls.a(InputStream, fls$h)` throws. Classes
-    /// wider than the 16-column container are folded 2:1 on load rather than
-    /// rejected, so a mixed pack keeps every glyph.
+    /// a hex length outside those four classes, a codepoint that is not a
+    /// Unicode scalar value, duplicate entry, oversized input — is a hard
+    /// error, matching the `IllegalArgumentException`s `fls.a(InputStream,
+    /// fls$h)` throws. Classes wider than the 16-column container are folded
+    /// 2:1 on load rather than rejected, so a mixed pack keeps every glyph.
     ///
     /// Every glyph is cropped to its own ink bounds, exactly like Vanilla's
     /// `UnihexProvider$Definition` → `$Glyph` step: the box starts at the
@@ -6884,7 +6916,7 @@ impl GlyphAtlas {
         if text.len() > MAX_UNIFONT_HEX_BYTES {
             return Err(FontPackError {
                 line: 0,
-                reason: "input exceeds the 8 MiB pack bound",
+                reason: "input exceeds the 16 MiB pack bound",
             });
         }
         let mut glyphs = BTreeMap::new();
@@ -6904,10 +6936,10 @@ impl GlyphAtlas {
                 line,
                 reason: "missing ':' separator",
             })?;
-            if cp_text.is_empty() || cp_text.len() > 6 {
+            if !(4..=6).contains(&cp_text.len()) {
                 return Err(FontPackError {
                     line,
-                    reason: "codepoint must be 1-6 hex digits",
+                    reason: "codepoint must be 4-6 hex digits",
                 });
             }
             let mut cp = 0u32;
@@ -6920,10 +6952,19 @@ impl GlyphAtlas {
                 };
                 cp = cp * 16 + v;
             }
-            if cp > 0xFFFF {
+            // Every Unicode scalar value is a legal codepoint here, not just
+            // the BMP: Vanilla spells plane 1 (`1F600`), plane 2 (`2000B`) and
+            // plane 16 (`10FFFD`) with the same 5/6-digit form it spells the
+            // BMP with, and the atlas is keyed by full `u32` codepoints, so a
+            // supplementary-plane glyph is addressable exactly like a BMP one.
+            // Only a value no `char` can hold — a UTF-16 surrogate
+            // (`D800..=DFFF`) or one past `10FFFF` — is rejected: nothing in
+            // Megu can ever ask for it, so it is malformed pack input like any
+            // other bad line rather than a glyph that silently goes missing.
+            if char::from_u32(cp).is_none() {
                 return Err(FontPackError {
                     line,
-                    reason: "codepoint outside the BMP",
+                    reason: "codepoint is not a Unicode scalar value",
                 });
             }
             let Some(pixels) = unihex_row_pixels(bits_text.len()) else {
@@ -6958,16 +6999,18 @@ impl GlyphAtlas {
                 fold,
                 rows: crop_to_ink(&rows, span, fold),
             };
+            // Count bound before the insert, so a pack at the limit fails closed
+            // without ever growing the map past it.
+            if unifont_glyph_cap_reached(glyphs.len()) {
+                return Err(FontPackError {
+                    line: 0,
+                    reason: "glyph count exceeds the pack bound",
+                });
+            }
             if glyphs.insert(cp, glyph).is_some() {
                 return Err(FontPackError {
                     line,
                     reason: "duplicate codepoint",
-                });
-            }
-            if glyphs.len() > MAX_UNIFONT_GLYPHS {
-                return Err(FontPackError {
-                    line: 0,
-                    reason: "glyph count exceeds the BMP bound",
                 });
             }
         }
@@ -7301,6 +7344,171 @@ mod tests {
         let err = GlyphAtlas::load_unifont_hex(&format!("4E05:{}\n", "FF".repeat(40)))
             .expect_err("80 digits is no vanilla class");
         assert_eq!(err.line, 1);
+    }
+
+    /// Vanilla `fls.a(InputStream, fls$h)` requires 4, 5 or 6 codepoint digits:
+    /// a 1–3-digit spelling is the `IllegalArgumentException` arm, not a glyph.
+    /// The metric pass in `megu_client_gpu::vanilla_font` enforces the same
+    /// window, so a pack can never load art for a line that gets no metric.
+    #[test]
+    fn short_codepoint_spellings_are_rejected() {
+        for short in ["41F", "1", "041"] {
+            let err = GlyphAtlas::load_unifont_hex(&format!("{short}:{}\n", "FF".repeat(16)))
+                .expect_err("short codepoint form");
+            assert_eq!(err.reason, "codepoint must be 4-6 hex digits", "{short}");
+        }
+    }
+
+    /// A supplementary-plane codepoint is an ordinary glyph: Vanilla spells
+    /// plane 1 (`1F600`), plane 2 (`2000B`) and plane 16 (`10FFFD`) with the
+    /// same 5/6-digit form it spells the BMP with, and the atlas is keyed by
+    /// full `u32`, so the art, the ink span and the advance are identical to
+    /// the same bitmap written at a BMP codepoint.
+    #[test]
+    fn supplementary_plane_glyphs_load_like_bmp_glyphs() {
+        // Full-bleed 16-px art, written once at a BMP codepoint and once at
+        // each supplementary-plane form.
+        let row = "FFFF".repeat(16);
+        let bmp = GlyphAtlas::load_unifont_hex(&format!("4E00:{row}\n")).expect("BMP glyph");
+        let reference = bmp.unifont_glyph('\u{4E00}').expect("packed glyph");
+
+        for (written, c) in [
+            ("1F600", '\u{1F600}'),  // emoji, 5-digit form
+            ("2000B", '\u{2000B}'),  // CJK Extension B, 5-digit form
+            ("10FFFD", '\u{10FFFD}'), // plane 16 private use, 6-digit form
+        ] {
+            let atlas = GlyphAtlas::load_unifont_hex(&format!("{written}:{row}\n"))
+                .unwrap_or_else(|e| panic!("{written} must load: {e}"));
+            assert_eq!(atlas.glyph_count(), 1);
+            assert!(atlas.covers(c), "{written} is addressable as a char");
+            let glyph = atlas.unifont_glyph(c).expect("packed glyph");
+            assert_eq!(glyph, reference, "{written} keeps the same art and span");
+            assert_eq!(atlas.unihex_advance(c), bmp.unihex_advance('\u{4E00}'));
+            assert_eq!(glyph.unihex_advance(), Some(9), "{written}: span / 2 + 1");
+            assert!(glyph.lit(0, 0) && glyph.lit(15, 15), "{written} keeps its ink");
+            // The cropped art reaches the built-in 8-row view and the pack
+            // diagnostic exactly like a BMP glyph does.
+            assert_eq!(atlas.glyph_bitmap(c).map(|g| g.cells), Some(2));
+            let (w, h, px) = atlas.rasterize_text_px(&c.to_string(), 1);
+            assert!(w > 0 && h > 0 && px.chunks(4).any(|p| p[3] != 0));
+        }
+    }
+
+    /// A codepoint no `char` can hold — a UTF-16 surrogate or a value past
+    /// `10FFFF`, both spellable in a `.hex` file — fails the pack like every
+    /// other malformed line: nothing can ever request such a glyph, and a
+    /// silently kept dead entry would only hide the author's mistake.
+    #[test]
+    fn non_scalar_codepoints_fail_the_pack() {
+        let row = "FFFF".repeat(16);
+        for written in ["D800", "DBFF", "DC00", "DFFF", "110000", "FFFFFF"] {
+            let err = GlyphAtlas::load_unifont_hex(&format!("{written}:{row}\n"))
+                .expect_err("non-scalar codepoint");
+            assert_eq!(
+                err.reason, "codepoint is not a Unicode scalar value",
+                "{written}"
+            );
+            assert_eq!(err.line, 1, "{written}");
+        }
+        // The boundary scalars on both sides of each hole still load.
+        for written in ["D7FF", "E000", "10FFFF", "FFFD"] {
+            let atlas = GlyphAtlas::load_unifont_hex(&format!("{written}:{row}\n"))
+                .unwrap_or_else(|e| panic!("{written} is a scalar: {e}"));
+            assert_eq!(atlas.glyph_count(), 1);
+        }
+    }
+
+    /// The count bound exists so a hostile archive cannot allocate an unbounded
+    /// map, and it must never be the reason a real Unifont pack is dropped: the
+    /// BMP alone is 65,536 codepoints, so the old BMP-sized cap rejected every
+    /// pack that also carried plane 1/2/PUA art — which is *no* CJK art at all,
+    /// not a partial one.
+    #[test]
+    fn glyph_cap_holds_the_full_unifont_plane_coverage() {
+        // Planes 0–2 are 3 × 65,536 codepoints; the cap keeps a third of
+        // headroom over them so no real `unifont_all` pack can hit it.
+        assert!(
+            MAX_UNIFONT_GLYPHS >= 3 * 65_536,
+            "cap {} must hold the BMP plus planes 1 and 2",
+            MAX_UNIFONT_GLYPHS
+        );
+        // Both bounds have to be real, and neither may be dead weight:
+        //  * the byte bound must admit every glyph the count bound allows, in
+        //    the shortest legal record, so the count bound is not unreachable;
+        assert!(
+            MAX_UNIFONT_HEX_BYTES >= MAX_UNIFONT_GLYPHS * MIN_UNIFONT_RECORD,
+            "the byte bound must admit {} glyphs of {MIN_UNIFONT_RECORD}-byte records",
+            MAX_UNIFONT_GLYPHS
+        );
+        //  * and it must still bite before a worst-case read of the widest
+        //    legal record, so a hostile archive is rejected for its size.
+        assert!(
+            MAX_UNIFONT_HEX_BYTES < MAX_UNIFONT_GLYPHS * (MAX_UNIFONT_LINE + 1),
+            "the byte bound must still bound a pack of widest-class records"
+        );
+        // Boundary behaviour of the count gate itself, at its exact edge.
+        assert!(!unifont_glyph_cap_reached(0));
+        assert!(!unifont_glyph_cap_reached(MAX_UNIFONT_GLYPHS - 1));
+        assert!(unifont_glyph_cap_reached(MAX_UNIFONT_GLYPHS));
+        assert!(unifont_glyph_cap_reached(MAX_UNIFONT_GLYPHS + 1));
+    }
+
+    /// A pack that defines more glyphs than the old BMP-sized cap (~2.6 MB of
+    /// plane-1 records) loads whole, and a pack past the byte bound still fails
+    /// closed with a descriptive error instead of a partial atlas.
+    #[test]
+    fn pack_above_the_bmp_glyph_count_loads_whole() {
+        // 65,536 plane-1 codepoints plus one BMP glyph: one glyph more than the
+        // old cap, and every one of them a real scalar value.
+        let mut pack = String::with_capacity(65_537 * 39);
+        for cp in 0x10000u32..0x20000 {
+            pack.push_str(&format!("{cp:05X}:{}\n", "FF".repeat(16)));
+        }
+        pack.push_str("0041:0000000018242442427E424242420000\n");
+        let atlas = GlyphAtlas::load_unifont_hex(&pack)
+            .expect("a full-Unifont-sized pack must load whole");
+        assert_eq!(atlas.glyph_count(), 65_537, "no glyph may be dropped");
+        assert!(atlas.covers('\u{10000}') && atlas.covers('\u{1FFFF}'));
+        assert!(atlas.covers('A'), "the BMP glyph survives the same pack");
+        assert_eq!(
+            atlas.unihex_advance('\u{1FFFF}'),
+            Some(5),
+            "a full-bleed 8-px plane-1 row advances 5, like the same BMP row"
+        );
+
+        // Past the byte bound: Err, nothing installed, reason names the limit.
+        let oversized =
+            "10000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n".repeat(MAX_UNIFONT_HEX_BYTES / 39 + 1);
+        assert!(oversized.len() > MAX_UNIFONT_HEX_BYTES);
+        let err = GlyphAtlas::load_unifont_hex(&oversized).expect_err("oversized pack");
+        assert_eq!(err.line, 0);
+        assert_eq!(err.reason, "input exceeds the 16 MiB pack bound");
+    }
+
+    /// The count bound fails closed: a pack that stays inside the byte bound but
+    /// defines one glyph past [`MAX_UNIFONT_GLYPHS`] is an `Err` with no partial
+    /// atlas. The cap sits far above any real Unifont coverage, so the only pack
+    /// it can ever reject is hostile input.
+    #[test]
+    fn pack_above_the_glyph_cap_fails_closed() {
+        let mut pack = String::new();
+        let mut cp = 0x20u32;
+        let mut defined = 0usize;
+        while defined <= MAX_UNIFONT_GLYPHS {
+            if char::from_u32(cp).is_some() {
+                pack.push_str(&format!("{cp:04X}:{}\n", "FF".repeat(16)));
+                defined += 1;
+            }
+            cp += 1;
+        }
+        assert_eq!(defined, MAX_UNIFONT_GLYPHS + 1);
+        assert!(
+            pack.len() <= MAX_UNIFONT_HEX_BYTES,
+            "the fixture must trip the count bound, not the byte bound"
+        );
+        let err = GlyphAtlas::load_unifont_hex(&pack).expect_err("one glyph past the cap");
+        assert_eq!(err.line, 0, "a whole-file limit names no line");
+        assert_eq!(err.reason, "glyph count exceeds the pack bound");
     }
 
     #[test]

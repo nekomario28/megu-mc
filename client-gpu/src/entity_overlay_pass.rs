@@ -53,8 +53,8 @@
 //! sheet instead of world geometry (a different owner: the HUD item draw).
 
 use megu_client_mesh::entity_rig::{
-    armor_shell_mesh, armor_shell_mesh_for_slots, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET,
-    ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+    armor_shell_mesh, armor_shell_mesh_for_slots, armor_trim_mesh_for_slots, armor_trim_slot,
+    ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
 };
 use megu_client_mesh::glint::{
     glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default, GlintVariant,
@@ -281,6 +281,36 @@ pub fn armor_shell_layer(kind: EntityOverlayKind) -> Option<ArmorShellLayer> {
     }
 }
 
+/// The `ARMOR_SLOT_*` bit one `renderTrim` overlay re-renders, or `None` for
+/// every other layer kind.
+///
+/// `HumanoidArmorLayer.renderTrim` runs per **piece**: the trimmed stack's own
+/// slot selects the model (`getArmorModel(slot)`) *and* the parts
+/// `setPartVisibility(slot)` keeps, so the head, chest, legs and feet trims are
+/// four independent draws. A single layer-1-wide trim kind would paint a
+/// helmet's pattern sprite across the chestplate shells of the same wearer.
+pub fn armor_trim_shell_layer(kind: EntityOverlayKind) -> Option<u8> {
+    match kind {
+        EntityOverlayKind::ArmorTrimHead => Some(ARMOR_SLOT_HEAD),
+        EntityOverlayKind::ArmorTrimChest => Some(ARMOR_SLOT_CHEST),
+        EntityOverlayKind::ArmorTrimLegs => Some(ARMOR_SLOT_LEGS),
+        EntityOverlayKind::ArmorTrimFeet => Some(ARMOR_SLOT_FEET),
+        _ => None,
+    }
+}
+
+/// Index of one `ARMOR_SLOT_*` bit in [`EntityArmorShells::trim`].
+fn armor_trim_index(slot: u8) -> Option<usize> {
+    [
+        ARMOR_SLOT_HEAD,
+        ARMOR_SLOT_CHEST,
+        ARMOR_SLOT_LEGS,
+        ARMOR_SLOT_FEET,
+    ]
+    .iter()
+    .position(|bit| *bit == slot)
+}
+
 /// The armor-model selections one cached entity rig carries, split once per
 /// rig rebuild.
 ///
@@ -291,7 +321,6 @@ pub fn armor_shell_layer(kind: EntityOverlayKind) -> Option<ArmorShellLayer> {
 /// one built rig rather than a second geometry pass. Painting the whole rig
 /// instead would smear one armor sheet across the mob's skin, the unworn slots
 /// and the other layer's parts.
-#[derive(Default)]
 pub struct EntityArmorShells {
     /// Every worn shell — the geometry `RenderType.armorEntityGlint` paints.
     pub worn: ExtrudedMesh,
@@ -299,28 +328,104 @@ pub struct EntityArmorShells {
     pub outer: ExtrudedMesh,
     /// Layer 2: the leggings slot.
     pub leggings: ExtrudedMesh,
+    /// `renderTrim`'s per-piece shells, in [`ARMOR_SLOT_HEAD`], [`ARMOR_SLOT_CHEST`],
+    /// [`ARMOR_SLOT_LEGS`], [`ARMOR_SLOT_FEET`] order.
+    ///
+    /// These are the rig's `ARMOR_TRIM_TINT_INDEX` quads — the trim model
+    /// inflated [`ARMOR_TRIM_SHELL_OFFSET`](megu_client_mesh::entity_rig::ARMOR_TRIM_SHELL_OFFSET)
+    /// past the armor shell it decorates — and they are **not** part of the
+    /// base rig the lit entity stream draws (see [`without_armor_trim_shells`]).
+    pub trim: [ExtrudedMesh; 4],
+}
+
+impl Default for EntityArmorShells {
+    /// Every selection empty — an entity wearing no armor, or one whose sheets
+    /// did not resolve. Written out rather than derived because the trim
+    /// selections are an array of meshes, not a single `Default` field.
+    fn default() -> Self {
+        Self {
+            worn: ExtrudedMesh::new(),
+            outer: ExtrudedMesh::new(),
+            leggings: ExtrudedMesh::new(),
+            trim: std::array::from_fn(|_| ExtrudedMesh::new()),
+        }
+    }
 }
 
 impl EntityArmorShells {
-    /// Split `rig` into the three selections. A rig with no armor shells —
-    /// an entity wearing no armor, or one whose sheets did not resolve —
-    /// yields three empty meshes, never a fallback to the body.
+    /// Split `rig` into the selections. A rig with no armor shells — an entity
+    /// wearing no armor, or one whose sheets did not resolve — yields empty
+    /// meshes, never a fallback to the body.
     pub fn from_rig(rig: &ExtrudedMesh) -> Self {
-        Self {
+        let mut out = Self {
             worn: armor_shell_mesh(rig),
             outer: armor_shell_mesh_for_slots(rig, ArmorShellLayer::Outer.slot_mask()),
             leggings: armor_shell_mesh_for_slots(rig, ArmorShellLayer::Leggings.slot_mask()),
+            trim: std::array::from_fn(|_| ExtrudedMesh::new()),
+        };
+        // One scan decides whether the four per-slot filters are worth running:
+        // an untrimmed rig (the common case) pays nothing here.
+        if rig
+            .quads
+            .iter()
+            .any(|quad| armor_trim_slot(quad.tint_index).is_some())
+        {
+            for (index, slot) in [
+                ARMOR_SLOT_HEAD,
+                ARMOR_SLOT_CHEST,
+                ARMOR_SLOT_LEGS,
+                ARMOR_SLOT_FEET,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                out.trim[index] = armor_trim_mesh_for_slots(rig, slot);
+            }
         }
+        out
     }
 
     /// The selection `layer` paints, or `None` when the layer re-renders the
     /// whole model.
     pub fn for_layer(&self, layer: &EntityOverlayLayer) -> Option<&ExtrudedMesh> {
+        if let Some(slot) = armor_trim_shell_layer(layer.kind) {
+            return armor_trim_index(slot).map(|index| &self.trim[index]);
+        }
         match armor_shell_layer(layer.kind)? {
             ArmorShellLayer::Outer => Some(&self.outer),
             ArmorShellLayer::Leggings => Some(&self.leggings),
         }
     }
+}
+
+/// `mesh` without its `renderTrim` shells — the geometry the base entity row
+/// may draw.
+///
+/// Vanilla never draws the trim quads as part of the model: `renderTrim` is a
+/// second pass that binds the pattern sprite, and the quads it draws are the
+/// armor model inflated past the armor layer. Leaving them in the base rig made
+/// the entity's own skin texture paint a shell *outside* the armor plate — the
+/// armor-trim skin bleed. Splitting them here is the same shape as the
+/// translucent slime shell split: the quads move to the owner that can bind
+/// their texture instead of being tinted by one that cannot.
+///
+/// Takes the mesh by value: the caller already owns the freshly built rig, so
+/// the split is a filter in place rather than a clone.
+pub fn without_armor_trim_shells(mesh: ExtrudedMesh) -> ExtrudedMesh {
+    if !mesh
+        .quads
+        .iter()
+        .any(|quad| armor_trim_slot(quad.tint_index).is_some())
+    {
+        return mesh;
+    }
+    let mut out = ExtrudedMesh::new();
+    for quad in mesh.quads {
+        if armor_trim_slot(quad.tint_index).is_none() {
+            out.quads.push(quad);
+        }
+    }
+    out
 }
 
 /// One `ItemStack.hasFoil()` **world item** — a dropped item, a held item or an
@@ -1208,6 +1313,9 @@ impl EntityOverlayPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use megu_client_mesh::entity_rig::{
+        build_entity_rig_mesh_with_pose, classify_entity_rig, EntityRigPose,
+    };
 
     const IDENTITY: [[f32; 4]; 4] = [
         [1.0, 0.0, 0.0, 0.0],
@@ -1407,5 +1515,154 @@ mod tests {
         let expected_tint = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
         assert_eq!(staged.tint, expected_tint);
         assert_eq!(geometry.energy_swirl_indices.len(), 6);
+    }
+
+    // -----------------------------------------------------------------------
+    // `HumanoidArmorLayer.renderTrim` shells
+    // -----------------------------------------------------------------------
+
+    /// An overlay layer shaped the way the appearance atlas emits a
+    /// `renderTrim` pass.
+    fn trim_layer(kind: EntityOverlayKind) -> EntityOverlayLayer {
+        EntityOverlayLayer {
+            uv: [0.25, 0.25, 0.5, 0.5],
+            tint: [1.0; 3],
+            emissive: false,
+            inflated: 0.0,
+            kind,
+        }
+    }
+
+    fn zombie_rig(pose: EntityRigPose) -> ExtrudedMesh {
+        let spec = classify_entity_rig(124).expect("zombie rig");
+        build_entity_rig_mesh_with_pose(spec, pose)
+    }
+
+    /// `HumanoidArmorLayer.renderTrim` re-renders one slot model per trimmed
+    /// piece, so the rig's trim shells split per `ARMOR_SLOT_*` bit and a trim
+    /// overlay only ever paints its own slot's shells. A single
+    /// layer-1-wide trim kind would paint a helmet's pattern across the
+    /// chestplate of the same wearer.
+    #[test]
+    fn trim_overlay_kinds_paint_their_own_slot_shell() {
+        let rig = zombie_rig(EntityRigPose {
+            armor_visible: true,
+            armor_trim_slots: ARMOR_SLOT_HEAD
+                | ARMOR_SLOT_CHEST
+                | ARMOR_SLOT_LEGS
+                | ARMOR_SLOT_FEET,
+            ..EntityRigPose::default()
+        });
+        let shells = EntityArmorShells::from_rig(&rig);
+        for (kind, index, slot) in [
+            (EntityOverlayKind::ArmorTrimHead, 0, ARMOR_SLOT_HEAD),
+            (EntityOverlayKind::ArmorTrimChest, 1, ARMOR_SLOT_CHEST),
+            (EntityOverlayKind::ArmorTrimLegs, 2, ARMOR_SLOT_LEGS),
+            (EntityOverlayKind::ArmorTrimFeet, 3, ARMOR_SLOT_FEET),
+        ] {
+            assert_eq!(
+                armor_trim_shell_layer(kind),
+                Some(slot),
+                "{kind:?} must name its own armor slot"
+            );
+            let mesh = shells
+                .for_layer(&trim_layer(kind))
+                .expect("a trim layer paints a shell");
+            assert!(
+                std::ptr::eq(mesh, &shells.trim[index]),
+                "{kind:?} must paint the slot's own trim shells"
+            );
+            assert!(!mesh.quads.is_empty(), "{kind:?} shell has geometry");
+            assert!(
+                mesh.quads
+                    .iter()
+                    .all(|quad| armor_trim_slot(quad.tint_index) == Some(slot)),
+                "{kind:?} must not carry another slot's quads"
+            );
+        }
+        // The armor sheets keep their own models — the trim kinds do not
+        // re-route them.
+        assert!(std::ptr::eq(
+            shells
+                .for_layer(&trim_layer(EntityOverlayKind::ArmorLayer1))
+                .expect("layer-1 sheet"),
+            &shells.outer
+        ));
+        assert!(std::ptr::eq(
+            shells
+                .for_layer(&trim_layer(EntityOverlayKind::ArmorLayer2))
+                .expect("layer-2 sheet"),
+            &shells.leggings
+        ));
+        // A whole-model layer still answers `None`, so the caller falls back to
+        // the rig.
+        assert!(shells
+            .for_layer(&trim_layer(EntityOverlayKind::Cape))
+            .is_none());
+        assert_eq!(armor_trim_shell_layer(EntityOverlayKind::Cape), None);
+    }
+
+    /// The base entity row may only draw the body: `renderTrim`'s shells stand
+    /// [`ARMOR_TRIM_SHELL_OFFSET`](megu_client_mesh::entity_rig::ARMOR_TRIM_SHELL_OFFSET)
+    /// proud of the armor plate, so leaving them on the rig painted the
+    /// wearer's **skin** across a shell in front of the armor — the armor-trim
+    /// skin bleed.
+    #[test]
+    fn the_base_rig_never_carries_trim_shells() {
+        let rig = zombie_rig(EntityRigPose {
+            armor_visible: true,
+            armor_trim_slots: ARMOR_SLOT_HEAD | ARMOR_SLOT_LEGS,
+            ..EntityRigPose::default()
+        });
+        let rig_quads = rig.quads.len();
+        let shells = EntityArmorShells::from_rig(&rig);
+        assert!(!shells.trim[0].quads.is_empty(), "head trim shells");
+        assert!(shells.trim[1].quads.is_empty(), "no chestplate trim");
+        assert!(!shells.trim[2].quads.is_empty(), "leggings trim shells");
+        assert!(shells.trim[3].quads.is_empty(), "no boot trim");
+
+        let trim_quads: usize = shells.trim.iter().map(|mesh| mesh.quads.len()).sum();
+        let body = without_armor_trim_shells(rig);
+        assert!(trim_quads > 0, "the fixture wears trims");
+        assert_eq!(
+            body.quads.len(),
+            rig_quads - trim_quads,
+            "the body drops exactly the trim shells"
+        );
+        assert!(
+            body.quads
+                .iter()
+                .all(|quad| armor_trim_slot(quad.tint_index).is_none()),
+            "no trim shell survives on the base rig"
+        );
+        assert!(
+            !shells.worn.quads.is_empty(),
+            "the armor sheets still own their own shells"
+        );
+    }
+
+    /// An untrimmed rig owns no trim shells at all and is returned untouched —
+    /// `renderTrim` costs nothing for a wearer without the component.
+    #[test]
+    fn an_untrimmed_rig_owns_no_trim_shells() {
+        let rig = zombie_rig(EntityRigPose {
+            armor_visible: true,
+            armor_slots: ARMOR_SLOT_HEAD | ARMOR_SLOT_CHEST | ARMOR_SLOT_LEGS | ARMOR_SLOT_FEET,
+            ..EntityRigPose::default()
+        });
+        let quads = rig.quads.len();
+        let shells = EntityArmorShells::from_rig(&rig);
+        assert!(shells.trim.iter().all(|mesh| mesh.quads.is_empty()));
+        assert!(
+            shells
+                .for_layer(&trim_layer(EntityOverlayKind::ArmorTrimHead))
+                .is_some_and(|mesh| mesh.quads.is_empty()),
+            "a trim layer on an untrimmed rig paints nothing"
+        );
+        assert_eq!(
+            without_armor_trim_shells(rig).quads.len(),
+            quads,
+            "an untrimmed rig is returned unchanged"
+        );
     }
 }

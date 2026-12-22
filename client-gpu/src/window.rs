@@ -142,8 +142,8 @@ use crate::atmosphere::{
 };
 use crate::clipboard::{ClipboardOutcome, SystemClipboard};
 use crate::entity_appearance::{
-    EntityAppearanceQuery, EntityEquipmentSlots, EntityOverlayKind, EquipmentItem,
-    RuntimeEntityAppearanceAtlas,
+    ArmorTrim, EntityAppearanceQuery, EntityArmorTrims, EntityEquipmentSlots, EntityOverlayKind,
+    EquipmentItem, RuntimeEntityAppearanceAtlas,
 };
 use crate::entity_fx_pass::{entity_overlay, overlay_mix, EntityFxLitGeometry, EntityFxLitLane};
 use crate::held_item_model::HeldItemModelIndex;
@@ -15652,6 +15652,29 @@ impl GpuApp {
             let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
             let planes =
                 crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
+            // `HumanoidArmorLayer.renderTrim`: the sprite a trimmed piece binds
+            // only exists once somebody wears that pattern × material × model,
+            // so the atlas runs the `armor_trims` palette permutation for this
+            // refresh's worn set *before* anything resolves against it — one
+            // re-pack per refresh, not per sprite. The re-pack moves every
+            // composite placement, so the re-upload has to happen here too:
+            // resolving against the new UVs while the old texture is still
+            // bound would mis-sample every entity for one frame.
+            if let Some(appearance) = self.entity_appearance.as_mut() {
+                stage_refresh_armor_trims(
+                    live,
+                    appearance,
+                    camera.position.map(f64::from),
+                    &planes,
+                    self.ui.settings.vanilla.entity_distance_scaling,
+                    self.camera_controller.mode() != CameraMode::FirstPerson,
+                );
+                if appearance.take_dirty() {
+                    active
+                        .renderer
+                        .upload_entity_texture_atlas(appearance.atlas());
+                }
+            }
             Self::refresh_live_entity_and_ber(
                 live,
                 &mut self.entity_render_cache,
@@ -20827,40 +20850,20 @@ fn entity_rig_pose_with_skins(
     // `HumanoidArmorLayer.setPartVisibility` / `ElytraLayer.render` equipment
     // facts: the four armor wire slots decoded in the session, through the
     // same `EntityEquipmentSlots` projection the appearance query uses.
-    let equipment = EntityEquipmentSlots {
-        head: live
-            .entity_equipment_stack(eid, EQUIPMENT_SLOT_HEAD)
-            .and_then(equipment_item_for),
-        chest: live
-            .entity_equipment_stack(eid, EQUIPMENT_SLOT_CHEST)
-            .and_then(equipment_item_for),
-        legs: live
-            .entity_equipment_stack(eid, EQUIPMENT_SLOT_LEGS)
-            .and_then(equipment_item_for),
-        feet: live
-            .entity_equipment_stack(eid, EQUIPMENT_SLOT_FEET)
-            .and_then(equipment_item_for),
-    };
+    let equipment = live_entity_equipment(live, eid);
     pose.armor_slots = equipment.armor_slot_mask();
     pose.elytra_equipped = equipment.chest_slot_has_elytra();
     // `HumanoidArmorLayer.renderTrim` (`gol`): one trim shell per worn piece
-    // whose stack carries the `minecraft:trim` component (component id 35 in
-    // the verified slot table). Presence is the whole fact the rig needs —
-    // the pattern/dye sprites resolve downstream.
-    const COMP_TRIM: i32 = 35;
-    let trim = |wire_slot: u8, slot_bit: u8| {
-        u8::from(
-            live.entity_equipment_stack(eid, wire_slot)
-                .is_some_and(|stack| {
-                    !stack.removed.contains(&COMP_TRIM)
-                        && stack.added.iter().any(|patch| patch.type_id == COMP_TRIM)
-                }),
-        ) * slot_bit
-    };
-    pose.armor_trim_slots = trim(EQUIPMENT_SLOT_HEAD, ARMOR_SLOT_HEAD)
-        | trim(EQUIPMENT_SLOT_CHEST, ARMOR_SLOT_CHEST)
-        | trim(EQUIPMENT_SLOT_LEGS, ARMOR_SLOT_LEGS)
-        | trim(EQUIPMENT_SLOT_FEET, ARMOR_SLOT_FEET);
+    // whose stack carries the `minecraft:trim` component. The decoded component
+    // is the whole predicate — the same `armor_trim_for` the appearance query
+    // reads — so a rig never grows a shell the resolver has no sprite for, and
+    // the pattern/material registry ids resolve downstream.
+    let trims = live_entity_armor_trims(live, eid);
+    let trim = |trim: Option<ArmorTrim>, slot_bit: u8| u8::from(trim.is_some()) * slot_bit;
+    pose.armor_trim_slots = trim(trims.head, ARMOR_SLOT_HEAD)
+        | trim(trims.chest, ARMOR_SLOT_CHEST)
+        | trim(trims.legs, ARMOR_SLOT_LEGS)
+        | trim(trims.feet, ARMOR_SLOT_FEET);
     // `PlayerModel(boolean slim)` arm selection: prefers the resolved skin's
     // `slim` flag when cached, falling back to `default_skin_for_uuid` parity.
     // Only `EntityRigSpec::is_player` rigs consume the flag.
@@ -21339,6 +21342,39 @@ fn horse_armor_material(item_name: &str) -> Option<&'static str> {
     }
 }
 
+/// [`EntityEquipmentSlots`] in the armor pass order `HumanoidArmorLayer` walks.
+///
+/// The one projection both the rig pose and the appearance query consume, so
+/// the shell mask, the armor sheets and the trim overlays can never disagree
+/// about which pieces are worn.
+fn live_entity_equipment(live: &LiveSession, eid: i32) -> EntityEquipmentSlots {
+    let slot = |wire: u8| {
+        live.entity_equipment_stack(eid, wire)
+            .and_then(equipment_item_for)
+    };
+    EntityEquipmentSlots {
+        head: slot(EQUIPMENT_SLOT_HEAD),
+        chest: slot(EQUIPMENT_SLOT_CHEST),
+        legs: slot(EQUIPMENT_SLOT_LEGS),
+        feet: slot(EQUIPMENT_SLOT_FEET),
+    }
+}
+
+/// Worn `minecraft:trim` facts per armor slot — `HumanoidArmorLayer.renderTrim`'s
+/// own predicate, one per piece.
+fn live_entity_armor_trims(live: &LiveSession, eid: i32) -> EntityArmorTrims {
+    let trim = |wire: u8| {
+        live.entity_equipment_stack(eid, wire)
+            .and_then(armor_trim_for)
+    };
+    EntityArmorTrims {
+        head: trim(EQUIPMENT_SLOT_HEAD),
+        chest: trim(EQUIPMENT_SLOT_CHEST),
+        legs: trim(EQUIPMENT_SLOT_LEGS),
+        feet: trim(EQUIPMENT_SLOT_FEET),
+    }
+}
+
 /// One worn stack as the armor appearance pass reads it.
 ///
 /// The decoded components stay in [`LiveSession`]; this converts the four
@@ -21354,6 +21390,60 @@ fn equipment_item_for(stack: &ItemStackComponents) -> Option<EquipmentItem> {
         tint: crate::live_session::item_stack_dyed_tint(stack),
         glint: crate::live_session::item_stack_has_foil(stack),
     })
+}
+
+/// `minecraft:trim` component type id in the verified 1.21.1 slot table.
+/// `DataComponentType.<clinit>` registers it 35th, which is the id
+/// `src/menus_and_items.rs`'s `slot_component` arm walks as `COMP_TRIM`.
+const COMPONENT_TRIM: i32 = 35;
+
+/// The `minecraft:trim` fact of one equipment stack, or `None` when the stack
+/// carries no trim component.
+///
+/// `HumanoidArmorLayer.renderTrim` is gated on `ArmorTrim.getTrim(...)`, so the
+/// component's *presence* is the pass's own predicate — and the two registry
+/// ids inside it name the pattern and the material. A prototype-level removal
+/// (`removed`) with no re-add leaves the piece untrimmed, exactly like the
+/// vanilla patch application.
+fn armor_trim_for(stack: &ItemStackComponents) -> Option<ArmorTrim> {
+    if stack.removed.contains(&COMPONENT_TRIM) {
+        return None;
+    }
+    let patch = stack
+        .added
+        .iter()
+        .find(|patch| patch.type_id == COMPONENT_TRIM)?;
+    decode_armor_trim(&patch.data)
+}
+
+/// `ArmorTrim.STREAM_CODEC`'s payload: a `TrimMaterial` holder, a `TrimPattern`
+/// holder, then `show_in_tooltip`.
+///
+/// A holder is `VarInt id + 1` for a synced registry entry
+/// (`RegistryFriendlyByteBuf.writeId`), or `VarInt 0` followed by the inline
+/// definition. Only the registry form is decoded: an inline `TrimMaterial`
+/// carries a `Component` description whose NBT walker this crate does not have,
+/// and skipping it wrongly would desync the pattern holder behind it. An inline
+/// holder therefore answers `None` — the piece keeps its armor and renders no
+/// trim overlay, which is the observable soft skip rather than a guessed
+/// sprite. (Vanilla servers send registry ids; the inline form only appears when
+/// the two sides' `trim_material`/`trim_pattern` registries disagree, in which
+/// case this client has no catalog entry for the value either.)
+fn decode_armor_trim(data: &[u8]) -> Option<ArmorTrim> {
+    let mut offset = 0usize;
+    let material = decode_trim_holder(data, &mut offset)?;
+    let pattern = decode_trim_holder(data, &mut offset)?;
+    Some(ArmorTrim { material, pattern })
+}
+
+fn decode_trim_holder(data: &[u8], offset: &mut usize) -> Option<i32> {
+    let (raw, read) = megu_core::varint::read_varint_i32(data.get(*offset..)?).ok()?;
+    *offset = offset.checked_add(read)?;
+    // `0` is the inline form; a registry id N >= 0 is written as N + 1.
+    if raw <= 0 {
+        return None;
+    }
+    Some(raw - 1)
 }
 
 /// Vanilla equipment wire slots, in `ClientboundSetEquipmentPacket` order.
@@ -21390,10 +21480,6 @@ fn entity_appearance_query<'a>(
 ) -> EntityAppearanceQuery<'a> {
     let visual = live.world.entity_visual_state(eid);
     let villager = visual.as_ref().and_then(|state| state.villager_data);
-    let slot = |wire: u8| {
-        live.entity_equipment_stack(eid, wire)
-            .and_then(equipment_item_for)
-    };
     let entity_path = spec.name.rsplit(':').next().unwrap_or(spec.name);
     // `Horse.DATA_ID_TYPE_VARIANT` packs coat and markings into one `Int`:
     // low byte `chr` color, bits 8..=15 `chm` marking (`chk.a(chr, chm)`).
@@ -21493,12 +21579,10 @@ fn entity_appearance_query<'a>(
             .as_ref()
             .and_then(|state| state.tame)
             .unwrap_or(false),
-        equipment: EntityEquipmentSlots {
-            head: slot(EQUIPMENT_SLOT_HEAD),
-            chest: slot(EQUIPMENT_SLOT_CHEST),
-            legs: slot(EQUIPMENT_SLOT_LEGS),
-            feet: slot(EQUIPMENT_SLOT_FEET),
-        },
+        equipment: live_entity_equipment(live, eid),
+        // `HumanoidArmorLayer.renderTrim`'s `minecraft:trim` facts, decoded from
+        // the same equipment stacks the sheets above come from.
+        armor_trims: live_entity_armor_trims(live, eid),
     }
 }
 
@@ -21874,12 +21958,20 @@ fn stage_live_entity(
         // `HumanoidArmorLayer` re-renders exactly the shell quads — the whole
         // worn set under `ARMOR_ENTITY_GLINT`, and per model under the lit
         // armor layers — so they are split out beside the rig once, here, and
-        // never re-filtered per frame.
-        let armor_shells = if pose.armor_visible {
+        // never re-filtered per frame. The `renderTrim` shells are its second
+        // pass and exist independently of the armor sheets, so a trimmed piece
+        // whose sheet did not resolve still splits its trim geometry out.
+        let armor_shells = if pose.armor_visible || pose.armor_trim_slots != 0 {
             crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh)
         } else {
             crate::entity_overlay_pass::EntityArmorShells::default()
         };
+        // `renderTrim`'s shells are never part of the base draw: they sit
+        // [`ARMOR_TRIM_SHELL_OFFSET`](megu_client_mesh::entity_rig::ARMOR_TRIM_SHELL_OFFSET)
+        // *outside* the armor plate, so leaving them on the entity stream
+        // painted the wearer's skin across a shell standing proud of the armor
+        // — the armor-trim skin bleed. The trim overlays own those quads now.
+        let mesh = crate::entity_overlay_pass::without_armor_trim_shells(mesh);
         // `SlimeOuterLayer` (`gpa`): the rig stamps the outer gel cube with
         // `TRANSLUCENT_SHELL_TINT_INDEX`; those quads belong to the
         // `entity_translucent` lit lane, never the opaque entity stream, so
@@ -22015,6 +22107,82 @@ fn lit_overlay_mesh<'a>(
         .armor_shells
         .for_layer(layer)
         .unwrap_or(&cached.mesh)
+}
+
+/// Stage every worn `renderTrim` sprite this refresh needs, then re-pack the
+/// appearance atlas at most once.
+///
+/// `HumanoidArmorLayer.renderTrim` (`gol.a(jm,…)` offsets 0-74) binds a
+/// pattern × material sprite per trimmed piece, and this atlas is assembled
+/// from a packed archive rather than from vanilla's one stitched
+/// `armor_trims` texture — so a sprite only exists after its palette
+/// permutation has run. Running it per piece would re-pack the whole atlas per
+/// sprite; collecting the refresh's worn set first keeps that at one.
+///
+/// The set is the one [`stage_live_entity`] will actually draw: the same
+/// camera / scaled-distance gates and the same `NoopRenderer` skip. Staging a
+/// wearer the refresh culls would let an off-screen crowd spend the atlas's
+/// bounded armor-trim sprite budget before a visible piece gets its sprite.
+fn stage_refresh_armor_trims(
+    live: &LiveSession,
+    appearance: &mut RuntimeEntityAppearanceAtlas,
+    eye: [f64; 3],
+    planes: &[[f32; 4]],
+    entity_distance_scaling: f64,
+    camera_detached: bool,
+) {
+    // Shared borrows only: the two entity iterators borrow `live` for the whole
+    // function, so the per-entity closure must not hold it exclusively.
+    let live: &LiveSession = live;
+    let ridden = live.riding_vehicle_id();
+    let stage = |appearance: &mut RuntimeEntityAppearanceAtlas, eid: i32, spec: EntityRigSpec| {
+        if vanilla_entity_is_noop_rendered(spec.name) {
+            return 0usize;
+        }
+        if !entity_passes_camera_gate(live, eid, camera_detached) {
+            return 0usize;
+        }
+        let trims = live_entity_armor_trims(live, eid);
+        if trims.is_empty() {
+            return 0usize;
+        }
+        let equipment = live_entity_equipment(live, eid);
+        appearance.stage_worn_armor_trims(&equipment, &trims)
+    };
+    let mut staged = 0usize;
+    for (eid, spec, pos, _) in live.entity_render_entries() {
+        if Some(eid) != ridden
+            && !entity_passes_scaled_render_gate(
+                eye,
+                pos,
+                spec.width,
+                spec.height,
+                planes,
+                entity_distance_scaling,
+            )
+        {
+            continue;
+        }
+        staged += stage(appearance, eid, spec);
+    }
+    for (eid, spec, pos, _) in unrigged_entity_fallbacks(live) {
+        if Some(eid) != ridden
+            && !entity_passes_scaled_render_gate(
+                eye,
+                pos,
+                spec.width,
+                spec.height,
+                planes,
+                entity_distance_scaling,
+            )
+        {
+            continue;
+        }
+        staged += stage(appearance, eid, spec);
+    }
+    if staged > 0 {
+        appearance.flush_armor_trims();
+    }
 }
 
 /// Turn one staged entity's additive facts into overlay draws.
@@ -29301,6 +29469,204 @@ mod tests {
         assert!(shells[0] > 0, "the rig does carry worn shells here");
         assert_eq!(rows[1].2, "rig", "a whole-model layer keeps the rig");
         assert_eq!(rows[1].0, rig_quads);
+    }
+
+    /// `ArmorTrim.STREAM_CODEC`'s payload is two `Holder`s plus
+    /// `show_in_tooltip`, and `HumanoidArmorLayer.renderTrim` runs exactly when
+    /// the component is present. The seam therefore decodes the presence *and*
+    /// the two registry ids the trim sprites resolve through.
+    #[test]
+    fn armor_trim_component_decodes_its_two_registry_holders() {
+        use megu_client::protocol::ItemComponentPatch;
+
+        let stack = |added: Vec<ItemComponentPatch>, removed: Vec<i32>| ItemStackComponents {
+            count: 1,
+            item_id: 1,
+            added,
+            removed,
+        };
+        let patch = |data: Vec<u8>| {
+            vec![ItemComponentPatch {
+                // `minecraft:trim` in the verified 1.21.1 component table.
+                type_id: 35,
+                data,
+            }]
+        };
+
+        // `VarInt id + 1` per `RegistryFriendlyByteBuf.writeId`: material 0 is
+        // `1`, pattern 2 is `3`.
+        assert_eq!(
+            armor_trim_for(&stack(patch(vec![1, 3, 1]), Vec::new())),
+            Some(ArmorTrim {
+                material: 0,
+                pattern: 2
+            })
+        );
+        // The trailing `show_in_tooltip` byte is not part of the trim fact.
+        assert_eq!(
+            armor_trim_for(&stack(patch(vec![4, 2, 0]), Vec::new())),
+            Some(ArmorTrim {
+                material: 3,
+                pattern: 1
+            })
+        );
+        // No component, a prototype-level removal, or an inline definition
+        // (holder `0`, whose `Component` description has no walker here) all
+        // answer `None`: the piece keeps its armor and stages no trim.
+        assert_eq!(armor_trim_for(&stack(Vec::new(), Vec::new())), None);
+        assert_eq!(armor_trim_for(&stack(Vec::new(), vec![35])), None);
+        assert_eq!(armor_trim_for(&stack(patch(vec![1, 3]), vec![35])), None);
+        assert_eq!(
+            armor_trim_for(&stack(patch(vec![0, 3, 1]), Vec::new())),
+            None
+        );
+        assert_eq!(armor_trim_for(&stack(patch(vec![1]), Vec::new())), None);
+        assert_eq!(armor_trim_for(&stack(patch(Vec::new()), Vec::new())), None);
+    }
+
+    /// `HumanoidArmorLayer.renderTrim` paints one slot model per trimmed piece,
+    /// and its shells stand proud of the armor plate — so they must reach the
+    /// **lit trim rows** on their own slot's model and never the base entity
+    /// row, which binds the wearer's skin.
+    ///
+    /// Red-on-old: the base row drew the whole rig, trim shells included, so a
+    /// trimmed wearer showed a skin-coloured shell in front of the armor.
+    #[test]
+    fn a_trimmed_rig_paints_its_trim_shells_on_the_per_slot_lit_rows() {
+        use crate::entity_appearance::{EntityOverlayKind, EntityOverlayLayer, EntityVisualLayers};
+        use megu_client_mesh::entity_rig::{armor_trim_slot, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS};
+
+        let player = classify_entity_rig_or_fallback(128, None);
+        assert!(
+            player.is_player,
+            "the player rig is the humanoid owner here"
+        );
+        let mesh = build_entity_rig_mesh_with_pose(
+            player,
+            EntityRigPose {
+                armor_visible: true,
+                armor_slots: ARMOR_SLOT_HEAD | ARMOR_SLOT_LEGS,
+                armor_trim_slots: ARMOR_SLOT_HEAD | ARMOR_SLOT_LEGS,
+                ..EntityRigPose::default()
+            },
+        );
+        let armor_shells = crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh);
+        let body = crate::entity_overlay_pass::without_armor_trim_shells(mesh);
+        let cached = CachedEntityMesh {
+            key: 0,
+            mesh: body,
+            armor_shells,
+            translucent_shell: ExtrudedMesh::new(),
+        };
+
+        // The base row the entity stream draws carries no trim shell.
+        assert!(
+            !cached.mesh.quads.is_empty(),
+            "the body still carries the humanoid model"
+        );
+        assert!(
+            cached
+                .mesh
+                .quads
+                .iter()
+                .all(|quad| armor_trim_slot(quad.tint_index).is_none()),
+            "the wearer's skin must never paint a renderTrim shell"
+        );
+
+        let trim_layer = |kind| EntityOverlayLayer {
+            uv: [0.4, 0.4, 0.6, 0.6],
+            tint: [1.0; 3],
+            emissive: false,
+            inflated: 0.0,
+            kind,
+        };
+        let layers = EntityVisualLayers {
+            overlays: vec![
+                trim_layer(EntityOverlayKind::ArmorTrimHead),
+                trim_layer(EntityOverlayKind::ArmorTrimLegs),
+            ],
+            ..EntityVisualLayers::default()
+        };
+        let rows: Vec<&ExtrudedMesh> = crate::entity_overlay_pass::lit_overlays(&layers)
+            .map(|overlay| lit_overlay_mesh(&cached, overlay))
+            .collect();
+        assert_eq!(rows.len(), 2, "one lit row per trimmed piece");
+        assert!(
+            std::ptr::eq(rows[0], &cached.armor_shells.trim[0]),
+            "the helmet trim paints the head shells"
+        );
+        assert!(
+            std::ptr::eq(rows[1], &cached.armor_shells.trim[2]),
+            "the leggings trim paints the layer-2 leg shells"
+        );
+        for (row, slot) in [(rows[0], ARMOR_SLOT_HEAD), (rows[1], ARMOR_SLOT_LEGS)] {
+            assert!(!row.quads.is_empty(), "{slot} trim geometry");
+            assert!(
+                row.quads
+                    .iter()
+                    .all(|quad| armor_trim_slot(quad.tint_index) == Some(slot)),
+                "{slot} trim row carries only its own slot's quads"
+            );
+        }
+        // No chest trim was worn, so no chest shells exist to smear one onto.
+        assert!(cached.armor_shells.trim[1].quads.is_empty());
+        assert!(cached.armor_shells.trim[3].quads.is_empty());
+    }
+
+    /// Red-on-old guard for the staging wiring: `stage_live_entity` must
+    /// materialize the worn trim sprites and split the renderTrim shells out of
+    /// the cached body. A GPU-less environment cannot run the seam itself, so
+    /// the call sites are pinned in source.
+    #[test]
+    fn the_staging_seam_materializes_and_strips_armor_trim_shells() {
+        let source = include_str!("window.rs");
+        // The renderTrim shells must leave the base rig the entity row draws.
+        let stage = source
+            .find("fn stage_live_entity(")
+            .expect("the live entity staging entry point must exist");
+        let tail = &source[stage..];
+        let stage_end = tail
+            .find("/// Re-stage the `entity_translucent` shells")
+            .expect("the staging function end must be locatable");
+        assert!(
+            tail[..stage_end].contains("without_armor_trim_shells("),
+            "the renderTrim shells must leave the base rig"
+        );
+
+        // And the worn sprites must be staged once per refresh, flushed once,
+        // and uploaded before anything resolves against the new placements.
+        let batch = source
+            .find("fn stage_refresh_armor_trims(")
+            .expect("the refresh-level trim staging pass must exist");
+        let tail = &source[batch..];
+        let batch_end = tail
+            .find("/// Turn one staged entity's additive facts into overlay draws.")
+            .expect("the staging pass end must be locatable");
+        let body = &tail[..batch_end];
+        assert!(
+            body.contains(".stage_worn_armor_trims("),
+            "the refresh's worn trim set must be staged in one pass"
+        );
+        assert!(
+            body.contains(".flush_armor_trims()"),
+            "the staged sprites must be packed once, not once per sprite"
+        );
+        // Every assertion in this module lives after the file's test module
+        // header, so slicing it off leaves only production text to search — a
+        // whole-file pin would match its own assertion line and could never
+        // fail.
+        let tests = source
+            .rfind("#[cfg(test)]\nmod tests {")
+            .expect("the window test module must be locatable");
+        let production = &source[..tests];
+        assert!(
+            production.contains("stage_refresh_armor_trims("),
+            "the refresh must run the trim pass before it resolves anything"
+        );
+        assert!(
+            production.contains("upload_entity_texture_atlas(appearance.atlas())"),
+            "the re-packed atlas must be uploaded before its UVs are used"
+        );
     }
 
     /// `gny`/`gog` (`CreeperPowerLayer`/`EnergySwirlLayer`): a powered

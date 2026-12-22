@@ -967,7 +967,13 @@ impl BlockBreakCrackPass {
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: Some(CRACK_BLEND),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    // Preserve the swapchain's opaque alpha (`1.0`): vanilla
+                    // `CRUMBLING_TRANSPARENCY` writes `src.a` into the main
+                    // render target and `blitToScreen` discards alpha on
+                    // present, whereas this pass targets the final surface
+                    // directly where `alpha < 1.0` leaks translucency on
+                    // Wayland/macOS compositors and offscreen readbacks.
+                    write_mask: wgpu::ColorWrites::COLOR,
                 })],
             }),
             multiview_mask: None,
