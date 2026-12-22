@@ -3273,6 +3273,10 @@ fn try_trigger_totem_of_undying(c: &Client, hp_after_damage: f32, kind: TotemDam
             // Death protection replaces existing effects with the vanilla grant set.
             grant_totem_effects(c, &mut lk(&c.effs));
             let _ = send_packet(&mut lk(&c.sock), 0x5d, health_pkt_c(1.0, c));
+            // `CriteriaTriggers.USED_TOTEM.trigger(player, stack)` fires inside
+            // `Inventory.removeItem` for the totem that was just spent, so the
+            // item the criterion names is the consumed stack itself.
+            adv_event_item(&c.name, "used_totem", st.0);
             return true;
         }
     }
@@ -10011,6 +10015,7 @@ pub(crate) fn apply_mob_damage(
     if let Some(attacker) = source.cause.or(source.direct) {
         execute_note_last_attacker(mob.eid, attacker);
     }
+    note_mob_hurt_advancement_facts(mob, hp_damage, source);
     broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
     if let Some(body) = damage_event_packet(mob.eid, source) {
         broadcast_seen_packet(mob.eid, 0x1a, &body);
@@ -10072,6 +10077,68 @@ pub(crate) fn player_spawn_invulnerable(c: &Client, flags: DamageTypeFlags) -> b
     !flags.bypasses_invulnerability && c.spawn_invulnerable.load(Ordering::Relaxed) > 0
 }
 
+/// The registry type `eid` names when it is a live mob, so a trigger that fires
+/// *for an entity* answers its `type` criterion from the entity table instead of
+/// a guess.
+fn live_mob_etype(eid: i32) -> Option<i64> {
+    if eid < 0 {
+        return None;
+    }
+    lk(mobs())
+        .iter()
+        .find(|mob| mob.eid == eid)
+        .map(|mob| mob.etype)
+}
+
+/// The damage funnel's advancement/statistics tail.
+///
+/// Vanilla owners: `Stats.DAMAGE_TAKEN` and `CriteriaTriggers.ENTITY_HURT_PLAYER`
+/// from `LivingEntity.actuallyHurt`, `CriteriaTriggers.ENTITY_KILLED_PLAYER` from
+/// `ServerPlayer.die` (with the damaging entity as the killer), `Stats.DEATHS`
+/// from the same place, `KILLED_BY_<entity>` from the killer's registry type, and
+/// `CriteriaTriggers.FALL_FROM_HEIGHT` from `Entity.checkFallDamage`. Every
+/// counter id resolves through the loaded registry — see `stat_increment_custom`.
+fn note_hurt_advancement_facts(
+    c: &Client,
+    taken: f32,
+    hp_after: f32,
+    was_alive: bool,
+    source: &DamageSource<'_>,
+) {
+    stat_increment_custom(c, "minecraft:damage_taken", (taken * 10.0).round() as i32);
+    if source.damage_type == "fall" {
+        adv_event(&c.name, "fall_from_height", None);
+    }
+    // The Source's own ids name the attacker; an environmental hit carries none,
+    // and vanilla fires neither of the entity triggers for it.
+    let attacker = source.cause.or(source.direct).and_then(live_mob_etype);
+    let Some(etype) = attacker else { return };
+    adv_event(&c.name, "entity_hurt_player", Some(etype));
+    if was_alive && hp_after <= 0.0 {
+        stat_increment_custom(c, "minecraft:deaths", 1);
+        stat_increment(c, StatCategory::KilledBy, etype as i32, 1);
+        adv_event(&c.name, "entity_killed_player", Some(etype));
+    }
+}
+
+/// The mob-side twin of [`note_hurt_advancement_facts`]: `Stats.DAMAGE_DEALT` and
+/// `CriteriaTriggers.PLAYER_HURT_ENTITY`, both of which vanilla fires from the
+/// player's own attack path when the damage source's cause is a player.
+fn note_mob_hurt_advancement_facts(mob: &Mob, dealt: f32, source: &DamageSource<'_>) {
+    let Some(attacker) = source.cause.or(source.direct) else {
+        return;
+    };
+    let Some(me) = lk(clients())
+        .iter()
+        .find(|client| client.eid == attacker)
+        .cloned()
+    else {
+        return;
+    };
+    stat_increment_custom(&me, "minecraft:damage_dealt", (dealt * 10.0).round() as i32);
+    adv_event(&me.name, "player_hurt_entity", Some(mob.etype));
+}
+
 /// `player_hurt_apply` for callers that already computed post-mitigation
 /// `taken` damage (e.g. Breach mace hits).
 pub(crate) fn player_hurt_apply_mitigated(
@@ -10091,6 +10158,9 @@ pub(crate) fn player_hurt_apply_mitigated(
         taken
     };
     let mut h = lk(&c.hp);
+    // `ServerPlayer.die` is what awards `Stats.DEATHS`, so the death has to be
+    // recognised as the crossing from a living player to a dead one.
+    let was_alive = *h > 0.0;
     let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
     if exhaustion > 0.0 {
         // `FoodData.addExhaustion` caps the accumulator at 40.
@@ -10110,6 +10180,7 @@ pub(crate) fn player_hurt_apply_mitigated(
             damage_armor(c, raw);
         }
     }
+    note_hurt_advancement_facts(c, taken, hh, was_alive, source);
     if let Ok(mut w) = c.sock.lock() {
         let _ = send_packet(&mut w, 0x24, hurt_anim(c.eid));
         let _ = send_packet(&mut w, 0x5d, health_pkt_c(hh, c));
@@ -10148,6 +10219,11 @@ fn player_hurt_apply_locked(
     // The caller's in-flight `FoodData` is the accumulator vanilla's
     // `causeFoodExhaustion` writes; `walk_acc` is already locked here.
     food.add_exhaustion(exhaustion);
+    // `Stats.DAMAGE_TAKEN` is awarded by `LivingEntity.actuallyHurt`, so the
+    // starvation arm counts too. The death counters stay with the unlocked
+    // funnel: the totem gate runs after this tick, and a death a totem undoes
+    // is not a death.
+    stat_increment_custom(c, "minecraft:damage_taken", (taken * 10.0).round() as i32);
     if let Some(raw) = armor_basis {
         if !flags.bypasses_armor {
             damage_armor(c, raw);
@@ -17980,5 +18056,173 @@ mod w41_gameplay_p2_combat_tests {
             saw_motion,
             "arrow hitting a mob must emit S2C_SET_ENTITY_MOTION (0x5a) knockback"
         );
+    }
+}
+
+/// W2-A: the advancement triggers and statistics the combat funnel owns.
+#[cfg(test)]
+mod combat_advancement_trigger_tests {
+    use super::*;
+
+    /// Loads one vanilla advancement into the live store, exactly as the
+    /// datapack loader would. `false` in a checkout with no vanilla data tree.
+    fn install_vanilla_advancement(rel: &str, id: &str) -> bool {
+        let Some(dir) = crate::vanilla_advancement_dir() else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(rel)) else {
+            return false;
+        };
+        let Ok(body) = String::from_utf8(bytes) else {
+            return false;
+        };
+        let mut content = DatapackContent::default();
+        content.read_advancement(id.to_string(), rel, &body);
+        let Some(advancement) = content.advancements.remove(id) else {
+            return false;
+        };
+        advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), advancement);
+        let extras = content.advancement_extras.remove(id).unwrap_or_default();
+        advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), extras);
+        true
+    }
+
+    fn uninstall_vanilla_advancement(id: &str) {
+        advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    fn granted(id: &str, pname: &str) -> bool {
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pname)
+            .is_some_and(|done| done.contains(id))
+    }
+
+    #[test]
+    fn a_popped_totem_fires_the_used_totem_trigger() {
+        let _guard = crate::world_guard();
+        let id = "minecraft:adventure/totem_of_undying";
+        if !install_vanilla_advancement("adventure/totem_of_undying.json", id) {
+            eprintln!("skipping used_totem: no vanilla advancement data pack here");
+            return;
+        }
+        let (client, _rx) = crate::effect_tests::client_pair_with_eid(4330);
+        let me = Arc::new(client);
+        let pname = me.name.clone();
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        lk(&me.inv).insert(45, (name_to_item("totem_of_undying").unwrap_or(0), 1, Vec::new()));
+        *lk(&me.hp) = 0.0;
+        assert!(try_trigger_totem_of_undying(
+            &me,
+            0.0,
+            TotemDamageKind::Ordinary
+        ));
+        assert!(
+            granted(id, &pname),
+            "a popped totem fires used_totem with the totem stack"
+        );
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != 4330);
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        uninstall_vanilla_advancement(id);
+    }
+
+    #[test]
+    fn a_mob_kill_of_the_player_fires_entity_killed_player_and_counts_it() {
+        let _guard = crate::world_guard();
+        let id = "minecraft:adventure/root";
+        if !install_vanilla_advancement("adventure/root.json", id) {
+            eprintln!("skipping entity_killed_player: no vanilla advancement data pack here");
+            return;
+        }
+        let (mut client, _rx) = crate::effect_tests::client_pair_with_eid(4331);
+        // A dedicated uuid keeps the statistics assertions off every other
+        // fixture's counters.
+        client.uuid = [9; 16];
+        let me = Arc::new(client);
+        let pname = me.name.clone();
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        let zombie = name_to_etype("zombie").expect("the entity registry names zombie");
+        let killer = crate::p1_combat_tests::test_mob_etype(7001, zombie);
+        lk(mobs()).push(killer);
+        player_stats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.uuid);
+        let source = DamageSource::new("mob").with_cause(7001);
+        note_hurt_advancement_facts(&me, 20.0, 0.0, true, &source);
+        assert!(
+            granted(id, &pname),
+            "dying to a mob fires entity_killed_player, which the adventure root accepts"
+        );
+        let killed_by = player_stats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&me.uuid)
+            .map(|stats| stats.get(StatCategory::KilledBy, zombie as i32));
+        assert_eq!(killed_by, Some(1), "the killer's registry type counts the kill");
+        lk(mobs()).retain(|mob| mob.eid != 7001);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != 4331);
+        player_stats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.uuid);
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        uninstall_vanilla_advancement(id);
     }
 }

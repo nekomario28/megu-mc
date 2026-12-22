@@ -5602,6 +5602,16 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     // running, and air is never a break target.
     if !block_registry::breg().is_some_and(|reg| reg.is_air(old)) {
         sync_local_world_event(dim, x, y, z, 2001, old as i32, -1);
+        // `Level.destroyBlock` -> `gameEvent(GameEvent.BLOCK_DESTROY, pos, …)`;
+        // the vibration frequency is the sound-facts row for `block_destroy`.
+        emit_game_event(dim, "block_destroy", x, y, z);
+        // `BaseFireBlock.playerWillDestroy` -> `levelEvent(null, 1009, pos, 0)`:
+        // the extinguish sound/particles for the fire block a player broke.
+        if block_registry::breg().is_some_and(|reg| {
+            matches!(reg.name_of(old), "minecraft:fire" | "minecraft:soul_fire")
+        }) {
+            sync_local_world_event(dim, x, y, z, 1009, 0, -1);
+        }
     }
     // `BeehiveBlock.playerDestroy`: Silk Touch keeps the occupants inside the
     // dropped item, otherwise `emptyAllLivingFromHive` releases every occupant
@@ -5658,7 +5668,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
                 play_world_sound(
                     sound_dim,
                     "entity.item.break",
-                    SOUND_SOURCE_MASTER,
+                    SOUND_SOURCE_PLAYERS,
                     pxx,
                     pyy + 1.0,
                     pzz,
@@ -7136,14 +7146,15 @@ fn return_crafting_grid_to_inventory(
 /// repeats while the slot's new result is the same item as the copy taken
 /// before the move. `selected` is the hotbar index `Inventory.add` merges
 /// remainders toward first. Returns the stacks that must drop.
-fn quick_move_crafting_result(
+fn quick_move_crafting_result_with_takes(
     inv: &mut HashMap<i16, Stack>,
     grid: &mut HashMap<i16, Stack>,
     slots: std::ops::RangeInclusive<i16>,
     result: fn(&HashMap<i16, Stack>) -> Option<Stack>,
     selected: i16,
-) -> Vec<Stack> {
+) -> (Vec<Stack>, Vec<(i64, u8)>) {
     let mut drops = Vec::new();
+    let mut takes = Vec::new();
     let mut previous = None;
     while let Some(output) = result(grid) {
         // `ItemStack.isSameItem` between consecutive results: a changed result
@@ -7152,6 +7163,7 @@ fn quick_move_crafting_result(
             break;
         }
         previous = Some(output.0);
+        let item = output.0;
         let count = output.1;
         let rem = move_to_slots(inv, (9..=44).rev(), output);
         if rem.1 == count {
@@ -7159,6 +7171,7 @@ fn quick_move_crafting_result(
             // and the result slot keeps its stack.
             break;
         }
+        takes.push((item, count));
         if rem.1 > 0 {
             drops.push(rem);
         }
@@ -7169,7 +7182,18 @@ fn quick_move_crafting_result(
             }
         }
     }
-    drops
+    (drops, takes)
+}
+
+#[cfg(test)]
+fn quick_move_crafting_result(
+    inv: &mut HashMap<i16, Stack>,
+    grid: &mut HashMap<i16, Stack>,
+    slots: std::ops::RangeInclusive<i16>,
+    result: fn(&HashMap<i16, Stack>) -> Option<Stack>,
+    selected: i16,
+) -> Vec<Stack> {
+    quick_move_crafting_result_with_takes(inv, grid, slots, result, selected).0
 }
 
 /// Hurt Animation (`0x24`): entity id + the hurt direction yaw vanilla computes
@@ -7351,6 +7375,14 @@ fn spawn_falling_pkt(eid: i32, state: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
 //
 // The id now comes from `assets/sound_facts_1211.json` (all 1611 events) instead
 // of a hand table, and the `+ 1` is applied exactly once, in the writer.
+//
+// Every live emitter names the vanilla `SoundSource` its event plays on, so a
+// client's per-category volume sliders separate blocks from hostile mobs from
+// weather. `SoundSource.MASTER` is the one category no world sound belongs to —
+// it exists here only for the codec pin that asserts a body written at source 0
+// decodes as master, so it is test-only and a production emitter cannot
+// silently inherit it.
+#[cfg(test)]
 const SOUND_SOURCE_MASTER: u32 = 0;
 /// `SoundSource.WEATHER`
 const SOUND_SOURCE_WEATHER: u32 = 3;
@@ -12275,31 +12307,21 @@ fn spectator_chunk_allowed(dim: DimId, cx: i32, cz: i32) -> bool {
 /// event: every online player hears it when `globalSoundEvents` is on, only
 /// same-dimension listeners inside the vanilla 64-block level-event radius
 /// when it is off.
+///
+/// The sound and its particles are the level event's own payload — vanilla
+/// sends `globalLevelEvent(LevelEvent.SOUND_END_PORTAL_SPAWN = 1038, pos, 0)`
+/// and never a `sound_effect` packet, and the client resolves the event
+/// through `assets/level_event_sounds_1211.json`. [`sync_world_event`] owns the
+/// `globalSoundEvents` audience split that used to be duplicated here.
 fn end_portal_spawn_sound(dim: DimId, x: f64, y: f64, z: f64) {
-    // `Holder<SoundEvent>` by name: holder id 0 defers resolution to the
-    // client's own sound registry — no local sound id table to keep in sync.
-    // The absent-range flag belongs between the identifier and the source;
-    // leaving it out shifted every following field by a byte.
-    let p = sound_pkt_named_src("block.end_portal.spawn", SOUND_SOURCE_BLOCKS, x, y, z);
-    if gamerule_live_value("globalSoundEvents") != 0 {
-        broadcast_packet(-1, 0x68, &p);
-        return;
-    }
-    // `p` is the same bytes for every Overworld listener in range, so one
-    // shared frame serves the whole fanout instead of a `Vec` clone each.
-    let mut shared = None;
-    for c in client_snapshot() {
-        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
-            continue;
-        }
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, 64.0) {
-            continue;
-        }
-        if let Ok(mut w) = c.sock.lock() {
-            let _ = send_broadcast_frame(&mut w, &mut shared, 0x68, &p);
-        }
-    }
+    sync_world_event(
+        dim,
+        x.floor() as i32,
+        y.floor() as i32,
+        z.floor() as i32,
+        1038,
+        0,
+    );
 }
 
 /// `reducedDebugInfo` transitions land in `command_gamerules()` from a command
@@ -16088,6 +16110,9 @@ fn explode_nonworking_bed(
         )
         .with_fire(true),
     );
+    // `BedBlock.explodeBed` -> the blast's own `gameEvent(GameEvent.EXPLODE,
+    // pos)` at the clicked bed centre.
+    emit_game_event(dim, "explode", x, y, z);
 }
 
 /// The End spawn platform: vanilla's obsidian 5x5 at (100, 48, 0) with three air layers
@@ -16388,6 +16413,19 @@ fn enter_portal(
         landing.2,
         0.25,
         1.0,
+    );
+    // `ServerPlayer.changeDimension` -> the `changed_dimension` advancement
+    // trigger, and the destination's `levelEvent(1032, pos, 0)` (the travel
+    // sound + portal particles every player at the arrival point hears).
+    adv_event(&me.name, "changed_dimension", None);
+    sync_local_world_event(
+        target_dim,
+        landing.0.floor() as i32,
+        landing.1.floor() as i32,
+        landing.2.floor() as i32,
+        1032,
+        0,
+        -1,
     );
     let arrival = block_at_dim(
         target_dim,
@@ -19603,6 +19641,193 @@ fn stat_increment(me: &Client, category: StatCategory, stat_id: i32, delta: i32)
         .increment(category, stat_id, delta);
 }
 
+/// `Player.awardStat(Stats.CUSTOM.get(name))` — delegates to the single
+/// `minecraft:custom_stat` owner in `src/recipes_and_stats.rs`.
+fn custom_stat_inc(c: &Client, name: &str, delta: i32) {
+    stat_increment_custom(c, name, delta);
+}
+
+/// The movement pose `ServerPlayer.checkMovementStatistics` selects one
+/// statistic arm from, in its own precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MovePose {
+    Swimming,
+    EyeInWater,
+    InWater,
+    OnClimbable,
+    OnGround,
+    FallFlying,
+    Airborne,
+}
+
+/// `ServerPlayer.checkMovementStatistics`: the arm for this tick's delta, as
+/// `(custom statistic name, whole centimetres)` pairs.
+///
+/// The names are vanilla's constant statistic identities; the numeric ids come
+/// from [`custom_stat_id`]. The distance arms are `round(sqrt(...) * 100)` —
+/// three-dimensional for swimming / eye-in-water / elytra, horizontal for the
+/// water-walking, on-ground and airborne arms — and the climb arm charges only
+/// upward motion.
+fn movement_stat_arms(
+    pose: MovePose,
+    sprinting: bool,
+    sneaking: bool,
+    [dx, dy, dz]: [f64; 3],
+) -> Vec<(&'static str, i32)> {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+        return Vec::new();
+    }
+    let cm3 = ((dx * dx + dy * dy + dz * dz).sqrt() * 100.0).round() as i32;
+    let cm2 = ((dx * dx + dz * dz).sqrt() * 100.0).round() as i32;
+    let mut arms = Vec::new();
+    match pose {
+        MovePose::Swimming => {
+            if cm3 > 0 {
+                arms.push(("minecraft:swim_one_cm", cm3));
+            }
+        }
+        MovePose::EyeInWater => {
+            if cm3 > 0 {
+                arms.push(("minecraft:walk_under_water_one_cm", cm3));
+            }
+        }
+        MovePose::InWater => {
+            if cm2 > 0 {
+                arms.push(("minecraft:walk_on_water_one_cm", cm2));
+            }
+        }
+        MovePose::OnClimbable => {
+            if dy > 0.0 {
+                let cm = (dy * 100.0).round() as i32;
+                if cm > 0 {
+                    arms.push(("minecraft:climb_one_cm", cm));
+                }
+            }
+        }
+        MovePose::OnGround => {
+            if cm2 > 0 {
+                // Vanilla charges the sprint arm first, then the crouch arm
+                // (`isCrouching`), then plain walking.
+                arms.push((
+                    if sprinting {
+                        "minecraft:sprint_one_cm"
+                    } else if sneaking {
+                        "minecraft:crouch_one_cm"
+                    } else {
+                        "minecraft:walk_one_cm"
+                    },
+                    cm2,
+                ));
+            }
+        }
+        MovePose::FallFlying => {
+            if cm3 > 0 {
+                arms.push(("minecraft:aviate_one_cm", cm3));
+            }
+        }
+        MovePose::Airborne => {
+            if cm2 > 0 {
+                arms.push(("minecraft:fly_one_cm", cm2));
+            }
+        }
+    }
+    arms
+}
+
+/// Last sample [`player_movement_statistics`] took per player eid:
+/// `(x, y, z, on_ground)`. The `on_ground` edge is the client's own reported
+/// flag, so a jump and a landing are real transitions rather than inferred
+/// from the vertical delta.
+type PlayerMoveSampleMap = HashMap<i32, (f64, f64, f64, bool)>;
+
+fn player_move_samples() -> &'static Mutex<PlayerMoveSampleMap> {
+    static SAMPLES: OnceLock<Mutex<PlayerMoveSampleMap>> = OnceLock::new();
+    SAMPLES.get_or_init(Mutex::default)
+}
+
+/// Ceiling on the per-player movement-sample rows. A row is one `(f64, f64,
+/// f64, bool)` per online player; the table is cleared rather than grown when an
+/// eid that is not already in it would push past the ceiling, so a session that
+/// leaves rows behind cannot grow the map without bound.
+const MAX_PLAYER_MOVE_SAMPLES: usize = 4096;
+
+/// One tick of `ServerPlayer.checkMovementStatistics` plus the movement
+/// `GameEvent`s it shares its pose with, for a live player.
+///
+/// Vanilla awards the pose arm's statistic and emits the vibration from the
+/// same pass; `Entity.isSteppingCarefully` (crouching) dampens `STEP` and
+/// `HIT_GROUND`, so a sneaking player charges no vibration for either while
+/// the statistic still counts. `SWIM` has no dampening.
+///
+/// Debt (recorded): the same pass also feeds `causeFoodExhaustion` through
+/// `player_movement_exhaustion` in `combat_and_health.rs`, which owns the pose
+/// selection but is outside this lane's writable set. The pose is therefore
+/// derived here from the same primitives instead of being handed over, and the
+/// two belong in one owner once that file is free. The `on_ground` edges come
+/// from the client's own reported flag (`player_move_samples`), not from the
+/// vertical delta, so a jump and a landing are real transitions.
+fn player_movement_statistics(c: &Client, dim: DimId) {
+    let (x, y, z, _, _, on_ground) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, was_on_ground) = {
+        let mut samples = player_move_samples()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if samples.len() >= MAX_PLAYER_MOVE_SAMPLES && !samples.contains_key(&c.eid) {
+            samples.clear();
+        }
+        let slot = samples.entry(c.eid).or_insert((x, y, z, on_ground));
+        let previous = *slot;
+        *slot = (x, y, z, on_ground);
+        previous
+    };
+    let (dx, dy, dz) = (x - px, y - py, z - pz);
+    let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let sprinting = *c.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+    let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
+    let in_water = aabb_in_water_dim(dim, aabb);
+    let eye_in_water = eye_in_fluid_with(
+        x,
+        y,
+        z,
+        player_eye_height_for_state(sneaking, fall_fly, client_abilities_flying_bit(c.eid)),
+        EntityFluidKind::Water,
+        &|bx, by, bz| block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0),
+    );
+    let pose = if sprinting && in_water {
+        MovePose::Swimming
+    } else if eye_in_water {
+        MovePose::EyeInWater
+    } else if in_water {
+        MovePose::InWater
+    } else if player_on_climbable_dim(c, x, y, z) {
+        MovePose::OnClimbable
+    } else if on_ground {
+        MovePose::OnGround
+    } else if fall_fly {
+        MovePose::FallFlying
+    } else {
+        MovePose::Airborne
+    };
+    for (name, cm) in movement_stat_arms(pose, sprinting, sneaking, [dx, dy, dz]) {
+        custom_stat_inc(c, name, cm);
+    }
+    // `ServerPlayer.jumpFromGround` -> `awardStat(Stats.JUMP)`.
+    if was_on_ground && !on_ground && dy > 0.0 {
+        custom_stat_inc(c, "minecraft:jump", 1);
+    }
+    let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    if pose == MovePose::Swimming && !sneaking {
+        emit_game_event(dim, "swim", bx, by, bz);
+    }
+    if on_ground && !sneaking && (dx != 0.0 || dz != 0.0) {
+        emit_game_event(dim, "step", bx, by, bz);
+    }
+    if !was_on_ground && on_ground && !sneaking {
+        emit_game_event(dim, "hit_ground", bx, by, bz);
+    }
+}
+
 /// The recipe ids the book reports as unlocked at join plus the unlocks the
 /// runtime grants — the 0x41 INIT `recipes` list source.
 fn player_recipe_book(uuid: [u8; 16]) -> PlayerRecipeBook {
@@ -22468,10 +22693,24 @@ fn try_use_block_family(
     // `LeverBlock.useWithoutItem`: flip `powered` and click; the signal update
     // itself belongs to the redstone lane.
     if name == "minecraft:lever" {
-        let next = reg.with_prop(clicked, "powered", if powered(clicked) { "false" } else { "true" });
+        let was_powered = powered(clicked);
+        let next = reg.with_prop(clicked, "powered", if was_powered { "false" } else { "true" });
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, next);
         }
+        // `LeverBlock.useWithoutItem` -> `gameEvent(powered ? BLOCK_ACTIVATE :
+        // BLOCK_DEACTIVATE, pos, player)`.
+        emit_game_event(
+            dim,
+            if was_powered {
+                "block_deactivate"
+            } else {
+                "block_activate"
+            },
+            x,
+            y,
+            z,
+        );
         play_world_sound(dim, "block.lever.click", SOUND_SOURCE_BLOCKS, cx, cy, cz, 0.5, 0.5);
         return true;
     }
@@ -22488,6 +22727,10 @@ fn try_use_block_family(
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, next);
         }
+        // `ButtonBlock.useWithoutItem` -> `gameEvent(BLOCK_ACTIVATE, pos,
+        // player)`; the `ticksToStayPressed` release is the matching
+        // BLOCK_DEACTIVATE, emitted from the button-tick owner.
+        emit_game_event(dim, "block_activate", x, y, z);
         // `ButtonBlock.playSound`: reads `BlockSetType.buttonClickOn()` from
         // the pinned block-behaviour facts rather than a hardcoded wood table.
         if let Some(click) = block_behaviour_facts()
@@ -22592,6 +22835,15 @@ fn try_use_block_family(
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, next);
         }
+        // `FenceGateBlock.useWithoutItem` -> `gameEvent(open ? BLOCK_OPEN :
+        // BLOCK_CLOSE, pos, player)`.
+        emit_game_event(
+            dim,
+            if now_open { "block_open" } else { "block_close" },
+            x,
+            y,
+            z,
+        );
         play_world_sound(
             dim,
             if now_open { "block.fence_gate.open" } else { "block.fence_gate.close" },
@@ -22814,6 +23066,8 @@ fn try_use_block_family(
             left: server_ticks(TNT_FUSE_GT) as i32,
         });
         play_world_sound(dim, "entity.tnt.primed", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        // `TntBlock.prime` -> `gameEvent(GameEvent.PRIME_FUSE, pos)`.
+        emit_game_event(dim, "prime_fuse", x, y, z);
         if held_name == Some("fire_charge") {
             consume_one_held_item(me, held_slot);
         } else if !creative {
@@ -23151,7 +23405,14 @@ fn try_open_storage(me: &Client, (dim, x, y, z): DimBlockPos, clicked: u32) -> b
 
     let audience = client_snapshot();
     let mut halves = client_window_halves_dim(window, anchor, dim);
-    if let Some((previous, previous_anchor)) = client_open_window_and_anchor(me) {
+    let previous = client_open_window_and_anchor(me);
+    // A container replaced by another one closes first, and vanilla's
+    // `AbstractContainerMenu.removed` emits `CONTAINER_CLOSE` for the block the
+    // replaced menu was anchored to.
+    if previous.is_some() {
+        emit_game_event(dim, "container_close", x, y, z);
+    }
+    if let Some((previous, previous_anchor)) = previous {
         for half in client_window_halves_dim(previous, previous_anchor, dim) {
             if !halves.contains(&half) {
                 halves.push(half);
@@ -23163,6 +23424,9 @@ fn try_open_storage(me: &Client, (dim, x, y, z): DimBlockPos, clicked: u32) -> b
     let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
     open_chest_for_client(me, window, anchor, &inv, title);
     sync_chest_openers_dim(&audience, &before);
+    // `ChestBlock`/`BarrelBlock`/`ShulkerBoxBlock.useWithoutItem` ->
+    // `gameEvent(GameEvent.CONTAINER_OPEN, pos, player)`.
+    emit_game_event(dim, "container_open", x, y, z);
     true
 }
 
@@ -23468,6 +23732,13 @@ fn play_c2s_world_interaction_inner(
             }
             if status == 5 {
                 // finish using item (bow release / lower shield)
+                // `LivingEntity.completeUsingItem` -> `gameEvent
+                // (GameEvent.ITEM_INTERACT_FINISH, pos, player)`.
+                {
+                    let (ix, iy, iz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let use_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    emit_game_event_at(use_dim, "item_interact_finish", [ix, iy, iz]);
+                }
                 *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 let eat0 = me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(_t0) = eat0 {
@@ -23493,7 +23764,27 @@ fn play_c2s_world_interaction_inner(
                             .unwrap_or(32)
                     };
                     if take_item_use_ticks(&me).is_some_and(|ticks| ticks >= server_ticks(req_gt)) {
+                        // `LivingEntity.eat` -> `gameEvent(GameEvent.EAT)`; the
+                        // zero-nutrition consumables take the drinkable event
+                        // instead. Both rows are frequency 8 in the pinned
+                        // sound facts.
+                        let (event, eaten_item) = {
+                            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let st = inv.get(&eat_slot);
+                            let item = st.map(|s| s.0).unwrap_or(0);
+                            let ev = match st.and_then(stack_food) {
+                                Some(food) if food.nutrition > 0 => "eat",
+                                _ => "drink",
+                            };
+                            (ev, item)
+                        };
+                        let (ix, iy, iz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let use_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                        emit_game_event_at(use_dim, event, [ix, iy, iz]);
                         air_use_item(&me, held_slot, seq, None, true);
+                        if eaten_item > 0 {
+                            adv_event_item(&me.name, "consume_item", eaten_item);
+                        }
                         return PlayPacketControl::Skip;
                     }
                 }
@@ -23781,13 +24072,16 @@ fn play_c2s_world_interaction_inner(
                             1.0,
                             1.0,
                         );
+                        // `Projectile.shoot` -> `gameEvent(GameEvent
+                        // .PROJECTILE_SHOOT, pos, owner)` at the shooter.
+                        emit_game_event_at(projectile_dim, "projectile_shoot", [x, y + 1.0, z]);
                         // vanilla: firing a bow/crossbow wears it
                         if damage_inv_slot(&me, held_player_menu_slot(held_slot)) {
                             let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                             play_world_sound(
                                 sound_dim,
                                 "entity.item.break",
-                                SOUND_SOURCE_MASTER,
+                                SOUND_SOURCE_PLAYERS,
                                 x,
                                 y + 1.0,
                                 z,
@@ -24036,6 +24330,11 @@ fn play_c2s_world_interaction_inner(
                             thrower: Some(me.uuid),
                         });
                         note_drop_dim(eid, dim);
+                        // `Player.drop` -> `awardStat(Stats.ITEM_DROPPED.get
+                        // (item), count)` for the player who threw it.
+                        if let Ok(item_id) = i32::try_from(item) {
+                            stat_increment(&me, StatCategory::Dropped, item_id, i32::from(cnt));
+                        }
                         // Vanilla `ServerPlayer.drop` calls `containerMenu.setRemoteSlot`
                         // without sending `S2C_CONTAINER_SET_SLOT` (0x15), leaving the
                         // hotbar decrement to client prediction.
@@ -24710,6 +25009,9 @@ fn play_c2s_world_interaction_inner(
                                 )
                                 .with_fire(true),
                             );
+                            // The anchor blast's `gameEvent(GameEvent.EXPLODE,
+                            // pos)` at the anchor cell.
+                            emit_game_event(dim, "explode", x, y, z);
                         }
                         AnchorOutcome::Pass => {}
                     }
@@ -25011,11 +25313,13 @@ fn play_c2s_world_interaction_inner(
             // mirrors a written half into its partner, so toggling the
             // partner again would undo the click.
             if let Some(base) = door_base(clicked).filter(|_| default_block_use) {
+                let mut opened = None;
                 if let Some(reg) = block_registry::breg() {
                     let clicked = block_at_dim(dim, x, y, z);
                     let was_open =
                         reg.get_prop(clicked, "open").as_deref() == Some("true");
                     let to = if was_open { "false" } else { "true" };
+                    opened = Some(!was_open);
                     for dy in [-1i32, 0, 1] {
                         let st = block_at_dim(dim, x, y + dy, z);
                         if door_base(st) == Some(base) {
@@ -25025,13 +25329,39 @@ fn play_c2s_world_interaction_inner(
                         }
                     }
                 }
+                // `DoorBlock.useWithoutItem` -> `gameEvent(open ? BLOCK_OPEN :
+                // BLOCK_CLOSE, pos, player)`; the door's own halves are the
+                // cells the vibration belongs to.
+                if let Some(open) = opened {
+                    emit_game_event(
+                        dim,
+                        if open { "block_open" } else { "block_close" },
+                        x,
+                        y,
+                        z,
+                    );
+                }
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `FenceGateBlock.useWithoutItem` (powered->close, else open and
             // face the player) lives in `try_use_block_family` above.
             if default_block_use && trapdoor_state(clicked) {
-                try_toggle_trapdoor(dim, x, y, z);
+                if let Some(reg) = block_registry::breg() {
+                    // `TrapdoorBlock.useWithoutItem` emits BLOCK_OPEN/BLOCK_CLOSE
+                    // from the state it toggles away from.
+                    let was_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
+                    try_toggle_trapdoor(dim, x, y, z);
+                    emit_game_event(
+                        dim,
+                        if was_open { "block_close" } else { "block_open" },
+                        x,
+                        y,
+                        z,
+                    );
+                } else {
+                    try_toggle_trapdoor(dim, x, y, z);
+                }
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
@@ -25380,11 +25710,7 @@ fn play_c2s_world_interaction_inner(
                                         &me,
                                         (px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5),
                                     );
-                                    dispatch_sculk_sensor_vibration(
-                                        dim,
-                                        (px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5),
-                                        "block_place",
-                                    );
+                                    emit_game_event(dim, "block_place", px, py, pz);
                                 }
                             }
                         }
@@ -25430,15 +25756,18 @@ fn play_c2s_world_interaction_inner(
                     };
                     if place_inner((tx, ty, tz), st, !place_checked) {
                         ac_consume_placed_item(&me, held_slot);
-                        if matches!(item_to_name(item), Some("wither_skeleton_skull" | "wither_skeleton_wall_skull")) {
-                            consume_wither_pattern_at(dim, (tx, ty, tz));
+                        if matches!(item_to_name(item), Some("wither_skeleton_skull" | "wither_skeleton_wall_skull"))
+                            && consume_wither_pattern_at(dim, (tx, ty, tz))
+                        {
+                            // `WitherBoss` construction: `ServerLevel.globalLevelEvent(1023,
+                            // pos, 0)` is the `globalSoundEvents`-gated broadcast every
+                            // player in every dimension hears, plus the `ENTITY_PLACE`
+                            // game event the placed skull cells emitted.
+                            sync_world_event(dim, tx, ty, tz, 1023, 0);
+                            emit_game_event(dim, "entity_place", tx, ty, tz);
                         }
                         dispatch_player_shrieker_vibration(&me, (tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5));
-                        dispatch_sculk_sensor_vibration(
-                            dim,
-                            (tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5),
-                            "block_place",
-                        );
+                        emit_game_event(dim, "block_place", tx, ty, tz);
                     }
                 }
             }
@@ -25663,6 +25992,49 @@ mod gamemode_interaction_tests {
         set_block(x, y, z, previous);
         assert_eq!(actual, stone);
         assert_eq!(drops().lock().unwrap_or_else(|e| e.into_inner()).len(), drops_before);
+    }
+
+    /// The break seam fans the broken block's own `GameEvent` out to a sculk
+    /// sensor, and the fire family carries vanilla's `1009` extinguish level
+    /// event beside `2001`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn a_broken_fire_block_vibes_block_destroy_beside_the_extinguish_event() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let fire = reg.state_of("minecraft:fire", None);
+        let sensor = reg.state_of("minecraft:sculk_sensor", None);
+        let air = reg.state_of("minecraft:air", None);
+        let (bx, by, bz) = (9_470_000, 140, 9_470_000);
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let old_rs =
+            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        set_block_dim(dim, bx + 1, by, bz, sensor);
+        set_block_dim(dim, bx, by, bz, fire);
+        finish_block_break(&me, dim, bx, by, bz, fire);
+        let destroyed = block_at_dim(dim, bx, by, bz);
+        let frequency = sculk_sensor_frequencies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(dim, bx + 1, by, bz))
+            .copied();
+        set_block_dim(dim, bx + 1, by, bz, air);
+        set_block_dim(dim, bx, by, bz, air);
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        assert_eq!(destroyed, air, "the fire block must be gone");
+        assert_eq!(
+            frequency,
+            Some(12),
+            "a broken block vibes block_destroy at frequency 12"
+        );
+        // The extinguish event vanilla sends with it: `levelEvent(1009)` is an
+        // i32 event, a block pos, an i32 datum and the local-event flag.
+        let packet = level_event_packet(1009, bx, by, bz, 0, false);
+        assert_eq!(packet.get(..4), Some(&1009i32.to_be_bytes()[..]));
+        assert_eq!(packet.len(), 4 + 8 + 4 + 1);
+        assert_eq!(packet.last().copied(), Some(0), "1009 is a local event");
     }
 
     #[test]
@@ -26140,6 +26512,105 @@ mod decoration_placement_tests {
         // The 1.21.1 spelling; the pre-1.21 name is not an event at all.
         assert!(sound_id("block.waxed_sign_interact_fail").is_none());
         assert!(sound_id("block.sign.waxed_interact_fail").is_some());
+    }
+
+    /// Every live emitter writes its own `SoundSource`, so a client's
+    /// per-category volume sliders can separate the categories. The source is
+    /// the varint right after the holder form and the absent-range flag; a body
+    /// that collapsed onto `MASTER` would fail this for every row.
+    #[test]
+    fn live_sound_packets_carry_the_vanilla_sound_source() {
+        for (source, label) in [
+            (SOUND_SOURCE_WEATHER, "weather"),
+            (SOUND_SOURCE_BLOCKS, "blocks"),
+            (SOUND_SOURCE_HOSTILE, "hostile"),
+            (SOUND_SOURCE_NEUTRAL, "neutral"),
+            (SOUND_SOURCE_PLAYERS, "players"),
+            (SOUND_SOURCE_AMBIENT, "ambient"),
+        ] {
+            let body = sound_pkt_named_src("block.lever.click", source, 1.0, 2.0, 3.0);
+            let (holder, name, ranged, source_at) = sound_body_name(&body);
+            assert_eq!(holder, 0, "{label}: the identifier form is inline");
+            assert_eq!(name, "minecraft:block.lever.click", "{label}");
+            assert!(!ranged, "{label}");
+            let mut at = &body[source_at..];
+            assert_eq!(read_varint(&mut at), Some(i64::from(source)), "{label}");
+            assert_ne!(source, SOUND_SOURCE_MASTER, "{label} is never MASTER");
+        }
+        // Two categories are two different bodies for the same event.
+        assert_ne!(
+            sound_pkt_named_src("entity.arrow.shoot", SOUND_SOURCE_PLAYERS, 0.0, 0.0, 0.0),
+            sound_pkt_named_src("entity.arrow.shoot", SOUND_SOURCE_HOSTILE, 0.0, 0.0, 0.0),
+        );
+    }
+
+    /// `ServerPlayer.checkMovementStatistics`' arm selection: the pose picks
+    /// exactly one statistic, and the distance is whole centimetres.
+    #[test]
+    fn movement_stat_arms_select_the_vanilla_pose_arm() {
+        let straight = [0.25, 0.0, 0.0];
+        assert_eq!(
+            movement_stat_arms(MovePose::OnGround, false, false, straight),
+            vec![("minecraft:walk_one_cm", 25)]
+        );
+        assert_eq!(
+            movement_stat_arms(MovePose::OnGround, true, false, straight),
+            vec![("minecraft:sprint_one_cm", 25)]
+        );
+        // Crouching is the on-ground arm's third branch, not a separate pose.
+        assert_eq!(
+            movement_stat_arms(MovePose::OnGround, false, true, straight),
+            vec![("minecraft:crouch_one_cm", 25)]
+        );
+        // Swimming / eye-in-water / elytra take the three-dimensional distance.
+        assert_eq!(
+            movement_stat_arms(MovePose::Swimming, true, false, [0.3, 0.4, 0.0]),
+            vec![("minecraft:swim_one_cm", 50)]
+        );
+        assert_eq!(
+            movement_stat_arms(MovePose::EyeInWater, false, false, [0.3, 0.4, 0.0]),
+            vec![("minecraft:walk_under_water_one_cm", 50)]
+        );
+        assert_eq!(
+            movement_stat_arms(MovePose::FallFlying, false, false, [0.3, 0.4, 0.0]),
+            vec![("minecraft:aviate_one_cm", 50)]
+        );
+        // Water-walking and the airborne arm are horizontal only.
+        assert_eq!(
+            movement_stat_arms(MovePose::InWater, false, false, [0.3, 0.4, 0.0]),
+            vec![("minecraft:walk_on_water_one_cm", 30)]
+        );
+        assert_eq!(
+            movement_stat_arms(MovePose::Airborne, false, false, [0.3, 0.4, 0.0]),
+            vec![("minecraft:fly_one_cm", 30)]
+        );
+        // Climbing charges only upward motion, and a stationary tick charges
+        // nothing at all (`didNotMove`).
+        assert_eq!(
+            movement_stat_arms(MovePose::OnClimbable, false, false, [0.0, 0.5, 0.0]),
+            vec![("minecraft:climb_one_cm", 50)]
+        );
+        assert!(movement_stat_arms(MovePose::OnClimbable, false, false, [0.0, -0.5, 0.0]).is_empty());
+        assert!(movement_stat_arms(MovePose::OnGround, false, false, [0.0, 0.0, 0.0]).is_empty());
+    }
+
+    /// A custom statistic id is a registry fact. A name the table does not carry
+    /// answers `None` — the helper never invents a number from a local table —
+    /// and an unresolvable name leaves the counter untouched.
+    #[test]
+    fn custom_statistics_resolve_through_the_registry_and_never_fabricate_ids() {
+        assert_eq!(custom_stat_id("minecraft:megu_not_a_statistic"), None);
+        // A uuid no other test writes: the counter is keyed by player identity.
+        let (mut me, _peer) = crate::effect_tests::client_pair();
+        me.uuid = [0x5a; 16];
+        custom_stat_inc(&me, "minecraft:megu_not_a_statistic", 1);
+        let stats = player_stats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&me.uuid)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(stats.len(), 0, "an unknown statistic records nothing");
     }
 
     #[cfg(megu_vanilla_data)]
@@ -28036,6 +28507,9 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                 PARROT_FED_EVENT
             });
             broadcast_seen_packet(target, 0x1f, &packet);
+            if tamed_now {
+                adv_event(&client.name, "tame_animal", Some(mob.etype));
+            }
         }
         Some(PetInteract::Sitting(sitting)) => {
             let flags = u8::from(sitting) | 4;

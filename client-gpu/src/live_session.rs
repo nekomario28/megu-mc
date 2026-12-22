@@ -29,7 +29,7 @@ use megu_client::protocol::{
     DecodedMagicCastState, DecodedMagicSync, DecodedMotionTrigger, DecodedParticleOptions,
     DimensionMeta, EntityMetaValue, ItemStackComponents, NbtValue, PlayEvent,
     PlayerInfoUpdateEntry, ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget,
-    VibrationSource, WireReader, WireSoundEvent, WireStopSound,
+    VibrationSource, WireReader, WireRecipeBookUpdate, WireSoundEvent, WireStopSound,
 };
 use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
@@ -912,6 +912,17 @@ pub(crate) enum WorkerCommand {
         recipe: String,
         make_all: bool,
     },
+    /// `recipe_book_change_settings` — recipe-book open/filter flags for one
+    /// `RecipeBookType`.
+    RecipeBookChangeSettings {
+        book_type: i32,
+        open: bool,
+        filtering: bool,
+    },
+    /// `recipe_book_seen_recipe` — mark one recipe id as seen.
+    RecipeBookSeenRecipe {
+        recipe: String,
+    },
     /// `client_command` — the play-phase command packet the death
     /// screen's Respawn button sends: action `0` (`PERFORM_RESPAWN`).
     ClientCommand {
@@ -1078,9 +1089,6 @@ pub struct LiveOpenScreen {
     /// time/cook progress, brewing progress, enchant hints — keyed by
     /// the vanilla property index.
     pub properties: BTreeMap<i16, i16>,
-    /// Active server-issued ghost recipe identifier from `place_ghost_recipe`
-    /// for this window, if any.
-    pub ghost_recipe: Option<String>,
 }
 
 /// `(display_nbt, render_type, number_format_kind)` carried by `set_objective`.
@@ -1137,6 +1145,114 @@ impl LivePlayerAbilities {
     /// Vanilla `Abilities::invulnerable` (flag 0x01).
     pub fn invulnerable(self) -> bool {
         self.flags & 0x01 != 0
+    }
+}
+
+/// One `RecipeBookType`'s settings inside Vanilla's `RecipeBookSettings`
+/// (`avt.a(vw)`): `isGuiOpen` and `isFilteringCraftable`. The book's *content*
+/// is not per-type — see [`RecipeBookClientState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecipeBookSettingsState {
+    /// `RecipeBookSettings.isGuiOpen(book)` — the book panel is shown.
+    pub gui_open: bool,
+    /// `RecipeBookSettings.isFilteringCraftable(book)` — the "craftable only"
+    /// toggle.
+    pub filtering_craftable: bool,
+}
+
+/// Vanilla `RecipeBook`/`ClientRecipeBook` mirror.
+///
+/// `RecipeBook` owns one global `known` set (`unlocked`), one global
+/// `highlight` set (`highlighted`) and one `RecipeBookSettings` row per
+/// `RecipeBookType` (`crj`: `0` crafting, `1` furnace, `2` blast furnace,
+/// `3` smoker) — which is exactly the split the clientbound `recipe` packet
+/// (`aee`) carries: four settings rows plus one recipe list.
+///
+/// Every field here is transported. The unlocked/highlighted ids come from the
+/// clientbound `recipe` packet; the book open/filter flags come from the same
+/// packet's `RecipeBookSettings` (and, between server echoes, from the
+/// serverbound `recipe_book_change_settings` this client sent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeBookClientState {
+    books: [RecipeBookSettingsState; megu_client::protocol::RECIPE_BOOK_TYPE_COUNT],
+    /// `RecipeBook.known` — every recipe id the server reported.
+    pub unlocked: BTreeSet<String>,
+    /// `RecipeBook.highlight` — the ids flagged as new by an `init` state.
+    pub highlighted: BTreeSet<String>,
+}
+
+impl Default for RecipeBookClientState {
+    fn default() -> Self {
+        Self {
+            books: [RecipeBookSettingsState::default(); megu_client::protocol::RECIPE_BOOK_TYPE_COUNT],
+            unlocked: BTreeSet::new(),
+            highlighted: BTreeSet::new(),
+        }
+    }
+}
+
+impl RecipeBookClientState {
+    /// Every book's settings, in `RecipeBookType` wire order.
+    pub fn books(&self) -> &[RecipeBookSettingsState] {
+        &self.books
+    }
+
+    /// One book's settings by its `RecipeBookType` ordinal (`crj`), `None`
+    /// outside the four vanilla books.
+    pub fn book(&self, book_type: i32) -> Option<&RecipeBookSettingsState> {
+        usize::try_from(book_type)
+            .ok()
+            .and_then(|index| self.books.get(index))
+    }
+
+    /// Mutable [`Self::book`].
+    pub fn book_mut(&mut self, book_type: i32) -> Option<&mut RecipeBookSettingsState> {
+        usize::try_from(book_type)
+            .ok()
+            .and_then(|index| self.books.get_mut(index))
+    }
+
+    /// `ClientPacketListener.handleUpdateRecipes` — apply one clientbound
+    /// `recipe` state transition. `RecipeBookSettings` is written for every
+    /// state; `INIT` replaces both id sets, `ADD` inserts, `REMOVE` deletes
+    /// (`RecipeBook.remove` never touches the highlight set).
+    pub fn apply(&mut self, update: &WireRecipeBookUpdate) {
+        for (index, book) in self.books.iter_mut().enumerate() {
+            if let Some(settings) = update.settings.get(index) {
+                book.gui_open = settings.open;
+                book.filtering_craftable = settings.filtering;
+            }
+        }
+        match update.state {
+            0 => {
+                self.unlocked = update.recipes.iter().cloned().collect();
+                self.highlighted = update.highlights.iter().cloned().collect();
+            }
+            1 => self.unlocked.extend(update.recipes.iter().cloned()),
+            2 => {
+                for recipe in &update.recipes {
+                    self.unlocked.remove(recipe);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply one `recipe_book_change_settings` transition locally — the book's
+    /// own open/filter flags, which a Vanilla server never echoes back.
+    pub fn set_settings(&mut self, book_type: i32, is_open: bool, is_filtering: bool) -> bool {
+        let Some(book) = self.book_mut(book_type) else {
+            return false;
+        };
+        book.gui_open = is_open;
+        book.filtering_craftable = is_filtering;
+        true
+    }
+
+    /// `RecipeBook.removeHighlight` — the click that opens a recipe clears its
+    /// "new" badge. Returns whether the id was highlighted.
+    pub fn seen(&mut self, recipe: &str) -> bool {
+        self.highlighted.remove(recipe)
     }
 }
 
@@ -3474,9 +3590,14 @@ pub struct LiveSession {
     /// The latest play-phase `cookie_request` key the server asked for
     /// (answered by the worker at read time via `cookie_response`).
     pub last_cookie_request: Option<String>,
-    /// Active server-issued ghost recipe for the player's own inventory
-    /// crafting grid (window 0) from `place_ghost_recipe`.
-    pub player_ghost_recipe: Option<String>,
+    /// Active server-issued ghost recipe for the open container window:
+    /// `(window_id, recipe id)` from `place_ghost_recipe`. Cleared by the next
+    /// container click and by `container_close`, exactly as the screen's
+    /// `RecipeBookComponent.ghostRecipe` is.
+    pub ghost_recipe: Option<(u8, String)>,
+    /// Vanilla `ClientRecipeBook` mirror: the per-book open/filter settings and
+    /// the unlocked/highlighted recipe ids the server reported.
+    pub recipe_book: RecipeBookClientState,
     /// Smoothed forced camera orientation target from `player_look_at`
     /// `(pose yaw, pitch)` in protocol degrees.
     player_look_at_target: Option<(f32, f32)>,
@@ -3921,6 +4042,12 @@ pub struct LiveSession {
     /// `place_recipe` requests — the observable edge between the UI's
     /// `+` dispatch and the worker channel.
     pub place_recipe_requests: Vec<(u8, String, bool)>,
+    /// Bounded `(book_type, open, filtering)` log of accepted
+    /// `recipe_book_change_settings` requests — the same observable edge for
+    /// the book toggle/filter button.
+    pub recipe_book_settings_requests: Vec<(i32, bool, bool)>,
+    /// Bounded log of accepted `recipe_book_seen_recipe` ids.
+    pub recipe_book_seen_requests: Vec<String>,
     /// Per-deck integer-cell key each layered voxel-cloud mesh was last
     /// generated for: `(cloud_cx, cloud_cz, scroll_cell, cloud_layers,
     /// cloud_height_bits)`. Between key hits only the sub-cell X offset
@@ -5014,7 +5141,8 @@ impl LiveSession {
             last_server_ping: None,
             server_cookies: BTreeMap::new(),
             last_cookie_request: None,
-            player_ghost_recipe: None,
+            ghost_recipe: None,
+            recipe_book: RecipeBookClientState::default(),
             player_look_at_target: None,
             pending_ping_probe: None,
             last_ping_probe_at: Instant::now(),
@@ -5156,6 +5284,8 @@ impl LiveSession {
             domain_hints,
             compute_strategy_apply_count: 0,
             place_recipe_requests: Vec::new(),
+            recipe_book_settings_requests: Vec::new(),
+            recipe_book_seen_requests: Vec::new(),
             cloud_deck_cache: [CloudDeckCache::default(); 3],
             cloud_deck_mode: CloudDeckMode::default(),
             has_vanilla_cloud_texture: false,
@@ -10261,6 +10391,9 @@ impl LiveSession {
             .is_ok();
         if !queued {
             self.dropped_container_clicks = self.dropped_container_clicks.wrapping_add(1);
+        } else {
+            // The click that consumes the ghost recipe ends the overlay.
+            self.ghost_recipe = None;
         }
         queued
     }
@@ -10340,7 +10473,7 @@ impl LiveSession {
     /// emitter. The UI remains responsible for producing a valid action;
     /// each packet method still enforces its own wire bounds.
     pub fn dispatch_workstation_action(
-        &self,
+        &mut self,
         action: &megu_ui::container_screen::WorkstationAction,
     ) -> bool {
         use megu_ui::container_screen::WorkstationAction;
@@ -10362,6 +10495,20 @@ impl LiveSession {
                     })
                     .is_ok()
             }
+            // Recipe book: `recipe_book_change_settings` /
+            // `recipe_book_seen_recipe` / `place_recipe`. All three keep the
+            // book's local mirror in step with the packet they send.
+            WorkstationAction::RecipeBookSettings {
+                book_type,
+                open,
+                filtering,
+            } => self.send_recipe_book_change_settings(*book_type, *open, *filtering),
+            WorkstationAction::SeenRecipe(recipe) => self.send_recipe_book_seen_recipe(recipe),
+            WorkstationAction::PlaceRecipe {
+                window_id,
+                recipe,
+                make_all,
+            } => self.send_place_recipe(*window_id, recipe, *make_all),
             WorkstationAction::ToggleCrafterSlot { slot, disabled } => {
                 if !(0..9).contains(slot) {
                     return false;
@@ -10446,6 +10593,55 @@ impl LiveSession {
                 window_id,
                 recipe: recipe.to_owned(),
                 make_all,
+            })
+            .is_ok()
+    }
+
+    /// `recipe_book_change_settings` — the vanilla book toggle/filter button
+    /// for `book_type` (`RecipeBookType` ordinal). The local
+    /// [`Self::recipe_book`] settings are updated first because a Vanilla
+    /// server never echoes these flags back; the packet only persists them for
+    /// the next join. Returns whether the worker queue accepted it.
+    pub fn send_recipe_book_change_settings(
+        &mut self,
+        book_type: i32,
+        is_open: bool,
+        is_filtering: bool,
+    ) -> bool {
+        if !matches!(self.status, SessionStatus::Playing) {
+            return false;
+        }
+        if !self.recipe_book.set_settings(book_type, is_open, is_filtering) {
+            return false;
+        }
+        if self.recipe_book_settings_requests.len() < 64 {
+            self.recipe_book_settings_requests
+                .push((book_type, is_open, is_filtering));
+        }
+        self.outgoing
+            .try_send(WorkerCommand::RecipeBookChangeSettings {
+                book_type,
+                open: is_open,
+                filtering: is_filtering,
+            })
+            .is_ok()
+    }
+
+    /// `recipe_book_seen_recipe` — clear one recipe's "new" badge and tell the
+    /// server it was seen (`RecipeBook.removeHighlight` +
+    /// `ServerboundRecipeBookSeenRecipePacket`). Returns whether the worker
+    /// queue accepted it.
+    pub fn send_recipe_book_seen_recipe(&mut self, recipe: &str) -> bool {
+        if !matches!(self.status, SessionStatus::Playing) {
+            return false;
+        }
+        self.recipe_book.seen(recipe);
+        if self.recipe_book_seen_requests.len() < 64 {
+            self.recipe_book_seen_requests.push(recipe.to_owned());
+        }
+        self.outgoing
+            .try_send(WorkerCommand::RecipeBookSeenRecipe {
+                recipe: recipe.to_owned(),
             })
             .is_ok()
     }
@@ -13849,7 +14045,8 @@ impl LiveSession {
             | PlayEvent::SetPassengers { .. }
             | PlayEvent::MoveVehicle { .. }
             | PlayEvent::TakeItemEntity { .. }) => self.apply_play_entity_state_event(event),
-            event @ (PlayEvent::OpenScreen { .. }
+            event @ (PlayEvent::RecipeBookUpdate(..)
+            | PlayEvent::OpenScreen { .. }
             | PlayEvent::HorseScreenOpen { .. }
             | PlayEvent::ContainerClose { .. }
             | PlayEvent::OpenSignEditor { .. }
@@ -14901,6 +15098,9 @@ impl LiveSession {
 
     fn apply_play_inventory_screen_event(&mut self, event: PlayEvent) {
         match event {
+            // `ClientPacketListener.handleUpdateRecipes`: settings first, then
+            // the `aee.a` state transition against `ClientRecipeBook`.
+            PlayEvent::RecipeBookUpdate(update) => self.recipe_book.apply(&update),
             PlayEvent::OpenScreen {
                 window_id,
                 menu_type,
@@ -14925,7 +15125,6 @@ impl LiveSession {
                         .filter(|((id, _), _)| *id == window_id)
                         .map(|((_, property), value)| (*property, *value))
                         .collect(),
-                    ghost_recipe: None,
                 });
             }
             PlayEvent::HorseScreenOpen {
@@ -14957,7 +15156,6 @@ impl LiveSession {
                         .filter(|((id, _), _)| *id == window_id)
                         .map(|((_, property), value)| (*property, *value))
                         .collect(),
-                    ghost_recipe: None,
                 });
             }
             PlayEvent::ContainerClose { window_id: _ } => {
@@ -14967,16 +15165,15 @@ impl LiveSession {
                 // whatever window is open. Matching on the packet's id
                 // instead leaves a destroyed/far-away container screen up.
                 self.open_screen = None;
-                self.player_ghost_recipe = None;
+                self.ghost_recipe = None;
             }
             PlayEvent::PlaceGhostRecipe { window_id, recipe } => {
-                if window_id == 0 {
-                    self.player_ghost_recipe = Some(recipe);
-                } else if let Some(screen) = &mut self.open_screen {
-                    if screen.window_id == i32::from(window_id) {
-                        screen.ghost_recipe = Some(recipe);
-                    }
-                }
+                // `ClientPacketListener.handlePlaceGhostRecipe` hands the
+                // recipe to the open screen's `RecipeBookComponent`; window 0
+                // is the player inventory, whose own book owns it. The session
+                // keeps the window id so a stale ghost from a closed window can
+                // never paint over a newer one.
+                self.ghost_recipe = Some((window_id, recipe));
             }
             PlayEvent::OpenSignEditor { pos, front_side } => {
                 self.pending_sign_editor = Some(((pos[0], pos[1], pos[2]), front_side));
@@ -16675,7 +16872,7 @@ impl LiveSession {
         self.pending_interaction_seqs.clear();
         self.view_center_chunk = None;
         self.command_suggestions = None;
-        self.player_ghost_recipe = None;
+        self.ghost_recipe = None;
         // Kinetic render instances are dimension-scoped too. Keep the
         // `(dimension_id, pos)` telemetry store intact for return trips, but
         // drop every visual id so an old-dimension rotor cannot draw into
@@ -17456,6 +17653,16 @@ fn run_connection(
                     make_all,
                 }) => {
                     client.send_place_recipe(window_id, &recipe, make_all)?;
+                }
+                Ok(WorkerCommand::RecipeBookChangeSettings {
+                    book_type,
+                    open,
+                    filtering,
+                }) => {
+                    client.send_recipe_book_change_settings(book_type, open, filtering)?;
+                }
+                Ok(WorkerCommand::RecipeBookSeenRecipe { recipe }) => {
+                    client.send_recipe_book_seen_recipe(&recipe)?;
                 }
                 Ok(WorkerCommand::ClientCommand { action }) => {
                     client.send_client_command(action)?;
@@ -21310,7 +21517,6 @@ mod tests {
             slots: std::collections::BTreeMap::from([(0, entry(bread, 1))]),
             carried: None,
             properties: std::collections::BTreeMap::new(),
-            ghost_recipe: None,
         });
 
         // Vanilla (`false`): nothing is planned, nothing is deposited.
@@ -29745,15 +29951,16 @@ mod ride_pose_owner_tests {
         .expect("cookie request");
         assert_eq!(live.last_cookie_request.as_deref(), Some("megu:token"));
 
-        // Player inventory ghost recipe (window 0) and server container ghost recipe.
+        // Player inventory ghost recipe (window 0) and server container ghost
+        // recipe: one window-scoped fact, not one copy per surface.
         live.apply_event(ClientPlayEvent::Play(PlayEvent::PlaceGhostRecipe {
             window_id: 0,
             recipe: "minecraft:oak_planks".to_string(),
         }))
         .expect("window 0 ghost recipe");
         assert_eq!(
-            live.player_ghost_recipe.as_deref(),
-            Some("minecraft:oak_planks")
+            live.ghost_recipe,
+            Some((0, "minecraft:oak_planks".to_string()))
         );
 
         live.apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
@@ -29768,10 +29975,9 @@ mod ride_pose_owner_tests {
         }))
         .expect("window 3 ghost recipe");
         assert_eq!(
-            live.open_screen
-                .as_ref()
-                .and_then(|s| s.ghost_recipe.as_deref()),
-            Some("minecraft:chest")
+            live.ghost_recipe,
+            Some((3, "minecraft:chest".to_string())),
+            "the newest ghost recipe wins and carries its window"
         );
 
         // Server simulation distance tightens `within_simulation_distance`.
@@ -30044,5 +30250,234 @@ mod pick_block_tests {
         }
         assert_eq!(GAME_MODE_ADVENTURE, 2);
         assert_eq!(GAME_MODE_SPECTATOR, 3);
+    }
+}
+
+/// Recipe-book wire round trip: the clientbound `recipe` state machine feeding
+/// `LiveSession::recipe_book`, and the three serverbound packets the book
+/// widgets emit. Every value here is constructed from the wire types — no book,
+/// tab or recipe table is restated.
+#[cfg(test)]
+mod recipe_book_wire_tests {
+    use super::*;
+    use megu_client::protocol::WireRecipeBookSettings;
+    use megu_ui::container_screen::WorkstationAction;
+
+    fn session_with_commands() -> (
+        LiveSession,
+        SyncSender<WorkerMessage>,
+        Receiver<WorkerCommand>,
+    ) {
+        let (tx, incoming) = mpsc::sync_channel(8);
+        let (outgoing, rx) = mpsc::sync_channel(8);
+        (LiveSession::with_channels(incoming, outgoing), tx, rx)
+    }
+
+    fn settings(open: [bool; 4], filtering: [bool; 4]) -> Vec<WireRecipeBookSettings> {
+        (0..4)
+            .map(|index| WireRecipeBookSettings {
+                open: open[index],
+                filtering: filtering[index],
+            })
+            .collect()
+    }
+
+    /// `INIT` replaces both id sets, `ADD` inserts into `known` only and
+    /// `REMOVE` deletes — with the settings written on every state, exactly as
+    /// `ClientPacketListener.handleUpdateRecipes` does.
+    #[test]
+    fn init_add_and_remove_apply_the_vanilla_state_machine() {
+        let mut book = RecipeBookClientState::default();
+        assert_eq!(book.books().len(), 4);
+
+        book.apply(&WireRecipeBookUpdate {
+            state: 0,
+            settings: settings([true, false, false, true], [false, true, false, false]),
+            recipes: vec!["minecraft:torch".into(), "minecraft:stick".into()],
+            highlights: vec!["minecraft:torch".into()],
+        });
+        assert!(book.book(0).unwrap().gui_open);
+        assert!(book.book(1).unwrap().filtering_craftable);
+        assert!(book.book(3).unwrap().gui_open);
+        assert_eq!(book.unlocked.len(), 2);
+        assert!(book.highlighted.contains("minecraft:torch"));
+
+        book.apply(&WireRecipeBookUpdate {
+            state: 1,
+            settings: settings([false, false, false, false], [false, false, true, false]),
+            recipes: vec!["minecraft:chest".into()],
+            highlights: Vec::new(),
+        });
+        assert_eq!(book.unlocked.len(), 3);
+        assert!(!book.highlighted.is_empty(), "ADD never touches highlights");
+        assert!(book.book(2).unwrap().filtering_craftable);
+
+        book.apply(&WireRecipeBookUpdate {
+            state: 2,
+            settings: settings([false; 4], [false; 4]),
+            recipes: vec!["minecraft:torch".into()],
+            highlights: Vec::new(),
+        });
+        assert_eq!(book.unlocked.len(), 2);
+        assert!(!book.unlocked.contains("minecraft:torch"));
+        assert!(book.highlighted.contains("minecraft:torch"));
+    }
+
+    /// The clientbound packet reaches the session state through the production
+    /// event path (`apply_event`), not a private setter.
+    #[test]
+    fn recipe_book_update_lands_on_the_session() {
+        let mut live = LiveSession::offline_with_null_audio();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::RecipeBookUpdate(Box::new(
+            WireRecipeBookUpdate {
+                state: 0,
+                settings: settings([true, false, false, false], [false; 4]),
+                recipes: vec!["minecraft:crafting_table".into()],
+                highlights: vec!["minecraft:crafting_table".into()],
+            },
+        ))))
+        .expect("recipe update");
+        assert!(live.recipe_book.book(0).unwrap().gui_open);
+        assert!(live.recipe_book.unlocked.contains("minecraft:crafting_table"));
+        assert!(live.recipe_book.highlighted.contains("minecraft:crafting_table"));
+    }
+
+    /// `recipe_book_change_settings` and `recipe_book_seen_recipe` both mirror
+    /// locally and hand the worker the packet; the local mirror is what the
+    /// open book draws, since a vanilla server never echoes the flags back.
+    #[test]
+    fn settings_and_seen_recipe_mirror_locally_and_queue_packets() {
+        let (mut live, _tx, rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
+
+        assert!(live.send_recipe_book_change_settings(2, true, true));
+        assert_eq!(
+            live.recipe_book_settings_requests,
+            vec![(2, true, true)],
+            "the accepted request is observable"
+        );
+        let book = live.recipe_book.book(2).copied().expect("smoker book");
+        assert!(book.gui_open && book.filtering_craftable);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::RecipeBookChangeSettings {
+                book_type: 2,
+                open: true,
+                filtering: true,
+            })
+        ));
+
+        // Out-of-range book ordinals never reach the wire.
+        assert!(!live.send_recipe_book_change_settings(9, true, false));
+        assert!(rx.try_recv().is_err());
+
+        live.recipe_book
+            .highlighted
+            .insert("minecraft:torch".to_owned());
+        assert!(live.send_recipe_book_seen_recipe("minecraft:torch"));
+        assert_eq!(
+            live.recipe_book_seen_requests,
+            vec!["minecraft:torch".to_owned()]
+        );
+        assert!(!live.recipe_book.highlighted.contains("minecraft:torch"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::RecipeBookSeenRecipe { recipe })
+                if recipe == "minecraft:torch"
+        ));
+
+        // Offline, nothing is queued and nothing is logged.
+        live.status = SessionStatus::Disconnected("offline".to_owned());
+        assert!(!live.send_recipe_book_change_settings(0, true, false));
+        assert!(!live.send_recipe_book_seen_recipe("minecraft:stick"));
+        assert_eq!(live.recipe_book_settings_requests.len(), 1);
+        assert_eq!(live.recipe_book_seen_requests.len(), 1);
+    }
+
+    /// The UI's three typed book actions dispatch to their packets — the exact
+    /// edge `ContainerAction`/`WorkstationAction` → worker → wire.
+    #[test]
+    fn workstation_book_actions_dispatch_to_the_worker() {
+        let (mut live, _tx, rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
+        live.recipe_book
+            .highlighted
+            .insert("minecraft:torch".to_owned());
+
+        assert!(live.dispatch_workstation_action(&WorkstationAction::RecipeBookSettings {
+            book_type: 1,
+            open: true,
+            filtering: false,
+        }));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::RecipeBookChangeSettings { book_type: 1, .. })
+        ));
+
+        assert!(live.dispatch_workstation_action(&WorkstationAction::SeenRecipe(
+            "minecraft:torch".to_owned()
+        )));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::RecipeBookSeenRecipe { .. })
+        ));
+
+        assert!(live.dispatch_workstation_action(&WorkstationAction::PlaceRecipe {
+            window_id: 4,
+            recipe: "minecraft:torch".to_owned(),
+            make_all: true,
+        }));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::PlaceRecipe {
+                window_id: 4,
+                make_all: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            live.place_recipe_requests,
+            vec![(4, "minecraft:torch".to_owned(), true)]
+        );
+    }
+
+    /// A ghost recipe is one window-scoped fact: it arrives with its window,
+    /// survives until the click that consumes it or the window closing.
+    #[test]
+    fn ghost_recipe_clears_on_click_and_on_close() {
+        let (mut live, _tx, _rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
+            window_id: 6,
+            menu_type: 12,
+            title_nbt: Vec::new(),
+        }))
+        .unwrap();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::PlaceGhostRecipe {
+            window_id: 6,
+            recipe: "minecraft:crafting_table".to_owned(),
+        }))
+        .unwrap();
+        assert_eq!(
+            live.ghost_recipe,
+            Some((6, "minecraft:crafting_table".to_owned()))
+        );
+
+        // The click that consumes the ghost ends it.
+        assert!(live.container_click(6, 0, 1, 0, 0, Vec::new(), vec![1, 0]));
+        assert_eq!(live.ghost_recipe, None);
+
+        // A fresh ghost is cleared by the window closing.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::PlaceGhostRecipe {
+            window_id: 6,
+            recipe: "minecraft:chest".to_owned(),
+        }))
+        .unwrap();
+        assert!(live.ghost_recipe.is_some());
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::ContainerClose {
+            window_id: 6,
+        }))
+        .unwrap();
+        assert_eq!(live.ghost_recipe, None);
     }
 }

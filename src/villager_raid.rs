@@ -1987,13 +1987,25 @@ impl Villager {
                 unlock_villager_trade_level(self, level);
             }
         }
-        Ok(TradeExecutionOutcome {
-            result,
-            consumed_a,
-            consumed_b,
-            villager_xp: self.villager_xp,
-            level_before,
-            level_after,
+        Ok({
+            // `Villager.performTrade` awards `Stats.TRADED_WITH_VILLAGER` and
+            // fires `CriteriaTriggers.VILLAGER_TRADE` for the trading player;
+            // both are owned by the transaction, not by the menu.
+            if let Some(client) = client_snapshot()
+                .into_iter()
+                .find(|client| client.uuid == player)
+            {
+                stat_increment_custom(&client, "minecraft:traded_with_villager", 1);
+                adv_event(&client.name, "villager_trade", None);
+            }
+            TradeExecutionOutcome {
+                result,
+                consumed_a,
+                consumed_b,
+                villager_xp: self.villager_xp,
+                level_before,
+                level_after,
+            }
         })
     }
 }
@@ -3318,7 +3330,7 @@ pub(crate) fn villager_raid_interact_mob(
         return None;
     }
     let item = villager_raid_vanilla_name(held_item);
-    match kind {
+    let outcome = match kind {
         "iron_golem" if item == "iron_ingot" => {
             live_iron_golem_repair(mob_eid, true).then(|| MobInteractOutcome::IronGolemRepaired {
                 hp_after: *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
@@ -3402,7 +3414,31 @@ pub(crate) fn villager_raid_interact_mob(
             }
         }
         _ => None,
+    };
+    if outcome.is_some() {
+        note_interact_advancement(kind, item, player_eid);
     }
+    outcome
+}
+
+/// Fire `player_interacted_with_entity` for a decided utility-mob interaction.
+///
+/// Vanilla fires it from `Mob.interact`/`interactAt` for the *entity and the held
+/// stack*, so both carriers travel: `adv_event_item_entity` answers criteria that
+/// name each (`adventure/brush_armadillo`, the wolf-armor pair, the shear/leash
+/// family).
+fn note_interact_advancement(mob_kind: &str, item_name: &str, player_eid: i32) {
+    let Some(etype) = name_to_etype(mob_kind) else {
+        return;
+    };
+    let Some(client) = client_snapshot()
+        .into_iter()
+        .find(|client| client.eid == player_eid)
+    else {
+        return;
+    };
+    let item = name_to_item(item_name).unwrap_or(0);
+    adv_event_item_entity(&client.name, "player_interacted_with_entity", item, etype);
 }
 
 fn live_allay_note(eid: i32, note: BlockPos, tick: u64) -> bool {
@@ -8300,6 +8336,11 @@ fn live_raid_step() {
                     for uuid in &participants {
                         if let Some(client) = clients.iter().find(|c| c.uuid == *uuid) {
                             live_grant_effect(client, hero, amp, left);
+                            // `Raid.HeroOfTheVillage` grant pays every
+                            // participant: `CriteriaTriggers.HERO_OF_THE_VILLAGE`
+                            // and `Stats.RAID_WIN`.
+                            adv_event(&client.name, "hero_of_the_village", None);
+                            stat_increment_custom(client, "minecraft:raid_win", 1);
                         }
                     }
                 }
@@ -12931,6 +12972,100 @@ mod villager_raid_tests {
             let mut bars = village_lock(bossbars());
             bars.retain(|id, _| bars_before.contains(id));
         }
+    }
+
+    /// Loads one vanilla advancement into the live store, exactly as the
+    /// datapack loader would. `false` in a checkout with no vanilla data tree.
+    fn install_vanilla_advancement(rel: &str, id: &str) -> bool {
+        let Some(dir) = crate::vanilla_advancement_dir() else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(rel)) else {
+            return false;
+        };
+        let Ok(body) = String::from_utf8(bytes) else {
+            return false;
+        };
+        let mut content = DatapackContent::default();
+        content.read_advancement(id.to_string(), rel, &body);
+        let Some(advancement) = content.advancements.remove(id) else {
+            return false;
+        };
+        advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), advancement);
+        let extras = content.advancement_extras.remove(id).unwrap_or_default();
+        advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), extras);
+        true
+    }
+
+    fn uninstall_vanilla_advancement(id: &str) {
+        advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    #[test]
+    fn a_completed_trade_fires_the_villager_trade_trigger() {
+        let _guard = crate::world_guard();
+        let id = "minecraft:adventure/trade";
+        if !install_vanilla_advancement("adventure/trade.json", id) {
+            eprintln!("skipping villager_trade: no vanilla advancement data pack here");
+            return;
+        }
+        let (mut client, _rx) = crate::effect_tests::client_pair_with_eid(4321);
+        client.uuid = PLAYER;
+        let me = Arc::new(client);
+        let pname = me.name.clone();
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        let mut villager = trading_villager([offer()]);
+        let mut menu = MerchantMenu {
+            payments: [stack(WHEAT, 20), stack(BOOK, 2)],
+            ..MerchantMenu::default()
+        };
+        assert!(villager.trade(PLAYER, &mut menu, &items()).is_some());
+        assert!(
+            adv_done()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pname)
+                .is_some_and(|done| done.contains(id)),
+            "a completed trade grants the trade advancement"
+        );
+        villager.stop_trading();
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != 4321);
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pname);
+        uninstall_vanilla_advancement(id);
     }
 }
 

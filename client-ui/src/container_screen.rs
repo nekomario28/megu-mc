@@ -582,6 +582,11 @@ pub struct MenuScreenSchema {
     pub inventory_origin_y: i16,
     pub buttons: &'static [MenuButtonDef],
     pub property_bars: &'static [PropertyBarDef],
+    /// `RecipeBookType` this screen's book toggle operates — `Some` for the
+    /// vanilla screens that own a `RecipeBookComponent` (`InventoryScreen`,
+    /// `CraftingScreen`, `AbstractFurnaceScreen`), `None` for every other
+    /// menu class.
+    pub recipe_book: Option<RecipeBookKind>,
 }
 
 const fn grid<const N: usize, const COLS: usize>(x0: i32, y0: i32) -> [SlotDef; N] {
@@ -952,6 +957,7 @@ static DYNAMIC_MENU_SHELL: MenuScreenSchema = MenuScreenSchema {
     inventory_origin_y: -1,
     buttons: NO_BUTTONS,
     property_bars: NO_BARS,
+    recipe_book: None,
 };
 const ENCHANT_BUTTONS: &[MenuButtonDef] = &[
     MenuButtonDef::new(0, 60, 14, 108, 19, "I"),
@@ -1046,6 +1052,7 @@ const fn chest_schema(
         inventory_origin_y: ChestSkinGeometry::inventory_origin_y(rows as u32),
         buttons: NO_BUTTONS,
         property_bars: NO_BARS,
+        recipe_book: None,
     }
 }
 
@@ -1072,6 +1079,7 @@ const fn standard_schema(
         inventory_origin_y: 84,
         buttons: NO_BUTTONS,
         property_bars: NO_BARS,
+        recipe_book: None,
     }
 }
 
@@ -1128,6 +1136,7 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
             39,
         );
         s.property_bars = FURNACE_BARS;
+        s.recipe_book = Some(RecipeBookKind::BlastFurnace);
         s
     },
     {
@@ -1143,15 +1152,19 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
         s.property_bars = BREWING_BARS;
         s
     },
-    standard_schema(
-        12,
-        "minecraft:crafting",
-        176.0,
-        166.0,
-        &CRAFTING_SLOTS,
-        10,
-        46,
-    ),
+    {
+        let mut s = standard_schema(
+            12,
+            "minecraft:crafting",
+            176.0,
+            166.0,
+            &CRAFTING_SLOTS,
+            10,
+            46,
+        );
+        s.recipe_book = Some(RecipeBookKind::Crafting);
+        s
+    },
     {
         let mut s = standard_schema(
             13,
@@ -1169,6 +1182,7 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
     {
         let mut s = standard_schema(14, "minecraft:furnace", 176.0, 166.0, &FURNACE_SLOTS, 3, 39);
         s.property_bars = FURNACE_BARS;
+        s.recipe_book = Some(RecipeBookKind::Furnace);
         s
     },
     standard_schema(
@@ -1236,6 +1250,7 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
     {
         let mut s = standard_schema(22, "minecraft:smoker", 176.0, 166.0, &FURNACE_SLOTS, 3, 39);
         s.property_bars = FURNACE_BARS;
+        s.recipe_book = Some(RecipeBookKind::Smoker);
         s
     },
     standard_schema(
@@ -1407,6 +1422,7 @@ const fn horse_schema(menu_id: u32, container_slots: &'static [SlotDef]) -> Menu
         inventory_origin_y: 84,
         buttons: NO_BUTTONS,
         property_bars: NO_BARS,
+        recipe_book: None,
     }
 }
 
@@ -1632,6 +1648,357 @@ pub struct ContainerLayout {
     pub tooltip: Option<UiRect>,
 }
 
+// ---------------------------------------------------------------------------
+// Vanilla recipe book (`RecipeBookComponent`)
+// ---------------------------------------------------------------------------
+
+/// Vanilla `RecipeBookType` (`crj`) — the book a container screen's toggle
+/// button operates, in the enum's wire order. `RecipeBookSettings.read` walks
+/// the four books in exactly this order, and `recipe_book_change_settings`
+/// carries the ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecipeBookKind {
+    Crafting,
+    Furnace,
+    BlastFurnace,
+    Smoker,
+}
+
+impl RecipeBookKind {
+    /// Every book, in `RecipeBookType` wire order.
+    pub const ALL: [Self; 4] = [
+        Self::Crafting,
+        Self::Furnace,
+        Self::BlastFurnace,
+        Self::Smoker,
+    ];
+
+    /// The `RecipeBookType` ordinal `recipe_book_change_settings` writes.
+    pub fn wire_id(self) -> i32 {
+        match self {
+            Self::Crafting => 0,
+            Self::Furnace => 1,
+            Self::BlastFurnace => 2,
+            Self::Smoker => 3,
+        }
+    }
+
+    /// Book for a wire ordinal; `None` outside the four vanilla books.
+    pub fn from_wire_id(id: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.wire_id() == id)
+    }
+
+    /// `AbstractRecipeBookMenu.getGridWidth()`/`getGridHeight()` as the book
+    /// reads it: `CraftingMenu` is 3×3, `InventoryMenu` 2×2, and every
+    /// `AbstractFurnaceMenu` has the single input cell the ghost recipe fills.
+    pub fn grid_dims(self, screen: MenuScreenKind) -> (usize, usize) {
+        match self {
+            Self::Crafting if screen == MenuScreenKind::Inventory => (2, 2),
+            Self::Crafting => (3, 3),
+            Self::Furnace | Self::BlastFurnace | Self::Smoker => (1, 1),
+        }
+    }
+
+    /// Panel-local origin of the vanilla `RecipeBookButton` in this book's
+    /// container texture: `InventoryScreen` places it at `(104, 61)`,
+    /// `CraftingScreen` at `(5, 35)` and the three furnace screens at
+    /// `(20, 35)`.
+    pub fn button_offset(self, screen: MenuScreenKind) -> (i32, i32) {
+        match self {
+            Self::Crafting if screen == MenuScreenKind::Inventory => (104, 61),
+            Self::Crafting => (5, 35),
+            Self::Furnace | Self::BlastFurnace | Self::Smoker => (20, 35),
+        }
+    }
+}
+
+/// `RecipeBookComponent.IMAGE_WIDTH` — the book panel's own 147-px texture.
+pub const RECIPE_BOOK_PANEL_W: i32 = 147;
+/// `RecipeBookComponent.IMAGE_HEIGHT` — the book panel's 166-px texture.
+pub const RECIPE_BOOK_PANEL_H: i32 = 166;
+/// `RecipeBookComponent.updateScreenPosition`: an open book moves the
+/// container panel right by this many GUI pixels so the pair stays together.
+pub const RECIPE_BOOK_PANEL_SHIFT: i32 = 77;
+/// The one-pixel seam `updateScreenPosition` leaves between the book and the
+/// container panel.
+pub const RECIPE_BOOK_PANEL_GAP: i32 = 1;
+/// `RecipeBookButton` (the book toggle) is 20×18 in the container texture.
+pub const RECIPE_BOOK_BUTTON_W: i32 = 20;
+/// See [`RECIPE_BOOK_BUTTON_W`].
+pub const RECIPE_BOOK_BUTTON_H: i32 = 18;
+/// `RecipeBookComponent` grid: 4 columns × 5 rows of 25×25 `RecipeButton`
+/// cells, i.e. 20 recipes a page.
+pub const RECIPE_BOOK_COLS: usize = 4;
+/// See [`RECIPE_BOOK_COLS`].
+pub const RECIPE_BOOK_ROWS: usize = 5;
+/// One `RecipeButton` cell edge in GUI pixels.
+pub const RECIPE_BOOK_CELL: i32 = 25;
+/// Recipes shown on one book page (`RECIPE_BOOK_COLS * RECIPE_BOOK_ROWS`).
+pub const RECIPE_BOOK_PAGE_LEN: usize = RECIPE_BOOK_COLS * RECIPE_BOOK_ROWS;
+/// Id of the unconditional first tab every book carries.
+pub const RECIPE_BOOK_ALL_TAB: &str = "all";
+
+/// Layout ids of the book widgets in [`ContainerLayout::buttons`], kept out of
+/// the menu's `clickMenuButton` id space (which starts at `0`).
+pub const BOOK_BUTTON_ID_TOGGLE: i32 = -100;
+/// See [`BOOK_BUTTON_ID_TOGGLE`].
+pub const BOOK_BUTTON_ID_SEARCH: i32 = -101;
+/// See [`BOOK_BUTTON_ID_TOGGLE`].
+pub const BOOK_BUTTON_ID_FILTER: i32 = -102;
+/// See [`BOOK_BUTTON_ID_TOGGLE`].
+pub const BOOK_BUTTON_ID_PAGE_BACK: i32 = -103;
+/// See [`BOOK_BUTTON_ID_TOGGLE`].
+pub const BOOK_BUTTON_ID_PAGE_FORWARD: i32 = -104;
+/// First category tab id; `+ index`.
+pub const BOOK_BUTTON_ID_TAB_BASE: i32 = -200;
+/// First recipe cell id; `+ index` on the current page.
+pub const BOOK_BUTTON_ID_CELL_BASE: i32 = -300;
+
+/// `true` for the recipe book's layout-only widget ids: they exist so a click
+/// over the book never falls through to a slot, but the book painter owns their
+/// faces — the generic menu-button pass must not draw them.
+pub fn is_recipe_book_widget(id: i32) -> bool {
+    (-104..=-100).contains(&id) || id <= BOOK_BUTTON_ID_TAB_BASE
+}
+
+/// Book-panel-local widget geometry.
+///
+/// The panel *origin* is Vanilla's (`RecipeBookComponent` panel, shifted per
+/// `updateScreenPosition`); the widget offsets inside it are this module's
+/// fixed layout of the Vanilla widget set — tabs down the left edge, search
+/// field plus craftable filter across the top right, the 4×5 recipe grid in
+/// the middle and the two page buttons on the bottom row. They are layout
+/// geometry only: no recipe, category or item membership lives here.
+mod book_layout {
+    /// Category tab column: `x`, first `y`, `(w, h)` and the row pitch.
+    pub const TAB_X: i32 = 0;
+    pub const TAB_Y0: i32 = 6;
+    pub const TAB_W: i32 = 22;
+    pub const TAB_H: i32 = 25;
+    pub const TAB_STEP: i32 = 26;
+    /// Search field, right of the tab column.
+    pub const SEARCH_X: i32 = 24;
+    pub const SEARCH_Y: i32 = 6;
+    pub const SEARCH_W: i32 = 74;
+    pub const SEARCH_H: i32 = 14;
+    /// Craftable-only toggle, right of the search field.
+    pub const FILTER_X: i32 = 101;
+    pub const FILTER_Y: i32 = 5;
+    pub const FILTER_W: i32 = 34;
+    pub const FILTER_H: i32 = 16;
+    /// Recipe grid origin, right of the tab column.
+    pub const GRID_X: i32 = 24;
+    pub const GRID_Y: i32 = 28;
+    /// Page buttons on the bottom row.
+    pub const PAGE_Y: i32 = 153;
+    pub const PAGE_W: i32 = 23;
+    pub const PAGE_H: i32 = 13;
+    pub const PAGE_BACK_X: i32 = 34;
+    pub const PAGE_FORWARD_X: i32 = 90;
+}
+
+/// One recipe-book category tab. The first tab of every book is
+/// [`RECIPE_BOOK_ALL_TAB`]; the rest are whatever categories the recipe data
+/// declares, so a datapack/mod category joins the row without a table here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeBookTab {
+    /// Stable category id (`"all"` for the unconditional first tab).
+    pub id: String,
+    /// Display label — already localized by the host (or the category id
+    /// humanized when no translation exists).
+    pub label: String,
+}
+
+impl RecipeBookTab {
+    /// The unconditional `All` tab every book starts with.
+    pub fn all(lang: UiLang) -> Self {
+        Self {
+            id: RECIPE_BOOK_ALL_TAB.to_owned(),
+            label: tr(lang, "All", "すべて").to_owned(),
+        }
+    }
+}
+
+/// One unlocked recipe, flattened for the book: its output icon/name, the
+/// category tab it belongs to, whether the inventory can craft it right now,
+/// and the ingredient grid the ghost overlay paints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecipeBookEntry {
+    /// Recipe identifier (`recipe_book_seen_recipe` / `place_recipe` payload).
+    pub id: String,
+    /// Output item id — the icon the cell draws.
+    pub output: String,
+    /// Localized output name for the cell tooltip.
+    pub output_name: String,
+    /// Output count, so a 2+-output recipe draws the vanilla "craftable
+    /// multiples" cell.
+    pub output_count: u32,
+    /// Category id, `RECIPE_BOOK_ALL_TAB` for "no category data".
+    pub tab: String,
+    /// `RecipeBook.isCraftable(recipe)` — whether the player's inventory
+    /// supplies every ingredient, as the craftable-only filter reads it.
+    pub craftable: bool,
+    /// Ingredient grid, row-major at the book's
+    /// [`RecipeBookKind::grid_dims`]; `None` cells are empty.
+    pub grid: Vec<Option<String>>,
+}
+
+impl RecipeBookEntry {
+    /// Ingredient occupying `(row, col)` of `cols`-wide grid, if any.
+    pub fn cell(&self, col: usize, row: usize, cols: usize) -> Option<&str> {
+        self.grid
+            .get(row * cols + col)
+            .and_then(|cell| cell.as_deref())
+    }
+}
+
+/// Live `RecipeBookComponent` state: the open/filter flags the wire owns, the
+/// tabs the recipe data declares, and the current tab/search/page selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeBookUiState {
+    /// Which `RecipeBookType` this screen's button operates.
+    pub kind: RecipeBookKind,
+    /// `RecipeBookSettings.isGuiOpen` for this book.
+    pub open: bool,
+    /// `RecipeBookSettings.isFilteringCraftable` for this book.
+    pub filtering_craftable: bool,
+    /// Tabs in display order; `[0]` is always the `All` tab.
+    pub tabs: Vec<RecipeBookTab>,
+    /// Selected tab index, clamped into `tabs`.
+    pub selected_tab: usize,
+    /// Zero-based page within the filtered entry list.
+    pub page: usize,
+    /// Search text (matches the output name or the recipe/item id).
+    pub search: String,
+    /// The search field owns typing.
+    pub search_focused: bool,
+    /// Every unlocked recipe the host could resolve.
+    pub entries: Vec<RecipeBookEntry>,
+    /// `RecipeBook.highlight` — the ids that still draw the "new" badge.
+    pub highlighted: BTreeSet<String>,
+}
+
+impl RecipeBookUiState {
+    /// A book with only the `All` tab; `entries` arrive with the wire's
+    /// unlocked set and the recipe data.
+    pub fn new(kind: RecipeBookKind, lang: UiLang) -> Self {
+        Self {
+            kind,
+            open: false,
+            filtering_craftable: false,
+            tabs: vec![RecipeBookTab::all(lang)],
+            selected_tab: 0,
+            page: 0,
+            search: String::new(),
+            search_focused: false,
+            entries: Vec::new(),
+            highlighted: BTreeSet::new(),
+        }
+    }
+
+    /// Id of the selected tab.
+    pub fn selected_tab_id(&self) -> &str {
+        self.tabs
+            .get(self.selected_tab)
+            .map(|tab| tab.id.as_str())
+            .unwrap_or(RECIPE_BOOK_ALL_TAB)
+    }
+
+    fn matches_search(&self, entry: &RecipeBookEntry) -> bool {
+        let needle = self.search.trim();
+        if needle.is_empty() {
+            return true;
+        }
+        let needle = needle.to_lowercase();
+        entry.output_name.to_lowercase().contains(&needle)
+            || entry.output.to_lowercase().contains(&needle)
+            || entry.id.to_lowercase().contains(&needle)
+    }
+
+    /// Entries visible under the selected tab, the craftable-only filter and
+    /// the search text, in the host's (deterministic) order.
+    pub fn visible(&self) -> Vec<&RecipeBookEntry> {
+        let tab = self.selected_tab_id();
+        let all = tab == RECIPE_BOOK_ALL_TAB;
+        self.entries
+            .iter()
+            .filter(|entry| all || entry.tab == tab)
+            .filter(|entry| !self.filtering_craftable || entry.craftable)
+            .filter(|entry| self.matches_search(entry))
+            .collect()
+    }
+
+    /// Pages the current filter/search produces (at least 1, so an empty book
+    /// still shows `1/1`).
+    pub fn page_count(&self) -> usize {
+        self.visible().len().div_ceil(RECIPE_BOOK_PAGE_LEN).max(1)
+    }
+
+    /// Last valid page index for the current filter.
+    pub fn last_page(&self) -> usize {
+        self.page_count() - 1
+    }
+
+    /// Clamp `page` into `0..page_count()`; returns the page now shown.
+    pub fn clamp_page(&mut self) -> usize {
+        self.page = self.page.min(self.last_page());
+        self.page
+    }
+
+    /// The recipes on the page currently shown.
+    pub fn page_entries(&self) -> Vec<&RecipeBookEntry> {
+        let visible = self.visible();
+        let start = (self.page.min(self.last_page())) * RECIPE_BOOK_PAGE_LEN;
+        visible
+            .into_iter()
+            .skip(start)
+            .take(RECIPE_BOOK_PAGE_LEN)
+            .collect()
+    }
+
+    /// Select `index`, resetting to the first page (a tab switch or a filter
+    /// change never leaves the page stranded past the new last page).
+    pub fn select_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.selected_tab = index;
+            self.page = 0;
+        }
+    }
+
+    /// Replace the search text and re-clamp the page.
+    pub fn set_search(&mut self, text: impl Into<String>) {
+        self.search = text.into();
+        self.page = 0;
+    }
+
+    /// Append one character to the search text (bounded to the field width).
+    pub fn push_search_char(&mut self, ch: char) {
+        if self.search.chars().count() >= 32 {
+            return;
+        }
+        self.search.push(ch);
+        self.page = 0;
+    }
+
+    /// Drop the last search character.
+    pub fn pop_search_char(&mut self) {
+        self.search.pop();
+        self.page = 0;
+    }
+
+    /// Toggle the craftable-only filter, clamped to the first page.
+    pub fn toggle_filter(&mut self) {
+        self.filtering_craftable = !self.filtering_craftable;
+        self.page = 0;
+    }
+
+    /// Step the page by `delta`, clamped.
+    pub fn step_page(&mut self, delta: i32) {
+        let last = self.last_page() as i32;
+        self.page = (self.page as i32 + delta).clamp(0, last) as usize;
+    }
+}
+
 /// Typed interaction emitted by workstation-specific controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkstationAction {
@@ -1642,6 +2009,23 @@ pub enum WorkstationAction {
     },
     SelectTrade(i32),
     ClickButton(i32),
+    /// The book toggle or the craftable-only button changed the book's
+    /// open/filter state — `recipe_book_change_settings`.
+    RecipeBookSettings {
+        book_type: i32,
+        open: bool,
+        filtering: bool,
+    },
+    /// A highlighted recipe was opened, so its "new" badge is spent —
+    /// `recipe_book_seen_recipe`.
+    SeenRecipe(String),
+    /// A recipe cell was activated — `place_recipe` for `window_id`
+    /// (`make_all` is the shift-click fill-all flag).
+    PlaceRecipe {
+        window_id: u8,
+        recipe: String,
+        make_all: bool,
+    },
     ToggleCrafterSlot {
         slot: i32,
         disabled: bool,
@@ -1723,6 +2107,12 @@ pub struct ContainerScreenState {
     /// for this container window, cleared when the container closes or a new
     /// window opens.
     pub ghost_recipe: Option<String>,
+    /// The live `RecipeBookComponent` state the host syncs from the session's
+    /// wire-owned book (`None` for a screen with no book).
+    recipe_book: Option<RecipeBookUiState>,
+    /// Extra actions one press produced (a highlighted recipe emits
+    /// `SeenRecipe` *and* `PlaceRecipe`); drained by the host.
+    pending_actions: Vec<WorkstationAction>,
     /// `(timestamp, slot, button)` of the previous real-slot press —
     /// vanilla's `lastClickTime/Slot/Button` tracking that resolves a
     /// second press within 300 ms into a double-click.
@@ -1782,6 +2172,8 @@ impl ContainerScreenState {
             active_effects: Vec::new(),
             effect_tick_rate: 20.0,
             ghost_recipe: None,
+            recipe_book: None,
+            pending_actions: Vec::new(),
             last_slot_click: None,
             has_infinite_materials: false,
             lapis_slot_synced: false,
@@ -1799,6 +2191,384 @@ impl ContainerScreenState {
     /// mode changes; `false` is the survival default.
     pub fn set_infinite_materials(&mut self, infinite: bool) {
         self.has_infinite_materials = infinite;
+    }
+
+    /// `RecipeBookType` this screen's book toggle operates (`Some` only for the
+    /// vanilla screens that own a `RecipeBookComponent`).
+    pub fn recipe_book_kind(&self) -> Option<RecipeBookKind> {
+        match &self.dynamic {
+            Some(_) => None,
+            None => self.schema.recipe_book,
+        }
+    }
+
+    /// `true` while the book panel is open — the flag that shifts the
+    /// container panel and paints the book.
+    pub fn recipe_book_open(&self) -> bool {
+        self.recipe_book.as_ref().is_some_and(|book| book.open)
+    }
+
+    /// The live book state, once the host synced one.
+    pub fn recipe_book(&self) -> Option<&RecipeBookUiState> {
+        self.recipe_book.as_ref()
+    }
+
+    /// [`Self::recipe_book`] for the click/toggle paths.
+    pub fn recipe_book_mut(&mut self) -> Option<&mut RecipeBookUiState> {
+        self.recipe_book.as_mut()
+    }
+
+    /// `true` while the book's search field owns typing.
+    pub fn recipe_book_search_focused(&self) -> bool {
+        self.recipe_book
+            .as_ref()
+            .is_some_and(|book| book.search_focused)
+    }
+
+    /// Replace the host-synced book snapshot (open/filter flags, tabs,
+    /// unlocked entries, highlights).
+    ///
+    /// Tab, page, search text and focus are *this* screen's selection state, so
+    /// they survive a re-sync of the same book; the page is re-clamped against
+    /// the new entry list so a shrunken unlocked set never strands it.
+    pub fn set_recipe_book(&mut self, mut snapshot: RecipeBookUiState) {
+        if let Some(existing) = self.recipe_book.as_ref().filter(|b| b.kind == snapshot.kind) {
+            snapshot.selected_tab = existing.selected_tab.min(snapshot.tabs.len().saturating_sub(1));
+            snapshot.page = existing.page;
+            snapshot.search.clone_from(&existing.search);
+            snapshot.search_focused = existing.search_focused;
+        }
+        snapshot.clamp_page();
+        self.recipe_book = Some(snapshot);
+    }
+
+    /// Queue actions a single click produces beyond its primary one — the
+    /// `SeenRecipe` + `PlaceRecipe` pair a highlighted recipe emits.
+    fn push_pending_action(&mut self, action: WorkstationAction) {
+        if self.pending_actions.len() < 8 {
+            self.pending_actions.push(action);
+        }
+    }
+
+    /// Drain the actions queued by the last click, oldest first.
+    pub fn take_pending_actions(&mut self) -> Vec<WorkstationAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
+
+    /// Panel-local rect of the vanilla book toggle (`RecipeBookButton` is
+    /// 20×18 at the screen class's own offset), in GUI units.
+    pub fn recipe_book_button_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<UiRect> {
+        let kind = self.recipe_book_kind()?;
+        let panel = self.panel_rect(viewport_w, viewport_h);
+        let (x, y) = kind.button_offset(self.screen_kind());
+        Some(content_rect(
+            panel,
+            x,
+            y,
+            RECIPE_BOOK_BUTTON_W,
+            RECIPE_BOOK_BUTTON_H,
+        ))
+    }
+
+    /// Rect of the open book panel: 147×166, docked one pixel left of the
+    /// container panel (`panel.x - 147 - 1`). `None` while the book is closed
+    /// or this screen has no book.
+    pub fn recipe_book_panel_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<UiRect> {
+        self.recipe_book_kind()?;
+        if !self.recipe_book_open() {
+            return None;
+        }
+        let panel = self.panel_rect(viewport_w, viewport_h);
+        let x = (panel.x - RECIPE_BOOK_PANEL_W - RECIPE_BOOK_PANEL_GAP).max(0);
+        Some(UiRect::new(
+            x,
+            panel.y,
+            RECIPE_BOOK_PANEL_W as u32,
+            RECIPE_BOOK_PANEL_H as u32,
+        ))
+    }
+
+    /// `(first input slot, columns, rows)` of this screen's recipe-book grid —
+    /// the cells the ghost overlay fills and the cells `place_recipe` targets.
+    pub fn recipe_book_grid(&self) -> Option<(i16, usize, usize)> {
+        let kind = self.recipe_book_kind()?;
+        let (cols, rows) = kind.grid_dims(self.screen_kind());
+        let first = if cols == 1 && rows == 1 { 0 } else { 1 };
+        Some((first, cols, rows))
+    }
+
+    /// Recipe ids with their target slot for the active ghost recipe, clipped
+    /// to this screen's grid. Empty when no ghost recipe applies.
+    pub fn ghost_recipe_cells(&self) -> BTreeMap<i16, String> {
+        let mut cells = BTreeMap::new();
+        let Some(ghost) = self.ghost_recipe.as_deref() else {
+            return cells;
+        };
+        let Some(book) = &self.recipe_book else {
+            return cells;
+        };
+        let Some((first, cols, rows)) = self.recipe_book_grid() else {
+            return cells;
+        };
+        let Some(entry) = book.entries.iter().find(|entry| entry.id == ghost) else {
+            return cells;
+        };
+        for row in 0..rows {
+            for col in 0..cols {
+                if let Some(item) = entry.cell(col, row, cols) {
+                    cells.insert(first + (row * cols + col) as i16, item.to_owned());
+                }
+            }
+        }
+        cells
+    }
+
+    fn recipe_book_tab_rect(&self, book: UiRect, index: usize) -> UiRect {
+        content_rect(
+            book,
+            book_layout::TAB_X,
+            book_layout::TAB_Y0 + index as i32 * book_layout::TAB_STEP,
+            book_layout::TAB_W,
+            book_layout::TAB_H,
+        )
+    }
+
+    fn recipe_book_search_rect(&self, book: UiRect) -> UiRect {
+        content_rect(
+            book,
+            book_layout::SEARCH_X,
+            book_layout::SEARCH_Y,
+            book_layout::SEARCH_W,
+            book_layout::SEARCH_H,
+        )
+    }
+
+    fn recipe_book_filter_rect(&self, book: UiRect) -> UiRect {
+        content_rect(
+            book,
+            book_layout::FILTER_X,
+            book_layout::FILTER_Y,
+            book_layout::FILTER_W,
+            book_layout::FILTER_H,
+        )
+    }
+
+    /// Cell rect of the `index`-th recipe on the current page.
+    fn recipe_book_cell_rect(&self, book: UiRect, index: usize) -> UiRect {
+        let col = (index % RECIPE_BOOK_COLS) as i32;
+        let row = (index / RECIPE_BOOK_COLS) as i32;
+        content_rect(
+            book,
+            book_layout::GRID_X + col * RECIPE_BOOK_CELL,
+            book_layout::GRID_Y + row * RECIPE_BOOK_CELL,
+            RECIPE_BOOK_CELL,
+            RECIPE_BOOK_CELL,
+        )
+    }
+
+    fn recipe_book_page_rect(&self, book: UiRect, forward: bool) -> UiRect {
+        content_rect(
+            book,
+            if forward {
+                book_layout::PAGE_FORWARD_X
+            } else {
+                book_layout::PAGE_BACK_X
+            },
+            book_layout::PAGE_Y,
+            book_layout::PAGE_W,
+            book_layout::PAGE_H,
+        )
+    }
+
+    /// The book's widgets as layout buttons so a widget click is never routed
+    /// to a slot underneath (the same contract `dynamic_buttons` keeps).
+    fn recipe_book_buttons(&self, viewport_w: f32, viewport_h: f32) -> Vec<UiButtonRect> {
+        let mut buttons = Vec::new();
+        if let Some(rect) = self.recipe_book_button_rect(viewport_w, viewport_h) {
+            buttons.push(UiButtonRect {
+                id: BOOK_BUTTON_ID_TOGGLE,
+                rect,
+                label: "recipe-book",
+            });
+        }
+        let (Some(panel), Some(book)) = (
+            self.recipe_book_panel_rect(viewport_w, viewport_h),
+            self.recipe_book.as_ref(),
+        ) else {
+            return buttons;
+        };
+        buttons.push(UiButtonRect {
+            id: BOOK_BUTTON_ID_SEARCH,
+            rect: self.recipe_book_search_rect(panel),
+            label: "search",
+        });
+        buttons.push(UiButtonRect {
+            id: BOOK_BUTTON_ID_FILTER,
+            rect: self.recipe_book_filter_rect(panel),
+            label: "craftable",
+        });
+        for index in 0..book.tabs.len() {
+            buttons.push(UiButtonRect {
+                id: BOOK_BUTTON_ID_TAB_BASE + index as i32,
+                rect: self.recipe_book_tab_rect(panel, index),
+                label: "tab",
+            });
+        }
+        for index in 0..book.page_entries().len() {
+            buttons.push(UiButtonRect {
+                id: BOOK_BUTTON_ID_CELL_BASE + index as i32,
+                rect: self.recipe_book_cell_rect(panel, index),
+                label: "recipe",
+            });
+        }
+        if book.page_count() > 1 {
+            for (forward, id) in [
+                (false, BOOK_BUTTON_ID_PAGE_BACK),
+                (true, BOOK_BUTTON_ID_PAGE_FORWARD),
+            ] {
+                buttons.push(UiButtonRect {
+                    id,
+                    rect: self.recipe_book_page_rect(panel, forward),
+                    label: "page",
+                });
+            }
+        }
+        buttons
+    }
+
+    /// Route one pointer press over the book. `None` means "no packet": tab,
+    /// page and search-focus changes are screen-local, and the caller's
+    /// `station_control_hit` guard already swallows them.
+    fn click_recipe_book(
+        &mut self,
+        x: i32,
+        y: i32,
+        viewport_w: f32,
+        viewport_h: f32,
+        button: i8,
+        shift: bool,
+    ) -> Option<WorkstationAction> {
+        let kind = self.recipe_book_kind()?;
+        if button != 0 && button != 1 {
+            return None;
+        }
+        if self
+            .recipe_book_button_rect(viewport_w, viewport_h)
+            .is_some_and(|rect| rect.contains(x, y))
+        {
+            if self.recipe_book.is_none() {
+                // Before the first host sync the book is vanilla's own default
+                // (closed, unfiltered); the packet this click sends carries the
+                // new flags either way.
+                self.recipe_book = Some(RecipeBookUiState::new(kind, self.ui_language));
+            }
+            let book = self.recipe_book.as_mut()?;
+            book.open = !book.open;
+            let (open, filtering) = (book.open, book.filtering_craftable);
+            return Some(WorkstationAction::RecipeBookSettings {
+                book_type: kind.wire_id(),
+                open,
+                filtering,
+            });
+        }
+        let panel = self.recipe_book_panel_rect(viewport_w, viewport_h)?;
+        if !panel.contains(x, y) {
+            return None;
+        }
+        // Every hit test resolves through `&self` rect helpers first, so the
+        // mutable borrow of the book below is the only one live.
+        let search = self.recipe_book_search_rect(panel);
+        let filter = self.recipe_book_filter_rect(panel);
+        let tab_hit = {
+            let tabs = self.recipe_book.as_ref()?.tabs.len();
+            (0..tabs).find(|index| self.recipe_book_tab_rect(panel, *index).contains(x, y))
+        };
+        let page_hit = {
+            if self.recipe_book.as_ref()?.page_count() > 1 {
+                [false, true]
+                    .into_iter()
+                    .find(|forward| self.recipe_book_page_rect(panel, *forward).contains(x, y))
+            } else {
+                None
+            }
+        };
+        let cell_hit = {
+            let cells = self.recipe_book.as_ref()?.page_entries().len();
+            (0..cells).find(|index| self.recipe_book_cell_rect(panel, *index).contains(x, y))
+        };
+        let cell_entry = cell_hit.and_then(|index| {
+            self.recipe_book
+                .as_ref()?
+                .page_entries()
+                .get(index)
+                .map(|entry| (*entry).clone())
+        });
+        let book = self.recipe_book.as_mut()?;
+        if search.contains(x, y) {
+            book.search_focused = true;
+            return None;
+        }
+        book.search_focused = false;
+        if filter.contains(x, y) {
+            book.toggle_filter();
+            return Some(WorkstationAction::RecipeBookSettings {
+                book_type: kind.wire_id(),
+                open: book.open,
+                filtering: book.filtering_craftable,
+            });
+        }
+        if let Some(index) = tab_hit {
+            book.select_tab(index);
+            return None;
+        }
+        if let Some(forward) = page_hit {
+            book.step_page(if forward { 1 } else { -1 });
+            return None;
+        }
+        let entry = cell_entry?;
+        // `RecipeBookComponent.clicked` marks the recipe seen before it asks the
+        // server to place it: two serverbound packets per click on a "new"
+        // recipe.
+        let seen = book.highlighted.remove(&entry.id);
+        if seen {
+            self.push_pending_action(WorkstationAction::SeenRecipe(entry.id.clone()));
+        }
+        Some(WorkstationAction::PlaceRecipe {
+            window_id: self.window_id,
+            recipe: entry.id,
+            make_all: shift,
+        })
+    }
+
+    /// The recipe cell under the GUI-unit point `(x, y)` — the cell the
+    /// `RecipeBookComponent` tooltip describes.
+    pub fn recipe_book_entry_at(
+        &self,
+        x: i32,
+        y: i32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<&RecipeBookEntry> {
+        let book_panel = self.recipe_book_panel_rect(viewport_w, viewport_h)?;
+        if !book_panel.contains(x, y) {
+            return None;
+        }
+        let book = self.recipe_book.as_ref()?;
+        let page = book.page_entries();
+        let index = (0..page.len()).find(|index| {
+            self.recipe_book_cell_rect(book_panel, *index).contains(x, y)
+        })?;
+        page.get(index).copied()
+    }
+
+    /// [`Self::recipe_book_entry_at`] at the screen's synced pointer.
+    pub fn recipe_book_entry_at_pointer(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<&RecipeBookEntry> {
+        let (x, y) = self.pointer?;
+        self.recipe_book_entry_at(x, y, viewport_w, viewport_h)
     }
 
     /// Open a runtime (modded) menu from its owned schema.
@@ -2225,6 +2995,24 @@ impl ContainerScreenState {
         self.click_at_with_button(x, y, viewport_w, viewport_h, 0)
     }
 
+    /// [`Self::click_at_with_button`] with the modifier state the recipe-book
+    /// `place_recipe` request needs: `shift` is vanilla's shift-click
+    /// "fill every craftable slot" flag (`make_all`).
+    pub fn click_at_with_button_mods(
+        &mut self,
+        x: i32,
+        y: i32,
+        viewport_w: f32,
+        viewport_h: f32,
+        button: i8,
+        shift: bool,
+    ) -> Option<WorkstationAction> {
+        if let Some(action) = self.click_recipe_book(x, y, viewport_w, viewport_h, button, shift) {
+            return Some(action);
+        }
+        self.click_menu_at(x, y, viewport_w, viewport_h, button)
+    }
+
     /// Button-aware workstation click routing. `button == 0` is left click;
     /// crafter slot toggles are valid for that button only.
     ///
@@ -2233,6 +3021,19 @@ impl ContainerScreenState {
     /// rects use. `x`/`y` are GUI-unit coordinates (device pixels go through
     /// [`Self::click_at_device`]).
     pub fn click_at_with_button(
+        &mut self,
+        x: i32,
+        y: i32,
+        viewport_w: f32,
+        viewport_h: f32,
+        button: i8,
+    ) -> Option<WorkstationAction> {
+        self.click_at_with_button_mods(x, y, viewport_w, viewport_h, button, false)
+    }
+
+    /// The menu's own station controls, after the recipe book has had the
+    /// click.
+    fn click_menu_at(
         &mut self,
         x: i32,
         y: i32,
@@ -2449,7 +3250,24 @@ impl ContainerScreenState {
         } else {
             (vh as i32 - ph as i32) / 2
         };
-        UiRect::new((vw as i32 - pw as i32) / 2, y, pw as u32, ph as u32)
+        let centered = (vw as i32 - pw as i32) / 2;
+        // `RecipeBookComponent.updateScreenPosition`: an open book moves the
+        // container panel right by `RECIPE_BOOK_PANEL_SHIFT`, so the pair stays
+        // centered as one unit. The shift is clamped between "the book panel
+        // still fits at its left" and "the container panel still fits in the
+        // viewport", which is why the two panels stay adjacent (never
+        // overlapping) for every viewport at least as wide as
+        // `RECIPE_BOOK_PANEL_W + RECIPE_BOOK_PANEL_GAP + pw`.
+        let x = if self.recipe_book_open() {
+            let book_w = RECIPE_BOOK_PANEL_W + RECIPE_BOOK_PANEL_GAP;
+            let room = (vw as i32 - pw as i32).max(0);
+            let x_min = book_w.min(room);
+            let x_max = room.max(x_min);
+            (centered + RECIPE_BOOK_PANEL_SHIFT).clamp(x_min, x_max)
+        } else {
+            centered
+        };
+        UiRect::new(x, y, pw as u32, ph as u32)
     }
 
     /// GUI-unit origin of `index` inside the panel, straight from the jar table
@@ -2524,6 +3342,7 @@ impl ContainerScreenState {
             })
             .collect();
         buttons.extend(self.dynamic_buttons(panel, viewport_w, viewport_h));
+        buttons.extend(self.recipe_book_buttons(viewport_w, viewport_h));
         let bars: Vec<UiBarRect> = self
             .bar_defs()
             .iter()
@@ -2624,8 +3443,21 @@ impl ContainerScreenState {
         y: i32,
         button: i8,
     ) -> Option<WorkstationAction> {
+        self.click_at_device_mods(space, x, y, button, false)
+    }
+
+    /// [`Self::click_at_device`] with the shift state the recipe book's
+    /// `make_all` flag carries.
+    pub fn click_at_device_mods(
+        &mut self,
+        space: GuiSpace,
+        x: i32,
+        y: i32,
+        button: i8,
+        shift: bool,
+    ) -> Option<WorkstationAction> {
         let (lx, ly) = space.to_logical_point(x, y);
-        self.click_at_with_button(lx, ly, space.logical_w(), space.logical_h(), button)
+        self.click_at_with_button_mods(lx, ly, space.logical_w(), space.logical_h(), button, shift)
     }
 
     /// Panel rectangle in device pixels — the docking anchor host overlays
@@ -2927,6 +3759,9 @@ impl ContainerScreenState {
             return;
         }
         self.draw_panel_backdrop(panel, panel_uv, vw, vh, out);
+        // `RecipeBookComponent` renders after the container background and
+        // before the slot contents of the same frame.
+        self.draw_recipe_book(viewport_w, viewport_h, atlas, out);
         if viewport_w < self.panel_size().0 || viewport_h < self.panel_size().1 {
             return;
         }
@@ -2958,6 +3793,7 @@ impl ContainerScreenState {
         if let Some(rect) = layout.tooltip {
             self.draw_tooltip(rect, viewport_w, viewport_h, out);
         }
+        self.draw_recipe_book_tooltip(viewport_w, viewport_h, out);
     }
 
     /// Fallback 2D paper-doll portrait inside the vanilla `InventoryScreen`
@@ -3091,6 +3927,7 @@ impl ContainerScreenState {
         panel_uv: Option<GuiSpriteUv>,
         out: &mut UiDrawList,
     ) {
+        let ghost_cells = self.ghost_recipe_cells();
         for slot in &layout.slots {
             let item = self.slots.get(slot.index as usize).cloned();
             let hovered = self.hovered_slot == Some(slot.index as usize);
@@ -3110,9 +3947,14 @@ impl ContainerScreenState {
             }
             match item {
                 Some(item) if !item.is_empty() => self.draw_stack(slot.rect, &item, out),
-                _ => self.draw_empty_slot(slot, out),
+                // The static empty-slot hint yields to a live ghost recipe:
+                // the server's recipe owns the cell while it is previewed.
+                _ => self.draw_empty_slot(slot, !ghost_cells.contains_key(&slot.index), out),
             }
             self.draw_drag_ghost(slot, out);
+            if let Some(ingredient) = ghost_cells.get(&slot.index) {
+                draw_recipe_ghost_ingredient(out, slot.rect, ingredient);
+            }
         }
     }
 
@@ -3163,9 +4005,12 @@ impl ContainerScreenState {
     }
 
     /// Ghost preview and crafter disable cross of a slot with no stack.
-    fn draw_empty_slot(&self, slot: &UiSlotRect, out: &mut UiDrawList) {
-        if let Some(ghost) = ghost_item(self.schema.menu_id, slot.index) {
-            draw_vanilla_ghost_item(out, slot.rect, ghost);
+    /// `hint` is `false` when a live ghost recipe already owns the cell.
+    fn draw_empty_slot(&self, slot: &UiSlotRect, hint: bool, out: &mut UiDrawList) {
+        if hint {
+            if let Some(ghost) = ghost_item(self.schema.menu_id, slot.index) {
+                draw_vanilla_ghost_item(out, slot.rect, ghost);
+            }
         }
         let disabled = self.schema.menu_id == 7 && self.is_crafter_slot_disabled(slot.index as usize);
         if !disabled {
@@ -3203,6 +4048,9 @@ impl ContainerScreenState {
     /// Menu buttons: enchant tiers, loom/stonecutter entry cards, plain labels.
     fn draw_menu_buttons(&self, layout: &ContainerLayout, out: &mut UiDrawList) {
         for button in &layout.buttons {
+            if is_recipe_book_widget(button.id) {
+                continue;
+            }
             match self.schema.menu_id {
                 13 => self.draw_enchant_tier_button(button, out),
                 18 | 24 => self.draw_recipe_button(button, out),
@@ -3269,6 +4117,230 @@ impl ContainerScreenState {
     /// Tooltip frame with pixel-clipped, row-budgeted lines. Every row carries
     /// Vanilla's drop shadow: `ClientTextTooltip.renderText` (`fqm`) calls
     /// `Font.drawInBatch(component, x, y, -1, true, …)`.
+    /// Paint the vanilla recipe book: the 20×18 toggle on the container panel
+    /// and, while open, the 147×166 book panel docked one pixel left of it.
+    ///
+    /// The widgets come from the packed `textures/gui/recipe_book.png` sheet and
+    /// the `gui/sprites/recipe_book/*` sprites when the host atlas carries them;
+    /// the vector fallbacks below are the observable degraded path, never the
+    /// normal one for a loaded vanilla asset set.
+    fn draw_recipe_book(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
+        if self.recipe_book_kind().is_none() {
+            return;
+        }
+        // The toggle is part of the container chrome: it is drawn for every
+        // book-capable screen, open or not, with or without a synced snapshot
+        // (the layout advertises it either way).
+        let open = self.recipe_book_open();
+        if let Some(rect) = self.recipe_book_button_rect(viewport_w, viewport_h) {
+            let key = if open {
+                "recipe_book/button_highlighted"
+            } else {
+                "recipe_book/button"
+            };
+            if !draw_book_sprite(out, atlas, key, rect) {
+                let face = if open {
+                    palette::SLOT_HOVER
+                } else {
+                    palette::ACCENT
+                };
+                draw_frame(out, rect, face, palette::PANEL_BORDER);
+            }
+        }
+        let Some(book) = self.recipe_book.as_ref() else {
+            return;
+        };
+        let Some(panel) = self.recipe_book_panel_rect(viewport_w, viewport_h) else {
+            return;
+        };
+        if !draw_book_sprite(out, atlas, "recipe_book", panel) {
+            draw_frame(out, panel, palette::PANEL, palette::PANEL_BORDER);
+        }
+        let lang = self.ui_language;
+        // Category tabs down the left edge; tab 0 is the book's `All`.
+        for (index, tab) in book.tabs.iter().enumerate() {
+            let rect = self.recipe_book_tab_rect(panel, index);
+            let selected = index == book.selected_tab;
+            let key = if selected {
+                "recipe_book/tab_selected"
+            } else {
+                "recipe_book/tab"
+            };
+            if !draw_book_sprite(out, atlas, key, rect) {
+                draw_button(
+                    out,
+                    rect,
+                    if selected {
+                        palette::SLOT_HOVER
+                    } else {
+                        palette::BUTTON
+                    },
+                    selected,
+                );
+            }
+            let label = clip_text(&tab.label, rect.w as i32 - 4);
+            out.text(rect.x + 2, rect.y + 8, 1, palette::TEXT_DARK, label);
+        }
+        // Search field and the craftable-only toggle.
+        let search = self.recipe_book_search_rect(panel);
+        draw_frame(
+            out,
+            search,
+            palette::SLOT,
+            if book.search_focused {
+                palette::BUTTON_BORDER_HOVER
+            } else {
+                palette::PANEL_BORDER
+            },
+        );
+        let empty = book.search.is_empty();
+        let text = if empty {
+            tr(lang, "Search", "検索").to_owned()
+        } else {
+            book.search.clone()
+        };
+        out.text(
+            search.x + 2,
+            search.y + 3,
+            1,
+            if empty {
+                palette::TEXT_DIM
+            } else {
+                palette::TEXT
+            },
+            clip_text(&text, search.w as i32 - 4),
+        );
+        let filter = self.recipe_book_filter_rect(panel);
+        let key = if book.filtering_craftable {
+            "recipe_book/filter_enabled"
+        } else {
+            "recipe_book/filter_disabled"
+        };
+        if !draw_book_sprite(out, atlas, key, filter) {
+            draw_button(out, filter, button_face(true), book.filtering_craftable);
+            out.text_str(
+                filter.x + 3,
+                filter.y + 5,
+                1,
+                palette::TEXT_DARK,
+                tr(lang, "Craft", "可"),
+            );
+        }
+        // 4×5 page of unlocked recipes.
+        let page = book.page_entries();
+        for (index, entry) in page.iter().enumerate() {
+            let rect = self.recipe_book_cell_rect(panel, index);
+            let key = match (entry.craftable, entry.output_count > 1) {
+                (true, false) => "recipe_book/slot_craftable",
+                (true, true) => "recipe_book/slot_many_craftable",
+                (false, true) => "recipe_book/slot_many_uncraftable",
+                (false, false) => "recipe_book/slot_uncraftable",
+            };
+            if !draw_book_sprite(out, atlas, key, rect) {
+                draw_frame(out, rect, palette::SLOT, palette::PANEL_BORDER);
+            }
+            if !entry.output.is_empty() {
+                out.item_icon_str(UiRect::new(rect.x + 4, rect.y + 4, 16, 16), &entry.output);
+            }
+            if book.highlighted.contains(&entry.id) {
+                // `RecipeButton`'s "new" marker: the badge the next click spends.
+                out.border_rect(rect, palette::ACCENT, 2);
+                out.text_str(
+                    rect.x + rect.w as i32 - 6,
+                    rect.y + 1,
+                    1,
+                    palette::ACCENT,
+                    "!",
+                );
+            }
+        }
+        if page.is_empty() {
+            out.text(
+                panel.x + book_layout::GRID_X + 2,
+                panel.y + book_layout::GRID_Y + 30,
+                1,
+                palette::TEXT_DIM,
+                tr(lang, "No recipes", "レシピなし"),
+            );
+        }
+        if book.page_count() > 1 {
+            for (forward, key) in [
+                (false, "recipe_book/page_backward"),
+                (true, "recipe_book/page_forward"),
+            ] {
+                let rect = self.recipe_book_page_rect(panel, forward);
+                if !draw_book_sprite(out, atlas, key, rect) {
+                    draw_button(out, rect, palette::BUTTON, false);
+                    out.text_str(
+                        rect.x + 3,
+                        rect.y + 3,
+                        1,
+                        palette::TEXT,
+                        if forward { ">" } else { "<" },
+                    );
+                }
+            }
+        }
+        let counter = format!(
+            "{}/{}",
+            book.page.min(book.last_page()) + 1,
+            book.page_count()
+        );
+        let grid_w = RECIPE_BOOK_COLS as i32 * RECIPE_BOOK_CELL;
+        let x = panel.x + book_layout::GRID_X + grid_w / 2 - text_width(&counter, 1) as i32 / 2;
+        out.text_str(
+            x,
+            panel.y + book_layout::PAGE_Y + 3,
+            1,
+            palette::TEXT_DARK,
+            &counter,
+        );
+    }
+
+    /// `RecipeBookComponent`'s recipe tooltip: the output name plus whether the
+    /// inventory can craft it right now.
+    fn draw_recipe_book_tooltip(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        out: &mut UiDrawList,
+    ) {
+        let (Some(entry), Some((mx, my))) = (
+            self.recipe_book_entry_at_pointer(viewport_w, viewport_h),
+            self.pointer,
+        ) else {
+            return;
+        };
+        let Some((vw, vh)) = viewport_px(viewport_w, viewport_h) else {
+            return;
+        };
+        let status = if entry.craftable {
+            tr(self.ui_language, "Craftable", "作成可能")
+        } else {
+            tr(self.ui_language, "Not craftable", "材料不足")
+        };
+        let lines = [entry.output_name.as_str(), status];
+        let w = lines
+            .iter()
+            .map(|line| text_width(line, 1) as i32)
+            .max()
+            .unwrap_or(0)
+            + 8;
+        let h = lines.len() as i32 * 10 + 4;
+        let (x, y) = default_tooltip_origin(vw, vh, mx, my, w, h);
+        let rect = UiRect::new(x, y, w.max(1) as u32, h.max(1) as u32);
+        draw_frame(out, rect, palette::TOOLTIP_BG, palette::PANEL_BORDER);
+        for (index, line) in lines.iter().enumerate() {
+            out.text_str(rect.x + 4, rect.y + 2 + index as i32 * 10, 1, palette::TEXT, line);
+        }
+    }
+
     fn draw_tooltip(&self, rect: UiRect, viewport_w: f32, viewport_h: f32, out: &mut UiDrawList) {
         let Some(item) = self.tooltip_item() else {
             return;
@@ -3335,6 +4407,30 @@ fn local_rect(x: i32, y: i32, w: i32, h: i32) -> UiRect {
 fn content_rect(panel: UiRect, x: i32, y: i32, w: i32, h: i32) -> UiRect {
     let local = local_rect(x, y, w, h);
     UiRect::new(panel.x + local.x, panel.y + local.y, local.w, local.h)
+}
+
+/// Blit one book widget sprite when the host atlas carries it; `false` means
+/// the caller must paint its vector fallback.
+fn draw_book_sprite(
+    out: &mut UiDrawList,
+    atlas: Option<&GuiSpriteAtlas>,
+    key: &str,
+    rect: UiRect,
+) -> bool {
+    let Some(uv) = atlas.and_then(|atlas| atlas.named_sprite(key)) else {
+        return false;
+    };
+    out.texture_uv(rect, uv);
+    true
+}
+
+/// `RecipeBookComponent.renderGhostRecipe`'s ghost ingredient: the recipe's item
+/// icon in the target input cell under Vanilla's translucent red wash, so a
+/// preview is never mistaken for a real stack.
+fn draw_recipe_ghost_ingredient(out: &mut UiDrawList, rect: UiRect, item: &str) {
+    out.item_icon_str(UiRect::new(rect.x, rect.y, 16, 16), item);
+    out.fill_rect(rect, palette::DANGER.with_alpha(0x30));
+    out.border_rect(rect, palette::DANGER.with_alpha(0xc0), 1);
 }
 
 /// Filled rectangle with a 1-px outline — every menu control, well and card.
@@ -6321,6 +7417,7 @@ mod tests {
             inventory_origin_y: 84,
             buttons: &[],
             property_bars: &[],
+            recipe_book: Some(RecipeBookKind::Crafting),
         };
         let inv = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
         let panel = inv.panel_rect(320.0, 240.0);
@@ -6459,6 +7556,7 @@ mod tests {
             inventory_origin_y: 84,
             buttons: &[],
             property_bars: &[],
+            recipe_book: None,
         };
         let mut inv = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
         inv.set_slot(9, items(21, 16)); // main inventory
@@ -6476,5 +7574,437 @@ mod tests {
         assert!(inv.slot(36).unwrap().is_empty());
         assert_eq!(inv.slot(9).unwrap().count, 16);
         assert!((1..=4).all(|s| inv.slot(s).unwrap().is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod recipe_book_tests {
+    use super::*;
+
+    fn inventory_screen() -> ContainerScreenState {
+        static INV: MenuScreenSchema = MenuScreenSchema {
+            menu_id: u32::MAX,
+            name: "minecraft:inventory",
+            screen: MenuScreenKind::Inventory,
+            panel_w: 176.0,
+            panel_h: 166.0,
+            container_slots: &[],
+            has_player_inventory: true,
+            inventory_start: 9,
+            slot_count: 46,
+            inventory_origin_x: 8,
+            inventory_origin_y: 84,
+            buttons: &[],
+            property_bars: &[],
+            recipe_book: Some(RecipeBookKind::Crafting),
+        };
+        ContainerScreenState::new(&INV, 0, 0, "Inventory")
+    }
+
+    fn entry(id: &str, tab: &str, craftable: bool, grid: &[&str]) -> RecipeBookEntry {
+        RecipeBookEntry {
+            id: format!("minecraft:{id}"),
+            output: format!("minecraft:{id}"),
+            output_name: id.to_owned(),
+            output_count: 1,
+            tab: tab.to_owned(),
+            craftable,
+            grid: grid
+                .iter()
+                .map(|cell| (!cell.is_empty()).then(|| format!("minecraft:{cell}")))
+                .collect(),
+        }
+    }
+
+    fn book_with(kind: RecipeBookKind, entries: Vec<RecipeBookEntry>, tabs: &[&str]) -> RecipeBookUiState {
+        let mut book = RecipeBookUiState::new(kind, UiLang::En);
+        let mut all = vec![RecipeBookTab::all(UiLang::En)];
+        for tab in tabs {
+            all.push(RecipeBookTab {
+                id: (*tab).to_owned(),
+                label: (*tab).to_owned(),
+            });
+        }
+        book.tabs = all;
+        book.entries = entries;
+        book
+    }
+
+    fn open_book(screen: &mut ContainerScreenState) {
+        if screen.recipe_book().is_none() {
+            let kind = screen.recipe_book_kind().expect("book-capable screen");
+            screen.set_recipe_book(RecipeBookUiState::new(kind, UiLang::En));
+        }
+        let (vw, vh) = (640.0, 360.0);
+        let rect = screen.recipe_book_button_rect(vw, vh).expect("book button");
+        let action = screen.click_at_with_button(
+            rect.x + 1,
+            rect.y + 1,
+            vw,
+            vh,
+            0,
+        );
+        assert_eq!(
+            action,
+            Some(WorkstationAction::RecipeBookSettings {
+                book_type: screen.recipe_book_kind().unwrap().wire_id(),
+                open: true,
+                filtering: false,
+            })
+        );
+    }
+
+    /// The toggle sits where the vanilla screen class puts it, and the click
+    /// emits `recipe_book_change_settings` for that book.
+    #[test]
+    fn book_button_uses_vanilla_offsets_and_toggles_the_book() {
+        let mut inventory = inventory_screen();
+        let panel = inventory.panel_rect(640.0, 360.0);
+        let rect = inventory.recipe_book_button_rect(640.0, 360.0).unwrap();
+        assert_eq!(rect.x, panel.x + 104);
+        assert_eq!(rect.y, panel.y + 61);
+        assert_eq!((rect.w, rect.h), (20, 18));
+        open_book(&mut inventory);
+        assert!(inventory.recipe_book_open());
+
+        let crafting = ContainerScreenState::new(menu_schema(12).unwrap(), 3, 0, "Craft");
+        let panel = crafting.panel_rect(640.0, 360.0);
+        let rect = crafting.recipe_book_button_rect(640.0, 360.0).unwrap();
+        assert_eq!((rect.x - panel.x, rect.y - panel.y), (5, 35));
+
+        for menu_id in [10u32, 14, 22] {
+            let furnace = ContainerScreenState::new(menu_schema(menu_id).unwrap(), 4, 0, "Furnace");
+            let panel = furnace.panel_rect(640.0, 360.0);
+            let rect = furnace.recipe_book_button_rect(640.0, 360.0).unwrap();
+            assert_eq!((rect.x - panel.x, rect.y - panel.y), (20, 35));
+        }
+        // A menu without a `RecipeBookComponent` has no button at all.
+        let chest = ContainerScreenState::new(menu_schema(2).unwrap(), 1, 0, "Chest");
+        assert!(chest.recipe_book_button_rect(640.0, 360.0).is_none());
+    }
+
+    /// Opening the book shifts the container panel and docks the 147×166 book
+    /// panel flush against it — never overlapping, never off-viewport.
+    #[test]
+    fn open_book_panel_is_adjacent_at_every_viewport() {
+        for (vw, vh) in [
+            (640.0, 360.0),
+            (854.0, 480.0),
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (324.0, 240.0),
+        ] {
+            let mut screen = inventory_screen();
+            screen.set_recipe_book(book_with(RecipeBookKind::Crafting, Vec::new(), &[]));
+            open_book(&mut screen);
+            let panel = screen.panel_rect(vw, vh);
+            let book = screen.recipe_book_panel_rect(vw, vh).expect("open book");
+            assert_eq!((book.w, book.h), (147, 166), "{vw}x{vh}");
+            assert_eq!(book.y, panel.y, "the pair shares one baseline");
+            assert!(book.x >= 0, "{vw}x{vh}: book stays on screen");
+            assert!(
+                book.x + book.w as i32 <= panel.x,
+                "{vw}x{vh}: book {}..{} overlaps panel {}",
+                book.x,
+                book.x + book.w as i32,
+                panel.x
+            );
+            assert!(panel.x + panel.w as i32 <= vw as i32, "{vw}x{vh}: panel on screen");
+            // Closed, the book panel is absent and the panel is centred again.
+            let mut closed = inventory_screen();
+            closed.set_recipe_book(book_with(RecipeBookKind::Crafting, Vec::new(), &[]));
+            assert!(closed.recipe_book_panel_rect(vw, vh).is_none());
+            assert_eq!(
+                closed.panel_rect(vw, vh).x,
+                (vw as i32 - 176) / 2,
+                "{vw}x{vh}: a closed book leaves vanilla centring intact"
+            );
+        }
+    }
+
+    /// Tab, craftable-only and search filters compose, and the page count
+    /// follows the filtered list.
+    #[test]
+    fn tab_craftable_and_search_filters_compose() {
+        let mut book = book_with(
+            RecipeBookKind::Crafting,
+            vec![
+                entry("oak_planks", "building", true, &[]),
+                entry("stick", "misc", true, &[]),
+                entry("iron_pickaxe", "equipment", false, &[]),
+                entry("redstone_torch", "redstone", false, &[]),
+            ],
+            &["equipment", "building", "misc", "redstone"],
+        );
+        assert_eq!(book.tabs.len(), 5, "All + the four data categories");
+        assert_eq!(book.visible().len(), 4);
+
+        book.select_tab(2);
+        assert_eq!(book.selected_tab_id(), "building");
+        assert_eq!(book.visible().len(), 1);
+        assert_eq!(book.visible()[0].id, "minecraft:oak_planks");
+
+        book.select_tab(0);
+        book.toggle_filter();
+        assert!(book.filtering_craftable);
+        assert_eq!(book.visible().len(), 2, "only the craftable pair");
+        assert!(book.visible().iter().all(|entry| entry.craftable));
+
+        book.set_search("pick");
+        assert_eq!(book.visible().len(), 0, "craftable + search compose");
+        book.toggle_filter();
+        assert_eq!(book.visible().len(), 1, "search alone finds the pickaxe");
+        assert_eq!(book.visible()[0].id, "minecraft:iron_pickaxe");
+        book.set_search("");
+        assert_eq!(book.visible().len(), 4);
+    }
+
+    /// 20 recipes fill one page; the page buttons step and clamp.
+    #[test]
+    fn pagination_shows_twenty_entries_per_page() {
+        let entries: Vec<RecipeBookEntry> = (0..45)
+            .map(|index| entry(&format!("item{index}"), RECIPE_BOOK_ALL_TAB, true, &[]))
+            .collect();
+        let mut book = book_with(RecipeBookKind::Crafting, entries, &[]);
+        assert_eq!(RECIPE_BOOK_PAGE_LEN, 20);
+        assert_eq!(book.page_count(), 3);
+        assert_eq!(book.page_entries().len(), 20);
+        book.step_page(1);
+        assert_eq!(book.page, 1);
+        assert_eq!(book.page_entries()[0].id, "minecraft:item20");
+        book.step_page(1);
+        assert_eq!(book.page, 2);
+        assert_eq!(book.page_entries().len(), 5, "last page holds the remainder");
+        book.step_page(1);
+        assert_eq!(book.page, 2, "stepping past the end clamps");
+        // A filter that shrinks the list re-clamps the page.
+        book.set_search("item1");
+        assert_eq!(book.page, 0);
+        assert_eq!(book.page_count(), 1);
+    }
+
+    /// Clicking a recipe cell asks the server to place it, and Shift becomes
+    /// vanilla's fill-every-slot `make_all` flag.
+    #[test]
+    fn recipe_click_places_with_shift_make_all() {
+        let mut screen = ContainerScreenState::new(menu_schema(12).unwrap(), 5, 0, "Craft");
+        screen.set_recipe_book(book_with(
+            RecipeBookKind::Crafting,
+            vec![entry("oak_planks", RECIPE_BOOK_ALL_TAB, true, &["", "oak_log", ""])],
+            &[],
+        ));
+        open_book(&mut screen);
+        let panel = screen.recipe_book_panel_rect(640.0, 360.0).unwrap();
+        let cell = screen.recipe_book_cell_rect(panel, 0);
+        let action = screen.click_at_with_button_mods(cell.x + 2, cell.y + 2, 640.0, 360.0, 0, true);
+        assert_eq!(
+            action,
+            Some(WorkstationAction::PlaceRecipe {
+                window_id: 5,
+                recipe: "minecraft:oak_planks".to_owned(),
+                make_all: true,
+            })
+        );
+        // The plain click sends the same recipe with `make_all = false`.
+        let action = screen.click_at_with_button(cell.x + 2, cell.y + 2, 640.0, 360.0, 0);
+        assert_eq!(
+            action,
+            Some(WorkstationAction::PlaceRecipe {
+                window_id: 5,
+                recipe: "minecraft:oak_planks".to_owned(),
+                make_all: false,
+            })
+        );
+    }
+
+    /// A highlighted recipe spends its "new" badge on the click that opens it,
+    /// which is the `recipe_book_seen_recipe` half of the same press.
+    #[test]
+    fn highlighted_recipe_click_queues_seen_recipe() {
+        let mut screen = ContainerScreenState::new(menu_schema(12).unwrap(), 5, 0, "Craft");
+        let mut book = book_with(
+            RecipeBookKind::Crafting,
+            vec![entry("oak_planks", RECIPE_BOOK_ALL_TAB, true, &[])],
+            &[],
+        );
+        book.highlighted.insert("minecraft:oak_planks".to_owned());
+        screen.set_recipe_book(book);
+        open_book(&mut screen);
+        let panel = screen.recipe_book_panel_rect(640.0, 360.0).unwrap();
+        let cell = screen.recipe_book_cell_rect(panel, 0);
+        let action = screen.click_at(cell.x + 2, cell.y + 2, 640.0, 360.0);
+        assert!(matches!(action, Some(WorkstationAction::PlaceRecipe { .. })));
+        assert_eq!(
+            screen.take_pending_actions(),
+            vec![WorkstationAction::SeenRecipe(
+                "minecraft:oak_planks".to_owned()
+            )]
+        );
+        assert!(
+            !screen
+                .recipe_book()
+                .unwrap()
+                .highlighted
+                .contains("minecraft:oak_planks"),
+            "the badge is spent"
+        );
+        // A non-highlighted recipe queues nothing.
+        screen.click_at(cell.x + 2, cell.y + 2, 640.0, 360.0);
+        assert!(screen.take_pending_actions().is_empty());
+    }
+
+    /// The attached ghost recipe maps its ingredients onto the grid slots of
+    /// every book-capable menu: 3×3 crafting, 2×2 inventory, 1-cell furnace.
+    #[test]
+    fn ghost_recipe_cells_map_to_input_slots() {
+        let mut crafting = ContainerScreenState::new(menu_schema(12).unwrap(), 5, 0, "Craft");
+        let mut book = book_with(
+            RecipeBookKind::Crafting,
+            vec![entry("oak_planks", RECIPE_BOOK_ALL_TAB, true, &["oak_log"; 9])],
+            &[],
+        );
+        book.open = true;
+        crafting.set_recipe_book(book);
+        crafting.ghost_recipe = Some("minecraft:oak_planks".to_owned());
+        let cells = crafting.ghost_recipe_cells();
+        assert_eq!(cells.len(), 9);
+        assert_eq!(cells.get(&1).map(String::as_str), Some("minecraft:oak_log"));
+        assert_eq!(cells.get(&9).map(String::as_str), Some("minecraft:oak_log"));
+
+        // The inventory's own 2×2 grid crops the same recipe to slots 1..=4.
+        let mut inventory = inventory_screen();
+        let mut book = book_with(
+            RecipeBookKind::Crafting,
+            vec![entry("oak_planks", RECIPE_BOOK_ALL_TAB, true, &["oak_log", "oak_log", "oak_log", "oak_log", "oak_log", "oak_log", "oak_log", "oak_log", "oak_log"])],
+            &[],
+        );
+        book.open = true;
+        inventory.set_recipe_book(book);
+        inventory.ghost_recipe = Some("minecraft:oak_planks".to_owned());
+        let cells = inventory.ghost_recipe_cells();
+        assert_eq!(cells.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+
+        // A smoker's single input is slot 0.
+        let mut smoker = ContainerScreenState::new(menu_schema(22).unwrap(), 7, 0, "Smoker");
+        smoker.set_recipe_book(book_with(
+            RecipeBookKind::Smoker,
+            vec![entry("cooked_beef", RECIPE_BOOK_ALL_TAB, true, &["beef"])],
+            &[],
+        ));
+        smoker.ghost_recipe = Some("minecraft:cooked_beef".to_owned());
+        let cells = smoker.ghost_recipe_cells();
+        assert_eq!(cells.get(&0).map(String::as_str), Some("minecraft:beef"));
+        assert_eq!(cells.len(), 1);
+    }
+
+    /// The painter emits the book panel, the widget chrome, the item icons and
+    /// the ghost overlay — the production render path, not a helper.
+    #[test]
+    fn render_paints_book_panel_icons_and_ghost_overlay() {
+        let mut screen = ContainerScreenState::new(menu_schema(12).unwrap(), 5, 0, "Craft");
+        let mut book = book_with(
+            RecipeBookKind::Crafting,
+            vec![
+                entry("oak_planks", RECIPE_BOOK_ALL_TAB, true, &["oak_log", "", ""]),
+                entry("stick", RECIPE_BOOK_ALL_TAB, false, &[]),
+            ],
+            &[],
+        );
+        book.open = true;
+        book.highlighted.insert("minecraft:oak_planks".to_owned());
+        screen.set_recipe_book(book);
+        screen.ghost_recipe = Some("minecraft:oak_planks".to_owned());
+        let panel = screen.panel_rect(640.0, 360.0);
+        let book_panel = screen.recipe_book_panel_rect(640.0, 360.0).unwrap();
+        let mut out = UiDrawList::new();
+        screen.render(640.0, 360.0, &mut out);
+
+        assert!(
+            out.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::FillRect { rect, .. }
+                    if *rect == book_panel
+            )),
+            "the 147×166 book panel is painted"
+        );
+        let icons: Vec<&str> = out
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::ItemIcon { item_id, .. } => Some(item_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(icons.contains(&"minecraft:oak_planks"), "cell icon: {icons:?}");
+        assert!(
+            icons.iter().filter(|id| **id == "minecraft:oak_log").count() == 1,
+            "the ghost ingredient is painted into its input slot: {icons:?}"
+        );
+        // The ghost overlay is the translucent red wash over that slot.
+        let ghost_slot = screen
+            .slot_rect(1, panel)
+            .expect("the first grid cell has a slot");
+        assert!(
+            out.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::FillRect { rect, color }
+                    if *rect == ghost_slot && color.a < 255
+            )),
+            "a tinted ghost wash covers the input slot"
+        );
+        // The page counter is painted as text.
+        assert!(out.commands.iter().any(|command| matches!(
+            command,
+            UiCommand::Text { text, .. } if text.as_str() == "1/1"
+        )));
+    }
+
+    /// The toggle and the filter are the only book widgets that talk to the
+    /// server; tabs, pages and the search field stay screen-local.
+    #[test]
+    fn only_toggle_and_filter_emit_settings_packets() {
+        let mut screen = inventory_screen();
+        let mut book = book_with(
+            RecipeBookKind::Crafting,
+            vec![
+                entry("oak_planks", "building", true, &[]),
+                entry("stick", "misc", true, &[]),
+            ],
+            &["building", "misc"],
+        );
+        book.open = true;
+        screen.set_recipe_book(book);
+        let panel = screen.recipe_book_panel_rect(640.0, 360.0).unwrap();
+
+        // Category tab: local selection, no packet.
+        let tab = screen.recipe_book_tab_rect(panel, 1);
+        assert_eq!(
+            screen.click_at(tab.x + 2, tab.y + 2, 640.0, 360.0),
+            None
+        );
+        assert_eq!(screen.recipe_book().unwrap().selected_tab_id(), "building");
+
+        // Search field: focus only.
+        let search = screen.recipe_book_search_rect(panel);
+        assert_eq!(screen.click_at(search.x + 2, search.y + 2, 640.0, 360.0), None);
+        assert!(screen.recipe_book_search_focused());
+        if let Some(book) = screen.recipe_book_mut() {
+            book.push_search_char('s');
+        }
+        assert_eq!(screen.recipe_book().unwrap().search, "s");
+        assert_eq!(screen.recipe_book().unwrap().visible().len(), 1);
+
+        // Craftable-only toggle: `recipe_book_change_settings` with the new flag.
+        let filter = screen.recipe_book_filter_rect(panel);
+        assert_eq!(
+            screen.click_at(filter.x + 2, filter.y + 2, 640.0, 360.0),
+            Some(WorkstationAction::RecipeBookSettings {
+                book_type: 0,
+                open: true,
+                filtering: true,
+            })
+        );
+        assert!(screen.recipe_book().unwrap().filtering_craftable);
+        assert!(!screen.recipe_book_search_focused(), "the click leaves the field");
     }
 }

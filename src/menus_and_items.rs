@@ -922,9 +922,15 @@ fn damage_inv_slot(me: &Client, slot: i16) -> bool {
     let Some(st) = inv.get_mut(&slot) else {
         return false;
     };
+    let item = st.0;
     let random = (world_rng::next_u64() >> 40) as f32 / (1u32 << 24) as f32;
     if damage_stack(st, random) {
         inv.remove(&slot);
+        if let Ok(stat_id) = i32::try_from(item) {
+            // `ItemStack.hurtAndBreak` on the last point of durability:
+            // `Stats.ITEM_BROKEN` for the item that broke.
+            stat_increment(me, StatCategory::Broken, stat_id, 1);
+        }
         true
     } else {
         false
@@ -3656,6 +3662,18 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                             if set_block_if_dim(dim, dst.0, dst.1, dst.2, new_state, Some(dst_state))
                             {
                                 note_block_update_dim(dim, dst.0, dst.1, dst.2, new_state);
+                                // `ComposterBlock.insertItem`: a successful fill
+                                // raises level event `1500` at the composter,
+                                // data `1` when the compost is now ready.
+                                sync_local_world_event(
+                                    dim,
+                                    dst.0,
+                                    dst.1,
+                                    dst.2,
+                                    1500,
+                                    i32::from(new_level == 7),
+                                    -1,
+                                );
                                 if new_level == 7 {
                                     schedule_composter_ready(
                                         dim,
@@ -6115,7 +6133,12 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         }
         match found {
             Some(v) => v,
-            None => return false,
+            // `DispenserBlock.dispenseFrom` answers an empty container with
+            // level event `1001` (the "dispenser empty" click and smoke).
+            None => {
+                sync_local_world_event(dim, dx, dy, dz, 1001, 0, -1);
+                return false;
+            }
         }
     };
     let item_name = item_to_name(stack.0).unwrap_or("");
@@ -6135,6 +6158,8 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
             changed.push((dx, dy, dz));
         }
         wake_comparator_output_signals(dim, &changed);
+        // `DropperBlock` shares `DispenserBlock.dispenseFrom`'s success event.
+        sync_local_world_event(dim, dx, dy, dz, 1000, 0, -1);
         return true;
     }
 
@@ -6157,6 +6182,10 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         DispenseKind::BoneMeal => {
             // `applyBonemeal` shrinks the stack itself on success only.
             if try_bonemeal_growth(dim, front.0, front.1, front.2) {
+                // `BoneMealItem.applyBonemeal` announces the growth with level
+                // event `1505` at the grown cell, which is what spawns the
+                // green particle burst and the `item.bone_meal.use` sound.
+                sync_local_world_event(dim, front.0, front.1, front.2, 1505, 0, -1);
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
                 changed.push((dx, dy, dz));
             }
@@ -6173,6 +6202,9 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         }
         DispenseKind::Projectile(entity) => {
             dispense_launch_projectile(dim, front, (fx, fy, fz), entity, &stack);
+            // `ProjectileDispenseBehavior` reports the launch with level event
+            // `1002` at the dispenser, on top of the success event below.
+            sync_local_world_event(dim, dx, dy, dz, 1002, 0, -1);
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
             changed.push((dx, dy, dz));
         }
@@ -6360,6 +6392,9 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
     }
     if !changed.is_empty() {
         wake_comparator_output_signals(dim, &changed);
+        // `DispenserBlock.dispenseFrom`'s success event (`1000`), last: every
+        // arm above that consumed or ejected a slot is one dispense.
+        sync_local_world_event(dim, dx, dy, dz, 1000, 0, -1);
     }
     true
 }
@@ -6680,7 +6715,7 @@ fn drop_tick() {
         let spectator = c.is_spectator();
         let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
         let player_aabb = c.touch_aabb();
-        let (accepted, original, changed, remaining) = {
+        let (accepted, original, picked_item, picked_count, changed, remaining) = {
             // Same inventory -> drops lock order as actor_tick. Read the live
             // entity, not a stack snapshot another collector may have consumed.
             let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -6699,6 +6734,7 @@ fn drop_tick() {
                 continue;
             }
             let mut source = (d.item, d.cnt, d.comps.clone());
+            let picked_item = d.item;
             let original = source.1;
             let before = inv.clone();
             // QOL-DEATH (opt-in): a drop recorded as this player's own death
@@ -6723,6 +6759,7 @@ fn drop_tick() {
             if source.1 == original {
                 continue;
             }
+            let picked_count = original.saturating_sub(source.1);
             d.cnt = source.1;
             mark_drops_merge_dirty();
             let remaining = (d.cnt > 0).then(|| drop_meta_pkt(d));
@@ -6740,8 +6777,22 @@ fn drop_tick() {
             if changed.iter().any(|(slot, _)| (5..=8).contains(slot)) {
                 *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
             }
-            (accepted || restored, original, changed, remaining)
+            (
+                accepted || restored,
+                original,
+                picked_item,
+                picked_count,
+                changed,
+                remaining,
+            )
         };
+        if picked_count > 0 {
+            stat_increment(&c, StatCategory::PickedUp, picked_item as i32, picked_count as i32);
+            adv_event(&c.name, "inventory_changed", None);
+            if let Some(iname) = item_to_name(picked_item) {
+                unlock_recipes_for_item_and_sync(&c, iname);
+            }
+        }
         for (slot, st) in changed {
             let mut p = vec![0u8];
             write_varint(&mut p, i64::from(inv_state_next(&c)));
@@ -17106,6 +17157,8 @@ fn use_live_block_entity(
                             event = Some((1010, id));
                         }
                         next_state = reg.with_prop(state, "has_record", "true");
+                        // `JukeboxBlock.useItemOn` → `Stats.PLAY_RECORD`.
+                        stat_increment_custom(c, "minecraft:play_record", 1);
                     } else {
                         return false;
                     }
@@ -18647,6 +18700,22 @@ fn open_chest_window(
         state_id,
     );
 }
+/// The block whose `Stats.OPEN_*` counter a storage window records: the block
+/// the window's key names, or `ender_chest` for the synthetic per-player key
+/// (vanilla awards `Stats.OPEN_ENDERCHEST` for every ender chest, wherever it
+/// stands). An empty cell — a window whose container was replaced — answers
+/// nothing rather than a statistic for air.
+fn container_open_stat_block(window: (ContainerKey, Option<ContainerKey>)) -> Option<&'static str> {
+    let ContainerKey::Block((dim, x, y, z)) = window.0 else {
+        return None;
+    };
+    if is_ender_key((x, y, z)) {
+        return Some("ender_chest");
+    }
+    let name = breg()?.name_of(block_at_dim(dim, x, y, z));
+    (name != "minecraft:air").then_some(name)
+}
+
 fn open_chest_for_client(
     me: &Client,
     window: (ContainerKey, Option<ContainerKey>),
@@ -18664,6 +18733,11 @@ fn open_chest_for_client(
         if locked {
             return;
         }
+    }
+    // `ChestBlock`/`BarrelBlock`/`ShulkerBoxBlock.useWithoutItem` award their
+    // `Stats.OPEN_*` counter when the window opens.
+    if let Some(block) = container_open_stat_block(window) {
+        stat_increment_container_open(me, block);
     }
     let initial = chest_window_slots(window);
     *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = Some(window);
@@ -21319,6 +21393,9 @@ fn open_live_block_menu_for_hit(
             let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
             open_furnace_window_kind(c, &inv, &slots, kind);
         });
+        // `Stats.INTERACT_WITH_FURNACE`/`_BLAST_FURNACE`/`_SMOKER`, resolved
+        // from the block's registry name.
+        stat_increment_block_interact(c, reg.name_of(state));
         return true;
     }
     let menu = match reg.name_of(state) {
@@ -21388,6 +21465,11 @@ fn open_live_block_menu_for_hit(
             }
             open_live_menu(c, Some(key), menu);
         });
+        // Every workstation menu the click opened is one
+        // `Stats.INTERACT_WITH_*` counter; the name comes from the block, so a
+        // workstation this port has no statistic for (a hopper, a dispenser)
+        // resolves to nothing.
+        stat_increment_block_interact(c, reg.name_of(state));
     }
     true
 }
@@ -22339,13 +22421,15 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
         }
         return;
     }
+    let mut enchanted = false;
     if let LiveMenu::Enchanting(menu) = &mut session.menu {
         let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
         let mut seed = connection.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
         let mut rng = generation_math::Lcg::new(i64::from(*seed) as u64);
         let before = *seed;
         let _ = send_player_xp(c, |xp| {
-            menu.click_button(button, xp, &mut seed, creative, &mut rng);
+            enchanted = menu.click_button(button, xp, &mut seed, creative, &mut rng)
+                == EnchantingClick::Enchanted;
             Ok(())
         });
         let updated = *seed;
@@ -22354,6 +22438,13 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
             set_saved_player_enchantment_seed(c.uuid, Some(updated));
         }
         broadcast_live_menu_changes(c, session);
+    }
+    drop(active);
+    if enchanted {
+        // `EnchantmentMenu.clickMenuButton` on the accepted offer: one
+        // `Stats.ENCHANT_ITEM` counter and the `enchanted_item` trigger.
+        stat_increment_custom(c, "minecraft:enchant_item", 1);
+        adv_event(&c.name, "enchanted_item", None);
     }
 }
 
@@ -22819,6 +22910,13 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let mut carto_state = None;
     let mut container_changed = false;
     let mut horse_armor_sync: Option<(i32, Stack)> = None;
+    // `ResultSlot.checkTakeAchievements` bookkeeping: every result slot a click
+    // takes from is one craft, one `Stats.ITEM_CRAFTED` counter bump and one
+    // recipe unlock. The emission runs after the inventory/cursor guards below
+    // are released, because the advancement triggers read the inventory.
+    let mut crafted_takes: Vec<Stack> = Vec::new();
+    let mut container_takes: Vec<Stack> = Vec::new();
+    let mut brewed_take = false;
 
     // `SWAP`, `CLONE`, `THROW` and `PICKUP_ALL` never reach the region chain
     // below: that chain is `PICKUP`/`QUICK_MOVE`'s take-and-place path, whose
@@ -22995,13 +23093,18 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                         Some((world_rng::next_u64() >> 40) as f32 / 16_777_216.0)
                     }) {
                         wear_anvil = result.damage_anvil;
+                        crafted_takes.push(result.output.clone());
                         output = Some(result.output);
                     }
                     Ok(())
                 });
                 output
             }
-            LiveMenu::Smithing(menu) => live_smithing_take(menu, receive),
+            LiveMenu::Smithing(menu) => {
+                let taken = live_smithing_take(menu, receive);
+                crafted_takes.extend(taken.clone());
+                taken
+            }
             LiveMenu::Stonecutter(menu) => {
                 if click == ClickType::QuickMove {
                     // Vanilla `AbstractContainerMenu.doClick` QUICK_MOVE loop:
@@ -23025,6 +23128,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                             break;
                         };
                         trial = next_trial;
+                        // Every iteration is one `onTake`, so each taken stack
+                        // owes its own counter and unlock.
+                        crafted_takes.push(taken.clone());
                         crafted = Some(taken);
                     }
                     if crafted.is_some() {
@@ -23034,7 +23140,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 } else {
                     let result = live_stonecutter_result(menu);
                     if result.1 != 0 && receive(&result) {
-                        live_stonecutter_take(menu)
+                        let taken = live_stonecutter_take(menu);
+                        crafted_takes.extend(taken.clone());
+                        taken
                     } else {
                         None
                     }
@@ -23049,6 +23157,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 let roll = (world_rng::next_u64() >> 11) as f64 / 9007199254740992.0;
                 menu.take_result(roll).map(|(output, xp)| {
                     grind_xp = xp;
+                    crafted_takes.push(output.clone());
                     output
                 })
             }),
@@ -23061,6 +23170,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                             COMP_BANNER_PATTERNS,
                             live_banner_patterns_data(&layers),
                         );
+                        crafted_takes.push(output.clone());
                         output
                     })
                 } else {
@@ -23080,6 +23190,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     };
                     menu.take_result(new_map_id).map(|(output, state)| {
                         carto_state = Some(state);
+                        crafted_takes.push(output.clone());
                         output
                     })
                 })
@@ -23146,6 +23257,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             };
             let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = stands.get_mut(&anchor) {
+                let bottle_before = entry.menu.slots[slot as usize].clone();
                 brewing_changed = if click == ClickType::Pickup {
                     entry.menu.click_slot(slot, button, &mut cursor)
                 } else {
@@ -23154,6 +23266,14 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     pickup_into_inventory(&mut inventory, *c.held.lock().unwrap_or_else(|e| e.into_inner()), false, stack);
                     before != stack.1
                 };
+                // `CriteriaTriggers.BREWED_POTION`: a player taking a brewed
+                // potion out of one of the stand's three bottle slots.
+                if slot <= 2
+                    && entry.menu.slots[slot as usize].1 < bottle_before.1
+                    && comp_get(&bottle_before.2, COMP_POTION_CONTENTS).is_some()
+                {
+                    brewed_take = true;
+                }
             }
         } else if matches!(session.menu, LiveMenu::Crafter) {
             let Some(anchor) = session.anchor else {
@@ -23200,15 +23320,20 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 return;
             }
             let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let mut container_taken = None;
             let Some(updated) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
                 let Some(target) = stacks.get_mut(slot as usize) else {
                     return false;
                 };
+                let before = target.clone();
                 if click == ClickType::Pickup {
                     let limit = stack_max_of(&cursor) as u8;
                     click_live_input(target, &mut cursor, button, limit);
                 } else {
                     pickup_into_inventory(&mut inventory, selected, false, target);
+                }
+                if target.1 < before.1 && click == ClickType::QuickMove {
+                    container_taken = Some(before);
                 }
                 true
             }) else {
@@ -23218,6 +23343,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 return;
             }
             container_changed = true;
+            if let Some(taken) = container_taken {
+                container_takes.push(taken);
+            }
         } else if let LiveMenu::Horse { entity_id, is_llama } = session.menu {
             let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
             let limit = live_input_limit(&session.menu, slot as usize, &cursor);
@@ -23431,6 +23559,28 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     sync_live_menu(c, session, offer_changed);
     let anchor = session.anchor;
     drop(active);
+    // Counters and triggers for the takes above. They run with the menu
+    // connection, inventory and cursor guards all released: `adv_event` reads
+    // the inventory for its `inventory_changed` predicate and may run an
+    // advancement's reward function, which can reach back into the menu state.
+    if !crafted_takes.is_empty() {
+        for taken in crafted_takes {
+            crafted_take_stats_and_unlock(c, taken.0, taken.1);
+        }
+        crafted_take_triggers(c);
+    }
+    if brewed_take {
+        adv_event(&c.name, "brewed_potion", None);
+    }
+    // A shift-clicked container take lands in the player's inventory within this
+    // click, so it earns the recipe unlocks that holding the item grants —
+    // vanilla's owner for those is the `inventory_changed` recipe-advancement
+    // criterion.
+    for taken in container_takes {
+        if let Some(name) = item_to_name(taken.0) {
+            unlock_recipes_for_item_and_sync(c, name);
+        }
+    }
     if let Some((eid, stack)) = horse_armor_sync {
         broadcast_seen(eid, move |_| (0x5b, wolf_body_armor_packet(eid, &stack)));
     }
@@ -23652,6 +23802,9 @@ struct MobEffectFact {
     name: &'static str,
     is_instantenous: bool,
     is_harmful: bool,
+    /// `StatusEffect.getColor()`: the particle tint a splashed or lingering
+    /// potion carries, and the source of `PotionContents.getColor()`.
+    color: i32,
 }
 
 /// One `BuiltInRegistries.POTION` row. `effects` is `Potion.getEffects()` in
@@ -23795,10 +23948,17 @@ fn parse_potion_facts(bytes: &[u8]) -> Result<PotionFactsTable, String> {
                 ));
             }
         };
+        // `StatusEffect.getColor()` is a class fact: a row without it would
+        // splash the wrong tint silently, so a missing column fails the load.
+        let color = jint(row, "color", -1);
+        if color < 0 {
+            return Err(format!("mob effect {name} has no color column"));
+        }
         mob_effects.push(MobEffectFact {
             name: leak_potion_name(path),
             is_instantenous: jbool(row, "is_instantenous", false),
             is_harmful,
+            color,
         });
     }
 
@@ -24146,6 +24306,42 @@ fn potion_effect_specs(kind: PotionKind) -> &'static [CustomPotionEffect] {
         .and_then(|id| potion_facts().potions.get(id))
         .map(|row| row.effects.as_slice())
         .unwrap_or(&[])
+}
+
+/// `PotionContents.getColor()`'s "no effects" answer, vanilla's `-13083194`
+/// (`0xFF385DC6`, the water-bottle tint).
+const LIVE_WATER_POTION_COLOR: i32 = -13_083_194;
+
+/// `PotionContents.getColor()`: the component's own colour when it carries one,
+/// else the `getAmplifier() + 1`-weighted average of the potion's effect colours
+/// (`StatusEffect.getColor()`, read from the pinned `potion_facts` rows), else
+/// the water tint. This is the tint level event `2002` and the client's potion
+/// particles use.
+fn live_potion_color(contents: &LivePotionContents) -> i32 {
+    if let Some(color) = contents.custom_color {
+        return color;
+    }
+    let facts = potion_facts();
+    let base = contents.kind.map(potion_effect_specs).unwrap_or(&[]);
+    let (mut red, mut green, mut blue, mut total) = (0i64, 0i64, 0i64, 0i64);
+    for effect in base.iter().chain(contents.custom_effects.iter()) {
+        let Some(row) = usize::try_from(effect.effect)
+            .ok()
+            .and_then(|id| facts.mob_effects.get(id))
+        else {
+            continue;
+        };
+        let weight = i64::from(effect.amplifier.max(0)) + 1;
+        let tint = i64::from(row.color);
+        red += weight * ((tint >> 16) & 0xff);
+        green += weight * ((tint >> 8) & 0xff);
+        blue += weight * (tint & 0xff);
+        total += weight;
+    }
+    if total == 0 {
+        return LIVE_WATER_POTION_COLOR;
+    }
+    (((red / total) & 0xff) << 16 | ((green / total) & 0xff) << 8 | ((blue / total) & 0xff)) as i32
 }
 
 /// The registry id a brewing kind is written with: the position of the row whose
@@ -24951,6 +25147,18 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
     }
     for impact in impacts {
         let pos = [impact.x, impact.y, impact.z];
+        // `ThrownPotion.onHit` → `Level.levelEvent(2002, pos, PotionContents
+        // .getColor())`: the break particles, the `entity.splash_potion.break`
+        // sound and the tint they carry.
+        sync_local_world_event(
+            impact.dim,
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+            2002,
+            live_potion_color(&impact.contents),
+            -1,
+        );
         potion_effect_area_apply(
             impact.dim,
             Some(impact.owner),
@@ -31871,11 +32079,6 @@ fn recipes_wire_ids(raw: &[u8]) -> Option<Vec<String>> {
     (p == rest.len()).then_some(ids)
 }
 
-fn learned_recipes() -> &'static Mutex<HashMap<i32, std::collections::BTreeSet<String>>> {
-    static LEARNED: Registry<i32, std::collections::BTreeSet<String>> = OnceLock::new();
-    LEARNED.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// `minecraft:fireworks`: flight duration (in gunpowder units) + explosions.
 fn decode_fireworks(data: &[u8]) -> Option<(i64, i64)> {
     let mut p = 0;
@@ -32853,6 +33056,8 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
         -1,
         |_c| (0x68, snd.clone()),
     );
+    // `ServerPlayerGameMode.useItem` counts the instrument as used.
+    stat_increment_used(me, held.0);
 }
 
 /// `recipes` on a knowledge book: grant each recipe id to the reader and
@@ -32868,8 +33073,10 @@ fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
         .unwrap_or_default();
     let recipes = knowledge_book_recipes(&held);
     if !recipes.is_empty() {
-        let mut learned = learned_recipes().lock().unwrap_or_else(|e| e.into_inner());
-        learned.entry(me.eid).or_default().extend(recipes);
+        // `KnowledgeBookItem.use` grants through `ServerRecipeBook.addRecipes`,
+        // the same UUID-keyed book `/recipe give` writes: the ids land on the
+        // player's persisted `PlayerRecipeBook` and go out as one `0x41` ADD.
+        unlock_named_recipes_and_sync(me, &recipes);
     }
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -32881,6 +33088,8 @@ fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
         }
     }
     inventory_slot_resync(me, selected);
+    // `ServerPlayerGameMode.useItem` counts the book as used.
+    stat_increment_used(me, held.0);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33035,6 +33244,17 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         3.0,
         1.0,
     );
+    // Level event `1004` (`SOUND_FIREWORK_SHOOT`): the burst a firework launch
+    // broadcasts from the launch position.
+    sync_local_world_event(
+        dim,
+        x.floor() as i32,
+        (y + 1.5).floor() as i32,
+        z.floor() as i32,
+        1004,
+        0,
+        -1,
+    );
     if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) {
         let mut boosts = elytra_firework_boosts()
             .lock()
@@ -33063,6 +33283,8 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         }
     }
     inventory_slot_resync(me, selected);
+    // `ServerPlayerGameMode.useItem` counts the rocket as used.
+    stat_increment_used(me, held.0);
 }
 
 /// `FireworkRocketItem.useOn`: launch a firework rocket from the clicked block
@@ -33139,6 +33361,17 @@ fn firework_rocket_use_on(
         3.0,
         1.0,
     );
+    // Level event `1004` (`SOUND_FIREWORK_SHOOT`) at the launch position, the
+    // same burst `FireworkRocketItem.use` raises.
+    sync_local_world_event(
+        dim,
+        sx.floor() as i32,
+        sy.floor() as i32,
+        sz.floor() as i32,
+        1004,
+        0,
+        -1,
+    );
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = inv.get_mut(&selected) {
@@ -33149,6 +33382,8 @@ fn firework_rocket_use_on(
         }
     }
     inventory_slot_resync(me, selected);
+    // `ServerPlayerGameMode.useItem` counts the rocket as used.
+    stat_increment_used(me, held.0);
 }
 
 /// Shapeless `armor_dye`: exactly one dyeable armor piece plus at least one dye

@@ -153,40 +153,23 @@ pub(crate) fn live_allow_flight() -> bool {
 /// belongs to `worldgen::resolve_overworld_generator`, which reads this string.
 /// A launch script that leaves a trailing newline on the value still names the
 /// preset it meant, so the value is trimmed here rather than in the consumer.
-fn level_type_from_env(env: Option<&str>) -> String {
+pub(crate) fn level_type_from_env(env: Option<&str>) -> String {
     env.unwrap_or_default().trim().to_string()
-}
-
-pub(crate) fn level_type_setting() -> String {
-    level_type_from_env(std::env::var("MEGU_LEVEL_TYPE").ok().as_deref())
 }
 
 /// `generate-structures` (`MEGU_GENERATE_STRUCTURES`): the environment wins
 /// over the dropped-in file, and a world nobody configured keeps vanilla's
 /// default of generating structures.
-fn resolve_generate_structures(env: Option<&str>, from_file: bool) -> bool {
+pub(crate) fn resolve_generate_structures(env: Option<&str>, from_file: bool) -> bool {
     env.and_then(ops_bool_str).unwrap_or(from_file)
-}
-
-/// Whether this boot's new world asked for structures.
-pub(crate) fn generate_structures_setting() -> bool {
-    resolve_generate_structures(
-        std::env::var("MEGU_GENERATE_STRUCTURES").ok().as_deref(),
-        vanilla_properties().generate_structures,
-    )
 }
 
 /// `bonus_chest` (`MEGU_BONUS_CHEST`, or `bonus_chest` in `server.toml`): the
 /// spawn chest a vanilla "Create New World" screen can request. It is not a
 /// `server.properties` key — vanilla keeps it in the world's `LevelSettings`,
 /// not the dedicated-server file — so there is no file layer underneath.
-fn resolve_bonus_chest(env: Option<&str>) -> bool {
+pub(crate) fn resolve_bonus_chest(env: Option<&str>) -> bool {
     env.and_then(ops_bool_str).unwrap_or(false)
-}
-
-/// Whether this boot's new world asked for the spawn bonus chest.
-pub(crate) fn bonus_chest_setting() -> bool {
-    resolve_bonus_chest(std::env::var("MEGU_BONUS_CHEST").ok().as_deref())
 }
 
 // ------------------------------- Vanilla `server.properties` runtime view ----
@@ -875,7 +858,7 @@ const SERVER_CONFIG_KEYS: &[(&str, &str)] = &[
     // The other two "Create New World" choices. Both are creation options: they
     // only ever describe the world a *new* save creates, never one already on
     // disk. `generate_structures` fills `MEGU_GENERATE_STRUCTURES`, which
-    // `generate_structures_setting` resolves over a dropped-in
+    // `resolve_generate_structures` resolves over a dropped-in
     // `server.properties` value; `bonus_chest` has no properties key at all
     // (vanilla keeps it in the world's `LevelSettings`), so the variable is its
     // only layer.
@@ -2000,8 +1983,13 @@ mod server_config_tests {
             .into_iter()
             .collect();
         assert_eq!(env["MEGU_LEVEL_TYPE"], "single_biome");
-        assert_eq!(env["MEGU_GENERATE_STRUCTURES"], "false");
-        assert_eq!(env["MEGU_BONUS_CHEST"], "true");
+        assert_eq!(env["MEGU_GENERATE_STRUCTURES"], "0");
+        assert_eq!(env["MEGU_BONUS_CHEST"], "1");
+        assert!(!resolve_generate_structures(
+            Some(&env["MEGU_GENERATE_STRUCTURES"]),
+            true
+        ));
+        assert!(resolve_bonus_chest(Some(&env["MEGU_BONUS_CHEST"])));
         // The higher layer still wins: an exported variable is never overwritten.
         let env: BTreeMap<&str, String> =
             server_config_server_env(&doc, |name| name == "MEGU_BONUS_CHEST")

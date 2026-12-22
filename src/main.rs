@@ -2002,6 +2002,15 @@ fn apply_lightning_bolt_strike(dim: DimId, x: f64, y: f64, z: f64) {
     };
     power_lightning_rod(dim, strike_pos.0, strike_pos.1, strike_pos.2);
     clear_copper_on_lightning_strike(dim, strike_pos.0, strike_pos.1, strike_pos.2);
+    // `LightningBolt.tick` -> `gameEvent(GameEvent.LIGHTNING_STRIKE, pos,
+    // this)`, emitted from the strike position the effects above use.
+    emit_game_event(
+        dim,
+        "lightning_strike",
+        strike_pos.0,
+        strike_pos.1,
+        strike_pos.2,
+    );
     // Vanilla `LightningBolt.spawnFire`: ignite air on solid/flammable support
     // at the strike position (plus up to 4 adjacent attempts on Normal/Hard)
     // when `doFireTick` is enabled and no lightning rod absorbed the strike.
@@ -2734,6 +2743,11 @@ fn tick_environment_players(
             };
             let mut lethal_damage_type: Option<&str> = None;
             let player_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            // `ServerPlayer.tick` -> `awardStat(Stats.PLAY_TIME)` once per tick,
+            // then the movement statistics and movement vibrations. Both run in
+            // every game mode, exactly as vanilla's `Player.tick` does.
+            custom_stat_inc(c, "minecraft:play_time", 1);
+            player_movement_statistics(c, player_dim);
             let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
             let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
             let submerged =
@@ -6594,6 +6608,9 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         let mut packet = target.to_be_bytes().to_vec();
         packet.push(status);
         broadcast_seen(target, |_| (0x1f, packet.clone()));
+        if status == 7 {
+            adv_event(&client.name, "tame_animal", Some(mob.etype));
+        }
     }
     consumed || pet_update.is_some()
 }
@@ -8109,10 +8126,23 @@ fn apply_live_mob_effects(
                 if matches!(kind, MobProjectileKind::WitchSplash(_)) {
                     dir[1] += 0.25;
                 }
+                // The shot's own level event, from the mob that fires it:
+                // `Ghast` 1016, `EnderDragon`'s dragon fireball 1017, `Blaze`
+                // 1018. All three are `levelEvent(null, …)` calls, so they are
+                // local events at the shooter's feet. Collected here and sent
+                // after the projectile store is released, so the broadcast never
+                // runs under that lock.
+                let shot_event = match kind {
+                    MobProjectileKind::GhastFireball => Some(1016),
+                    MobProjectileKind::DragonFireball => Some(1017),
+                    MobProjectileKind::SmallFireball => Some(1018),
+                    _ => None,
+                };
                 let mut projectiles = live_mob_projectiles()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if projectiles.len() < MOB_CAP {
+                let launched = projectiles.len() < MOB_CAP;
+                if launched {
                     projectiles.push(LiveMobProjectile {
                         eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                         owner: mob.eid,
@@ -8124,6 +8154,18 @@ fn apply_live_mob_effects(
                         power,
                         age: 0,
                     });
+                }
+                drop(projectiles);
+                if let Some(event) = shot_event.filter(|_| launched) {
+                    sync_local_world_event(
+                        dim,
+                        origin[0].floor() as i32,
+                        origin[1].floor() as i32,
+                        origin[2].floor() as i32,
+                        event,
+                        0,
+                        -1,
+                    );
                 }
             }
             MeleeDamage {
@@ -8146,7 +8188,11 @@ fn apply_live_mob_effects(
                     );
                 }
             }
-            Explosion { pos, power } => live_mob_explosion(dim, pos, power, players),
+            // `Level.explode` -> the blast's `gameEvent(GameEvent.EXPLODE, pos)`.
+            Explosion { pos, power } => {
+                emit_game_event_at(dim, "explode", pos);
+                live_mob_explosion(dim, pos, power, players);
+            }
             WitherCageClear => live_wither_cage_clear(dim, pos),
             Teleport { to: [x, y, z] } => {
                 let (yaw, pitch) = {
@@ -8793,6 +8839,8 @@ fn ignite_block_from_burning_projectile(
                 1.0,
                 1.0,
             );
+            // `TntBlock.onProjectileHit` -> `prime` -> `gameEvent(PRIME_FUSE)`.
+            emit_game_event(dim, "prime_fuse", x, y, z);
             return true;
         }
         return false;
@@ -8923,6 +8971,9 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
             if !landed {
                 continue;
             }
+            // `Projectile.onHit` -> `gameEvent(GameEvent.PROJECTILE_LAND,
+            // pos, owner)` where the arrow came to rest.
+            emit_game_event_at(dim, "projectile_land", at);
             let cell = at.map(|coord| coord.floor() as i32);
             if is_target_name(reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2]))) {
                 w1_live_target_projectile_hit(
@@ -8932,6 +8983,19 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
                     w1_dominant_axis([prev[3], prev[4], prev[5]]),
                     true,
                 );
+                // `AbstractArrow.onHitBlock`'s target branch ->
+                // `CriteriaTriggers.TARGET_HIT` for the arrow's owner when that
+                // owner is a live player (a skeleton's arrow has a mob owner and
+                // no client to award).
+                if let Some(owner) = live.map(|a| a.owner).filter(|&owner| owner >= 0) {
+                    let shooter = client_snapshot()
+                        .into_iter()
+                        .find(|c| c.eid == owner)
+                        .map(|c| c.name.clone());
+                    if let Some(shooter) = shooter {
+                        adv_event(&shooter, "target_hit", None);
+                    }
+                }
             }
         }
         // `projectilesCanBreakBlocks`: a still-flying arrow or trident shatters the
@@ -15812,26 +15876,12 @@ fn spawner_tick() {
         }
     });
     for (dim, origin) in effect_origins {
-        let mut p = Vec::new();
-        p.extend_from_slice(&2004i32.to_be_bytes());
-        write_pos(&mut p, origin.0, origin.1, origin.2);
-        p.extend_from_slice(&0i32.to_be_bytes());
-        p.push(0);
-        let ox = origin.0 as f64 + 0.5;
-        let oy = origin.1 as f64 + 0.5;
-        let oz = origin.2 as f64 + 0.5;
-        for c in &clients_snap {
-            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
-                continue;
-            }
-            let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let (dx, dy, dz) = (px - ox, py - oy, pz - oz);
-            if dx * dx + dy * dy + dz * dz <= 64.0 * 64.0 {
-                if let Ok(mut w) = c.sock.lock() {
-                    let _ = send_packet(&mut w, 0x28, p.clone());
-                }
-            }
-        }
+        // `BaseSpawner.clientEvent` -> `levelEvent(null, 2004, pos, 0)`: the
+        // spawn particles/sound every player within vanilla's level-event radius
+        // sees. It is a local event, so the `globalSoundEvents` gamerule never
+        // widens it — `sync_local_world_event` owns both the local flag and the
+        // 64-block audience.
+        sync_local_world_event(dim, origin.0, origin.1, origin.2, 2004, 0, -1);
     }
 }
 const MIN_Y: i32 = -64;
@@ -22948,9 +22998,16 @@ fn commit_live_redstone_effects(
             1.0,
             1.0,
         );
+        // `TntBlock.prime` -> `gameEvent(GameEvent.PRIME_FUSE, pos)`, the
+        // vibration frequency 10 row.
+        emit_game_event(dim, "prime_fuse", x, y, z);
     }
     for RsPos(x, y, z) in note_blocks {
-        note_block_play_effect_dim(dim, (x, y, z));
+        if note_block_play_effect_dim(dim, (x, y, z)) {
+            // `NoteBlock.playNote` -> `gameEvent(GameEvent.NOTE_BLOCK_PLAY,
+            // pos)`, emitted only for a note that actually sounded.
+            emit_game_event(dim, "note_block_play", x, y, z);
+        }
     }
 }
 
@@ -23105,6 +23162,40 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
             }
         }
     }
+}
+
+/// `Level.gameEvent(context, event, pos)`: one vanilla `GameEvent` at a block
+/// position, fanned out to every `VibrationSystem` listener that can hear it.
+///
+/// The event is passed by vanilla name (`step`, `block_destroy`, `explode`, …)
+/// and the frequency comes from `assets/sound_facts_1211.json` through
+/// [`dispatch_sculk_sensor_vibration`], so no call site carries a number.
+///
+/// Debt (recorded, not hidden): vanilla's second listener is
+/// `Warden.VibrationListener`, which increases the *emitting entity's* anger.
+/// `GameEvent`'s context is optional and the position-only fan-out here has no
+/// source entity to anger, and `WardenAngerManagement::add_vibration` is only
+/// compiled under `cfg(test)` in `mob_behaviors.rs` (outside this lane's
+/// writable set), so the warden arm is not served by this seam yet: the sculk
+/// sensor / calibrated sensor pair are the listeners this call reaches.
+fn emit_game_event(dim: DimId, event: &str, x: i32, y: i32, z: i32) {
+    dispatch_sculk_sensor_vibration(
+        dim,
+        (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+        event,
+    );
+}
+
+/// [`emit_game_event`] for a continuous world position: the emitter's own
+/// coordinates, floored to the block `Level.gameEvent` keys on.
+fn emit_game_event_at(dim: DimId, event: &str, pos: [f64; 3]) {
+    emit_game_event(
+        dim,
+        event,
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    );
 }
 
 /// Schedule a `DaylightDetectorBlockEntity` refresh tick for a
@@ -25559,14 +25650,22 @@ fn try_live_block_placement(
         if matches!(
             reg.name_of(state),
             "minecraft:wither_skeleton_skull" | "minecraft:wither_skeleton_wall_skull"
-        ) {
-            consume_wither_pattern_at(dim, (tx, ty, tz));
+        ) && consume_wither_pattern_at(dim, (tx, ty, tz))
+        {
+            // `WitherBoss` construction: `ServerLevel.globalLevelEvent(1023,
+            // pos, 0)` is the `globalSoundEvents`-gated broadcast every player
+            // in every dimension hears, and the construction itself places the
+            // wither, so it is also the `ENTITY_PLACE` vibration at the cell.
+            sync_world_event(dim, tx, ty, tz, 1023, 0);
+            emit_game_event(dim, "entity_place", tx, ty, tz);
         }
-        dispatch_sculk_sensor_vibration(
-            dim,
-            (f64::from(tx) + 0.5, f64::from(ty) + 0.5, f64::from(tz) + 0.5),
-            "block_place",
-        );
+        // `BlockItem.place` -> `Player.awardStat(Stats.ITEM_USED.get(item))` and
+        // `CriteriaTriggers.ITEM_USED_ON_BLOCK`/`PLACED_BLOCK` for the stack.
+        if let Ok(item_id) = i32::try_from(item) {
+            stat_increment(c, StatCategory::Used, item_id, 1);
+        }
+        adv_event(&c.name, "placed_block", None);
+        emit_game_event(dim, "block_place", tx, ty, tz);
     }
     // `BlockItem.place` → `World.playSound(player, pos, group.getPlaceSound(),
     // BLOCKS, (group.volume+1)/2, group.pitch*0.8)` at the target cell's centre,
@@ -26138,6 +26237,9 @@ fn falling_tick() {
             let mut anvil_shattered = false;
             if let Some(reg) = breg() {
                 if let Some(chipped_opt) = anvil_damage_state(reg, fa.state) {
+                    // `AnvilBlock.onLand` -> `levelEvent(1031, pos, 0)`: the
+                    // landing sound/particles, once per landed anvil.
+                    sync_local_world_event(dim, bx, top, bz, 1031, 0, -1);
                     let fall_dist = (start_y - top as f64).max(0.0);
                     let steps = (fall_dist - 1.0).ceil() as i32;
                     if steps > 0 {
@@ -37749,12 +37851,12 @@ fn boot_overworld_generator(anvil_level: Option<&AnvilLevelDat>) -> worldgen::Ov
         }
     }
     // The create-world options reach the worldgen owner through the config
-    // layer, not through a second `env::var` read here: `level_type_setting`
-    // carries whichever of `server.toml`, `server.properties` or the environment
-    // decided the preset, and `resolve_overworld_generator` stays the one place
-    // that gives the name its meaning.
+    // layer: `MEGU_LEVEL_TYPE` carries whichever of `server.toml`,
+    // `server.properties` or the environment decided the preset, and
+    // `resolve_overworld_generator` stays the one place that gives the name its
+    // meaning.
     worldgen::resolve_overworld_generator(
-        &level_type_setting(),
+        &level_type_from_env(std::env::var("MEGU_LEVEL_TYPE").ok().as_deref()),
         &std::env::var("MEGU_GENERATOR_SETTINGS").unwrap_or_default(),
         name_to_state,
     )
@@ -39379,14 +39481,19 @@ fn main() {
     // Vanilla `LevelSettings.bonusChest`, applied once to the world this boot
     // created: a loaded save already decided it (`fresh_world` is false), and
     // vanilla never re-reads the option on load either.
-    if fresh_world && bonus_chest_setting() {
+    if fresh_world && resolve_bonus_chest(std::env::var("MEGU_BONUS_CHEST").ok().as_deref()) {
         place_spawn_bonus_chest(prewarm_spawn_xyz);
     }
     // Observable, not silent: the structure pipeline has no gate to read this
     // option from yet (the owner is the worldgen structure pass), so the world
     // generates exactly as it would with structures on. An operator who asked for
     // a structure-free world is told here instead of discovering it later.
-    if fresh_world && !generate_structures_setting() {
+    if fresh_world
+        && !resolve_generate_structures(
+            std::env::var("MEGU_GENERATE_STRUCTURES").ok().as_deref(),
+            vanilla_properties().generate_structures,
+        )
+    {
         eprintln!(
             "[wg] generate-structures=false was requested, but this build's structure pipeline \
              does not read the option: the new world still generates its vanilla structures"
@@ -49909,6 +50016,112 @@ mod w10_root_parity_main_tests {
         let wp = reg.get_prop(wire_st, "power").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
         assert!(sp > 0, "active sculk_sensor must emit power > 0 (got {sp})");
         assert!(wp > 0, "adjacent redstone_wire must be powered > 0 (got {wp})");
+    }
+
+    /// One `GameEvent` per sensor cell: the frequency the event's sound-facts
+    /// row names is what decides the sensor's power, so a fan-out that collapsed
+    /// every event onto one name would fail here.
+    #[test]
+    fn emit_game_event_routes_each_game_event_at_its_own_frequency() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let sensor = reg.state_of("minecraft:sculk_sensor", None);
+        let old_rs =
+            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        let mut routed = Vec::new();
+        for (index, (event, expected)) in [
+            ("step", 1u8),
+            ("projectile_shoot", 3),
+            ("container_open", 10),
+            ("block_destroy", 12),
+            ("explode", 15),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A fresh sensor per event: one that already heard a vibration is in
+            // its active window and answers from its own phase, not from the new
+            // frequency.
+            let bx = 9_450_000 + index as i32 * 64;
+            let (by, bz) = (140, 9_450_000);
+            set_block_dim(dim, bx, by, bz, sensor);
+            set_block_dim(dim, bx, by, bz + 1, air);
+            emit_game_event(dim, event, bx, by, bz + 2);
+            let got = sculk_sensor_frequencies()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(dim, bx, by, bz))
+                .copied();
+            routed.push((event, expected, got));
+            set_block_dim(dim, bx, by, bz, air);
+        }
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        for (event, expected, got) in routed {
+            assert_eq!(
+                got,
+                Some(expected),
+                "{event} must reach a sculk sensor at its own frequency"
+            );
+        }
+    }
+
+    /// `Entity.isSteppingCarefully`: a crouching walk is silent to the sculk
+    /// sensor, and the same walk standing still vibes `step` (frequency 1).
+    #[test]
+    fn a_sneaking_walk_is_silent_while_a_standing_walk_vibes_step() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_460_000, 140, 9_460_000);
+        let air = reg.state_of("minecraft:air", None);
+        let sensor = reg.state_of("minecraft:sculk_sensor", None);
+        let old_rs =
+            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        set_block_dim(dim, bx, by, bz, sensor);
+        let (me, _peer) = crate::effect_tests::client_pair();
+        player_move_samples()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.eid);
+        let stand_at = |x: f64| {
+            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                (f64::from(bx) + x, f64::from(by) + 1.0, f64::from(bz) + 0.5, 0.0, 0.0, true);
+        };
+        let heard = || {
+            sculk_sensor_frequencies()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(dim, bx, by, bz))
+                .copied()
+        };
+        // First sample: no delta, so nothing is emitted and the phase stays put.
+        stand_at(0.5);
+        player_movement_statistics(&me, dim);
+        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        stand_at(1.5);
+        player_movement_statistics(&me, dim);
+        let sneaking_frequency = heard();
+        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        stand_at(2.5);
+        player_movement_statistics(&me, dim);
+        let standing_frequency = heard();
+        player_move_samples()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.eid);
+        set_block_dim(dim, bx, by, bz, air);
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        assert_eq!(
+            sneaking_frequency, None,
+            "a crouching walk must emit no step vibration"
+        );
+        assert_eq!(
+            standing_frequency,
+            Some(1),
+            "an upright walk must emit step (frequency 1)"
+        );
     }
 }
 

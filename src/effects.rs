@@ -1261,9 +1261,112 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
     }
 }
 
+// ---------- advancement triggers the effect tick owns ----------
+//
+// The vanilla owners are `LivingEntity.onEffectUpdated`/`removeEffect`
+// (`EffectsChangedTrigger`), `LevitationMobEffect#applyEffectTick`
+// (`CriteriaTriggers.LEVITATION`), `ServerPlayer.tick`'s slow position check
+// (`CriteriaTriggers.LOCATION`) and `ServerPlayer.startSleepInBed`
+// (`SLEPT_IN_BED`). This module already reads the authoritative per-tick effect
+// set, so it is the Megu owner for the first three; the bed state itself is
+// written by `play_protocol`'s bed gate, so the sleep transition is observed
+// here from that state rather than re-derived.
+
+/// `ServerPlayer.tick` runs its location check on a slow cadence
+/// (`tickCount % 20`), not every tick — the same cadence keeps the trigger free
+/// here.
+const ADV_LOCATION_PERIOD_TICKS: u64 = 20;
+
+/// Ceiling on the per-player edge table: one row per player, created only for a
+/// player the effect tick saw, so the cap is a guard rather than a working size.
+const MAX_ADV_EFFECT_EDGES: usize = 1024;
+
+/// Per-player advancement edge state: the effect set the last `effects_changed`
+/// event reported, whether the player already counted as sleeping, and the tick
+/// of the last rate-limited `location` event.
+#[derive(Default)]
+struct AdvEffectEdge {
+    /// `minecraft:mob_effect` registry ids active at the last report, in tick
+    /// order, so a grant/expiry/upgrade is one comparison.
+    effects: Vec<i32>,
+    sleeping: bool,
+    location_tick: u64,
+}
+
+fn adv_effect_edges() -> &'static Mutex<HashMap<i32, AdvEffectEdge>> {
+    static EDGES: OnceLock<Mutex<HashMap<i32, AdvEffectEdge>>> = OnceLock::new();
+    EDGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `minecraft:levitation` registry id, resolved once from the loaded effect
+/// registry (`none` in a checkout that loaded no registry at all).
+fn levitation_registry_id() -> Option<i32> {
+    static ID: OnceLock<Option<i32>> = OnceLock::new();
+    *ID.get_or_init(|| effect_registry_id("levitation"))
+}
+
+/// The effect-set string the active effects hash to, in registry order, so two
+/// grants of the same set are one unchanged edge.
+fn adv_effect_set(ef: &[Eff]) -> Vec<i32> {
+    let mut ids: Vec<i32> = ef
+        .iter()
+        .filter(|effect| effect.left != 0)
+        .filter_map(|effect| effect_registry_id_of_internal(effect.id))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Fire the advancement triggers this tick owns from the state it already reads.
+fn note_adv_effect_events(c: &Client) {
+    let active = {
+        let ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+        adv_effect_set(&ef)
+    };
+    let sleeping = c
+        .sleeping
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let (effects_changed, started_sleeping, location_due) = {
+        let mut edges = adv_effect_edges()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if edges.len() >= MAX_ADV_EFFECT_EDGES && !edges.contains_key(&c.eid) {
+            // Bounded table: a dropped row re-derives its edge on the next tick,
+            // and a re-derived edge can only re-report the set already active.
+            edges.clear();
+        }
+        let edge = edges.entry(c.eid).or_default();
+        let effects_changed = edge.effects != active;
+        if effects_changed {
+            edge.effects = active.clone();
+        }
+        let started_sleeping = sleeping && !edge.sleeping;
+        edge.sleeping = sleeping;
+        edge.location_tick = edge.location_tick.wrapping_add(1);
+        let location_due = edge.location_tick.is_multiple_of(ADV_LOCATION_PERIOD_TICKS);
+        (effects_changed, started_sleeping, location_due)
+    };
+    if effects_changed {
+        adv_event(&c.name, "effects_changed", None);
+    }
+    if levitation_registry_id().is_some_and(|id| active.contains(&id)) {
+        adv_event(&c.name, "levitation", None);
+    }
+    if started_sleeping {
+        adv_event(&c.name, "slept_in_bed", None);
+        stat_increment_custom(c, "minecraft:sleep_in_bed", 1);
+    }
+    if location_due {
+        adv_event(&c.name, "location", None);
+    }
+}
+
 pub(super) fn tick_effects(c: &Client) {
     let __t = crate::tickprof::enabled().then(std::time::Instant::now);
     adv_event(&c.name, "tick", None);
+    note_adv_effect_events(c);
     if let Some(t) = __t {
         crate::tickprof::add("fx/adv_call", t.elapsed());
     }
@@ -2451,5 +2554,170 @@ let mob = new_live_mob(
             &VANILLA_EFFECT_FALLBACK[..],
             "regenerate {POTION_FACTS_ASSET} or re-pin VANILLA_EFFECT_FALLBACK"
         );
+    }
+
+    #[test]
+    fn adv_effect_set_sorts_and_skips_expired_rows() {
+        let speed = effect_registry_id("speed").expect("the loaded registry names speed");
+        let haste = effect_registry_id("haste").expect("the loaded registry names haste");
+        let rows = [
+            Eff {
+                id: effect_internal_id(haste).expect("haste resolves"),
+                amp: 0,
+                left: 20,
+            },
+            Eff {
+                id: effect_internal_id(speed).expect("speed resolves"),
+                amp: 0,
+                left: 0,
+            },
+            Eff {
+                id: effect_internal_id(speed).expect("speed resolves"),
+                amp: 1,
+                left: 5,
+            },
+        ];
+        let set = adv_effect_set(&rows);
+        assert_eq!(set, vec![speed.min(haste), speed.max(haste)]);
+        assert!(
+            set.contains(&speed),
+            "an upgraded instance still reports its registry id"
+        );
+        assert!(
+            !adv_effect_set(&[Eff {
+                id: effect_internal_id(speed).expect("speed resolves"),
+                amp: 0,
+                left: 0,
+            }])
+            .contains(&speed),
+            "a row with no ticks left is not an active effect"
+        );
+    }
+
+    #[test]
+    fn adv_effects_changed_fires_on_the_change_not_every_tick() {
+        let _guard = crate::world_guard();
+        let id = "test:adv_effects_edge";
+        let (client, _rx) = crate::effect_tests::client_pair_with_eid(4317);
+        let me = Arc::new(client);
+        let pname = me.name.clone();
+        let speed = effect_registry_id("speed").expect("the loaded registry names speed");
+        let condition = crate::json::jparse(br#"{"effects":{"minecraft:speed":{}}}"#)
+            .expect("an effects_changed condition parses");
+        crate::advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id.to_string(),
+                crate::Advancement {
+                    title: id.to_string(),
+                    criteria: vec![("effect".to_string(), "effects_changed".to_string(), None)],
+                },
+            );
+        {
+            let mut extras = crate::advancement_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut predicates = HashMap::new();
+            predicates.insert("effect".to_string(), condition);
+            extras.insert(
+                id.to_string(),
+                crate::AdvancementExtras {
+                    requirements: Vec::new(),
+                    predicates,
+                    announce_to_chat: Some(false),
+                    rewards: crate::AdvancementRewards::default(),
+                },
+            );
+        }
+        let marked = || {
+            crate::adv_prog()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pname)
+                .and_then(|rows| rows.get(id))
+                .is_some_and(|criteria| criteria.contains("effect"))
+        };
+        let clear = || {
+            if let Some(rows) = crate::adv_prog()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&pname)
+            {
+                rows.remove(id);
+            }
+            if let Some(done) = crate::adv_done()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&pname)
+            {
+                done.remove(id);
+            }
+        };
+        clear();
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        adv_effect_edges()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.eid);
+        // The first grant of Speed is a change: the event fires and the
+        // criterion that names Speed records.
+        me.effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Eff {
+                id: effect_internal_id(speed).expect("speed resolves"),
+                amp: 0,
+                left: 200,
+            });
+        note_adv_effect_events(&me);
+        assert!(marked(), "a new effect set fires effects_changed");
+        // Nothing moved: no second event for the same set.
+        clear();
+        note_adv_effect_events(&me);
+        assert!(!marked(), "an unchanged effect set is not a new change");
+        // The location trigger rides the 20-tick cadence, not every tick.
+        {
+            let mut edges = adv_effect_edges()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let edge = edges
+                .get_mut(&me.eid)
+                .expect("the tick registered an edge");
+            edge.location_tick = ADV_LOCATION_PERIOD_TICKS - 1;
+        }
+        note_adv_effect_events(&me);
+        {
+            let edges = adv_effect_edges()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                edges
+                    .get(&me.eid)
+                    .map(|edge| edge.location_tick % ADV_LOCATION_PERIOD_TICKS),
+                Some(0),
+                "the location trigger fires on the vanilla slow cadence"
+            );
+        }
+        clear();
+        crate::advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        crate::advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        adv_effect_edges()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != 4317);
     }
 }

@@ -1768,6 +1768,23 @@ impl DatapackContent {
         let announce_to_chat = parsed.get("display").is_some_and(|d| {
             !matches!(d.get("announce_to_chat"), Some(crate::json::J::Num(n)) if *n == 0.0)
         });
+        // `rewards`: experience points, recipe ids, loot tables, function. Kept
+        // typed so the grant path pays exactly what the JSON states.
+        let rewards = parsed
+            .get("rewards")
+            .map(|rewards| AdvancementRewards {
+                experience: crate::json::jint(rewards, "experience", 0),
+                recipes: rewards
+                    .get("recipes")
+                    .map(json_id_list)
+                    .unwrap_or_default(),
+                loot: rewards.get("loot").map(json_id_list).unwrap_or_default(),
+                function: rewards
+                    .get("function")
+                    .map(|function| function.str().to_string())
+                    .filter(|function| !function.is_empty()),
+            })
+            .unwrap_or_default();
         if !criteria.is_empty() {
             self.advancements
                 .insert(key.clone(), Advancement { title, criteria });
@@ -1777,6 +1794,7 @@ impl DatapackContent {
                     requirements,
                     predicates,
                     announce_to_chat: Some(announce_to_chat),
+                    rewards,
                 },
             );
         }
@@ -6038,6 +6056,10 @@ struct AdvancementExtras {
     /// Vanilla `DisplayInfo.shouldAnnounceChat()`: `Some(false)` for display-less
     /// recipe advancements or advancements with `display.announce_to_chat: false`.
     announce_to_chat: Option<bool>,
+    /// The advancement's `rewards` block, paid once on completion
+    /// (`Advancement.performRewards`): experience points, recipe unlocks, loot
+    /// tables and a function hook.
+    rewards: AdvancementRewards,
 }
 fn advancements() -> &'static Mutex<HashMap<String, Advancement>> {
     static R: OnceLock<Mutex<HashMap<String, Advancement>>> = OnceLock::new();
@@ -7066,84 +7088,521 @@ fn json_id_list(value: &crate::json::J) -> Vec<String> {
     }
 }
 
-/// Item ids constrained by a trigger condition. Supports both the 1.20-style
-/// `item` scalar and the 1.21 item-predicate `items` scalar/array, whether
-/// carried directly or inside the `inventory_changed` `items` predicate list.
-fn advancement_item_predicates(conditions: &crate::json::J) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in ["item", "items"] {
-        let Some(value) = conditions.get(key) else { continue };
-        match value {
-            crate::json::J::Arr(entries) => {
-                for entry in entries {
-                    if let Some(nested) = entry.get("items").or_else(|| entry.get("item")) {
-                        out.extend(json_id_list(nested));
-                    } else {
-                        out.extend(json_id_list(entry));
-                    }
-                }
+/// Live player state one `adv_event` call evaluates a JSON `conditions` object
+/// against.
+///
+/// Vanilla answers these predicates from the entity that fired the trigger; this
+/// event API carries only `(player, trigger, entity type, item?)`, so every
+/// player-side predicate — inventory, dimension, position, biome, active
+/// effects, bed occupancy — is read from the live client once per call instead
+/// of once per criterion. `location`-style criteria are the common case
+/// (`adventure/adventuring_time` has one criterion per biome), so the biome
+/// probe is resolved on first use and shared by every criterion in the call.
+///
+/// Capture order matters: `adv_event` builds these facts *before* it locks
+/// `advancements`/`adv_prog`/`adv_done`, because the probe takes the client
+/// table, the world generator and the datapack tag maps.
+#[derive(Default)]
+struct AdvPlayerFacts {
+    dim: Option<DimId>,
+    pos: Option<(f64, f64, f64)>,
+    /// `minecraft:biome` id under the player, resolved lazily.
+    biome: std::cell::OnceCell<Option<String>>,
+    /// Item id -> summed stack count across the player's inventory.
+    items: HashMap<i64, i32>,
+    /// `minecraft:mob_effect` registry ids currently active.
+    effects: HashSet<i32>,
+}
+
+impl AdvPlayerFacts {
+    fn capture(pname: &str) -> Self {
+        let Some(client) = client_snapshot()
+            .into_iter()
+            .find(|client| client.name == pname)
+        else {
+            return Self::default();
+        };
+        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: HashMap<i64, i32> = HashMap::new();
+        for stack in client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if stack.1 > 0 {
+                let count = items.entry(stack.0).or_insert(0);
+                *count = count.saturating_add(i32::from(stack.1));
             }
-            crate::json::J::Obj(_) => {
-                if let Some(nested) = value.get("items").or_else(|| value.get("item")) {
-                    out.extend(json_id_list(nested));
-                }
-            }
-            crate::json::J::Str(_) => out.extend(json_id_list(value)),
-            _ => {}
+        }
+        // `Eff.id` is the internal (registry id - 1) form; the criteria name
+        // registry ids, which is what the loaded effect registry answers.
+        let effects = client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|effect| effect.left != 0)
+            .filter_map(|effect| effects::effect_registry_id_of_internal(effect.id))
+            .collect();
+        Self {
+            dim: Some(dim),
+            pos: Some((x, y, z)),
+            biome: std::cell::OnceCell::new(),
+            items,
+            effects,
         }
     }
-    out.sort();
-    out.dedup();
-    out
+
+    /// `minecraft:biome` id under the player, or `None` before any position is
+    /// known (an offline player, or a synthetic client in a unit test).
+    fn biome(&self) -> Option<&str> {
+        self.biome
+            .get_or_init(|| {
+                let (dim, pos) = (self.dim?, self.pos?);
+                worldgen::biome_name_at_dim_lockfree(
+                    dim,
+                    pos.0.floor() as i32,
+                    pos.1.floor() as i32,
+                    pos.2.floor() as i32,
+                )
+            })
+            .as_deref()
+    }
 }
 
-fn player_inventory_has_item(pname: &str, item_ids: &[String]) -> bool {
-    if item_ids.is_empty() {
-        return true;
+/// A predicate arm this event API has no carrier for, reported once per
+/// `(trigger, key)` so a data path that cannot answer is never silent.
+fn note_unverifiable_advancement_condition(event: &str, key: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    if note_once(&SEEN, &format!("{event}/{key}"), MAX_NOTICE_KEYS) {
+        eprintln!(
+            "megu-server: advancement conditions: the {event} trigger carries no {key} \
+             predicate value, so that arm fails closed until the carrier exists"
+        );
     }
-    let wanted: HashSet<i64> = item_ids
+}
+
+/// An arm the evaluator cannot answer: vanilla grants only on a *satisfied*
+/// predicate, so an unanswered arm must not decide for the trigger. It fails
+/// closed and names itself once — a fabricated advancement is worse than a
+/// missing one, and the notice is the carrier still to be added.
+fn advancement_unanswered(event: &str, key: &str) -> bool {
+    note_unverifiable_advancement_condition(event, key);
+    false
+}
+
+/// `true` when every arm of one JSON object is one the evaluator answers.
+/// `allowed` is the handled key set for the object's kind.
+fn advancement_object_keys_known(
+    value: &crate::json::J,
+    allowed: &[&str],
+    event: &str,
+) -> bool {
+    let crate::json::J::Obj(entries) = value else {
+        return true;
+    };
+    entries
         .iter()
-        .filter_map(|id| name_to_item(id.trim_start_matches("minecraft:")))
-        .collect();
-    if wanted.is_empty() {
+        .all(|(key, _)| allowed.contains(&key.as_str()) || advancement_unanswered(event, key))
+}
+
+/// Split an item-predicate id list into resolved item ids and `#tag` ids.
+fn advancement_item_ids_into(
+    value: &crate::json::J,
+    ids: &mut Vec<i64>,
+    tags: &mut Vec<String>,
+) {
+    // A predicate object nests its alternatives (`{"items": "x"}`,
+    // `{"items": ["x", "#y"]}`), so descend before reading the literal list.
+    if let Some(inner) = value.get("items").or_else(|| value.get("item")) {
+        advancement_item_ids_into(inner, ids, tags);
+        return;
+    }
+    for raw in json_id_list(value) {
+        if let Some(tag) = raw.strip_prefix('#') {
+            let canonical = dp_norm_id(tag);
+            if !tags.contains(&canonical) {
+                tags.push(canonical);
+            }
+        } else if let Some(item) = name_to_item(raw.trim_start_matches("minecraft:")) {
+            if !ids.contains(&item) {
+                ids.push(item);
+            }
+        }
+    }
+}
+
+/// The `(item ids, #tag ids, min count, max count)` one item predicate states.
+/// Vanilla's `ItemPredicate` defaults `count` to `min: 1, max: unset`.
+fn advancement_item_predicate(value: &crate::json::J) -> (Vec<i64>, Vec<String>, i32, Option<i32>) {
+    let mut ids: Vec<i64> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    for key in ["items", "item"] {
+        if let Some(node) = value.get(key) {
+            advancement_item_ids_into(node, &mut ids, &mut tags);
+        }
+    }
+    if ids.is_empty() && tags.is_empty() {
+        advancement_item_ids_into(value, &mut ids, &mut tags);
+    }
+    let count = value.get("count");
+    let min = count
+        .and_then(|count| count.get("min"))
+        .map_or(1, |min| min.num().max(0.0) as i32);
+    let max = count
+        .and_then(|count| count.get("max"))
+        .map(|max| max.num() as i32);
+    (ids, tags, min, max)
+}
+
+/// `true` when the summed inventory count for the items a predicate names falls
+/// in its count range. `#tag` membership resolves through the loaded item-tag
+/// registry (`item_in_tag`), never a literal member list.
+fn advancement_item_predicate_matches(
+    items: &HashMap<i64, i32>,
+    predicate: &crate::json::J,
+) -> bool {
+    let (ids, tags, min, max) = advancement_item_predicate(predicate);
+    if ids.is_empty() && tags.is_empty() {
+        // No item constraint: the rest of the predicate (components, NBT) is a
+        // shape this event API has no carrier for, so it cannot falsify.
+        return true;
+    }
+    let mut total: i32 = 0;
+    for (item, count) in items {
+        if ids.contains(item) || tags.iter().any(|tag| item_in_tag(*item, tag)) {
+            total = total.saturating_add(*count);
+        }
+    }
+    total >= min && max.is_none_or(|max| total <= max)
+}
+
+/// `true` when one concrete stack — the item an event fired for — satisfies a
+/// predicate's items/count range. The stack counts as one.
+fn advancement_item_matches_given(predicate: &crate::json::J, item: i64) -> bool {
+    let (ids, tags, min, max) = advancement_item_predicate(predicate);
+    if ids.is_empty() && tags.is_empty() {
+        return true;
+    }
+    let named = ids.contains(&item) || tags.iter().any(|tag| item_in_tag(item, tag));
+    named && 1 >= min && max.is_none_or(|max| 1 <= max)
+}
+
+fn advancement_range_contains(range: &crate::json::J, value: f64) -> bool {
+    match range {
+        crate::json::J::Num(exact) => (value - *exact).abs() < 1.0e-9,
+        _ => {
+            range.get("min").is_none_or(|min| value >= min.num())
+                && range.get("max").is_none_or(|max| value <= max.num())
+        }
+    }
+}
+
+/// One `predicate.location` object: dimension, biomes (plain id or `#tag` via
+/// the loaded biome tags) and position bounds. A key with no carrier in this
+/// event API (light, block, fluid, structures, ...) fails closed through
+/// [`advancement_object_keys_known`].
+fn advancement_location_matches(
+    facts: &AdvPlayerFacts,
+    location: &crate::json::J,
+    event: &str,
+) -> bool {
+    if !advancement_object_keys_known(
+        location,
+        &["dimension", "biomes", "position"],
+        event,
+    ) {
         return false;
     }
-    client_snapshot().iter().any(|client| {
-        client.name == pname
-            && client
-                .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .any(|stack| stack.1 > 0 && wanted.contains(&stack.0))
-    })
+    if let Some(dimension) = location.get("dimension") {
+        let Some(wanted) = DimId::parse_dimension_id(dimension.str()) else {
+            return false;
+        };
+        if facts.dim != Some(wanted) {
+            return false;
+        }
+    }
+    if let Some(biomes) = location.get("biomes") {
+        let wanted = json_id_list(biomes);
+        if !wanted.is_empty() {
+            let Some(actual) = facts.biome() else {
+                return false;
+            };
+            let actual = dp_norm_id(actual);
+            let matched = wanted.iter().any(|want| match want.strip_prefix('#') {
+                Some(tag) => biome_in_tag(Some(&actual), tag),
+                None => dp_norm_id(want) == actual,
+            });
+            if !matched {
+                return false;
+            }
+        }
+    }
+    if let Some(position) = location.get("position") {
+        if !advancement_object_keys_known(position, &["x", "y", "z"], event) {
+            return false;
+        }
+        let Some((x, y, z)) = facts.pos else {
+            return false;
+        };
+        for (axis, value) in [("x", x), ("y", y), ("z", z)] {
+            if let Some(range) = position.get(axis) {
+                if !advancement_range_contains(range, value) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
-fn advancement_location_dimension_matches(pname: &str, conditions: &crate::json::J) -> bool {
-    let Some(location) = conditions.get("location") else {
+/// The type a `minecraft:entity_properties` body names, from either the plain
+/// `type` field or the 1.21 `type_specific.type` carrier.
+fn advancement_entity_type_name(body: &crate::json::J) -> Option<&str> {
+    body.get("type")
+        .map(|value| value.str())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            body.get("type_specific")
+                .and_then(|specific| specific.get("type"))
+                .map(|value| value.str())
+                .filter(|name| !name.is_empty())
+        })
+}
+
+/// `true` when one entity predicate accepts `etype`. A predicate without a type
+/// arm accepts any entity; a predicate with a type arm and no event entity
+/// fails closed, exactly as vanilla's `EntityPredicate` does.
+fn advancement_entity_predicate_matches(
+    etype: Option<i64>,
+    entry: &crate::json::J,
+    event: &str,
+) -> bool {
+    let body = entry.get("predicate").unwrap_or(entry);
+    // The body carries the arms; `condition`/`entity` name the context slot.
+    // Only the type arms are answerable from an entity id: a location, effect
+    // set, equipment, distance or NBT arm describes facts about the *other*
+    // entity that no event carrier here describes, so each fails closed.
+    if !advancement_object_keys_known(body, &["type", "type_specific"], event) {
+        return false;
+    }
+    // `type_specific` narrows to a sub-kind (a wolf variant, a game mode). Only
+    // its `type` is carried here; any other field is a missing carrier.
+    if let Some(specific) = body.get("type_specific") {
+        if !advancement_object_keys_known(specific, &["type"], event) {
+            return false;
+        }
+    }
+    let Some(wanted) = advancement_entity_type_name(body) else {
         return true;
     };
-    let Some(dimension) = location.get("dimension") else {
-        return true;
-    };
-    let Some(wanted) = DimId::parse_dimension_id(dimension.str()) else {
+    let Some(etype) = etype else {
         return false;
     };
-    client_snapshot().iter().any(|client| {
-        client.name == pname
-            && *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == wanted
+    if let Some(tag) = wanted.strip_prefix('#') {
+        let Some(name) = entity_spec_by_id(etype).map(|spec| spec.name) else {
+            return false;
+        };
+        return datapack_tag_contains("entity_type", &dp_norm_id(tag), &dp_norm_id(name));
+    }
+    name_to_etype(wanted.trim_start_matches("minecraft:")) == Some(etype)
+}
+
+/// An `EntityPredicate` JSON value: one predicate object, or an array of
+/// alternatives (`any_of`), which is how vanilla spells several accepted types.
+fn advancement_entity_predicates_match(
+    etype: Option<i64>,
+    value: &crate::json::J,
+    event: &str,
+) -> bool {
+    match value {
+        crate::json::J::Arr(entries) => {
+            entries.is_empty()
+                || entries
+                    .iter()
+                    .any(|entry| advancement_entity_predicate_matches(etype, entry, event))
+        }
+        other => advancement_entity_predicate_matches(etype, other, event),
+    }
+}
+
+/// The `player` predicate list: `entity_properties` entries whose
+/// `entity` is `this` (the triggering player) and whose `location` the live
+/// dimension/biome/position answers. An entry aimed at another context entity
+/// (`killer`, `direct_killer`, ...) is not this event's subject and cannot
+/// falsify it.
+fn advancement_player_predicates_match(
+    facts: &AdvPlayerFacts,
+    player: &crate::json::J,
+    event: &str,
+) -> bool {
+    let entry_matches = |entry: &crate::json::J| {
+        if let Some(target) = entry.get("entity") {
+            if !matches!(target.str(), "this" | "") {
+                return true;
+            }
+        }
+        let Some(body) = entry.get("predicate") else {
+            return true;
+        };
+        if !advancement_object_keys_known(body, &["type", "location"], event) {
+            return false;
+        }
+        if let Some(kind) = body.get("type") {
+            // The subject of a player predicate is the player itself.
+            if !kind.str().is_empty() && name_to_etype("player") != name_to_etype(kind.str()) {
+                return false;
+            }
+        }
+        match body.get("location") {
+            Some(location) => advancement_location_matches(facts, location, event),
+            None => true,
+        }
+    };
+    match player {
+        crate::json::J::Arr(entries) => entries.iter().all(entry_matches),
+        other => entry_matches(other),
+    }
+}
+
+/// The `effects` map of `effects_changed`: every named effect must be active.
+/// An amplifier/duration arm inside an entry has no carrier here, so such an
+/// entry fails closed.
+fn advancement_effects_match(
+    facts: &AdvPlayerFacts,
+    effects: &crate::json::J,
+    event: &str,
+) -> bool {
+    let crate::json::J::Obj(entries) = effects else {
+        return true;
+    };
+    entries.iter().all(|(name, predicate)| {
+        if !advancement_object_keys_known(predicate, &[], event) {
+            return false;
+        }
+        let Some(wanted) = effects::effect_registry_id(name) else {
+            return false;
+        };
+        facts.effects.contains(&wanted)
     })
 }
 
-/// The event tuple supplies the trigger and entity type. Conditions retained
-/// in the advancement JSON additionally constrain item-carrying triggers by
-/// the player's inventory and location triggers by dimension. Recipe predicates
-/// are retained for the recipe-unlock path; this event API carries no recipe id,
-/// so they do not narrow a trigger that has already fired.
-fn advancement_criterion_event_matches(
-    pname: &str,
+/// An item arm of a triggered event. A concrete stack from `adv_event_item`
+/// answers it exactly; `inventory_changed` answers it from the live inventory;
+/// any other trigger has no item carrier, so the arm fails closed and names the
+/// missing carrier once. `list` selects the `items` (predicate list, ANDed)
+/// versus `item` (single predicate) shape.
+fn advancement_item_condition_matches(
+    facts: &AdvPlayerFacts,
+    event: &str,
+    item: Option<i64>,
+    predicate: &crate::json::J,
+    list: bool,
+) -> bool {
+    let entries: Vec<&crate::json::J> = match (list, predicate) {
+        (true, crate::json::J::Arr(entries)) => entries.iter().collect(),
+        _ => vec![predicate],
+    };
+    for entry in entries {
+        let matched = if let Some(item) = item {
+            advancement_item_matches_given(entry, item)
+        } else if event == "inventory_changed" {
+            advancement_item_predicate_matches(&facts.items, entry)
+        } else {
+            return advancement_unanswered(event, "item");
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluate a loaded advancement criterion's JSON `conditions` for one event.
+///
+/// Every arm is read from the JSON the pack defines — never from a per-advancement
+/// table — so a datapack's own advancement tree evaluates with the same code the
+/// vanilla tree does. An arm the evaluator has no carrier for fails closed
+/// through [`advancement_unanswered`]; `conditions` is a closed vocabulary, so a
+/// key this list does not name is exactly such an arm.
+fn advancement_conditions_match(
+    facts: &AdvPlayerFacts,
     event: &str,
     etype: Option<i64>,
+    item: Option<i64>,
+    conditions: &crate::json::J,
+) -> bool {
+    if !advancement_object_keys_known(
+        conditions,
+        &[
+            "entity", "victim", "killer", "parent", "child", "player", "to", "effects", "items",
+            "item",
+        ],
+        event,
+    ) {
+        return false;
+    }
+    for key in ["entity", "victim", "killer"] {
+        if let Some(entity) = conditions.get(key) {
+            if !advancement_entity_predicates_match(etype, entity, event) {
+                return false;
+            }
+        }
+    }
+    // `bred_animals` names the two parents and the child separately; vanilla
+    // breeds within one species, so the keys form a single any-of group.
+    let mut bred: Vec<&crate::json::J> = Vec::new();
+    for key in ["parent", "child"] {
+        if let Some(entries) = conditions.get(key).and_then(|value| value.as_arr()) {
+            bred.extend(entries.iter());
+        }
+    }
+    if !bred.is_empty()
+        && !bred
+            .iter()
+            .any(|entry| advancement_entity_predicate_matches(etype, entry, event))
+    {
+        return false;
+    }
+    if let Some(player) = conditions.get("player") {
+        if !advancement_player_predicates_match(facts, player, event) {
+            return false;
+        }
+    }
+    // `changed_dimension.to`: the dimension the player is in now.
+    if let Some(to) = conditions.get("to") {
+        let Some(wanted) = DimId::parse_dimension_id(to.str()) else {
+            return false;
+        };
+        if facts.dim != Some(wanted) {
+            return false;
+        }
+    }
+    if let Some(effects) = conditions.get("effects") {
+        if !advancement_effects_match(facts, effects, event) {
+            return false;
+        }
+    }
+    if let Some(items) = conditions.get("items") {
+        if !advancement_item_condition_matches(facts, event, item, items, true) {
+            return false;
+        }
+    }
+    if let Some(predicate) = conditions.get("item") {
+        if !advancement_item_condition_matches(facts, event, item, predicate, false) {
+            return false;
+        }
+    }
+    true
+}
+
+fn advancement_criterion_matches(
+    facts: &AdvPlayerFacts,
+    event: &str,
+    etype: Option<i64>,
+    item: Option<i64>,
     want: Option<i64>,
     conditions: Option<&crate::json::J>,
 ) -> bool {
@@ -7153,11 +7612,7 @@ fn advancement_criterion_event_matches(
     let Some(conditions) = conditions else {
         return true;
     };
-    let item_ids = advancement_item_predicates(conditions);
-    if !item_ids.is_empty() && (event != "inventory_changed" || !player_inventory_has_item(pname, &item_ids)) {
-        return false;
-    }
-    advancement_location_dimension_matches(pname, conditions)
+    advancement_conditions_match(facts, event, etype, item, conditions)
 }
 
 /// The `(advancement id, criterion)` pairs an `event` trigger can fire, read
@@ -7197,6 +7652,25 @@ fn adv_event_candidates(
 }
 
 fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
+    adv_event_with(pname, event, etype, None);
+}
+
+/// `adv_event` for a trigger that fires *for an item*: `consume_item`,
+/// `used_totem`, `shot_crossbow`, `enchanted_item`, `filled_bucket`,
+/// `item_used_on_block`, `placed_block`. The stack answers the criterion's
+/// `item`/`items` predicates, which the entity-only form cannot see.
+fn adv_event_item(pname: &str, event: &str, item: i64) {
+    adv_event_with(pname, event, None, Some(item));
+}
+
+/// The full form: the item a trigger fired for *and* the entity it is about
+/// (`player_interacted_with_entity` — shearing, brushing, leashing, milking,
+/// wolf armor). Both carriers are needed to answer a criterion that names each.
+fn adv_event_item_entity(pname: &str, event: &str, item: i64, etype: i64) {
+    adv_event_with(pname, event, Some(etype), Some(item));
+}
+
+fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64>) {
     let __t = tickprof::enabled().then(std::time::Instant::now);
     if event == "tick" && etype.is_none() && tick_adv_settled(pname) {
         if let Some(t) = __t {
@@ -7204,6 +7678,21 @@ fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
         }
         return;
     }
+    // Events with no loaded criterion return before the player facts are read:
+    // the tick path pays nothing for a tree that cannot fire on it.
+    {
+        let advs = advancements().lock().unwrap_or_else(|e| e.into_inner());
+        if adv_event_candidates(&advs, event).is_none() {
+            if let Some(t) = __t {
+                tickprof::add("adv/total", t.elapsed());
+            }
+            return;
+        }
+    }
+    // The live facts a criterion's JSON `conditions` are evaluated against are
+    // captured up front, so the matcher never nests the client table, the world
+    // generator or the datapack tag maps inside the advancement store locks.
+    let facts = AdvPlayerFacts::capture(pname);
     let mut grants: Vec<String> = Vec::new();
     {
         let advs = advancements().lock().unwrap_or_else(|e| e.into_inner());
@@ -7243,7 +7732,7 @@ fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
             };
             let conditions = extras.get(id).and_then(|extra| extra.predicates.get(cn));
             if tr == event
-                && advancement_criterion_event_matches(pname, event, etype, *want, conditions)
+                && advancement_criterion_matches(&facts, event, etype, item, *want, conditions)
             {
                 let p = pp.entry(id.clone()).or_default();
                 p.insert(cn.clone());
@@ -7296,6 +7785,17 @@ fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
         if should_announce && GR_ANNOUNCE_ADVANCEMENTS.load(Ordering::Relaxed) != 0 {
             let line = system_chat(&format!("{} has made the advancement [{}]", pname, t));
             broadcast_packet(-1, 0x6c, &line);
+        }
+        // `Advancement.performRewards`: the completed advancement's `rewards`
+        // block pays out once, from the JSON the pack defines.
+        let rewards = advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|extra| extra.rewards.clone())
+            .unwrap_or_default();
+        for c in client_snapshot().iter().filter(|c| c.name == pname) {
+            apply_advancement_rewards(c, &rewards);
         }
     }
 }
@@ -21108,6 +21608,7 @@ mod audit1_advancement_tests {
                 requirements: vec![vec!["recipe".to_string(), "cobblestone".to_string()]],
                 predicates: HashMap::new(),
                 announce_to_chat: None,
+                rewards: AdvancementRewards::default(),
             },
         );
         adv_event(pname, "tick", None);
@@ -21153,10 +21654,12 @@ mod audit1_advancement_tests {
         let conditions = crate::json::jparse(
             br#"{"items":[{"items":"minecraft:stone"}]}"#,
         ).expect("item predicate parses");
+        let offline = AdvPlayerFacts::capture("NoSuchPlayer");
         assert!(
-            !advancement_criterion_event_matches(
-                "NoSuchPlayer",
+            !advancement_criterion_matches(
+                &offline,
                 "inventory_changed",
+                None,
                 None,
                 None,
                 Some(&conditions),
@@ -21169,14 +21672,345 @@ mod audit1_advancement_tests {
             (name_to_item("stone").unwrap(), 1, Vec::new()),
         );
         clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(client));
-        assert!(advancement_criterion_event_matches(
-            "totem-test",
+        let facts = AdvPlayerFacts::capture("totem-test");
+        assert!(advancement_criterion_matches(
+            &facts,
             "inventory_changed",
+            None,
             None,
             None,
             Some(&conditions),
         ));
         clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|client| client.eid != 4242);
+    }
+
+    /// The vanilla advancement a criterion belongs to, read from the data pack
+    /// this checkout carries. `None` in a checkout with no vanilla data tree, so
+    /// the guards below skip instead of pinning a copy of the JSON.
+    fn install_vanilla(rel: &str, id: &str) -> bool {
+        let Some(dir) = crate::vanilla_advancement_dir() else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(rel)) else {
+            return false;
+        };
+        let Ok(body) = String::from_utf8(bytes) else {
+            return false;
+        };
+        let (advancement, extras) = read_one(id, &body);
+        advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), advancement);
+        advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), extras);
+        true
+    }
+
+    /// Clear one player's progress for an advancement without uninstalling the
+    /// definition, so a test can watch the same criterion fire twice.
+    fn reset_progress(id: &str, pname: &str) {
+        if let Some(rows) = adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(pname)
+        {
+            rows.remove(id);
+        }
+        if let Some(done) = adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(pname)
+        {
+            done.remove(id);
+        }
+    }
+
+    fn granted(id: &str, pname: &str) -> bool {
+        adv_done()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pname)
+            .is_some_and(|done| done.contains(id))
+    }
+
+    fn marked(id: &str, pname: &str, criterion: &str) -> bool {
+        adv_prog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pname)
+            .and_then(|rows| rows.get(id))
+            .is_some_and(|criteria| criteria.contains(criterion))
+    }
+
+    /// One online client, installed once, removed at the end.
+    fn with_client(eid: i32, body: impl FnOnce(&str)) {
+        let (client, _rx) = crate::effect_tests::client_pair_with_eid(eid);
+        let pname = client.name.clone();
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(client));
+        body(&pname);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != eid);
+    }
+
+    #[test]
+    fn inventory_changed_grants_story_root_only_with_the_crafting_table() {
+        let _guard = crate::world_guard();
+        let id = "minecraft:story/root";
+        if !install_vanilla("story/root.json", id) {
+            eprintln!("skipping story/root: no vanilla advancement data pack here");
+            return;
+        }
+        with_client(4310, |pname| {
+            reset_progress(id, pname);
+            let dirt = name_to_item("dirt").unwrap_or(0);
+            let table = name_to_item("crafting_table").unwrap_or(0);
+            let client = clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|client| client.name == pname)
+                .cloned();
+            let Some(client) = client else { return };
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(36, (dirt, 64, Vec::new()));
+            adv_event(pname, "inventory_changed", None);
+            assert!(
+                !granted(id, pname),
+                "the criterion names the crafting table, not any item"
+            );
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(37, (table, 1, Vec::new()));
+            adv_event(pname, "inventory_changed", None);
+            assert!(
+                granted(id, pname),
+                "the crafting table in the live inventory grants story/root"
+            );
+            cleanup(id, pname);
+        });
+    }
+
+    #[test]
+    fn changed_dimension_grants_the_nether_and_end_roots() {
+        let _guard = crate::world_guard();
+        let nether = "minecraft:nether/root";
+        let end = "minecraft:end/root";
+        if !install_vanilla("nether/root.json", nether) || !install_vanilla("end/root.json", end) {
+            eprintln!("skipping changed_dimension: no vanilla advancement data pack here");
+            return;
+        }
+        with_client(4311, |pname| {
+            reset_progress(nether, pname);
+            reset_progress(end, pname);
+            let client = clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|client| client.name == pname)
+                .cloned();
+            let Some(client) = client else { return };
+            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+            adv_event(pname, "changed_dimension", None);
+            assert!(granted(nether, pname), "to: the_nether grants nether/root");
+            assert!(
+                !granted(end, pname),
+                "the end root requires `to: the_end`, not any dimension change"
+            );
+            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
+            adv_event(pname, "changed_dimension", None);
+            assert!(granted(end, pname), "to: the_end grants end/root");
+            cleanup(nether, pname);
+            cleanup(end, pname);
+        });
+    }
+
+    #[test]
+    fn tame_animal_fires_for_every_species_and_reads_the_type_predicate() {
+        let _guard = crate::world_guard();
+        let any_species = "minecraft:husbandry/tame_an_animal";
+        let wolves = "minecraft:husbandry/whole_pack";
+        let kills = "minecraft:adventure/kill_all_mobs";
+        if !install_vanilla("husbandry/tame_an_animal.json", any_species)
+            || !install_vanilla("husbandry/whole_pack.json", wolves)
+            || !install_vanilla("adventure/kill_all_mobs.json", kills)
+        {
+            eprintln!("skipping tame_animal: no vanilla advancement data pack here");
+            return;
+        }
+        with_client(4312, |pname| {
+            for kind in ["wolf", "cat", "parrot", "horse"] {
+                let Some(etype) = name_to_etype(kind) else { continue };
+                reset_progress(any_species, pname);
+                adv_event(pname, "tame_animal", Some(etype));
+                assert!(
+                    granted(any_species, pname),
+                    "taming a {kind} fires the unconditional tame_animal trigger"
+                );
+            }
+            // The type arm is evaluated from the JSON: one species must not
+            // satisfy another species' criterion.
+            reset_progress(kills, pname);
+            if let Some(cow) = name_to_etype("cow") {
+                adv_event(pname, "player_killed_entity", Some(cow));
+                assert!(
+                    marked(kills, pname, "minecraft:cow"),
+                    "killing a cow marks the cow criterion"
+                );
+                assert!(
+                    !marked(kills, pname, "minecraft:armadillo"),
+                    "one entity type must not satisfy another's criterion"
+                );
+            }
+            // `whole_pack` narrows further with `type_specific.variant`, a
+            // sub-kind no event carrier describes: it fails closed (and names
+            // the missing carrier once) instead of granting on any wolf.
+            reset_progress(wolves, pname);
+            if let Some(wolf) = name_to_etype("wolf") {
+                adv_event(pname, "tame_animal", Some(wolf));
+                assert!(
+                    !marked(wolves, pname, "minecraft:ashen"),
+                    "a variant arm without a carrier fails closed"
+                );
+            }
+            cleanup(any_species, pname);
+            cleanup(wolves, pname);
+            cleanup(kills, pname);
+        });
+    }
+
+    #[test]
+    fn bred_animals_and_villager_trade_fire_their_triggers() {
+        let _guard = crate::world_guard();
+        let bred = "minecraft:husbandry/bred_all_animals";
+        let traded = "minecraft:adventure/trade";
+        if !install_vanilla("husbandry/bred_all_animals.json", bred)
+            || !install_vanilla("adventure/trade.json", traded)
+        {
+            eprintln!("skipping bred/trade: no vanilla advancement data pack here");
+            return;
+        }
+        with_client(4313, |pname| {
+            reset_progress(bred, pname);
+            reset_progress(traded, pname);
+            if let Some(cow) = name_to_etype("cow") {
+                adv_event(pname, "bred_animals", Some(cow));
+                assert!(
+                    marked(bred, pname, "minecraft:cow"),
+                    "the bred child type selects the matching species criterion"
+                );
+                assert!(
+                    !marked(bred, pname, "minecraft:armadillo"),
+                    "one bred species must not satisfy another's criterion"
+                );
+            }
+            adv_event(pname, "villager_trade", None);
+            assert!(granted(traded, pname), "a trade fires villager_trade");
+            cleanup(bred, pname);
+            cleanup(traded, pname);
+        });
+    }
+
+    #[test]
+    fn used_totem_and_consume_item_match_the_item_they_fired_for() {
+        let _guard = crate::world_guard();
+        let totem = "minecraft:adventure/totem_of_undying";
+        let diet = "minecraft:husbandry/balanced_diet";
+        if !install_vanilla("adventure/totem_of_undying.json", totem)
+            || !install_vanilla("husbandry/balanced_diet.json", diet)
+        {
+            eprintln!("skipping item triggers: no vanilla advancement data pack here");
+            return;
+        }
+        with_client(4314, |pname| {
+            reset_progress(totem, pname);
+            reset_progress(diet, pname);
+            let totem_item = name_to_item("totem_of_undying").unwrap_or(0);
+            let apple = name_to_item("apple").unwrap_or(0);
+            adv_event_item(pname, "used_totem", apple);
+            assert!(
+                !granted(totem, pname),
+                "the criterion names the totem, so an apple cannot satisfy it"
+            );
+            adv_event_item(pname, "used_totem", totem_item);
+            assert!(granted(totem, pname), "using the totem grants its advancement");
+            adv_event_item(pname, "consume_item", apple);
+            assert!(
+                marked(diet, pname, "apple"),
+                "eating an apple marks only the apple criterion"
+            );
+            assert!(
+                !marked(diet, pname, "bread"),
+                "eating an apple must not mark another food's criterion"
+            );
+            cleanup(totem, pname);
+            cleanup(diet, pname);
+        });
+    }
+
+    #[test]
+    fn effects_changed_requires_every_named_effect() {
+        let _guard = crate::world_guard();
+        let id = "minecraft:nether/all_potions";
+        if !install_vanilla("nether/all_potions.json", id) {
+            eprintln!("skipping effects_changed: no vanilla advancement data pack here");
+            return;
+        }
+        with_client(4315, |pname| {
+            reset_progress(id, pname);
+            adv_event(pname, "effects_changed", None);
+            assert!(
+                !granted(id, pname),
+                "an empty effect set cannot satisfy a seventeen-effect criterion"
+            );
+            // One active effect marks nothing: the criterion lists seventeen.
+            let speed = effects::effect_registry_id("speed").unwrap_or(0);
+            if let Some(client) = clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|client| client.name == pname)
+                .cloned()
+            {
+                client
+                    .effs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Eff {
+                        id: effects::effect_internal_id(speed).unwrap_or(-1),
+                        amp: 0,
+                        left: 200,
+                    });
+            }
+            adv_event(pname, "effects_changed", None);
+            assert!(!granted(id, pname), "one effect is not all seventeen");
+            let facts = AdvPlayerFacts::capture(pname);
+            let single = crate::json::jparse(br#"{"minecraft:speed":{}}"#)
+                .expect("effect predicate parses");
+            assert!(
+                advancement_effects_match(&facts, &single, "effects_changed"),
+                "the live speed effect satisfies a predicate that names it"
+            );
+            let absent = crate::json::jparse(br#"{"minecraft:levitation":{}}"#)
+                .expect("effect predicate parses");
+            assert!(
+                !advancement_effects_match(&facts, &absent, "effects_changed"),
+                "a predicate naming an absent effect must fail"
+            );
+            cleanup(id, pname);
+        });
     }
 }
 

@@ -599,6 +599,7 @@ fn play_c2s_window_click_mode0(
         let f = fs.entry(fp).or_insert_with(Furnace::empty);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut furnace_taken: Option<(i64, u8)> = None;
         if slot == -999 {
             if cur.1 > 0 {
                 // vanilla: left-click outside = throw whole stack, right-click = one
@@ -670,6 +671,7 @@ fn play_c2s_window_click_mode0(
                         *p
                     };
                     furnace_xp_pop(f, px, py, pz);
+                    furnace_taken = Some((out_item, take));
                 }
             } else if slot == 0 || slot == 1 {
                 let m = if slot == 0 { &mut f.input } else { &mut f.fuel };
@@ -824,6 +826,10 @@ fn play_c2s_window_click_mode0(
             sync_furnace_viewers(fp, me.eid, &slots, props);
         }
         wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
+        if let Some((item, count)) = furnace_taken {
+            crafted_take_stats_and_unlock(me, item, count);
+            crafted_take_triggers(me);
+        }
         return PlayPacketControl::Skip;
     }
     if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -833,6 +839,7 @@ fn play_c2s_window_click_mode0(
         let mut grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut crafted_take: Option<(i64, u8)> = None;
         if slot == -999 {
             if cur.1 > 0 {
                 let n = if btn == 1 { 1 } else { cur.1 };
@@ -900,6 +907,7 @@ fn play_c2s_window_click_mode0(
                         }
                     }
                     *cur = (ri, cur.1 + take, _rc.clone());
+                    crafted_take = Some((ri, take));
                 }
             }
         } else if (1..=9).contains(&slot) {
@@ -958,6 +966,10 @@ fn play_c2s_window_click_mode0(
                 );
             }
         }
+        if let Some((item, count)) = crafted_take {
+            crafted_take_stats_and_unlock(me, item, count);
+            crafted_take_triggers(me);
+        }
         return PlayPacketControl::Skip;
     }
     // Window 0 (player inventory + 2x2 craft grid). Vanilla's
@@ -968,6 +980,7 @@ fn play_c2s_window_click_mode0(
     let pre_grid = me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let pre_inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let pre_result = craft_result(&pre_grid).unwrap_or((0, 0, Vec::new()));
+    let mut crafted_take_2x2: Option<(i64, u8)> = None;
     if slot == -999 {
         let cur = {
             let c = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
@@ -1027,6 +1040,7 @@ fn play_c2s_window_click_mode0(
                 drop(grid);
                 return_live_inputs(me, overflow);
                 *cur = (ri, cur.1 + take, _rc.clone());
+                crafted_take_2x2 = Some((ri, take));
             }
         }
     } else if (1..=4).contains(&slot) {
@@ -1137,6 +1151,11 @@ fn play_c2s_window_click_mode0(
         p.extend_from_slice(&slot_wire(&post_cur));
         let _ = send_packet(&mut sock, 0x15, p);
     }
+    drop(sock);
+    if let Some((item, count)) = crafted_take_2x2 {
+        crafted_take_stats_and_unlock(me, item, count);
+        crafted_take_triggers(me);
+    }
     PlayPacketControl::Handled
 }
 
@@ -1243,6 +1262,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         }
         let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut furnace_swap_taken: Option<(i64, u8)> = None;
         let clicked = if slot >= 3 {
             let index = slot + 6;
             swap_inventory_slots(&mut inv, index, hand_slot);
@@ -1272,6 +1292,9 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
                 if slot == 2 && inv.contains_key(&hand_slot) {
                     let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     furnace_xp_pop(furnace, x, y, z);
+                    if let Some(st) = inv.get(&hand_slot) {
+                        furnace_swap_taken = Some((st.0, st.1));
+                    }
                 }
                 clicked
             } else {
@@ -1303,6 +1326,10 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             sync_furnace_viewers(fp, me.eid, &slots, props);
         }
         wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
+        if let Some((item, count)) = furnace_swap_taken {
+            crafted_take_stats_and_unlock(me, item, count);
+            crafted_take_triggers(me);
+        }
         return PlayPacketControl::Handled;
     }
 
@@ -1327,14 +1354,19 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
     let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
     let before = inv.clone();
     let mut outgoing = Vec::new();
+    let mut crafted_takes: Vec<(i64, u8)> = Vec::new();
     match (mode, slot) {
-        (1, 0) => outgoing.extend(quick_move_crafting_result(
-            &mut inv,
-            &mut grid,
-            1..=9,
-            craft3_result,
-            *me.held.lock().unwrap_or_else(|e| e.into_inner()),
-        )),
+        (1, 0) => {
+            let (drops, takes) = quick_move_crafting_result_with_takes(
+                &mut inv,
+                &mut grid,
+                1..=9,
+                craft3_result,
+                *me.held.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            outgoing.extend(drops);
+            crafted_takes.extend(takes);
+        }
         (1, 1..=9) => {
             if let Some(mut stack) = map_take(&mut grid, slot, u8::MAX) {
                 // `CraftingMenu.quickMoveStack` grid -> player is one
@@ -1380,6 +1412,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
             match slot {
                 0 if inv.get(&hand).is_none_or(|stack| stack.1 == 0) => {
                     if let Some(result) = craft3_result(&grid) {
+                        crafted_takes.push((result.0, result.1));
                         inv.insert(hand, result);
                         // `ResultSlot.onTake` remainders join the inventory
                         // first and only drop what does not fit.
@@ -1410,6 +1443,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
         (4, 0) if me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0 => {
             if let Some(result) = craft3_result(&grid) {
                 let n = if button == 0 { 1.min(result.1) } else { result.1 };
+                crafted_takes.push((result.0, n));
                 outgoing.push((result.0, n, result.2.clone()));
                 let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
                 for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
@@ -1442,6 +1476,12 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
         resync_slot(me, 0, index, &stack);
     }
     resend_container_content(me, 3);
+    if !crafted_takes.is_empty() {
+        for (item, count) in crafted_takes {
+            crafted_take_stats_and_unlock(me, item, count);
+        }
+        crafted_take_triggers(me);
+    }
 }
 
 /// One `PICKUP_ALL` pass over an ordered slot list: fills the cursor from
@@ -1898,6 +1938,7 @@ fn play_c2s_window_click_mode14(
             return PlayPacketControl::Skip;
         }
         // window: 0 input,1 fuel,2 output | 3..38 inv(key=slot+6)
+        let mut furnace_taken_shift: Option<(i64, u8)> = None;
         let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
@@ -1942,6 +1983,7 @@ fn play_c2s_window_click_mode14(
                                 *p
                             };
                             furnace_xp_pop(f, px, py, pz);
+                            furnace_taken_shift = Some((st.0, st.1));
                         }
                         throw!(st);
                     }
@@ -1967,10 +2009,12 @@ fn play_c2s_window_click_mode14(
                     // `AbstractFurnaceMenu.quickMoveStack` slot 2:
                     // `moveItemStackTo(stack, 3, 39, true)` — the player slots
                     // scanned in reverse, hotbar first — retried by `doClick`.
+                    let out_item = st.0;
                     let total = st.1;
                     let rem = move_to_slots_retry(&mut inv, (9..=44).rev(), st);
-                    let moved = rem.1 < total;
-                    if rem.1 > 0 {
+                    let rem_count = rem.1;
+                    let moved = rem_count < total;
+                    if rem_count > 0 {
                         if let Some(f2) = fs.get_mut(&fp) {
                             f2.output = rem;
                         }
@@ -1985,6 +2029,7 @@ fn play_c2s_window_click_mode14(
                         if let Some(f2) = fs.get_mut(&fp) {
                             furnace_xp_pop(f2, px, py, pz);
                         }
+                        furnace_taken_shift = Some((out_item, total - rem_count));
                     }
                 }
             } else if slot <= 1 {
@@ -2120,12 +2165,17 @@ fn play_c2s_window_click_mode14(
             sync_furnace_viewers(fp, me.eid, &slots, props);
             wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
         }
+        if let Some((item, count)) = furnace_taken_shift {
+            crafted_take_stats_and_unlock(me, item, count);
+            crafted_take_triggers(me);
+        }
         return PlayPacketControl::Skip;
     }
     // inventory window: 5-8 armor | 45 offhand | 1-4 craft | 9-44 inv
     if !(0..=45).contains(&slot) {
         return PlayPacketControl::Handled;
     }
+    let mut crafted_takes_2x2: Vec<(i64, u8)> = Vec::new();
     {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
@@ -2140,6 +2190,7 @@ fn play_c2s_window_click_mode14(
                 // routes remainders through the inventory first.
                 if let Some(result) = craft_result(&grid) {
                     let n = if btn == 0 { 1.min(result.1) } else { result.1 };
+                    crafted_takes_2x2.push((result.0, n));
                     let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     drop_live_stack_dim(dim, (px, py + 1.3, pz), (result.0, n, result.2.clone()));
                     let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -2169,8 +2220,14 @@ fn play_c2s_window_click_mode14(
             );
         } else if slot == 0 {
             let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-            let overflow =
-                quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result, selected);
+            let (overflow, takes) = quick_move_crafting_result_with_takes(
+                &mut inv,
+                &mut grid,
+                1..=4,
+                craft_result,
+                selected,
+            );
+            crafted_takes_2x2.extend(takes);
             let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             for remainder in overflow {
                 drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
@@ -2250,6 +2307,12 @@ fn play_c2s_window_click_mode14(
         *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
         drop(grid);
         drop(inv);
+        if !crafted_takes_2x2.is_empty() {
+            for (item, count) in crafted_takes_2x2 {
+                crafted_take_stats_and_unlock(me, item, count);
+            }
+            crafted_take_triggers(me);
+        }
         if slot == 0 {
             let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone();
             resync_slot(me, 0, 0, &craft_result(&grid).unwrap_or_default());

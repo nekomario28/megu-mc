@@ -105,8 +105,9 @@ use megu_proto::seamless_portal::{
 use megu_ui::container_screen::{
     menu_schema, menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState,
     GuiSpace,
-    InventorySortState, MenuScreenKind, MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind,
-    UiItemStack, WorkstationAction,
+    InventorySortState, MenuScreenKind, MenuScreenSchema, MerchantOfferView, RecipeBookEntry,
+    RecipeBookKind, RecipeBookTab, RecipeBookUiState, SlotDef, SlotKind, UiItemStack,
+    WorkstationAction, RECIPE_BOOK_ALL_TAB,
 };
 use megu_ui::draw::tessellate_draw_list;
 use megu_ui::draw::{text_width, UiColor, UiCommand, UiDrawList, UiRect};
@@ -115,7 +116,8 @@ use megu_ui::hud_widgets::{F3DebugOverlay, ScoreboardEntry};
 use megu_ui::magic_hud::LookingAtBlockState;
 use megu_ui::mod_manager::BuiltinQolFeature;
 use megu_ui::recipe_browser::{
-    BrowserTab, DetailMode, ItemEntry, RecipeBrowserAction, RecipeBrowserState,
+    BrowserTab, DetailMode, ItemEntry, Recipe, RecipeBrowserAction, RecipeBrowserState,
+    RecipeCategory, RecipeIndex,
 };
 use megu_ui::sign_and_chat::SignEditorState;
 use megu_ui::state::{invite_code_display, tr, HudNametag, ScoreboardState, TitleOverlayState};
@@ -696,7 +698,149 @@ pub static PLAYER_INVENTORY_SCHEMA: MenuScreenSchema = MenuScreenSchema {
     inventory_origin_y: 84,
     buttons: &[],
     property_bars: &[],
+    recipe_book: Some(RecipeBookKind::Crafting),
 };
+
+/// Which `RecipeBookComponent` a recipe's serializer family feeds —
+/// `Recipe.getRecipeBookCategory()`'s owning book.
+///
+/// This is the registry split (`crafting_shaped`/`crafting_shapeless` →
+/// crafting, `smelting` → furnace, `blasting` → blast furnace, `smoking` →
+/// smoker), not content membership: no recipe id, item id, tab label or category
+/// list is named here.
+fn recipe_book_of_category(category: &RecipeCategory) -> Option<RecipeBookKind> {
+    match category {
+        RecipeCategory::CraftingShaped | RecipeCategory::CraftingShapeless => {
+            Some(RecipeBookKind::Crafting)
+        }
+        RecipeCategory::Smelting => Some(RecipeBookKind::Furnace),
+        RecipeCategory::Blasting => Some(RecipeBookKind::BlastFurnace),
+        RecipeCategory::Smoking => Some(RecipeBookKind::Smoker),
+        _ => None,
+    }
+}
+
+/// One unlocked recipe projected onto the book's cell/tooltip/ghost fields.
+fn recipe_book_entry(
+    index: &RecipeIndex,
+    counts: &BTreeMap<String, u64>,
+    recipe: &Recipe,
+) -> RecipeBookEntry {
+    use megu_ui::recipe_browser::RecipeIngredient;
+    let output = recipe
+        .outputs
+        .first()
+        .map(|stack| stack.item.clone())
+        .or_else(|| recipe.chanced_outputs.first().map(|(item, _, _)| item.clone()))
+        .unwrap_or_default();
+    let output_count = recipe.outputs.first().map_or(1, |stack| stack.count.max(1));
+    let ingredient_id = |ingredient: &RecipeIngredient| -> Option<String> {
+        match ingredient {
+            RecipeIngredient::Item { id, .. } => Some(id.clone()),
+            RecipeIngredient::Tag { tag, .. } => index.first_in_tag(tag),
+        }
+    };
+    // Shaped recipes keep their authored grid; shapeless ones are laid into the
+    // cells in ingredient order, which is where the ghost overlay previews them.
+    let mut grid: Vec<Option<String>> = recipe
+        .grid
+        .as_ref()
+        .map(|cells| {
+            cells
+                .iter()
+                .map(|cell| {
+                    cell.and_then(|slot| recipe.inputs.get(slot))
+                        .and_then(&ingredient_id)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if grid.is_empty() {
+        grid = recipe
+            .inputs
+            .iter()
+            .map(ingredient_id)
+            .collect();
+    }
+    RecipeBookEntry {
+        id: recipe.id.clone(),
+        output_name: index.display_name(&output),
+        output,
+        output_count,
+        // The recipe JSON `"category"` field (the vanilla `CraftingBookCategory`
+        // / `CookingBookCategory` tab) is not transported by `recipe_ingest`
+        // yet, so every unlocked recipe reports the unconditional `All` tab.
+        // This is debt on the ingest side, not a lookup table here.
+        tab: RECIPE_BOOK_ALL_TAB.to_owned(),
+        craftable: recipe_book_craftable(index, counts, recipe),
+        grid,
+    }
+}
+
+/// Vanilla `RecipeBook.isCraftable(recipe, 1)` — the `RecipeMatcher` multiset
+/// match over the player's inventory, not a per-ingredient first-fit.
+fn recipe_book_craftable(
+    index: &RecipeIndex,
+    counts: &BTreeMap<String, u64>,
+    recipe: &Recipe,
+) -> bool {
+    if recipe.inputs.is_empty() || recipe.inputs.len() > 64 {
+        return false;
+    }
+    let mut left: Vec<(String, u64)> = counts
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(id, count)| (id.clone(), *count))
+        .collect();
+    let mut budget = RECIPE_MATCH_BUDGET;
+    craftable_match(index, &recipe.inputs, &mut left, 0, &mut budget)
+}
+
+/// Search-node budget for one recipe's craftability match. Vanilla's
+/// `RecipeMatcher` recursion is unbounded because its ingredient sets are small;
+/// a hostile datapack can hand a 9-slot tag recipe hundreds of candidate stacks,
+/// so the search stops here and reports "not craftable" instead of stalling the
+/// frame. Real vanilla recipe sets stay far below this bound.
+const RECIPE_MATCH_BUDGET: usize = 65_536;
+
+/// Depth-first ingredient→stack assignment with quantities, bounded by the
+/// ingredient list and `budget`, exactly the search `StackedContents.canCraft`
+/// runs.
+fn craftable_match(
+    index: &RecipeIndex,
+    inputs: &[megu_ui::recipe_browser::RecipeIngredient],
+    left: &mut [(String, u64)],
+    slot: usize,
+    budget: &mut usize,
+) -> bool {
+    use megu_ui::recipe_browser::RecipeIngredient;
+    let Some(ingredient) = inputs.get(slot) else {
+        return true;
+    };
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let required = match ingredient {
+        RecipeIngredient::Item { count, .. } | RecipeIngredient::Tag { count, .. } => {
+            u64::from((*count).max(1))
+        }
+    };
+    for position in 0..left.len() {
+        if left[position].1 < required {
+            continue;
+        }
+        if !index.ingredient_accepts(ingredient, &left[position].0) {
+            continue;
+        }
+        left[position].1 -= required;
+        if craftable_match(index, inputs, left, slot + 1, budget) {
+            return true;
+        }
+        left[position].1 += required;
+    }
+    false
+}
 
 /// Which recipe-browser-style focus the R/U/W hotkeys request on the hovered stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3406,6 +3550,8 @@ enum TextSurface {
     BookEditor,
     /// Anvil rename field on the open container screen.
     ContainerRename,
+    /// Recipe-book search field on the open container screen.
+    RecipeBookSearch,
     /// Creative inventory search tab.
     CreativeSearch,
     /// Recipe-overlay search inside an open container.
@@ -3511,6 +3657,12 @@ pub struct GpuApp {
     credits_screen: Option<megu_ui::gameplay_screens::EndCreditsState>,
     credits_ack_pending: bool,
     merchant_offer_signature: Option<(u8, u64)>,
+    /// Cache key of the recipe-book snapshot synced onto the open container
+    /// screen: `(window_id, book ordinal, unlocked, highlighted, inventory,
+    /// open/filter flags)`. Rebuilding it walks the whole loaded recipe index, so
+    /// it is rebuilt only when one of those inputs changes — including the
+    /// book's own open/filter bits, which the toggle mirrors locally.
+    recipe_book_signature: Option<(u8, i32, usize, usize, usize, u8)>,
     /// `container_screen` currently holds the client-side window-0 player
     /// inventory opened by `E` (not a server `open_screen`).
     own_inventory_open: bool,
@@ -5091,6 +5243,7 @@ impl GpuApp {
             credits_screen: None,
             credits_ack_pending: false,
             merchant_offer_signature: None,
+            recipe_book_signature: None,
             own_inventory_open: false,
             seen_container_click_drops: 0,
             advancements_open: false,
@@ -9516,6 +9669,13 @@ impl GpuApp {
             return Some(S::ContainerRename);
         }
         if self
+            .container_screen
+            .as_ref()
+            .is_some_and(|s| s.recipe_book_search_focused())
+        {
+            return Some(S::RecipeBookSearch);
+        }
+        if self
             .creative_inventory
             .as_ref()
             .is_some_and(|state| state.tab == megu_ui::creative_screen::CreativeTab::Search)
@@ -9775,6 +9935,22 @@ impl GpuApp {
         if self
             .container_screen
             .as_ref()
+            .is_some_and(|screen| screen.recipe_book_search_focused())
+        {
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                if let Some(book) = self
+                    .container_screen
+                    .as_mut()
+                    .and_then(ContainerScreenState::recipe_book_mut)
+                {
+                    book.push_search_char(ch);
+                }
+            }
+            return Vec::new();
+        }
+        if self
+            .container_screen
+            .as_ref()
             .is_some_and(|screen| screen.rename_focused)
         {
             let used = self
@@ -9999,6 +10175,11 @@ impl GpuApp {
                 }
             }
             S::ContainerRename => self.container_screen.as_ref()?.rename_text.clone(),
+            S::RecipeBookSearch => self
+                .container_screen
+                .as_ref()?
+                .recipe_book()
+                .map(|book| book.search.clone())?,
             S::CreativeSearch => self.creative_inventory.as_ref()?.search.clone(),
             S::RecipeOverlaySearch | S::RecipeSearch => self.ui.recipe_browser.search.clone(),
             S::ModSearch => self.ui.mod_manager.search.clone(),
@@ -10072,6 +10253,15 @@ impl GpuApp {
             S::CreativeSearch => {
                 if let Some(creative) = &mut self.creative_inventory {
                     creative.set_search(String::new());
+                }
+            }
+            S::RecipeBookSearch => {
+                if let Some(book) = self
+                    .container_screen
+                    .as_mut()
+                    .and_then(ContainerScreenState::recipe_book_mut)
+                {
+                    book.set_search(String::new());
                 }
             }
             S::RecipeOverlaySearch | S::RecipeSearch | S::ModSearch => {
@@ -12937,9 +13127,6 @@ impl GpuApp {
                         if screen.schema().screen == MenuScreenKind::BookView {
                             screen.set_book_pages(lectern_book_pages(open.slots.get(&0)));
                         }
-                        if screen.ghost_recipe != open.ghost_recipe {
-                            screen.ghost_recipe.clone_from(&open.ghost_recipe);
-                        }
                     }
                 }
             }
@@ -12994,9 +13181,6 @@ impl GpuApp {
                                 }
                             }));
                         }
-                        if screen.ghost_recipe != live.player_ghost_recipe {
-                            screen.ghost_recipe.clone_from(&live.player_ghost_recipe);
-                        }
                     }
                 } else if self.container_screen.take().is_some() {
                     self.maybe_regrab();
@@ -13016,6 +13200,102 @@ impl GpuApp {
             .is_some_and(|live| live.player_abilities.instabuild());
         if let Some(screen) = self.container_screen.as_mut() {
             screen.set_infinite_materials(infinite_materials);
+        }
+    }
+
+    /// Sync the open container screen's `RecipeBookComponent` from the two
+    /// authorities that own it: the session's wire book (`recipe` packet state)
+    /// and the loaded recipe data.
+    ///
+    /// Rebuilt only when the window, the book, the reported id sets or the
+    /// player inventory change — the entry scan walks the whole recipe index.
+    fn sync_recipe_book_screen(&mut self) {
+        let Some((kind, window_id, lang)) = self.container_screen.as_ref().and_then(|screen| {
+            screen
+                .recipe_book_kind()
+                .map(|kind| (kind, screen.window_id, screen.ui_language))
+        }) else {
+            self.recipe_book_signature = None;
+            return;
+        };
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        if !matches!(live.status, SessionStatus::Playing) {
+            return;
+        }
+        // `place_ghost_recipe` belongs to the window it named and is independent
+        // of the settings/entry snapshot, so it syncs before the cache gate.
+        let ghost = live
+            .ghost_recipe
+            .as_ref()
+            .filter(|(ghost_window, _)| *ghost_window == window_id)
+            .map(|(_, recipe)| recipe.clone());
+        if let Some(screen) = self.container_screen.as_mut() {
+            if screen.ghost_recipe != ghost {
+                screen.ghost_recipe = ghost;
+            }
+        }
+        let wire = &live.recipe_book;
+        let Some(settings) = wire.book(kind.wire_id()).copied() else {
+            return;
+        };
+        let signature = (
+            window_id,
+            kind.wire_id(),
+            wire.unlocked.len(),
+            wire.highlighted.len(),
+            live.player_inventory_state_id.max(0) as usize,
+            u8::from(settings.gui_open) | (u8::from(settings.filtering_craftable) << 1),
+        );
+        if self.recipe_book_signature == Some(signature) {
+            return;
+        }
+        let counts = &self.ui.recipe_browser.inventory;
+        let index = &self.ui.recipe_browser.index;
+        let mut book = RecipeBookUiState::new(kind, lang);
+        book.open = settings.gui_open;
+        book.filtering_craftable = settings.filtering_craftable;
+        book.highlighted = wire.highlighted.clone();
+        for recipe in &index.recipes {
+            if !wire.unlocked.contains(&recipe.id) {
+                continue;
+            }
+            if recipe_book_of_category(&recipe.category) != Some(kind) {
+                continue;
+            }
+            book.entries.push(recipe_book_entry(index, counts, recipe));
+        }
+        // Tabs: the book's `All` plus one per distinct category the entries
+        // declare. Membership comes from the recipe data — `recipe_ingest`
+        // does not carry the recipe JSON `"category"` field yet, so today every
+        // entry reports `All` and the row is the `All` tab alone; when the
+        // extractor lands, a new category joins the row with no change here.
+        let mut tabs = vec![RecipeBookTab::all(lang)];
+        for entry in &book.entries {
+            if entry.tab != RECIPE_BOOK_ALL_TAB && !tabs.iter().any(|tab| tab.id == entry.tab) {
+                tabs.push(RecipeBookTab {
+                    id: entry.tab.clone(),
+                    label: crate::recipe_ingest::humanize_id(&entry.tab),
+                });
+            }
+        }
+        book.tabs = tabs;
+        self.recipe_book_signature = Some(signature);
+        if let Some(screen) = self.container_screen.as_mut() {
+            screen.set_recipe_book(book);
+        }
+    }
+
+    /// Drain the actions a container click queued beyond its primary one.
+    fn flush_container_pending_actions(&mut self) {
+        let pending = self
+            .container_screen
+            .as_mut()
+            .map(ContainerScreenState::take_pending_actions)
+            .unwrap_or_default();
+        for action in pending {
+            self.dispatch_workstation_action(action);
         }
     }
 
@@ -13455,6 +13735,10 @@ impl GpuApp {
     }
 
     fn container_mouse_input(&mut self, state: ElementState, button: MouseButton) -> bool {
+        // Read the modifiers before the screen borrow: `shift_held` takes the
+        // whole `Window`, and the recipe book's `make_all` flag is the vanilla
+        // shift-click.
+        let shift = self.shift_held();
         let Some(screen) = &mut self.container_screen else {
             return false;
         };
@@ -13505,7 +13789,8 @@ impl GpuApp {
                     screen.beacon_secondary,
                     screen.selected_trade_index,
                 );
-                let workstation_action = screen.click_at_device(space, mx, my, button_id);
+                let workstation_action =
+                    screen.click_at_device_mods(space, mx, my, button_id, shift);
                 let after = (
                     screen.rename_focused,
                     screen.beacon_primary,
@@ -15039,6 +15324,9 @@ impl GpuApp {
         // frame renders with.
         self.tick_live_interactions(dt, gameplay_modal_open);
         self.sync_recipe_browser_side_state();
+        // The book's craftable-only filter reads the inventory mirror that call
+        // just refreshed, so the screen sync runs after it.
+        self.sync_recipe_book_screen();
         (rain_level, rain_wetness)
     }
 
@@ -17734,6 +18022,22 @@ impl GpuApp {
             && self
                 .container_screen
                 .as_ref()
+                .is_some_and(|screen| screen.recipe_book_search_focused())
+        {
+            if let Some(book) = self
+                .container_screen
+                .as_mut()
+                .and_then(ContainerScreenState::recipe_book_mut)
+            {
+                book.pop_search_char();
+            }
+            return;
+        }
+        if pressed
+            && code == KeyCode::Backspace
+            && self
+                .container_screen
+                .as_ref()
                 .is_some_and(|screen| screen.rename_focused)
         {
             let action = self
@@ -19449,6 +19753,11 @@ impl ApplicationHandler for GpuApp {
                     }
                 } else if self.container_screen.is_some() && !self.container_suspended_for_recipe {
                     self.container_mouse_input(state, button);
+                    // A recipe-book click can emit two serverbound packets
+                    // (`recipe_book_seen_recipe` + `place_recipe`): the screen
+                    // queues the second, and it is dispatched once the click
+                    // path has released its screen borrow.
+                    self.flush_container_pending_actions();
                 } else if self.cursor_grabbed && !self.has_gameplay_modal() {
                     // Grabbed in-game clicks: crosshair dig/place/attack
                     // dispatch into the live session.
@@ -28034,6 +28343,137 @@ mod tests {
         app.update_spectator_view(0.016);
         assert_eq!(app.session_view_camera().position, local);
         assert!(app.live.as_ref().unwrap().world.camera_entity_id.is_none());
+    }
+
+    /// End-to-end recipe-book wiring: the clientbound `recipe` state, the loaded
+    /// recipe data and the player-inventory mirror meet on the open container
+    /// screen as one book snapshot, the ghost recipe reaches that same screen,
+    /// and the open book docks its panel against the shifted container panel.
+    #[test]
+    fn recipe_book_snapshot_wires_wire_state_and_recipe_data_onto_the_screen() {
+        use megu_client::protocol::{
+            ClientPlayEvent, PlayEvent, WireRecipeBookSettings, WireRecipeBookUpdate,
+        };
+        use megu_ui::recipe_browser::{ItemStack, RecipeIngredient};
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+
+        // One loaded crafting recipe, one unlocked id, one ingredient on hand.
+        let mut recipe = Recipe::new("megu:test_planks", RecipeCategory::CraftingShaped);
+        recipe
+            .inputs
+            .push(RecipeIngredient::item("megu:test_log", 1));
+        recipe.outputs.push(ItemStack {
+            item: "megu:test_planks".to_owned(),
+            count: 4,
+        });
+        recipe.grid = Some(vec![
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]);
+        app.ui.recipe_browser.index.recipes.push(recipe);
+        app.ui
+            .recipe_browser
+            .index
+            .items
+            .push(ItemEntry::new("megu:test_planks", "Test Planks"));
+        app.ui
+            .recipe_browser
+            .inventory
+            .insert("megu:test_log".to_owned(), 2);
+
+        let mut settings = Vec::new();
+        for book in 0..4 {
+            settings.push(WireRecipeBookSettings {
+                open: book == 0,
+                filtering: false,
+            });
+        }
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::RecipeBookUpdate(Box::new(
+            WireRecipeBookUpdate {
+                state: 0,
+                settings,
+                recipes: vec!["megu:test_planks".to_owned()],
+                highlights: vec!["megu:test_planks".to_owned()],
+            },
+        ))))
+        .expect("recipe update");
+        app.attach_live(live);
+        app.ui.screen = Screen::InGameHud;
+        app.live
+            .as_mut()
+            .unwrap()
+            .apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
+                window_id: 2,
+                menu_type: 12,
+                title_nbt: Vec::new(),
+            }))
+            .unwrap();
+        app.sync_container_screen();
+        app.sync_recipe_book_screen();
+
+        let screen = app.container_screen.as_ref().expect("crafting screen");
+        let book = screen.recipe_book().expect("book synced from the wire");
+        assert_eq!(book.kind, RecipeBookKind::Crafting);
+        assert!(book.open, "the wire settings open the crafting book");
+        assert_eq!(
+            book.entries.len(),
+            1,
+            "the unlocked id resolves to the one loaded recipe"
+        );
+        assert_eq!(book.entries[0].id, "megu:test_planks");
+        assert_eq!(book.entries[0].output, "megu:test_planks");
+        assert_eq!(book.entries[0].output_count, 4);
+        assert!(book.entries[0].craftable, "the inventory holds the log");
+        assert!(book.highlighted.contains("megu:test_planks"));
+
+        app.live
+            .as_mut()
+            .unwrap()
+            .apply_event(ClientPlayEvent::Play(PlayEvent::PlaceGhostRecipe {
+                window_id: 2,
+                recipe: "megu:test_planks".to_owned(),
+            }))
+            .unwrap();
+        app.sync_recipe_book_screen();
+        let screen = app.container_screen.as_ref().expect("crafting screen");
+        assert_eq!(screen.ghost_recipe.as_deref(), Some("megu:test_planks"));
+        assert_eq!(
+            screen.ghost_recipe_cells().get(&1).map(String::as_str),
+            Some("megu:test_log"),
+            "the ghost ingredient lands in the first grid cell"
+        );
+
+        // An open book shifts the container panel right and docks flush left.
+        let panel = screen.panel_rect(640.0, 360.0);
+        let book_panel = screen
+            .recipe_book_panel_rect(640.0, 360.0)
+            .expect("open book");
+        assert_eq!(book_panel.x + book_panel.w as i32 + 1, panel.x);
+        assert_eq!(book_panel.y, panel.y);
+
+        // Closing the window drops the ghost and the screen.
+        app.live
+            .as_mut()
+            .unwrap()
+            .apply_event(ClientPlayEvent::Play(PlayEvent::ContainerClose {
+                window_id: 2,
+            }))
+            .unwrap();
+        app.sync_container_screen();
+        assert!(app.container_screen.is_none());
+        assert_eq!(app.live.as_ref().unwrap().ghost_recipe, None);
     }
 
     /// `SessionStatus::Disconnected` → `Screen::Disconnected` with the

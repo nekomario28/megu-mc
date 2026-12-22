@@ -2548,6 +2548,10 @@ pub enum PlayEvent {
     UpdateTags {
         registries: Vec<WireTagRegistry>,
     },
+    /// `recipe` (767 play `0x41`, `ClientboundRecipePacket`) — the recipe
+    /// book's `init`/`add`/`remove` state transition. Boxed because the
+    /// `init` body carries every unlocked recipe id of the session.
+    RecipeBookUpdate(Box<WireRecipeBookUpdate>),
     Disconnect(String),
     Other(i32),
 }
@@ -9208,20 +9212,20 @@ impl ProtocolClient {
                 Ok(PlayEvent::Other(pid))
             }
             Some("recipe") if !self.wire_26x() => {
+                // `ClientPacketListener.handleUpdateRecipes` applies the
+                // settings to `ClientRecipeBook` and then switches on the
+                // `State` enum (`aee.a`): `INIT` replaces the unlocked and
+                // highlighted sets, `ADD` inserts, `REMOVE` deletes. The
+                // decoded envelope is therefore a real consumer event, not an
+                // accounted `Other`.
                 let update = decode_recipe_book_update(body);
-                self.note_decoded_summary(
-                    pid,
-                    "recipe",
-                    update.map(|update| {
-                        format!(
-                            "state {} ({} recipes, {} highlights)",
-                            update.state,
-                            update.recipes.len(),
-                            update.highlights.len()
-                        )
-                    }),
-                );
-                Ok(PlayEvent::Other(pid))
+                match update {
+                    Ok(update) => Ok(PlayEvent::RecipeBookUpdate(Box::new(update))),
+                    Err(err) => {
+                        self.note_s2c(pid, S2cUnmodeled::InvalidBody, Some("recipe"), Some(&err));
+                        Ok(PlayEvent::Other(pid))
+                    }
+                }
             }
             Some("start_configuration") if !self.wire_26x() => {
                 decode_start_configuration(body)?;
@@ -11418,6 +11422,75 @@ mod tests {
         assert!(decode_recipe_book_update(&recipe_book_body(3, &[], &[])).is_err());
     }
 
+    /// The `recipe` family is a consumed event now, not an accounted
+    /// `Other`: every `aee.a` state reaches the session as
+    /// [`PlayEvent::RecipeBookUpdate`], and a malformed body is tolerated as
+    /// `Other` while being charged to the ledger as an invalid body.
+    #[test]
+    fn recipe_book_update_reaches_the_session_as_a_typed_event() {
+        let mut client = table_client(megu_proto::ProtocolVersion::V1_21_1);
+        let pid = play_id(&client, "recipe");
+
+        for (state, body_recipes, body_highlights) in [
+            (0, &["minecraft:stick", "minecraft:torch"][..], &["minecraft:torch"][..]),
+            (1, &["minecraft:torch"][..], &[][..]),
+            (2, &["minecraft:stick"][..], &[][..]),
+        ] {
+            let body = recipe_book_body(state, body_recipes, body_highlights);
+            let event = client
+                .decode_play_event_by_name("recipe", &body)
+                .unwrap_or_else(|err| panic!("state {state} decodes: {err}"));
+            let PlayEvent::RecipeBookUpdate(update) = event else {
+                panic!("state {state} must be a typed recipe-book event");
+            };
+            assert_eq!(update.state, state);
+            assert_eq!(update.settings.len(), RECIPE_BOOK_TYPE_COUNT);
+            assert_eq!(update.recipes.len(), body_recipes.len());
+            assert_eq!(update.highlights.len(), body_highlights.len());
+        }
+        // Consumed families are not counted as unmodeled frames.
+        assert!(client.s2c_ledger.tally(pid).is_none());
+
+        // A body past the state enum is tolerated, and charged.
+        let event = client
+            .decode_play_event(pid, &recipe_book_body(3, &[], &[]))
+            .expect("a malformed recipe body never aborts the session");
+        assert!(matches!(event, PlayEvent::Other(pid_seen) if pid_seen == pid));
+        assert_eq!(
+            client.s2c_ledger.tally(pid).map(|tally| tally.cause),
+            Some(S2cUnmodeled::InvalidBody)
+        );
+    }
+
+    /// The three serverbound recipe-book packets keep their Protocol 767
+    /// field order: `recipe_book_change_settings` = VarInt book + two bools,
+    /// `recipe_book_seen_recipe` = one identifier, `place_recipe` = window id
+    /// byte, identifier, `make_all` bool.
+    #[test]
+    fn serverbound_recipe_book_packets_encode_vanilla_field_order() {
+        let (name, payload) = encode_recipe_book_change_settings(2, true, false);
+        assert_eq!(name, "recipe_book_change_settings");
+        let mut r = WireReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert!(r.read_bool().unwrap());
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+
+        let (name, payload) = encode_recipe_book_seen_recipe("minecraft:torch");
+        assert_eq!(name, "recipe_book_seen_recipe");
+        let mut r = WireReader::new(&payload);
+        assert_eq!(r.read_string(32767).unwrap(), "minecraft:torch");
+        assert_eq!(r.remaining(), 0);
+
+        let (name, payload) = encode_place_recipe(7, "minecraft:torch", true);
+        assert_eq!(name, "place_recipe");
+        let mut r = WireReader::new(&payload);
+        assert_eq!(r.read_u8().unwrap(), 7);
+        assert_eq!(r.read_string(32767).unwrap(), "minecraft:torch");
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+    }
+
     #[test]
     fn update_tags_walks_registries_tags_and_ids() {
         let registries = decode_update_tags(&update_tags_body(
@@ -11489,11 +11562,6 @@ mod tests {
                 debug_sample_body(0, &[1, 2, 3]),
                 S2cUnmodeled::DecodedNoConsumer,
             ),
-            (
-                "recipe",
-                recipe_book_body(1, &["minecraft:torch"], &[]),
-                S2cUnmodeled::DecodedNoConsumer,
-            ),
             // The two content-table families: `commands` now walks the
             // `ArgumentTypeInfos` parser payloads and `update_recipes` the
             // `minecraft:recipe_serializer` payloads, so both decode instead of
@@ -11527,10 +11595,10 @@ mod tests {
             assert_eq!(tally.frames, 1, "{name}");
             assert_eq!(tally.cause, cause, "{name}");
         }
-        assert_eq!(client.s2c_ledger.families(), 5);
-        assert_eq!(client.unmodeled_s2c_frames(), 5);
+        assert_eq!(client.s2c_ledger.families(), 4);
+        assert_eq!(client.unmodeled_s2c_frames(), 4);
         let summary = client.unmodeled_s2c_summary().expect("summary");
-        assert!(summary.contains('5'), "{summary}");
+        assert!(summary.contains('4'), "{summary}");
     }
 
     #[test]
