@@ -51,3 +51,52 @@ claims:
 Any FAIL is a regression: `--strict` is the gate in
 `tools/run_fast_gates.py`, and `tools/docs_sync_audit.py --strict` keeps
 this document's gate list and scorecard in sync with the audit tool itself.
+
+## Hook and packet coverage (the width axis)
+
+The eleven gates above each assert one survival *behaviour*. They do not
+assert that every vanilla hook exists, so four completeness audits own the
+width axis and every one of them currently reports 0 gaps:
+
+| Audit | Unit it counts | Coverage |
+|---|---|---|
+| `python3 tools/vanilla_block_hook_completeness_audit.py --strict` | per-block hooks — `random_tick` 38/38, `entity_inside` 24/24, `server_tick` 8/8, `fall_on` 8/8, `step_on` 6/6 | 84 block hooks at 100% |
+| `python3 tools/vanilla_mechanics_completeness_audit.py --strict` | mechanics hooks — `spawn_placements` 74/74, `finalize_spawn` 38/38, `thunder_hit` 6/6, `custom_spawners` 5/5, `shearable` 4/4 | 166 mechanics hooks at 100% |
+| `python3 tools/vanilla_interaction_completeness_audit.py --strict` | interactions — `item_use_and_use_on` 53/53, `gamerules` 51/51, `mob_interact` 34/34, `mob_effects` 9/9, `mob_env_vulnerabilities` 5/5 | 213 interactions at 100% |
+| `python3 tools/v767_total_parity_audit.py` | Protocol 767 packet ids and registry entries against the pinned jar | Play C2S 58/58, Play S2C 124/124, Configuration S2C 17/17 and C2S 8/8, Login S2C 6/6 and C2S 5/5; registries `minecraft:block` 1060/1060, `minecraft:item` 1333/1333, `minecraft:entity_type` 130/130, `minecraft:menu` 25/25, `minecraft:data_component_type` 57/57, with the `missing_server` / `missing_client` lists empty |
+
+`python3 tools/opt_wiring_audit.py` covers the optimisation seams the same
+way (64/64 invariants wired, 0 dead), and `python3 tools/run_fast_gates.py`
+runs 106 gates once `tests/live_playability_e2e_test.py` is present (105 in
+`GATES` plus that conditional entry).
+
+A coverage count is not a behavioural proof: the gates above remain the
+authority for *what the hooks do*. The hook audits only prove that no hook
+was silently dropped — the defect class they catch is a vanilla handler that
+was simply never ported, which is how per-block `randomTick`/`fallOn`
+handlers such as the farm block arrived later than the tick loop itself
+(`7c1ab7992`).
+
+## Recently closed parity work
+
+- **Multi-dimension ticks and data-driven tables** (`afcad36a1`) — per-
+  dimension random/block/server ticks run for Nether and End as well as the
+  Overworld, and biome tags plus block predicates are now read from generated
+  artifacts instead of hand-maintained membership lists.
+- **Zero-setup singleplayer** (`726a5b4ce`, `416068dd4`) — the server
+  synthesises the configuration stream and the block-state fact columns from
+  a vanilla `1.21.1.jar` plus the pinned MIT `blocks_1211.json`, so the
+  parity path no longer depends on a previously captured
+  `config_packets.bin`. [tests/zero_setup_singleplayer_test.py](../tests/zero_setup_singleplayer_test.py)
+  proves it over a live Protocol 767 two-boot session.
+- **Visual parity** (`850127052`) — per-destroy-stage crack decals, sRGB sky
+  and cloud tinting, entity/BER atlas reads pinned to LOD 0, CJK HUD/chat
+  and 9-slice alignment, IME cursor anchoring, and HiDPI scaling; entity
+  layer separation and the Glowing outline landed in `d23758736` and
+  `9158b446a`.
+- **Hot-path allocation removal** (`33f8509c1`) — per-frame/per-block
+  allocations removed and loop invariants hoisted; `opt_wiring_audit`
+  stays fully wired.
+
+These are visual and lifecycle facts, not survival gates, so they are
+recorded here as context rather than added to the gate table above.

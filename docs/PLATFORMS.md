@@ -29,7 +29,7 @@ source-buildable but are not published.
 Every archive is verified against its own `release-manifest.json` during
 the release build and again at publish time; the GitHub Release then
 attaches a single aggregated `megu-<version>-release-manifest.json`
-covering all twelve targets instead of twelve per-target files.
+covering every published target instead of one manifest file per target.
 
 SteamOS is served by `linux-x86_64` (glibc): Steam Deck's SteamOS image is
 Arch/glibc-based and runs both the server and the GPU client natively.
@@ -85,6 +85,54 @@ buffer (`Backend::None`), which is correct but loses desktop integration.
 `lib.rs` and `window.rs` already gate on `unix, not(macos)` and pick up the
 BSDs for free. Verified: `cargo check --target x86_64-unknown-freebsd` for
 `client-gpu` completes on the pinned 1.98.0 toolchain.
+
+## End-user installer bundles
+
+The release also publishes four **universal bundles** — one per end-user
+desktop platform — next to the per-target archives above. These are what the
+one-line install scripts consume, and `SHA256SUMS.txt` covers every published
+asset:
+
+| Platform | Bundle | Contents |
+| --- | --- | --- |
+| Windows x86_64 | `megu-windows-x64.zip` | `megu` + `megu-client-gpu` + `megu-installer` |
+| macOS (Apple Silicon + Intel) | `megu-macos-universal.tar.gz` | the same three, `lipo`-joined into one universal Mach-O set on the `macos-universal` lane |
+| Linux x86_64 | `megu-linux-x64.tar.gz` | `megu` + `megu-client-gpu` + `megu-installer` |
+| Linux ARM64 | `megu-linux-arm64.tar.gz` | the same three, aarch64 |
+
+`tools/install_windows.ps1`, `tools/install_macos.sh` and
+`tools/install_linux.sh` verify the bundle against `SHA256SUMS.txt` and then
+drive `megu-installer` to register `Megu (1.21.1)` as a version in the
+Official Minecraft Launcher or Prism Launcher. The zero-bloat contract they
+hold to:
+
+- the launcher version (plus its binaries under `~/.minecraft/bin`) is the
+  only thing created — no Desktop/Start Menu/Dock shortcuts, no
+  `/Applications` copy, no PATH or shell-profile edit;
+- launcher binaries are replaced by a staged copy plus a rename, so an
+  upgrade while the previous client runs cannot hit `ETXTBSY` or leave a
+  half-written binary;
+- every run prunes the pre-beta.12 layouts (`%LOCALAPPDATA%\megu` and its
+  dead User PATH entry on Windows, `~/.local/share/megu/megu-v*` and the
+  `~/.local/bin` symlinks on Linux) and leaves unrelated paths alone;
+- the default is `client --no-runtime-data` (multiplayer only); local
+  singleplayer runtime data needs an explicit
+  `--accept-eula --download-vanilla-server`.
+
+Linux selection is by `uname -m` (`x86_64`/`amd64` → `linux-x64`,
+`aarch64`/`arm64` → `linux-arm64`); a musl host is refused with a pointer to
+`MEGU_TARGET` and the opt-in musl lanes above rather than silently running a
+glibc binary. macOS is always the universal tarball; the script clears the
+quarantine attribute after verification.
+
+Opt-in extra lanes keep their per-target tarballs beside the four bundles, so
+nothing on the Tier 1 / Tier 1.5 tables above changes when the installer
+scheme does. The install paths these scripts produce are validated by
+[tools/installer_e2e.py](../tools/installer_e2e.py) and
+[tests/zero_setup_singleplayer_test.py](../tests/zero_setup_singleplayer_test.py);
+see [installer-e2e.md](installer-e2e.md) for both harnesses and
+[RELEASE_AND_DISTRIBUTION_PLAN.md](RELEASE_AND_DISTRIBUTION_PLAN.md) for the
+distribution-side plan.
 
 ## Explicit non-goals
 

@@ -14,6 +14,11 @@ building anything**: it never invokes cargo, rustc, java, or a downloader.
 It complements [tests/release_bundle_test.py](../tests/release_bundle_test.py):
 that suite proves the release *tarball* carries the right members; this
 harness proves the installer *produces* the right installed tree from them.
+Two further harnesses cover what the installer cannot: the
+[zero-setup singleplayer gate](#zero-setup-singleplayer-gate) proves a fresh
+install needs no generated runtime data, and the
+[OS install scripts](#zero-bloat-os-install-scripts) prove the one-line
+installs on each platform leave nothing behind.
 
 ## Inputs — environment variables
 
@@ -116,3 +121,114 @@ exercised.
   each produce the expected FAIL, proving the post-install checks actually
   bite;
 - a live run without `MEGU_E2E_INSTALLER` exits 0 with the SKIP line.
+
+## Zero-setup singleplayer gate
+
+[tests/zero_setup_singleplayer_test.py](../tests/zero_setup_singleplayer_test.py)
+proves the claim the installer's default `client --no-runtime-data` install
+rests on: a clean machine plus the player's own vanilla `1.21.1.jar` and the
+pinned MIT `assets/blocks_1211.json` is enough to boot, join, stream chunks,
+save, and reload a singleplayer world — with no `config_packets.bin`, no
+`datapacks/vanilla/`, and no `assets/block_states_1211.json`.
+
+Inputs — all three, or none:
+
+| Variable | Meaning |
+| :--- | :--- |
+| `MEGU_ZERO_SETUP_BIN` | Prebuilt `megu` server binary. **Unset (with the other two) → the run prints SKIP and exits 0.** |
+| `MEGU_ZERO_SETUP_JAR` | Vanilla 1.21.1 server jar (bundler output). |
+| `MEGU_ZERO_SETUP_BLOCKS_JSON` | Generated `assets/blocks_1211.json`. |
+
+A partial set is a `FAIL:` naming the missing inputs and exits 1, never a
+skip. Like the installer harness it consumes prebuilt inputs only — no
+cargo, no rustc, no java, no downloader. The spawned server receives
+`MEGU_VANILLA_JAR`, `MEGU_VERSION_DIR` and `MEGU_WORLD_DIR` pointing into a
+throwaway sandbox whose only asset is `assets/blocks_1211.json`; the
+sandbox refuses to start if it finds `config_packets.bin`, `datapacks/`, or
+`assets/block_states_1211.json` in it.
+
+The live run is a two-boot session over Protocol 767:
+
+| Check | What it proves |
+| :--- | :--- |
+| `boot-1/configuration-stream` | a `select_known_packs` offer, `finish_configuration`, at least 10 `registry_data` packets, and an `update_tags` packet arrive without a capture file. |
+| `boot-1/join-game` | the `0x2b` login names `minecraft:overworld` with a non-zero view distance. |
+| `boot-1/chunk-stream` | at least 25 `level_chunk_with_light` packets arrive with a `chunk_batch_finished` ack. |
+| `boot-1/zero-setup-synthesis` | the server printed its own synthesised block-state facts, synthesised configuration stream, jar datapack load, and jar worldgen markers, so the run measured synthesis rather than a leftover artifact. |
+| `boot-1/save-artifacts` | clean exit 0 after SIGTERM, no fatal stderr, and `world_overlay.bin` + `world_snapshot_manifest.bin` written. |
+| `boot-2/loaded-not-fresh` | the second boot takes no fresh-world spawn decision, and its save publishes a new snapshot generation (newer mtime, different bytes). |
+| `sandbox-tree/after-boot-1`, `after-boot-2` | the sandbox still holds none of the forbidden generated artifacts after either boot. |
+
+`--self-test` covers the harness itself with no server binary: varint and
+frame codecs (plain, compressed, corrupted), the join-game / chunk-envelope /
+registry body decoders, NBT bounds, sandbox cleanliness plus sabotage and
+symlink rejection, the blocks-JSON contract, skip and partial-input
+behaviour, and the child environment.
+
+```sh
+# Hermetic harness self-test (fixture-sized, no artifacts needed).
+python3 tests/zero_setup_singleplayer_test.py --self-test
+
+# Live two-boot proof against prebuilt inputs (central verification path).
+MEGU_ZERO_SETUP_BIN=/path/to/megu \
+MEGU_ZERO_SETUP_JAR=/path/to/server.jar \
+MEGU_ZERO_SETUP_BLOCKS_JSON=/path/to/assets/blocks_1211.json \
+    python3 tests/zero_setup_singleplayer_test.py
+
+# Keep the sandbox to inspect a failure.
+MEGU_ZERO_SETUP_BIN=... MEGU_ZERO_SETUP_JAR=... \
+MEGU_ZERO_SETUP_BLOCKS_JSON=... \
+    python3 tests/zero_setup_singleplayer_test.py --keep --sandbox /data/tmp/zero-setup
+```
+
+Exit status: `0` when every executed check passes or the run skips with a
+printed reason; `1` on any FAIL; `2` on usage errors. It is the 106th entry
+in [tools/run_fast_gates.py](../tools/run_fast_gates.py) (the conditional
+one appended when the file is present).
+
+## Zero-bloat OS install scripts
+
+[tools/install_windows.ps1](../tools/install_windows.ps1),
+[tools/install_macos.sh](../tools/install_macos.sh) and
+[tools/install_linux.sh](../tools/install_linux.sh) download a universal
+bundle, verify it against `SHA256SUMS.txt`, and register `Megu (1.21.1)` in
+the Official Minecraft Launcher (or Prism Launcher). What they deliberately
+do **not** create is the contract their tests enforce:
+
+| Platform | Bundle | What the script leaves behind |
+| :--- | :--- | :--- |
+| Windows x86_64 | `megu-windows-x64.zip` | the launcher version only — no Desktop or Start Menu shortcut, no `%LOCALAPPDATA%\megu` copy, no PATH edit |
+| macOS (Apple Silicon + Intel) | `megu-macos-universal.tar.gz` | the launcher profile only — no `/Applications` copy, no Dock or Desktop item, no shell-profile edit |
+| Linux x86_64 / ARM64 | `megu-linux-x64.tar.gz` / `megu-linux-arm64.tar.gz` | the launcher profile only; `--binaries-only`, `server --dir`, and `portable` stage CLI binaries under `~/.local` by explicit request |
+
+The bundle, the bootstrapper jar, and the expansion staging all live in a
+temporary directory removed on exit. Launcher binaries in `~/.minecraft/bin`
+are replaced by a staged copy plus a rename (`mv -f`, or its Windows
+equivalent) rather than written in place, so upgrading while the previous
+client is still running cannot hit `ETXTBSY` and cannot leave a
+half-written binary.
+
+All three default to `client --no-runtime-data`: a fresh machine has no 1.21.1
+runtime data, so the install stays multiplayer-only until the user passes
+`--accept-eula --download-vanilla-server` (or
+`--vanilla-server-jar`/`--vanilla-client-jar`) themselves. Every run also
+prunes the pre-beta.12 layouts so an upgrade never leaves a second
+installation: `%LOCALAPPDATA%\megu` plus the dead User PATH entry on Windows,
+and `~/.local/share/megu/megu-v*` bundles plus the `~/.local/bin` symlinks on
+Linux. Unrelated files and symlinks pointing elsewhere are left untouched.
+
+Linux picks `linux-x64` for `x86_64`/`amd64` and `linux-arm64` for
+`aarch64`/`arm64`; a musl host is refused with a message pointing at
+`MEGU_TARGET` (`linux-x86_64-musl` or `linux-arm64-musl`, published as opt-in
+extra lanes), and any other architecture lists the supported targets instead
+of guessing. Overrides: `MEGU_VERSION`, `MEGU_GITHUB_REPO`,
+`MEGU_RELEASE_BASE_URL`; the Windows script takes `-Version`, `-Prism`,
+`-MinecraftDir`, and `-Uninstall`.
+
+These claims are pinned by [tests/install_linux_test.py](../tests/install_linux_test.py),
+[tests/install_macos_test.py](../tests/install_macos_test.py) and
+[tests/install_windows_test.py](../tests/install_windows_test.py), which
+assert the atomic replace helper is the only writer, that a bare invocation
+leaves no `~/.local` clutter, that legacy cleanup runs only after a
+successful install and only over the documented layout, and that no shortcut
+or PATH mutation exists outside the uninstall path.

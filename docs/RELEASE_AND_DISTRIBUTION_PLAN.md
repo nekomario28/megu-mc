@@ -53,6 +53,40 @@
 
 対応 Minecraft バージョンは `1.21.1` と `26.3`（`--mc-version`）。
 
+#### ワンライン導入スクリプト（零残留）
+
+プレイヤーが最初に触れる経路は [tools/install_windows.ps1](../tools/install_windows.ps1)
+/ [tools/install_macos.sh](../tools/install_macos.sh) /
+[tools/install_linux.sh](../tools/install_linux.sh) の 3 本。universal bundle を
+取得して `SHA256SUMS.txt` で検証し、`megu-installer` を呼んで
+`Megu (1.21.1)` を Official Launcher か Prism に登録する。
+
+- **残すのはランチャーのバージョンだけ。** bundle・bootstrapper JAR・展開用
+  staging は終了時に消える一時ディレクトリに置く。Desktop / Start Menu /
+  Dock のショートカット、`/Applications` へのコピー、PATH や shell profile の
+  編集は行わない。
+- **バイナリは原子的に置換。** `~/.minecraft/bin` の実体は staging コピー +
+  rename（`mv -f`）で差し替えるため、旧クライアントが走っていても `ETXTBSY`
+  にならず、半端な書き込みも残らない。
+- **既定は `client --no-runtime-data`（マルチプレイ専用）。** 新しいマシンには
+  1.21.1 の runtime data が無いため、シングルプレイ用データは利用者が
+  `--accept-eula --download-vanilla-server` を明示したときだけ生成する。
+- **旧レイアウトは毎回掃除。** beta.12 以前が作った `%LOCALAPPDATA%\megu` と
+  死んだ User PATH エントリ（Windows）、`~/.local/share/megu/megu-v*` と
+  `~/.local/bin` の symlink（Linux）を削除する。無関係なファイルや別を指す
+  symlink には触れない。
+- **Linux は `uname -m` で選択**（`x86_64`/`amd64` → `linux-x64`、
+  `aarch64`/`arm64` → `linux-arm64`）。musl ホストは glibc バイナリを黙って
+  実行せず、`MEGU_TARGET`（`linux-x86_64-musl` / `linux-arm64-musl`）を案内して
+  停止する。macOS は常に universal tarball で、検証後に quarantine 属性を外す。
+- **上書き用 env**: `MEGU_VERSION` / `MEGU_GITHUB_REPO` / `MEGU_RELEASE_BASE_URL`。
+  Windows 版は `-Version` / `-Prism` / `-MinecraftDir` / `-Uninstall` を取る。
+
+導入結果の検証は [installer-e2e.md](installer-e2e.md)（`tools/installer_e2e.py`
+と `tests/zero_setup_singleplayer_test.py`）、スクリプト自体の契約は
+`tests/install_windows_test.py` / `tests/install_macos_test.py` /
+`tests/install_linux_test.py` が固定する。
+
 #### Operator / release 手順
 
 ```bash
@@ -115,18 +149,32 @@ Windows `.exe` 名（`megu-client-gpu.exe` 等）も `--gameDir` /
 
 [.github/workflows/release.yml](../.github/workflows/release.yml) は
 12 target のクロスプラットフォームビルドと、アーカイブごとの
-`tools/release_bundle.py verify` を持つ。公開時の成果物セットは
-target-dependent で、全 OS 共通の単一形ではない:
+`tools/release_bundle.py verify` を持つ。公開物の一次形は **4 つの
+universal bundle** で、ターゲット別 tarball は opt-in の追加レーンにだけ付く:
+
+| Platform | 公開 asset | 同梱 binary |
+|---|---|---|
+| Windows x86_64 | `megu-windows-x64.zip` | `megu`, `megu-client-gpu`, `megu-installer` |
+| macOS（Apple Silicon + Intel） | `megu-macos-universal.tar.gz` | 同 3 つを `lipo` で universal 化 |
+| Linux x86_64 | `megu-linux-x64.tar.gz` | 同上 |
+| Linux ARM64 | `megu-linux-arm64.tar.gz` | 同上 |
+| opt-in 追加レーン | `megu-<version>-<target>.tar.gz` | 下のレーン表の通り |
+
+各公開レーンから `megu-installer-<target>` を単体でも取り出して添付する。
+ビルドレーンと同梱 binary は target-dependent で、全 OS 共通の単一形ではない:
 
 | Lane | Targets | 同梱 binary |
 |---|---|---|
-| full desktop | `linux-x86_64`, `linux-arm64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`, `windows-arm64` | `megu`, `megu-client-gpu`, `megu-installer` |
 | server-only | `linux-x86_64-musl`, `linux-arm64-musl`, `freebsd-x86_64`, `linux-riscv64` | `megu`, `megu-installer` |
 | dynamic-musl client | `linux-x86_64-musl-client`, `linux-arm64-musl-client` | `megu-client-gpu` のみ |
 
-AppImage / `.msi` / macOS universal `.dmg` は現行 workflow の成果物ではない。
-後追いで追加する場合も、まずこの target-dependent matrix と矛盾しない
-ことを [tests/release_workflow_test.py](../tests/release_workflow_test.py) で固定する。
+`macos-arm64` / `macos-x86_64` の生スライスは universal bundle 用の中間物で、
+検証は `package-macos` 内で済ませ、公開はしない。`windows-arm64` は
+`include_extra_targets` を付けた dispatch でのみ走る追加レーン。
+
+AppImage / `.msi` / `.dmg` は現行 workflow の成果物ではない（macOS は
+universal `.tar.gz` のみ）。後追いで追加する場合も、まずこの target-dependent
+matrix と矛盾しないことを [tests/release_workflow_test.py](../tests/release_workflow_test.py) で固定する。
 
 - 各リリースに `SHA256SUMS` と `release-manifest.json` を必ず添付
   （`release_bundle.py verify` が bytes レベルで再検証する）。
@@ -300,7 +348,11 @@ Donation is optional and does not affect features or roadmap.
       0 pending** は達成済み。残る条件は unwired モジュールが全て
       tolerated list 内であること（staged モジュールの新規 unwired
       または consumer 着地による stale exemption で fail しないこと）
-- [ ] `python3 tests/vanilla_live_diff_test.py` — live oracle **18/18 MATCH**
+- [ ] `python3 tests/vanilla_live_diff_test.py` — diff harness 自体の
+      hermetic 検証。実サーバー比較は
+      `python3 tools/vanilla_live_diff.py --megu-bin <binary> --strict` で、
+      登録済み scenario 全件が MATCH であること（scenario の正本は
+      `tools/vanilla_live_diff.py` の `SCENARIOS`）
 - [ ] Clippy 全クレート 0 warnings（[release-checklist.md §1](release-checklist.md) の
       standalone loop、`-D warnings`）
 - [ ] `python3 tools/provenance_check.py --strict-public` — clean export
@@ -316,19 +368,21 @@ Donation is optional and does not affect features or roadmap.
 
 ### 5.2 Build & package
 
-- [ ] `python3 tools/export_public_branch.sh --out ../megu-public --verify`
-- [ ] `python3 tools/release_bundle.py build --binary target/release/megu
-      --out-dir dist --version 0.1.0-beta.3 --target <triple>`
-      + companion `--extra-binary`（client/mod-check/world-migrate/init/gpu）
+- [ ] `bash tools/export_public_branch.sh --out ../megu-public --verify`
+- [ ] `VERSION=<tag から採る版数>` を用意し、
+      `python3 tools/release_bundle.py build --binary target/release/megu
+      --out-dir dist --version "$VERSION" --target <target>`
+      + companion `--extra-binary megu-client-gpu --extra-binary megu-installer`
+      （公開するのはこの 3 バイナリだけで、内部ツールは同梱しない）
 - [ ] `python3 tools/release_bundle.py verify` — manifest + SHA256SUMS +
       per-member records 一致、purity guard 通過
 - [ ] CycloneDX SBOM 生成・添付
-- [ ] `docker build -f docker/Dockerfile -t megu:0.1.0-beta.3 .`
+- [ ] `docker build -f docker/Dockerfile -t megu:"$VERSION" .`
       + EULA negative test 2 件
 
 ### 5.3 Publish
 
-- [ ] `git tag -s v0.1.0-beta.3`（署名推奨）→ push
+- [ ] `git tag -s "v$VERSION"`（署名推奨）→ push
 - [ ] GitHub Release 作成（draft → 公開）。Notes に:
   - clean-room statement（Mojang assets 非同梱、operator が
     `tools/vanilla_data/gen_vanilla_data.sh` で再生成）
