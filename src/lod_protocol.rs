@@ -9,7 +9,7 @@
 // `client-app/src/lod.rs` (`encode_lod_v1` / `decode_lod_v1`).
 
 /// The plugin channel a LOD client registers to opt in.
-const LOD_V1_CHANNEL: &str = "megu:lod_v1";
+pub(crate) const LOD_V1_CHANNEL: &str = "megu:lod_v1";
 
 /// `LOD1` frame constants shared with `client-app/src/lod.rs`.
 const LOD_V1_MAGIC: &[u8; 4] = b"LOD1";
@@ -393,6 +393,108 @@ fn registered_channels(payload: &[u8]) -> impl Iterator<Item = &str> {
         .filter_map(|part| std::str::from_utf8(part).ok())
 }
 
+/// How many `megu:*` channels one connection may advertise. A register payload
+/// is attacker-controlled, so the tracked set is capped like every other
+/// per-peer negotiation table.
+const CLIENT_MEGU_CHANNELS_MAX: usize = 64;
+
+/// Every `megu:*` channel each connection advertised on `minecraft:register`,
+/// keyed by entity id. This is the capability table the server-side Megu
+/// features gate on (`client_supports_megu_channel`): a vanilla client
+/// registers nothing, so it can never receive a `megu:*` frame it cannot read.
+type ClientMeguChannels = HashMap<i32, std::collections::BTreeSet<String>>;
+
+fn client_megu_channels() -> &'static Mutex<ClientMeguChannels> {
+    static CHANNELS: OnceLock<Mutex<ClientMeguChannels>> = OnceLock::new();
+    CHANNELS.get_or_init(|| Mutex::new(ClientMeguChannels::new()))
+}
+
+/// Whether `eid` advertised `channel` on `minecraft:register`.
+fn client_supports_megu_channel(eid: i32, channel: &str) -> bool {
+    client_megu_channels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .is_some_and(|channels| channels.contains(channel))
+}
+
+/// Drop a disconnected connection's registration set with the rest of its
+/// per-eid state (`forget_per_eid_state` calls this).
+fn client_megu_channels_forget(eid: i32) {
+    client_megu_channels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+}
+
+/// Record every `megu:*` channel a `minecraft:register` payload names. The set
+/// is capped at [`CLIENT_MEGU_CHANNELS_MAX`] entries; a peer that floods names
+/// keeps the ones it registered first.
+fn client_megu_channels_register(eid: i32, payload: &[u8]) {
+    let names: Vec<String> = registered_channels(payload)
+        .filter(|name| name.starts_with("megu:"))
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let mut map = client_megu_channels().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(eid).or_default();
+    for name in names {
+        if entry.len() >= CLIENT_MEGU_CHANNELS_MAX {
+            break;
+        }
+        entry.insert(name);
+    }
+}
+
+/// Forget every `megu:*` channel a `minecraft:unregister` payload names.
+fn client_megu_channels_unregister(eid: i32, payload: &[u8]) {
+    let names: Vec<String> = registered_channels(payload).map(str::to_owned).collect();
+    if names.is_empty() {
+        return;
+    }
+    let mut map = client_megu_channels().lock().unwrap_or_else(|e| e.into_inner());
+    let empty = match map.get_mut(&eid) {
+        Some(entry) => {
+            for name in &names {
+                entry.remove(name);
+            }
+            entry.is_empty()
+        }
+        None => return,
+    };
+    if empty {
+        map.remove(&eid);
+    }
+}
+
+/// Drops of a `megu:*` serverbound channel that neither the native dispatch
+/// nor the mod runtime consumed. A silent drop hid a real client/server
+/// mismatch during the claims-GUI bring-up, so every drop is counted and each
+/// distinct channel name is reported once.
+static UNKNOWN_MEGU_C2S_DROPS: AtomicU64 = AtomicU64::new(0);
+/// How many distinct unknown channel names are reported before the report set
+/// stops growing; the counter keeps moving after that.
+const UNKNOWN_MEGU_C2S_NAMES_MAX: usize = 64;
+
+static UNKNOWN_MEGU_C2S_NAMES: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
+
+fn note_unknown_megu_c2s_channel(channel: &str) {
+    let drops = UNKNOWN_MEGU_C2S_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut reported = UNKNOWN_MEGU_C2S_NAMES
+        .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if reported.len() >= UNKNOWN_MEGU_C2S_NAMES_MAX || !reported.insert(channel.to_owned()) {
+        return;
+    }
+    eprintln!(
+        "[spine] no handler consumed a `megu:*` client payload on {channel} \
+         ({drops} dropped so far)"
+    );
+}
+
 /// A `minecraft:register` advertising `megu:lod_v1` flips the client's
 /// opt-in flag on and is answered with the S2C `0x19` echo naming the channel.
 fn lod_v1_register(client: &Client, payload: &[u8]) {
@@ -469,9 +571,12 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
 }
 
 /// C2S `0x12` (Custom Payload) dispatch. `minecraft:register`,
-/// `minecraft:unregister` and the `megu:lod_v1` request channel are handled
-/// here unconditionally; every other non-`minecraft:` channel keeps flowing to
-/// the mod runtime when the `neoforge-events` feature is built.
+/// `minecraft:unregister`, the `megu:lod_v1` request channel and every native
+/// Megu channel (`megu:claims_v1`, `megu:portal_seamless_v1`) are handled here
+/// unconditionally, so they work in a default build and a `mod-suite` build
+/// alike; every other non-`minecraft:` channel keeps flowing to the mod
+/// runtime when the `neoforge-events` feature is built. A `megu:*` channel
+/// nothing consumes is counted and reported instead of vanishing.
 fn custom_payload_c2s(client: &Client, body: &[u8]) {
     let mut sl = body;
     let Some(len) = read_protocol_i32(&mut sl).and_then(|n| usize::try_from(n).ok()) else {
@@ -485,13 +590,28 @@ fn custom_payload_c2s(client: &Client, body: &[u8]) {
         return;
     };
     match channel {
-        "minecraft:register" => lod_v1_register(client, payload),
-        "minecraft:unregister" => lod_v1_unregister(client, payload),
+        "minecraft:register" => {
+            // The capability table and the LOD opt-in are separate facts: the
+            // first is every `megu:*` channel this connection implements, the
+            // second is the LOD echo contract.
+            client_megu_channels_register(client.eid, payload);
+            lod_v1_register(client, payload);
+        }
+        "minecraft:unregister" => {
+            client_megu_channels_unregister(client.eid, payload);
+            lod_v1_unregister(client, payload);
+        }
         LOD_V1_CHANNEL => lod_v1_request(client, payload),
+        megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1 => handle_claims_c2s(client, payload),
+        SEAMLESS_PORTAL_CHANNEL => seamless_portal_c2s(client, payload),
         _ => {
-            if !channel.starts_with("minecraft:")
-                && !live_mod_dispatch_custom_payload(client.eid, channel, payload)
-            {
+            if channel.starts_with("minecraft:") {
+                return;
+            }
+            if !live_mod_dispatch_custom_payload(client.eid, channel, payload) {
+                if channel.starts_with("megu:") {
+                    note_unknown_megu_c2s_channel(channel);
+                }
                 #[cfg(feature = "neoforge-events")]
                 neoforge_payload(client, body);
             }

@@ -281,6 +281,31 @@ fn send_config_custom_payload(
     write_frame(s, &frame, compression)
 }
 
+/// The `megu:*` channels this server speaks natively. Advertising them in the
+/// Configuration phase is how a Megu client learns the server implements them
+/// before it opens any GUI; a vanilla client parses none of these names and
+/// simply ignores the frame, exactly as it ignores an unknown plugin channel.
+const CONFIG_MEGU_REGISTER_CHANNELS: &[&str] = &[
+    megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1,
+    SEAMLESS_PORTAL_CHANNEL,
+    LOD_V1_CHANNEL,
+    megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL,
+];
+
+/// Announce [`CONFIG_MEGU_REGISTER_CHANNELS`] with a Configuration
+/// `custom_payload` on `minecraft:register`. Vanilla's `ClientInformation` /
+/// `MultiPlayerGameMode` treat a registration naming channels they do not know
+/// as a no-op, so this frame costs a vanilla peer nothing and is the only way a
+/// Megu client can tell a capable server from a plain one.
+fn send_config_megu_channel_register(
+    s: &mut TcpStream,
+    compression: Option<usize>,
+) -> std::io::Result<()> {
+    let body = megu_proto::channel_router::encode_register_payload(CONFIG_MEGU_REGISTER_CHANNELS)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}")))?;
+    send_config_custom_payload(s, compression, "minecraft:register", &body)
+}
+
 /// Split a `custom_payload` body into `(channel, payload)`. The channel length
 /// is a protocol VarInt bounded by the frame the caller already size-checked,
 /// so a forged length can only reject the frame.
@@ -1918,6 +1943,12 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             }
         }
     }
+    // `megu:claims_v1`: the player is on the online list and in the world, so
+    // their claim snapshot (the dimension's claimed chunks plus the GUI
+    // metadata and roster) goes out before the play loop takes over. A vanilla
+    // client ignores the unknown plugin channel; nothing else in the join burst
+    // depends on this frame.
+    send_claims_snapshot_to_client(&me, saved_dim);
     Some(PlaySession {
         s,
         client_information_lease,

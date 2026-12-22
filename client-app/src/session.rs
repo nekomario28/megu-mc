@@ -39,9 +39,10 @@ use crate::recovery::{ContainmentOutcome, CrashCircuitBreaker, CrashGuard, Recov
 use crate::replay::{InstantReplayBuffer, ReplayError, ReplayStats};
 use crate::sound_assets::{normalize_sound_name, sound_name_hash};
 use crate::spatial_audio::{
-    AcousticEnvironment, AcousticMaterial, AcousticTracer, ListenerPose, MaterialClass,
-    SharedListenerFdnBus, SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset,
-    SpatialSubtitleCue, VoxelAcousticWorld,
+    AcousticEnvironment, AcousticMaterial, AcousticTracer, InterauralDelay, ListenerPose,
+    MaterialClass, SharedListenerFdnBus, SoundAcousticClass, SoundSource, SpatialAudioEngine,
+    SpatialAudioPreset, SpatialSubtitleCue, VoxelAcousticWorld, vanilla_spatial_image,
+    vanilla_subtitle_cue,
 };
 use crate::world::WorldState;
 use megu_client_mesh::tactile_effects::EnvironmentAudioHint;
@@ -549,10 +550,26 @@ struct Voice {
     cursor: f64,
     /// Samples advanced per output sample (= clamped pitch).
     step: f64,
+    /// This voice's own level — variant volume, packet volume and the
+    /// same-sound admission gain, but **not** `master`/category. [`Self::gain`]
+    /// re-derives the audible gain from it every render, which is what makes
+    /// the ten sliders retroactive for music and long sounds that are already
+    /// playing instead of only for sounds admitted after the drag.
+    base_gain: f32,
     /// Final mix gain: volume × category × master × admission.
     gain: f32,
     /// Steal metric — the voice's submitted loudness.
     loudness: f32,
+    /// `Some(max_range)` for a world-positioned voice admitted while the
+    /// spatial preset is disabled: it renders through
+    /// [`vanilla_spatial_image`] — the vanilla linear range fade, stereo pan
+    /// and (with `directionalAudio`) interaural lag — instead of the engine's
+    /// `Off` passthrough. `None` for spatialized and 2D voices.
+    vanilla_range_m: Option<f32>,
+    /// Mono history carrying the `directionalAudio` interaural lag; only
+    /// written while [`Self::vanilla_range_m`] is set and the mixer's
+    /// directional cue is on.
+    interaural: InterauralDelay,
     label: String,
     category: i32,
     order: u64,
@@ -619,6 +636,36 @@ impl Voice {
     }
 }
 
+/// The live bus gain of one vanilla sound source: `master * category[source]`,
+/// except for `SoundSource.MASTER` (id `0`), whose category slider *is* the
+/// master slider — vanilla reads `getSoundSourceVolume(MASTER)` straight from
+/// `options.getSoundSourceOptionInstance(MASTER)`, so folding in a second copy
+/// of `master` would square the master volume.
+///
+/// One implementation for both mixers: the dedicated `AudioMixCore` folds this
+/// into every voice on each block, and `SoundMixer::render` does the same. That
+/// is the seam that makes the ten sound-option sliders retroactive — a
+/// Master/Music drag moves BGM, jukebox records and rain loops that are already
+/// playing, exactly like vanilla retuning the OpenAL sources it owns, instead
+/// of only affecting sounds admitted after the drag.
+pub fn bus_gain(master: f32, categories: &[f32; 10], category: i32) -> f32 {
+    let master = if master.is_finite() {
+        master.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let index = category.clamp(0, categories.len() as i32 - 1) as usize;
+    if index == 0 {
+        return master;
+    }
+    let gain = categories[index];
+    if gain.is_finite() {
+        master * gain.clamp(0.0, 1.0)
+    } else {
+        master
+    }
+}
+
 /// The live mixer: a bounded typed event queue, per-voice spatialization
 /// through [`SpatialAudioEngine`], category/master volumes, [`AudioLimiter`]
 /// admission and bus limiting, a voice cap with deterministic
@@ -666,6 +713,11 @@ pub struct SoundMixer {
     /// voice scenes, retained after the last voice ends so the tail decays
     /// with the room's real time constant.
     bus_rt60: [f32; 3],
+    /// Vanilla `options.directionalAudio` (HRTF): positional voices heard
+    /// through the vanilla distance law also get the interaural lag of
+    /// [`vanilla_spatial_image`] — a stereo cue only, never Megu's
+    /// occlusion/reverb.
+    directional_audio: bool,
 }
 
 impl SoundMixer {
@@ -695,6 +747,7 @@ impl SoundMixer {
             listener_cell: [i32::MIN; 3],
             reverb_bus: SharedListenerFdnBus::new(sample_rate),
             bus_rt60: [0.0; 3],
+            directional_audio: false,
         }
     }
 
@@ -826,6 +879,23 @@ impl SoundMixer {
     /// Master gain applied to every voice, clamped 0..=1.
     pub fn set_master_gain(&mut self, gain: f32) {
         self.master_gain = gain.clamp(0.0, 1.0);
+    }
+
+    /// Vanilla `options.directionalAudio` (HRTF): while the spatial preset is
+    /// disabled, world-positioned voices additionally get the interaural lag
+    /// [`vanilla_spatial_image`] derives from their azimuth. Purely a stereo
+    /// cue — the distance law, the pan and the absence of reverb/occlusion are
+    /// unchanged, and spatialized presets already carry their own ITD.
+    pub fn set_directional_audio(&mut self, enabled: bool) {
+        self.directional_audio = enabled;
+    }
+
+    /// `true` while any live voice belongs to `category` (vanilla `0..=9` sound
+    /// source id). The synchronous mirror of the mix thread's
+    /// `active_music_voices` probe — a `MusicManager` needs to know whether the
+    /// music channel is still sounding, not the label string.
+    pub fn has_live_voice_in_category(&self, category: i32) -> bool {
+        self.voices.iter().any(|v| v.category == category)
     }
 
     /// Live voice count (test/diagnostic).
@@ -1089,7 +1159,19 @@ impl SoundMixer {
         } else {
             0.0
         };
-        let gain = (volume_out * cat_gain * self.master_gain * admission_gain).clamp(0.0, 1.0);
+        // The voice's own level, independent of the sliders: master and the
+        // category gain are re-applied on every render so a slider drag moves
+        // sounds that are already playing.
+        let base_gain = (volume_out * admission_gain).clamp(0.0, 1.0);
+        let gain = (base_gain * cat_gain * self.master_gain).clamp(0.0, 1.0);
+        // Spatial preset disabled → vanilla OpenAL positional rendering:
+        // linear range fade + stereo pan (+ the `directionalAudio` lag) with no
+        // engine DSP. 2D voices keep the stereo bypass either way.
+        let vanilla_range_m = if bypass_2d || self.preset.enabled() {
+            None
+        } else {
+            Some(ev.max_range_m)
+        };
         let engine = if bypass_2d {
             None
         } else {
@@ -1137,15 +1219,20 @@ impl SoundMixer {
             );
             Some(engine)
         };
-        let mut cue = engine
-            .as_ref()
-            .map(SpatialAudioEngine::subtitle_cue)
-            .unwrap_or(SpatialSubtitleCue {
-                direction: crate::spatial_audio::SubtitleDirection::Center,
-                loudness: gain,
-                distance_m: 0.0,
-                label: String::new(),
-            });
+        let mut cue = match engine.as_ref() {
+            Some(engine) => engine.subtitle_cue(),
+            // Vanilla-mode positional voice: no engine owns the geometry, so
+            // the direction comes from the same pose pair the pan uses.
+            None => match vanilla_range_m {
+                Some(range) => vanilla_subtitle_cue(&self.listener, position, range, gain),
+                None => SpatialSubtitleCue {
+                    direction: crate::spatial_audio::SubtitleDirection::Center,
+                    loudness: gain,
+                    distance_m: 0.0,
+                    label: String::new(),
+                },
+            },
+        };
         cue.label = ev.label.clone();
         self.subtitles.push_back(SubtitleCueRecord {
             name: ev.label.clone(),
@@ -1173,12 +1260,18 @@ impl SoundMixer {
             pcm: ev.pcm,
             cursor: 0.0,
             step: f64::from(ev.pitch.clamp(0.5, 2.0)),
+            base_gain,
             gain,
             loudness: ev.volume,
+            vanilla_range_m,
+            interaural: InterauralDelay::new(),
             label: ev.label,
             category: ev.category,
             order: self.order,
-            done: gain <= 0.0,
+            // A voice silenced by `volume`/coalescing never sounds; one
+            // silenced only by a slider stays live so raising the slider
+            // brings it back mid-clip.
+            done: base_gain <= 0.0,
         });
         self.stats.voices_started += 1;
     }
@@ -1198,6 +1291,17 @@ impl SoundMixer {
             self.stats.events_submitted += 1;
             self.admit(ev);
         }
+        // Live ten-bus volume: re-derive every sounding voice's gain from its
+        // own level and the current sliders, so dragging Master/Music/Blocks
+        // moves music and long sounds that are already playing on this very
+        // render instead of only sounds admitted afterwards (vanilla applies
+        // the sound options to the OpenAL sources it already owns).
+        let master = self.master_gain;
+        let categories = self.category_gain;
+        for voice in &mut self.voices {
+            voice.gain = (voice.base_gain * bus_gain(master, &categories, voice.category))
+                .clamp(0.0, 1.0);
+        }
         self.update_bus_rt60();
         self.track_entity_voices();
         self.retrace_moved_voices();
@@ -1206,8 +1310,38 @@ impl SoundMixer {
         // `s * wet_send` (scaled by voice gain, matching the old per-voice
         // FDN semantics where the wet output was gain-scaled downstream).
         let mut send = vec![0.0f32; frames];
+        let directional = self.directional_audio;
+        let listener = self.listener;
+        let sample_rate = self.sample_rate;
         for voice in &mut self.voices {
-            if voice.engine.is_some() {
+            if let Some(range) = voice.vanilla_range_m {
+                // Vanilla-mode positional voice: linear range fade, stereo pan
+                // and (with `directionalAudio`) the interaural lag — no
+                // engine, no occlusion, no reverb, exactly like vanilla's
+                // OpenAL source defaults.
+                mono.fill(0.0);
+                voice.render_mono(&mut mono);
+                let image = vanilla_spatial_image(
+                    &listener,
+                    voice.position,
+                    range,
+                    voice.gain,
+                    directional,
+                    sample_rate,
+                );
+                if image.is_delayed() {
+                    for (i, &s) in mono.iter().enumerate() {
+                        let (l, r) = voice.interaural.frame(s, &image);
+                        out[2 * i] += l * image.gain_l;
+                        out[2 * i + 1] += r * image.gain_r;
+                    }
+                } else {
+                    for (i, &s) in mono.iter().enumerate() {
+                        out[2 * i] += s * image.gain_l;
+                        out[2 * i + 1] += s * image.gain_r;
+                    }
+                }
+            } else if voice.engine.is_some() {
                 mono.fill(0.0);
                 voice.render_mono(&mut mono);
                 let mut stereo = Vec::with_capacity(frames * 2);

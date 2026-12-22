@@ -124,8 +124,18 @@ handlers such as the farm block arrived later than the tick loop itself
   per-frame held/item-frame map staging, truthful shaderpack fallback notices,
   live integrated-server sync for `shadowlight`/`lazycatchup` toggles,
   per-frame HUD effect memoization, pre-projection nametag top-32 culling,
-  dirty-checked renderer uniforms, and `client_parity_gate` 266/266
-  `WIRED_LIVE`.
+  dirty-checked renderer uniforms, `client_parity_gate` 266/266 `WIRED_LIVE`,
+  plus full 3-pillar vertical wiring: `VideoPreset` bundle expansion & live
+  `Clouds` sync, dynamic `MeguNatural` stylised water shader + section
+  re-staging, unified shading tier & terrain `comfort_exposure` /
+  `indirect_light_bounce` / cloud-shadow WGSL from one shared source,
+  real-time retroactive 10-bus audio volumes, live `active_music_voices`
+  tracking, data-driven `jukebox_song` Records & note-block instruments,
+  `ui.button.click` on Master bus, global level-event audio, localized
+  directional subtitles under default `Off` preset, `directional_audio` ITD,
+  bidirectional `megu:claims_v1` (`megu_proto::claims_wire` Tag 1/2/3, native
+  C2S `0x12`, join/dim snapshots, 6-perm matrix, `KeyM` overlay), and
+  server-side `PortalProximityTracker` (`RegisterGate` + `PrefetchHint`).
 
 These are visual and lifecycle facts, not survival gates, so they are
 recorded here as context rather than added to the gate table above.

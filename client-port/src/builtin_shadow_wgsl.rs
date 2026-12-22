@@ -101,8 +101,12 @@ pub struct CascadeConfig {
     /// water/sky detail, and the dynamic-light cap. Matches `index()` for
     /// Off/Low/Medium/High; Feather and Natural reuse established tiers.
     pub shader_tier: u32,
-    /// Cinematic post effects (tonemap grade, sun-shaft hint). Always false
-    /// for the Vanilla+ presets: no lens flare, motion blur, DoF, or bloom.
+    /// Cinematic post effects opt-in flag, published for documentation and
+    /// preset table symmetry only: no built-in pass reads it. The grade and
+    /// the sun-shaft hint it once gated are driven by `render_params.x`
+    /// (`>= 2.0` shafts, `>= 3.0` ACES) plus the host's `VisualStylePreset`,
+    /// which owns the HDR/AgX/bloom chain — so a shadow preset never decides
+    /// whether the frame is graded, and the Vanilla+ presets leave this false.
     pub camera_post_fx: bool,
 }
 
@@ -432,9 +436,10 @@ pub struct ShadowUniforms {
     pub moon_color: [f32; 4],
     pub camera_position: [f32; 4],
     /// xyz = view forward; w = packed lighting-feature bits
-    /// ([`pack_lighting_feature_flags`]). No built-in WGSL pass reads the
-    /// w lane — every consumer indexes `.xyz` only — so the default `0.0`
-    /// is the vanilla receiver: both invented terms off.
+    /// ([`pack_lighting_feature_flags`]). `MEGU_TERRAIN_LIT_WGSL` reads the
+    /// lane as `feature_bits` (bit 0 comfort roll-off, bit 1 indirect
+    /// multi-bounce); every other consumer indexes `.xyz` only, so the
+    /// default `0.0` is the vanilla receiver: both invented terms off.
     pub camera_forward: [f32; 4],
     pub camera_right: [f32; 4],
     pub camera_up: [f32; 4],
@@ -462,14 +467,17 @@ pub const RENDER_FLAG_ENABLE_COMFORT_EXPOSURE: u32 = 1 << 0;
 /// `indirect_light_bounce`).
 pub const RENDER_FLAG_ENABLE_INDIRECT_BOUNCE: u32 = 1 << 1;
 
-/// Pack the two live lighting toggles into the unused `camera_forward.w`
-/// uniform lane.
+/// Pack the two live lighting toggles into the `camera_forward.w` feature
+/// lane.
 ///
-/// Positive *enable* bits, so `0.0` — the only value a writer with no
-/// settings can produce — means both invented terms are off and the
-/// `terrain-lit` receiver degenerates to vanilla's lightmap multiply. The
-/// terms are enhancements, not part of vanilla shading, so absence of
-/// configuration must select vanilla identity rather than the enhancement.
+/// `MEGU_TERRAIN_LIT_WGSL` reads the lane as `feature_bits`; every other
+/// consumer indexes `.xyz` only, and the live `camera_forward` writer keeps
+/// `.xyz` separate, so the lane is free to carry the flags. Positive *enable*
+/// bits, so `0.0` — the only value a writer with no settings can produce —
+/// means both invented terms are off and the `terrain-lit` receiver
+/// degenerates to vanilla's lightmap multiply. The terms are enhancements, not
+/// part of vanilla shading, so absence of configuration must select vanilla
+/// identity rather than the enhancement.
 pub fn pack_lighting_feature_flags(comfort_exposure: bool, indirect_light_bounce: bool) -> f32 {
     let mut bits = 0u32;
     if comfort_exposure {
@@ -1055,7 +1063,8 @@ pub fn stained_glass_transmission_rgb(color_idx: u8) -> [f32; 3] {
 }
 
 /// Eye-comfort highlight roll-off mirrored by the WGSL
-/// `comfort_soft_shoulder` helper in [`MEGU_TERRAIN_LIT_WGSL`]. Colours
+/// `comfort_soft_shoulder` helper in [`MEGU_TERRAIN_LIGHTING_WGSL`], which
+/// every terrain receiver splices. Colours
 /// whose Rec.709 luma sits at or below the 0.72 knee pass through 1:1 so
 /// vanilla block albedo keeps its iconic warmth and crisp contrast;
 /// brighter lumas ease toward the 0.97 ceiling along a rational,
@@ -2123,9 +2132,85 @@ fn shadow_visibility_open(world: vec3<f32>, n: vec3<f32>, sky_open: f32) -> f32 
 }
 "#;
 
+/// Shared WGSL for the two Settings -> Video terrain-light toggles plus the
+/// drifting cloud-shadow deck: the eye-comfort highlight roll-off
+/// ([`comfort_soft_shoulder`]), the two-layer cloud coverage field and the soft
+/// cloud-shadow visibility curve.
+///
+/// Two receivers splice this *same* literal, and neither needs a new binding:
+/// `MEGU_TERRAIN_LIT_WGSL` (the shadow-mapped entity/BER terrain path, which
+/// reads precipitation from its own `shadow.sun_direction.w` lane) and
+/// `COMPOSITE_TERRAIN_WGSL` (section terrain, which reads the same facts from
+/// the shared `env` uniform). Precipitation and deck coverage are therefore
+/// parameters instead of binding reads — one definition, two uniform owners,
+/// no second hand-maintained copy. The Rust twin is
+/// [`comfort_soft_shoulder`].
+#[macro_export]
+macro_rules! megu_terrain_lighting_wgsl {
+    () => {
+        r#"
+// Eye-comfort highlight roll-off, mirrored by the Rust
+// `comfort_soft_shoulder`: albedo under the knee passes through 1:1 so
+// block textures keep their warmth and contrast, while brighter lumas
+// ease toward the ceiling along a hue-preserving rational shoulder —
+// noon snow and sand never clip to a flat, glaring white.
+fn comfort_soft_shoulder(c: vec3<f32>) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (luma <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let knee = 0.72;
+    let span = 0.97 - knee;
+    let over = luma - knee;
+    var compressed = luma;
+    if (over > 0.0) {
+        compressed = knee + span * over / (over + span);
+    }
+    return clamp(c * (compressed / luma), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+// Two low-cost cloud layers drift with the same day clock as the sky dome.
+// Their soft coverage both shades exposed terrain and leaves luminous gaps
+// for the atmospheric shaft hint below.
+fn cloud_coverage(world_xz: vec2<f32>, day_phase: f32) -> f32 {
+    let phase = day_phase * 6.2831853;
+    let drift = phase * 0.013;
+    let p0 = world_xz * 0.018 + vec2<f32>(drift * 0.72, drift * 0.31);
+    let broad = sin(dot(p0, vec2<f32>(1.31, 0.73)))
+        * cos(dot(p0, vec2<f32>(-0.49, 1.17)));
+    let p1 = world_xz * 0.044 + vec2<f32>(drift * -0.53, drift * 0.37);
+    let fine = sin(dot(p1, vec2<f32>(2.47, -1.81)))
+        * cos(dot(p1, vec2<f32>(1.63, 2.09)));
+    let field = 0.68 * broad + 0.32 * fine;
+    return smoothstep(-0.20, 0.62, field);
+}
+// Soft cloud-shadow visibility in `0.35..=1.0`: `precipitation` is the live
+// rain ramp (it thickens the deck), `coverage` the deck occupancy the owner
+// publishes (`1.0` when its field already carries the weather ramp).
+fn cloud_shadow_visibility(world_xz: vec2<f32>, day_phase: f32,
+                           sky_light: f32, precipitation: f32,
+                           coverage: f32) -> f32 {
+    let sky_open = smoothstep(10.8, 14.25, sky_light);
+    let rain = clamp(precipitation, 0.0, 1.0);
+    let deck = cloud_coverage(world_xz, day_phase) * (0.45 + 0.55 * rain)
+        * clamp(coverage, 0.0, 1.0);
+    return mix(1.0, 1.0 - 0.65 * deck, sky_open);
+}
+"#
+    };
+}
+
+/// The `megu_terrain_lighting_wgsl!` block as an addressable string, for
+/// hosts that assemble WGSL at run time.
+pub const MEGU_TERRAIN_LIGHTING_WGSL: &str = megu_terrain_lighting_wgsl!();
+
 /// Lit terrain with cascaded comparison samplers, quality-dependent PCF,
 /// hemisphere and warm bounce ambient, atmospheric fog and colored VFX lights.
-pub const MEGU_TERRAIN_LIT_WGSL: &str = r#"
+///
+/// The comfort roll-off and cloud-shadow helpers are prepended from the single
+/// shared `megu_terrain_lighting_wgsl!` literal rather than repeated here.
+pub const MEGU_TERRAIN_LIT_WGSL: &str = concat!(
+    megu_terrain_lighting_wgsl!(),
+    r#"
 struct ShadowUniforms {
     light_view_proj: array<mat4x4<f32>, 3>,
     camera_view_proj: mat4x4<f32>,
@@ -2348,28 +2433,6 @@ fn komorebi_dapple(world_xz: vec2<f32>, day_phase: f32, sun_elevation: f32) -> f
     let daylight = smoothstep(0.08, 0.20, sun_elevation);
     return 1.0 + daylight * (-0.03 + 0.11 * (0.72 * broad + 0.28 * fine));
 }
-// Two low-cost cloud layers drift with the same day clock as the sky dome.
-// Their soft coverage both shades exposed terrain and leaves luminous gaps
-// for the atmospheric shaft hint below.
-fn cloud_coverage(world_xz: vec2<f32>, day_phase: f32) -> f32 {
-    let phase = day_phase * 6.2831853;
-    let drift = phase * 0.013;
-    let p0 = world_xz * 0.018 + vec2<f32>(drift * 0.72, drift * 0.31);
-    let broad = sin(dot(p0, vec2<f32>(1.31, 0.73)))
-        * cos(dot(p0, vec2<f32>(-0.49, 1.17)));
-    let p1 = world_xz * 0.044 + vec2<f32>(drift * -0.53, drift * 0.37);
-    let fine = sin(dot(p1, vec2<f32>(2.47, -1.81)))
-        * cos(dot(p1, vec2<f32>(1.63, 2.09)));
-    let field = 0.68 * broad + 0.32 * fine;
-    return smoothstep(-0.20, 0.62, field);
-}
-fn cloud_shadow_visibility(world_xz: vec2<f32>, day_phase: f32,
-                           sky_light: f32) -> f32 {
-    let sky_open = smoothstep(10.8, 14.25, sky_light);
-    let rain = clamp(shadow.sun_direction.w, 0.0, 1.0);
-    let coverage = cloud_coverage(world_xz, day_phase) * (0.45 + 0.55 * rain);
-    return mix(1.0, 1.0 - 0.65 * coverage, sky_open);
-}
 fn rain_ripple(world_xz: vec2<f32>, time: f32, wetness: f32) -> f32 {
     let p = world_xz * 0.72 + vec2<f32>(time * 0.031, -time * 0.021);
     let cell = floor(p);
@@ -2420,25 +2483,6 @@ fn cave_bounce_color() -> vec3<f32> {
     day_bounce = mix(day_bounce, vec3<f32>(0.30, 0.13, 0.06), twilight * 0.6);
     let moon_bounce = vec3<f32>(0.035, 0.05, 0.10) * (0.3 + shadow.moon_color.w);
     return mix(moon_bounce, day_bounce, day);
-}
-// Eye-comfort highlight roll-off, mirrored by the Rust
-// `comfort_soft_shoulder`: albedo under the knee passes through 1:1 so
-// block textures keep their warmth and contrast, while brighter lumas
-// ease toward the ceiling along a hue-preserving rational shoulder —
-// noon snow and sand never clip to a flat, glaring white.
-fn comfort_soft_shoulder(c: vec3<f32>) -> vec3<f32> {
-    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    if (luma <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let knee = 0.72;
-    let span = 0.97 - knee;
-    let over = luma - knee;
-    var compressed = luma;
-    if (over > 0.0) {
-        compressed = knee + span * over / (over + span);
-    }
-    return clamp(c * (compressed / luma), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 // Optical air-mass transmittance, mirrored by the Rust
 // `atmospheric_sun_transmittance`: Rayleigh extinction slides the sun
@@ -2523,18 +2567,24 @@ fn fs_main(input: TerrainOutput) -> @location(0) vec4<f32> {
                        + entrance_bounce) * ambient_dim,
                       vec3<f32>(0.008, 0.009, 0.014));
     let quality = shadow.render_params.x;
-    // Live Settings -> Video lighting toggles ride the unused
-    // camera_forward.w lane as enable bits, so 0 selects no invented term
-    // and the receiver stays on vanilla's lightmap multiply.
+    // Live Settings -> Video lighting toggles ride the documented
+    // camera_forward.w feature lane as enable bits, so 0 selects no invented
+    // term and the receiver stays on vanilla's lightmap multiply.
     let feature_bits = u32(max(shadow.camera_forward.w, 0.0) + 0.5);
     let use_comfort = (feature_bits & 1u) != 0u;
     let use_bounce = (feature_bits & 2u) != 0u;
     var cloud_shadow = 1.0;
     if (quality >= 2.0) {
+        // Precipitation comes from this pass's own `sun_direction.w` lane and
+        // the deck coverage from the live weather ramp — the shared helper
+        // takes both as parameters so the composite terrain receiver can use
+        // the identical curve with its own `env` lanes.
         cloud_shadow = cloud_shadow_visibility(
             input.world_position.xz,
             shadow.render_params.y,
             sky_light,
+            shadow.sun_direction.w,
+            1.0,
         );
     }
     // Komorebi is real leaf cutout + wind caster geometry whenever the
@@ -2687,7 +2737,8 @@ fn fs_main(input: TerrainOutput) -> @location(0) vec4<f32> {
     // a second `pow(1/2.2)` would show a linear 0.2 as 185 instead of 124.
     return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }
-"#;
+"#,
+);
 
 /// Screen-filling atmospheric dome with Rayleigh/Mie phase approximations,
 /// warm twilight, sun and moon discs, crisp pixel stars, opt-in eclipse
@@ -3172,7 +3223,14 @@ fn fs_main(input: WaterOutput) -> @location(0) vec4<f32> {
 /// whole block into a fragment module that already carries `env`-style
 /// uniforms, then gate every call site on the enhanced tier (`0` = vanilla
 /// parity, bit-identical output).
-pub const MEGU_ENHANCED_OPTICS_WGSL: &str = r#"
+///
+/// A macro rather than only a string so a downstream WGSL module composes it
+/// into its own `concat!` at compile time — one literal, so there is no second
+/// hand-maintained copy of this math to drift.
+#[macro_export]
+macro_rules! megu_enhanced_optics_wgsl {
+    () => {
+        r#"
 // Enhanced natural optics helpers (CPU twins in this module).
 // Callers gate on the enhanced tier; tier 0 never executes these.
 
@@ -3244,7 +3302,13 @@ fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) 
     let day = smoothstep(-0.10, 0.25, sun_elevation);
     return sky * up * day * 0.16;
 }
-"#;
+"#
+    };
+}
+
+/// The `megu_enhanced_optics_wgsl!` block as an addressable string, for
+/// hosts that assemble WGSL at run time.
+pub const MEGU_ENHANCED_OPTICS_WGSL: &str = megu_enhanced_optics_wgsl!();
 
 /// WGSL voxel-DDA coloured point-light shadow helper — the GPU twin of
 /// [`dda_voxel_shadow_visibility`], capped at
@@ -4402,5 +4466,41 @@ mod natural_optics_tests {
         assert!(VOXEL_POINT_SHADOW_WGSL.contains("idx & 31u"));
         // The voxel-DDA WGSL must not drag in the opaque-shadow-map lane.
         assert!(!VOXEL_POINT_SHADOW_WGSL.contains("shadow_map"));
+    }
+
+    /// The comfort/cloud-shadow helpers exist once, as one literal, and the
+    /// lit module splices that literal instead of repeating it. `pow(` stays
+    /// out of the shared block so the lit module's single-exponent pin holds,
+    /// and the deck curve must be parameterized rather than reading a binding
+    /// the composite terrain receiver does not have.
+    #[test]
+    fn terrain_lighting_block_is_the_only_comfort_and_cloud_copy() {
+        let shared = MEGU_TERRAIN_LIGHTING_WGSL;
+        assert!(shared.contains("fn comfort_soft_shoulder"));
+        assert!(shared.contains("fn cloud_coverage"));
+        assert!(shared.contains("fn cloud_shadow_visibility"));
+        assert!(
+            shared.contains("coverage: f32) -> f32 {"),
+            "deck coverage is a parameter, not a binding read"
+        );
+        assert!(
+            !shared.contains("shadow."),
+            "the shared block cannot touch a receiver's binding"
+        );
+        assert!(!shared.contains("pow("), "no exponent in the shared block");
+        assert!(MEGU_TERRAIN_LIT_WGSL.contains(shared.trim()));
+        // Exactly one definition in the composed lit module: the splice.
+        assert_eq!(
+            MEGU_TERRAIN_LIT_WGSL
+                .matches("fn comfort_soft_shoulder")
+                .count(),
+            1
+        );
+        assert_eq!(
+            MEGU_TERRAIN_LIT_WGSL
+                .matches("fn cloud_shadow_visibility")
+                .count(),
+            1
+        );
     }
 }

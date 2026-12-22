@@ -2380,8 +2380,20 @@ pub struct CompositeEnvUniforms {
     /// `x` = the Sky Quality tier also written to the sky UBO's
     /// `render_params.x` (`0` = vanilla parity, no grade; `>= 1` = graded),
     /// `y` = precipitation wetness `0..=1` for the enhanced-tier wet-rock
-    /// specular lane (producers currently write `0.0`), `z`/`w` reserved.
+    /// specular lane (producers currently write `0.0`), `z` = the frame's HDR
+    /// ingest bit (the receiver then skips its own filmic grade because the
+    /// host's AgX chain grades), `w` reserved.
     pub tone: [f32; 4],
+    /// The live Settings -> Video lighting lanes every terrain receiver reads,
+    /// so a toggle reaches section terrain with no per-receiver duplicate:
+    /// `x` = packed feature bits
+    /// ([`megu_client_mesh::builtin_shadow_wgsl::pack_lighting_feature_flags`]:
+    /// bit 0 comfort exposure, bit 1 indirect bounce), `y` = the drifting
+    /// cloud deck's coverage `0..=1` (`0` = no cloud shadows at all, which is
+    /// also the Vanilla value), `z` = day phase `0..=1` (the deck's drift
+    /// clock, the same `world_time_ticks % 24000` phase the sky UBO publishes
+    /// in `render_params.y`), `w` reserved.
+    pub optics: [f32; 4],
 }
 
 /// `Pod` mirror of client-port's `GpuPointLight` (32 bytes).
@@ -2623,7 +2635,21 @@ pub fn greedy_voxel_hull_mesh(
 /// Bind groups: `0` = `frame` + `section` uniforms (the existing terrain
 /// bind groups), `1` = [`CompositeDrawUniforms`] via dynamic offset,
 /// `2` = [`CompositeEnvUniforms`] + [`VfxLightsGpu`].
-pub const COMPOSITE_TERRAIN_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(
+///
+/// The module is *composed*, not mirrored: the sRGB decode prelude, the
+/// enhanced-optics helpers (`builtin_shadow_wgsl::megu_enhanced_optics_wgsl!`)
+/// and the comfort/cloud-shadow block
+/// (`builtin_shadow_wgsl::megu_terrain_lighting_wgsl!`) are spliced from their
+/// one authoritative literal, so these helpers have exactly one source across
+/// `client-port` and both composite world modules.
+pub const COMPOSITE_TERRAIN_WGSL: &str = concat!(
+    // The shared sRGB decode prelude, with no body of its own.
+    megu_client_mesh::wgsl_with_srgb_decode!(""),
+    // Enhanced natural optics helpers — one source, spliced.
+    megu_client_mesh::megu_enhanced_optics_wgsl!(),
+    // Eye-comfort roll-off + drifting cloud deck — the same literal
+    // `MEGU_TERRAIN_LIT_WGSL` splices.
+    megu_client_mesh::megu_terrain_lighting_wgsl!(),
     "\
 // Composed-pass opaque terrain: packed vertex + fade + lights + vanilla fog.
 struct FrameUniforms {
@@ -2675,6 +2701,10 @@ struct EnvUniforms {
     // Sky Quality tier, the same value the sky UBO carries in
     // `render_params.x`: `0` is vanilla parity (no grade at all).
     tone: vec4<f32>,
+    // Live Settings -> Video lighting lanes: `x` = feature bits (bit 0
+    // comfort exposure, bit 1 indirect bounce), `y` = drifting cloud deck
+    // coverage (`0` = no cloud shadows), `z` = day phase, `w` reserved.
+    optics: vec4<f32>,
 };
 
 struct PointLight {
@@ -3379,82 +3409,6 @@ fn accumulate_dyn_lights(world_rel: vec3<f32>, n: vec3<f32>, surface: vec3<f32>)
     return vec3<f32>(acc);
 }
 
-// Enhanced natural optics helpers — the WGSL body of
-// `builtin_shadow_wgsl::MEGU_ENHANCED_OPTICS_WGSL`, kept byte-identical so
-// the parity test can pin one source. Every call site below gates on
-// `env.tone.x >= 1.0`, so tier 0 (vanilla parity) never executes them.
-// Enhanced natural optics helpers (CPU twins in this module).
-// Callers gate on the enhanced tier; tier 0 never executes these.
-
-fn foliage_backlit_sss(albedo: vec3<f32>, sun_dir: vec3<f32>, view_dir: vec3<f32>,
-                       sky_light: f32, shadow_factor: f32, sun_color: vec3<f32>,
-                       translucency: f32) -> vec3<f32> {
-    if (sky_light <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let through = clamp(dot(-view_dir, sun_dir), 0.0, 1.0);
-    let sky_gate = smoothstep(0.5, 10.0, sky_light);
-    let shadow = clamp(shadow_factor, 0.0, 1.0);
-    return clamp(pow(through, 3.0) * max(translucency, 0.0) * albedo
-                  * max(sun_color, vec3<f32>(0.0)) * sky_gate * shadow,
-                  vec3<f32>(0.0), vec3<f32>(4.0));
-}
-
-fn water_wave_normal(world_xz: vec2<f32>, time_sec: f32, strength: f32) -> vec3<f32> {
-    let p = world_xz;
-    let w1x = sin(p.x * 1.7 + time_sec * 1.3) + sin(p.y * 1.3 - time_sec * 0.9);
-    let w1z = cos(p.x * 1.1 - time_sec * 1.1) + sin(p.y * 1.9 + time_sec * 0.7);
-    let w2x = sin(p.x * 3.1 - time_sec * 2.2) + cos(p.y * 2.7 + time_sec * 1.4);
-    let w2z = cos(p.x * 2.3 + time_sec * 1.8) + sin(p.y * 3.3 - time_sec * 1.2);
-    let grad = vec2<f32>(w1x * 0.65 + w2x * 0.35, w1z * 0.65 + w2z * 0.35)
-               * clamp(strength, 0.0, 1.0);
-    return normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
-}
-
-fn water_caustics_layer(p: vec2<f32>) -> f32 {
-    let a = sin(p.x * 2.1 + p.y * 1.3) * sin(p.y * 2.7 - p.x * 0.9);
-    let b = sin(p.x * 4.3 - p.y * 2.9 + 1.7) * sin(p.y * 3.9 + p.x * 1.1 - 0.6);
-    return pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 6.0);
-}
-
-fn water_caustics_intensity(world_xz: vec2<f32>, time_sec: f32, depth_blocks: f32,
-                             shadow_factor: f32) -> f32 {
-    let depth = clamp(depth_blocks, 0.0, 6.0);
-    let c1 = water_caustics_layer(world_xz * 0.55
-                                  + vec2<f32>(time_sec * 0.11, -time_sec * 0.07));
-    let c2 = water_caustics_layer(world_xz * 1.35
-                                  + vec2<f32>(-time_sec * 0.17 + 17.0, time_sec * 0.13));
-    let pattern = c1 * 0.65 + c2 * 0.35;
-    return clamp(pattern * exp(-depth * 0.55) * clamp(shadow_factor, 0.0, 1.0) * 0.5,
-                 0.0, 0.5);
-}
-
-// Returns (effective roughness multiplier, grazing sheen); x = 1 and y = 0
-// at wetness 0 so a dry surface is untouched.
-fn wet_surface_specular(wetness: f32, view_dot_normal: f32, sun_dot_half: f32) -> vec2<f32> {
-    let wet = clamp(wetness, 0.0, 1.0);
-    if (wet <= 0.0) {
-        return vec2<f32>(1.0, 0.0);
-    }
-    let ndv = clamp(view_dot_normal, 0.0, 1.0);
-    let ndh = clamp(sun_dot_half, 0.0, 1.0);
-    let spec = pow(ndh, 42.0);
-    let grazing = 0.30 + 0.70 * (1.0 - ndv);
-    let sheen = clamp(wet * wet * spec * (0.35 + 0.65 * grazing), 0.0, 1.0);
-    return vec2<f32>(1.0 - 0.80 * wet, sheen);
-}
-
-fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) -> f32 {
-    if (sky_light <= 0.0) {
-        return 0.0;
-    }
-    let n = clamp(sky_light / 15.0, 0.0, 1.0);
-    let sky = pow(n, 1.8);
-    let up = 0.30 + 0.70 * clamp(normal.y, 0.0, 1.0);
-    let day = smoothstep(-0.10, 0.25, sun_elevation);
-    return sky * up * day * 0.16;
-}
-
 @fragment
 fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
@@ -3537,6 +3491,41 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
                 color += sun_color * wet.y * 0.35;
             }
         }
+        // Live Settings -> Video lighting lanes. The host packs them into
+        // `env.optics.x` with the same `pack_lighting_feature_flags` the
+        // shadow UBO carries, so section terrain and the entity/BER receiver
+        // read one settings write; `0` is the vanilla receiver.
+        let feature_bits = u32(max(env.optics.x, 0.0) + 0.5);
+        if ((feature_bits & 2u) != 0u) {
+            // Indirect multi-bounce: the shared `hemisphere_sky_bounce` lobe,
+            // weighted toward the faces the sun does not reach, so a wall in
+            // shadow keeps a soft sky-lit lift instead of dropping to the
+            // lightmap multiply alone.
+            let sun_facing = clamp(dot(n, sun_dir), 0.0, 1.0);
+            color += surface
+                * vec3<f32>(0.45, 0.60, 0.85)
+                * hemisphere_sky_bounce(in.normal, in.sky_light, env.sun.y)
+                * (1.0 - sun_facing);
+        }
+        if ((feature_bits & 1u) != 0u) {
+            // Eye-comfort highlight roll-off: the shared rational shoulder, so
+            // noon snow, sand, quartz and torch pools ease toward the ceiling
+            // along a hue-preserving curve instead of clipping flat white.
+            color = comfort_soft_shoulder(color);
+        }
+        // Drifting cloud shadows. `env.optics.y` is the live deck coverage —
+        // `0` when the deck is off and always `0` under `Vanilla` — so a clear
+        // sky costs one compare while open-sky terrain darkens under the same
+        // moving field the dome draws.
+        if (env.optics.y > 0.0 && in.sky_light > 0.5) {
+            color *= cloud_shadow_visibility(
+                in.world.xz + frame.camera_pos.xz,
+                env.optics.z,
+                in.sky_light,
+                env.tone.y,
+                env.optics.y,
+            );
+        }
     }
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     color = mix(color, frame.fog_color, in.fog);
@@ -3615,7 +3604,14 @@ fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
 ///
 /// Bind groups: `0` = `frame`, `1` = [`CompositeDrawUniforms`] via dynamic
 /// offset, `2` = [`CompositeEnvUniforms`] + [`VfxLightsGpu`].
-pub const COMPOSITE_LIT_WGSL: &str = "\
+///
+/// The enhanced-optics helpers are spliced from
+/// `builtin_shadow_wgsl::megu_enhanced_optics_wgsl!` — the same literal
+/// [`COMPOSITE_TERRAIN_WGSL`] and `MEGU_TERRAIN_LIT_WGSL` splice, so this math
+/// has one source; the water terms stay dormant here (no fluid lane).
+pub const COMPOSITE_LIT_WGSL: &str = concat!(
+    megu_client_mesh::megu_enhanced_optics_wgsl!(),
+    "\
 // Composed-pass lit geometry + instanced mechanical parts.
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -3646,6 +3642,10 @@ struct EnvUniforms {
     // Sky Quality tier, the same value the sky UBO carries in
     // `render_params.x`: `0` is vanilla parity (no grade at all).
     tone: vec4<f32>,
+    // Live Settings -> Video lighting lanes: `x` = feature bits (bit 0
+    // comfort exposure, bit 1 indirect bounce), `y` = drifting cloud deck
+    // coverage (`0` = no cloud shadows), `z` = day phase, `w` reserved.
+    optics: vec4<f32>,
 };
 
 struct PointLight {
@@ -4109,82 +4109,6 @@ fn accumulate_dyn_lights(world_rel: vec3<f32>, n: vec3<f32>, surface: vec3<f32>)
     return vec3<f32>(acc);
 }
 
-// Enhanced natural optics helpers — the WGSL body of
-// `builtin_shadow_wgsl::MEGU_ENHANCED_OPTICS_WGSL`, kept byte-identical so
-// the parity test can pin one source. Every call site below gates on
-// `env.tone.x >= 1.0`, so tier 0 (vanilla parity) never executes them.
-// Enhanced natural optics helpers (CPU twins in this module).
-// Callers gate on the enhanced tier; tier 0 never executes these.
-
-fn foliage_backlit_sss(albedo: vec3<f32>, sun_dir: vec3<f32>, view_dir: vec3<f32>,
-                       sky_light: f32, shadow_factor: f32, sun_color: vec3<f32>,
-                       translucency: f32) -> vec3<f32> {
-    if (sky_light <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let through = clamp(dot(-view_dir, sun_dir), 0.0, 1.0);
-    let sky_gate = smoothstep(0.5, 10.0, sky_light);
-    let shadow = clamp(shadow_factor, 0.0, 1.0);
-    return clamp(pow(through, 3.0) * max(translucency, 0.0) * albedo
-                  * max(sun_color, vec3<f32>(0.0)) * sky_gate * shadow,
-                  vec3<f32>(0.0), vec3<f32>(4.0));
-}
-
-fn water_wave_normal(world_xz: vec2<f32>, time_sec: f32, strength: f32) -> vec3<f32> {
-    let p = world_xz;
-    let w1x = sin(p.x * 1.7 + time_sec * 1.3) + sin(p.y * 1.3 - time_sec * 0.9);
-    let w1z = cos(p.x * 1.1 - time_sec * 1.1) + sin(p.y * 1.9 + time_sec * 0.7);
-    let w2x = sin(p.x * 3.1 - time_sec * 2.2) + cos(p.y * 2.7 + time_sec * 1.4);
-    let w2z = cos(p.x * 2.3 + time_sec * 1.8) + sin(p.y * 3.3 - time_sec * 1.2);
-    let grad = vec2<f32>(w1x * 0.65 + w2x * 0.35, w1z * 0.65 + w2z * 0.35)
-               * clamp(strength, 0.0, 1.0);
-    return normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
-}
-
-fn water_caustics_layer(p: vec2<f32>) -> f32 {
-    let a = sin(p.x * 2.1 + p.y * 1.3) * sin(p.y * 2.7 - p.x * 0.9);
-    let b = sin(p.x * 4.3 - p.y * 2.9 + 1.7) * sin(p.y * 3.9 + p.x * 1.1 - 0.6);
-    return pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 6.0);
-}
-
-fn water_caustics_intensity(world_xz: vec2<f32>, time_sec: f32, depth_blocks: f32,
-                             shadow_factor: f32) -> f32 {
-    let depth = clamp(depth_blocks, 0.0, 6.0);
-    let c1 = water_caustics_layer(world_xz * 0.55
-                                  + vec2<f32>(time_sec * 0.11, -time_sec * 0.07));
-    let c2 = water_caustics_layer(world_xz * 1.35
-                                  + vec2<f32>(-time_sec * 0.17 + 17.0, time_sec * 0.13));
-    let pattern = c1 * 0.65 + c2 * 0.35;
-    return clamp(pattern * exp(-depth * 0.55) * clamp(shadow_factor, 0.0, 1.0) * 0.5,
-                 0.0, 0.5);
-}
-
-// Returns (effective roughness multiplier, grazing sheen); x = 1 and y = 0
-// at wetness 0 so a dry surface is untouched.
-fn wet_surface_specular(wetness: f32, view_dot_normal: f32, sun_dot_half: f32) -> vec2<f32> {
-    let wet = clamp(wetness, 0.0, 1.0);
-    if (wet <= 0.0) {
-        return vec2<f32>(1.0, 0.0);
-    }
-    let ndv = clamp(view_dot_normal, 0.0, 1.0);
-    let ndh = clamp(sun_dot_half, 0.0, 1.0);
-    let spec = pow(ndh, 42.0);
-    let grazing = 0.30 + 0.70 * (1.0 - ndv);
-    let sheen = clamp(wet * wet * spec * (0.35 + 0.65 * grazing), 0.0, 1.0);
-    return vec2<f32>(1.0 - 0.80 * wet, sheen);
-}
-
-fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) -> f32 {
-    if (sky_light <= 0.0) {
-        return 0.0;
-    }
-    let n = clamp(sky_light / 15.0, 0.0, 1.0);
-    let sky = pow(n, 1.8);
-    let up = 0.30 + 0.70 * clamp(normal.y, 0.0, 1.0);
-    let day = smoothstep(-0.10, 0.25, sun_elevation);
-    return sky * up * day * 0.16;
-}
-
 @fragment
 fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     // Two-side portal half-space clip. A sub-world straddling a seamless
@@ -4395,7 +4319,8 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     color = mix(frame.fog_color, color, fade);
     return vec4<f32>(grade(color), draw.params.y * in.alpha_scale * fade * in.alpha * cloud_alpha * texel.a);
 }
-";
+"
+);
 
 /// `COMPOSITE_LIT_WGSL` with `enable f16;` and half-precision dynamic-light
 /// accumulation — derived from the single `COMPOSITE_LIT_WGSL` source by
@@ -5519,8 +5444,56 @@ mod megu_natural_isolation_tests {
 mod natural_optics_wiring_tests {
     use super::*;
     use megu_client_mesh::builtin_shadow_wgsl::{
-        MEGU_ENHANCED_OPTICS_WGSL, VOXEL_POINT_SHADOW_WGSL,
+        MEGU_ENHANCED_OPTICS_WGSL, MEGU_TERRAIN_LIGHTING_WGSL, VOXEL_POINT_SHADOW_WGSL,
     };
+
+    /// Section terrain used to be the one receiver with no comfort roll-off,
+    /// no indirect bounce and no cloud shadow: those facts only ever reached
+    /// the shadow-mapped `MEGU_TERRAIN_LIT_WGSL`. They now ride the shared
+    /// `env.optics` lane into `COMPOSITE_TERRAIN_WGSL`, and the helpers they
+    /// call are spliced from the single `builtin_shadow_wgsl` literal — not a
+    /// second hand-maintained copy. `env.optics` zero (the vanilla receiver)
+    /// still leaves the tier-0 branch as the only executed path.
+    #[test]
+    fn composite_terrain_wgsl_reads_comfort_exposure_bounce_and_cloud_shadow_from_single_source() {
+        let source = COMPOSITE_TERRAIN_WGSL;
+        // One source: the shared lighting literal is spliced verbatim, and the
+        // helpers exist exactly once in the composed module.
+        assert!(
+            source.contains(MEGU_TERRAIN_LIGHTING_WGSL.trim()),
+            "the terrain module must splice the shared comfort/cloud block"
+        );
+        assert_eq!(source.matches("fn comfort_soft_shoulder").count(), 1);
+        assert_eq!(source.matches("fn cloud_coverage").count(), 1);
+        assert_eq!(source.matches("fn cloud_shadow_visibility").count(), 1);
+        // The lanes travel the existing env uniform: no new binding, no
+        // second buffer.
+        assert!(source.contains("optics: vec4<f32>"), "env must carry the lanes");
+        assert_eq!(
+            source.matches("@binding(").count(),
+            11,
+            "the lanes ride the existing env uniform, so the binding set is unchanged"
+        );
+        // Both toggles and the deck are read, each from the shared helper.
+        for needle in [
+            "let feature_bits = u32(max(env.optics.x, 0.0) + 0.5);",
+            "if ((feature_bits & 2u) != 0u) {",
+            "if ((feature_bits & 1u) != 0u) {",
+            "hemisphere_sky_bounce(in.normal, in.sky_light, env.sun.y)",
+            "color = comfort_soft_shoulder(color);",
+            "if (env.optics.y > 0.0 && in.sky_light > 0.5) {",
+            "color *= cloud_shadow_visibility(",
+            "env.optics.z,",
+            "env.tone.y,",
+        ] {
+            assert!(source.contains(needle), "missing {needle}");
+        }
+        // Vanilla parity: `COMPOSITE_LIT_WGSL` shares the optics source too,
+        // and neither module grew an unbound storage read.
+        assert!(COMPOSITE_LIT_WGSL.contains(MEGU_ENHANCED_OPTICS_WGSL.trim()));
+        assert!(!source.contains("dda_voxel_shadow_visibility"));
+        assert!(!source.contains("voxel_bits"));
+    }
 
     /// Both world modules must carry the shared optics block byte-for-byte —
     /// the const in `builtin_shadow_wgsl` is the single source, so a drift

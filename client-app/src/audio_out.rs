@@ -13,12 +13,12 @@
 //! ([`crate::session::SoundMixer`]) is deterministic for fixed inputs.
 
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, LockResult, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,14 +27,17 @@ use megu_client_mesh::tactile_effects::EnvironmentAudioHint;
 
 use crate::audio_qol::{AudioLimiter, SoundAdmission, SoundKey, DEFAULT_MAX_CONCURRENT_SAME_SOUND};
 use crate::protocol::{WireSoundEvent, WireStopSound};
-use crate::session::{AudioStats, OpenAirWorld, PlaySoundEvent, SoundMixer, SubtitleCueRecord};
+use crate::session::{
+    bus_gain, AudioStats, OpenAirWorld, PlaySoundEvent, SoundMixer, SubtitleCueRecord,
+};
 use crate::sound_assets::{
     normalize_sound_name, placeholder_pcm, sound_name_for_id, sound_name_hash, DecodedPcm,
     ResolvedSound, SoundEventRegistry, SoundLibrary, SoundSourceData, MIX_SAMPLE_RATE,
 };
 use crate::spatial_audio::{
-    vanilla_spatial_gains, AcousticEnvironment, ListenerPose, SharedListenerFdnBus,
-    SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset, SpatialSubtitleCue,
+    vanilla_spatial_image, AcousticEnvironment, InterauralDelay, ListenerPose,
+    SharedListenerFdnBus, SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset,
+    SpatialSubtitleCue,
 };
 
 /// PCM format every sink consumes: signed 16-bit stereo interleaved at
@@ -1524,6 +1527,12 @@ const MAX_DECODE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// while decodes are outstanding; the cap is a backstop for stop spam
 /// during a long decode backlog.
 const MAX_PENDING_DECODE_STOPS: usize = 256;
+/// Distinct sound events the placeholder fallback names before it stops
+/// warning. The tone stays audible and `stats.placeholder_voices` keeps
+/// counting; only the once-per-event log line is capped, so a Mod-mapped or
+/// hostile wire naming unlimited events cannot grow the warning set without
+/// bound.
+const MISSING_SOUND_WARN_CAP: usize = 64;
 
 /// One decode request: the resolved source plus everything needed to
 /// rebuild the `PlaySoundEvent` when PCM lands. Packet scalars are
@@ -2280,6 +2289,20 @@ pub struct AudioRuntime {
     /// difference between `update_entity_position` calls is the source
     /// velocity posted on `AudioCmd::UpdateEntityPos` for Doppler.
     entity_track: BTreeMap<i32, ([f64; 3], Instant)>,
+    /// Vanilla `options.directionalAudio` (HRTF), mirrored onto the
+    /// synchronous mixer and the dedicated mix thread.
+    directional_audio: bool,
+    /// Music-channel liveness shared with the dedicated mix thread's
+    /// [`AudioMixCore`]: the core keeps it equal to its sounding
+    /// `category == 1` voice count, and [`Self::is_music_active`] reads it from
+    /// the caller's thread. Without this a `MusicManager` probing the parked
+    /// synchronous mixer saw no voices at all and truncated every track after
+    /// one tick.
+    active_music_voices: Arc<AtomicU32>,
+    /// Sound events already reported as missing/undecodable, so the fallback
+    /// warning names each one once instead of per play. Bounded by
+    /// [`MISSING_SOUND_WARN_CAP`].
+    warned_missing_sounds: HashSet<String>,
 }
 
 impl AudioRuntime {
@@ -2358,6 +2381,9 @@ impl AudioRuntime {
             spatial_preset: SpatialAudioPreset::Off,
             acoustic_environment: AcousticEnvironment::default(),
             next_foley_seed: 0,
+            directional_audio: false,
+            active_music_voices: Arc::new(AtomicU32::new(0)),
+            warned_missing_sounds: HashSet::new(),
         }
     }
 
@@ -2734,6 +2760,9 @@ impl AudioRuntime {
                     eprintln!("megu-client audio: {e}");
                 }
                 self.mixer.stats.placeholder_voices += 1;
+                // The fallback tone is audible: name the event it stands in
+                // for, once each, so an undecodable Mod asset is diagnosable.
+                self.warn_missing_sound(&job.name);
                 (
                     Arc::new(placeholder_pcm(
                         &job.name,
@@ -2774,6 +2803,7 @@ impl AudioRuntime {
         let (volume, pitch, max_range_m) =
             sound_scalars(ev, variant_volume, variant_pitch, attenuation_distance);
         self.mixer.stats.placeholder_voices += 1;
+        self.warn_missing_sound(name);
         self.submit_play(PlaySoundEvent {
             label: label.to_string(),
             pcm: Arc::new(placeholder_pcm(name, ev.category, self.mixer.sample_rate())),
@@ -3150,6 +3180,8 @@ impl AudioRuntime {
                 max_volume_cap: self.mixer.limiter.max_volume_cap(),
                 max_concurrent_same_sound: self.mixer.limiter.max_concurrent_same_sound(),
                 environment: self.acoustic_environment.clone(),
+                directional_audio: self.directional_audio,
+                active_music_voices: Arc::clone(&self.active_music_voices),
             },
         );
         let ring = thread.ring();
@@ -3189,6 +3221,77 @@ impl AudioRuntime {
             categories,
             max_volume_cap,
         });
+    }
+
+    /// Vanilla `options.directionalAudio` (HRTF), applied to both mix paths.
+    /// With the spatial preset `Off` (the vanilla default) positional voices
+    /// then get [`vanilla_spatial_image`]'s interaural lag on top of the linear
+    /// distance law and stereo pan; sounding voices pick it up on the next
+    /// block, exactly like vanilla applying the option to its OpenAL sources.
+    pub fn set_directional_audio(&mut self, enabled: bool) {
+        self.directional_audio = enabled;
+        self.mixer.set_directional_audio(enabled);
+        let _ = self.submit_cmd_nonblocking(AudioCmd::SetDirectionalAudio { enabled });
+    }
+
+    /// `true` while the music channel is still sounding a voice.
+    ///
+    /// The dedicated mix thread owns the sink and every voice, so the parked
+    /// synchronous `SoundMixer` reports no labels at all — probing it made
+    /// every BGM track look finished on its first tick and truncated music.
+    /// The mix core keeps `active_music_voices` exact, and the
+    /// synchronous path (no mix thread) answers from its own live voices.
+    pub fn is_music_active(&self) -> bool {
+        if self.active_music_voices.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        self.mixer
+            .has_live_voice_in_category(SOUND_CATEGORY_MUSIC)
+    }
+
+    /// Stop every queued and sounding voice of one vanilla sound source —
+    /// "stop sound by source" for a whole bus. Jukebox records
+    /// ([`SOUND_CATEGORY_RECORD`]) and a replaced BGM track
+    /// ([`SOUND_CATEGORY_MUSIC`]) both clear this way while the block/ambient
+    /// buses keep sounding. Forwards to the dedicated mix thread as
+    /// [`AudioCmd::StopCategory`] and to the synchronous mixer's
+    /// `submit_stop`, so both paths agree.
+    pub fn stop_category(&mut self, category: u8) {
+        let category = i32::from(category);
+        let _ = self.submit_cmd_nonblocking(AudioCmd::StopCategory { category });
+        self.mixer.submit_stop(Some(category), None);
+    }
+
+    /// The `sounds.json` `subtitle` key for `event`
+    /// (`subtitles.entity.player.levelup`), or `None` when the event declares
+    /// none (`ui.button.click` and most UI sounds). Lets the subtitle overlay
+    /// translate the real `subtitles.*` key through the lang assets and stay
+    /// silent for events vanilla never subtitles.
+    ///
+    /// A read of the already-loaded library — no lazy load, no decode; the
+    /// library is loaded on the first ingested sound.
+    pub fn subtitle_key(&self, event: &str) -> Option<String> {
+        let library = self.library.as_ref()?;
+        let guard = unpoison(library.read());
+        guard.subtitle_key(event).map(str::to_string)
+    }
+
+    /// Warn once per sound event that fell back to the placeholder tone —
+    /// an unresolved `sounds.json` event or a failed decode. The tone is
+    /// audible, so a silent fallback would leave a missing sound undiagnosable;
+    /// [`Self::stats`]`().placeholder_voices` stays the count.
+    fn warn_missing_sound(&mut self, event_name: &str) {
+        if self.warned_missing_sounds.len() >= MISSING_SOUND_WARN_CAP
+            && !self.warned_missing_sounds.contains(event_name)
+        {
+            // Bounded: a hostile or Mod-flooded wire can name unlimited events.
+            return;
+        }
+        if self.warned_missing_sounds.insert(event_name.to_string()) {
+            eprintln!(
+                "[megu-audio] missing/undecodable sound event '{event_name}' — using fallback"
+            );
+        }
     }
 
     /// Mixer counters (events seen, voices, limiter verdicts, placeholders).
@@ -3433,6 +3536,15 @@ pub enum AudioCmd {
     SetPreset {
         /// New spatialization quality tier (`Off` = vanilla bypass).
         preset: SpatialAudioPreset,
+    },
+    /// Vanilla `options.directionalAudio` (HRTF): while the preset is `Off`,
+    /// positional voices get the interaural lag of `vanilla_spatial_image` on
+    /// top of the vanilla distance law and pan. Takes effect on the next
+    /// block, for sounds already playing — vanilla applies the option to the
+    /// OpenAL sources it owns, not only to new ones.
+    SetDirectionalAudio {
+        /// `true` to enable the vanilla interaural cue.
+        enabled: bool,
     },
     /// Shared next-generation acoustic environment: humidity, snow
     /// absorption, and terrain echo probes. Applies to every live and
@@ -3713,8 +3825,19 @@ struct MixVoiceSlot {
     cursor: f64,
     /// Frames advanced per output sample (= clamped pitch).
     step: f64,
-    /// Post-clamp mix gain (`volume.clamp(0.0, 1.0)` times the master and
-    /// category sliders).
+    /// This voice's own level — `volume.clamp(0.0, 1.0)` times the same-sound
+    /// admission gain, but **not** `master` and **not** `category_gains`.
+    /// [`Self::gain`] is re-derived from it every mix block, which is what
+    /// makes the ten volume sliders retroactive: a Master/Music drag moves the
+    /// BGM or a jukebox record that is already sounding on the very next
+    /// audio block instead of only voices admitted afterwards.
+    base_gain: f32,
+    /// Same-sound coalescing gain fixed at admission, kept so a later
+    /// [`AudioCmd::UpdateVoiceGain`] retune re-derives [`Self::base_gain`]
+    /// without silently undoing the limiter's attenuation.
+    admission_gain: f32,
+    /// Live mix gain = `base_gain * bus(category)`, refreshed per block from
+    /// the current sliders (see [`Self::base_gain`]).
     gain: f32,
     entity_id: Option<i32>,
     /// Spatializer — `Some` for 3D voices, `None` for the 2D bypass and for
@@ -3729,14 +3852,19 @@ struct MixVoiceSlot {
     /// and, when `vanilla_range_m` is set, the distance fade.
     audible_range_m: f32,
     /// `Some(max_range)` for a 3D voice admitted while the spatial preset is
-    /// disabled: it renders through [`vanilla_spatial_gains`] — linear
-    /// range fade + stereo pan, zero spatial DSP — exactly like vanilla
-    /// OpenAL positional audio. `None` for spatialized and 2D voices.
+    /// disabled: it renders through [`vanilla_spatial_image`] — linear range
+    /// fade + stereo pan (+ the `directionalAudio` interaural lag), zero
+    /// spatial DSP — exactly like vanilla OpenAL positional audio. `None` for
+    /// spatialized and 2D voices.
     vanilla_range_m: Option<f32>,
     /// Admitted emitter velocity in blocks/second — re-applied whenever
     /// [`AudioCmd::UpdateVoicePos`] moves the source, so a position-only
     /// update never silently kills Doppler.
     velocity: [f32; 3],
+    /// Mono history carrying the vanilla `directionalAudio` interaural lag for
+    /// a [`Self::vanilla_range_m`] voice; untouched while the cue is off, so
+    /// the plain vanilla path stays a pure pan.
+    interaural: InterauralDelay,
     /// `true` for a vanilla looping `SoundInstance`: the render cursor wraps
     /// modulo the clip length and only a stop command retires the voice.
     looping: bool,
@@ -3761,6 +3889,8 @@ impl MixVoiceSlot {
             pcm: None,
             cursor: 0.0,
             step: 1.0,
+            base_gain: 0.0,
+            admission_gain: 0.0,
             gain: 0.0,
             entity_id: None,
             engine: None,
@@ -3769,6 +3899,7 @@ impl MixVoiceSlot {
             audible_range_m: f32::INFINITY,
             vanilla_range_m: None,
             velocity: [0.0; 3],
+            interaural: InterauralDelay::new(),
             looping: false,
             label: String::new(),
             release_gain: 1.0,
@@ -3997,11 +4128,22 @@ pub struct AudioMixCore {
     /// Shared humidity/snow/terrain environment for every spatialized voice.
     environment: AcousticEnvironment,
     max_volume_cap: f32,
-    /// Master + per-category voice gains (`AudioCmd::SetVolumes`) —
-    /// folded into a voice's admission gain, matching the synchronous
-    /// `SoundMixer` slider semantics.
+    /// Master + per-category voice gains (`AudioCmd::SetVolumes`) — folded into
+    /// a voice's effective gain on every mix block (see [`bus_gain`]), so the
+    /// sliders are retroactive for sounds already playing.
     master_gain: f32,
     category_gain: [f32; 10],
+    /// Vanilla `options.directionalAudio` (HRTF): vanilla-mode positional
+    /// voices get the interaural lag of [`vanilla_spatial_image`] on top of the
+    /// linear distance law and pan. Never implies Megu's occlusion/reverb.
+    directional_audio: bool,
+    /// Sounding `category == 1` (Music) voices, shared with
+    /// [`AudioRuntime::is_music_active`]. Kept exact at the end of every mix
+    /// block, where admission, natural finish and every stop command have
+    /// already landed, so a caller probing it across the thread boundary reads
+    /// the real music-channel liveness instead of the empty synchronous
+    /// `SoundMixer::voice_labels`.
+    active_music_voices: Arc<AtomicU32>,
     /// Pre-allocated block scratch — the zero-alloc steady state.
     mix_f32: [f32; AUDIO_MIX_BLOCK_SAMPLES],
     mono_scratch: [f32; AUDIO_MIX_BLOCK_FRAMES],
@@ -4045,6 +4187,8 @@ impl AudioMixCore {
             max_volume_cap: opts.max_volume_cap,
             master_gain: 1.0,
             category_gain: [1.0; 10],
+            directional_audio: opts.directional_audio,
+            active_music_voices: Arc::clone(&opts.active_music_voices),
             mix_f32: [0.0; AUDIO_MIX_BLOCK_SAMPLES],
             mono_scratch: [0.0; AUDIO_MIX_BLOCK_FRAMES],
             send_scratch: [0.0; AUDIO_MIX_BLOCK_FRAMES],
@@ -4174,6 +4318,7 @@ impl AudioMixCore {
                     self.reverb_bus.set_rt60([0.0; 3]);
                 }
             }
+            AudioCmd::SetDirectionalAudio { enabled } => self.directional_audio = enabled,
             AudioCmd::SetEnvironment { environment } => self.set_acoustic_environment(environment),
             AudioCmd::UpdateEntityPos {
                 entity_id,
@@ -4272,10 +4417,11 @@ impl AudioMixCore {
     }
 
     /// `UpdateVoiceGain`: retune a queued or sounding voice's volume/pitch.
-    /// The live master and per-category sliders fold into the sounding gain
-    /// exactly as admission does. Non-finite input reads as silence, and a
-    /// non-finite pitch keeps the current value — a NaN step would stall the
-    /// cursor at frame 0 and leak the slot forever.
+    /// The live master and per-category sliders fold in through
+    /// [`bus_gain`] exactly as admission — and exactly as every mix block
+    /// re-folds them. Non-finite input reads as silence, and a non-finite
+    /// pitch keeps the current value — a NaN step would stall the cursor at
+    /// frame 0 and leak the slot forever.
     fn update_voice_gain(&mut self, voice_id: u64, volume: f32, pitch: f32) {
         // Raw (unclamped) volume: admission re-derives the vanilla range law
         // `attenuation_distance * max(volume, 1.0)` and the `LongRange`
@@ -4299,9 +4445,9 @@ impl AudioMixCore {
             .iter_mut()
             .filter(|s| s.active && s.voice_id == voice_id)
         {
-            let category = slot.category.clamp(0, 9) as usize;
-            let gain = raw_volume.clamp(0.0, 1.0) * master * category_gain[category];
-            slot.gain = gain.clamp(0.0, 1.0);
+            slot.base_gain = (raw_volume.clamp(0.0, 1.0) * slot.admission_gain).clamp(0.0, 1.0);
+            slot.gain = (slot.base_gain * bus_gain(master, &category_gain, slot.category))
+                .clamp(0.0, 1.0);
             if pitch.is_finite() {
                 slot.step = f64::from(pitch.clamp(0.5, 2.0));
             }
@@ -4392,9 +4538,11 @@ impl AudioMixCore {
         }
     }
 
-    /// `SetVolumes`: master + per-category gains fold into admission
-    /// gain; the bus ceiling retunes the limiter. Non-finite gains fall
-    /// back to unity, a non-finite cap is ignored.
+    /// `SetVolumes`: store the master + per-category gain table; every
+    /// sounding voice's effective gain is re-derived from it on the next mix
+    /// block by [`bus_gain`], so a slider drag retunes BGM and long sounds that
+    /// are already playing. The bus ceiling retunes the limiter. Non-finite
+    /// gains fall back to unity, a non-finite cap is ignored.
     fn set_voice_volumes(&mut self, master: f32, categories: [f32; 10], max_volume_cap: f32) {
         self.master_gain = if master.is_finite() {
             master.clamp(0.0, 1.0)
@@ -4603,13 +4751,12 @@ impl AudioMixCore {
         } else {
             0.0
         };
-        // Volume sliders fold in at admission: `master * category[source]`
-        // scales the voice gain only — the vanilla range law above keeps
-        // using the raw packet volume.
-        let gain = (gain
-            * self.master_gain
-            * self.category_gain[voice.category.clamp(0, 9) as usize]
-            * admission_gain)
+        // The voice's own level: packet volume plus the same-sound admission
+        // gain, with the sliders deliberately left out. `mix_block` re-derives
+        // `slot.gain` from it against the live bus gains, so a Master/Music
+        // drag reaches BGM and long sounds that are already playing.
+        let base_gain = (gain * admission_gain).clamp(0.0, 1.0);
+        let gain = (base_gain * bus_gain(self.master_gain, &self.category_gain, voice.category))
             .clamp(0.0, 1.0);
         // Vanilla range law `attenuation_distance * max(volume, 1.0)`,
         // normalized once: non-finite or non-positive means unbounded —
@@ -4621,9 +4768,10 @@ impl AudioMixCore {
             f32::INFINITY
         };
         // Spatial preset disabled → vanilla OpenAL positional rendering:
-        // linear range fade + stereo pan through `vanilla_spatial_gains`,
-        // no ITD/head-shadow/occlusion/reverb. 2D voices keep the stereo
-        // bypass either way.
+        // linear range fade + stereo pan through `vanilla_spatial_image`
+        // (plus the `directionalAudio` interaural lag when that option is on),
+        // no occlusion/reverb/head-shadow/Doppler DSP. 2D voices keep the
+        // stereo bypass either way.
         let vanilla_range_m = if voice.is_2d || self.preset.enabled() {
             None
         } else {
@@ -4672,18 +4820,28 @@ impl AudioMixCore {
             Some(engine)
         };
         // Subtitle cue — the mix-thread mirror of `SoundMixer::admit`'s
-        // record: direction/loudness from the engine (or the centered 2D
-        // default), stamped with the event label, queued for the caller to
-        // drain into the synchronous mixer's cue feeds.
-        let mut cue = engine
-            .as_ref()
-            .map(SpatialAudioEngine::subtitle_cue)
-            .unwrap_or(SpatialSubtitleCue {
-                direction: crate::spatial_audio::SubtitleDirection::Center,
-                loudness: gain,
-                distance_m: 0.0,
-                label: String::new(),
-            });
+        // record: direction/loudness from the engine (or the vanilla
+        // positional image, or the centered 2D default), stamped with the
+        // event label, queued for the caller to drain into the synchronous
+        // mixer's cue feeds.
+        let mut cue = match engine.as_ref() {
+            Some(engine) => engine.subtitle_cue(),
+            // Vanilla-mode positional voice: no engine owns the geometry, so
+            // the `<`/`>` direction comes from the same pose pair the pan uses.
+            // Without this every vanilla subtitle read `Center`.
+            None => match vanilla_range_m {
+                Some(range) => {
+                    let listener = self.listener;
+                    crate::spatial_audio::vanilla_subtitle_cue(&listener, position, range, gain)
+                }
+                None => SpatialSubtitleCue {
+                    direction: crate::spatial_audio::SubtitleDirection::Center,
+                    loudness: gain,
+                    distance_m: 0.0,
+                    label: String::new(),
+                },
+            },
+        };
         cue.label = voice.label.clone();
         telemetry.subtitle_cues.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut subs) = telemetry.subtitles.lock() {
@@ -4704,6 +4862,8 @@ impl AudioMixCore {
             pcm: Some(voice.pcm),
             cursor: 0.0,
             step: f64::from(voice.pitch.clamp(0.5, 2.0)),
+            base_gain,
+            admission_gain,
             gain,
             entity_id: voice.entity_id,
             engine,
@@ -4712,6 +4872,7 @@ impl AudioMixCore {
             audible_range_m,
             vanilla_range_m,
             velocity,
+            interaural: InterauralDelay::new(),
             looping: voice.looping,
             label: voice.label,
             release_gain: 1.0,
@@ -4728,7 +4889,23 @@ impl AudioMixCore {
     fn mix_block(&mut self, telemetry: &AudioMixTelemetry) {
         self.mix_f32.fill(0.0);
         self.send_scratch.fill(0.0);
+        // Live ten-bus volume: re-derive every sounding voice's gain from its
+        // own level and the current sliders. `AudioCmd::SetVolumes` only has
+        // to store the new table — a Master/Music drag lands on already playing
+        // BGM and jukebox records on this very block.
+        let master = self.master_gain;
+        let categories = self.category_gain;
+        for slot in &mut self.slots {
+            if slot.active {
+                slot.gain = (slot.base_gain * bus_gain(master, &categories, slot.category))
+                    .clamp(0.0, 1.0);
+            }
+        }
         let mut active = 0usize;
+        // Vanilla `directionalAudio` cue, read once per block.
+        let directional = self.directional_audio;
+        let listener = self.listener;
+        let sample_rate = self.sample_rate;
         for i in 0..AUDIO_MIX_VOICE_SLOTS {
             let slot = &mut self.slots[i];
             if !slot.active {
@@ -4751,15 +4928,30 @@ impl AudioMixCore {
                 }
             } else if let Some(range) = slot.vanilla_range_m {
                 // Vanilla-mode 3D voice: mono downmix → linear range fade +
-                // sin-azimuth stereo pan, recomputed per block so listener
-                // turns track live. Gains already include `slot.gain`.
-                let listener = self.listener;
-                let (gl, gr) = vanilla_spatial_gains(&listener, slot.position, range, slot.gain);
+                // sin-azimuth stereo pan (+ the `directionalAudio` interaural
+                // lag), recomputed per block so listener turns track live.
+                // Gains already include `slot.gain`.
+                let image = vanilla_spatial_image(
+                    &listener,
+                    slot.position,
+                    range,
+                    slot.gain,
+                    directional,
+                    sample_rate,
+                );
                 slot.render_mono(&mut self.mono_scratch);
-                for f in 0..AUDIO_MIX_BLOCK_FRAMES {
-                    let s = self.mono_scratch[f];
-                    self.mix_f32[2 * f] += s * gl;
-                    self.mix_f32[2 * f + 1] += s * gr;
+                if image.is_delayed() {
+                    for f in 0..AUDIO_MIX_BLOCK_FRAMES {
+                        let (l, r) = slot.interaural.frame(self.mono_scratch[f], &image);
+                        self.mix_f32[2 * f] += l * image.gain_l;
+                        self.mix_f32[2 * f + 1] += r * image.gain_r;
+                    }
+                } else {
+                    for f in 0..AUDIO_MIX_BLOCK_FRAMES {
+                        let s = self.mono_scratch[f];
+                        self.mix_f32[2 * f] += s * image.gain_l;
+                        self.mix_f32[2 * f + 1] += s * image.gain_r;
+                    }
                 }
             } else {
                 slot.render_2d(&mut self.mix_f32);
@@ -4772,6 +4964,19 @@ impl AudioMixCore {
                 telemetry.voices_finished.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // Music-channel liveness, kept exact by counting the sounding
+        // `category == 1` voices at the end of every block — admission,
+        // natural finish, `StopVoice`, `StopCategory` and `StopAll` all funnel
+        // through this pass, so a `MusicManager` probing it never sees a
+        // phantom `finished` for a track that is still playing. This is the
+        // only observable liveness once the sink lives on the mix thread, where
+        // `SoundMixer::voice_labels` is empty by construction.
+        let music = self
+            .slots
+            .iter()
+            .filter(|s| s.active && s.category == SOUND_CATEGORY_MUSIC)
+            .count() as u32;
+        self.active_music_voices.store(music, Ordering::Relaxed);
         self.frames_rendered = self
             .frames_rendered
             .saturating_add(AUDIO_MIX_BLOCK_FRAMES as u64);
@@ -4830,6 +5035,14 @@ pub struct AudioMixThreadOptions {
     pub max_concurrent_same_sound: u8,
     /// Shared humidity/snow/terrain environment for spatialized voices.
     pub environment: AcousticEnvironment,
+    /// Vanilla `options.directionalAudio` (HRTF) at construction; retune later
+    /// with [`AudioCmd::SetDirectionalAudio`].
+    pub directional_audio: bool,
+    /// Counter the core keeps equal to its sounding `category == 1` (Music)
+    /// voice count. The owner keeps its own `Arc` clone and reads it without
+    /// touching the mix thread — the only music-channel liveness available once
+    /// the sink lives on the real-time thread.
+    pub active_music_voices: Arc<AtomicU32>,
 }
 
 impl Default for AudioMixThreadOptions {
@@ -4840,6 +5053,8 @@ impl Default for AudioMixThreadOptions {
             max_volume_cap: 1.0,
             max_concurrent_same_sound: DEFAULT_MAX_CONCURRENT_SAME_SOUND,
             environment: AcousticEnvironment::default(),
+            directional_audio: false,
+            active_music_voices: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -6545,6 +6760,331 @@ mod tests {
         assert!(line.contains("placeholder=2"), "{line}");
         assert!(line.contains("subtitles=2"), "{line}");
         rt.finish();
+    }
+
+    // ------------------------------------------------------------------
+    // Retroactive 10-bus volume, music liveness, bus stops (Audit G3 P2)
+    // ------------------------------------------------------------------
+
+    /// Looping 2D music/records voice — the BGM and jukebox shape: stereo
+    /// bypass, no position, `music`/`record` category.
+    fn music_cmd(voice_id: u64, pcm: &Arc<DecodedPcm>, category: i32, label: &str) -> AudioCmd {
+        AudioCmd::PlayDecodedLooping {
+            voice_id,
+            pcm: Arc::clone(pcm),
+            pos: [0.0; 3],
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 0.0,
+            is_2d: true,
+            category,
+            label: label.to_string(),
+        }
+    }
+
+    /// Left-channel RMS of the next `blocks` blocks, with the capture cleared
+    /// first so each call measures one steady-state window.
+    fn window_rms(
+        core: &mut AudioMixCore,
+        ring: &AudioCmdRing,
+        telemetry: &AudioMixTelemetry,
+        captured: &Arc<Mutex<Vec<i16>>>,
+        blocks: usize,
+    ) -> f64 {
+        captured.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for _ in 0..blocks {
+            core.step_one_block(ring, telemetry);
+        }
+        rms_channel(&captured_pcm(captured), 0)
+    }
+
+    /// The ten sliders must be retroactive. The voice gain used to be baked at
+    /// admission, so dragging Master or Music had no effect on BGM or a jukebox
+    /// record until the sound restarted — the very defect class the vanilla
+    /// sound options screen exposes (an OpenAL source's gain follows the
+    /// category volume live).
+    #[test]
+    fn volume_slider_change_updates_already_playing_music_immediately() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        let tone = mono_tone(4800);
+        assert!(ring.try_push(music_cmd(61, &tone, SOUND_CATEGORY_MUSIC, "music.game")));
+        for _ in 0..2 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        let full = window_rms(&mut core, &ring, &telemetry, &captured, 16);
+        assert!(full > 1000.0, "the track must be audible to measure: {full}");
+
+        // Master to 50 % while the track keeps playing.
+        let mut categories = [1.0f32; 10];
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 0.5,
+            categories,
+            max_volume_cap: 1.0,
+        }));
+        let half = window_rms(&mut core, &ring, &telemetry, &captured, 16);
+        assert!(
+            (half / full - 0.5).abs() < 0.03,
+            "master must scale already-playing music: full={full} half={half}"
+        );
+
+        // Music bus to 25 % (master back to unity) — same voice, one block on.
+        categories[SOUND_CATEGORY_MUSIC as usize] = 0.25;
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 1.0,
+            categories,
+            max_volume_cap: 1.0,
+        }));
+        let quarter = window_rms(&mut core, &ring, &telemetry, &captured, 16);
+        assert!(
+            (quarter / full - 0.25).abs() < 0.03,
+            "the music bus must scale already-playing music: full={full} quarter={quarter}"
+        );
+
+        // Zero silences the bus outright instead of leaving a floor.
+        categories[SOUND_CATEGORY_MUSIC as usize] = 0.0;
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 1.0,
+            categories,
+            max_volume_cap: 1.0,
+        }));
+        let muted = window_rms(&mut core, &ring, &telemetry, &captured, 16);
+        assert_eq!(muted, 0.0, "a zeroed slider must mute the bus");
+
+        // And back up: the voice never stopped, so the audio returns.
+        categories[SOUND_CATEGORY_MUSIC as usize] = 1.0;
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 1.0,
+            categories,
+            max_volume_cap: 1.0,
+        }));
+        let restored = window_rms(&mut core, &ring, &telemetry, &captured, 16);
+        assert!(
+            (restored / full - 1.0).abs() < 0.03,
+            "restoring the slider must restore the level: full={full} restored={restored}"
+        );
+    }
+
+    /// Music-channel liveness has to cross the mix-thread boundary. Probing the
+    /// parked synchronous `SoundMixer` returned no labels at all once the sink
+    /// moved to the real-time thread, so a `MusicManager` saw every track end on
+    /// its first tick and cut the music off.
+    #[test]
+    fn music_liveness_tracks_active_music_voices_across_mix_thread_boundary() {
+        let mut rt = foley_runtime(1.0);
+        let music_voices = Arc::clone(&rt.active_music_voices);
+        rt.mix_thread = Some(AudioMixThread::manual(
+            Box::new(NullSink::default()),
+            &AudioMixThreadOptions {
+                active_music_voices: Arc::clone(&music_voices),
+                ..AudioMixThreadOptions::default()
+            },
+        ));
+        let step = |rt: &mut AudioRuntime, blocks: usize| {
+            let thread = rt.mix_thread.as_mut().expect("manual mix thread");
+            for _ in 0..blocks {
+                thread.step_one_block();
+            }
+        };
+
+        assert!(!rt.is_music_active(), "no music yet");
+        rt.ingest(&WireSoundEvent {
+            name: Some("music.game".to_string()),
+            registry_id: None,
+            category: SOUND_CATEGORY_MUSIC,
+            position: None,
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+            fixed_range: None,
+        });
+        // The defect surface: the synchronous mixer owns no voices on this
+        // path, so label probing can never answer the question.
+        assert!(
+            rt.mixer.voice_labels().is_empty(),
+            "the parked mixer must hold no voices on the dedicated path"
+        );
+        assert!(!rt.is_music_active(), "not admitted yet");
+
+        step(&mut rt, 1);
+        assert_eq!(music_voices.load(Ordering::Relaxed), 1);
+        assert!(rt.is_music_active(), "a playing track is live");
+        step(&mut rt, 6);
+        assert!(
+            rt.is_music_active(),
+            "a track that is still sounding must never read as finished"
+        );
+        assert!(rt.mixer.voice_labels().is_empty());
+
+        // A non-music voice must not report music liveness.
+        rt.ingest(&WireSoundEvent {
+            name: Some("block.stone.break".to_string()),
+            registry_id: None,
+            category: SOUND_CATEGORY_BLOCK,
+            position: Some([0.0, 64.0, 3.0]),
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+            fixed_range: None,
+        });
+        step(&mut rt, 1);
+        assert_eq!(music_voices.load(Ordering::Relaxed), 1);
+        assert!(rt.is_music_active());
+
+        // Replacing the track stops the music bus first.
+        rt.stop_category(SOUND_CATEGORY_MUSIC as u8);
+        step(&mut rt, 6);
+        assert_eq!(
+            music_voices.load(Ordering::Relaxed),
+            0,
+            "stopping the music bus must zero the liveness count"
+        );
+        assert!(!rt.is_music_active(), "stopped music reads inactive");
+        rt.finish();
+    }
+
+    /// `stop_category` must silence one bus only: stopping the jukebox
+    /// (records) leaves block sounds (and their 3D voices) untouched, and the
+    /// runtime-level entry point reaches both the ring and the synchronous
+    /// mixer.
+    #[test]
+    fn stop_category_silences_records_bus_without_touching_blocks() {
+        let (mut core, _captured, ring, telemetry) = capturing_core();
+        let tone = mono_tone(4800);
+        assert!(ring.try_push(music_cmd(
+            71,
+            &tone,
+            SOUND_CATEGORY_RECORD,
+            "records.cat",
+        )));
+        assert!(ring.try_push(play_cmd(
+            72,
+            &tone,
+            [0.0, 64.0, 2.0],
+            SOUND_CATEGORY_BLOCK
+        )));
+        core.step_one_block(&ring, &telemetry);
+        assert!(core.slots.iter().any(|s| s.active && s.voice_id == 71));
+        assert!(core.slots.iter().any(|s| s.active && s.voice_id == 72));
+
+        assert!(ring.try_push(AudioCmd::StopCategory {
+            category: SOUND_CATEGORY_RECORD,
+        }));
+        for _ in 0..8 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            !core.slots.iter().any(|s| s.active && s.voice_id == 71),
+            "the records bus must stop"
+        );
+        assert!(
+            core.slots.iter().any(|s| s.active && s.voice_id == 72),
+            "the blocks bus must keep sounding"
+        );
+        assert_eq!(telemetry.voices_stopped.load(Ordering::Relaxed), 1);
+
+        // Runtime entry point, synchronous mixer surface.
+        let mut rt = foley_runtime(1.0);
+        let ev = |label: &str, category: i32, position: Option<[f32; 3]>| PlaySoundEvent {
+            label: label.to_string(),
+            pcm: Arc::new(vec![0.4; 4800]),
+            stereo_pcm: None,
+            is_placeholder: false,
+            category,
+            position,
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+            max_range_m: 16.0,
+        };
+        rt.mixer
+            .submit(ev("records.cat", SOUND_CATEGORY_RECORD, None));
+        rt.mixer.submit(ev(
+            "block.stone.break",
+            SOUND_CATEGORY_BLOCK,
+            Some([0.0, 64.0, 2.0]),
+        ));
+        rt.pump_frames(64);
+        assert_eq!(rt.mixer.voice_count(), 2);
+        rt.stop_category(SOUND_CATEGORY_RECORD as u8);
+        rt.pump_frames(64);
+        assert_eq!(
+            rt.mixer.voice_labels(),
+            ["block.stone.break".to_string()],
+            "only the records bus may stop"
+        );
+        rt.finish();
+    }
+
+    /// Under the vanilla default (`SpatialAudioPreset::Off`) a positional sound
+    /// must still report a listener-relative `<` / `>` direction. Vanilla-mode
+    /// voices own no `SpatialAudioEngine`, so the cue has to come from the same
+    /// (listener, source) pair the pan uses — otherwise every subtitle read
+    /// `Center` and the arrows never appeared.
+    #[test]
+    fn subtitle_direction_computes_left_and_right_even_under_vanilla_off_preset() {
+        let (mut core, _captured, ring, telemetry) = capturing_core();
+        assert_eq!(core.preset, SpatialAudioPreset::Off);
+        assert!(ring.try_push(AudioCmd::UpdateListener {
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            submerged: false,
+        }));
+        let tone = mono_tone(4800);
+        // Vanilla yaw 0 faces +Z, so the listener's right ear is -X.
+        assert!(ring.try_push(play_cmd(
+            81,
+            &tone,
+            [-4.0, 64.0, 0.0],
+            SOUND_CATEGORY_BLOCK
+        )));
+        assert!(ring.try_push(play_cmd(
+            82,
+            &tone,
+            [4.0, 64.0, 0.0],
+            SOUND_CATEGORY_BLOCK
+        )));
+        assert!(ring.try_push(play_cmd(
+            83,
+            &tone,
+            [0.0, 64.0, 4.0],
+            SOUND_CATEGORY_BLOCK
+        )));
+        core.step_one_block(&ring, &telemetry);
+        let cues = {
+            let subs = telemetry
+                .subtitles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            subs.iter().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(cues.len(), 3, "every positional sound cues once");
+        let dirs: Vec<crate::spatial_audio::SubtitleDirection> =
+            cues.iter().map(|c| c.cue.direction).collect();
+        assert_eq!(
+            dirs,
+            [
+                crate::spatial_audio::SubtitleDirection::Right,
+                crate::spatial_audio::SubtitleDirection::Left,
+                crate::spatial_audio::SubtitleDirection::Center,
+            ],
+            "vanilla-mode cues must carry the real side: {cues:?}"
+        );
+        // The cue also carries the vanilla linear-range loudness: 4 m inside a
+        // 16 m range is 75 % of the voice's own level.
+        for cue in &cues {
+            assert!(
+                (cue.cue.loudness - 0.75).abs() < 0.02,
+                "vanilla-mode cue loudness must follow the linear range law: {:?}",
+                cue.cue
+            );
+            assert!((cue.cue.distance_m - 4.0).abs() < 0.01);
+        }
     }
 }
 

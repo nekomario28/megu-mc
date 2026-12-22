@@ -821,6 +821,41 @@ impl SoundLibrary {
         self.events.len()
     }
 
+    /// The `sounds.json` `subtitle` translation key for `event`, if it has one
+    /// (`subtitles.entity.player.levelup`, `subtitles.block.generic.break`, …).
+    ///
+    /// `event` is normalized exactly like [`SoundLibrary::resolve`]
+    /// (`minecraft:` prefix optional), so wire names and registry names hit the
+    /// same definition. `type: "event"` redirects are followed the same way
+    /// `resolve` follows them (bounded at 4 hops): vanilla's `Sound` for such an
+    /// event is the target event, so the subtitle the overlay prints is the
+    /// target's. `None` means vanilla shows no subtitle at all for this event
+    /// (`ui.button.click` and most UI sounds carry no `subtitle` field), which
+    /// is what lets the subtitle overlay suppress rather than invent a line.
+    pub fn subtitle_key(&self, event: &str) -> Option<&str> {
+        let mut name = normalize_sound_name(event);
+        for _ in 0..4 {
+            let def = self.events.get(name)?;
+            if let Some(subtitle) = def.subtitle.as_deref() {
+                return Some(subtitle);
+            }
+            // Only a pure redirect carries the subtitle: a mixed event keeps
+            // its own (absent) subtitle rather than borrowing one variant's.
+            let redirect = def
+                .variants
+                .iter()
+                .map(|v| v.redirect.as_deref())
+                .collect::<Option<Vec<&str>>>()?;
+            let target = redirect.first()?;
+            let target = normalize_sound_name(target);
+            if target == name {
+                return None;
+            }
+            name = target;
+        }
+        None
+    }
+
     /// Configured decoded-PCM cache cap in bytes.
     pub fn pcm_cache_cap_bytes(&self) -> usize {
         self.pcm_cache_cap_bytes
@@ -1955,9 +1990,51 @@ mod tests {
         root.to_path_buf()
     }
 
+    /// `sounds.json`'s `subtitle` field is parsed and kept (it rides
+    /// [`SoundEventDef::subtitle`]); the subtitle overlay needs it exposed, and
+    /// needs `None` for the events vanilla never subtitles so it can stay
+    /// silent instead of printing a bare event name.
     #[test]
-    fn sound_registry_rejects_protocol_ids_past_u16() {
-        let path =
+    fn sound_library_exposes_parsed_subtitle_key_and_none_for_unsubtitled_events() {
+        let json = br#"{
+            "entity.player.levelup": {
+                "subtitle": "subtitles.entity.player.levelup",
+                "sounds": [{"name": "random/orb"}]
+            },
+            "ui.button.click": {"sounds": [{"name": "random/click"}]},
+            "redirect.test": {"sounds": [{"name": "entity.player.levelup", "type": "event"}]},
+            "redirect.nowhere": {"sounds": [{"name": "does.not.exist", "type": "event"}]}
+        }"#;
+        let mut library = SoundLibrary::empty();
+        library.merge_defs(
+            "minecraft",
+            parse_sounds_json_bytes(json, Path::new("sounds.json")).unwrap(),
+        );
+
+        assert_eq!(
+            library.subtitle_key("entity.player.levelup"),
+            Some("subtitles.entity.player.levelup")
+        );
+        // The optional namespace prefix normalizes exactly like `resolve`.
+        assert_eq!(
+            library.subtitle_key("minecraft:entity.player.levelup"),
+            Some("subtitles.entity.player.levelup")
+        );
+        // No `subtitle` field → no subtitle line, the vanilla UI-sound case.
+        assert_eq!(library.subtitle_key("ui.button.click"), None);
+        assert_eq!(library.subtitle_key("minecraft:ui.button.click"), None);
+        assert_eq!(library.subtitle_key("does.not.exist"), None);
+        // A `type: "event"` redirect plays the target event, so it carries the
+        // target's subtitle; a redirect into nothing carries none.
+        assert_eq!(
+            library.subtitle_key("redirect.test"),
+            Some("subtitles.entity.player.levelup")
+        );
+        assert_eq!(library.subtitle_key("redirect.nowhere"), None);
+    }
+
+    #[test]
+    fn sound_registry_rejects_protocol_ids_past_u16() {        let path =
             std::env::temp_dir().join(format!("megu-sound-registry-{}.json", std::process::id()));
         let registry = |id| {
             format!(

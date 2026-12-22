@@ -5273,14 +5273,21 @@ const CONTROL_KEY_LABELS: [(&str, &str, &str); 17] = [
 ];
 
 /// Localized label of one bind row: the shipped Controls translations for the
-/// seventeen original binds, then the action name the registry carries (a mod's
-/// own `<modid>.key.<name>` translation is resolved by the host catalog before
-/// it reaches this crate).
+/// seventeen original binds, then Megu's own registered actions, then the
+/// action name the registry carries (a mod's own `<modid>.key.<name>`
+/// translation is resolved by the host catalog before it reaches this crate).
 fn control_key_label<'a>(lang: UiLang, id: &str, fallback: &'a str) -> &'a str {
     for (known_id, en, ja) in CONTROL_KEY_LABELS {
         if known_id == id {
             return tr(lang, en, ja);
         }
+    }
+    // Megu's own actions are localized here rather than in
+    // `CONTROL_KEY_LABELS`, which is index-aligned to the legacy seventeen
+    // `[keys]` slots the Controls overview grid paints — appending to it
+    // would add a grid row and shift every bind below it.
+    if id == crate::state::KEYBIND_MEGU_CLAIMS {
+        return tr(lang, "Chunk Claims", "クレーム管理");
     }
     fallback
 }

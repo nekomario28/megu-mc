@@ -9132,6 +9132,12 @@ fn run_config_exchange(
             // Vanilla's order: brand, then server_links/report_details,
             // then feature_flags and the task queue.
             send_config_links_and_reports(s, compression);
+            // The Megu channel advertisement rides the same post-brand slot: a
+            // vanilla peer ignores the names it does not implement, and a Megu
+            // client learns the server's `megu:*` capabilities before its first
+            // GUI opens. Failure to write it is not fatal — the client falls
+            // back to the vanilla channels only.
+            let _ = send_config_megu_channel_register(s, compression);
         }
         if *pid == 0x0e {
             break;
@@ -14293,6 +14299,11 @@ fn switch_client_dimension_with_data_kept(
     // sender locks were released above so this re-enters them cleanly.
     drop(ack);
     chunk_send_for_client(me, true);
+    // `megu:claims_v1`: the destination dimension's claim snapshot, so an
+    // overlay never keeps painting the source level's claims. A vanilla client
+    // ignores the unknown plugin channel exactly as it ignores the rest of the
+    // Megu family.
+    send_claims_snapshot_to_client(me, new_dim);
     #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
     aeronautics_portal_sync_for_client(me);
 }
@@ -14351,6 +14362,377 @@ fn send_seamless_dim_commit(
         keep_momentum: true,
     };
     send_seamless_portal_packet(me, &SeamlessPortalPacket::CommitTransfer(commit));
+}
+
+// ---------------------------------------------------------------------------
+// `megu:portal_seamless_v1` serverbound frames + proximity prefetch producer
+// ---------------------------------------------------------------------------
+
+/// How often (game ticks) a capable player's surroundings are rescanned for a
+/// portal frame. 10 ticks = 0.5 s: the tracker's hysteresis band is 16/22
+/// blocks, which no walkable speed crosses inside half a second, and a client
+/// that never registered the channel is never scanned at all.
+const PORTAL_PROXIMITY_SCAN_TICKS: u64 = 10;
+/// Half-extent, in blocks, of the cube scanned around a capable player.
+const PORTAL_PROXIMITY_SCAN_RADIUS: i32 = 8;
+/// Upper bound on tracked players (`unbounded-global-registry`): the map is
+/// swept on disconnect, and this is the backstop.
+const PORTAL_PROXIMITY_MAX: usize = 4096;
+/// Every capable player's proximity session, keyed by entity id. Bounded by
+/// [`PORTAL_PROXIMITY_MAX`] and swept on disconnect.
+static PORTAL_PROXIMITY: OnceLock<Mutex<HashMap<i32, PortalProximitySession>>> = OnceLock::new();
+/// Gate ids this path mints start here. The aeronautics pair registrar mints
+/// full-width hashes on the same channel, so the top bit reserves a disjoint
+/// range for proximity gates and a `RemoveGate` can never address the other
+/// producer's gate.
+const PORTAL_PROXIMITY_GATE_BASE: u64 = 1 << 63;
+
+/// Malformed or unexpected `megu:portal_seamless_v1` C2S frames. The channel is
+/// additive, so a bad frame is counted and the first one reported instead of
+/// costing the player their session.
+static SEAMLESS_PORTAL_C2S_REJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// One player's live proximity session.
+struct PortalProximitySession {
+    tracker: seamless_portal::PortalProximityTracker,
+    /// Tick of the last block scan; the tracker is advanced on the same edges.
+    last_scan_tick: u64,
+    /// The gate registered for the current approach, so leaving range can
+    /// retract exactly it.
+    gate_id: Option<u64>,
+}
+
+/// The gate rectangle one scanned portal frame describes, minus the id that is
+/// minted only when an approach actually starts.
+struct PortalGateGeometry {
+    source_dim: DimId,
+    target_dim_id: String,
+    frame: NetherPortalFrame,
+    target_center: [f64; 3],
+}
+
+/// One scanned portal, ready to approach: the tracker's site plus the gate the
+/// same frame describes.
+struct PortalProximityTarget {
+    site: seamless_portal::PortalSite,
+    geometry: PortalGateGeometry,
+}
+
+static PORTAL_PROXIMITY_NEXT_GATE: AtomicU64 = AtomicU64::new(PORTAL_PROXIMITY_GATE_BASE);
+
+fn portal_proximity() -> &'static Mutex<HashMap<i32, PortalProximitySession>> {
+    PORTAL_PROXIMITY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop a disconnected connection's proximity session and any approach it had
+/// armed (`forget_per_eid_state` calls this).
+fn portal_proximity_forget(eid: i32) {
+    portal_proximity()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+}
+
+/// C2S `megu:portal_seamless_v1`: the only clientbound-to-server frame on the
+/// channel is `PrefetchAck` (standby-cache progress), which this server does not
+/// need — the prefetch is the client's own chunk cache. A well-formed ack is
+/// accepted and dropped; anything else is counted so a codec drift is visible
+/// without spamming the log.
+fn seamless_portal_c2s(client: &Client, payload: &[u8]) {
+    let why = match megu_proto::seamless_portal::decode_seamless_portal_packet(payload) {
+        Ok(SeamlessPortalPacket::PrefetchAck { .. }) => return,
+        Ok(_) => "a clientbound variant".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let rejects = SEAMLESS_PORTAL_C2S_REJECTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if rejects == 1 {
+        eprintln!(
+            "[spine] {} sent an unusable `megu:portal_seamless_v1` frame ({why}); ignoring it",
+            client.name
+        );
+    }
+}
+
+/// The centre of one portal interior rectangle, in block-corner coordinates.
+fn portal_frame_center(frame: NetherPortalFrame) -> [f64; 3] {
+    [
+        (f64::from(frame.min_x) + f64::from(frame.max_x) + 1.0) / 2.0,
+        (f64::from(frame.min_y) + f64::from(frame.max_y) + 1.0) / 2.0,
+        (f64::from(frame.min_z) + f64::from(frame.max_z) + 1.0) / 2.0,
+    ]
+}
+
+/// The nearest complete nether portal within [`PORTAL_PROXIMITY_SCAN_RADIUS`]
+/// blocks of `cell`, searched ring by ring so the first hit is the nearest and
+/// the rest of the cube is never read.
+fn portal_proximity_nearest_frame(dim: DimId, cell: (i32, i32, i32)) -> Option<NetherPortalFrame> {
+    for ring in 0..=PORTAL_PROXIMITY_SCAN_RADIUS {
+        for dy in -ring..=ring {
+            for dx in -ring..=ring {
+                for dz in -ring..=ring {
+                    if dx.abs().max(dy.abs()).max(dz.abs()) != ring {
+                        continue;
+                    }
+                    if let Some(frame) =
+                        nether_portal_frame_at(dim, cell.0 + dx, cell.1 + dy, cell.2 + dz)
+                    {
+                        return Some(frame);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Stable identity of one portal for the tracker's hysteresis: the dimension
+/// plus the interior rectangle. Coordinates are mixed, not enumerated, so this
+/// is a pure function of geometry — not a content table.
+fn portal_proximity_site_key(dim: DimId, frame: NetherPortalFrame) -> u64 {
+    let mut hash = (dim.raw() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for value in [
+        frame.min_x,
+        frame.min_y,
+        frame.min_z,
+        frame.max_x,
+        frame.max_y,
+        frame.max_z,
+    ] {
+        hash ^= (value as u32 as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        hash = hash.rotate_left(13);
+    }
+    hash ^ u64::from(frame.axis_x)
+}
+
+/// Build the approach target for one scanned frame: where the portal leads
+/// (`seamless_portal::resolve_portal_destination` owns the coordinate rule), the
+/// landing chunk the client must have resident first, and the gate rectangle the
+/// same frame spans.
+fn portal_proximity_target(
+    dim: DimId,
+    frame: NetherPortalFrame,
+    yaw: f32,
+    pitch: f32,
+) -> Option<PortalProximityTarget> {
+    let portal_pos = portal_frame_center(frame);
+    // A `nether_portal` block only ever routes through the vanilla pair; a
+    // dimension reached by a modded portal has no Nether mapping here, and the
+    // mod's own gate registration owns it.
+    if !matches!(dim, DimId::Overworld | DimId::Nether) {
+        return None;
+    }
+    let (target_dim_id, target_spawn) = seamless_portal::resolve_portal_destination(
+        dim.dimension_id(),
+        portal_pos,
+        &seamless_portal::PortalKind::Nether,
+    );
+    // Fail closed on a destination this server cannot name: the client would
+    // have nowhere to prefetch into.
+    DimId::parse_dimension_id(&target_dim_id)?;
+    let landing_chunk = [
+        (target_spawn[0].floor() as i32).div_euclid(16),
+        (target_spawn[2].floor() as i32).div_euclid(16),
+    ];
+    // The landing chunk streams FIRST: ring 0 of the planner is the centre, so
+    // the hint names the chunk the player actually arrives in, and the codec's
+    // own radius cap bounds the rest of the plan.
+    let prefetch_radius = seamless_portal::MAX_PREFETCH_RADIUS;
+    let plan = seamless_portal::enumerate_prefetch_chunks(landing_chunk, prefetch_radius);
+    let target_center_chunk = plan.first().copied().unwrap_or(landing_chunk);
+    let hint = seamless_portal::PortalPrefetchHint {
+        transfer_id: 0,
+        target_dim_id: target_dim_id.clone(),
+        target_center_chunk,
+        prefetch_radius,
+        portal_pos,
+        target_spawn,
+        target_yaw: yaw,
+        target_pitch: pitch,
+        // The crossfade's destination atmosphere is decided by the client from
+        // the `minecraft:dimension_type` entries it already received
+        // (`sky_color`/`fog_color`); this server never decodes those into a
+        // colour table, so it sends the neutral value the codec sanitizes to
+        // rather than inventing one. The hint's functional half — target
+        // dimension, landing chunk, radius and spawn — is authoritative.
+        target_sky_rgb: [0.0, 0.0, 0.0],
+        target_fog_rgb: [0.0, 0.0, 0.0],
+    };
+    let site = seamless_portal::PortalSite {
+        key: portal_proximity_site_key(dim, frame),
+        hint,
+    };
+    Some(PortalProximityTarget {
+        site,
+        geometry: PortalGateGeometry {
+            source_dim: dim,
+            target_dim_id,
+            frame,
+            target_center: target_spawn,
+        },
+    })
+}
+
+/// The `MSP1` gate rectangle for one portal frame: a right-handed plane
+/// (`right × up == normal`) spanning the interior, half extents from the frame
+/// size, and the resolved destination as the far side. The destination
+/// rectangle's own orientation is only known once the pair has actually been
+/// traversed, so the gate mirrors the source frame with the identity in-plane
+/// rotation and unit scale.
+fn portal_proximity_gate_spec(
+    gate_id: u64,
+    geometry: &PortalGateGeometry,
+) -> seamless_portal::SeamlessGateSpec {
+    let (right, up, normal) = if geometry.frame.axis_x {
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+    } else {
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0])
+    };
+    let mut spec = seamless_portal::SeamlessGateSpec::new(
+        gate_id,
+        seamless_dimension_wire_id(geometry.source_dim),
+        geometry.target_dim_id.clone(),
+        portal_frame_center(geometry.frame),
+        geometry.target_center,
+    );
+    spec.source_right = right;
+    spec.source_up = up;
+    spec.source_normal = normal;
+    spec.half_width = (geometry.frame.width() as f32) / 2.0;
+    spec.half_height = (geometry.frame.height() as f32) / 2.0;
+    spec
+}
+
+/// Advance every capable player's portal proximity once per tick. Only players
+/// who advertised `megu:portal_seamless_v1` are scanned, and only every
+/// [`PORTAL_PROXIMITY_SCAN_TICKS`]; a vanilla client reaches the capability read
+/// and nothing else, so the vanilla path is untouched. Entering the trigger band
+/// sends `RegisterGate` + `PrefetchHint`, leaving the cancel band sends
+/// `PrefetchCancel` + `RemoveGate`.
+fn portal_proximity_capable(client: &Client) -> bool {
+    client_supports_megu_channel(client.eid, SEAMLESS_PORTAL_CHANNEL)
+}
+
+/// Advance one capable player's proximity session and emit the frames the
+/// tracker asks for. `frame` is the portal the caller found in range (or `None`).
+/// Returns whether anything went on the wire.
+///
+/// This is the single owner of the capability gate: a client that never
+/// advertised `megu:portal_seamless_v1` is untouched here — no session, no scan
+/// result, no frame — which is what keeps the vanilla path identical.
+fn portal_proximity_advance(
+    client: &Client,
+    dim: DimId,
+    pos: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+    frame: Option<NetherPortalFrame>,
+    now: u64,
+) -> bool {
+    if !portal_proximity_capable(client) {
+        return false;
+    }
+    let target =
+        frame.and_then(|frame| portal_proximity_target(dim, frame, yaw, pitch));
+    let action = {
+        let mut map = portal_proximity().lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&client.eid) && map.len() >= PORTAL_PROXIMITY_MAX {
+            return false;
+        }
+        let session = map
+            .entry(client.eid)
+            .or_insert_with(|| PortalProximitySession {
+                tracker: seamless_portal::PortalProximityTracker::new(true),
+                last_scan_tick: now,
+                gate_id: None,
+            });
+        session.last_scan_tick = now;
+        session.tracker.update(
+            [pos.0, pos.1, pos.2],
+            target.as_ref().map(|target| &target.site),
+            now,
+        )
+    };
+    match action {
+        seamless_portal::ProximityAction::None => false,
+        seamless_portal::ProximityAction::StartPrefetch(hint) => {
+            let Some(target) = target else {
+                return false;
+            };
+            let gate_id = PORTAL_PROXIMITY_NEXT_GATE.fetch_add(1, Ordering::Relaxed);
+            let spec = portal_proximity_gate_spec(gate_id, &target.geometry);
+            if let Err(error) = spec.validate() {
+                eprintln!(
+                    "[spine] seamless portal gate {gate_id} refused for {}: {error}",
+                    client.name
+                );
+                return false;
+            }
+            portal_proximity()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(client.eid)
+                .and_modify(|session| session.gate_id = Some(gate_id));
+            send_seamless_portal_packet(client, &SeamlessPortalPacket::RegisterGate(spec));
+            send_seamless_portal_packet(client, &SeamlessPortalPacket::PrefetchHint(hint));
+            true
+        }
+        seamless_portal::ProximityAction::CancelPrefetch(transfer_id) => {
+            send_seamless_portal_packet(
+                client,
+                &SeamlessPortalPacket::PrefetchCancel { transfer_id },
+            );
+            let gate_id = portal_proximity()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&client.eid)
+                .and_then(|session| session.gate_id.take());
+            if let Some(gate_id) = gate_id {
+                send_seamless_portal_packet(client, &SeamlessPortalPacket::RemoveGate { gate_id });
+            }
+            true
+        }
+    }
+}
+
+/// Advance every capable player's portal proximity once per tick. Only players
+/// who advertised `megu:portal_seamless_v1` are scanned, and only every
+/// [`PORTAL_PROXIMITY_SCAN_TICKS`]; a vanilla client reaches the capability read
+/// and nothing else, so the vanilla path is untouched. Entering the trigger band
+/// sends `RegisterGate` + `PrefetchHint`, leaving the cancel band sends
+/// `PrefetchCancel` + `RemoveGate`.
+fn seamless_portal_proximity_tick() {
+    let clients = client_snapshot();
+    if clients.is_empty() {
+        return;
+    }
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    for client in clients {
+        // The capability read comes first so an incapable connection never
+        // pays for the scan.
+        if !portal_proximity_capable(&client) {
+            portal_proximity_forget(client.eid);
+            continue;
+        }
+        let due = portal_proximity()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client.eid)
+            .is_none_or(|session| {
+                now.saturating_sub(session.last_scan_tick) >= PORTAL_PROXIMITY_SCAN_TICKS
+            });
+        if !due {
+            continue;
+        }
+        // Position and dimension are read before the session map is touched, so
+        // the per-client locks always precede the map in the lock order.
+        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, yaw, pitch, _) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = portal_proximity_nearest_frame(
+            dim,
+            (px.floor() as i32, py.floor() as i32, pz.floor() as i32),
+        );
+        portal_proximity_advance(&client, dim, (px, py, pz), yaw, pitch, frame, now);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -22084,6 +22466,11 @@ fn forget_per_eid_state(eid: i32) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     lod_v1_forget(eid);
+    // The connection's `megu:*` capability set and its seamless-portal
+    // proximity session die with it, so a reconnecting eid never inherits
+    // either.
+    client_megu_channels_forget(eid);
+    portal_proximity_forget(eid);
     elytra_glide_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);

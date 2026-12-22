@@ -408,9 +408,85 @@ impl VideoPreset {
         Self::Custom,
     ];
 
+    /// The next label in [`Self::ALL`], `Custom` included.
+    ///
+    /// This is the exhaustive label cycle. The Video tab's `Preset` row uses
+    /// [`Self::next_bundle`] instead, so a click can never select `Custom`
+    /// (which would apply nothing).
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// The next *real* bundle: `Fast -> Balanced -> High -> Ultra -> Fast`.
+    ///
+    /// The Video tab's `Preset` row uses this instead of [`Self::next`]:
+    /// `Custom` is not a bundle a player can select, it is the marker that
+    /// at least one field was tuned away from a bundle, so cycling into it
+    /// would leave the row showing a preset that applies nothing. `Custom`
+    /// therefore re-enters the cycle at `Fast`.
+    pub fn next_bundle(self) -> Self {
+        self.cycle_bundle(1)
+    }
+
+    /// Walk the four-bundle ring in either direction: `dir >= 0` forward
+    /// (`Fast -> Balanced -> High -> Ultra`), `dir < 0` backward
+    /// (`Ultra -> High -> Balanced -> Fast`). `Custom` re-enters the ring at
+    /// `Fast` going forward and at `Ultra` going backward, so the first
+    /// press after a hand-tuned setting always lands on a real bundle.
+    pub fn cycle_bundle(self, dir: i32) -> Self {
+        match (self, dir < 0) {
+            (Self::Fast, false) => Self::Balanced,
+            (Self::Balanced, false) => Self::High,
+            (Self::High, false) => Self::Ultra,
+            (Self::Ultra | Self::Custom, false) => Self::Fast,
+            (Self::Fast | Self::Custom, true) => Self::Ultra,
+            (Self::Balanced, true) => Self::Fast,
+            (Self::High, true) => Self::Balanced,
+            (Self::Ultra, true) => Self::High,
+        }
+    }
+
+    /// The concrete settings this bundle writes, `None` for `Custom`
+    /// (which owns no values of its own).
+    ///
+    /// This is the single source of truth for what a named preset means;
+    /// [`VideoSettings::apply_preset`] and
+    /// [`VideoSettings::matches_preset`] are both defined in terms of it, so
+    /// the row's label, the applied values and the "is this still that
+    /// preset?" test can never drift apart.
+    pub const fn bundle(self) -> Option<VideoBundle> {
+        match self {
+            Self::Fast => Some(VideoBundle {
+                view_distance: 8,
+                smooth_lighting: false,
+                clouds: CloudSetting::Fast,
+                entity_shadows: false,
+                lod: LodMode::Off,
+            }),
+            Self::Balanced => Some(VideoBundle {
+                view_distance: 12,
+                smooth_lighting: true,
+                clouds: CloudSetting::Fancy,
+                entity_shadows: true,
+                lod: LodMode::Off,
+            }),
+            Self::High => Some(VideoBundle {
+                view_distance: 16,
+                smooth_lighting: true,
+                clouds: CloudSetting::Fancy,
+                entity_shadows: true,
+                lod: LodMode::Medium,
+            }),
+            Self::Ultra => Some(VideoBundle {
+                view_distance: 24,
+                smooth_lighting: true,
+                clouds: CloudSetting::Fancy,
+                entity_shadows: true,
+                lod: LodMode::Far,
+            }),
+            Self::Custom => None,
+        }
     }
 
     pub const fn label(self, lang: UiLang) -> &'static str {
@@ -427,6 +503,25 @@ impl VideoPreset {
             (Self::Custom, UiLang::Ja) => "カスタム",
         }
     }
+}
+
+/// The video fields one named [`VideoPreset`] owns, as a value.
+///
+/// Splitting the bundle out of [`VideoSettings`] lets the four named presets
+/// be compared, applied and audited without cloning a whole settings struct
+/// (which also carries host facts like the detected RAM total).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoBundle {
+    /// View distance in chunks, inside `MIN_VIEW_DISTANCE..=MAX_VIEW_DISTANCE`.
+    pub view_distance: u8,
+    /// Vanilla `Options.smoothCamera`-style smooth (interpolated) lighting.
+    pub smooth_lighting: bool,
+    /// Cloud deck detail (`Off`/`Fast`/`Fancy`).
+    pub clouds: CloudSetting,
+    /// Vanilla `Options.entityShadows`.
+    pub entity_shadows: bool,
+    /// Extended far-plane / haze tier.
+    pub lod: LodMode,
 }
 
 /// Far-plane/haze tier beyond full-detail view distance.
@@ -759,6 +854,48 @@ impl Default for VideoSettings {
 }
 
 impl VideoSettings {
+    /// Apply a named preset bundle: every field in
+    /// [`VideoPreset::bundle`] is written from it, and `preset` records the
+    /// selection.
+    ///
+    /// Field ownership is deliberately narrow. The bundle owns only
+    /// [`view_distance`](Self::view_distance),
+    /// [`smooth_lighting`](Self::smooth_lighting), [`clouds`](Self::clouds),
+    /// [`entity_shadows`](Self::entity_shadows) and [`lod`](Self::lod); every
+    /// opt-in extra ([`comfort_exposure`](Self::comfort_exposure),
+    /// [`dynamic_lights`](Self::dynamic_lights),
+    /// [`indirect_light_bounce`](Self::indirect_light_bounce), the gameplay
+    /// optimizations, the RAM budget, the frame cap and the backend) keeps
+    /// the player's value, so picking `Balanced` on a vanilla-fresh client
+    /// still leaves every invented effect off. `Custom` owns no values: it
+    /// only records that the player tuned something by hand.
+    pub fn apply_preset(&mut self, preset: VideoPreset) {
+        if let Some(bundle) = preset.bundle() {
+            self.view_distance = bundle.view_distance;
+            self.smooth_lighting = bundle.smooth_lighting;
+            self.clouds = bundle.clouds;
+            self.entity_shadows = bundle.entity_shadows;
+            self.lod = bundle.lod;
+        }
+        self.preset = preset;
+    }
+
+    /// `true` while every bundle-owned field still equals `preset`'s
+    /// [`VideoPreset::bundle`]. `Custom` owns no values, so it only matches
+    /// itself.
+    pub fn matches_preset(&self, preset: VideoPreset) -> bool {
+        match preset.bundle() {
+            Some(bundle) => {
+                bundle.view_distance == self.view_distance
+                    && bundle.smooth_lighting == self.smooth_lighting
+                    && bundle.clouds == self.clouds
+                    && bundle.entity_shadows == self.entity_shadows
+                    && bundle.lod == self.lod
+            }
+            None => self.preset == VideoPreset::Custom,
+        }
+    }
+
     /// Slider step index closest to the current `fps_cap`.
     pub fn fps_step_index(&self) -> usize {
         if self.fps_cap == 0 {
@@ -1500,6 +1637,15 @@ pub struct VisualStyleSettings {
     pub stellar_night_sky: bool,
 }
 
+/// Canonical translation key of Megu's own chunk-claims action — the
+/// action id the Key Binds list, `options.txt`/`megu-client.toml` and the
+/// host's input dispatch all agree on.
+pub const KEYBIND_MEGU_CLAIMS: &str = "key.megu.claims";
+
+/// Default binding of [`KEYBIND_MEGU_CLAIMS`] (canonical input name). `M`
+/// is free in vanilla 1.21.1 (it only advances the debug-chart keys).
+pub const KEYBIND_MEGU_CLAIMS_DEFAULT: &str = "KeyM";
+
 /// UI mirror of the persisted physical gameplay bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyBindings {
@@ -1737,7 +1883,7 @@ impl Default for UiSettings {
             gamma_pct: 100,
             gui_scale: 0,
             keys: KeyBindings::default(),
-            extra_keybinds: std::collections::BTreeMap::new(),
+            extra_keybinds: Self::builtin_extra_keybinds(),
             audio: AudioSettings::default(),
             shader_quick: ShaderQuickSettings::default(),
             qol: QolSettings::default(),
@@ -1757,6 +1903,19 @@ impl Default for UiSettings {
             custom_skin_path: None,
             skin_model: "auto".to_owned(),
         }
+    }
+}
+
+impl UiSettings {
+    /// The bindings installed outside the legacy [`KeyBindings`] seventeen:
+    /// Megu's own actions that ship with a real default key, so
+    /// [`KEYBIND_MEGU_CLAIMS`] is live out of the box and `Reset All`
+    /// restores it instead of leaving the action bound to nothing.
+    pub fn builtin_extra_keybinds() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([(
+            KEYBIND_MEGU_CLAIMS.to_owned(),
+            KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned(),
+        )])
     }
 }
 
@@ -3623,6 +3782,19 @@ pub enum UiAction {
     /// `ClaimsWorld` channel. `Close` is flattened into an internal
     /// overlay close and never reaches the host.
     Claims(crate::claims_ui::ClaimsUiAction),
+    /// A menu entry asks to open the claim map without knowing where the
+    /// player is: the host resolves the dimension and the player's chunk,
+    /// double-checks the session is claims-capable, then calls
+    /// [`UiState::open_claims_ui`] and releases the mouse grab.
+    ///
+    /// This is the seam for a Pause-menu or Mods-screen `Claims` button.
+    /// `client-ui` cannot raise it on its own — the chunk and the
+    /// claims-capable-session check are host facts — and it deliberately
+    /// does not add chrome to the vanilla Pause grid, which stays exactly
+    /// vanilla (pinned by `pure_vanilla_parity_tests`). The in-game
+    /// entrance is [`KEYBIND_MEGU_CLAIMS`] (`KeyM`), which the host
+    /// dispatches straight to [`UiState::toggle_claims_ui`].
+    OpenClaims,
     /// Player cycled the crafting-conflict switcher; the new candidate
     /// is `hud.crafting_conflict.selected_index`.
     CycleCraftingConflict,
@@ -5314,7 +5486,9 @@ pub struct UiState {
     /// composites over the current screen and owns all input — its
     /// [`crate::claims_ui::ClaimsUiAction`]s surface to the host as
     /// [`UiAction::Claims`]. The host fills chunk/roster data from the
-    /// `ClaimsWorld` sync feed and opens/closes it on the map keybind.
+    /// `ClaimsWorld` sync feed and opens it through
+    /// [`toggle_claims_ui`](Self::toggle_claims_ui) on
+    /// [`KEYBIND_MEGU_CLAIMS`] (or on [`UiAction::OpenClaims`]).
     pub claims_ui: Option<crate::claims_ui::ClaimsUiState>,
     /// Which input family owns the UI right now — keyboard/mouse vs
     /// controller — fed by [`handle_input`](Self::handle_input) through
@@ -5460,8 +5634,30 @@ pub struct UiState {
     render_h: u32,
 }
 
+/// Megu's own registered key bindings — the `KeyMapping`s the client ships
+/// itself, described exactly like a mod's so they join the Controls list, the
+/// conflict check and the `Reset` / `Reset All` rules.
+///
+/// [`KEYBIND_MEGU_CLAIMS`] lives in `key.categories.megu`, which
+/// [`crate::layout`] labels `Megu`, so the entry never masquerades as a
+/// vanilla action.
+pub fn megu_keybind_descriptors() -> Vec<crate::qol_helpers::ModKeybindDescriptor> {
+    vec![crate::qol_helpers::ModKeybindDescriptor {
+        mod_id: "megu".to_owned(),
+        translation_key: KEYBIND_MEGU_CLAIMS.to_owned(),
+        category_key: "key.categories.megu".to_owned(),
+        default_key: KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned(),
+        context: crate::qol_helpers::KeybindContext::InGame,
+    }]
+}
+
 impl Default for UiState {
     fn default() -> Self {
+        let mut keybinds = crate::qol_helpers::KeyBindings::vanilla_defaults();
+        // Megu's own actions register in the same shape a mod's `KeyMapping`
+        // arrives in, so the Controls list owns their rows and `Reset`,
+        // `Reset All` and conflict detection all see them.
+        keybinds.register_mods(&megu_keybind_descriptors());
         Self {
             translations: HashMap::new(),
             creative_inventory: crate::creative_screen::CreativeInventoryState::default(),
@@ -5519,7 +5715,7 @@ impl Default for UiState {
             recipe_browser: crate::recipe_browser::RecipeBrowserState::default(),
             resource_packs: crate::resource_packs_screen::ResourcePacksState::default(),
             toasts: crate::qol_helpers::ToastQueue::default(),
-            keybinds: crate::qol_helpers::KeyBindings::vanilla_defaults(),
+            keybinds,
             keybinds_view: KeyBindsView::Overview,
             capturing_keybind_id: None,
             auto_reconnect: crate::qol_helpers::AutoReconnectController::default(),
@@ -6591,6 +6787,48 @@ impl UiState {
         nav_button(btn)
             .map(|nav| self.handle_input(UiInputEvent::GamepadPressed(nav)))
             .unwrap_or_default()
+    }
+
+    /// Open the claim-map overlay, or re-sync it when it is already up.
+    ///
+    /// `dimension` and `center` are host facts: the server names the
+    /// dimension and the host knows the player's chunk, so `client-ui`
+    /// never guesses either. Language and GUI scale come from the local
+    /// settings, so the overlay always paints in the language and scale the
+    /// rest of the UI is using.
+    ///
+    /// Opening is not a snapshot reset: cells the host already synced stay,
+    /// the map only recenters on the player (a dimension change does drop
+    /// the previous dimension's cells — see
+    /// [`ClaimsUiState::sync_from_host`](crate::claims_ui::ClaimsUiState::sync_from_host)).
+    /// A closed overlay keeps nothing — closing drops its state — so the
+    /// first open after a close starts empty and the host's answering
+    /// snapshot fills it.
+    pub fn open_claims_ui(&mut self, dimension: &str, center: (i32, i32)) {
+        let lang = self.lang();
+        let ui_scale = self.settings.gui_scale;
+        match &mut self.claims_ui {
+            Some(claims) => claims.sync_from_host(lang, ui_scale, dimension, center),
+            None => {
+                let mut claims = crate::claims_ui::ClaimsUiState::new();
+                claims.sync_from_host(lang, ui_scale, dimension, center);
+                self.claims_ui = Some(claims);
+            }
+        }
+    }
+
+    /// Toggle the claim-map overlay.
+    ///
+    /// Returns `true` when this call *opened* it — the host releases the
+    /// mouse grab and asks the server for a `ClaimsWorld` sync on that
+    /// edge — and `false` when it closed an already-open overlay.
+    pub fn toggle_claims_ui(&mut self, dimension: &str, center: (i32, i32)) -> bool {
+        if self.claims_ui.is_some() {
+            self.claims_ui = None;
+            return false;
+        }
+        self.open_claims_ui(dimension, center);
+        true
     }
 
     /// Map the claim-map overlay's actions onto [`UiAction`]s —
@@ -8682,7 +8920,14 @@ impl UiState {
                 true
             }
             WidgetId::VideoPreset => {
-                self.settings.video.preset = self.settings.video.preset.next();
+                // Cycle the four real bundles (`Fast -> Balanced -> High ->
+                // Ultra`, either direction) and apply every field each one
+                // owns. Cycling only the label was the old defect: the row
+                // said `High` while the sliders underneath still held the
+                // previous preset's values, and `High`/`Ultra` were
+                // indistinguishable.
+                let next = self.settings.video.preset.cycle_bundle(dir);
+                self.settings.video.apply_preset(next);
                 true
             }
             WidgetId::VideoViewDistance => {
@@ -9688,7 +9933,9 @@ impl UiState {
     /// Restore every vanilla and mod binding to its default.
     pub fn reset_all_keybinds(&mut self) {
         self.settings.keys = KeyBindings::default();
-        self.settings.extra_keybinds.clear();
+        // Not `clear()`: Megu's own actions ship a default binding (the
+        // claims map on `KeyM`), and `Reset All` must land back on it.
+        self.settings.extra_keybinds = UiSettings::builtin_extra_keybinds();
         self.keybinds.reset_all();
         self.capturing_keybind_id = None;
     }
@@ -10698,6 +10945,222 @@ mod tests {
         );
         assert!(!ui.auto_reconnect.is_reconnecting());
     }
+
+    /// Each named preset writes its own concrete bundle: the label and the
+    /// sliders underneath can no longer disagree, and `High`/`Ultra` are
+    /// no longer the same settings under two names.
+    #[test]
+    fn video_preset_apply_distinguishes_fast_balanced_high_and_ultra() {
+        let mut v = VideoSettings::default();
+        assert_eq!(v.preset, VideoPreset::Balanced);
+        // A vanilla-fresh default is entirely vanilla-safe: every invented
+        // effect is off even though the preset is `Balanced`.
+        assert!(!v.comfort_exposure);
+        assert!(!v.dynamic_lights);
+        assert!(!v.indirect_light_bounce);
+        assert!(v.matches_preset(VideoPreset::Balanced));
+
+        v.apply_preset(VideoPreset::Fast);
+        assert_eq!(v.preset, VideoPreset::Fast);
+        assert_eq!(v.view_distance, 8);
+        assert!(!v.smooth_lighting);
+        assert_eq!(v.clouds, CloudSetting::Fast);
+        assert!(!v.entity_shadows);
+        assert_eq!(v.lod, LodMode::Off);
+        assert!(v.matches_preset(VideoPreset::Fast));
+
+        v.apply_preset(VideoPreset::Balanced);
+        assert_eq!(v.view_distance, 12);
+        assert!(v.smooth_lighting);
+        assert_eq!(v.clouds, CloudSetting::Fancy);
+        assert!(v.entity_shadows);
+        assert_eq!(v.lod, LodMode::Off);
+
+        v.apply_preset(VideoPreset::High);
+        assert_eq!(v.preset, VideoPreset::High);
+        assert_eq!(v.view_distance, 16);
+        assert!(v.smooth_lighting);
+        assert_eq!(v.clouds, CloudSetting::Fancy);
+        assert!(v.entity_shadows);
+        assert_eq!(v.lod, LodMode::Medium);
+
+        v.apply_preset(VideoPreset::Ultra);
+        assert_eq!(v.preset, VideoPreset::Ultra);
+        assert_eq!(v.view_distance, 24);
+        assert_eq!(v.lod, LodMode::Far);
+        assert!(v.matches_preset(VideoPreset::Ultra));
+
+        // The four bundles are pairwise distinct — applying one is always
+        // visible, which is exactly what the old label-only cycle was not.
+        let bundles = [
+            VideoPreset::Fast,
+            VideoPreset::Balanced,
+            VideoPreset::High,
+            VideoPreset::Ultra,
+        ]
+        .map(|p| p.bundle().expect("named presets own a bundle"));
+        for i in 0..bundles.len() {
+            for j in i + 1..bundles.len() {
+                assert_ne!(bundles[i], bundles[j], "bundles {i}/{j} are identical");
+            }
+        }
+        assert_eq!(VideoPreset::Custom.bundle(), None);
+
+        // Opt-in extras survive a preset change: a bundle never quietly
+        // turns an invented effect on.
+        v.dynamic_lights = true;
+        v.apply_preset(VideoPreset::Fast);
+        assert!(v.dynamic_lights, "the bundle does not own the opt-in extras");
+        assert!(!v.comfort_exposure && !v.indirect_light_bounce);
+
+        // `Custom` only records that the player tuned something by hand.
+        let before = v.clone();
+        v.apply_preset(VideoPreset::Custom);
+        assert_eq!(v.preset, VideoPreset::Custom);
+        assert_eq!(v.view_distance, before.view_distance);
+        assert_eq!(v.clouds, before.clouds);
+        assert_eq!(v.lod, before.lod);
+        assert!(!v.matches_preset(VideoPreset::High));
+
+        // The `Preset` row cycles the four real bundles and applies each
+        // one; it never selects `Custom`, which applies nothing.
+        let mut ui = UiState::new();
+        ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+        ui.screen = Screen::Settings(SettingsTab::Video);
+        let mut cycled = Vec::new();
+        for _ in 0..4 {
+            let actions = ui.adjust(WidgetId::VideoPreset, 1);
+            assert_eq!(actions, vec![UiAction::SettingsChanged]);
+            let preset = ui.settings.video.preset;
+            assert_ne!(preset, VideoPreset::Custom, "the row never selects Custom");
+            assert!(
+                ui.settings.video.matches_preset(preset),
+                "{preset:?} must apply its own bundle"
+            );
+            cycled.push(preset);
+        }
+        assert_eq!(
+            cycled,
+            vec![
+                VideoPreset::High,
+                VideoPreset::Ultra,
+                VideoPreset::Fast,
+                VideoPreset::Balanced,
+            ]
+        );
+
+        // The reverse direction walks the same ring, and `Custom` re-enters
+        // it rather than becoming a dead stop.
+        assert_eq!(VideoPreset::Fast.cycle_bundle(-1), VideoPreset::Ultra);
+        assert_eq!(VideoPreset::Ultra.cycle_bundle(-1), VideoPreset::High);
+        assert_eq!(VideoPreset::Custom.cycle_bundle(1), VideoPreset::Fast);
+        assert_eq!(VideoPreset::Custom.cycle_bundle(-1), VideoPreset::Ultra);
+        for preset in [
+            VideoPreset::Fast,
+            VideoPreset::Balanced,
+            VideoPreset::High,
+            VideoPreset::Ultra,
+        ] {
+            assert_eq!(
+                preset.cycle_bundle(-1).cycle_bundle(1),
+                preset,
+                "{preset:?} ring is not closed"
+            );
+        }
+    }
+
+    /// The claim map's entrance: the host's keybind path opens it with the
+    /// local language/scale and the player's chunk, and re-opening keeps
+    /// the synced cells instead of resetting them.
+    #[test]
+    fn open_and_toggle_claims_ui_syncs_lang_scale_and_center() {
+        let mut ui = UiState::new();
+        // The binding ships live, so `KeyM` reaches the host's dispatch
+        // without any first-run setup.
+        assert_eq!(ui.keybind_binding(KEYBIND_MEGU_CLAIMS), "KeyM");
+        assert_eq!(
+            ui.settings.extra_keybinds.get(KEYBIND_MEGU_CLAIMS),
+            Some(&KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned())
+        );
+
+        ui.settings.language = LanguageSetting::Japanese;
+        ui.settings.gui_scale = 2;
+        // `true` = "opened": the host releases the mouse grab and requests
+        // a `ClaimsWorld` sync on that edge.
+        assert!(ui.toggle_claims_ui("minecraft:overworld", (12, -7)));
+        let claims = ui.claims_ui.as_ref().expect("overlay opened");
+        assert_eq!(claims.lang, UiLang::Ja);
+        assert_eq!(claims.ui_scale, 2);
+        assert_eq!(claims.dimension, "minecraft:overworld");
+        assert_eq!(claims.center, (12, -7));
+        assert_eq!(claims.cursor, (12, -7));
+
+        // Sync one cell while the overlay is up — what the host does with a
+        // `claims_sync` batch.
+        ui.claims_ui
+            .as_mut()
+            .expect("overlay open")
+            .apply_chunk_update(
+                12,
+                -7,
+                Some(crate::claims_ui::ClaimChunkCell {
+                    state: crate::claims_ui::ChunkClaimState::OwnedBySelf,
+                    forceloaded: false,
+                    sub_claim: None,
+                }),
+            );
+        assert!(!ui.toggle_claims_ui("minecraft:overworld", (12, -7)));
+        assert!(ui.claims_ui.is_none(), "the second toggle closes it");
+
+        // Closing drops the overlay state: the next open is a fresh surface
+        // the host re-syncs, never a stale snapshot.
+        assert!(ui.toggle_claims_ui("minecraft:overworld", (13, -7)));
+        let claims = ui.claims_ui.as_ref().expect("overlay reopened");
+        assert_eq!(claims.center, (13, -7));
+        assert_eq!(
+            claims.state_at(12, -7),
+            crate::claims_ui::ChunkClaimState::Unclaimed,
+            "a closed overlay keeps no claim data"
+        );
+
+        // Re-syncing the *open* overlay (`open_claims_ui` is also the
+        // Refresh seam) keeps its cells and only recenters.
+        ui.claims_ui
+            .as_mut()
+            .expect("overlay open")
+            .apply_chunk_update(
+                12,
+                -7,
+                Some(crate::claims_ui::ClaimChunkCell {
+                    state: crate::claims_ui::ChunkClaimState::OwnedBySelf,
+                    forceloaded: false,
+                    sub_claim: None,
+                }),
+            );
+        ui.open_claims_ui("minecraft:overworld", (14, -7));
+        let claims = ui.claims_ui.as_ref().expect("overlay open");
+        assert_eq!(claims.center, (14, -7));
+        assert_eq!(
+            claims.state_at(12, -7),
+            crate::claims_ui::ChunkClaimState::OwnedBySelf
+        );
+        assert_eq!(claims.claims_used, 1, "re-syncing is not a snapshot reset");
+
+        // A dimension change drops the previous dimension's cells.
+        ui.open_claims_ui("minecraft:the_nether", (14, -7));
+        let claims = ui.claims_ui.as_ref().expect("overlay open");
+        assert_eq!(claims.dimension, "minecraft:the_nether");
+        assert_eq!(
+            claims.state_at(12, -7),
+            crate::claims_ui::ChunkClaimState::Unclaimed
+        );
+
+        // `Reset All` restores the shipped default rather than unbinding it.
+        assert!(ui.rebind_key(KEYBIND_MEGU_CLAIMS, "KeyN"));
+        assert_eq!(ui.keybind_binding(KEYBIND_MEGU_CLAIMS), "KeyN");
+        ui.reset_all_keybinds();
+        assert_eq!(ui.keybind_binding(KEYBIND_MEGU_CLAIMS), "KeyM");
+    }
 }
 
 #[cfg(test)]
@@ -11183,7 +11646,12 @@ mod keybind_registry_tests {
         assert!(ui.rebind_key("key.zzzmod.toggle_jetpack", "KeyJ"));
         ui.reset_all_keybinds();
         assert_eq!(ui.keybind_binding("key.zzzmod.toggle_jetpack"), "KeyG");
-        assert!(ui.settings.extra_keybinds.is_empty());
+        // The mod row leaves the extra map; Megu's own default stays.
+        assert!(!ui
+            .settings
+            .extra_keybinds
+            .contains_key("key.zzzmod.toggle_jetpack"));
+        assert_eq!(ui.keybind_binding(KEYBIND_MEGU_CLAIMS), "KeyM");
         // Unknown ids are rejected instead of inventing a row.
         assert!(!ui.rebind_key("key.nobody.nothing", "KeyP"));
     }

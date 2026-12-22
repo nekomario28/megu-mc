@@ -145,6 +145,21 @@ impl ClaimPermission {
         Self::Explosions,
     ];
 
+    /// Position of this toggle in [`ClaimPermission::ALL`] — the `0..6`
+    /// index the wire bitmask and [`ClaimsWidgetId::PermToggle`] use.
+    pub fn index(self) -> u8 {
+        Self::ALL
+            .iter()
+            .position(|p| *p == self)
+            .map_or(0, |i| i as u8)
+    }
+
+    /// The toggle at [`ClaimPermission::index`] `idx`, `None` when out of
+    /// range (`>= 6`) so a malformed wire flag mask cannot invent a row.
+    pub fn from_index(idx: u8) -> Option<Self> {
+        Self::ALL.get(idx as usize).copied()
+    }
+
     /// Bilingual toggle label.
     ///
     /// Japanese labels avoid `建築`/`爆発` — those kanji have no glyph in
@@ -201,6 +216,36 @@ impl TrustPermissions {
     /// `true` when at least one toggle is allowed.
     pub fn any(&self) -> bool {
         ClaimPermission::ALL.iter().any(|p| self.allows(*p))
+    }
+
+    /// Decode the host's six-bit permission mask: bit `n` is
+    /// [`ClaimPermission::from_index`]`(n)` — bit 0 `Build`, bit 1
+    /// `Containers`, bit 2 `DoorsAndSwitches`, bit 3 `Redstone`, bit 4
+    /// `EntityInteract`, bit 5 `Explosions`. Bits 6-7 are reserved and
+    /// ignored, so a future flag cannot corrupt the six live toggles.
+    pub fn from_bitmask(mask: u8) -> Self {
+        let mut perms = Self::default();
+        for perm in ClaimPermission::ALL {
+            let allowed = mask & (1 << perm.index()) != 0;
+            match perm {
+                ClaimPermission::Build => perms.build = allowed,
+                ClaimPermission::Containers => perms.containers = allowed,
+                ClaimPermission::DoorsAndSwitches => perms.doors_and_switches = allowed,
+                ClaimPermission::Redstone => perms.redstone = allowed,
+                ClaimPermission::EntityInteract => perms.entity_interact = allowed,
+                ClaimPermission::Explosions => perms.explosions = allowed,
+            }
+        }
+        perms
+    }
+
+    /// The inverse of [`from_bitmask`](Self::from_bitmask): the six-bit
+    /// mask the host syncs for this player.
+    pub fn to_bitmask(self) -> u8 {
+        ClaimPermission::ALL
+            .iter()
+            .filter(|p| self.allows(**p))
+            .fold(0u8, |mask, p| mask | (1 << p.index()))
     }
 }
 
@@ -333,6 +378,12 @@ pub struct ClaimsUiState {
     pub center: (i32, i32),
     /// Chunks the player already owns (the `Claims Used: N` header).
     pub claims_used: usize,
+    /// The host has sent an authoritative [`claims_used`](Self::claims_used)
+    /// count (`set_quota_and_roster`), so per-chunk syncs must not
+    /// recompute it from the 9×9 window the map happens to hold. Cleared
+    /// by a fresh snapshot ([`clear_dimension_chunks`](Self::clear_dimension_chunks)),
+    /// after which the count follows the synced cells again.
+    pub claims_used_authoritative: bool,
     /// Claim quota shown as `N / Max`.
     pub claims_max: usize,
     /// Starter-free allowance: while `claims_used` is below it the next
@@ -377,6 +428,7 @@ impl Default for ClaimsUiState {
             dimension: "minecraft:overworld".to_owned(),
             center: (0, 0),
             claims_used: 0,
+            claims_used_authoritative: false,
             claims_max: 500,
             starter_free_chunks: 1,
             default_cost: ClaimCostPreview::Points(100),
@@ -415,6 +467,103 @@ impl ClaimsUiState {
     pub fn set_center(&mut self, cx: i32, cz: i32) {
         self.center = (cx, cz);
         self.cursor = (cx, cz);
+    }
+
+    // -- host sync -----------------------------------------------------
+
+    /// Apply one `claims_sync` cell: `Some(cell)` paints the claim,
+    /// `None` removes it (the delta batch's wilderness entry). Claim truth
+    /// always comes from the host — this never emits an action.
+    ///
+    /// [`claims_used`](Self::claims_used) is kept in step with the synced
+    /// cells only while the host has not sent an authoritative total; after
+    /// [`set_quota_and_roster`](Self::set_quota_and_roster) the header keeps
+    /// the host's count, because the map only holds the 9×9 window around
+    /// the player, never the whole claim set.
+    pub fn apply_chunk_update(&mut self, cx: i32, cz: i32, cell: Option<ClaimChunkCell>) {
+        match cell {
+            Some(cell) => {
+                self.chunks.insert((cx, cz), cell);
+            }
+            None => {
+                self.chunks.remove(&(cx, cz));
+            }
+        }
+        if !self.claims_used_authoritative {
+            self.recount_local_claims();
+        }
+    }
+
+    /// Start a fresh snapshot for `dimension`: drop every synced cell (the
+    /// map is per-dimension, so cells from the previous one are not
+    /// unclaimed — they are simply not this dimension's) and reset the
+    /// derived count so the incoming cells own it again.
+    ///
+    /// Host-supplied [`cost_quotes`](Self::cost_quotes) are dropped too:
+    /// they are keyed by chunk coordinates, which only mean something
+    /// inside the dimension that priced them.
+    pub fn clear_dimension_chunks(&mut self, dimension: impl Into<String>) {
+        self.dimension = dimension.into();
+        self.chunks.clear();
+        self.cost_quotes.clear();
+        self.claims_used_authoritative = false;
+        self.recount_local_claims();
+        self.hover = None;
+        self.hover_chunk = None;
+    }
+
+    /// Sync the authoritative quota, pricing model and roster in one shot.
+    ///
+    /// The selected player is re-clamped into the new roster (and the
+    /// permission row into `0..6`), so a shrinking or reordered
+    /// `known_players` can never leave the selection dangling.
+    pub fn set_quota_and_roster(
+        &mut self,
+        claims_used: usize,
+        claims_max: usize,
+        starter_free_chunks: usize,
+        default_cost: ClaimCostPreview,
+        roster: Vec<PlayerTrustEntry>,
+    ) {
+        self.claims_used = claims_used;
+        self.claims_used_authoritative = true;
+        self.claims_max = claims_max;
+        self.starter_free_chunks = starter_free_chunks;
+        self.default_cost = default_cost;
+        self.known_players = roster;
+        self.player_scroll = 0;
+        self.clamp_selection();
+    }
+
+    /// Re-sync the surface the host owns when the screen is (re)opened:
+    /// UI language, GUI scale, dimension and the player's chunk.
+    ///
+    /// A dimension change drops the previous dimension's cells; the map is
+    /// always recentered on the player, so the compass and the `@` marker
+    /// stay truthful instead of showing wherever the map was last left.
+    pub fn sync_from_host(
+        &mut self,
+        lang: UiLang,
+        ui_scale: u8,
+        dimension: &str,
+        center: (i32, i32),
+    ) {
+        self.lang = lang;
+        self.ui_scale = ui_scale;
+        if self.dimension != dimension {
+            self.clear_dimension_chunks(dimension.to_owned());
+        }
+        self.set_center(center.0, center.1);
+    }
+
+    /// Recount `claims_used` from the cells currently synced as the local
+    /// player's own claims.
+    fn recount_local_claims(&mut self) {
+        self.claims_used = self
+            .chunks
+            .values()
+            .filter(|cell| cell.state == ChunkClaimState::OwnedBySelf)
+            .count();
     }
 
     /// `true` when `(cx, cz)` is inside the visible grid.
@@ -1567,4 +1716,139 @@ fn fit_text(label: &str, cells: usize) -> String {
     let mut clipped = crate::draw::first_cells(&label, cells - 3).to_owned();
     clipped.push_str("...");
     clipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned() -> ClaimChunkCell {
+        ClaimChunkCell {
+            state: ChunkClaimState::OwnedBySelf,
+            forceloaded: false,
+            sub_claim: None,
+        }
+    }
+
+    /// Bit `n` is `ClaimPermission::ALL[n]`: 0 Build, 1 Containers,
+    /// 2 DoorsAndSwitches, 3 Redstone, 4 EntityInteract, 5 Explosions.
+    #[test]
+    fn trust_permissions_bitmask_roundtrips_all_six_flags() {
+        assert_eq!(TrustPermissions::default().to_bitmask(), 0);
+        assert_eq!(
+            TrustPermissions::from_bitmask(0),
+            TrustPermissions::default()
+        );
+        assert_eq!(TrustPermissions::all_allowed().to_bitmask(), 0b0011_1111);
+        assert_eq!(
+            TrustPermissions::from_bitmask(0b0011_1111),
+            TrustPermissions::all_allowed()
+        );
+
+        for perm in ClaimPermission::ALL {
+            let mask = 1u8 << perm.index();
+            let decoded = TrustPermissions::from_bitmask(mask);
+            for other in ClaimPermission::ALL {
+                assert_eq!(
+                    decoded.allows(other),
+                    other == perm,
+                    "{perm:?} mask decoded the wrong way for {other:?}"
+                );
+            }
+            assert_eq!(decoded.to_bitmask(), mask, "{perm:?} mask did not round-trip");
+            assert_eq!(ClaimPermission::from_index(perm.index()), Some(perm));
+        }
+
+        // Reserved high bits and out-of-range indices cannot invent a toggle.
+        assert_eq!(
+            TrustPermissions::from_bitmask(0b1100_0000),
+            TrustPermissions::default()
+        );
+        assert_eq!(ClaimPermission::from_index(6), None);
+        assert_eq!(ClaimPermission::from_index(u8::MAX), None);
+    }
+
+    /// The host's sync helpers keep the header count, the dimension and the
+    /// player selection coherent with what was actually synced.
+    #[test]
+    fn host_sync_helpers_keep_counts_dimension_and_selection_coherent() {
+        let mut st = ClaimsUiState::new();
+        st.set_center(0, 0);
+
+        // Per-cell deltas own the count until an authoritative total lands.
+        st.apply_chunk_update(0, 0, Some(owned()));
+        st.apply_chunk_update(1, 0, Some(owned()));
+        st.apply_chunk_update(2, 0, Some(owned()));
+        assert_eq!(st.claims_used, 3, "three self-owned cells synced");
+        assert_eq!(st.state_at(1, 0), ChunkClaimState::OwnedBySelf);
+
+        // A removal delta repaints wilderness and drops the count again.
+        st.apply_chunk_update(2, 0, None);
+        assert_eq!(st.state_at(2, 0), ChunkClaimState::Unclaimed);
+        assert_eq!(st.claims_used, 2);
+
+        // An authoritative total wins from then on: the map only holds the
+        // 9x9 window, so it must not shrink the host's number.
+        st.set_quota_and_roster(
+            41,
+            500,
+            1,
+            ClaimCostPreview::Points(250),
+            vec![
+                PlayerTrustEntry::new("uuid-alpha", "Alpha"),
+                PlayerTrustEntry::new("uuid-bravo", "Bravo"),
+            ],
+        );
+        assert_eq!(st.claims_used, 41);
+        assert!(st.claims_used_authoritative);
+        assert_eq!(st.default_cost, ClaimCostPreview::Points(250));
+        assert_eq!(st.known_players.len(), 2);
+        st.apply_chunk_update(3, 0, Some(owned()));
+        assert_eq!(st.claims_used, 41, "authoritative total must not be recomputed");
+        st.selected_player = 1;
+        // A shrinking roster clamps the selection instead of dangling.
+        st.set_quota_and_roster(41, 500, 1, ClaimCostPreview::Free, Vec::new());
+        assert_eq!(st.selected_player, 0);
+        assert_eq!(st.selected_player_entry(), None);
+
+        // A fresh snapshot drops the previous dimension's cells and hands
+        // the derived count back to the incoming cells.
+        st.apply_chunk_update(3, 0, Some(owned()));
+        st.cost_quotes.insert((3, 0), ClaimCostPreview::Points(10));
+        st.clear_dimension_chunks("minecraft:the_nether");
+        assert_eq!(st.dimension, "minecraft:the_nether");
+        assert!(st.chunks.is_empty());
+        assert!(st.cost_quotes.is_empty(), "prices are per-dimension");
+        assert!(!st.claims_used_authoritative);
+        assert_eq!(st.claims_used, 0);
+        st.apply_chunk_update(4, 4, Some(owned()));
+        assert_eq!(st.claims_used, 1);
+    }
+
+    /// Re-opening the surface re-syncs language, scale, dimension and the
+    /// player's chunk, and a dimension change drops the old cells.
+    #[test]
+    fn sync_from_host_recenters_and_clears_on_dimension_change() {
+        let mut st = ClaimsUiState::new();
+        st.apply_chunk_update(0, 0, Some(owned()));
+        st.cursor = (9, 9);
+        st.sync_from_host(UiLang::Ja, 3, "minecraft:overworld", (7, -3));
+        assert_eq!(st.lang, UiLang::Ja);
+        assert_eq!(st.ui_scale, 3);
+        assert_eq!(st.center, (7, -3));
+        assert_eq!(st.cursor, (7, -3), "the keyboard cursor follows the player");
+        assert_eq!(st.state_at(0, 0), ChunkClaimState::OwnedBySelf);
+
+        st.sync_from_host(UiLang::En, 0, "minecraft:overworld", (8, -3));
+        assert_eq!(st.center, (8, -3));
+        assert_eq!(
+            st.state_at(0, 0),
+            ChunkClaimState::OwnedBySelf,
+            "same dimension keeps the synced cells"
+        );
+
+        st.sync_from_host(UiLang::En, 0, "minecraft:the_end", (8, -3));
+        assert_eq!(st.dimension, "minecraft:the_end");
+        assert_eq!(st.state_at(0, 0), ChunkClaimState::Unclaimed);
+    }
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use megu_client::audio_out::{
     AudioCmd, AudioCmdRing, AudioRuntime, AudioSessionConfig, AudioSinkKind,
+    SOUND_CATEGORY_MASTER, SOUND_CATEGORY_RECORD,
 };
 use megu_client::kinetic_sync::{
     decode_kinetic_sync_payload, KineticSyncPayload, KineticSyncReassembler, KineticSyncRecord,
@@ -39,7 +40,8 @@ type TabListRow = ([u8; 16], String, u16, Option<[u8; 3]>);
 use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::sound_assets::{
-    situational_music, MusicCommand, MusicContext, MusicDimension, MusicManager, MUSIC_UNDER_WATER,
+    situational_music, MusicCommand, MusicContext, MusicDimension, MusicManager, MUSIC_CREDITS,
+    MUSIC_UNDER_WATER,
 };
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
 use megu_client::visual_facts;
@@ -100,6 +102,10 @@ use megu_kernel::raycast::{
 };
 use megu_kernel::Aabb;
 use megu_kernel::CommandDispatcher;
+use megu_proto::claims_wire::{
+    decode_claims_s2c, encode_claims_c2s, ClaimsClientAction, ClaimsS2cMessage,
+    CHANNEL_MEGU_CLAIMS_V1,
+};
 use megu_proto::entity_metadata::{flags as shared_flag, meta_index};
 use megu_proto::item_components::VerifiedComponent;
 use megu_proto::mod_wire as proto_mod_wire;
@@ -2609,44 +2615,42 @@ fn explosion_sound_pitch(seed: u64) -> f32 {
     (1.0 + (up - down) * 0.2) * 0.7
 }
 
-/// `block_event` → block-family sound resolved against the *live*
-/// block name at the event position (the wire's raw `block_type` id is
-/// registry-dependent, so the placed block wins). Vanilla actions:
-/// piston extend/retract (0/1), note block play (0), bell ring (1),
-/// container open/close (action 1, `parameter` = viewer count).
-fn block_event_sound(name: &str, action: u8, parameter: u8) -> Option<&'static str> {
-    let short = block_state_base_name(name)
-        .rsplit(':')
-        .next()
-        .unwrap_or(name);
-    let open = parameter > 0;
-    match (short, action) {
-        ("piston" | "sticky_piston", 0) => Some("minecraft:block.piston.extend"),
-        ("piston" | "sticky_piston", 1) => Some("minecraft:block.piston.contract"),
-        ("note_block", 0) => Some("minecraft:block.note_block.harp"),
-        ("bell", 1) => Some("minecraft:block.bell.use"),
-        ("barrel", 1) => Some(if open {
-            "minecraft:block.barrel.open"
-        } else {
-            "minecraft:block.barrel.close"
-        }),
-        ("ender_chest", 1) => Some(if open {
-            "minecraft:block.ender_chest.open"
-        } else {
-            "minecraft:block.ender_chest.close"
-        }),
-        ("chest" | "trapped_chest", 1) => Some(if open {
-            "minecraft:block.chest.open"
-        } else {
-            "minecraft:block.chest.close"
-        }),
-        (short, 1) if short.ends_with("shulker_box") => Some(if open {
-            "minecraft:block.shulker_box.open"
-        } else {
-            "minecraft:block.shulker_box.close"
-        }),
-        _ => None,
+/// The sound event a note-block `block_event` plays, read from the block
+/// state's own `instrument` property.
+///
+/// Vanilla owner: `NoteBlock.triggerEvent(BlockState, Level, BlockPos, int,
+/// int)` under `LevelEvent.SOUND_NOTE_BLOCK_PLAY`, which asks its
+/// `NoteBlockInstrument` state property for the `SoundEvents` entry it plays
+/// on the `RECORDS` source. Megu owner: this projection of the state's
+/// canonical string (`blocks_1211.json` makes every state name
+/// property-complete), so the instrument is a fact of the block, never a
+/// per-block or per-instrument table.
+///
+/// Debt: `NoteBlockInstrument`'s six mob-head rows answer
+/// `block.note_block.imitate.<mob>` (`dragon` → `imitate.ender_dragon`) and
+/// `custom_head` plays the head's own `note_block_sound` (nothing when the
+/// head carries none). No artifact pins that enum's `SoundEvents` field yet,
+/// so those seven properties derive the `block.note_block.<instrument>` name,
+/// which is not a registered event — the audio library's audible placeholder
+/// plus its `missing/undecodable sound event` line reports it instead of a
+/// silently guessed sound.
+fn note_block_instrument_sound(world: &WorldState, state: u32) -> Option<String> {
+    let name = world.blocks.state_name(state)?;
+    let (_, block, properties) = parse_block_state_name(name).ok()?;
+    if block != "note_block" {
+        return None;
     }
+    let instrument = properties
+        .iter()
+        .find_map(|(key, value)| (key == "instrument").then_some(value))?;
+    Some(format!("minecraft:block.note_block.{instrument}"))
+}
+
+/// Vanilla `NoteBlockEntity.getPitchFromNote` / `NoteBlock.triggerEvent`'s
+/// `(float)Math.pow(2.0, (note - 12) / 12.0)` — the wire `parameter` is the
+/// note index `0..=24`.
+fn note_block_pitch(note: u8) -> f32 {
+    2.0_f32.powf((f32::from(note.min(24)) - 12.0) / 12.0)
 }
 
 /// The sound-group row `name` resolves to in
@@ -2658,6 +2662,124 @@ fn block_sound_group_fact(
     let short = block_state_base_name(name);
     let bare = short.rsplit(':').next().unwrap_or(short);
     crate::block_sound_facts::active()?.group_of(bare)
+}
+
+// ---------------------------------------------------------------------------
+// `minecraft:jukebox_song` registry (the `level_event` 1010 record bus)
+// ---------------------------------------------------------------------------
+
+/// Where the pinned 1.21.1 `minecraft:jukebox_song` entries live, relative to
+/// a pack root — the vanilla datapack the repository ships
+/// (`datapacks/vanilla/data/minecraft/jukebox_song/*.json`).
+const JUKEBOX_SONG_PACK_DIR: &str = "datapacks/vanilla/data/minecraft/jukebox_song";
+
+/// One `minecraft:jukebox_song` registry entry: what `LevelRenderer`'s
+/// `SOUND_PLAY_JUKEBOX_SONG` case reads off the entry `data` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JukeboxSongRow {
+    /// The entry's `sound_event` — the record's `music_disc.*` event.
+    sound_event: String,
+}
+
+/// The `minecraft:jukebox_song` registry in id order.
+///
+/// Vanilla's datapack registries enumerate their entries in path order, which
+/// is the id every captured or synthesized `minecraft:jukebox_song` sync
+/// assigns (`src/menus_and_items.rs` builds the server half the same way), so
+/// sorting the pack's file stems reproduces the ids without a table. A session
+/// that cannot find the pack answers `None` and the record event plays nothing
+/// — reported once, never guessed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JukeboxSongRegistry {
+    songs: Vec<JukeboxSongRow>,
+}
+
+impl JukeboxSongRegistry {
+    /// Read one `jukebox_song` directory into id order.
+    fn load(dir: &Path) -> Result<Self, String> {
+        let entries =
+            std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            files.push((stem.to_owned(), path));
+        }
+        if files.is_empty() {
+            return Err(format!("{}: no jukebox_song entries", dir.display()));
+        }
+        // Path order is the registry's id order.
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut songs = Vec::with_capacity(files.len());
+        for (stem, path) in files {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let document = megu_core::json::parse_json(&text)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let sound_event = document
+                .get_str("sound_event")
+                .ok_or_else(|| format!("{}: entry {stem} carries no sound_event", path.display()))?
+                .to_owned();
+            songs.push(JukeboxSongRow { sound_event });
+        }
+        Ok(Self { songs })
+    }
+
+    /// The `sound_event` the registry id `id` names. `data` is the wire's
+    /// jukebox-song registry id, so `0` is a real entry (`11`) and only an
+    /// out-of-range id misses.
+    fn sound_event(&self, id: i32) -> Option<&str> {
+        let id = usize::try_from(id).ok()?;
+        self.songs.get(id).map(|row| row.sound_event.as_str())
+    }
+}
+
+static JUKEBOX_SONG_REGISTRY: OnceLock<Option<JukeboxSongRegistry>> = OnceLock::new();
+
+/// The process-wide `minecraft:jukebox_song` registry, loaded from the pinned
+/// datapack on first use.
+///
+/// Candidate roots mirror the artifact probes in
+/// [`crate::block_sound_facts`]: the working directory, its parent, and the
+/// executable's ancestors — the three ways this binary is started from a repo
+/// checkout, a packaged runtime or a test harness.
+fn jukebox_song_registry() -> Option<&'static JukeboxSongRegistry> {
+    JUKEBOX_SONG_REGISTRY
+        .get_or_init(|| {
+            let mut candidates = vec![
+                PathBuf::from(JUKEBOX_SONG_PACK_DIR),
+                PathBuf::from(format!("../{JUKEBOX_SONG_PACK_DIR}")),
+            ];
+            if let Ok(exe) = std::env::current_exe() {
+                for ancestor in exe.ancestors().skip(1).take(4) {
+                    candidates.push(ancestor.join(JUKEBOX_SONG_PACK_DIR));
+                }
+            }
+            let mut searched: Vec<String> = Vec::new();
+            for candidate in candidates {
+                searched.push(candidate.display().to_string());
+                if !candidate.is_dir() {
+                    continue;
+                }
+                match JukeboxSongRegistry::load(&candidate) {
+                    Ok(registry) => return Some(registry),
+                    Err(error) => {
+                        eprintln!("[megu-audio] jukebox_song registry rejected: {error}");
+                    }
+                }
+            }
+            eprintln!(
+                "[megu-audio] jukebox_song registry unavailable (searched {}) — level_event 1010 plays no record",
+                searched.join(", ")
+            );
+            None
+        })
+        .as_ref()
 }
 
 /// Decoded `level_particles` options → the payload the bounded particle
@@ -3481,6 +3603,42 @@ fn vanilla_entity_shadow_radius(entity: &str) -> Option<f32> {
 /// events with a `music.` name take the stereo-bypass lane.
 const MUSIC_SOUND_CATEGORY: i32 = 1;
 
+/// `LevelEvent.SOUND_PLAY_JUKEBOX_SONG` — `data` is the
+/// `minecraft:jukebox_song` registry id the record starts.
+const LEVEL_EVENT_JUKEBOX_PLAY: i32 = 1010;
+/// `LevelEvent.SOUND_STOP_JUKEBOX_SONG` — the record on the `RECORDS` bus
+/// stops.
+const LEVEL_EVENT_JUKEBOX_STOP: i32 = 1011;
+/// The `RECORDS` bus ordinal, as the "stop sound by source" seam takes it.
+const JUKEBOX_RECORD_CATEGORY: u8 = SOUND_CATEGORY_RECORD as u8;
+/// `LevelRenderer.playJukeboxSong`'s pushed volume
+/// (`SimpleSoundInstance(sound, RECORDS, 4.0F, 1.0F, …)`).
+const JUKEBOX_RECORD_VOLUME: f32 = 4.0;
+
+/// Retained `megu:claims_v1` S2C messages. The claim screen only ever needs
+/// the newest revision's batch plus its metadata; a deeper history would hold
+/// memory for a UI that never reads it.
+const CLAIMS_S2C_QUEUE_CAP: usize = 16;
+
+/// The Megu channels this client speaks, advertised to the server as one
+/// `minecraft:register` payload when play begins.
+///
+/// Vanilla's channel-negotiation packet is a NUL-separated channel list; the
+/// server records it in its `ChannelRegistry` so a Megu server knows the peer
+/// can decode `megu:*` frames instead of falling back to vanilla-only
+/// behaviour. These are Megu's own protocol identifiers (not vanilla content),
+/// and the receive arms in [`LiveSession::apply_custom`] are their readers.
+const MEGU_CLIENT_CHANNELS: [&str; 4] = [
+    CHANNEL_MEGU_CLAIMS_V1,
+    SEAMLESS_PORTAL_CHANNEL,
+    "megu:lod_v1",
+    megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL,
+];
+
+/// `minecraft:register` — the clientbound/login channel-negotiation channel
+/// whose payload is the peer's NUL-separated channel list.
+const CHANNEL_MINECRAFT_REGISTER: &str = "minecraft:register";
+
 const COMP_MAX_DAMAGE: i32 = 2;
 const COMP_DAMAGE: i32 = 3;
 const COMP_CUSTOM_NAME: i32 = 5;
@@ -3922,6 +4080,19 @@ pub struct LiveSession {
     /// Vanilla `gva`/`MusicManager`: owns `next_song_delay`, the playing
     /// channel's sound and the delay RNG, ticked once per 20 Hz game tick.
     music_manager: MusicManager,
+    /// `Screen.getBackgroundMusic()` hint: the credits/win screen owns the
+    /// music while it is up (`MUSIC_CREDITS`), so the situational picker never
+    /// competes with it.
+    music_credits: bool,
+    /// 20 Hz accumulator for [`LiveSession::tick_menu_music`], the title and
+    /// loading screens' own `MusicManager` step.
+    menu_music_accumulator: f32,
+    /// Live vanilla language table (`assets/minecraft/lang/<code>.json`) the
+    /// subtitle overlay translates the sound definitions' `subtitles.*` keys
+    /// through — vanilla `Component.translatable`, resolved by the live
+    /// `LanguageManager`. `RefCell` so [`LiveSession::set_subtitle_translations`]
+    /// can take `&self` like every other setting hand-off.
+    subtitle_translations: RefCell<Option<Arc<HashMap<String, String>>>>,
     riding_vehicle: Option<i32>,
     /// Passenger attachment offset relative to the mount's feet
     /// (`Entity.positionRider`'s `getPassengerRidingPosition` minus the
@@ -3949,6 +4120,18 @@ pub struct LiveSession {
     /// validated, tracked and surfaced here (see
     /// [`megu_client::protocol::CustomPayloadInbox`]).
     pub custom_payload_inbox: CustomPayloadInbox,
+    /// Decoded `megu:claims_v1` S2C messages in arrival order — the claim
+    /// batch/metadata stream [`Self::drain_claims_s2c`] hands to the claims
+    /// screen, bounded so a hostile or chatty server cannot grow the session.
+    /// `RefCell` because the drain is a read-shaped hand-off from the window.
+    claims_s2c_queue: RefCell<VecDeque<ClaimsS2cMessage>>,
+    /// `true` once a decodable `megu:claims_v1` frame arrived: proof the
+    /// connected server speaks the claim channel even when it never
+    /// `minecraft:register`ed it.
+    claims_server_announced: bool,
+    /// Malformed `megu:claims_v1` frames, counted so a dropped update is never
+    /// mistaken for a server that sent nothing.
+    pub claims_s2c_frames_rejected: u32,
     /// Locally toggled crafter grid state, keyed by `(window, slot)`.
     crafter_disabled_slots: BTreeMap<(u8, i32), bool>,
     /// `container_set_data` properties keyed by `(window_id, property)` —
@@ -4172,6 +4355,10 @@ pub struct LiveSession {
     /// resolves the all-zero uuid downstream, which still yields a valid
     /// default skin — never a missing player.
     local_player_uuid: Option<[u8; 16]>,
+    /// The account name this session logged in with. The player list is the
+    /// authoritative label once the server names the local player, so this is
+    /// only the fallback [`Self::local_player_identity`] returns before that.
+    local_player_name: String,
     /// Wire-shaped render mirror of the local player. Vanilla constructs
     /// `LocalPlayer` client-side at login (`ClientPacketListener.handleLogin`)
     /// — no `add_entity` ever arrives for it — so the spawn facts the
@@ -5322,6 +5509,7 @@ impl LiveSession {
         let (tx, incoming) = mpsc::sync_channel(1024);
         let (outgoing, rx) = mpsc::sync_channel(8);
         let worker_client_information = client_information.clone();
+        let login_username = username.clone();
         std::thread::spawn(move || {
             run_worker(
                 host,
@@ -5341,6 +5529,7 @@ impl LiveSession {
         // `LocalPlayer`'s skin/slim parity key — the same uuid the worker
         // put on the wire at login.
         session.local_player_uuid = Some(login_uuid);
+        session.local_player_name = login_username;
         session.client_view_distance = view_distance;
         // The configuration-phase packet already announced these exact
         // values (vanilla's login-finished `client_information`), so the
@@ -5512,6 +5701,9 @@ impl LiveSession {
             screen_effects: megu_ui::screen_effects::ScreenEffectsState::default(),
             ambient_bgm_clock: 600.0,
             music_manager: MusicManager::new(0),
+            music_credits: false,
+            menu_music_accumulator: 0.0,
+            subtitle_translations: RefCell::new(None),
             riding_vehicle: None,
             ride_seat_offset: [0.0; 3],
             ride_setbacks: 0,
@@ -5520,6 +5712,9 @@ impl LiveSession {
             looking_at_entity: None,
             open_screen: None,
             custom_payload_inbox: CustomPayloadInbox::default(),
+            claims_s2c_queue: RefCell::new(VecDeque::new()),
+            claims_server_announced: false,
+            claims_s2c_frames_rejected: 0,
             crafter_disabled_slots: BTreeMap::new(),
             container_properties: BTreeMap::new(),
             player_abilities: LivePlayerAbilities::default(),
@@ -5591,6 +5786,7 @@ impl LiveSession {
             commands: seeded_command_dispatcher(),
             player_entity_id: None,
             local_player_uuid: None,
+            local_player_name: String::new(),
             local_player_tracked: None,
             local_body_yaw_deg: None,
             permission_level: 0,
@@ -6070,6 +6266,34 @@ impl LiveSession {
         // sees one ordered stream regardless of which path voiced the sound.
         self.audio.service_mix_subtitles();
         self.audio.mixer.drain_spatial_subtitle_cues()
+    }
+
+    /// Install the loaded vanilla language table the subtitle overlay
+    /// translates through.
+    ///
+    /// Vanilla `SubtitleOverlay` draws `sound.getSubtitleText()` — a
+    /// `Component.translatable("subtitles.…")` the live `LanguageManager`
+    /// resolves. The window loads `assets/minecraft/lang/<code>.json`
+    /// (`crate::vanilla_i18n_data`) and hands the same table here, so one
+    /// loaded map localizes every subtitle row and a language switch needs no
+    /// restart. `&self`: this is a hand-off, not a state transition.
+    pub fn set_subtitle_translations(&self, translations: Arc<HashMap<String, String>>) {
+        *self.subtitle_translations.borrow_mut() = Some(translations);
+    }
+
+    /// The localized text for one `sounds.json` `subtitle` key.
+    ///
+    /// The loaded lang table wins; a key it does not carry stays verbatim
+    /// (`subtitles.block.note_block`), which is exactly what vanilla renders
+    /// for an untranslated key and what makes a missing lang asset visible
+    /// instead of silently humanized.
+    fn subtitle_text(&self, key: &str) -> String {
+        let translations = self.subtitle_translations.borrow();
+        translations
+            .as_ref()
+            .and_then(|map| map.get(key))
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
     }
 
     pub fn audio_stats(&self) -> &AudioStats {
@@ -7782,6 +8006,10 @@ impl LiveSession {
                 Ok(WorkerMessage::Connected) => {
                     self.status = SessionStatus::Playing;
                     self.flush_client_information();
+                    // Channel negotiation, once, as play begins: the server
+                    // needs the peer's `megu:*` capability list before any
+                    // claim or portal frame is meaningful.
+                    self.flush_channel_registration();
                 }
                 Ok(WorkerMessage::Play(event)) => {
                     if let Err(error) = self.apply_event(event) {
@@ -8836,13 +9064,13 @@ impl LiveSession {
         self.sync_hud_item_cooldowns();
     }
 
-    /// Apply the audio settings sliders (vanilla sound categories):
-    /// `master` → mixer master gain, `music` → sources 1+2 (music +
-    /// jukebox records), `blocks` → 4, `hostile` → 5, `friendly` →
-    /// 6+7 (neutral + players); sources 0/3/8/9 keep full gain under
-    /// master like vanilla. `max_volume_cap`/`max_concurrent_same_sound`
-    /// retune the admission limiter. Applies immediately to both the
-    /// synchronous mixer and, via `SetVolumes`, the dedicated mix thread.
+    /// Apply the audio settings sliders (vanilla `SoundSource` categories):
+    /// `AudioSettings::category_gains` is the one owner of the ten-bus mapping,
+    /// so every slider — master, music, record, weather, blocks, hostile,
+    /// neutral, players, ambient, voice — reaches its own mixer gain with no
+    /// fan-out here. `max_volume_cap`/`max_concurrent_same_sound` retune the
+    /// admission limiter. Applies immediately to both the synchronous mixer
+    /// and, via `SetVolumes`, the dedicated mix thread.
     pub fn set_audio_volumes(&mut self, audio: &megu_ui::state::AudioSettings) {
         let pct = |value: u8| f32::from(value.min(100)) / 100.0;
         // Vanilla `SoundSource` is a ten-entry table (`avq`) and every entry is
@@ -8857,6 +9085,21 @@ impl LiveSession {
             .mixer
             .limiter
             .set_max_concurrent_same_sound(audio.max_concurrent_same_sound);
+    }
+
+    /// Vanilla `options.directionalAudio` (HRTF) — the settings screen's
+    /// `soundDevice` neighbour. Forwarded to the audio runtime, which applies
+    /// it to the synchronous mixer and the dedicated mix thread alike; with
+    /// the vanilla-default spatial preset `Off` a positional voice keeps its
+    /// linear distance law and stereo pan and gains only the interaural lag,
+    /// exactly like vanilla applying the option to its OpenAL sources.
+    ///
+    /// `&mut self`: [`AudioRuntime::set_directional_audio`] mutates the mixer
+    /// and pushes an `AudioCmd::SetDirectionalAudio` at the mix thread, so the
+    /// session cannot forward it from a shared borrow — the settings screen
+    /// already holds the session exclusively when it applies options.
+    pub fn set_directional_audio(&mut self, enabled: bool) {
+        self.audio.set_directional_audio(enabled);
     }
 
     /// Vanilla `InteractionHand` ordinals, as they ride the wire.
@@ -14234,6 +14477,14 @@ impl LiveSession {
 
     /// Drain the mixer's spatial subtitle feed into the live HUD state.
     ///
+    /// Vanilla `SubtitleOverlay.onPlaySound` asks the sound's own definition
+    /// for a `subtitle` key and returns early when there is none — `uir.button.click`
+    /// and most UI sounds are never subtitled. [`AudioRuntime::subtitle_key`]
+    /// is that fact for this client: no key, no row. A row that *has* a key is
+    /// translated through the live `assets/minecraft/lang/<lang>.json` table
+    /// (vanilla `Component.translatable`), falling back to the raw key only
+    /// when the loaded lang lacks it.
+    ///
     /// Every admitted sound already arrives with the event label stamped by
     /// the mixer; `SubtitleHudState` dedups repeat plays of the same event
     /// onto one row. `self.hud` stays the canonical store — the window
@@ -14243,11 +14494,15 @@ impl LiveSession {
         self.hud.subtitle_hud.tick(frame_dt_sec);
         let mut pushed = false;
         for cue in self.drain_subtitle_cues() {
-            let id = if cue.label.is_empty() {
+            let event = if cue.label.is_empty() {
                 "sound.event".to_owned()
             } else {
                 cue.label
             };
+            let Some(key) = self.audio.subtitle_key(&event) else {
+                continue;
+            };
+            let label = self.subtitle_text(&key);
             let arrow = match cue.direction {
                 SubtitleDirection::Left => SubtitleArrow::Left,
                 SubtitleDirection::Center => SubtitleArrow::Center,
@@ -14256,7 +14511,7 @@ impl LiveSession {
             };
             self.hud
                 .subtitle_hud
-                .push(id.clone(), subtitle_label(&id), arrow, DEFAULT_TTL_SECS);
+                .push(key, label, arrow, DEFAULT_TTL_SECS);
             pushed = true;
         }
         if pushed {
@@ -16303,8 +16558,8 @@ impl LiveSession {
                 pos,
                 action,
                 parameter,
-                ..
-            } => self.apply_block_event(pos, action, parameter),
+                block_type,
+            } => self.apply_block_event(pos, action, parameter, block_type),
             PlayEvent::LevelParticles {
                 particle_id,
                 x,
@@ -16793,16 +17048,65 @@ impl LiveSession {
     /// `ingest_stop`.
     fn tick_music_manager(&mut self) {
         let playing_underwater = self.music_manager.is_playing_music(&MUSIC_UNDER_WATER);
+        let ctx = self.music_context();
+        let channel_active = self.music_channel_active();
+        let commands = self
+            .music_manager
+            .tick(&situational_music(&ctx, playing_underwater), channel_active);
+        self.apply_music_commands(commands);
+    }
+
+    /// Forward one tick's `MusicCommand`s to the audio runtime.
+    ///
+    /// The vanilla music channel is singular (`gvf` owns one channel), so every
+    /// command — `Play` or `Stop` — first silences the music bus; `Play` then
+    /// starts the track as a category-1 non-positional event (the stereo-bypass
+    /// lane). A replaced track therefore never overlaps its predecessor.
+    fn apply_music_commands(&mut self, commands: Vec<MusicCommand>) {
+        for command in commands {
+            self.audio.ingest_stop(&WireStopSound {
+                category: Some(MUSIC_SOUND_CATEGORY),
+                name: None,
+            });
+            let MusicCommand::Play(sound) = command else {
+                continue;
+            };
+            self.audio.ingest(&WireSoundEvent {
+                name: Some(sound),
+                registry_id: None,
+                category: MUSIC_SOUND_CATEGORY,
+                position: None,
+                entity_id: None,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: 0,
+                fixed_range: None,
+            });
+        }
+    }
+
+    /// `Minecraft.getSituationalMusic()`'s inputs, read off the live session.
+    ///
+    /// Every field is a fact this session already holds: the dimension, the
+    /// End's dragon fight (the live dragon entity — vanilla asks
+    /// `EndDragonFight`, whose only client-visible projection is that
+    /// entity), the eye's fluid state, the creative/spectator ability bits and
+    /// the credits screen hint. The two biome inputs stay `None`/`false`
+    /// until the biome's own `getBackgroundMusic` and the
+    /// `#minecraft:plays_underwater_music` tag have a client-side data path —
+    /// a documented no-fact path, not a guessed track.
+    fn music_context(&self) -> MusicContext<'static> {
         let dimension = match self.dimension_kind() {
             1 => Some(MusicDimension::Nether),
             2 => Some(MusicDimension::End {
-                dragon_alive: false,
+                dragon_alive: self.ender_dragon_alive(),
             }),
             _ => Some(MusicDimension::Overworld),
         };
         let is_nether = matches!(dimension, Some(MusicDimension::Nether));
-        let ctx = MusicContext {
-            screen_music: None,
+        MusicContext {
+            // `Screen::B` — the credits/win screen asks for `MUSIC_CREDITS`.
+            screen_music: self.music_credits.then_some(MUSIC_CREDITS),
             dimension,
             eye_in_water: self.physics_state.eye_in_water,
             biome_plays_underwater_music: false,
@@ -16810,56 +17114,75 @@ impl LiveSession {
                 && self.player_abilities.may_fly()
                 && !is_nether,
             biome_music: None,
+        }
+    }
+
+    /// `true` while an Ender Dragon is a live client entity — the client-side
+    /// projection of the `EndDragonFight` check that picks `music.dragon`
+    /// over `music.end`.
+    fn ender_dragon_alive(&self) -> bool {
+        self.world.entities.values().any(|entity| {
+            protocol_767_entity_name(entity.entity_type) == Some("minecraft:ender_dragon")
+        })
+    }
+
+    /// Tell the `MusicManager` the credits screen owns the music now.
+    ///
+    /// Vanilla `Screen.getBackgroundMusic` returns `MUSIC_CREDITS` for
+    /// `WinScreen`/`CreditsScreen`; `LiveSession` owns the manager, so the
+    /// window forwards that screen fact here instead of keeping a second
+    /// scheduler.
+    pub fn set_music_screen_hint(&mut self, in_credits: bool) {
+        self.music_credits = in_credits;
+    }
+
+    /// One 20 Hz menu-music step for a screen that has no level yet (the title
+    /// and loading screens — vanilla's `player == null` branch, which picks
+    /// `MusicManager`'s `MUSIC_MENU` track).
+    ///
+    /// Kept separate from [`Self::tick_music_manager`] because those screens
+    /// run before — or without — a play session; the window drives whichever
+    /// one matches the screen it is showing.
+    pub fn tick_menu_music(&mut self, dt_secs: f32) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        self.menu_music_accumulator += dt_secs.min(0.25);
+        let ticks = (self.menu_music_accumulator / 0.05).floor() as i32;
+        if ticks <= 0 {
+            return;
+        }
+        self.menu_music_accumulator -= ticks as f32 * 0.05;
+        let ctx = MusicContext {
+            screen_music: self.music_credits.then_some(MUSIC_CREDITS),
+            dimension: None,
+            eye_in_water: false,
+            biome_plays_underwater_music: false,
+            creative_flight_abilities: false,
+            biome_music: None,
         };
-        let channel_active = self.music_channel_active();
-        for command in self
-            .music_manager
-            .tick(&situational_music(&ctx, playing_underwater), channel_active)
-        {
-            match command {
-                MusicCommand::Play(sound) => {
-                    // The vanilla music channel is singular: silence any
-                    // still-sounding music voice before the new track.
-                    self.audio.ingest_stop(&WireStopSound {
-                        category: Some(MUSIC_SOUND_CATEGORY),
-                        name: None,
-                    });
-                    self.audio.ingest(&WireSoundEvent {
-                        name: Some(sound),
-                        registry_id: None,
-                        category: MUSIC_SOUND_CATEGORY,
-                        position: None,
-                        entity_id: None,
-                        volume: 1.0,
-                        pitch: 1.0,
-                        seed: 0,
-                        fixed_range: None,
-                    });
-                }
-                MusicCommand::Stop => {
-                    self.audio.ingest_stop(&WireStopSound {
-                        category: Some(MUSIC_SOUND_CATEGORY),
-                        name: None,
-                    });
-                }
-            }
+        for _ in 0..ticks {
+            // Vanilla re-reads `gvf.c(avn.a)` every tick, so a track that
+            // started on this tick is live for the next one.
+            let channel_active = self.music_channel_active();
+            let commands = self
+                .music_manager
+                .tick(&situational_music(&ctx, false), channel_active);
+            self.apply_music_commands(commands);
         }
     }
 
     /// Whether the audio engine still sounds the playing music track —
-    /// `gvf.c(channel)` liveness probed through the mixer's live voice
-    /// labels. Under the dedicated mix thread the voice list is not
-    /// observable here, so the channel reports finished and the manager's
-    /// gap roll re-arms the next track — bounded by `max_delay`.
+    /// `gvf.c(channel)` liveness.
+    ///
+    /// The probe must ask the runtime, not the caller-side mixer: the
+    /// dedicated mix thread owns the sink and every voice, so the parked
+    /// synchronous `SoundMixer` holds no labels at all and label probing read
+    /// every track as finished on its first tick (`audit G3` P2).
+    /// [`AudioRuntime::is_music_active`] answers from the mix core's exact
+    /// music-voice count on both paths.
     fn music_channel_active(&self) -> bool {
-        let Some(playing) = self.music_manager.playing_sound() else {
-            return false;
-        };
-        self.audio
-            .mixer
-            .voice_labels()
-            .iter()
-            .any(|label| label == playing || label.ends_with(playing))
+        self.music_manager.playing_sound().is_some() && self.audio.is_music_active()
     }
 
     pub fn thunder_flash(&self) -> f32 {
@@ -16945,8 +17268,15 @@ impl LiveSession {
         std::mem::replace(&mut self.pending_end_credits, false)
     }
 
+    /// Vanilla `AbstractButton.playDownSound` →
+    /// `SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F)`.
+    ///
+    /// `forUI` builds a **MASTER** (`SoundSource.MASTER`) non-positional
+    /// instance, so a screen click is governed by the Master slider alone.
+    /// Sending it on the Players source made muting Players silence every
+    /// button in the game (`audit G3` P3).
     pub fn play_ui_click(&mut self) {
-        self.emit_player_sound("minecraft:ui.button.click", 0.25, 1.0);
+        self.emit_ui_sound("minecraft:ui.button.click", 0.25, 1.0);
     }
 
     pub fn apply_biome_colormaps(
@@ -17060,6 +17390,12 @@ impl LiveSession {
     /// source. A `block_sound_group:` row names the destroyed block state
     /// (`data`) instead, and its terms read that state's `SoundType` scalars —
     /// the vanilla `2001` case's `(volume + 1) / 2` and `pitch * 0.8`.
+    ///
+    /// Three row shapes need more than the row: a `global` case
+    /// (`globalLevelEvent` — wither spawn, dragon death, End portal) plays at
+    /// the listener with no distance falloff, a jukebox case starts or stops a
+    /// record on the `RECORDS` bus, and both are decided by the packet's own
+    /// fields rather than by a sound name.
     fn play_level_event_sound(&mut self, event: i32) {
         let cue = loop {
             let Some(queued) = self.world.level_event_sound_cues.pop_front() else {
@@ -17069,6 +17405,36 @@ impl LiveSession {
                 break queued;
             }
         };
+        // `LevelEvent.SOUND_PLAY_JUKEBOX_SONG` / `SOUND_STOP_JUKEBOX_SONG`: the
+        // `data` field is the `minecraft:jukebox_song` registry id (id `0` is
+        // the `11` disc, so only an out-of-range id plays nothing), and the
+        // record bus is singular — a new disc silences the old one first.
+        if event == LEVEL_EVENT_JUKEBOX_PLAY || event == LEVEL_EVENT_JUKEBOX_STOP {
+            self.stop_jukebox_record();
+            if event == LEVEL_EVENT_JUKEBOX_STOP {
+                return;
+            }
+            let Some(sound_event) = jukebox_song_registry()
+                .and_then(|registry| registry.sound_event(cue.data))
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            // `LevelRenderer.playJukeboxSong`: `SimpleSoundInstance(sound,
+            // RECORDS, 4.0F, 1.0F, …)` at the jukebox. The range is the
+            // `music_disc.*` definition's own `attenuation_distance` (64), so
+            // only the vanilla scalars are emitted here.
+            let volume = cue.volume.unwrap_or(JUKEBOX_RECORD_VOLUME);
+            let pitch = cue.pitch.unwrap_or(1.0);
+            self.emit_effect_sound(
+                &sound_event,
+                SOUND_CATEGORY_RECORD,
+                volume,
+                pitch,
+                cue.center,
+            );
+            return;
+        }
         let group = cue
             .block_sound_group
             .as_deref()
@@ -17102,23 +17468,66 @@ impl LiveSession {
         let (Some(volume), Some(pitch)) = (volume, pitch) else {
             return;
         };
-        self.emit_effect_sound(&name, category, volume, pitch, cue.center);
+        if cue.global {
+            // `globalLevelEvent`: `SimpleSoundInstance.forUI` semantics — the
+            // sound plays at the listener with no attenuation, so a dragon
+            // death or wither spawn is heard everywhere in the level.
+            self.emit_global_effect_sound(&name, category, volume, pitch);
+        } else {
+            self.emit_effect_sound(&name, category, volume, pitch, cue.center);
+        }
     }
 
-    /// `block_event` → spatial sound resolved from the block actually
-    /// at `pos` (pistons, chests/barrels, note blocks, bells). The wire
-    /// carries a raw block *id* the client cannot map without the
-    /// registry, so the live state wins.
-    fn apply_block_event(&mut self, pos: [i32; 3], action: u8, parameter: u8) {
+    /// Stop the record sounding on the vanilla `RECORDS` bus.
+    fn stop_jukebox_record(&mut self) {
+        self.audio.stop_category(JUKEBOX_RECORD_CATEGORY);
+    }
+
+    /// `block_event` → the one client-side sound a block's own
+    /// `triggerEvent` still owns.
+    ///
+    /// Vanilla owner: `Block.triggerEvent(BlockState, Level, BlockPos, int,
+    /// int)`. Of the vanilla blocks that implement it, only the note block
+    /// plays audio the wire does not otherwise carry (`NoteBlock.triggerEvent`
+    /// plays the note from the state's `instrument` property on the `RECORDS`
+    /// source); chests, barrels, shulkers, bells and pistons are opened,
+    /// closed, rung and extended by the server's authoritative `sound_effect`
+    /// packets, so re-synthesizing them here played every one of those sounds
+    /// twice (`audit G3` P1). The block event still arrives for those blocks —
+    /// it is the redstone/animation signal — it just produces no sound.
+    /// `block_type` is the wire's block-state id (the state the server named);
+    /// the block placed at `pos` is the fallback for a session that has not
+    /// synced the registry.
+    fn apply_block_event(&mut self, pos: [i32; 3], action: u8, parameter: u8, block_type: i32) {
+        // `LevelEvent.SOUND_NOTE_BLOCK_PLAY` is the note-block action.
+        const SOUND_NOTE_BLOCK_PLAY: u8 = 0;
+        if action != SOUND_NOTE_BLOCK_PLAY {
+            return;
+        }
+        let state = u32::try_from(block_type)
+            .ok()
+            .filter(|state| self.world.blocks.state_name(*state).is_some())
+            .or_else(|| self.world.get_block_state(pos[0], pos[1], pos[2]));
+        let Some(state) = state else {
+            return;
+        };
+        let Some(name) = note_block_instrument_sound(&self.world, state) else {
+            return;
+        };
+        // `NoteBlock.triggerEvent`: `SoundSource.RECORD`, volume `3.0F`, and
+        // `2^((note - 12) / 12)` for the wire's note index.
         let center = [
             pos[0] as f32 + 0.5,
             pos[1] as f32 + 0.5,
             pos[2] as f32 + 0.5,
         ];
-        let name = self.block_name_at(pos);
-        if let Some(sound) = block_event_sound(&name, action, parameter) {
-            self.emit_effect_sound(sound, 4, 0.5, 1.0, center);
-        }
+        self.emit_effect_sound(
+            &name,
+            SOUND_CATEGORY_RECORD,
+            3.0,
+            note_block_pitch(parameter),
+            center,
+        );
     }
 
     /// `BlockState.getParticleIcon` for one state id, as a normalized block
@@ -17232,6 +17641,24 @@ impl LiveSession {
         });
     }
 
+    /// [`Self::emit_effect_sound`] for a `globalLevelEvent` case: vanilla
+    /// builds its `SimpleSoundInstance` with `sound.isRelative() == true`, so
+    /// the sound plays at the listener and never attenuates with distance —
+    /// `position: None` is exactly the runtime's non-positional lane.
+    fn emit_global_effect_sound(&mut self, name: &str, category: i32, volume: f32, pitch: f32) {
+        self.audio.ingest(&WireSoundEvent {
+            name: Some(name.to_string()),
+            registry_id: None,
+            category,
+            position: None,
+            entity_id: None,
+            volume,
+            pitch,
+            seed: 0,
+            fixed_range: None,
+        });
+    }
+
     /// [`Self::emit_effect_sound`] for a `sound_event` registry id —
     /// resolution flows through the synced registry table like the
     /// packet-decoded `registry_id` path.
@@ -17248,6 +17675,24 @@ impl LiveSession {
             registry_id: Some(id),
             category,
             position: Some(position),
+            entity_id: None,
+            volume,
+            pitch,
+            seed: 0,
+            fixed_range: None,
+        });
+    }
+
+    /// Play one named sound on the MASTER source at the listener —
+    /// vanilla `SimpleSoundInstance.forUI`, the lane every screen click
+    /// rides. UI feedback is not the player's body audio: it stays audible
+    /// when the Players slider is muted and only the Master slider scales it.
+    fn emit_ui_sound(&mut self, name: &str, volume: f32, pitch: f32) {
+        self.audio.ingest(&WireSoundEvent {
+            name: Some(name.to_string()),
+            registry_id: None,
+            category: SOUND_CATEGORY_MASTER,
+            position: None,
             entity_id: None,
             volume,
             pitch,
@@ -17654,11 +18099,34 @@ impl LiveSession {
                 }
             }
             ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == CHANNEL_MEGU_CLAIMS_V1 =>
+            {
+                // `megu:claims_v1` is decoded here, before the generic inbox:
+                // a claim batch is a typed frame with a bounded codec, and the
+                // claim screen consumes decoded messages
+                // (`drain_claims_s2c`), not raw bytes. A frame that fails the
+                // codec is counted instead of reaching the UI, and a decodable
+                // one is proof the peer speaks the channel even if it never
+                // registered it.
+                match decode_claims_s2c(&payload) {
+                    Ok(message) => {
+                        self.claims_server_announced = true;
+                        let mut queue = self.claims_s2c_queue.borrow_mut();
+                        while queue.len() >= CLAIMS_S2C_QUEUE_CAP {
+                            queue.pop_front();
+                        }
+                        queue.push_back(message);
+                    }
+                    Err(_) => {
+                        self.claims_s2c_frames_rejected =
+                            self.claims_s2c_frames_rejected.saturating_add(1);
+                    }
+                }
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
                 if matches!(
                     channel.as_str(),
-                    "megu:accessory_v1"
-                        | "megu:claims_v1"
-                        | megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL
+                    "megu:accessory_v1" | megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL
                 ) =>
             {
                 self.custom_payload_inbox.accept(&channel, &payload);
@@ -17669,6 +18137,15 @@ impl LiveSession {
                 // `minecraft:register`/`unregister` and queue the frame so a
                 // mod consumer can drain it. Previously this arm discarded
                 // everything outside the hardcoded channel list.
+                //
+                // `minecraft:register` reaches this arm for the **play** phase
+                // only: the configuration phase's `custom_payload` frames are
+                // consumed by `megu_client::protocol`'s config loop, which
+                // keeps `minecraft:brand` and drops the rest. A server that
+                // advertises only during configuration therefore reads as
+                // "did not advertise"; [`Self::server_supports_claims`] falls
+                // back to the first decodable claim frame for exactly that
+                // reason.
                 self.custom_payload_inbox.accept(&channel, &payload);
             }
         }
@@ -17680,6 +18157,105 @@ impl LiveSession {
     /// seamless dimension-transfer state machine.
     pub fn drain_seamless_portal_frames(&mut self) -> Vec<Vec<u8>> {
         self.seamless_portal_frames.drain(..).collect()
+    }
+
+    /// Drain the decoded `megu:claims_v1` S2C messages in arrival order.
+    ///
+    /// The claim screen applies each one to `megu_ui::claims_ui::ClaimsUiState`
+    /// (`ChunkBatch` → `apply_chunk_update` per cell, `UiMetadata` →
+    /// `set_quota_and_roster`); the session keeps only the decode, the queue
+    /// and the channel negotiation, so the UI owns the grid.
+    pub fn drain_claims_s2c(&self) -> Vec<ClaimsS2cMessage> {
+        self.claims_s2c_queue.borrow_mut().drain(..).collect()
+    }
+
+    /// Send one claim GUI gesture to the server as a `megu:claims_v1` C2S
+    /// payload. `false` when the action cannot be encoded or the bounded
+    /// worker queue is full (the UI then leaves its optimistic state alone).
+    pub fn send_claims_action(&self, action: ClaimsClientAction) -> bool {
+        let Ok(payload) = encode_claims_c2s(&action) else {
+            return false;
+        };
+        self.outgoing
+            .try_send(WorkerCommand::SendCustomPayload {
+                channel: CHANNEL_MEGU_CLAIMS_V1.to_owned(),
+                payload,
+            })
+            .is_ok()
+    }
+
+    /// The local player's `(uuid, username)` — the identity the claims screen
+    /// compares a synced owner id against to tell `OwnedBySelf` from
+    /// `OwnedByOther`.
+    ///
+    /// The uuid is the one this session joined with (canonical hyphenated
+    /// form, matching `ClaimsWireCell::owner_id`); the name comes from the
+    /// server's player list once it names the local player, else the account
+    /// name the session logged in with.
+    pub fn local_player_identity(&self) -> (String, String) {
+        let uuid = self.local_player_uuid.unwrap_or([0; 16]);
+        let name = self
+            .player_info
+            .get(&uuid)
+            .and_then(|entry| entry.name.clone())
+            .unwrap_or_else(|| self.local_player_name.clone());
+        (canonical_uuid(uuid), name)
+    }
+
+    /// `true` when the connected server speaks `megu:claims_v1` — either it
+    /// advertised the channel through `minecraft:register`, or it already sent
+    /// a decodable claim frame.
+    pub fn server_supports_claims(&self) -> bool {
+        self.claims_server_announced
+            || self
+                .custom_payload_inbox
+                .is_registered(CHANNEL_MEGU_CLAIMS_V1)
+    }
+
+    /// `true` when the connected server advertised
+    /// `megu:portal_seamless_v1` — the gate for offering the seamless portal
+    /// curve instead of the vanilla loading screen.
+    pub fn server_supports_seamless_portals(&self) -> bool {
+        self.custom_payload_inbox
+            .is_registered(SEAMLESS_PORTAL_CHANNEL)
+    }
+
+    /// Every `megu:` channel the server registered, in id order — the
+    /// capability list the settings screen shows.
+    ///
+    /// `CustomPayloadInbox` is the single owner of `minecraft:register` /
+    /// `unregister` bookkeeping, so this reads that set instead of mirroring it.
+    pub fn server_megu_channels(&self) -> Vec<String> {
+        self.custom_payload_inbox
+            .registered_channels()
+            .filter(|channel| channel.starts_with("megu:"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The dimension the local player is in (`minecraft:overworld`,
+    /// `minecraft:the_nether`, `minecraft:the_end`, or a modded id) — the key
+    /// `ClaimsUiState` scopes its per-dimension cell set by.
+    pub fn current_dimension_id(&self) -> String {
+        self.world.dimension.name.clone()
+    }
+
+    /// Send the `minecraft:register` payload that advertises
+    /// [`MEGU_CLIENT_CHANNELS`] to the server.
+    ///
+    /// Vanilla's channel negotiation: the payload is the NUL-separated channel
+    /// list, sent once when play begins so a Megu server switches on the
+    /// `megu:*` lanes for this peer instead of treating it as a stock client.
+    fn flush_channel_registration(&self) {
+        let mut payload = Vec::new();
+        for channel in MEGU_CLIENT_CHANNELS {
+            payload.extend_from_slice(channel.as_bytes());
+            payload.push(0);
+        }
+        let _ = self.outgoing.try_send(WorkerCommand::SendCustomPayload {
+            channel: CHANNEL_MINECRAFT_REGISTER.to_owned(),
+            payload,
+        });
     }
 
     /// Drain queued `megu:mod_menu_open_v1` (`DMO1`) channel payloads in
@@ -17880,32 +18456,6 @@ fn seasonal_atmosphere(base: AtmosphereParams, season: &SeasonAmbienceInput) -> 
         }
     }
     out.sanitized()
-}
-
-/// Humanize a sound-event name into a subtitle row label: strip the
-/// `minecraft:` namespace, drop the `subtitles.` prefix when present, and
-/// turn `block.stone.break`/`entity_player_levelup`-style ids into
-/// `block stone break` — the clean-room stand-in for localized subtitle
-/// text until lang assets land.
-fn subtitle_label(name: &str) -> String {
-    let tail = name
-        .trim()
-        .trim_start_matches("minecraft:")
-        .trim_start_matches("subtitles.");
-    let mut out = String::with_capacity(tail.len());
-    for ch in tail.chars() {
-        if ch == '.' || ch == '_' || ch == '/' || ch == '-' {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    if out.is_empty() {
-        out.push_str("sound");
-    }
-    out
 }
 
 pub fn magic_hud_from_sync(sync: &DecodedMagicSync) -> MagicHudState {
@@ -19019,6 +19569,31 @@ fn uuid_label(uuid: &[u8; 16]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
         uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+    )
+}
+
+/// The canonical 8-4-4-4-12 text form of a wire uuid — what
+/// `ClaimsWireCell::owner_id` and every other Megu payload carries, and what
+/// `java.util.UUID.toString()` prints for the same bytes.
+fn canonical_uuid(uuid: [u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        uuid[0],
+        uuid[1],
+        uuid[2],
+        uuid[3],
+        uuid[4],
+        uuid[5],
+        uuid[6],
+        uuid[7],
+        uuid[8],
+        uuid[9],
+        uuid[10],
+        uuid[11],
+        uuid[12],
+        uuid[13],
+        uuid[14],
+        uuid[15],
     )
 }
 
@@ -28061,19 +28636,18 @@ mod tests {
     /// The remaining synthesized tables stay pinned to the vanilla ordinals.
     #[test]
     fn synthesized_sound_tables_cover_the_vanilla_ids() {
+        // The retired `block_event_sound` table synthesized chest/barrel/
+        // shulker/bell/piston sounds at a hardcoded `0.5`/`1.0` on top of the
+        // authoritative `sound_effect` packets the server already sends
+        // (`audit G3` P1). Only the note block still owns client-side audio,
+        // and its sound comes from the block state's own `instrument`
+        // property — a block with no such property derives nothing.
+        let (live, _tx) = session();
         assert_eq!(
-            block_event_sound("minecraft:piston", 0, 0),
-            Some("minecraft:block.piston.extend")
+            note_block_instrument_sound(&live.world, u32::MAX),
+            None,
+            "a note block whose state is unknown plays no synthesized note"
         );
-        assert_eq!(
-            block_event_sound("minecraft:chest", 1, 1),
-            Some("minecraft:block.chest.open")
-        );
-        assert_eq!(
-            block_event_sound("minecraft:chest", 1, 0),
-            Some("minecraft:block.chest.close")
-        );
-        assert_eq!(block_event_sound("minecraft:stone", 0, 0), None);
 
         let break_sound = |name: &str| {
             block_sound_group_fact(name).map(|g| format!("minecraft:{}", g.break_sound))
@@ -31396,5 +31970,292 @@ mod workstation_selector_tests {
         // A non-finite delta never poisons the pose.
         live.advance_walk_bob_facts(f32::NAN);
         assert_eq!(live.walk_distance, 0.0);
+    }
+}
+
+/// Client-session audio, subtitle and claim-wire seams (`audit G3`, `audit
+/// G2`): the UI click's source bus, the `sounds.json` subtitle gate and its
+/// lang translation, `megu:claims_v1` S2C decoding into the session queue, and
+/// the `globalLevelEvent` cue flag.
+#[cfg(test)]
+mod client_audio_claims_tests {
+    use super::*;
+    use megu_proto::claims_wire::{
+        encode_claims_s2c, ClaimsWireBatch, ClaimsWireCell, ClaimsWireEntry, ClaimsUiMetadata,
+        WireCostPreview, WireOwnerKind,
+    };
+
+    fn session() -> (LiveSession, SyncSender<WorkerMessage>) {
+        let (tx, incoming) = mpsc::sync_channel(8);
+        let (outgoing, _rx) = mpsc::sync_channel(8);
+        (LiveSession::with_channels(incoming, outgoing), tx)
+    }
+
+    /// A vanilla-shaped asset store: `indexes/17.json` pointing at one
+    /// `minecraft/sounds.json` object, so the audio runtime loads a real
+    /// library and `subtitle_key` answers from the same document vanilla does.
+    /// No OGG object is written — `SoundLibrary::resolve` fails closed on the
+    /// missing object, so the runtime voices the documented placeholder tone
+    /// synchronously and the *subtitle* fact under test never races the decode
+    /// worker.
+    fn subtitle_asset_dir(tag: &str) -> PathBuf {
+        const HASH: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+        let root = std::env::temp_dir().join(format!(
+            "megu-live-subtitles-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("indexes")).expect("create indexes dir");
+        std::fs::create_dir_all(root.join("objects").join(&HASH[..2]))
+            .expect("create objects dir");
+        std::fs::write(
+            root.join("indexes/17.json"),
+            format!(r#"{{"objects":{{"minecraft/sounds.json":{{"hash":"{HASH}"}}}}}}"#),
+        )
+        .expect("write index");
+        std::fs::write(
+            root.join("objects").join(&HASH[..2]).join(HASH),
+            r#"{
+                "block.note_block.harp": {
+                    "subtitle": "subtitles.block.note_block.play",
+                    "sounds": [{"name": "block/note_block/harp"}]
+                },
+                "ui.button.click": {"sounds": [{"name": "ui/button/click"}]}
+            }"#,
+        )
+        .expect("write sounds.json");
+        root
+    }
+
+    /// Point the runtime at an asset store with no index so `ingest` takes the
+    /// synchronous placeholder lane. The bus and position facts under test do
+    /// not depend on decoding, and this keeps the assertion from racing the
+    /// decode worker or picking up whatever install the host happens to have.
+    fn force_placeholder_audio(live: &mut LiveSession, tag: &str) {
+        let root =
+            std::env::temp_dir().join(format!("megu-live-no-audio-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        live.audio
+            .reload_sound_library(Some(root), Some("no-index".to_owned()));
+    }
+
+    /// `SimpleSoundInstance.forUI` is a MASTER-source instance: muting the
+    /// Players slider must never silence a button, which is what routing the
+    /// click through `emit_player_sound` (category 7) did.
+    #[test]
+    fn ui_button_click_routes_to_master_bus_not_players_bus() {
+        let (mut live, _tx) = session();
+        force_placeholder_audio(&mut live, "click");
+        live.play_ui_click();
+        // One mixer block admits the queued voice; the synchronous mixer is the
+        // live path here because no dedicated mix thread was started.
+        live.pump_audio_frames(64);
+        assert!(
+            live.audio
+                .mixer
+                .has_live_voice_in_category(SOUND_CATEGORY_MASTER),
+            "a UI click sounds on the Master bus"
+        );
+        assert!(
+            !live
+                .audio
+                .mixer
+                .has_live_voice_in_category(megu_client::audio_out::SOUND_CATEGORY_PLAYERS),
+            "a UI click must not ride the Players bus"
+        );
+        live.audio.finish();
+    }
+
+    /// Vanilla `SubtitleOverlay.onPlaySound`: no `subtitle` key in
+    /// `sounds.json`, no row. A key the loaded lang carries renders the
+    /// translated text, and one it lacks renders verbatim rather than a
+    /// humanized registry id.
+    #[test]
+    fn unsubtitled_sound_event_emits_no_subtitle_and_subtitled_event_uses_translation() {
+        let (mut live, _tx) = session();
+        let assets = subtitle_asset_dir("gate");
+        live.audio
+            .reload_sound_library(Some(assets.clone()), Some("17".to_owned()));
+        live.set_subtitle_translations(Arc::new(HashMap::from([(
+            "subtitles.block.note_block.play".to_owned(),
+            "ノートブロックが演奏された".to_owned(),
+        )])));
+
+        // An event with no `subtitle` field is heard but never subtitled.
+        live.emit_effect_sound(
+            "minecraft:ui.button.click",
+            SOUND_CATEGORY_MASTER,
+            0.25,
+            1.0,
+            [1.0, 64.0, 1.0],
+        );
+        live.pump_audio_frames(64);
+        let mut hud = live.hud.clone();
+        live.refresh_subtitle_hud(0.05, &mut hud);
+        assert!(
+            hud.subtitle_hud.entries().is_empty(),
+            "an unsubtitled event must not push a row: {:?}",
+            hud.subtitle_hud.entries()
+        );
+
+        // The same play for a subtitled event pushes the translated row.
+        live.emit_effect_sound(
+            "minecraft:block.note_block.harp",
+            SOUND_CATEGORY_RECORD,
+            3.0,
+            1.0,
+            [3.0, 64.0, 3.0],
+        );
+        live.pump_audio_frames(64);
+        live.refresh_subtitle_hud(0.05, &mut hud);
+        let rows = hud.subtitle_hud.entries();
+        assert_eq!(rows.len(), 1, "the subtitled event owns one row: {rows:?}");
+        assert_eq!(rows[0].id, "subtitles.block.note_block.play");
+        assert_eq!(rows[0].label, "ノートブロックが演奏された");
+
+        // A key the loaded lang does not carry stays verbatim (never
+        // humanized), so a missing translation is visible.
+        assert_eq!(
+            live.subtitle_text("subtitles.untranslated.key"),
+            "subtitles.untranslated.key"
+        );
+        let _ = std::fs::remove_dir_all(assets);
+        live.audio.finish();
+    }
+
+    /// `megu:claims_v1` is decoded on the session, not handed to the generic
+    /// inbox: a chunk batch and a metadata payload land in the drain queue in
+    /// arrival order, prove the server speaks the channel, and a malformed
+    /// frame is counted instead of reaching the UI.
+    #[test]
+    fn claims_s2c_chunk_batch_and_metadata_decode_into_session_queue() {
+        let (mut live, _tx) = session();
+        assert!(!live.server_supports_claims());
+        assert!(live.drain_claims_s2c().is_empty());
+
+        let batch = ClaimsWireBatch::new(
+            0,
+            7,
+            "minecraft:overworld",
+            vec![ClaimsWireEntry {
+                cx: 3,
+                cz: -2,
+                state: Some(ClaimsWireCell {
+                    owner_kind: WireOwnerKind::Player,
+                    owner_id: "3f9d0d2c-1111-2222-3333-444455556666".to_owned(),
+                    sub_claim: "main".to_owned(),
+                    forceloaded: true,
+                    color_rgb: 0x3e_9e_4a,
+                }),
+            }],
+        );
+        let metadata = ClaimsUiMetadata::new(
+            "minecraft:overworld",
+            12,
+            64,
+            4,
+            WireCostPreview::Points(250),
+        );
+        for message in [
+            ClaimsS2cMessage::ChunkBatch(batch.clone()),
+            ClaimsS2cMessage::UiMetadata(metadata.clone()),
+        ] {
+            let payload = encode_claims_s2c(&message).expect("the codec encodes its own message");
+            live.ingest_custom_channel_payload_for_test(CHANNEL_MEGU_CLAIMS_V1, &payload);
+        }
+
+        assert!(
+            live.server_supports_claims(),
+            "a decodable claim frame proves the peer speaks the channel"
+        );
+        let drained = live.drain_claims_s2c();
+        assert_eq!(
+            drained,
+            vec![
+                ClaimsS2cMessage::ChunkBatch(batch),
+                ClaimsS2cMessage::UiMetadata(metadata)
+            ]
+        );
+        // Drained once: the window applies each message to `ClaimsUiState`.
+        assert!(live.drain_claims_s2c().is_empty());
+
+        // A frame the codec rejects never enters the queue.
+        live.ingest_custom_channel_payload_for_test(CHANNEL_MEGU_CLAIMS_V1, &[0xff, 0x00]);
+        assert_eq!(live.claims_s2c_frames_rejected, 1);
+        assert!(live.drain_claims_s2c().is_empty());
+        assert!(live
+            .custom_payload_inbox
+            .entries()
+            .iter()
+            .all(|entry| entry.channel != CHANNEL_MEGU_CLAIMS_V1));
+    }
+
+    /// A `globalLevelEvent` cue is non-positional (`position: None` on the
+    /// emitted event), so a wither spawn or dragon death is heard at the
+    /// listener with no distance falloff; a positional cue keeps its centre.
+    ///
+    /// `SoundMixer::is_2d_bypass` answers exactly that shape — no position and
+    /// no entity — and a bypassed voice admits no spatial engine, so the engine
+    /// flag is the observable proof of the non-attenuated lane.
+    #[test]
+    fn level_event_global_flag_marks_cue_non_attenuated() {
+        let (mut live, _tx) = session();
+        force_placeholder_audio(&mut live, "level-event");
+        let cue =
+            |global: bool, name: &str| megu_client::level_event_sounds::LevelEventSoundCue {
+            event: 1023,
+            center: [8.5, 64.5, -8.5],
+            global,
+            name: Some(name.to_owned()),
+            source: Some("HOSTILE".to_owned()),
+            source_id: Some(5),
+            volume: Some(1.0),
+            pitch: Some(1.0),
+            volume_term: None,
+            pitch_term: None,
+            block_sound_group: None,
+            data: 0,
+        };
+
+        live.world
+            .level_event_sound_cues
+            .push_back(cue(true, "minecraft:entity.wither.spawn"));
+        live.play_level_event_sound(1023);
+        live.pump_audio_frames(64);
+        let global_voice = live
+            .audio
+            .mixer
+            .voice_debug()
+            .into_iter()
+            .find(|voice| voice.0 == "minecraft:entity.wither.spawn")
+            .expect("the global cue admits a voice");
+        assert!(
+            !global_voice.4,
+            "a global cue must take the non-attenuated 2D lane: {global_voice:?}"
+        );
+
+        // A non-global cue keeps the packet's block position and its engine.
+        live.world
+            .level_event_sound_cues
+            .push_back(cue(false, "minecraft:entity.ender_dragon.death"));
+        live.play_level_event_sound(1023);
+        live.pump_audio_frames(64);
+        let positional = live
+            .audio
+            .mixer
+            .voice_debug()
+            .into_iter()
+            .find(|voice| voice.0 == "minecraft:entity.ender_dragon.death")
+            .expect("the positional cue admits a voice");
+        assert!(
+            positional.4,
+            "a positional cue keeps its spatial engine: {positional:?}"
+        );
+        assert_eq!(
+            positional.2,
+            [8.5, 64.5, -8.5],
+            "a positional cue keeps the event's centre"
+        );
+        live.audio.finish();
     }
 }

@@ -127,12 +127,20 @@ use megu_kernel::debug_chords::{
 };
 use megu_kernel::entity_interp::SkyFogOutput;
 use megu_kernel::Aabb;
+use megu_proto::claims_wire::{
+    ClaimsClientAction, ClaimsS2cMessage, ClaimsUiMetadata, ClaimsWireBatch, ClaimsWireCell,
+    WireCostPreview, WireOwnerKind,
+};
 use megu_proto::frl_e2ee::{parse_friend_id, FriendAllowlist, Frl3GuestToken, Frl3Identity};
 use megu_proto::seamless_portal::{
     cross_portal_step, decode_seamless_portal_packet, plan_recursive_portal_views,
     ClosingRiftEffect, EndArrivalComfortCurve, PortalChunkPayload, SeamlessDimTransitionState,
     SeamlessGateSpec, SeamlessPortalPacket, CLOSING_RIFT_SECS, MAX_PORTAL_RECURSION_DEPTH,
     SEAMLESS_PORTAL_CHANNEL,
+};
+use megu_ui::claims_ui::{
+    ClaimChunkCell, ClaimCostPreview, ChunkClaimState, ClaimsUiAction, ClaimsUiState,
+    PlayerTrustEntry, TrustPermissions,
 };
 use megu_ui::container_screen::{
     menu_schema, menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState,
@@ -154,11 +162,12 @@ use megu_ui::recipe_browser::{
 use megu_ui::sign_and_chat::SignEditorState;
 use megu_ui::state::{invite_code_display, tr, HudNametag, ScoreboardState, TitleOverlayState};
 use megu_ui::state::{
-    AdvancementFrame, AdvancementNode, AdvancementTab, CrashReportMode as UiCrashReportMode,
-    DisconnectedScreenState, FriendListEntry, FriendShareMode as UiShareMode, FriendsScreenState,
-    GpuBackend, LodMode, MinimapMode, MultiplayerScreenState, MultiplayerServerEntry,
-    PlayerRadarScope, Screen, SettingsTab, UiAction, UiInputEvent, UiKey, UiSettings, UiState,
-    VideoPreset, VisualStylePreset, VisualStyleSettings, WorldLaunchOptions,
+    AdvancementFrame, AdvancementNode, AdvancementTab, CloudSetting,
+    CrashReportMode as UiCrashReportMode, DisconnectedScreenState, FriendListEntry,
+    FriendShareMode as UiShareMode, FriendsScreenState, GpuBackend, LodMode, MinimapMode,
+    MultiplayerScreenState, MultiplayerServerEntry, PlayerRadarScope, Screen, SettingsTab, UiAction,
+    UiInputEvent, UiKey, UiSettings, UiState, VideoPreset, VisualStylePreset, VisualStyleSettings,
+    WorldLaunchOptions, KEYBIND_MEGU_CLAIMS,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -180,6 +189,7 @@ use crate::entity_appearance::{
     EntityVisualLayers, EquipmentItem, RuntimeEntityAppearanceAtlas,
 };
 use crate::entity_fx_pass::{entity_overlay, overlay_mix, EntityFxLitGeometry, EntityFxLitLane};
+use crate::hdr_tonemap::HdrTonemapConfig;
 use crate::held_item_model::HeldItemModelIndex;
 use crate::item_visuals_3d::{
     build_winit_window_icon, builtin_entity_mesh, discover_official_builtin_packs,
@@ -2381,6 +2391,349 @@ fn particle_level_from_vanilla(raw: u8) -> ParticleLevel {
     }
 }
 
+/// `options.clouds` ([`CloudSetting`]) → the render config's [`CloudMode`].
+///
+/// `CloudMode` is the render-side vocabulary (`RenderConfig::clouds`, read by
+/// [`cloud_deck_mode`]); `CloudSetting` is the settings-side one the Video
+/// screen writes. The two are the same three states, and this is the one
+/// mapping between them — the settings bridge and the live `apply_settings`
+/// path both go through it, so a video settings change can never reach the
+/// cloud deck on one path and miss it on the other.
+fn cloud_mode_from_setting(setting: CloudSetting) -> CloudMode {
+    match setting {
+        CloudSetting::Off => CloudMode::Off,
+        CloudSetting::Fast => CloudMode::Fast,
+        CloudSetting::Fancy => CloudMode::Fancy,
+    }
+}
+
+/// `view_distance` at or above which `MeguNatural`'s `Custom` video preset is
+/// treated as a far-view configuration and takes the top shadow tier, because
+/// far shadows are the case the extra cascades exist for.
+const MEGU_NATURAL_FAR_VIEW_DISTANCE: u8 = 20;
+
+/// Exposure compensation (EV stops) the `High` `MeguNatural` HDR grade adds on
+/// top of [`HdrTonemapConfig::default`], and the bloom energy it spends.
+const HDR_HIGH_EXPOSURE_COMPENSATION: f32 = 0.15;
+const HDR_HIGH_BLOOM_INTENSITY: f32 = 0.6;
+/// The `Ultra` grade's slightly wider budget over `High`.
+const HDR_ULTRA_EXPOSURE_COMPENSATION: f32 = 0.25;
+const HDR_ULTRA_BLOOM_INTENSITY: f32 = 0.75;
+
+/// `VisualStylePreset::MeguNatural`'s shadow tier for one [`VideoPreset`].
+///
+/// The quality ladder itself is [`BuiltinShadowQuality`]'s (`config()` owns
+/// cascade count, map resolution, PCF taps and dynamic-light count), so the
+/// video preset only picks the rung: `Fast` the cheapest single cascade,
+/// `Balanced` the recommended natural pair, `High` the wider 2-cascade map,
+/// `Ultra` the 3-cascade / 16-tap / 64-light top, and `Custom` the natural
+/// rung unless the player also pushed the view distance into the far band.
+///
+/// Every rung is `Off` while no shadow consumer is on — the dedicated
+/// `Shadows` toggle and the local shadow-light gameplay opt-in are the only
+/// two, and vanilla shadows cost a cascaded map per frame.
+fn megu_natural_shadow_quality(
+    preset: VideoPreset,
+    view_distance: u8,
+    consumers_on: bool,
+) -> BuiltinShadowQuality {
+    if !consumers_on {
+        return BuiltinShadowQuality::Off;
+    }
+    match preset {
+        VideoPreset::Fast => BuiltinShadowQuality::Low,
+        VideoPreset::Balanced => BuiltinShadowQuality::Natural,
+        VideoPreset::High => BuiltinShadowQuality::Medium,
+        VideoPreset::Ultra => BuiltinShadowQuality::High,
+        VideoPreset::Custom => {
+            if view_distance >= MEGU_NATURAL_FAR_VIEW_DISTANCE {
+                BuiltinShadowQuality::High
+            } else {
+                BuiltinShadowQuality::Natural
+            }
+        }
+    }
+}
+
+/// `MeguNatural`'s HDR grade per [`VideoPreset`].
+///
+/// `Fast`/`Balanced`/`Custom` keep [`HdrTonemapConfig::default`] — the AgX
+/// curve with the reference bloom threshold — so the recommended preset is
+/// the untouched vanilla-plus grade. `High`/`Ultra` spend a slightly richer
+/// exposure and bloom budget, which is what the extra GPU headroom of those
+/// presets buys; the config is still the renderer's own sanitized shape, so a
+/// future field cannot be set to an unusable value here.
+fn hdr_tonemap_config_for(preset: VideoPreset) -> HdrTonemapConfig {
+    let mut config = HdrTonemapConfig::default();
+    match preset {
+        VideoPreset::Fast | VideoPreset::Balanced | VideoPreset::Custom => {}
+        VideoPreset::High => {
+            config.exposure_compensation = HDR_HIGH_EXPOSURE_COMPENSATION;
+            config.bloom_intensity = HDR_HIGH_BLOOM_INTENSITY;
+        }
+        VideoPreset::Ultra => {
+            config.exposure_compensation = HDR_ULTRA_EXPOSURE_COMPENSATION;
+            config.bloom_intensity = HDR_ULTRA_BLOOM_INTENSITY;
+        }
+    }
+    config
+}
+
+
+/// Every vanilla subtitle row is a `subtitles.<sound path>` translation key;
+/// nothing else in the lang document is read by the overlay.
+const SUBTITLE_LANG_KEY_PREFIX: &str = "subtitles.";
+
+/// Cap on one lang document read while collecting subtitle rows. 1.21.1's
+/// `en_us.json` is well under a megabyte, so this leaves room for a translated
+/// table plus a resource-pack layer without letting a malformed pack stream.
+const MAX_SUBTITLE_LANG_BYTES: usize = 8 * 1024 * 1024;
+
+/// The dimension an unsynced/offline claims screen scopes itself to — the same
+/// value [`ClaimsUiState::default`] starts on.
+const CLAIMS_DEFAULT_DIMENSION: &str = "minecraft:overworld";
+
+/// Load the active language's `subtitles.*` rows from the vanilla asset chain.
+///
+/// Vanilla `SubtitleOverlay` draws `sound.getSubtitleText()`, a
+/// `Component.translatable("subtitles.…")` the loaded `LanguageManager`
+/// resolves — `sounds.json` itself carries only the key. `LiveSession` owns the
+/// session-side overlay, so the host hands it the table the UI translates
+/// through: `minecraft/lang/<locale>.json` read through
+/// [`crate::vanilla_bootstrap::AssetPackChain`], so resource packs and the
+/// client JAR override the object store in vanilla lookup order.
+///
+/// `None` when no layer carries the document (a host with no local install).
+/// The session then keeps rendering the key verbatim, which is exactly what
+/// vanilla shows for a key its lang file lacks — a missing translation stays
+/// visible instead of being humanized into a plausible-looking string.
+fn load_subtitle_lang_table(paths: &SessionPaths, locale: &str) -> Option<HashMap<String, String>> {
+    let chain = crate::vanilla_bootstrap::AssetPackChain::for_session(paths);
+    let bytes = chain.read_asset(
+        &format!("minecraft/lang/{locale}.json"),
+        MAX_SUBTITLE_LANG_BYTES,
+    )?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let doc = megu_core::json::parse_json(text).ok()?;
+    let mut table = HashMap::new();
+    for (key, value) in doc.as_object()? {
+        if !key.starts_with(SUBTITLE_LANG_KEY_PREFIX) {
+            continue;
+        }
+        if let Some(row) = value.as_str() {
+            table.insert(key.clone(), row.to_owned());
+        }
+    }
+    (!table.is_empty()).then_some(table)
+}
+
+/// Map one UI-emitted [`ClaimsUiAction`] to its C2S `megu:claims_v1` wire
+/// payload (`None` for local-only [`ClaimsUiAction::Close`]).
+fn claims_ui_action_to_wire(action: &ClaimsUiAction) -> Option<ClaimsClientAction> {
+    match action {
+        ClaimsUiAction::ClaimChunk { cx, cz } => Some(ClaimsClientAction::ClaimChunk {
+            cx: *cx,
+            cz: *cz,
+        }),
+        ClaimsUiAction::UnclaimChunk { cx, cz } => Some(ClaimsClientAction::UnclaimChunk {
+            cx: *cx,
+            cz: *cz,
+        }),
+        ClaimsUiAction::SetPlayerPermission {
+            player_uuid,
+            permission,
+            allowed,
+        } => Some(ClaimsClientAction::SetPlayerPermission {
+            player_uuid: player_uuid.clone(),
+            permission_index: permission.index(),
+            allowed: *allowed,
+        }),
+        ClaimsUiAction::RevokePlayer { player_uuid } => Some(ClaimsClientAction::RevokePlayer {
+            player_uuid: player_uuid.clone(),
+        }),
+        ClaimsUiAction::Close => None,
+    }
+}
+
+/// The quota/pricing half of a `megu:claims_v1` `UiMetadata` payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClaimsQuota {
+    used: usize,
+    max: usize,
+    starter_free_chunks: usize,
+    default_cost: ClaimCostPreview,
+}
+
+/// The claim state a `megu:claims_v1` S2C feed has delivered, mirrored on the
+/// host.
+///
+/// [`ClaimsUiState`] only exists while the player has the screen open, but the
+/// server pushes deltas as they happen: a claim the player's party made before
+/// they ever pressed `M` must already be on the map when it opens. The host
+/// therefore owns the mirror and the overlay is a projection of it —
+/// [`Self::apply_to`] rebuilds the open screen after every applied message
+/// instead of the screen holding a second, partial copy.
+#[derive(Debug, Default)]
+struct ClaimsMirrorState {
+    /// Dimension the synced cells belong to; empty until the first message.
+    dimension: String,
+    /// Highest `revision_to` applied for [`Self::dimension`].
+    revision: u64,
+    /// Synced cells keyed by absolute chunk; an absent key is unclaimed.
+    chunks: BTreeMap<(i32, i32), ClaimChunkCell>,
+    /// The server's authoritative quota and pricing, once it sent them.
+    quota: Option<ClaimsQuota>,
+    /// Known-player roster from `UiMetadata`, in the server's display order.
+    roster: Vec<PlayerTrustEntry>,
+}
+
+impl ClaimsMirrorState {
+    /// Apply one decoded S2C message. Returns `true` when the mirror changed.
+    fn apply(&mut self, message: &ClaimsS2cMessage, local_uuid: &str) -> bool {
+        match message {
+            ClaimsS2cMessage::ChunkBatch(batch) => self.apply_batch(batch, local_uuid),
+            ClaimsS2cMessage::UiMetadata(metadata) => self.apply_metadata(metadata),
+        }
+    }
+
+    /// Apply one `ChunkBatch`: a full snapshot (`revision_from == 0`) or a
+    /// delta. Entries are strictly ascending on the wire, so they are applied
+    /// in arrival order.
+    ///
+    /// A dimension change starts a fresh cell set — the previous dimension's
+    /// claims are not unclaimed, they are simply not this dimension's.
+    fn apply_batch(&mut self, batch: &ClaimsWireBatch, local_uuid: &str) -> bool {
+        let fresh_dimension = self.dimension != batch.dimension;
+        if fresh_dimension {
+            self.chunks.clear();
+            self.dimension = batch.dimension.clone();
+        }
+        if batch.revision_from == 0 {
+            self.chunks.clear();
+        }
+        for entry in &batch.entries {
+            match &entry.state {
+                Some(cell) => {
+                    let cell_state = claim_state_for_cell(cell, local_uuid, &self.roster);
+                    self.chunks.insert(
+                        (entry.cx, entry.cz),
+                        ClaimChunkCell {
+                            state: cell_state,
+                            forceloaded: cell.forceloaded,
+                            sub_claim: sub_claim_name(&cell.sub_claim),
+                        },
+                    );
+                }
+                None => {
+                    self.chunks.remove(&(entry.cx, entry.cz));
+                }
+            }
+        }
+        self.revision = self.revision.max(batch.revision_to);
+        true
+    }
+
+    /// Apply one `UiMetadata`: the authoritative quota, the next claim's price
+    /// and the roster the Trusted Players tab edits.
+    fn apply_metadata(&mut self, metadata: &ClaimsUiMetadata) -> bool {
+        if self.dimension != metadata.dimension {
+            self.chunks.clear();
+            self.dimension = metadata.dimension.clone();
+        }
+        self.quota = Some(ClaimsQuota {
+            used: usize::try_from(metadata.claims_used).unwrap_or(usize::MAX),
+            max: usize::try_from(metadata.claims_max).unwrap_or(usize::MAX),
+            starter_free_chunks: usize::try_from(metadata.starter_free_chunks)
+                .unwrap_or(usize::MAX),
+            default_cost: cost_preview_from_wire(metadata.default_cost),
+        });
+        self.roster = metadata
+            .roster
+            .iter()
+            .map(|entry| {
+                let mut trust = PlayerTrustEntry::new(&entry.uuid, &entry.name);
+                trust.online = entry.online;
+                trust.permissions = TrustPermissions::from_bitmask(entry.perm_bits);
+                trust
+            })
+            .collect();
+        true
+    }
+
+    /// Project the mirror onto the overlay: dimension, every synced cell, and
+    /// the quota/roster when the server sent one.
+    ///
+    /// The cells are replaced wholesale rather than merged, so a claim the
+    /// server revoked between two messages cannot survive on the map and the
+    /// overlay can never disagree with the mirror.
+    fn apply_to(&self, claims: &mut ClaimsUiState) {
+        if self.dimension.is_empty() {
+            return;
+        }
+        claims.clear_dimension_chunks(self.dimension.clone());
+        for ((cx, cz), cell) in &self.chunks {
+            claims.apply_chunk_update(*cx, *cz, Some(cell.clone()));
+        }
+        if let Some(quota) = self.quota {
+            claims.set_quota_and_roster(
+                quota.used,
+                quota.max,
+                quota.starter_free_chunks,
+                quota.default_cost,
+                self.roster.clone(),
+            );
+        }
+    }
+}
+
+/// The map state one `claims_v1` cell paints.
+///
+/// The wire names an owner, not a relationship: the local session's uuid turns
+/// an owner into [`ChunkClaimState::OwnedBySelf`], a roster entry that grants
+/// this player anything makes it [`ChunkClaimState::Trusted`], a server claim
+/// is the unclaimable [`ChunkClaimState::SpawnProtected`], and everyone else is
+/// [`ChunkClaimState::OwnedByOther`] with the display name the roster carries
+/// (else the raw owner id, so an unresolved name is visible).
+fn claim_state_for_cell(
+    cell: &ClaimsWireCell,
+    local_uuid: &str,
+    roster: &[PlayerTrustEntry],
+) -> ChunkClaimState {
+    match cell.owner_kind {
+        WireOwnerKind::Server => ChunkClaimState::SpawnProtected,
+        WireOwnerKind::Player | WireOwnerKind::Expired => {
+            if !local_uuid.is_empty() && cell.owner_id == local_uuid {
+                return ChunkClaimState::OwnedBySelf;
+            }
+            let entry = roster.iter().find(|entry| entry.uuid == cell.owner_id);
+            if cell.owner_kind == WireOwnerKind::Player
+                && entry.is_some_and(|entry| entry.permissions.any())
+            {
+                return ChunkClaimState::Trusted;
+            }
+            let name = entry
+                .map(|entry| entry.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| cell.owner_id.clone());
+            ChunkClaimState::OwnedByOther(name)
+        }
+    }
+}
+
+/// `sub_claim` in the overlay's shape: the base sub-claim is unnamed on screen.
+fn sub_claim_name(sub_claim: &str) -> Option<String> {
+    (!sub_claim.is_empty() && sub_claim != "main").then(|| sub_claim.to_owned())
+}
+
+/// The wire cost preview as the screen's rendering shape.
+fn cost_preview_from_wire(cost: WireCostPreview) -> ClaimCostPreview {
+    match cost {
+        WireCostPreview::Free => ClaimCostPreview::Free,
+        WireCostPreview::Points(points) => ClaimCostPreview::Points(points),
+        WireCostPreview::XpLevels(levels) => ClaimCostPreview::XpLevels(levels),
+    }
+}
+
 /// Upper bound on `Backspace` replays when a delegated search field is cleared.
 /// Every search field is capped well below this by its own model, so the bound
 /// only guards against a pathological loop.
@@ -4135,6 +4488,17 @@ pub struct GpuApp {
     /// re-runs `ingest_lang_into_ui` once so localized item names and
     /// search follow the new display language.
     lang_ingested_locale: String,
+    /// Locale the session's subtitle table was loaded for — the latch that
+    /// keeps a display-language change from re-reading the lang document on
+    /// every unrelated settings apply.
+    subtitle_lang_locale: Option<String>,
+    /// The `subtitles.*` rows currently installed on the session, retained so a
+    /// session attached after boot is seeded without re-reading the asset.
+    subtitle_translations: Option<Arc<HashMap<String, String>>>,
+    /// Last-synced `megu:claims_v1` claim state. The overlay is a projection of
+    /// this mirror, so S2C deltas that arrive before the player opens the screen
+    /// are shown the moment they do.
+    claims_mirror: ClaimsMirrorState,
     /// Clean-room runtime `MEGU EDITION` title branding (wordmark +
     /// patched edition strip, merged splash pool) loaded once at boot —
     /// the built-in splash set with no banner when no local client JAR
@@ -5610,6 +5974,9 @@ impl GpuApp {
             recipe_inventory_state: -1,
             recipe_overlay_regions: Vec::new(),
             lang_ingested_locale: String::new(),
+            subtitle_lang_locale: None,
+            subtitle_translations: None,
+            claims_mirror: ClaimsMirrorState::default(),
             title_branding: TitleBrandingAssets::fallback(),
             splash_seed,
             singleplayer_server,
@@ -7190,6 +7557,13 @@ impl GpuApp {
         self.live_strategy_pending = true;
         let audio_settings = self.ui.settings.audio.clone();
         let shared_block_models = self.shared_block_model_catalog.clone();
+        // A session attached before the first settings pass (a launcher that
+        // connects on start) has neither the subtitle table nor the
+        // directional-audio flag yet, so both are resolved here as well as in
+        // `apply_settings`.
+        self.refresh_subtitle_translations();
+        let subtitle_translations = self.subtitle_translations.clone();
+        let directional_audio = self.ui.settings.audio.directional_audio;
         let world_assets = self
             .vanilla_runtime_assets
             .as_ref()
@@ -7197,6 +7571,10 @@ impl GpuApp {
         let Some(live) = &mut self.live else {
             return;
         };
+        if let Some(translations) = subtitle_translations {
+            live.set_subtitle_translations(translations);
+        }
+        live.set_directional_audio(directional_audio);
         if let Some(world_assets) = world_assets {
             live.apply_biome_colormaps(world_assets);
         }
@@ -8279,11 +8657,21 @@ impl GpuApp {
                     self.status_line(format!("Guest link: {err}"));
                 }
             }
+            UiAction::OpenClaims => {
+                self.open_or_toggle_claims_ui();
+            }
             UiAction::Claims(action) => {
-                // The `ClaimsWorld` sync channel is not wired into the
-                // session yet — surface the overlay's request instead of
-                // dropping it silently.
-                self.status_line(format!("Claims: {action:?} (no claims-capable session)"));
+                if *action == ClaimsUiAction::Close {
+                    self.maybe_regrab();
+                } else if let Some(wire_action) = claims_ui_action_to_wire(action) {
+                    if let Some(live) = &self.live {
+                        if !live.send_claims_action(wire_action) {
+                            self.status_line("Claims: failed to send action");
+                        }
+                    } else {
+                        self.status_line("Claims: no live session");
+                    }
+                }
             }
             UiAction::CloseSignEditor => self.finish_sign_editor(true),
             UiAction::SaveCommandBlock(state) => {
@@ -9853,6 +10241,42 @@ impl GpuApp {
         }
     }
 
+    /// The vanilla lang code of the display language (`ja_jp` / `en_us`).
+    ///
+    /// [`UiState::lang`](UiState::lang) is the UI's own two-value projection of
+    /// the legacy `LanguageSetting` plus the locale selector; the asset side
+    /// names a language by the stem of its `minecraft/lang/<code>.json` asset, and
+    /// this is the one mapping between the two.
+    fn active_lang_locale(&self) -> &'static str {
+        match self.ui.lang() {
+            megu_ui::state::UiLang::Ja => "ja_jp",
+            megu_ui::state::UiLang::En => "en_us",
+        }
+    }
+
+    /// Push the active language's `subtitles.*` rows into the session.
+    ///
+    /// Cheap to call on every settings apply: the locale latch means the lang
+    /// document is read once per display language, and a failed load (no local
+    /// install yet, or a host bootstrapping its assets) leaves the latch clear
+    /// so the next apply retries. The loaded table is retained on the app so a
+    /// session attached later is seeded without re-reading it.
+    fn refresh_subtitle_translations(&mut self) {
+        let locale = self.active_lang_locale();
+        if self.subtitle_lang_locale.as_deref() == Some(locale) {
+            return;
+        }
+        let Some(table) = load_subtitle_lang_table(&self.session_paths, locale) else {
+            return;
+        };
+        self.subtitle_lang_locale = Some(locale.to_owned());
+        let table = Arc::new(table);
+        if let Some(live) = &self.live {
+            live.set_subtitle_translations(Arc::clone(&table));
+        }
+        self.subtitle_translations = Some(table);
+    }
+
     /// Surface the renderer's pending notice on the status line, if any.
     ///
     /// [`GpuRenderer::take_notice`] drains, so each record is published once —
@@ -9900,6 +10324,10 @@ impl GpuApp {
         // config is its live consumer: a density change applies without a
         // restart.
         self.render_config.particles = particle_level_from_vanilla(settings.vanilla.particles);
+        // `options.clouds` is the cloud deck's only knob — `RenderConfig::clouds`
+        // is what `cloud_deck_mode` reads each frame, so `Off`/`Fast`/`Fancy`
+        // apply without a restart instead of waiting for the next world load.
+        self.render_config.clouds = cloud_mode_from_setting(video.clouds);
         // Front-end font options: vanilla re-resolves the font provider chain
         // (`flb`) when Force Unicode Font or Japanese glyph variants change, so
         // publish the new state and drop the boot latch that keeps
@@ -9975,6 +10403,30 @@ impl GpuApp {
             .external_shader_pack_name
             .clone()
             .unwrap_or_default();
+        // Realistic shadows ride the Megu Natural style only, and only while a
+        // shadow consumer is on: the dedicated `Shadows` toggle or the local
+        // shadow-light gameplay opt-in. The `VideoPreset` then picks the rung
+        // of `BuiltinShadowQuality`'s own ladder (cascades, map resolution,
+        // PCF taps, dynamic lights), so `Balanced`/`High`/`Ultra` really are
+        // three different shadow configurations. The adaptive frame-time
+        // governor can still force `Off` under load on top of this
+        // player-facing quality, and it restores this value from
+        // `user_shadow_quality` — which is recorded even before a renderer
+        // exists, so the intent survives a device re-create.
+        let shadow_quality = match settings.visual.preset {
+            VisualStylePreset::MeguNatural => megu_natural_shadow_quality(
+                video.preset,
+                video.view_distance,
+                video.entity_shadows || video.directional_shadow_gameplay,
+            ),
+            VisualStylePreset::Vanilla => BuiltinShadowQuality::Off,
+        };
+        self.user_shadow_quality = shadow_quality;
+        // The water tier the previous passes staged section geometry against.
+        // `set_visual_style` reports a change once (the preset owns the tier
+        // unless `MEGU_FLUID_SURFACE` pinned one), and the loaded sections have
+        // to be re-meshed below because their quad set depends on it.
+        let mut fluid_surface_changed = false;
         if let Some(active) = &mut self.active {
             active.renderer.set_gamma_pct(settings.gamma_pct);
             active.renderer.set_smooth_lighting(video.smooth_lighting);
@@ -10011,20 +10463,6 @@ impl GpuApp {
             );
             self.active_shaderpack_path = desired_shaderpack;
             let builtin_shaders_yielded = self.ui.settings.visual.builtin_shaders_yielded();
-            // Realistic shadows ride the Megu Natural style only, and
-            // only while a shadow consumer is on: the dedicated
-            // `Shadows` toggle or the local shadow-light gameplay opt-in.
-            // The adaptive frame-time governor can still force `Off`
-            // under load on top of this player-facing quality.
-            let shadow_quality = match settings.visual.preset {
-                VisualStylePreset::MeguNatural
-                    if video.entity_shadows || video.directional_shadow_gameplay =>
-                {
-                    BuiltinShadowQuality::Natural
-                }
-                _ => BuiltinShadowQuality::Off,
-            };
-            self.user_shadow_quality = shadow_quality;
             active.renderer.set_shadow_quality(shadow_quality);
             let scale = match video.preset {
                 VideoPreset::Fast => RenderScalePreset::Performance67,
@@ -10046,6 +10484,21 @@ impl GpuApp {
             // volumetric stages (`Vanilla` clears both), and the menu blur
             // gate mirrors `GameRenderer.processBlurEffect` every frame.
             active.renderer.set_visual_style(settings.visual.preset);
+            // The `MeguNatural` grade follows the video preset: the
+            // recommended tiers keep `HdrTonemapConfig::default` (zero
+            // divergence from the reference grade) and the top tiers spend the
+            // headroom they exist for. Dirty-checked by the renderer, so an
+            // unchanged grade never rebuilds the post pipeline.
+            active
+                .renderer
+                .set_hdr_tonemap_config(hdr_tonemap_config_for(video.preset));
+            // A `Vanilla` <-> `MeguNatural` switch moves the water tier, and a
+            // section's quad set is decoded against that tier — so the loaded
+            // sections are staged again below, exactly like an AO-policy
+            // change.
+            if active.renderer.take_fluid_surface_changed() {
+                fluid_surface_changed = true;
+            }
             let (blur_active, blur_radius) = self.ui.menu_blur_state();
             active.renderer.set_menu_blur(blur_active, blur_radius);
             // W11 opt-in visual producers: the procedural stellar night
@@ -10071,6 +10524,10 @@ impl GpuApp {
         // status line exactly once, through its single consumer. Nothing the
         // renderer refused can be swallowed.
         self.surface_renderer_notice();
+        // Vanilla `SubtitleOverlay` resolves each `sounds.json` subtitle key
+        // through the loaded `LanguageManager`, so a display-language change
+        // re-loads the table the session translates through.
+        self.refresh_subtitle_translations();
         if let Some(live) = &mut self.live {
             live.set_vanilla_gameplay_options(&settings.vanilla);
             live.world
@@ -10099,6 +10556,24 @@ impl GpuApp {
                     video.view_distance,
                 );
             }
+            // The water tier moved with the visual style. Every loaded section
+            // was meshed against the old tier, so it goes through the same
+            // loaded-section rebuild a lighting-policy change takes: the mesh
+            // lanes re-mesh from chunk data and the renderer stages the
+            // replacement quads against the tier it now holds. Toggling
+            // `Vanilla` <-> `MeguNatural` therefore re-stages the water a
+            // player is standing in on the next frame, not after a restart.
+            if fluid_surface_changed {
+                live.rebuild_loaded_sections_for_lighting(
+                    self.camera.position,
+                    video.view_distance,
+                );
+            }
+            // Vanilla `SoundEngine`'s directional attenuation is the
+            // `directionalAudio` option; the session owns the mixer (sync and
+            // the dedicated mix thread), so the toggle is forwarded rather than
+            // read per voice.
+            live.set_directional_audio(settings.audio.directional_audio);
             live.set_chat_history_limit(settings.qol.chat_history_lines);
             let skins_and_blocks_3d = settings.visual.blocks_and_skins_3d;
             let flora_3d = settings.visual.cubic_3d_flora;
@@ -16417,7 +16892,35 @@ impl GpuApp {
         if matches!(live.status, SessionStatus::Failed(_)) {
             return Vec::new();
         }
+        // Vanilla `Screen.getBackgroundMusic`: the win/credits screen asks
+        // `MusicManager` for `MUSIC_CREDITS`. The session owns the manager, so
+        // the screen fact is published before the tick that consumes it — the
+        // overlay opens and closes without a settings change.
+        live.set_music_screen_hint(self.ui.end_credits.is_some());
         live.tick_gameplay_frame(dt);
+        // Vanilla `Minecraft`'s `player == null` music branch: with no level
+        // live — the title and connecting/loading screens — `MusicManager`
+        // plays the menu track. A paused level keeps the level's own
+        // situational music, which `tick_gameplay_frame` above already steps.
+        if !matches!(live.status, SessionStatus::Playing) {
+            live.tick_menu_music(dt);
+        }
+        // `megu:claims_v1` S2C messages: chunk batches and the GUI metadata.
+        // The mirror lives on the host, not on the overlay, because the server
+        // pushes deltas whether or not the player has the screen open.
+        let claims_messages = live.drain_claims_s2c();
+        if !claims_messages.is_empty() {
+            let local_uuid = live.local_player_identity().0;
+            let mut claims_changed = false;
+            for message in &claims_messages {
+                claims_changed |= self.claims_mirror.apply(message, &local_uuid);
+            }
+            if claims_changed {
+                if let Some(claims) = self.ui.claims_ui.as_mut() {
+                    self.claims_mirror.apply_to(claims);
+                }
+            }
+        }
         // `megu:portal_seamless_v1` (`MSP1`) frames captured by the
         // session's custom-channel dispatch; applied below once the
         // `live` borrow ends.
@@ -18922,6 +19425,59 @@ impl GpuApp {
     /// several actions when the player created a conflict; every one of them
     /// runs here, because vanilla reports the conflict in the Controls screen
     /// instead of silently dropping a binding.
+    fn claims_keybind_matches(&self, input: &str) -> bool {
+        let binding = self
+            .ui
+            .settings
+            .extra_keybinds
+            .get(KEYBIND_MEGU_CLAIMS)
+            .map(String::as_str)
+            .unwrap_or(megu_ui::state::KEYBIND_MEGU_CLAIMS_DEFAULT);
+        !binding.is_empty() && normalize_input_name(binding) == normalize_input_name(input)
+    }
+
+    fn open_or_toggle_claims_ui(&mut self) -> bool {
+        let (dim, center) = match &self.live {
+            Some(live) => {
+                let dim = live.current_dimension_id();
+                let feet = live.pose.map(|p| p.feet).unwrap_or([
+                    f64::from(self.camera.position[0]),
+                    f64::from(self.camera.position[1]),
+                    f64::from(self.camera.position[2]),
+                ]);
+                (
+                    dim,
+                    ((feet[0].floor() as i32) >> 4, (feet[2].floor() as i32) >> 4),
+                )
+            }
+            None => (
+                if self.claims_mirror.dimension.is_empty() {
+                    CLAIMS_DEFAULT_DIMENSION.to_owned()
+                } else {
+                    self.claims_mirror.dimension.clone()
+                },
+                (
+                    (self.camera.position[0].floor() as i32) >> 4,
+                    (self.camera.position[2].floor() as i32) >> 4,
+                ),
+            ),
+        };
+        let opened = self.ui.toggle_claims_ui(&dim, center);
+        if opened {
+            if let Some(claims) = self.ui.claims_ui.as_mut() {
+                self.claims_mirror.apply_to(claims);
+                claims.set_center(center.0, center.1);
+            }
+            self.set_cursor_grab(false);
+            if let Some(live) = &self.live {
+                let _ = live.send_claims_action(ClaimsClientAction::RequestSync);
+            }
+        } else {
+            self.maybe_regrab();
+        }
+        opened
+    }
+
     fn apply_bound_gameplay(&mut self, input: &str, bound: &BoundInputs, pressed: bool) {
         if bound.is_empty() {
             return;
@@ -19375,6 +19931,10 @@ impl GpuApp {
             }
         }
         if code == KeyCode::F3 || f3_chord_pressed {
+            return;
+        }
+        if pressed && !self.has_gameplay_modal() && self.claims_keybind_matches(&input_name) {
+            self.open_or_toggle_claims_ui();
             return;
         }
         self.apply_bound_gameplay(&input_name, &bound, pressed);
@@ -21517,10 +22077,14 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     };
     // The extra-keybind map is the second half of the binding model: every
     // vanilla action newer than the legacy seventeen (`key.attack`,
-    // `key.hotbar.*`, `key.playerList`, ...) and every mod `KeyMapping` lives
-    // here. Without this mirror those bindings stayed UI-local and never
-    // reached the dispatch model.
-    ui.extra_keybinds = src.extra_keybinds.clone();
+    // `key.hotbar.*`, `key.playerList`, ...) and every mod/Megu `KeyMapping`
+    // lives here. Seed Megu's built-in defaults first so legacy/fresh settings
+    // files inherit them, then let persisted entries (including explicit `""`
+    // unbinds) override.
+    ui.extra_keybinds = UiSettings::builtin_extra_keybinds();
+    for (key, value) in &src.extra_keybinds {
+        ui.extra_keybinds.insert(key.clone(), value.clone());
+    }
     ui.shader_quick.shaders_enabled = src.shaders_enabled;
     ui.qol_looking_at_hud = src.builtin_looking_at_hud;
     ui.inventory_drag_controls = src.inventory_drag_controls;
@@ -37177,5 +37741,135 @@ mod workstation_selector_wiring_tests {
         assert!((again.roll_rad - level.roll_rad).abs() < 1.0e-6);
         assert!((again.pitch_deg - level.pitch_deg).abs() < 1.0e-6);
         assert_eq!(again.position, level.position);
+    }
+
+    #[test]
+    fn apply_settings_syncs_clouds_mode_from_video_settings() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.ui.settings.video.clouds = megu_ui::state::CloudSetting::Off;
+        let s = app.ui.settings.clone();
+        app.apply_settings(&s);
+        assert_eq!(app.render_config.clouds, megu_client::settings::CloudMode::Off);
+
+        app.ui.settings.video.clouds = megu_ui::state::CloudSetting::Fast;
+        let s = app.ui.settings.clone();
+        app.apply_settings(&s);
+        assert_eq!(app.render_config.clouds, megu_client::settings::CloudMode::Fast);
+
+        app.ui.settings.video.clouds = megu_ui::state::CloudSetting::Fancy;
+        let s = app.ui.settings.clone();
+        app.apply_settings(&s);
+        assert_eq!(app.render_config.clouds, megu_client::settings::CloudMode::Fancy);
+    }
+
+    #[test]
+    fn megu_natural_shadow_tier_distinguishes_balanced_high_and_ultra() {
+        let bal = megu_natural_shadow_quality(VideoPreset::Balanced, 12, true);
+        let high = megu_natural_shadow_quality(VideoPreset::High, 16, true);
+        let ultra = megu_natural_shadow_quality(VideoPreset::Ultra, 24, true);
+        let off = megu_natural_shadow_quality(VideoPreset::Ultra, 24, false);
+        assert_eq!(bal, BuiltinShadowQuality::Natural);
+        assert_eq!(high, BuiltinShadowQuality::Medium);
+        assert_eq!(ultra, BuiltinShadowQuality::High);
+        assert_eq!(off, BuiltinShadowQuality::Off);
+    }
+
+    #[test]
+    fn claims_mirror_applies_s2c_batches_and_metadata_into_claims_ui() {
+        use megu_proto::claims_wire::{
+            ClaimsS2cMessage, ClaimsUiMetadata, ClaimsWireBatch, ClaimsWireCell, ClaimsWireEntry,
+            WireCostPreview, WireOwnerKind, WireRosterEntry, CLAIM_PERM_BUILD,
+            CLAIM_PERM_CONTAINERS,
+        };
+        let mut mirror = ClaimsMirrorState::default();
+        let batch = ClaimsWireBatch::new(
+            0,
+            1,
+            "minecraft:overworld",
+            vec![
+                ClaimsWireEntry {
+                    cx: 2,
+                    cz: -3,
+                    state: Some(ClaimsWireCell {
+                        owner_kind: WireOwnerKind::Player,
+                        owner_id: "uuid-self".to_owned(),
+                        sub_claim: "main".to_owned(),
+                        forceloaded: true,
+                        color_rgb: 0x3E9E4A,
+                    }),
+                },
+                ClaimsWireEntry {
+                    cx: 3,
+                    cz: -3,
+                    state: Some(ClaimsWireCell {
+                        owner_kind: WireOwnerKind::Server,
+                        owner_id: String::new(),
+                        sub_claim: "main".to_owned(),
+                        forceloaded: false,
+                        color_rgb: 0x9460C8,
+                    }),
+                },
+            ],
+        );
+        assert!(mirror.apply(&ClaimsS2cMessage::ChunkBatch(batch), "uuid-self"));
+        let mut meta = ClaimsUiMetadata::new(
+            "minecraft:overworld",
+            1,
+            64,
+            1,
+            WireCostPreview::Points(100),
+        );
+        meta.roster.push(WireRosterEntry {
+            uuid: "uuid-friend".to_owned(),
+            name: "Bob".to_owned(),
+            online: true,
+            perm_bits: CLAIM_PERM_BUILD | CLAIM_PERM_CONTAINERS,
+        });
+        assert!(mirror.apply(&ClaimsS2cMessage::UiMetadata(meta), "uuid-self"));
+
+        let mut ui = ClaimsUiState::new();
+        mirror.apply_to(&mut ui);
+        assert_eq!(ui.dimension, "minecraft:overworld");
+        assert_eq!(ui.claims_used, 1);
+        assert_eq!(ui.claims_max, 64);
+        assert_eq!(ui.state_at(2, -3), ChunkClaimState::OwnedBySelf);
+        assert_eq!(ui.state_at(3, -3), ChunkClaimState::SpawnProtected);
+        assert_eq!(ui.known_players.len(), 1);
+        assert!(ui.known_players[0].permissions.build);
+        assert!(ui.known_players[0].permissions.containers);
+        assert!(!ui.known_players[0].permissions.explosions);
+    }
+
+    #[test]
+    fn claims_ui_action_maps_every_variant_to_wire_c2s_action() {
+        assert_eq!(
+            claims_ui_action_to_wire(&ClaimsUiAction::ClaimChunk { cx: 4, cz: -5 }),
+            Some(ClaimsClientAction::ClaimChunk { cx: 4, cz: -5 })
+        );
+        assert_eq!(
+            claims_ui_action_to_wire(&ClaimsUiAction::UnclaimChunk { cx: 4, cz: -5 }),
+            Some(ClaimsClientAction::UnclaimChunk { cx: 4, cz: -5 })
+        );
+        assert_eq!(
+            claims_ui_action_to_wire(&ClaimsUiAction::SetPlayerPermission {
+                player_uuid: "uuid-bob".to_owned(),
+                permission: megu_ui::claims_ui::ClaimPermission::Redstone,
+                allowed: true,
+            }),
+            Some(ClaimsClientAction::SetPlayerPermission {
+                player_uuid: "uuid-bob".to_owned(),
+                permission_index: 3,
+                allowed: true,
+            })
+        );
+        assert_eq!(
+            claims_ui_action_to_wire(&ClaimsUiAction::RevokePlayer {
+                player_uuid: "uuid-bob".to_owned(),
+            }),
+            Some(ClaimsClientAction::RevokePlayer {
+                player_uuid: "uuid-bob".to_owned(),
+            })
+        );
+        assert_eq!(claims_ui_action_to_wire(&ClaimsUiAction::Close), None);
     }
 }

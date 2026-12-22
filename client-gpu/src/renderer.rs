@@ -1259,12 +1259,34 @@ impl LightTextureEnv {
 /// The Sky Quality tier, exactly as the sky/terrain-lit UBO publishes it in
 /// `render_params.x` (`0` = `Shadows: Off`, the vanilla-parity rung).
 ///
-/// The composite world has no shadow UBO of its own, so
-/// `CompositeEnvUniforms::tone` carries the same number into
-/// `COMPOSITE_TERRAIN_WGSL`/`COMPOSITE_LIT_WGSL`. One producer, one value: the
-/// dome and the terrain can never grade on different rungs.
+/// This is the shadow preset's rung and nothing else; the composite world
+/// reads the *visual style's* rung through [`effective_grading_tier`], which
+/// is this value under `Vanilla` and floored at `2.0` under `MeguNatural`.
 fn sky_tier(quality: BuiltinShadowQuality) -> f32 {
     quality.config().shader_tier as f32
+}
+
+/// The grading rung a frame is *actually* shaded at, which is the shadow
+/// preset's rung (`sky_tier`) except under `MeguNatural`.
+///
+/// `MeguNatural` presents every frame through the HDR/AgX/bloom chain, so its
+/// receivers have to shade at a rung that chain was designed for: grading
+/// vanilla's `Shadows: Off` output (tier `0`, no wetness, no foliage SSS, no
+/// hemisphere bounce) through AgX + bloom is what washed the preset out. The
+/// enhanced preset therefore floors the rung at `2.0` — shafts, wetness,
+/// SSS and hemisphere bounce stay live with shadow maps off — while `Vanilla`
+/// keeps `sky_tier` verbatim, i.e. exactly `0.0` at `Shadows: Off`.
+///
+/// This is the `CompositeEnvUniforms::tone.x` producer (both writers read it
+/// and nothing else). The shadow UBO's `render_params.x` deliberately keeps
+/// publishing the *preset's* rung: it is the shadow-mapped receiver's own
+/// quality knob, and at `Shadows: Off` that receiver is not on this path at
+/// all (the lightmap fallback tint runs instead).
+fn effective_grading_tier(style: VisualStylePreset, quality: BuiltinShadowQuality) -> f32 {
+    match style {
+        VisualStylePreset::Vanilla => sky_tier(quality),
+        VisualStylePreset::MeguNatural => sky_tier(quality).max(2.0),
+    }
 }
 
 /// Decode an sRGB-encoded `0.0..=1.0` RGB triple into linear light.
@@ -2790,12 +2812,34 @@ pub enum FluidSurface {
 }
 
 impl FluidSurface {
+    /// `MEGU_FLUID_SURFACE` as an *explicit override*: `Some` whenever the
+    /// variable is set (`stylised`/`stylized`/`water_shader` -> the bespoke
+    /// pass, any other value -> vanilla), `None` when it is unset and the
+    /// active [`VisualStylePreset`] owns the tier.
+    pub fn from_env_override() -> Option<Self> {
+        std::env::var("MEGU_FLUID_SURFACE")
+            .ok()
+            .map(|value| match value.as_str() {
+                "stylised" | "stylized" | "water_shader" => Self::Stylised,
+                _ => Self::Vanilla,
+            })
+    }
+
     /// `MEGU_FLUID_SURFACE=stylised` opts into the bespoke water shader;
-    /// everything else — including an unset variable — is vanilla.
+    /// everything else — including an unset variable — is vanilla. The
+    /// constructor's default when no style has been published yet.
     pub fn from_env() -> Self {
-        match std::env::var("MEGU_FLUID_SURFACE").as_deref() {
-            Ok("stylised" | "stylized" | "water_shader") => Self::Stylised,
-            _ => Self::Vanilla,
+        Self::from_env_override().unwrap_or_default()
+    }
+
+    /// The tier a [`VisualStylePreset`] selects when no env override pins one:
+    /// `MeguNatural` finally reaches the bespoke `MEGU_WATER_SURFACE_WGSL`
+    /// waves/Fresnel/caustics pass, `Vanilla` keeps the atlased translucent
+    /// path bit-identical.
+    pub fn for_visual_style(style: VisualStylePreset) -> Self {
+        match style {
+            VisualStylePreset::Vanilla => Self::Vanilla,
+            VisualStylePreset::MeguNatural => Self::Stylised,
         }
     }
 
@@ -6351,10 +6395,18 @@ pub struct GpuRenderer {
     /// opted-in frame and dropped again when the preset returns to
     /// `Vanilla`.
     hdr_pipeline: Option<HdrPostPipeline>,
+    /// The HDR grade the pipeline is built from — [`Self::set_hdr_tonemap_config`]
+    /// owns it, so a host preset can publish exposure/bloom instead of the
+    /// renderer baking in `HdrTonemapConfig::default()` forever.
+    hdr_config: HdrTonemapConfig,
     volumetric_pass: Option<VolumetricLightPass>,
     /// Full-res size `volumetric_pass` was built for (its scatter target
     /// is fixed at construction).
     volumetric_size: (u32, u32),
+    /// Last observed "the volumetric stage wants a shadow map it does not
+    /// have" state. It is a *transition* latch, not a per-frame test: the
+    /// fallback notice fires once when the state flips, never every frame.
+    volumetric_shadow_missing: bool,
     /// Live rain wetness `0.0..=1.0` published by
     /// [`Self::render_to_view_with_env_and_rain`]; folded into
     /// `env.tone.y` only while [`Self::visual_style`] is `MeguNatural`.
@@ -7019,12 +7071,23 @@ pub struct GpuRenderer {
     /// The negotiated built-in shadow quality (`negotiate_builtin_shadow_quality`
     /// output); `Off` unless [`Self::set_shadow_quality`] ran.
     pub shadow_quality: BuiltinShadowQuality,
-    /// Water appearance tier, read once from `MEGU_FLUID_SURFACE` at
-    /// construction: [`FluidSurface::Vanilla`] (default) keeps fluids on the
+    /// Water appearance tier the section terrain path is currently built
+    /// against: [`FluidSurface::Vanilla`] (default) keeps fluids on the
     /// atlased translucent path, [`FluidSurface::Stylised`] opts into the
-    /// bespoke water pass. Fixed for the renderer's lifetime because section
-    /// geometry is built off-thread against it.
+    /// bespoke water pass. Style-driven — [`FluidSurface::for_visual_style`] —
+    /// unless `MEGU_FLUID_SURFACE` pinned an
+    /// `fluid_surface_override`. Section geometry is built off-thread
+    /// against this value, so a change surfaces through
+    /// [`Self::take_fluid_surface_changed`] and the host re-stages its loaded
+    /// sections.
     pub fluid_surface: FluidSurface,
+    /// Preserved `MEGU_FLUID_SURFACE` value: `Some` pins the tier for the
+    /// renderer's lifetime so a preset switch cannot override an explicit
+    /// operator choice, `None` lets [`Self::set_visual_style`] drive it.
+    fluid_surface_override: Option<FluidSurface>,
+    /// `fluid_surface` changed since the host last asked — the re-stage
+    /// signal for already-loaded section geometry.
+    fluid_surface_dirty: bool,
     /// Render-scale preset for the composed world pass (`Native100` = the
     /// world and the UI overlay both render at target resolution).
     pub render_scale: RenderScalePreset,
@@ -7107,11 +7170,14 @@ pub struct GpuRenderer {
     /// entity shading read one authoritative table.
     light_texture: crate::lightmap::LightTexture,
     /// Settings -> Video `comfort_exposure` toggle — packed into the
-    /// `camera_forward.w` feature lane every `prepare_shadow` so the lit
-    /// terrain shader's roll-off gates live (default on).
+    /// `camera_forward.w` feature lane (`MEGU_TERRAIN_LIT_WGSL`) and the
+    /// shared `env.optics.x` lane (`COMPOSITE_TERRAIN_WGSL`) every
+    /// `prepare_shadow`/env write so section terrain finally reads it too.
+    /// Defaults off, matching `VideoSettings::default()` in the UI settings.
     comfort_exposure: bool,
-    /// Settings -> Video `indirect_light_bounce` toggle — same packed
-    /// lane, gating the dynamic-light multi-bounce lobe (default on).
+    /// Settings -> Video `indirect_light_bounce` toggle — same packed lanes,
+    /// gating the dynamic-light multi-bounce lobe and the terrain hemisphere
+    /// lift. Defaults off, matching `VideoSettings::default()`.
     indirect_light_bounce: bool,
     /// Settings -> Shaders `night_sky` toggle — gates the sky dome's
     /// star field via `celestial_params.x` every `prepare_shadow`
@@ -8398,6 +8464,40 @@ fn env_tone_wetness(style: VisualStylePreset, wetness: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// The `CompositeEnvUniforms::optics` lane for one frame: the live
+/// Settings -> Video terrain-light toggles plus the drifting cloud deck's
+/// state.
+///
+/// Section terrain is the receiver that had no comfort roll-off, no indirect
+/// bounce and no cloud shadow at all — those facts only ever reached the
+/// shadow-mapped `MEGU_TERRAIN_LIT_WGSL`. They travel this lane through the
+/// one existing `env` uniform instead: the same
+/// [`pack_lighting_feature_flags`] bits the shadow UBO carries, so a single
+/// settings write drives both receivers and `0.0` stays the vanilla receiver.
+/// The deck coverage is `0.0` unless the opt-in hybrid deck is live, so a
+/// frame with no clouds — and every `Vanilla` frame — publishes no cloud
+/// shadow at all.
+fn composite_optics_lane(
+    style: VisualStylePreset,
+    comfort_exposure: bool,
+    indirect_light_bounce: bool,
+    cloud_coverage: f32,
+    world_time_ticks: u64,
+) -> [f32; 4] {
+    let flags = pack_lighting_feature_flags(comfort_exposure, indirect_light_bounce);
+    let deck = if style == VisualStylePreset::MeguNatural && cloud_coverage.is_finite() {
+        cloud_coverage.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        flags,
+        deck,
+        (world_time_ticks % 24_000) as f32 / 24_000.0,
+        0.0,
+    ]
 }
 
 /// The invented red damage border's alpha for one preset.
@@ -16839,8 +16939,10 @@ impl GpuRenderer {
             entity_outline: None,
             entity_outline_failed: false,
             hdr_pipeline: None,
+            hdr_config: HdrTonemapConfig::default(),
             volumetric_pass: None,
             volumetric_size: (0, 0),
+            volumetric_shadow_missing: false,
             rain_wetness: 0.0,
             post_fx: None,
             post_frame: PostFramePlan::default(),
@@ -17079,6 +17181,12 @@ impl GpuRenderer {
             atlas_epoch: 0,
             shadow_quality: BuiltinShadowQuality::Off,
             fluid_surface: FluidSurface::from_env(),
+            // `Some` only when `MEGU_FLUID_SURFACE` was set, which pins the
+            // tier against later preset switches; `None` leaves it to
+            // `set_visual_style`. The default (no env, vanilla preset) is
+            // `FluidSurface::Vanilla` — zero behaviour change.
+            fluid_surface_override: FluidSurface::from_env_override(),
+            fluid_surface_dirty: false,
             render_scale: RenderScalePreset::default(),
             shadow_cache: DirtyOnlyShadowCache::new(),
             shadow: None,
@@ -17116,8 +17224,12 @@ impl GpuRenderer {
             mipmap_levels: 4,
             entity_light_daylight: 1.0,
             light_texture: crate::lightmap::LightTexture::default(),
-            comfort_exposure: true,
-            indirect_light_bounce: true,
+            // "No configuration = vanilla": the UI's
+            // `VideoSettings::default()` and this constructor must agree, so
+            // neither invented terrain term is on until a settings page turns
+            // it on.
+            comfort_exposure: false,
+            indirect_light_bounce: false,
             night_sky_enabled: true,
             pack_subworld: None,
             notice: None,
@@ -21622,6 +21734,12 @@ impl GpuRenderer {
     /// current resolution — the per-frame step between the opaque pass
     /// and [`Self::gpu_cull_live_sections`]. Returns `false` until a
     /// depth attachment exists.
+    ///
+    /// The submit-and-build convenience wrapper over
+    /// `encode_gpu_hiz_build`: the composed encoders use the `encode`
+    /// form so the build lands in their own encoder, while this one is the
+    /// standalone entry the zero-bloat GPU path test drives. Kept public for
+    /// that contract rather than deleted as an unused wrapper.
     pub fn gpu_hiz_build_from_frame_depth(&mut self) -> bool {
         if self.depth_view.is_none() {
             return false;
@@ -21641,6 +21759,11 @@ impl GpuRenderer {
     /// the coords the GPU proves invisible — the same contract
     /// [`Self::cull_result`] carries. With no built pyramid this returns
     /// empty (a zero-initialised pyramid can never produce a false cull).
+    ///
+    /// Kept public as the standalone counterpart of the composed encoder's
+    /// call for the same reason as
+    /// [`Self::gpu_hiz_build_from_frame_depth`]: it is the entry the GPU
+    /// zero-bloat path test drives end to end.
     pub fn gpu_cull_live_sections(
         &mut self,
         view_proj: &Mat4,
@@ -23271,12 +23394,25 @@ impl GpuRenderer {
     /// allocates the HDR/volumetric stages on the next composed frame;
     /// returning to `Vanilla` drops them so the preset's zero-cost
     /// contract holds in both directions.
+    ///
+    /// The preset also owns the water tier whenever `MEGU_FLUID_SURFACE` did
+    /// not pin one: `MeguNatural` selects [`FluidSurface::Stylised`] so the
+    /// waves/Fresnel/caustics pass finally runs, `Vanilla` restores
+    /// [`FluidSurface::Vanilla`]. A change is reported through
+    /// [`Self::take_fluid_surface_changed`] so the host re-stages the section
+    /// geometry it already built against the old tier.
     pub fn set_visual_style(&mut self, preset: VisualStylePreset) {
         self.visual_style = preset;
         if preset == VisualStylePreset::Vanilla {
             self.hdr_pipeline = None;
             self.volumetric_pass = None;
             self.volumetric_size = (0, 0);
+            // Re-arm the one-shot: the next `MeguNatural` frame reports its
+            // own volumetric state instead of inheriting this latch.
+            self.volumetric_shadow_missing = false;
+        }
+        if self.fluid_surface_override.is_none() {
+            self.set_fluid_surface(FluidSurface::for_visual_style(preset));
         }
     }
 
@@ -23284,6 +23420,41 @@ impl GpuRenderer {
     /// stage.
     pub fn visual_style(&self) -> VisualStylePreset {
         self.visual_style
+    }
+
+    /// Publish the water tier. Returns `true` when the *effective* tier
+    /// changed, in which case the caller must re-stage loaded sections
+    /// ([`Self::take_fluid_surface_changed`] reports the same event once).
+    /// An explicit `MEGU_FLUID_SURFACE` pin is unaffected: the setter is the
+    /// runtime escape hatch, the env var the operator's.
+    pub fn set_fluid_surface(&mut self, surface: FluidSurface) -> bool {
+        if self.fluid_surface == surface {
+            return false;
+        }
+        self.fluid_surface = surface;
+        self.fluid_surface_dirty = true;
+        true
+    }
+
+    /// `true` once after [`Self::fluid_surface`] changed — the signal to
+    /// rebuild the section geometry that was decoded against the old tier.
+    pub fn take_fluid_surface_changed(&mut self) -> bool {
+        std::mem::take(&mut self.fluid_surface_dirty)
+    }
+
+    /// Tune the `MeguNatural` HDR grade (`High`/`Ultra` presets and the host's
+    /// exposure/bloom sliders) instead of running
+    /// [`HdrTonemapConfig::default`] forever.
+    ///
+    /// Dirty-checked: an unchanged publish keeps the built pipeline, a changed
+    /// one drops it so the next `MeguNatural` frame rebuilds against the new
+    /// grade (the stages are lazy, so an untouched renderer pays nothing).
+    pub fn set_hdr_tonemap_config(&mut self, config: HdrTonemapConfig) {
+        if self.hdr_config == config {
+            return;
+        }
+        self.hdr_config = config;
+        self.hdr_pipeline = None;
     }
 
     /// SCR-BG-1 gate (`GameRenderer.processBlurEffect`): the window sets
@@ -23581,7 +23752,7 @@ impl GpuRenderer {
         if self.hdr_pipeline.is_none() {
             self.hdr_pipeline = Some(HdrPostPipeline::new(
                 &self.ctx.device,
-                HdrTonemapConfig::default(),
+                self.hdr_config,
                 self.ctx.pipeline_cache(),
             ));
         }
@@ -23595,6 +23766,29 @@ impl GpuRenderer {
                 self.ctx.pipeline_cache(),
             ));
             self.volumetric_size = size;
+        }
+    }
+
+    /// Report the volumetric fallback instead of dropping it silently.
+    ///
+    /// Shafts and water caustics march the cascade arrays, so a
+    /// `MeguNatural` frame with no shadow map — `Shadows: Off`, or a GPU that
+    /// rejected every map-backed preset — cannot run them. That is a visible
+    /// feature loss, so it becomes an observable one-shot notice on the state
+    /// *transition* (never a per-frame write): leaving and re-entering the
+    /// state re-arms it, and `Vanilla` clears the latch.
+    fn note_volumetric_shadow_requirement(&mut self) {
+        let missing =
+            self.visual_style == VisualStylePreset::MeguNatural && self.shadow.is_none();
+        if missing == self.volumetric_shadow_missing {
+            return;
+        }
+        self.volumetric_shadow_missing = missing;
+        if missing {
+            self.notice = Some(
+                "MeguNatural volumetric shafts and caustics need a shadow map: raise Shadows above Off to enable them"
+                    .to_owned(),
+            );
         }
     }
 
@@ -23687,6 +23881,17 @@ impl GpuRenderer {
             biome_humidity: 0.5,
         })
         .broken_cloud_coverage
+    }
+
+    /// Deck coverage published to terrain receivers: the live hybrid cloud
+    /// field while the opt-in deck is on, else exactly `0.0` — no deck means
+    /// no cloud shadow, so the shader's `env.optics.y > 0.0` gate is free.
+    fn cloud_deck_coverage(&self) -> f32 {
+        if self.hybrid_cubic_clouds {
+            self.cloud_shadow_coverage()
+        } else {
+            0.0
+        }
     }
 
     /// Exposure the stellar profile samples: the test override when set,
@@ -23806,6 +24011,9 @@ impl GpuRenderer {
         let (width, height) = (size.0.max(1), size.1.max(1));
         if plan.hdr {
             self.ensure_megu_natural_stages(width, height);
+            // Shafts/caustics ride the cascade arrays; say so once when the
+            // frame cannot run them instead of dropping the effect silently.
+            self.note_volumetric_shadow_requirement();
         }
         if plan.blur {
             self.ensure_menu_blur();
@@ -25225,14 +25433,23 @@ impl GpuRenderer {
                 atmo.depth_tint_rgb[2],
                 atmo.depth_tint_strength,
             ],
-            // Same rung as the dome's `render_params.x`: tier 0 emits the
-            // computed linear value untouched, exactly like vanilla 1.21.1.
+            // `effective_grading_tier`, not the raw shadow rung: `MeguNatural`
+            // shades at >= 2 even with shadows off so the AgX/bloom chain is
+            // not fed tier-0 vanilla output. Tier 0 still emits the computed
+            // linear value untouched, exactly like vanilla 1.21.1.
             tone: [
-                sky_tier(self.shadow_quality),
+                effective_grading_tier(self.visual_style, self.shadow_quality),
                 env_tone_wetness(self.visual_style, self.rain_wetness),
                 if self.post_frame.hdr { 1.0 } else { 0.0 },
                 0.0,
             ],
+            optics: composite_optics_lane(
+                self.visual_style,
+                self.comfort_exposure,
+                self.indirect_light_bounce,
+                self.cloud_deck_coverage(),
+                world_time_ticks,
+            ),
         };
         self.write_env_ubo_dedup(&env);
         let uniforms = pack_vfx1_lights(lights, self.shadow_quality);
@@ -26467,13 +26684,21 @@ impl GpuRenderer {
                 atmo.depth_tint_strength,
             ],
             // Same rung as the window path and the dome's `render_params.x`;
-            // `tone.y` wetness follows the same `MeguNatural` gate.
+            // `tone.y` wetness follows the same `MeguNatural` gate, and
+            // `optics` carries the live lighting toggles + cloud deck.
             tone: [
-                sky_tier(self.shadow_quality),
+                effective_grading_tier(self.visual_style, self.shadow_quality),
                 env_tone_wetness(self.visual_style, self.rain_wetness),
                 if self.post_frame.hdr { 1.0 } else { 0.0 },
                 0.0,
             ],
+            optics: composite_optics_lane(
+                self.visual_style,
+                self.comfort_exposure,
+                self.indirect_light_bounce,
+                self.cloud_deck_coverage(),
+                frame.world_time_ticks,
+            ),
         };
         self.write_env_ubo_dedup(&env);
         let uniforms = pack_vfx1_lights(frame.lights, self.shadow_quality);
@@ -27206,9 +27431,11 @@ impl GpuRenderer {
         // resident section carries decoded water geometry, and refresh
         // its shadow-uniform (stable frame state when shadow resources
         // are active, else a local fallback from the live world clock).
-        // The vanilla fluid tier never decodes that stream, so the pass
-        // and its shader are never created.
-        if self.water_sections > 0 && self.fluid_surface.uses_water_pass() {
+        // The gate is the resident geometry, not the current tier: a vanilla
+        // world never decodes that stream, so the pass and its shader are
+        // never created, and a live tier switch keeps drawing the stream the
+        // already-staged sections carry until the host re-stages them.
+        if self.water_sections > 0 {
             self.ensure_water();
             let mut uniforms = self
                 .frame_stable_shadow
@@ -28454,11 +28681,15 @@ impl GpuRenderer {
         // against and alpha-blends over submerged water wheels,
         // shafts, contraptions and entities.
         //
-        // Only the opt-in [`FluidSurface::Stylised`] tier reaches this
-        // block: the vanilla tier routes fluid quads through the terrain
-        // translucent draw above, so the decoded stream is empty and the
-        // pipeline is never even created.
-        let water_pass = self.fluid_surface.uses_water_pass();
+        // The gate is the *loaded geometry*, not the current tier: the vanilla
+        // tier routes fluid quads through the terrain translucent draw above,
+        // so a vanilla-staged world carries no water stream and the pipeline is
+        // never created. A tier switch after sections were staged keeps drawing
+        // whatever stream those sections were decoded into until the host
+        // re-stages them — the alternative is water vanishing mid-session,
+        // which the re-stage signal ([`Self::take_fluid_surface_changed`])
+        // exists to prevent.
+        let water_pass = self.water.is_some() && self.water_sections > 0;
         if let Some(water) = self.water.as_ref().filter(|_| water_pass) {
             let mut pipeline_set = false;
             for (coord, section) in &self.live_sections {
@@ -31653,7 +31884,10 @@ mod color_space_boundary_tests {
 /// cleanly when the host has no adapter.
 #[cfg(test)]
 mod notice_and_uniform_gating_tests {
-    use super::{GpuRenderer, OFFSCREEN_FORMAT};
+    use super::{
+        composite_optics_lane, effective_grading_tier, sky_tier, BuiltinShadowQuality, FluidSurface,
+        GpuRenderer, VisualStylePreset, OFFSCREEN_FORMAT,
+    };
     use crate::Camera;
     use megu_client_mesh::RenderBackendPreference;
 
@@ -31707,24 +31941,26 @@ mod notice_and_uniform_gating_tests {
         let Some(mut renderer) = try_renderer() else {
             return;
         };
-        // Defaults: comfort exposure and indirect bounce on, night sky on.
-        assert!(renderer.comfort_exposure);
-        assert!(renderer.indirect_light_bounce);
+        // Defaults: comfort exposure and indirect bounce OFF (matching
+        // `VideoSettings::default` — no configuration means vanilla), night
+        // sky on.
+        assert!(!renderer.comfort_exposure);
+        assert!(!renderer.indirect_light_bounce);
         assert!(renderer.night_sky_enabled);
 
         // Unchanged publishes are early returns — nothing to observe on the
         // frame state because there is no frame yet, and no state drift either.
-        renderer.set_lighting_comfort_flags(true, true);
+        renderer.set_lighting_comfort_flags(false, false);
         renderer.set_night_sky(true);
-        assert!(renderer.comfort_exposure && renderer.indirect_light_bounce);
+        assert!(!renderer.comfort_exposure && !renderer.indirect_light_bounce);
         assert!(renderer.night_sky_enabled);
 
-        renderer.set_lighting_comfort_flags(false, true);
-        assert!(!renderer.comfort_exposure);
-        assert!(renderer.indirect_light_bounce);
+        renderer.set_lighting_comfort_flags(true, false);
+        assert!(renderer.comfort_exposure);
+        assert!(!renderer.indirect_light_bounce);
         // Idempotent second call.
-        renderer.set_lighting_comfort_flags(false, true);
-        assert!(!renderer.comfort_exposure);
+        renderer.set_lighting_comfort_flags(true, false);
+        assert!(renderer.comfort_exposure);
 
         renderer.set_night_sky(false);
         assert!(!renderer.night_sky_enabled);
@@ -31732,6 +31968,193 @@ mod notice_and_uniform_gating_tests {
         assert!(!renderer.night_sky_enabled);
         renderer.set_night_sky(true);
         assert!(renderer.night_sky_enabled);
+    }
+
+    /// The default renderer is the vanilla receiver: no invented terrain term
+    /// is on before a settings page publishes one, and the `optics` lanes it
+    /// writes are all zero, so `COMPOSITE_TERRAIN_WGSL` runs its vanilla
+    /// branch unchanged. This pins the constructor against
+    /// `VideoSettings::default`, which is the authority.
+    #[test]
+    fn gpu_renderer_defaults_comfort_and_bounce_off_for_vanilla_parity() {
+        let Some(renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(renderer.visual_style(), VisualStylePreset::Vanilla);
+        assert!(!renderer.comfort_exposure);
+        assert!(!renderer.indirect_light_bounce);
+
+        let vanilla = composite_optics_lane(
+            renderer.visual_style(),
+            renderer.comfort_exposure,
+            renderer.indirect_light_bounce,
+            renderer.cloud_deck_coverage(),
+            6_000,
+        );
+        assert_eq!(vanilla[0], 0.0, "no invented terrain term by default");
+        assert_eq!(vanilla[1], 0.0, "no cloud deck by default");
+        assert!(
+            (vanilla[2] - 0.25).abs() < 1.0e-6,
+            "day phase comes from the tick clock"
+        );
+        assert_eq!(
+            effective_grading_tier(renderer.visual_style(), renderer.shadow_quality),
+            0.0,
+            "the vanilla default shades at the vanilla rung"
+        );
+
+        // Both toggles and the deck do reach the lane once they are on, so the
+        // constructor default is not a dead end for the feature.
+        let natural = composite_optics_lane(
+            VisualStylePreset::MeguNatural,
+            true,
+            true,
+            0.6,
+            24_000,
+        );
+        assert_eq!(natural[0] as u32, 3, "both enable bits are packed");
+        assert!((natural[1] - 0.6).abs() < 1.0e-6);
+        assert_eq!(natural[2], 0.0, "a full day wraps the phase");
+    }
+
+    /// `MeguNatural` grades at the enhanced rung even with shadow maps off —
+    /// the wash-out this audit found was vanilla tier-0 shading pushed through
+    /// AgX + bloom — and a frame whose volumetric stage has no cascade map
+    /// says so exactly once instead of dropping the effect silently.
+    #[test]
+    fn megu_natural_keeps_enhanced_grading_tier_even_without_shadow_map_and_emits_notice() {
+        for quality in [
+            BuiltinShadowQuality::Off,
+            BuiltinShadowQuality::Low,
+            BuiltinShadowQuality::Medium,
+            BuiltinShadowQuality::High,
+        ] {
+            assert_eq!(
+                effective_grading_tier(VisualStylePreset::Vanilla, quality),
+                sky_tier(quality),
+                "Vanilla keeps the shadow rung verbatim at {quality:?}"
+            );
+            assert!(
+                effective_grading_tier(VisualStylePreset::MeguNatural, quality) >= 2.0,
+                "MeguNatural must grade at the enhanced rung at {quality:?}"
+            );
+        }
+        assert_eq!(
+            effective_grading_tier(VisualStylePreset::Vanilla, BuiltinShadowQuality::Off),
+            0.0,
+            "Shadows: Off stays 100% vanilla"
+        );
+        assert_eq!(
+            effective_grading_tier(VisualStylePreset::MeguNatural, BuiltinShadowQuality::Off),
+            2.0,
+            "shafts, wetness, SSS and hemisphere bounce stay live without a map"
+        );
+
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert!(renderer.shadow.is_none(), "no cascade map at construction");
+        renderer.set_visual_style(VisualStylePreset::MeguNatural);
+        renderer.notice = None;
+        renderer.note_volumetric_shadow_requirement();
+        let notice = renderer.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("volumetric") && notice.contains("shadow map"),
+            "a missing cascade map must be observable, not silent: {notice:?}"
+        );
+        // Unchanged state: no second write, so the HUD cannot be spammed.
+        renderer.notice = None;
+        renderer.note_volumetric_shadow_requirement();
+        assert!(renderer.notice.is_none(), "one notice per transition");
+        // Leaving the preset clears the latch, so re-entering reports again.
+        renderer.set_visual_style(VisualStylePreset::Vanilla);
+        assert!(!renderer.volumetric_shadow_missing);
+        renderer.set_visual_style(VisualStylePreset::MeguNatural);
+        renderer.notice = None;
+        renderer.note_volumetric_shadow_requirement();
+        assert!(renderer.notice.is_some());
+    }
+
+    /// The HDR grade is host-owned now: publishing it is dirty-checked, and a
+    /// real change drops the lazily-built pipeline so the next `MeguNatural`
+    /// frame rebuilds exposure/bloom from the new config instead of the
+    /// baked-in default.
+    #[test]
+    fn hdr_tonemap_config_is_dirty_checked_and_rebuilds_the_pipeline() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(
+            renderer.hdr_config,
+            crate::hdr_tonemap::HdrTonemapConfig::default(),
+            "an unconfigured renderer runs the documented default grade"
+        );
+        // Unchanged publish: no invalidation of live stages.
+        renderer.set_hdr_tonemap_config(crate::hdr_tonemap::HdrTonemapConfig::default());
+        let tuned = crate::hdr_tonemap::HdrTonemapConfig {
+            exposure_compensation: 0.35,
+            bloom_intensity: 0.8,
+            ..crate::hdr_tonemap::HdrTonemapConfig::default()
+        };
+        renderer.set_hdr_tonemap_config(tuned);
+        assert_eq!(renderer.hdr_config, tuned);
+        assert!(
+            renderer.hdr_pipeline.is_none(),
+            "a grade change must invalidate the built pipeline"
+        );
+        renderer.set_hdr_tonemap_config(tuned);
+        assert_eq!(renderer.hdr_config, tuned);
+    }
+
+    /// The preset owns the water tier: `MeguNatural` finally reaches the
+    /// bespoke `MEGU_WATER_SURFACE_WGSL` waves/Fresnel/caustics pass and
+    /// `Vanilla` restores the atlased translucent path, with a one-shot
+    /// re-stage signal the host uses to rebuild loaded section geometry.
+    #[test]
+    fn megu_natural_enables_stylised_water_and_vanilla_restores_vanilla_water() {
+        if FluidSurface::from_env_override().is_some() {
+            // An explicit operator pin outranks the preset by contract.
+            crate::renderer::skip_without_gpu("MEGU_FLUID_SURFACE pins the water tier");
+            return;
+        }
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(
+            renderer.fluid_surface,
+            FluidSurface::Vanilla,
+            "the default renderer draws vanilla water"
+        );
+        assert!(!renderer.fluid_surface.uses_water_pass());
+        assert!(
+            !renderer.take_fluid_surface_changed(),
+            "a fresh renderer has nothing to re-stage"
+        );
+
+        renderer.set_visual_style(VisualStylePreset::MeguNatural);
+        assert_eq!(renderer.fluid_surface, FluidSurface::Stylised);
+        assert!(
+            renderer.fluid_surface.uses_water_pass(),
+            "MeguNatural must reach the water pass, not just allocate it"
+        );
+        assert!(
+            renderer.take_fluid_surface_changed(),
+            "the host has to rebuild sections decoded against vanilla water"
+        );
+        assert!(!renderer.take_fluid_surface_changed(), "the signal is one-shot");
+        // Republishing the same preset is not a change.
+        renderer.set_visual_style(VisualStylePreset::MeguNatural);
+        assert!(!renderer.take_fluid_surface_changed());
+
+        renderer.set_visual_style(VisualStylePreset::Vanilla);
+        assert_eq!(renderer.fluid_surface, FluidSurface::Vanilla);
+        assert!(!renderer.fluid_surface.uses_water_pass());
+        assert!(renderer.take_fluid_surface_changed());
+
+        // The explicit setter is the runtime escape hatch and is idempotent.
+        assert!(renderer.set_fluid_surface(FluidSurface::Stylised));
+        assert!(!renderer.set_fluid_surface(FluidSurface::Stylised));
+        assert!(renderer.take_fluid_surface_changed());
     }
 
     /// The dirty checks are what make a republish free, and their only

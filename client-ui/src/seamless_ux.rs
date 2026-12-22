@@ -26,9 +26,10 @@
 //!   (`UltraLowLaptop` / `Balanced` / `Cinematic` / `SteamDeck60`) with
 //!   concrete render-distance / FPS-cap / shadow / shader parameters and
 //!   bilingual EN/JA names and descriptions. [`QualityPreset::apply`]
-//!   writes only the [`VideoSettings`] fields, which is a subset of the
-//!   spec (see that method for the two spec fields `VideoSettings` has no
-//!   owner for).
+//!   writes every [`VideoSettings`] field the preset owns and nothing else;
+//!   the four named bundles belong to [`VideoSettings::apply_preset`], and
+//!   [`QualityPresetSpec::diverges_from_matched_bundle`] reports where a
+//!   preset's finer values differ from the bundle it labels itself with.
 //! * [`SettingsSearchIndex`] — a bilingual ranked search over every
 //!   [`SettingKey`].
 //! * [`LivePreviewBackdrop`] — the translucent split-panel geometry for
@@ -64,7 +65,9 @@ use crate::state::{
 
 /// A one-click quality preset the player can apply from the top of the
 /// Video tab. Every preset expands into a complete concrete
-/// [`QualityPresetSpec`] — no field is left to guesswork.
+/// [`QualityPresetSpec`]; the two spec fields no [`VideoSettings`] field
+/// owns (`shadow_map_resolution`, `shaders_enabled`) are documented as
+/// intent and are not written by [`QualityPreset::apply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityPreset {
     /// Bare-metal survival mode for very old or very thin hardware:
@@ -201,16 +204,45 @@ impl QualityPreset {
         }
     }
 
-    /// Apply every concrete video parameter to `settings`. Fields the
-    /// preset does not own (e.g. gameplay-only toggles) are left alone.
+    /// Apply every concrete video parameter this preset owns to
+    /// `settings`. Fields the preset does not own (gameplay-only toggles,
+    /// frame limits, the RAM budget, the player's comfort/visual opt-ins)
+    /// are left alone.
     ///
-    /// Two [`QualityPresetSpec`] fields are *not* applied, because
-    /// [`VideoSettings`] has no field for them and inventing one here would
-    /// duplicate the owning setting: `shaders_enabled` is owned by the
-    /// Shaders toggle (`UiState::settings.shader_quick.shaders_enabled`) and
+    /// Field ownership, one line per [`QualityPresetSpec`] field:
+    ///
+    /// * `render_distance_chunks` → [`VideoSettings::view_distance`]
+    /// * `lod` → [`VideoSettings::lod`]
+    /// * `gpu_backend` → [`VideoSettings::gpu_backend`]
+    /// * `fps_cap` → [`VideoSettings::fps_cap`]
+    /// * `vsync` → [`VideoSettings::vsync`]
+    /// * `smooth_lighting` → [`VideoSettings::smooth_lighting`]
+    /// * `clouds` → [`VideoSettings::clouds`]
+    /// * `entity_shadows` → [`VideoSettings::entity_shadows`]
+    /// * `dynamic_lights` → [`VideoSettings::dynamic_lights`]
+    /// * `ram_budget_mib` → [`VideoSettings::ram_budget_mib`]
+    /// * `matched_video_preset` → [`VideoSettings::preset`] (a label only,
+    ///   see below)
+    ///
+    /// Two spec fields are **not** written, because [`VideoSettings`] has no
+    /// field for them and inventing one here would duplicate the owning
+    /// setting: `shaders_enabled` is owned by the Shaders toggle
+    /// (`UiState::settings.shader_quick.shaders_enabled`) and
     /// `shadow_map_resolution` by the renderer's `BuiltinShadowQuality`
-    /// tier. A caller that wants a preset to move shaders writes that toggle
-    /// itself; this method never reports shader intent as applied.
+    /// tier. A caller that wants a preset to move shaders writes that
+    /// toggle itself; this method never reports shader intent as applied,
+    /// and [`QualityPresetSpec::diverges_from_matched_bundle`] is the
+    /// observable check for what the labelled bundle would have written.
+    ///
+    /// The named bundles themselves are owned by
+    /// [`VideoSettings::apply_preset`] ([`VideoPreset::bundle`]): this method
+    /// writes the preset's *finer* concrete values (`Steam Deck 60` = 10
+    /// chunks with fast clouds, not `High`'s 16 with fancy clouds), so
+    /// `matched_video_preset` stays a label — the closest named bundle —
+    /// rather than a bundle application. `settings.preset` is therefore
+    /// exactly the spec's [`matched_video_preset`](QualityPresetSpec::matched_video_preset),
+    /// and `VideoSettings::matches_preset` reports `false` afterwards
+    /// whenever the two differ, instead of the divergence being silent.
     pub fn apply(self, settings: &mut VideoSettings) {
         let spec = self.spec();
         settings.preset = spec.matched_video_preset;
@@ -230,8 +262,8 @@ impl QualityPreset {
 /// The concrete parameter set a [`QualityPreset`] stands for.
 ///
 /// `fps_cap` follows [`VideoSettings::fps_cap`] convention: `0` means
-/// unlimited. `shadow_map_resolution` is the shadow-map texel size; `0`
-/// disables shadow rendering entirely.
+/// unlimited. `shadow_map_resolution` is the shadow-map texel size the
+/// preset *wants*; `0` means "no shadow pass".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QualityPresetSpec {
     /// View/render distance in chunks (`6..=32`).
@@ -250,22 +282,48 @@ pub struct QualityPresetSpec {
     pub clouds: CloudSetting,
     /// Entity contact shadows toggle.
     pub entity_shadows: bool,
-    /// Shadow-map texel size; `0` = shadow pass off. Informational:
-    /// [`QualityPreset::apply`] cannot write it, since [`VideoSettings`] has
-    /// no shadow-resolution field and the live shadow map is allocated by the
-    /// renderer's own shadow-quality tier.
+    /// Wanted shadow-map texel size; `0` = shadow pass off. **Intent only,
+    /// never written by [`QualityPreset::apply`]**: the live shadow map is
+    /// allocated by the renderer's own `BuiltinShadowQuality` tier, which
+    /// owns the texel size.
     pub shadow_map_resolution: u16,
-    /// Whether the preset wants the shader pipeline on. Informational:
-    /// [`QualityPreset::apply`] cannot write it, since the live toggle is
-    /// `UiState::settings.shader_quick.shaders_enabled`.
+    /// Whether the preset wants the shader pipeline on. **Intent only,
+    /// never written by [`QualityPreset::apply`]**: the live toggle is
+    /// `UiState::settings.shader_quick.shaders_enabled`, and an external
+    /// shaderpack outranks both.
     pub shaders_enabled: bool,
     /// Dynamic colored lights.
     pub dynamic_lights: bool,
     /// Host chunk/asset cache budget in MiB (`0` = auto).
     pub ram_budget_mib: u32,
-    /// The closest existing [`VideoPreset`] so the legacy preset field
-    /// stays truthful after applying.
+    /// The named [`VideoPreset`] bundle closest to this spec, written to
+    /// [`VideoSettings::preset`] as a label. [`VideoPreset::bundle`] remains
+    /// the single source of truth for what that label means; see
+    /// [`diverges_from_matched_bundle`](Self::diverges_from_matched_bundle).
     pub matched_video_preset: VideoPreset,
+}
+
+impl QualityPresetSpec {
+    /// `true` when this spec's bundle-owned fields differ from the named
+    /// bundle it labels itself with (compared against
+    /// [`VideoPreset::bundle`], never a second copy of the table).
+    ///
+    /// A `true` result is the honest state after
+    /// [`QualityPreset::apply`] whenever the preset is finer-grained than
+    /// the four bundles — `Steam Deck 60` is 10 chunks with fast clouds
+    /// while `High` is 16 with fancy clouds — and is exactly what
+    /// [`VideoSettings::matches_preset`] reports as `false`.
+    pub fn diverges_from_matched_bundle(self) -> bool {
+        let Some(bundle) = self.matched_video_preset.bundle() else {
+            // `Custom` owns no values, so there is nothing to contradict.
+            return false;
+        };
+        self.render_distance_chunks != bundle.view_distance
+            || self.smooth_lighting != bundle.smooth_lighting
+            || self.clouds != bundle.clouds
+            || self.entity_shadows != bundle.entity_shadows
+            || self.lod != bundle.lod
+    }
 }
 
 // ---------------------------------------------------------------------------

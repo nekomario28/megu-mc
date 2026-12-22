@@ -89,6 +89,13 @@
 //!   public-key blind-relay frame and sans-IO [`region_merkle_sync::BlindRelayRouter`].
 //! * [`subworld_wire`] — canonical clean-room 6-DOF sub-world wire codecs
 //!   (`SW6D` v2 pose/voxel baselines and `SHLM` v2 helm input frames).
+//! * [`claims_wire`] — the clean-room bidirectional `megu:claims_v1` claim
+//!   codec both the server and the client GUI speak: tag 1 chunk
+//!   delta/snapshot batches ([`claims_wire::ClaimsWireBatch`], byte-identical
+//!   to the format the server already emits), tag 2 GUI metadata
+//!   ([`claims_wire::ClaimsUiMetadata`]: quota, cost preview, known-player
+//!   roster and its 6-bit permission mask) and tag 3 client gestures
+//!   ([`claims_wire::ClaimsClientAction`]), plus the custom-payload framing.
 
 pub mod codec;
 pub mod entity_metadata;
@@ -97,6 +104,7 @@ pub mod mod_wire;
 pub mod neoforge_negotiation;
 pub mod channel_router;
 pub mod chunk_hash_sync;
+pub mod claims_wire;
 mod data_v767;
 mod data_v777;
 pub mod friend_relay;
@@ -163,6 +171,17 @@ pub use chunk_hash_sync::{
     ChunkHashSyncPacket, Ckh1Error, FullSyncReason, ServerChunk, CHUNK_HASH_SYNC_CHANNEL,
     CKH1_MAGIC, CKH1_SCHEMA_VERSION, MAX_CKH1_FRAME_BYTES, MAX_CHUNKS_PER_HASH_FRAME,
     MAX_DELTA_EDITS_PER_CHUNK, MAX_EPOCH_LEN,
+};
+pub use claims_wire::{
+    decode_claims_batch, decode_claims_c2s, decode_claims_metadata, decode_claims_s2c,
+    decode_custom_payload_frame, encode_claims_batch, encode_claims_c2s, encode_claims_metadata,
+    encode_claims_s2c, encode_custom_payload_frame, ClaimsClientAction, ClaimsS2cMessage,
+    ClaimsUiMetadata, ClaimsWireBatch, ClaimsWireCell, ClaimsWireEntry, ClaimsWireError,
+    WireClaimPermBits, WireCostPreview, WireOwnerKind, WireRosterEntry, CHANNEL_MEGU_CLAIMS_V1,
+    CLAIM_PERM_BUILD, CLAIM_PERM_CONTAINERS, CLAIM_PERM_COUNT, CLAIM_PERM_DOORS_AND_SWITCHES,
+    CLAIM_PERM_ENTITY_INTERACT, CLAIM_PERM_EXPLOSIONS, CLAIM_PERM_KNOWN_MASK, CLAIM_PERM_REDSTONE,
+    MAX_WIRE_CLAIMS_PER_BATCH, MAX_WIRE_ROSTER_ENTRIES, MAX_WIRE_STRING_BYTES,
+    WIRE_TAG_CHUNK_BATCH, WIRE_TAG_CLIENT_ACTION, WIRE_TAG_UI_METADATA,
 };
 pub use friend_relay::{
     ExpiredHost, FriendPacket, FriendRelayConfig, FriendRelayMetrics, FriendRelayRouter,

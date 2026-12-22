@@ -36350,6 +36350,521 @@ mod claims_sync_wire_tests {
         claims_sync_tick();
         assert!(claim_frame(&mut here_rx).is_none());
     }
+
+    // ---------------------------------------------------------------
+    // Bidirectional `megu:claims_v1` and the seamless-portal producer
+    // ---------------------------------------------------------------
+
+    /// Split one play `0x19` body into its `megu:*` channel and payload. The
+    /// shared claims framing owns the envelope, so both the claim and the
+    /// portal frames decode here identically.
+    fn channel_frame(body: &[u8]) -> Option<(String, Vec<u8>)> {
+        megu_proto::claims_wire::decode_custom_payload_frame(body)
+            .ok()
+            .map(|(channel, payload)| (channel, payload.to_vec()))
+    }
+
+    /// Frame one C2S custom payload the way the play handler receives it:
+    /// `VarInt(channel_len) channel payload`.
+    fn c2s_frame(channel: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(channel.len() + payload.len() + 4);
+        write_varint(&mut body, channel.len() as i64);
+        body.extend_from_slice(channel.as_bytes());
+        body.extend_from_slice(payload);
+        body
+    }
+
+    /// Every `ClaimsS2cMessage` on the socket that arrived for the claim
+    /// channel, in order. Everything else another test merely broadcast on the
+    /// shared client registry is skipped.
+    fn claim_messages(rx: &mut TcpStream) -> Vec<megu_proto::claims_wire::ClaimsS2cMessage> {
+        let mut out = Vec::new();
+        while let Some((id, body)) = read_play_frame(rx) {
+            if id != 0x19 {
+                continue;
+            }
+            let Some((channel, payload)) = channel_frame(&body) else {
+                continue;
+            };
+            if channel != megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1 {
+                continue;
+            }
+            if let Ok(message) = megu_proto::claims_wire::decode_claims_s2c(&payload) {
+                out.push(message);
+            }
+        }
+        out
+    }
+
+    /// Panic-safe cleanup for the two tests below: their clients leave the
+    /// shared registry, the claim store is emptied, and the per-eid capability
+    /// and proximity tables are swept — a leaked fixture client is a phantom
+    /// player for every later test's selectors.
+    struct ClaimsChannelFixture {
+        eids: Vec<i32>,
+    }
+
+    impl std::ops::Drop for ClaimsChannelFixture {
+        fn drop(&mut self) {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|c| !self.eids.contains(&c.eid));
+            for eid in &self.eids {
+                client_megu_channels_forget(*eid);
+                portal_proximity_forget(*eid);
+            }
+            reset_claim_store();
+        }
+    }
+
+    /// The claim GUI's C2S half on the production dispatch path: one `0x12`
+    /// frame on `megu:claims_v1` claims a chunk, the granular permission toggle
+    /// lands in the durable matrix and really gates the world, the roster
+    /// reports the bit, and `UnclaimChunk` removes it.
+    ///
+    /// Clean-room safe: nothing here reads a block registry or an asset, so the
+    /// test runs with and without `assets/`.
+    #[test]
+    fn c2s_claims_action_claim_unclaim_and_granular_permission_roundtrip() {
+        use megu_proto::claims_wire::{encode_claims_c2s, ClaimsClientAction, ClaimsS2cMessage};
+
+        let _guard = world_guard();
+        let _fixture = ClaimsChannelFixture {
+            eids: vec![8_123_471],
+        };
+        reset_claim_store();
+
+        let (mut owner, mut rx) = effect_tests::client_pair_with_eid(8_123_471);
+        owner.uuid = [0x21; 16];
+        owner.name = "claims-owner".to_owned();
+        let owner_name = owner.name.clone();
+        *owner.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *owner.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        let owner = Arc::new(owner);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(owner.clone());
+
+        // The roster resolves a UUID to the name the claim matrix is keyed on,
+        // so the target must be a known player before the GUI can address them.
+        let target_uuid = "00000000-0000-0000-0000-0000000f41e2".to_owned();
+        let target_name = "friend".to_owned();
+        {
+            let mut store = lock_recover(live_claims());
+            store
+                .world
+                .record_player_seen(&target_uuid, &target_name, 0);
+        }
+
+        // 1. ClaimChunk through the real C2S `0x12` dispatch.
+        let claim = encode_claims_c2s(&ClaimsClientAction::ClaimChunk { cx: 3, cz: -7 })
+            .expect("an encodable claim action");
+        custom_payload_c2s(
+            &owner,
+            &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &claim),
+        );
+        {
+            let store = lock_recover(live_claims());
+            let record = store
+                .get(&(DimId::Overworld, 3, -7))
+                .expect("the GUI claim landed in the live store");
+            assert_eq!(record.owner, owner_name);
+            assert!(
+                store
+                    .world
+                    .claim_at(
+                        &live_claim_world_key(DimId::Overworld, 3, -7)
+                            .expect("the overworld names its chunks")
+                    )
+                    .is_some(),
+                "the durable store mirrors the claim"
+            );
+        }
+        let messages = claim_messages(&mut rx);
+        let mut saw_chunk = false;
+        let mut saw_metadata = false;
+        for message in &messages {
+            match message {
+                ClaimsS2cMessage::ChunkBatch(batch) => {
+                    if let Some(entry) = batch
+                        .entries
+                        .iter()
+                        .find(|entry| (entry.cx, entry.cz) == (3, -7))
+                    {
+                        let cell = entry.state.as_ref().expect("the claimed chunk is present");
+                        assert_eq!(cell.owner_id, owner_name);
+                        saw_chunk = true;
+                    }
+                }
+                ClaimsS2cMessage::UiMetadata(meta) => {
+                    assert_eq!(meta.dimension, "minecraft:overworld");
+                    assert_eq!(meta.claims_used, 1, "the GUI's own quota count");
+                    assert_eq!(meta.claims_max, live_claim_quota() as u32);
+                    saw_metadata = true;
+                }
+            }
+        }
+        assert!(saw_chunk, "the claim reaches the owner as a tag-1 batch");
+        assert!(saw_metadata, "the quota follows as tag-2 metadata");
+
+        // 2. Granular permissions: Build (0) and Containers (1) for `friend`.
+        for index in [0u8, 1] {
+            let action = encode_claims_c2s(&ClaimsClientAction::SetPlayerPermission {
+                player_uuid: target_uuid.clone(),
+                permission_index: index,
+                allowed: true,
+            })
+            .expect("an encodable permission action");
+            custom_payload_c2s(
+                &owner,
+                &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &action),
+            );
+        }
+        {
+            let store = lock_recover(live_claims());
+            let perms = store
+                .world
+                .protection_config(&owner_name, &SubClaimId::main())
+                .player_overrides
+                .get(&target_name)
+                .copied()
+                .expect("the granular override is persisted on the owner's matrix");
+            assert!(perms.block_break && perms.block_place, "Build");
+            assert!(perms.containers, "Containers");
+            assert!(!perms.redstone_and_doors, "the untoggled rows stay off");
+            let record = store
+                .get(&(DimId::Overworld, 3, -7))
+                .expect("the claim is still live");
+            assert!(
+                !record.trusted.contains(&target_name),
+                "a partial grant is a matrix override, not per-chunk trust"
+            );
+        }
+        // The world verdict really moved: a player who is not in the record's
+        // trusted set can now break blocks and open containers in the claim.
+        assert!(
+            can_player_modify_block(DimId::Overworld, 50, -110, &target_name, 0),
+            "the Build bit gates block edits through the world matrix"
+        );
+        assert!(
+            can_player_open_container(
+                DimId::Overworld,
+                50,
+                -110,
+                &target_uuid,
+                &target_name,
+                false
+            ),
+            "the Containers bit gates container use through the world matrix"
+        );
+        assert!(
+            !can_player_modify_block(DimId::Overworld, 50, -110, "a-stranger", 0),
+            "a player with no override stays outside the claim"
+        );
+
+        // The roster carries the exact bits, and the Explosions row (5) has no
+        // per-player owner in the matrix, so it changes nothing.
+        let messages = claim_messages(&mut rx);
+        let mut roster_bits = None;
+        for message in &messages {
+            if let ClaimsS2cMessage::UiMetadata(meta) = message {
+                if let Some(entry) = meta.roster.iter().find(|entry| entry.uuid == target_uuid) {
+                    roster_bits = Some(entry.perm_bits);
+                }
+            }
+        }
+        assert_eq!(
+            roster_bits,
+            Some(0b0000_0011),
+            "the roster reports Build and Containers for the target"
+        );
+        let explosions = encode_claims_c2s(&ClaimsClientAction::SetPlayerPermission {
+            player_uuid: target_uuid.clone(),
+            permission_index: 5,
+            allowed: true,
+        })
+        .expect("an encodable permission action");
+        custom_payload_c2s(
+            &owner,
+            &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &explosions),
+        );
+        {
+            let store = lock_recover(live_claims());
+            let perms = store
+                .world
+                .protection_config(&owner_name, &SubClaimId::main())
+                .player_overrides
+                .get(&target_name)
+                .copied()
+                .expect("the override survives the unrepresentable row");
+            assert_eq!(
+                claim_perm_bits_of(&perms),
+                0b0000_0011,
+                "an explosion grant has no row to write and changes nothing"
+            );
+        }
+
+        // Drain step 2's snapshot before testing step 3's unclaim delta.
+        let _ = claim_messages(&mut rx);
+
+        // 3. UnclaimChunk: the claim leaves both stores and the removal rides a
+        //    tag-1 batch.
+        let unclaim = encode_claims_c2s(&ClaimsClientAction::UnclaimChunk { cx: 3, cz: -7 })
+            .expect("an encodable unclaim action");
+        custom_payload_c2s(
+            &owner,
+            &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &unclaim),
+        );
+        assert!(
+            lock_recover(live_claims())
+                .get(&(DimId::Overworld, 3, -7))
+                .is_none(),
+            "the GUI unclaim removed the live record"
+        );
+        let messages = claim_messages(&mut rx);
+        let removal = messages.iter().find_map(|message| match message {
+            ClaimsS2cMessage::ChunkBatch(batch) => batch
+                .entries
+                .iter()
+                .find(|entry| (entry.cx, entry.cz) == (3, -7))
+                .map(|entry| entry.state.is_none()),
+            ClaimsS2cMessage::UiMetadata(_) => None,
+        });
+        assert_eq!(
+            removal,
+            Some(true),
+            "the removal rides a tag-1 batch with an absent cell"
+        );
+    }
+
+    /// A player who finishes joining is sent the dimension's existing claims and
+    /// the GUI metadata in one snapshot, so an overlay opens on real state
+    /// instead of an empty map.
+    #[test]
+    fn claims_join_snapshot_sends_existing_dimension_chunks_and_metadata() {
+        use megu_proto::claims_wire::{ClaimsS2cMessage, WireCostPreview};
+
+        let _guard = world_guard();
+        let _fixture = ClaimsChannelFixture {
+            eids: vec![8_123_472],
+        };
+        reset_claim_store();
+
+        let (mut joiner, mut rx) = effect_tests::client_pair_with_eid(8_123_472);
+        joiner.uuid = [0x22; 16];
+        joiner.name = "claims-joiner".to_owned();
+        *joiner.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        let joiner = Arc::new(joiner);
+
+        // A claim another player staked before this one joined.
+        let neighbour = "someone-else".to_owned();
+        {
+            let mut store = lock_recover(live_claims());
+            let _ = store.insert(
+                (DimId::Overworld, 2, 5),
+                LiveClaimRecord {
+                    owner: neighbour.clone(),
+                    trusted: Default::default(),
+                    created_tick: 0,
+                },
+            );
+            store.world.record_player_seen(
+                "00000000-0000-0000-0000-0000000f41e1",
+                &neighbour,
+                0,
+            );
+        }
+
+        send_claims_snapshot_to_client(&joiner, DimId::Overworld);
+
+        let messages = claim_messages(&mut rx);
+        let mut chunk_cell_owner = None;
+        let mut metadata = None;
+        for message in &messages {
+            match message {
+                ClaimsS2cMessage::ChunkBatch(batch) => {
+                    assert_eq!(batch.dimension, "minecraft:overworld");
+                    if let Some(cell) = batch
+                        .entries
+                        .iter()
+                        .find(|entry| (entry.cx, entry.cz) == (2, 5))
+                        .and_then(|entry| entry.state.as_ref())
+                    {
+                        chunk_cell_owner = Some(cell.owner_id.clone());
+                    }
+                }
+                ClaimsS2cMessage::UiMetadata(meta) => metadata = Some(meta.clone()),
+            }
+        }
+        assert_eq!(
+            chunk_cell_owner,
+            Some(neighbour.clone()),
+            "the snapshot carries the dimension's existing claim"
+        );
+        let metadata = metadata.expect("the snapshot carries tag-2 metadata");
+        assert_eq!(metadata.dimension, "minecraft:overworld");
+        assert_eq!(metadata.claims_used, 0, "the joiner owns nothing yet");
+        assert_eq!(metadata.claims_max, live_claim_quota() as u32);
+        assert_eq!(metadata.starter_free_chunks, CLAIMS_STARTER_FREE_CHUNKS);
+        assert_eq!(metadata.default_cost, WireCostPreview::Free);
+        let roster = metadata
+            .roster
+            .iter()
+            .find(|entry| entry.name == neighbour)
+            .expect("a known player is a roster row");
+        assert!(!roster.online, "an offline known player is listed as such");
+        assert_eq!(roster.perm_bits, 0, "nothing granted means no bits");
+        assert!(
+            metadata.roster.iter().all(|entry| entry.name != "claims-joiner"),
+            "the GUI never lists its own owner in the roster"
+        );
+    }
+
+    /// The seamless-portal producer: a client that never advertised
+    /// `megu:portal_seamless_v1` receives nothing, and one that did gets the
+    /// gate plus its prefetch hint on approach and the matching cancel when it
+    /// walks away.
+    #[test]
+    fn seamless_portal_proximity_emits_register_gate_and_prefetch_hint_only_for_capable_client() {
+        use megu_proto::seamless_portal::{decode_seamless_portal_packet, SeamlessPortalPacket};
+
+        let _guard = world_guard();
+        let _fixture = ClaimsChannelFixture {
+            eids: vec![8_123_473],
+        };
+
+        let (mut player, mut rx) = effect_tests::client_pair_with_eid(8_123_473);
+        player.uuid = [0x23; 16];
+        player.name = "portal-walker".to_owned();
+        let eid = player.eid;
+        let player = Arc::new(player);
+
+        // One 2x3 nether-portal interior, the shape `nether_portal_frame_at`
+        // resolves for a vanilla frame.
+        let frame = NetherPortalFrame {
+            axis_x: true,
+            min_x: 100,
+            max_x: 101,
+            min_y: 64,
+            max_y: 66,
+            min_z: 200,
+            max_z: 200,
+        };
+        let portal_frames = |rx: &mut TcpStream| -> Vec<SeamlessPortalPacket> {
+            let mut out = Vec::new();
+            while let Some((id, body)) = read_play_frame(rx) {
+                assert_eq!(id, 0x19, "every MSP1 frame rides a custom payload");
+                let Some((channel, payload)) = channel_frame(&body) else {
+                    continue;
+                };
+                if channel != SEAMLESS_PORTAL_CHANNEL {
+                    continue;
+                }
+                out.push(
+                    decode_seamless_portal_packet(&payload).expect("a well-formed MSP1 frame"),
+                );
+            }
+            out
+        };
+
+        // 1. Not advertised: the tick and the advance path both leave the
+        //    connection completely untouched.
+        assert!(!portal_proximity_capable(&player));
+        assert!(!portal_proximity_advance(
+            &player,
+            DimId::Overworld,
+            (100.5, 64.0, 200.5),
+            0.0,
+            0.0,
+            Some(frame),
+            100,
+        ));
+        assert!(
+            portal_frames(&mut rx).is_empty(),
+            "a vanilla client never sees an MSP1 frame"
+        );
+
+        // 2. The production advertisement flips the capability on.
+        let register = megu_proto::channel_router::encode_register_payload(&[
+            SEAMLESS_PORTAL_CHANNEL,
+        ])
+        .expect("a register payload");
+        custom_payload_c2s(&player, &c2s_frame("minecraft:register", &register));
+        assert!(
+            client_supports_megu_channel(eid, SEAMLESS_PORTAL_CHANNEL),
+            "the capability table records the advertisement"
+        );
+
+        // 3. Standing in the trigger band: a gate for the live frame and the
+        //    prefetch hint for where it leads.
+        assert!(portal_proximity_advance(
+            &player,
+            DimId::Overworld,
+            (100.5, 64.0, 200.5),
+            0.0,
+            0.0,
+            Some(frame),
+            200,
+        ));
+        let sent = portal_frames(&mut rx);
+        let mut gate_id = None;
+        let mut transfer_id = None;
+        for packet in &sent {
+            match packet {
+                SeamlessPortalPacket::RegisterGate(spec) => {
+                    assert!(
+                        spec.gate_id >= PORTAL_PROXIMITY_GATE_BASE,
+                        "the proximity path owns its own gate-id range"
+                    );
+                    assert_eq!(spec.source_dim, "minecraft:overworld");
+                    assert_eq!(spec.target_dim, "minecraft:the_nether");
+                    assert_eq!(spec.source_center, [101.0, 65.5, 200.5]);
+                    assert!((spec.half_width - 1.0).abs() < 1.0e-6);
+                    assert!((spec.half_height - 1.5).abs() < 1.0e-6);
+                    gate_id = Some(spec.gate_id);
+                }
+                SeamlessPortalPacket::PrefetchHint(hint) => {
+                    assert_eq!(hint.target_dim_id, "minecraft:the_nether");
+                    assert_eq!(hint.portal_pos, [101.0, 65.5, 200.5]);
+                    // The landing chunk streams first: 200.5/8 -> z chunk 1.
+                    assert_eq!(hint.target_center_chunk, [0, 1]);
+                    assert_eq!(hint.prefetch_radius, seamless_portal::MAX_PREFETCH_RADIUS);
+                    transfer_id = Some(hint.transfer_id);
+                }
+                other => panic!("unexpected MSP1 frame on approach: {other:?}"),
+            }
+        }
+        let gate_id = gate_id.expect("the approach registers a gate");
+        let transfer_id = transfer_id.expect("the approach arms a prefetch hint");
+
+        // 4. Walking away from a vanished portal cancels exactly that approach.
+        assert!(portal_proximity_advance(
+            &player,
+            DimId::Overworld,
+            (900.5, 64.0, 900.5),
+            0.0,
+            0.0,
+            None,
+            300,
+        ));
+        let sent = portal_frames(&mut rx);
+        assert!(
+            sent.iter().any(|packet| matches!(
+                packet,
+                SeamlessPortalPacket::PrefetchCancel { transfer_id: cancel } if *cancel == transfer_id
+            )),
+            "leaving the cancel band releases the prefetch: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|packet| matches!(
+                packet,
+                SeamlessPortalPacket::RemoveGate { gate_id: removed } if *removed == gate_id
+            )),
+            "leaving the cancel band retracts the gate it registered: {sent:?}"
+        );
+    }
 }
 
 // Stage entry points for the mechanism passes that live in the mechanism
@@ -36381,6 +36896,13 @@ fn stage_command_minecarts() {
 }
 fn stage_claims_sync() {
     claims_sync_tick();
+}
+/// `megu:portal_seamless_v1`: the server-side proximity producer. Only clients
+/// that registered the channel are scanned, and only every
+/// `PORTAL_PROXIMITY_SCAN_TICKS`, so a vanilla server pays one capability read
+/// per player per tick.
+fn stage_portal_proximity() {
+    seamless_portal_proximity_tick();
 }
 
 /// The song resolver every live jukebox path passes to `Jukebox`; naming the
@@ -37772,6 +38294,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         // client overlays (Xaero's, OpenPAC, FTB Chunks bridges) here. Empty on a
         // tick whose claims did not change, so an unclaimed world pays one lock.
         run("claims_sync", stage_claims_sync);
+        run("portal_proximity", stage_portal_proximity);
         #[cfg(feature = "create-offload")]
         run("mod_offload", mod_offload_tick);
         run("live_mods", live_mod_tick);

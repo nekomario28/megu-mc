@@ -300,9 +300,13 @@ Alpha 6 の構造共通化・Delta 基盤・S1/S2 着地後に拡張するエコ
 - **Beta 18（最終パリティ仕上げ・Megu 拡張本配線・フレーム無駄計算撤去・全 CI 緑化）**:
   - **最終パリティ**: `InventoryPaperDollPass` によるライブ 3D プレイヤー・ペーパードール（Survival + Creative）、金床／エンチャント台／ビーコンの Vanilla 1.21.1 座標・スプライト刷新、10 象徴エンティティ（クリーパー・ウィザー・アイアンゴーレム・クモ／洞窟グモ・ガスト・ブリーズ・ウォーデン・ボート・トロッコ）の `ModelPart.Cube` 造形、壁掛け旗／看板／吊り看板の `canSurvive`＋`updateShape` 連鎖ドロップ、多次元 `dispatch_damage_pre`。
   - **Megu 拡張の本配線＆最適化・整理**: 土地保護（Claims）の乗り物境界 (`step_live_vehicle`) およびメイス／ウィンドバースト吹き飛ばし (`wind_burst_apply`) 結線、手持ち／額縁地図の毎フレーム再ステージング、外部シェーダーパック失敗時のバニラ保護＋画面通知 (`take_notice`)、`shadowlight`/`lazycatchup` 統合サーバー即時反映、HUD エフェクト文字列メモ化、ネームタグ投影前 top-32 絞り込み、空パス uniform 書き込みスキップ、旧デッドコード回避シム撤去・`specs/client-1211-parity-manifest.json` 266/266 `WIRED_LIVE` 同期。
+  - **超画質・音響・Claims/Portals 3 柱アーキテクチャ統合**:
+    - **超画質／GPU**: `VideoPreset`（Fast/Balanced/High/Ultra）実展開、`Clouds` 同期、`MeguNatural` での動的 `FluidSurface::Stylised` 水シェーダー切替＋セクション再ステージング、`MeguNatural` シェーディング階層統一＆4 段階シャドウ/HDR 差別化、`COMPOSITE_TERRAIN_WGSL` への `comfort_exposure`・`indirect_light_bounce`・雲影本配線＋`MEGU_ENHANCED_OPTICS_WGSL` 単一正本化。
+    - **音響／字幕**: 毎ブロック 10 バス音量リアルタイム追従、`active_music_voices` による BGM 途中切断根絶、重複ブロック音＆手書きテーブル撤去、音符ブロック楽器＆`jukebox_song` データ駆動 Records バス再生、`ui.button.click` Master バス化、`level_event` `global` 非減衰、`MusicContext`（タイトル／クレジット／エンドラ／水中）、`directional_audio` ITD、翻訳＋方向矢印付き字幕。
+    - **Claims 双方向 & Seamless Portals**: `megu_proto::claims_wire`（Tag 1/2/3）、既定ビルド対応 C2S `0x12` ネイティブ処理＆Configuration `minecraft:register`、参加／次元切替スナップショット＆6権限永続化、`KeyM` (`key.megu.claims`) 開閉＆ライブ同期、Seamless Portals サーバー側 `PortalProximityTracker`（`RegisterGate`＋`PrefetchHint`/`PrefetchCancel`）。
   - **全 CI / 5 OS リリース緑化**: Windows `\\?\` パス正規化（`native_launcher_qa.py`）、クリーンルーム `scoreboard_criteria` テスト、クリーンルーム `vanilla_mechanics_coverage_audit.py` データ駆動エンチャント判定。
 
-次段の `0.1.0` stable に向けた残作業（実機 Windows/macOS 最終スモークおよび Claims GUI 双方向配線）は [TODO.md](../TODO.md) で追跡する。
+次段の `0.1.0` stable に向けた残作業（実機 Windows/macOS 最終スモーク、ネイティブ近接ボイス入力、GPU 遠景 LOD）は [TODO.md](../TODO.md) で追跡する。
 
 ## 横断規律
 

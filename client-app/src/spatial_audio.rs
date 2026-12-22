@@ -2859,6 +2859,27 @@ pub enum SubtitleDirection {
     Behind,
 }
 
+/// Direction bucket for a listener-relative azimuth in radians (`SubtitleOverlay`
+/// — `+az` is to the listener's right, `0` straight ahead).
+///
+/// One law for every path: the spatialized engine
+/// ([`SpatialAudioEngine::subtitle_cue`]) and the vanilla-mode cue
+/// ([`vanilla_subtitle_cue`]) both bucket through here, so a positional sound
+/// shows the same `<`/`>`/`v` arrow whether or not Megu 3D audio is enabled —
+/// the vanilla default must not flatten every direction to `Center`.
+pub fn subtitle_direction_from_azimuth(az: f32) -> SubtitleDirection {
+    let az = if az.is_finite() { az } else { 0.0 };
+    if az.abs() < 0.6 {
+        SubtitleDirection::Center
+    } else if az.abs() > 2.55 {
+        SubtitleDirection::Behind
+    } else if az > 0.0 {
+        SubtitleDirection::Right
+    } else {
+        SubtitleDirection::Left
+    }
+}
+
 /// What the client subtitle line needs: which side indicator to draw and how
 /// loud the sound is perceived (after distance, occlusion, and reverb).
 #[derive(Clone, Debug, PartialEq)]
@@ -4065,18 +4086,8 @@ impl SpatialAudioEngine {
     /// Directional + loudness summary for the client subtitle line, derived
     /// from the same geometry the DSP uses. Zero work when no analyze ran.
     pub fn subtitle_cue(&self) -> SpatialSubtitleCue {
-        let az = self.az_rel;
-        let direction = if az.abs() < 0.6 {
-            SubtitleDirection::Center
-        } else if az.abs() > 2.55 {
-            SubtitleDirection::Behind
-        } else if az > 0.0 {
-            SubtitleDirection::Right
-        } else {
-            SubtitleDirection::Left
-        };
         SpatialSubtitleCue {
-            direction,
+            direction: subtitle_direction_from_azimuth(self.az_rel),
             loudness: (self.direct_gain * 1.6 + self.scene.wet_gain * 0.15).clamp(0.0, 1.0),
             distance_m: self.distance_m,
             label: String::new(),
@@ -4146,25 +4157,168 @@ fn listener_basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]
 /// `SpatialAudioEngine::set_max_range` applies). A source coincident with the
 /// listener returns `voice_gain` on both channels (no pan, no fade) instead of
 /// the equal-power split.
+///
+/// [`vanilla_spatial_image`] is the same law with the optional
+/// `directionalAudio` interaural lag folded in; this pair-only form is the
+/// pan without that cue (`directional = false`).
 pub fn vanilla_spatial_gains(
     listener: &ListenerPose,
     source_pos: [f32; 3],
     max_range_m: f32,
     voice_gain: f32,
 ) -> (f32, f32) {
+    vanilla_spatial_image(listener, source_pos, max_range_m, voice_gain, false, 0).gains()
+}
+
+/// Interaural-time-difference ceiling of the vanilla `directionalAudio` cue:
+/// the far ear lags the near ear by at most the half path difference of a
+/// human head (~0.63 ms ≈ 30 frames at 48 kHz), the bound OpenAL's HRTF
+/// renderer works to. Vanilla owner: `options.directionalAudio` (the
+/// `SoundOptionsScreen` toggle, `frj` in the audit trail) requests HRTF
+/// rendering from the OpenAL device; Megu owner: [`vanilla_spatial_image`]'s
+/// per-ear delay, which reproduces that stereo cue on top of the vanilla
+/// linear distance law **without** any Megu ITD/ILD/occlusion/reverb DSP.
+pub const VANILLA_MAX_ITD_SECONDS: f32 = 0.00063;
+
+/// One vanilla positional voice's stereo image: the equal-power pan gains plus
+/// the per-ear lag (in frames at the caller's sample rate) that carries the
+/// `directionalAudio` HRTF cue. Both lags are `0.0` unless the caller asked for
+/// the directional image, so the plain vanilla path stays a pure pan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaSpatialImage {
+    /// Gain applied to the left ear.
+    pub gain_l: f32,
+    /// Gain applied to the right ear.
+    pub gain_r: f32,
+    /// Frames the left ear lags the mono source (`0.0` = near/centered ear).
+    pub delay_l: f32,
+    /// Frames the right ear lags the mono source.
+    pub delay_r: f32,
+}
+
+impl VanillaSpatialImage {
+    /// The pan pair, in [`vanilla_spatial_gains`] shape.
+    pub fn gains(self) -> (f32, f32) {
+        (self.gain_l, self.gain_r)
+    }
+
+    /// `true` when the `directionalAudio` cue delays an ear, i.e. the caller
+    /// must render through an interaural history instead of a plain pan.
+    pub fn is_delayed(&self) -> bool {
+        self.delay_l > 0.0 || self.delay_r > 0.0
+    }
+}
+
+/// Mono history frames a vanilla `directionalAudio` voice retains: one
+/// maximum interaural lag ([`VANILLA_MAX_ITD_SECONDS`] at 48 kHz ≈ 31 frames)
+/// plus interpolation slack, rounded up to a power of two so the wrap is a
+/// mask. 256 bytes per voice — no allocation, no DSP state beyond this ring.
+pub const VANILLA_ITD_RING: usize = 64;
+
+/// Mono history that turns [`VanillaSpatialImage`]'s per-ear lags into the
+/// vanilla `directionalAudio` HRTF cue: [`Self::frame`] takes one mono sample
+/// and returns the pair each ear receives, the far ear lagging by its
+/// fractional delay. Linear interpolation, no filter state — the vanilla path
+/// gains a stereo cue and nothing else (still no occlusion, no reverb, no
+/// head-shadow filter).
+#[derive(Clone, Copy, Debug)]
+pub struct InterauralDelay {
+    hist: [f32; VANILLA_ITD_RING],
+    wpos: usize,
+}
+
+impl Default for InterauralDelay {
+    fn default() -> Self {
+        Self {
+            hist: [0.0; VANILLA_ITD_RING],
+            wpos: 0,
+        }
+    }
+}
+
+impl InterauralDelay {
+    /// Empty history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop the retained history (voice re-admission).
+    pub fn reset(&mut self) {
+        self.hist = [0.0; VANILLA_ITD_RING];
+        self.wpos = 0;
+    }
+
+    /// Push one mono frame and read back `(left, right)` for `image`'s per-ear
+    /// lags. With both lags zero this returns the sample unchanged on both
+    /// ears — bit-identical to the plain pan of [`vanilla_spatial_gains`].
+    pub fn frame(&mut self, sample: f32, image: &VanillaSpatialImage) -> (f32, f32) {
+        self.hist[self.wpos] = if sample.is_finite() { sample } else { 0.0 };
+        let out = (self.read(image.delay_l), self.read(image.delay_r));
+        self.wpos = (self.wpos + 1) & (VANILLA_ITD_RING - 1);
+        out
+    }
+
+    /// Fractional read `delay` frames behind the newest sample.
+    fn read(&self, delay: f32) -> f32 {
+        let max = (VANILLA_ITD_RING - 2) as f32;
+        let d = if delay.is_finite() {
+            delay.clamp(0.0, max)
+        } else {
+            0.0
+        };
+        let whole = d.floor();
+        let frac = d - whole;
+        let idx0 = (self.wpos + VANILLA_ITD_RING - whole as usize) & (VANILLA_ITD_RING - 1);
+        let idx1 = (idx0 + VANILLA_ITD_RING - 1) & (VANILLA_ITD_RING - 1);
+        let a = self.hist[idx0];
+        let b = self.hist[idx1];
+        a + (b - a) * frac
+    }
+}
+
+/// Full vanilla-mode positional image: the [`vanilla_spatial_gains`] pan pair
+/// plus, when `directional` is set, the per-ear lag of the `directionalAudio`
+/// HRTF cue. `sample_rate` is only read for that conversion. Everything else —
+/// the linear range fade, the sin-azimuth pan, the coincident/non-finite
+/// guards — is the vanilla OpenAL law documented on
+/// [`vanilla_spatial_gains`], so both entry points stay one implementation.
+pub fn vanilla_spatial_image(
+    listener: &ListenerPose,
+    source_pos: [f32; 3],
+    max_range_m: f32,
+    voice_gain: f32,
+    directional: bool,
+    sample_rate: u32,
+) -> VanillaSpatialImage {
     let base_gain = if voice_gain.is_finite() {
         voice_gain.max(0.0)
     } else {
         0.0
     };
+    let silent = VanillaSpatialImage {
+        gain_l: 0.0,
+        gain_r: 0.0,
+        delay_l: 0.0,
+        delay_r: 0.0,
+    };
     let d = sub3(source_pos, listener.position);
     let dist = norm3(d);
     if !dist.is_finite() {
-        return (0.0, 0.0);
+        return silent;
     }
+    let max_lag = if directional {
+        (VANILLA_MAX_ITD_SECONDS * sample_rate.max(1) as f32).max(0.0)
+    } else {
+        0.0
+    };
     if dist < 1e-6 {
-        // Coincident source: centered, no fade.
-        return (base_gain, base_gain);
+        // Coincident source: centered, no fade, no interaural difference.
+        return VanillaSpatialImage {
+            gain_l: base_gain,
+            gain_r: base_gain,
+            delay_l: 0.0,
+            delay_r: 0.0,
+        };
     }
     let u = [d[0] / dist, d[1] / dist, d[2] / dist];
     let (fwd, right, _) = listener_basis(listener.yaw_deg, listener.pitch_deg);
@@ -4179,10 +4333,73 @@ pub fn vanilla_spatial_gains(
         1.0
     };
     let g = base_gain * range_fade;
-    (
-        g * ((1.0 - pan) * 0.5).sqrt(),
-        g * ((1.0 + pan) * 0.5).sqrt(),
-    )
+    VanillaSpatialImage {
+        gain_l: g * ((1.0 - pan) * 0.5).sqrt(),
+        gain_r: g * ((1.0 + pan) * 0.5).sqrt(),
+        // The far ear lags: `pan > 0` sits to the right, so the left ear
+        // arrives later. The near ear keeps zero lag, so a centered source
+        // stays phase-identical on both ears.
+        delay_l: max_lag * pan.max(0.0),
+        delay_r: max_lag * (-pan).max(0.0),
+    }
+}
+
+/// Vanilla-mode subtitle cue for a positional voice: the listener-relative
+/// azimuth bucket ([`subtitle_direction_from_azimuth`]) plus the linear
+/// range-law loudness, straight from the (listener, source) pair.
+///
+/// A spatialized voice reads its cue off `SpatialAudioEngine::az_rel`, but a
+/// `SpatialAudioPreset::Off` positional voice renders through
+/// [`vanilla_spatial_image`] and owns no engine. Deriving the direction here
+/// keeps the vanilla default honest: without it every subtitle collapsed to
+/// `Center` and the `<` / `>` arrows never appeared for real positional
+/// sounds. Relative/UI/global (2D) sounds have no direction at all and stay
+/// `Center` on the caller's side.
+pub fn vanilla_subtitle_cue(
+    listener: &ListenerPose,
+    source_pos: [f32; 3],
+    max_range_m: f32,
+    voice_gain: f32,
+) -> SpatialSubtitleCue {
+    let base_gain = if voice_gain.is_finite() {
+        voice_gain.max(0.0)
+    } else {
+        0.0
+    };
+    let d = sub3(source_pos, listener.position);
+    let dist = norm3(d);
+    if !dist.is_finite() {
+        return SpatialSubtitleCue {
+            direction: SubtitleDirection::Center,
+            loudness: 0.0,
+            distance_m: 0.0,
+            label: String::new(),
+        };
+    }
+    let range_fade = if max_range_m.is_finite() && max_range_m > 0.0 {
+        (1.0 - dist / max_range_m).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let loudness = (base_gain * range_fade).clamp(0.0, 1.0);
+    if dist < 1e-6 {
+        // Coincident with the listener: no direction to report.
+        return SpatialSubtitleCue {
+            direction: SubtitleDirection::Center,
+            loudness,
+            distance_m: 0.0,
+            label: String::new(),
+        };
+    }
+    let u = [d[0] / dist, d[1] / dist, d[2] / dist];
+    let (fwd, right, _) = listener_basis(listener.yaw_deg, listener.pitch_deg);
+    let az = dot3(u, right).atan2(dot3(u, fwd));
+    SpatialSubtitleCue {
+        direction: subtitle_direction_from_azimuth(az),
+        loudness,
+        distance_m: dist,
+        label: String::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------

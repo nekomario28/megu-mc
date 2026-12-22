@@ -3240,6 +3240,64 @@ fn live_claim_world_key(dim: DimId, cx: i32, cz: i32) -> Option<ClaimChunkKey> {
     ClaimChunkKey::new(dim.dimension_id(), cx, cz).ok()
 }
 
+/// The `ClaimPermissionSet` rows claim-GUI permission bit `index` drives.
+///
+/// The GUI's six rows are `megu_proto::claims_wire`'s bit order
+/// (`0=Build, 1=Containers, 2=DoorsAndSwitches, 3=Redstone, 4=EntityInteract,
+/// 5=Explosions`); the durable matrix on `ClaimsWorld` is the owner of the
+/// permissions and has different rows, so this is the single mapping between
+/// them:
+///
+/// * Build drives both `block_break` and `block_place`.
+/// * Doors/buttons/levers and redstone share `redstone_and_doors` — the world
+///   has one row for both, so bits 2 and 3 always read back together.
+/// * EntityInteract drives `entity_interact` and `entity_damage`.
+/// * Explosions drives nothing: explosions are decided claim-wide by
+///   `ClaimProtectionConfig::protect_explosions` in
+///   `ClaimsWorld::claim_wide_action`, and no per-player row for them exists
+///   in `ClaimPermissionSet`. That gap is debt against `ClaimsWorld`; this
+///   surface reports it instead of writing a permission nothing reads.
+fn apply_claim_perm_bit(perms: &mut ClaimPermissionSet, index: u8, allowed: bool) -> bool {
+    match index {
+        0 => {
+            perms.block_break = allowed;
+            perms.block_place = allowed;
+        }
+        1 => perms.containers = allowed,
+        2 | 3 => perms.redstone_and_doors = allowed,
+        4 => {
+            perms.entity_interact = allowed;
+            perms.entity_damage = allowed;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Whether claim-GUI permission bit `index` reads back as granted: only when
+/// every row it drives is on, so a partly granted pair (`block_break` without
+/// `block_place`) never reports a full grant.
+fn claim_perm_bit_allows(perms: &ClaimPermissionSet, index: u8) -> bool {
+    match index {
+        0 => perms.block_break && perms.block_place,
+        1 => perms.containers,
+        2 | 3 => perms.redstone_and_doors,
+        4 => perms.entity_interact && perms.entity_damage,
+        _ => false,
+    }
+}
+
+/// The claim-GUI bit mask `perms` implies, for the `megu:claims_v1` roster.
+fn claim_perm_bits_of(perms: &ClaimPermissionSet) -> u8 {
+    let mut bits = 0u8;
+    for index in 0..megu_proto::claims_wire::CLAIM_PERM_COUNT {
+        if claim_perm_bit_allows(perms, index) {
+            bits |= 1 << index;
+        }
+    }
+    bits
+}
+
 impl LiveClaims {
     fn empty(dir: Option<std::path::PathBuf>) -> Self {
         Self {
@@ -3417,6 +3475,79 @@ impl LiveClaims {
         self.persist();
     }
 
+    /// Apply one claim-GUI permission bit for `target_name` inside
+    /// `owner_name`'s `main` claims, writing the durable matrix and
+    /// persisting. `false` when the bit has no per-player row in that matrix
+    /// (bit 5, Explosions — see [`apply_claim_perm_bit`]).
+    fn set_player_permission_bit(
+        &mut self,
+        owner_name: &str,
+        target_name: &str,
+        perm_index: u8,
+        allowed: bool,
+    ) -> bool {
+        let sub = SubClaimId::main();
+        let mut perms = self
+            .world
+            .protection_config(owner_name, &sub)
+            .player_overrides
+            .get(target_name)
+            .copied()
+            .unwrap_or_else(ClaimPermissionSet::denied_all);
+        if !apply_claim_perm_bit(&mut perms, perm_index, allowed) {
+            return false;
+        }
+        if perms == ClaimPermissionSet::denied_all() {
+            // Nothing granted is the same statement as "no override": drop the
+            // row so party/ally and `everyone_else` rules decide again.
+            self.world
+                .clear_player_permission_override(owner_name, &sub, target_name);
+        } else {
+            self.world
+                .set_player_permission_override(owner_name, &sub, target_name, perms);
+        }
+        self.sync_record_trust(owner_name, target_name);
+        self.persist();
+        true
+    }
+
+    /// Drop every per-player override `target_name` holds inside
+    /// `owner_name`'s `main` claims, and the trust the `/megu claim trust`
+    /// view shows, then persist.
+    fn revoke_player_permissions(&mut self, owner_name: &str, target_name: &str) {
+        let sub = SubClaimId::main();
+        self.world
+            .clear_player_permission_override(owner_name, &sub, target_name);
+        self.sync_record_trust(owner_name, target_name);
+        self.persist();
+    }
+
+    /// Keep each of `owner_name`'s live records in step with the world matrix
+    /// after a granular edit: a full `trusted_builder` grant reads back as
+    /// per-chunk trust (the same predicate [`Self::rebuild_records`] derives on
+    /// load), and anything less is world-only. The world override is keyed per
+    /// `(owner, sub-claim)`, so it applies to every chunk the owner holds —
+    /// which is why the sync walks all of them.
+    fn sync_record_trust(&mut self, owner_name: &str, target_name: &str) {
+        let sub = SubClaimId::main();
+        let full = self
+            .world
+            .protection_config(owner_name, &sub)
+            .player_overrides
+            .get(target_name)
+            .is_some_and(|perms| *perms == ClaimPermissionSet::trusted_builder());
+        for record in self.records.values_mut() {
+            if record.owner != owner_name {
+                continue;
+            }
+            if full {
+                record.trusted.insert(target_name.to_owned());
+            } else {
+                record.trusted.remove(target_name);
+            }
+        }
+    }
+
     /// Mutate the backing world for an operation the map does not mirror
     /// (permission matrices, party create/join/leave, forceload), then
     /// persist — the one door that keeps every state change durable.
@@ -3439,7 +3570,9 @@ impl LiveClaims {
     /// The shared verdict behind the player-facing helpers: a live-record
     /// owner or per-chunk trusted name always passes; everyone else takes the
     /// world's full matrix (per-player overrides, party/ally trust,
-    /// `everyone_else`, the `protect_*` floor).
+    /// `everyone_else`, the `protect_*` floor). A partial grant written by the
+    /// claim GUI lives only in that matrix — it never enters `trusted` — so
+    /// this fall-through is what makes a granular permission take effect.
     fn player_allowed(
         &self,
         dim: DimId,
@@ -3480,6 +3613,342 @@ static LIVE_CLAIM_QUOTA: AtomicUsize = AtomicUsize::new(256);
 
 fn live_claim_quota() -> usize {
     LIVE_CLAIM_QUOTA.load(Ordering::Relaxed)
+}
+
+// ------------------------------------------------- `megu:claims_v1` channel
+//
+// The play-phase `0x19` half of the claim channel: the tag-1 chunk snapshot a
+// client needs the moment it starts watching a dimension, the tag-2 GUI
+// metadata (quota, cost, known-player roster), and the tag-3 actions the GUI
+// sends back. `megu_proto::claims_wire` owns the bytes; this file owns the
+// translation between those bytes and the live claim store.
+
+/// How many chunk entries one snapshot batch carries. The codec caps a batch at
+/// `MAX_WIRE_CLAIMS_PER_BATCH` (4096), and an owner's whole quota fits one
+/// batch, so a normal snapshot is a single frame per dimension.
+const CLAIMS_SNAPSHOT_BATCH: usize = 4096;
+
+/// The starter allowance the GUI renders beside the cost row: the first claim a
+/// player stakes is the one shown as free. The cost itself is
+/// `WireCostPreview::Free`, because this server's claim mode is a quota, not a
+/// price.
+const CLAIMS_STARTER_FREE_CHUNKS: u32 = 1;
+
+/// Claim-GUI permission grants that the durable matrix cannot represent (bit
+/// 5, Explosions) are reported once per process rather than silently dropped.
+static CLAIMS_UNREPRESENTABLE_PERM_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Malformed claim-GUI actions. The client is never disconnected for one — a
+/// bad frame is a version mismatch, not an attack — so the count is the only
+/// evidence it happened.
+static CLAIMS_C2S_DECODE_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Frame one `megu:claims_v1` payload as the play-phase `0x19` custom payload
+/// body. `None` when the codec refuses the channel/payload pair, which the log
+/// line reports rather than leaving a client's overlay to stall silently.
+fn claims_frame_body(payload: &[u8]) -> Option<Vec<u8>> {
+    match megu_proto::claims_wire::encode_custom_payload_frame(
+        megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1,
+        payload,
+    ) {
+        Ok(body) => Some(body),
+        Err(error) => {
+            eprintln!("[spine] claims frame refused: {error}");
+            None
+        }
+    }
+}
+
+/// The tag-1 chunk snapshot payload for `dim`: every claimed chunk there, as
+/// one or more `ClaimsWireBatch` payloads. The batch objects come from the
+/// durable store (`ClaimsWorld::dimension_wire_batches`), so the snapshot and
+/// the per-tick delta feed carry the same entries; the framing is
+/// `megu_proto::claims_wire`'s, the same owner the client decodes with.
+fn claims_snapshot_payloads(store: &LiveClaims, dim: DimId) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for batch in store
+        .world
+        .dimension_wire_batches(dim.dimension_id(), CLAIMS_SNAPSHOT_BATCH)
+    {
+        match megu_server_files::claims_wire::encode_claims_batch(&batch) {
+            Ok(payload) => out.push(payload),
+            Err(error) => eprintln!(
+                "[spine] claims snapshot for {} refused: {error}",
+                dim.dimension_id()
+            ),
+        }
+    }
+    out
+}
+
+/// The tag-2 claim-GUI metadata for `client` in `dim`: how much of the quota
+/// the client uses, what the next claim costs, and every player the server has
+/// seen (plus everyone online now) with the exact permission bits the client's
+/// own roster rows carry.
+fn claims_ui_metadata(
+    store: &LiveClaims,
+    client: &Client,
+    dim: DimId,
+    online: &[std::sync::Arc<Client>],
+) -> megu_proto::claims_wire::ClaimsUiMetadata {
+    use megu_proto::claims_wire::{ClaimsUiMetadata, WireCostPreview, WireRosterEntry};
+
+    let dimension = dim.dimension_id();
+    let claims_used = store
+        .world
+        .claims()
+        .iter()
+        .filter(|(key, claim)| {
+            key.dimension == dimension
+                && matches!(&claim.owner, ClaimOwner::Player(owner) if owner == &client.name)
+        })
+        .count();
+    let sub = SubClaimId::main();
+    let overrides = store
+        .world
+        .protection_config(&client.name, &sub)
+        .player_overrides;
+    let perm_bits_for = |name: &str| overrides.get(name).map_or(0, claim_perm_bits_of);
+
+    // The roster is the durable "everyone who ever joined" list plus anyone
+    // online who has not been recorded yet, in UUID order, without the client
+    // themself.
+    let mut roster: Vec<(String, String, bool)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (uuid, record) in store.world.known_players() {
+        if uuid == &uuid_text(&client.uuid) {
+            continue;
+        }
+        seen.insert(uuid.clone());
+        roster.push((uuid.clone(), record.name.clone(), false));
+    }
+    for other in online {
+        if other.eid == client.eid {
+            continue;
+        }
+        let uuid = uuid_text(&other.uuid);
+        if !seen.insert(uuid.clone()) {
+            continue;
+        }
+        roster.push((uuid, other.name.clone(), true));
+    }
+    for entry in &mut roster {
+        if let Some(other) = online.iter().find(|c| uuid_text(&c.uuid) == entry.0) {
+            entry.1 = other.name.clone();
+            entry.2 = true;
+        }
+    }
+    roster.sort_by(|a, b| a.0.cmp(&b.0));
+    // The codec rejects an oversized roster outright, which would leave the GUI
+    // without any metadata on a busy server; truncate to the wire cap instead so
+    // the quota and cost rows still arrive.
+    roster.truncate(megu_proto::claims_wire::MAX_WIRE_ROSTER_ENTRIES);
+
+    let mut meta = ClaimsUiMetadata::new(
+        dimension,
+        claims_used as u32,
+        live_claim_quota() as u32,
+        CLAIMS_STARTER_FREE_CHUNKS,
+        WireCostPreview::Free,
+    );
+    meta.roster = roster
+        .into_iter()
+        .map(|(uuid, name, online)| WireRosterEntry {
+            perm_bits: perm_bits_for(&name),
+            uuid,
+            name,
+            online,
+        })
+        .collect();
+    meta
+}
+
+/// Send one player their `megu:claims_v1` snapshot for `dim`: the tag-1 chunk
+/// batches, then the tag-2 metadata. Called on join, on a dimension change, on
+/// `RequestSync` and after every client action, so the overlay never paints a
+/// stale claim or a stale quota.
+///
+/// The claim store learns the player here (`record_player_seen`) — that is what
+/// makes them a roster row for every owner's GUI — and every payload is built
+/// before the socket lock is taken, so no claim-store lock is ever held across
+/// a write.
+fn send_claims_snapshot_to_client(client: &Client, dim: DimId) {
+    let online = client_snapshot();
+    let mut payloads = Vec::new();
+    {
+        let mut store = lock_recover(live_claims());
+        store.world.record_player_seen(
+            &uuid_text(&client.uuid),
+            &client.name,
+            TICK.load(Ordering::Relaxed),
+        );
+        payloads.extend(claims_snapshot_payloads(&store, dim));
+        let meta = claims_ui_metadata(&store, client, dim, &online);
+        drop(store);
+        match megu_proto::claims_wire::encode_claims_metadata(&meta) {
+            Ok(payload) => payloads.push(payload),
+            Err(error) => eprintln!(
+                "[spine] claims metadata for {} refused: {error}",
+                client.name
+            ),
+        }
+    }
+    let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+    for payload in payloads {
+        let Some(body) = claims_frame_body(&payload) else {
+            continue;
+        };
+        if send_packet(&mut sock, 0x19, body).is_err() {
+            return;
+        }
+    }
+}
+
+/// Claim one chunk for `client` from the claim GUI. Refusals are silent to the
+/// client — the metadata re-send that follows every action tells them what
+/// actually happened — but they are the same rules `/megu claim here` applies:
+/// another player's claim is never taken, the claimable-dimension list is
+/// honoured, and the per-player quota binds unless the actor is an operator.
+fn claims_c2s_claim_chunk(client: &Client, dim: DimId, cx: i32, cz: i32) {
+    let key = (dim, cx, cz);
+    let mut store = lock_recover(live_claims());
+    let tick = TICK.load(Ordering::Relaxed);
+    store
+        .world
+        .record_player_seen(&uuid_text(&client.uuid), &client.name, tick);
+    let is_op = client_permission_level(client) >= 4;
+    if !is_op
+        && store
+            .world
+            .allowed_claim_dimensions()
+            .is_some_and(|dims| !dims.contains(dim.dimension_id()))
+    {
+        return;
+    }
+    if store.get(&key).is_some() {
+        // Already claimed by somebody — this player's claim is a no-op, another
+        // player's is refused exactly like the command path refuses it.
+        return;
+    }
+    if let Some(world_key) = live_claim_world_key(key.0, key.1, key.2) {
+        let claimed_by_other = store.world.claim_at(&world_key).is_some_and(|claim| {
+            !matches!(&claim.owner, ClaimOwner::Player(owner) if owner == &client.name)
+        });
+        if claimed_by_other {
+            return;
+        }
+    }
+    let owned = store
+        .records
+        .values()
+        .filter(|record| record.owner == client.name)
+        .count();
+    if !is_op && owned >= live_claim_quota() {
+        return;
+    }
+    store.insert(
+        key,
+        LiveClaimRecord {
+            owner: client.name.clone(),
+            trusted: Default::default(),
+            created_tick: tick,
+        },
+    );
+}
+
+/// Release one chunk from the claim GUI. Only the owner or an operator may, the
+/// same gate `/megu claim unclaim` uses (operators through `admin-unclaim`).
+fn claims_c2s_unclaim_chunk(client: &Client, dim: DimId, cx: i32, cz: i32) {
+    let key = (dim, cx, cz);
+    let mut store = lock_recover(live_claims());
+    let is_op = client_permission_level(client) >= 4;
+    let owned = store
+        .get(&key)
+        .is_some_and(|record| record.owner == client.name);
+    if owned || is_op {
+        store.remove(&key);
+    }
+}
+
+/// Apply one claim-GUI permission toggle for `target_uuid` inside the acting
+/// player's claims, then refresh the actor's metadata. The uuid resolves
+/// through the claim store's roster, so a GUI that only knows the UUID still
+/// addresses the name-keyed matrix the rest of the server uses.
+fn claims_c2s_set_permission(
+    client: &Client,
+    target_uuid: &str,
+    permission_index: u8,
+    allowed: bool,
+) {
+    let mut store = lock_recover(live_claims());
+    let target_name = store.actor_name(target_uuid);
+    if target_name == client.name {
+        // Granting yourself permission inside your own claim is a no-op; the
+        // owner row is unconditional in `ClaimsWorld`.
+        return;
+    }
+    if !store.set_player_permission_bit(&client.name, &target_name, permission_index, allowed)
+        && !CLAIMS_UNREPRESENTABLE_PERM_REPORTED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!(
+            "[spine] claim permission row {permission_index} has no per-player owner in the \
+             claim matrix; explosions are a claim-wide setting (`protect_explosions`)"
+        );
+    }
+}
+
+/// Drop every permission override the acting player granted to `target_uuid`.
+fn claims_c2s_revoke_player(client: &Client, target_uuid: &str) {
+    let mut store = lock_recover(live_claims());
+    let target_name = store.actor_name(target_uuid);
+    if target_name == client.name {
+        return;
+    }
+    store.revoke_player_permissions(&client.name, &target_name);
+}
+
+/// C2S `megu:claims_v1` (`0x12`): decode one claim-GUI action, apply it to the
+/// live claim store, flush the resulting chunk deltas and re-send the actor's
+/// snapshot. A malformed payload fails closed — counted and reported, never a
+/// disconnect — because the channel is additive and a version mismatch must not
+/// cost a player their session.
+fn handle_claims_c2s(client: &Client, payload: &[u8]) {
+    let action = match megu_proto::claims_wire::decode_claims_c2s(payload) {
+        Ok(action) => action,
+        Err(error) => {
+            let errors = CLAIMS_C2S_DECODE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+            if errors == 1 {
+                eprintln!(
+                    "[spine] {} sent a malformed `megu:claims_v1` action ({error}); ignoring it",
+                    client.name
+                );
+            }
+            return;
+        }
+    };
+    let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+    match action {
+        megu_proto::claims_wire::ClaimsClientAction::RequestSync => {}
+        megu_proto::claims_wire::ClaimsClientAction::ClaimChunk { cx, cz } => {
+            claims_c2s_claim_chunk(client, dim, cx, cz);
+        }
+        megu_proto::claims_wire::ClaimsClientAction::UnclaimChunk { cx, cz } => {
+            claims_c2s_unclaim_chunk(client, dim, cx, cz);
+        }
+        megu_proto::claims_wire::ClaimsClientAction::SetPlayerPermission {
+            player_uuid,
+            permission_index,
+            allowed,
+        } => claims_c2s_set_permission(client, &player_uuid, permission_index, allowed),
+        megu_proto::claims_wire::ClaimsClientAction::RevokePlayer { player_uuid } => {
+            claims_c2s_revoke_player(client, &player_uuid);
+        }
+    }
+    // The claim store's own revision queue carries the chunk deltas to every
+    // player standing in the affected dimension; the actor's own metadata must
+    // follow immediately so the GUI's quota and roster agree with the write.
+    claims_sync_tick();
+    send_claims_snapshot_to_client(client, dim);
 }
 
 /// Spawn-protection radius in blocks around the world spawn; `0` (the
@@ -3545,7 +4014,10 @@ fn is_under_spawn_protection(dim: DimId, x: i32, z: i32, op_level: u8) -> bool {
 /// `/megu claim` commands write. A chunk the map does not key but the
 /// persistent world does (a claim restored without a session record, or a
 /// server/admin claim) falls back to the `ClaimsWorld` block verdict, so the
-/// durable store is authoritative wherever the live view is silent.
+/// durable store is authoritative wherever the live view is silent. A granular
+/// grant from the claim GUI (`SetPlayerPermission` on the Build row) lives only
+/// in that matrix, so it rides the same fall-through rather than being refused
+/// by the record's short `trusted` set.
 fn can_player_modify_block(
     dim: DimId,
     x: i32,
@@ -3559,18 +4031,8 @@ fn can_player_modify_block(
     if is_under_spawn_protection(dim, x, z, op_level) {
         return false;
     }
-    let key = claim_chunk_key(dim, x, z);
     let claims = lock_recover(live_claims());
-    if let Some(record) = claims.get(&key) {
-        return record.owner == player_name || record.trusted.contains(player_name);
-    }
-    match live_claim_world_key(key.0, key.1, key.2) {
-        Some(wkey) => claims
-            .world
-            .check_action(&wkey, Some(player_name), ClaimAction::BlockBreak)
-            .is_allowed(),
-        None => true,
-    }
+    claims.player_allowed(dim, x, z, player_name, ClaimAction::BlockBreak)
 }
 
 /// The shared body of the player-facing claim helpers: an op bypasses like
