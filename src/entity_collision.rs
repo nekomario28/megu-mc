@@ -30,15 +30,18 @@ impl EntityAabb {
         }
     }
 
+    #[inline]
     fn min(self) -> [f64; 3] {
         [self.min_x, self.min_y, self.min_z]
     }
 
+    #[inline]
     fn max(self) -> [f64; 3] {
         [self.max_x, self.max_y, self.max_z]
     }
 
     /// 1.21.1 `AABB.move(double, double, double)` (`ewx.d(DDD)`).
+    #[inline]
     fn offset(self, dx: f64, dy: f64, dz: f64) -> Self {
         Self {
             min_x: self.min_x + dx,
@@ -51,6 +54,7 @@ impl EntityAabb {
     }
 
     /// 1.21.1 `AABB.expandTowards(double, double, double)` (`ewx.b(DDD)`).
+    #[inline]
     fn expand_towards(self, dx: f64, dy: f64, dz: f64) -> Self {
         Self {
             min_x: if dx < 0.0 { self.min_x + dx } else { self.min_x },
@@ -138,6 +142,7 @@ fn collect_block_collision_boxes(min: [f64; 3], max: [f64; 3]) -> Vec<([f64; 3],
 }
 
 /// 1.21.1 `Shapes.collide` (`exs.a(ji$a, ewx, Iterable, D)`) + `VoxelShape.collideX` (`exv.a(ja, ewx, D)`).
+#[inline]
 fn collide_axis(
     a_min: [f64; 3],
     a_max: [f64; 3],
@@ -153,6 +158,22 @@ fn collide_axis(
         1 => (0, 2),
         _ => (0, 1),
     };
+    // The four perpendicular overlap bounds are `VoxelShape.collideX`'s
+    // `findIndex` arguments and depend only on the (immutable) entity box, so
+    // they are the same f64 for every block box. Computing them once per axis
+    // instead of once per box is bit-identical — the expressions and their
+    // evaluation order do not change, only how often they run.
+    let lo1 = a_min[ax1] + 1e-7;
+    let hi1 = a_max[ax1] - 1e-7;
+    let lo2 = a_min[ax2] + 1e-7;
+    let hi2 = a_max[ax2] - 1e-7;
+    // The resolved axis's own bounds are just as invariant: `a_min`/`a_max` are
+    // copied in by value and never written, so these two loads hoist out of the
+    // per-box scan with the same reasoning.
+    let a_axis_min = a_min[axis];
+    let a_axis_max = a_max[axis];
+    let axis_hit_near = a_axis_min + 1e-7;
+    let axis_hit_far = a_axis_max - 1e-7;
     for &(b_min, b_max) in boxes {
         if dist.abs() < 1e-7 {
             return 0.0;
@@ -160,20 +181,16 @@ fn collide_axis(
         // VoxelShape.collideX perpendicular overlap bounds (`exv.a` bytecodes 104-208):
         // findIndex(ax, a_min + 1e-7) <= 0  <=>  a_min + 1e-7 < b_max
         // findIndex(ax, a_max - 1e-7) >= 0  <=>  a_max - 1e-7 >= b_min
-        if !(a_min[ax1] + 1e-7 < b_max[ax1]
-            && a_max[ax1] - 1e-7 >= b_min[ax1]
-            && a_min[ax2] + 1e-7 < b_max[ax2]
-            && a_max[ax2] - 1e-7 >= b_min[ax2])
-        {
+        if !(lo1 < b_max[ax1] && hi1 >= b_min[ax1] && lo2 < b_max[ax2] && hi2 >= b_min[ax2]) {
             continue;
         }
-        if dist > 0.0 && a_max[axis] - 1e-7 < b_min[axis] {
-            let e = b_min[axis] - a_max[axis];
+        if dist > 0.0 && axis_hit_far < b_min[axis] {
+            let e = b_min[axis] - a_axis_max;
             if e >= -1e-7 {
                 dist = dist.min(e);
             }
-        } else if dist < 0.0 && a_min[axis] + 1e-7 >= b_max[axis] {
-            let e = b_max[axis] - a_min[axis];
+        } else if dist < 0.0 && axis_hit_near >= b_max[axis] {
+            let e = b_max[axis] - a_axis_min;
             if e <= 1e-7 {
                 dist = dist.max(e);
             }
@@ -337,12 +354,18 @@ fn collect_candidate_step_up_heights(
                 break;
             }
             let f_norm = if f == 0.0 { 0.0 } else { f };
-            if !out.contains(&f_norm) {
-                out.push(f_norm);
-            }
+            out.push(f_norm);
         }
     }
+    // Vanilla collects into a sorted `TreeSet`. Pushing then deduplicating the
+    // sorted buffer keeps the same sorted, duplicate-free list as the previous
+    // per-push `contains` scan, without an O(n) membership probe per candidate.
+    // The sort is `total_cmp`, so equal values are adjacent; `f_norm` is never
+    // `-0.0` (the zero case is normalised above) and never NaN (`f` is the
+    // difference of two finite values), so `total_cmp` equality here is
+    // exactly value equality.
     out.sort_by(f32::total_cmp);
+    out.dedup_by(|a, b| (*a).total_cmp(b).is_eq());
 }
 
 /// Reusable buffers for one `entity_collide`: the world-box list of the
@@ -519,6 +542,7 @@ fn entity_collide(
 }
 
 /// Registry bounds for the mob types with explicit collision support.
+#[inline]
 fn mob_dimensions(etype: i64) -> (f32, f32) {
     match etype {
         3 | 6 | 16 | 19 | 22 | 23 | 77 | 87 | 91 | 100 | 124 => {

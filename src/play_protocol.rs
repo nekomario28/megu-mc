@@ -7439,6 +7439,11 @@ fn play_world_sound_except(
 ) {
     let body = sound_pkt_named_ex(name, source, x, y, z, volume, pitch);
     let radius = f64::from(volume).mul_add(16.0, 0.0).max(16.0);
+    // `body` is identical for every recipient, so the fanout encodes and
+    // compresses the frame once and hands the shared `Arc<[u8]>` to each
+    // listener instead of cloning the payload per recipient. The per-recipient
+    // gate (`update_packet`) still runs inside `send_broadcast_frame`.
+    let mut shared = None;
     for c in client_snapshot() {
         if exclude_eid == Some(c.eid) {
             continue;
@@ -7451,7 +7456,7 @@ fn play_world_sound_except(
             continue;
         }
         if let Ok(mut w) = c.sock.lock() {
-            let _ = send_packet(&mut w, 0x68, body.clone());
+            let _ = send_broadcast_frame(&mut w, &mut shared, 0x68, &body);
         }
     }
 }
@@ -12280,6 +12285,9 @@ fn end_portal_spawn_sound(dim: DimId, x: f64, y: f64, z: f64) {
         broadcast_packet(-1, 0x68, &p);
         return;
     }
+    // `p` is the same bytes for every Overworld listener in range, so one
+    // shared frame serves the whole fanout instead of a `Vec` clone each.
+    let mut shared = None;
     for c in client_snapshot() {
         if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
             continue;
@@ -12289,7 +12297,7 @@ fn end_portal_spawn_sound(dim: DimId, x: f64, y: f64, z: f64) {
             continue;
         }
         if let Ok(mut w) = c.sock.lock() {
-            let _ = send_packet(&mut w, 0x68, p.clone());
+            let _ = send_broadcast_frame(&mut w, &mut shared, 0x68, &p);
         }
     }
 }

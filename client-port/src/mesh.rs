@@ -316,6 +316,19 @@ pub(crate) struct MesherScratch {
     face_mask: [PackedFace; FACE_CELLS],
     pub(crate) quads: Vec<Quad>,
     pub(crate) sort_buf: Vec<(f64, u32)>,
+    /// Per-palette-entry derivation for [`load_interior_palette`]: the cell's
+    /// [`CellClass`] and its [`encode_fluid`] byte, so a compact section
+    /// classifies each palette entry once instead of once per cell and needs
+    /// no heap allocation of its own.
+    palette_classes: Vec<PaletteCellClass>,
+}
+
+/// One palette entry's fully derived interior-cell facts — the pair
+/// [`load_interior_palette`] looks up per cell.
+#[derive(Clone, Copy)]
+struct PaletteCellClass {
+    class: CellClass,
+    fluid: u8,
 }
 
 impl MesherScratch {
@@ -332,6 +345,7 @@ impl MesherScratch {
             face_mask: [PackedFace::default(); FACE_CELLS],
             quads: Vec::new(),
             sort_buf: Vec::new(),
+            palette_classes: Vec::new(),
         }
     }
 }
@@ -966,6 +980,7 @@ impl InteriorRow {
 
 /// Classifies one 16-cell interior row into `occ_dst`/`flags_dst` and returns
 /// its strip masks. This is the per-cell hot loop of [`load_interior`].
+#[inline]
 fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8], flags_dst: &mut [u8]) -> InteriorRow {
     let mut row = InteriorRow::default();
     for (x, &b) in row_blocks.iter().enumerate() {
@@ -1045,8 +1060,15 @@ pub(crate) fn load_interior_compact(
     }
 }
 
-/// [`load_interior_compact`]'s `Palette` arm: one [`classify_cell`] per palette
-/// entry, then one table lookup per cell through [`InteriorRow::apply`].
+/// [`load_interior_compact`]'s `Palette` arm: one [`classify_cell`] and one
+/// [`encode_fluid`] per palette entry, then one table lookup per cell through
+/// [`InteriorRow::apply`].
+///
+/// The table rides [`MesherScratch::palette_classes`] rather than a local
+/// `Vec`: a synced chunk arrives as `Palette`, so this ran once per section
+/// and paid a heap allocation each time. Deriving `encode_fluid` here also
+/// drops the per-cell `palette[index]` load the fluid plane used to repeat for
+/// all 4,096 cells.
 fn load_interior_palette(
     palette: &[Block],
     indices: &PaletteIndices,
@@ -1054,27 +1076,34 @@ fn load_interior_palette(
     sky_light: &[u8; LIGHT_BYTES],
     scratch: &mut MesherScratch,
 ) -> InteriorScan {
-    let mut classes = Vec::with_capacity(palette.len());
-    for &block in palette {
-        classes.push(classify_cell(block));
-    }
-    load_interior_rows(
+    // Moved out so the closures below can borrow the table while the driver
+    // holds `scratch` mutably; the capacity returns to the scratch at the end.
+    // `take` hands back an empty `Vec` that kept the old buffer.
+    let mut classes = std::mem::take(&mut scratch.palette_classes);
+    classes.clear();
+    classes.extend(palette.iter().map(|&block| PaletteCellClass {
+        class: classify_cell(block),
+        fluid: encode_fluid(block),
+    }));
+    let scan = load_interior_rows(
         block_light,
         sky_light,
         scratch,
         |row_idx: usize, occ_row: &mut [u8; EDGE], flags_row: &mut [u8; EDGE]| {
             let mut row = InteriorRow::default();
             for (x, &index) in indices.row(row_idx).iter().enumerate() {
-                row.apply(x, classes[index as usize], occ_row, flags_row);
+                row.apply(x, classes[index as usize].class, occ_row, flags_row);
             }
             row
         },
         |row_idx: usize, fluid_row: &mut [u8; EDGE]| {
             for (dst, &index) in fluid_row.iter_mut().zip(indices.row(row_idx).iter()) {
-                *dst = encode_fluid(palette[index as usize]);
+                *dst = classes[index as usize].fluid;
             }
         },
-    )
+    );
+    scratch.palette_classes = classes;
+    scan
 }
 
 /// The interior-row driver every [`load_interior`] arm shares: `scan_row`

@@ -16385,7 +16385,10 @@ impl Gen {
         };
         let (et, ms, sm) = self.chunk_surf_bounds(&cc);
         let chunk_surf_ref = Some((et, ms, &sm));
-        let mut rows = Vec::new();
+        // One row per section and no more: `min_y..top` stepped by 16 is the
+        // exact upper bound, so the growth-and-copy chain is paid once.
+        let sections = ((top - self.min_y) / 16).max(0) as usize;
+        let mut rows = Vec::with_capacity(sections);
         let mut new_marks: Vec<(u8, i32, i32, i32)> = Vec::new();
         let mut sy = self.min_y;
         while sy < top {

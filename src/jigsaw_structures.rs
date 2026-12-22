@@ -2903,6 +2903,9 @@ fn can_place_water_liquid(reg: &BReg, st: u32) -> bool {
     true
 }
 
+/// `dbg_proc` is `JIGSAW_DBG_PROC`, read once per placement by the caller. The
+/// gate sits inside the placement kernel's block×processor loop, so passing the
+/// answer down keeps even the cached environment read out of that loop.
 fn apply_processor(
     proc: &Processor,
     original: &BlockInfo,
@@ -2910,11 +2913,12 @@ fn apply_processor(
     pivot: Pos,
     reg: &BReg,
     target: &mut JigsawTarget<'_, '_>,
+    dbg_proc: bool,
 ) -> bool {
     match proc {
         Processor::BlockIgnore(names) => {
             let n = reg.name_of(current.state);
-            if std::env::var("JIGSAW_DBG_PROC").is_ok() {
+            if dbg_proc {
                 eprintln!("  BI name={n} hit={}", names.iter().any(|x| x == n));
             }
             if names.iter().any(|x| x == n) {
@@ -3045,8 +3049,14 @@ fn place_single_or_legacy<D: JigsawData>(
     };
     let raw_blocks = &tpl.palettes[palette_idx];
 
-    let mut kept_originals = Vec::new();
-    let mut processed = Vec::new();
+    // Both vectors take at most one entry per palette cell, which is the exact
+    // upper bound here.
+    let mut kept_originals = Vec::with_capacity(raw_blocks.len());
+    let mut processed = Vec::with_capacity(raw_blocks.len());
+    // Read once per placement instead of once per block per processor: a raw
+    // `std::env::var` at the block×processor site took the environ lock and
+    // allocated a `String` in the placement kernel's innermost iteration.
+    let dbg_proc = crate::trace_env::env_flag!("JIGSAW_DBG_PROC");
     for original in raw_blocks {
         let tp = transform_block(original.pos, Mirror::None, rot, (0, 0, 0));
         let mut current = original.clone();
@@ -3057,7 +3067,7 @@ fn place_single_or_legacy<D: JigsawData>(
         );
         let mut keep = true;
         for proc in &processors {
-            if std::env::var("JIGSAW_DBG_PROC").is_ok() {
+            if dbg_proc {
                 if let Processor::BlockIgnore(names) = proc {
                     eprintln!(
                         "PROC legacy={legacy} state={} name={} ignores={:?}",
@@ -3067,7 +3077,7 @@ fn place_single_or_legacy<D: JigsawData>(
                     );
                 }
             }
-            if !apply_processor(proc, original, &mut current, start_center, reg, target) {
+            if !apply_processor(proc, original, &mut current, start_center, reg, target, dbg_proc) {
                 keep = false;
                 break;
             }
@@ -3108,6 +3118,7 @@ fn place_single_or_legacy<D: JigsawData>(
                     start_center,
                     reg,
                     target,
+                    dbg_proc,
                 ) && (cand.pos != curr.pos || cand.state != curr.state || cand.nbt != curr.nbt)
                 {
                     replaced += 1;
@@ -3121,6 +3132,9 @@ fn place_single_or_legacy<D: JigsawData>(
     let apply_waterlogging = effective_ls == LiquidSettings::ApplyWaterlogging;
     let mut fluid_sources: HashSet<Pos> = HashSet::new();
     let mut to_waterlog: Vec<Pos> = Vec::new();
+    // One environment read per placement, not one per written block, and the
+    // registry name lookup only when the trace is actually on.
+    let dbg_air = crate::trace_env::env_flag!("JIGSAW_DBG_AIR");
 
     for info in processed {
         let p = info.pos;
@@ -3137,7 +3151,7 @@ fn place_single_or_legacy<D: JigsawData>(
             false
         };
         let placed = transform_state(info.state, Mirror::None, rot).unwrap_or(info.state);
-        if reg.name_of(placed) == "minecraft:air" && std::env::var("JIGSAW_DBG_AIR").is_ok() {
+        if dbg_air && reg.name_of(placed) == "minecraft:air" {
             eprintln!(
                 "AIRWRITE {},{},{} from {location} legacy={legacy} orig={} cur={} placed={}",
                 p.0,

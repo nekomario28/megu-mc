@@ -34,12 +34,14 @@ fn sin_table() -> &'static [f32; 65536] {
     })
 }
 
+#[inline]
 pub(crate) fn mth_sin(v: f32) -> f32 {
     sin_table()[(v * SIN_STEPS) as i32 as usize & 65535]
 }
 
 /// `Mth.cos` is the same table read a quarter turn ahead, not libm. The
 /// quarter-turn is added in `f32` *before* the truncation, as in the bytecode.
+#[inline]
 pub(crate) fn mth_cos(v: f32) -> f32 {
     sin_table()[(v * SIN_STEPS + 16384.0) as i32 as usize & 65535]
 }
@@ -125,6 +127,7 @@ fn xtrace(kind: &str, arg: i64, val: i64) {
 
 /// fastutil HashCommon.mix(long), shared by native chunk-deadline maps and
 /// structure reference sets. This is NOT its similarly named murmurHash3.
+#[inline]
 pub(crate) fn fastutil_mix64(key: u64) -> u64 {
     let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let h = h ^ (h >> 32);
@@ -145,17 +148,20 @@ pub(crate) struct Xor {
 /// `Mth.nextFloat(RandomSource, float, float)` - `random.nextFloat() * (max - min) +
 /// min`, with the subtraction done in f32 (so `0.7f32 - 0.3` is not `0.4f32` to the
 /// last bit; the float-provider test caught exactly that).
+#[inline]
 pub(crate) fn mth_next_f32(r: &mut Xor, min: f32, max: f32) -> f32 {
     r.next_f32() * (max - min) + min
 }
 
 /// `Mth.map(value, fromMin, fromMax, toMin, toMax)` - the unclamped linear map.
+#[inline]
 pub(crate) fn map_f64(value: f64, from_min: f64, from_max: f64, to_min: f64, to_max: f64) -> f64 {
     to_min + (value - from_min) * (to_max - to_min) / (from_max - from_min)
 }
 
 /// `Mth.clampedMap(double...)`: `map` clamped to the destination range (in either
 /// order - the clamp bounds are the min/max of the two destinations).
+#[inline]
 pub(crate) fn clamped_map_f64(
     value: f64,
     from_min: f64,
@@ -180,6 +186,7 @@ pub(crate) fn clamped_map_f64(
 
 /// `Mth.clampedMap(float...)` - the float overload, which the dripstone cluster's
 /// chance uses (the casts are load-bearing: the f32 division rounds differently).
+#[inline]
 pub(crate) fn clamped_map_f32(
     value: f32,
     from_min: f32,
@@ -406,6 +413,7 @@ impl Split {
     }
 }
 
+#[inline]
 pub(crate) fn hash_block_pos(x: i32, y: i32, z: i32) -> i64 {
     let l = (x.wrapping_mul(3129871) as i64) ^ (z as i64).wrapping_mul(116129781) ^ (y as i64);
     let l = l
@@ -555,9 +563,11 @@ impl Lcg {
     }
 }
 
+#[inline]
 pub(crate) fn lmap(v: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
     c + (v - a) * (d - c) / (b - a)
 }
+#[inline]
 pub(crate) fn lerp2(fx: f64, fz: f64, v00: f64, v10: f64, v01: f64, v11: f64) -> f64 {
     let a = v00 + fx * (v10 - v00);
     let b = v01 + fx * (v11 - v01);

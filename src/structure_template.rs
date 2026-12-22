@@ -1444,13 +1444,17 @@ fn write_template_blocks(
     Ok(written)
 }
 
-fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, pos: Pos, state: u32, neighbor: u32, direction: u8) -> Option<u32> {
+/// `air` is the registry air state id, fetched once per pass by the caller:
+/// `BReg::state_of` builds a namespaced `String` on every call, and this
+/// function would otherwise ask for the same registry constant up to six times
+/// per exposed face. It is a pure registry read, so the hoist reorders nothing.
+fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, air: u32, pos: Pos, state: u32, neighbor: u32, direction: u8) -> Option<u32> {
     // The registry already owns fragile attachment direction. Native
     // canSupportCenter distinguishes top and bottom slab support.
-    if reg.fragile_loses_support(state, direction, reg.state_of("minecraft:air", None))
+    if reg.fragile_loses_support(state, direction, air)
         && !reg.is_face_sturdy(neighbor, direction ^ 1, crate::block_registry::Support::Center)
     {
-        return Some(reg.state_of("minecraft:air", None));
+        return Some(air);
     }
     let name = reg.name_of(state);
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -1459,7 +1463,7 @@ fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, pos:
     // `canSurvive` is `!level.isEmptyBlock(below)`, so a liquid floor
     // still counts as occupied.
     if bare.ends_with("_carpet") && reg.is_air(ctx.get(pos.0, pos.1.wrapping_sub(1), pos.2)) {
-        return Some(reg.state_of("minecraft:air", None));
+        return Some(air);
     }
     // `RedStoneWireBlock.updateShape` (`dmb.a`): only the DOWN direction
     // carries a survival check (`canSurviveOn` = the block below is
@@ -1472,7 +1476,7 @@ fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, pos:
         && !reg.is_face_sturdy(neighbor, 1, crate::block_registry::Support::Full)
         && reg.name_of(neighbor) != "minecraft:hopper"
     {
-        return Some(reg.state_of("minecraft:air", None));
+        return Some(air);
     }
     // `BaseRailBlock.updateShape` (`dfn.a`) only schedules the waterlogged
     // state's fluid tick and never rewrites the rail — rails fall out
@@ -1492,9 +1496,9 @@ fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, pos:
     let slab_type = reg.name_of(neighbor).ends_with("_slab")
         .then(|| reg.get_prop(neighbor, "type")).flatten();
     let connecting_neighbor = match slab_type.as_deref() {
-        Some("top" | "bottom") => reg.state_of("minecraft:air", None),
+        Some("top" | "bottom") => air,
         Some("double") => reg.state_of("minecraft:bone_block", None),
-        _ if reg.is_liquid_block(neighbor) => reg.state_of("minecraft:air", None),
+        _ if reg.is_liquid_block(neighbor) => air,
         _ => neighbor,
     };
     // The registry's generic fallback detaches an isolated low wall
@@ -1513,9 +1517,9 @@ fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, pos:
         })
 }
 
-fn template_shape_at(ctx: &mut crate::generation_context::FC, reg: &BReg, pos: Pos, state: u32, neighbor: u32, direction: u8) -> Option<u32> {
-    template_edge_shape(ctx, reg, pos, state, neighbor, direction).or_else(|| {
-        let next = update_shape(reg, state, direction, neighbor, ctx, pos);
+fn template_shape_at(ctx: &mut crate::generation_context::FC, reg: &BReg, air: u32, pos: Pos, state: u32, neighbor: u32, direction: u8) -> Option<u32> {
+    template_edge_shape(ctx, reg, air, pos, state, neighbor, direction).or_else(|| {
+        let next = update_shape(reg, air, state, direction, neighbor, ctx, pos);
         (next != state).then_some(next)
     })
 }
@@ -1523,16 +1527,17 @@ fn template_shape_at(ctx: &mut crate::generation_context::FC, reg: &BReg, pos: P
 fn finalize_exposed_faces(ctx: &mut crate::generation_context::FC, reg: &BReg, written: &[Pos]) {
     // Native updateShapeAtEdge visits exposed voxel faces after ALL writes,
     // updating inside (`p`) first and passing the resulting state to outside (`q`).
+    let air = reg.state_of("minecraft:air", None);
     for (direction, p, q) in crate::voxel_faces::exposed_faces(written.iter().copied()) {
         let mut inside = ctx.get(p.0, p.1, p.2);
         let outside = ctx.get(q.0, q.1, q.2);
         crate::generation_context::schedule_leaf_edge_state(ctx, reg, p, inside, outside);
         crate::generation_context::schedule_leaf_edge_state(ctx, reg, q, outside, inside);
-        if let Some(state) = template_shape_at(ctx, reg, p, inside, outside, direction) {
+        if let Some(state) = template_shape_at(ctx, reg, air, p, inside, outside, direction) {
             ctx.set(p.0, p.1, p.2, state);
             inside = state;
         }
-        if let Some(state) = template_shape_at(ctx, reg, q, outside, inside, direction ^ 1) {
+        if let Some(state) = template_shape_at(ctx, reg, air, q, outside, inside, direction ^ 1) {
             ctx.set(q.0, q.1, q.2, state);
         }
         match reg.fluid_name(inside) {
@@ -1567,7 +1572,7 @@ fn finalize_neighbour_shapes(ctx: &mut crate::generation_context::FC, reg: &BReg
         for direction in [4u8, 5, 2, 3, 0, 1] {
             let (dx, dy, dz) = direction_delta(direction);
             let neighbor = ctx.get(p.0.wrapping_add(dx), p.1.wrapping_add(dy), p.2.wrapping_add(dz));
-            if let Some(next) = template_shape_at(ctx, reg, p, current, neighbor, direction) {
+            if let Some(next) = template_shape_at(ctx, reg, air, p, current, neighbor, direction) {
                 current = next;
             }
             if current == air {

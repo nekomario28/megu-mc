@@ -277,6 +277,33 @@ fn stained_glass_transmission_enabled(
     preset == VisualStylePreset::MeguNatural && shadow_quality != BuiltinShadowQuality::Off
 }
 
+/// `MEGU_DISABLE_OCCLUSION_SLEEP` latched once — `true` keeps the frame loop
+/// (and the GPU) working while the surface is occluded.
+///
+/// Every `std::env::var_os` call allocates the key, copies the value and takes
+/// the process environment lock, so reading these switches inline put an
+/// allocation on every `about_to_wait` iteration and on every presented frame.
+/// Each one is set once by the operator before launch and never mutated at
+/// runtime, so the first read is latched and steady work compares a `bool`.
+fn occlusion_sleep_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("MEGU_DISABLE_OCCLUSION_SLEEP").is_some())
+}
+
+/// `MEGU_FPS_LOG` latched once — see [`occlusion_sleep_disabled`].
+fn fps_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MEGU_FPS_LOG").is_some())
+}
+
+/// `MEGU_FRAME_DUMP` latched once — see [`occlusion_sleep_disabled`]. `None`
+/// means the one-shot capture is off, which is the steady state.
+fn frame_dump_path() -> Option<&'static str> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var("MEGU_FRAME_DUMP").ok())
+        .as_deref()
+}
+
 fn sample_live_entity_light(live: &LiveSession, x: f32, y: f32, z: f32) -> (u8, u8) {
     live.sample_block_and_sky_light(x, y, z)
 }
@@ -14856,7 +14883,7 @@ impl GpuApp {
     fn render_viewport(&self) -> Option<[u32; 2]> {
         // Occluded (minimized / fully covered): zero GPU work. The live
         // session above still polls so the connection stays alive.
-        if self.occluded && std::env::var_os("MEGU_DISABLE_OCCLUSION_SLEEP").is_none() {
+        if self.occluded && !occlusion_sleep_disabled() {
             return None;
         }
 
@@ -16607,7 +16634,7 @@ impl GpuApp {
             .as_mut()
             .expect("visible frame has an active window");
         active.renderer.gpu().queue.present(frame);
-        if std::env::var_os("MEGU_FPS_LOG").is_some() {
+        if fps_log_enabled() {
             static FPS: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u32)>> =
                 std::sync::OnceLock::new();
             let st = FPS.get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0)));
@@ -16630,7 +16657,7 @@ impl GpuApp {
         // One-shot ground-truth readback for capture debugging:
         // MEGU_FRAME_DUMP=/path.ppm copies the presented surface into
         // a CPU buffer on present #30 and writes a binary PPM.
-        if let Ok(path) = std::env::var("MEGU_FRAME_DUMP") {
+        if let Some(path) = frame_dump_path() {
             static DUMPED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             static PN0: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -16692,7 +16719,7 @@ impl GpuApp {
                             }
                             drop(data);
                             buf.unmap();
-                            let _ = std::fs::write(&path, &img);
+                            let _ = std::fs::write(path, &img);
                             eprintln!("[dump] wrote {} ({} bytes)", path, img.len());
                         }
                         Err(err) => {
@@ -18898,7 +18925,7 @@ impl ApplicationHandler for GpuApp {
         self.poll_live_mod_sync_diff();
         // Reap a dead share worker + keep guest-connected flags fresh.
         self.poll_friend_share();
-        if self.occluded && std::env::var_os("MEGU_DISABLE_OCCLUSION_SLEEP").is_none() {
+        if self.occluded && !occlusion_sleep_disabled() {
             // Zero-GPU sleep: no redraw requests at all. A slow tick keeps
             // the live session polled until the surface un-occludes.
             self.poll_live_in_background();

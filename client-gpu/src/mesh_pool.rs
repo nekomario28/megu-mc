@@ -900,6 +900,10 @@ fn extract_quad_range(
     out: &mut Vec<SplatQuad>,
 ) {
     let quad_end = (quad_start.saturating_add(quad_count)).min(positions.len() / 4);
+    // One growth reserve instead of a doubling series: a bucket's quads are
+    // pushed in a single run, so the final length is known before the first
+    // push. `reserve` is a no-op once the retained capacity covers it.
+    out.reserve(quad_end.saturating_sub(quad_start.min(quad_end)));
     for quad_index in quad_start.min(quad_end)..quad_end {
         let quad = &positions[quad_index * 4..quad_index * 4 + 4];
         out.push(SplatQuad {

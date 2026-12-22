@@ -3351,16 +3351,20 @@ fn weeping_vines_column(
     max_age: i32,
 ) {
     let Some(reg) = breg() else { return };
+    // Both ids are registry constants and `BReg::state_of` mints a namespaced
+    // `String` per call: the plant state was looked up once per column cell.
+    let plant = reg.state_of("minecraft:weeping_vines_plant", None);
+    let tip = reg.state_of("minecraft:weeping_vines", None);
     let mut m = pos;
     for i in 0..=height {
         if reg.is_air(ctx.get(m.0, m.1, m.2)) {
             if i == height || !reg.is_air(ctx.get(m.0, m.1 - 1, m.2)) {
                 let age = rng.next_inbetween(min_age, max_age).to_string();
-                let st = reg.with_prop(reg.state_of("minecraft:weeping_vines", None), "age", &age);
+                let st = reg.with_prop(tip, "age", &age);
                 hf_set(ctx, m, st);
                 break;
             }
-            hf_set(ctx, m, reg.state_of("minecraft:weeping_vines_plant", None));
+            hf_set(ctx, m, plant);
         }
         m.1 -= 1;
     }

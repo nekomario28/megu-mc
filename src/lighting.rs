@@ -50,6 +50,7 @@ impl Position {
         Self { x, y, z }
     }
 
+    #[inline]
     fn chunk(self) -> Chunk {
         (self.x.div_euclid(16), self.z.div_euclid(16))
     }
@@ -246,6 +247,7 @@ impl LightBlock {
     /// spread and the sky-floor scan all reduce a light step to this call, so
     /// a slab/stair face pair seals identically no matter which path computed
     /// the section arrays.
+    #[inline]
     pub(crate) fn transmitted(self, face: Face, target: Self, level: u8) -> u8 {
         let remaining = level.saturating_sub(target.opacity.max(1));
         if remaining == 0 || self.occlusion.seals(face, target.occlusion) {
@@ -923,6 +925,7 @@ impl LightingChunk {
         old
     }
 
+    #[inline]
     fn light_at(&self, kind: LightKind, index: usize) -> u8 {
         let packed = self.light_nibbles.get(index);
         match kind {
@@ -956,6 +959,7 @@ impl LightingChunk {
         }
     }
 
+    #[inline]
     fn direct_sky_at(&self, index: usize) -> u8 {
         self.direct_sky.get(index)
     }
@@ -1384,6 +1388,7 @@ impl IncrementalLighting {
         engine
     }
 
+    #[inline]
     fn flat(min_y: i32, height: i32, p: Position) -> Option<usize> {
         let dy = p.y - min_y;
         (0..height)
@@ -1391,10 +1396,12 @@ impl IncrementalLighting {
             .then_some((dy as usize) << 8 | ((p.z & 15) as usize) << 4 | (p.x & 15) as usize)
     }
 
+    #[inline]
     fn index(&self, p: Position) -> Option<usize> {
         Self::flat(self.min_y, self.height, p)
     }
 
+    #[inline]
     fn cell(&self, p: Position) -> Option<(&LightingChunk, usize)> {
         Some((self.chunks.get(&p.chunk())?, self.index(p)?))
     }

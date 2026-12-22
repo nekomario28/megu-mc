@@ -842,6 +842,7 @@ fn fill_fingerprint_streams<'a>(
     section_at: impl FnMut(SectionCoord, [i32; 3]) -> Option<&'a CompressedSection>,
     words: &mut Vec<u32>,
     bytes: &mut Vec<u8>,
+    entry_words: &mut Vec<[u32; 4]>,
 ) {
     words.clear();
     bytes.clear();
@@ -867,11 +868,11 @@ fn fill_fingerprint_streams<'a>(
         SectionBlocks::Palette { palette, indices } => {
             // One word quadruple per palette entry, then a lookup per cell: the
             // stream is the same bytes the dense loop pushes, without expanding
-            // the section into a 64 KiB array first.
-            let mut entry_words: Vec<[u32; 4]> = Vec::with_capacity(palette.len());
-            for &block in palette.iter() {
-                entry_words.push(fingerprint_block_words(block));
-            }
+            // the section into a 64 KiB array first. `entry_words` is retained
+            // by the caller, so a compact section — the shape every synced
+            // chunk arrives in — adds no allocation per fingerprint.
+            entry_words.clear();
+            entry_words.extend(palette.iter().map(|&block| fingerprint_block_words(block)));
             for row in 0..FACE_CELLS {
                 for &index in indices.row(row).iter() {
                     words.extend_from_slice(&entry_words[index as usize]);
@@ -895,8 +896,8 @@ fn fill_fingerprint_streams<'a>(
 }
 
 thread_local! {
-    static INPUT_FP_SCRATCH: std::cell::RefCell<(Vec<u32>, Vec<u8>)> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static INPUT_FP_SCRATCH: std::cell::RefCell<(Vec<u32>, Vec<u8>, Vec<[u32; 4]>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Fingerprint of a [`SectionMeshInput`]'s mesher inputs — the identical
@@ -905,7 +906,7 @@ thread_local! {
 /// dedupe without a [`MeshCache`].
 pub fn section_mesh_input_fingerprint(input: &SectionMeshInput) -> SectionContentFingerprint {
     INPUT_FP_SCRATCH.with(|cell| {
-        let (words, bytes) = &mut *cell.borrow_mut();
+        let (words, bytes, entry_words) = &mut *cell.borrow_mut();
         fill_fingerprint_streams(
             input.coord,
             input.missing,
@@ -913,6 +914,7 @@ pub fn section_mesh_input_fingerprint(input: &SectionMeshInput) -> SectionConten
             |_, offset| input.cell_at_offset(offset),
             words,
             bytes,
+            entry_words,
         );
         compute_section_fingerprint(words, bytes)
     })
@@ -927,7 +929,7 @@ pub fn section_mesh_input_fingerprint_with_key(
     key: &[u32],
 ) -> SectionContentFingerprint {
     INPUT_FP_SCRATCH.with(|cell| {
-        let (words, bytes) = &mut *cell.borrow_mut();
+        let (words, bytes, entry_words) = &mut *cell.borrow_mut();
         fill_fingerprint_streams(
             input.coord,
             input.missing,
@@ -935,6 +937,7 @@ pub fn section_mesh_input_fingerprint_with_key(
             |_, offset| input.cell_at_offset(offset),
             words,
             bytes,
+            entry_words,
         );
         words.extend_from_slice(key);
         compute_section_fingerprint(words, bytes)
@@ -1090,6 +1093,10 @@ pub struct MeshCache {
     /// Reused byte stream for [`MeshCache::mesh_fingerprint`]'s light and
     /// halo sample serialization.
     fp_bytes: Vec<u8>,
+    /// Reused one-word-quadruple-per-palette-entry table
+    /// [`fill_fingerprint_streams`] builds before its per-cell `Palette`
+    /// lookup, so a compact section fingerprints without a fresh `Vec`.
+    fp_entry_words: Vec<[u32; 4]>,
 }
 
 impl Default for MeshCache {
@@ -1115,6 +1122,7 @@ impl Default for MeshCache {
             upload_budget: ChunkUploadBudget::default(),
             fp_words: Vec::new(),
             fp_bytes: Vec::new(),
+            fp_entry_words: Vec::new(),
         }
     }
 }
@@ -2034,6 +2042,7 @@ impl MeshCache {
             |neighbor, _| sections.get(&neighbor).map(|arc| &**arc),
             &mut self.fp_words,
             &mut self.fp_bytes,
+            &mut self.fp_entry_words,
         );
         compute_section_fingerprint(&self.fp_words, &self.fp_bytes)
     }
@@ -2056,6 +2065,7 @@ impl MeshCache {
             |neighbor, _| sections.get(&neighbor).map(|arc| &**arc),
             &mut self.fp_words,
             &mut self.fp_bytes,
+            &mut self.fp_entry_words,
         );
         self.fp_words.push(BAKED_FINGERPRINT_TAG);
         self.fp_words.push(catalog_epoch as u32);

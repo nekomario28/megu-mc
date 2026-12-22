@@ -14641,6 +14641,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
     broadcast_seen_destroy(target_eid);
     true
 }
+#[inline]
 fn aabb_overlaps(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
     a.0[0] < b.1[0]
         && a.1[0] > b.0[0]
@@ -15055,11 +15056,13 @@ fn mob_bounds(mob: &Arc<Mob>) -> ([f64; 3], [f64; 3]) {
 
 /// `ServerLevel.noCollision(AABB)` on the spawner's own dimension. The
 /// dimension-aware collector answers only the boxes that overlap, so a non-empty
-/// answer is the collision.
+/// answer is the collision — which is exactly the emptiness question
+/// [`any_block_collision_box_dim`] answers with the same
+/// [`block_collision_window`] and the same `aabb_overlaps` filter. Asking it
+/// directly drops the intermediate list and stops at the first overlapping
+/// box instead of walking the rest of the window.
 fn aabb_collides_blocks_dim(dim: DimId, min: [f64; 3], max: [f64; 3]) -> bool {
-    let mut boxes = Vec::new();
-    collect_block_collision_boxes_into_dim(dim, min, max, &mut boxes);
-    !boxes.is_empty()
+    any_block_collision_box_dim(dim, min, max)
 }
 
 /// `DimensionType.monsterSpawnLightTest()`'s `IntProvider`.
@@ -25888,8 +25891,13 @@ fn falling_tick() {
     if active.is_empty() {
         return;
     }
-    let mut keep: Vec<Fall> = Vec::with_capacity(active.len());
-    let mut moves: Vec<(i32, f64, f64, f64)> = Vec::new();
+    // Each entity below lands in exactly one of `keep`/`landings`/`moves`/
+    // despawn, so `active.len()` bounds every one of them; sizing `keep` and
+    // `moves` — the two a falling entity reaches on the ordinary path — turns
+    // their growth reallocations into one allocation each.
+    let n = active.len();
+    let mut keep: Vec<Fall> = Vec::with_capacity(n);
+    let mut moves: Vec<(i32, f64, f64, f64)> = Vec::with_capacity(n);
     // A landing keeps its entity: the target cell is re-checked at the moment of placement.
     let mut landings: Vec<(Fall, DimId, i32, i32, i32)> = Vec::new();
     let mut despawn: Vec<i32> = Vec::new();
@@ -25902,8 +25910,11 @@ fn falling_tick() {
         // Column-batched landing: falling entities sharing a `(dim, bx, bz)` column
         // repeat the same downward support scan. The cache remembers, per
         // column, a verified support `s` (a non-passable cell) and `top`, the
-        // highest cell of the all-passable window above it.
-        let mut column_scans: HashMap<(DimId, i32, i32), (i32, i32)> = HashMap::new();
+        // highest cell of the all-passable window above it. Pre-sized to the
+        // widest it can get — one entry per active fall — so the map never
+        // rehashes while it fills.
+        let mut column_scans: HashMap<(DimId, i32, i32), (i32, i32)> =
+            HashMap::with_capacity(n);
         for mut f in active {
             let dim = entity_dim_of(f.eid);
             // A block in flight is an entity in vanilla, so it does not tick in a chunk nobody

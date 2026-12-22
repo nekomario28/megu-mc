@@ -832,7 +832,10 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
     if processed.is_empty() {
         return Ok(out);
     }
-    let mut written: Vec<Pos> = Vec::new();
+    // `written` takes one entry per written block, and `processed` is the exact
+    // upper bound; sizing it once removes the growth-and-copy chain a template
+    // with a few hundred cells pays.
+    let mut written: Vec<Pos> = Vec::with_capacity(processed.len());
     let mut pending: Vec<Pos> = Vec::new();
     let mut no_source: Vec<Pos> = Vec::new();
     for block in processed {
@@ -849,7 +852,9 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
             |s, key, value| reg.with_prop(s, key, value),
         )
         .ok_or("unknown template state transform")?;
-        let state_name = reg.name_of(state).to_owned();
+        // Borrowed from the registry, not `to_owned()`: this is read once per
+        // placed block, and the `&str` outlives no registry mutation.
+        let state_name = reg.name_of(state);
         // `getFluidState` is read before the write, and only when
         // waterlogging is enabled.
         let before = if settings.apply_waterlogging {
@@ -860,7 +865,9 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
                 source: false,
             }
         };
-        let mut tag = block.nbt.clone();
+        // Moved out of the block instead of cloned: `processed` is consumed by
+        // this loop, and only the `LootTableSeed` insert below needs it mutable.
+        let mut tag = block.nbt;
         if tag.is_some() {
             // `Clearable.tryClear(existing)` then the BARRIER pre-clear. The
             // barrier state is overwritten by this same write, so it cannot be
@@ -876,7 +883,7 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
         out.writes += 1;
         written.push(block.pos);
         if let Some(tag) = tag.as_mut() {
-            if is_randomizable_container(&state_name) {
+            if is_randomizable_container(state_name) {
                 let seed = rng.next_i64();
                 if let Tag::Compound(map) = tag {
                     map.insert(NbtString::text("LootTableSeed"), Tag::Long(seed));
@@ -884,7 +891,7 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
             }
             out.be_events
                 .push(BeEvent::Set(block_entity_record(block.pos, state, reg, tag)));
-        } else if let Some(id) = block_entity_id(&state_name) {
+        } else if let Some(id) = block_entity_id(state_name) {
             out.be_events.push(BeEvent::Set(BlockEntityRecord {
                 pos: block.pos,
                 id,
@@ -987,22 +994,24 @@ pub(crate) fn apply_shape_passes<W: TemplateWorld>(
     if written.is_empty() {
         return changed;
     }
+    // Both passes below need air; it used to be fetched after the face loop and
+    // again from `update_shape` per face.
+    let air = reg.state_of("minecraft:air", None);
     for (direction, p, q) in crate::voxel_faces::exposed_faces(written.iter().copied()) {
         let mut inside = world.get(p.0, p.1, p.2);
         let outside = world.get(q.0, q.1, q.2);
-        let next_inside = update_shape(reg, inside, direction, outside, world, p);
+        let next_inside = update_shape(reg, air, inside, direction, outside, world, p);
         if next_inside != inside {
             world.set(p.0, p.1, p.2, next_inside);
             changed.push((p, next_inside));
             inside = next_inside;
         }
-        let next_outside = update_shape(reg, outside, direction ^ 1, inside, world, q);
+        let next_outside = update_shape(reg, air, outside, direction ^ 1, inside, world, q);
         if next_outside != outside {
             world.set(q.0, q.1, q.2, next_outside);
             changed.push((q, next_outside));
         }
     }
-    let air = reg.state_of("minecraft:air", None);
     for &p in written {
         let current = world.get(p.0, p.1, p.2);
         let name = reg.name_of(current);
@@ -1273,8 +1282,15 @@ fn mirrored_direction(mirror: Mirror, direction: Dir) -> Dir {
 
 /// `BlockBehaviour.updateShape`, bounded to the families the templates and
 /// their neighbours use. Direction indices are DOWN/UP/NORTH/SOUTH/WEST/EAST.
+///
+/// `air` is the registry's air state id, passed in by the caller because both
+/// shape passes call this twice per exposed face and up to six times per
+/// written cell: `BReg::state_of` builds a namespaced `String` per call, so a
+/// lookup here was an allocation per face. It is a pure registry read, so
+/// hoisting it cannot reorder any observable work.
 fn update_shape<W: TemplateWorld>(
     reg: &BReg,
+    air: u32,
     state: u32,
     direction: u8,
     neighbor: u32,
@@ -1282,7 +1298,6 @@ fn update_shape<W: TemplateWorld>(
     pos: Pos,
 ) -> u32 {
     let name = reg.name_of(state);
-    let air = reg.state_of("minecraft:air", None);
     // `WallBannerBlock.updateShape`: a wall banner hangs on the block behind
     // it, so a change on that side with a block that fails `canSurvive` drops it
     // to air. `BannerBlock.canSurvive` asks the legacy `isSolid` heuristic of
@@ -2804,7 +2819,7 @@ fn update_from_neighbour_shapes<W: TemplateWorld>(
     for direction in [4u8, 5, 2, 3, 0, 1] {
         let (dx, dy, dz) = direction_delta(direction);
         let neighbor = world.get(pos.0 + dx, pos.1 + dy, pos.2 + dz);
-        current = update_shape(reg, current, direction, neighbor, world, pos);
+        current = update_shape(reg, air, current, direction, neighbor, world, pos);
         if current == air {
             break;
         }
@@ -7434,6 +7449,7 @@ mod template_structures_tests {
         let reg = breg().expect("block registry");
         let mut world = TestWorld::new(SceneSpec::parse(None, reg));
         let pos = (0, 70, 0);
+        let air = reg.state_of("minecraft:air", None);
         let snow_block = reg.state_of("minecraft:snow_block", None);
         let snow_layer = reg
             .checked_state("minecraft:snow", &[("layers".into(), "1".into())])
@@ -7445,7 +7461,7 @@ mod template_structures_tests {
             let dry = reg.with_prop(reg.state_of(name, None), "snowy", "false");
             assert_eq!(reg.get_prop(dry, "snowy").as_deref(), Some("false"));
             for (neighbor, label) in [(snow_block, "snow_block"), (snow_layer, "snow[layers=1]")] {
-                let next = update_shape(reg, dry, 1, neighbor, &mut world, pos);
+                let next = update_shape(reg, air, dry, 1, neighbor, &mut world, pos);
                 assert_eq!(reg.name_of(next), name, "{name} under {label} keeps its block");
                 assert_eq!(
                     reg.get_prop(next, "snowy").as_deref(),
@@ -7469,7 +7485,7 @@ mod template_structures_tests {
         for name in ["minecraft:grass_block", "minecraft:podzol", "minecraft:mycelium"] {
             let snowy = reg.with_prop(reg.state_of(name, None), "snowy", "true");
             for (neighbor, label) in [(air, "air"), (stone, "stone")] {
-                let next = update_shape(reg, snowy, 1, neighbor, &mut world, pos);
+                let next = update_shape(reg, air, snowy, 1, neighbor, &mut world, pos);
                 assert_eq!(
                     reg.get_prop(next, "snowy").as_deref(),
                     Some("false"),
@@ -7487,12 +7503,13 @@ mod template_structures_tests {
         let reg = breg().expect("block registry");
         let mut world = TestWorld::new(SceneSpec::parse(None, reg));
         let pos = (0, 70, 0);
+        let air = reg.state_of("minecraft:air", None);
         let snow_block = reg.state_of("minecraft:snow_block", None);
         let grass = reg.state_of("minecraft:grass_block", None);
         for snowy in ["false", "true"] {
             let state = reg.with_prop(grass, "snowy", snowy);
             for direction in [0u8, 2, 3, 4, 5] {
-                let next = update_shape(reg, state, direction, snow_block, &mut world, pos);
+                let next = update_shape(reg, air, state, direction, snow_block, &mut world, pos);
                 assert_eq!(
                     next, state,
                     "direction {direction} with a snow neighbour must leave snowy={snowy}"
@@ -8856,7 +8873,15 @@ mod template_structures_tests {
             let st = reg.state_of(name, None);
             world.set(cpos.0, cpos.1, cpos.2, st);
         }
-        update_shape(reg, state, direction, neighbor, &mut world, pos)
+        update_shape(
+            reg,
+            reg.state_of("minecraft:air", None),
+            state,
+            direction,
+            neighbor,
+            &mut world,
+            pos,
+        )
     }
 
     /// The DOWN-change shorthand used by most `canSurviveOn` rules.
@@ -9756,12 +9781,20 @@ mod support_shape_matrix_tests {
         let mut world = MiniWorld::new();
         let placed = state(reg, placed_spec);
         let below = state(reg, below_spec);
-        update_shape(reg, placed, 0, below, &mut world, (0, 64, 0))
+        update_shape(reg, state(reg, "minecraft:air"), placed, 0, below, &mut world, (0, 64, 0))
     }
 
     fn side_case(reg: &BReg, placed_spec: &str, direction: u8, neighbor_spec: &str) -> u32 {
         let mut world = MiniWorld::new();
-        update_shape(reg, state(reg, placed_spec), direction, state(reg, neighbor_spec), &mut world, (0, 64, 0))
+        update_shape(
+            reg,
+            state(reg, "minecraft:air"),
+            state(reg, placed_spec),
+            direction,
+            state(reg, neighbor_spec),
+            &mut world,
+            (0, 64, 0),
+        )
     }
 
     #[test]

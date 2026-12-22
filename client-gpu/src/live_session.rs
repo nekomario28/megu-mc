@@ -3757,6 +3757,12 @@ pub struct LiveSession {
     /// that are still unmeshed and loaded. Pruned by
     /// [`Self::submit_offthread_sections`] each poll.
     offthread_candidates: BTreeSet<SectionCoord>,
+    /// Per-poll scratch holding [`Self::offthread_candidates`] in
+    /// submission order. Retained across polls so ranking a large dirty
+    /// tail reuses one allocation instead of collecting a fresh `Vec`
+    /// every frame — the candidate set is far wider than the per-poll
+    /// submit cap, so that copy dominated the lane's fixed cost.
+    offthread_order: Vec<SectionCoord>,
     /// Megu Settings → Video → Lazy Cave Meshing (default off pending
     /// central measurement): gates every meshing drain — the two
     /// `rebuild_dirty_bounded_ordered` calls and the off-thread
@@ -5079,6 +5085,7 @@ impl LiveSession {
             section_mesh_workers: None,
             section_mesh_lane: SectionMeshLane::default(),
             offthread_candidates: BTreeSet::new(),
+            offthread_order: Vec::new(),
             lazy_cave_meshing: false,
             mesh_wanted: None,
             mesh_wanted_camera: None,
@@ -7702,7 +7709,9 @@ impl LiveSession {
             return;
         }
         let threads = self.compute_strategy.workers.background_threads;
-        let mut order: Vec<SectionCoord> = self.offthread_candidates.iter().copied().collect();
+        let mut order = std::mem::take(&mut self.offthread_order);
+        order.clear();
+        order.extend(self.offthread_candidates.iter().copied());
         // Speculative prefetcher consumption: pending forward-cone bets
         // subtract a bounded, rank-scaled distance from the queue key so
         // sections along the predicted heading drain earlier. Stale
@@ -7726,7 +7735,7 @@ impl LiveSession {
         // queue still leaves the tail to the inline lane next poll.
         let submit_cap = self.chunk_update_submit_cap(ducb_submit_cap(self.ducb_arm_selected));
         let mut submitted = 0usize;
-        for coord in order {
+        for &coord in &order {
             if submitted >= submit_cap {
                 break;
             }
@@ -7778,6 +7787,7 @@ impl LiveSession {
                 submitted += 1;
             }
         }
+        self.offthread_order = order;
     }
 
     /// Publish a worker-built mesh as an [`ExternalSectionMesh`]: the
