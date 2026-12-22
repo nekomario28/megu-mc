@@ -6358,7 +6358,7 @@ const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
 /// moves with each column so an artifact written before one existed cannot pass as one whose
 /// every block carries it.
 const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
-const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 6;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 7;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -6883,7 +6883,7 @@ mod block_behaviour_facts_tests {
     /// each column's shape and the answer for a row written before the column existed; which
     /// block carries which answer here is not a claim about vanilla.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":6,
+        r#"{"format":1,"extractor_version":7,
             "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "blocks":[

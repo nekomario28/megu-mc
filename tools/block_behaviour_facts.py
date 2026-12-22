@@ -53,10 +53,39 @@ The facts, and the vanilla object each one is read from by
                      left_horizontal, clicked_face, vertical_up, vertical_down,
                      fixed_<direction>, probe_dependent, or none (null for a block whose
                      default state carries no `facing` property)
+  canBeReplaced      BlockStateBase.canBeReplaced(), the predicate a placement asks before it
+                     overwrites a cell: air, the three air kinds, the fluids, both grasses, ferns,
+                     the seagrasses, fire, snow, vines, glow lichen, the light block,
+                     structure_void, the roots and the sprouts. The same for every state.
+  isFallingBlock     membership of vanilla's falling-block class, resolved as the nearest common
+                     ancestor of the registered blocks that fall when unsupported: sand, red sand,
+                     gravel, the three anvils, the 16 concrete powders and the dragon egg.
+                     Suspicious sand and suspicious gravel are brushable blocks and do not fall.
+  isRedstoneConductor
+                     BlockStateBase.isRedstoneConductor(EmptyBlockGetter.INSTANCE, origin) on the
+                     default state: the full cube a signal crosses, which glass, tinted glass,
+                     glowstone, a sea lantern, ice, TNT, a piston, a beacon and an observer are not
+  isSolidRender      BlockStateBase.isSolidRender(EmptyBlockGetter.INSTANCE, origin) on the
+                     default state: the solid full-cube renderer, which glass, chain, a lantern, a
+                     ladder, a hopper, a cauldron, an anvil, a conduit, a lily pad, bamboo, a
+                     sea pickle and scaffolding are not
+  isSuffocating      BlockStateBase.isSuffocating(EmptyBlockGetter.INSTANCE, origin) on the
+                     default state: the block an entity suffocates inside
+  fireOdds           FireBlock.getIgniteOdds/getBurnOdds for the default state, i.e. the pair
+                     FireBlock.setFlammable installed: TNT [15, 100], planks [5, 20], wool
+                     [30, 60], short grass [60, 100], coal block [5, 5]. Null when the block
+                     never ignites and never burns.
   nutrition          FoodProperties.nutrition() from the item's DataComponents.FOOD
   saturation         FoodProperties.saturation(), already nutrition * modifier * 2
   composterChance    ComposterBlock.COMPOSTABLES' value for the item
   burnTicks          AbstractFurnaceBlockEntity.getFuel()'s value for the item
+
+The four state predicates and the fire odds are read off the default state and carried as one
+value per block. That is exact for every block whose states agree, which is all of them except
+the shapes whose answer follows a state property: a slab's `type=double` half and a piston's
+`extended` head decide the three shape predicates, and snow's `layers` decide its render
+solidity. The oracle pins those three families and the extractor's tests pin them again, so a
+consumer that needs the per-state answer knows exactly where the block-level one is not enough.
 
 Blocks are emitted in `assets/blocks_1211.json` order, so the artifact shares the
 block-registry numbering every other `*_1211` table uses. Items are emitted in
@@ -66,12 +95,13 @@ drifted item id fails the export instead of writing a plausible table.
 
 The oracle reflection reads the jar's live registries; the obfuscated class names it
 spells (`dfy`, `dtb$a`, `dqj`, `bqk`, `jz`, `lt`, `cul`, `kq`, `cpr`, `dhj`, `dpv`, `dob`,
-`cxw`, `ept`, `cye`, `jd`, `ji`, `exc`, `ewy`, `dwy` and `aqu`) are the pinned mappings'
-names for Block, BlockStateBase, BlockEntityType, Container, Registry, BuiltInRegistries,
-Item, DataComponents, FoodProperties, ComposterBlock, AbstractFurnaceBlockEntity,
-SuspiciousEffectHolder, SuspiciousStewEffects, PathComputationType, BlockPlaceContext,
-BlockPos, Direction, Vec3, BlockHitResult, DimensionType and ServerLevel, and the oracle
-asserts named anchors per column so a wrong name fails the run.
+`cxw`, `ept`, `cye`, `jd`, `ji`, `exc`, `ewy`, `dwy`, `dcc`, `dcl` and `aqu`) are the pinned
+mappings' names for Block, BlockStateBase, BlockEntityType, Container, Registry,
+BuiltInRegistries, Item, DataComponents, FoodProperties, ComposterBlock,
+AbstractFurnaceBlockEntity, SuspiciousEffectHolder, SuspiciousStewEffects, PathComputationType,
+BlockPlaceContext, BlockPos, Direction, Vec3, BlockHitResult, DimensionType, BlockGetter,
+EmptyBlockGetter and ServerLevel, and the oracle asserts named anchors per column so a wrong
+name fails the run.
 
 Exit status: 0 match, 1 mismatch, 2 invalid input (including a missing oracle input,
 which is never reported as a pass).
@@ -101,11 +131,15 @@ EXTRACTOR = "tools/block_behaviour_facts.py"
 # class membership). 6: the block rows carry `suspiciousStewEffects`
 # (`SuspiciousEffectHolder.getSuspiciousEffects()`), `walkPathLand`
 # (`BlockStateBase.isPathfindable(LAND)` folded into one rule per block) and
-# `placementFacing` (`Block.getStateForPlacement` classified against the context inputs).
+# `placementFacing` (`Block.getStateForPlacement` classified against the context inputs). 7: the
+# block rows carry `canBeReplaced` (`BlockStateBase.canBeReplaced()`), `isFallingBlock`
+# (membership of vanilla's falling-block class), `isRedstoneConductor`, `isSolidRender` and
+# `isSuffocating` (`BlockStateBase.*` against `EmptyBlockGetter.INSTANCE` on the default state)
+# and `fireOdds` (`FireBlock.getIgniteOdds`/`getBurnOdds` for the default state).
 # The artifact `format` stays 1 because the columns are additive and a reader may omit them;
 # the extractor version moves so a stale artifact that predates a column is distinguishable
 # from a current one.
-EXTRACTOR_VERSION = 6
+EXTRACTOR_VERSION = 7
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -135,6 +169,11 @@ PLACEMENT_FACINGS = (
     "clicked_face", "vertical_up", "vertical_down", "probe_dependent", "none",
 )
 PLACEMENT_FIXED = "fixed_"
+# `FireBlock.getIgniteOdds`/`getBurnOdds` answer the constants `FireBlock.bootStrap` installs
+# (`IGNITE_INSTANT` 1,000 down to 5, `BURN_INSTANT` 100 down to 5). The pinned jar's whole table
+# answers 5..60 ignite and 5..100 burn; this is only the range a row may carry, and a row whose
+# pair is `0,0` is rejected because `-` is the one encoding for "never flammable".
+FIRE_ODDS_RANGE = (0, 1000)
 DERIVATION = {
     "bytecode": (
         "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
@@ -149,6 +188,12 @@ DERIVATION = {
         "into the smallest rule that reproduces them, for walkPathLand, "
         "Block.getStateForPlacement(BlockPlaceContext) over three horizontal directions and "
         "six clicked faces for placementFacing, "
+        "the default state's BlockStateBase.canBeReplaced(), isRedstoneConductor, "
+        "isSolidRender and isSuffocating against EmptyBlockGetter.INSTANCE for those four "
+        "columns, "
+        "vanilla's falling-block class (the nearest common ancestor of sand, red sand, gravel, "
+        "the three anvils, the concrete powders and the dragon egg) for isFallingBlock, "
+        "FireBlock.getIgniteOdds and getBurnOdds for fireOdds, "
         "the DoorBlock/TrapDoorBlock/ButtonBlock/BasePressurePlateBlock BlockSetType, "
         "FenceGateBlock WoodType, and container block SoundEvents for openSound/closeSound, "
         "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
@@ -259,6 +304,29 @@ def parse_placement_facing(name, text):
     fail(f"{name}: invalid placementFacing {text}")
 
 
+def parse_flag(name, label, text):
+    """One `true`/`false` predicate column; anything else is a broken row, never a default."""
+    if text not in ("true", "false"):
+        fail(f"{name}: unexpected {label} {text}")
+    return text == "true"
+
+
+def parse_fire_odds(name, text):
+    """`FireBlock`'s (ignite, burn) pair for the default state: `-`, or `ignite,burn`."""
+    if text == "-":
+        return None
+    ignite, separator, burn = text.partition(",")
+    if not separator or not ignite.isdigit() or not burn.isdigit():
+        fail(f"{name}: invalid fireOdds {text}")
+    odds = [int(ignite), int(burn)]
+    if odds == [0, 0]:
+        fail(f"{name}: fireOdds 0,0 is written as -")
+    for value in odds:
+        if not FIRE_ODDS_RANGE[0] <= value <= FIRE_ODDS_RANGE[1]:
+            fail(f"{name}: fireOdds {value} outside {FIRE_ODDS_RANGE}")
+    return odds
+
+
 def parse(rows, blocks, proto_items):
     """Turn the oracle's TSV into the artifact's two sections."""
     by_block = {}
@@ -266,10 +334,11 @@ def parse(rows, blocks, proto_items):
     for row in rows.splitlines():
         fields = row.split("\t")
         if fields[0] == "B":
-            if len(fields) != 13:
+            if len(fields) != 19:
                 fail("invalid block row: " + row)
             (_, name, push, instrument, entity_type, slots, friction,
-             open_sound, close_sound, redstone, stew, walk_land, placement) = fields
+             open_sound, close_sound, redstone, stew, walk_land, placement,
+             replaceable, falling, conductor, solid, suffocating, odds) = fields
             if name in by_block:
                 fail("duplicate block row: " + name)
             if push.lower() not in PUSH_REACTIONS:
@@ -304,6 +373,12 @@ def parse(rows, blocks, proto_items):
                 "suspiciousStewEffects": parse_stew_effects(name, stew),
                 "walkPathLand": parse_walk_path_land(name, walk_land),
                 "placementFacing": parse_placement_facing(name, placement),
+                "canBeReplaced": parse_flag(name, "canBeReplaced", replaceable),
+                "isFallingBlock": parse_flag(name, "isFallingBlock", falling),
+                "isRedstoneConductor": parse_flag(name, "isRedstoneConductor", conductor),
+                "isSolidRender": parse_flag(name, "isSolidRender", solid),
+                "isSuffocating": parse_flag(name, "isSuffocating", suffocating),
+                "fireOdds": parse_fire_odds(name, odds),
             }
         elif fields[0] == "I":
             if len(fields) != 7:

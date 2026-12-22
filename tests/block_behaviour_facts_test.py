@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Pinned per-block `friction`, `redstoneComponent`, `suspiciousStewEffects`,
-`walkPathLand` and `placementFacing`: artifact anchors, pin parity, parser shapes.
+`walkPathLand`, `placementFacing`, `canBeReplaced`, `isFallingBlock`, `isRedstoneConductor`,
+`isSolidRender`, `isSuffocating` and `fireOdds`: artifact anchors, pin parity, parser shapes.
 
 The first column this file guards is `BlockBehaviour.getFriction()`, the value
 `BlockBehaviour.Properties.friction(...)` sets and `Entity.move` multiplies the
@@ -50,10 +51,39 @@ Groups are separated by what they need:
   GeneratorParity  the pinned 1.21.1 server jar. Regenerates the artifact and
                    compares the bytes, so the table cannot drift from the oracle
                    that produced it. Skips with a printed reason without the jar.
+
+Extractor version 7 adds the six columns the surviving hard-coded Rust block tables
+copied, and they are guarded the same way:
+
+  canBeReplaced        BlockStateBase.canBeReplaced(): exactly 24 blocks, the whole
+                       replaceable set (the three airs, the fluids, both grasses, the
+                       ferns, the seagrasses, fire, snow, the vines, glow lichen, the
+                       light block, structure_void, the roots and the sprouts).
+  isFallingBlock       membership of vanilla's falling-block class: exactly 23 blocks
+                       (sand, red sand, gravel, three anvils, the dragon egg and the 16
+                       concrete powders). Suspicious sand and gravel are brushable
+                       blocks and must stay out — the reason the set is pinned whole.
+  isRedstoneConductor  BlockStateBase.isRedstoneConductor against EmptyBlockGetter: the
+                       full cube a signal crosses. Both sides are pinned because the
+                       non-conductors are the interesting half (glass, tinted glass,
+                       glowstone, a sea lantern, ice, TNT, a piston, a beacon, an
+                       observer, a chest).
+  isSolidRender        BlockStateBase.isSolidRender against the same empty getter: the
+                       solid full-cube renderer, and not a beacon, ice, a sea lantern's
+                       translucent neighbour, chain, lantern, ladder, hopper, cauldron,
+                       conduit, lily pad, bamboo or scaffolding.
+  isSuffocating        BlockStateBase.isSuffocating: the block an entity suffocates in,
+                       which is glass-free and ice-full — the boundary a spawn/suffocation
+                       check depends on.
+  fireOdds             FireBlock.getIgniteOdds/getBurnOdds: the jar's whole flammable set
+                       (174 blocks) with its exact pairs, and `None` for everything else.
+                       TNT 15/100, planks 5/20, wool 30/60, short grass 60/100 and coal
+                       block 5/5 are the anchors a swapped or widened table breaks.
 """
 
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import sys
 import unittest
@@ -137,6 +167,97 @@ PLACEMENT_OTHER = {
     "stone": None,
     "jukebox": None,
 }
+# `BlockStateBase.canBeReplaced()`: the whole replaceable set. Vanilla's placement replaces air,
+# the three air kinds, the fluids, both grasses, the ferns, the seagrasses, fire, snow, the vines,
+# glow lichen, the light block, structure_void, the roots and the sprouts — and nothing else.
+CAN_BE_REPLACED = frozenset({
+    "air", "cave_air", "void_air", "water", "lava", "short_grass", "tall_grass", "fern",
+    "large_fern", "dead_bush", "seagrass", "tall_seagrass", "fire", "soul_fire", "snow", "vine",
+    "glow_lichen", "light", "structure_void", "bubble_column", "warped_roots", "crimson_roots",
+    "nether_sprouts", "hanging_roots",
+})
+# Membership of vanilla's falling-block class. Suspicious sand and suspicious gravel are
+# brushable blocks, not falling blocks, and are the reason this set is pinned whole.
+FALLING_BLOCKS = frozenset({
+    "sand", "red_sand", "gravel", "anvil", "chipped_anvil", "damaged_anvil", "dragon_egg",
+    "white_concrete_powder", "orange_concrete_powder", "magenta_concrete_powder",
+    "light_blue_concrete_powder", "yellow_concrete_powder", "lime_concrete_powder",
+    "pink_concrete_powder", "gray_concrete_powder", "light_gray_concrete_powder",
+    "cyan_concrete_powder", "purple_concrete_powder", "blue_concrete_powder",
+    "brown_concrete_powder", "green_concrete_powder", "red_concrete_powder",
+    "black_concrete_powder",
+})
+# `isRedstoneConductor`: the full cubes a signal crosses, and the full cubes it does not — the
+# second group is why the retired Rust list existed (glass, glowstone, a sea lantern, ice), and
+# `redstone_block` belongs on the false side because a power source does not carry a signal.
+CONDUCTOR_TRUE = ("stone", "dirt", "oak_planks", "cobblestone", "sand", "gravel", "oak_log",
+                  "white_wool", "coal_block", "hay_block", "bookshelf", "dried_kelp_block",
+                  "beehive", "packed_ice", "barrier", "furnace", "dispenser", "note_block")
+CONDUCTOR_FALSE = ("glass", "tinted_glass", "glowstone", "sea_lantern", "ice", "frosted_ice",
+                   "tnt", "piston", "sticky_piston", "observer", "beacon", "chest", "ender_chest",
+                   "hopper", "chain", "lantern", "ladder", "cauldron", "conduit", "anvil",
+                   "oak_leaves", "snow", "scaffolding", "bamboo", "lily_pad", "sea_pickle",
+                   "composter", "oak_slab", "oak_stairs", "oak_fence", "redstone_block",
+                   "honey_block")
+# `isSolidRender`: a solid full-cube renderer. `glowstone` and a sea lantern render solid without
+# conducting, and ice and a beacon conduct nothing but are not rendered solid.
+SOLID_RENDER_TRUE = ("stone", "oak_planks", "cobblestone", "sand", "gravel", "oak_log",
+                     "white_wool", "obsidian", "glowstone", "sea_lantern", "tnt", "piston",
+                     "observer", "packed_ice")
+SOLID_RENDER_FALSE = ("glass", "tinted_glass", "ice", "beacon", "chain", "lantern", "ladder",
+                      "hopper", "cauldron", "conduit", "anvil", "lily_pad", "bamboo", "sea_pickle",
+                      "scaffolding", "oak_leaves", "chest", "slime_block", "spawner", "oak_slab",
+                      "farmland")
+# `isSuffocating`: what an entity suffocates inside. Glass and tinted glass do not, ice and a
+# beacon do, and the partial shapes (a slab, a carpet, a ladder, a chest) do not.
+SUFFOCATING_TRUE = ("stone", "dirt", "oak_planks", "sand", "tnt", "ice", "beacon", "glowstone",
+                    "sea_lantern", "barrier", "farmland", "dirt_path", "obsidian", "white_wool")
+SUFFOCATING_FALSE = ("air", "water", "lava", "glass", "tinted_glass", "chain", "lantern",
+                     "ladder", "hopper", "cauldron", "oak_leaves", "snow", "cobweb", "scaffolding",
+                     "sea_pickle", "cactus", "anvil", "conduit", "piston_head", "moving_piston",
+                     "oak_slab", "chest")
+# `FireBlock.getIgniteOdds`/`getBurnOdds`: the jar's pair for the default state. TNT is the
+# instant-burn landmark, planks the ordinary build block, wool and leaves the 30/60 family, a
+# carpet the 60/20 one, and coal block the block that ignites as easily as it burns.
+FIRE_ODDS = {
+    "tnt": (15, 100),
+    "vine": (15, 100),
+    "target": (15, 20),
+    "oak_planks": (5, 20),
+    "oak_slab": (5, 20),
+    "oak_stairs": (5, 20),
+    "oak_fence": (5, 20),
+    "composter": (5, 20),
+    "beehive": (5, 20),
+    "oak_log": (5, 5),
+    "coal_block": (5, 5),
+    "white_wool": (30, 60),
+    "oak_leaves": (30, 60),
+    "dried_kelp_block": (30, 60),
+    "hanging_roots": (30, 60),
+    "bookshelf": (30, 20),
+    "lectern": (30, 20),
+    "white_carpet": (60, 20),
+    "hay_block": (60, 20),
+    "short_grass": (60, 100),
+    "dead_bush": (60, 100),
+    "bamboo": (60, 60),
+    "scaffolding": (60, 60),
+}
+# Every pair the jar's table uses, with how many blocks carry it: the whole column's shape, so a
+# widened or reclassified flammability fails here and not in a downstream fire tick.
+FIRE_ODDS_PAIRS = {
+    (5, 20): 51,
+    (5, 5): 35,
+    (30, 60): 30,
+    (60, 100): 30,
+    (60, 20): 17,
+    (15, 100): 3,
+    (30, 20): 3,
+    (60, 60): 2,
+    (15, 60): 2,
+    (15, 20): 1,
+}
 
 
 def block_rows():
@@ -162,13 +283,22 @@ def behaviour_row(**overrides):
         "suspiciousStewEffects": "-",
         "walkPathLand": "=false",
         "placementFacing": "-",
+        "canBeReplaced": "false",
+        "isFallingBlock": "false",
+        "isRedstoneConductor": "true",
+        "isSolidRender": "true",
+        "isSuffocating": "true",
+        "fireOdds": "-",
     }
     fields.update(overrides)
     return "\t".join(["B", fields["name"], fields["push"], fields["instrument"],
                       fields["blockEntityType"], fields["slots"], fields["friction"],
                       fields["openSound"], fields["closeSound"],
                       fields["redstoneComponent"], fields["suspiciousStewEffects"],
-                      fields["walkPathLand"], fields["placementFacing"]])
+                      fields["walkPathLand"], fields["placementFacing"],
+                      fields["canBeReplaced"], fields["isFallingBlock"],
+                      fields["isRedstoneConductor"], fields["isSolidRender"],
+                      fields["isSuffocating"], fields["fireOdds"]])
 
 
 def parse_rows(*rows, blocks=("stone", "ice"), proto_items=()):
@@ -321,6 +451,99 @@ class ArtifactFacts(unittest.TestCase):
         for name in ("stone", "oak_planks", "water", "jukebox", "mangrove_roots"):
             self.assertNotIn(name, carrying)
 
+    def test_every_block_row_carries_the_six_new_columns(self):
+        for name, row in self.rows.items():
+            for column in ("canBeReplaced", "isFallingBlock", "isRedstoneConductor",
+                           "isSolidRender", "isSuffocating"):
+                self.assertIn(column, row, name)
+                self.assertIsInstance(row[column], bool, f"{name} {column}")
+            self.assertIn("fireOdds", row, name)
+            odds = row["fireOdds"]
+            if odds is None:
+                continue
+            self.assertEqual(len(odds), 2, name)
+            for value in odds:
+                self.assertIsInstance(value, int, name)
+                self.assertGreaterEqual(value, facts_module.FIRE_ODDS_RANGE[0], name)
+                self.assertLessEqual(value, facts_module.FIRE_ODDS_RANGE[1], name)
+            # `0,0` is written as `-`, so a pair always means "some fire behaviour".
+            self.assertNotEqual(odds, [0, 0], name)
+
+    def test_the_replacement_column_is_exactly_the_replaceable_set(self):
+        replaceable = {name for name, row in self.rows.items() if row["canBeReplaced"]}
+        self.assertEqual(replaceable, CAN_BE_REPLACED)
+        # A waterlogged plant is not replaceable, a fire is, and a plain block is not: the
+        # boundaries a hand-written list usually gets wrong.
+        self.assertFalse(self.rows["kelp"]["canBeReplaced"])
+        self.assertFalse(self.rows["kelp_plant"]["canBeReplaced"])
+        self.assertTrue(self.rows["fire"]["canBeReplaced"])
+        self.assertTrue(self.rows["structure_void"]["canBeReplaced"])
+        self.assertFalse(self.rows["stone"]["canBeReplaced"])
+
+    def test_the_falling_column_is_exactly_the_falling_class(self):
+        falling = {name for name, row in self.rows.items() if row["isFallingBlock"]}
+        self.assertEqual(falling, FALLING_BLOCKS)
+        # Suspicious sand and gravel are brushable blocks, so they do not fall; a sand-like name
+        # is not what makes a block fall.
+        for name in ("suspicious_sand", "suspicious_gravel"):
+            self.assertFalse(self.rows[name]["isFallingBlock"], name)
+        self.assertFalse(self.rows["dirt"]["isFallingBlock"])
+
+    def test_the_conductor_column_separates_full_cubes_from_signalling_shapes(self):
+        for name in CONDUCTOR_TRUE:
+            self.assertTrue(self.rows[name]["isRedstoneConductor"], name)
+        for name in CONDUCTOR_FALSE:
+            self.assertFalse(self.rows[name]["isRedstoneConductor"], name)
+        # Not `isSolidRender` (a sea lantern renders solid without conducting) and not
+        # `canOcclude` (a beacon occludes without conducting); a redstone block is a source, not a
+        # conductor, so it belongs on the false side even though it renders solid.
+        self.assertTrue(self.rows["sea_lantern"]["isSolidRender"])
+        self.assertFalse(self.rows["sea_lantern"]["isRedstoneConductor"])
+        self.assertTrue(self.rows["beacon"]["isSuffocating"])
+        self.assertFalse(self.rows["beacon"]["isRedstoneConductor"])
+        self.assertTrue(self.rows["redstone_block"]["isSolidRender"])
+        self.assertFalse(self.rows["redstone_block"]["isRedstoneConductor"])
+
+    def test_the_solid_render_column_keeps_translucent_and_shaped_blocks_out(self):
+        for name in SOLID_RENDER_TRUE:
+            self.assertTrue(self.rows[name]["isSolidRender"], name)
+        for name in SOLID_RENDER_FALSE:
+            self.assertFalse(self.rows[name]["isSolidRender"], name)
+        # Ice and a beacon are not rendered solid yet they conduct nothing; glowstone and a sea
+        # lantern are the pair that renders solid without conducting.
+        self.assertFalse(self.rows["ice"]["isSolidRender"])
+        self.assertTrue(self.rows["ice"]["isSuffocating"])
+        self.assertFalse(self.rows["beacon"]["isSolidRender"])
+
+    def test_the_suffocating_column_follows_the_collision_shape(self):
+        for name in SUFFOCATING_TRUE:
+            self.assertTrue(self.rows[name]["isSuffocating"], name)
+        for name in SUFFOCATING_FALSE:
+            self.assertFalse(self.rows[name]["isSuffocating"], name)
+        # Glass suffocates nothing while ice does, and the three shapes that answer differently
+        # from their own other states are read off the default state here.
+        self.assertFalse(self.rows["glass"]["isSuffocating"])
+        self.assertTrue(self.rows["ice"]["isSuffocating"])
+        self.assertTrue(self.rows["farmland"]["isSuffocating"])
+        self.assertFalse(self.rows["oak_slab"]["isSuffocating"])
+
+    def test_the_fire_odds_column_carries_the_jars_table(self):
+        odds = {name: tuple(row["fireOdds"]) for name, row in self.rows.items()
+                if row["fireOdds"]}
+        self.assertEqual(len(odds), 174)
+        self.assertEqual(Counter(odds.values()), Counter(FIRE_ODDS_PAIRS))
+        for name, pair in FIRE_ODDS.items():
+            self.assertEqual(odds[name], pair, name)
+        # The two numbers are not interchangeable: TNT ignites at 15 and burns at 100, and a
+        # swapped pair would make it the other way round without changing either set's size.
+        self.assertEqual(odds["tnt"], (15, 100))
+        self.assertNotEqual(odds["tnt"], odds["coal_block"])
+
+    def test_the_fire_odds_column_answers_nothing_for_a_non_flammable_block(self):
+        for name in ("stone", "glass", "obsidian", "netherite_block", "deepslate",
+                     "crimson_planks", "warped_planks", "honey_block", "barrier", "water"):
+            self.assertIsNone(self.rows[name]["fireOdds"], name)
+
 
 class PinParity(unittest.TestCase):
     """The tracked manifest is exactly what the generator writes for this artifact."""
@@ -337,8 +560,8 @@ class PinParity(unittest.TestCase):
 
 
 class ParserShapes(unittest.TestCase):
-    """A malformed friction or redstoneComponent column fails the export instead of
-    defaulting silently."""
+    """A malformed column — a missing field, a non-boolean predicate, an out-of-range value —
+    fails the export instead of defaulting silently."""
 
     def test_parser_keeps_the_friction_column(self):
         facts = parse_rows(behaviour_row(name="stone"),
@@ -432,6 +655,59 @@ class ParserShapes(unittest.TestCase):
         for value in ("sideways", "fixed_north_east", "Opposite_Horizontal", "north", ""):
             with self.assertRaises(SystemExit):
                 parse_rows(behaviour_row(placementFacing=value))
+
+    def test_parser_keeps_the_state_predicate_columns(self):
+        facts = parse_rows(
+            behaviour_row(name="stone"),
+            behaviour_row(name="sand", instrument="snare", isFallingBlock="true"),
+            behaviour_row(name="air", instrument="harp", canBeReplaced="true",
+                          isRedstoneConductor="false", isSolidRender="false",
+                          isSuffocating="false"),
+            blocks=("stone", "sand", "air"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertFalse(rows["stone"]["canBeReplaced"])
+        self.assertFalse(rows["stone"]["isFallingBlock"])
+        self.assertTrue(rows["stone"]["isRedstoneConductor"])
+        self.assertTrue(rows["stone"]["isSolidRender"])
+        self.assertTrue(rows["stone"]["isSuffocating"])
+        self.assertTrue(rows["sand"]["isFallingBlock"])
+        self.assertTrue(rows["air"]["canBeReplaced"])
+        self.assertFalse(rows["air"]["isRedstoneConductor"])
+        self.assertFalse(rows["air"]["isSolidRender"])
+        self.assertFalse(rows["air"]["isSuffocating"])
+
+    def test_parser_rejects_a_row_without_the_predicate_columns(self):
+        short = "\t".join(behaviour_row(name="stone").split("\t")[:13])
+        with self.assertRaises(SystemExit):
+            parse_rows(short)
+
+    def test_parser_rejects_a_predicate_that_is_not_a_boolean(self):
+        for column in ("canBeReplaced", "isFallingBlock", "isRedstoneConductor",
+                       "isSolidRender", "isSuffocating"):
+            for value in ("yes", "1", "", "TRUE", "-", "false "):
+                with self.assertRaises(SystemExit):
+                    parse_rows(behaviour_row(**{column: value}))
+
+    def test_parser_keeps_the_fire_odds_column(self):
+        facts = parse_rows(
+            behaviour_row(name="stone"),
+            behaviour_row(name="tnt", instrument="pling", fireOdds="15,100"),
+            behaviour_row(name="short_grass", instrument="harp", canBeReplaced="true",
+                          fireOdds="60,100"),
+            blocks=("stone", "tnt", "short_grass"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertIsNone(rows["stone"]["fireOdds"])
+        self.assertEqual(rows["tnt"]["fireOdds"], [15, 100])
+        self.assertEqual(rows["short_grass"]["fireOdds"], [60, 100])
+
+    def test_parser_rejects_a_malformed_fire_odds_pair(self):
+        # `0,0` is written as `-`, and a single number, a third field, a negative, an
+        # out-of-range value or a float is a broken row rather than a block that quietly never
+        # burns.
+        for value in ("", "15", "15,", ",100", "15,100,5", "0,0", "-5,10", "15,-100",
+                      "1001,10", "15,1001", "1.5,20", "15, 100"):
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(fireOdds=value))
 
 
 class GeneratorParity(unittest.TestCase):

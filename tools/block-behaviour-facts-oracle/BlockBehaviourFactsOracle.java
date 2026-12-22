@@ -49,6 +49,30 @@ import java.util.*;
  *       clicked face takes each of the six directions, and classified against how vanilla's
  *       formula relates {@code FACING} to those inputs. See the {@code placement facing}
  *       section for the vocabulary and the anchors.</li>
+ *   <li>{@code canBeReplaced} — {@code BlockStateBase.canBeReplaced()}, the predicate a placement
+ *       asks before it overrides a cell (the three airs, the fluids, both grasses, the ferns, the
+ *       seagrasses, snow, fire, the vines, a glow lichen, a root, a sprout, {@code structure_void}
+ *       and the light block). Read once, because the column is the same for every state of every
+ *       block.</li>
+ *   <li>{@code isFallingBlock} — membership of vanilla's falling-block class, the nearest common
+ *       ancestor of the registered blocks that fall when unsupported (sand, red sand, gravel, the
+ *       anvils, the concrete powders, the dragon egg). Suspicious sand and suspicious gravel are
+ *       brushable blocks and do not fall, so they stay out.</li>
+ *   <li>{@code isRedstoneConductor} — {@code BlockStateBase.isRedstoneConductor(BlockGetter,
+ *       BlockPos)} against {@code EmptyBlockGetter.INSTANCE}: the full cube a signal travels
+ *       through, which is why glass, tinted glass, glowstone, a sea lantern, ice, TNT, a piston, a
+ *       beacon and an observer are not conductors.</li>
+ *   <li>{@code isSolidRender} — {@code BlockStateBase.isSolidRender(BlockGetter, BlockPos)} against
+ *       the same empty getter: the solid full-cube renderer, which glass, chain, lantern, ladder,
+ *       hopper, cauldron, conduit, lily pad, bamboo and scaffolding are not.</li>
+ *   <li>{@code isSuffocating} — {@code BlockStateBase.isSuffocating(BlockGetter, BlockPos)}: the
+ *       block an entity suffocates inside and the planting/spawn surfaces the server's checks
+ *       ask about.</li>
+ *   <li>{@code fireOdds} — {@code FireBlock.getIgniteOdds(BlockState)} and
+ *       {@code FireBlock.getBurnOdds(BlockState)} for the block's default state, i.e. the two
+ *       numbers {@code FireBlock.setFlammable} installed for it. Asked of every block, so the
+ *       flammable set (planks, logs, wool, leaves, carpets, TNT, hay, the dried kelp block,
+ *       bookshelves, bamboo, the small plants) is the jar's.</li>
  *   <li>{@code nutrition}/{@code saturation} — the {@code FoodProperties} record the item's
  *       {@code DataComponents.FOOD} default carries.</li>
  *   <li>{@code composterChance} — {@code ComposterBlock.COMPOSTABLES}'s value for the item.</li>
@@ -62,11 +86,16 @@ import java.util.*;
  * ({@code dfy} = Block, {@code dtb$a} = BlockStateBase, {@code dqj} = BlockEntityType,
  * {@code bqk} = Container, {@code jz} = Registry, {@code lt} = BuiltInRegistries,
  * {@code cul} = Item, {@code kq} = DataComponents, {@code cpr} = FoodProperties,
- * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity) are spelled here.
+ * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity, {@code dcc} =
+ * BlockGetter, {@code dcl} = EmptyBlockGetter) are spelled here, plus one member name:
+ * {@code isSuffocating}, whose only same-signature neighbour ({@code isViewBlocking}) answers
+ * identically for 1,058 of the 1,060 blocks, so no anchor set can separate them — the pinned
+ * mappings' name is used and the two blocks that do separate them are anchored instead.
  *
  * <p>Row format: {@code B TAB name TAB pushReaction TAB instrument TAB blockEntityType[-]
  * TAB containerSlots TAB friction TAB openSound[-] TAB closeSound[-] TAB redstoneComponent
- * TAB suspiciousStewEffects TAB walkPathLand TAB placementFacing} and
+ * TAB suspiciousStewEffects TAB walkPathLand TAB placementFacing TAB canBeReplaced TAB
+ * isFallingBlock TAB isRedstoneConductor TAB isSolidRender TAB isSuffocating TAB fireOdds[-]} and
  * {@code I TAB protocolId TAB name TAB nutrition[-] TAB saturation[-] TAB composterChance[-]
  * TAB burnTicks[-]}. Item rows are emitted in {@code Item.getId} order, i.e. the protocol item
  * registry order, so the extractor can check the exported ids are dense.
@@ -80,6 +109,8 @@ import java.util.*;
  * {@code right_horizontal}, {@code left_horizontal}, {@code clicked_face}, {@code vertical_up},
  * {@code vertical_down}, {@code fixed_<direction>}, {@code probe_dependent} or {@code none}, and
  * {@code -} for a block whose default state carries no {@code facing} property.
+ * {@code fireOdds} is {@code ignite,burn} for a block {@code FireBlock.bootStrap} made flammable
+ * and {@code -} for one it did not.
  *
  * <p>The anchors at the end pin every column: a shifted field, a swapped enum, or a container
  * that resolved against the wrong block entity fails the run instead of writing a plausible
@@ -261,6 +292,119 @@ public class BlockBehaviourFactsOracle {
         {"vertical_down", "1"}, {"fixed_north", "5"}, {"probe_dependent", "1"},
         {"none", "92"},
     };
+    /**
+     * {@code BlockStateBase.canBeReplaced()} anchors, from both sides of the predicate: the cells
+     * a placement may overwrite (air, the fluids, both grasses, a fern, a seagrass, fire, snow, a
+     * vine, a glow lichen, the light block, {@code structure_void}, the roots and sprouts) and the
+     * ones it may not (stone, glass, planks, sand, TNT, a ladder, a hopper). No other zero-arg
+     * {@code boolean} on the state answers this set, so the accessor is discovered, not spelled.
+     */
+    static final String[] CAN_BE_REPLACED_ANCHORS = {
+        "air:true", "cave_air:true", "void_air:true", "water:true", "lava:true",
+        "short_grass:true", "tall_grass:true", "fern:true", "large_fern:true", "dead_bush:true",
+        "seagrass:true", "tall_seagrass:true", "fire:true", "soul_fire:true", "snow:true",
+        "vine:true", "glow_lichen:true", "light:true", "structure_void:true", "bubble_column:true",
+        "warped_roots:true", "crimson_roots:true", "nether_sprouts:true", "hanging_roots:true",
+        "stone:false", "glass:false", "oak_planks:false", "sand:false", "tnt:false",
+        "ladder:false", "hopper:false", "chest:false",
+    };
+    /** Blocks whose default state may be replaced: the whole set, so a widened hook fails here. */
+    static final int CAN_BE_REPLACED_COUNT = 24;
+    /**
+     * The registered blocks that fall when unsupported, used to resolve vanilla's falling-block
+     * class as their nearest common ancestor. Suspicious sand and suspicious gravel are
+     * {@code BrushableBlock}s, not falling blocks, and are deliberately not witnesses.
+     */
+    static final String[] FALLING_BLOCK_WITNESSES = {
+        "sand", "red_sand", "gravel", "anvil", "chipped_anvil", "white_concrete_powder",
+        "dragon_egg",
+    };
+    /**
+     * Blocks the resolved falling class must NOT cover. Stone, dirt, glass and the brushable
+     * blocks answer false; a class that reached {@code Block} or {@code BrushableBlock} would
+     * swallow one of them.
+     */
+    static final String[] FALLING_NEUTRAL_ANCHORS = {
+        "stone", "dirt", "glass", "oak_planks", "suspicious_sand", "suspicious_gravel",
+    };
+    /** The falling set: sand, red sand, gravel, three anvils, the dragon egg, 16 powders. */
+    static final int FALLING_BLOCK_COUNT = 23;
+    /**
+     * {@code isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)} anchors: the full
+     * cubes a signal crosses, and the full cubes it does not — glass and tinted glass (the retired
+     * Rust list's reason for existing), glowstone, a sea lantern, ice, TNT, a piston, a beacon and
+     * an observer. {@code isSolidRender} and {@code isSuffocating} answer differently on the
+     * leaked cases (TNT, a beacon, ice), so this set identifies exactly the conductor.
+     */
+    static final String[] REDSTONE_CONDUCTOR_ANCHORS = {
+        "stone:true", "oak_planks:true", "cobblestone:true", "sand:true", "gravel:true",
+        "white_concrete_powder:true", "packed_ice:true", "barrier:true", "white_wool:true",
+        "tnt:false", "glass:false", "tinted_glass:false", "glowstone:false", "sea_lantern:false",
+        "ice:false", "beacon:false", "piston:false", "sticky_piston:false", "observer:false",
+        "air:false", "water:false", "oak_leaves:false",
+    };
+    static final int REDSTONE_CONDUCTOR_COUNT = 371;
+    /**
+     * {@code isSolidRender(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)} anchors: the opaque full
+     * cubes on one side, and the transparent, shaped or hollow ones on the other (glass, chain, a
+     * lantern, a ladder, a hopper, a cauldron, a conduit, a lily pad, bamboo, scaffolding, an
+     * anvil, a beacon, ice, leaves). {@code canOcclude} answers {@code true} for a beacon and ice
+     * and {@code false} for a sea lantern, so the set separates this column from it too.
+     */
+    static final String[] SOLID_RENDER_ANCHORS = {
+        "stone:true", "oak_planks:true", "cobblestone:true", "sand:true", "gravel:true",
+        "tnt:true", "glowstone:true", "sea_lantern:true", "observer:true",
+        "white_concrete_powder:true", "packed_ice:true",
+        "glass:false", "tinted_glass:false", "chain:false", "lantern:false", "ladder:false",
+        "hopper:false", "cauldron:false", "conduit:false", "lily_pad:false", "bamboo:false",
+        "scaffolding:false", "anvil:false", "beacon:false", "ice:false", "oak_leaves:false",
+        "air:false", "water:false",
+    };
+    static final int SOLID_RENDER_COUNT = 363;
+    /**
+     * {@code isSuffocating(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)} anchors. They are answered
+     * by two same-signature methods, {@code isSuffocating} and {@code isViewBlocking}; the pair is
+     * pinned by {@link #SUFFOCATING_PAIR_DIFFERENCES} and the column by the mappings' name for
+     * {@code isSuffocating}.
+     */
+    static final String[] SUFFOCATING_ANCHORS = {
+        "stone:true", "oak_planks:true", "cobblestone:true", "sand:true", "tnt:true",
+        "glowstone:true", "sea_lantern:true", "ice:true", "beacon:true", "barrier:true",
+        "farmland:true", "packed_ice:true",
+        "air:false", "water:false", "lava:false", "glass:false", "tinted_glass:false",
+        "snow:false", "chain:false", "hopper:false", "cauldron:false", "cobweb:false",
+        "oak_leaves:false", "scaffolding:false", "sea_pickle:false", "powder_snow:false",
+        "cactus:false", "piston_head:false", "moving_piston:false",
+    };
+    static final int SUFFOCATING_COUNT = 390;
+    /**
+     * The only blocks where {@code isSuffocating} and {@code isViewBlocking} disagree, which is how
+     * this probe proves it resolved the suffocating half of that pair and not the fog half.
+     */
+    static final String[] SUFFOCATING_PAIR_DIFFERENCES = {"trial_spawner", "vault"};
+    /**
+     * {@code FireBlock.getIgniteOdds}/{@code getBurnOdds} anchors: TNT (15/100), oak planks
+     * (5/20), wool (30/60), short grass (60/100 = instant) and stone (0/0, never flammable). The
+     * two accessors are told apart by their answers, so a swapped pair fails the run.
+     */
+    static final String[] FIRE_IGNITE_ANCHORS = {
+        "tnt:15", "oak_planks:5", "white_wool:30", "short_grass:60", "stone:0",
+    };
+    static final String[] FIRE_BURN_ANCHORS = {
+        "tnt:100", "oak_planks:20", "white_wool:60", "short_grass:100", "stone:0",
+    };
+    /** Blocks {@code FireBlock.bootStrap} made flammable: 174, the jar's whole set. */
+    static final int FIRE_ODDS_COUNT = 174;
+    /**
+     * The four state predicates are read off the default state and carried as one boolean per
+     * block, which is exact for every block whose states agree. These are the ones that do not:
+     * a slab's {@code type=double} half is a full cube, a piston's {@code extended} head counts,
+     * and snow's layers change its render solidity. The consumers get the default-state answer, so
+     * the divergence is pinned here instead of being silently folded.
+     */
+    static final int SLAB_FAMILY_COUNT = 60;
+    static final int PISTON_FAMILY_COUNT = 2;
+    static final String[] STATE_VARIANT_PISTONS = {"piston", "sticky_piston"};
 
     public static void main(String[] args) throws Exception {
         Class.forName("ab").getMethod("a").invoke(null);   // SharedConstants.tryDetectVersion
@@ -521,6 +665,39 @@ public class BlockBehaviourFactsOracle {
             String kind = placementFacing(entry.getValue(), facingProperty);
             placementFacing.put(entry.getKey(), kind);
             placementFacingCounts.merge(kind, 1, Integer::sum);
+        }
+
+        // ---- state predicates, the falling class and the fire odds ----
+        // The surviving hard-coded Rust block tables copied these six facts. Each is read from the
+        // object that owns it: the four predicates are the default state's own answers against
+        // `EmptyBlockGetter.INSTANCE` (so the probe needs no world), the falling set is membership
+        // of the jar's falling-block class, and the fire odds are `FireBlock`'s own tables for the
+        // default state. `fire` is looked up in the registry, so the fire class is never spelled.
+        LinkedHashMap<String, Object> defaultStates = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : blocksByName.entrySet())
+            defaultStates.put(entry.getKey(), defaultState.invoke(entry.getValue()));
+        installStatePredicates(stateBase, posClass, defaultStates);
+        Class<?> fallingClass = fallingBlockClass(blocksByName, blockClass);
+        Object fireBlock = blocksByName.get("fire");
+        require(fireBlock != null, "no registered fire block");
+        Method[] fireOdds = fireOddsAccessors(fireBlock, defaultStates, stateClass);
+        Map<String, Boolean> canBeReplaced = new HashMap<>();
+        Map<String, Boolean> falling = new HashMap<>();
+        Map<String, Boolean> redstoneConductors = new HashMap<>();
+        Map<String, Boolean> solidRender = new HashMap<>();
+        Map<String, Boolean> suffocating = new HashMap<>();
+        Map<String, int[]> igniteAndBurn = new HashMap<>();
+        for (Map.Entry<String, Object> entry : defaultStates.entrySet()) {
+            String name = entry.getKey();
+            Object state = entry.getValue();
+            canBeReplaced.put(name, (boolean) CAN_BE_REPLACED.invoke(state));
+            falling.put(name, fallingClass.isInstance(blocksByName.get(name)));
+            redstoneConductors.put(name, predicateValue(IS_REDSTONE_CONDUCTOR, state));
+            solidRender.put(name, predicateValue(IS_SOLID_RENDER, state));
+            suffocating.put(name, predicateValue(IS_SUFFOCATING, state));
+            igniteAndBurn.put(name, new int[]{
+                    (int) fireOdds[0].invoke(fireBlock, state),
+                    (int) fireOdds[1].invoke(fireBlock, state)});
         }
 
         // ---- block entity types: valid-block sets, their registry ids, container size ----
@@ -825,6 +1002,81 @@ public class BlockBehaviourFactsOracle {
             facingRows += expected;
         }
         require(facingRows == 282, "blocks with a facing property " + facingRows);
+        // The four state predicates, the falling set and the fire odds: each column is pinned from
+        // both sides (the false answers are exactly what the retired Rust lists got wrong) and its
+        // whole membership is counted, so a widened or narrowed predicate fails here.
+        require(trues(canBeReplaced) == CAN_BE_REPLACED_COUNT,
+                "canBeReplaced blocks " + trues(canBeReplaced));
+        require(trues(falling) == FALLING_BLOCK_COUNT, "falling blocks " + trues(falling));
+        require(trues(redstoneConductors) == REDSTONE_CONDUCTOR_COUNT,
+                "redstone conductors " + trues(redstoneConductors));
+        require(trues(solidRender) == SOLID_RENDER_COUNT,
+                "solid render blocks " + trues(solidRender));
+        require(trues(suffocating) == SUFFOCATING_COUNT,
+                "suffocating blocks " + trues(suffocating));
+        int flammable = 0;
+        for (int[] odds : igniteAndBurn.values())
+            if (odds[0] != 0 || odds[1] != 0)
+                flammable++;
+        require(flammable == FIRE_ODDS_COUNT, "flammable blocks " + flammable);
+        require(Arrays.equals(new int[]{15, 100}, igniteAndBurn.get("tnt")), "tnt fire odds");
+        require(Arrays.equals(new int[]{5, 20}, igniteAndBurn.get("oak_planks")),
+                "oak_planks fire odds");
+        require(Arrays.equals(new int[]{0, 0}, igniteAndBurn.get("stone")), "stone fire odds");
+        require(Arrays.equals(new int[]{30, 60}, igniteAndBurn.get("white_wool")),
+                "white_wool fire odds");
+        require(Arrays.equals(new int[]{60, 100}, igniteAndBurn.get("short_grass")),
+                "short_grass fire odds");
+        require(Arrays.equals(new int[]{5, 5}, igniteAndBurn.get("coal_block")),
+                "coal_block fire odds");
+        require(Arrays.equals(new int[]{60, 20}, igniteAndBurn.get("hay_block")),
+                "hay_block fire odds");
+        require(Arrays.equals(new int[]{30, 60}, igniteAndBurn.get("dried_kelp_block")),
+                "dried_kelp_block fire odds");
+        require(Arrays.equals(new int[]{30, 20}, igniteAndBurn.get("bookshelf")),
+                "bookshelf fire odds");
+        require(Arrays.equals(new int[]{60, 60}, igniteAndBurn.get("bamboo")), "bamboo fire odds");
+        require(Arrays.equals(new int[]{5, 20}, igniteAndBurn.get("composter")),
+                "composter fire odds");
+        require(Arrays.equals(new int[]{5, 20}, igniteAndBurn.get("beehive")), "beehive fire odds");
+        require(Arrays.equals(new int[]{0, 0}, igniteAndBurn.get("crimson_planks")),
+                "crimson_planks is never flammable");
+        require(canBeReplaced.get("air") && !canBeReplaced.get("stone"), "canBeReplaced boundary");
+        require(falling.get("sand") && !falling.get("suspicious_sand"),
+                "suspicious sand is a brushable block, not a falling one");
+        require(redstoneConductors.get("packed_ice") && !redstoneConductors.get("glowstone"),
+                "redstone conductor boundary");
+        require(solidRender.get("sea_lantern") && !solidRender.get("chain"),
+                "solid render boundary");
+        require(suffocating.get("barrier") && !suffocating.get("cobweb"), "suffocating boundary");
+        // One boolean per block is exact only where a block's states agree. A slab's `type=double`
+        // half and a piston's `extended` head change the three shape predicates, and snow's layers
+        // change its render solidity, so those families are the whole divergence set: a consumer
+        // that needs the per-state answer knows exactly where it must ask the state instead.
+        long slabs = blocksByName.keySet().stream().filter(n -> n.endsWith("_slab")).count();
+        require(slabs == SLAB_FAMILY_COUNT, "slab blocks " + slabs);
+        require(varyingBlockNames(statesByBlock, CAN_BE_REPLACED).isEmpty(),
+                "canBeReplaced must not depend on the state");
+        List<List<String>> shapeVariants = new ArrayList<>();
+        List<String> conductorVariants = varyingBlockNames(statesByBlock, IS_REDSTONE_CONDUCTOR);
+        List<String> solidVariants = varyingBlockNames(statesByBlock, IS_SOLID_RENDER);
+        List<String> suffocatingVariants = varyingBlockNames(statesByBlock, IS_SUFFOCATING);
+        shapeVariants.add(conductorVariants);
+        shapeVariants.add(solidVariants);
+        shapeVariants.add(suffocatingVariants);
+        require(conductorVariants.size() == SLAB_FAMILY_COUNT,
+                "redstone conductor variants " + conductorVariants.size());
+        require(solidVariants.size() == SLAB_FAMILY_COUNT + STATE_VARIANT_PISTONS.length + 1,
+                "solid render variants " + solidVariants.size());
+        require(suffocatingVariants.size() == SLAB_FAMILY_COUNT + STATE_VARIANT_PISTONS.length,
+                "suffocating variants " + suffocatingVariants.size());
+        require(solidVariants.contains("snow"), "snow is the only layer-shaped render variant");
+        for (List<String> variants : shapeVariants)
+            for (String name : variants)
+                require(name.endsWith("_slab")
+                                || name.equals("snow")
+                                || Arrays.asList(STATE_VARIANT_PISTONS).contains(name),
+                        name + " varies between its own states");
 
         List<String> rows = new ArrayList<>();
         for (Map.Entry<String, Object> entry : states.entrySet()) {
@@ -838,7 +1090,13 @@ public class BlockBehaviourFactsOracle {
                     + "\t" + (redstoneComponents.contains(name) ? "true" : "false")
                     + "\t" + stewEffectsText(stewEffects.get(name))
                     + "\t" + landRules.get(name)
-                    + "\t" + placementFacing.getOrDefault(name, "-"));
+                    + "\t" + placementFacing.getOrDefault(name, "-")
+                    + "\t" + flag(canBeReplaced.get(name))
+                    + "\t" + flag(falling.get(name))
+                    + "\t" + flag(redstoneConductors.get(name))
+                    + "\t" + flag(solidRender.get(name))
+                    + "\t" + flag(suffocating.get(name))
+                    + "\t" + fireOddsText(igniteAndBurn.get(name)));
         }
         for (int id = 0; id < ITEM_COUNT; id++) {
             Object[] f = itemFacts.get(items[id]);
@@ -851,6 +1109,236 @@ public class BlockBehaviourFactsOracle {
     }
 
     static final Map<String, Object[]> itemFacts = new HashMap<>();
+
+    /**
+     * Resolves the four state predicates once. {@code canBeReplaced} is the zero-arg
+     * {@code boolean} that carries the replaceable-cell answers; the other three are the
+     * {@code (BlockGetter, BlockPos)} booleans, read against {@code EmptyBlockGetter.INSTANCE} so
+     * a probe never needs a world. Three of the four are discovered by their answers alone;
+     * {@code isSuffocating} is pinned by name because its only same-signature neighbour
+     * ({@code isViewBlocking}) is indistinguishable on all but two blocks.
+     */
+    static void installStatePredicates(Class<?> stateBase, Class<?> posClass,
+            Map<String, Object> defaultStates) throws Exception {
+        Class<?> blockGetter = Class.forName("dcc");
+        EMPTY_GETTER = Class.forName("dcl").getField("a").get(null);
+        require(blockGetter.isInstance(EMPTY_GETTER), "EmptyBlockGetter is not a BlockGetter");
+        ZERO_POS = posClass.getConstructor(int.class, int.class, int.class).newInstance(0, 0, 0);
+        CAN_BE_REPLACED = anchoredStateHook(stateBase, new Class<?>[0], defaultStates,
+                CAN_BE_REPLACED_ANCHORS, "canBeReplaced");
+        IS_REDSTONE_CONDUCTOR = anchoredStateHook(stateBase,
+                new Class<?>[]{blockGetter, posClass}, defaultStates, REDSTONE_CONDUCTOR_ANCHORS,
+                "isRedstoneConductor");
+        IS_SOLID_RENDER = anchoredStateHook(stateBase, new Class<?>[]{blockGetter, posClass},
+                defaultStates, SOLID_RENDER_ANCHORS, "isSolidRender");
+        IS_SUFFOCATING = suffocatingHook(stateBase, blockGetter, posClass, defaultStates);
+    }
+
+    /**
+     * The one declared {@code boolean} on {@code BlockStateBase} with this signature that answers
+     * every anchor. A second match fails the run instead of resolving to whichever method the
+     * reflection order happened to visit first.
+     */
+    static Method anchoredStateHook(Class<?> owner, Class<?>[] parameters,
+            Map<String, Object> defaultStates, String[] anchors, String what) throws Exception {
+        Method found = null;
+        for (Method method : owner.getDeclaredMethods()) {
+            if (method.getReturnType() != boolean.class || !sameParameters(method, parameters))
+                continue;
+            method.setAccessible(true);
+            if (!answersAnchors(method, defaultStates, anchors))
+                continue;
+            require(found == null, "ambiguous " + what + ": "
+                    + (found == null ? "" : found.getName()) + " and " + method.getName());
+            found = method;
+        }
+        require(found != null, "no state predicate answers the " + what + " anchors");
+        return found;
+    }
+
+    /**
+     * {@code BlockStateBase.isSuffocating}, the half of the {@code isSuffocating}/
+     * {@code isViewBlocking} pair the game's suffocation and surface checks read.
+     *
+     * <p>The pair answers identically for 1,058 of the 1,060 blocks, so no anchor set separates
+     * them; the pinned mappings' member name for {@code isSuffocating} is used instead, and the
+     * guard is structural: exactly two declared methods must satisfy the anchors, the named one
+     * must be in that pair, and the two must disagree on exactly the blocks in
+     * {@link #SUFFOCATING_PAIR_DIFFERENCES}. A renamed or shifted accessor fails that last check
+     * rather than writing a plausible column.
+     */
+    static Method suffocatingHook(Class<?> stateBase, Class<?> blockGetter, Class<?> posClass,
+            Map<String, Object> defaultStates) throws Exception {
+        List<Method> matched = new ArrayList<>();
+        for (Method method : stateBase.getDeclaredMethods()) {
+            if (method.getReturnType() != boolean.class
+                    || !sameParameters(method, new Class<?>[]{blockGetter, posClass}))
+                continue;
+            method.setAccessible(true);
+            if (answersAnchors(method, defaultStates, SUFFOCATING_ANCHORS))
+                matched.add(method);
+        }
+        require(matched.size() == 2, "suffocating/view-blocking pair " + matched.size());
+        Method pinned = stateBase.getDeclaredMethod("o", blockGetter, posClass);
+        pinned.setAccessible(true);
+        require(matched.contains(pinned), "the pinned isSuffocating name is not in the pair");
+        Method neighbour = matched.get(0).equals(pinned) ? matched.get(1) : matched.get(0);
+        neighbour.setAccessible(true);
+        List<String> differ = new ArrayList<>();
+        for (Map.Entry<String, Object> entry : defaultStates.entrySet())
+            if (predicateValue(pinned, entry.getValue())
+                    != predicateValue(neighbour, entry.getValue()))
+                differ.add(entry.getKey());
+        Collections.sort(differ);
+        require(differ.equals(Arrays.asList(SUFFOCATING_PAIR_DIFFERENCES)),
+                "isSuffocating/isViewBlocking differ on " + differ);
+        return pinned;
+    }
+
+    /**
+     * Vanilla's falling-block class, as the nearest common ancestor of the registered blocks that
+     * fall when unsupported. Anchored on the false side too: a class that reached {@code Block} or
+     * a brushable block would cover stone or suspicious sand and fail the run.
+     */
+    static Class<?> fallingBlockClass(Map<String, Object> blocksByName, Class<?> blockClass) {
+        List<Class<?>> witnesses = new ArrayList<>();
+        for (String name : FALLING_BLOCK_WITNESSES) {
+            Object block = blocksByName.get(name);
+            require(block != null, "no falling witness " + name);
+            witnesses.add(block.getClass());
+        }
+        Class<?> falling = nearestCommonAncestor(witnesses);
+        require(falling != blockClass, "the falling witnesses share no falling class");
+        for (String name : FALLING_NEUTRAL_ANCHORS) {
+            Object block = blocksByName.get(name);
+            require(block != null, "no falling neutral anchor " + name);
+            require(!falling.isInstance(block), name + " must not be a falling block");
+        }
+        return falling;
+    }
+
+    /**
+     * {@code FireBlock.getIgniteOdds}/{@code getBurnOdds}, resolved by their answers: the class's
+     * two {@code (BlockState) -> int} methods, told apart by TNT's 15 and 100. A third candidate
+     * or a swapped pair fails the run.
+     */
+    static Method[] fireOddsAccessors(Object fireBlock, Map<String, Object> defaultStates,
+            Class<?> stateClass) throws Exception {
+        List<Method> candidates = new ArrayList<>();
+        for (Method method : fireBlock.getClass().getDeclaredMethods()) {
+            if (method.getReturnType() != int.class || method.getParameterCount() != 1
+                    || method.getParameterTypes()[0] != stateClass)
+                continue;
+            method.setAccessible(true);
+            candidates.add(method);
+        }
+        require(candidates.size() == 2, "fire-class state int accessors " + candidates.size());
+        Method ignite = null;
+        Method burn = null;
+        for (Method method : candidates) {
+            if (intAnswers(method, fireBlock, defaultStates, FIRE_IGNITE_ANCHORS))
+                ignite = method;
+            else if (intAnswers(method, fireBlock, defaultStates, FIRE_BURN_ANCHORS))
+                burn = method;
+        }
+        require(ignite != null && burn != null && !ignite.equals(burn),
+                "no fire odds pair answers the anchors");
+        return new Method[]{ignite, burn};
+    }
+
+    static boolean intAnswers(Method method, Object receiver, Map<String, Object> defaultStates,
+            String[] anchors) throws Exception {
+        for (String anchor : anchors) {
+            Object state = defaultStates.get(anchorName(anchor));
+            require(state != null, "no block " + anchorName(anchor));
+            if ((int) method.invoke(receiver, state) != Integer.parseInt(anchorValue(anchor)))
+                return false;
+        }
+        return true;
+    }
+
+    static boolean answersAnchors(Method method, Map<String, Object> defaultStates, String[] anchors)
+            throws Exception {
+        for (String anchor : anchors) {
+            Object state = defaultStates.get(anchorName(anchor));
+            require(state != null, "no block " + anchorName(anchor));
+            if (predicateValue(method, state) != Boolean.parseBoolean(anchorValue(anchor)))
+                return false;
+        }
+        return true;
+    }
+
+    /** The block name before the first {@code :} of an anchor row. */
+    static String anchorName(String anchor) {
+        return anchor.substring(0, anchor.indexOf(':'));
+    }
+
+    /** The expected answer after the first {@code :} of an anchor row. */
+    static String anchorValue(String anchor) {
+        return anchor.substring(anchor.indexOf(':') + 1);
+    }
+
+    /**
+     * One state's answer to a predicate accessor. The three shape predicates take
+     * {@code (BlockGetter, BlockPos)} and are asked against {@code EmptyBlockGetter.INSTANCE} at
+     * the origin, the same cell vanilla's own state checks default to; {@code canBeReplaced} takes
+     * nothing.
+     */
+    static boolean predicateValue(Method method, Object state) throws Exception {
+        return (boolean) (method.getParameterCount() == 0
+                ? method.invoke(state)
+                : method.invoke(state, EMPTY_GETTER, ZERO_POS));
+    }
+
+    /** Every block with at least two states that disagree on {@code predicate}, sorted by name. */
+    static List<String> varyingBlockNames(Map<String, List<Object>> statesByBlock, Method predicate)
+            throws Exception {
+        List<String> names = new ArrayList<>();
+        for (Map.Entry<String, List<Object>> entry : statesByBlock.entrySet()) {
+            boolean first = predicateValue(predicate, entry.getValue().get(0));
+            for (Object state : entry.getValue()) {
+                if (predicateValue(predicate, state) == first)
+                    continue;
+                names.add(entry.getKey());
+                break;
+            }
+        }
+        Collections.sort(names);
+        return names;
+    }
+
+    static boolean sameParameters(Method method, Class<?>[] parameters) {
+        if (method.getParameterCount() != parameters.length)
+            return false;
+        for (int i = 0; i < parameters.length; i++)
+            if (method.getParameterTypes()[i] != parameters[i])
+                return false;
+        return true;
+    }
+
+    static int trues(Map<String, Boolean> column) {
+        int count = 0;
+        for (Boolean value : column.values())
+            if (value)
+                count++;
+        return count;
+    }
+
+    static String flag(Boolean value) {
+        require(value != null, "missing predicate answer");
+        return value ? "true" : "false";
+    }
+
+    static String fireOddsText(int[] odds) {
+        return odds[0] == 0 && odds[1] == 0 ? "-" : odds[0] + "," + odds[1];
+    }
+
+    static Method CAN_BE_REPLACED;
+    static Method IS_REDSTONE_CONDUCTOR;
+    static Method IS_SOLID_RENDER;
+    static Method IS_SUFFOCATING;
+    static Object EMPTY_GETTER;
+    static Object ZERO_POS;
 
     /**
      * The rule that reproduces {@code BlockStateBase.isPathfindable(LAND)} for every state of one
