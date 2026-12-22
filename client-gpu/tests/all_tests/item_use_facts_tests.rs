@@ -286,31 +286,133 @@ fn session_reports_the_used_stacks_own_duration() {
         );
     }
 
-    // The pose kind is item data too (audit HP-5): dried kelp is not one of the
-    // name heuristic's substrings, but its artifact row says `EAT`, so the chew
-    // pose runs for it at its own 16 ticks instead of not at all.
+    // The pose kind is item data too (audit HP-5): dried kelp is not a food any
+    // name list could have guessed from, but its artifact row says `EAT`, so the
+    // chew pose runs for it at its own 16 ticks instead of not at all.
     let (mut live, vm) = session_using("minecraft:dried_kelp");
     assert_eq!(vm.using_kind, FirstPersonUseKind::Eat);
     assert_eq!(vm.use_duration_ticks, 16.0);
     live.release_item_use();
 
-    // No facts attached: unresolved, never a guessed 32.
+    // No facts attached and no component on the stack: nothing on either owner
+    // says the item is edible, so there is no pose and the duration stays
+    // unresolved rather than a guessed 32. The food component is what answers
+    // instead, in `food_component_and_artifact_split_the_use_pose`.
     let mut bare = LiveSession::offline_with_null_audio();
     bare.hud.hotbar[0] = Some("minecraft:apple".to_owned());
     bare.begin_item_use(LiveSession::MAIN_HAND, false);
     let vm = bare.first_person_viewmodel(true, (0.0, 0.0));
-    assert_eq!(vm.using_kind, FirstPersonUseKind::Eat);
-    assert_eq!(vm.use_duration_ticks, 0.0);
+    assert_eq!(vm.using_kind, FirstPersonUseKind::None);
+    assert_eq!(
+        vm.use_duration_ticks, 0.0,
+        "no artifact means no invented duration"
+    );
     assert!(bare.item_use_facts().is_none());
 
-    // Without the facts the same stack falls back to the name heuristic, which
-    // has no `kelp` substring: no pose, and still no invented duration.
     bare.hud.hotbar[0] = Some("minecraft:dried_kelp".to_owned());
     bare.begin_item_use(LiveSession::MAIN_HAND, false);
     let kelp = bare.first_person_viewmodel(true, (0.0, 0.0));
     assert_eq!(kelp.using_kind, FirstPersonUseKind::None);
     assert_eq!(kelp.use_duration_ticks, 0.0);
     bare.release_item_use();
+}
+
+/// `Item.getUseAnimation`'s two layers, each on its own owner: the artifact
+/// names the item class and its prototype's `minecraft:food` presence, and the
+/// stack's protocol-767 patch overrides the prototype. No branch reads an item
+/// name, so a modded consumable classifies by the component it ships.
+#[test]
+fn food_component_and_artifact_split_the_use_pose() {
+    use megu_client::protocol::{ItemComponentPatch, ItemStackComponents};
+    use megu_proto::item_components::{Food, VerifiedComponent};
+
+    // The component's own encoded payload, from the verified 767 shape.
+    let food = || {
+        VerifiedComponent::Food(Food {
+            nutrition: 4,
+            saturation: 1.2,
+            can_always_eat: false,
+            seconds_to_eat: 1.6,
+            converts_to: None,
+            effects: Vec::new(),
+        })
+        .to_raw()
+        .expect("a FoodProperties payload encodes")
+    };
+    let stack = |removed: bool| {
+        let mut components = ItemStackComponents {
+            count: 1,
+            item_id: megu_proto::item_id_by_name("minecraft:stick")
+                .expect("the pinned item table knows stick") as i32,
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        if removed {
+            components.removed = vec![megu_proto::component_ids::FOOD as i32];
+        } else {
+            let raw = food();
+            components.added = vec![ItemComponentPatch {
+                type_id: raw.type_id as i32,
+                data: raw.data,
+            }];
+        }
+        components
+    };
+
+    // The artifact alone: `apple` and `dried_kelp` are edible because their rows
+    // say `EAT`, with no component anywhere on the stack.
+    for item in ["minecraft:apple", "minecraft:dried_kelp"] {
+        let (mut live, vm) = session_using(item);
+        assert_eq!(vm.using_kind, FirstPersonUseKind::Eat, "{item}");
+        live.release_item_use();
+    }
+
+    // A modded consumable with no artifact row: the component is the only fact
+    // in the session, and it is enough.
+    let mut live = LiveSession::offline_with_null_audio();
+    assert!(live.item_use_facts().is_none());
+    live.hud.hotbar[0] = Some("testmod:trail_mix".to_owned());
+    live.player_inventory.insert(36, stack(false));
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    assert_eq!(
+        live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+        FirstPersonUseKind::Eat,
+        "the stack's own food component is the modded item's fact"
+    );
+    live.release_item_use();
+
+    // The same name with the artifact attached but no component is not edible:
+    // no row describes it and its prototype carries no food.
+    live.attach_item_use_facts(facts().item_use());
+    live.player_inventory.remove(&36);
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    assert_eq!(
+        live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+        FirstPersonUseKind::None
+    );
+    live.release_item_use();
+
+    // The patch's `removed` list vetoes the prototype the `EAT` row describes,
+    // so an apple that had its food component stripped is not edible.
+    live.hud.hotbar[0] = Some("minecraft:apple".to_owned());
+    live.player_inventory.insert(36, stack(true));
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    assert_eq!(
+        live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+        FirstPersonUseKind::None,
+        "a removed food component vetoes the artifact's prototype row"
+    );
+    live.release_item_use();
+
+    // The same stack with the component back is edible again: the veto and the
+    // permission both come from the patch, never from the item name.
+    live.player_inventory.insert(36, stack(false));
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    assert_eq!(
+        live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+        FirstPersonUseKind::Eat
+    );
+    live.release_item_use();
 }
 
 #[test]

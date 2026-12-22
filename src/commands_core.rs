@@ -5754,73 +5754,13 @@ fn facing_idx(v: &str) -> u32 {
         .position(|&x| x == v)
         .unwrap_or(0) as u32
 }
-fn block_family_range(name: &str) -> Option<(u32, u32)> {
-    Some(match name {
-        "water" => (80, 95),
-        "lava" => (96, 111),
-        "wheat" => (4278, 4285),
-        "farmland" => (4286, 4293),
-        "carrots" => (4294, 4301),
-        "piston" => (2011, 2022),
-        "sticky_piston" => (1992, 2003),
-        "piston_head" => (2023, 2046),
-        "tnt" => (2094, 2095),
-        "lever" => (5626, 5649),
-        "observer" => (12550, 12561),
-        "dispenser" => (523, 534),
-        "hopper" => (9225, 9234),
-        "redstone_block" => (9223, 9223),
-        "redstone_wire" => (2978, 4273),
-        "iron_door" => (5652, 5715),
-        "oak_sign" => (4302, 4333),
-        "chest" => (2954, 2977),
-        "barrel" => (18408, 18419),
-        _ => return None,
-    })
-}
-fn prop_match(name: &str, st: u32, k: &str, v: &str) -> bool {
-    match name {
-        _ if matches!(name, "wheat" | "carrots") => true, // age handled inline by caller
-        "piston" => match k {
-            "extended" => ((st - 2011) < 6) == (v == "true"),
-            "facing" => (st - 2011) % 6 == facing_idx(v),
-            _ => true,
-        },
-        "sticky_piston" => match k {
-            "extended" => ((st - 1992) < 6) == (v == "true"),
-            "facing" => (st - 1992) % 6 == facing_idx(v),
-            _ => true,
-        },
-        "piston_head" => match k {
-            "facing" => (st - 2023) / 4 == facing_idx(v),
-            _ => true,
-        },
-        "water" => match k {
-            "level" => (st - 80) == v.parse().unwrap_or(99),
-            _ => true,
-        },
-        "lever" => match k {
-            "powered" => ((st - 5626) & 1 == 0) == (v == "true"),
-            _ => true,
-        },
-        "observer" => match k {
-            "facing" => (st - 12550) % 6 == facing_idx(v),
-            "powered" => ((st - 12550) / 6) == (v == "true") as u32,
-            _ => true,
-        },
-        "hopper" => match k {
-            "enabled" => (st < 9230) == (v == "true"),
-            "facing" => {
-                (st - 9225) % 5
-                    == ["down", "north", "south", "west", "east"]
-                        .iter()
-                        .position(|&x| x == v)
-                        .unwrap_or(0) as u32
-            }
-            _ => true,
-        },
-        _ => true,
-    }
+/// `BlockState.is(Block)` for one state id and one block name, read from the
+/// loaded registry: `Registries.BLOCK` identity, so `st` matching any state of
+/// `name` — not only the block's default state — answers `true`, and no
+/// property is decoded. `false` when the registry does not know the name.
+fn state_is_block(reg: &crate::block_registry::BReg, st: u32, name: &str) -> bool {
+    reg.checked_state(&dp_norm_id(name), &[])
+        .is_some_and(|want| reg.block_id_of(st) == reg.block_id_of(want))
 }
 // block tags: vanilla `#namespace:tag` predicates. The enabled packs are the
 // authority (vanilla `TagLoader`); `builtin_block_tags` is the fallback used

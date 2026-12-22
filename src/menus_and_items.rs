@@ -2894,21 +2894,9 @@ fn hopper_container_slots(dim: DimId, pos: BlockPos) -> Option<i16> {
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&ContainerKey::Block((dim, pos.0, pos.1, pos.2)));
     let Some(reg) = breg() else {
-        // Assetless unit tests keep their legacy fixture states; production
-        // classification below always resolves the registered block name.
-        #[cfg(test)]
-        {
-            if block_family_range("hopper")
-                .is_some_and(|(first, last)| (first..=last).contains(&state))
-            {
-                return Some(HOPPER_SLOTS);
-            }
-            if container_kind(state).is_some() {
-                return Some(27);
-            }
-            return store_backed.then_some(27);
-        }
-        #[cfg(not(test))]
+        // No blockstate table: only the store that already tracks the cell can
+        // call it a container. The hopper's own slot count needs the registered
+        // block name, so a registry-less world answers through the store alone.
         return store_backed.then_some(27);
     };
     use crate::generation_payload::ContainerKind;
@@ -2926,28 +2914,9 @@ fn hopper_container_slots(dim: DimId, pos: BlockPos) -> Option<i16> {
 }
 
 fn hopper_state_facing(state: u32) -> Option<(HopperFacing, bool)> {
-    let Some(reg) = breg() else {
-        // Keep the pre-registry unit fixtures compatible without baking state
-        // IDs into the production hopper path.
-        #[cfg(test)]
-        {
-            let (first, last) = block_family_range("hopper")?;
-            if !(first..=last).contains(&state) {
-                return None;
-            }
-            let encoded = state - first;
-            let facing = match encoded % 5 {
-                0 => HopperFacing::Down,
-                1 => HopperFacing::North,
-                2 => HopperFacing::South,
-                3 => HopperFacing::West,
-                _ => HopperFacing::East,
-            };
-            return Some((facing, encoded < 5));
-        }
-        #[cfg(not(test))]
-        return None;
-    };
+    // `facing`/`enabled` are blockstate properties, so the registry that owns
+    // them is the only source: without it the cell is not a known hopper.
+    let reg = breg()?;
     if reg.name_of(state) != "minecraft:hopper" {
         return None;
     }

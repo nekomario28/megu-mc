@@ -428,52 +428,23 @@ pub(crate) fn stage_payloads(
 }
 
 /// Registry id of the block entity a written state creates, when it creates one.
+///
+/// The answer is the `BlockEntityType` valid-block membership, which is the
+/// generated `block_entity_facts` artifact keyed by state id — the same table the
+/// chunk writer and the 0x07 update path read, so a template and a live write
+/// cannot disagree about which entity type a state creates. A pack that does not
+/// carry the artifact has no membership to read; the loader named the file and the
+/// extractor once, and answering `None` here is the fail-closed direction: no
+/// `LootTableSeed` draw and no block-entity event for a state the data cannot name,
+/// instead of a second, hand-maintained copy of that registry.
 pub(crate) fn block_entity_id(name: &str) -> Option<&'static str> {
-    if let (Some(reg), Some(be)) = (
+    let (Some(reg), Some(be)) = (
         crate::block_registry::breg(),
         crate::block_registry::block_entity_facts(),
-    ) {
-        let st = reg.state_of(name, None);
-        return be.type_name_for_state(st);
-    }
-    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-    Some(match bare {
-        "chest" => "minecraft:chest",
-        "trapped_chest" => "minecraft:trapped_chest",
-        "barrel" => "minecraft:barrel",
-        "furnace" => "minecraft:furnace",
-        "blast_furnace" => "minecraft:blast_furnace",
-        "smoker" => "minecraft:smoker",
-        "brewing_stand" => "minecraft:brewing_stand",
-        "hopper" => "minecraft:hopper",
-        "dispenser" => "minecraft:dispenser",
-        "dropper" => "minecraft:dropper",
-        "crafter" => "minecraft:crafter",
-        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
-        "structure_block" => "minecraft:structure_block",
-        "jigsaw" => "minecraft:jigsaw",
-        "beacon" => "minecraft:beacon",
-        "conduit" => "minecraft:conduit",
-        "ender_chest" => "minecraft:ender_chest",
-        "lectern" => "minecraft:lectern",
-        "campfire" | "soul_campfire" => "minecraft:campfire",
-        "decorated_pot" => "minecraft:decorated_pot",
-        "enchanting_table" => "minecraft:enchanting_table",
-        "spawner" => "minecraft:mob_spawner",
-        _ if bare.ends_with("_bed") => "minecraft:bed",
-        _ if bare.ends_with("_hanging_sign") => "minecraft:hanging_sign",
-        _ if bare.ends_with("_sign") => "minecraft:sign",
-        _ if bare.ends_with("_banner") => "minecraft:banner",
-        _ if bare.ends_with("_shulker_box") => "minecraft:shulker_box",
-        _ if bare.ends_with("_skull")
-            || bare.ends_with("_wall_skull")
-            || bare.ends_with("_head")
-            || bare.ends_with("_wall_head") =>
-        {
-            "minecraft:skull"
-        }
-        _ => return None,
-    })
+    ) else {
+        return None;
+    };
+    be.type_name_for_state(reg.state_of(name, None))
 }
 
 /// `RandomizableContainer` implementors among the placed states.
@@ -2339,6 +2310,14 @@ pub(crate) fn fluid_level(reg: &BReg, state: u32) -> u8 {
 /// `structure_void` outright, and otherwise answers `!state.blocksMotion()`. `canPassThrough`
 /// intersects the two collision shapes; against an empty shape it cannot fail. A cell with a
 /// non-empty partial shape keeps its refusal: its answer depends on the two shapes' geometry.
+///
+/// DEBT (AGENTS.md exception): the refusal and the empty-shape allow sets below are class
+/// identities — `block instanceof LadderBlock`, `SugarCaneBlock`, `BubbleColumnBlock`,
+/// the portal classes, `structure_void` — that no pinned artifact records. `#minecraft:signs`
+/// is read as the tag it is; the rest have no tag, no property and no `block_state_facts`
+/// column that names them (`blocksMotion` alone answers *true* for the shape-carrying vines
+/// and *false* for several classes the reference refuses), so the missing piece is a
+/// `BlockBehaviour` subclass probe in `tools/block_state_facts_from_jar.py`.
 pub(crate) fn holds_fluid(reg: &BReg, state: u32) -> bool {
     // `SimpleWaterloggedBlock.canPlaceLiquid` is the first branch of `canHoldFluid` and enters a
     // state through `placeLiquid`; every `DoorBlock` and sign state carries `waterlogged`, so this
@@ -2501,6 +2480,20 @@ pub(crate) fn postprocess_shape_marks_with_states<W: TemplateWorld>(
 
 /// Sound fast-skip for common terrain/structural blocks that have no `postprocess_bush_shape`
 /// or `update_shape` rules (skips 6 neighbour `world.get` + 6 `update_shape` calls per mark).
+///
+/// This is an allow-list, and it has to stay one: the fact it encodes is
+/// "`BlockBehaviour.updateShape` is the identity for this block", which is a *class* fact
+/// (only blocks that override `updateShape`/`canSurvive` can answer differently) with no
+/// 1.21.1 data representation. Nothing in the pinned artifacts carries it —
+/// `block_state_facts` has air/liquid/motion/occlusion/render/collision/fluid/hasPostProcess
+/// per state and `block_behaviour_facts` has `pushReaction`/`instrument`/`blockEntityType`/
+/// `containerSlots`/`friction`/sounds/`redstoneComponent` per block — so the cheap data
+/// predicate ("no state properties and a full collision cube") is *not* sound: `azalea` and
+/// `flowering_azalea` are property-free full cubes and `postprocess_bush_shape` replaces
+/// either with air once its substrate is gone. A skip that is one block wrong turns a
+/// surviving plant into a vanished one, so the conservative list stays and the missing piece
+/// is an extractor column for "overrides `updateShape`" (a `BlockBehaviour` subclass probe in
+/// `tools/block_state_facts_from_jar.py`), not a wider reading of the columns that exist.
 #[inline]
 fn is_static_shape_block(bare: &str) -> bool {
     matches!(

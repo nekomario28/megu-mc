@@ -2982,6 +2982,9 @@ const COMP_CUSTOM_NAME: i32 = 5;
 const COMP_LORE: i32 = 7;
 const COMP_ENCHANTMENTS: i32 = 9;
 const COMP_ENCHANTMENT_GLINT_OVERRIDE: i32 = 18;
+/// `minecraft:food` (`megu_proto::component_ids::FOOD`, protocol-767 id 20),
+/// in the `i32` id space a decoded component patch carries.
+const COMP_FOOD: i32 = megu_proto::component_ids::FOOD as i32;
 const COMP_STORED_ENCHANTMENTS: i32 = 23;
 const COMP_DYED_COLOR: i32 = 24;
 const EFFICIENCY_ENCHANTMENT_ID: i32 = 8;
@@ -8774,7 +8777,7 @@ impl LiveSession {
 
     pub fn begin_item_use(&mut self, hand: i32, on_block: bool) {
         let name = self.item_in_hand(hand).unwrap_or_default().to_owned();
-        let kind = self.first_person_use_kind(&name);
+        let kind = self.first_person_use_kind(hand);
         // Vanilla `LivingEntity.startUsingItem` only arms the use clock when no
         // use is running, so a held right-click that re-runs `startUseItem`
         // every four ticks keeps charging instead of restarting at tick 0.
@@ -8974,21 +8977,64 @@ impl LiveSession {
         );
     }
 
-    /// `Item.getUseAnimation` for `name`, as the hand pose it drives.
+    /// `Item.getUseAnimation` for the stack `hand` holds, as the hand pose it
+    /// drives.
     ///
-    /// Vanilla picks the pose in `startUsingItem` from the held stack's item
-    /// class, so the artifact's per-item `use_anim` is the fact and the name
-    /// heuristic is only the fallback for an item the table does not describe
-    /// (or an absent artifact). Name matching alone missed dried kelp, beetroot
-    /// soup, spider eye and ominous bottle, and claimed a pose for
-    /// `melon`/`carrot_on_a_stick`, which have no use duration at all.
-    fn first_person_use_kind(&self, name: &str) -> FirstPersonUseKind {
-        self.item_use_facts
+    /// Vanilla answers this from the stack alone and in two layers: a subclass
+    /// override (`PotionItem` → `DRINK`, `CrossbowItem` → `CROSSBOW`,
+    /// `ShieldItem` → `BLOCK`, …) wins, and `Item`'s own implementation returns
+    /// `EAT` exactly when `stack.has(DataComponents.FOOD)` holds. Both facts
+    /// have an owner here:
+    ///
+    /// * the subclass override, and each vanilla prototype's `FOOD` presence,
+    ///   are the pinned artifact's `item_use.entries[*].use_anim` rows, so an
+    ///   `EAT` row means the prototype carries the component;
+    /// * a stack whose protocol-767 patch adds or removes `minecraft:food`
+    ///   overrides its prototype, so the patch decides where it speaks — that is
+    ///   the modded food item and the `/give …[minecraft:food={…}]` case, with
+    ///   no name matching in the path.
+    ///
+    /// A stack neither the artifact nor the patch describes keeps only the item
+    /// class a name can still name ([`use_kind_from_name`]); food is not among
+    /// them, because `EAT` is a component fact and guessing it from a name was
+    /// the second copy this path no longer keeps.
+    fn first_person_use_kind(&self, hand: i32) -> FirstPersonUseKind {
+        let name = self.item_in_hand(hand).unwrap_or_default();
+        let anim = self
+            .item_use_facts
             .and_then(|facts| facts.get(name))
-            .map_or_else(
-                || use_kind_from_name(name),
-                |row| use_kind_from_anim(row.use_anim),
-            )
+            .map_or(visual_facts::UseAnim::None, |row| row.use_anim);
+        if !matches!(
+            anim,
+            visual_facts::UseAnim::Eat | visual_facts::UseAnim::None
+        ) {
+            return use_kind_from_anim(anim);
+        }
+        // The base implementation: `has(FOOD) ? EAT : NONE`, where an `EAT` row
+        // above stands for the prototype's own answer and the patch speaks only
+        // when it adds or removes the component.
+        match self.hand_food_component(hand) {
+            Some(true) => FirstPersonUseKind::Eat,
+            Some(false) => FirstPersonUseKind::None,
+            None if anim == visual_facts::UseAnim::Eat => FirstPersonUseKind::Eat,
+            None => use_kind_from_name(name),
+        }
+    }
+
+    /// The held stack's `minecraft:food` patch answer (see
+    /// [`item_stack_food_component`]): `Some(true)` when the patch adds the
+    /// component, `Some(false)` when it removes it, `None` when the prototype
+    /// decides or the hand holds nothing the window has mirrored.
+    fn hand_food_component(&self, hand: i32) -> Option<bool> {
+        // Window 0's player layout: hotbar is `36..=44`, offhand `45`.
+        let slot = if hand == Self::OFF_HAND {
+            45
+        } else {
+            36 + self.hud.selected_slot.min(8) as i32
+        };
+        self.player_inventory
+            .get(&slot)
+            .and_then(|stack| item_stack_food_component(stack))
     }
 
     /// The `client_information` options last announced to the server —
@@ -19984,54 +20030,21 @@ fn use_kind_from_anim(anim: visual_facts::UseAnim) -> FirstPersonUseKind {
     }
 }
 
-/// Fallback pose kind for a stack the `item_use` artifact does not describe.
+/// The item class a *name* can still name, for a stack neither the `item_use`
+/// artifact nor its own component patch describes.
 ///
-/// This is a name heuristic, not the fact: `item_use.entries[*].use_anim` from
-/// the pinned artifact answers the same question for every shipped item, so
-/// this only runs when no artifact is attached.
+/// The pose itself is data: `item_use.entries[*].use_anim` carries every shipped
+/// item class, and `Item.getUseAnimation`'s `EAT` branch is the stack's
+/// `minecraft:food` component (see [`item_stack_food_component`]), so this list
+/// deliberately answers neither. What is left is the class-family suffix an
+/// artifact-less session has no other source for: a bow, crossbow, shield or
+/// trident is its exact id here, exactly as the vanilla classes that override
+/// `getUseAnimation` are, and the drink ids are the subclasses that do the same.
 ///
-/// TODO(hardcode-guard): the food list below is hand-written vanilla content
-/// (`apple`, `beef`, `porkchop`, …) and is the last such table in this file.
-/// The fact it stands in for already exists — `item_use.entries[*].use_anim`
-/// in `assets/vanilla_graphics_facts_1211.json`, which
-/// [`LiveSession::first_person_use_kind`] reads first — and the modded route is
-/// the stack's own `minecraft:food` component
-/// (`megu_proto::data_v767::component_ids::FOOD`, id 20), which
-/// `crate::recipe_ingest` does not decode into `ItemStackComponents` yet.
-/// Deleting the list needs `client-gpu/tests/item_use_facts_tests.rs` moved to
-/// the artifact path in the same change: it pins this heuristic for an
-/// artifact-less session (`apple` → `Eat`, `dried_kelp` → `None`).
+/// The hand-written vanilla food list this used to carry was the last
+/// `vanilla_registry_tables` entry in the crate; the component replaced it.
 fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
-    if [
-        "apple",
-        "bread",
-        "beef",
-        "porkchop",
-        "chicken",
-        "mutton",
-        "rabbit",
-        "cod",
-        "salmon",
-        "tropical_fish",
-        "pufferfish",
-        "carrot",
-        "potato",
-        "beetroot",
-        "cookie",
-        "melon",
-        "berry",
-        "berries",
-        "chorus_fruit",
-        "stew",
-        "pie",
-        "spider_eye",
-        "rotten_flesh",
-    ]
-    .iter()
-    .any(|s| name.contains(s))
-    {
-        FirstPersonUseKind::Eat
-    } else if name.contains("potion")
+    if name.contains("potion")
         || name.contains("milk")
         || name.contains("honey_bottle")
         || name.contains("ominous_bottle")
@@ -20048,6 +20061,29 @@ fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
     } else {
         FirstPersonUseKind::None
     }
+}
+
+/// `ItemStack.has(DataComponents.FOOD)` from a decoded 767 component patch, or
+/// `None` when the patch says nothing and the item prototype decides.
+///
+/// Vanilla's predicate is `patch adds it || prototype has it`, vetoed by a
+/// removal in the patch. The prototype half belongs to the item, so it is the
+/// `item_use` artifact's `EAT` row for a vanilla item and a mod's own component
+/// defaults for anything else; only the patch half is a per-stack wire fact.
+///
+/// This is the structural route vanilla uses in `Item.getUseAnimation`'s base
+/// implementation (`has(FOOD) ? EAT : NONE`), so it answers for a modded food
+/// item and for `/give minecraft:stick[minecraft:food={…}]` without naming
+/// either — no item names, no food list.
+fn item_stack_food_component(stack: &ItemStackComponents) -> Option<bool> {
+    if stack.removed.contains(&COMP_FOOD) {
+        return Some(false);
+    }
+    stack
+        .added
+        .iter()
+        .any(|patch| patch.type_id == COMP_FOOD)
+        .then_some(true)
 }
 
 /// Vanilla `WorldBorder.BorderStatus`, as the 3-D wall lane tints it.
@@ -21371,34 +21407,87 @@ mod tests {
         assert!((live.entity_interaction_range() - 4.5).abs() < 1e-9);
     }
 
+    /// W18: the consumption pose is the stack's own `minecraft:food` component
+    /// (protocol-767 id 20), read off the decoded patch — no item name and no
+    /// vanilla food list. This is what answers for a modded consumable and for
+    /// `/give minecraft:stick[minecraft:food={…}]`, and the removed list is the
+    /// veto that takes the pose away again.
     #[test]
-    fn w18_use_kind_from_name_covers_missing_vanilla_foods_and_ominous_bottle() {
-        for food in [
-            "minecraft:cooked_mutton",
-            "minecraft:cooked_rabbit",
-            "minecraft:cooked_cod",
-            "minecraft:cooked_salmon",
-            "minecraft:tropical_fish",
-            "minecraft:pufferfish",
-            "minecraft:glow_berries",
-            "minecraft:sweet_berries",
-            "minecraft:beetroot",
-            "minecraft:spider_eye",
-            "minecraft:rotten_flesh",
-            "minecraft:golden_carrot",
-            "minecraft:poisonous_potato",
-            "minecraft:suspicious_stew",
-        ] {
-            assert_eq!(use_kind_from_name(food), FirstPersonUseKind::Eat, "{food}");
-        }
-        assert_eq!(
-            use_kind_from_name("minecraft:ominous_bottle"),
-            FirstPersonUseKind::Drink
+    fn w18_use_kind_reads_the_food_component_off_the_held_stack() {
+        use megu_client::protocol::{decode_item_stack_components, encode_item_stack_components};
+        // A wire-faithful `FoodProperties`: nutrition, saturation,
+        // `can_always_eat`, `seconds_to_eat`, the optional `using_converts_to`
+        // stack and the effect list.
+        let mut food = vec![4];
+        food.extend_from_slice(&1.2f32.to_be_bytes());
+        food.push(1);
+        food.extend_from_slice(&1.6f32.to_be_bytes());
+        food.push(0);
+        food.push(0);
+        assert!(
+            matches!(
+                megu_proto::codec::decode_component(megu_proto::component_ids::FOOD, &food)
+                    .expect("the payload above is a FoodProperties"),
+                megu_proto::item_components::VerifiedComponent::Food(_)
+            ),
+            "the fixture payload must be component 20's real shape"
         );
+
+        // The component survives the slot codec verbatim, so presence is
+        // readable from the decoded stack rather than from the raw blob.
+        let stack = ItemStackComponents {
+            count: 1,
+            item_id: megu_proto::item_id_by_name("minecraft:stick")
+                .expect("the pinned item table knows stick") as i32,
+            added: vec![megu_client::protocol::ItemComponentPatch {
+                type_id: COMP_FOOD,
+                data: food.clone(),
+            }],
+            removed: Vec::new(),
+        };
+        let wire = encode_item_stack_components(&stack).expect("a food stack encodes");
+        let (decoded, _) = decode_item_stack_components(&wire).expect("and decodes back");
+        assert_eq!(decoded.added.len(), 1);
+        assert_eq!(decoded.added[0].type_id, COMP_FOOD);
         assert_eq!(
-            use_kind_from_name("minecraft:honey_bottle"),
-            FirstPersonUseKind::Drink
+            decoded.added[0].data, food,
+            "the payload is retained verbatim"
         );
+        assert_eq!(item_stack_food_component(&decoded), Some(true));
+
+        let mut live = LiveSession::offline_with_null_audio();
+        // A modded consumable: the artifact has no row for this name.
+        live.hud.hotbar[0] = Some("testmod:trail_mix".to_owned());
+        live.player_inventory.insert(36, decoded.clone());
+        assert!(live.item_use_facts().is_none(), "no artifact is attached");
+        live.begin_item_use(LiveSession::MAIN_HAND, false);
+        assert_eq!(
+            live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+            FirstPersonUseKind::Eat
+        );
+        live.release_item_use();
+
+        // The hand-to-slot mapping is the window layout's: offhand is 45.
+        live.player_inventory.insert(45, decoded.clone());
+        live.begin_item_use(LiveSession::OFF_HAND, false);
+        assert_eq!(
+            live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+            FirstPersonUseKind::Eat
+        );
+        live.release_item_use();
+
+        // `removed` vetoes the prototype, so the same stack is not edible.
+        let mut stripped = decoded;
+        stripped.added.clear();
+        stripped.removed = vec![COMP_FOOD];
+        assert_eq!(item_stack_food_component(&stripped), Some(false));
+        live.player_inventory.insert(36, stripped);
+        live.begin_item_use(LiveSession::MAIN_HAND, false);
+        assert_eq!(
+            live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+            FirstPersonUseKind::None
+        );
+        live.release_item_use();
     }
 
     /// OVL-3: the pumpkin blur has a production writer again — the synced

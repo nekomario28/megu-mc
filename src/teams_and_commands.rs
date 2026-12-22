@@ -1533,42 +1533,16 @@ fn p3b_locate_biome_column(
     }
 }
 
-/// The vanilla point-of-interest id a block provides, mirroring
-/// `PoiTypes`: beds → `home`, bell → `meeting`, job-site blocks → the
-/// profession id, plus the block-named types (`nether_portal`, `bee_nest`,
-/// `beehive`, `lodestone`, `lightning_rod`).
-fn p3b_poi_id_of_block(block_name: &str) -> Option<&'static str> {
-    const BLOCK_POIS: [(&str, &str); 21] = [
-        ("bell", "minecraft:meeting"),
-        ("nether_portal", "minecraft:nether_portal"),
-        ("bee_nest", "minecraft:bee_nest"),
-        ("beehive", "minecraft:beehive"),
-        ("lodestone", "minecraft:lodestone"),
-        ("lightning_rod", "minecraft:lightning_rod"),
-        ("blast_furnace", "minecraft:armorer"),
-        ("smoker", "minecraft:butcher"),
-        ("cartography_table", "minecraft:cartographer"),
-        ("brewing_stand", "minecraft:cleric"),
-        ("composter", "minecraft:farmer"),
-        ("barrel", "minecraft:fisherman"),
-        ("fletching_table", "minecraft:fletcher"),
-        ("lectern", "minecraft:librarian"),
-        ("stonecutter", "minecraft:mason"),
-        ("loom", "minecraft:shepherd"),
-        ("smithing_table", "minecraft:toolsmith"),
-        ("grindstone", "minecraft:weaponsmith"),
-        ("cauldron", "minecraft:leatherworker"),
-        ("water_cauldron", "minecraft:leatherworker"),
-        ("lava_cauldron", "minecraft:leatherworker"),
-    ];
-    let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
-    if name.strip_suffix("_bed").is_some() {
-        return Some("minecraft:home");
-    }
-    BLOCK_POIS
-        .iter()
-        .find(|(block, _)| *block == name)
-        .map(|(_, poi)| *poi)
+/// The vanilla point-of-interest id a block state registers, resolved by the
+/// owning table: `villager_raid.rs`'s `POI_TYPES` / [`poi_type_for_state`], the
+/// one row set `PoiTypes.<clinit>` defines. Reading it here instead of keeping a
+/// second block→poi map is what makes `/locate poi` agree with the POI registry
+/// a villager actually claims: the tag-sourced types (`#minecraft:beds` filtered
+/// to the head half, `#minecraft:cauldrons` — all four cauldrons, including
+/// `powder_snow_cauldron`) answer through the same membership test the scan uses,
+/// and a mod job site stays the mod's own type id.
+fn p3b_poi_id_of_state(reg: &crate::block_registry::BReg, state: u32) -> Option<&'static str> {
+    poi_type_for_state(reg, state).map(|facts| facts.id)
 }
 
 /// `/locate poi`: the nearest matching POI inside `max_radius` blocks. POI
@@ -1602,7 +1576,7 @@ fn locate_poi_nearest(
             if (bx0 - x).abs() > max_radius || (bz0 - z).abs() > max_radius {
                 continue;
             }
-            let Some(id) = p3b_poi_id_of_block(reg.name_of(st)) else {
+            let Some(id) = p3b_poi_id_of_state(reg, st) else {
                 continue;
             };
             if id != poi {
@@ -10850,17 +10824,39 @@ mod teams_and_commands_tests {
             .expect("bounded stronghold scan");
         assert!(bounded.is_none(), "no stronghold start inside 4 chunks of spawn");
 
-        // POI: seed a bell and a bed into the overlay, then find them.
+        // POI: seed a bell and a bed head into the overlay, then find them.
         let reg = block_registry::breg().expect("block registry");
         let bell = reg.state_of("minecraft:bell", None);
-        let bed = reg.state_of("minecraft:red_bed", None);
+        let bed_foot = reg.state_of("minecraft:red_bed", None);
+        let bed_head = reg
+            .checked_state("minecraft:red_bed", &[("part".into(), "head".into())])
+            .expect("a bed head state");
+        // `minecraft:home` is the `minecraft:beds` tag filtered to
+        // `BedPart.HEAD`, so only the head half carries the ticket.
+        assert_eq!(p3b_poi_id_of_state(reg, bed_head), Some("minecraft:home"));
+        assert_eq!(p3b_poi_id_of_state(reg, bed_foot), None);
+        // `minecraft:leatherworker` is `#minecraft:cauldrons`: all four
+        // cauldron blocks, `powder_snow_cauldron` included.
+        for cauldron in [
+            "minecraft:cauldron",
+            "minecraft:water_cauldron",
+            "minecraft:lava_cauldron",
+            "minecraft:powder_snow_cauldron",
+        ] {
+            let state = reg.checked_state(cauldron, &[]).expect(cauldron);
+            assert_eq!(
+                p3b_poi_id_of_state(reg, state),
+                Some("minecraft:leatherworker"),
+                "{cauldron}"
+            );
+        }
         set_block_dim(DimId::Overworld, 48, 80, -32, bell);
-        set_block_dim(DimId::Overworld, 96, 70, 96, bed);
+        set_block_dim(DimId::Overworld, 96, 70, 96, bed_head);
         let hit = locate_poi_nearest(DimId::Overworld, "minecraft:meeting", 0, 70, 0, 256)
             .expect("the bell is a meeting POI");
         assert_eq!((hit.x, hit.y, hit.z), (48, 80, -32));
         let hit = locate_poi_nearest(DimId::Overworld, "home", 0, 70, 0, 256)
-            .expect("the bed is a home POI");
+            .expect("the bed head is a home POI");
         assert_eq!((hit.x, hit.y, hit.z), (96, 70, 96));
         // The radius cap is honoured: same POI, too small a radius -> miss.
         assert!(locate_poi_nearest(DimId::Overworld, "minecraft:meeting", 0, 70, 0, 16).is_none());

@@ -414,27 +414,25 @@ fn mob_reset_fall_distance(eid: i32) {
         .remove(&eid);
 }
 
+/// A block that clears `Entity.fallDistance` on contact.
+///
+/// Vanilla `Entity.move` zeroes the accumulated distance in a liquid
+/// (`BlockStateBase.liquid()`: water, lava, bubble columns — not the waterlogged
+/// plants that merely *carry* a fluid state, which is `is_liquid`, a wider
+/// question), on every `#minecraft:climbable` block (ladder, scaffolding, vine,
+/// cave/twisting/weeping vines and their plant halves) and on the three soft
+/// cells the movement code treats as fall-neutral. The tag carries the
+/// climbables, so a datapack addition climbs without an edit here.
 fn mob_block_resets_fall_distance(state: u32) -> bool {
-    breg().is_some_and(|reg| {
-        matches!(
+    let Some(reg) = breg() else {
+        return false;
+    };
+    reg.is_liquid_block(state)
+        || reg.in_tag(state, "minecraft:climbable")
+        || matches!(
             reg.name_of(state),
-            "minecraft:water"
-                | "minecraft:lava"
-                | "minecraft:cobweb"
-                | "minecraft:powder_snow"
-                | "minecraft:sweet_berry_bush"
-                | "minecraft:ladder"
-                | "minecraft:scaffolding"
-                | "minecraft:vine"
-                | "minecraft:twisting_vines"
-                | "minecraft:twisting_vines_plant"
-                | "minecraft:weeping_vines"
-                | "minecraft:weeping_vines_plant"
-                | "minecraft:cave_vines"
-                | "minecraft:cave_vines_plant"
-                | "minecraft:bubble_column"
+            "minecraft:cobweb" | "minecraft:powder_snow" | "minecraft:sweet_berry_bush"
         )
-    })
 }
 
 fn mob_is_bed_block(name: &str) -> bool {
@@ -4890,7 +4888,8 @@ fn grow_crops(t: u64, is_warm: impl Fn(i32, i32) -> bool) {
 // ---------- fake players (carpet-actor equivalent for parity fixtures) ----------
 struct Actor {
     name: String,
-    #[allow(dead_code)] // seeded by the fake-player fixtures, never read back
+    /// The entity id the fake player's dimension is filed under
+    /// (`entity_dim_of`), so an actor acts in the dimension it was spawned in.
     eid: i32,
     pos: Mutex<(f64, f64, f64)>,
     look: Mutex<Option<(i32, i32, i32)>>,
@@ -4913,18 +4912,24 @@ fn actor_tick() {
         let act = *a.action.lock().unwrap_or_else(|e| e.into_inner());
         let look = *a.look.lock().unwrap_or_else(|e| e.into_inner());
         let (ax, ay, az) = *a.pos.lock().unwrap_or_else(|e| e.into_inner());
+        // The dimension the fake player acts in, from the same `ENTITY_DIMS`
+        // registry every other entity reads (`entity_dim_of`). A carpet actor
+        // spawns where its command's context says, so the spawn/teleport paths
+        // record it with `set_entity_dim`; an unregistered actor answers the
+        // Overworld, exactly like an entity that never left it.
+        let dim = entity_dim_of(a.eid);
         if let Some((tx, ty, tz)) = look {
             match act {
                 "attack" => {
-                    let st = block_at(tx, ty, tz);
+                    let st = block_at_dim(dim, tx, ty, tz);
                     if st != 0 {
                         for it in if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-                            block_destroy_drops_at(st, Some((DimId::Overworld, tx, ty, tz)))
+                            block_destroy_drops_at(st, Some((dim, tx, ty, tz)))
                         } else {
                             Vec::new()
                         } {
                             drop_spawn_scattered(
-                                DimId::Overworld,
+                                dim,
                                 tx as f64 + 0.5,
                                 ty as f64 + 0.4,
                                 tz as f64 + 0.5,
@@ -4937,8 +4942,8 @@ fn actor_tick() {
                             );
                             // spawn streams via interest_tick
                         }
-                        set_block(tx, ty, tz, 0);
-                        note_block_update(tx, ty, tz, 0);
+                        set_block_dim(dim, tx, ty, tz, 0);
+                        note_block_update_dim(dim, tx, ty, tz, 0);
                     }
                 }
                 "use" => {
@@ -4951,10 +4956,10 @@ fn actor_tick() {
                     };
                     let (px, py, pz) = (tx + ox, ty, tz + oz);
                     let (item, cnt, _hc) = a.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if item != 0 && cnt > 0 && block_at(px, py, pz) == 0 {
+                    if item != 0 && cnt > 0 && block_at_dim(dim, px, py, pz) == 0 {
                         if let Some(st) = item_to_state(item) {
-                            set_block(px, py, pz, st);
-                            note_block_update(px, py, pz, st);
+                            set_block_dim(dim, px, py, pz, st);
+                            note_block_update_dim(dim, px, py, pz, st);
                             let mut h = a.held.lock().unwrap_or_else(|e| e.into_inner());
                             h.1 = h.1.saturating_sub(1);
                             if h.1 == 0 {
@@ -10296,7 +10301,7 @@ impl EntityTickingWindow {
             (x.floor() as i32).div_euclid(16),
             (z.floor() as i32).div_euclid(16),
         );
-        if dim == DimId::Overworld && self.forced.contains(&(mcx, mcz)) {
+        if dim == forceloaded_dim() && self.forced.contains(&(mcx, mcz)) {
             return true;
         }
         self.centers.iter().any(|&(player_dim, pcx, pcz)| {
@@ -18779,16 +18784,15 @@ fn on_random_tick_dim(reg: &crate::block_registry::BReg, dim: DimId, x: i32, y: 
         sugar_cane_random_tick(reg, dim, x, y, z, st);
         return;
     }
+    // The match order is vanilla's dispatch order: the named families first
+    // (`p2_plant_random_tick` also reconciles the cell's block-entity record, so it
+    // stays ahead of the tag arm), then `#minecraft:crops`, then the suffix rules.
     match reg.name_of(st) {
-        "minecraft:wheat"
-        | "minecraft:carrots"
-        | "minecraft:potatoes"
-        | "minecraft:beetroots"
-        | "minecraft:nether_wart"
-        | "minecraft:melon_stem"
-        | "minecraft:pumpkin_stem"
-        | "minecraft:sweet_berry_bush"
-        | "minecraft:cocoa" => crop_random_tick(reg, dim, x, y, z, st),
+        // Nether wart, sweet berries and cocoa grow through their own
+        // `RandomTick` overrides in vanilla and are not `#minecraft:crops`.
+        "minecraft:nether_wart" | "minecraft:sweet_berry_bush" | "minecraft:cocoa" => {
+            crop_random_tick(reg, dim, x, y, z, st)
+        }
         "minecraft:fire" | "minecraft:soul_fire" => fire_random_tick(reg, dim, x, y, z, st),
         "minecraft:ice" => ice_random_tick(reg, dim, x, y, z),
         "minecraft:water" => water_random_tick(reg, dim, x, y, z, st),
@@ -18800,16 +18804,18 @@ fn on_random_tick_dim(reg: &crate::block_registry::BReg, dim: DimId, x: i32, y: 
         // `bamboo_sapling` must reach its own handler before the `_sapling`
         // suffix arm claims it for the tree-grow tick.
         _ if p2_plant_random_tick(reg, dim, x, y, z, st) => {}
+        // Wheat, carrots, potatoes, beetroots, the melon/pumpkin stems and the
+        // torchflower/pitcher crops are the tagged set, and a datapack member joins
+        // them with no edit here. The tag arm precedes the suffix arms so a tagged
+        // crop cannot be claimed by `_leaves`/`_sapling` first.
+        _ if reg.in_tag(st, "minecraft:crops") => crop_random_tick(reg, dim, x, y, z, st),
         name if name.ends_with("_leaves") => leaf_random_tick(reg, dim, x, y, z, st),
         name if name.ends_with("_sapling") => sapling_random_tick(reg, dim, x, y, z, st),
-        // `#minecraft:crops` members (vanilla's torchflower/pitcher crops and
-        // datapack additions) plus any non-vanilla block carrying an `age`
-        // property get the same natural growth ticks — Farmer's Delight,
-        // Biomes O' Plenty and `.mmod` crops included.
+        // A non-vanilla crop from a datapack or mod carries `age` without being
+        // in the tag: Farmer's Delight, Biomes O' Plenty and `.mmod` crops get
+        // the same natural growth ticks.
         crop_name
-            if reg.in_tag(st, "minecraft:crops")
-                || (!crop_name.starts_with("minecraft:")
-                    && reg.get_prop(st, "age").is_some()) =>
+            if !crop_name.starts_with("minecraft:") && reg.get_prop(st, "age").is_some() =>
         {
             crop_random_tick(reg, dim, x, y, z, st)
         }
@@ -19518,19 +19524,23 @@ fn sapling_random_tick(
     }
 }
 
-/// The trunk/leaf pair a `*_sapling` name resolves to. Saplings without a
-/// canopy pair — `mangrove_propagule` is not a `*_sapling` — never reach this.
-fn sapling_tree_blocks(name: &str) -> Option<(&'static str, &'static str)> {
-    Some(match name {
-        "minecraft:oak_sapling" => ("minecraft:oak_log", "minecraft:oak_leaves"),
-        "minecraft:birch_sapling" => ("minecraft:birch_log", "minecraft:birch_leaves"),
-        "minecraft:spruce_sapling" => ("minecraft:spruce_log", "minecraft:spruce_leaves"),
-        "minecraft:jungle_sapling" => ("minecraft:jungle_log", "minecraft:jungle_leaves"),
-        "minecraft:acacia_sapling" => ("minecraft:acacia_log", "minecraft:acacia_leaves"),
-        "minecraft:dark_oak_sapling" => ("minecraft:dark_oak_log", "minecraft:dark_oak_leaves"),
-        "minecraft:cherry_sapling" => ("minecraft:cherry_log", "minecraft:cherry_leaves"),
-        _ => return None,
-    })
+/// The trunk/leaf pair a `*_sapling` name resolves to.
+///
+/// A tree sapling is a wood family spelled with a sapling suffix, and the family
+/// is the registry's own: `<wood>_log` and `<wood>_leaves` either both exist as
+/// blocks or the name is not a tree. That is what the seven-entry table this
+/// replaced listed by hand — so `cherry_sapling` resolves from data rather than
+/// from an edit, `mangrove_propagule` never matches (it is not a `*_sapling`)
+/// and `bamboo_sapling` answers `None` because there is no `minecraft:bamboo_log`.
+/// The name is resolved against the live registry, so a modded `<wood>_log` /
+/// `<wood>_leaves` pair grows too.
+fn sapling_tree_blocks(name: &str) -> Option<(String, String)> {
+    let reg = breg()?;
+    let wood = name.strip_prefix("minecraft:")?.strip_suffix("_sapling")?;
+    let log = format!("minecraft:{wood}_log");
+    let leaves = format!("minecraft:{wood}_leaves");
+    let exists = |block: &str| reg.name_of(reg.state_of(block, None)) == block;
+    (exists(&log) && exists(&leaves)).then_some((log, leaves))
 }
 
 /// The smallest structurally-valid tree: a four-block trunk, a 3x3 leaf ring at
@@ -19548,8 +19558,8 @@ fn grow_sapling_tree(
     let Some((log_name, leaf_name)) = sapling_tree_blocks(name) else {
         return;
     };
-    let log = reg.state_of(log_name, None);
-    let mut leaves = reg.state_of(leaf_name, None);
+    let log = reg.state_of(&log_name, None);
+    let mut leaves = reg.state_of(&leaf_name, None);
     if reg.get_prop(leaves, "persistent").is_some() {
         leaves = reg.with_prop(leaves, "persistent", "false");
     }
@@ -19578,6 +19588,20 @@ fn grow_sapling_tree(
     for (dx, dz) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
         set(x + dx, y + 4, z + dz, leaves);
     }
+}
+
+/// Whether `SpreadingSnowyDirtBlock` may overwrite this cell.
+///
+/// Vanilla converts exactly `Blocks.DIRT`: `if (blockstate.is(Blocks.DIRT))`. The
+/// `#minecraft:dirt` tag is wider than that — it also carries `grass_block`,
+/// `podzol`, `coarse_dirt`, `mycelium`, `rooted_dirt`, `moss_block`, `mud` and
+/// `muddy_mangrove_roots`, none of which vanilla ever turns into grass — so tag
+/// membership stands in for `Blocks.DIRT` only outside the vanilla namespace,
+/// where a datapack or mod's own dirt is the closest thing to the identity test.
+fn grass_spreads_onto_dirt(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    let name = reg.name_of(state);
+    name == "minecraft:dirt"
+        || (!name.starts_with("minecraft:") && reg.in_tag(state, "minecraft:dirt"))
 }
 
 /// `SpreadingSnowyDirtBlock` (`GrassBlock`/`MyceliumBlock`): an opaque block
@@ -19614,24 +19638,7 @@ fn grass_random_tick(
         let nz = z + world_rng::next_below(3) as i32 - 1;
         let target_above = block_at_dim(dim, nx, ny + 1, nz);
         let target_pos = block_at_dim(dim, nx, ny, nz);
-        let target_name = reg.name_of(target_pos);
-        // Vanilla spreads only onto `minecraft:dirt`; the `#minecraft:dirt`
-        // tag adds datapack/modded members, minus the tag's own non-plain
-        // entries (podzol, coarse/rooted dirt, mycelium, moss, mud) which
-        // vanilla never converts.
-        let target_is_dirt = target_name.ends_with(":dirt")
-            || (reg.in_tag(target_pos, "minecraft:dirt")
-                && !matches!(
-                    target_name,
-                    "minecraft:grass_block"
-                        | "minecraft:podzol"
-                        | "minecraft:coarse_dirt"
-                        | "minecraft:mycelium"
-                        | "minecraft:rooted_dirt"
-                        | "minecraft:moss_block"
-                        | "minecraft:mud"
-                        | "minecraft:muddy_mangrove_roots"
-                ));
+        let target_is_dirt = grass_spreads_onto_dirt(reg, target_pos);
         let target_above_blocks = reg.can_occlude(target_above) || reg.is_liquid(target_above);
         if eval_grass_spread(input(target_is_dirt, target_above_blocks))
             != GrassSpreadResult::SpreadToNeighbor
@@ -19718,11 +19725,14 @@ enum WorkResult {
 }
 
 const PLUGIN_FUEL: i32 = 256; // host calls per tick_cell
-const PLUGIN_MAX_CELLS: usize = 4096; // per-plugin scheduled volume cap
 
 pub struct PluginApi {
     fuel: i32,
     pi: usize,
+    /// The dimension of the cell being ticked: `PLUGIN_CELLS` is keyed by
+    /// `DimChunkKey`, so a plugin reads and writes the world it was scheduled
+    /// in instead of the Overworld.
+    dim: DimId,
 }
 impl PluginApi {
     fn spend(&mut self) -> Result<(), &'static str> {
@@ -19734,11 +19744,11 @@ impl PluginApi {
     }
     pub fn block_get(&mut self, x: i32, y: i32, z: i32) -> Result<u32, &'static str> {
         self.spend()?;
-        Ok(block_at(x, y, z))
+        Ok(block_at_dim(self.dim, x, y, z))
     }
     pub fn block_set(&mut self, x: i32, y: i32, z: i32, st: u32) -> Result<(), &'static str> {
         self.spend()?;
-        set_block(x, y, z, st);
+        set_block_dim(self.dim, x, y, z, st);
         Ok(())
     }
     /// Declare a state id hidden (ore/vault/etc): occlusion masking and
@@ -19765,7 +19775,7 @@ impl PluginApi {
         if cells.values().flatten().filter(|c| c.pi == self.pi).count() >= PLUGIN_MAX_CELLS {
             return Err("cell cap");
         }
-        let bucket = cells.entry((DimId::Overworld, x >> 4, z >> 4)).or_default();
+        let bucket = cells.entry((self.dim, x >> 4, z >> 4)).or_default();
         if !bucket
             .iter()
             .any(|c| c.pi == self.pi && c.x == x && c.y == y && c.z == z && c.key == key)
@@ -19799,6 +19809,9 @@ struct PluginCell {
     warm_ok: bool,
 }
 type CellKey = (DimId, usize, i32, i32, i32, u32);
+/// `PLUGIN_MAX_CELLS` is the volume cap `schedule_cell` enforces per plugin
+/// (4096 cells); it sits beside the store it bounds.
+const PLUGIN_MAX_CELLS: usize = 4096;
 static PLUGIN_CELLS: Registry<DimChunkKey, Vec<PluginCell>> = OnceLock::new();
 static PLUGIN_BACKOFF: OnceLock<Mutex<HashMap<CellKey, (u64, u8)>>> = OnceLock::new();
 static PLUGINS: OnceLock<Mutex<Vec<Box<dyn Plugin>>>> = OnceLock::new();
@@ -19825,9 +19838,12 @@ fn plugins() -> &'static Mutex<Vec<Box<dyn Plugin>>> {
     })
 }
 
-fn plugin_sched_remove(x: i32, y: i32, z: i32) {
+/// Drop every plugin cell registered at one coordinate of one dimension. The
+/// store's bucket key is the cell's dimension, so the removal names the same
+/// `(dim, chunk)` the registration used.
+fn plugin_sched_remove_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let mut cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
-    let ck = (DimId::Overworld, x >> 4, z >> 4);
+    let ck = (dim, x >> 4, z >> 4);
     if let Some(b) = cells.get_mut(&ck) {
         b.retain(|c| !(c.x == x && c.y == y && c.z == z));
         if b.is_empty() {
@@ -19838,7 +19854,7 @@ fn plugin_sched_remove(x: i32, y: i32, z: i32) {
 
 // every set_block wakes plugin cells within Chebyshev-1 (vanilla
 // neighbor-update reach) — invalidation is NOT depth-gated.
-fn plugin_invalidate(x: i32, y: i32, z: i32) {
+fn plugin_invalidate_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
     if cells.is_empty() {
         return;
@@ -19847,10 +19863,10 @@ fn plugin_invalidate(x: i32, y: i32, z: i32) {
     let mut b = plugin_backoff().lock().unwrap_or_else(|e| e.into_inner());
     for cx in (x >> 4) - 1..=(x >> 4) + 1 {
         for cz in (z >> 4) - 1..=(z >> 4) + 1 {
-            if let Some(bucket) = cells.get(&(DimId::Overworld, cx, cz)) {
+            if let Some(bucket) = cells.get(&(dim, cx, cz)) {
                 for c in bucket {
                     if (c.x - x).abs() <= 1 && (c.y - y).abs() <= 1 && (c.z - z).abs() <= 1 {
-                        b.remove(&(DimId::Overworld, c.pi, c.x, c.y, c.z, c.key));
+                        b.remove(&(dim, c.pi, c.x, c.y, c.z, c.key));
                     }
                 }
             }
@@ -19863,20 +19879,24 @@ fn plugin_tick() {
     if nplug == 0 {
         return;
     }
-    let cells: Vec<PluginCell> = plugin_cells()
+    // The store is keyed by `DimChunkKey`, and the bucket key is the only place
+    // a cell's dimension is written down (`schedule_cell`, the growth-lamp
+    // registration and the save round trip all file it there), so the tick
+    // carries the key's dimension into the backoff key and the plugin's API
+    // rather than flattening the buckets into one anonymous list.
+    let cells: Vec<(DimId, PluginCell)> = plugin_cells()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .flatten()
-        .cloned()
+        .iter()
+        .flat_map(|(&(dim, _, _), bucket)| bucket.iter().map(move |c| (dim, c.clone())))
         .collect();
     if cells.is_empty() {
         return;
     }
     let region = region_guard();
     let now = TICK_IDX.load(Ordering::Relaxed);
-    for c in cells {
-        let ck = (DimId::Overworld, c.pi, c.x, c.y, c.z, c.key);
+    for (dim, c) in cells {
+        let ck = (dim, c.pi, c.x, c.y, c.z, c.key);
         let due = plugin_backoff()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -19892,6 +19912,7 @@ fn plugin_tick() {
         let mut api = PluginApi {
             fuel: PLUGIN_FUEL,
             pi: c.pi,
+            dim,
         };
         let res = {
             let mut pl = plugins().lock().unwrap_or_else(|e| e.into_inner());
@@ -20907,7 +20928,7 @@ fn register_scheduled_block_dim(
 ) {
     if dim == DimId::Overworld {
         register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
-        plugin_sched_remove(x, y, z);
+        plugin_sched_remove_dim(dim, x, y, z);
         if st == ST_GROWTH_LAMP {
             plugin_cells()
                 .lock()
@@ -21759,15 +21780,29 @@ fn dim_hopper_tick(dim: DimId) {
     }
 }
 
-/// Water + hoppers for every non-Overworld dimension; lava joins on its
-/// dimension-specific cadence (`lava_tick_delay(ultrawarm)`: 10 GT in the
-/// Nether, 30 GT otherwise).
+/// The dimensions the `DimId`-keyed fluid/hopper registries serve.
+///
+/// Vanilla ticks water, lava and hoppers per `ServerLevel`
+/// (`Level.tickBlockEntities` / `FlowingFluid.tick` on that level's scheduled
+/// ticks). Megu splits the same work by owner: the Overworld's cells live in the
+/// legacy `water_queue`/`lava_queue`/`hopper_queue` registries that `water_tick`,
+/// `lava_tick` and `hopper_tick` drain earlier in the tick stage list, and every
+/// other registered dimension — Nether, End and datapack dimensions alike — is
+/// registered by `register_dim_scheduled` into `dim_water_queues`,
+/// `dim_lava_queues` and `dim_hopper_queues`. This pass owns that second set, so
+/// the split is stated once here instead of as a `continue` in the loop.
+fn dim_fluid_hopper_dims() -> impl Iterator<Item = DimId> {
+    DimId::all_registered()
+        .into_iter()
+        .filter(|dim| *dim != DimId::Overworld)
+}
+
+/// Water + hoppers for every dimension whose cells live in the dim-keyed
+/// registries; lava joins on its dimension-specific cadence
+/// (`lava_tick_delay(ultrawarm)`: 10 GT in the Nether, 30 GT otherwise).
 fn dim_fluid_hopper_tick() {
     let tick_idx = TICK_IDX.load(Ordering::Relaxed);
-    for dim in DimId::all_registered() {
-        if dim == DimId::Overworld {
-            continue;
-        }
+    for dim in dim_fluid_hopper_dims() {
         dim_water_tick(dim);
         let lava_period = server_ticks(u64::from(flowing_fluid::lava_tick_delay(
             dim_ultrawarm(dim),
@@ -24402,19 +24437,7 @@ fn placement_can_survive(reg: &BReg, dim: DimId, ctx: &PlacementCtx, st: u32) ->
             || name == "minecraft:large_fern"
             || name == "minecraft:fern" =>
         {
-            reg.in_tag(below, "minecraft:dirt")
-                || matches!(
-                    reg.name_of(below),
-                    "minecraft:farmland"
-                        | "minecraft:dirt_path"
-                        | "minecraft:moss_block"
-                        | "minecraft:mud"
-                        | "minecraft:podzol"
-                        | "minecraft:mycelium"
-                        | "minecraft:coarse_dirt"
-                        | "minecraft:rooted_dirt"
-                        | "minecraft:grass_block"
-                )
+            is_bush_plant_support(reg, below)
         }
         _ => true,
     }
@@ -25459,11 +25482,12 @@ fn lavas() -> &'static Mutex<std::collections::HashSet<(i32, i32, i32)>> {
 thread_local! { static UPD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) } }
 thread_local! { static UPD_DEFER: std::cell::RefCell<Vec<(DimId, i32, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) } }
 fn block_updated_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    // The scheduled/plugin stores behind these two invalidations are
-    // Overworld-keyed; a Nether/End write has nothing to wake there.
+    // The plugin store is `DimChunkKey`-keyed, so its invalidation follows the
+    // write's dimension. The scheduled-tick store behind `sched_invalidate` is
+    // still Overworld-keyed; a Nether/End write has nothing to wake there.
+    plugin_invalidate_dim(dim, x, y, z);
     if dim == DimId::Overworld {
         sched_invalidate(x, y, z);
-        plugin_invalidate(x, y, z);
     }
     let depth = UPD_DEPTH.get();
     // Vanilla has no depth cap on neighbour updates. This bounds the recursion so a very tall
@@ -25883,8 +25907,12 @@ fn falling_tick() {
         for mut f in active {
             let dim = entity_dim_of(f.eid);
             // A block in flight is an entity in vanilla, so it does not tick in a chunk nobody
-            // is near; it stays in flight until the chunk warms up.
-            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
+            // is near; it stays in flight until the chunk warms up. `Region` holds chunk columns
+            // for the whole world (every observer's chunk goes in, whichever dimension it is in),
+            // so this gate is the same one `water_tick`/`dim_hopper_tick` apply and needs no
+            // dimension of its own. Gating it on the Overworld left Nether and End falling blocks
+            // landing in chunks that were not being ticked at all.
+            if !region.is_warm(f.x as i32, f.z as i32) {
                 keep.push(f);
                 continue;
             }
@@ -26238,20 +26266,7 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
             || name == "minecraft:large_fern"
             || name == "minecraft:fern" =>
         {
-            toward == 0
-                && !(reg.in_tag(support, "minecraft:dirt")
-                    || matches!(
-                        reg.name_of(support),
-                        "minecraft:farmland"
-                            | "minecraft:dirt_path"
-                            | "minecraft:moss_block"
-                            | "minecraft:mud"
-                            | "minecraft:podzol"
-                            | "minecraft:mycelium"
-                            | "minecraft:coarse_dirt"
-                            | "minecraft:rooted_dirt"
-                            | "minecraft:grass_block"
-                    ))
+            toward == 0 && !is_bush_plant_support(reg, support)
         }
         "minecraft:snow" => {
             toward == 0
@@ -26260,6 +26275,19 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
         }
         _ => false,
     }
+}
+
+/// The soil a flower, sapling, bush or fern may stand on.
+///
+/// `#minecraft:dirt` already carries `dirt`, `grass_block`, `podzol`,
+/// `coarse_dirt`, `mycelium`, `rooted_dirt`, `moss_block`, `mud` and
+/// `muddy_mangrove_roots`, so the tag is the whole list; vanilla's `canSurvive`
+/// adds the two farmed blocks beside it. One owner for the rule, because the
+/// placement check and the support check were two hand-written tables that had
+/// to agree.
+fn is_bush_plant_support(reg: &BReg, below: u32) -> bool {
+    reg.in_tag(below, "minecraft:dirt")
+        || matches!(reg.name_of(below), "minecraft:farmland" | "minecraft:dirt_path")
 }
 
 /// `SugarCaneBlock.canSurvive`: survives above another sugar cane, or above
@@ -34698,6 +34726,31 @@ fn world_block_entity_tick() {
     });
 }
 
+/// The dimension `/forceload` chunk columns belong to.
+///
+/// Vanilla `/forceload` is per `ServerLevel`: the ticket is held by the level
+/// the command ran in, so the same `(cx, cz)` can be forced in one dimension and
+/// unforced in another. Megu's store (`forceloaded()` in `commands_core.rs`)
+/// keeps bare `(cx, cz)` columns, so every column in it is the Overworld's, and
+/// this function is the one place that is written down. Readers go through it (or
+/// through [`forceloaded_dim_chunks`]) so teaching the store dimensions is a
+/// change here plus the command, not an assumption spread over the ticks.
+fn forceloaded_dim() -> DimId {
+    DimId::Overworld
+}
+
+/// Every `/forceload` column as the `(dim, cx, cz)` chunk key the rest of the
+/// server uses, from the same store `refresh_hot` and `tick_chunks` read.
+fn forceloaded_dim_chunks() -> Vec<DimChunkKey> {
+    let dim = forceloaded_dim();
+    forceloaded()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(cx, cz)| (dim, cx, cz))
+        .collect()
+}
+
 /// `MEGU_AUTO_UNLOAD_TICKS`: the opt-in game-tick interval between live
 /// issue-#105 region sweeps. `0`, unset or unparseable disables the stage
 /// entirely — the default tick pays one env read and nothing else, so a
@@ -34755,11 +34808,7 @@ fn auto_unload_tick() {
         .unwrap_or_else(|e| e.into_inner())
         .is_empty();
     if has_parked {
-        for (dim, cx, cz) in active
-            .iter()
-            .copied()
-            .chain(forced.iter().map(|&(cx, cz)| (DimId::Overworld, cx, cz)))
-        {
+        for (dim, cx, cz) in active.iter().copied().chain(forceloaded_dim_chunks()) {
             let _ = rehydrate_evicted_chunk(dim, cx, cz);
         }
     }
@@ -50664,5 +50713,314 @@ mod wave49_phase7_parity_tests {
                 }
             }
         }
+    }
+}
+
+/// Wave 5 lane W5-A: the dimension- and data-ownership fixes in this file, pinned
+/// so the shape cannot regress into a hand-kept table or an Overworld-only tick.
+#[cfg(test)]
+mod wave5_main_dimension_and_data_tests {
+    use super::*;
+
+    #[cfg(megu_vanilla_data)]
+    fn registry() -> &'static crate::block_registry::BReg {
+        crate::test_support::require_vanilla_data();
+        crate::block_registry::breg().expect("block registry")
+    }
+
+    /// The defect this lane removed: `falling_tick` gated its warm-chunk pause on
+    /// `dim == DimId::Overworld`, so a falling block in the Nether or the End fell
+    /// through chunks nothing was ticking. The old code moved the entity here; the
+    /// current code parks it until its chunk warms.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn a_falling_block_parks_in_a_cold_chunk_of_every_dimension() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = registry();
+        let sand = reg.state_of("minecraft:sand", None);
+        let (x, y, z) = (12, 200, 12);
+        let chunk = (x >> 4, z >> 4);
+        for (eid, dim) in [(90_001, DimId::Nether), (90_002, DimId::End)] {
+            falling()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Fall {
+                    eid,
+                    x: f64::from(x) + 0.5,
+                    y: f64::from(y),
+                    z: f64::from(z) + 0.5,
+                    dy: 0.0,
+                    state: sand,
+                    time: 0,
+                });
+            set_entity_dim(eid, dim);
+        }
+        // A cold region: no observer, no `/forceload`.
+        set_test_region(HashSet::new(), HashSet::new());
+        falling_tick();
+        {
+            let active = falling().lock().unwrap_or_else(|e| e.into_inner());
+            for eid in [90_001, 90_002] {
+                let fall = active
+                    .iter()
+                    .find(|f| f.eid == eid)
+                    .unwrap_or_else(|| panic!("{eid} left the in-flight queue"));
+                assert_eq!(
+                    fall.y,
+                    f64::from(y),
+                    "a falling block in a cold chunk must not move ({eid})"
+                );
+                assert_eq!(fall.time, 0, "a parked block must not age ({eid})");
+            }
+        }
+        // The same block moves as soon as its chunk is warm: the gate is a pause,
+        // not a dropped entity.
+        let mut warm = HashSet::new();
+        warm.insert(chunk);
+        set_test_region(HashSet::new(), warm);
+        falling_tick();
+        let active = falling().lock().unwrap_or_else(|e| e.into_inner());
+        for eid in [90_001, 90_002] {
+            let fall = active
+                .iter()
+                .find(|f| f.eid == eid)
+                .unwrap_or_else(|| panic!("{eid} must stay in flight while it falls"));
+            assert!(
+                fall.y < f64::from(y),
+                "a warm chunk resumes the fall ({eid}: {})",
+                fall.y
+            );
+            assert_eq!(fall.time, 1, "the warm tick is the first aged tick ({eid})");
+        }
+    }
+
+    /// `mob_block_resets_fall_distance` owns the fall-distance reset through data:
+    /// `BlockStateBase.liquid()` (water, lava, bubble columns), `#minecraft:climbable`
+    /// and the three soft cells vanilla names in code.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn fall_distance_resets_through_liquid_and_climbable_facts() {
+        let reg = registry();
+        let state = |name: &str| reg.state_of(name, None);
+        for name in ["minecraft:water", "minecraft:lava", "minecraft:bubble_column"] {
+            assert!(
+                mob_block_resets_fall_distance(state(name)),
+                "{name} is a liquid() block"
+            );
+        }
+        for name in [
+            "minecraft:ladder",
+            "minecraft:vine",
+            "minecraft:scaffolding",
+            "minecraft:cave_vines",
+            "minecraft:cave_vines_plant",
+            "minecraft:twisting_vines",
+            "minecraft:twisting_vines_plant",
+            "minecraft:weeping_vines",
+            "minecraft:weeping_vines_plant",
+        ] {
+            assert!(
+                reg.in_tag(state(name), "minecraft:climbable"),
+                "{name} must be in #minecraft:climbable for this rule to be data-driven"
+            );
+            assert!(mob_block_resets_fall_distance(state(name)), "{name}");
+        }
+        for name in [
+            "minecraft:cobweb",
+            "minecraft:powder_snow",
+            "minecraft:sweet_berry_bush",
+        ] {
+            assert!(mob_block_resets_fall_distance(state(name)), "{name}");
+        }
+        // A waterlogged plant carries a fluid state but is not `liquid()`: the wider
+        // `is_liquid` question would have reset the fall here and changed vanilla.
+        let waterlogged = reg.with_prop(
+            reg.state_of("minecraft:mangrove_propagule", None),
+            "waterlogged",
+            "true",
+        );
+        assert!(reg.is_liquid(waterlogged), "the wider question is true");
+        assert!(
+            !mob_block_resets_fall_distance(waterlogged),
+            "a waterlogged plant is not a liquid block"
+        );
+        for name in ["minecraft:stone", "minecraft:sand", "minecraft:dirt"] {
+            assert!(!mob_block_resets_fall_distance(state(name)), "{name}");
+        }
+    }
+
+    /// `sapling_tree_blocks` derives the wood family from the registry instead of a
+    /// seven-entry table, so a new wood family grows without an edit and a sapling
+    /// with no `<wood>_log` / `<wood>_leaves` pair answers `None`.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn sapling_tree_blocks_resolves_every_wood_family_from_the_registry() {
+        let reg = registry();
+        // Every tree sapling the 1.21.1 pack carries resolves to its own family
+        // through the registry, with no per-family entry in the source.
+        for block in ["oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry"] {
+            let sapling = format!("minecraft:{block}_sapling");
+            assert_eq!(
+                reg.name_of(reg.state_of(&sapling, None)),
+                sapling,
+                "the fixture sapling must exist in the pack"
+            );
+            assert_eq!(
+                sapling_tree_blocks(&sapling),
+                Some((
+                    format!("minecraft:{block}_log"),
+                    format!("minecraft:{block}_leaves")
+                )),
+                "{sapling}"
+            );
+        }
+        // Not a tree: the trunk/leaves pair is absent from the registry.
+        assert_eq!(sapling_tree_blocks("minecraft:bamboo_sapling"), None);
+        // Not a `*_sapling` at all.
+        assert_eq!(sapling_tree_blocks("minecraft:mangrove_propagule"), None);
+        // No such family.
+        assert_eq!(sapling_tree_blocks("minecraft:not_a_wood_sapling"), None);
+        // A foreign namespace is not resolved through `minecraft:` block names.
+        assert_eq!(sapling_tree_blocks("mymod:oak_sapling"), None);
+    }
+
+    /// `SpreadingSnowyDirtBlock` converts `minecraft:dirt` and nothing else vanilla,
+    /// even though `#minecraft:dirt` is far wider.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn grass_spreads_only_onto_plain_dirt() {
+        let reg = registry();
+        let state = |name: &str| reg.state_of(name, None);
+        assert!(grass_spreads_onto_dirt(reg, state("minecraft:dirt")));
+        for name in [
+            "minecraft:grass_block",
+            "minecraft:podzol",
+            "minecraft:coarse_dirt",
+            "minecraft:mycelium",
+            "minecraft:rooted_dirt",
+            "minecraft:moss_block",
+            "minecraft:mud",
+            "minecraft:muddy_mangrove_roots",
+        ] {
+            assert!(
+                reg.in_tag(state(name), "minecraft:dirt"),
+                "{name} is in #minecraft:dirt, which is why the tag alone cannot answer"
+            );
+            assert!(
+                !grass_spreads_onto_dirt(reg, state(name)),
+                "vanilla never converts {name}"
+            );
+        }
+        for name in [
+            "minecraft:farmland",
+            "minecraft:dirt_path",
+            "minecraft:sand",
+            "minecraft:stone",
+        ] {
+            assert!(!grass_spreads_onto_dirt(reg, state(name)), "{name}");
+        }
+    }
+
+    /// The placement check and the support check share one soil rule: `#minecraft:dirt`
+    /// plus the two farmed blocks, which is everything the two hand tables listed.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn bush_plant_support_is_one_rule_over_the_dirt_tag() {
+        let reg = registry();
+        let state = |name: &str| reg.state_of(name, None);
+        for name in [
+            "minecraft:dirt",
+            "minecraft:grass_block",
+            "minecraft:podzol",
+            "minecraft:coarse_dirt",
+            "minecraft:mycelium",
+            "minecraft:rooted_dirt",
+            "minecraft:moss_block",
+            "minecraft:mud",
+            "minecraft:muddy_mangrove_roots",
+            "minecraft:farmland",
+            "minecraft:dirt_path",
+        ] {
+            assert!(is_bush_plant_support(reg, state(name)), "{name}");
+        }
+        for name in ["minecraft:sand", "minecraft:stone", "minecraft:gravel"] {
+            assert!(!is_bush_plant_support(reg, state(name)), "{name}");
+        }
+    }
+
+    /// `#minecraft:crops` is the aged-crop dispatch: the tagged crops tick as crops,
+    /// and the three that carry their own vanilla handler still do.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn crops_tag_covers_the_vanilla_crop_set() {
+        let reg = registry();
+        for name in [
+            "minecraft:wheat",
+            "minecraft:carrots",
+            "minecraft:potatoes",
+            "minecraft:beetroots",
+            "minecraft:melon_stem",
+            "minecraft:pumpkin_stem",
+            "minecraft:torchflower_crop",
+            "minecraft:pitcher_crop",
+        ] {
+            assert!(
+                reg.in_tag(reg.state_of(name, None), "minecraft:crops"),
+                "{name} must be in #minecraft:crops"
+            );
+        }
+        // Not tagged: these keep their own arms in `on_random_tick_dim`.
+        for name in [
+            "minecraft:nether_wart",
+            "minecraft:sweet_berry_bush",
+            "minecraft:cocoa",
+        ] {
+            assert!(
+                !reg.in_tag(reg.state_of(name, None), "minecraft:crops"),
+                "{name} must not be in #minecraft:crops"
+            );
+        }
+    }
+
+    /// A fake player acts in the dimension it is registered under: the Overworld copy
+    /// of the target at the same coordinates is untouched.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn an_actor_attacks_the_block_in_its_own_dimension() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = registry();
+        let stone = reg.state_of("minecraft:stone", None);
+        let (x, y, z) = (5, 70, 5);
+        set_block(x, y, z, stone);
+        set_block_dim(DimId::Nether, x, y, z, stone);
+        let eid = 90_101;
+        set_entity_dim(eid, DimId::Nether);
+        let saved = std::mem::take(&mut *actors().lock().unwrap_or_else(|e| e.into_inner()));
+        actors().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            "bot".into(),
+            Arc::new(Actor {
+                name: "bot".into(),
+                eid,
+                pos: Mutex::new((f64::from(x) + 0.5, f64::from(y), f64::from(z) + 2.5)),
+                look: Mutex::new(Some((x, y, z))),
+                action: Mutex::new("attack"),
+                held: Mutex::new((0, 0, Vec::new())),
+                inv: Mutex::new(HashMap::new()),
+            }),
+        );
+        actor_tick();
+        *actors().lock().unwrap_or_else(|e| e.into_inner()) = saved;
+        assert_eq!(
+            block_at_dim(DimId::Nether, x, y, z),
+            0,
+            "the actor must break the Nether cell it is registered in"
+        );
+        assert_eq!(
+            block_at_dim(DimId::Overworld, x, y, z),
+            stone,
+            "the Overworld cell at the same coordinates must survive"
+        );
     }
 }

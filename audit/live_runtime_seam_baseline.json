@@ -4,7 +4,6 @@
     "magic_numeric_etype_literal": {},
     "overworld_hardcode_in_live_tick": {
       "src/live_mod_bridge.rs": 1,
-      "src/main.rs": 6,
       "src/wasm_host_bridge.rs": 1
     },
     "overworld_helper_in_dim_fn": {}
@@ -14,11 +13,6 @@
     "magic_numeric_etype_literal": {},
     "overworld_hardcode_in_live_tick": {
       "src/live_mod_bridge.rs::live_mod_tick": 1,
-      "src/main.rs::actor_tick": 2,
-      "src/main.rs::auto_unload_tick": 1,
-      "src/main.rs::dim_fluid_hopper_tick": 1,
-      "src/main.rs::falling_tick": 1,
-      "src/main.rs::plugin_tick": 1,
       "src/wasm_host_bridge.rs::tick": 1
     },
     "overworld_helper_in_dim_fn": {}

@@ -1469,48 +1469,21 @@ fn execute_function_run(
 /// answers, but this server has no biome data for every dimension/height, and
 /// substituting one (the old `minecraft:plains` fallback) turned every
 /// unresolvable position into a match for plains.
+///
+/// Vanilla's `BiomeArgument` is not a dimension test: `#<tag>` resolves against
+/// the whole `worldgen/biome` tag registry, so every tag an enabled pack
+/// defines is a legal filter (`#minecraft:is_forest`,
+/// `#minecraft:has_structure/village_plains`, a datapack's own tag) and
+/// `Holder.is(TagKey)` is the membership question. [`biome_tag_contains`] owns
+/// that question — the loaded tag registry when the server mounted packs, the
+/// pinned `tags/worldgen/biome` bodies otherwise — so this condition carries no
+/// transcribed member list. A tag no source registers answers `false`, which is
+/// what vanilla's `Holder.is` says for a tag no holder carries.
 fn execute_biome_condition(actual: Option<String>, biome: &str) -> Option<i32> {
     actual
-        .is_some_and(|actual| {
-            let act = actual.trim_start_matches("minecraft:");
-            if let Some(tag) = biome.strip_prefix('#') {
-                let tag = tag.trim_start_matches("minecraft:");
-                match tag {
-                    "is_overworld" => !matches!(
-                        act,
-                        "nether_wastes"
-                            | "soul_sand_valley"
-                            | "crimson_forest"
-                            | "warped_forest"
-                            | "basalt_deltas"
-                            | "the_end"
-                            | "small_end_islands"
-                            | "end_midlands"
-                            | "end_highlands"
-                            | "end_barrens"
-                            | "the_void"
-                    ),
-                    "is_nether" => matches!(
-                        act,
-                        "nether_wastes"
-                            | "soul_sand_valley"
-                            | "crimson_forest"
-                            | "warped_forest"
-                            | "basalt_deltas"
-                    ),
-                    "is_end" => matches!(
-                        act,
-                        "the_end"
-                            | "small_end_islands"
-                            | "end_midlands"
-                            | "end_highlands"
-                            | "end_barrens"
-                    ),
-                    _ => false,
-                }
-            } else {
-                act == biome.trim_start_matches("minecraft:")
-            }
+        .is_some_and(|actual| match biome.strip_prefix('#') {
+            Some(tag) => biome_tag_contains(tag, &actual),
+            None => dp_bare_id(&actual) == dp_bare_id(biome),
         })
         .then_some(1)
 }
@@ -4727,78 +4700,43 @@ fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
             if block_tag_has(inner, st, depth + 1) {
                 return true;
             }
-        } else if breg().is_some_and(|reg| {
-            reg.name_of(st).trim_start_matches("minecraft:")
-                == m.trim_start_matches("minecraft:")
-        }) {
+        } else if breg().is_some_and(|reg| state_is_block(reg, st, &m)) {
             return true;
-        } else if let Some((lo, hi)) = block_family_range(&m) {
-            if (lo..=hi).contains(&st) {
-                return true;
-            }
         } else if name_to_state(&m).map(|w| w == st).unwrap_or(false) {
             return true;
         }
     }
     false
 }
+
+/// Vanilla `BlockPredicateArgument` / `BlockStateArgument` for one predicate
+/// against one state id. `#tag` resolves through the block tag registry (see
+/// [`block_tag_has`]); `name[props]` is `BlockState.is(block)` plus the
+/// property values `BlockStateParser` validated, both read from the loaded
+/// registry so every 1.21.1 block answers instead of the nineteen the old
+/// hand-written state ranges covered.
 fn block_pred_match(st: u32, pred: &str) -> bool {
     if let Some(tag) = pred.strip_prefix('#') {
-        let tag = if tag.contains(':') {
-            tag.to_string()
-        } else {
-            format!("minecraft:{}", tag)
-        };
-        return block_tag_has(&tag, st, 0);
+        return block_tag_has(&dp_norm_id(tag), st, 0);
     }
     let (name, props) = match pred.split_once('[') {
         Some((n, r)) => (n, r.trim_end_matches(']')),
         None => (pred, ""),
     };
-    let name = name.trim_start_matches("minecraft:");
-    if let Some(reg) = breg().filter(|reg| reg.name_of(st).trim_start_matches("minecraft:") == name)
-    {
-        return props.split(',').filter(|p| !p.is_empty()).all(|p| {
-            p.split_once('=').is_some_and(|(key, value)| {
-                reg.get_prop(st, key.trim()).as_deref() == Some(value.trim())
-            })
-        });
-    }
-    match block_family_range(name) {
-        Some((lo, hi)) => {
-            if !(lo..=hi).contains(&st) {
-                return false;
-            }
-            for kv in props.split(',').filter(|x| !x.is_empty()) {
-                if let Some((k, v)) = kv.split_once('=') {
-                    // single-prop families like wheat[age=N]: age == offset
-                    if name == "wheat" && k.trim() == "age" {
-                        if st - 4278 != v.trim().parse().unwrap_or(99) {
-                            return false;
-                        }
-                        continue;
-                    }
-                    if name == "carrots" && k.trim() == "age" {
-                        if st - 4294 != v.trim().parse().unwrap_or(99) {
-                            return false;
-                        }
-                        continue;
-                    }
-                    if name == "water" && k.trim() == "level" {
-                        if st - 80 != v.trim().parse().unwrap_or(99) {
-                            return false;
-                        }
-                        continue;
-                    }
-                    if !prop_match(name, st, k.trim(), v.trim()) {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-        None => name_to_state(name).map(|w| st == w).unwrap_or(false),
-    }
+    let name = name.trim();
+    let Some(reg) = breg().filter(|reg| state_is_block(reg, st, name)) else {
+        // Either no blockstate table or not this block. The only name that still
+        // resolves without a registry row is an alias `name_to_state` carries
+        // (`growth_lamp`), and vanilla has no property table for such an id.
+        return name_to_state(name).map(|w| st == w).unwrap_or(false);
+    };
+    props
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .all(|p| match p.split_once('=') {
+            Some((key, value)) => reg.get_prop(st, key.trim()).as_deref() == Some(value.trim()),
+            None => false,
+        })
 }
 
 #[cfg(test)]
@@ -4814,6 +4752,70 @@ mod execute_dimension_tests {
             z: 0.5,
         };
         crate::run_command_ctx(&source, command, &mut None)
+    }
+
+    /// Vanilla's `BiomeArgument` is not a three-way dimension test: `#<tag>`
+    /// asks `Holder.is(TagKey)` over the whole `worldgen/biome` registry. Every
+    /// tag other than the three dimension tags used to answer `false`, so
+    /// `execute if biome <pos> #minecraft:is_forest` could never match a forest.
+    /// The members now come from the tag bodies the packs and the vanilla-jar
+    /// fallback carry (`biome_tag_contains`), including nested `#ref` entries.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn execute_if_biome_resolves_any_worldgen_biome_tag() {
+        // The pinned fallback reads `datapacks/` through the process cwd, so the
+        // tag lookups are serialized against the fixtures that change it.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let condition = |biome: &str, filter: &str| {
+            crate::execute_biome_condition(Some(biome.to_owned()), filter)
+        };
+        let yes = |biome: &str, filter: &str| {
+            assert_eq!(
+                condition(biome, filter),
+                Some(1),
+                "{biome} matches {filter}"
+            );
+        };
+        let no = |biome: &str, filter: &str| {
+            assert_eq!(condition(biome, filter), None, "{biome} misses {filter}");
+        };
+        // The three dimension tags keep their vanilla member sets.
+        yes("minecraft:nether_wastes", "#minecraft:is_nether");
+        no("minecraft:plains", "#minecraft:is_nether");
+        yes("minecraft:plains", "#minecraft:is_overworld");
+        no("minecraft:the_end", "#minecraft:is_overworld");
+        // `the_void` is not an overworld biome in 1.21.1's `is_overworld` tag.
+        no("minecraft:the_void", "#minecraft:is_overworld");
+        yes("minecraft:the_end", "#minecraft:is_end");
+        yes("minecraft:end_barrens", "#minecraft:is_end");
+        no("minecraft:plains", "#minecraft:is_end");
+        // A non-dimension tag is the former blind spot.
+        yes("minecraft:dark_forest", "#minecraft:is_forest");
+        no("minecraft:plains", "#minecraft:is_forest");
+        no("minecraft:desert", "#minecraft:is_ocean");
+        yes(
+            "minecraft:plains",
+            "#minecraft:has_structure/village_plains",
+        );
+        no(
+            "minecraft:desert",
+            "#minecraft:has_structure/village_plains",
+        );
+        // `#minecraft:has_structure/mineshaft` is a list of `#ref` entries:
+        // membership follows the nested tag, not the literal member list.
+        yes(
+            "minecraft:dark_forest",
+            "#minecraft:has_structure/mineshaft",
+        );
+        no("minecraft:badlands", "#minecraft:has_structure/mineshaft");
+        // A tag no source registers carries no holders, so `Holder.is` is false.
+        no("minecraft:plains", "#minecraft:no_such_biome_tag");
+        // An unresolved position still answers "no match", tags included.
+        assert_eq!(
+            crate::execute_biome_condition(None, "#minecraft:is_overworld"),
+            None
+        );
     }
 
     #[test]

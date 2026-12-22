@@ -153,10 +153,6 @@ NUMERIC_LITERAL = re.compile(r'(?<![\w.])\d+(?![\w.])')
 # Overworld literal in the same function still fails. An entry that matches
 # nothing is reported as stale, so the allow-list cannot rot.
 ALLOW_OVERWORLD = (
-    ('src/entity_collision.rs', 'mob_collide_move',
-     r'm\.dim != DimId::Overworld',
-     'documented semantic split: the Overworld keeps the surface snap while every '
-     'other dimension early-returns into `mob_collide_move_dim`'),
     ('src/main.rs', 'mob_fire_and_persistence_tick',
      r'mob\.dim == DimId::Overworld',
      'rain wetness is vanilla Overworld weather (`Level.isRaining` belongs to the '

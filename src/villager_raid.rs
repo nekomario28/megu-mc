@@ -4487,6 +4487,38 @@ struct LegacyIronGolemBlockFacts {
     solid_obstruction: bool,
 }
 
+/// `SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn`'s floor blacklist — the
+/// block set that refuses to be a golem floor.
+///
+/// VANILLA OWNER: `net.minecraft.util.SpawnUtil$Strategy` (obf `azh$a`), the
+/// lambda in synthetic method `b` that `Villager.spawnGolemIfNeeded`
+/// (obf `cmk.a(Laqu;JI)V`) passes as its strategy argument — bootstrap method 0
+/// binds that lambda, so the strategy the village summon uses is this one and
+/// not `ON_TOP_OF_COLLIDER`. Pinned jar sha1
+/// `59353fb40c36d304f2035d51e7d6e6baa98dc05c`; `javap -p -c` on `azh$a.class`
+/// reads: `!state.is(COBWEB|CACTUS|GLASS_PANE|CONDUIT|ICE|TNT|GLOWSTONE|BEACON|
+/// SEA_LANTERN|FROSTED_ICE|TINTED_GLASS|GLASS)`,
+/// `!(block instanceof StainedGlassPaneBlock|StainedGlassBlock|LeavesBlock)`,
+/// then `(above.isAir() || above.isLiquid() || state.isSolid() ||
+/// state.is(POWDER_SNOW))` — the latter is the `floor_supported` disjunction
+/// below, so this function only owns the blacklist half.
+/// MEGU OWNER: this function, and [`legacy_iron_golem_block_facts_from_parts`]
+/// for the shape/property half.
+///
+/// WHY THIS IS A CODE TABLE AND NOT A DATA READ: the predicate names block
+/// *classes* (`instanceof`), not a tag, and the block tags do not span it —
+/// `#minecraft:impermeable` is glass + stained glass + tinted glass with no
+/// panes at all, and nothing tags `cobweb`/`ice`/`tnt`/`glowstone`/`beacon`/
+/// `sea_lantern`/`frosted_ice`/`conduit` together. The jar-sourced alternative
+/// would be one generated column, and `assets/` has no spawn-strategy fact while
+/// no pinned extractor reads `SpawnUtil$Strategy` today.
+/// DEBT, per AGENTS.md: this belongs in a generated
+/// `assets/spawn_strategy_facts_1211.json` produced by a
+/// `tools/spawn_strategy_facts.py` oracle that reflects over
+/// `azh$a`'s lambda bodies the way `tools/villager_type_facts.py` reflects over
+/// the profession registry. Until that extractor exists this list is the
+/// hand-carried copy; the per-block test in
+/// `legacy_iron_golem_spawn_box_accepts_water_stream_and_valid_floors` pins it.
 fn legacy_iron_golem_floor_blacklisted(name: &str) -> bool {
     let name = villager_raid_vanilla_name(name);
     matches!(

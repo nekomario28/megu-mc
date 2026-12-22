@@ -2867,6 +2867,16 @@ fn parse_final_state(raw: &str, reg: &BReg) -> Option<u32> {
 /// `nextLong` for exactly these types, and a furnace is not one of them. `ContainerKind::for_block`
 /// therefore stays a separate list — a furnace has a store and draws nothing — because merging
 /// the two would either spend a draw the reference does not take or drop the furnace's contents.
+///
+/// DEBT (AGENTS.md exception): the membership is a class fact —
+/// `blockEntity instanceof RandomizableContainerBlockEntity` — and none of the pinned
+/// artifacts carries it. `block_entity_facts` keys types by state and `saveWithFullMetadata`
+/// payload, `block_behaviour_facts` carries `blockEntityType` and `containerSlots`, and
+/// neither column separates this set: a furnace (`containerSlots` 3) and a brewing stand
+/// (5) are containers that spend no draw, while `decorated_pot` (1) and `hopper` (5) do.
+/// The missing piece is one extractor column naming the `RandomizableContainer`
+/// implementors (a `RandomizableContainerBlockEntity` instanceof probe in
+/// `tools/block_entity_facts_from_jar.py`), not a different reading of what is there.
 fn is_randomizable_container_be(name: &str) -> bool {
     matches!(
         name,

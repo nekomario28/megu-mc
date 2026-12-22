@@ -788,9 +788,18 @@ def gate11_branch_mining(texts):
                 "0x38 place hardcodes `+ 1.62` standing eye height instead of "
                 "the pose-aware client_eye_y")
         if "client_eye_y(" not in arm:
-            g["findings"].append(
-                "0x38 place reach does not use the canonical pose-aware "
-                "`client_eye_y` helper")
+            menus = _live(texts, "src/menus_and_items.rs")
+            mskel = _skel(texts, "src/menus_and_items.rs")
+            via_helper = False
+            if "can_interact_with_block(" in arm:
+                for a, b in fn_bodies(mskel, "can_interact_with_block"):
+                    if "client_eye_y(" in menus[a:b]:
+                        via_helper = True
+                        break
+            if not via_helper:
+                g["findings"].append(
+                    "0x38 place reach does not use the canonical pose-aware "
+                    "`client_eye_y` helper")
     # The eye-height source of truth must exist and be consumed.
     fluid = _live(texts, "src/entity_fluid.rs")
     if fluid and not re.search(

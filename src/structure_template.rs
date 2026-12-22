@@ -1883,40 +1883,14 @@ impl Template {
         if let Some(be) = crate::block_registry::block_entity_facts() {
             return be.block_has_block_entity(bare);
         }
-        matches!(
-            name,
-            "minecraft:jigsaw"
-                | "minecraft:structure_block"
-                | "minecraft:suspicious_sand"
-                | "minecraft:suspicious_gravel"
-                | "minecraft:campfire"
-                | "minecraft:soul_campfire"
-                | "minecraft:lectern"
-                | "minecraft:bell"
-                | "minecraft:ender_chest"
-                | "minecraft:sculk_sensor"
-                | "minecraft:calibrated_sculk_sensor"
-                | "minecraft:sculk_shrieker"
-                | "minecraft:sculk_catalyst"
-                | "minecraft:chiseled_bookshelf"
-                | "minecraft:beacon"
-                | "minecraft:conduit"
-                | "minecraft:daylight_detector"
-                | "minecraft:enchanting_table"
-                | "minecraft:end_gateway"
-                | "minecraft:end_portal"
-                | "minecraft:piston"
-                | "minecraft:moving_piston"
-                | "minecraft:command_block"
-                | "minecraft:chain_command_block"
-                | "minecraft:repeating_command_block"
-                | "minecraft:beehive"
-                | "minecraft:bee_nest"
-        ) || name.ends_with("_bed")
-            || name.ends_with("_skull")
-            || name.ends_with("_wall_skull")
-            || name.ends_with("_head")
-            || name.ends_with("_wall_head")
+        // No transcribed membership list stands behind this: `BlockEntityType`'s
+        // valid-block set is the generated `block_entity_facts` artifact, and a
+        // pack that does not carry it has no answer. The loader already named the
+        // file and the extractor that writes it, so this degradation is reported
+        // once per process instead of being papered over here; answering "not a
+        // passthrough" sends the tag to `staged_payload`, which stages the fields
+        // the seam models and refuses the rest.
+        false
     }
 
     /// Which of the supported block-entity payloads a tag carries: a sign's

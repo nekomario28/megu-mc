@@ -1036,32 +1036,23 @@ pub(crate) fn has_fluid_state(reg: &BReg, st: u32) -> bool {
     reg.fluid_name(st) != "minecraft:empty"
 }
 
-/// `BushBlock.mayPlaceOn`'s soil test, plus the `dirt_path` case the port accepts (see
-/// `generation_contract_tests::bush_block_family_support_is_the_dirt_tag_or_farmland`).
+/// `BushBlock.mayPlaceOn`'s soil test (`state.is(BlockTags.DIRT) || state.is(Blocks.FARMLAND)`),
+/// plus the `dirt_path` case this helper has always accepted.
 ///
-/// DEBT (AGENTS.md exception): the membership is vanilla's `minecraft:dirt` block tag,
-/// which the function already reads first, so this list is the fallback for a checkout
-/// with no mounted vanilla block tags — the public clean-room tree carries no
-/// `datapacks/vanilla`, and a mounted-but-tagless registry would otherwise stop every
-/// grass/fern/sapling placement. The data path exists (`reg.in_tag`); the missing piece
-/// is treating the vanilla block tags as a hard runtime input (or shipping the tag
-/// contents in an artifact like `assets/blocks_1211.json`), not an extractor.
+/// The membership is read, not transcribed: `#minecraft:dirt` comes from the loaded block
+/// tags, so a pack that retags a block moves it here too. The two literals are the terms
+/// the tag does not hold: `farmland` is vanilla's own extra `mayPlaceOn` term, and
+/// `dirt_path` is this helper's historical broadening — neither is a vanilla survival
+/// input, and no vanilla predicate calls this (`generation_contract_tests` pin
+/// `dirt_path` as refused by the real `BushBlock`/`RootsBlock` rules). Its one caller,
+/// the overhead-log fallback in `feature.rs`, ORs it with `reg.is_solid`, so the tagless
+/// checkout that this function used to paper over is already covered there.
 pub(crate) fn is_dirtish(reg: &BReg, st: u32) -> bool {
-    let n = reg.name_of(st);
-    matches!(
-        n,
-        "minecraft:grass_block"
-            | "minecraft:mycelium"
-            | "minecraft:podzol"
-            | "minecraft:moss_block"
-            | "minecraft:pale_moss_block"
-            | "minecraft:mud"
-            | "minecraft:muddy_mangrove_roots"
-            | "minecraft:farmland"
-            | "minecraft:dirt_path"
-            | "minecraft:rooted_dirt"
-            | "minecraft:coarse_dirt"
-    ) || reg.in_tag(st, "minecraft:dirt")
+    reg.in_tag(st, "minecraft:dirt")
+        || matches!(
+            reg.name_of(st),
+            "minecraft:farmland" | "minecraft:dirt_path"
+        )
 }
 pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z: i32) -> bool {
     match name {

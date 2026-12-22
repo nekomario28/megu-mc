@@ -6883,6 +6883,15 @@ fn load_freg_report(
         NoisePreset::Nether,
         NoisePreset::End,
     ] {
+        // Resolved before the branch below so the derived list can borrow the tag's
+        // own biome order instead of sorting its own copy: `sort_features` numbers a
+        // feature by the biome it is first seen in, so the sequence is part of the
+        // contract, and the tag file lists the biomes in the biome source's order.
+        let possible = if sources.is_none() {
+            preset_biomes(preset)
+        } else {
+            None
+        };
         let biomes: Vec<&str> = if let Some(source) = sources.as_ref() {
             source
                 .get(preset.name())
@@ -6895,46 +6904,25 @@ fn load_freg_report(
             // The exported table is an optimization/reproducibility fixture, not extra
             // information: vanilla computes the possible-biome list from the biome
             // source and then sorts those biomes' feature lists. Deriving the same input
-            // from the loaded biome JSON keeps a stripped/generated asset checkout on
-            // the real sorter instead of panicking or silently dropping features.
-            let mut names: Vec<&str> = reg
-                .bsteps
-                .keys()
-                .filter(|name| match preset {
-                    NoisePreset::Nether => matches!(
-                        name.as_str(),
-                        "minecraft:nether_wastes"
-                            | "minecraft:crimson_forest"
-                            | "minecraft:warped_forest"
-                            | "minecraft:soul_sand_valley"
-                            | "minecraft:basalt_deltas"
-                    ),
-                    NoisePreset::End => matches!(
-                        name.as_str(),
-                        "minecraft:the_end"
-                            | "minecraft:end_highlands"
-                            | "minecraft:end_midlands"
-                            | "minecraft:small_end_islands"
-                            | "minecraft:end_barrens"
-                    ),
-                    NoisePreset::Overworld => !matches!(
-                        name.as_str(),
-                        "minecraft:nether_wastes"
-                            | "minecraft:crimson_forest"
-                            | "minecraft:warped_forest"
-                            | "minecraft:soul_sand_valley"
-                            | "minecraft:basalt_deltas"
-                            | "minecraft:the_end"
-                            | "minecraft:end_highlands"
-                            | "minecraft:end_midlands"
-                            | "minecraft:small_end_islands"
-                            | "minecraft:end_barrens"
-                    ),
-                })
-                .map(String::as_str)
-                .collect();
-            names.sort();
-            names
+            // from the loaded biome tag keeps a stripped/generated asset checkout on the
+            // real sorter instead of panicking or silently dropping features — and in the
+            // same order the export pins, which is what keeps the sorter's first-seen
+            // feature numbering identical.
+            match possible.as_ref() {
+                Some(members) => members
+                    .iter()
+                    .filter(|name| reg.bsteps.contains_key(name.as_str()))
+                    .map(String::as_str)
+                    .collect(),
+                // No tag anywhere: every loaded biome stays a candidate, and
+                // `preset_biomes` logged the fallback. Sorted so the derivation is
+                // still deterministic.
+                None => {
+                    let mut names: Vec<&str> = reg.bsteps.keys().map(String::as_str).collect();
+                    names.sort();
+                    names
+                }
+            }
         };
         let max_steps = biomes
             .iter()
@@ -6980,6 +6968,92 @@ fn load_freg_report(
         reg.order.insert(preset, order);
     }
     Ok(reg)
+}
+
+/// The `worldgen/biome` tag that names one noise preset's possible biomes.
+///
+/// The vanilla owner of "which biomes can this preset generate" is the chunk
+/// generator's biome source: `NoiseBasedChunkGenerator` answers with
+/// `MultiNoiseBiomeSource.possibleBiomes()` for the two multi-noise presets and
+/// `TheEndBiomeSource.possibleBiomes()` for the End. Neither list is in the pack
+/// data — `worldgen/multi_noise_biome_source_parameter_list/<preset>.json` holds
+/// only `{"preset": ...}` and the ids come from the `OverworldBiomes`/`NetherBiomes`
+/// bootstrap tables — so the tag data is the on-disk copy of those sets: the
+/// 1.21.1 tags name exactly the overworld preset's 53 biomes (`is_overworld`),
+/// the nether preset's five (`is_nether`) and the End biome source's five
+/// (`is_end`). Reading the tag keeps the partition data-driven, and a pack that
+/// retags a biome moves it with the rest of the tag consumers. The tag file also
+/// lists them in the biome source's own order, which is the order the pinned
+/// `feature_order_1211.json` export carries.
+fn preset_biome_tag(preset: NoisePreset) -> &'static str {
+    match preset {
+        NoisePreset::Overworld => "minecraft:is_overworld",
+        NoisePreset::Nether => "minecraft:is_nether",
+        NoisePreset::End => "minecraft:is_end",
+    }
+}
+
+/// The biomes one noise preset can generate, in the tag's own order, or `None` when
+/// no loaded pack and no pinned jar defines its tag.
+///
+/// The caller keeps every loaded biome as a candidate in the `None` case and the
+/// log line says so: an unknown partition must not silently empty a dimension's
+/// feature order, and it must not be mistaken for a tag that legitimately names
+/// nothing. Duplicates collapse to their first position, which is what the biome
+/// source's own set does.
+fn preset_biomes(preset: NoisePreset) -> Option<Vec<String>> {
+    let tag = preset_biome_tag(preset);
+    let members = biome_tag_members(tag);
+    if members.is_none() {
+        eprintln!(
+            "[spine] biome tag #{tag} is in no loaded pack and no pinned jar; ordering every \
+             loaded biome for the {} preset",
+            preset.name()
+        );
+    }
+    members.map(|members| {
+        let mut seen = HashSet::with_capacity(members.len());
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            if seen.insert(member.clone()) {
+                out.push(member);
+            }
+        }
+        out
+    })
+}
+
+/// Members of one `worldgen/biome` tag with `#`-references expanded, read through
+/// [`Gen::dp_resource`] so the loaded packs win and the pinned 1.21.1 jar is the
+/// fallback. `None` when the tag itself is absent — a missing tag is not an empty
+/// tag. A cycle stops where it closes rather than recursing.
+fn biome_tag_members(tag: &str) -> Option<Vec<String>> {
+    fn walk(dir: &str, tag: &str, visiting: &mut HashSet<String>, out: &mut Vec<String>) -> bool {
+        let tag = ns_name(tag);
+        if !visiting.insert(tag.clone()) {
+            return false;
+        }
+        let body = Gen::dp_resource(dir, &tag, "json").and_then(|bytes| jparse(&bytes));
+        let mut defined = false;
+        if let Some(values) = body.as_ref().and_then(|j| jarr(j, "values")) {
+            defined = true;
+            for value in values {
+                match value.str().strip_prefix('#') {
+                    Some(reference) => {
+                        walk(dir, reference, visiting, out);
+                    }
+                    None => out.push(ns_name(value.str())),
+                }
+            }
+        }
+        visiting.remove(&tag);
+        defined
+    }
+    let mut out = Vec::new();
+    let defined = ["tags/worldgen/biome", "tags/biome"]
+        .into_iter()
+        .any(|dir| walk(dir, tag, &mut HashSet::new(), &mut out));
+    defined.then_some(out)
 }
 
 fn sort_features(reg: &FReg, biomes: &[&str], max_steps: usize) -> FeatureOrder {
@@ -7141,6 +7215,39 @@ mod empty_registry_tests {
         assert!(reg.bsteps.is_empty(), "fixture must hide every datapack");
         assert!(reg.order.is_empty());
         assert!(reg.step_entries.is_empty());
+    }
+}
+
+/// The partition `load_freg` derives when the order fixture is absent must be the
+/// one vanilla's biome sources report, in their order: `feature_order_1211.json`
+/// pins both per preset, and `sort_features` numbers a feature by the biome it is
+/// first seen in, so a reordered list is a different worldgen. Fails if a
+/// transcribed biome list creeps back into the derivation, if the tag data drifts
+/// from the export, or if the derived path starts sorting the tag's sequence.
+#[cfg(megu_vanilla_data)]
+#[test]
+fn preset_biome_tags_match_the_pinned_possible_biome_sets() {
+    // Reads the process-global pack inventory; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let asset = crate::structure_transform::pinned_data_bytes("assets/feature_order_1211.json")
+        .expect("feature order fixture");
+    let native = jparse(&asset).expect("feature order fixture is JSON");
+    for preset in [
+        NoisePreset::Overworld,
+        NoisePreset::Nether,
+        NoisePreset::End,
+    ] {
+        let expected: Vec<&str> = jarr(
+            native.get(preset.name()).expect("pinned preset"),
+            "biomes",
+        )
+        .expect("pinned possible biomes")
+        .iter()
+        .map(J::str)
+        .collect();
+        let actual: Vec<String> = preset_biomes(preset)
+            .expect("the biome tag is in the loaded packs");
+        assert_eq!(actual, expected, "{preset:?}");
     }
 }
 
