@@ -27971,9 +27971,15 @@ mod p6c_hopper_parity_tests {
         restore_world(saved);
     }
 
+    /// The fixture places the registry's hopper state (`9229`), so it needs
+    /// `assets/blocks_1211.json`. A runtime skip (not `#[cfg]`) keeps the module's
+    /// shared fixture helpers in use in every configuration.
     #[test]
     fn p6c_parity_hopper_sucks_drop_stack_into_own_slots() {
         let _guard = world_guard();
+        if crate::block_registry::breg().is_none() {
+            return;
+        }
         let saved = save_world();
         begin_hopper_world();
         let hy = HY;
@@ -29282,9 +29288,17 @@ mod bot_hopper_tests {
     /// every idle visit must be an O(1) fingerprint skip while the working
     /// hopper keeps scanning — and a chest edit or a drop above an idle hopper
     /// must wake it on that same `hopper_tick`.
+    ///
+    /// The array is written with the registry's hopper state id, so the fixture
+    /// needs `assets/blocks_1211.json`: a clean-room checkout places no hopper and
+    /// the scan counters below never move. A runtime skip (not `#[cfg]`) keeps the
+    /// module's shared fixture helpers in use in every configuration.
     #[test]
     fn bot_hopper_idle_array_skips_scans_and_wakes_same_tick() {
         let _guard = world_guard();
+        if crate::block_registry::breg().is_none() {
+            return;
+        }
         let mut saved = save_world();
         let n_idle = 500;
         // 23x22 grid at y=BHY, two blocks apart, all facing down into air:
@@ -35616,11 +35630,25 @@ mod audit1_s3_tests {
             (3, item_stack("brown_mushroom")),
             (4, item_stack("oxeye_daisy")),
         ]);
-        let matched = special_craft_match(&stew_grid, 2).expect("bowl, mushrooms and flower match suspiciousstew");
-        let effects = comp_get(&matched.output.2, COMP_SUSPICIOUS_STEW_EFFECTS)
-            .and_then(decode_suspicious_stew_effects)
-            .expect("stew effects decode");
-        assert_eq!(effects, vec![(10, 160)]);
+        // `crafting_special_suspiciousstew` copies the holder's
+        // `SuspiciousStewEffects`, which is the generated `block_behaviour_facts`
+        // column: a checkout without that artifact has no effect to copy, so the
+        // matcher correctly answers no recipe and there is nothing to pin here.
+        if crate::block_behaviour_facts_test_ready() {
+            let matched = special_craft_match(&stew_grid, 2)
+                .expect("bowl, mushrooms and flower match suspiciousstew");
+            let effects = comp_get(&matched.output.2, COMP_SUSPICIOUS_STEW_EFFECTS)
+                .and_then(decode_suspicious_stew_effects)
+                .expect("stew effects decode");
+            let regen_id = effect_wire_id(
+                name_to_effect("regeneration").expect("regeneration effect"),
+            );
+            assert_eq!(effects, vec![(regen_id, 160)]);
+        } else {
+            // Fail closed rather than guess an effect: the shape alone is not a
+            // stew match when no flower carries a readable effect table.
+            assert!(special_craft_match(&stew_grid, 2).is_none());
+        }
 
         let pot_grid = grid(&[
             (2, item_stack("brick")),

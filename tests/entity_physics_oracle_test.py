@@ -223,7 +223,7 @@ class AuditPassesOnTheRealTree(unittest.TestCase):
         for contract, spec in oracle.CONTRACTS.items():
             self.assertTrue(spec["produces"], contract)
             self.assertTrue(spec["tests"], contract)
-            for relative, symbol in spec["produces"]:
+            for relative, _symbol in spec["produces"]:
                 self.assertIn(relative, oracle.SOURCES, contract)
             for relative, _needle in spec["tests"]:
                 self.assertIn(relative, oracle.SOURCES, contract)

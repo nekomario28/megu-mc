@@ -10496,13 +10496,22 @@ fn live_mod_registry_sync_on_join(_s: &mut TcpStream) {}
 /// No-op without `mod-suite`: the tick hook contributes nothing — the
 /// shared optimizer/forge tick surface is still drained so both builds
 /// walk the same code path.
+///
+/// The forge drain is dimension-complete: the `mod-suite` build ticks the core
+/// each `BlockCoord` resolved to its own dimension, so the stub has to visit
+/// every dimension too rather than one representative slot. Naming the
+/// Overworld here would make the stub's code path a single-dimension drain that
+/// only happens to agree with the real one because every stub call answers
+/// `None`.
 #[cfg(not(feature = "mod-suite"))]
 #[inline(always)]
 fn live_mod_tick() {
     live_mod_orbital_step();
     let _ = live_mod_headless_factory_step(1);
     let _: Vec<u8> = live_mod_bulk_drain::<u8>();
-    let _ = live_forge_tick::<u8>(DimId::Overworld, 0, 0, 0);
+    for dim in DimId::ALL {
+        let _ = live_forge_tick::<u8>(dim, 0, 0, 0);
+    }
     let _ = live_mod_headless_factory_len();
     let _ = live_mod_auto_optimizer_stats();
 }

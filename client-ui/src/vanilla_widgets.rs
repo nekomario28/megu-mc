@@ -381,30 +381,50 @@ pub fn draw_vanilla_slot(
     }
 }
 
-/// Empty-slot item silhouette used by Vanilla workstation screens.
-pub fn draw_vanilla_ghost_item(list: &mut UiDrawList, rect: UiRect, item_id: &str) {
-    if rect.w < 8 || rect.h < 8 || item_id.is_empty() {
-        return;
-    }
-    list.item_icon_str(
-        UiRect::new(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4),
-        item_id,
-    );
-}
-
-/// Small recipe or workstation arrow using the shared Vanilla palette.
+/// Right-pointing progress arrow — the vector stand-in for the arrow baked
+/// into every Vanilla workstation texture (`container/furnace` `(79,34)`,
+/// `container/crafting_table` `(90,35)`, `container/anvil` `(102,42)`, …).
+///
+/// Vanilla never prints a glyph for this: `AbstractFurnaceScreen.renderBg`
+/// blits the jar sprite, and the sprite's own fill is what advances. The jar
+/// panel is the normal path here too; this paints the same silhouette (a
+/// shaft plus a symmetrically stepped head) for the no-skin fallback instead
+/// of the ASCII `>`/`X` characters the fallback used to emit.
 pub fn draw_vanilla_arrow(list: &mut UiDrawList, rect: UiRect, active: bool) {
-    if rect.w == 0 || rect.h == 0 {
+    if rect.w < 8 || rect.h < 6 {
         return;
     }
-    let (glyph, color) = if active {
-        (">", palette::TEXT_DARK)
+    let color = if active {
+        palette::TEXT_DARK
     } else {
-        ("X", palette::DANGER)
+        palette::BUTTON_DISABLED_TEXT
     };
-    let x = rect.x + ((rect.w as i32 - 8) / 2).max(0);
-    let y = rect.y + ((rect.h as i32 - 8) / 2).max(0);
-    list.text_str(x, y, 1, color, glyph);
+    let (w, h) = (rect.w as i32, rect.h as i32);
+    let mid = rect.y + h / 2;
+    let shaft_h = (h / 3).max(2);
+    let head_x = rect.x + w * 3 / 5;
+    list.fill_rect(
+        UiRect::new(
+            rect.x,
+            mid - shaft_h / 2,
+            (head_x - rect.x).max(1) as u32,
+            shaft_h as u32,
+        ),
+        color,
+    );
+    // Head: one 1-px band per row, tapering symmetrically from the centre row
+    // so the tip lands exactly on the arrow box's right edge.
+    let head_w = (rect.x + w - head_x).max(1);
+    let bands = (shaft_h * 2).max(3);
+    let half = (bands / 2).max(1);
+    for band in 0..bands {
+        let step = (head_w as f32 * (band - bands / 2).abs() as f32 / half as f32) as i32;
+        let x0 = head_x + step;
+        list.fill_rect(
+            UiRect::new(x0, mid - bands / 2 + band, (head_w - step).max(1) as u32, 1),
+            color,
+        );
+    }
 }
 
 /// Classic tooltip: `rgba(16,0,16,240)` near-black body, 1px purple

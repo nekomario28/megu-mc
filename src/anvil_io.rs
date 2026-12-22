@@ -4038,7 +4038,7 @@ fn write_scoreboard_dat_bytes(snapshot: &ScoreboardDatSnapshot) -> Result<Vec<u8
                 anvil_s(&anvil_component_json(&team.display_name)),
             ),
         ];
-        if let Some(color) = TEAM_FORMATTING_NAMES.get(team.color as usize) {
+        if let Some(color) = team_formatting_name(team.color as usize) {
             pairs.push(("TeamColor", anvil_s(color)));
         }
         pairs.push(("AllowFriendlyFire", anvil_bool_byte(team.friendly_fire)));

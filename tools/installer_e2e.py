@@ -474,6 +474,16 @@ def _valid_namespaced_name(name):
     )
 
 
+def _bare_block_id(value):
+    """The bare registry name of a block id, `minecraft:`-prefixed or not, else None."""
+    name = _as_str(value)
+    if name is None or not name:
+        return None
+    if name.startswith("minecraft:"):
+        name = name[len("minecraft:"):]
+    return name if _valid_minecraft_name(name) else None
+
+
 def _valid_block_selector(selector):
     if not isinstance(selector, str):
         return False
@@ -716,7 +726,7 @@ def _behaviour_facts_asset_valid(path):
         return False
     if (
         _as_num(_gv(asset, "format")) != 1.0
-        or _as_num(_gv(asset, "extractor_version")) != 7.0
+        or _as_num(_gv(asset, "extractor_version")) != 8.0
         or _as_str(_gv(asset, "generated_by")) != BEHAVIOUR_FACTS_GENERATOR
         or _as_str(_gv(asset, "minecraft")) != "1.21.1"
         or _as_str(_gv(asset, "jar_sha1")) != VANILLA_SERVER_SHA1
@@ -749,6 +759,18 @@ def _behaviour_facts_asset_valid(path):
             or _as_bool(_gv(block, "redstoneComponent")) is None
         ):
             return False
+        # The `v8` class columns: five required per-block booleans. A row without one is a
+        # document whose predicates a consumer would read as "not true of this block", so the
+        # installer refuses it instead of shipping a silently empty answer.
+        for key in (
+            "blocksMotion",
+            "shapeCheckBlock",
+            "overridesUpdateShape",
+            "randomizableContainer",
+            "legacyIronGolemFloorBlocked",
+        ):
+            if _as_bool(_gv(block, key)) is None:
+                return False
         block_entity = _gv(block, "blockEntityType")
         if block_entity is not None and not (
             isinstance(block_entity, str)
@@ -764,6 +786,41 @@ def _behaviour_facts_asset_valid(path):
                 isinstance(sound, str) and sound.startswith("block.")
             ):
                 return False
+    # The four `v8` document tables are the whole answer a consumer gets, so each has to be
+    # present, non-empty and free of duplicates.
+    basalt = _as_arr(_gv(asset, "basalt_columns_cannot_place_on"))
+    if not basalt:
+        return False
+    seen = set()
+    for entry in basalt:
+        bare = _bare_block_id(entry)
+        if bare is None or bare not in block_names or bare in seen:
+            return False
+        seen.add(bare)
+    blackstone = _as_obj(_gv(asset, "blackstone_replacements"))
+    if not blackstone:
+        return False
+    replaced = set()
+    for pair in blackstone:
+        source = _as_str(pair[0])
+        target = _bare_block_id(pair[1])
+        if source is None or target is None:
+            return False
+        if source in replaced:
+            return False
+        replaced.add(source)
+        if target not in block_names:
+            return False
+    for key in ("boss_bar_colors", "chat_formattings"):
+        names = _as_arr(_gv(asset, key))
+        if not names:
+            return False
+        seen = set()
+        for name in names:
+            text = _as_str(name)
+            if text is None or text == "" or text in seen:
+                return False
+            seen.add(text)
     items = _as_arr(_gv(asset, "items"))
     if items is None or len(items) != ITEM_COUNT:
         return False
@@ -2876,7 +2933,7 @@ def _synthetic_feature_order_json():
 
 def _synthetic_behaviour_facts_json():
     out = [
-        '{"format":1,"extractor_version":7,"generated_by":"'
+        '{"format":1,"extractor_version":8,"generated_by":"'
         + BEHAVIOUR_FACTS_GENERATOR
         + '","minecraft":"1.21.1","jar_sha1":"'
         + VANILLA_SERVER_SHA1
@@ -2889,7 +2946,9 @@ def _synthetic_behaviour_facts_json():
             '{{"name":"block{}","pushReaction":"normal","instrument":"harp",'
             '"blockEntityType":null,"containerSlots":0,"friction":0.6,'
             '"openSound":null,"closeSound":null,'
-            '"redstoneComponent":false}}'.format(index)
+            '"redstoneComponent":false,"blocksMotion":false,"shapeCheckBlock":false,'
+            '"overridesUpdateShape":false,"randomizableContainer":false,'
+            '"legacyIronGolemFloorBlocked":false}}'.format(index)
         )
     out.append('],"items":[')
     for index in range(ITEM_COUNT):
@@ -2899,7 +2958,13 @@ def _synthetic_behaviour_facts_json():
             '{{"name":"item{}","nutrition":0,"saturation":0.0,'
             '"composterChance":null,"burnTicks":0}}'.format(index)
         )
-    out.append("]}")
+    # The four `v8` document tables, in the fixture's own vocabulary: every id names a block
+    # the `blocks` section above already carries, so the validator's membership check has
+    # something to agree with.
+    out.append('],"basalt_columns_cannot_place_on":["block0"],')
+    out.append('"blackstone_replacements":{"block0":"block1"},')
+    out.append('"boss_bar_colors":["color0","color1"],')
+    out.append('"chat_formattings":["format0","format1","format2"]}')
     return "".join(out)
 
 

@@ -1833,12 +1833,23 @@ fn ac_check_place(
     true
 }
 
-/// Survival placement uses up the item (creative keeps the stack). Consumption is vanilla
-/// game logic, not a check: `MEGU_ANTICHEAT=off` disables flags, not item use. `held_slot`
-/// is a use index — 0..=8 hotbar, 9 (`OFFHAND_USE_INDEX`) resolves to window-0 slot 45.
-/// Not an exemption-aware check: an operator in survival uses up items like anyone else.
+/// `Player.hasInfiniteMaterials()`: Creative and Spectator own an endless stack.
+/// Every "does using this item use it up" decision reads this one predicate, so
+/// Adventure (`2`) consumes like Survival. Predicating on `gm == 0` instead put
+/// Adventure in Creative's free-items branch, which duplicated every block an
+/// adventure map placed.
+fn ac_has_infinite_materials(gm: u8) -> bool {
+    matches!(gm, 1 | 3)
+}
+
+/// Survival and Adventure placement uses up the item; Creative and Spectator keep the
+/// stack (`BlockItem.place` consumes unless `player.hasInfiniteMaterials()`).
+/// Consumption is vanilla game logic, not a check: `MEGU_ANTICHEAT=off` disables flags,
+/// not item use. `held_slot` is a use index — 0..=8 hotbar, 9 (`OFFHAND_USE_INDEX`)
+/// resolves to window-0 slot 45. Not an exemption-aware check: an operator in survival
+/// uses up items like anyone else.
 fn ac_consume_placed_item(me: &Client, held_slot: i16) {
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
+    if ac_has_infinite_materials(*me.gm.lock().unwrap_or_else(|e| e.into_inner())) {
         return;
     }
     let slot = 36 + held_slot;
@@ -3504,6 +3515,38 @@ mod anticheat_unit_tests {
             1.8,
             wall_at_x2
         ));
+    }
+
+    /// `BlockItem.place` consumes the held stack unless
+    /// `player.hasInfiniteMaterials()`, so the *non*-creative modes both pay for
+    /// the block. Survival-only consumption handed Adventure an endless stack:
+    /// every placement left the count unchanged while the server wrote the block.
+    #[test]
+    fn placement_consumes_the_held_stack_in_survival_and_adventure_only() {
+        let stone = name_to_item("stone").expect("stone in the item registry");
+        let mut left = Vec::new();
+        for gm in 0..=3u8 {
+            let (client, _rx) = crate::effect_tests::client_pair_with_eid(941_000 + i32::from(gm));
+            *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(36, (stone, 5, Vec::new()));
+            ac_consume_placed_item(&client, 0);
+            let remaining = client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&36)
+                .map_or(0, |stack| stack.1);
+            left.push((gm, remaining));
+        }
+        assert_eq!(
+            left,
+            vec![(0, 4), (1, 5), (2, 4), (3, 5)],
+            "survival and adventure spend a block; creative and spectator keep the stack"
+        );
     }
 
     #[test]

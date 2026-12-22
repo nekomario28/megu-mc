@@ -275,22 +275,54 @@ jobs:
           # only needs bootstrapper-shaped bytes, so a runner without JDK 21
           # (e.g. ubuntu-22.04's default JDK 17) stages a deterministic
           # synthetic jar instead of failing on --release 21.
+          #
+          # `javac -version` prints "javac 21.0.5" (or an error) to either
+          # stream; keep that status from ending the step under -e/pipefail.
+          javac_major() {
+            "$1" -version 2>&1 |
+              sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p' |
+              head -n1 || true
+          }
           JAVAC_BIN=""
           for candidate_home in "${JAVA_HOME_21_X64:-}" "${JAVA_HOME_21_ARM64:-}" "${JAVA_HOME:-}"; do
-            if [[ -n "$candidate_home" && -x "$candidate_home/bin/javac" ]]; then
-              JAVAC_BIN="$candidate_home/bin/javac"
-              break
-            fi
+            [[ -n "$candidate_home" ]] || continue
+            # Git Bash exposes the launcher as `javac.exe`: test both spellings
+            # so a Windows JDK is used instead of being skipped as absent.
+            for candidate_bin in "$candidate_home/bin/javac" "$candidate_home/bin/javac.exe"; do
+              if [[ -x "$candidate_bin" ]]; then
+                JAVAC_BIN="$candidate_bin"
+                break
+              fi
+            done
+            [[ -z "$JAVAC_BIN" ]] || break
           done
           if [[ -z "$JAVAC_BIN" ]] && command -v javac >/dev/null 2>&1; then
             JAVAC_BIN="$(command -v javac)"
           fi
           HAS_JDK21=0
           if [[ -n "$JAVAC_BIN" ]]; then
-            javac_major="$("$JAVAC_BIN" -version 2>&1 | sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p' | head -n1)"
-            if [[ -n "$javac_major" && "$javac_major" -ge 21 ]]; then
-              HAS_JDK21=1
-              export PATH="$(dirname "$JAVAC_BIN"):$PATH"
+            candidate_major="$(javac_major "$JAVAC_BIN")"
+            if [[ -n "$candidate_major" && "$candidate_major" -ge 21 ]]; then
+              javac_dir="$(dirname "$JAVAC_BIN")"
+              # A Git Bash JAVA_HOME is a `C:\...` path. Prepending it verbatim
+              # puts a `:` right after the drive letter, which splits PATH
+              # there: the `javac` python later spawns resolves to the runner's
+              # default JDK 17 and `--release 21` fails with "release version 21
+              # not supported". Convert to the POSIX spelling first.
+              if command -v cygpath >/dev/null 2>&1; then
+                javac_dir="$(cygpath -u "$javac_dir")"
+              fi
+              export PATH="$javac_dir:$PATH"
+              # Fail closed on the PATH, not on the candidate we picked: only a
+              # `javac` that really resolves to 21+ may build the published
+              # bytecode shape, otherwise the synthetic jar is staged instead of
+              # crashing the release build.
+              path_major="$(javac_major javac)"
+              if [[ -n "$path_major" && "$path_major" -ge 21 ]]; then
+                HAS_JDK21=1
+              else
+                echo "::warning::javac on PATH reports '${path_major:-none}', not 21; staging the synthetic bootstrapper jar"
+              fi
             fi
           fi
           if [[ "$HAS_JDK21" == "1" ]]; then

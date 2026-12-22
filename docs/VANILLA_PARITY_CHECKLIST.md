@@ -100,6 +100,17 @@ handlers such as the farm block arrived later than the tick loop itself
 - **Hot-path allocation removal** (`33f8509c1`) — per-frame/per-block
   allocations removed and loop invariants hoisted; `opt_wiring_audit`
   stays fully wired.
+- **Zero vanilla hardcoded tables & 13 in-game playability fixes** (`v0.1.0-beta.17`) —
+  `block_behaviour_facts` v8 extracts all remaining vanilla bytecode tables
+  (`blocksMotion`, `shapeCheckBlock`, `overridesUpdateShape`,
+  `randomizableContainer`, `legacyIronGolemFloorBlocked`,
+  `basalt_columns_cannot_place_on`, `blackstone_replacements`,
+  `boss_bar_colors`, `chat_formattings`); live workstation wiring
+  (Stonecutter recipes, Loom tag-matched patterns & 4-column scroll, removal
+  of demo ghost items & ASCII overlays, `GameRenderer.bobView` camera
+  bobbing, Adventure consumption/portal delay, generic `breg()` wall banners
+  & hanging signs, melee attack preserving shield/bow/eat, multi-dim 2-GT
+  gravity ticks).
 
 These are visual and lifecycle facts, not survival gates, so they are
 recorded here as context rather than added to the gate table above.

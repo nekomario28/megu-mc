@@ -10,42 +10,35 @@
 // Teams (Vanilla 1.21.1 PlayerTeam) + protocol-767 S2C 0x60 SetPlayerTeam.
 // ---------------------------------------------------------------------------
 
-/// Vanilla `ChatFormatting` in wire-id order. Only 0..=15 (the named colours)
-/// and 21 (`reset`) are legal team colours; the formatting codes (16..=20) are
-/// rejected by `team_color_id` just like the vanilla brigadier suggestion set.
+/// The `ChatFormatting` id for a serialized name.
 ///
-/// Vanilla owner: `net.minecraft.ChatFormatting`. The pinned 1.21.1 jar carries it as an
-/// enum whose `<clinit>` builds the ordinal order, and the serialized spelling is derived
-/// (`name().toLowerCase(Locale.ROOT)` with `[^a-z]` stripped) rather than stored — no
-/// datapack or jar-data document enumerates either, so this stays a code table and is
-/// debt, not parity completion. `tools/vanilla_data/Extract.java` is the extractor that
-/// should own it: it already maps yarn names onto the pinned jar and has an `enumConst`
-/// helper, so the order and the spellings can be dumped into a generated asset this file
-/// reads.
-const TEAM_FORMATTING_NAMES: [&str; 22] = [
-    "black",
-    "dark_blue",
-    "dark_green",
-    "dark_aqua",
-    "dark_red",
-    "dark_purple",
-    "gold",
-    "gray",
-    "dark_gray",
-    "blue",
-    "green",
-    "aqua",
-    "red",
-    "light_purple",
-    "yellow",
-    "white",
-    "obfuscated",
-    "bold",
-    "strikethrough",
-    "underline",
-    "italic",
-    "reset",
-];
+/// Vanilla owner: `net.minecraft.ChatFormatting`, an enum whose `<clinit>` builds the ordinal
+/// order and whose serialized spelling is derived (`name().toLowerCase(Locale.ROOT)` with
+/// `[^a-z]` stripped) rather than stored — no datapack or jar-data document enumerates either, so
+/// both come from the pinned behaviour artifact's `chat_formattings` section, extracted by
+/// `tools/block_behaviour_facts.py`. `None` in a checkout without the artifact: an unknown colour
+/// is rejected rather than guessed, which is the answer a team setting must not accept.
+fn chat_formatting_id(name: &str) -> Option<i32> {
+    crate::block_behaviour_facts().and_then(|facts| facts.chat_formatting_id(name))
+}
+
+/// The serialized `ChatFormatting` spelling of an id, the string `scoreboard.dat`'s `TeamColor`
+/// carries, or `None` for an id the artifact does not name.
+fn team_formatting_name(id: usize) -> Option<&'static str> {
+    crate::block_behaviour_facts().and_then(|facts| facts.chat_formatting_name(id))
+}
+
+/// A named colour or `reset`. Formatting codes 16..=20 are not team colours.
+fn team_color_id(name: &str) -> Option<i32> {
+    let id = chat_formatting_id(name)?;
+    ((0..=15).contains(&id) || id == 21).then_some(id)
+}
+
+/// Whether `name` is one of vanilla's 16 named `ChatFormatting` colours — the set the
+/// `teamkill.<color>` and `killedByTeam.<color>` criteria iterate.
+fn is_team_color_name(name: &str) -> bool {
+    team_color_id(name).is_some_and(|id| id != 21)
+}
 
 /// `Team.Visibility` serialised names, enum order.
 const TEAM_NAMETAG_VISIBILITIES: [&str; 4] =
@@ -57,12 +50,6 @@ const TEAM_DEATH_MESSAGE_VISIBILITIES: [&str; 4] =
 /// `Team.CollisionRule` serialised names, enum order.
 const TEAM_COLLISION_RULES: [&str; 4] =
     ["always", "never", "pushOtherTeams", "pushOwnTeam"];
-
-/// A named colour or `reset`. Formatting codes 16..=20 are not team colours.
-fn team_color_id(name: &str) -> Option<i32> {
-    let id = TEAM_FORMATTING_NAMES.iter().position(|n| *n == name)? as i32;
-    ((0..=15).contains(&id) || id == 21).then_some(id)
-}
 
 /// One vanilla `PlayerTeam`. `display_name`/`prefix`/`suffix` are kept as plain
 /// text and serialised as `{"text": ...}` NBT components on the wire.

@@ -164,6 +164,23 @@ impl Tier2EventCtx {
     pub fn global(dim: DimId) -> Self {
         Self::at(dim, 0, 0, 0)
     }
+
+    /// A context for an event that belongs to no level at all.
+    ///
+    /// `ServerTickEvent.Pre` / `.Post` bracket `MinecraftServer#tick`: vanilla
+    /// hands them the server, not a level, so the event has no dimension to
+    /// name. Every other lifted hook here is dispatched once per dimension the
+    /// behaviour runs in and goes through [`Self::at`] with that level's own
+    /// [`DimId`]; naming one dimension in the server-wide seam is how a tick
+    /// silently covers only that dimension and defaults the rest.
+    ///
+    /// The ABI carries a dimension slot on every context, so the field holds the
+    /// registry's primary slot here and carries the same meaning as the position
+    /// fields of a [global](Self::global) context: a subscriber of a server-wide
+    /// event has no level to read and must not resolve blocks from it.
+    pub fn server() -> Self {
+        Self::global(DimId::ALL[0])
+    }
 }
 
 /// The aggregate decision one dispatch produced.
@@ -1976,7 +1993,7 @@ pub fn tick() {
         return;
     }
     let now = crate::TICK_IDX.load(Ordering::Relaxed);
-    let ctx = Tier2EventCtx::global(DimId::Overworld);
+    let ctx = Tier2EventCtx::server();
     // Vanilla `ServerTickEvent.Pre` / `.Post` bracket the level tick. The
     // server tick is not a cancellable event, so the fleet's cancel decision is
     // recorded in the census and otherwise ignored — never silently dropped.
@@ -2087,7 +2104,7 @@ pub fn dispatch_server_tick_phase(pre: bool, tick: u64) {
     {
         return;
     }
-    let mut ctx = Tier2EventCtx::global(DimId::Overworld);
+    let mut ctx = Tier2EventCtx::server();
     ctx.game_time = tick as i32;
     let _ = dispatch_event(kind, ctx);
 }

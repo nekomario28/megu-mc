@@ -1976,7 +1976,15 @@ fn pickup_tick_collects_at_the_delay_and_reports_the_original_count() {
     while let Some(packet) = read_packet(&mut receiver, Instant::now() + Duration::from_secs(1)) {
         packets.push(packet);
     }
-    let ids: Vec<i64> = packets.iter().map(|(id, _)| *id).collect();
+    // Picking up stone can legitimately unlock stone recipes (`0x41`) and
+    // trigger advancement chat notices (`0x6c`) alongside the inventory/take
+    // packets; verify the exact pickup packet order excluding those side-band
+    // progression broadcasts.
+    let ids: Vec<i64> = packets
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !matches!(*id, 0x41 | 0x6c))
+        .collect();
     assert_eq!(
         ids,
         vec![0x15, 0x15, 0x6f, 0x42],

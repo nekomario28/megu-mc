@@ -3403,28 +3403,18 @@ fn gen_basalt_columns(
     }
 }
 
-/// The fixed `CANNOT_PLACE_ON` list (`ebi.a`): the blocks a column may not start on.
+/// `ebi.a`: `BasaltColumnsFeature.CANNOT_PLACE_ON.contains(block)` for the cell a column may not
+/// start on or grow under.
 ///
-/// Vanilla owner: `BasaltColumnsFeature.CANNOT_PLACE_ON`. In the pinned 1.21.1 jar
-/// `ebi.<clinit>` loads ten `Blocks` statics and stores
-/// `ImmutableList.of(...)` into `private static final ImmutableList<Block> a` — there is no
-/// datapack, tag or `configured_feature` field that carries the membership, so this stays
-/// a code table and is debt, not parity completion. The extractor that should own it is
-/// `tools/vanilla_data/Extract.java`: it already resolves yarn names against the pinned
-/// jar and can run a class initializer, so the ten blocks can be dumped into a generated
-/// asset this file reads instead of being spelled here.
-const BC_CANNOT_PLACE_ON: [&str; 10] = [
-    "minecraft:lava",
-    "minecraft:bedrock",
-    "minecraft:magma_block",
-    "minecraft:soul_sand",
-    "minecraft:nether_bricks",
-    "minecraft:nether_brick_fence",
-    "minecraft:nether_brick_stairs",
-    "minecraft:nether_wart",
-    "minecraft:chest",
-    "minecraft:spawner",
-];
+/// Vanilla owner: `BasaltColumnsFeature.CANNOT_PLACE_ON`, an `ImmutableList<Block>` built in
+/// `ebi.<clinit>` — no datapack, tag or `configured_feature` field carries the membership, so it
+/// comes from the pinned behaviour artifact's `basalt_columns_cannot_place_on` section (read by
+/// `tools/block_behaviour_facts.py` out of that class initializer). A checkout without the
+/// artifact answers `false`, which starts no column on a cell the data cannot judge.
+fn bc_cannot_place_on(reg: &BReg, st: u32) -> bool {
+    crate::block_behaviour_facts()
+        .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)))
+}
 
 /// `ebi.a(dcx,int,jd)`: air, or lava at or below sea level (the ocean case).
 fn bc_air_or_lava_ocean(ctx: &mut FC, reg: &BReg, sea: i32, p: (i32, i32, i32)) -> bool {
@@ -3442,7 +3432,7 @@ fn bc_can_start(ctx: &mut FC, reg: &BReg, sea: i32, p: (i32, i32, i32)) -> bool 
     // `cave_air` and `void_air` are not support either - comparing the state name
     // against `minecraft:air` accepted both of them as a column base.
     let below_st = ctx.get(p.0, p.1 - 1, p.2);
-    !reg.is_air(below_st) && !BC_CANNOT_PLACE_ON.contains(&reg.name_of(below_st))
+    !reg.is_air(below_st) && !bc_cannot_place_on(reg, below_st)
 }
 
 /// `BlockPos.betweenClosed` (`jd.b(IIIIII)`) order for a single-`y` layer, i.e. one
@@ -3543,7 +3533,7 @@ fn bc_find_air(
     while m.1 < top && left > 0 {
         left -= 1;
         let st = ctx.get(m.0, m.1, m.2);
-        if BC_CANNOT_PLACE_ON.contains(&reg.name_of(st)) {
+        if bc_cannot_place_on(reg, st) {
             return None;
         }
         if reg.is_air(st) {
@@ -3572,6 +3562,11 @@ mod basalt_sea_tests {
     fn basalt_columns_walk_their_footprint_x_before_z() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
+        // `CANNOT_PLACE_ON` is a pinned behaviour fact now, so the walk only answers these
+        // columns where the artifact loaded.
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let reg = breg().expect("block registry");
         let stone = reg.state_of("minecraft:stone", None);
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -3620,6 +3615,10 @@ mod basalt_sea_tests {
     fn basalt_columns_use_the_generators_sea_level() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
+        // `lava` is refused as a column base by the pinned behaviour fact.
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let reg = breg().expect("block registry");
         let lava = reg.state_of("minecraft:lava", None);
         let stone = reg.state_of("minecraft:stone", None);

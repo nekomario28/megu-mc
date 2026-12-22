@@ -33,6 +33,7 @@ use megu_client::protocol::{
 };
 use megu_ui::hud_widgets::{ChatClickEvent, ChatHoverEvent, ChatLine, ChatSpan};
 use megu_client::render::ClientVfxHost;
+use megu_ui::recipe_browser::{RecipeCategory, RecipeIndex};
 
 type TabListRow = ([u8; 16], String, u16, Option<[u8; 3]>);
 use megu_client::render_graph::GpuPipelineKind;
@@ -1267,6 +1268,366 @@ impl RecipeBookClientState {
     pub fn seen(&mut self, recipe: &str) -> bool {
         self.highlighted.remove(recipe)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Workstation selector lists (`LoomMenu.getSelectablePatterns`,
+// `StonecutterMenu.setupRecipeList`)
+// ---------------------------------------------------------------------------
+
+/// `data/minecraft/tags/banner_pattern/` — the datapack root the loom's
+/// `HolderSet.Named<BannerPattern>` tags live under inside the client JAR.
+const BANNER_PATTERN_TAG_ROOT: &str = "data/minecraft/tags/banner_pattern/";
+
+/// Nested `#tag` expansion depth for banner-pattern tags — the same bound the
+/// item-tag reader applies, so a cyclic pack tag cannot recurse forever.
+const MAX_BANNER_PATTERN_TAG_DEPTH: usize = 8;
+
+/// The `minecraft:banner_pattern` tags a loom can offer, as
+/// `tag path → member ids` in tag-file member order.
+///
+/// Vanilla owner: `LoomMenu.getSelectablePatterns` resolves the pattern stack's
+/// `PROVIDES_BANNER_PATTERNS` tag through
+/// `BuiltInRegistries.BANNER_PATTERN.getTag(...)` and offers the resulting
+/// `HolderSet.Named` in the order its tag document lists the members. Megu
+/// owner: this catalog, read from the resolved 1.21.1 client JAR — the same
+/// `data/minecraft/tags/banner_pattern/` documents `src/datapack.rs` loads into
+/// the server's registry — so the button index the client sends addresses the
+/// pattern `src/menus_and_items.rs::live_loom_patterns` will pick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BannerPatternCatalog {
+    tags: BTreeMap<String, Vec<String>>,
+    /// The archive the members were read from; `None` for a catalog that
+    /// resolved no data path at all (as opposed to one that read a JAR
+    /// carrying no `banner_pattern` tags).
+    source: Option<PathBuf>,
+}
+
+impl BannerPatternCatalog {
+    /// The archive `tags` came from, or `None` when no client JAR resolved.
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    /// Whether any tag was read — `false` means the loom has no data path and
+    /// must not silently pass as "vanilla offers nothing".
+    pub fn is_loaded(&self) -> bool {
+        !self.tags.is_empty()
+    }
+
+    /// Members of one tag path, in tag-file order, nested `#tag` entries
+    /// expanded in place — `HolderSet.Named` resolves nested tags exactly this
+    /// way, and `#minecraft:no_item_required` vs `#minecraft:pattern_item/x`
+    /// are addressed by the same key.
+    pub fn expanded_members(&self, tag: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        self.expand_tag(tag, 0, &mut visited, &mut out);
+        out
+    }
+
+    fn expand_tag(
+        &self,
+        tag: &str,
+        depth: usize,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if depth > MAX_BANNER_PATTERN_TAG_DEPTH || !visited.insert(tag.to_owned()) {
+            return;
+        }
+        let Some(members) = self.tags.get(tag) else {
+            return;
+        };
+        for member in members {
+            if let Some(nested) = member.strip_prefix('#') {
+                self.expand_tag(registry_path(nested), depth + 1, visited, out);
+            } else {
+                out.push(member.clone());
+            }
+        }
+    }
+}
+
+/// The `minecraft:banner_pattern` tags the loom offers, read once per resolved
+/// client JAR and shared by `Arc`.
+///
+/// The read is bounded (`read_selected_entries` refuses unsafe member names and
+/// caps the unpacked budget) and inflates only the tag documents, never the
+/// whole archive.
+pub fn banner_pattern_catalog(paths: &SessionPaths) -> Arc<BannerPatternCatalog> {
+    type Cache = (Option<PathBuf>, Arc<BannerPatternCatalog>);
+    static CACHE: OnceLock<std::sync::Mutex<Cache>> = OnceLock::new();
+    let jar = crate::vanilla_bootstrap::VanillaAssetResolver::for_session(paths).resolve_jar();
+    let mut cached = CACHE
+        .get_or_init(|| std::sync::Mutex::new((None, Arc::default())))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cached.0 != jar {
+        cached.1 = Arc::new(load_banner_pattern_catalog(jar.as_deref()));
+        cached.0 = jar;
+    }
+    Arc::clone(&cached.1)
+}
+
+/// Read every `data/minecraft/tags/banner_pattern/**/*.json` document out of
+/// `jar`. A JAR that cannot be opened, or that carries no `banner_pattern`
+/// tags, is reported once and yields an empty catalog instead of a silent
+/// "vanilla offers no patterns".
+fn load_banner_pattern_catalog(jar: Option<&Path>) -> BannerPatternCatalog {
+    let Some(jar) = jar else {
+        note_missing_banner_pattern_data("no 1.21.1 client JAR resolves for this session");
+        return BannerPatternCatalog::default();
+    };
+    let entries = match crate::vanilla_jar::read_selected_entries(jar, |name| {
+        name.starts_with(BANNER_PATTERN_TAG_ROOT)
+    }) {
+        Ok((entries, _report)) => entries,
+        Err(error) => {
+            note_missing_banner_pattern_data(&format!("{}: {error}", jar.display()));
+            return BannerPatternCatalog::default();
+        }
+    };
+    let mut catalog = BannerPatternCatalog {
+        tags: BTreeMap::new(),
+        source: Some(jar.to_path_buf()),
+    };
+    for entry in entries {
+        let Some(path) = entry.name.strip_prefix(BANNER_PATTERN_TAG_ROOT) else {
+            continue;
+        };
+        let Some(tag) = path.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&entry.bytes) else {
+            continue;
+        };
+        if let Some(members) = banner_pattern_tag_members(text) {
+            catalog.tags.insert(tag.to_owned(), members);
+        }
+    }
+    if catalog.tags.is_empty() {
+        note_missing_banner_pattern_data(&format!(
+            "{} carries no data/minecraft/tags/banner_pattern documents",
+            jar.display()
+        ));
+    }
+    catalog
+}
+
+/// `values` of one tag document, namespaced and in document order. Both the
+/// plain (`"minecraft:creeper"`) and the optional-entry
+/// (`{"id": "minecraft:creeper", "required": false}`) grammar forms resolve.
+fn banner_pattern_tag_members(text: &str) -> Option<Vec<String>> {
+    use megu_core::json::JsonValue;
+    let JsonValue::Object(fields) = megu_core::json::parse_json(text).ok()? else {
+        return None;
+    };
+    let values = fields.into_iter().find_map(|(key, value)| match (key.as_str(), value) {
+        ("values", JsonValue::Array(values)) => Some(values),
+        _ => None,
+    })?;
+    Some(
+        values
+            .into_iter()
+            .filter_map(|value| match value {
+                JsonValue::String(name) => Some(name),
+                JsonValue::Object(fields) => fields.into_iter().find_map(|(key, value)| {
+                    match (key.as_str(), value) {
+                        ("id", JsonValue::String(name)) => Some(name),
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            })
+            .map(|name| namespaced_id(&name).into_owned())
+            .collect(),
+    )
+}
+
+/// `minecraft:`-prefix a bare path, leaving a namespaced id untouched.
+fn namespaced_id(name: &str) -> Cow<'_, str> {
+    if name.contains(':') {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("minecraft:{name}"))
+    }
+}
+
+/// One line per process when the loom has no resolvable banner-pattern data.
+fn note_missing_banner_pattern_data(reason: &str) {
+    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "megu-client: loom patterns: {reason}; the loom offers no shapes until a JAR with \
+         data/minecraft/tags/banner_pattern is readable"
+    );
+}
+
+/// Vanilla 1.21.1 `LoomMenu.getSelectablePatterns(patternStack)` over
+/// `catalog`, in tag-file order.
+///
+/// `pattern_item` is the namespaced id of the loom's pattern slot:
+///
+/// * empty slot — `#minecraft:no_item_required`, the shapes a loom offers with
+///   no pattern item at all;
+/// * a `*_banner_pattern` item — the tag that item's
+///   `PROVIDES_BANNER_PATTERNS` names;
+/// * anything else — no tag, so nothing (vanilla's
+///   `getTag(...).orElse(List.of())`).
+///
+/// The order is the server's: `src/menus_and_items.rs::live_loom_patterns`
+/// expands the same tag with `tag_expand_into` and keeps tag-file order, so
+/// index `n` here is the pattern `container_button_click(n)` selects there.
+pub fn loom_selectable_patterns(
+    catalog: &BannerPatternCatalog,
+    pattern_item: Option<&str>,
+) -> Vec<String> {
+    let Some(pattern_item) = pattern_item.filter(|item| !item.is_empty()) else {
+        return catalog.expanded_members("no_item_required");
+    };
+    match loom_pattern_tag_for_item(pattern_item) {
+        Some(tag) => catalog.expanded_members(&tag),
+        None => Vec::new(),
+    }
+}
+
+/// `BannerPatternItem`'s `banner_pattern` tag path for one pattern item, i.e.
+/// `minecraft:creeper_banner_pattern` → `pattern_item/creeper`.
+///
+/// DEBT (AGENTS.md exception, mirroring `src/workstations_and_mounts.rs`'s
+/// `wm_pattern_item_name`): the item → tag edge is a constructor argument of
+/// `BannerPatternItem` (the `PROVIDES_BANNER_PATTERNS` component), so no
+/// datapack file carries it; the packs carry the tag's *members*. The vanilla
+/// item ids spell the tag path, so the edge is the item id's own stem and the
+/// missing extractor is a `provides_banner_patterns` column of
+/// `assets/item_facts_1211.json`. A tag the catalog does not carry yields no
+/// members, which is what keeps a non-pattern item out.
+fn loom_pattern_tag_for_item(item: &str) -> Option<String> {
+    let stem = registry_path(item).strip_suffix("_banner_pattern")?;
+    Some(format!("pattern_item/{stem}"))
+}
+
+/// The items the stonecutter offers for `input`, in Vanilla 1.21.1
+/// `StonecutterMenu.setupRecipeList` order.
+///
+/// Vanilla owner: `RecipeManager.getRecipesFor` filters the
+/// `minecraft:stonecutting` recipes whose ingredient matches the input slot and
+/// sorts them by `ItemStack.getDescriptionId()` (`block.minecraft.<path>`
+/// before `item.minecraft.<path>`, then by path) and `setupRecipeList` maps each
+/// to its result stack. Megu owner: this projection over the already-ingested
+/// [`RecipeIndex`], reproducing the order
+/// `src/menus_and_items.rs::live_stonecutter_recipes` builds for the server, so
+/// `container_button_click(index)` selects the recipe the server would.
+///
+/// The server's builtin table (`wm_stonecut_recipes`) only *adds* rows the
+/// loaded packs do not cover, and dedups — over a loaded vanilla datapack it is
+/// a subset of the datapack set, so this list is index-identical there.
+pub fn stonecutter_menu_recipes(index: &RecipeIndex, input: &str) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let table = protocol_table();
+    let mut offered: Vec<(bool, String, u64, u32)> = index
+        .recipes
+        .iter()
+        .filter(|recipe| recipe.category == RecipeCategory::Stonecutting)
+        .filter(|recipe| {
+            recipe
+                .inputs
+                .iter()
+                .any(|ingredient| index.ingredient_accepts(ingredient, input))
+        })
+        .filter_map(|recipe| recipe.outputs.first())
+        .map(|output| {
+            // `ItemStack.getDescriptionId()` sorts `block.minecraft.<path>`
+            // before `item.minecraft.<path>`, so block-ness leads the key; the
+            // registry id is `RecipeManager`'s final tiebreak.
+            let is_block = table.registry_id("minecraft:block", &output.item).is_some();
+            let item_id = table
+                .registry_id("minecraft:item", &output.item)
+                .map_or(u64::MAX, u64::from);
+            (
+                !is_block,
+                output.item.clone(),
+                item_id,
+                output.count.max(1),
+            )
+        })
+        .collect();
+    offered.sort();
+    // The server drops duplicate `(result, count)` pairs after the sort
+    // (`live_dp_stonecut_recipes`'s `dedup`).
+    offered.dedup_by(|left, right| left.1 == right.1 && left.3 == right.3);
+    offered.into_iter().map(|(_, item, _, _)| item).collect()
+}
+
+/// The 1.21.1 id table the selector projections read block/item membership
+/// from — built once, never a table of names.
+fn protocol_table() -> &'static megu_proto::ProtocolTable {
+    static TABLE: OnceLock<megu_proto::ProtocolTable> = OnceLock::new();
+    TABLE.get_or_init(megu_proto::ProtocolTable::v767_builtin)
+}
+
+/// Vanilla `GameRenderer.bobView` camera-space offsets for one frame.
+///
+/// The vanilla formula is a pure function of the interpolated walk distance
+/// (`Entity.walkDist`, `+0.6 × horizontal distance` per tick) and the smoothed
+/// stride distance (`LivingEntity.strideDistance`, `min(0.1, speed)` chased at
+/// `0.4` per tick); both axes of the camera bob and the hand bob read it, so
+/// the arithmetic lives in one place instead of being re-derived per consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewBobOffsets {
+    /// Camera-space horizontal sway (blocks) — vanilla's pose translate X.
+    pub sway_x: f32,
+    /// Camera-space vertical bounce (blocks) — vanilla's pose translate Y
+    /// (`-|cos|`, so the camera dips below the eye on every stride).
+    pub bounce_y: f32,
+    /// View-axis roll (degrees) — vanilla's `ZP` rotation.
+    pub roll_deg: f32,
+    /// Pitch tilt (degrees) — vanilla's `XP` rotation.
+    pub pitch_deg: f32,
+}
+
+impl ViewBobOffsets {
+    /// Whether the frame's bob is identically zero (still or airborne).
+    pub fn is_rest(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `GameRenderer.bobView`: the offsets `(walk_distance, stride_distance)` map
+/// to.
+pub fn bob_view_offsets(walk_distance: f32, stride_distance: f32) -> ViewBobOffsets {
+    let stride = if stride_distance.is_finite() {
+        stride_distance.clamp(0.0, 0.1)
+    } else {
+        0.0
+    };
+    let phase = if walk_distance.is_finite() {
+        -walk_distance
+    } else {
+        0.0
+    };
+    let (sin, cos) = (phase * std::f32::consts::PI).sin_cos();
+    ViewBobOffsets {
+        sway_x: sin * stride * 0.5,
+        bounce_y: -(cos * stride).abs(),
+        roll_deg: sin * stride * 3.0,
+        pitch_deg: ((phase * std::f32::consts::PI - 0.2).cos() * stride).abs() * 5.0,
+    }
+}
+
+/// This frame's walk-bob facts: the hand-bob pair `ItemInHandRenderer.tick`
+/// applies and the `GameRenderer.bobView` camera offsets.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewBob {
+    /// `ItemInHandRenderer`'s two hand-bob axes (blocks).
+    pub hand: (f32, f32),
+    /// `GameRenderer.bobView`'s camera offsets.
+    pub camera: ViewBobOffsets,
 }
 
 /// Local player's live `hurt_animation` pose: vanilla
@@ -3496,6 +3857,14 @@ pub struct LiveSession {
     next_step_dist: f32,
     fall_velocity_y: f32,
     walk_bob_phase: f32,
+    /// Vanilla `Entity.walkDist`: `+0.6 × horizontal distance` per tick, the
+    /// phase `GameRenderer.bobView` evaluates `sin(walkDist × π)` at.
+    walk_distance: f32,
+    prev_walk_distance: f32,
+    /// Vanilla `LivingEntity.strideDistance`: `min(0.1, speed)` chased at
+    /// `0.4` per tick, the amplitude `bobView` scales both axes by.
+    stride_distance: f32,
+    prev_stride_distance: f32,
     eye_height: f32,
     status_effect_accumulator: f32,
     mining: MiningState,
@@ -5118,6 +5487,10 @@ impl LiveSession {
             next_step_dist: 0.0,
             fall_velocity_y: 0.0,
             walk_bob_phase: 0.0,
+            walk_distance: 0.0,
+            prev_walk_distance: 0.0,
+            stride_distance: 0.0,
+            prev_stride_distance: 0.0,
             eye_height: 1.62,
             status_effect_accumulator: 0.0,
             mining: MiningState::default(),
@@ -8186,6 +8559,7 @@ impl LiveSession {
                 let distance = (dx * dx + dz * dz).sqrt() as f32;
                 self.walk_dist += distance;
                 self.walk_bob_phase = self.walk_dist * 7.0;
+                self.advance_walk_bob_facts(distance);
                 self.fall_velocity_y = previous_fall_velocity_y;
                 let wet = self.physics_state.in_water || self.physics_state.in_lava;
                 if !was_wet && wet {
@@ -8277,11 +8651,7 @@ impl LiveSession {
         let eye_height = self.prev_eye_height + (self.eye_height - self.prev_eye_height) * alpha;
         let bob_phase =
             self.prev_walk_bob_phase + (self.walk_bob_phase - self.prev_walk_bob_phase) * alpha;
-        let bob = if self.physics_state.on_ground {
-            (bob_phase.sin() * 0.035, (bob_phase * 2.0).cos() * 0.025)
-        } else {
-            (0.0, 0.0)
-        };
+        let bob = self.hand_bob_at(bob_phase);
         Some(LocalPhysicsOutput {
             pose,
             eye_height,
@@ -8289,6 +8659,40 @@ impl LiveSession {
             on_ground: self.physics_state.on_ground,
             submerged: self.physics_state.in_water || self.physics_state.in_lava,
         })
+    }
+
+    /// `ItemInHandRenderer`'s two walk-bob axes at one walk phase. Vanilla
+    /// computes them only while the player stands on something, so an airborne
+    /// player's hand is un-bobbed.
+    fn hand_bob_at(&self, bob_phase: f32) -> (f32, f32) {
+        if self.physics_state.on_ground {
+            (bob_phase.sin() * 0.035, (bob_phase * 2.0).cos() * 0.025)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// This frame's walk-bob facts — the hand pair `ItemInHandRenderer.tick`
+    /// applies and the `GameRenderer.bobView` camera offsets — interpolated
+    /// across the 20 Hz tick exactly once, from the same partial tick
+    /// [`Self::interpolated_physics_output`] uses.
+    ///
+    /// The window gates both consumers on `Options.bobView`
+    /// (`settings.vanilla.view_bobbing`); this accessor never applies the
+    /// option itself, so the camera and the hand cannot disagree about it.
+    pub fn view_bob(&self) -> ViewBob {
+        const STEP: f32 = 0.05;
+        let alpha = (self.physics_accumulator / STEP).clamp(0.0, 1.0);
+        let bob_phase =
+            self.prev_walk_bob_phase + (self.walk_bob_phase - self.prev_walk_bob_phase) * alpha;
+        let walk_distance =
+            self.prev_walk_distance + (self.walk_distance - self.prev_walk_distance) * alpha;
+        let stride =
+            self.prev_stride_distance + (self.stride_distance - self.prev_stride_distance) * alpha;
+        ViewBob {
+            hand: self.hand_bob_at(bob_phase),
+            camera: bob_view_offsets(walk_distance, stride),
+        }
     }
 
     /// `Entity.rideTick` + `Entity.positionRider` for the local player: the
@@ -8330,8 +8734,10 @@ impl LiveSession {
                 let dx = seat[0] - previous.feet[0];
                 let dz = seat[2] - previous.feet[2];
                 self.last_motion_delta = [dx, dz];
-                self.walk_dist += (dx * dx + dz * dz).sqrt() as f32;
+                let distance = (dx * dx + dz * dz).sqrt() as f32;
+                self.walk_dist += distance;
                 self.walk_bob_phase = self.walk_dist * 7.0;
+                self.advance_walk_bob_facts(distance);
             }
             self.pose = Some(PlayerPose {
                 feet: seat,
@@ -8356,6 +8762,20 @@ impl LiveSession {
         self.prev_pose = self.pose;
         self.prev_eye_height = self.eye_height;
         self.prev_walk_bob_phase = self.walk_bob_phase;
+        self.prev_walk_distance = self.walk_distance;
+        self.prev_stride_distance = self.stride_distance;
+    }
+
+    /// One tick of the two facts `GameRenderer.bobView` interpolates:
+    /// `Entity.walkDist` (`+= 0.6 × horizontal distance`) and
+    /// `LivingEntity.strideDistance` (`+= (min(0.1, speed) - stride) × 0.4`).
+    /// The hand bob keeps its own phase; this pair is the camera's.
+    fn advance_walk_bob_facts(&mut self, horizontal_distance: f32) {
+        if !horizontal_distance.is_finite() || horizontal_distance < 0.0 {
+            return;
+        }
+        self.walk_distance += horizontal_distance * 0.6;
+        self.stride_distance += (horizontal_distance.min(0.1) - self.stride_distance) * 0.4;
     }
 
     fn reset_physics_interpolation(&mut self) {
@@ -8363,6 +8783,10 @@ impl LiveSession {
         self.eye_height = 1.62;
         self.walk_bob_phase = 0.0;
         self.walk_dist = 0.0;
+        self.walk_distance = 0.0;
+        self.prev_walk_distance = 0.0;
+        self.stride_distance = 0.0;
+        self.prev_stride_distance = 0.0;
         self.next_step_dist = 0.0;
         self.snapshot_physics_pose();
     }
@@ -30652,5 +31076,273 @@ mod recipe_book_wire_tests {
         }))
         .unwrap();
         assert_eq!(live.ghost_recipe, None);
+    }
+}
+
+/// Lane P2: the workstation selector lists the client sends button indices for
+/// must be the lists the server's `live_stonecutter_recipes` /
+/// `live_loom_patterns` build, or the click selects a different entry.
+#[cfg(test)]
+mod workstation_selector_tests {
+    use super::*;
+
+    /// The six vanilla 1.21.1 `stonecutting` recipes cut from `minecraft:stone`
+    /// (`data/minecraft/recipe/*_from_stone_stonecutting.json`), plus one
+    /// non-stonecutting recipe so the category filter is exercised.
+    fn stone_index() -> RecipeIndex {
+        let mut index = RecipeIndex::new();
+        for (id, body) in [
+            (
+                "minecraft:stone_brick_slab_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":2,"id":"minecraft:stone_brick_slab"}}"#,
+            ),
+            (
+                "minecraft:stone_brick_stairs_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_brick_stairs"}}"#,
+            ),
+            (
+                "minecraft:stone_brick_walls_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_brick_wall"}}"#,
+            ),
+            (
+                "minecraft:stone_bricks_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_bricks"}}"#,
+            ),
+            (
+                "minecraft:stone_slab_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":2,"id":"minecraft:stone_slab"}}"#,
+            ),
+            (
+                "minecraft:stone_stairs_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_stairs"}}"#,
+            ),
+            (
+                "minecraft:smooth_stone_from_smelting_stone",
+                r#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:stone"},"result":{"id":"minecraft:smooth_stone"},"experience":0.1,"cookingtime":200}"#,
+            ),
+        ] {
+            index
+                .load_recipe_json(id, body)
+                .unwrap_or_else(|| panic!("{id} loads"));
+        }
+        index
+    }
+
+    /// `StonecutterMenu.setupRecipeList` order: `ItemStack.getDescriptionId()`
+    /// (`block.minecraft.<path>` first, then the path) and the result count —
+    /// the same comparator `RecipeManager.getRecipesFor` applies, which the
+    /// server's `live_dp_stonecut_recipes` reproduces.
+    #[test]
+    fn stonecutter_results_follow_the_vanilla_recipe_manager_order() {
+        let index = stone_index();
+        assert_eq!(
+            stonecutter_menu_recipes(&index, "minecraft:stone"),
+            vec![
+                "minecraft:stone_brick_slab".to_owned(),
+                "minecraft:stone_brick_stairs".to_owned(),
+                "minecraft:stone_brick_wall".to_owned(),
+                "minecraft:stone_bricks".to_owned(),
+                "minecraft:stone_slab".to_owned(),
+                "minecraft:stone_stairs".to_owned(),
+            ],
+            "block description ids sort `stone_brick_*` before `stone_bricks`, and the \
+             smelting recipe never appears"
+        );
+    }
+
+    /// An empty input slot offers nothing (`StonecutterMenu` clears the list),
+    /// and an input with no recipe offers nothing rather than a stale list.
+    #[test]
+    fn stonecutter_results_clear_without_a_matching_input() {
+        let index = stone_index();
+        assert!(stonecutter_menu_recipes(&index, "").is_empty());
+        assert!(stonecutter_menu_recipes(&index, "minecraft:dirt").is_empty());
+    }
+
+    /// Duplicate `(result, count)` pairs collapse, exactly like the server's
+    /// post-sort `dedup`.
+    #[test]
+    fn stonecutter_results_dedup_the_same_result_and_count() {
+        let mut index = stone_index();
+        index
+            .load_recipe_json(
+                "minecraft:stone_stairs_from_stone_stonecutting_duplicate",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_stairs"}}"#,
+            )
+            .expect("duplicate loads");
+        let recipes = stonecutter_menu_recipes(&index, "minecraft:stone");
+        assert_eq!(
+            recipes.iter().filter(|name| *name == "minecraft:stone_stairs").count(),
+            1
+        );
+    }
+
+    /// A catalog over the tag documents `data/minecraft/tags/banner_pattern/`
+    /// carries, in tag-file order (the shape `LoomMenu`'s `HolderSet.Named`
+    /// offers).
+    fn catalog(tags: &[(&str, &[&str])]) -> BannerPatternCatalog {
+        BannerPatternCatalog {
+            tags: tags
+                .iter()
+                .map(|(tag, members)| {
+                    (
+                        (*tag).to_owned(),
+                        members.iter().map(|name| (*name).to_owned()).collect(),
+                    )
+                })
+                .collect(),
+            source: Some(PathBuf::from("test:1.21.1.jar")),
+        }
+    }
+
+    /// `LoomMenu.getSelectablePatterns` offers the pattern item's tag members in
+    /// tag-file order — not registry order, not alphabetical — which is what the
+    /// server's `live_loom_patterns` does, so index `n` selects the same shape.
+    #[test]
+    fn loom_patterns_follow_the_tag_document_order() {
+        let catalog = catalog(&[
+            ("no_item_required", &["minecraft:base", "minecraft:bricks"]),
+            (
+                "pattern_item/creeper",
+                &["minecraft:creeper", "minecraft:skull"],
+            ),
+            ("pattern_item/flower", &["minecraft:flower"]),
+        ]);
+        assert_eq!(
+            loom_selectable_patterns(&catalog, Some("minecraft:creeper_banner_pattern")),
+            vec!["minecraft:creeper".to_owned(), "minecraft:skull".to_owned()]
+        );
+        assert_eq!(
+            loom_selectable_patterns(&catalog, Some("minecraft:flower_banner_pattern")),
+            vec!["minecraft:flower".to_owned()]
+        );
+        // An empty pattern slot offers `#minecraft:no_item_required`.
+        assert_eq!(
+            loom_selectable_patterns(&catalog, None),
+            vec!["minecraft:base".to_owned(), "minecraft:bricks".to_owned()]
+        );
+        assert_eq!(
+            loom_selectable_patterns(&catalog, Some("")),
+            loom_selectable_patterns(&catalog, None)
+        );
+        // Only a `*_banner_pattern` item addresses a tag: paper resolves to
+        // none, which is vanilla's `getTag(...).orElse(List.of())`.
+        assert!(loom_selectable_patterns(&catalog, Some("minecraft:paper")).is_empty());
+        // A pattern item whose tag the loaded packs do not define offers none.
+        assert!(
+            loom_selectable_patterns(&catalog, Some("minecraft:globe_banner_pattern")).is_empty()
+        );
+    }
+
+    /// The tag documents are read as data: member order survives, a bare path
+    /// gains the `minecraft` namespace, the optional-entry object form parses,
+    /// and nested `#tag` references expand in place with a cycle guard.
+    #[test]
+    fn banner_pattern_tag_documents_keep_member_order() {
+        assert_eq!(
+            banner_pattern_tag_members(
+                r#"{"values":["minecraft:creeper",{"id":"minecraft:skull","required":false},"flow"]}"#
+            )
+            .expect("tag document parses"),
+            vec![
+                "minecraft:creeper".to_owned(),
+                "minecraft:skull".to_owned(),
+                "minecraft:flow".to_owned(),
+            ]
+        );
+        assert!(banner_pattern_tag_members("{}").is_none());
+        assert!(banner_pattern_tag_members("not json").is_none());
+
+        let catalog = catalog(&[
+            ("pattern_item/flowers", &["#minecraft:pattern_item/kinds"]),
+            (
+                "pattern_item/kinds",
+                &["minecraft:flower", "minecraft:cycle_a"],
+            ),
+            ("pattern_item/cycle_a", &["#minecraft:pattern_item/flowers"]),
+        ]);
+        assert_eq!(
+            catalog.expanded_members("pattern_item/flowers"),
+            vec!["minecraft:flower".to_owned(), "minecraft:cycle_a".to_owned()],
+            "a nested tag expands in place and a cycle terminates"
+        );
+        assert!(catalog.is_loaded());
+        assert_eq!(catalog.source(), Some(Path::new("test:1.21.1.jar")));
+        assert!(!BannerPatternCatalog::default().is_loaded());
+        assert!(BannerPatternCatalog::default()
+            .expanded_members("no_item_required")
+            .is_empty());
+    }
+
+    /// `GameRenderer.bobView`: sway `sin(p·π)·amp·0.5`, bounce
+    /// `-|cos(p·π)·amp|`, roll `sin(p·π)·amp·3°`, pitch
+    /// `|cos(p·π − 0.2)·amp|·5°`, evaluated at `p = -walkDist` like vanilla.
+    #[test]
+    fn bob_view_offsets_match_the_vanilla_bob_view_formula() {
+        /// Field-wise comparison, so the assertion is about the formula and not
+        /// about float bit equality.
+        fn assert_offsets(left: ViewBobOffsets, right: ViewBobOffsets) {
+            assert!((left.sway_x - right.sway_x).abs() < 1.0e-6, "{left:?} vs {right:?}");
+            assert!(
+                (left.bounce_y - right.bounce_y).abs() < 1.0e-6,
+                "{left:?} vs {right:?}"
+            );
+            assert!(
+                (left.roll_deg - right.roll_deg).abs() < 1.0e-6,
+                "{left:?} vs {right:?}"
+            );
+            assert!(
+                (left.pitch_deg - right.pitch_deg).abs() < 1.0e-6,
+                "{left:?} vs {right:?}"
+            );
+        }
+
+        assert!(bob_view_offsets(0.0, 0.0).is_rest());
+        // Vanilla clamps the stride amplitude to `0.1`: a faster stride than
+        // the cap produces the identical offsets.
+        assert_offsets(bob_view_offsets(0.25, 4.0), bob_view_offsets(0.25, 0.1));
+        assert!(
+            bob_view_offsets(0.25, -1.0).is_rest(),
+            "a negative stride is no bob"
+        );
+        // A quarter block walked is half a stride: every axis is at its
+        // extremum, and `|cos|` makes the bounce negative.
+        let offsets = bob_view_offsets(0.25, 0.1);
+        let phase = -0.25 * std::f32::consts::PI;
+        assert!((offsets.sway_x - phase.sin() * 0.1 * 0.5).abs() < 1.0e-6);
+        assert!((offsets.bounce_y + (phase.cos() * 0.1).abs()).abs() < 1.0e-6);
+        assert!((offsets.roll_deg - phase.sin() * 0.1 * 3.0).abs() < 1.0e-6);
+        assert!((offsets.pitch_deg - (phase - 0.2).cos().abs() * 0.1 * 5.0).abs() < 1.0e-6);
+        assert!(offsets.sway_x < 0.0 && offsets.roll_deg < 0.0);
+        assert!(offsets.bounce_y < 0.0 && offsets.pitch_deg > 0.0);
+        // Garbage never reaches the pose stack.
+        assert!(bob_view_offsets(f32::NAN, f32::NAN).is_rest());
+        assert!(bob_view_offsets(1.0, f32::INFINITY).is_rest());
+    }
+
+    /// The session's walk facts advance once per 20 Hz tick and reset with the
+    /// physics interpolation, so `view_bob` never reads a stale phase.
+    #[test]
+    fn walk_bob_facts_advance_and_reset_with_the_physics_ticks() {
+        let mut live = LiveSession::offline_with_null_audio();
+        assert!(live.view_bob().camera.is_rest());
+        live.advance_walk_bob_facts(0.2);
+        // `Entity.walkDist += 0.6 · distance`; `strideDistance` chases the
+        // `min(0.1, distance)` cap at 0.4 per tick.
+        assert!((live.walk_distance - 0.12).abs() < 1.0e-6);
+        assert!((live.stride_distance - 0.04).abs() < 1.0e-6);
+        // The render frame reads the interpolated pair, so a tick boundary has
+        // to reach `prev_*` before the next frame can see it.
+        live.snapshot_physics_pose();
+        let bob = live.view_bob();
+        assert!(!bob.camera.is_rest(), "a walking player bobs the camera");
+        assert!(bob.camera.roll_deg.abs() > 1.0e-3);
+        live.reset_physics_interpolation();
+        assert!(live.view_bob().camera.is_rest());
+        assert_eq!(live.walk_distance, 0.0);
+        assert_eq!(live.stride_distance, 0.0);
+        // A non-finite delta never poisons the pose.
+        live.advance_walk_bob_facts(f32::NAN);
+        assert_eq!(live.walk_distance, 0.0);
     }
 }

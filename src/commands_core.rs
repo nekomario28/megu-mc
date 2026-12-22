@@ -6529,20 +6529,20 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
         ("set", [field @ ("color" | "style"), value]) => {
             if *field == "color" {
                 // Vanilla `BossBarColor.values()` order — the ordinal is the wire id and the
-                // names are the enum's `StringRepresentable` spellings. The pinned 1.21.1
-                // jar keeps both in the class initializer; no datapack or jar-data document
-                // enumerates them, so this stays a code table and is debt, not parity
-                // completion. `tools/vanilla_data/Extract.java` is the extractor that should
-                // own it (see `TEAM_FORMATTING_NAMES` in `teams_and_commands.rs` for the same
-                // enum-dump shape).
-                let colors = ["pink", "blue", "red", "green", "yellow", "purple", "white"];
-                let Some(color) = colors.iter().position(|name| name == value) else {
+                // names are the enum's `StringRepresentable` spellings. The pinned 1.21.1 jar
+                // keeps both in the class initializer, so they come from the behaviour artifact's
+                // `boss_bar_colors` section (the same enum dump shape as `chat_formattings`); a
+                // checkout without the artifact rejects the colour rather than accepting one it
+                // cannot encode.
+                let Some(color) = crate::block_behaviour_facts()
+                    .and_then(|facts| facts.boss_bar_color_id(value))
+                else {
                     return "Unknown bossbar color".into();
                 };
-                if bar.color == color as u8 {
+                if bar.color == color {
                     return "Nothing changed. That is already the color of the bossbar".into();
                 }
-                bar.color = color as u8;
+                bar.color = color;
             } else {
                 let styles = [
                     "progress",
@@ -18467,6 +18467,28 @@ mod p5f_parity_tests {
     use std::io::Read;
     use std::net::TcpStream;
 
+    /// Parks the live mob list for the duration of a fixture and puts it back on
+    /// drop. `@e[type=zombie]` is a global scan, so a mob a previous fixture left
+    /// behind would be selected as one of this fixture's targets — and without the
+    /// vanilla data every entity is registered `MISC` (persistent), so the
+    /// despawn sweep never clears such a leftover.
+    struct LiveMobs(Vec<Arc<Mob>>);
+
+    impl LiveMobs {
+        fn take() -> Self {
+            Self(std::mem::take(
+                &mut *mobs().lock().unwrap_or_else(|e| e.into_inner()),
+            ))
+        }
+    }
+
+    impl std::ops::Drop for LiveMobs {
+        fn drop(&mut self) {
+            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
+            bump_mob_death_epoch();
+        }
+    }
+
     fn p5f_ctx(me: Option<Arc<Client>>) -> CmdCtx {
         CmdCtx {
             me,
@@ -18788,6 +18810,7 @@ mod p5f_parity_tests {
     #[test]
     fn p5f_parity_tp_coordinates_rotation_facing_and_entity_dest() {
         let _world = world_guard();
+        let _mobs = LiveMobs::take();
         let (a, _ra) = p5f_client(9101, "p5f-a", 0.5, 16.0, 0.5);
         let (b, _rb) = p5f_client(9102, "p5f-b", 100.5, 70.0, -50.5);
         clients().lock().unwrap_or_else(|e| e.into_inner()).extend([a.clone(), b.clone()]);
@@ -21868,16 +21891,17 @@ mod audit1_advancement_tests {
                 );
             }
             // The type arm is evaluated from the JSON: one species must not
-            // satisfy another species' criterion.
+            // satisfy another species' criterion (`adventure/kill_all_mobs`
+            // tracks hostile monsters, e.g. `minecraft:zombie` vs `minecraft:blaze`).
             reset_progress(kills, pname);
-            if let Some(cow) = name_to_etype("cow") {
-                adv_event(pname, "player_killed_entity", Some(cow));
+            if let Some(zombie) = name_to_etype("zombie") {
+                adv_event(pname, "player_killed_entity", Some(zombie));
                 assert!(
-                    marked(kills, pname, "minecraft:cow"),
-                    "killing a cow marks the cow criterion"
+                    marked(kills, pname, "minecraft:zombie"),
+                    "killing a zombie marks the zombie criterion"
                 );
                 assert!(
-                    !marked(kills, pname, "minecraft:armadillo"),
+                    !marked(kills, pname, "minecraft:blaze"),
                     "one entity type must not satisfy another's criterion"
                 );
             }

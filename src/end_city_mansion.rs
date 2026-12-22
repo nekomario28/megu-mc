@@ -3564,6 +3564,17 @@ mod end_city_mansion_signature_tests {
 
     #[test]
     fn end_city_chest_marker_assigns_treasure_loot_to_a_live_chest() {
+        // The marker's answer is `RandomizableContainer` membership, which
+        // `is_randomizable_container` reads from the generated `block_entity_facts`
+        // artifact keyed by the state id (`block_entity_id`). A checkout without
+        // that artifact — or without the block registry it is keyed on — fails
+        // closed by design, so this fixture would be pinning the fallback rather
+        // than the vanilla path.
+        if crate::block_registry::breg().is_none()
+            || !crate::block_registry::block_facts_test_support::block_entity_facts_test_ready()
+        {
+            return;
+        }
         let pos = (4, 71, -9);
         let mut out = PlacementOut {
             be_events: vec![BeEvent::Set(BlockEntityRecord {

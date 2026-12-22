@@ -79,12 +79,43 @@ The facts, and the vanilla object each one is read from by
   saturation         FoodProperties.saturation(), already nutrition * modifier * 2
   composterChance    ComposterBlock.COMPOSTABLES' value for the item
   burnTicks          AbstractFurnaceBlockEntity.getFuel()'s value for the item
+  blocksMotion       BlockStateBase.blocksMotion(): `isSolid()` minus cobweb and bamboo sapling,
+                     read off the default state and carried as one boolean per block (its states
+                     agree on every block, which the oracle checks)
+  shapeCheckBlock    membership of StructurePiece.SHAPE_CHECK_BLOCKS: the eleven blocks a
+                     structure piece re-asks its shape for after placing
+  overridesUpdateShape
+                     whether the block's own class (or a class between it and BlockBehaviour)
+                     declares BlockBehaviour.updateShape, i.e. whether a neighbour change can
+                     re-ask its shape at all
+  randomizableContainer
+                     whether the block's block entity implements RandomizableContainer, the
+                     interface that carries a loot table (decorated_pot implements it without
+                     extending RandomizableContainerBlockEntity)
+  legacyIronGolemFloorBlocked
+                     SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn negated, with the cell above
+                     fixed to air's default state (what the caller's spawn loop passes): vanilla's
+                     refusal to put a village-summoned golem on the block
 
-The four state predicates and the fire odds are read off the default state and carried as one
-value per block. That is exact for every block whose states agree, which is all of them except
-the shapes whose answer follows a state property: a slab's `type=double` half and a piston's
-`extended` head decide the three shape predicates, and snow's `layers` decide its render
-solidity. The oracle pins those three families and the extractor's tests pin them again, so a
+Four registry-wide tables are emitted as their own sections, because they are not per-block
+columns:
+
+  basalt_columns_cannot_place_on
+                     BasaltColumnsFeature's ten cannot-place-on blocks, in jar order
+  blackstone_replacements
+                     BlackstoneReplacementStructureProcessor.INSTANCE's twenty-three
+                     `minecraft:<from>` -> `minecraft:<to>` block swaps
+  boss_bar_colors    BossEvent.BossBarColor's seven serialized names in ordinal order (the packet
+                     carries the ordinal)
+  chat_formattings   ChatFormatting's twenty-two serialized names in ordinal order
+
+The state predicates, the fire odds and the two predicates added with version 8 are read off the
+default state and carried as one value per block. That is exact for every block whose states
+agree, which is all of them except the shapes whose answer follows a state property: a slab's
+`type=double` half and a piston's `extended` head decide the three shape predicates, and snow's
+`layers` decide its render solidity. The oracle pins those three families and additionally proves
+that `blocksMotion` and `legacyIronGolemFloorBlocked` answer the same for every state of every
+block, so those two need no per-state variant; the extractor's tests pin the families again, so a
 consumer that needs the per-state answer knows exactly where the block-level one is not enough.
 
 Blocks are emitted in `assets/blocks_1211.json` order, so the artifact shares the
@@ -135,11 +166,18 @@ EXTRACTOR = "tools/block_behaviour_facts.py"
 # block rows carry `canBeReplaced` (`BlockStateBase.canBeReplaced()`), `isFallingBlock`
 # (membership of vanilla's falling-block class), `isRedstoneConductor`, `isSolidRender` and
 # `isSuffocating` (`BlockStateBase.*` against `EmptyBlockGetter.INSTANCE` on the default state)
-# and `fireOdds` (`FireBlock.getIgniteOdds`/`getBurnOdds` for the default state).
+# and `fireOdds` (`FireBlock.getIgniteOdds`/`getBurnOdds` for the default state). 8: the block
+# rows carry `blocksMotion` (`BlockStateBase.blocksMotion()`), `shapeCheckBlock` (membership of
+# `StructurePiece.SHAPE_CHECK_BLOCKS`), `overridesUpdateShape` (whether the block's own class
+# declares `BlockBehaviour.updateShape`), `randomizableContainer` (whether its block entity
+# implements `RandomizableContainer`) and `legacyIronGolemFloorBlocked`
+# (`SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn` negated), and the artifact carries four
+# registry-wide sections (`basalt_columns_cannot_place_on`, `blackstone_replacements`,
+# `boss_bar_colors`, `chat_formattings`).
 # The artifact `format` stays 1 because the columns are additive and a reader may omit them;
 # the extractor version moves so a stale artifact that predates a column is distinguishable
 # from a current one.
-EXTRACTOR_VERSION = 7
+EXTRACTOR_VERSION = 8
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -174,6 +212,17 @@ PLACEMENT_FIXED = "fixed_"
 # answers 5..60 ignite and 5..100 burn; this is only the range a row may carry, and a row whose
 # pair is `0,0` is rejected because `-` is the one encoding for "never flammable".
 FIRE_ODDS_RANGE = (0, 1000)
+# The four new name lists. Each count is the jar's own; a row count that drifts means the
+# extractor read a different table, not that the version changed.
+BASALT_CANNOT_PLACE_ON_COUNT = 10
+BLACKSTONE_REPLACEMENTS_COUNT = 23
+BOSS_BAR_COLORS_COUNT = 7
+CHAT_FORMATTINGS_COUNT = 22
+# `boss_bar_colors` and `chat_formattings` are serialized names: lowercase, no namespace. A row
+# carrying anything else is a broken row rather than a name the packet cannot carry.
+SERIALIZED_NAME = re.compile(r"[a-z0-9_]+")
+# `basalt_columns_cannot_place_on` and `blackstone_replacements` carry registry ids.
+BLOCK_ID = re.compile(r"minecraft:[a-z0-9_/]+")
 DERIVATION = {
     "bytecode": (
         "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
@@ -199,7 +248,20 @@ DERIVATION = {
         "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
         "the type's own block entity for the container columns, and "
         "BuiltInRegistries.ITEM's DataComponents.FOOD / ComposterBlock.COMPOSTABLES / "
-        "AbstractFurnaceBlockEntity.getFuel() for the item columns"
+        "AbstractFurnaceBlockEntity.getFuel() for the item columns, "
+        "BlockStateBase.blocksMotion() resolved by its answers (a cobweb and a bamboo sapling are "
+        "solid without blocking motion) for blocksMotion, "
+        "StructurePiece.SHAPE_CHECK_BLOCKS for shapeCheckBlock, "
+        "the declaring class of BlockBehaviour.updateShape along each block's class hierarchy for "
+        "overridesUpdateShape, "
+        "the interface every loot-carrying container's block entity implements and no plain "
+        "container's does for randomizableContainer, "
+        "SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn with the cell above fixed to air for "
+        "legacyIronGolemFloorBlocked, "
+        "BasaltColumnsFeature's cannot-place-on list for basalt_columns_cannot_place_on, "
+        "BlackstoneReplacementStructureProcessor.INSTANCE's map for blackstone_replacements, and "
+        "BossEvent.BossBarColor's and ChatFormatting's serialized names in ordinal order for the "
+        "two name lists"
     ),
     "resource": (
         "assets/blocks_1211.json supplies the block order and proto/src/data_v767.rs "
@@ -328,17 +390,22 @@ def parse_fire_odds(name, text):
 
 
 def parse(rows, blocks, proto_items):
-    """Turn the oracle's TSV into the artifact's two sections."""
+    """Turn the oracle's TSV into the artifact's two sections plus the four tables."""
     by_block = {}
     items = []
+    basalt_cannot_place_on = []
+    blackstone_replacements = {}
+    boss_bar_colors = []
+    chat_formattings = []
     for row in rows.splitlines():
         fields = row.split("\t")
         if fields[0] == "B":
-            if len(fields) != 19:
+            if len(fields) != 24:
                 fail("invalid block row: " + row)
             (_, name, push, instrument, entity_type, slots, friction,
              open_sound, close_sound, redstone, stew, walk_land, placement,
-             replaceable, falling, conductor, solid, suffocating, odds) = fields
+             replaceable, falling, conductor, solid, suffocating, odds,
+             blocks_motion, shape_check, update_shape, randomizable, golem) = fields
             if name in by_block:
                 fail("duplicate block row: " + name)
             if push.lower() not in PUSH_REACTIONS:
@@ -379,6 +446,12 @@ def parse(rows, blocks, proto_items):
                 "isSolidRender": parse_flag(name, "isSolidRender", solid),
                 "isSuffocating": parse_flag(name, "isSuffocating", suffocating),
                 "fireOdds": parse_fire_odds(name, odds),
+                "blocksMotion": parse_flag(name, "blocksMotion", blocks_motion),
+                "shapeCheckBlock": parse_flag(name, "shapeCheckBlock", shape_check),
+                "overridesUpdateShape": parse_flag(name, "overridesUpdateShape", update_shape),
+                "randomizableContainer": parse_flag(name, "randomizableContainer", randomizable),
+                "legacyIronGolemFloorBlocked": parse_flag(name, "legacyIronGolemFloorBlocked",
+                                                          golem),
             }
         elif fields[0] == "I":
             if len(fields) != 7:
@@ -396,6 +469,30 @@ def parse(rows, blocks, proto_items):
                 "composterChance": None if composter == "-" else float(composter),
                 "burnTicks": 0 if burn == "-" else int(burn),
             })
+        elif fields[0] == "BC":
+            if len(fields) != 2 or not BLOCK_ID.fullmatch(fields[1]):
+                fail("invalid basalt cannot-place-on row: " + row)
+            if fields[1] in basalt_cannot_place_on:
+                fail("basalt cannot-place-on repeats " + fields[1])
+            basalt_cannot_place_on.append(fields[1])
+        elif fields[0] == "BR":
+            if len(fields) != 3 or not all(BLOCK_ID.fullmatch(value) for value in fields[1:]):
+                fail("invalid blackstone replacement row: " + row)
+            if fields[1] in blackstone_replacements:
+                fail("blackstone replacement repeats " + fields[1])
+            blackstone_replacements[fields[1]] = fields[2]
+        elif fields[0] == "BBC":
+            if len(fields) != 2 or not SERIALIZED_NAME.fullmatch(fields[1]):
+                fail("invalid boss bar colour row: " + row)
+            if fields[1] in boss_bar_colors:
+                fail("boss bar colours repeat " + fields[1])
+            boss_bar_colors.append(fields[1])
+        elif fields[0] == "CF":
+            if len(fields) != 2 or not SERIALIZED_NAME.fullmatch(fields[1]):
+                fail("invalid chat formatting row: " + row)
+            if fields[1] in chat_formattings:
+                fail("chat formattings repeat " + fields[1])
+            chat_formattings.append(fields[1])
         else:
             fail("unknown row kind: " + row)
     invented = sorted(set(by_block) - set(blocks))
@@ -409,7 +506,25 @@ def parse(rows, blocks, proto_items):
         fail(f"item order differs from {PROTO.name} V767_ITEMS"
              + (f" at id {at}: {items[at]['name']!r} vs {proto_items[at]!r}"
                 if at is not None else ""))
-    return {"blocks": [by_block[block] for block in blocks], "items": items}
+    # The four tables are present exactly once each and complete: a row count that differs means
+    # the oracle read a different table, so it is a hard failure and not a quietly shorter list.
+    for label, found, expected in (
+            ("basalt_columns_cannot_place_on", len(basalt_cannot_place_on),
+             BASALT_CANNOT_PLACE_ON_COUNT),
+            ("blackstone_replacements", len(blackstone_replacements),
+             BLACKSTONE_REPLACEMENTS_COUNT),
+            ("boss_bar_colors", len(boss_bar_colors), BOSS_BAR_COLORS_COUNT),
+            ("chat_formattings", len(chat_formattings), CHAT_FORMATTINGS_COUNT)):
+        if found != expected:
+            fail(f"{label} carries {found} rows, expected {expected}")
+    return {
+        "blocks": [by_block[block] for block in blocks],
+        "items": items,
+        "basalt_columns_cannot_place_on": basalt_cannot_place_on,
+        "blackstone_replacements": blackstone_replacements,
+        "boss_bar_colors": boss_bar_colors,
+        "chat_formattings": chat_formattings,
+    }
 
 
 def render(facts, jar_sha1):
@@ -422,6 +537,10 @@ def render(facts, jar_sha1):
         "derivation": DERIVATION,
         "blocks": facts["blocks"],
         "items": facts["items"],
+        "basalt_columns_cannot_place_on": facts["basalt_columns_cannot_place_on"],
+        "blackstone_replacements": facts["blackstone_replacements"],
+        "boss_bar_colors": facts["boss_bar_colors"],
+        "chat_formattings": facts["chat_formattings"],
     }
     return json.dumps(artifact, indent=1, ensure_ascii=False) + "\n"
 

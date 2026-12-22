@@ -2030,11 +2030,9 @@ impl ScoreboardCriteria {
         }
         for prefix in ["teamkill.", "killedByTeam."] {
             if let Some(color) = name.strip_prefix(prefix) {
-                // Vanilla iterates the 16 `ChatFormatting` colours — the same
-                // names `TEAM_FORMATTING_NAMES` carries for team colours.
-                return TEAM_FORMATTING_NAMES[..16]
-                    .contains(&color)
-                    .then(|| Self::Other(name.to_owned()));
+                // Vanilla iterates the 16 `ChatFormatting` colours, which the pinned behaviour
+                // artifact names in `chat_formattings` — the same section `team_color_id` reads.
+                return is_team_color_name(color).then(|| Self::Other(name.to_owned()));
             }
         }
         let (registry, stat) = name.split_once(':')?;

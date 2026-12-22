@@ -121,6 +121,7 @@ GATES = (
     "tests/survival_creative_100_e2e.py --self-test",
     "tests/visual_parity_ci_gate_test.py",
     "tests/mod_compat_live_e2e.py --self-test",
+    "tests/modpack_soak_e2e.py --self-test",
     "tests/startup_bench_test.py",
     "tests/cf5_pixel_proof_test.py",
     "tests/client_visual_smoke_test.py",

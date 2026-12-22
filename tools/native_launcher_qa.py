@@ -132,6 +132,21 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def resolved(path):
+    """Absolute form of a path this tool is handed.
+
+    Every installer run uses `cwd=<sandbox>`, so a path that is still relative
+    to the *caller's* cwd resolves somewhere else inside the child: CI passes
+    `--sandbox launcher-qa/sandbox`, and the relative `--minecraft-dir` /
+    `--client-bin` the harness then derived gained a second sandbox prefix
+    (`megu-installer: cannot stage launcher-qa/sandbox/<id>/client/.minecraft/
+    bin/megu-client-gpu: No such file or directory (os error 2)`). Absolutizing
+    once at the boundary makes the result independent of the caller's cwd and of
+    whether `tempfile.mkdtemp(dir=...)` returns a joined relative path.
+    """
+    return Path(path).resolve()
+
+
 def read_json(path):
     """Return (document, problem) - never raise on a missing or broken file."""
     try:
@@ -193,10 +208,10 @@ class Payload:
     """One release's `megu-client-gpu`, `megu` and bootstrapper jar on disk."""
 
     def __init__(self, root, client, server, jar):
-        self.root = Path(root)
-        self.client = Path(client)
-        self.server = Path(server)
-        self.jar = Path(jar)
+        self.root = resolved(root)
+        self.client = resolved(client)
+        self.server = resolved(server)
+        self.jar = resolved(jar)
 
     @property
     def client_sha256(self):
@@ -210,7 +225,7 @@ def stage_previous_release(root):
     "the bootstrapper jar was actually replaced" check can never pass just
     because both sides happen to be the tool's own synthetic jar.
     """
-    root = Path(root)
+    root = resolved(root)
     root.mkdir(parents=True, exist_ok=True)
     names = payload_names()
     client = root / names["client"]
@@ -230,7 +245,10 @@ def stage_build(cli_root, client_bin, server_bin, bootstrap_jar):
     the sibling `megu(.exe)` up from the same directory, so the payload has to
     live in a directory of exactly that shape.
     """
-    root = Path(cli_root)
+    root = resolved(cli_root)
+    client_bin = resolved(client_bin)
+    server_bin = resolved(server_bin)
+    bootstrap_jar = resolved(bootstrap_jar)
     root.mkdir(parents=True, exist_ok=True)
     names = payload_names()
     client = root / names["client"]
@@ -314,7 +332,9 @@ def child_env(sandbox):
 class Ctx:
     def __init__(self, installer_argv, sandbox, previous, build):
         self.installer_argv = [str(part) for part in installer_argv]
-        self.sandbox = Path(sandbox)
+        # `run()` hands `self.sandbox` to `subprocess.run(cwd=...)`; a relative
+        # sandbox would make every relative argument below resolve inside it.
+        self.sandbox = resolved(sandbox)
         self.previous = previous
         self.build = build
 
@@ -1006,19 +1026,19 @@ def self_test():
 
 def validate_inputs(installer, client_bin, server_bin, bootstrap_jar):
     problems = []
-    installer = Path(installer)
+    installer = resolved(installer)
     if not installer.is_file():
         problems.append(f"--installer does not exist: {installer}")
     elif os.name == "posix" and not os.access(str(installer), os.X_OK):
         problems.append(f"--installer is not executable: {installer}")
     for flag, path in (("--client-bin", client_bin), ("--server-bin", server_bin),
                        ("--bootstrap-jar", bootstrap_jar)):
-        target = Path(path)
+        target = resolved(path)
         if not target.is_file():
             problems.append(f"{flag} does not exist: {target}")
         elif target.stat().st_size == 0:
             problems.append(f"{flag} is empty: {target}")
-    jar = Path(bootstrap_jar)
+    jar = resolved(bootstrap_jar)
     if jar.is_file():
         if jar.stat().st_size >= MAX_BOOTSTRAP_JAR_BYTES:
             problems.append(
@@ -1061,14 +1081,14 @@ def live_run(args):
         for problem in problems:
             sys.stderr.write(f"native launcher QA: {problem}\n")
         return 2
-    sandbox_root = Path(args.sandbox) if args.sandbox else scratch_root()
+    sandbox_root = resolved(args.sandbox) if args.sandbox else scratch_root()
     sandbox_root.mkdir(parents=True, exist_ok=True)
-    sandbox = Path(tempfile.mkdtemp(prefix="megu-native-qa-", dir=str(sandbox_root)))
+    sandbox = resolved(tempfile.mkdtemp(prefix="megu-native-qa-", dir=str(sandbox_root)))
     try:
         previous = stage_previous_release(sandbox / "payloads" / "previous")
         build = stage_build(sandbox / "payloads" / "build", args.client_bin,
                             args.server_bin, args.bootstrap_jar)
-        ctx = Ctx([str(Path(args.installer).resolve())], sandbox, previous, build)
+        ctx = Ctx([str(resolved(args.installer))], sandbox, previous, build)
         results = run_matrix(ctx)
         code = report(results, args.json, sandbox)
         if code != 0 or args.keep:
@@ -1093,6 +1113,15 @@ def main(argv=None):
     parser.add_argument("--write-synthetic-jar",
                         help="write a deterministic bootstrapper-shaped jar and exit")
     args = parser.parse_args(argv)
+
+    # CI invokes this from the repository root with relative paths while every
+    # installer run sets `cwd=<sandbox>`: resolve the path inputs once, here, so
+    # no downstream step has to remember the caller's cwd.
+    for attribute in ("installer", "client_bin", "server_bin", "bootstrap_jar",
+                      "sandbox", "write_synthetic_jar"):
+        value = getattr(args, attribute)
+        if value:
+            setattr(args, attribute, str(resolved(value)))
 
     if args.write_synthetic_jar:
         jar = write_synthetic_jar(args.write_synthetic_jar)

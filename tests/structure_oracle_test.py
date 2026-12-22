@@ -22,11 +22,29 @@ import fossil_oracle as fossils
 import voxel_face_oracle as voxels
 import scheduled_tick_oracle as scheduled
 
+# Every input below is Mojang-derived and gitignored (`datapacks/vanilla/`,
+# `tests/data/**/*_1211*`), so a clean-room checkout - CI's nightly
+# `tests/verify.sh --without-mutations` - has none of them. A test that *reads*
+# one skips with the reason below; the tests that build their own jar, manifest
+# and expectation files keep running everywhere. On a machine with the pinned
+# 1.21.1 jar the whole suite runs with no skips.
+PROVENANCE = ROOT / 'datapacks/vanilla/structure-provenance.json'
+VOXEL_CASES = ROOT / 'tests/data/voxel_face_cases_1211.json'
+VOXEL_EXPECTED = ROOT / 'tests/data/voxel_faces_1211.tsv'
+
 
 class StructureOracleTests(unittest.TestCase):
+    def require(self, *paths):
+        """Skip a fixture-reading test instead of failing on a clean-room tree."""
+        for path in paths:
+            if not Path(path).is_file():
+                self.skipTest(
+                    f"clean-room checkout: missing local Mojang fixture {path}")
+
     def test_every_exported_member_matches_its_authenticated_manifest(self):
+        self.require(PROVENANCE)
         root = ROOT / 'datapacks/vanilla'
-        manifest = json.loads((root / 'structure-provenance.json').read_text())
+        manifest = json.loads(PROVENANCE.read_text())
         self.assertEqual(manifest['server_sha1'], JAR_SHA1)
         self.assertEqual(manifest['minecraft'], '1.21.1')
         installed = {p.relative_to(root).as_posix()
@@ -47,6 +65,8 @@ class StructureOracleTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_processor_oracle_passes_native_paths_as_separate_arguments(self):
+        self.require(processors.INPUT, processors.EXPECTED)
+
         @contextmanager
         def runtime(_jar):
             yield ROOT, 'controlled classpath', b''
@@ -85,6 +105,8 @@ class StructureOracleTests(unittest.TestCase):
             self.assertEqual(expected.read_bytes(), b'preserved rows')
 
     def test_fossil_oracle_arguments_and_default_check_are_separate(self):
+        self.require(fossils.CASES, fossils.EXPECTED, fossils.PROTO_EXPECTED)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -108,6 +130,8 @@ class StructureOracleTests(unittest.TestCase):
             self.assertEqual(fossils.main(), 0)
 
     def test_fossil_oracle_native_failure_cannot_replace_expected(self):
+        self.require(fossils.CASES)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -126,6 +150,7 @@ class StructureOracleTests(unittest.TestCase):
             self.assertEqual(expected.read_bytes(), b'preserved')
 
     def test_proto_order_validation_rejects_missing_misgrouped_and_duplicate_ticks(self):
+        self.require(fossils.CASES, fossils.EXPECTED, fossils.PROTO_EXPECTED)
         cases = json.loads(fossils.CASES.read_text())
         placement = fossils.EXPECTED.read_text()
         original = fossils.PROTO_EXPECTED.read_text()
@@ -145,6 +170,8 @@ class StructureOracleTests(unittest.TestCase):
                 fossils.validate_proto('\n'.join(edited), cases, placement)
 
     def test_incomplete_native_proto_output_cannot_replace_either_expectation(self):
+        self.require(fossils.CASES, fossils.EXPECTED)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -167,6 +194,8 @@ class StructureOracleTests(unittest.TestCase):
             self.assertEqual(proto.read_bytes(), b'preserved proto order')
 
     def test_voxel_adapter_checks_native_argument_boundaries(self):
+        self.require(VOXEL_CASES, VOXEL_EXPECTED)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -176,13 +205,15 @@ class StructureOracleTests(unittest.TestCase):
             self.assertTrue(all(isinstance(p, Path) for p in args))
             self.assertEqual(source.name, 'VoxelFaceOracle.java')
             self.assertEqual([p.name for p in extra_sources], ['NativeHarness.java'])
-            self.assertEqual(args[0].read_bytes(), (ROOT / 'tests/data/voxel_face_cases_1211.json').read_bytes())
-            args[1].write_bytes((ROOT / 'tests/data/voxel_faces_1211.tsv').read_bytes())
+            self.assertEqual(args[0].read_bytes(), VOXEL_CASES.read_bytes())
+            args[1].write_bytes(VOXEL_EXPECTED.read_bytes())
         with patch.object(voxels, 'pinned_runtime', runtime), patch.object(voxels, 'run_probe', probe), \
                 patch.object(sys, 'argv', ['voxel_face_oracle']), redirect_stdout(io.StringIO()):
             self.assertEqual(voxels.main(), 0)
 
     def test_voxel_native_failure_or_empty_output_preserves_expectations(self):
+        self.require(VOXEL_CASES)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -201,6 +232,9 @@ class StructureOracleTests(unittest.TestCase):
                 self.assertEqual(expected.read_bytes(), b'preserved')
 
     def test_scheduled_oracle_checks_both_native_stages(self):
+        self.require(scheduled.VECTORS, scheduled.PROTO_VECTORS,
+                     scheduled.DELIVERY_VECTORS)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -228,6 +262,8 @@ class StructureOracleTests(unittest.TestCase):
         self.assertEqual(stages, ['collection', 'delivery'])
 
     def test_scheduled_native_failure_or_missing_callbacks_preserves_both_vectors(self):
+        self.require(scheduled.VECTORS)
+
         @contextmanager
         def runtime(_jar):
             with tempfile.TemporaryDirectory() as tmp:
@@ -252,6 +288,7 @@ class StructureOracleTests(unittest.TestCase):
                 self.assertEqual(proto.read_bytes(), b'preserved proto vectors')
 
     def test_scheduled_proto_validation_rejects_a_stage_mismatch(self):
+        self.require(scheduled.PROTO_VECTORS)
         rows = scheduled.PROTO_VECTORS.read_text().splitlines()
         fields = rows[0].split('\t')
         values = fields[5].split(';')

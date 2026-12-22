@@ -2008,16 +2008,79 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     bump_mob_death_epoch();
 }
 
+/// Parks the cells a fixture writes and restores them on drop, so a panicking
+/// assertion cannot leave glass, honey or lava in the shared world for the next
+/// test. `breg()` and `name_to_state` need `assets/blocks_1211.json`, which the
+/// wave1 fixtures below are gated on with `#[cfg(megu_vanilla_data)]`, so the
+/// guard itself is gated with them rather than reading as dead code.
+#[cfg(megu_vanilla_data)]
+struct BlockCells(Vec<(DimId, i32, i32, i32, u32)>);
+
+#[cfg(megu_vanilla_data)]
+impl BlockCells {
+    fn park(dim: DimId, cells: &[(i32, i32, i32)]) -> Self {
+        Self(
+            cells
+                .iter()
+                .map(|&(x, y, z)| (dim, x, y, z, block_at_dim(dim, x, y, z)))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(megu_vanilla_data)]
+impl std::ops::Drop for BlockCells {
+    fn drop(&mut self) {
+        for &(dim, x, y, z, state) in &self.0 {
+            set_block_dim(dim, x, y, z, state);
+        }
+    }
+}
+
+/// Empties the live mob list for the duration of a fixture and puts it back on
+/// drop: a leaked live mob outlives its test, and without the vanilla data the
+/// fallback registry classifies every entity `MISC` (persistent), so the despawn
+/// sweep never clears the leftover.
+#[cfg(megu_vanilla_data)]
+struct LiveMobs(Vec<Arc<Mob>>);
+
+#[cfg(megu_vanilla_data)]
+impl LiveMobs {
+    fn take() -> Self {
+        Self(std::mem::take(
+            &mut *mobs().lock().unwrap_or_else(|e| e.into_inner()),
+        ))
+    }
+}
+
+#[cfg(megu_vanilla_data)]
+impl std::ops::Drop for LiveMobs {
+    fn drop(&mut self) {
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
+        bump_mob_death_epoch();
+    }
+}
+
+/// Clears one accumulated fall distance on drop, so a panicking assertion cannot
+/// leave a fall distance charged to an entity id that outlives the fixture.
+#[cfg(megu_vanilla_data)]
+struct FallDistance(i32);
+
+#[cfg(megu_vanilla_data)]
+impl std::ops::Drop for FallDistance {
+    fn drop(&mut self) {
+        mob_reset_fall_distance(self.0);
+    }
+}
+
 #[test]
+#[cfg(megu_vanilla_data)]
 fn wave1_env_probe_glass_ceiling_and_eye_height_match_vanilla() {
     let reg = breg().expect("breg");
     let glass = name_to_state("glass").expect("glass");
     let stone = name_to_state("stone").expect("stone");
     let (bx, by, bz) = (512, 80, 512);
-    let prev = [
-        block_at_dim(DimId::Overworld, bx, by, bz),
-        block_at_dim(DimId::Overworld, bx, by + 1, bz),
-    ];
+    let _cells = BlockCells::park(DimId::Overworld, &[(bx, by, bz), (bx, by + 1, bz)]);
     set_block_dim(DimId::Overworld, bx, by, bz, 0);
     set_block_dim(DimId::Overworld, bx, by + 1, bz, glass);
     let parrot = entity_spec_by_name("parrot").expect("parrot").id;
@@ -2042,8 +2105,6 @@ fn wave1_env_probe_glass_ceiling_and_eye_height_match_vanilla() {
         env_stone.cell_solid,
         "opaque stone overlapping parrot eye height must report cell_solid"
     );
-    set_block_dim(DimId::Overworld, bx, by, bz, prev[0]);
-    set_block_dim(DimId::Overworld, bx, by + 1, bz, prev[1]);
 }
 
 #[test]
@@ -2078,13 +2139,12 @@ fn wave1_data_entity_root_preserves_live_slime_size() {
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn wave1_fall_landing_on_honey_excludes_final_tick_descent() {
     let honey = name_to_state("honey_block").expect("honey_block");
     let (bx, by, bz) = (516, 78, 516);
-    let prev = [
-        block_at_dim(DimId::Overworld, bx, by, bz),
-        block_at_dim(DimId::Overworld, bx, by + 1, bz),
-    ];
+    let _cells = BlockCells::park(DimId::Overworld, &[(bx, by, bz), (bx, by + 1, bz)]);
+    let _mobs = LiveMobs::take();
     set_block_dim(DimId::Overworld, bx, by, bz, honey);
     set_block_dim(DimId::Overworld, bx, by + 1, bz, 0);
     let villager = spawn_live_mob(
@@ -2095,6 +2155,7 @@ fn wave1_fall_landing_on_honey_excludes_final_tick_descent() {
     )
     .expect("villager");
     let eid = villager.eid;
+    let _fall = FallDistance(eid);
     {
         let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
         falls.insert(eid, 13.0);
@@ -2113,12 +2174,10 @@ fn wave1_fall_landing_on_honey_excludes_final_tick_descent() {
         (hp - 18.0).abs() < 1e-4,
         "13.0 accumulated fall onto honey (0.2x) must deal 2 HP (18.0 left), got {hp}"
     );
-    mob_reset_fall_distance(eid);
-    set_block_dim(DimId::Overworld, bx, by, bz, prev[0]);
-    set_block_dim(DimId::Overworld, bx, by + 1, bz, prev[1]);
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn wave1_sun_burn_rng_and_button_plate_aabb_and_damageable_non_living() {
     // Mob.isSunBurnTick: at brightness 1.0, (1.0 - 0.4) * 2 / 30 = 0.04.
     assert!(mob_is_sun_burn_tick(true, true, 1.0, false, false, 0.039));
@@ -2165,15 +2224,13 @@ fn wave1_sun_burn_rng_and_button_plate_aabb_and_damageable_non_living() {
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn wave1_synchronous_lava_water_contact_creates_obsidian() {
     let water = name_to_state("water").expect("water");
     let lava = name_to_state("lava").expect("lava");
     let obsidian = name_to_state("obsidian").expect("obsidian");
     let (bx, by, bz) = (520, 80, 520);
-    let prev = [
-        block_at_dim(DimId::Overworld, bx, by, bz),
-        block_at_dim(DimId::Overworld, bx + 1, by, bz),
-    ];
+    let _cells = BlockCells::park(DimId::Overworld, &[(bx, by, bz), (bx + 1, by, bz)]);
     set_block_dim(DimId::Overworld, bx, by, bz, lava);
     set_block_dim(DimId::Overworld, bx + 1, by, bz, water);
     note_fluid_contact_dim(DimId::Overworld, bx + 1, by, bz);
@@ -2182,6 +2239,4 @@ fn wave1_synchronous_lava_water_contact_creates_obsidian() {
         obsidian,
         "placing water adjacent to lava source must synchronously solidify to obsidian"
     );
-    set_block_dim(DimId::Overworld, bx, by, bz, prev[0]);
-    set_block_dim(DimId::Overworld, bx + 1, by, bz, prev[1]);
 }

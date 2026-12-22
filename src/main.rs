@@ -989,6 +989,10 @@ const BOLT_LIFE_GT: u64 = 10; // 0.5s visual
 /// `LightningRodBlock.onLightningStrike`: the rod schedules its own tick 8 game
 /// ticks out, and the callback clears `POWERED`.
 const LIGHTNING_ROD_POWERED_GT: u64 = 8;
+/// `FallingBlock.neighborChanged`: `scheduleTick(pos, this, 2)`. The gravity block
+/// re-checks itself two game ticks after the update that exposed it, which is the
+/// window in which a placement or a restored support cancels the fall.
+const FALLING_BLOCK_DELAY_GT: u64 = 2;
 const TNT_FUSE_GT: u64 = 80; // 4s, TntBlock fuse
 const AIR_SUPPLY_GT: u64 = 300; // 15s, entity air supply
 const PICKUP_DELAY_GT: u64 = 10; // 0.5s, ItemEntity pickupDelay
@@ -25233,22 +25237,28 @@ fn placement_block_name(item_name: &str, face: u8) -> Option<String> {
         other => other.into(),
     };
     if (2..=5).contains(&face) {
-        if named == "torch" {
-            return Some("wall_torch".into());
-        }
-        for (suffix, wall_suffix) in [
-            ("_torch", "_wall_torch"),
-            ("_sign", "_wall_sign"),
-            ("_coral_fan", "_coral_wall_fan"),
-            ("_skull", "_wall_skull"),
-            ("_head", "_wall_head"),
-        ] {
-            if let Some(base) = named.strip_suffix(suffix) {
-                return Some(format!("{base}{wall_suffix}"));
-            }
-        }
+        return wall_variant_name(&named).or(Some(named));
     }
     Some(named)
+}
+
+/// The wall-mounted twin of a standing block name, when the loaded registry has
+/// one.
+///
+/// `StandingAndWallBlockItem` owns a wall block per family; the naming rule
+/// behind that registration is morphological, not a list — `wall_` is spliced in
+/// at one of the standing name's own separators (`oak_sign` → `oak_wall_sign`,
+/// `tube_coral_fan` → `tube_coral_wall_fan`, `torch` → `wall_torch`). The splice
+/// point is decided by the registry: only a name it actually carries wins, so a
+/// family without a wall twin keeps its standing form, a mod's own wall block
+/// remaps without an edit here, and `oak_hanging_sign` cannot be mistaken for the
+/// `_sign` boundary because `oak_hanging_wall_sign` is not a block.
+fn wall_variant_name(named: &str) -> Option<String> {
+    let reg = breg()?;
+    std::iter::once(0)
+        .chain(named.match_indices('_').map(|(at, _)| at + 1))
+        .map(|at| format!("{}wall_{}", &named[..at], &named[at..]))
+        .find(|candidate| reg.has_prop(candidate, "facing"))
 }
 
 /// `canSurvive` for the placement families the engine places: the bounded
@@ -26280,7 +26290,10 @@ fn try_live_block_placement(
             }
             rail_update_at(reg, dim, (tx, ty, tz));
             if item_name == "powder_snow_bucket" {
-                if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+                // `SolidBucketItem` spends the bucket unless
+                // `player.hasInfiniteMaterials()`, so Adventure trades it for the
+                // empty bucket like Survival instead of keeping powder snow forever.
+                if !ac_has_infinite_materials(*c.gm.lock().unwrap_or_else(|e| e.into_inner())) {
                     if let Some(empty_bucket) = name_to_item("minecraft:bucket") {
                         let slot = 36 + held;
                         c.inv
@@ -26481,17 +26494,50 @@ fn anvil_damage_state(reg: &crate::block_registry::BReg, state: u32) -> Option<O
     Some(Some(next))
 }
 
-/// FallingBlock's neighbor callback reserves a block tick two game ticks in
-/// the future, even if a support was just installed. The callback re-reads
-/// both the block and its support: placement/replacement can cancel the fall.
-/// Use the same scheduled-block queue as leaf ticks, with the same persistent
-/// due/priority/suborder and (position, block identity) de-duplication.
-/// Booking the changed cell is essential for unsupported gravity placements.
+/// One pending `FallingBlock` callback in a dimension the native scheduled-tick
+/// queue cannot address. `block` is the scheduled *block identity* (that block's
+/// default state), because `LevelTicks` de-duplicates and cancels per identity:
+/// re-orienting an anvil must keep its callback, replacing it must drop it.
+#[derive(Clone, Copy)]
+struct PendingFall {
+    due: i64,
+    block: u32,
+}
+
+/// Backstop for a world that keeps producing gravity blocks; a row leaves as
+/// soon as its callback is collected, so only live reservations occupy a slot.
+const MAX_PENDING_FALLS: usize = 65_536;
+
+static PENDING_FALLS: Registry<DimBlockPos, PendingFall> = OnceLock::new();
+// Debt: `scheduled_ticks::ScheduledTicks` stores `(pos, block, due, priority,
+// sub_order)` with no `DimId`, and its save codec (`encode`/`decode`) is a
+// byte-stable mirror of vanilla's per-chunk tick list. Carrying a dimension
+// through it would change that format, so this table is memory-only: a Nether or
+// End callback pending across a save/stop is lost, and the block stays where it
+// is until the cell is updated again. The window is the two game ticks between
+// the update and the callback. Closing it needs a dimension-aware scheduled-tick
+// queue (the owning abstraction), not another table.
+fn pending_falls() -> &'static LockedMap<DimBlockPos, PendingFall> {
+    PENDING_FALLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `FallingBlock.neighborChanged` reserves `tick` two game ticks in the future,
+/// even if a support was just installed. The callback re-reads both the block and
+/// its support, so placement/replacement can cancel the fall.
+///
+/// Vanilla books that callback through `Level.scheduleTick`, which every
+/// dimension shares. The native queue here (`block_ticks`) carries no `DimId` —
+/// its delivery reads and writes the Overworld cell — so an Overworld reservation
+/// goes there and the other dimensions book the identical callback in
+/// `pending_falls`, drained by `pending_fall_tick` with the same
+/// re-read-and-cancel rule. No dimension falls inline any more: Nether and End
+/// sand, gravel, concrete powder and anvils observe the same two-game-tick
+/// cancellation window as the Overworld.
 fn note_falling_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let due = TICK_IDX.load(Ordering::Relaxed) as i64 + 2;
+    let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(FALLING_BLOCK_DELAY_GT) as i64;
     for (px, py, pz) in [(x, y, z), (x, y.saturating_add(1), z)] {
         if py <= MIN_Y || py >= MIN_Y + 384 {
             continue;
@@ -26500,24 +26546,206 @@ fn note_falling_dim(dim: DimId, x: i32, y: i32, z: i32) {
         if reg.behaviour_of(st) != crate::block_registry::B_FALLING {
             continue;
         }
-        if dim == DimId::Overworld {
-            // Reserve first; no world write or falling entity is created until
-            // the native-style delayed callback is actually collected.
-            let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
-            block_ticks()
+        // Reserve first; no world write or falling entity is created until
+        // the delayed callback is actually collected.
+        schedule_falling_callback(dim, (px, py, pz), reg.state_of(reg.name_of(st), None), due);
+    }
+}
+
+/// The reservation half of `note_falling_dim`: the native queue for the
+/// Overworld, the dimension-keyed table for every other dimension.
+fn schedule_falling_callback(dim: DimId, pos: (i32, i32, i32), block: u32, due: i64) {
+    if dim == DimId::Overworld {
+        let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
+        block_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .schedule(scheduled_ticks::ScheduledTick {
+                pos,
+                // Native ScheduledTick de-duplicates per block identity, independent
+                // of facing/waterlogged properties of the current state.
+                block,
+                due,
+                priority: 0,
+                sub_order,
+            });
+        return;
+    }
+    let mut pending = pending_falls().lock().unwrap_or_else(|e| e.into_inner());
+    if pending.len() >= MAX_PENDING_FALLS && !pending.contains_key(&(dim, pos.0, pos.1, pos.2)) {
+        if let Some(stale) = pending.keys().next().copied() {
+            pending.remove(&stale);
+        }
+    }
+    // `LevelTicks.schedule` keeps the first booking of an identity.
+    pending
+        .entry((dim, pos.0, pos.1, pos.2))
+        .or_insert(PendingFall { due, block });
+}
+
+/// `ServerLevel.tickBlock` for the dimensions `block_ticks` cannot address: take
+/// every reservation whose deadline has passed and whose chunk is ticking, and
+/// only then let the block fall. A replaced block, a different block identity or a
+/// restored support cancels the callback, exactly like the Overworld `B_FALLING`
+/// arm of `scheduled_block_tick_inner`; a row whose chunk is not ticking waits,
+/// the same way the native queue retains a tick for an ineligible chunk.
+fn pending_fall_tick() {
+    let now = TICK_IDX.load(Ordering::Relaxed) as i64;
+    let due: Vec<(DimBlockPos, PendingFall)> = {
+        let region = region_guard();
+        let mut pending = pending_falls().lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        let ready: Vec<DimBlockPos> = pending
+            .iter()
+            .filter(|(pos, row)| row.due <= now && region.is_warm(pos.1, pos.3))
+            .map(|(pos, _)| *pos)
+            .collect();
+        ready
+            .into_iter()
+            .filter_map(|pos| pending.remove(&pos).map(|row| (pos, row)))
+            .collect()
+    };
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    for ((dim, px, py, pz), row) in due {
+        let st = block_at_dim(dim, px, py, pz);
+        if reg.behaviour_of(row.block) != crate::block_registry::B_FALLING
+            || reg.behaviour_of(st) != crate::block_registry::B_FALLING
+            || reg.name_of(st) != reg.name_of(row.block)
+            || !fallable_state(block_at_dim(dim, px, py - 1, pz))
+        {
+            continue;
+        }
+        spawn_fall_dim(dim, px, py, pz, st);
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod multidim_falling_callback_tests {
+    use super::*;
+
+    /// Nether and End gravity blocks used to spawn their falling entity inline,
+    /// bypassing the two-game-tick window a placement can cancel in. Vanilla books
+    /// the callback through `Level.scheduleTick` in every dimension, so all three
+    /// must behave identically: reserve, re-read, then fall.
+    #[test]
+    fn nether_gravity_blocks_book_the_two_tick_callback_and_cancel_on_replacement() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        let air = reg.state_of("minecraft:air", None);
+        let sand = reg.state_of("minecraft:sand", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        // A far Nether column nothing else in the suite touches.
+        let (x, y, z) = (1_000, 100, 1_000);
+        let before: Vec<(i32, u32)> = (-1..=1)
+            .map(|dy| (y + dy, block_at_dim(DimId::Nether, x, y + dy, z)))
+            .collect();
+        let saved_region = {
+            let region = region_guard();
+            (region.hot.clone(), region.warm.clone())
+        };
+        let saved_falls = falling()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // The callback only fires in a ticking chunk, so warm this one column.
+        {
+            let mut region = region().lock().unwrap_or_else(|e| e.into_inner());
+            region.hot.insert((x >> 4, z >> 4));
+            region.warm.insert((x >> 4, z >> 4));
+            region.sig = None;
+        }
+        for dy in -1..=1 {
+            set_block_dim(DimId::Nether, x, y + dy, z, air);
+        }
+        set_block_dim(DimId::Nether, x, y, z, sand);
+        pending_falls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let spawned_before = saved_falls.len();
+
+        // The update books the callback; nothing has fallen yet.
+        note_falling_dim(DimId::Nether, x, y, z);
+        assert!(
+            pending_falls()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .schedule(scheduled_ticks::ScheduledTick {
-                    pos: (px, py, pz),
-                    // Native ScheduledTick de-duplicates per block identity, independent
-                    // of facing/waterlogged properties of the current state.
-                    block: reg.state_of(reg.name_of(st), None),
-                    due,
-                    priority: 0,
-                    sub_order,
-                });
-        } else if fallable_state(block_at_dim(dim, px, py - 1, pz)) {
-            spawn_fall_dim(dim, px, py, pz, st);
+                .contains_key(&(DimId::Nether, x, y, z)),
+            "a Nether gravity block books its callback instead of falling inline"
+        );
+        assert_eq!(
+            block_at_dim(DimId::Nether, x, y, z),
+            sand,
+            "the block is still in the world on the tick it was exposed"
+        );
+        // The callback is due two game ticks later, so this tick does nothing.
+        pending_fall_tick();
+        assert_eq!(block_at_dim(DimId::Nether, x, y, z), sand);
+        assert_eq!(
+            falling().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            spawned_before,
+            "no falling entity inside the two-game-tick window"
+        );
+
+        // A replacement inside the window cancels the callback, like the Overworld.
+        set_block_dim(DimId::Nether, x, y, z, stone);
+        TICK_IDX.fetch_add(server_ticks(FALLING_BLOCK_DELAY_GT), Ordering::Relaxed);
+        pending_fall_tick();
+        assert_eq!(
+            block_at_dim(DimId::Nether, x, y, z),
+            stone,
+            "a replaced gravity block stays put"
+        );
+        assert_eq!(
+            falling().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            spawned_before,
+            "a cancelled callback spawns no entity"
+        );
+        assert!(
+            pending_falls()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "the collected callback released its reservation"
+        );
+
+        // An untouched block does fall, on the callback's own tick.
+        set_block_dim(DimId::Nether, x, y, z, sand);
+        note_falling_dim(DimId::Nether, x, y, z);
+        TICK_IDX.fetch_add(server_ticks(FALLING_BLOCK_DELAY_GT), Ordering::Relaxed);
+        pending_fall_tick();
+        assert_eq!(
+            block_at_dim(DimId::Nether, x, y, z),
+            air,
+            "the due callback claims the block"
+        );
+        let spawned = falling()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|f| f.x == f64::from(x) + 0.5 && f.z == f64::from(z) + 0.5)
+            .count();
+        assert_eq!(spawned, 1, "exactly one falling entity, in the Nether");
+
+        // Restore the world, the region and the entity pool this test touched.
+        *falling().lock().unwrap_or_else(|e| e.into_inner()) = saved_falls;
+        pending_falls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        for (py, st) in before {
+            set_block_dim(DimId::Nether, x, py, z, st);
+        }
+        {
+            let mut region = region().lock().unwrap_or_else(|e| e.into_inner());
+            region.hot = saved_region.0;
+            region.warm = saved_region.1;
+            region.sig = None;
         }
     }
 }
@@ -37398,6 +37626,9 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         // `tickChunk` random ticks), then pending block events. The subsystem
         // buckets below follow that layout.
         run("scheduled_blocks", scheduled_block_tick);
+        // The same `ServerLevel.tick` phase for the dimensions the native queue
+        // cannot address: Nether/End gravity callbacks booked two game ticks out.
+        run("pending_falls", pending_fall_tick);
         run("redstone", live_redstone_tick);
         run("generated_fluids", generated_fluid_tick);
         run("water", water_tick);
@@ -37539,12 +37770,12 @@ fn live_anvil_save_tick_if_enabled() {
 
 /// The line `--version` prints: the engine name, the build tag and the vanilla
 /// release/protocol pair it speaks.
-const MEGU_VERSION_LINE: &str = "Megu (megu) 0.1.0-beta.16 (Minecraft 1.21.1 / 26.3, Protocol 767)";
+const MEGU_VERSION_LINE: &str = "Megu (megu) 0.1.0-beta.17 (Minecraft 1.21.1 / 26.3, Protocol 767)";
 
 /// `--help` output: every flag a first boot can take, and what each one does.
 /// Printed and exited before the world, the config or a socket exists.
 const MEGU_CLI_USAGE: &str = "\
-Megu v0.1.0-beta.16 - clean-room Rust Minecraft engine (Minecraft 1.21.1 / 26.3, protocol 767)
+Megu v0.1.0-beta.17 - clean-room Rust Minecraft engine (Minecraft 1.21.1 / 26.3, protocol 767)
 
 USAGE:
     megu [options]
@@ -37583,7 +37814,7 @@ const MEGU_BANNER: &str = r#"
 | |  | || |___ | |_| | | |_| |
 |_|  |_||_____| \____|  \___/
 
-Megu v0.1.0-beta.16 - clean-room Rust Minecraft engine (1.21.1 / 26.3)
+Megu v0.1.0-beta.17 - clean-room Rust Minecraft engine (1.21.1 / 26.3)
 Let's blow past 20 TPS!
 "#;
 
@@ -48140,17 +48371,37 @@ mod stage12_lane1_wire_tests {
     fn weather_import_external_picks_up_direct_timer_writes() {
         let _world = world_guard();
         let _g = WeatherGuard::take();
-        // Mirror first so the import check sees a clean baseline.
-        weather_tick_once();
+        // Pin the state and the mirror it is checked against, so the direct
+        // writes below always read as an external write instead of colliding with
+        // whatever the previous fixture left behind.
+        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
+            VanillaWeatherState::from_saved(0, 1, 900, false, false);
+        MIRROR_RAIN.store(1, Ordering::Relaxed);
+        MIRROR_THUNDER.store(900, Ordering::Relaxed);
         // A direct store (the level.dat load path / skip_night) must be imported.
         RAINING.store(500, Ordering::Relaxed);
         THUNDERING.store(120, Ordering::Relaxed);
         weather_import_external();
+        {
+            let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(w.is_raining() && w.is_thundering());
+            assert_eq!(w.rain_time(), 500);
+            assert_eq!(w.thunder_time(), 120);
+        }
+        // The import is `ServerLevel.prepareWeather`: a persisted `raining`
+        // flag loads at full intensity (`rainLevel = 1.0`, and the thunder level
+        // with it), which is why a join sync and the first tick agree.
+        assert_eq!(rain_level_now(), 1.0);
+        assert_eq!(thunder_level_now(), 1.0);
+        // A clear import re-ramps from zero instead: `prepareWeather` only
+        // touches the levels while the persisted flag is raining.
+        RAINING.store(0, Ordering::Relaxed);
+        THUNDERING.store(0, Ordering::Relaxed);
+        weather_import_external();
         let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(w.is_raining() && w.is_thundering());
-        assert_eq!(w.rain_time(), 500);
-        assert_eq!(w.thunder_time(), 120);
-        // Levels re-ramp from zero after an external load, like a vanilla reload.
+        assert!(!w.is_raining() && !w.is_thundering());
+        assert_eq!(w.rain_time(), 0);
+        assert_eq!(w.thunder_time(), 0);
         assert_eq!(rain_level_now(), 0.0);
         assert_eq!(thunder_level_now(), 0.0);
     }
@@ -49999,6 +50250,103 @@ mod w10_root_parity_main_tests {
             reg.get_prop(writes_flow[0].1, "waterlogged").as_deref(),
             Some("false"),
             "flowing water must not waterlog placed blocks"
+        );
+    }
+
+    /// `StandingAndWallBlockItem.getStateForPlacement`: a horizontal face places
+    /// the wall twin, and the wall twin takes `facing` from that face because it
+    /// has no `rotation`. The retired suffix list knew `_torch`/`_sign`/`_skull`/
+    /// `_head` only, so a wall click with a banner or a hanging sign placed a
+    /// *standing* block inside the wall.
+    #[test]
+    fn wall_faces_place_the_wall_twin_of_banners_and_hanging_signs() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        // `RsDir::ALL`: 0 = Down, 1 = Up, 5 = East (a horizontal face).
+        assert_eq!(
+            placement_block_name("white_banner", 5).as_deref(),
+            Some("white_wall_banner")
+        );
+        assert_eq!(
+            placement_block_name("oak_hanging_sign", 5).as_deref(),
+            Some("oak_wall_hanging_sign"),
+            "`oak_hanging_sign` must not strip through the `_sign` boundary"
+        );
+        // Floor (Up) and ceiling (Down) keep the standing block.
+        assert_eq!(
+            placement_block_name("white_banner", 1).as_deref(),
+            Some("white_banner")
+        );
+        assert_eq!(
+            placement_block_name("oak_hanging_sign", 0).as_deref(),
+            Some("oak_hanging_sign")
+        );
+        // The families the retired list did carry keep their twin, and a family
+        // with no wall block is not remapped to a name the registry lacks.
+        assert_eq!(
+            placement_block_name("oak_sign", 5).as_deref(),
+            Some("oak_wall_sign")
+        );
+        assert_eq!(
+            placement_block_name("soul_torch", 5).as_deref(),
+            Some("soul_wall_torch")
+        );
+        assert_eq!(
+            placement_block_name("white_carpet", 5).as_deref(),
+            Some("white_carpet")
+        );
+
+        let air = reg.state_of("minecraft:air", None);
+        let wall = |target: (i32, i32, i32)| PlacementCtx {
+            dim: DimId::Overworld,
+            clicked: (0, 63, 0),
+            face: 5,
+            cursor: (0.5, 0.5, 1.0),
+            yaw: 90.0,
+            pitch: 0.0,
+            sneaking: false,
+            target,
+            target_old: air,
+        };
+        let banner = placement_states(reg, "white_banner", &wall((1, 63, 0)))
+            .expect("wall banner placement")[0]
+            .1;
+        assert_eq!(reg.name_of(banner), "minecraft:white_wall_banner");
+        assert_eq!(
+            reg.get_prop(banner, "facing").as_deref(),
+            Some("east"),
+            "a wall banner faces the face it was clicked against"
+        );
+        assert_eq!(
+            reg.get_prop(banner, "rotation"),
+            None,
+            "a wall banner carries no `rotation` property"
+        );
+        let hanging = placement_states(reg, "oak_hanging_sign", &wall((1, 63, 0)))
+            .expect("wall hanging sign placement")[0]
+            .1;
+        assert_eq!(reg.name_of(hanging), "minecraft:oak_wall_hanging_sign");
+        assert_eq!(reg.get_prop(hanging, "facing").as_deref(), Some("east"));
+        assert_eq!(
+            reg.get_prop(hanging, "waterlogged").as_deref(),
+            Some("false"),
+            "the ceiling block's `waterlogged` is carried by the wall twin too"
+        );
+        // Standing placement keeps `rotation` (16 rotations) and no `facing`.
+        let floor = placement_states(reg, "white_banner", &PlacementCtx {
+            face: 1,
+            clicked: (0, 63, 0),
+            target: (0, 64, 0),
+            ..wall((0, 64, 0))
+        })
+        .expect("floor banner placement")[0]
+        .1;
+        assert_eq!(reg.name_of(floor), "minecraft:white_banner");
+        assert_eq!(
+            reg.get_prop(floor, "rotation").as_deref(),
+            Some("4"),
+            "yaw 90 is rotation 4"
         );
     }
 

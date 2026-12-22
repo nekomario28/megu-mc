@@ -49,13 +49,14 @@ def load_tool():
     return module
 
 
-def run_tool(*args):
+def run_tool(*args, cwd=None):
     return subprocess.run(
         [sys.executable, str(TOOL), *args],
         capture_output=True,
         text=True,
         timeout=600,
         check=False,
+        cwd=None if cwd is None else str(cwd),
     )
 
 
@@ -223,6 +224,100 @@ class LiveRunAgainstStandIn(unittest.TestCase):
                 {"client-install-and-upgrade", "prism-install-and-upgrade",
                  "staged-payload-executable-sanity"},
             )
+
+    def test_relative_input_paths_are_resolved_against_the_caller_cwd(self):
+        # release.yml calls the harness from the repository root with relative
+        # paths, while every install runs with `cwd=<sandbox>`. An unresolved
+        # relative `--client-bin` therefore points *inside* the sandbox and the
+        # installer dies with ENOENT on staged payloads. All five path inputs
+        # must be absolutized on the way in, so the exact CI command line passes
+        # from any working directory.
+        module = load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            module.write_fake_installer(base / "bin" / "megu-installer")
+            build = base / "build"
+            build.mkdir()
+            client = build / "megu-client-gpu"
+            client.write_bytes(b"MZ built client payload\n")
+            client.chmod(0o755)
+            server = build / "megu"
+            server.write_bytes(b"MZ built server payload\n")
+            server.chmod(0o755)
+            module.write_synthetic_jar(base / "megu-bootstrapper.jar")
+            result = run_tool(
+                "--installer", "bin/megu-installer",
+                "--client-bin", "build/megu-client-gpu",
+                "--server-bin", "build/megu",
+                "--bootstrap-jar", "megu-bootstrapper.jar",
+                "--sandbox", "sandbox",
+                "--json",
+                cwd=base,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["ok"], result.stdout)
+            self.assertEqual(
+                {entry["name"]: entry["status"] for entry in report["scenarios"]},
+                {"client-install-and-upgrade": "PASS",
+                 "prism-install-and-upgrade": "PASS",
+                 "staged-payload-executable-sanity": "PASS"},
+                result.stdout,
+            )
+            # The report's own sandbox path is absolute, which is the property
+            # the installer's `cwd` depends on.
+            self.assertTrue(Path(report["sandbox"]).is_absolute(), report["sandbox"])
+
+    def test_relative_payload_and_sandbox_paths_reach_the_installer_absolute(self):
+        # The live CI failure this guards, quoted from the beta.16 release run:
+        # on the runner `tempfile.mkdtemp(dir='launcher-qa/sandbox')` handed back
+        # the joined *relative* directory (`native launcher QA: sandbox
+        # launcher-qa/sandbox/megu-native-qa-<id>`), so the sandbox and every
+        # payload derived from it stayed relative to the checkout root.
+        # `megu-installer` then ran with `cwd=<sandbox>` and re-resolved its own
+        # relative `--minecraft-dir` / `--client-bin` from inside it, dying on a
+        # doubled sandbox prefix: "cannot stage launcher-qa/sandbox/<id>/client/
+        # .minecraft/bin/megu-client-gpu: No such file or directory (os error
+        # 2)". Emulate exactly that: relative arguments from the "checkout",
+        # child cwd inside the sandbox, all three scenarios must still pass.
+        module = load_tool()
+        results = []
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake = module.write_fake_installer(base / "bin" / "megu-installer")
+            source = base / "build"
+            source.mkdir()
+            client = source / "megu-client-gpu"
+            client.write_bytes(b"MZ built client payload\n")
+            client.chmod(0o755)
+            server = source / "megu"
+            server.write_bytes(b"MZ built server payload\n")
+            server.chmod(0o755)
+            module.write_synthetic_jar(base / "megu-bootstrapper.jar")
+
+            checkout = os.getcwd()
+            os.chdir(base)
+            try:
+                previous = module.stage_previous_release("payloads/previous")
+                build = module.stage_build(
+                    "payloads/build", "build/megu-client-gpu", "build/megu",
+                    "megu-bootstrapper.jar")
+                ctx = module.Ctx([sys.executable, str(fake)], "sandbox",
+                                 previous, build)
+                self.assertTrue(ctx.sandbox.is_absolute(), ctx.sandbox)
+                for path in (previous.client, previous.server, previous.jar,
+                             build.client, build.server, build.jar):
+                    with self.subTest(path=str(path)):
+                        self.assertTrue(Path(path).is_absolute(), path)
+                results = module.run_matrix(ctx)
+            finally:
+                os.chdir(checkout)
+        self.assertEqual(
+            {name: status for name, status, _problems in results},
+            {"client-install-and-upgrade": "PASS",
+             "prism-install-and-upgrade": "PASS",
+             "staged-payload-executable-sanity": "PASS"},
+        )
 
 
 class WorkflowWiring(unittest.TestCase):

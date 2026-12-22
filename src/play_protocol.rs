@@ -16436,6 +16436,16 @@ fn enter_portal(
         portal_state_is_named(arrival, arrival_block) || is_end_portal_state(arrival);
 }
 
+/// `ServerPlayer.getPortalTransitionTime`: the game ticks a player stands inside
+/// a portal before the transfer. Vanilla picks the rule from
+/// `player.getAbilities().invulnerable` — Creative and Spectator are, Adventure
+/// is not — so an adventure map pays `playersNetherPortalDefaultDelay` (80 GT)
+/// like Survival instead of inheriting the creative 1 GT. One owner for the
+/// choice, so no call site restates a game-mode comparison.
+fn nether_portal_transition_ticks(gm: u8) -> u32 {
+    players_nether_portal_delay_ticks(matches!(gm, 1 | 3)).max(0) as u32
+}
+
 /// Called after a movement frame. Returns whether a dimension transition happened.
 fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
@@ -16462,13 +16472,14 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     // a "seen portal" latch. Setting it on detection would short-circuit the
     // delay branch below on every later call, so a nonzero survival delay
     // could never complete.
-    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 0;
-    // `playersNetherPortalDefaultDelay` (survival, 80 GT = 4 s) and
-    // `playersNetherPortalCreativeDelay` (creative/spectator, 1 GT ≈ instant)
-    // are vanilla game ticks of 50 ms; a delay of 0 disables the wait. The
-    // gamerule read goes through the `player_mechanisms` hook (MEGA-W2 §2.3).
-    let delay_gt = players_nether_portal_delay_ticks(creative).max(0) as u32;
-    if delay_gt == 0 || (creative && delay_gt <= 1) {
+    // `playersNetherPortalDefaultDelay` (survival and adventure, 80 GT = 4 s) and
+    // `playersNetherPortalCreativeDelay` (creative/spectator, 1 GT) are vanilla
+    // game ticks of 50 ms. The gamerule read goes through the
+    // `player_mechanisms` hook (MEGA-W2 §2.3).
+    let delay_gt = nether_portal_transition_ticks(*me.gm.lock().unwrap_or_else(|e| e.into_inner()));
+    // A zero delay disables the wait, and a 1-GT delay completes on the tick the
+    // player enters (`portalTime` starts at 1), so both crossings are immediate.
+    if delay_gt <= 1 {
         enter_portal(me, st, bx, by, bz, yaw, pitch, view);
         return true;
     }
@@ -17900,6 +17911,33 @@ fn sign_facing_front(x: i32, z: i32, st: u32, px: f64, pz: f64) -> bool {
     let wrapped = (angle + 180.0).rem_euclid(360.0) - 180.0;
     wrapped.abs() <= 90.0
 }
+/// One item id the live play paths name by role, resolved from the item registry
+/// on first use.
+///
+/// `name_to_item` reads `megu_proto::V767_ITEMS`, a compiled-in 1.21.1 table, so
+/// the id resolves in a clean-room checkout without `assets/` and cannot drift
+/// from the registry a mod or a protocol revision installs. A numeric id written
+/// in production code would be a second, silently stale copy of that table.
+struct RegistryItem(OnceLock<Option<i64>>);
+
+impl RegistryItem {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// The id, or `None` when the registry has no such name.
+    fn id(&self, name: &'static str) -> Option<i64> {
+        *self.0.get_or_init(|| name_to_item(name))
+    }
+}
+
+static BOW_ITEM: RegistryItem = RegistryItem::new();
+static CROSSBOW_ITEM: RegistryItem = RegistryItem::new();
+static ARROW_ITEM: RegistryItem = RegistryItem::new();
+static INK_SAC_ITEM: RegistryItem = RegistryItem::new();
+static GLOW_INK_SAC_ITEM: RegistryItem = RegistryItem::new();
+static HONEYCOMB_ITEM: RegistryItem = RegistryItem::new();
+
 /// `SignBlock.useItemOn`/`useWithoutItem` plus the sign applicators
 /// (`minecraft:dye`, `glow_ink_sac`, `ink_sac`, `honeycomb`) on the side the
 /// player faces. Returns true when the click was consumed — a waxed sign
@@ -17963,9 +18001,9 @@ fn use_sign_item(
     };
     let item = held.0;
     let dye = dye_color_for_item(item);
-    let is_glow_ink = item == 942;
-    let is_ink = item == 941;
-    let is_honeycomb = item == 1221;
+    let is_glow_ink = Some(item) == GLOW_INK_SAC_ITEM.id("glow_ink_sac");
+    let is_ink = Some(item) == INK_SAC_ITEM.id("ink_sac");
+    let is_honeycomb = Some(item) == HONEYCOMB_ITEM.id("honeycomb");
     if dye.is_none() && !is_glow_ink && !is_ink && !is_honeycomb {
         return false;
     }
@@ -18009,7 +18047,12 @@ fn use_sign_item(
         }
         SignApply::Wax => m.is_waxed = true,
     });
-    let remaining = if gm == 0 {
+    // `ItemStack.consume` spends the dye/ink/honeycomb unless
+    // `player.hasInfiniteMaterials()` — Creative and Spectator keep it, every mode
+    // that can modify a sign pays for it.
+    let remaining = if ac_has_infinite_materials(gm) {
+        None
+    } else {
         held.1 -= 1;
         if held.1 == 0 {
             inv.remove(&inv_slot);
@@ -18017,8 +18060,6 @@ fn use_sign_item(
         } else {
             Some(held.clone())
         }
-    } else {
-        None
     };
     drop(inv);
     if let Some(stack) = remaining {
@@ -23830,12 +23871,20 @@ fn play_c2s_world_interaction_inner(
                     };
                     let quick_charge_ticks = u64::from((qc as u8).min(5)) * 5;
                     let crossbow_charge_ticks = server_ticks(25_u64.saturating_sub(quick_charge_ticks).max(1));
-                    let can_fire = if hit == 801 {
+                    // Which release rule applies is a registry fact, not an id
+                    // literal: `BowItem` releases on the drawn power, `CrossbowItem`
+                    // on its charge time, and a creative crossbow charges the
+                    // registry's own `arrow` from an empty inventory.
+                    let bow_item = BOW_ITEM.id("bow");
+                    let crossbow_item = CROSSBOW_ITEM.id("crossbow");
+                    let arrow_item = ARROW_ITEM.id("arrow");
+                    let held_role = Some(hit);
+                    let can_fire = if held_role == bow_item {
                         pow_f >= 0.1
                     } else {
                         draw_t >= crossbow_charge_ticks
                     };
-                    if hit == 1192 && can_fire {
+                    if held_role == crossbow_item && can_fire {
                         // Crossbows charge into `charged_projectiles` here;
                         // the next right-click is what fires. Multishot stores
                         // the vanilla three projectile entries.
@@ -23848,7 +23897,7 @@ fn play_c2s_world_interaction_inner(
                             let projectile = ammo
                                 .as_ref()
                                 .map(|(_, stack)| (stack.0, 1, stack.2.clone()))
-                                .unwrap_or((802, 1, Vec::new()));
+                                .unwrap_or((arrow_item.unwrap_or(0), 1, Vec::new()));
                             if !creative {
                                 if let Some((slot, _)) = ammo {
                                     let consumed = {
@@ -23890,16 +23939,15 @@ fn play_c2s_world_interaction_inner(
                         }
                         return PlayPacketControl::Skip;
                     }
-                    if let (true, true, Some(asl)) =
-                        ((hit == 801 || hit == 1192), can_fire, arrow_slot)
-                    {
+                    let holds_launcher = held_role == bow_item || held_role == crossbow_item;
+                    if let (true, Some(asl)) = (holds_launcher && can_fire, arrow_slot) {
                         let ammo_stack = me
                             .inv
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get(&asl)
                             .cloned()
-                            .unwrap_or((802, 1, Vec::new()));
+                            .unwrap_or((arrow_item.unwrap_or(0), 1, Vec::new()));
                         let ammo_name = item_to_name(ammo_stack.0).unwrap_or("arrow");
                         let arrow_kind: u8 = if ammo_name == "spectral_arrow" { 2 } else { 0 };
                         let arrow_comps: Comps = if ammo_name == "tipped_arrow" {
@@ -23952,7 +24000,7 @@ fn play_c2s_world_interaction_inner(
                         let pw = enchant_level(&held_c, 25);
                         let fl = enchant_level(&held_c, 12);
                         let pu = enchant_level(&held_c, 28);
-                        let pi = if hit == 1192 {
+                        let pi = if held_role == crossbow_item {
                             enchant_level(&held_c, 24)
                         } else {
                             0
@@ -23963,7 +24011,7 @@ fn play_c2s_world_interaction_inner(
                         // 1.0 through `Projectile.shoot`'s triangular spread,
                         // and `critArrow` only on a fully-drawn bow.
                         let pow = f64::from(pow_f);
-                        let (velocity, crit) = if hit == 1192 {
+                        let (velocity, crit) = if held_role == crossbow_item {
                             (3.15 * pow, false)
                         } else {
                             (3.0 * pow, pow_f >= 1.0)
@@ -24007,7 +24055,7 @@ fn play_c2s_world_interaction_inner(
                         // `getUpVector` — `projectile_spread_degrees` gives
                         // {0, -10, +10} for the three `projectile_count`
                         // entries multishot's `+2` effect produces.
-                        if hit == 1192 && enchant_level(&held_c, 23) > 0 {
+                        if held_role == crossbow_item && enchant_level(&held_c, 23) > 0 {
                             let up = megu_core::projectile::up_vector(
                                 f64::from(pitch),
                                 f64::from(yaw),
@@ -24053,7 +24101,7 @@ fn play_c2s_world_interaction_inner(
                         // spawn streams via interest_tick
                         play_world_sound(
                             projectile_dim,
-                            if hit == 1192 {
+                            if held_role == crossbow_item {
                                 "item.crossbow.shoot"
                             } else {
                                 "entity.arrow.shoot"
@@ -34882,6 +34930,48 @@ mod p5c_live_tests {
         *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 
+    /// `ServerPlayer.getPortalTransitionTime` keys the delay on
+    /// `getAbilities().invulnerable`: Creative and Spectator are invulnerable and
+    /// cross in the creative 1 GT, Survival and Adventure wait the 80 GT default.
+    /// Adventure used to be grouped with Creative (`gm != 0`), so an adventure
+    /// map crossed a Nether portal on the tick it stepped in.
+    #[test]
+    fn nether_portal_transition_time_is_creative_and_spectator_only() {
+        let _rules = Rules::take(&[
+            "playersNetherPortalDefaultDelay",
+            "playersNetherPortalCreativeDelay",
+        ]);
+        _rules.set("playersNetherPortalDefaultDelay", 80);
+        _rules.set("playersNetherPortalCreativeDelay", 1);
+        assert_eq!(
+            nether_portal_transition_ticks(0),
+            80,
+            "survival waits 80 GT"
+        );
+        assert_eq!(
+            nether_portal_transition_ticks(2),
+            80,
+            "adventure waits like survival, not like creative"
+        );
+        assert_eq!(
+            nether_portal_transition_ticks(1),
+            1,
+            "creative crosses in 1 GT"
+        );
+        assert_eq!(
+            nether_portal_transition_ticks(3),
+            1,
+            "spectator is invulnerable too"
+        );
+        // The creative rule is its own key: a raised default never reaches the
+        // invulnerable modes, and the creative value never reaches the others.
+        _rules.set("playersNetherPortalDefaultDelay", 200);
+        assert_eq!(nether_portal_transition_ticks(0), 200);
+        assert_eq!(nether_portal_transition_ticks(2), 200);
+        assert_eq!(nether_portal_transition_ticks(1), 1);
+        assert_eq!(nether_portal_transition_ticks(3), 1);
+    }
+
     #[test]
     fn w1_live_wire_end_nether_portal_block_is_a_noop() {
         crate::test_support::require_vanilla_data();
@@ -39273,6 +39363,10 @@ mod gap_s2c_18_tests {
         assert_eq!(payload, vec![1, 0, 0, 0, 2, 0, 0, 0, 1, 3, 9, 8, 7]);
     }
 
+    /// The `/fillbiome` override is encoded against the dense vanilla biome
+    /// registry, so the cell only *changes* the encoding in a checkout that
+    /// carries the base pack (`datapacks/vanilla`). The container layout itself
+    /// is registry-independent and is pinned in both.
     #[test]
     fn gap_s2c_18_chunk_biome_data_applies_override() {
         // Touches process-global server state; serialized on the world guard.
@@ -39286,7 +39380,9 @@ mod gap_s2c_18_tests {
         let with = chunk_biome_data(dim, 0, 0, &overrides);
         let without = chunk_biome_data(dim, 0, 0, &HashMap::new());
         assert!(!with.is_empty(), "every section carries a biome container");
-        assert_ne!(with, without, "the /fillbiome cell changes the encoding");
+        if !crate::worldgen::BIOME64.ids().is_empty() {
+            assert_ne!(with, without, "the /fillbiome cell changes the encoding");
+        }
     }
 
     #[test]
@@ -39434,8 +39530,13 @@ mod gap_s2c_18_tests {
     fn gap_s2c_18_update_tags_tag_resolvers() {
         assert_eq!(tag_item_wire_id("minecraft:stone"), Some(1));
         assert_eq!(tag_item_wire_id("minecraft:not_a_real_item"), None);
-        assert_eq!(tag_biome_wire_id("minecraft:plains"), Some(39));
-        assert_eq!(tag_biome_wire_id("minecraft:not_a_biome"), None);
+        // `plains` is a base-pack biome: with no `datapacks/vanilla` the registry
+        // is empty and every biome is registered dynamically, so there is no
+        // dense slot 39 to answer.
+        if !crate::worldgen::BIOME64.ids().is_empty() {
+            assert_eq!(tag_biome_wire_id("minecraft:plains"), Some(39));
+            assert_eq!(tag_biome_wire_id("minecraft:not_a_biome"), None);
+        }
         assert_eq!(tag_fluid_wire_id("minecraft:water"), Some(2));
         assert_eq!(tag_fluid_wire_id("minecraft:lava"), Some(4));
         assert_eq!(tag_fluid_wire_id("minecraft:not_a_fluid"), None);

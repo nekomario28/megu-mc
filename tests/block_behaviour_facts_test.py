@@ -79,6 +79,36 @@ copied, and they are guarded the same way:
                        (174 blocks) with its exact pairs, and `None` for everything else.
                        TNT 15/100, planks 5/20, wool 30/60, short grass 60/100 and coal
                        block 5/5 are the anchors a swapped or widened table breaks.
+
+Extractor version 8 adds five columns and four tables, and `ExtractorV8Facts` guards them:
+
+  blocksMotion         BlockStateBase.blocksMotion(): `isSolid()` minus cobweb and bamboo
+                       sapling, 834 of 1,060 blocks. The two exclusions are the anchors that
+                       separate it from `isSolid()`; `bamboo` and `ladder` separate it from
+                       "the collision shape is empty".
+  shapeCheckBlock      StructurePiece.SHAPE_CHECK_BLOCKS: exactly the eleven blocks a structure
+                       piece re-asks its shape for. Not a tag and not a suffix family — a cherry,
+                       crimson, warped or bamboo fence and a soul torch stay out.
+  overridesUpdateShape whether the block's own class declares BlockBehaviour.updateShape, 654 of
+                       1,060 blocks. `mud` and `piston` inherit it; `barrier` and `note_block`
+                       override it for a reason that is not a shape, which is why both sides are
+                       pinned by family instead of by name.
+  randomizableContainer
+                       whether the block's block entity implements RandomizableContainer: 17
+                       shulker boxes plus barrel, chest, trapped chest, hopper, dispenser,
+                       dropper, crafter and decorated pot. The pot is the anchor that proves the
+                       predicate is the interface and not the randomizable container base class.
+  legacyIronGolemFloorBlocked
+                       SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn negated with the cell above
+                       fixed to air: the blacklist half (cobweb, cactus, a glass pane, conduit,
+                       ice, TNT, glowstone, a beacon, a sea lantern, frosted ice, tinted glass,
+                       glass, every stained glass and pane, every leaves block) plus the solidity
+                       half, with powder snow the one non-solid block vanilla allows.
+  the four registry tables
+                       basalt_columns_cannot_place_on, blackstone_replacements, boss_bar_colors
+                       and chat_formattings: the feature's ten refused blocks in jar order, the
+                       processor's twenty-three swaps, and the two ordered name lists the
+                       boss-bar and chat packets carry as ordinals.
 """
 
 import json
@@ -258,6 +288,102 @@ FIRE_ODDS_PAIRS = {
     (15, 60): 2,
     (15, 20): 1,
 }
+# `BlockStateBase.blocksMotion()`: `isSolid()` minus cobweb and bamboo sapling, so the two
+# excluded blocks are the anchors that separate it from `isSolid()` and `bamboo` (a stalk, which
+# does block motion) separates it from "the collision shape is empty".
+BLOCKS_MOTION_FALSE = ("air", "cave_air", "void_air", "water", "lava", "cobweb",
+                       "bamboo_sapling", "ladder", "lily_pad", "snow", "sea_pickle", "scaffolding",
+                       "azalea", "flowering_azalea", "white_carpet", "moss_carpet",
+                       "powder_snow", "redstone_wire", "tripwire", "vine", "glow_lichen", "torch",
+                       "soul_torch", "kelp", "tall_seagrass", "sugar_cane", "nether_portal",
+                       "structure_void", "light", "small_dripleaf", "big_dripleaf")
+BLOCKS_MOTION_TRUE = ("stone", "dirt", "cobblestone", "grass_block", "dirt_path", "hopper",
+                      "oak_fence_gate", "cobblestone_wall", "oak_pressure_plate",
+                      "stone_pressure_plate", "oak_fence", "nether_brick_fence", "iron_bars",
+                      "glass", "chest", "oak_slab", "oak_sign", "oak_stairs", "sand", "obsidian",
+                      "tnt", "piston", "moving_piston", "piston_head", "mud", "soul_sand",
+                      "honey_block", "composter", "cauldron", "water_cauldron", "bamboo",
+                      "oak_door", "oak_trapdoor", "barrier")
+# `StructurePiece.SHAPE_CHECK_BLOCKS`: exactly eleven blocks, and neither a tag nor a family —
+# a cherry fence, a soul torch and a glass pane are the neighbours that stay out.
+SHAPE_CHECK_BLOCKS = ("nether_brick_fence", "torch", "wall_torch", "oak_fence", "spruce_fence",
+                      "dark_oak_fence", "acacia_fence", "birch_fence", "jungle_fence", "ladder",
+                      "iron_bars")
+SHAPE_CHECK_EXCLUDED = ("cherry_fence", "mangrove_fence", "crimson_fence", "soul_torch",
+                        "glass_pane", "stone", "copper_bulb")
+# `BlockBehaviour.updateShape` overrides, from the declaring class of the block's own hierarchy.
+# `mud` and `piston` inherit the base declaration; `barrier` and `note_block` override it.
+UPDATE_SHAPE_TRUE = ("azalea", "flowering_azalea", "oak_fence", "nether_brick_fence", "torch",
+                     "soul_torch", "water", "lava", "sand", "chest", "oak_stairs", "fire",
+                     "cactus", "iron_bars", "kelp", "vine", "glow_lichen", "oak_slab",
+                     "grass_block", "soul_sand", "oak_door", "oak_trapdoor", "oak_fence_gate",
+                     "wheat", "mud_brick_wall", "barrier", "note_block")
+UPDATE_SHAPE_FALSE = ("stone", "dirt", "air", "obsidian", "mud", "oak_planks", "oak_log",
+                      "bedrock", "cobblestone", "glass", "piston", "honey_block", "sponge",
+                      "slime_block")
+# `RandomizableContainer`: the interface that carries a loot table. Every shulker box (17), the
+# eight other containers a bastion/structure can fill, and no plain container.
+RANDOMIZABLE_CONTAINERS = frozenset({
+    "barrel", "chest", "trapped_chest", "hopper", "dispenser", "dropper", "crafter",
+    "decorated_pot", "shulker_box", "white_shulker_box", "orange_shulker_box",
+    "magenta_shulker_box", "light_blue_shulker_box", "yellow_shulker_box", "lime_shulker_box",
+    "pink_shulker_box", "gray_shulker_box", "light_gray_shulker_box", "cyan_shulker_box",
+    "purple_shulker_box", "blue_shulker_box", "brown_shulker_box", "green_shulker_box",
+    "red_shulker_box", "black_shulker_box",
+})
+RANDOMIZABLE_EXCLUDED = ("furnace", "blast_furnace", "smoker", "brewing_stand", "ender_chest",
+                         "jukebox", "chiseled_bookshelf", "beacon", "campfire", "lectern", "stone")
+# `SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn` negated, with the cell above fixed to air:
+# the blacklist half (cobweb, cactus, a glass pane, conduit, ice, TNT, glowstone, a beacon, a sea
+# lantern, frosted ice, tinted glass, glass, every stained glass and pane, every leaves block)
+# plus the solidity half.
+GOLEM_BLOCKED = ("cobweb", "cactus", "glass_pane", "conduit", "ice", "tnt", "glowstone", "beacon",
+                 "sea_lantern", "frosted_ice", "tinted_glass", "glass", "white_stained_glass",
+                 "white_stained_glass_pane", "oak_leaves", "air", "water", "lava", "torch",
+                 "oak_sapling", "redstone_wire", "snow", "ladder")
+GOLEM_ALLOWED = ("stone", "dirt", "dirt_path", "hopper", "powder_snow", "oak_slab", "sand",
+                 "gravel", "mud", "oak_planks", "grass_block", "oak_fence_gate",
+                 "cobblestone_wall", "oak_pressure_plate", "barrier", "honey_block", "soul_sand")
+# `BasaltColumnsFeature`'s cannot-place-on list, in jar order, and the neighbours that stay out.
+BASALT_CANNOT_PLACE_ON = ("minecraft:lava", "minecraft:bedrock", "minecraft:magma_block",
+                          "minecraft:soul_sand", "minecraft:nether_bricks",
+                          "minecraft:nether_brick_fence", "minecraft:nether_brick_stairs",
+                          "minecraft:nether_wart", "minecraft:chest", "minecraft:spawner")
+BASALT_PLACEABLE = ("minecraft:stone", "minecraft:netherrack", "minecraft:obsidian",
+                    "minecraft:cobblestone", "minecraft:blackstone", "minecraft:basalt")
+# `BlackstoneReplacementStructureProcessor.INSTANCE`'s map: every cobblestone-family block
+# collapses onto its blackstone counterpart and iron bars become chains.
+BLACKSTONE_REPLACEMENTS = {
+    "minecraft:cobblestone": "minecraft:blackstone",
+    "minecraft:cobblestone_slab": "minecraft:blackstone_slab",
+    "minecraft:cobblestone_stairs": "minecraft:blackstone_stairs",
+    "minecraft:cobblestone_wall": "minecraft:blackstone_wall",
+    "minecraft:mossy_cobblestone": "minecraft:blackstone",
+    "minecraft:mossy_cobblestone_slab": "minecraft:blackstone_slab",
+    "minecraft:mossy_cobblestone_stairs": "minecraft:blackstone_stairs",
+    "minecraft:mossy_cobblestone_wall": "minecraft:blackstone_wall",
+    "minecraft:stone": "minecraft:polished_blackstone",
+    "minecraft:stone_slab": "minecraft:polished_blackstone_slab",
+    "minecraft:stone_stairs": "minecraft:polished_blackstone_stairs",
+    "minecraft:smooth_stone_slab": "minecraft:polished_blackstone_slab",
+    "minecraft:stone_bricks": "minecraft:polished_blackstone_bricks",
+    "minecraft:stone_brick_slab": "minecraft:polished_blackstone_brick_slab",
+    "minecraft:stone_brick_stairs": "minecraft:polished_blackstone_brick_stairs",
+    "minecraft:stone_brick_wall": "minecraft:polished_blackstone_brick_wall",
+    "minecraft:mossy_stone_bricks": "minecraft:polished_blackstone_bricks",
+    "minecraft:mossy_stone_brick_slab": "minecraft:polished_blackstone_brick_slab",
+    "minecraft:mossy_stone_brick_stairs": "minecraft:polished_blackstone_brick_stairs",
+    "minecraft:mossy_stone_brick_wall": "minecraft:polished_blackstone_brick_wall",
+    "minecraft:chiseled_stone_bricks": "minecraft:chiseled_polished_blackstone",
+    "minecraft:cracked_stone_bricks": "minecraft:cracked_polished_blackstone_bricks",
+    "minecraft:iron_bars": "minecraft:chain",
+}
+# The two ordered name lists: the packets carry the ordinal, so the order is the fact.
+BOSS_BAR_COLORS = ("pink", "blue", "red", "green", "yellow", "purple", "white")
+CHAT_FORMATTINGS = ("black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
+                    "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple",
+                    "yellow", "white", "obfuscated", "bold", "strikethrough", "underline",
+                    "italic", "reset")
 
 
 def block_rows():
@@ -289,6 +415,11 @@ def behaviour_row(**overrides):
         "isSolidRender": "true",
         "isSuffocating": "true",
         "fireOdds": "-",
+        "blocksMotion": "true",
+        "shapeCheckBlock": "false",
+        "overridesUpdateShape": "false",
+        "randomizableContainer": "false",
+        "legacyIronGolemFloorBlocked": "false",
     }
     fields.update(overrides)
     return "\t".join(["B", fields["name"], fields["push"], fields["instrument"],
@@ -298,11 +429,28 @@ def behaviour_row(**overrides):
                       fields["walkPathLand"], fields["placementFacing"],
                       fields["canBeReplaced"], fields["isFallingBlock"],
                       fields["isRedstoneConductor"], fields["isSolidRender"],
-                      fields["isSuffocating"], fields["fireOdds"]])
+                      fields["isSuffocating"], fields["fireOdds"],
+                      fields["blocksMotion"], fields["shapeCheckBlock"],
+                      fields["overridesUpdateShape"], fields["randomizableContainer"],
+                      fields["legacyIronGolemFloorBlocked"]])
 
 
-def parse_rows(*rows, blocks=("stone", "ice"), proto_items=()):
-    return facts_module.parse("\n".join(rows), list(blocks), list(proto_items))
+def section_rows():
+    """The four registry-wide tables, as the oracle emits them."""
+    return (
+        ["BC\t" + name for name in BASALT_CANNOT_PLACE_ON]
+        + ["BR\t" + from_name + "\t" + to_name
+           for from_name, to_name in BLACKSTONE_REPLACEMENTS.items()]
+        + ["BBC\t" + name for name in BOSS_BAR_COLORS]
+        + ["CF\t" + name for name in CHAT_FORMATTINGS]
+    )
+
+
+def parse_rows(*rows, blocks=("stone", "ice"), proto_items=(), sections=None):
+    if sections is None:
+        sections = section_rows()
+    return facts_module.parse("\n".join(list(rows) + list(sections)), list(blocks),
+                              list(proto_items))
 
 
 class ArtifactFacts(unittest.TestCase):
@@ -545,6 +693,151 @@ class ArtifactFacts(unittest.TestCase):
             self.assertIsNone(self.rows[name]["fireOdds"], name)
 
 
+class ExtractorV8Facts(unittest.TestCase):
+    """The five columns and four tables added with extractor_version 8.
+
+    Each group pins both sides of the fact's boundary and its whole membership, because the point
+    of every one of them is a hand-written Rust table whose failure mode was a plausible-looking
+    name list: `blocksMotion` is `isSolid` minus exactly two blocks, the shape-check set is
+    neither a tag nor a suffix family, the updateShape override is a property of the class
+    hierarchy, the loot-table interface is not the block-entity base class, and the golem floor is
+    one vanilla lambda that mixes a blacklist with a solidity test.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not ASSET.is_file():
+            raise unittest.SkipTest(
+                f"artifact absent ({ASSET}); generate it with "
+                "`python3 tools/block_behaviour_facts.py --write`")
+        cls.artifact = json.loads(ASSET.read_text(encoding="utf-8"))
+        cls.rows = {row["name"]: row for row in cls.artifact["blocks"]}
+
+    def test_every_block_row_carries_the_five_new_columns(self):
+        for name, row in self.rows.items():
+            for column in ("blocksMotion", "shapeCheckBlock", "overridesUpdateShape",
+                           "randomizableContainer", "legacyIronGolemFloorBlocked"):
+                self.assertIn(column, row, name)
+                self.assertIsInstance(row[column], bool, f"{name} {column}")
+
+    def test_blocks_motion_answers_the_collision_predicate(self):
+        blocked = {name for name, row in self.rows.items() if row["blocksMotion"]}
+        self.assertEqual(len(blocked), 834)
+        for name in BLOCKS_MOTION_TRUE:
+            self.assertTrue(self.rows[name]["blocksMotion"], name)
+        for name in BLOCKS_MOTION_FALSE:
+            self.assertFalse(self.rows[name]["blocksMotion"], name)
+
+    def test_blocks_motion_is_not_is_solid_and_not_the_collision_shape(self):
+        # The two blocks that separate `blocksMotion` from `isSolid`: both are solid (a cobweb
+        # sets `forceSolidOn`, a bamboo sapling is a full collision cube in vanilla's solid
+        # sense) and neither stops motion.
+        for name in ("cobweb", "bamboo_sapling"):
+            self.assertFalse(self.rows[name]["blocksMotion"], name)
+        # And the pair that separates it from "the collision shape is empty": a bamboo stalk has
+        # a collision box and blocks motion, a ladder has one and does not.
+        self.assertTrue(self.rows["bamboo"]["blocksMotion"])
+        self.assertFalse(self.rows["ladder"]["blocksMotion"])
+        # A slab, a sign and a fence gate carry collision boxes and answer the predicate
+        # positively; a carpet and a torch do not.
+        for name in ("oak_slab", "oak_sign", "oak_fence_gate", "cobblestone_wall"):
+            self.assertTrue(self.rows[name]["blocksMotion"], name)
+        for name in ("white_carpet", "torch", "snow"):
+            self.assertFalse(self.rows[name]["blocksMotion"], name)
+
+    def test_the_shape_check_column_is_the_structure_piece_set(self):
+        checked = {name for name, row in self.rows.items() if row["shapeCheckBlock"]}
+        self.assertEqual(checked, set(SHAPE_CHECK_BLOCKS))
+        self.assertEqual(len(checked), 11)
+        for name in SHAPE_CHECK_EXCLUDED:
+            self.assertNotIn(name, checked, name)
+        # The two shapes the set exists for and the wall torch that is in it beside the torch.
+        self.assertTrue(self.rows["wall_torch"]["shapeCheckBlock"])
+        self.assertTrue(self.rows["iron_bars"]["shapeCheckBlock"])
+        self.assertFalse(self.rows["cobblestone_wall"]["shapeCheckBlock"])
+
+    def test_the_shape_check_column_is_not_a_suffix_family(self):
+        # A name-shaped approximation would catch every fence and every torch; vanilla's set is
+        # five wooden fences from before the nether woods, the two torches, a ladder and bars.
+        checked = {name for name, row in self.rows.items() if row["shapeCheckBlock"]}
+        self.assertNotIn("crimson_fence", checked)
+        self.assertNotIn("warped_fence", checked)
+        self.assertNotIn("bamboo_fence", checked)
+        self.assertTrue(self.rows["torch"]["shapeCheckBlock"])
+
+    def test_the_update_shape_override_column_follows_the_class_hierarchy(self):
+        overriding = {name for name, row in self.rows.items() if row["overridesUpdateShape"]}
+        self.assertEqual(len(overriding), 654)
+        for name in UPDATE_SHAPE_TRUE:
+            self.assertTrue(self.rows[name]["overridesUpdateShape"], name)
+        for name in UPDATE_SHAPE_FALSE:
+            self.assertFalse(self.rows[name]["overridesUpdateShape"], name)
+        # `FallingBlock` overrides `updateShape`, so the falling column and this one agree about
+        # sand; a plain solid block inherits the base declaration.
+        self.assertTrue(self.rows["sand"]["isFallingBlock"])
+        self.assertTrue(self.rows["sand"]["overridesUpdateShape"])
+        self.assertFalse(self.rows["stone"]["overridesUpdateShape"])
+
+    def test_the_randomizable_container_column_is_the_loot_table_interface(self):
+        carrying = {name for name, row in self.rows.items() if row["randomizableContainer"]}
+        self.assertEqual(carrying, RANDOMIZABLE_CONTAINERS)
+        self.assertEqual(len(carrying), 25)
+        for name in RANDOMIZABLE_EXCLUDED:
+            self.assertFalse(self.rows[name]["randomizableContainer"], name)
+        # `decorated_pot` implements the interface without extending the randomizable container
+        # block entity, which is why the column asks the interface.
+        self.assertTrue(self.rows["decorated_pot"]["randomizableContainer"])
+        self.assertTrue(self.rows["crafter"]["randomizableContainer"])
+
+    def test_the_golem_floor_column_is_the_legacy_strategy(self):
+        for name in GOLEM_BLOCKED:
+            self.assertTrue(self.rows[name]["legacyIronGolemFloorBlocked"], name)
+        for name in GOLEM_ALLOWED:
+            self.assertFalse(self.rows[name]["legacyIronGolemFloorBlocked"], name)
+        self.assertEqual(
+            sum(1 for row in self.rows.values() if row["legacyIronGolemFloorBlocked"]), 277)
+
+    def test_the_golem_floor_column_mixes_the_blacklist_with_solidity(self):
+        # The blacklist half: a solid block vanilla still refuses.
+        for name in ("cobweb", "ice", "tnt", "glowstone", "beacon", "sea_lantern", "glass",
+                     "tinted_glass", "frosted_ice", "conduit"):
+            self.assertTrue(self.rows[name]["legacyIronGolemFloorBlocked"], name)
+        # The solidity half, and the one non-solid block vanilla allows.
+        self.assertTrue(self.rows["torch"]["legacyIronGolemFloorBlocked"])
+        self.assertFalse(self.rows["powder_snow"]["legacyIronGolemFloorBlocked"])
+        # Every leaves block and every stained glass is refused by class, not by name suffix.
+        for name in ("oak_leaves", "azalea_leaves", "white_stained_glass",
+                     "black_stained_glass_pane"):
+            self.assertTrue(self.rows[name]["legacyIronGolemFloorBlocked"], name)
+
+    def test_the_basalt_table_is_the_features_list(self):
+        self.assertEqual(self.artifact["basalt_columns_cannot_place_on"],
+                         list(BASALT_CANNOT_PLACE_ON))
+        for name in BASALT_PLACEABLE:
+            self.assertNotIn(name, self.artifact["basalt_columns_cannot_place_on"], name)
+
+    def test_the_blackstone_table_is_the_processors_map(self):
+        self.assertEqual(self.artifact["blackstone_replacements"], BLACKSTONE_REPLACEMENTS)
+        # The four pairs a name-shaped guess gets wrong: an iron bar becomes a chain, and a
+        # smooth stone slab and a mossy cobblestone collapse onto the same blackstone slab.
+        for name in ("minecraft:iron_bars", "minecraft:smooth_stone_slab",
+                     "minecraft:cracked_stone_bricks", "minecraft:stone"):
+            self.assertIn(name, self.artifact["blackstone_replacements"], name)
+        self.assertEqual(
+            self.artifact["blackstone_replacements"]["minecraft:iron_bars"], "minecraft:chain")
+
+    def test_the_boss_bar_and_chat_name_lists_are_in_ordinal_order(self):
+        self.assertEqual(self.artifact["boss_bar_colors"], list(BOSS_BAR_COLORS))
+        self.assertEqual(self.artifact["chat_formattings"], list(CHAT_FORMATTINGS))
+        # The chat packet carries the ordinal, so `white` is 15, `obfuscated` 16 and `reset` 21.
+        formattings = self.artifact["chat_formattings"]
+        self.assertEqual(formattings.index("black"), 0)
+        self.assertEqual(formattings.index("white"), 15)
+        self.assertEqual(formattings.index("obfuscated"), 16)
+        self.assertEqual(formattings.index("reset"), 21)
+        self.assertEqual(len(formattings), 22)
+
+
 class PinParity(unittest.TestCase):
     """The tracked manifest is exactly what the generator writes for this artifact."""
 
@@ -708,6 +1001,96 @@ class ParserShapes(unittest.TestCase):
                       "1001,10", "15,1001", "1.5,20", "15, 100"):
             with self.assertRaises(SystemExit):
                 parse_rows(behaviour_row(fireOdds=value))
+
+    def test_parser_keeps_the_extractor_v8_columns(self):
+        facts = parse_rows(
+            behaviour_row(name="stone"),
+            behaviour_row(name="ice", instrument="chime", friction="0.98",
+                          blocksMotion="false", shapeCheckBlock="true",
+                          overridesUpdateShape="true", randomizableContainer="true",
+                          legacyIronGolemFloorBlocked="true"),
+            blocks=("stone", "ice"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertTrue(rows["stone"]["blocksMotion"])
+        self.assertFalse(rows["stone"]["shapeCheckBlock"])
+        self.assertFalse(rows["ice"]["blocksMotion"])
+        self.assertTrue(rows["ice"]["shapeCheckBlock"])
+        self.assertTrue(rows["ice"]["overridesUpdateShape"])
+        self.assertTrue(rows["ice"]["randomizableContainer"])
+        self.assertTrue(rows["ice"]["legacyIronGolemFloorBlocked"])
+
+    def test_parser_rejects_a_row_without_the_extractor_v8_columns(self):
+        short = "\t".join(behaviour_row(name="stone").split("\t")[:19])
+        with self.assertRaises(SystemExit):
+            parse_rows(short)
+
+    def test_parser_rejects_a_v8_column_that_is_not_a_boolean(self):
+        for column in ("blocksMotion", "shapeCheckBlock", "overridesUpdateShape",
+                       "randomizableContainer", "legacyIronGolemFloorBlocked"):
+            for value in ("yes", "1", "", "TRUE", "-", "true "):
+                with self.assertRaises(SystemExit):
+                    parse_rows(behaviour_row(**{column: value}))
+
+    def test_parser_keeps_the_four_registry_tables(self):
+        facts = parse_rows(behaviour_row(name="stone"), blocks=("stone",))
+        self.assertEqual(facts["basalt_columns_cannot_place_on"],
+                         list(BASALT_CANNOT_PLACE_ON))
+        self.assertEqual(facts["blackstone_replacements"], BLACKSTONE_REPLACEMENTS)
+        self.assertEqual(facts["boss_bar_colors"], list(BOSS_BAR_COLORS))
+        self.assertEqual(facts["chat_formattings"], list(CHAT_FORMATTINGS))
+        # The name lists are ordered, so the extractor must not sort them: `reset` stays last and
+        # `white` stays at ordinal 15.
+        self.assertEqual(facts["chat_formattings"][15], "white")
+        self.assertEqual(facts["chat_formattings"][-1], "reset")
+
+    def test_parser_rejects_an_incomplete_registry_table(self):
+        # Each table's row count is the jar's; a table that lost a row is a stale or truncated
+        # oracle, not a shorter version of the fact.
+        full = section_rows()
+        for kind, count in (("BC", len(BASALT_CANNOT_PLACE_ON)),
+                            ("BR", len(BLACKSTONE_REPLACEMENTS)),
+                            ("BBC", len(BOSS_BAR_COLORS)),
+                            ("CF", len(CHAT_FORMATTINGS))):
+            trimmed = [row for row in full if row.split("\t")[0] != kind]
+            keep = [row for row in full if row.split("\t")[0] == kind][1:]
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(name="stone"), blocks=("stone",),
+                           sections=trimmed + keep)
+            self.assertEqual(count, len([row for row in full if row.split("\t")[0] == kind]))
+
+    def test_parser_rejects_a_missing_registry_table(self):
+        with self.assertRaises(SystemExit):
+            parse_rows(behaviour_row(name="stone"), blocks=("stone",), sections=[])
+
+    def test_parser_rejects_a_repeated_or_malformed_table_row(self):
+        # A repeated member and a row without the namespace are both broken rows.
+        basalt = ["BC\t" + name for name in BASALT_CANNOT_PLACE_ON]
+        duplicated = [basalt[0].replace("minecraft:lava", "minecraft:bedrock")] + basalt[1:]
+        for rows in (
+                basalt + [basalt[0]],                        # an eleventh, repeated row
+                duplicated,                                  # ten rows with a repeat
+                [basalt[0].replace("minecraft:", "")] + basalt[1:],   # no namespace
+                [basalt[0] + "\textra"] + basalt[1:],        # a third field
+                ["BR\tminecraft:cobblestone\tblackstone"] + [row for row in section_rows()
+                                                             if row.split("\t")[0] != "BR"],
+        ):
+            sections = rows + [row for row in section_rows() if row.split("\t")[0] not in
+                               {item.split("\t")[0] for item in rows}]
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(name="stone"), blocks=("stone",), sections=sections)
+
+    def test_parser_rejects_a_name_list_entry_that_is_not_a_serialized_name(self):
+        for kind, bad in (("BBC", "Pink"), ("BBC", "light blue"), ("CF", "BLACK"),
+                          ("CF", "minecraft:black"), ("BBC", "")):
+            sections = [f"{kind}\t{bad}"] + [row for row in section_rows()
+                                             if row.split("\t")[0] != kind]
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(name="stone"), blocks=("stone",), sections=sections)
+
+    def test_parser_rejects_an_unknown_row_kind(self):
+        with self.assertRaises(SystemExit):
+            parse_rows("\t".join(["Z", "stone", "1"]), sections=section_rows(),
+                       blocks=("stone",))
 
 
 class GeneratorParity(unittest.TestCase):

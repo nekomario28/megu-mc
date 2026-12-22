@@ -640,37 +640,17 @@ impl CappedLimit {
 
 /// `BlackstoneReplaceProcessor`'s `ImmutableMap<Block, Block>`.
 ///
-/// Vanilla owner: `BlackstoneReplaceProcessor`, which builds the map in a static
-/// initializer from code — no `processor_list` document, datapack entry or registry file
-/// expresses it (the pack's 40 `processor_list` files carry `rule` processors and
-/// degradation percentages, never this replacement map). Per `AGENTS.md` that makes this
-/// debt, not parity completion: it stays a code table because vanilla keeps it as a code
-/// table, and the extractor that should own it is `tools/vanilla_data/Extract.java`,
-/// which already runs a class initializer against the pinned jar. The *opt-in* is
-/// data-driven already: a `ruined_portal` variant's `setups[].replace_with_blackstone`
-/// flag (read by `PortalSetup::parse`) is what selects the `BlackstoneReplace` processor
-/// for a placement.
+/// Vanilla owner: `BlackstoneReplaceProcessor`, which builds the map in a static initializer from
+/// code — no `processor_list` document, datapack entry or registry file expresses it (the pack's
+/// 40 `processor_list` files carry `rule` processors and degradation percentages, never this
+/// replacement map), so the map has to come from a jar read. It comes from the pinned behaviour
+/// artifact's `blackstone_replacements` section, which `tools/block_behaviour_facts.py` extracts
+/// out of that initializer; this function is the only reader.
 ///
-/// Keep it a table: do not spread these pairs into per-block conditionals, and do not
-/// widen it — the map's membership is a bytecode fact, not a heuristic.
+/// A block the map does not carry — and every block in a checkout with no artifact — answers
+/// `None`, which leaves the placement untouched instead of guessing a replacement.
 fn blackstone_replacement(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "minecraft:cobblestone" | "minecraft:mossy_cobblestone" => "minecraft:blackstone",
-        "minecraft:stone" => "minecraft:polished_blackstone",
-        "minecraft:stone_bricks" | "minecraft:mossy_stone_bricks" => "minecraft:polished_blackstone_bricks",
-        "minecraft:cobblestone_stairs" | "minecraft:mossy_cobblestone_stairs" => "minecraft:blackstone_stairs",
-        "minecraft:stone_stairs" => "minecraft:polished_blackstone_stairs",
-        "minecraft:stone_brick_stairs" | "minecraft:mossy_stone_brick_stairs" => "minecraft:polished_blackstone_brick_stairs",
-        "minecraft:cobblestone_slab" | "minecraft:mossy_cobblestone_slab" => "minecraft:blackstone_slab",
-        "minecraft:smooth_stone_slab" | "minecraft:stone_slab" => "minecraft:polished_blackstone_slab",
-        "minecraft:stone_brick_slab" | "minecraft:mossy_stone_brick_slab" => "minecraft:polished_blackstone_brick_slab",
-        "minecraft:stone_brick_wall" | "minecraft:mossy_stone_brick_wall" => "minecraft:polished_blackstone_brick_wall",
-        "minecraft:cobblestone_wall" | "minecraft:mossy_cobblestone_wall" => "minecraft:blackstone_wall",
-        "minecraft:chiseled_stone_bricks" => "minecraft:chiseled_polished_blackstone",
-        "minecraft:cracked_stone_bricks" => "minecraft:cracked_polished_blackstone_bricks",
-        "minecraft:iron_bars" => "minecraft:chain",
-        _ => return None,
-    })
+    crate::block_behaviour_facts().and_then(|facts| facts.blackstone_replacement(name))
 }
 
 fn sample_inclusive_lcg(a: i32, b: i32, rng: &mut crate::generation_math::Lcg) -> i32 {

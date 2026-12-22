@@ -1712,11 +1712,11 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     if me.is_spectator() || *lk(&me.hp) <= 0.0 || target == me.eid {
         return PlayPacketControl::Skip;
     }
-    // Cancel active blocking / eating / bow-draw state on melee attack so
-    // a player cannot remain permanently shielded or using an item while attacking.
-    *lk(&me.blocking) = false;
-    *lk(&me.eat_start) = None;
-    *lk(&me.bow_draw) = None;
+    // `Player.attack(Entity)` owns no item-use state: a swing leaves a raised
+    // shield, a drawn bow and an eaten bite exactly as the client shows them.
+    // Cancelling them belongs to `RELEASE_USE_ITEM`, a hotbar slot change and
+    // item-use completion (`LivingEntity.stopUsingItem` callers), so clearing
+    // them here desynced the server's shield/eat state from the client.
     // Universal mod gate: a registered `AttackEntityCallback` /
     // `AttackEntityEvent` hook may cancel the hit before any damage is
     // computed. One relaxed atomic load when no mod registered anything.
@@ -3014,8 +3014,13 @@ mod melee_dimension_tests {
         lk(clients()).retain(|c| c.eid != victim.eid);
     }
 
+    /// Vanilla `Player.attack(Entity)` touches no item-use state: a swing leaves
+    /// the shield raised, the bow drawn and the bite running until
+    /// `RELEASE_USE_ITEM`, a hotbar slot change or item-use completion stops
+    /// them. Clearing them on the attack desynced the shield/eat state the client
+    /// still shows, so a punch cancelled a block the player never released.
     #[test]
-    fn melee_attack_clears_blocking_eating_and_bow_draw() {
+    fn melee_attack_preserves_blocking_eating_and_bow_draw() {
         let _guard = world_guard();
         let (attacker, _a) = crate::effect_tests::client_pair();
         let (mut victim, _v) = crate::effect_tests::client_pair();
@@ -3025,14 +3030,27 @@ mod melee_dimension_tests {
         lk(clients()).push(Arc::clone(&victim));
 
         *lk(&attacker.blocking) = true;
-        *lk(&attacker.eat_start) = Some(Instant::now());
-        *lk(&attacker.bow_draw) = Some(Instant::now());
+        let eat = Instant::now();
+        *lk(&attacker.eat_start) = Some(eat);
+        let draw = Instant::now();
+        *lk(&attacker.bow_draw) = Some(draw);
 
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
 
-        assert!(!*lk(&attacker.blocking));
-        assert!(lk(&attacker.eat_start).is_none());
-        assert!(lk(&attacker.bow_draw).is_none());
+        assert!(
+            *lk(&attacker.blocking),
+            "the shield stays raised through a swing"
+        );
+        assert_eq!(
+            *lk(&attacker.eat_start),
+            Some(eat),
+            "the bite keeps the tick it started on"
+        );
+        assert_eq!(
+            *lk(&attacker.bow_draw),
+            Some(draw),
+            "the bow keeps the tick it started on"
+        );
 
         lk(clients()).retain(|c| c.eid != victim.eid);
     }

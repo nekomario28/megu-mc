@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Static checks for the platform GitHub Release workflow (stdlib only)."""
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -61,6 +65,22 @@ def yaml_sections(contents, indent):
                                  else len(contents)]
         for index, match in enumerate(matches)
     }
+
+
+def step_script(workflow, name):
+    """The `run:` body of the named step, dedented to column 0."""
+    lines = workflow.splitlines()
+    start = lines.index(f"      - name: {name}")
+    body = []
+    for line in lines[start + 1:]:
+        if line.startswith("      - name:"):
+            break
+        body.append(line)
+    if "        run: |" not in body:
+        raise AssertionError(f"step {name!r} has no `run: |` block")
+    script = body[body.index("        run: |") + 1:]
+    return "\n".join(line[10:] if line.startswith(" " * 10) else line
+                     for line in script) + "\n"
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
@@ -370,6 +390,63 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("--write-synthetic-jar", job)
         self.assertIn("tools/client_launcher/gen_launcher_profile.py", job)
 
+    def test_launcher_qa_jar_staging_finds_jdk21_on_windows(self):
+        script = step_script(self.workflow, "Stage bootstrapper jar for launcher QA")
+        # Git Bash names the launcher `javac.exe`, so a `bin/javac` probe alone
+        # silently skips a real Windows JDK 21.
+        for spelling in ('"$candidate_home/bin/javac"',
+                         '"$candidate_home/bin/javac.exe"'):
+            with self.subTest(spelling=spelling):
+                self.assertIn(spelling, script)
+        # A `C:\...` JAVA_HOME prepended verbatim puts a `:` right after the
+        # drive letter, so PATH splits there and the JDK-21 directory loses to
+        # the runner's default JDK 17: beta.16's windows-x64 lane died with
+        # "error: release version 21 not supported" from `javac --release 21`.
+        # The directory has to be converted to its POSIX spelling first.
+        #
+        # The stage step is `shell: bash` on every runner — Git Bash on Windows — so the null
+        # device it probes is the shell's own, spelled in two pieces: a raw `/dev/null` literal
+        # in a cross-OS test is what `tools/general_defect_audit.py`'s portability rule rejects
+        # (it cannot tell a shell redirect inside an asserted YAML string from an opened host
+        # path), and `os.devnull` would be `nul` on the Windows runner, where this assertion
+        # compares against the workflow's text rather than against this process's host.
+        null_device = "/" "dev/null"
+        self.assertIn(f"command -v cygpath >{null_device} 2>&1", script)
+        self.assertIn('javac_dir="$(cygpath -u "$javac_dir")"', script)
+        self.assertIn('export PATH="$javac_dir:$PATH"', script)
+        self.assertLess(script.index('javac_dir="$(cygpath -u "$javac_dir")"'),
+                        script.index('export PATH="$javac_dir:$PATH"'))
+        # Fail closed on the `javac` the generator actually resolves through
+        # PATH, not on the candidate directory that was picked: the JDK-21 flag
+        # is set exactly once, after that re-check, and a mismatch stages the
+        # synthetic jar instead of failing the release.
+        self.assertEqual(script.count("HAS_JDK21=1"), 1)
+        self.assertIn('path_major="$(javac_major javac)"', script)
+        self.assertLess(script.index('path_major="$(javac_major javac)"'),
+                        script.index("HAS_JDK21=1"))
+        self.assertIn("::warning::javac on PATH", script)
+        self.assertIn("--write-synthetic-jar", script)
+
+    def test_launcher_qa_jar_staging_covers_every_native_desktop_lane(self):
+        plan = self.jobs["matrix-plan"]
+        # macos-arm64 is a native runner, so the QA must run there (the beta.16
+        # release run did, and passed); the cross-compiled macos-x86_64 slice is
+        # the one whose artifacts that runner cannot execute.
+        self.assertIn(
+            '{"os": "macos-latest", "target": "macos-arm64", "rust_target": "",'
+            ' "kind": "desktop"}', plan)
+        self.assertIn(
+            '{"os": "macos-latest", "target": "macos-x86_64",'
+            ' "rust_target": "x86_64-apple-darwin", "kind": "cross"}', plan)
+        lines = self.workflow.splitlines()
+        for step in ("Stage bootstrapper jar for launcher QA",
+                     "Native launcher install/upgrade QA"):
+            with self.subTest(step=step):
+                index = lines.index(f"      - name: {step}")
+                self.assertEqual(
+                    lines[index + 1],
+                    "        if: matrix.kind == 'desktop' && matrix.rust_target == ''")
+
     def test_client_gpu_headless_probe_smoke(self):
         job = self.jobs["build-matrix"]
         self.assertIn(
@@ -460,6 +537,114 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("--prerelease", job)
         self.assertIn("gh release create", job)
         self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", job)
+
+
+STUB_PYTHON = """#!/bin/sh
+printf '%s\\n' "$*" >> "$PY_LOG"
+if [ "$2" = "--out-dir" ]; then
+  mkdir -p "$3"
+  : > "$3/megu-bootstrapper.jar"
+fi
+if [ "$2" = "--write-synthetic-jar" ]; then
+  : > "$3"
+fi
+exit 0
+"""
+
+STUB_CYGPATH = """#!/bin/sh
+printf '%s\\n' "$*" >> "$CYGPATH_LOG"
+printf '%s\\n' "$CYGPATH_TARGET"
+"""
+
+STUB_JAVAC = """#!/bin/sh
+echo "javac %s" >&2
+"""
+
+
+@unittest.skipUnless(shutil.which("bash"), "the workflow step is a bash script")
+class LauncherQaJarStagingStep(unittest.TestCase):
+    """Execute the extracted step against fake JDKs.
+
+    The step exists to give the launcher QA a bootstrapper jar without letting a
+    missing or mis-resolved JDK fail a release build, so both halves are pinned
+    by running it: a 17-only runner stages the synthetic jar, a reachable JDK 21
+    builds the real one, and a JDK-21 *directory* that the PATH conversion loses
+    still falls back instead of crashing on `--release 21`.
+    """
+
+    STEP = "Stage bootstrapper jar for launcher QA"
+
+    def setUp(self):
+        self.workflow = WORKFLOW.read_text(encoding="utf-8")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.jdk17 = self.root / "jdk17"
+        self.jdk21 = self.root / "jdk21"
+        self.write(self.bin / "python3", STUB_PYTHON)
+        self.write(self.bin / "cygpath", STUB_CYGPATH)
+        # The runner's default JDK, which the PATH conversion can leave in front.
+        self.write(self.bin / "javac", STUB_JAVAC % "17.0.12")
+        self.write(self.jdk17 / "bin" / "javac", STUB_JAVAC % "17.0.12")
+        self.write(self.jdk21 / "bin" / "javac", STUB_JAVAC % "21.0.5")
+
+    def write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def run_step(self, name, **extra):
+        work = self.root / name
+        work.mkdir()
+        script = work / "step.sh"
+        script.write_text(step_script(self.workflow, self.STEP), encoding="utf-8")
+        env = {
+            "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PY_LOG": str(work / "python.log"),
+            "CYGPATH_LOG": str(work / "cygpath.log"),
+        }
+        env.update({key: str(value) for key, value in extra.items()})
+        result = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", str(script)],
+            cwd=str(work), env=env, text=True, capture_output=True,
+            check=False, timeout=120,
+        )
+        return result, (work / "python.log").read_text() if (work / "python.log").is_file() else ""
+
+    def test_a_runner_without_jdk21_stages_the_synthetic_jar(self):
+        result, invoked = self.run_step(
+            "no-jdk21", JAVA_HOME_21_X64=self.jdk17)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--write-synthetic-jar", invoked)
+        self.assertNotIn("gen_launcher_profile.py", invoked)
+
+    def test_a_converted_jdk21_directory_builds_the_real_jar(self):
+        result, invoked = self.run_step(
+            "cygpath-jdk21", JAVA_HOME_21_X64=self.jdk21,
+            CYGPATH_TARGET=self.jdk21 / "bin")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("gen_launcher_profile.py", invoked)
+        self.assertNotIn("--write-synthetic-jar", invoked)
+        cygpath_calls = (self.root / "cygpath-jdk21" / "cygpath.log").read_text()
+        # The directory is converted, not injected verbatim.
+        self.assertIn("-u ", cygpath_calls)
+        self.assertIn(str(self.jdk21 / "bin"), cygpath_calls)
+
+    def test_a_lost_jdk21_directory_falls_back_instead_of_failing(self):
+        # The beta.16 windows-x64 shape: the `C:\...` directory was prepended
+        # verbatim, PATH split at the drive-letter colon, and the generator's
+        # `javac` resolved to the runner's JDK 17. The step must notice that the
+        # PATH now offers 17 and stage the synthetic jar, never crash.
+        result, invoked = self.run_step(
+            "path-split", JAVA_HOME_21_X64=self.jdk21,
+            CYGPATH_TARGET=self.jdk17 / "bin")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--write-synthetic-jar", invoked)
+        self.assertNotIn("gen_launcher_profile.py", invoked)
+        self.assertIn("::warning::javac on PATH reports '17'", result.stdout)
 
 
 if __name__ == "__main__":

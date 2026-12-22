@@ -4767,7 +4767,7 @@ mod aeronautics_and_dim_bridge_tests {
         let source = [100.0, 70.0, 0.0];
         let target = [500.0, 70.0, 0.0];
         let mut bridge = adb_lock();
-        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        portal_test_ship(&mut bridge, 1, DimId::Overworld);
         bridge
             .upsert_portal_gate(portal_gate(
                 41,
@@ -4888,7 +4888,7 @@ mod aeronautics_and_dim_bridge_tests {
         let source = [100.0, 70.0, 0.0];
         let target = [500.0, 70.0, 0.0];
         let mut bridge = adb_lock();
-        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        portal_test_ship(&mut bridge, 1, DimId::Overworld);
         bridge
             .upsert_portal_gate(portal_gate(
                 41,
@@ -5055,7 +5055,7 @@ mod aeronautics_and_dim_bridge_tests {
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let rider = 771_003;
         let mut bridge = adb_lock();
-        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        portal_test_ship(&mut bridge, 1, DimId::Overworld);
         // Put the aperture at the rider's eye level on a hull at y = 0, so the
         // segment the camera sweeps crosses the plane dead center.
         let eye_y = f64::from(player_eye_height_for_pose(PlayerEyePose::Standing));
@@ -5153,7 +5153,7 @@ mod aeronautics_and_dim_bridge_tests {
         let source = [0.0, 70.0, 0.0];
         let target = [300.0, 70.0, 0.0];
         let mut bridge = adb_lock();
-        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        portal_test_ship(&mut bridge, 1, DimId::Overworld);
         bridge
             .upsert_portal_gate(
                 portal_gate(
@@ -5224,7 +5224,7 @@ mod aeronautics_and_dim_bridge_tests {
         let source = [100.0, 70.0, 0.0];
         {
             let mut bridge = adb_lock();
-            portal_test_ship(&mut *bridge, 1, dim);
+            portal_test_ship(&mut bridge, 1, dim);
             bridge
                 .upsert_portal_gate(portal_gate(
                     41,

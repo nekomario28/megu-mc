@@ -12195,7 +12195,12 @@ mod p1_combat_tests {
         let wither_id = entity_spec_by_name("wither").expect("wither").id;
         let wither = test_mob_etype(9230, wither_id);
         *lk(&wither.pos) = (10.0, 80.0, 0.0, 0.0, 0.0);
-        *lk(&wither.hp) = 300.0;
+        // The bar's progress is `hp / Attributes.MAX_HEALTH`, so the two health
+        // steps are derived from the registry row the sync itself divides by: a
+        // literal 300 would saturate at 1.0 against the clean-room fallback row
+        // (every entity 20 HP) and the UpdateHealth step would never fire.
+        let max_hp = entity_max_health_1211(wither_id).max(1.0);
+        *lk(&wither.hp) = max_hp;
         let players = [LiveMobPlayer::new(&client)];
 
         // Spawn -> Action 0 (Add) with translate key `entity.minecraft.wither` and PURPLE (5).
@@ -12211,7 +12216,7 @@ mod p1_combat_tests {
         );
 
         // Damage -> Action 2 (UpdateHealth) with 0.5 progress.
-        *lk(&wither.hp) = 150.0;
+        *lk(&wither.hp) = max_hp * 0.5;
         sync_live_entity_bossbars(std::slice::from_ref(&wither), &players);
         let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
             .expect("wither bossbar UpdateHealth packet");

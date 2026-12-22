@@ -4541,39 +4541,19 @@ struct LegacyIronGolemBlockFacts {
 /// MEGU OWNER: this function, and [`legacy_iron_golem_block_facts_from_parts`]
 /// for the shape/property half.
 ///
-/// WHY THIS IS A CODE TABLE AND NOT A DATA READ: the predicate names block
-/// *classes* (`instanceof`), not a tag, and the block tags do not span it —
-/// `#minecraft:impermeable` is glass + stained glass + tinted glass with no
-/// panes at all, and nothing tags `cobweb`/`ice`/`tnt`/`glowstone`/`beacon`/
-/// `sea_lantern`/`frosted_ice`/`conduit` together. The jar-sourced alternative
-/// would be one generated column, and `assets/` has no spawn-strategy fact while
-/// no pinned extractor reads `SpawnUtil$Strategy` today.
-/// DEBT, per AGENTS.md: this belongs in a generated
-/// `assets/spawn_strategy_facts_1211.json` produced by a
-/// `tools/spawn_strategy_facts.py` oracle that reflects over
-/// `azh$a`'s lambda bodies the way `tools/villager_type_facts.py` reflects over
-/// the profession registry. Until that extractor exists this list is the
-/// hand-carried copy; the per-block test in
-/// `legacy_iron_golem_spawn_box_accepts_water_stream_and_valid_floors` pins it.
+/// The membership is a class fact, not a tag — `#minecraft:impermeable` is glass + stained
+/// glass + tinted glass with no panes at all, and nothing tags
+/// `cobweb`/`ice`/`tnt`/`glowstone`/`beacon`/`sea_lantern`/`frosted_ice`/`conduit` together — so
+/// it comes from the pinned behaviour artifact's per-block `legacyIronGolemFloorBlocked` column
+/// (`tools/block_behaviour_facts.py` reflects the `azh$a` lambda bodies the way
+/// `tools/villager_type_facts.py` reflects the profession registry). A checkout without the
+/// artifact, and a block the artifact does not carry, answer `false`: the direction that keeps a
+/// spawn attempt alive rather than refusing a floor the data cannot judge.
 fn legacy_iron_golem_floor_blacklisted(name: &str) -> bool {
     let name = villager_raid_vanilla_name(name);
-    matches!(
-        name,
-        "cobweb"
-            | "cactus"
-            | "glass_pane"
-            | "conduit"
-            | "ice"
-            | "tnt"
-            | "glowstone"
-            | "beacon"
-            | "sea_lantern"
-            | "frosted_ice"
-            | "tinted_glass"
-            | "glass"
-    ) || name.ends_with("_stained_glass_pane")
-        || name.ends_with("_stained_glass")
-        || name.ends_with("_leaves")
+    crate::block_behaviour_facts()
+        .and_then(|facts| facts.legacy_iron_golem_floor_blocked(name))
+        .unwrap_or(false)
 }
 
 fn legacy_iron_golem_block_facts_from_parts(
@@ -10079,7 +10059,22 @@ mod villager_raid_tests {
                 "{floor} floor with a water stream must be spawnable"
             );
         }
-        for floor in ["glass", "oak_leaves", "oak_slab_bottom", "carpet", "button"] {
+        // `legacyIronGolemFloorBlocked` is a pinned behaviour fact, so a clean-room checkout
+        // without the artifact cannot answer it: the class-driven negatives (`glass`,
+        // `oak_leaves`) and the blacklist loop below are asserted only where the data loaded,
+        // and the shape-driven negatives hold either way.
+        let floor_facts = crate::block_behaviour_facts_test_ready();
+        for floor in ["oak_slab_bottom", "carpet", "button"] {
+            assert_eq!(
+                legacy_spawn_with_floor(floor, "air"),
+                None,
+                "{floor} must not be a legacy iron-golem floor"
+            );
+        }
+        if !floor_facts {
+            return;
+        }
+        for floor in ["glass", "oak_leaves"] {
             assert_eq!(
                 legacy_spawn_with_floor(floor, "air"),
                 None,

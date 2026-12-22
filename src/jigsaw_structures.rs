@@ -2868,28 +2868,13 @@ fn parse_final_state(raw: &str, reg: &BReg) -> Option<u32> {
 /// therefore stays a separate list — a furnace has a store and draws nothing — because merging
 /// the two would either spend a draw the reference does not take or drop the furnace's contents.
 ///
-/// DEBT (AGENTS.md exception): the membership is a class fact —
-/// `blockEntity instanceof RandomizableContainerBlockEntity` — and none of the pinned
-/// artifacts carries it. `block_entity_facts` keys types by state and `saveWithFullMetadata`
-/// payload, `block_behaviour_facts` carries `blockEntityType` and `containerSlots`, and
-/// neither column separates this set: a furnace (`containerSlots` 3) and a brewing stand
-/// (5) are containers that spend no draw, while `decorated_pot` (1) and `hopper` (5) do.
-/// The missing piece is one extractor column naming the `RandomizableContainer`
-/// implementors (a `RandomizableContainerBlockEntity` instanceof probe in
-/// `tools/block_entity_facts_from_jar.py`), not a different reading of what is there.
+/// The membership is a class fact — `blockEntity instanceof RandomizableContainerBlockEntity` —
+/// which the pinned behaviour artifact carries as the per-block `randomizableContainer` column:
+/// `containerSlots` cannot separate the set (a furnace has 3 and a brewing stand 5, and neither
+/// draws, while `decorated_pot` has 1 and `hopper` 5 and both do). A checkout without the artifact
+/// answers `false`, spending no draw the data cannot justify.
 fn is_randomizable_container_be(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:chest"
-            | "minecraft:trapped_chest"
-            | "minecraft:barrel"
-            | "minecraft:dispenser"
-            | "minecraft:dropper"
-            | "minecraft:hopper"
-            | "minecraft:crafter"
-            | "minecraft:decorated_pot"
-            | "minecraft:shulker_box"
-    ) || name.ends_with("_shulker_box")
+    crate::block_behaviour_facts().is_some_and(|facts| facts.is_randomizable_container(name))
 }
 
 fn can_place_water_liquid(reg: &BReg, st: u32) -> bool {

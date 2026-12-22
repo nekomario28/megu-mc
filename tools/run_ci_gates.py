@@ -48,6 +48,30 @@ STATIC_GATES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ),
     ("cfg_fork_audit", "python", "tools/cfg_fork_audit.py", ()),
     ("debt_ratchet", "bash", "tools/debt_ratchet.sh", ()),
+    # Offline self-tests of the gate scripts themselves. Each one is clean-room
+    # safe (no JAR, no generated `assets/*_1211.json`, no `datapacks/vanilla`, no
+    # built binary) and cross-OS safe, so a failure here is a real regression on
+    # all three `cross-platform.yml` runners rather than a missing local
+    # artifact. They also run in `tools/run_fast_gates.py`; `--phase static`
+    # carries them so setup-less callers (cross-platform.yml, and
+    # `wave_preflight.py --static-gates`) prove the same contracts.
+    ("native_launcher_qa_test", "python", "tests/native_launcher_qa_test.py", ()),
+    ("visual_parity_ci_gate_test", "python", "tests/visual_parity_ci_gate_test.py", ()),
+    ("mod_compat_live_e2e_self_test", "python", "tests/mod_compat_live_e2e.py", ("--self-test",)),
+    ("modpack_soak_e2e_self_test", "python", "tests/modpack_soak_e2e.py", ("--self-test",)),
+    (
+        "survival_creative_100_e2e_self_test",
+        "python",
+        "tests/survival_creative_100_e2e.py",
+        ("--self-test",),
+    ),
+    (
+        "zero_setup_singleplayer_self_test",
+        "python",
+        "tests/zero_setup_singleplayer_test.py",
+        ("--self-test",),
+    ),
+    ("entity_physics_oracle_test", "python", "tests/entity_physics_oracle_test.py", ()),
 )
 
 

@@ -126,6 +126,7 @@ const CHILD_ENV_SCRUB: &[&str] = &[
     "MEGU_RESOURCE_PACK_REQUIRED",
     "MEGU_STRICT_WORLDGEN",
     "MEGU_TARGET_VERSION",
+    "MEGU_VANILLA_JAR",
     "MEGU_VELOCITY_FORWARDING",
     "MEGU_VELOCITY_SECRET",
     "MEGU_WAL_PATH",
@@ -172,6 +173,15 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
         .env("MEGU_TEST_CHILD", name)
         .env("MEGU_TEST_RECEIPT", &receipt)
         .env("TMPDIR", &child_home)
+        // Pin user-home and XDG/AppData roots to the scratch home so
+        // zero-setup JAR discovery never leaks the host developer's
+        // `~/.minecraft/versions/1.21.1/1.21.1.jar` into isolated datapack tests.
+        .env("HOME", &child_home)
+        .env("USERPROFILE", &child_home)
+        .env("XDG_DATA_HOME", child_home.join("xdg-data"))
+        .env("XDG_CACHE_HOME", child_home.join("xdg-cache"))
+        .env("APPDATA", child_home.join("appdata"))
+        .env("LOCALAPPDATA", child_home.join("localappdata"))
         // Never added to `CHILD_ENV_SCRUB`: a scrubbed variable is removed again
         // below, which would drop the child back onto the shared cwd overlay.
         .env(crate::OVERLAY_DIR_ENV, &overlay_dir);

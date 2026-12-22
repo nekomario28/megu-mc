@@ -1837,7 +1837,12 @@ mod recipes_and_stats_tests {
     /// Obtaining an ingredient unlocks every loaded recipe that uses it, and the
     /// grant lands on the UUID-keyed `PlayerRecipeBook` with one `0x41` ADD the
     /// client's Recipe Book can render.
+    ///
+    /// The unlock itself is read out of the loaded recipe table, so the fixture
+    /// needs the base pack's `data/minecraft/recipe/*` files
+    /// (`#[cfg(megu_vanilla_data)]`).
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn obtaining_an_ingredient_unlocks_its_recipes_into_the_uuid_keyed_book() {
         let _world = crate::world_guard();
         // `data/minecraft/recipe/oak_planks.json` is a shapeless recipe whose

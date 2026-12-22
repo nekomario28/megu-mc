@@ -448,20 +448,15 @@ pub(crate) fn block_entity_id(name: &str) -> Option<&'static str> {
 }
 
 /// `RandomizableContainer` implementors among the placed states.
+///
+/// The membership is a class fact (`instanceof RandomizableContainerBlockEntity`), which the
+/// pinned behaviour artifact carries as the per-block `randomizableContainer` column: a furnace
+/// and a brewing stand are containers that spend no `LootTableSeed` draw, while `decorated_pot`
+/// and `hopper` are not `Container`s in the `Container.getContainerSize()` sense and do spend
+/// one. A checkout without the artifact answers `false`, spending no draw for a block the data
+/// cannot name.
 fn is_randomizable_container(name: &str) -> bool {
-    let Some(id) = block_entity_id(name) else {
-        return false;
-    };
-    (id.ends_with("chest") && id != "minecraft:ender_chest")
-        || matches!(
-            id,
-            "minecraft:barrel"
-                | "minecraft:shulker_box"
-                | "minecraft:hopper"
-                | "minecraft:dispenser"
-                | "minecraft:dropper"
-                | "minecraft:crafter"
-        )
+    crate::block_behaviour_facts().is_some_and(|facts| facts.is_randomizable_container(name))
 }
 
 /// `LiquidBlockContainer`: a block that can be waterlogged in place.
@@ -2478,75 +2473,25 @@ pub(crate) fn postprocess_shape_marks_with_states<W: TemplateWorld>(
     changed
 }
 
-/// Sound fast-skip for common terrain/structural blocks that have no `postprocess_bush_shape`
-/// or `update_shape` rules (skips 6 neighbour `world.get` + 6 `update_shape` calls per mark).
+/// Sound fast-skip for blocks whose `BlockBehaviour.updateShape` is the identity (skips 6
+/// neighbour `world.get` + 6 `update_shape` calls per mark).
 ///
-/// This is an allow-list, and it has to stay one: the fact it encodes is
-/// "`BlockBehaviour.updateShape` is the identity for this block", which is a *class* fact
-/// (only blocks that override `updateShape`/`canSurvive` can answer differently) with no
-/// 1.21.1 data representation. Nothing in the pinned artifacts carries it —
-/// `block_state_facts` has air/liquid/motion/occlusion/render/collision/fluid/hasPostProcess
-/// per state and `block_behaviour_facts` has `pushReaction`/`instrument`/`blockEntityType`/
-/// `containerSlots`/`friction`/sounds/`redstoneComponent` per block — so the cheap data
-/// predicate ("no state properties and a full collision cube") is *not* sound: `azalea` and
-/// `flowering_azalea` are property-free full cubes and `postprocess_bush_shape` replaces
-/// either with air once its substrate is gone. A skip that is one block wrong turns a
-/// surviving plant into a vanished one, so the conservative list stays and the missing piece
-/// is an extractor column for "overrides `updateShape`" (a `BlockBehaviour` subclass probe in
-/// `tools/block_state_facts_from_jar.py`), not a wider reading of the columns that exist.
+/// The fact it encodes is `!overridesUpdateShape`, which the pinned behaviour artifact carries as
+/// the per-block `overridesUpdateShape` column (a `BlockBehaviour` subclass probe over the
+/// pinned jar). That is the sound direction: a block whose class graph specializes the neighbour
+/// update, or overrides `canSurvive` so the update is observable, is *not* static and goes
+/// through `postprocess_bush_shape` / `update_from_neighbour_shapes`; only the blocks whose
+/// update is the identity skip it.
+///
+/// Absence answers "not static", never "static": a checkout with no artifact, and a block the
+/// artifact does not carry (a modded block), run the shape rules instead of skipping them. A skip
+/// that is one block wrong turns a surviving plant into a vanished one, so the unknown answer has
+/// to be the expensive one.
 #[inline]
 fn is_static_shape_block(bare: &str) -> bool {
-    matches!(
-        bare,
-        "air"
-            | "cave_air"
-            | "void_air"
-            | "stone"
-            | "deepslate"
-            | "dirt"
-            | "coarse_dirt"
-            | "rooted_dirt"
-            | "sand"
-            | "red_sand"
-            | "gravel"
-            | "granite"
-            | "diorite"
-            | "andesite"
-            | "tuff"
-            | "calcite"
-            | "clay"
-            | "bedrock"
-            | "cobblestone"
-            | "mossy_cobblestone"
-            | "netherrack"
-            | "soul_sand"
-            | "soul_soil"
-            | "basalt"
-            | "blackstone"
-            | "end_stone"
-            | "obsidian"
-            | "ice"
-            | "packed_ice"
-            | "blue_ice"
-            | "snow_block"
-            | "sandstone"
-            | "red_sandstone"
-            | "terracotta"
-            | "mud"
-            | "farmland"
-            | "dirt_path"
-            | "moss_block"
-            | "dripstone_block"
-            | "magma_block"
-            | "glowstone"
-    ) || bare.ends_with("_ore")
-        || bare.ends_with("_log")
-        || bare.ends_with("_wood")
-        || bare.ends_with("_planks")
-        || bare.ends_with("_leaves")
-        || bare.ends_with("_wool")
-        || bare.ends_with("_concrete")
-        || bare.ends_with("_terracotta")
+    crate::block_behaviour_facts()
+        .and_then(|facts| facts.overrides_update_shape_of(bare))
+        .is_some_and(|overrides| !overrides)
 }
 
 /// `BushBlock.updateShape` (`dgh.a`) and `DoublePlantBlock.updateShape` (`dig.a`) for
@@ -7546,6 +7491,11 @@ mod template_structures_tests {
     /// six more fence families, and a `_torch` one four more torches.
     #[test]
     fn the_postprocess_shape_set_is_exactly_the_native_eleven() {
+        // The set is a pinned behaviour fact, so the assertion only means something where the
+        // artifact loaded; a checkout without it answers "no block is marked".
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let reg = breg().expect("block registry");
         let state =
             |name: &str| reg.checked_state(name, &[]).unwrap_or_else(|| panic!("{name}"));

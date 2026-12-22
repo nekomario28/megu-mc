@@ -28,8 +28,8 @@ use crate::draw::{
 use crate::state::{tr, LiveStatusEffect, UiLang};
 use crate::vanilla_metrics as vm;
 use crate::vanilla_widgets::{
-    default_tooltip_origin, draw_vanilla_arrow, draw_vanilla_ghost_item, format_tick_duration,
-    tooltip_row_budget, wrap_text_px, ITEM_COOLDOWN_TINT,
+    default_tooltip_origin, draw_vanilla_arrow, format_tick_duration, tooltip_row_budget,
+    wrap_text_px, ITEM_COOLDOWN_TINT,
 };
 
 pub const VANILLA_MENU_COUNT: usize = 25;
@@ -40,6 +40,15 @@ pub const INVENTORY_PAPER_DOLL_X: i32 = 26;
 pub const INVENTORY_PAPER_DOLL_Y: i32 = 8;
 pub const INVENTORY_PAPER_DOLL_W: i32 = 49;
 pub const INVENTORY_PAPER_DOLL_H: i32 = 70;
+/// `AbstractContainerScreen.titleLabelX` — where `renderLabels` puts the menu
+/// title, in panel-local GUI pixels.
+pub const VANILLA_TITLE_X: i32 = 8;
+/// `AbstractContainerScreen.titleLabelY` (`topPos + 6`).
+pub const VANILLA_TITLE_Y: i32 = 6;
+/// `AbstractContainerScreen.inventoryLabelY` is `imageHeight - 94`, so the
+/// `container.inventory` caption keeps that distance from the panel's bottom
+/// edge on every panel height (furnace 72, hopper 39, beacon 125).
+pub const VANILLA_INVENTORY_LABEL_INSET: i32 = 94;
 const EMPTY_SLOT_INDEX: i16 = -999;
 const PLAYER_INVENTORY_COLS: i16 = 9;
 
@@ -987,6 +996,9 @@ const LECTERN_BUTTONS: &[MenuButtonDef] = &[
 const LOOM_BUTTONS: &[MenuButtonDef] = &[];
 const STONECUTTER_BUTTONS: &[MenuButtonDef] = &[];
 const CRAFTER_BUTTONS: &[MenuButtonDef] = &[MenuButtonDef::new(0, 134, 54, 24, 12, "auto")];
+/// `AbstractFurnaceScreen.renderBg` blit boxes: the lit flame
+/// `blit(x+56, y+36+(14-k), 176, 12-k, 14, k+1)` and the cook arrow
+/// `blit(x+79, y+34, 176, 14, l+1, 16)`.
 const FURNACE_BARS: &[PropertyBarDef] = &[
     PropertyBarDef {
         property: 0,
@@ -1005,29 +1017,33 @@ const FURNACE_BARS: &[PropertyBarDef] = &[
         x: 79,
         y: 34,
         w: 24,
-        h: 17,
+        h: 16,
         label: "cook",
     },
 ];
+/// `BrewingStandScreen.renderBg` blit boxes: the bubble column
+/// `blit(x+97, y+16, 176, 0, 9, p)` with `p = 28 * (1 - ticks/400)`, and the
+/// fuel gauge `blit(x+60, y+44, 176, 29, n, 4)` with
+/// `n = clamp((18 * fuel + 19) / 20, 0, 18)`.
 const BREWING_BARS: &[PropertyBarDef] = &[
     PropertyBarDef {
         property: 0,
         secondary_property: 0,
         kind: PropertyBarKind::Bubbles,
-        x: 56,
-        y: 72,
-        w: 54,
-        h: 12,
+        x: 97,
+        y: 16,
+        w: 9,
+        h: 28,
         label: "brew",
     },
     PropertyBarDef {
         property: 1,
         secondary_property: 0,
         kind: PropertyBarKind::Fuel,
-        x: 17,
-        y: 38,
-        w: 12,
-        h: 16,
+        x: 60,
+        y: 44,
+        w: 18,
+        h: 4,
         label: "fuel",
     },
 ];
@@ -2160,7 +2176,10 @@ impl ContainerScreenState {
             merchant_scroll_offset: 0,
             selected_trade_index: None,
             selected_enchant_tier: None,
-            loom_patterns: default_loom_patterns(),
+            // `LoomMenu.getSelectablePatterns` is the server's tag-filtered
+            // list for the banner in slot 0 — empty until the host syncs it,
+            // exactly as the vanilla menu is until a banner is present.
+            loom_patterns: Vec::new(),
             loom_scroll_row: 0,
             selected_loom_pattern: None,
             stonecutter_recipes: Vec::new(),
@@ -2782,10 +2801,14 @@ impl ContainerScreenState {
         })
     }
 
-    /// Clamp a paged selector's scroll row after a `rows` wheel delta: the
-    /// list pages by four columns, `visible` rows at a time.
-    fn scroll_paged_row(row: usize, rows: i32, len: usize, visible: usize) -> usize {
-        let max_row = len.div_ceil(4).saturating_sub(visible);
+    /// Clamp a paged selector's scroll row after a `rows` wheel delta.
+    ///
+    /// The grid's own geometry owns both numbers: it pages `cols` entries per
+    /// row and shows `rows` rows, so the last reachable row is
+    /// `len.div_ceil(cols) - rows` — the same window
+    /// [`RecipeGrid::buttons`] and [`RecipeGrid::index_at`] address.
+    fn scroll_paged_row(grid: RecipeGrid, row: usize, rows: i32, len: usize) -> usize {
+        let max_row = len.div_ceil(grid.cols).saturating_sub(grid.rows);
         (row as i64 + i64::from(rows)).clamp(0, max_row as i64) as usize
     }
 
@@ -2800,7 +2823,7 @@ impl ContainerScreenState {
         }
         self.loom_patterns = patterns;
         let len = self.loom_patterns.len();
-        self.loom_scroll_row = Self::scroll_paged_row(self.loom_scroll_row, 0, len, 4);
+        self.loom_scroll_row = Self::scroll_paged_row(RecipeGrid::LOOM, self.loom_scroll_row, 0, len);
         self.selected_loom_pattern = Self::clamped_selection(self.selected_loom_pattern, len);
     }
 
@@ -2809,7 +2832,7 @@ impl ContainerScreenState {
             return;
         }
         let len = self.loom_patterns.len();
-        self.loom_scroll_row = Self::scroll_paged_row(self.loom_scroll_row, rows, len, 4);
+        self.loom_scroll_row = Self::scroll_paged_row(RecipeGrid::LOOM, self.loom_scroll_row, rows, len);
     }
 
     /// Wheel-scroll the loom pattern grid by whole rows, clamped to the
@@ -2824,7 +2847,8 @@ impl ContainerScreenState {
         }
         self.stonecutter_recipes = recipes;
         let len = self.stonecutter_recipes.len();
-        self.stonecutter_scroll_row = Self::scroll_paged_row(self.stonecutter_scroll_row, 0, len, 3);
+        self.stonecutter_scroll_row =
+            Self::scroll_paged_row(RecipeGrid::STONECUTTER, self.stonecutter_scroll_row, 0, len);
         self.selected_stonecutter_recipe =
             Self::clamped_selection(self.selected_stonecutter_recipe, len);
     }
@@ -2834,7 +2858,8 @@ impl ContainerScreenState {
             return;
         }
         let len = self.stonecutter_recipes.len();
-        self.stonecutter_scroll_row = Self::scroll_paged_row(self.stonecutter_scroll_row, rows, len, 3);
+        self.stonecutter_scroll_row =
+            Self::scroll_paged_row(RecipeGrid::STONECUTTER, self.stonecutter_scroll_row, rows, len);
     }
 
     /// Wheel-scroll the stonecutter recipe grid by whole rows, clamped to
@@ -3549,8 +3574,11 @@ impl ContainerScreenState {
         let frac = match bar.kind {
             PropertyBarKind::Flame => p(bar.property) / p(bar.secondary_property).max(200.0),
             PropertyBarKind::Arrow => p(bar.property) / p(bar.secondary_property).max(1.0),
-            PropertyBarKind::Bubbles => p(bar.property) / 400.0,
-            PropertyBarKind::Fuel => p(bar.property) / 200.0,
+            // `BrewingStandMenu.getBrewingTicks()` counts the 400 ticks *down*;
+            // the column fills as the brew completes.
+            PropertyBarKind::Bubbles => 1.0 - p(bar.property) / 400.0,
+            // `BrewingStandMenu.getFuel()`, the 0..=20 blaze-powder charge.
+            PropertyBarKind::Fuel => p(bar.property) / 20.0,
             PropertyBarKind::Levels => p(bar.property) / 4.0,
             PropertyBarKind::Costs => p(bar.property) / 30.0,
             // Stored / capacity, the two `DataSlot`s a modded machine syncs.
@@ -3758,6 +3786,12 @@ impl ContainerScreenState {
             );
             return;
         }
+        // `true` while the jar panel sprite paints: every vector overlay then
+        // yields to the artwork the texture already carries (slot wells, the
+        // station arrow/flame/pipes outlines and Vanilla's baked lettering),
+        // and only data-bearing overlays and Vanilla's own pixel fills are
+        // emitted on top.
+        let skinned = panel_uv.is_some();
         self.draw_panel_backdrop(panel, panel_uv, vw, vh, out);
         // `RecipeBookComponent` renders after the container background and
         // before the slot contents of the same frame.
@@ -3767,19 +3801,16 @@ impl ContainerScreenState {
         }
         let layout = self.layout(viewport_w, viewport_h);
         self.draw_slots(&layout, panel_uv, out);
-        for bar in &layout.bars {
-            let (fill, empty) = bar_palette(bar.kind);
-            out.progress_bar(bar.rect, bar.fraction, fill, empty, palette::PANEL_BORDER);
-        }
+        self.draw_property_bars(&layout, skinned, out);
         self.draw_menu_buttons(&layout, out);
-        self.draw_station_chrome(panel, out);
-        self.draw_workstation_controls(panel, out);
+        self.draw_station_chrome(panel, skinned, out);
+        self.draw_workstation_controls(panel, skinned, out);
         // `EffectRenderingInventoryScreen.render` runs after the container
         // screen has painted, so the column lands on top of the panel's right
         // edge — and only on the inventory, the one Megu screen with that
         // class.
         if self.screen_kind() == MenuScreenKind::Inventory {
-            self.draw_inventory_paper_doll(panel, out);
+            self.draw_inventory_paper_doll(panel, skinned, out);
             self.draw_effect_column(panel, vw, atlas, out);
         }
         // Polymorph strip beside the station's output slot — only while two
@@ -3796,12 +3827,21 @@ impl ContainerScreenState {
         self.draw_recipe_book_tooltip(viewport_w, viewport_h, out);
     }
 
-    /// Fallback 2D paper-doll portrait inside the vanilla `InventoryScreen`
-    /// black preview well (`26..75, 8..78`). Reflects cursor-tracked gaze and
-    /// equipped armor slots (5..=8) when rendered in 2D-only mode; a GPU 3D
-    /// rig pass can overdraw the exact same rect via
-    /// [`Self::inventory_paper_doll_rect_device`].
-    fn draw_inventory_paper_doll(&self, panel: UiRect, out: &mut UiDrawList) {
+    /// Vector paper-doll fallback for the vanilla `InventoryScreen` black
+    /// preview well (`26..75, 8..78`).
+    ///
+    /// Vanilla draws no flat portrait here: `InventoryScreen.renderBg` renders
+    /// the live entity model through
+    /// `renderEntityInInventoryFollowsMouse`, which the host repeats inside
+    /// [`Self::inventory_paper_doll_rect_device`]. The jar panel already
+    /// carries the well's black backdrop, so the skinned path paints nothing
+    /// at all — the same split `creative_screen` uses for its preview well —
+    /// and this mannequin is strictly the no-skin fallback that keeps the
+    /// standalone 2D UI legible.
+    fn draw_inventory_paper_doll(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
+        if skinned {
+            return;
+        }
         let well = content_rect(
             panel,
             INVENTORY_PAPER_DOLL_X,
@@ -3916,7 +3956,27 @@ impl ContainerScreenState {
         }
         if panel.w >= 20 && panel.h >= 12 {
             let clipped = clip_text(&self.title, (panel.w as i32 - 12).max(0));
-            out.text(panel.x + 6, panel.y + 4, 1, palette::TEXT, clipped);
+            // `AbstractContainerScreen.renderLabels`: the title at
+            // `(titleLabelX, titleLabelY)` = `(8, 6)` in `0x404040`.
+            out.text(
+                panel.x + VANILLA_TITLE_X,
+                panel.y + VANILLA_TITLE_Y,
+                1,
+                palette::TEXT_DARK,
+                clipped,
+            );
+            // …and `container.inventory` on every screen with a player
+            // inventory, at `inventoryLabelY = imageHeight - 94`.
+            let label_y = panel.h as i32 - VANILLA_INVENTORY_LABEL_INSET;
+            if self.schema.has_player_inventory && label_y > VANILLA_TITLE_Y + 10 {
+                out.text(
+                    panel.x + VANILLA_TITLE_X,
+                    panel.y + label_y,
+                    1,
+                    palette::TEXT_DARK,
+                    tr(self.ui_language, "Inventory", "インベントリ"),
+                );
+            }
         }
     }
 
@@ -3947,9 +4007,11 @@ impl ContainerScreenState {
             }
             match item {
                 Some(item) if !item.is_empty() => self.draw_stack(slot.rect, &item, out),
-                // The static empty-slot hint yields to a live ghost recipe:
-                // the server's recipe owns the cell while it is previewed.
-                _ => self.draw_empty_slot(slot, !ghost_cells.contains_key(&slot.index), out),
+                // An empty slot stays empty: Vanilla's container textures carry
+                // only the recessed well (and, for the armour/offhand slots,
+                // a grey silhouette baked into `container/inventory.png`), so
+                // nothing here may invent a demo stack.
+                _ => self.draw_empty_slot(slot, out),
             }
             self.draw_drag_ghost(slot, out);
             if let Some(ingredient) = ghost_cells.get(&slot.index) {
@@ -4004,14 +4066,12 @@ impl ContainerScreenState {
         }
     }
 
-    /// Ghost preview and crafter disable cross of a slot with no stack.
-    /// `hint` is `false` when a live ghost recipe already owns the cell.
-    fn draw_empty_slot(&self, slot: &UiSlotRect, hint: bool, out: &mut UiDrawList) {
-        if hint {
-            if let Some(ghost) = ghost_item(self.schema.menu_id, slot.index) {
-                draw_vanilla_ghost_item(out, slot.rect, ghost);
-            }
-        }
+    /// Crafter disable cross of a slot with no stack.
+    ///
+    /// Vanilla paints no empty-slot placeholder of its own beyond the well
+    /// artwork, so the only mark left here is `CrafterScreen`'s disabled
+    /// cross, which the panel texture does not carry.
+    fn draw_empty_slot(&self, slot: &UiSlotRect, out: &mut UiDrawList) {
         let disabled = self.schema.menu_id == 7 && self.is_crafter_slot_disabled(slot.index as usize);
         if !disabled {
             return;
@@ -4020,6 +4080,32 @@ impl ContainerScreenState {
         out.fill_rect(UiRect::new(x + 3, y + 8, 12, 2), palette::DANGER);
         out.fill_rect(UiRect::new(x + 8, y + 3, 2, 12), palette::DANGER);
         out.border_rect(UiRect::new(x + 4, y + 4, 10, 10), palette::DANGER, 1);
+    }
+
+    /// One [`PropertyBarKind`] bar.
+    ///
+    /// Over a loaded jar panel the vanilla stations paint nothing but the
+    /// *fill*: `AbstractFurnaceScreen.renderBg` blits the lit-flame sprite into
+    /// `(56, 36, 14, k+1)` and the cook arrow into `(79, 34, l+1, 16)`, and
+    /// `BrewingStandScreen.renderBg` blits the bubble column into
+    /// `(97, 16, 9, p)` and the fuel bar into `(60, 44, n, 4)`. A bordered
+    /// `ProgressBar` there would paint over the panel's own outline, so the
+    /// skinned path emits the fill span alone; the empty background and border
+    /// remain the no-skin fallback (and the only path for modded gauges, which
+    /// have no texture to carry them).
+    fn draw_property_bars(&self, layout: &ContainerLayout, skinned: bool, out: &mut UiDrawList) {
+        for bar in &layout.bars {
+            if skinned {
+                if let Some((axis, color)) = vanilla_bar_fill(bar.kind) {
+                    if let Some(span) = bar_fill_span(bar.rect, axis, bar.fraction) {
+                        out.fill_rect(span, color);
+                    }
+                    continue;
+                }
+            }
+            let (fill, empty) = bar_palette(bar.kind);
+            out.progress_bar(bar.rect, bar.fraction, fill, empty, palette::PANEL_BORDER);
+        }
     }
 
     /// Icon plus the shared [`render_item_decorations`] pass (count, durability
@@ -4454,6 +4540,58 @@ fn bar_palette(kind: PropertyBarKind) -> (UiColor, UiColor) {
     }
 }
 
+/// Direction one vanilla millisecond/duration bar fills in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarFillAxis {
+    /// Left to right: the furnace cook arrow (`(79, 34, l+1, 16)`) and the
+    /// brewing fuel gauge (`(60, 44, n, 4)`).
+    Rightward,
+    /// Bottom to top: the furnace lit flame, `blit(x+56, y+36+(14-k), …)`.
+    Upward,
+    /// Top to bottom: the brewing bubble column, `blit(x+97, y+16, 9, p)`.
+    Downward,
+}
+
+/// Fill colour and growth direction of the bar kinds vanilla paints as a
+/// partial sprite blit. `None` for gauges vanilla has no pixel fill for
+/// (modded energy/fluid, the enchant cost readouts).
+fn vanilla_bar_fill(kind: PropertyBarKind) -> Option<(BarFillAxis, UiColor)> {
+    match kind {
+        // The lit flame and the cook arrow both fill with the sprite's opaque
+        // white; `palette::TEXT` is that same `#FFFFFF`.
+        PropertyBarKind::Flame => Some((BarFillAxis::Upward, palette::TEXT)),
+        PropertyBarKind::Arrow => Some((BarFillAxis::Rightward, palette::TEXT)),
+        // The bubble column's water fill and the fuel gauge's flame fill reuse
+        // the vanilla air and hunger tokens rather than new literals.
+        PropertyBarKind::Bubbles => Some((BarFillAxis::Downward, palette::AIR)),
+        PropertyBarKind::Fuel => Some((BarFillAxis::Rightward, palette::HUNGER)),
+        _ => None,
+    }
+}
+
+/// Fraction of `rect` the vanilla fill covers, in the bar's own growth
+/// direction. `None` while the fraction covers no whole pixel.
+fn bar_fill_span(rect: UiRect, axis: BarFillAxis, fraction: f32) -> Option<UiRect> {
+    let fraction = fraction.clamp(0.0, 1.0);
+    match axis {
+        BarFillAxis::Rightward => {
+            let w = (rect.w as f32 * fraction).round() as u32;
+            (w > 0).then(|| UiRect::new(rect.x, rect.y, w.min(rect.w), rect.h))
+        }
+        BarFillAxis::Upward => {
+            let h = (rect.h as f32 * fraction).round() as u32;
+            (h > 0).then(|| {
+                let h = h.min(rect.h);
+                UiRect::new(rect.x, rect.bottom() - h as i32, rect.w, h)
+            })
+        }
+        BarFillAxis::Downward => {
+            let h = (rect.h as f32 * fraction).round() as u32;
+            (h > 0).then(|| UiRect::new(rect.x, rect.y, rect.w, h.min(rect.h)))
+        }
+    }
+}
+
 fn draw_button(out: &mut UiDrawList, rect: UiRect, face: UiColor, selected: bool) {
     out.fill_rect(rect, face);
     let (border, thickness) = if selected {
@@ -4797,11 +4935,14 @@ impl RecipeGrid {
 impl ContainerScreenState {
     /// Menu-specific interactive controls (rename field, beacon picker,
     /// villager trade list) drawn above the static station chrome.
-    fn draw_workstation_controls(&self, panel: UiRect, out: &mut UiDrawList) {
+    fn draw_workstation_controls(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
         match self.schema.menu_id {
+            // The rename field carries the player's own text and the beacon
+            // picker its own button faces; both are real widgets, not texture
+            // stand-ins, so they paint over the panel too.
             8 => self.draw_rename_field(panel, out),
             9 => self.draw_beacon_picker(panel, out),
-            19 => self.draw_merchant_offers(panel, out),
+            19 => self.draw_merchant_offers(panel, skinned, out),
             _ => {}
         }
     }
@@ -4970,7 +5111,13 @@ impl ContainerScreenState {
     }
 
     /// Scrolled villager trade rows, their level chip and XP progress bar.
-    fn draw_merchant_offers(&self, panel: UiRect, out: &mut UiDrawList) {
+    ///
+    /// The trade stacks, their costs and `MerchantScreen`'s `Level n` line are
+    /// data no texture carries. The row frames, the `→` glyph and the
+    /// out-of-stock `X` are the no-skin fallback's stand-ins for
+    /// `container/villager`'s offer wells and the red cross its
+    /// `TradeOfferButton` blits, so the skinned path drops them.
+    fn draw_merchant_offers(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
         let (px, py) = (panel.x, panel.y);
         let first = self.merchant_scroll_offset.min(self.merchant_offers.len());
         for row in 0..7 {
@@ -4983,14 +5130,18 @@ impl ContainerScreenState {
             if selected {
                 out.fill_rect(rect, palette::SLOT_HOVER);
             }
-            let border = if selected { palette::BUTTON_BORDER_HOVER } else { palette::SEPARATOR };
-            out.border_rect(rect, border, 1);
+            if !skinned {
+                let border = if selected { palette::BUTTON_BORDER_HOVER } else { palette::SEPARATOR };
+                out.border_rect(rect, border, 1);
+            }
             let (x, y) = (rect.x, rect.y);
             out.item_icon_str(UiRect::new(x + 2, y + 2, 11, 11), &offer.input1);
             if let Some(input2) = &offer.input2 {
                 out.item_icon_str(UiRect::new(x + 17, y + 2, 11, 11), input2);
             }
-            out.text_str(x + 30, y + 3, 1, palette::TEXT_DARK, "→");
+            if !skinned {
+                out.text_str(x + 30, y + 3, 1, palette::TEXT_DARK, "→");
+            }
             out.item_icon_str(UiRect::new(x + 41, y + 2, 11, 11), &offer.output);
             // A discounted trade shows `original>effective` with the old price
             // struck through.
@@ -5006,7 +5157,7 @@ impl ContainerScreenState {
                 let line_w = text_width(&offer.original_cost.to_string(), 1).min(20);
                 out.fill_rect(UiRect::new(x + 55, y + 11, line_w, 1), palette::DANGER);
             }
-            if offer.out_of_stock {
+            if offer.out_of_stock && !skinned {
                 out.text_str(rect.right() - 8, y + 3, 1, palette::DANGER, "X");
             }
         }
@@ -5018,7 +5169,31 @@ impl ContainerScreenState {
 
     /// Static station artwork: arrows, captions, dividers and station cards.
     /// Every offset is content-box local.
-    fn draw_station_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
+    fn draw_station_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
+        // Every jar station texture already carries the vector this block used
+        // to redraw — `container/furnace`'s flame and arrow outlines,
+        // `container/brewing_stand`'s pipes, `container/loom`'s "Pattern"
+        // lettering, `container/hopper` and `container/shulker_box`'s frames —
+        // so the arrows, dividers and captions below are strictly the no-skin
+        // fallback. Over a loaded panel they only obscured that artwork.
+        if !skinned {
+            self.draw_vector_station_chrome(panel, out);
+        }
+        // The data-bearing overlays survive the panel: the enchant clue rows,
+        // the loom banner preview, the smithing result and the two recipe
+        // scroll thumbs carry values no texture can.
+        match self.schema.menu_id {
+            13 => self.draw_enchant_chrome(panel, skinned, out),
+            18 => self.draw_loom_chrome(panel, skinned, out),
+            21 => self.draw_smithing_chrome(panel, skinned, out),
+            24 => self.draw_stonecutter_chrome(panel, skinned, out),
+            _ => {}
+        }
+    }
+
+    /// Invented station chrome for the no-skin fallback: dividers, arrows and
+    /// English/Japanese captions over the vector panel.
+    fn draw_vector_station_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
         let lang = self.ui_language;
         let (px, py) = (panel.x, panel.y);
         match self.schema.menu_id {
@@ -5046,19 +5221,15 @@ impl ContainerScreenState {
                 draw_station_arrow(out, panel, (91, 26, 22, 18), true);
                 draw_station_caption(out, panel, (91, 46), lang, palette::TEXT_DIM, "CRAFT", "作成");
             }
-            13 => self.draw_enchant_chrome(panel, out),
             15 => draw_station_arrow(out, panel, (77, 26, 34, 24), false),
             16 => draw_station_caption(out, panel, (8, 5), lang, palette::TEXT_DARK, "HOPPER", "ホッパー"),
-            18 => self.draw_loom_chrome(panel, out),
             19 => draw_station_caption(out, panel, (108, 4), lang, palette::TEXT_DARK, "Villager Trades", "村人取引"),
             20 => draw_station_caption(out, panel, (100, 5), lang, palette::TEXT_DARK, "SHULKER BOX", "シュルカー"),
-            21 => self.draw_smithing_chrome(panel, out),
             23 => {
                 draw_station_caption(out, panel, (93, 20), lang, palette::TEXT_DARK, "MAP PREVIEW", "地図");
                 out.border_rect(content_rect(panel, 92, 34, 50, 38), palette::PANEL_BORDER, 1);
                 out.text_str(px + 104, py + 48, 1, palette::ACCENT, tr(lang, "MAP", "地図"));
             }
-            24 => self.draw_stonecutter_chrome(panel, out),
             _ => {}
         }
     }
@@ -5082,13 +5253,21 @@ impl ContainerScreenState {
         out.text_str(px + 108, py + 50, 1, color, label);
     }
 
-    /// Enchantment table: book slot and three clue/cost rows with tier pips.
-    fn draw_enchant_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
+    /// Enchantment table: the three clue/cost rows `EnchantmentScreen.render`
+    /// draws at `(60, 14 + 19 * i)` in `0x685E4A`, plus (no-skin fallback only)
+    /// the book-slot card and the "Enchantments" caption.
+    ///
+    /// The jar's `container/enchanting_table` carries the book slot and its
+    /// pedestal, so the card, the caption and the per-row tier pips are vector
+    /// chrome that the skinned path drops.
+    fn draw_enchant_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
         let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
-        out.text_str(px + 66, py + 4, 1, palette::TEXT_DARK, tr(lang, "Enchantments", "エンチャント"));
-        draw_frame(out, content_rect(panel, 17, 20, 22, 18), palette::BUTTON, palette::PANEL_BORDER);
-        out.text_str(px + 22, py + 25, 1, palette::WARNING, tr(lang, "BOOK", "本"));
+        if !skinned {
+            out.text_str(px + 66, py + 4, 1, palette::TEXT_DARK, tr(lang, "Enchantments", "エンチャント"));
+            draw_frame(out, content_rect(panel, 17, 20, 22, 18), palette::BUTTON, palette::PANEL_BORDER);
+            out.text_str(px + 22, py + 25, 1, palette::WARNING, tr(lang, "BOOK", "本"));
+        }
         for i in 0..3 {
             let y = py + 14 + i * 19;
             let (clue, level) = (self.property((4 + i) as i16), self.property((7 + i) as i16));
@@ -5110,22 +5289,33 @@ impl ContainerScreenState {
             let cost_color = if enabled { palette::ACCENT } else { palette::DANGER };
             out.text(px + 69, y + 5, 1, text_color, label);
             out.text(px + 146, y + 5, 1, cost_color, self.property(i as i16).to_string());
-            out.fill_rect(UiRect::new(px + 62, y + 5, 7, 8), palette::ACCENT);
-            out.text(px + 64, y + 5, 1, palette::TEXT_DARK, (i + 1).to_string());
+            if !skinned {
+                out.fill_rect(UiRect::new(px + 62, y + 5, 7, 8), palette::ACCENT);
+                out.text(px + 64, y + 5, 1, palette::TEXT_DARK, (i + 1).to_string());
+            }
         }
     }
 
-    /// Loom pattern grid frame, its scroll thumb and the banner preview card.
-    fn draw_loom_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
+    /// Loom: the pattern grid's scroll thumb and the banner preview icon, plus
+    /// (no-skin fallback only) the "Pattern" caption, the grid frame, the card
+    /// frame and the pattern lettering.
+    ///
+    /// `container/loom` bakes "Pattern" / "Pattern Selection" and the preview
+    /// frame into the texture, so only the thumb and the carried banner remain.
+    fn draw_loom_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
         let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
-        out.text_str(px + 60, py + 2, 1, palette::TEXT_DARK, tr(lang, "Pattern", "模様"));
-        out.border_rect(content_rect(panel, 119, 13, 3, 56), palette::PANEL_BORDER, 1);
+        if !skinned {
+            out.text_str(px + 60, py + 2, 1, palette::TEXT_DARK, tr(lang, "Pattern", "模様"));
+            out.border_rect(content_rect(panel, 119, 13, 3, 56), palette::PANEL_BORDER, 1);
+        }
         let patterns = self.loom_patterns.len();
         let grid = RecipeGrid::LOOM;
         grid.draw_scroll_thumb(out, panel, self.loom_scroll_row, patterns, (120, 14, 40));
         let card = content_rect(panel, 137, 4, 20, 40);
-        draw_frame(out, card, palette::PANEL, palette::PANEL_BORDER);
+        if !skinned {
+            draw_frame(out, card, palette::PANEL, palette::PANEL_BORDER);
+        }
         let banner = self
             .slots
             .first()
@@ -5133,6 +5323,9 @@ impl ContainerScreenState {
             .map(|s| s.namespaced_id.as_str())
             .unwrap_or("minecraft:white_banner");
         out.item_icon_str(UiRect::new(card.x + 2, card.y + 3, 16, 20), banner);
+        if skinned {
+            return;
+        }
         let Some(index) = self.selected_loom_pattern else {
             return;
         };
@@ -5142,8 +5335,17 @@ impl ContainerScreenState {
         out.text(card.x + 2, card.y + 27, 1, palette::ACCENT, clip_text(pattern, 16));
     }
 
-    /// Smithing template/base/addition strip and the result frame.
-    fn draw_smithing_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
+    /// Smithing template/base/addition strip and the result frame — the no-skin
+    /// fallback only.
+    ///
+    /// `container/smithing` already carries the three input wells, the arrow
+    /// and the result well, and the real stacks are painted by the slots
+    /// themselves, so a skinned panel draws no preview card and no red cross
+    /// the texture does not have.
+    fn draw_smithing_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
+        if skinned {
+            return;
+        }
         let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         let caption = tr(lang, "TEMPLATE  BASE  ADDITION", "型 基材 追加");
@@ -5173,12 +5375,16 @@ impl ContainerScreenState {
         }
     }
 
-    /// Stonecutting recipe grid frame and its scroll thumb.
-    fn draw_stonecutter_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
+    /// Stonecutting recipe scroll thumb, plus (no-skin fallback only) the grid
+    /// frame and the "Stonecutting" caption. `container/stonecutter` carries
+    /// both the grid frame and the lettering.
+    fn draw_stonecutter_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
         let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
-        out.text_str(px + 52, py + 2, 1, palette::TEXT_DARK, tr(lang, "Stonecutting", "石切り"));
-        out.border_rect(content_rect(panel, 118, 14, 3, 54), palette::PANEL_BORDER, 1);
+        if !skinned {
+            out.text_str(px + 52, py + 2, 1, palette::TEXT_DARK, tr(lang, "Stonecutting", "石切り"));
+            out.border_rect(content_rect(panel, 118, 14, 3, 54), palette::PANEL_BORDER, 1);
+        }
         let recipes = self.stonecutter_recipes.len();
         let grid = RecipeGrid::STONECUTTER;
         grid.draw_scroll_thumb(out, panel, self.stonecutter_scroll_row, recipes, (119, 15, 38));
@@ -5267,47 +5473,6 @@ fn roman_numeral(level: i16) -> String {
         .and_then(|index| index.checked_sub(1))
         .and_then(|index| ROMAN_NUMERALS.get(index))
         .map_or_else(|| level.to_string(), |numeral| (*numeral).to_owned())
-}
-
-/// Vanilla loom pattern ids in registry order.
-const LOOM_PATTERNS: [&str; 40] = [
-    "square_bottom_left", "square_bottom_right", "square_top_left", "square_top_right",
-    "stripe_bottom", "stripe_top", "stripe_left", "stripe_right",
-    "stripe_center", "stripe_middle", "stripe_downright", "stripe_downleft",
-    "small_stripes", "cross", "straight_cross", "triangle_bottom",
-    "triangle_top", "triangles_bottom", "triangles_top", "diagonal_left",
-    "diagonal_up_right", "circle", "rhombus", "half_vertical",
-    "half_horizontal", "half_vertical_right", "half_horizontal_bottom", "border",
-    "curly_border", "gradient", "gradient_up", "bricks",
-    "skull", "flower", "creeper", "mojang",
-    "globe", "piglin", "flow", "guster",
-];
-
-fn default_loom_patterns() -> Vec<String> {
-    LOOM_PATTERNS.iter().map(|pattern| format!("minecraft:{pattern}")).collect()
-}
-
-fn ghost_item(menu_id: u32, slot: i16) -> Option<&'static str> {
-    match (menu_id, slot) {
-        (8, 0) => Some("minecraft:iron_sword"),
-        (9, 0) => Some("minecraft:iron_ingot"),
-        (10 | 14 | 22, 0) => Some("minecraft:iron_ore"),
-        (10 | 14 | 22, 1) => Some("minecraft:coal"),
-        (11, 0..=2) => Some("minecraft:glass_bottle"),
-        (11, 4) => Some("minecraft:blaze_powder"),
-        (12, 1..=9) => Some("minecraft:oak_planks"),
-        (13, 0) => Some("minecraft:book"),
-        (13, 1) => Some("minecraft:lapis_lazuli"),
-        (18, 0) => Some("minecraft:white_banner"),
-        (18, 1) => Some("minecraft:white_dye"),
-        (18, 2) => Some("minecraft:paper"),
-        (21, 0) => Some("minecraft:smithing_template"),
-        (21, 1) => Some("minecraft:diamond_chestplate"),
-        (21, 2) => Some("minecraft:netherite_ingot"),
-        (23, 0) => Some("minecraft:filled_map"),
-        (23, 1) => Some("minecraft:paper"),
-        _ => None,
-    }
 }
 
 fn clip_text(text: &str, max_width: i32) -> String {
@@ -7336,6 +7501,199 @@ mod tests {
         assert!(refused.changed_slots.is_empty());
         assert!(screen.slot(2).expect("slot 2").is_empty());
         assert_eq!(screen.cursor.as_ref().map(|stack| stack.count), Some(2));
+    }
+
+    /// A vanilla container panel entry, 176×166 at the atlas origin — the
+    /// shape `client-gpu` packs for a cropped `container/*.png`.
+    fn vanilla_panel_atlas(menu_id: u32) -> GuiSpriteAtlas {
+        GuiSpriteAtlas::from_packed_with_container_panels(
+            1,
+            1,
+            vec![0, 0, 0, 255],
+            Vec::new(),
+            vec![(
+                menu_id,
+                GuiSpriteUv {
+                    uv_min: [0.0, 0.0],
+                    uv_max: [1.0, 1.0],
+                    width: 176,
+                    height: 166,
+                    nine_slice_border: [0; 4],
+                },
+            )],
+        )
+    }
+
+    fn painted_texts(list: &UiDrawList) -> Vec<(&str, UiColor)> {
+        list.commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, color, .. } => Some((text.as_str(), *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_workstation_slots_paint_no_demo_items() {
+        // Vanilla renders no placeholder stack in an empty workstation slot —
+        // only the well artwork (and, on the armour/offhand wells, the grey
+        // silhouette baked into `container/inventory.png`). The retired
+        // `ghost_item` table used to put an iron sword in the anvil, iron ore
+        // and coal in the furnace and a netherite template trio in the
+        // smithing table.
+        for menu_id in [8u32, 9, 10, 11, 12, 13, 14, 21, 22, 24] {
+            let screen = ContainerScreenState::new(menu_schema(menu_id).unwrap(), 1, 0, "Station");
+            let mut list = UiDrawList::new();
+            screen.render(800.0, 600.0, &mut list);
+            let icons: Vec<&str> = list
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    UiCommand::ItemIcon { item_id, .. } => Some(item_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                icons.is_empty(),
+                "menu {menu_id} painted demo items into empty slots: {icons:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skinned_panel_drops_the_invented_station_chrome() {
+        let mut screen = ContainerScreenState::new(menu_schema(14).unwrap(), 1, 0, "Furnace");
+        screen.set_property(0, 100);
+        screen.set_property(1, 200);
+        screen.set_property(2, 12);
+        screen.set_property(3, 24);
+        let atlas = vanilla_panel_atlas(14);
+        let mut list = UiDrawList::new();
+        screen.render_with_atlas(800.0, 600.0, None, &atlas, &mut list);
+
+        let texts = painted_texts(&list);
+        for banned in ["COOK", "CRAFT", "BREW", "Payment", "HOPPER", "SHULKER BOX"] {
+            assert!(
+                !texts.iter().any(|(text, _)| *text == banned),
+                "the skinned panel still prints the invented {banned:?} caption"
+            );
+        }
+        // Vanilla's own labels survive, in `0x404040` at `(8, 6)`.
+        assert!(texts.iter().any(|(text, color)| *text == "Furnace"
+            && *color == palette::TEXT_DARK));
+        assert!(texts.iter().any(|(text, color)| *text == "Inventory"
+            && *color == palette::TEXT_DARK));
+
+        // Vanilla paints the flame fill upward and the cook arrow rightward;
+        // a bordered `ProgressBar` would cover the panel's own outline.
+        assert!(
+            !list
+                .commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::ProgressBar { .. })),
+            "the skinned furnace paints no invented progress bar"
+        );
+        let panel = screen.panel_rect(800.0, 600.0);
+        let flame = UiRect::new(panel.x + 56, panel.y + 36 + 7, 14, 7);
+        assert!(
+            list.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::FillRect { rect, .. } if *rect == flame
+            )),
+            "the lit flame fills the vanilla blit box from its bottom edge: {:?}",
+            flame
+        );
+        let arrow = UiRect::new(panel.x + 79, panel.y + 34, 12, 16);
+        assert!(
+            list.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::FillRect { rect, .. } if *rect == arrow
+            )),
+            "the cook arrow fills rightward inside the vanilla blit box"
+        );
+    }
+
+    #[test]
+    fn unsynced_loom_has_no_patterns_and_scrolls_by_grid_geometry() {
+        let mut loom = ContainerScreenState::new(menu_schema(18).unwrap(), 1, 0, "Loom");
+        assert!(
+            loom.loom_patterns.is_empty(),
+            "LoomMenu.getSelectablePatterns is the server's tag-filtered list"
+        );
+        loom.scroll_loom(3);
+        assert_eq!(loom.loom_scroll_row, 0, "an empty list has no scroll window");
+
+        // `RecipeGrid::LOOM`: 4 columns, 4 visible rows.
+        loom.set_loom_patterns((0..30).map(|i| format!("minecraft:pattern_{i}")).collect());
+        loom.scroll_loom_grid(999);
+        assert_eq!(loom.loom_scroll_row, 30usize.div_ceil(4) - 4);
+        loom.scroll_loom_grid(-999);
+        assert_eq!(loom.loom_scroll_row, 0);
+
+        // `RecipeGrid::STONECUTTER`: 4 columns, 3 visible rows.
+        let mut stonecutter =
+            ContainerScreenState::new(menu_schema(24).unwrap(), 1, 0, "Stonecutter");
+        stonecutter.set_stonecutter_recipes((0..20).map(|i| format!("minecraft:r{i}")).collect());
+        stonecutter.scroll_stonecutter_grid(999);
+        assert_eq!(stonecutter.stonecutter_scroll_row, 20usize.div_ceil(4) - 3);
+        stonecutter.scroll_stonecutter_grid(-999);
+        assert_eq!(stonecutter.stonecutter_scroll_row, 0);
+    }
+
+    #[test]
+    fn skinned_inventory_leaves_the_preview_well_to_the_panel_and_the_3d_rig() {
+        static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
+            menu_id: 255,
+            name: "minecraft:inventory",
+            screen: MenuScreenKind::Inventory,
+            panel_w: 176.0,
+            panel_h: 166.0,
+            container_slots: &[],
+            has_player_inventory: true,
+            inventory_start: 9,
+            slot_count: 46,
+            inventory_origin_x: 8,
+            inventory_origin_y: 84,
+            buttons: &[],
+            property_bars: &[],
+            recipe_book: Some(RecipeBookKind::Crafting),
+        };
+        let screen = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
+        let well = content_rect(
+            screen.panel_rect(320.0, 240.0),
+            INVENTORY_PAPER_DOLL_X,
+            INVENTORY_PAPER_DOLL_Y,
+            INVENTORY_PAPER_DOLL_W,
+            INVENTORY_PAPER_DOLL_H,
+        );
+        let paints_well = |list: &UiDrawList| {
+            list.commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::FillRect { rect, .. } if *rect == well))
+        };
+
+        // Skinned: the jar panel carries the black well and the host's 3D rig
+        // paints the model into `inventory_paper_doll_rect_device`, so Megu
+        // emits no flat mannequin.
+        let mut skinned = UiDrawList::new();
+        screen.render_with_atlas(320.0, 240.0, None, &vanilla_panel_atlas(255), &mut skinned);
+        assert!(!paints_well(&skinned), "the panel already blits the well");
+
+        // No atlas: the vector fallback keeps the well and a legible portrait.
+        let mut fallback = UiDrawList::new();
+        screen.render(320.0, 240.0, &mut fallback);
+        assert!(paints_well(&fallback), "the no-skin fallback keeps the well");
+        // The portrait's head block, centred on the well with no pointer to
+        // turn it: `cx - 7` with `cx = well.x + well.w / 2`.
+        let head = UiRect::new(well.x + (well.w as i32) / 2 - 7, well.y + 8, 14, 14);
+        assert!(
+            fallback.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::FillRect { rect, .. } if *rect == head
+            )),
+            "the no-skin fallback draws the 2D paper doll inside the well: {head:?}"
+        );
     }
 
     #[test]

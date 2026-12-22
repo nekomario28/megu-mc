@@ -269,12 +269,12 @@ mod tests {
         let builds = AtomicUsize::new(0);
         let next = || Box::new(builds.fetch_add(1, Ordering::AcqRel) as u64 + 1);
 
-        let gen1 = cell.get_or_init(&next);
+        let gen1 = cell.get_or_init(next);
         let gen1_ptr = gen1 as *const u64;
         assert_eq!(*gen1, 1);
 
         cell.reset();
-        let gen2 = cell.get_or_init(&next);
+        let gen2 = cell.get_or_init(next);
         assert_eq!(*gen2, 2);
         assert_ne!(gen2 as *const u64, gen1_ptr);
         assert_eq!(*gen1, 1, "the leaked generation must stay readable");

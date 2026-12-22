@@ -1826,8 +1826,8 @@ check "nether roots accept soul soil (the BushBlock dirt/farmland set too)" \
   feature::generation_contract_tests::nether_roots_sprouts_and_fungi_keep_their_own_may_place_on
 
 check "basalt columns treat cave_air and void_air as no support" \
-  src/feature.rs '    !reg.is_air(below_st) && !BC_CANNOT_PLACE_ON.contains(&reg.name_of(below_st))' \
-  '    reg.name_of(below_st) != "minecraft:air" && !BC_CANNOT_PLACE_ON.contains(&reg.name_of(below_st))' \
+  src/feature.rs '    !reg.is_air(below_st) && !bc_cannot_place_on(reg, below_st)' \
+  '    reg.name_of(below_st) != "minecraft:air" && !bc_cannot_place_on(reg, below_st)' \
   feature::generation_contract_tests::basalt_columns_need_a_non_air_support
 
 check "count_on_every_layer re-samples the count for every candidate" \
@@ -2684,12 +2684,10 @@ check "basalt columns' origin must have a buildable block below" \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns keeps bedrock out of its start cells" \
-  src/feature.rs 'const BC_CANNOT_PLACE_ON: [&str; 10] = [
-    "minecraft:lava",
-    "minecraft:bedrock",' \
-  'const BC_CANNOT_PLACE_ON: [&str; 10] = [
-    "minecraft:lava",
-    "minecraft:magma_block",' \
+  src/feature.rs '    crate::block_behaviour_facts()
+        .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)))' \
+  '    crate::block_behaviour_facts()
+        .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)) && false)' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns' clustered roll picks 50 attempts" \
@@ -3192,10 +3190,8 @@ check "a multiface face is cleared only when its own support is gone" \
   structure_template::template_structures_tests::postprocess_clears_a_multiface_face_whose_support_is_gone
 
 check "the postprocess mark set keeps iron bars and drops glass panes" \
-  src/block_registry.rs '                | "minecraft:ladder"
-                | "minecraft:iron_bars"' \
-  '                | "minecraft:ladder"
-                | "minecraft:glass_pane"' \
+  src/block_registry.rs '        crate::block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))' \
+  '        crate::block_behaviour_facts().is_some_and(|_| true)' \
   structure_template::template_structures_tests::the_postprocess_shape_set_is_exactly_the_native_eleven
 
 check "a mineshaft fence is marked for the owning chunk's promotion" \

@@ -157,7 +157,7 @@ use crate::item_visuals_3d::{
 use crate::live_session::{
     jar_version_ids, ClientInformationOptions, CloudDeckMode, CrosshairPick,
     EntityContactShadowQuad, EntityShadowQuad, LiveSession, LiveStatusEffectView, PlayerMovement,
-    PlayerPose, RenderFramePose, SessionPaths, SessionStatus, CLOUD_SUBWORLD_ID,
+    PlayerPose, RenderFramePose, SessionPaths, SessionStatus, ViewBobOffsets, CLOUD_SUBWORLD_ID,
 };
 use crate::panorama_pass::vanilla_panorama_angles_with_speed;
 use crate::renderer::{
@@ -4008,6 +4008,12 @@ pub struct GpuApp {
     /// Latch for the opt-in Shulker/Bundle tooltip peek so toggling it
     /// refreshes the open container's tooltips on the same frame.
     container_tooltip_peek: bool,
+    /// Inputs the last workstation selector projection was built from —
+    /// `(menu id, window id, slot 0..=2 item ids, recipe count)`. The
+    /// stonecutter scan and the loom tag expansion only re-run when this
+    /// changes, so an open menu costs one projection per slot edit instead of
+    /// one per frame.
+    workstation_selector_signature: Option<(u32, u8, [u32; 3], usize)>,
     /// Launcher filesystem paths handed to every `LiveSession` this app
     /// spawns (`--gameDir`/`--assetsDir`/`--assetIndex`/`--version`/
     /// `--resourcePackDir`).
@@ -5520,6 +5526,7 @@ impl GpuApp {
             depleted_hotbar_item: None,
             last_hotbar_item: None,
             container_tooltip_peek: false,
+            workstation_selector_signature: None,
             session_paths,
             mod_sync_worker: None,
             mod_sync_generation: 0,
@@ -13683,6 +13690,82 @@ impl GpuApp {
         if let Some(screen) = self.container_screen.as_mut() {
             screen.set_infinite_materials(infinite_materials);
         }
+        self.sync_workstation_selector_lists();
+    }
+
+    /// Feed the open workstation's paged selector the entry list its button
+    /// indices address.
+    ///
+    /// Vanilla owner of both lists: `StonecutterMenu.setupRecipeList` (run from
+    /// `slotsChanged` on the input slot) and `LoomMenu.updateSelectablePatterns`
+    /// (run from `slotsChanged` on the banner/dye/pattern slots). Megu owner:
+    /// [`crate::live_session::stonecutter_menu_recipes`] and
+    /// [`crate::live_session::loom_selectable_patterns`], which build the same
+    /// order the server's `live_stonecutter_recipes` / `live_loom_patterns` do
+    /// for the `container_button_click` index. The projection re-runs only when
+    /// the menu, its first three slots or the loaded recipe set change.
+    fn sync_workstation_selector_lists(&mut self) {
+        let Some(screen) = self.container_screen.as_ref() else {
+            self.workstation_selector_signature = None;
+            return;
+        };
+        let menu_id = screen.schema().menu_id;
+        if menu_id != 18 && menu_id != 24 {
+            self.workstation_selector_signature = None;
+            return;
+        }
+        let slots = [0usize, 1, 2].map(|index| {
+            screen
+                .slot(index)
+                .filter(|stack| !stack.is_empty())
+                .map_or(0, |stack| stack.item_id)
+        });
+        let signature = (
+            menu_id,
+            screen.window_id,
+            slots,
+            self.ui.recipe_browser.index.recipes.len(),
+        );
+        if self.workstation_selector_signature == Some(signature) {
+            return;
+        }
+        self.workstation_selector_signature = Some(signature);
+        match menu_id {
+            18 => {
+                // `LoomMenu.slotsChanged` only lights the grid while both the
+                // banner and the dye are in place; the pattern slot then picks
+                // the tag (`no_item_required` when empty).
+                let entries = if slots[0] == 0 || slots[1] == 0 {
+                    Vec::new()
+                } else {
+                    let catalog =
+                        crate::live_session::banner_pattern_catalog(&self.session_paths);
+                    let pattern_item = (slots[2] != 0)
+                        .then(|| crate::recipe_ingest::item_name_for_id(slots[2]));
+                    crate::live_session::loom_selectable_patterns(
+                        &catalog,
+                        pattern_item.as_deref(),
+                    )
+                };
+                if let Some(screen) = self.container_screen.as_mut() {
+                    screen.set_loom_patterns(entries);
+                }
+            }
+            _ => {
+                let input = crate::recipe_ingest::item_name_for_id(slots[0]);
+                let entries = if slots[0] == 0 {
+                    Vec::new()
+                } else {
+                    crate::live_session::stonecutter_menu_recipes(
+                        &self.ui.recipe_browser.index,
+                        &input,
+                    )
+                };
+                if let Some(screen) = self.container_screen.as_mut() {
+                    screen.set_stonecutter_recipes(entries);
+                }
+            }
+        }
     }
 
     /// Sync the open container screen's `RecipeBookComponent` from the two
@@ -14425,6 +14508,32 @@ impl GpuApp {
         live.dispatch_workstation_action(&action);
     }
 
+    /// Wheel scroll inside the three menus whose sidebar pages — the villager
+    /// trade list, the loom pattern grid and the stonecutter recipe grid.
+    /// Returns whether the notch was consumed.
+    ///
+    /// The row window belongs to `ContainerScreenState::scroll_loom_grid` /
+    /// `scroll_stonecutter_grid`, which clamp to `len.div_ceil(4) - visible`
+    /// rows for both four-column grids. Re-deriving that here is what let the
+    /// loom page by three columns and scroll one row past the end, blanking the
+    /// grid.
+    fn scroll_container_selector(&mut self, steps: i32) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        let Some(screen) = &mut self.container_screen else {
+            return false;
+        };
+        match screen.schema().menu_id {
+            // `Mouse-wheel down` (negative `steps`) advances the list.
+            19 => screen.scroll_merchant(-steps),
+            18 => screen.scroll_loom_grid(-steps),
+            24 => screen.scroll_stonecutter_grid(-steps),
+            _ => return false,
+        }
+        true
+    }
+
     /// Inventory Drag Controls style wheel transfer: while a container owns the pointer,
     /// each wheel notch quick-moves the hovered stack. Vanilla grabbed-wheel
     /// hotbar selection remains the fallback when the feature is disabled, and
@@ -14478,11 +14587,25 @@ impl GpuApp {
     fn session_view_camera(&self) -> Camera {
         let Some(view) = self.spectator_view else {
             // Third-person distance clips against solid blocks, and the
-            // `bobHurt` tilt rides the derived camera only — the player
-            // camera (movement/network pose) never picks it up.
+            // `bobView`/`bobHurt` offsets ride the derived camera only — the
+            // player camera (movement/network pose) never picks them up.
             let mut camera = self
                 .camera_controller
                 .clip_view_camera(&self.camera, |cell| self.camera_cell_is_solid(cell));
+            // `GameRenderer.bobView` translates the whole pose stack in view
+            // space and then rotates it, so the offsets are applied on the
+            // camera's own (pre-bob) right/up basis.
+            let bob = self.view_bob_offsets();
+            if !bob.is_rest() {
+                let right = camera.right_vector();
+                let up = camera.up_vector();
+                for axis in 0..3 {
+                    camera.position[axis] += right[axis] * bob.sway_x + up[axis] * bob.bounce_y;
+                }
+                camera.roll_rad += bob.roll_deg.to_radians();
+                camera.pitch_deg = (camera.pitch_deg + bob.pitch_deg)
+                    .clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
+            }
             camera.roll_rad += self.hurt_tilt.roll_rad;
             camera.pitch_deg = (camera.pitch_deg + self.hurt_tilt.pitch_deg)
                 .clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
@@ -14496,6 +14619,22 @@ impl GpuApp {
             roll_rad: 0.0,
             ..self.camera
         }
+    }
+
+    /// `GameRenderer.bobView`'s offsets for this frame, gated on vanilla
+    /// `Options.bobView` (`settings.vanilla.view_bobbing`).
+    ///
+    /// The session owns the two inputs (interpolated `Entity.walkDist` and
+    /// `LivingEntity.strideDistance`); this only applies the option, so a
+    /// disabled setting yields the identity offset instead of leaving the
+    /// camera bob running while the hand stops.
+    fn view_bob_offsets(&self) -> ViewBobOffsets {
+        if !self.ui.settings.vanilla.view_bobbing {
+            return ViewBobOffsets::default();
+        }
+        self.live.as_ref().map_or(ViewBobOffsets::default(), |live| {
+            live.view_bob().camera
+        })
     }
 
     /// Solid-block probe behind `Camera.getMaxZoom`: unloaded columns read as
@@ -16198,6 +16337,10 @@ impl GpuApp {
         // behind, so the key can never hide one without the other. Screens and
         // the pause menu are *not* part of it — vanilla draws them over a
         // frame that still has the hand.
+        // The hand bob is the session's interpolated `ItemInHandRenderer`
+        // pair — the same frame's walk phase the camera bob reads, so the view
+        // and the hand cannot drift apart.
+        let view_bob = live.view_bob();
         let vm = live.first_person_viewmodel(
             first_person_hand_visible(
                 self.camera_controller.mode == CameraMode::FirstPerson,
@@ -16205,7 +16348,7 @@ impl GpuApp {
                 live.game_mode,
                 self.ui.hud.hud_hidden,
             ),
-            (0.0, 0.0),
+            view_bob.hand,
         );
         // The session keeps one swing/use clock for both hands; hand it
         // to the viewmodel of the hand that actually acted so the other
@@ -20466,29 +20609,8 @@ impl ApplicationHandler for GpuApp {
                         return;
                     }
                 }
-                if steps != 0 {
-                    if let Some(screen) = &mut self.container_screen {
-                        if screen.schema().menu_id == 19 {
-                            screen.scroll_merchant(-steps);
-                            return;
-                        } else if screen.schema().menu_id == 18 {
-                            let max = screen.loom_patterns.len().div_ceil(3).saturating_sub(4);
-                            screen.loom_scroll_row =
-                                (screen.loom_scroll_row as i64 - i64::from(steps))
-                                    .clamp(0, max as i64) as usize;
-                            return;
-                        } else if screen.schema().menu_id == 24 {
-                            let max = screen
-                                .stonecutter_recipes
-                                .len()
-                                .div_ceil(4)
-                                .saturating_sub(3);
-                            screen.stonecutter_scroll_row =
-                                (screen.stonecutter_scroll_row as i64 - i64::from(steps))
-                                    .clamp(0, max as i64) as usize;
-                            return;
-                        }
-                    }
+                if steps != 0 && self.scroll_container_selector(steps) {
+                    return;
                 }
                 if !self.cursor_grabbed && !self.paused && self.container_scroll_tweak(steps) {
                     return;
@@ -35471,5 +35593,278 @@ mod creative_host_tests {
         // Nothing to pack, or an unusable sheet: keep the caller's atlas.
         assert!(pack_player_faces(&base, &[]).is_none());
         assert!(pack_player_faces(&base, &[("X".to_string(), vec![0; 4], vec![0; 4])]).is_none());
+    }
+}
+
+/// Lane P2: the host-side seams the Client Playability Audit found dead — the
+/// stonecutter recipe list, the loom pattern list, the paged-grid scroll window
+/// and `GameRenderer.bobView` on the render camera.
+#[cfg(test)]
+mod workstation_selector_wiring_tests {
+    use super::*;
+
+    /// Numeric id of a `minecraft:` item in the pinned 1.21.1 table.
+    fn item_id(name: &str) -> u32 {
+        megu_proto::ProtocolTable::v767_builtin()
+            .registry_id("minecraft:item", name)
+            .unwrap_or_else(|| panic!("{name} is a 1.21.1 item"))
+    }
+
+    /// The six vanilla `stonecutting` recipes cut from `minecraft:stone`, in the
+    /// order `StonecutterMenu.setupRecipeList` offers them.
+    fn stone_recipes() -> RecipeIndex {
+        let mut index = RecipeIndex::new();
+        for (id, body) in [
+            (
+                "minecraft:stone_brick_slab_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":2,"id":"minecraft:stone_brick_slab"}}"#,
+            ),
+            (
+                "minecraft:stone_brick_stairs_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_brick_stairs"}}"#,
+            ),
+            (
+                "minecraft:stone_brick_walls_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_brick_wall"}}"#,
+            ),
+            (
+                "minecraft:stone_bricks_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_bricks"}}"#,
+            ),
+            (
+                "minecraft:stone_slab_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":2,"id":"minecraft:stone_slab"}}"#,
+            ),
+            (
+                "minecraft:stone_stairs_from_stone_stonecutting",
+                r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"count":1,"id":"minecraft:stone_stairs"}}"#,
+            ),
+        ] {
+            index
+                .load_recipe_json(id, body)
+                .unwrap_or_else(|| panic!("{id} loads"));
+        }
+        index
+    }
+
+    /// `StonecutterMenu.setupRecipeList` reaches the open stonecutter: the input
+    /// slot's item selects the matching recipes in the server's order, and an
+    /// emptied input slot clears them (a dead grid renders zero entries and
+    /// sends an index the server cannot resolve).
+    #[test]
+    fn stonecutter_input_slot_populates_the_menu_in_server_order() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.ui.recipe_browser.index = stone_recipes();
+        let schema = menu_schema(24).expect("stonecutter menu schema");
+        let mut screen = ContainerScreenState::new(schema, 1, 1, "Stonecutter".to_owned());
+        screen.set_slot(0, UiItemStack::new(item_id("minecraft:stone"), 1));
+        app.container_screen = Some(screen);
+        app.workstation_selector_signature = None;
+        app.sync_workstation_selector_lists();
+
+        let screen = app.container_screen.as_ref().expect("stonecutter stays open");
+        assert_eq!(
+            screen.stonecutter_recipes,
+            vec![
+                "minecraft:stone_brick_slab".to_owned(),
+                "minecraft:stone_brick_stairs".to_owned(),
+                "minecraft:stone_brick_wall".to_owned(),
+                "minecraft:stone_bricks".to_owned(),
+                "minecraft:stone_slab".to_owned(),
+                "minecraft:stone_stairs".to_owned(),
+            ],
+            "button index n must address the server's n-th recipe"
+        );
+
+        // Emptying the input slot clears the list.
+        if let Some(screen) = app.container_screen.as_mut() {
+            screen.set_slot(0, UiItemStack::empty());
+        }
+        app.sync_workstation_selector_lists();
+        assert!(app
+            .container_screen
+            .as_ref()
+            .expect("stonecutter stays open")
+            .stonecutter_recipes
+            .is_empty());
+    }
+
+    /// `LoomMenu.slotsChanged` only lights the pattern grid while both the
+    /// banner and the dye are placed, so the client list has to clear instead of
+    /// keeping the shapes it offered a moment ago.
+    #[test]
+    fn loom_patterns_clear_when_the_banner_or_dye_is_missing() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let schema = menu_schema(18).expect("loom menu schema");
+        let mut screen = ContainerScreenState::new(schema, 2, 1, "Loom".to_owned());
+        screen.set_loom_patterns(vec!["minecraft:creeper".to_owned()]);
+        screen.set_slot(0, UiItemStack::new(item_id("minecraft:white_banner"), 1));
+        app.container_screen = Some(screen);
+        app.workstation_selector_signature = None;
+        app.sync_workstation_selector_lists();
+        assert!(
+            app.container_screen
+                .as_ref()
+                .expect("loom stays open")
+                .loom_patterns
+                .is_empty(),
+            "a banner with no dye offers no pattern"
+        );
+
+        // A banner and a dye with no pattern item offer `no_item_required`,
+        // which is the catalog's own answer for this host.
+        if let Some(screen) = app.container_screen.as_mut() {
+            screen.set_slot(1, UiItemStack::new(item_id("minecraft:white_dye"), 1));
+        }
+        app.sync_workstation_selector_lists();
+        let catalog = crate::live_session::banner_pattern_catalog(&app.session_paths);
+        let offered = &app
+            .container_screen
+            .as_ref()
+            .expect("loom stays open")
+            .loom_patterns;
+        if catalog.is_loaded() {
+            assert_eq!(
+                *offered,
+                catalog.expanded_members("no_item_required"),
+                "the loom offers the tag's members in tag-file order"
+            );
+        } else {
+            assert!(offered.is_empty(), "no data path, nothing invented");
+        }
+    }
+
+    /// The loom grid is four columns wide with four visible rows, so the last
+    /// scroll row is `len.div_ceil(4) - 4`. The retired hand-written clamp
+    /// paged by three columns and let a 100-pattern loom scroll to row 30 —
+    /// past entry 100, i.e. a blank grid with live buttons.
+    #[test]
+    fn loom_wheel_scroll_cannot_blank_a_four_column_grid() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let schema = menu_schema(18).expect("loom menu schema");
+        let mut screen = ContainerScreenState::new(schema, 2, 1, "Loom".to_owned());
+        screen.set_loom_patterns((0..100).map(|index| format!("minecraft:p{index}")).collect());
+        app.container_screen = Some(screen);
+
+        // 100 entries = 25 rows; 4 visible → the last row is 21 (entries 84..=99).
+        for _ in 0..64 {
+            assert!(app.scroll_container_selector(-1), "the loom consumes the notch");
+        }
+        let row = app
+            .container_screen
+            .as_ref()
+            .expect("loom stays open")
+            .loom_scroll_row;
+        assert_eq!(row, 100usize.div_ceil(4) - 4);
+        assert!(
+            row * 4 < 100,
+            "row {row} starts at entry {} and would paint an empty grid",
+            row * 4
+        );
+
+        // One page of entries never scrolls at all.
+        if let Some(screen) = app.container_screen.as_mut() {
+            screen.set_loom_patterns((0..10).map(|index| format!("minecraft:p{index}")).collect());
+        }
+        for _ in 0..8 {
+            app.scroll_container_selector(-1);
+        }
+        assert_eq!(
+            app.container_screen
+                .as_ref()
+                .expect("loom stays open")
+                .loom_scroll_row,
+            0
+        );
+
+        // The stonecutter grid has the same four columns with three visible
+        // rows, and clamps on the same `div_ceil(4)` window.
+        let schema = menu_schema(24).expect("stonecutter menu schema");
+        let mut screen = ContainerScreenState::new(schema, 3, 1, "Stonecutter".to_owned());
+        screen.set_stonecutter_recipes(
+            (0..100)
+                .map(|index| format!("minecraft:r{index}"))
+                .collect(),
+        );
+        app.container_screen = Some(screen);
+        for _ in 0..64 {
+            app.scroll_container_selector(-1);
+        }
+        let row = app
+            .container_screen
+            .as_ref()
+            .expect("stonecutter stays open")
+            .stonecutter_scroll_row;
+        assert_eq!(row, 100usize.div_ceil(4) - 3);
+        assert!(row * 4 < 100);
+    }
+
+    /// `GameRenderer.bobView` reaches the render camera only while vanilla
+    /// `Options.bobView` is on: walking displaces and rolls the derived camera,
+    /// and turning the option off restores the un-bobbed pose exactly.
+    #[test]
+    fn view_bobbing_reaches_the_render_camera_only_while_enabled() {
+        use megu_client::protocol::{ClientPlayEvent, DimensionMeta, PlayEvent};
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::JoinGame {
+            entity_id: 11,
+            dimension: DimensionMeta::default(),
+            hardcore: false,
+        }))
+        .unwrap();
+        live.status = SessionStatus::Playing;
+        live.pose = Some(PlayerPose {
+            feet: [0.5, 64.0, 0.5],
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        // Three real 20 Hz ticks of a player strafing at yaw 180: each one
+        // advances `Entity.walkDist` and `strideDistance`, which is what
+        // `bobView` reads.
+        for _ in 0..3 {
+            live.step_local_player_physics(0.05, 0.0, 1.0, false, false, false, 180.0, 0.0)
+                .expect("a playing session steps physics and walks");
+        }
+        app.attach_live(live);
+        app.ui.navigate(Screen::InGameHud);
+
+        app.ui.settings.vanilla.view_bobbing = false;
+        let level = app.session_view_camera();
+        app.ui.settings.vanilla.view_bobbing = true;
+        let bobbed = app.session_view_camera();
+
+        assert!(
+            level.roll_rad.abs() < f32::EPSILON,
+            "the un-bobbed camera keeps the raw, un-rolled pose"
+        );
+        assert!(
+            (bobbed.roll_rad - level.roll_rad).abs() > 1.0e-4,
+            "bobView rolls the camera: {} vs {}",
+            bobbed.roll_rad,
+            level.roll_rad
+        );
+        assert!(
+            (bobbed.pitch_deg - level.pitch_deg).abs() > 1.0e-4,
+            "bobView pitches the camera: {} vs {}",
+            bobbed.pitch_deg,
+            level.pitch_deg
+        );
+        let moved = (0..3)
+            .map(|axis| (bobbed.position[axis] - level.position[axis]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            moved > 1.0e-4,
+            "bobView translates the camera in view space: {moved}"
+        );
+        // Off again: the pose is the plain eye position + look, unchanged.
+        app.ui.settings.vanilla.view_bobbing = false;
+        let again = app.session_view_camera();
+        assert!((again.roll_rad - level.roll_rad).abs() < 1.0e-6);
+        assert!((again.pitch_deg - level.pitch_deg).abs() < 1.0e-6);
+        assert_eq!(again.position, level.position);
     }
 }

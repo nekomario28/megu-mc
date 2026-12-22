@@ -890,31 +890,22 @@ impl<'a> SynthBlock<'a> {
             fluid && (!matches!(name, "water" | "lava") || matches!(property("level"), "0" | ""));
         let boxes = self.collision(&property, air || liquid);
         let full = boxes.as_slice() == [FULL_BOX];
-        // DEBT (AGENTS.md exception): vanilla's owner is `BlockStateBase.blocksMotion()`, which
-        // `assets/block_state_facts_1211.bin` bit 0x04 already carries per state — so the normal
-        // path answers it exactly and this branch never runs. Only this synthesizer, which exists
-        // for a checkout with no pinned table at all, needs a shape guess, and the eight families
-        // below are the blocks whose collision shape is non-empty while `blocksMotion()` is false.
-        // It cannot be data-derived: no behaviour-facts column answers the predicate (measured
-        // against the pinned jar: `!collision_empty && isSolidRender` disagrees on 475 blocks,
-        // `isSuffocating` on 446), and the remaining extractable column would be a per-block
-        // `blocksMotion` fact folded the way `walkPathLand` folds its states.
-        let partial_motion_exception = matches!(
-            name,
-            "ladder"
-                | "lily_pad"
-                | "snow"
-                | "bamboo"
-                | "sea_pickle"
-                | "scaffolding"
-                | "azalea"
-                | "flowering_azalea"
-        ) || name.ends_with("carpet")
-            || name.ends_with("_sign");
-        let motion = (!boxes.is_empty() && !partial_motion_exception)
-            || name.ends_with("_fence_gate")
-            || name.ends_with("_wall")
-            || name.ends_with("_pressure_plate");
+        // Vanilla's owner is `BlockStateBase.blocksMotion()`, which
+        // `assets/block_state_facts_1211.bin` bit 0x04 carries per state — so the loaded path
+        // answers it exactly and this branch never runs. This synthesizer exists for a checkout
+        // with no per-state table at all, and it answers from the pinned behaviour fact, the
+        // per-block `blocksMotion` column: a ladder, a lily pad, snow, a carpet, a sea pickle, a
+        // flower or an azalea have a collision box and answer `false`, while bamboo, signs, fence
+        // gates, walls and the pressure plates answer `true`.
+        // Only a block the artifact does not carry (a modded block, or a checkout with no
+        // artifact either) falls back to the shape guess, and that guess is `!boxes.is_empty()`:
+        // the conservative direction, which stops an entity in a cell the data cannot describe.
+        let motion = match crate::block_behaviour_facts()
+            .and_then(|facts| facts.blocks_motion_of(name))
+        {
+            Some(fact) => fact,
+            None => !boxes.is_empty(),
+        };
         let occlude = !self.transparent && (self.full_bounds || full) && !air && !liquid;
         // `isSolidRender` is vanilla's solid full-cube renderer. A block with one state has one
         // answer, so the pinned behaviour fact is that answer (it names `soul_sand` and `mud`,
@@ -3019,33 +3010,19 @@ impl BReg {
         self.with_prop(next, "up", if up_val { "true" } else { "false" })
     }
 
-    /// `StructurePiece.SHAPE_CHECK_BLOCKS`: the blocks whose `placeBlock` marks the
-    /// cell with `ChunkAccess.markPosForPostprocessing`, so the owning chunk's
-    /// `LevelChunk.postProcessGeneration` recomputes the connection shape when it is
-    /// promoted. Exactly eleven `Blocks` identities in the pinned version — the set
-    /// is by block, so the other fence woods, glass panes and the soul/redstone torch
-    /// family are deliberately absent.
+    /// `StructurePiece.SHAPE_CHECK_BLOCKS.contains(state.getBlock())`: the blocks whose
+    /// `placeBlock` marks the cell with `ChunkAccess.markPosForPostprocessing`, so the owning
+    /// chunk's `LevelChunk.postProcessGeneration` recomputes the connection shape when it is
+    /// promoted.
     ///
-    /// DEBT (AGENTS.md exception): the set is a code identity list, not a tag — `#minecraft:fences`
-    /// holds the newer woods this set deliberately omits, so reading the tag would broaden it, and
-    /// no property, `block_state_facts` column or `block_behaviour_facts` column names it. The
-    /// missing piece is one extractor column (`shapeCheckBlock`) from a `StructurePiece` reflect in
-    /// `tools/block_state_facts_from_jar.py`; until then this list is the hand-carried copy.
+    /// The membership is a code identity set of exactly eleven blocks, which the pinned
+    /// behaviour artifact carries as the per-block `shapeCheckBlock` column — the other fence
+    /// woods, glass panes and the soul/redstone torch family are deliberately absent, and
+    /// `#minecraft:fences` would broaden the predicate, so a tag is not the owner here. A
+    /// checkout without the artifact answers `false`, the direction that skips a post-process
+    /// mark rather than marking every placement.
     pub(crate) fn needs_postprocess_shape(&self, st: u32) -> bool {
-        matches!(
-            self.name_of(st),
-            "minecraft:nether_brick_fence"
-                | "minecraft:torch"
-                | "minecraft:wall_torch"
-                | "minecraft:oak_fence"
-                | "minecraft:spruce_fence"
-                | "minecraft:birch_fence"
-                | "minecraft:jungle_fence"
-                | "minecraft:acacia_fence"
-                | "minecraft:dark_oak_fence"
-                | "minecraft:ladder"
-                | "minecraft:iron_bars"
-        )
+        crate::block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))
     }
 
     /// The side a torch/lantern family member reads as its support and the

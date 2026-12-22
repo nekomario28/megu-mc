@@ -301,6 +301,7 @@ python3 tests/zero_setup_singleplayer_test.py --self-test
 python3 tests/survival_creative_100_e2e.py --self-test
 python3 tests/visual_parity_ci_gate_test.py
 python3 tests/mod_compat_live_e2e.py --self-test
+python3 tests/modpack_soak_e2e.py --self-test
 python3 tests/item_interaction_audit_test.py
 python3 tests/neoforge_s1s4_boundary_test.py
 python3 tests/public_hygiene_test.py

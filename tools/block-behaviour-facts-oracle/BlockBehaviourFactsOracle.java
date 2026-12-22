@@ -77,28 +77,73 @@ import java.util.*;
  *       {@code DataComponents.FOOD} default carries.</li>
  *   <li>{@code composterChance} — {@code ComposterBlock.COMPOSTABLES}'s value for the item.</li>
  *   <li>{@code burnTicks} — {@code AbstractFurnaceBlockEntity.getFuel()}'s value for the item.</li>
+ *   <li>{@code blocksMotion} — {@code BlockStateBase.blocksMotion()}, the predicate the collision
+ *       and spawn paths read: {@code isSolid()} minus {@code COBWEB} and {@code BAMBOO_SAPLING},
+ *       which are solid without stopping motion. Resolved by its answers, so the two exclusions are
+ *       the anchors that identify it and it is not mistaken for {@code isSolid}.</li>
+ *   <li>{@code shapeCheckBlock} — membership of {@code StructurePiece.SHAPE_CHECK_BLOCKS}, the
+ *       eleven blocks a structure piece re-asks its shape for after placing. The set is neither a
+ *       tag nor a suffix family (a cherry fence, a soul torch and a glass pane stay out), so the
+ *       whole ordered list is pinned.</li>
+ *   <li>{@code overridesUpdateShape} — whether the block's own class (or a class between it and
+ *       {@code BlockBehaviour}) declares {@code BlockBehaviour.updateShape(BlockState, Direction,
+ *       BlockState, LevelAccessor, BlockPos, BlockPos)} instead of inheriting it. A property of
+ *       the class hierarchy, so it is answered by walking to the declaring class, not by naming
+ *       blocks.</li>
+ *   <li>{@code randomizableContainer} — whether the block's block entity implements
+ *       {@code RandomizableContainer} (the interface that carries a loot table). Resolved as the
+ *       one interface every loot-carrying container implements and no plain container does;
+ *       {@code decorated_pot} is why it is the interface and not
+ *       {@code RandomizableContainerBlockEntity}.</li>
+ *   <li>{@code legacyIronGolemFloorBlocked} — {@code SpawnUtil.Strategy.LEGACY_IRON_GOLEM
+ *       .canSpawnOn} negated, with the cell above fixed to {@code air} (the state the caller's
+ *       spawn loop passes): vanilla's answer to "may a village summon put a golem on this block".
+ *       The blacklist half (cobweb, cactus, a glass pane, conduit, ice, TNT, glowstone, a beacon,
+ *       a sea lantern, frosted ice, tinted glass, glass, every stained glass and pane, every
+ *       leaves block) and the solidity half are one predicate, so the column carries both.</li>
  * </ul>
+ *
+ * <p>Four registry-wide tables are emitted as their own row kinds, because they are not per-block
+ * columns: {@code BC} — {@code BasaltColumnsFeature}'s ten cannot-place-on blocks in jar order;
+ * {@code BR} — {@code BlackstoneReplacementStructureProcessor.INSTANCE}'s twenty-three
+ * from-to block swaps; {@code BBC} — {@code BossEvent.BossBarColor}'s seven serialized names in
+ * ordinal order; {@code CF} — {@code ChatFormatting}'s twenty-two serialized names in ordinal
+ * order. The two name lists carry ordinals on the wire, so the order is the fact.
  *
  * <p>Everything is discovered by behaviour, not by obfuscated member name: the two state fields
  * are found by looking for a field whose enum type carries the constant
- * ({@code PUSH_ONLY} / {@code DIDGERIDOO}) and the valid-block set is the one {@code Set} field
- * on {@code BlockEntityType}. Only the class names the mappings pin
+ * ({@code PUSH_ONLY} / {@code DIDGERIDOO}), the valid-block set is the one {@code Set} field
+ * on {@code BlockEntityType}, the shape-check set is the one {@code Set} field on
+ * {@code StructurePiece}, the basalt list is the one {@code List} field on
+ * {@code BasaltColumnsFeature}, the blackstone map is the one {@code Map} field on
+ * {@code BlackstoneReplacementStructureProcessor}, the two packet-name accessors are resolved by
+ * the answers they give, {@code RandomizableContainer} is resolved by the interface sets of the
+ * anchor containers' block entities, and the golem strategy is resolved by the anchors that only
+ * the deprecated constant answers. Only the class names the mappings pin
  * ({@code dfy} = Block, {@code dtb$a} = BlockStateBase, {@code dqj} = BlockEntityType,
  * {@code bqk} = Container, {@code jz} = Registry, {@code lt} = BuiltInRegistries,
  * {@code cul} = Item, {@code kq} = DataComponents, {@code cpr} = FoodProperties,
  * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity, {@code dcc} =
- * BlockGetter, {@code dcl} = EmptyBlockGetter) are spelled here, plus one member name:
- * {@code isSuffocating}, whose only same-signature neighbour ({@code isViewBlocking}) answers
- * identically for 1,058 of the 1,060 blocks, so no anchor set can separate them — the pinned
- * mappings' name is used and the two blocks that do separate them are anchored instead.
+ * BlockGetter, {@code dcl} = EmptyBlockGetter, {@code ejv} = StructurePiece, {@code ebi} =
+ * BasaltColumnsFeature, {@code ems} = BlackstoneReplacementStructureProcessor, {@code bqh$a} =
+ * BossEvent.BossBarColor, {@code n} = ChatFormatting, {@code azk} = StringRepresentable,
+ * {@code azh$a} = SpawnUtil.Strategy, {@code aqu} = ServerLevel) are spelled here, plus one
+ * member name: {@code isSuffocating}, whose only same-signature neighbour
+ * ({@code isViewBlocking}) answers identically for 1,058 of the 1,060 blocks, so no anchor set can
+ * separate them — the pinned mappings' name is used and the two blocks that do separate them are
+ * anchored instead.
  *
  * <p>Row format: {@code B TAB name TAB pushReaction TAB instrument TAB blockEntityType[-]
  * TAB containerSlots TAB friction TAB openSound[-] TAB closeSound[-] TAB redstoneComponent
  * TAB suspiciousStewEffects TAB walkPathLand TAB placementFacing TAB canBeReplaced TAB
- * isFallingBlock TAB isRedstoneConductor TAB isSolidRender TAB isSuffocating TAB fireOdds[-]} and
- * {@code I TAB protocolId TAB name TAB nutrition[-] TAB saturation[-] TAB composterChance[-]
- * TAB burnTicks[-]}. Item rows are emitted in {@code Item.getId} order, i.e. the protocol item
- * registry order, so the extractor can check the exported ids are dense.
+ * isFallingBlock TAB isRedstoneConductor TAB isSolidRender TAB isSuffocating TAB fireOdds[-]
+ * TAB blocksMotion TAB shapeCheckBlock TAB overridesUpdateShape TAB randomizableContainer TAB
+ * legacyIronGolemFloorBlocked}, {@code I TAB protocolId TAB name TAB nutrition[-] TAB
+ * saturation[-] TAB composterChance[-] TAB burnTicks[-]}, {@code BC TAB block} per basalt
+ * cannot-place-on block, {@code BR TAB from TAB to} per blackstone replacement, {@code BBC TAB
+ * name} per boss-bar colour and {@code CF TAB name} per chat formatting. Item rows are emitted in
+ * {@code Item.getId} order, i.e. the protocol item registry order, so the extractor can check the
+ * exported ids are dense.
  *
  * <p>{@code suspiciousStewEffects} is {@code -} for a block that is not a
  * {@code SuspiciousEffectHolder}, else {@code effect=duration} entries joined by {@code ;}.
@@ -125,6 +170,8 @@ public class BlockBehaviourFactsOracle {
     };
     static final int BLOCK_COUNT = 1060;
     static final int ITEM_COUNT = 1333;
+    /** The namespace every block-name row carries; the probe answers bare ids. */
+    static final String PREFIX = "minecraft:";
     /**
      * The registered blocks each redstone device family must cover. The family class is the
      * nearest common ancestor of these witnesses, so a witness list that stops describing the
@@ -405,6 +452,171 @@ public class BlockBehaviourFactsOracle {
     static final int SLAB_FAMILY_COUNT = 60;
     static final int PISTON_FAMILY_COUNT = 2;
     static final String[] STATE_VARIANT_PISTONS = {"piston", "sticky_piston"};
+    /**
+     * {@code BlockStateBase.blocksMotion()} anchors. The predicate is {@code isSolid()} with two
+     * exclusions (a cobweb and a bamboo sapling are solid but do not stop motion), so the two
+     * excluded blocks are the anchors that separate it from {@code isSolid()} — which answers
+     * {@code true} for all three — and everything else pins the solid side. {@code bamboo} and
+     * {@code ladder} are the pair that separates it from {@code hasCollision}: a bamboo stalk has
+     * a collision shape and blocks motion, a ladder has one and does not.
+     */
+    static final String[] BLOCKS_MOTION_ANCHORS = {
+        "stone:true", "cobblestone:true", "grass_block:true", "dirt_path:true", "hopper:true",
+        "oak_fence_gate:true", "cobblestone_wall:true", "oak_pressure_plate:true",
+        "stone_pressure_plate:true", "oak_fence:true", "nether_brick_fence:true",
+        "iron_bars:true", "glass:true", "chest:true", "oak_slab:true", "oak_sign:true",
+        "sand:true", "obsidian:true", "tnt:true", "piston:true", "moving_piston:true",
+        "piston_head:true", "mud:true", "soul_sand:true", "honey_block:true",
+        "composter:true", "cauldron:true", "water_cauldron:true", "bamboo:true",
+        "oak_door:true", "oak_trapdoor:true", "barrier:true",
+        "air:false", "cave_air:false", "void_air:false", "water:false", "lava:false",
+        "ladder:false", "lily_pad:false", "snow:false", "sea_pickle:false",
+        "scaffolding:false", "azalea:false", "flowering_azalea:false", "white_carpet:false",
+        "moss_carpet:false", "powder_snow:false", "redstone_wire:false", "tripwire:false",
+        "vine:false", "glow_lichen:false", "torch:false", "soul_torch:false", "kelp:false",
+        "tall_seagrass:false", "sugar_cane:false", "nether_portal:false",
+        "structure_void:false", "cobweb:false", "bamboo_sapling:false",
+        "small_dripleaf:false", "big_dripleaf:false", "light:false",
+    };
+    /** Blocks the collision-carrying predicate must answer {@code true} for: 834 of 1,060. */
+    static final int BLOCKS_MOTION_COUNT = 834;
+    /**
+     * {@code StructurePiece.SHAPE_CHECK_BLOCKS}, in the jar's own iteration order: the eleven
+     * blocks a structure piece re-asks its shape for after placing. The set is not a tag (a cherry
+     * fence, a soul torch and a glass pane are the neighbours that must stay out), which is why
+     * the whole ordered list is pinned rather than only its size.
+     */
+    static final String[] SHAPE_CHECK_BLOCKS = {
+        "nether_brick_fence", "torch", "wall_torch", "oak_fence", "spruce_fence",
+        "dark_oak_fence", "acacia_fence", "birch_fence", "jungle_fence", "ladder", "iron_bars",
+    };
+    /** The blocks that must NOT be shape-checked, one per neighbouring family. */
+    static final String[] SHAPE_CHECK_EXCLUDED = {
+        "cherry_fence", "soul_torch", "glass_pane", "crimson_fence", "mangrove_fence",
+        "copper_bulb", "stone",
+    };
+    /**
+     * {@code BlockBehaviour.updateShape}'s override anchors, resolved by walking each block's
+     * runtime class for the six-parameter declaration: a block whose own class (or a class between
+     * it and {@code BlockBehaviour}) declares it re-asks its shape, and a block that inherits the
+     * base declaration does not. {@code mud} and {@code piston} are the two neighbours a
+     * name-shaped guess gets wrong (neither overrides it), and {@code barrier} and {@code
+     * note_block} are the two blocks that do override it for a reason that is not a shape.
+     */
+    static final String[] UPDATE_SHAPE_OVERRIDE_ANCHORS = {
+        "azalea:true", "flowering_azalea:true", "oak_fence:true", "nether_brick_fence:true",
+        "torch:true", "soul_torch:true", "water:true", "lava:true", "sand:true", "chest:true",
+        "oak_stairs:true", "fire:true", "cactus:true", "iron_bars:true", "kelp:true",
+        "vine:true", "glow_lichen:true", "oak_slab:true", "grass_block:true", "soul_sand:true",
+        "oak_door:true", "oak_trapdoor:true", "oak_fence_gate:true", "wheat:true",
+        "mud_brick_wall:true", "barrier:true", "note_block:true",
+        "stone:false", "dirt:false", "air:false", "obsidian:false", "mud:false",
+        "oak_planks:false", "oak_log:false", "bedrock:false", "cobblestone:false",
+        "glass:false", "piston:false", "honey_block:false", "sponge:false", "slime_block:false",
+    };
+    /** Blocks that override {@code updateShape}: 654 of 1,060. */
+    static final int UPDATE_SHAPE_OVERRIDE_COUNT = 654;
+    /**
+     * The blocks whose block entity carries a loot table, used to resolve
+     * {@code RandomizableContainer} as the one interface every positive anchor implements and no
+     * negative one does. {@code decorated_pot} is the anchor that matters: it implements the
+     * interface without extending {@code RandomizableContainerBlockEntity}, so a probe that looked
+     * for the base class would miss it, and {@code furnace}/{@code brewing_stand}/{@code
+     * ender_chest} are the containers a comparator can read that carry no loot table.
+     */
+    static final String[] RANDOMIZABLE_CONTAINER_POSITIVE = {
+        "chest", "trapped_chest", "barrel", "hopper", "dispenser", "dropper", "shulker_box",
+        "white_shulker_box", "decorated_pot", "crafter",
+    };
+    static final String[] RANDOMIZABLE_CONTAINER_NEGATIVE = {
+        "furnace", "blast_furnace", "smoker", "brewing_stand", "ender_chest", "jukebox",
+        "chiseled_bookshelf", "beacon", "campfire", "lectern", "stone",
+    };
+    /** Blocks whose block entity carries a loot table: 17 shulkers, 8 others. */
+    static final int RANDOMIZABLE_CONTAINER_COUNT = 25;
+    /**
+     * {@code SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn}'s answer for every block, with the
+     * cell above fixed to {@code air}'s default state — the state the caller's spawn loop passes
+     * (it requires the cell the golem stands in to be air or liquid). {@code blocked} is the
+     * negation of {@code canSpawnOn}, i.e. "vanilla refuses this block as a golem floor".
+     *
+     * <p>The blacklist half answers {@code blocked} for cobweb, cactus, a glass pane, conduit,
+     * ice, TNT, glowstone, a beacon, a sea lantern, frosted ice, tinted glass, glass, every stained
+     * glass and pane, and every leaves block; the solidity half makes every non-solid block
+     * blocked as well, except powder snow, which vanilla allows. The two strategy constants the
+     * interface carries are told apart by these anchors: only the deprecated blacklist one answers
+     * them, the other reads the level and fails the probe.
+     */
+    static final String[] LEGACY_IRON_GOLEM_BLOCKED_ANCHORS = {
+        "cobweb:true", "cactus:true", "glass_pane:true", "conduit:true", "ice:true", "tnt:true",
+        "glowstone:true", "beacon:true", "sea_lantern:true", "frosted_ice:true",
+        "tinted_glass:true", "glass:true", "white_stained_glass:true",
+        "white_stained_glass_pane:true", "oak_leaves:true",
+        "stone:false", "dirt_path:false", "hopper:false", "powder_snow:false",
+        "oak_slab:false", "sand:false", "mud:false", "gravel:false", "oak_planks:false",
+    };
+    /** Blocks vanilla refuses as an iron golem floor: 277 of 1,060. */
+    static final int LEGACY_IRON_GOLEM_BLOCKED_COUNT = 277;
+    /**
+     * {@code BasaltColumnsFeature}'s "never build a column on this" list, in the jar's order:
+     * exactly the ten blocks the feature refuses to place its base on.
+     */
+    static final String[] BASALT_CANNOT_PLACE_ON = {
+        "lava", "bedrock", "magma_block", "soul_sand", "nether_bricks", "nether_brick_fence",
+        "nether_brick_stairs", "nether_wart", "chest", "spawner",
+    };
+    /** Neighbours of that list that must stay out of it: the list is not a tag. */
+    static final String[] BASALT_PLACEABLE = {
+        "stone", "netherrack", "obsidian", "cobblestone", "blackstone", "basalt",
+    };
+    /**
+     * {@code BlackstoneReplacementStructureProcessor.INSTANCE}'s map, in the jar's iteration
+     * order: the twenty-three block swaps a bastion remnant applies. Every cobblestone-family
+     * block collapses onto its blackstone counterpart, iron bars become chains, and the four
+     * anchors below are the pairs a name-shaped guess gets wrong.
+     */
+    static final String[][] BLACKSTONE_REPLACEMENTS = {
+        {"cobblestone", "blackstone"},
+        {"cobblestone_slab", "blackstone_slab"},
+        {"cobblestone_stairs", "blackstone_stairs"},
+        {"cobblestone_wall", "blackstone_wall"},
+        {"mossy_cobblestone", "blackstone"},
+        {"mossy_cobblestone_slab", "blackstone_slab"},
+        {"mossy_cobblestone_stairs", "blackstone_stairs"},
+        {"mossy_cobblestone_wall", "blackstone_wall"},
+        {"stone", "polished_blackstone"},
+        {"stone_slab", "polished_blackstone_slab"},
+        {"stone_stairs", "polished_blackstone_stairs"},
+        {"smooth_stone_slab", "polished_blackstone_slab"},
+        {"stone_bricks", "polished_blackstone_bricks"},
+        {"stone_brick_slab", "polished_blackstone_brick_slab"},
+        {"stone_brick_stairs", "polished_blackstone_brick_stairs"},
+        {"stone_brick_wall", "polished_blackstone_brick_wall"},
+        {"mossy_stone_bricks", "polished_blackstone_bricks"},
+        {"mossy_stone_brick_slab", "polished_blackstone_brick_slab"},
+        {"mossy_stone_brick_stairs", "polished_blackstone_brick_stairs"},
+        {"mossy_stone_brick_wall", "polished_blackstone_brick_wall"},
+        {"chiseled_stone_bricks", "chiseled_polished_blackstone"},
+        {"cracked_stone_bricks", "cracked_polished_blackstone_bricks"},
+        {"iron_bars", "chain"},
+    };
+    /**
+     * {@code BossEvent.BossBarColor}'s serialized names in ordinal order: the seven colours the
+     * boss-bar packet carries. The order is the enum's, not alphabetical, because the packet
+     * carries the ordinal.
+     */
+    static final String[] BOSS_BAR_COLORS = {
+        "pink", "blue", "red", "green", "yellow", "purple", "white",
+    };
+    /**
+     * {@code ChatFormatting}'s serialized names in ordinal order: the sixteen colours the chat
+     * packet carries as ordinals 0..15, the five modifiers after them, and {@code reset} last.
+     */
+    static final String[] CHAT_FORMATTINGS = {
+        "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
+        "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white",
+        "obfuscated", "bold", "strikethrough", "underline", "italic", "reset",
+    };
 
     public static void main(String[] args) throws Exception {
         Class.forName("ab").getMethod("a").invoke(null);   // SharedConstants.tryDetectVersion
@@ -700,6 +912,61 @@ public class BlockBehaviourFactsOracle {
                     (int) fireOdds[1].invoke(fireBlock, state)});
         }
 
+        // ---- blocksMotion, the shape-check set and the updateShape override ----
+        // The three remaining per-block predicates. `blocksMotion` is the last state boolean the
+        // collision and spawn paths read, resolved by its answers (a cobweb and a bamboo sapling
+        // are solid without blocking motion, which is what separates it from `isSolid`). The
+        // shape-check set belongs to `StructurePiece`, and the override question is a property of
+        // each block's own class, resolved by walking the hierarchy for the sixth-parameter
+        // declaration instead of by naming blocks.
+        Method blocksMotionHook = anchoredStateHook(stateBase, new Class<?>[0], defaultStates,
+                BLOCKS_MOTION_ANCHORS, "blocksMotion");
+        Map<String, Boolean> blocksMotion = new HashMap<>();
+        for (Map.Entry<String, Object> entry : defaultStates.entrySet())
+            blocksMotion.put(entry.getKey(), (boolean) blocksMotionHook.invoke(entry.getValue()));
+        Field shapeCheckField = uniqueField(Class.forName("ejv"), Set.class);
+        shapeCheckField.setAccessible(true);
+        require(Modifier.isStatic(shapeCheckField.getModifiers()),
+                "StructurePiece's shape-check set is not static");
+        LinkedHashSet<String> shapeCheck = new LinkedHashSet<>();
+        for (Object block : (Set<?>) shapeCheckField.get(null)) {
+            String name = blocks.get(block);
+            require(name != null, "the shape-check set lists an unregistered block");
+            shapeCheck.add(name);
+        }
+        Method updateShapeHook = null;
+        Class<?> behaviour = stateBase.getEnclosingClass();
+        require(behaviour != null && behaviour != Object.class,
+                "BlockStateBase has no enclosing BlockBehaviour");
+        for (Method method : behaviour.getDeclaredMethods()) {
+            Class<?>[] parameters = method.getParameterTypes();
+            if (method.getReturnType() == stateClass && parameters.length == 6
+                    && parameters[0] == stateClass && parameters[1] == Class.forName("ji")
+                    && parameters[2] == stateClass && parameters[3] == Class.forName("dcx")
+                    && parameters[4] == posClass && parameters[5] == posClass) {
+                require(updateShapeHook == null,
+                        "more than one updateShape-shaped method on BlockBehaviour");
+                updateShapeHook = method;
+            }
+        }
+        require(updateShapeHook != null, "BlockBehaviour.updateShape");
+        Class<?>[] updateShapeParameters = updateShapeHook.getParameterTypes();
+        Map<String, Boolean> updateShapeOverrides = new HashMap<>();
+        for (Map.Entry<String, Object> entry : blocksByName.entrySet()) {
+            boolean overridden = false;
+            for (Class<?> owner = entry.getValue().getClass();
+                    owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+                try {
+                    owner.getDeclaredMethod(updateShapeHook.getName(), updateShapeParameters);
+                    overridden = owner != behaviour;
+                    break;
+                } catch (NoSuchMethodException absent) {
+                    continue;
+                }
+            }
+            updateShapeOverrides.put(entry.getKey(), overridden);
+        }
+
         // ---- block entity types: valid-block sets, their registry ids, container size ----
         Object betRegistry = builtin.getField("j").get(null);
         Method create = betClass.getMethod("a", posClass, stateClass);
@@ -727,6 +994,8 @@ public class BlockBehaviourFactsOracle {
         Method containerSize = containerClass.getDeclaredMethod("b");
         Map<String, String> blockEntityType = new HashMap<>();
         Map<String, Integer> containerSlots = new HashMap<>();
+        Map<String, Set<Class<?>>> entityInterfaces = new HashMap<>();
+        Map<String, Class<?>> entityClasses = new HashMap<>();
         int typeCount = 0;
         for (Object type : (Iterable<?>) betRegistry) {
             typeCount++;
@@ -738,6 +1007,8 @@ public class BlockBehaviourFactsOracle {
             require(valid != null && !valid.isEmpty(), typeId + " has no valid blocks");
             Object sample = null;
             int slots = 0;
+            Set<Class<?>> interfaces = null;
+            Class<?> entityClass = null;
             for (Object block : valid) {
                 String name = blocks.get(block);
                 require(name != null, typeId + " lists an unregistered block");
@@ -750,11 +1021,97 @@ public class BlockBehaviourFactsOracle {
                     require(entity != null, typeId + " created no block entity for " + name);
                     if (containerClass.isInstance(entity))
                         slots = (int) containerSize.invoke(entity);
+                    interfaces = new LinkedHashSet<>();
+                    for (Class<?> owner = entity.getClass(); owner != null && owner != Object.class;
+                            owner = owner.getSuperclass())
+                        interfaces.addAll(Arrays.asList(owner.getInterfaces()));
+                    entityClass = entity.getClass();
                 }
                 containerSlots.put(name, slots);
+                entityInterfaces.put(name, interfaces);
+                entityClasses.put(name, entityClass);
             }
         }
         require(typeCount > 40, "block entity type count " + typeCount);
+        // `RandomizableContainer` is an interface, so the probe resolves it as the one interface
+        // every loot-carrying container's block entity implements and no other container does.
+        // `decorated_pot` is why it cannot be `RandomizableContainerBlockEntity`: a pot carries a
+        // loot table without extending that base class.
+        require(entityInterfaces.containsKey(RANDOMIZABLE_CONTAINER_POSITIVE[0]),
+                RANDOMIZABLE_CONTAINER_POSITIVE[0] + " has no block entity");
+        Set<Class<?>> randomizableCandidates =
+                new LinkedHashSet<>(entityInterfaces.get(RANDOMIZABLE_CONTAINER_POSITIVE[0]));
+        for (String name : RANDOMIZABLE_CONTAINER_POSITIVE) {
+            require(entityInterfaces.containsKey(name), name + " has no block entity");
+            randomizableCandidates.retainAll(entityInterfaces.get(name));
+        }
+        for (String name : RANDOMIZABLE_CONTAINER_NEGATIVE)
+            randomizableCandidates.removeAll(
+                    entityInterfaces.getOrDefault(name, Collections.emptySet()));
+        require(randomizableCandidates.size() == 1,
+                "randomizable-container candidates " + randomizableCandidates);
+        Class<?> randomizableContainer = randomizableCandidates.iterator().next();
+        Map<String, Boolean> randomizable = new HashMap<>();
+        for (String name : blocksByName.keySet())
+            randomizable.put(name,
+                    randomizableContainer.isAssignableFrom(entityClasses.getOrDefault(name,
+                            Object.class)));
+
+        // ---- the iron golem spawn floor ----
+        // `SpawnUtil.Strategy.LEGACY_IRON_GOLEM.canSpawnOn` is the predicate a village summon asks
+        // before it places a golem. The interface carries two constants; the deprecated blacklist
+        // one answers these anchors and the other one reads the level, so the anchors separate
+        // them instead of the declaration order. The cell above is fixed to `air`'s default state,
+        // which is what the caller's spawn loop passes (the golem stands in an air cell).
+        Class<?> strategyClass = Class.forName("azh$a");
+        Class<?> levelClass = Class.forName("aqu");
+        Method canSpawnOn = strategyClass.getMethod("canSpawnOn", levelClass, posClass, stateClass,
+                posClass, stateClass);
+        Map<String, Boolean> legacyIronGolemBlocked = null;
+        Object golemStrategy = null;
+        int strategyMatches = 0;
+        for (Field field : strategyClass.getFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) || field.getType() != strategyClass)
+                continue;
+            Object strategy = field.get(null);
+            Map<String, Boolean> blocked = new LinkedHashMap<>();
+            boolean answers = true;
+            for (Map.Entry<String, Object> entry : defaultStates.entrySet()) {
+                boolean allowed;
+                try {
+                    allowed = (boolean) canSpawnOn.invoke(strategy, null, zero, entry.getValue(),
+                            zero, defaultStates.get("air"));
+                } catch (InvocationTargetException needsALevel) {
+                    answers = false;
+                    break;
+                }
+                blocked.put(entry.getKey(), !allowed);
+            }
+            if (!answers || !matchesAnchors(blocked, LEGACY_IRON_GOLEM_BLOCKED_ANCHORS))
+                continue;
+            strategyMatches++;
+            legacyIronGolemBlocked = blocked;
+            golemStrategy = strategy;
+        }
+        require(strategyMatches == 1, "strategy constants answering the golem anchors "
+                + strategyMatches);
+        require(legacyIronGolemBlocked != null, "no strategy answers the golem anchors");
+        // The column is read off the default state, so the probe proves the predicate does not
+        // depend on any other property: every state of every block answers what its default state
+        // answered, which is what lets a consumer carry one boolean per block.
+        List<String> golemVariants = new ArrayList<>();
+        for (Map.Entry<String, List<Object>> entry : statesByBlock.entrySet()) {
+            boolean expected = legacyIronGolemBlocked.get(entry.getKey());
+            for (Object state : entry.getValue()) {
+                boolean blocked = !(boolean) canSpawnOn.invoke(golemStrategy, null, zero, state,
+                        zero, defaultStates.get("air"));
+                if (blocked != expected) {
+                    golemVariants.add(entry.getKey());
+                    break;
+                }
+            }
+        }
+        require(golemVariants.isEmpty(), "golem floor varies between states: " + golemVariants);
 
         // ---- items: food, composter chance, furnace fuel, in protocol id order ----
         Object itemRegistry = builtin.getField("g").get(null);
@@ -807,6 +1164,71 @@ public class BlockBehaviourFactsOracle {
         }
         for (int id = 0; id < ITEM_COUNT; id++)
             require(items[id] != null, "item id " + id + " is missing");
+
+        // ---- the four registry-wide tables ----
+        // These are whole-table facts rather than per-block columns: the blocks a basalt column
+        // refuses, the block swaps a bastion applies, and the two ordered name lists the boss-bar
+        // and chat packets carry as ordinals. Each is read from the object that owns it.
+        Class<?> basaltClass = Class.forName("ebi");
+        Field cannotPlaceOnField = null;
+        for (Field field : basaltClass.getDeclaredFields()) {
+            if (!List.class.isAssignableFrom(field.getType()))
+                continue;
+            require(cannotPlaceOnField == null, "more than one List field on BasaltColumnsFeature");
+            cannotPlaceOnField = field;
+        }
+        require(cannotPlaceOnField != null, "BasaltColumnsFeature's cannot-place-on list");
+        cannotPlaceOnField.setAccessible(true);
+        LinkedHashSet<String> basaltCannotPlaceOn = new LinkedHashSet<>();
+        for (Object block : (List<?>) cannotPlaceOnField.get(null)) {
+            String name = blocks.get(block);
+            require(name != null, "the basalt list names an unregistered block");
+            basaltCannotPlaceOn.add(name);
+        }
+
+        Class<?> blackstoneClass = Class.forName("ems");
+        Field blackstoneInstance = null;
+        for (Field field : blackstoneClass.getFields())
+            if (Modifier.isStatic(field.getModifiers()) && field.getType() == blackstoneClass)
+                blackstoneInstance = field;
+        require(blackstoneInstance != null, "BlackstoneReplacementStructureProcessor.INSTANCE");
+        Field replacementMapField = null;
+        for (Field field : blackstoneClass.getDeclaredFields()) {
+            if (!Map.class.isAssignableFrom(field.getType()))
+                continue;
+            require(replacementMapField == null,
+                    "more than one Map field on BlackstoneReplacementStructureProcessor");
+            replacementMapField = field;
+        }
+        require(replacementMapField != null, "the blackstone replacement map");
+        replacementMapField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<Object, Object> replacements =
+                (Map<Object, Object>) replacementMapField.get(blackstoneInstance.get(null));
+        LinkedHashMap<String, String> blackstoneReplacements = new LinkedHashMap<>();
+        for (Map.Entry<Object, Object> entry : replacements.entrySet()) {
+            String from = blocks.get(entry.getKey());
+            String to = blocks.get(entry.getValue());
+            require(from != null && to != null, "a blackstone replacement names no block");
+            require(blackstoneReplacements.put(from, to) == null,
+                    from + " is replaced twice");
+        }
+
+        // The two ordered name lists are enums, so the order is `values()`'s ordinal order and
+        // the accessor is discovered by the answers it gives, never by name.
+        Class<?> bossBarColor = Class.forName("bqh$a");
+        Method bossBarName = anchoredStringAccessor(bossBarColor, BOSS_BAR_COLORS, "bossBarColor");
+        List<String> bossBarColors = new ArrayList<>();
+        for (Object constant : bossBarColor.getEnumConstants())
+            bossBarColors.add(String.valueOf(bossBarName.invoke(constant)));
+
+        Class<?> formatting = Class.forName("n");
+        Method serializedName = Class.forName("azk").getMethod("c");
+        require(Class.forName("azk").isAssignableFrom(formatting),
+                "ChatFormatting does not implement StringRepresentable");
+        List<String> chatFormattings = new ArrayList<>();
+        for (Object constant : formatting.getEnumConstants())
+            chatFormattings.add(String.valueOf(serializedName.invoke(constant)));
 
         // ---- anchors ----
         require(push(states, "stone").equals("NORMAL"), "stone push");
@@ -1077,6 +1499,64 @@ public class BlockBehaviourFactsOracle {
                                 || name.equals("snow")
                                 || Arrays.asList(STATE_VARIANT_PISTONS).contains(name),
                         name + " varies between its own states");
+        // The five columns added with extractor_version 8. `blocksMotion` is pinned from both
+        // sides plus its whole membership and its state-invariance; the shape-check set is pinned
+        // as the exact ordered list (it is neither a tag nor a suffix family); the override column
+        // is pinned per family and counted; the loot-table column is pinned as the exact
+        // membership its interface resolves to; and the golem floor is pinned by the anchors that
+        // separate the two strategy constants.
+        require(trues(blocksMotion) == BLOCKS_MOTION_COUNT,
+                "blocksMotion blocks " + trues(blocksMotion));
+        require(varyingBlockNames(statesByBlock, blocksMotionHook).isEmpty(),
+                "blocksMotion must not depend on the state");
+        require(matchesAnchors(blocksMotion, BLOCKS_MOTION_ANCHORS), "blocksMotion anchors");
+        require(!blocksMotion.get("cobweb") && !blocksMotion.get("bamboo_sapling")
+                        && blocksMotion.get("bamboo"),
+                "blocksMotion is isSolid minus cobweb and bamboo sapling");
+        require(shapeCheck.equals(new LinkedHashSet<>(Arrays.asList(SHAPE_CHECK_BLOCKS))),
+                "StructurePiece.SHAPE_CHECK_BLOCKS " + shapeCheck);
+        for (String name : SHAPE_CHECK_EXCLUDED)
+            require(!shapeCheck.contains(name), name + " must not be shape-checked");
+        require(matchesAnchors(updateShapeOverrides, UPDATE_SHAPE_OVERRIDE_ANCHORS),
+                "overridesUpdateShape anchors");
+        require(trues(updateShapeOverrides) == UPDATE_SHAPE_OVERRIDE_COUNT,
+                "updateShape overrides " + trues(updateShapeOverrides));
+        require(trues(randomizable) == RANDOMIZABLE_CONTAINER_COUNT,
+                "randomizable containers " + trues(randomizable));
+        for (String name : RANDOMIZABLE_CONTAINER_POSITIVE)
+            require(randomizable.get(name), name + " carries a loot table");
+        for (String name : RANDOMIZABLE_CONTAINER_NEGATIVE)
+            require(!randomizable.get(name), name + " carries no loot table");
+        require(matchesAnchors(legacyIronGolemBlocked, LEGACY_IRON_GOLEM_BLOCKED_ANCHORS),
+                "legacyIronGolemFloorBlocked anchors");
+        require(trues(legacyIronGolemBlocked) == LEGACY_IRON_GOLEM_BLOCKED_COUNT,
+                "golem-blocked blocks " + trues(legacyIronGolemBlocked));
+        require(basaltCannotPlaceOn.equals(new LinkedHashSet<>(Arrays.asList(BASALT_CANNOT_PLACE_ON))),
+                "BasaltColumnsFeature cannot-place-on " + basaltCannotPlaceOn);
+        for (String name : BASALT_PLACEABLE)
+            require(!basaltCannotPlaceOn.contains(name), name + " must be placeable on");
+        List<String> expectedReplacements = new ArrayList<>();
+        for (String[] pair : BLACKSTONE_REPLACEMENTS)
+            expectedReplacements.add(pair[0] + "=" + pair[1]);
+        List<String> foundReplacements = new ArrayList<>();
+        for (Map.Entry<String, String> entry : blackstoneReplacements.entrySet())
+            foundReplacements.add(entry.getKey() + "=" + entry.getValue());
+        Collections.sort(expectedReplacements);
+        List<String> sortedFound = new ArrayList<>(foundReplacements);
+        Collections.sort(sortedFound);
+        require(sortedFound.equals(expectedReplacements),
+                "blackstone replacements " + foundReplacements);
+        require(blackstoneReplacements.get("cobblestone").equals("blackstone")
+                        && blackstoneReplacements.get("iron_bars").equals("chain")
+                        && blackstoneReplacements.get("smooth_stone_slab")
+                                .equals("polished_blackstone_slab")
+                        && blackstoneReplacements.get("cracked_stone_bricks")
+                                .equals("cracked_polished_blackstone_bricks"),
+                "blackstone replacement anchors");
+        require(bossBarColors.equals(Arrays.asList(BOSS_BAR_COLORS)),
+                "BossBarColor names " + bossBarColors);
+        require(chatFormattings.equals(Arrays.asList(CHAT_FORMATTINGS)),
+                "ChatFormatting names " + chatFormattings);
 
         List<String> rows = new ArrayList<>();
         for (Map.Entry<String, Object> entry : states.entrySet()) {
@@ -1096,16 +1576,37 @@ public class BlockBehaviourFactsOracle {
                     + "\t" + flag(redstoneConductors.get(name))
                     + "\t" + flag(solidRender.get(name))
                     + "\t" + flag(suffocating.get(name))
-                    + "\t" + fireOddsText(igniteAndBurn.get(name)));
+                    + "\t" + fireOddsText(igniteAndBurn.get(name))
+                    + "\t" + flag(blocksMotion.get(name))
+                    + "\t" + flag(shapeCheck.contains(name))
+                    + "\t" + flag(updateShapeOverrides.get(name))
+                    + "\t" + flag(randomizable.get(name))
+                    + "\t" + flag(legacyIronGolemBlocked.get(name)));
         }
         for (int id = 0; id < ITEM_COUNT; id++) {
             Object[] f = itemFacts.get(items[id]);
             rows.add("I\t" + id + "\t" + items[id] + "\t" + dash(f[0]) + "\t" + dash(f[1])
                     + "\t" + dash(f[2]) + "\t" + dash(f[3]));
         }
+        for (String name : basaltCannotPlaceOn)
+            rows.add("BC\t" + PREFIX + name);
+        // The replacement map is vanilla's own `HashMap`, so its iteration order is identity-hash
+        // order and would move between runs. The pairs are a set, so they are emitted sorted by
+        // source block: the artifact must be a function of the jar, not of a hash seed.
+        List<String> replacementSources = new ArrayList<>(blackstoneReplacements.keySet());
+        Collections.sort(replacementSources);
+        for (String from : replacementSources)
+            rows.add("BR\t" + PREFIX + from + "\t" + PREFIX + blackstoneReplacements.get(from));
+        for (String color : bossBarColors)
+            rows.add("BBC\t" + color);
+        for (String formattingName : chatFormattings)
+            rows.add("CF\t" + formattingName);
         Path output = Path.of(args[0]);
         Files.write(output, rows);
-        System.out.println(states.size() + " block and " + ITEM_COUNT + " item fact rows");
+        System.out.println(states.size() + " block and " + ITEM_COUNT + " item fact rows, "
+                + basaltCannotPlaceOn.size() + " basalt, " + blackstoneReplacements.size()
+                + " blackstone, " + bossBarColors.size() + " boss bar and "
+                + chatFormattings.size() + " formatting rows");
     }
 
     static final Map<String, Object[]> itemFacts = new HashMap<>();
@@ -1276,6 +1777,50 @@ public class BlockBehaviourFactsOracle {
     /** The expected answer after the first {@code :} of an anchor row. */
     static String anchorValue(String anchor) {
         return anchor.substring(anchor.indexOf(':') + 1);
+    }
+
+    /**
+     * Whether a finished column answers every {@code name:true}/{@code name:false} anchor, used
+     * where the column is produced by a probe rather than by a discovered method (the golem
+     * strategy constants, whose bodies are lambdas). A missing block fails the check.
+     */
+    static boolean matchesAnchors(Map<String, Boolean> column, String[] anchors) {
+        for (String anchor : anchors) {
+            Boolean value = column.get(anchorName(anchor));
+            if (value == null || value != Boolean.parseBoolean(anchorValue(anchor)))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * The zero-arg {@code String} accessor on an enum whose answers on the constants are exactly
+     * {@code expected}, in ordinal order: how the two packet-name lists are read without spelling
+     * a member name. A second accessor matching fails the run.
+     */
+    static Method anchoredStringAccessor(Class<?> owner, String[] expected, String what)
+            throws Exception {
+        require(owner.isEnum(), what + " is not an enum");
+        require(owner.getEnumConstants().length == expected.length,
+                what + " carries " + owner.getEnumConstants().length + " constants, expected "
+                        + expected.length);
+        Method found = null;
+        for (Method method : owner.getDeclaredMethods()) {
+            if (method.getParameterCount() != 0 || method.getReturnType() != String.class)
+                continue;
+            method.setAccessible(true);
+            boolean matches = true;
+            for (int i = 0; i < expected.length; i++)
+                if (!expected[i].equals(method.invoke(owner.getEnumConstants()[i])))
+                    matches = false;
+            if (!matches)
+                continue;
+            require(found == null, "ambiguous " + what + " accessor: "
+                    + (found == null ? "" : found.getName()) + " and " + method.getName());
+            found = method;
+        }
+        require(found != null, "no String accessor answers the " + what + " names");
+        return found;
     }
 
     /**

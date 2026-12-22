@@ -7927,6 +7927,14 @@ mod mob_ai_tests {
         // endermite) and melee+special monsters (warden) now chase/attack via
         // MeleeAttackGoal, while ranged/stationary monsters (shulker, ghast,
         // witch) do not gain a phantom melee goal.
+        //
+        // That dispatch is `EntityType.getCategory() == MONSTER`, a column of
+        // `vanilla_world_facts_1211.json`; a clean-room checkout builds the
+        // registry from `megu_proto::V767_ENTITY_TYPES` instead, where every row
+        // is `MISC`, so there is no category to key the arm on.
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let close = GoalContext {
             position: (0.0, 1.0, 0.0),
             target: Some(target(15, 1.0, 1.0, 0.0)),
