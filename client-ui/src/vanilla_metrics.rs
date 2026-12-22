@@ -402,6 +402,199 @@ pub const CREATIVE_GRID_COLS: usize = 9;
 /// Visible rows of the creative item grid.
 pub const CREATIVE_GRID_ROWS: usize = 5;
 
+// --- tab strip (`fpi.b(cta)` / `fpi.a(fhz, cta)`) --------------------------
+
+/// `fpi.a(fhz, cta)`'s `blit(x, y, 26, 32)` tab-sprite size.
+pub const CREATIVE_TAB_W: i32 = 26;
+/// Height of the `26×32` tab sprite.
+pub const CREATIVE_TAB_H: i32 = 32;
+/// `fpi.b(cta)`'s column pitch: `27 * column`.
+pub const CREATIVE_TAB_PITCH: i32 = 27;
+/// Entries in `fpi.<clinit>`'s four tab-sprite arrays; vanilla clamps the
+/// column into `0..7` before indexing them.
+pub const CREATIVE_TAB_COLUMNS: usize = 7;
+/// Panel-local y of a top-strip tab sprite: `topPos - 28`.
+pub const CREATIVE_TAB_TOP_DRAW_Y: i32 = -28;
+/// Panel-local y of a bottom-strip tab sprite: `topPos + imageHeight - 4`.
+pub const CREATIVE_TAB_BOTTOM_DRAW_Y: i32 = CREATIVE_IMAGE_H - 4;
+/// Panel-local y of a top-strip tab's row origin (`fpi.c(cta)` returns `-32`).
+pub const CREATIVE_TAB_TOP_ROW_Y: i32 = -CREATIVE_TAB_H;
+/// Inset of the `21×27` click box inside the `26×32` sprite
+/// (`fpi.a(fhz, cta, int, int)`).
+pub const CREATIVE_TAB_HIT_INSET: i32 = 3;
+/// Width of that click box (`fpi.a(fhz, cta, int, int)`).
+pub const CREATIVE_TAB_HIT_W: i32 = 21;
+/// Height of that click box.
+pub const CREATIVE_TAB_HIT_H: i32 = 27;
+/// `fpi.a(fhz, cta)` draws each tab's icon this far inside the sprite.
+pub const CREATIVE_TAB_ICON_INSET_X: i32 = 5;
+/// `fpi.a(fhz, cta)` icon inset from the top of an unselected-row sprite
+/// (`y + 8 + (top ? 1 : -1)`), i.e. the top strip's `y + 9`.
+pub const CREATIVE_TAB_ICON_INSET_Y_TOP: i32 = 9;
+/// The same inset on the bottom strip: `y + 8 - 1`.
+pub const CREATIVE_TAB_ICON_INSET_Y_BOTTOM: i32 = 7;
+
+/// Vanilla `fpi.b(cta)`: panel-local x of one tab's `26×32` sprite.
+///
+/// A left-aligned tab sits at its column's `27` px pitch; the builder's
+/// `.alignedRight()` tabs (`hotbar`, `search`, `op_blocks`, `inventory`) are
+/// mirrored off the panel's right edge instead, so the strip's last column
+/// ends flush with the panel.
+pub const fn creative_tab_x(column: usize, aligned_right: bool) -> i32 {
+    if aligned_right {
+        CREATIVE_IMAGE_W - CREATIVE_TAB_PITCH * CREATIVE_TAB_COLUMNS.saturating_sub(column) as i32 + 1
+    } else {
+        CREATIVE_TAB_PITCH * column as i32
+    }
+}
+
+// --- scroller (`fpi.renderBg`) ---------------------------------------------
+
+/// `fpi.renderBg` scroller column origin, `leftPos + 175`.
+pub const CREATIVE_SCROLL_X: i32 = 175;
+/// `fpi.renderBg` scroller row origin, `topPos + 18`.
+pub const CREATIVE_SCROLL_Y: i32 = 18;
+/// Track height in `fpi.renderBg` (`yEnd = y + 112`) and in
+/// `fpi.b(double, double)`, the 14 px wide drag target.
+pub const CREATIVE_SCROLL_TRACK_H: i32 = 112;
+/// Width of `fpi.b(double, double)`'s drag target (`x + 14`).
+pub const CREATIVE_SCROLL_TRACK_W: i32 = 14;
+/// `container/creative_inventory/scroller` destination size.
+pub const CREATIVE_SCROLL_THUMB_W: i32 = 12;
+/// `container/creative_inventory/scroller` destination height (`blit 12, 15`).
+pub const CREATIVE_SCROLL_THUMB_H: i32 = 15;
+/// Bytecode `(yEnd - y - 17) * scrollFraction`: the thumb travels
+/// `track - 17` px, leaving a 2 px tail under the 15 px sprite.
+pub const CREATIVE_SCROLL_TRAVEL: i32 = CREATIVE_SCROLL_TRACK_H - 17;
+/// `fpi.mouseDragged`'s `mouseY - y - 7.5f` half-thumb offset.
+pub const CREATIVE_SCROLL_THUMB_CENTER: f32 = 7.5;
+/// `fpi.mouseDragged`'s divisor, `(yEnd - y) - 15`.
+pub const CREATIVE_SCROLL_DRAG_SPAN: f32 = CREATIVE_SCROLL_TRACK_H as f32 - 15.0;
+
+/// `fpi.renderBg`'s thumbnail offset for `fraction` in `0.0..=1.0`.
+pub fn creative_scroll_offset(fraction: f32) -> i32 {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (CREATIVE_SCROLL_TRAVEL as f32 * fraction) as i32
+}
+
+/// `fpi.mouseDragged`'s scroll fraction for a pointer row: the thumb travels
+/// `track - 15` px below its half-height anchor, clamped into `0.0..=1.0`.
+pub fn creative_scroll_fraction(pointer_y: i32, panel_y: i32) -> f32 {
+    let offset = (pointer_y - (panel_y + CREATIVE_SCROLL_Y)) as f32;
+    ((offset - CREATIVE_SCROLL_THUMB_CENTER) / CREATIVE_SCROLL_DRAG_SPAN).clamp(0.0, 1.0)
+}
+
+// --- search field and title (`fpi.init`, `fpi.b(fhz, int, int)`) -----------
+
+/// `fpi.init`'s search `EditBox` origin, `leftPos + 82`.
+pub const CREATIVE_SEARCH_X: i32 = 82;
+/// `fpi.init`'s search `EditBox` row, `topPos + 6`.
+pub const CREATIVE_SEARCH_Y: i32 = 6;
+/// `fpi.init`'s search `EditBox` width.
+pub const CREATIVE_SEARCH_W: i32 = 80;
+/// `fpi.init`'s search `EditBox` height.
+pub const CREATIVE_SEARCH_H: i32 = 9;
+/// `fpi.init`'s placeholder translation key, `Component.translatable(
+/// "itemGroup.search")`. The jar's `en_us.json` spells it "Search Items".
+pub const CREATIVE_SEARCH_HINT_KEY: &str = "itemGroup.search";
+/// `fpi.b(fhz, int, int)` draws the tab title at `leftPos + 8`.
+pub const CREATIVE_TITLE_X: i32 = 8;
+/// `fpi.b(fhz, int, int)` draws the tab title at `topPos + 6`.
+pub const CREATIVE_TITLE_Y: i32 = 6;
+/// `fpi.b(fhz, int, int)`'s title colour `4210752` = `0x404040`.
+pub const CREATIVE_TITLE_RGB: (u8, u8, u8) = (0x40, 0x40, 0x40);
+
+// --- survival-inventory tab (`fpi.selectTab`) ------------------------------
+//
+// Bytecode `fpi.selectTab` walks `player.inventoryMenu.slots` and lays the
+// forty-six player-menu slots out on `tab_inventory.png`, whose slot wells sit
+// exactly where this block says: helmet `(54,6)`, chestplate `(54,33)`,
+// leggings `(108,6)`, boots `(108,33)`, offhand `(35,20)`, main inventory at
+// `(9,54)..(153,90)` and the hotbar on `(9,112)..(153,112)`.
+
+/// Player-menu slots the survival tab mirrors: `0..=45` of `InventoryMenu`.
+pub const CREATIVE_PLAYER_SLOTS: usize = 46;
+/// First armour slot (`InventoryMenu` slot 5, the helmet).
+pub const CREATIVE_ARMOR_SLOT_FIRST: i16 = 5;
+/// Last armour slot (the boots).
+pub const CREATIVE_ARMOR_SLOT_LAST: i16 = 8;
+/// First main-inventory slot.
+pub const CREATIVE_MAIN_SLOT_FIRST: i16 = 9;
+/// Last main-inventory slot.
+pub const CREATIVE_MAIN_SLOT_LAST: i16 = 35;
+/// First hotbar slot.
+pub const CREATIVE_HOTBAR_SLOT_FIRST: i16 = 36;
+/// Last hotbar slot.
+pub const CREATIVE_HOTBAR_SLOT_LAST: i16 = 44;
+/// Hotbar cells the creative screen mirrors.
+pub const CREATIVE_HOTBAR_SLOTS: usize = 9;
+/// The offhand slot.
+pub const CREATIVE_OFFHAND_SLOT: i16 = 45;
+/// Armour column origin (`54 + (armour index / 2) * 54`).
+pub const CREATIVE_ARMOR_X: i32 = 54;
+/// Armour row origin (`6 + (armour index % 2) * 27`).
+pub const CREATIVE_ARMOR_Y: i32 = 6;
+/// Horizontal distance between the two armour columns.
+pub const CREATIVE_ARMOR_COLUMN_PITCH: i32 = 54;
+/// Vertical distance between the two armour rows.
+pub const CREATIVE_ARMOR_ROW_PITCH: i32 = 27;
+/// Offhand slot origin.
+pub const CREATIVE_OFFHAND_X: i32 = 35;
+/// Offhand slot row.
+pub const CREATIVE_OFFHAND_Y: i32 = 20;
+/// Rows of the survival tab's main inventory.
+pub const CREATIVE_INVENTORY_ROWS: usize = 3;
+/// Top inset of the survival tab's main inventory (`54 + row * 18`).
+pub const CREATIVE_INVENTORY_Y: i32 = 54;
+/// The destroy-item well's origin on `tab_inventory.png`
+/// (`new Slot(container, 0, 173, 112)`).
+pub const CREATIVE_DESTROY_SLOT_X: i32 = 173;
+/// The destroy-item well's row.
+pub const CREATIVE_DESTROY_SLOT_Y: i32 = 112;
+/// Black preview well the survival tab renders the player into:
+/// `fpi.renderBg` calls `InventoryScreen.renderEntityInInventoryFollowsMouse`
+/// with `leftPos + 73 .. leftPos + 105` and `topPos + 6 .. topPos + 49`.
+pub const CREATIVE_PREVIEW_X: i32 = 73;
+/// Preview well row.
+pub const CREATIVE_PREVIEW_Y: i32 = 6;
+/// Preview well width (`105 - 73`).
+pub const CREATIVE_PREVIEW_W: i32 = 32;
+/// Preview well height (`49 - 6`).
+pub const CREATIVE_PREVIEW_H: i32 = 43;
+/// `renderEntityInInventoryFollowsMouse`'s `scale` argument (`20`).
+pub const CREATIVE_PREVIEW_SCALE: i32 = 20;
+
+/// Vanilla `fpi.selectTab`'s origin for one player-menu slot on the survival
+/// tab, or `None` for the five crafting slots vanilla parks at `-2000` (the
+/// picker menu never renders them).
+pub const fn creative_player_slot_origin(slot: i16) -> Option<(i32, i32)> {
+    match slot {
+        CREATIVE_ARMOR_SLOT_FIRST..=CREATIVE_ARMOR_SLOT_LAST => {
+            let index = (slot - CREATIVE_ARMOR_SLOT_FIRST) as i32;
+            Some((
+                CREATIVE_ARMOR_X + (index / 2) * CREATIVE_ARMOR_COLUMN_PITCH,
+                CREATIVE_ARMOR_Y + (index % 2) * CREATIVE_ARMOR_ROW_PITCH,
+            ))
+        }
+        CREATIVE_OFFHAND_SLOT => Some((CREATIVE_OFFHAND_X, CREATIVE_OFFHAND_Y)),
+        CREATIVE_MAIN_SLOT_FIRST..=CREATIVE_HOTBAR_SLOT_LAST => {
+            let index = (slot - CREATIVE_MAIN_SLOT_FIRST) as i32;
+            let x = CREATIVE_HOTBAR_X + (index % CREATIVE_GRID_COLS as i32) * CREATIVE_SLOT;
+            let y = if slot >= CREATIVE_HOTBAR_SLOT_FIRST {
+                CREATIVE_HOTBAR_Y
+            } else {
+                CREATIVE_INVENTORY_Y + (index / CREATIVE_GRID_COLS as i32) * CREATIVE_SLOT
+            };
+            Some((x, y))
+        }
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Book view (`BookViewScreen`, the lectern's screen)
 // ---------------------------------------------------------------------------
@@ -641,6 +834,104 @@ mod tests {
         assert_eq!(chat_window_height(0.5), 100);
         assert_eq!(chat_visible_rows(100, 9), 11);
         assert_eq!(chat_visible_rows(0, 9), 0);
+    }
+
+    #[test]
+    fn creative_tab_strip_is_the_vanilla_pitch_and_right_alignment() {
+        // Left-aligned columns sit on the 27 px pitch `fpi.b(cta)` computes.
+        assert_eq!(creative_tab_x(0, false), 0);
+        assert_eq!(creative_tab_x(1, false), 27);
+        assert_eq!(creative_tab_x(4, false), 108);
+        // `.alignedRight()` mirrors off the panel: `195 - 27 * (7 - column) + 1`.
+        assert_eq!(creative_tab_x(5, true), 142);
+        assert_eq!(creative_tab_x(6, true), 169);
+        // The last column ends flush with the panel's right edge.
+        assert_eq!(creative_tab_x(6, true) + CREATIVE_TAB_W, CREATIVE_IMAGE_W);
+        // Adjacent columns leave exactly the 1 px seam the sprites draw,
+        // within each alignment run.
+        assert_eq!(
+            creative_tab_x(3, false) + CREATIVE_TAB_W + 1,
+            creative_tab_x(4, false)
+        );
+        assert_eq!(
+            creative_tab_x(5, true) + CREATIVE_TAB_W + 1,
+            creative_tab_x(6, true)
+        );
+        // Sprite and row origins: the top strip hangs 28 px above the panel and
+        // its click box is measured from the `-32` row origin.
+        assert_eq!(CREATIVE_TAB_TOP_DRAW_Y, -28);
+        assert_eq!(CREATIVE_TAB_BOTTOM_DRAW_Y, 132);
+        assert_eq!(CREATIVE_TAB_TOP_ROW_Y, -32);
+        assert_eq!(CREATIVE_TAB_TOP_DRAW_Y - 4, CREATIVE_TAB_TOP_ROW_Y);
+        // The two strips overlap their panel edge by exactly 4 px.
+        assert_eq!(CREATIVE_TAB_TOP_DRAW_Y + CREATIVE_TAB_H, 4);
+        assert_eq!(CREATIVE_IMAGE_H - CREATIVE_TAB_BOTTOM_DRAW_Y, 4);
+    }
+
+    #[test]
+    fn creative_scroller_travels_the_vanilla_track() {
+        assert_eq!(CREATIVE_SCROLL_TRAVEL, 95);
+        assert_eq!(creative_scroll_offset(0.0), 0);
+        assert_eq!(creative_scroll_offset(1.0), CREATIVE_SCROLL_TRAVEL);
+        assert_eq!(creative_scroll_offset(0.5), 47);
+        assert_eq!(creative_scroll_offset(f32::NAN), 0);
+        // The thumb never leaves the 112 px groove.
+        assert!(creative_scroll_offset(1.0) + CREATIVE_SCROLL_THUMB_H <= CREATIVE_SCROLL_TRACK_H);
+        // `fpi.mouseDragged`: `(mouseY - y - 7.5) / (112 - 15)`, clamped.
+        assert_eq!(creative_scroll_fraction(18, 0), 0.0);
+        assert_eq!(creative_scroll_fraction(0, 0), 0.0);
+        assert!((creative_scroll_fraction(18 + 56, 0) - 0.5).abs() < 1.0e-6);
+        assert_eq!(creative_scroll_fraction(400, 0), 1.0);
+        // A panel that is not at the origin still resolves the same rows.
+        assert_eq!(creative_scroll_fraction(40, 22), 0.0);
+    }
+
+    #[test]
+    fn creative_survival_slots_are_the_select_tab_origins() {
+        // Armour is a 2x2 block right of the preview well: `54 + i / 2 * 54`,
+        // `6 + i % 2 * 27`.
+        assert_eq!(creative_player_slot_origin(5), Some((54, 6)));
+        assert_eq!(creative_player_slot_origin(6), Some((54, 33)));
+        assert_eq!(creative_player_slot_origin(7), Some((108, 6)));
+        assert_eq!(creative_player_slot_origin(8), Some((108, 33)));
+        // Offhand sits left of the well, the destroy slot on the hotbar row.
+        assert_eq!(creative_player_slot_origin(45), Some((35, 20)));
+        assert_eq!(
+            (CREATIVE_DESTROY_SLOT_X, CREATIVE_DESTROY_SLOT_Y),
+            (173, 112)
+        );
+        assert_eq!(
+            creative_player_slot_origin(9),
+            Some((CREATIVE_GRID_X, CREATIVE_INVENTORY_Y))
+        );
+        assert_eq!(creative_player_slot_origin(35), Some((153, 90)));
+        assert_eq!(creative_player_slot_origin(36), Some((9, CREATIVE_HOTBAR_Y)));
+        assert_eq!(
+            creative_player_slot_origin(44),
+            Some((153, CREATIVE_HOTBAR_Y))
+        );
+        // The five crafting slots are the ones vanilla parks off-panel.
+        for slot in 0..CREATIVE_ARMOR_SLOT_FIRST {
+            assert_eq!(creative_player_slot_origin(slot), None);
+        }
+        // Every mirrored slot is a distinct on-panel well, and none of them
+        // collides with the preview well or leaves the 195x136 panel.
+        let mut seen = std::collections::BTreeSet::new();
+        for slot in CREATIVE_ARMOR_SLOT_FIRST..=CREATIVE_OFFHAND_SLOT {
+            let (x, y) = creative_player_slot_origin(slot).expect("survival slot");
+            assert!(seen.insert((x, y)), "slot {slot} duplicates an origin");
+            assert!(x >= 0 && y >= 0);
+            assert!(x + CREATIVE_SLOT <= CREATIVE_IMAGE_W);
+            assert!(y + CREATIVE_SLOT <= CREATIVE_IMAGE_H);
+            let preview = (CREATIVE_PREVIEW_X, CREATIVE_PREVIEW_Y);
+            assert!(
+                x + CREATIVE_SLOT <= preview.0
+                    || x >= preview.0 + CREATIVE_PREVIEW_W
+                    || y + CREATIVE_SLOT <= preview.1
+                    || y >= preview.1 + CREATIVE_PREVIEW_H,
+                "slot {slot} at ({x}, {y}) overlaps the preview well"
+            );
+        }
     }
 
     #[test]
