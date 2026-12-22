@@ -108,6 +108,5 @@ and list count first.
 
 ## Parallel operating constraints
 
-- Do not push without fresh explicit user approval and `DEVIN_PUBLISH_OK`.
-- Do not delete active/dirty/unique worktrees or branches. Exact identity only.
-- Keep `/data/tmp/w12-central-progress-note.md` current because context is finite.
+- Do not push without explicit approval.
+- Do not delete active/dirty/unique worktrees or branches.

@@ -1,6 +1,6 @@
 # 監査が引用する修正前ソース
 
-2026年9月の wire/security 監査（[AUDIT_WIRE.md](../../../AUDIT_WIRE.md)、
+2026年9月の wire/security 監査（[AUDIT_WIRE.md](AUDIT_WIRE.md)、
 [SECURITY_NOTES.md](../../../SECURITY_NOTES.md)）は、修正前の `src/main.rs` を
 根拠に指摘を書いています。その原本は長いあいだリポジトリ外
 （`/data/lane-scratch/mc-spine*`）にだけあり、引用がホストの残骸に依存していました。

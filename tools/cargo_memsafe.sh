@@ -1,31 +1,37 @@
 #!/usr/bin/env bash
-# Host-wide cargo build semaphore (CENTRAL ONLY — delegated lanes never invoke cargo).
+# Optional host-wide Cargo build semaphore for memory-constrained or
+# multi-worktree development machines.
 #
-# Every lane on this host shares one 30 GiB memory budget: a single rustc
-# instance peaks near 3 GiB on the big crates. Delegated lanes write code and
-# rustfmt-parse only; ALL cargo build/test/clippy invocations happen centrally
-# through this wrapper, which serializes cargo host-wide (default 1 slot) and
-# ensures TMPDIR=/data/tmp and APPIMAGE is unset.
+# Serializes concurrent `cargo` invocations via kernel-released `flock` slots
+# (default 1 slot; override with MEGU_CARGO_SLOTS) and bounds rustc job count
+# (default CARGO_BUILD_JOBS=4).
 #
 # Usage: tools/cargo_memsafe.sh <cargo-args...>
 #   e.g. tools/cargo_memsafe.sh test --manifest-path client-gpu/Cargo.toml
-#
-# Lock slots live on /data (shared across worktrees; /tmp is a small tmpfs).
-# flock is kernel-released even on kill -9, so slots can never leak.
-# MEGU_CARGO_SLOTS overrides the slot count.
 
 set -u
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export TMPDIR="${TMPDIR:-/data/tmp}"
+if [ -z "${TMPDIR:-}" ]; then
+    if [ -w /data/tmp ] || [ -w /data ]; then
+        export TMPDIR="/data/tmp"
+    else
+        export TMPDIR="/tmp"
+    fi
+fi
 mkdir -p "$TMPDIR" 2>/dev/null || true
 unset APPIMAGE
-# Share one compiled dependency cache across the root and all 13 standalone
-# manifests instead of materializing separate target/ directories per crate.
+# Share one compiled dependency cache across the root and standalone manifests
+# unless the caller supplies CARGO_TARGET_DIR.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-# Safe to use 4 rustc jobs here because the host-wide flock serializes cargo.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 slots="${MEGU_CARGO_SLOTS:-1}"
-lockdir="${MEGU_CARGO_LOCKDIR:-/data/megu-build-locks}"
+if [ -n "${MEGU_CARGO_LOCKDIR:-}" ]; then
+    lockdir="$MEGU_CARGO_LOCKDIR"
+elif [ -w /data ]; then
+    lockdir="/data/megu-build-locks"
+else
+    lockdir="$TMPDIR/megu-build-locks"
+fi
 mkdir -p "$lockdir" || {
     echo "cargo_memsafe: cannot create $lockdir" >&2
     exit 1

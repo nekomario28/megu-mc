@@ -33,18 +33,17 @@ cargo test --locked --manifest-path core/Cargo.toml
 4. 変更する owner（モジュール）を 1 つに絞る。`rg` でシンボルと呼び出し元を確認し、既存のテストを読む。
 5. 実行したコマンドと exit、実行しなかった段階を控える。提出時にそのまま書く。
 
-## 並列開発のモジュール分担（コンフリクト防止ルール）
+## モジュール分担（コンフリクト防止の目安）
 
-複数人で並行作業する際は、以下の 4 トラックに作業ブランチを分け、`src/main.rs` での衝突を避けてください：
+大きな変更を並行して進める際は、以下の領域を目安にブランチを分けると競合を避けやすくなります：
 
-- **Track 1（Worldgen & Structure Parity）**: `src/worldgen.rs`, `src/feature.rs`, `src/structure_*.rs`, `src/jigsaw_structures.rs`, `src/template_structures.rs`, `src/single_piece_structures.rs`, `src/end_city_mansion.rs`, `tools/structure_capture.py`
-- **Track 2（NeoForge / Fabric Mod 互換レイヤ）**: `compat/neoforge-events/`, `compat/fabric-probe/`, `src/java_compat.rs`, `src/landing*.rs`, `tools/shimcheck.py`。ネイティブ Mod 作者向け SDK は `sdk/megu-mod-sdk/`。
-- **Track 3（Runtime / Protocol 767 / Gameplay / Networking）**: `src/main.rs`, `src/entity_*.rs`, `src/lighting.rs`, `src/paletted.rs`, `tests/*_wire.py`
-  - **`src/main.rs` の Single-Writer ルール**: `src/main.rs` を編集するブランチは同時に 1 つに絞るか、新しいロジックは専用サブモジュールに切り出して `src/main.rs` 側は最小の呼び出し配線のみにしてください。
-- **Track 4（Native GPU Client）**: `client-gpu/`, `client-port/`, `client-ui/`, `client-app/`, `client-kernel/`
+- **Worldgen & Structure Parity**: `src/worldgen.rs`, `src/feature.rs`, `src/structure_*.rs`, `src/jigsaw_structures.rs`, `src/template_structures.rs`, `src/single_piece_structures.rs`, `src/end_city_mansion.rs`, `tools/structure_capture.py`
+- **Mod 互換レイヤ & SDK**: `compat/neoforge-events/`, `compat/fabric-probe/`, `src/java_compat.rs`, `src/landing*.rs`, `tools/shimcheck.py`, `sdk/megu-mod-sdk/`
+- **Runtime / Protocol 767 / Gameplay / Networking**: `src/main.rs`, `src/entity_*.rs`, `src/lighting.rs`, `src/paletted.rs`, `tests/*_wire.py`
+  - 新しいロジックは専用サブモジュールに切り出し、`src/main.rs` 側は最小限の配線に留めてください。
+- **Native GPU Client**: `client-gpu/`, `client-port/`, `client-ui/`, `client-app/`, `client-kernel/`
 
-作業中のブランチやworktreeを上書きしないでください。`git add -A` / `git commit -a` / `git stash` で
-他人のindexを巻き込まず、pathspecで自分の変更だけをstageします。
+意図しないローカル生成物や無関係なファイルを巻き込まないよう、`git add -A` ではなく対象パスを指定して stage してください。
 
 ## 変更の進め方
 
@@ -68,7 +67,7 @@ cargo test --locked --manifest-path core/Cargo.toml
 - コミットは必ず `git commit -s` で `Signed-off-by:` を付ける（[DCO 1.1](https://developercertificate.org/)）。
 - AI支援ツールの attribution 行（`Generated with ...`、`Co-Authored-By: <agent>` など）を入れない。
 - 生成データ・`*.jar`・`*.class`・マッピング・`world_overlay.bin`・秘密情報をコミットしない。
-- 共有worktreeで衝突したら、その場で解決するか `git merge --abort`。conflict markerを残さない。
+- マージ競合が発生した場合は、その場で解消するか `git merge --abort` で戻し、conflict marker を残さない。
 
 ## データと来歴
 

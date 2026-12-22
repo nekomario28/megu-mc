@@ -38,5 +38,5 @@ claims until verified, uploaded archives, and user-submitted diagnostics.
 
 Security reporting follows [SECURITY.md](../SECURITY.md). See
 [SECURITY_NOTES.md](../SECURITY_NOTES.md),
-[AUDIT_WIRE.md](../AUDIT_WIRE.md), and
+[AUDIT_WIRE.md](../evidence/foundation/audit-snapshots/AUDIT_WIRE.md), and
 [operator-guide.md](operator-guide.md) for network controls and operator settings.

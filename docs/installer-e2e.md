@@ -92,7 +92,7 @@ MEGU_E2E_RUNTIME_DIR=/path/to/runtime-tree \
 
 # Inspect a failing sandbox afterwards.
 MEGU_E2E_INSTALLER=... MEGU_E2E_RUNTIME_DIR=... \
-    python3 tools/installer_e2e.py --keep --sandbox /data/tmp/e2e-sandbox
+    python3 tools/installer_e2e.py --keep --sandbox /tmp/megu-e2e-sandbox
 
 # Run a subset.
 python3 tools/installer_e2e.py --only client,server
@@ -178,7 +178,7 @@ MEGU_ZERO_SETUP_BLOCKS_JSON=/path/to/assets/blocks_1211.json \
 # Keep the sandbox to inspect a failure.
 MEGU_ZERO_SETUP_BIN=... MEGU_ZERO_SETUP_JAR=... \
 MEGU_ZERO_SETUP_BLOCKS_JSON=... \
-    python3 tests/zero_setup_singleplayer_test.py --keep --sandbox /data/tmp/zero-setup
+    python3 tests/zero_setup_singleplayer_test.py --keep --sandbox /tmp/megu-zero-setup
 ```
 
 Exit status: `0` when every executed check passes or the run skips with a
