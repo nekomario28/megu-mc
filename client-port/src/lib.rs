@@ -32,7 +32,7 @@ pub mod glint;
 pub mod gpu_pipeline;
 pub mod inflate;
 pub mod hiz_culler;
-mod lod;
+pub mod lod;
 mod mesh;
 pub mod media_canvas_cache;
 pub mod mesher;
@@ -113,7 +113,9 @@ pub use gpu_pipeline::{
 };
 pub use ffi::PackedVertex;
 pub use hiz_culler::{HiZCullStats, HiZError, HiZPyramid, MAX_DEPTH_DIMENSION};
-pub use lod::{summarize_column, LodCell, LodSummary, LOD_COARSE, LOD_FINE};
+pub use lod::{
+    build_lod_column_mesh, summarize_column, LodCell, LodSummary, LodVertex, LOD_COARSE, LOD_FINE,
+};
 pub use ambient_occlusion::{
     ao_brightness, blend, face_corners, is_full_cube, AoSample, FaceCorner, FaceSamples,
     AO_BRIGHTNESS, AO_LEVEL_CLOSED, AO_LEVEL_OPEN, SHADE_BRIGHTNESS_FULL_CUBE,

@@ -2861,6 +2861,16 @@ mod config_negotiation_session_tests {
 
             let (channel, _) = read_custom_payload(&mut peer);
             assert_eq!(channel, "minecraft:brand");
+            let (megu_reg_channel, megu_reg_body) = read_custom_payload(&mut peer);
+            assert_eq!(megu_reg_channel, "minecraft:register");
+            let advertised = megu_proto::channel_router::decode_register_payload(&megu_reg_body)
+                .expect("post-brand megu channel register payload decodes");
+            assert!(
+                advertised
+                    .iter()
+                    .any(|ch| ch == megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1),
+                "post-brand minecraft:register must advertise megu:claims_v1: {advertised:?}"
+            );
             let (id, _) = read_frame(&mut peer).expect("known packs");
             assert_eq!(id, CONFIG_S2C_SELECT_KNOWN_PACKS_767);
             peer.write_all(&config_frame(0x07, &[0]))

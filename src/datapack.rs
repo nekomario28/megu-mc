@@ -8095,7 +8095,7 @@ static BLOCK_SOUND_FACTS: OnceLock<Option<BlockSoundFacts>> = OnceLock::new();
 /// rejected instead of being read as data.
 const SOUND_FACTS_GENERATOR: &str = "tools/block_sound_facts.py";
 const BLOCK_SOUND_FACTS_FORMAT: u64 = 1;
-const SOUND_FACTS_EXTRACTOR_VERSION: u64 = 1;
+const SOUND_FACTS_EXTRACTOR_VERSION: u64 = 2;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BLOCK_SOUND_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -8293,7 +8293,7 @@ pub(crate) mod block_sound_facts_tests {
 
     /// A minimal provenance-valid document with two groups and three blocks.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":1,
+        r#"{"format":1,"extractor_version":2,
             "generated_by":"tools/block_sound_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "groups":[

@@ -74,11 +74,12 @@ pub const DISTANT_HORIZON_FAR_CHUNKS: i32 = 128;
 const LOD_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Default filename for [`ClientSettings::to_toml`] output.
 pub const SETTINGS_FILE_NAME: &str = "megu-client.toml";
-/// Default `qol.max_volume_cap` for a fresh profile: a soft `0.85` bus
-/// ceiling so stacked loud sounds (thunder, Wither spawn, explosions)
-/// never clip or blast headphones on first launch. `1.0` remains
-/// available for players who opt out.
-pub const DEFAULT_MAX_VOLUME_CAP: f32 = 0.85;
+/// Default `qol.max_volume_cap` for a fresh profile: `1.0`, i.e. unity
+/// gain with the limiter off — exactly what vanilla 1.21.1 does. Dialing
+/// the cap below `1.0` turns limiting on for stacked loud sounds (thunder,
+/// Wither spawn, explosions) without ever touching a player who never
+/// asked for one.
+pub const DEFAULT_MAX_VOLUME_CAP: f32 = 1.0;
 
 /// Stable physical key names used by the window's rebindable controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1139,8 +1140,8 @@ impl HostMapFairPlaySettings {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClientQolSettings {
     /// Hard ceiling for the mixed audio buffer, `0.0..=1.0`. The default
-    /// `0.85` soft-caps the mix so loud stacked sounds never clip;
-    /// `1.0` leaves the mix untouched for players who opt out.
+    /// `1.0` leaves the mix untouched, matching vanilla's unity gain;
+    /// dialing it below `1.0` opts into limiting stacked loud sounds.
     pub max_volume_cap: f32,
     /// How many instances of the same `(sound_id, cell)` may play per tick
     /// before redundant stacking is attenuated/suppressed, `1..=32`.
@@ -1740,8 +1741,8 @@ impl ClientSettings {
             lazy_cave_meshing: false,
             fov: DEFAULT_FOV,
             mouse_sensitivity_pct: 100,
-            volume_master: 50,
-            volume_music: 45,
+            volume_master: 100,
+            volume_music: 100,
             volume_record: 100,
             volume_weather: 100,
             volume_blocks: 100,
@@ -3190,9 +3191,14 @@ mod tests {
         assert!(s.enchantment_glint);
         assert_eq!(s.fov, DEFAULT_FOV);
         assert_eq!(s.mouse_sensitivity_pct, 100);
-        assert_eq!(s.volume_master, 50);
-        assert_eq!(s.volume_music, 45);
+        assert_eq!(s.volume_master, 100);
+        assert_eq!(s.volume_music, 100);
         assert_eq!(s.volume_blocks, 100);
+        assert_eq!(
+            s.qol.max_volume_cap, DEFAULT_MAX_VOLUME_CAP,
+            "the limiter ships off so vanilla gain is untouched"
+        );
+        assert_eq!(s.qol.max_volume_cap, 1.0);
         assert!(!s.directional_audio);
         assert!(s.vsync);
         assert_eq!(s.max_fps, None);

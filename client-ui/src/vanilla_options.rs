@@ -61,6 +61,14 @@ pub const PARTICLES_ALL: u8 = 0;
 pub const PARTICLES_DECREASED: u8 = 1;
 pub const PARTICLES_MINIMAL: u8 = 2;
 
+/// `Options.graphicsMode`: `0` Fast, `1` Fancy (`Fast`/`Fancy`/`Fabulous!`
+/// is the shipped order and `Fancy` the shipped default), `2` Fabulous!.
+/// Serialized as the bare enum id like `particles`, so a vanilla
+/// `options.txt` keeps its shape.
+pub const GRAPHICS_MODE_FAST: u8 = 0;
+pub const GRAPHICS_MODE_FANCY: u8 = 1;
+pub const GRAPHICS_MODE_FABULOUS: u8 = 2;
+
 /// `Options.prioritizeChunkUpdates` (`fgv`): `0` NONE, `1`
 /// PLAYER_AFFECTED, `2` NEARBY.
 pub const PRIORITIZE_CHUNK_UPDATES_NONE: u8 = 0;
@@ -261,6 +269,11 @@ pub struct VanillaOptions {
     pub narrator_hotkey: bool,
 
     // -- VideoSettingsScreen (`frl`) rows this bag owns --------------------
+    /// `options.graphicsMode`: `0` Fast, `1` Fancy (vanilla default —
+    /// [`GRAPHICS_MODE_FANCY`]), `2` Fabulous!. Vanilla keeps this knob
+    /// orthogonal to every other video option, so the Megu presets never
+    /// move it on their own.
+    pub graphics_mode: u8,
     /// `options.attackIndicator` (`ffx`): `0` OFF, `1` CROSSHAIR (vanilla
     /// default — `fgs.<init>` passes `ffx.b`), `2` HOTBAR.
     pub attack_indicator: u8,
@@ -356,6 +369,7 @@ impl Default for VanillaOptions {
             hide_splash_texts: false,
             narrator_hotkey: true,
             attack_indicator: ATTACK_INDICATOR_CROSSHAIR,
+            graphics_mode: GRAPHICS_MODE_FANCY,
             particles: PARTICLES_ALL,
             simulation_distance: 12,
             entity_distance_scaling: 1.0,
@@ -508,6 +522,7 @@ impl VanillaOptions {
         boolean!(hide_splash_texts, "hideSplashTexts");
         boolean!(narrator_hotkey, "narratorHotkey");
         int_enum!(attack_indicator, "attackIndicator", 2);
+        int_enum!(graphics_mode, "graphicsMode", 2);
         int_enum!(particles, "particles", 2);
         int_enum!(simulation_distance, "simulationDistance", 32);
         double!(entity_distance_scaling, "entityDistanceScaling");
@@ -631,6 +646,10 @@ impl VanillaOptions {
         ));
         out.push(("hideSplashTexts".into(), bool_str(self.hide_splash_texts)));
         out.push(("narratorHotkey".into(), bool_str(self.narrator_hotkey)));
+        out.push((
+            "graphicsMode".into(),
+            self.graphics_mode.min(2).to_string(),
+        ));
         out.push((
             "attackIndicator".into(),
             self.attack_indicator.min(2).to_string(),
@@ -1502,6 +1521,7 @@ mod vanilla_option_round_trip_tests {
         let o = VanillaOptions::default();
         // `fgs.<init>` bytecode evidence for each default.
         assert_eq!(o.attack_indicator, ATTACK_INDICATOR_CROSSHAIR);
+        assert_eq!(o.graphics_mode, GRAPHICS_MODE_FANCY);
         assert_eq!(o.particles, PARTICLES_ALL);
         assert_eq!(o.simulation_distance, 12);
         assert_eq!(o.entity_distance_scaling, 1.0);
@@ -1524,6 +1544,7 @@ mod vanilla_option_round_trip_tests {
     fn every_promoted_option_round_trips_through_options_txt() {
         let written = VanillaOptions {
             attack_indicator: ATTACK_INDICATOR_HOTBAR,
+            graphics_mode: GRAPHICS_MODE_FABULOUS,
             particles: PARTICLES_MINIMAL,
             simulation_distance: 20,
             entity_distance_scaling: 2.5,
@@ -1568,5 +1589,34 @@ mod vanilla_option_round_trip_tests {
         let mut o = VanillaOptions::default();
         assert!(o.apply_options_txt("attackIndicator:9"));
         assert_eq!(o.attack_indicator, ATTACK_INDICATOR_HOTBAR);
+    }
+
+    /// `options.graphicsMode` is a bare enum id in `options.txt` exactly
+    /// like `attackIndicator`: every stop round-trips verbatim, and an
+    /// out-of-range id clamps to `Fabulous!` rather than inventing a mode.
+    #[test]
+    fn graphics_mode_round_trips_every_stop_through_options_txt() {
+        for mode in [GRAPHICS_MODE_FAST, GRAPHICS_MODE_FANCY, GRAPHICS_MODE_FABULOUS] {
+            let written = VanillaOptions {
+                graphics_mode: mode,
+                ..VanillaOptions::default()
+            };
+            let text: String = written
+                .options_txt_lines()
+                .into_iter()
+                .map(|(k, v)| format!("{k}:{v}\n"))
+                .collect();
+            assert!(
+                text.contains(&format!("graphicsMode:{mode}\n")),
+                "graphicsMode missing from the saved lines: {text}"
+            );
+            let mut read = VanillaOptions::default();
+            assert!(read.apply_options_txt(&text));
+            assert_eq!(read.graphics_mode, mode);
+        }
+
+        let mut clamped = VanillaOptions::default();
+        assert!(clamped.apply_options_txt("graphicsMode:7"));
+        assert_eq!(clamped.graphics_mode, GRAPHICS_MODE_FABULOUS);
     }
 }

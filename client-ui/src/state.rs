@@ -1113,7 +1113,9 @@ pub struct AudioSettings {
     /// directional-audio row; the opt-in `SpatialAudioPreset` engine is a
     /// separate, stronger Megu extra.
     pub directional_audio: bool,
-    /// Hard ceiling for the mixed buffer, percent `0..=100`.
+    /// Hard ceiling for the mixed buffer, percent `0..=100`. Vanilla ships
+    /// no limiter, so `100` (unity) is the default and limiting engages
+    /// only when the player dials it below 100.
     pub max_volume_cap: u8,
     /// Max instances of the same `(sound, cell)` per tick, `1..=32`.
     pub max_concurrent_same_sound: u8,
@@ -1122,8 +1124,13 @@ pub struct AudioSettings {
 impl Default for AudioSettings {
     fn default() -> Self {
         Self {
-            master: 50,
-            music: 45,
+            // Pure vanilla `SoundOptionsScreen`: every bus, master and
+            // music included, ships at unity gain, and the Megu limiter
+            // sits at 100 % (off — nothing is attenuated). Dialing any bus
+            // down, or the cap below 100, enables limiting from the live
+            // slider value alone.
+            master: 100,
+            music: 100,
             record: 100,
             weather: 100,
             blocks: 100,
@@ -1133,7 +1140,7 @@ impl Default for AudioSettings {
             ambient: 100,
             voice: 100,
             directional_audio: false,
-            max_volume_cap: 85,
+            max_volume_cap: 100,
             max_concurrent_same_sound: 4,
         }
     }
@@ -2132,6 +2139,8 @@ pub enum SettingKey {
     VideoRamBudget,
     /// Vanilla `Options.menuBackgroundBlurriness` (`0..=10`).
     VideoMenuBlur,
+    /// Vanilla `Options.graphicsMode` (`Fast`/`Fancy`/`Fabulous!`).
+    VideoGraphicsMode,
     /// Vanilla `Options.attackIndicator` (`ffx`).
     VideoAttackIndicator,
     /// Vanilla `Options.particles` (`fgt`).
@@ -2300,6 +2309,7 @@ impl SettingsTransaction {
                 current.video.menu_background_blurriness
                     == opened.video.menu_background_blurriness
             }
+            K::VideoGraphicsMode => current.vanilla.graphics_mode == opened.vanilla.graphics_mode,
             K::VideoAttackIndicator => {
                 current.vanilla.attack_indicator == opened.vanilla.attack_indicator
             }
@@ -2503,6 +2513,7 @@ impl SettingsTransaction {
                 current.video.menu_background_blurriness =
                     opened.video.menu_background_blurriness
             }
+            K::VideoGraphicsMode => current.vanilla.graphics_mode = opened.vanilla.graphics_mode,
             K::VideoAttackIndicator => {
                 current.vanilla.attack_indicator = opened.vanilla.attack_indicator
             }
@@ -4008,6 +4019,10 @@ pub enum WidgetId {
     VideoLazyCatchupGameplay,
     VideoLazyCaveMeshing,
     VideoRamBudget,
+    /// Vanilla `Options.graphicsMode` cycle on the Video tab:
+    /// `0` Fast / `1` Fancy / `2` Fabulous!, driving
+    /// [`crate::vanilla_options::VanillaOptions::graphics_mode`].
+    VideoGraphicsMode,
     /// Vanilla `Options.menuBackgroundBlurriness` slider on the Video
     /// tab — drives [`VideoSettings::menu_background_blurriness`]
     /// (`0..=10`) through `OptSlot::Live(WidgetId::VideoMenuBlur,
@@ -4257,6 +4272,7 @@ impl WidgetId {
                 | Self::VideoEntityShadows
                 | Self::VideoRamBudget
                 | Self::VideoMenuBlur
+                | Self::VideoGraphicsMode
                 | Self::VideoAttackIndicator
                 | Self::VideoParticles
                 | Self::VideoPrioritizeChunkUpdates
@@ -9004,6 +9020,9 @@ impl UiState {
                     true
                 }
             }
+            WidgetId::VideoGraphicsMode => {
+                vanilla_enum_step(&mut self.settings.vanilla.graphics_mode, dir, 2)
+            }
             WidgetId::VideoAttackIndicator => {
                 let v = &mut self.settings.vanilla;
                 let next = AttackIndicator::from_id(v.attack_indicator).step(dir);
@@ -10778,8 +10797,12 @@ mod tests {
         assert!(s.video.enchantment_glint);
         assert!(s.video.vsync);
         assert_eq!(s.video.fps_cap, 0);
-        assert_eq!(s.audio.master, 50);
-        assert_eq!(s.audio.music, 45);
+        assert_eq!(s.audio.master, 100);
+        assert_eq!(s.audio.music, 100);
+        assert_eq!(
+            s.audio.max_volume_cap, 100,
+            "the Megu limiter must ship off so vanilla gain is untouched"
+        );
         assert!(!s.audio.directional_audio);
 
         // …and the three mod-overlapping built-ins stay inert while off.
@@ -11767,12 +11790,9 @@ mod vanilla_option_settings_tests {
         );
 
         let mut audio = AudioSettings::default();
-        // Vanilla ships every category at 100 % except master/music, which
-        // are Megu's quieter defaults.
+        // Vanilla ships every bus at 100 % — master and music included.
         for bus in SoundBus::ALL {
-            if !matches!(bus, SoundBus::Master | SoundBus::Music) {
-                assert_eq!(audio.bus_percent(bus), 100, "{bus:?}");
-            }
+            assert_eq!(audio.bus_percent(bus), 100, "{bus:?}");
         }
         assert!(!audio.directional_audio, "vanilla defaults directionalAudio off");
 

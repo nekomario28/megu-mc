@@ -2874,6 +2874,10 @@ pub(crate) struct MapColorFacts {
     /// `MapColor.Brightness` modifiers in packed-slot order
     /// (`LOW`, `NORMAL`, `HIGH`, `LOWEST`).
     brightness: [u32; 4],
+    /// `BlockState.getMapColor` palette id per protocol block state id
+    /// (`state_colors` in `assets/map_colors_1211.json`), empty only in
+    /// synthetic test fixtures that omit the section.
+    state_colors: Box<[u8]>,
 }
 
 /// Provenance the reader demands before trusting a document: the generator,
@@ -2973,10 +2977,43 @@ impl MapColorFacts {
                 _ => return Err(format!("brightness slot {slot} modifier {modifier}")),
             }
         }
+        let state_colors = match root.get("state_colors") {
+            None => Vec::new(),
+            Some(value) => {
+                let rows = value
+                    .as_array()
+                    .ok_or("state_colors is not an array")?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (index, entry) in rows.iter().enumerate() {
+                    let id = entry
+                        .as_u64()
+                        .ok_or_else(|| format!("state_colors[{index}] is not an integer"))?;
+                    if id as usize >= MAP_COLOR_PALETTE_SLOTS {
+                        return Err(format!("state_colors[{index}] = {id} out of range"));
+                    }
+                    out.push(id as u8);
+                }
+                out
+            }
+        };
         Ok(Self {
             material_rgb: material_rgb.into_boxed_slice(),
             brightness,
+            state_colors: state_colors.into_boxed_slice(),
         })
+    }
+
+    fn state_rgb(&self, state_id: u32) -> Option<[f32; 3]> {
+        let color_id = usize::from(*self.state_colors.get(state_id as usize)?);
+        if color_id == 0 {
+            return None;
+        }
+        let rgb = (*self.material_rgb.get(color_id)?)?;
+        Some([
+            ((rgb >> 16) & 0xff) as f32 / 255.0,
+            ((rgb >> 8) & 0xff) as f32 / 255.0,
+            (rgb & 0xff) as f32 / 255.0,
+        ])
     }
 }
 
@@ -3041,6 +3078,15 @@ fn map_color_facts() -> Option<&'static MapColorFacts> {
         MapColorSlot::Loaded(facts) => Some(facts),
         MapColorSlot::Missing(_) => None,
     }
+}
+
+/// Vanilla `BlockState.getMapColor` base sRGB `[r, g, b]` in `0.0..=1.0` for
+/// protocol block state `state_id`, read directly from the pinned
+/// `assets/map_colors_1211.json` (`state_colors` → `material_rgb`). Returns
+/// `None` when the artifact is absent, `state_id` is out of range, or the
+/// state's map color is `MapColor.NONE` (0).
+pub fn state_map_color_rgb(state_id: u32) -> Option<[f32; 3]> {
+    map_color_facts()?.state_rgb(state_id)
 }
 
 /// Why the map palette is unavailable, once it has been probed — the same
@@ -8533,7 +8579,21 @@ mod tests {
         Box::leak(Box::new(MapColorFacts {
             material_rgb: material_rgb.into_boxed_slice(),
             brightness: [180, 220, 255, 135],
+            state_colors: Box::new([0, 1, 4]),
         }))
+    }
+
+    #[test]
+    fn map_color_state_rgb_resolves_non_none_entries() {
+        let facts = map_color_fixture_facts();
+        assert_eq!(facts.state_rgb(0), None, "MapColor.NONE stays transparent");
+        let grass = facts.state_rgb(1).expect("state 1 maps to grass rgb");
+        assert!((grass[0] - 127.0 / 255.0).abs() < 1e-5);
+        assert!((grass[1] - 178.0 / 255.0).abs() < 1e-5);
+        assert!((grass[2] - 56.0 / 255.0).abs() < 1e-5);
+        let red = facts.state_rgb(2).expect("state 2 maps to fire red");
+        assert_eq!(red, [1.0, 0.0, 0.0]);
+        assert_eq!(facts.state_rgb(999), None, "out-of-range state returns None");
     }
 
     #[test]

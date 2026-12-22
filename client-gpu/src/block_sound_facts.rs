@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Provenance-checked reader for `assets/block_sound_facts_1211.json` — the
 //! per-block `SoundType` (break/place/step/hit/fall events plus the group's
-//! volume and pitch) that `tools/block_sound_facts.py` extracts from the
-//! pinned 1.21.1 server jar's live registries.
+//! volume and pitch) and the per-`NoteBlockInstrument` sound event that
+//! `tools/block_sound_facts.py` extracts from the pinned 1.21.1 server jar's
+//! live registries.
 //!
 //! This module is the client crate's only production reader of that document.
 //! A block name the table does not carry (a modded block, or an artifact that
@@ -19,7 +20,10 @@ use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 pub const ARTIFACT: &str = "block_sound_facts_1211.json";
 const ARTIFACT_RELATIVE: &str = "assets/block_sound_facts_1211.json";
 const FORMAT: u64 = 1;
-const EXTRACTOR_VERSION: u64 = 1;
+/// 2 adds the `note_block_instruments` section; 1 is still readable because the
+/// section is optional and an older artifact keeps a valid group table.
+const EXTRACTOR_VERSION: u64 = 2;
+const OLDEST_EXTRACTOR_VERSION: u64 = 1;
 const MINECRAFT: &str = "1.21.1";
 /// The pinned 1.21.1 **server** jar `tools/block_sound_facts.py` extracts
 /// from — sound groups are a shared registry fact, identical in both jars.
@@ -45,6 +49,9 @@ pub struct BlockSoundFacts {
     groups: Vec<BlockSoundGroup>,
     /// Bare block name (`stone`, `oak_planks`, ...) -> group index.
     by_name: BTreeMap<String, usize>,
+    /// `NoteBlockInstrument` serialized name (`harp`, `zombie`, ...) -> the
+    /// canonical sound-event path instrument plays.
+    note_block_instruments: BTreeMap<String, String>,
 }
 
 impl BlockSoundFacts {
@@ -69,8 +76,10 @@ impl BlockSoundFacts {
         if doc.get("format").and_then(JsonValue::as_u64) != Some(FORMAT) {
             return Err("unsupported format".to_owned());
         }
-        if doc.get("extractor_version").and_then(JsonValue::as_u64) != Some(EXTRACTOR_VERSION) {
-            return Err("unsupported extractor_version".to_owned());
+        let version = doc.get("extractor_version").and_then(JsonValue::as_u64);
+        match version {
+            Some(version) if (OLDEST_EXTRACTOR_VERSION..=EXTRACTOR_VERSION).contains(&version) => {}
+            _ => return Err("unsupported extractor_version".to_owned()),
         }
         if doc.get_str("minecraft") != Some(MINECRAFT) {
             return Err("artifact is not for minecraft 1.21.1".to_owned());
@@ -123,7 +132,32 @@ impl BlockSoundFacts {
                 .ok_or("block row has an out-of-range group")?;
             by_name.insert(name, group);
         }
-        Ok(Self { groups, by_name })
+        // Additive section: absent in an `extractor_version` 1 artifact, where it
+        // is the documented no-fact answer rather than a defect. Present, it has
+        // to be a complete object of bare event paths — a half-read instrument
+        // table would play the wrong sound instead of none.
+        let mut note_block_instruments = BTreeMap::new();
+        if let Some(section) = doc.get("note_block_instruments") {
+            let entries = section
+                .as_object()
+                .ok_or("note_block_instruments is not an object")?;
+            for (instrument, sound) in entries {
+                let sound = sound
+                    .as_str()
+                    .ok_or_else(|| format!("note block instrument {instrument} is not a string"))?;
+                if sound.is_empty() || sound.contains(':') || sound.contains('/') {
+                    return Err(format!(
+                        "note block instrument {instrument} sound {sound:?} is not a bare event path"
+                    ));
+                }
+                note_block_instruments.insert(instrument.clone(), sound.to_owned());
+            }
+        }
+        Ok(Self {
+            groups,
+            by_name,
+            note_block_instruments,
+        })
     }
 
     /// The `SoundType` row for a bare block name (`stone`), `None` for names
@@ -131,6 +165,20 @@ impl BlockSoundFacts {
     pub fn group_of(&self, name: &str) -> Option<&BlockSoundGroup> {
         let index = *self.by_name.get(name)?;
         self.groups.get(index)
+    }
+
+    /// The canonical sound-event path a vanilla `NoteBlockInstrument` plays,
+    /// keyed by the enum's serialized name (`harp`, `iron_xylophone`, `zombie`,
+    /// `dragon`, ...). `None` for a name outside the table and for an artifact
+    /// predating the section.
+    ///
+    /// `custom_head` answers `ui.button.click`, which is vanilla's stored
+    /// placeholder: the note block resolves a real custom-head sound per position
+    /// from the head itself, so that path must not be played for a head.
+    pub fn note_block_instrument_sound(&self, instrument: &str) -> Option<&str> {
+        self.note_block_instruments
+            .get(instrument)
+            .map(String::as_str)
     }
 }
 
@@ -164,6 +212,14 @@ pub fn missing_reason() -> Option<&'static str> {
         Slot::Loaded(_) => None,
         Slot::Missing(reason) => Some(reason.as_str()),
     }
+}
+
+/// The installed artifact's sound-event path for one `NoteBlockInstrument`
+/// serialized name (`"block.note_block.imitate.zombie"` for `"zombie"`), or
+/// `None` when no artifact is installed, the instrument is unknown, or the
+/// artifact predates the instrument section.
+pub fn installed_note_block_instrument_sound(instrument: &str) -> Option<&'static str> {
+    active()?.note_block_instrument_sound(instrument)
 }
 
 fn install(extra: &[PathBuf]) -> &'static Slot {
@@ -266,6 +322,85 @@ mod tests {
             r#"{"name": "sand", "group": 1}"#,
             r#"{"name": "sand", "group": 9}"#,
         );
+        assert!(parse(&bad).is_err());
+    }
+
+    /// The fixture's group table plus the additive instrument section, as the
+    /// v2 artifact `tools/block_sound_facts.py` writes.
+    fn instrument_fixture(section: &str) -> String {
+        fixture()
+            .replace(r#""extractor_version": 1"#, r#""extractor_version": 2"#)
+            .replace(
+                "\"blocks\": [",
+                &format!("\"note_block_instruments\": {section},\n  \"blocks\": ["),
+            )
+    }
+
+    const INSTRUMENTS: &str = r#"{
+    "custom_head": "ui.button.click",
+    "dragon": "block.note_block.imitate.ender_dragon",
+    "harp": "block.note_block.harp",
+    "iron_xylophone": "block.note_block.iron_xylophone",
+    "zombie": "block.note_block.imitate.zombie"
+  }"#;
+
+    #[test]
+    fn parses_note_block_instruments() {
+        let facts = parse(&instrument_fixture(INSTRUMENTS)).expect("v2 fixture parses");
+        assert_eq!(
+            facts.note_block_instrument_sound("harp"),
+            Some("block.note_block.harp")
+        );
+        assert_eq!(
+            facts.note_block_instrument_sound("iron_xylophone"),
+            Some("block.note_block.iron_xylophone")
+        );
+        // A mob head imitates its mob, and the dragon head's event is spelled for
+        // the entity rather than the instrument name.
+        assert_eq!(
+            facts.note_block_instrument_sound("zombie"),
+            Some("block.note_block.imitate.zombie")
+        );
+        assert_eq!(
+            facts.note_block_instrument_sound("dragon"),
+            Some("block.note_block.imitate.ender_dragon")
+        );
+        // Vanilla's stored placeholder on `custom_head`, not a head sound.
+        assert_eq!(
+            facts.note_block_instrument_sound("custom_head"),
+            Some("ui.button.click")
+        );
+        assert_eq!(facts.note_block_instrument_sound("modded_instrument"), None);
+        // The additive section leaves the group table alone.
+        assert!(facts.group_of("stone").is_some());
+    }
+
+    #[test]
+    fn a_v1_artifact_answers_no_instrument() {
+        let facts = parse(&fixture()).expect("v1 fixture parses");
+        assert_eq!(facts.note_block_instrument_sound("harp"), None);
+        assert!(facts.group_of("stone").is_some());
+    }
+
+    #[test]
+    fn refuses_malformed_note_block_instruments() {
+        for section in [
+            r#"["block.note_block.harp"]"#,
+            r#"{"harp": 1}"#,
+            r#"{"harp": "minecraft:block.note_block.harp"}"#,
+            r#"{"harp": ""}"#,
+            r#"{"harp": "block/note_block/harp"}"#,
+        ] {
+            assert!(
+                parse(&instrument_fixture(section)).is_err(),
+                "accepted malformed section {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_newer_extractor_version() {
+        let bad = fixture().replace(r#""extractor_version": 1"#, r#""extractor_version": 3"#);
         assert!(parse(&bad).is_err());
     }
 }

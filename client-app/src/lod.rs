@@ -456,12 +456,50 @@ impl LodManager {
     /// stored afterwards; a column that alone exceeds `max_memory_bytes` is
     /// evicted again by the budget pass and reports `false`.
     pub fn insert_column(&mut self, cx: i32, cz: i32, views: &[SectionView<'_>]) -> bool {
-        self.tick += 1;
-        let tick = self.tick;
         let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
         summarize_column(views, LOD_FINE, &mut cells);
+        self.insert_fine_cells(cx, cz, &cells)
+    }
+
+    /// Store one pre-summarized `megu:lod_v1` wire [`LodFrame`] (either
+    /// `LOD_FINE` 16x16 or `LOD_COARSE` 4x4) in the column store under the
+    /// same LZ4 budget and hysteresis state as [`Self::insert_column`].
+    /// Coarse frames expand each 4x4 cell across its 4x4 fine footprint so
+    /// subsequent coarse reduction roundtrips identically.
+    pub fn insert_frame(&mut self, frame: &LodFrame) -> bool {
+        if frame.resolution == LOD_FINE && frame.cells.len() == LOD_FINE * LOD_FINE {
+            let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
+            cells.copy_from_slice(&frame.cells);
+            return self.insert_fine_cells(frame.cx, frame.cz, &cells);
+        }
+        if frame.resolution == LOD_COARSE && frame.cells.len() == LOD_COARSE * LOD_COARSE {
+            let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
+            let foot = LOD_FINE / LOD_COARSE;
+            for cz in 0..LOD_COARSE {
+                for cx in 0..LOD_COARSE {
+                    let cell = frame.cells[cz * LOD_COARSE + cx];
+                    for bz in 0..foot {
+                        for bx in 0..foot {
+                            cells[(cz * foot + bz) * LOD_FINE + cx * foot + bx] = cell;
+                        }
+                    }
+                }
+            }
+            return self.insert_fine_cells(frame.cx, frame.cz, &cells);
+        }
+        false
+    }
+
+    fn insert_fine_cells(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        cells: &[LodCell; LOD_FINE * LOD_FINE],
+    ) -> bool {
+        self.tick += 1;
+        let tick = self.tick;
         let mut encoded = [0u8; LOD_FINE * LOD_FINE * LOD_V1_CELL_BYTES];
-        encode_cells_into(&cells, &mut encoded);
+        encode_cells_into(cells, &mut encoded);
         // A refresh of an already-stored column keeps its hysteresis input, so a
         // re-insert never resets the deadband by one frame.
         let last_tier = self.entries.get(&(cx, cz)).and_then(|old| old.last_tier);

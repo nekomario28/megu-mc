@@ -22,10 +22,24 @@ The fact, and the vanilla object it is read from by
                2001, `step` for footsteps and `fall` for landing thuds; `hit`
                is the mining-crack sound the client derives locally.
 
+  note_block_instruments
+               the `note_block` state's `INSTRUMENT` property -> the
+               `NoteBlockInstrument` enum, one row per constant: its serialized
+               name (`harp`, `iron_xylophone`, `zombie`, ...) and the
+               `SoundEvent` its holder answers, as a bare path
+               (`block.note_block.harp`, `block.note_block.imitate.zombie`).
+               `custom_head` carries `ui.button.click`: that is vanilla's stored
+               placeholder, because `NoteBlock` resolves a real custom-head sound
+               per position from the head itself, so nothing may play that path
+               for a head.
+
 Blocks are emitted in `assets/blocks_1211.json` order, so the artifact shares the
 block-registry numbering every other `*_1211` table uses. The oracle deduplicates
 groups by their full signature, so `groups` holds one row per distinct
 (volume, pitch, five-event) tuple and each block row carries only the group index.
+
+The instrument section is additive: `format` stays 1 because every earlier section
+keeps its shape, and `extractor_version` 2 marks the artifact that carries it.
 
 The oracle reflection reads the jar's live registries; the obfuscated class names it
 spells (`dfy`, `dtc`, `dnm`, `avo`, `akr`) are the pinned mappings' names for Block,
@@ -50,7 +64,7 @@ BLOCKS = ROOT / "assets/blocks_1211.json"
 ORACLE = ROOT / "tools/block-sound-facts-oracle/BlockSoundFactsOracle.java"
 MAIN = "dev.megu.tools.BlockSoundFactsOracle"
 EXTRACTOR = "tools/block_sound_facts.py"
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -63,7 +77,10 @@ DERIVATION = {
         "tools/block_sound_facts.py runs BlockSoundFactsOracle against the pinned "
         "server jar's live registries: Block.BLOCK_STATE_REGISTRY for the block "
         "order, BlockState.getSoundGroup() for the SoundType, and the group's "
-        "declared float + SoundEvent fields for volume, pitch and the five events"
+        "declared float + SoundEvent fields for volume, pitch and the five events; "
+        "the note block instrument section reads the note_block state's enum "
+        "property and each NoteBlockInstrument constant's serialized name and "
+        "holding SoundEvent"
     ),
     "resource": (
         "assets/blocks_1211.json supplies the block order; the extractor fails "
@@ -98,10 +115,16 @@ def read_blocks(path=None):
     return names
 
 
+def bare_path(value):
+    """A sound-name fact: no namespace, no path separator, never empty."""
+    return bool(value) and ":" not in value and "/" not in value
+
+
 def parse(rows, blocks):
-    """Turn the oracle's TSV into the artifact's two sections."""
+    """Turn the oracle's TSV into the artifact's three sections."""
     groups = {}
     block_group = {}
+    instruments = {}
     for row in rows.splitlines():
         fields = row.split("\t")
         if fields[0] == "G":
@@ -116,7 +139,7 @@ def parse(rows, blocks):
                 fail(f"group {index}: invalid volume/pitch {volume}/{pitch}")
             for kind, sound in (("break", brk), ("place", place), ("step", step),
                                 ("hit", hit), ("fall", fall)):
-                if not sound or "/" in sound or sound.startswith("minecraft:"):
+                if not bare_path(sound):
                     fail(f"group {index}: invalid {kind} sound {sound!r}")
             groups[int(index)] = {
                 "volume": vol,
@@ -136,6 +159,17 @@ def parse(rows, blocks):
             if not group_index.isdigit() or int(group_index) not in groups:
                 fail(f"{name}: invalid group index {group_index}")
             block_group[name] = int(group_index)
+        elif fields[0] == "N":
+            if len(fields) != 3:
+                fail("invalid note block instrument row: " + row)
+            _, name, sound = fields
+            if not bare_path(name):
+                fail(f"invalid instrument name {name!r}")
+            if not bare_path(sound):
+                fail(f"instrument {name}: invalid sound {sound!r}")
+            if name in instruments:
+                fail("duplicate note block instrument: " + name)
+            instruments[name] = sound
         else:
             fail("unknown row kind: " + row)
     invented = sorted(set(block_group) - set(blocks))
@@ -143,11 +177,16 @@ def parse(rows, blocks):
     if invented or missing:
         fail(f"block set differs from {BLOCKS.name}: "
              f"invented={invented[:4]} missing={missing[:4]}")
+    # The oracle only writes this section when it resolved the enum property; an
+    # artifact without it would silently answer no instrument for every note block.
+    if not instruments:
+        fail("the oracle emitted no note block instrument rows")
     # Emit groups as a list (index = position) and blocks in registry order.
     group_list = [groups[i] for i in range(len(groups))]
     return {
         "groups": group_list,
         "blocks": [{"name": name, "group": block_group[name]} for name in blocks],
+        "note_block_instruments": {name: instruments[name] for name in sorted(instruments)},
     }
 
 
@@ -161,6 +200,7 @@ def render(facts, jar_sha1):
         "derivation": DERIVATION,
         "groups": facts["groups"],
         "blocks": facts["blocks"],
+        "note_block_instruments": facts["note_block_instruments"],
     }
     return json.dumps(artifact, indent=1, ensure_ascii=False) + "\n"
 

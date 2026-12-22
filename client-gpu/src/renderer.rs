@@ -77,6 +77,9 @@ use megu_proto::seamless_portal::{
 };
 use megu_ui::draw::{font_atlas, UiMesh, UiRect};
 use megu_ui::state::{HudMap, HudMapIcon, VisualStylePreset};
+// `Options.graphicsMode` ids: one source for the vanilla enum, shared with the
+// settings bag that serializes it to `options.txt`.
+use megu_ui::vanilla_options::{GRAPHICS_MODE_FABULOUS, GRAPHICS_MODE_FANCY, GRAPHICS_MODE_FAST};
 
 use crate::vanilla_atlas_extras::VanillaAtlasExtras;
 use winit::event_loop::OwnedDisplayHandle;
@@ -2471,6 +2474,271 @@ pub struct StainedCasterVertex {
 // bytemuck Pod/Zeroable for direct buffer upload.
 unsafe impl bytemuck::Pod for StainedCasterVertex {}
 unsafe impl bytemuck::Zeroable for StainedCasterVertex {}
+
+// ---------------------------------------------------------------------------
+// Distant-horizon LOD terrain (`megu_client_mesh::lod`)
+// ---------------------------------------------------------------------------
+
+/// GPU mirror of [`megu_client_mesh::lod::LodVertex`].
+///
+/// The mesh crate is dependency-free by contract (no `bytemuck`), so it cannot
+/// carry `Pod`. This crate mirrors the two-array layout, proves it with
+/// [`LOD_TERRAIN_VERTEX_BYTES`], and converts on upload.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LodTerrainVertex {
+    /// World-space position in blocks.
+    pub position: [f32; 3],
+    /// sRGB RGBA the builder already shaded (vanilla face diffuse × the packed
+    /// light ramp). The vertex shader converts it to linear before the fog
+    /// blend, matching the linear `fog_color` the frame UBO carries.
+    pub color: [f32; 4],
+}
+
+/// Bytes one [`LodTerrainVertex`] occupies. Equals
+/// `size_of::<megu_client_mesh::lod::LodVertex>()` — a 12-byte position
+/// followed by a 16-byte color, no interior padding — which is what makes the
+/// field-by-field conversion in `LodTerrainPass::upload` lossless.
+pub const LOD_TERRAIN_VERTEX_BYTES: usize = std::mem::size_of::<LodTerrainVertex>();
+
+/// `Float32x3` position at offset 0 plus `Float32x4` shaded color at offset 12.
+pub const LOD_TERRAIN_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: LOD_TERRAIN_VERTEX_BYTES as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &[
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 12,
+            shader_location: 1,
+        },
+    ],
+};
+
+/// Distant-horizon LOD terrain: one shaded-RGBA stream, faded into the frame's
+/// own `FogRenderer` horizon.
+///
+/// `group(0)` is the shared [`FrameUniforms`] layout every world pipeline
+/// binds, so this pass reads the frame UBO's `view_proj_rel`/`camera_pos`
+/// (camera-relative clip, millimetric at any world coordinate) and the
+/// **linear** `fog_color`/`fog_start`/`fog_end` the full-detail terrain fogs
+/// with. The ramp measures the `Cylindrical` metric `fog.glsl` uses and
+/// smoothsteps over it, so the far ring dissolves into the horizon instead of
+/// ending on a hard `fog_end` edge.
+pub const LOD_TERRAIN_WGSL: &str = r#"
+// Composed-pass distant terrain: pre-lit vertex stream + vanilla fog blend.
+struct FrameUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec3<f32>,
+    fog_start: f32,
+    fog_color: vec3<f32>,
+    fog_end: f32,
+    _pad: vec4<f32>,
+    camera_anchor: vec3<i32>,
+    _pad_anchor: i32,
+    camera_frac: vec3<f32>,
+    _pad_frac: f32,
+    view_proj_rel: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+
+struct LodVertex {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct LodFragment {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) fog: f32,
+};
+
+// sRGB -> linear: the shader twin of the CPU `srgb_rgb_to_linear` the frame
+// UBO applies to `fog_color`. The mesh crate shades in sRGB (the space vanilla
+// stores block and biome colours in), so the blend runs in linear light.
+fn lod_srgb_to_linear(srgb: vec3<f32>) -> vec3<f32> {
+    let low = srgb / 12.92;
+    let high = pow((srgb + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(high, low, srgb <= vec3<f32>(0.04045));
+}
+
+// `FogShape.CYLINDRICAL`: air/terrain fog measures the horizontal
+// eye-to-fragment distance, the same metric `fog.glsl`'s terrain branch uses.
+fn lod_fog_factor(relative: vec3<f32>) -> f32 {
+    let span = max(frame.fog_end - frame.fog_start, 1.0e-3);
+    let linear = clamp((length(relative.xz) - frame.fog_start) / span, 0.0, 1.0);
+    // Smoothstep: a linear ramp would end the far ring on a visible edge.
+    return linear * linear * (3.0 - 2.0 * linear);
+}
+
+@vertex
+fn lod_terrain_vs(vertex: LodVertex) -> LodFragment {
+    var out: LodFragment;
+    let relative = vertex.position - frame.camera_pos;
+    out.clip = frame.view_proj_rel * vec4<f32>(relative, 1.0);
+    out.color = vertex.color;
+    out.fog = lod_fog_factor(relative);
+    return out;
+}
+
+@fragment
+fn lod_terrain_fs(fragment: LodFragment) -> @location(0) vec4<f32> {
+    let albedo = lod_srgb_to_linear(fragment.color.rgb);
+    return vec4<f32>(mix(albedo, frame.fog_color, fragment.fog), fragment.color.a);
+}
+"#;
+
+/// Self-contained far-terrain draw: the grow-only vertex/index stream plus the
+/// pipeline [`LOD_TERRAIN_WGSL`] needs.
+///
+/// Built lazily by [`GpuRenderer::stage_lod_mesh`] on the first non-empty ring
+/// and never torn down. A frame that stages nothing keeps `index_count` at `0`
+/// and records no draw at all, so `LodMode::Off` costs zero allocations in this
+/// pass — no buffer, no pipeline, no draw call.
+struct LodTerrainPass {
+    pipeline: wgpu::RenderPipeline,
+    vertex_buffer: Option<wgpu::Buffer>,
+    vertex_capacity: u64,
+    index_buffer: Option<wgpu::Buffer>,
+    index_capacity: u64,
+    index_count: u32,
+    /// Retained `LodVertex` → [`LodTerrainVertex`] conversion scratch, so
+    /// re-staging an identical ring allocates nothing.
+    vertex_scratch: Vec<LodTerrainVertex>,
+}
+
+impl LodTerrainPass {
+    fn new(
+        device: &wgpu::Device,
+        frame_layout: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lod-terrain"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LOD_TERRAIN_WGSL)),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lod-terrain-pipeline-layout"),
+            bind_group_layouts: &[Some(frame_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lod-terrain"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("lod_terrain_vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(LOD_TERRAIN_VERTEX_LAYOUT)],
+            },
+            // The builder emits vanilla quad winding, but one dropped back face
+            // at the horizon is a hole in the silhouette, so the distant pass
+            // stays double-sided: depth, not culling, is its gate.
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            // The full-detail terrain's opaque depth contract: test **and**
+            // write, so a real chunk always wins a coplanar comparison and the
+            // translucent/water passes still depth-test the LOD surface.
+            depth_stencil: Some(depth_state(true)),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("lod_terrain_fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: pipeline_cache,
+        });
+        Self {
+            pipeline,
+            vertex_buffer: None,
+            vertex_capacity: 0,
+            index_buffer: None,
+            index_capacity: 0,
+            index_count: 0,
+            vertex_scratch: Vec::new(),
+        }
+    }
+
+    /// Grow-only upload: each buffer reaches the next power of two above the
+    /// staged size and keeps that allocation, so a camera-driven LOD ring
+    /// rebuild never re-creates a GPU buffer.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[megu_client_mesh::lod::LodVertex],
+        indices: &[u32],
+    ) {
+        if vertices.is_empty() || indices.is_empty() {
+            self.index_count = 0;
+            return;
+        }
+        self.vertex_scratch.clear();
+        self.vertex_scratch
+            .extend(vertices.iter().map(|vertex| LodTerrainVertex {
+                position: vertex.position,
+                color: vertex.color,
+            }));
+        let vertex_bytes: &[u8] = bytemuck::cast_slice(&self.vertex_scratch);
+        let needed = vertex_bytes.len() as u64;
+        if needed > self.vertex_capacity {
+            self.vertex_capacity = needed.next_power_of_two();
+            self.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lod-terrain-vertices"),
+                size: self.vertex_capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = self.vertex_buffer.as_ref() {
+            queue.write_buffer(buffer, 0, vertex_bytes);
+        }
+        let index_bytes: &[u8] = bytemuck::cast_slice(indices);
+        let needed = index_bytes.len() as u64;
+        if needed > self.index_capacity {
+            self.index_capacity = needed.next_power_of_two();
+            self.index_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lod-terrain-indices"),
+                size: self.index_capacity,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = self.index_buffer.as_ref() {
+            queue.write_buffer(buffer, 0, index_bytes);
+        }
+        self.index_count = indices.len().min(u32::MAX as usize) as u32;
+    }
+
+    /// Record the single far-terrain draw. `group(0)` must already be the
+    /// shared frame bind group.
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let (Some(vertices), Some(indices)) =
+            (self.vertex_buffer.as_ref(), self.index_buffer.as_ref())
+        else {
+            return;
+        };
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Vanilla 3-D entity nameplates (`EntityRenderer.renderNameTag`)
@@ -6358,6 +6626,14 @@ pub struct GpuRenderer {
     /// Region-vertex variant of `terrain_pipeline` for the no-camera
     /// plain path's arena draws.
     terrain_region_pipeline: wgpu::RenderPipeline,
+    /// Distant-horizon LOD terrain (`megu_client_mesh::lod`). `None` until
+    /// [`Self::stage_lod_mesh`] uploads a non-empty ring, so `LodMode::Off`
+    /// holds no LOD vertex/index memory and records no draw.
+    lod_terrain: Option<LodTerrainPass>,
+    /// Vanilla `Options.graphicsMode`: `0` Fast, `1` Fancy, `2` Fabulous!.
+    /// Published by the window through [`Self::set_graphics_mode`]; the
+    /// constructor default is vanilla's own (`1`, Fancy).
+    graphics_mode: u8,
     ui_pipeline: wgpu::RenderPipeline,
     ui_layout: wgpu::BindGroupLayout,
     ui_bind_group: Option<wgpu::BindGroup>,
@@ -16925,6 +17201,8 @@ impl GpuRenderer {
             terrain_pipeline,
             translucent_pipeline,
             terrain_region_pipeline,
+            lod_terrain: None,
+            graphics_mode: GRAPHICS_MODE_FANCY,
             ui_pipeline,
             ui_layout,
             ui_bind_group: None,
@@ -23422,6 +23700,78 @@ impl GpuRenderer {
         self.visual_style
     }
 
+    /// Publish vanilla `Options.graphicsMode`: `0` Fast, `1` Fancy, `2`
+    /// Fabulous!.
+    ///
+    /// Out-of-range ids clamp to the top stop instead of inventing a mode, the
+    /// same rule `options.txt` parsing applies. The renderer keeps the knob
+    /// orthogonal to every other video option — the `MeguNatural` presets never
+    /// move it on their own — and reflects it in the layers it owns
+    /// ([`Self::uses_fancy_graphics`], [`Self::transparent_layer_count`]).
+    pub fn set_graphics_mode(&mut self, mode: u8) {
+        self.graphics_mode = mode.min(GRAPHICS_MODE_FABULOUS);
+    }
+
+    /// The active `Options.graphicsMode` id; vanilla's default (`1`, Fancy)
+    /// until the window publishes one.
+    pub fn graphics_mode(&self) -> u8 {
+        self.graphics_mode
+    }
+
+    /// `false` on Fast, where vanilla drops the fancy translucent/cutout
+    /// sub-effects (smooth water, `translucent` leaf passes) its Fancy and
+    /// Fabulous! modes keep.
+    pub fn uses_fancy_graphics(&self) -> bool {
+        self.graphics_mode != GRAPHICS_MODE_FAST
+    }
+
+    /// How many transparent layers a frame composites: vanilla's `Fabulous!`
+    /// writes the chain twice (the second layer behind the first), while Fast
+    /// and Fancy composite one.
+    pub fn transparent_layer_count(&self) -> u32 {
+        if self.graphics_mode == GRAPHICS_MODE_FABULOUS {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Stage the distant-horizon LOD ring: world-space triangles built by
+    /// [`megu_client_mesh::lod::build_lod_column_mesh`].
+    ///
+    /// An empty stage (`vertices` or `indices` empty — a `LodMode::Off` frame)
+    /// retires the draw and leaves `0` indices, so the world pass records no
+    /// LOD draw and the pass keeps no vertex memory of its own. The buffers are
+    /// grow-only: a moving ring reuses its allocation.
+    ///
+    /// `vertex.color` is sRGB, exactly as the builder shaded it; the vertex
+    /// shader converts it to linear light before blending into the frame's
+    /// linear horizon fog.
+    pub fn stage_lod_mesh(
+        &mut self,
+        vertices: &[megu_client_mesh::lod::LodVertex],
+        indices: &[u32],
+    ) {
+        if self.lod_terrain.is_none() && !vertices.is_empty() && !indices.is_empty() {
+            let pass = LodTerrainPass::new(
+                &self.ctx.device,
+                &self.frame_layout,
+                self.target_format,
+                self.ctx.pipeline_cache.as_ref(),
+            );
+            self.lod_terrain = Some(pass);
+        }
+        if let Some(lod) = self.lod_terrain.as_mut() {
+            lod.upload(&self.ctx.device, &self.ctx.queue, vertices, indices);
+        }
+    }
+
+    /// Indices the composed world pass will draw for the distant LOD ring;
+    /// `0` while `LodMode` is `Off` or nothing has been staged.
+    pub fn lod_index_count(&self) -> u32 {
+        self.lod_terrain.as_ref().map_or(0, |lod| lod.index_count)
+    }
+
     /// Publish the water tier. Returns `true` when the *effective* tier
     /// changed, in which case the caller must re-stage loaded sections
     /// ([`Self::take_fluid_surface_changed`] reports the same event once).
@@ -27988,6 +28338,16 @@ impl GpuRenderer {
                 pass.draw_indexed(0..lit.index_count, 0, 0..1);
             }
         }
+        // Distant-horizon LOD terrain (`LodMode::Medium`/`Far`): the far ring
+        // draws with the full-detail terrain's depth contract, so a real chunk
+        // always wins a coplanar comparison, and it lands before the sky dome's
+        // depth-1.0 pass so the dome skips the pixels it covers. The uniform
+        // this pipeline reads is the shared frame UBO, which the opaque streams
+        // above left bound to a section group — re-bind it explicitly.
+        if let Some(lod) = self.lod_terrain.as_ref().filter(|lod| lod.index_count > 0) {
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            lod.record(&mut pass);
+        }
         // Sky dome behind all opaque geometry: the depth-1.0
         // fullscreen triangle passes `CompareFunction::Equal` only on
         // untouched pixels, so terrain-occluded sky never runs a
@@ -32252,6 +32612,153 @@ mod notice_and_uniform_gating_tests {
         assert!(
             !renderer.entity_overlay_frame_uniforms_needed(),
             "the overlay gate stays shut with only the bolt staged"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lod_terrain_tests {
+    use super::{
+        gpu_device_for_test, GpuRenderer, LodTerrainVertex, LOD_TERRAIN_VERTEX_BYTES,
+        LOD_TERRAIN_WGSL, OFFSCREEN_FORMAT,
+    };
+    use megu_client_mesh::lod::LodVertex;
+    use megu_client_mesh::RenderBackendPreference;
+    use megu_ui::vanilla_options::{
+        GRAPHICS_MODE_FABULOUS, GRAPHICS_MODE_FANCY, GRAPHICS_MODE_FAST,
+    };
+
+    fn try_renderer() -> Option<GpuRenderer> {
+        let ctx = gpu_device_for_test(RenderBackendPreference::Auto)?;
+        Some(GpuRenderer::new(ctx, OFFSCREEN_FORMAT))
+    }
+
+    /// The distant pass' shader must parse and validate under naga, read the
+    /// shared frame UBO, and blend the far ring into the frame's own horizon
+    /// colour through the fog range rather than cutting it off. The GPU vertex
+    /// layout has to stay the mesh crate's, or the conversion in
+    /// [`GpuRenderer::stage_lod_mesh`] would drop a field.
+    #[test]
+    fn lod_terrain_wgsl_parses_and_uses_fog_blend() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let module = wgsl::parse_str(LOD_TERRAIN_WGSL).unwrap_or_else(|err| {
+            panic!("LOD_TERRAIN_WGSL: {}", err.emit_to_string(LOD_TERRAIN_WGSL))
+        });
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|err| {
+                panic!("LOD_TERRAIN_WGSL: {}", err.emit_to_string(LOD_TERRAIN_WGSL))
+            });
+
+        // The frame UBO every world pipeline binds carries the camera-relative
+        // clip and the linear fog lanes; the pass must read those, not invent
+        // its own uniform.
+        for member in [
+            "view_proj_rel",
+            "camera_pos",
+            "fog_color",
+            "fog_start",
+            "fog_end",
+        ] {
+            assert!(
+                LOD_TERRAIN_WGSL.contains(member),
+                "the LOD pass must read the frame UBO's {member}"
+            );
+        }
+        assert!(
+            LOD_TERRAIN_WGSL.contains("mix(albedo, frame.fog_color, fragment.fog)"),
+            "the far ring must fade into the horizon fog colour"
+        );
+        assert!(
+            LOD_TERRAIN_WGSL.contains("frame.view_proj_rel * vec4<f32>(relative, 1.0)"),
+            "distant geometry clips through the camera-relative matrix"
+        );
+        // Wrap-around plateaus at the far edge would pop out of the frame.
+        for entry in ["fn lod_terrain_vs", "fn lod_terrain_fs"] {
+            assert!(LOD_TERRAIN_WGSL.contains(entry), "{entry} is missing");
+        }
+
+        // The GPU mirror must be the mesh crate's own 28-byte record.
+        assert_eq!(LOD_TERRAIN_VERTEX_BYTES, 28);
+        assert_eq!(LOD_TERRAIN_VERTEX_BYTES, std::mem::size_of::<LodVertex>());
+        assert_eq!(
+            LOD_TERRAIN_VERTEX_BYTES,
+            std::mem::size_of::<LodTerrainVertex>()
+        );
+    }
+
+    /// `Options.graphicsMode` arrives as the vanilla enum id: Fancy is the
+    /// constructor default, the stops round-trip, an out-of-range id clamps to
+    /// the top stop, and the LOD ring is off (zero indices, no allocation)
+    /// until something is actually staged.
+    #[test]
+    fn gpu_renderer_graphics_mode_defaults_to_fancy_and_updates_cleanly() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(
+            renderer.graphics_mode(),
+            GRAPHICS_MODE_FANCY,
+            "vanilla's own default is Fancy"
+        );
+        assert!(renderer.uses_fancy_graphics());
+        assert_eq!(renderer.transparent_layer_count(), 1);
+        assert_eq!(
+            renderer.lod_index_count(),
+            0,
+            "the distant ring is off until the window stages one"
+        );
+
+        renderer.set_graphics_mode(GRAPHICS_MODE_FABULOUS);
+        assert_eq!(renderer.graphics_mode(), GRAPHICS_MODE_FABULOUS);
+        assert_eq!(
+            renderer.transparent_layer_count(),
+            2,
+            "Fabulous! composites the second transparent layer"
+        );
+
+        renderer.set_graphics_mode(GRAPHICS_MODE_FAST);
+        assert_eq!(renderer.graphics_mode(), GRAPHICS_MODE_FAST);
+        assert!(
+            !renderer.uses_fancy_graphics(),
+            "Fast drops the fancy translucent/cutout sub-effects"
+        );
+        assert_eq!(renderer.transparent_layer_count(), 1);
+
+        // Same clamp `options.txt` parsing applies: never invent a mode.
+        renderer.set_graphics_mode(u8::MAX);
+        assert_eq!(renderer.graphics_mode(), GRAPHICS_MODE_FABULOUS);
+
+        // Staging drives the draw: an empty ring costs no index and no buffer,
+        // a real ring reports its index count, and an empty restage retires it.
+        renderer.stage_lod_mesh(&[], &[]);
+        assert_eq!(renderer.lod_index_count(), 0);
+        let ring = [
+            LodVertex {
+                position: [0.0, 64.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            LodVertex {
+                position: [1.0, 64.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            LodVertex {
+                position: [1.0, 64.0, 1.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+        ];
+        renderer.stage_lod_mesh(&ring, &[0, 1, 2]);
+        assert_eq!(renderer.lod_index_count(), 3);
+        renderer.stage_lod_mesh(&ring, &[0, 1, 2, 0, 2, 0]);
+        assert_eq!(renderer.lod_index_count(), 6);
+        renderer.stage_lod_mesh(&ring, &[]);
+        assert_eq!(
+            renderer.lod_index_count(),
+            0,
+            "an empty restage retires the distant draw"
         );
     }
 }

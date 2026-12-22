@@ -4,15 +4,15 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use megu_client::audio_out::{
-    AudioCmd, AudioCmdRing, AudioRuntime, AudioSessionConfig, AudioSinkKind,
-    SOUND_CATEGORY_MASTER, SOUND_CATEGORY_RECORD,
+    AudioCmd, AudioCmdRing, AudioRuntime, AudioSessionConfig, AudioSinkKind, SOUND_CATEGORY_AMBIENT,
+    SOUND_CATEGORY_MASTER, SOUND_CATEGORY_RECORD, SOUND_CATEGORY_WEATHER,
 };
 use megu_client::kinetic_sync::{
     decode_kinetic_sync_payload, KineticSyncPayload, KineticSyncReassembler, KineticSyncRecord,
@@ -40,8 +40,8 @@ type TabListRow = ([u8; 16], String, u16, Option<[u8; 3]>);
 use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::sound_assets::{
-    situational_music, MusicCommand, MusicContext, MusicDimension, MusicManager, MUSIC_CREDITS,
-    MUSIC_UNDER_WATER,
+    situational_music, MusicCommand, MusicContext, MusicDimension, MusicManager, MusicTrack,
+    MUSIC_CREDITS, MUSIC_UNDER_WATER,
 };
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
 use megu_client::visual_facts;
@@ -2615,36 +2615,31 @@ fn explosion_sound_pitch(seed: u64) -> f32 {
     (1.0 + (up - down) * 0.2) * 0.7
 }
 
-/// The sound event a note-block `block_event` plays, read from the block
-/// state's own `instrument` property.
+/// The `NoteBlockInstrument` state-property value a note block's own
+/// `block_event` plays, read from the block state's canonical name.
 ///
 /// Vanilla owner: `NoteBlock.triggerEvent(BlockState, Level, BlockPos, int,
 /// int)` under `LevelEvent.SOUND_NOTE_BLOCK_PLAY`, which asks its
-/// `NoteBlockInstrument` state property for the `SoundEvents` entry it plays
-/// on the `RECORDS` source. Megu owner: this projection of the state's
-/// canonical string (`blocks_1211.json` makes every state name
+/// `NoteBlockInstrument` state property. Megu owner: this projection of the
+/// state's canonical string (`blocks_1211.json` makes every state name
 /// property-complete), so the instrument is a fact of the block, never a
 /// per-block or per-instrument table.
-///
-/// Debt: `NoteBlockInstrument`'s six mob-head rows answer
-/// `block.note_block.imitate.<mob>` (`dragon` → `imitate.ender_dragon`) and
-/// `custom_head` plays the head's own `note_block_sound` (nothing when the
-/// head carries none). No artifact pins that enum's `SoundEvents` field yet,
-/// so those seven properties derive the `block.note_block.<instrument>` name,
-/// which is not a registered event — the audio library's audible placeholder
-/// plus its `missing/undecodable sound event` line reports it instead of a
-/// silently guessed sound.
-fn note_block_instrument_sound(world: &WorldState, state: u32) -> Option<String> {
+fn note_block_instrument(world: &WorldState, state: u32) -> Option<String> {
     let name = world.blocks.state_name(state)?;
     let (_, block, properties) = parse_block_state_name(name).ok()?;
     if block != "note_block" {
         return None;
     }
-    let instrument = properties
+    properties
         .iter()
-        .find_map(|(key, value)| (key == "instrument").then_some(value))?;
-    Some(format!("minecraft:block.note_block.{instrument}"))
+        .find_map(|(key, value)| (key == "instrument").then(|| value.clone()))
 }
+
+/// `NoteBlockInstrument`'s own sound-event family: every instrument that owns a
+/// client-side note answers an event under this prefix, so a row outside it
+/// (`custom_head`'s stored placeholder) is a per-position resolution this lane
+/// does not own.
+const NOTE_BLOCK_SOUND_FAMILY: &str = "block.note_block.";
 
 /// Vanilla `NoteBlockEntity.getPitchFromNote` / `NoteBlock.triggerEvent`'s
 /// `(float)Math.pow(2.0, (note - 12) / 12.0)` — the wire `parameter` is the
@@ -3615,6 +3610,55 @@ const JUKEBOX_RECORD_CATEGORY: u8 = SOUND_CATEGORY_RECORD as u8;
 /// (`SimpleSoundInstance(sound, RECORDS, 4.0F, 1.0F, …)`).
 const JUKEBOX_RECORD_VOLUME: f32 = 4.0;
 
+// ---------------------------------------------------------------------------
+// Client-side ambience lanes: `BiomeAmbientSoundsHandler`,
+// `UnderwaterAmbientSoundHandler` and `LevelRenderer.tickRain`
+// ---------------------------------------------------------------------------
+//
+// None of these lanes has a packet of its own: the client decides when a mood
+// sound, an underwater bed or a rain bed plays. The content ids below are the
+// vanilla `SoundEvents` constants each lane names (vanilla spells them as
+// constants too); the biome-specific mood id is the only one that varies and
+// it comes from the biome document via [`BiomeMoodSpec`].
+
+/// `LevelRenderer.tickRain`'s re-roll slice: while the level's rain level
+/// stays above [`RAIN_SOUND_MIN_LEVEL`] the rain bed re-rolls on this tick
+/// slice, so a downpour is one bed rather than one sound per tick.
+const RAIN_SOUND_INTERVAL_TICKS: u32 = 16;
+/// Below this rain level the level is not raining audibly
+/// (`getRainLevel(1.0F)` gating the `weather.rain` bed).
+const RAIN_SOUND_MIN_LEVEL: f32 = 0.05;
+/// `SoundEvents.WEATHER_RAIN` — the open-sky rain bed.
+const RAIN_SOUND: &str = "minecraft:weather.rain";
+/// `SoundEvents.WEATHER_RAIN_ABOVE` — the roofed rain bed.
+const RAIN_ABOVE_SOUND: &str = "minecraft:weather.rain.above";
+/// `SimpleSoundInstance.forAmbientSound(WEATHER_RAIN, …)`'s pushed volume.
+const RAIN_SOUND_VOLUME: f32 = 0.2;
+/// The roofed bed's quieter volume.
+const RAIN_ABOVE_SOUND_VOLUME: f32 = 0.1;
+/// Roof probe depth: a `MOTION_BLOCKING` cell within ten blocks overhead is
+/// what makes the listener "under" the rain.
+const RAIN_COVER_SCAN_BLOCKS: i32 = 10;
+/// `SoundEvents.AMBIENT_UNDERWATER_LOOP`.
+const UNDERWATER_LOOP_SOUND: &str = "minecraft:ambient.underwater.loop";
+/// `SoundEvents.AMBIENT_UNDERWATER_LOOP_ADDITIONS`.
+const UNDERWATER_ADDITIONS_SOUND: &str = "minecraft:ambient.underwater.loop.additions";
+/// `SoundEvents.AMBIENT_UNDERWATER_LOOP_ADDITIONS_RARE`.
+const UNDERWATER_ADDITIONS_RARE_SOUND: &str = "minecraft:ambient.underwater.loop.additions.rare";
+/// `SoundEvents.AMBIENT_UNDERWATER_LOOP_ADDITIONS_ULTRA_RARE`.
+const UNDERWATER_ADDITIONS_ULTRA_RARE_SOUND: &str =
+    "minecraft:ambient.underwater.loop.additions.ultra_rare";
+/// The additions re-roll slice while the eye stays submerged.
+const UNDERWATER_ADDITIONS_INTERVAL_TICKS: u32 = 240;
+/// The additions family's own rare/ultra-rare weighting: the ultra-rare row
+/// is the tail of the same distribution the regular additions row covers.
+const UNDERWATER_ADDITIONS_ULTRA_RARE_CHANCE: f32 = 0.001;
+const UNDERWATER_ADDITIONS_RARE_CHANCE: f32 = 0.01;
+/// `BiomeAmbientSoundsHandler`'s mood decay in a lit spot (`0.01` per tick).
+const MOOD_SOUND_DECAY_PER_TICK: f32 = 0.01;
+/// Seed for the ambience lanes' deterministic `RandomSource` stand-in.
+const AMBIENCE_RNG_SEED: u64 = 0x4d45_4755_414d_4231;
+
 /// Retained `megu:claims_v1` S2C messages. The claim screen only ever needs
 /// the newest revision's batch plus its metadata; a deeper history would hold
 /// memory for a UI that never reads it.
@@ -3924,6 +3968,463 @@ fn subworld_remove_candidate_key(
             (key.0 == id).then_some(key)
         })
         .min()
+}
+
+// ---------------------------------------------------------------------------
+// Biome audio catalog — datapack-driven music, mood and ambience
+// ---------------------------------------------------------------------------
+//
+// Vanilla owner: one `worldgen/biome` document's `effects.music`,
+// `effects.mood_sound`, `effects.ambient_sound` and top-level
+// `has_precipitation`, plus the `minecraft:plays_underwater_music` biome tag.
+// Megu owner: this reader. It loads the generated vanilla datapack tree
+// (`datapacks/vanilla`, `tools/vanilla_data/` output) once per process and
+// falls back to the same documents inside the loaded 1.21.1 client JAR when
+// that tree is absent — never to a hand-kept biome/sound table.
+
+/// Generated vanilla datapack tree, relative to the repository root.
+const BIOME_DATAPACK_ROOT: &str = "datapacks/vanilla";
+/// Per-biome document directory, relative to a pack's `data/` root.
+const BIOME_DOCUMENT_DIR: &str = "worldgen/biome";
+/// The same documents' prefix inside the client JAR.
+const JAR_BIOME_DOCUMENT_PREFIX: &str = "data/minecraft/worldgen/biome/";
+/// Tag directory, relative to a pack's `data/` root.
+const BIOME_TAG_DIR: &str = "tags/worldgen/biome";
+/// The same tags' prefix inside the client JAR.
+const JAR_BIOME_TAG_PREFIX: &str = "data/minecraft/tags/worldgen/biome/";
+/// `BiomeTags.PLAYS_UNDERWATER_MUSIC` — the one tag
+/// `Minecraft.getSituationalMusic` reads off the camera biome.
+const PLAYS_UNDERWATER_MUSIC_TAG: &str = "plays_underwater_music";
+/// `HolderSet.Named`-style nested `#tag` expansion depth guard.
+const MAX_BIOME_TAG_DEPTH: usize = 8;
+/// Bounds for one biome document: the 1.21.1 records carry their spawner and
+/// feature lists inline, so the node budget is generous while the byte cap
+/// keeps a hostile datapack bounded.
+const BIOME_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
+    max_depth: 32,
+    max_nodes: 400_000,
+    max_bytes: 4 * 1024 * 1024,
+};
+
+/// One biome's `effects.music` — vanilla `ddw.o`/`Biome.getBackgroundMusic`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BiomeMusicSpec {
+    /// `effects.music.sound` — the `SoundEvents` id
+    /// (`minecraft:music.overworld.forest`).
+    pub sound: String,
+    /// `effects.music.min_delay` (`avm.min_delay`).
+    pub min_delay: i32,
+    /// `effects.music.max_delay` (`avm.max_delay`).
+    pub max_delay: i32,
+    /// `effects.music.replace_current_music` (`avm.replace_current_music`).
+    pub replace_current_music: bool,
+}
+
+/// One biome's `effects.mood_sound` — the dark-enclosure ambience
+/// `BiomeAmbientSoundsHandler` rolls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiomeMoodSpec {
+    /// `effects.mood_sound.sound` (`minecraft:ambient.cave`).
+    pub sound: String,
+    /// `effects.mood_sound.tick_delay` — divisor of the mood ramp.
+    pub tick_delay: i32,
+    /// `effects.mood_sound.block_search_extent` — half-width, in blocks, of
+    /// the box the darkness sample lands in.
+    pub block_search_extent: i32,
+    /// `effects.mood_sound.offset` — `MoodSound.offset()`.
+    pub offset: f32,
+}
+
+/// Every client-side audio fact one `worldgen/biome` document carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiomeAudioSpec {
+    /// `effects.music`, when the biome names a background track.
+    pub music: Option<BiomeMusicSpec>,
+    /// `effects.mood_sound`, when the biome names a mood ambience.
+    pub mood_sound: Option<BiomeMoodSpec>,
+    /// `effects.ambient_sound` — the biome's looping ambience id.
+    pub ambient_sound: Option<String>,
+    /// Top-level `has_precipitation` (`Biome.hasPrecipitation`).
+    pub has_precipitation: bool,
+}
+
+/// The process-wide biome audio facts: every vanilla biome's music, mood and
+/// ambient ids plus the expanded `plays_underwater_music` tag.
+#[derive(Debug, Default)]
+pub struct BiomeAudioCatalog {
+    /// Canonical biome id (`minecraft:plains`) → its audio facts.
+    by_id: BTreeMap<String, BiomeAudioSpec>,
+    /// Raw `namespace:tag` → declared members, kept for the transitive
+    /// expansion below (a member may itself be a `#tag`).
+    tags: BTreeMap<String, Vec<String>>,
+    /// `#minecraft:plays_underwater_music` expanded transitively into
+    /// canonical biome ids.
+    plays_underwater_music: HashSet<String>,
+    /// Where the documents came from: the datapack root or the client JAR.
+    source: Option<PathBuf>,
+}
+
+impl BiomeAudioCatalog {
+    /// Read every `worldgen/biome` document and biome tag from one datapack
+    /// root (`datapacks/vanilla`, any pack directory holding `data/`, or the
+    /// `data` directory itself).
+    pub fn from_datapack_root(root: &Path) -> Result<Self, String> {
+        let data_root = if root.join("data").is_dir() {
+            root.join("data")
+        } else {
+            root.to_path_buf()
+        };
+        let mut catalog = Self {
+            source: Some(root.to_path_buf()),
+            ..Self::default()
+        };
+        let namespaces = std::fs::read_dir(&data_root)
+            .map_err(|error| format!("{}: {error}", data_root.display()))?;
+        let mut documents = 0usize;
+        for namespace in namespaces {
+            let namespace = namespace.map_err(|error| format!("{}: {error}", data_root.display()))?;
+            let Some(name) = namespace.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let document_dir = namespace.path().join(BIOME_DOCUMENT_DIR);
+            if document_dir.is_dir() {
+                documents += catalog.read_document_dir(&name, &document_dir)?;
+            }
+            let tag_dir = namespace.path().join(BIOME_TAG_DIR);
+            if tag_dir.is_dir() {
+                catalog.read_tag_dir(&name, &tag_dir)?;
+            }
+        }
+        if documents == 0 {
+            return Err(format!(
+                "{} carries no worldgen/biome documents",
+                data_root.display()
+            ));
+        }
+        catalog.finish();
+        Ok(catalog)
+    }
+
+    /// Read the same documents straight out of the loaded client JAR — the
+    /// clean-room fallback when the generated datapack tree is absent.
+    pub fn from_client_jar(jar: &Path) -> Result<Self, String> {
+        let (entries, report) = crate::vanilla_jar::read_selected_entries(jar, |name| {
+            name.starts_with(JAR_BIOME_DOCUMENT_PREFIX) || name.starts_with(JAR_BIOME_TAG_PREFIX)
+        })
+        .map_err(|error| format!("{}: {error}", jar.display()))?;
+        let mut catalog = Self {
+            source: Some(jar.to_path_buf()),
+            ..Self::default()
+        };
+        let mut documents = 0usize;
+        for entry in &entries {
+            if let Some(rest) = entry.name.strip_prefix(JAR_BIOME_DOCUMENT_PREFIX) {
+                let Some(id) = rest.strip_suffix(".json") else {
+                    continue;
+                };
+                catalog.insert_document(&format!("minecraft:{id}"), &entry.bytes)?;
+                documents += 1;
+            } else if let Some(rest) = entry.name.strip_prefix(JAR_BIOME_TAG_PREFIX) {
+                let Some(id) = rest.strip_suffix(".json") else {
+                    continue;
+                };
+                catalog.insert_tag(&format!("minecraft:{id}"), &entry.bytes)?;
+            }
+        }
+        if documents == 0 {
+            return Err(format!(
+                "{} carries no worldgen/biome documents ({} selected entries)",
+                jar.display(),
+                report.entries_loaded
+            ));
+        }
+        catalog.finish();
+        Ok(catalog)
+    }
+
+    /// The document tree these facts came from.
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    /// How many biome documents the catalog holds.
+    pub fn biome_count(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Every biome id the catalog carries, in registry order.
+    pub fn biome_ids(&self) -> impl Iterator<Item = &str> {
+        self.by_id.keys().map(String::as_str)
+    }
+
+    /// The audio facts of one biome; a bare `plains` resolves like
+    /// `minecraft:plains`.
+    pub fn spec(&self, biome: &str) -> Option<&BiomeAudioSpec> {
+        let key = canonical_biome_id(biome);
+        self.by_id.get(&*key)
+    }
+
+    /// `BiomeTags.PLAYS_UNDERWATER_MUSIC` membership for one biome.
+    pub fn plays_underwater_music(&self, biome: &str) -> bool {
+        let key = canonical_biome_id(biome);
+        self.plays_underwater_music.contains(&*key)
+    }
+
+    /// The expanded `#minecraft:plays_underwater_music` member set.
+    pub fn underwater_music_biomes(&self) -> &HashSet<String> {
+        &self.plays_underwater_music
+    }
+
+    /// Declared members of one raw `namespace:tag` (nested `#tag` entries
+    /// unexpanded), for diagnostics and later lanes.
+    pub fn tag_members(&self, tag: &str) -> Option<&[String]> {
+        let key = canonical_biome_id(tag);
+        self.tags.get(&*key).map(Vec::as_slice)
+    }
+
+    fn read_document_dir(&mut self, namespace: &str, dir: &Path) -> Result<usize, String> {
+        let entries = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        let mut count = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
+                continue;
+            };
+            let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            self.insert_document(&format!("{namespace}:{stem}"), &bytes)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn read_tag_dir(&mut self, namespace: &str, dir: &Path) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
+                continue;
+            };
+            let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            self.insert_tag(&format!("{namespace}:{stem}"), &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn insert_document(&mut self, id: &str, bytes: &[u8]) -> Result<(), String> {
+        let text = std::str::from_utf8(bytes).map_err(|error| format!("{id}: {error}"))?;
+        let doc = megu_core::json::parse_json_with_limits(text, BIOME_JSON_LIMITS, true)
+            .map_err(|error| format!("{id}: {error}"))?;
+        let effects = doc.get("effects");
+        let music = effects
+            .and_then(|effects| effects.get("music"))
+            .map(parse_biome_music)
+            .transpose()?;
+        let mood_sound = effects
+            .and_then(|effects| effects.get("mood_sound"))
+            .map(parse_biome_mood)
+            .transpose()?;
+        self.by_id.insert(
+            canonical_biome_id(id).into_owned(),
+            BiomeAudioSpec {
+                music,
+                mood_sound,
+                ambient_sound: effects.and_then(parse_ambient_sound),
+                has_precipitation: doc.get_bool("has_precipitation", false),
+            },
+        );
+        Ok(())
+    }
+
+    fn insert_tag(&mut self, id: &str, bytes: &[u8]) -> Result<(), String> {
+        let text = std::str::from_utf8(bytes).map_err(|error| format!("{id}: {error}"))?;
+        let doc = megu_core::json::parse_json_with_limits(text, BIOME_JSON_LIMITS, true)
+            .map_err(|error| format!("{id}: {error}"))?;
+        // `#tag` files are either `{"values": [...]}` or the older bare array.
+        let values = match doc.get("values") {
+            Some(values) => values,
+            None => &doc,
+        };
+        let Some(rows) = values.as_array() else {
+            return Err(format!("{id}: values is not an array"));
+        };
+        let mut members = Vec::with_capacity(rows.len());
+        for row in rows {
+            // A member is a string, or `{"id": ..., "required": bool}`: an
+            // optional member the pack tree does not carry simply resolves to
+            // no biome, because only documents in `by_id` are addressable.
+            let Some(member) = row.as_str().or_else(|| row.get_str("id")) else {
+                return Err(format!("{id}: tag member is neither a string nor an id"));
+            };
+            members.push(member.to_owned());
+        }
+        self.tags.insert(canonical_biome_id(id).into_owned(), members);
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        let mut out = HashSet::new();
+        let mut visited = BTreeSet::new();
+        Self::expand_tag(
+            &self.tags,
+            &format!("minecraft:{PLAYS_UNDERWATER_MUSIC_TAG}"),
+            0,
+            &mut visited,
+            &mut out,
+        );
+        self.plays_underwater_music = out;
+    }
+
+    /// `HolderSet.Named`'s transitive resolution: `#tag` members expand in
+    /// place, cycles and runaway depth stop at [`MAX_BIOME_TAG_DEPTH`].
+    fn expand_tag(
+        tags: &BTreeMap<String, Vec<String>>,
+        tag: &str,
+        depth: usize,
+        visited: &mut BTreeSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        if depth > MAX_BIOME_TAG_DEPTH || !visited.insert(tag.to_owned()) {
+            return;
+        }
+        let Some(members) = tags.get(tag) else {
+            return;
+        };
+        for member in members {
+            match member.strip_prefix('#') {
+                Some(nested) => {
+                    let key = canonical_biome_id(nested);
+                    Self::expand_tag(tags, &key, depth + 1, visited, out);
+                }
+                None => {
+                    out.insert(canonical_biome_id(member).into_owned());
+                }
+            }
+        }
+    }
+}
+
+/// `namespace:path` normalization: a datapack file stem and a registry id name
+/// the same biome, so both resolve to the canonical `minecraft:` id.
+fn canonical_biome_id(name: &str) -> Cow<'_, str> {
+    if name.contains(':') {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("minecraft:{name}"))
+    }
+}
+
+fn clamp_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// `0xRRGGBB` → normalized sRGB with full alpha. `Block::tint` and the
+/// `BlockColors` values `summarize_column` stores are sRGB, so the components
+/// stay sRGB here and the render target applies the transfer function.
+fn srgb_normalized(rgb: u32) -> [f32; 4] {
+    [
+        ((rgb >> 16) & 0xff) as f32 / 255.0,
+        ((rgb >> 8) & 0xff) as f32 / 255.0,
+        (rgb & 0xff) as f32 / 255.0,
+        1.0,
+    ]
+}
+
+fn parse_biome_music(node: &megu_core::json::JsonValue) -> Result<BiomeMusicSpec, String> {
+    let sound = node
+        .get_str("sound")
+        .ok_or("effects.music.sound is missing")?
+        .to_owned();
+    Ok(BiomeMusicSpec {
+        sound,
+        min_delay: clamp_i32(node.get_i64("min_delay", 12_000)),
+        max_delay: clamp_i32(node.get_i64("max_delay", 24_000)),
+        replace_current_music: node.get_bool("replace_current_music", false),
+    })
+}
+
+fn parse_biome_mood(node: &megu_core::json::JsonValue) -> Result<BiomeMoodSpec, String> {
+    let sound = node
+        .get_str("sound")
+        .ok_or("effects.mood_sound.sound is missing")?
+        .to_owned();
+    let offset = node
+        .get("offset")
+        .and_then(megu_core::json::JsonValue::as_f64)
+        .unwrap_or(2.0) as f32;
+    Ok(BiomeMoodSpec {
+        sound,
+        // A zero/negative delay would divide the mood ramp by zero; vanilla
+        // documents are all >= 1, and a hostile pack clamps here instead of
+        // panicking in the tick.
+        tick_delay: clamp_i32(node.get_i64("tick_delay", 6_000)).max(1),
+        block_search_extent: clamp_i32(node.get_i64("block_search_extent", 8)).max(0),
+        offset,
+    })
+}
+
+/// `effects.ambient_sound` is a plain sound-event id in the 1.21.1 datapack
+/// schema; the object form is accepted so a pack that spells the older
+/// `{"sound": ...}` shape still resolves.
+fn parse_ambient_sound(effects: &megu_core::json::JsonValue) -> Option<String> {
+    let node = effects.get("ambient_sound")?;
+    match node {
+        megu_core::json::JsonValue::String(text) => Some(text.clone()),
+        other => other.get_str("sound").map(str::to_owned),
+    }
+}
+
+/// The process-wide biome audio catalog, loaded on first use from the
+/// generated datapack tree or (absent that) the loaded client JAR.
+pub fn biome_audio_catalog(paths: &SessionPaths) -> Option<&'static BiomeAudioCatalog> {
+    static CACHE: OnceLock<Option<BiomeAudioCatalog>> = OnceLock::new();
+    CACHE.get_or_init(|| load_biome_audio_catalog(paths)).as_ref()
+}
+
+/// Candidate datapack roots, mirroring the asset search order the other
+/// client readers use (working directory, parent, executable ancestors).
+fn biome_datapack_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from(BIOME_DATAPACK_ROOT),
+        PathBuf::from(format!("../{BIOME_DATAPACK_ROOT}")),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            roots.push(ancestor.join(BIOME_DATAPACK_ROOT));
+        }
+    }
+    roots
+}
+
+fn load_biome_audio_catalog(paths: &SessionPaths) -> Option<BiomeAudioCatalog> {
+    let mut failures: Vec<String> = Vec::new();
+    for root in biome_datapack_roots() {
+        if !root.is_dir() {
+            continue;
+        }
+        match BiomeAudioCatalog::from_datapack_root(&root) {
+            Ok(catalog) => return Some(catalog),
+            Err(reason) => failures.push(reason),
+        }
+    }
+    match crate::vanilla_bootstrap::VanillaAssetResolver::for_session(paths).resolve_jar() {
+        Some(jar) => match BiomeAudioCatalog::from_client_jar(&jar) {
+            Ok(catalog) => return Some(catalog),
+            Err(reason) => failures.push(reason),
+        },
+        None => failures.push(
+            "no 1.21.1 client JAR resolves, so the biome audio catalog is unavailable".to_owned(),
+        ),
+    }
+    eprintln!("megu-client-gpu: biome audio: {}", failures.join("; "));
+    None
 }
 
 /// Owns UI-facing world data on the event-loop thread. The worker owns its socket.
@@ -4868,7 +5369,70 @@ pub struct LiveSession {
     /// entirely.
     placed_light_scan: RefCell<PlacedLightScanCache>,
     nature_ambience_scan: RefCell<NatureAmbienceScanCache>,
+    /// Injected biome audio catalog for fixtures; `None` resolves the
+    /// process-wide [`biome_audio_catalog`].
+    biome_audio_catalog_override: Option<&'static BiomeAudioCatalog>,
+    /// `BiomeAmbientSoundsHandler.moodLevel`: the ramping dark-enclosure
+    /// meter (`0.0..=1.0`) that fires the biome's `mood_sound` when full.
+    cave_mood: f32,
+    /// `AmbientSoundHandler` bookkeeping for
+    /// `UnderwaterAmbientSoundHandler`: whether the
+    /// `ambient.underwater.loop` channel is sounding, how many ticks the eye
+    /// has stayed submerged, and the additions re-roll cooldown.
+    underwater_ambience_active: bool,
+    underwater_ticks: u32,
+    underwater_additions_cooldown: u32,
+    /// `LevelRenderer.rainSoundTime` slice: ticks until the rain ambience may
+    /// play again.
+    rain_sound_cooldown: u32,
+    /// Deterministic `RandomSource` stand-in for the ambience lanes; vanilla
+    /// draws from an unseeded source, Megu seeds it so replays and tests stay
+    /// bit-stable (the rule [`MusicManager`] already keeps).
+    ambience_rng: u64,
+    /// Emission telemetry for the three client-side ambience lanes — none of
+    /// them has a packet to count, so a silenced lane must be visible.
+    pub ambient_telemetry: AmbientSoundTelemetry,
+    /// Newest decoded `megu:lod_v1` column summary per chunk, bounded by
+    /// [`MAX_LOD_SERVER_COLUMNS`]. `LodManager` stores summaries built from
+    /// section views (`insert_column`) and has no frame-ingest entry point
+    /// yet, so server columns land here decoded until that seam exists.
+    lod_server_columns: HashMap<(i32, i32), megu_client::lod::LodFrame>,
+    /// Per-column revision the LOD summary was last built from, so a steady
+    /// frame summarizes nothing.
+    lod_column_revisions: HashMap<(i32, i32), u64>,
+    /// World mutation epoch the last LOD pass ran at — the gate that makes a
+    /// steady frame zero work instead of a per-column revision sweep.
+    lod_sync_epoch: Option<u64>,
+    /// `megu:lod_v1` frame ledger: accepted, rejected, dropped, and the
+    /// accepted count the last [`LiveSession::sync_lod_columns`] consumed.
+    pub lod_frames_accepted: u64,
+    pub lod_frames_rejected: u64,
+    pub lod_frames_dropped: u64,
+    lod_frames_synced: u64,
 }
+
+/// Emission telemetry for the client-side ambience lanes
+/// (`BiomeAmbientSoundsHandler`, `UnderwaterAmbientSoundHandler`,
+/// `LevelRenderer.tickRain`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmbientSoundTelemetry {
+    /// Mood sounds emitted, and the last one's event id.
+    pub mood_sounds: u64,
+    pub last_mood_sound: Option<String>,
+    /// `ambient.underwater.loop` starts/stops.
+    pub underwater_loop_starts: u64,
+    pub underwater_loop_stops: u64,
+    /// `ambient.underwater.loop.additions*` emitted, and the last id.
+    pub underwater_additions: u64,
+    pub last_underwater_addition: Option<String>,
+    /// Rain ambience emitted, and the last event id (`weather.rain` /
+    /// `weather.rain.above`).
+    pub rain_sounds: u64,
+    pub last_rain_sound: Option<String>,
+}
+
+/// Bound on decoded `megu:lod_v1` columns retained for the LOD ingest seam.
+pub const MAX_LOD_SERVER_COLUMNS: usize = 512;
 
 /// `client_information` view distance announced when a connect site has
 /// no settings screen to ask — offline fixtures and the bare
@@ -5948,6 +6512,21 @@ impl LiveSession {
             last_atlas_anim_tick: Instant::now(),
             placed_light_scan: RefCell::new(PlacedLightScanCache::default()),
             nature_ambience_scan: RefCell::new(NatureAmbienceScanCache::default()),
+            biome_audio_catalog_override: None,
+            cave_mood: 0.0,
+            underwater_ambience_active: false,
+            underwater_ticks: 0,
+            underwater_additions_cooldown: 0,
+            rain_sound_cooldown: 0,
+            ambience_rng: AMBIENCE_RNG_SEED,
+            ambient_telemetry: AmbientSoundTelemetry::default(),
+            lod_server_columns: HashMap::new(),
+            lod_column_revisions: HashMap::new(),
+            lod_sync_epoch: None,
+            lod_frames_accepted: 0,
+            lod_frames_rejected: 0,
+            lod_frames_dropped: 0,
+            lod_frames_synced: 0,
         }
     }
 
@@ -17033,6 +17612,10 @@ impl LiveSession {
             self.screen_effects.tick(effect_ticks as u32, &input);
             for _ in 0..effect_ticks {
                 self.tick_music_manager();
+                // The ambience lanes ride the same 20 Hz clock vanilla's
+                // `ClientLevel.tickTime` hands `AmbientSoundHandler.tick` and
+                // `LevelRenderer.tickRain`.
+                self.tick_ambient_sounds();
             }
         }
         self.hud.screen_overlay = self.hud_screen_overlay();
@@ -17054,6 +17637,474 @@ impl LiveSession {
             .music_manager
             .tick(&situational_music(&ctx, playing_underwater), channel_active);
         self.apply_music_commands(commands);
+    }
+
+    /// One 20 Hz step of the client-side ambience lanes that own no packet:
+    /// `BiomeAmbientSoundsHandler`'s dark-enclosure mood,
+    /// `UnderwaterAmbientSoundHandler`'s submerged loop and additions, and
+    /// `LevelRenderer.tickRain`'s rain bed.
+    fn tick_ambient_sounds(&mut self) {
+        self.tick_biome_mood_sound();
+        self.tick_underwater_ambience();
+        self.tick_rain_ambient();
+    }
+
+    /// Port of `BiomeAmbientSoundsHandler.tick`'s darkness gate.
+    ///
+    /// Vanilla samples the sky light of a random block inside the biome's
+    /// `mood_sound.block_search_extent` box around the player's eye. A dark
+    /// sample (`skyLight == 0`, i.e. no sky reaches the cell — an enclosure or
+    /// a cave) ramps `moodLevel` by `(15 - blockLight) / tickDelay`; a lit one
+    /// decays it by `0.01` per tick. A full meter plays the biome's own
+    /// `mood_sound.sound` on the `AMBIENT` source at the sampled position and
+    /// resets to zero — the sound is `minecraft:ambient.cave` for the
+    /// overworld family and the Nether's own id everywhere else, always read
+    /// from the biome document, never a name in this file.
+    fn tick_biome_mood_sound(&mut self) {
+        let Some(pose) = self.pose else {
+            self.cave_mood = (self.cave_mood - MOOD_SOUND_DECAY_PER_TICK).max(0.0);
+            return;
+        };
+        let Some(mood) = self.player_mood_spec() else {
+            self.cave_mood = 0.0;
+            return;
+        };
+        let eye = [
+            pose.feet[0],
+            pose.feet[1] + f64::from(self.eye_height),
+            pose.feet[2],
+        ];
+        let extent = mood.block_search_extent.max(0);
+        let offset = [
+            self.next_ambience_offset(extent),
+            self.next_ambience_offset(extent),
+            self.next_ambience_offset(extent),
+        ];
+        let sample = [eye[0] + offset[0], eye[1] + offset[1], eye[2] + offset[2]];
+        let (block_light, sky_light) = self.sample_block_and_sky_light(
+            sample[0] as f32,
+            sample[1] as f32,
+            sample[2] as f32,
+        );
+        if sky_light == 0 {
+            let tick_delay = mood.tick_delay.max(1) as f32;
+            self.cave_mood += f32::from(15u8.saturating_sub(block_light)) / tick_delay;
+            if self.cave_mood < 1.0 {
+                return;
+            }
+            self.cave_mood = 0.0;
+            let position = [sample[0] as f32, sample[1] as f32, sample[2] as f32];
+            self.emit_effect_sound(
+                &mood.sound,
+                SOUND_CATEGORY_AMBIENT,
+                1.0,
+                1.0,
+                position,
+            );
+            let telemetry = &mut self.ambient_telemetry;
+            telemetry.mood_sounds = telemetry.mood_sounds.saturating_add(1);
+            telemetry.last_mood_sound = Some(mood.sound.clone());
+            return;
+        }
+        self.cave_mood = (self.cave_mood - MOOD_SOUND_DECAY_PER_TICK).max(0.0);
+    }
+
+    /// Port of `UnderwaterAmbientSoundHandler`: the submerged loop and its
+    /// additions family.
+    ///
+    /// Vanilla starts `minecraft:ambient.underwater.loop` on the `AMBIENT`
+    /// source the moment the eye enters water, re-rolls the
+    /// `ambient.underwater.loop.additions{,.rare,.ultra_rare}` family while it
+    /// stays submerged, and stops the loop when the eye surfaces. The loop is
+    /// stopped by *name* on the same source, so a surfacing player never keeps
+    /// a stale underwater bed sounding.
+    fn tick_underwater_ambience(&mut self) {
+        let eye = self.pose.map(|pose| {
+            [
+                pose.feet[0],
+                pose.feet[1] + f64::from(self.eye_height),
+                pose.feet[2],
+            ]
+        });
+        let submerged = eye.is_some_and(|eye| {
+            self.world
+                .fluid_cell_at(eye[0] as i32, eye[1] as i32, eye[2] as i32)
+                .kind
+                == Some(megu_kernel::FluidKind::Water)
+        });
+        let Some(eye) = eye.filter(|_| submerged) else {
+            if !self.underwater_ambience_active {
+                return;
+            }
+            self.underwater_ambience_active = false;
+            self.underwater_ticks = 0;
+            self.underwater_additions_cooldown = 0;
+            self.audio.ingest_stop(&WireStopSound {
+                category: Some(SOUND_CATEGORY_AMBIENT),
+                name: Some(UNDERWATER_LOOP_SOUND.to_owned()),
+            });
+            let telemetry = &mut self.ambient_telemetry;
+            telemetry.underwater_loop_stops = telemetry.underwater_loop_stops.saturating_add(1);
+            return;
+        };
+        let position = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        if !self.underwater_ambience_active {
+            self.underwater_ambience_active = true;
+            self.underwater_ticks = 0;
+            self.underwater_additions_cooldown = 0;
+            self.emit_effect_sound(
+                UNDERWATER_LOOP_SOUND,
+                SOUND_CATEGORY_AMBIENT,
+                1.0,
+                1.0,
+                position,
+            );
+            let telemetry = &mut self.ambient_telemetry;
+            telemetry.underwater_loop_starts = telemetry.underwater_loop_starts.saturating_add(1);
+        }
+        self.underwater_ticks = self.underwater_ticks.saturating_add(1);
+        if self.underwater_additions_cooldown > 0 {
+            self.underwater_additions_cooldown -= 1;
+            return;
+        }
+        self.underwater_additions_cooldown = UNDERWATER_ADDITIONS_INTERVAL_TICKS;
+        let roll = self.next_ambience_unit();
+        let addition = if roll < UNDERWATER_ADDITIONS_ULTRA_RARE_CHANCE {
+            UNDERWATER_ADDITIONS_ULTRA_RARE_SOUND
+        } else if roll < UNDERWATER_ADDITIONS_RARE_CHANCE {
+            UNDERWATER_ADDITIONS_RARE_SOUND
+        } else {
+            UNDERWATER_ADDITIONS_SOUND
+        };
+        self.emit_effect_sound(
+            addition,
+            SOUND_CATEGORY_AMBIENT,
+            1.0,
+            1.0,
+            position,
+        );
+        let telemetry = &mut self.ambient_telemetry;
+        telemetry.underwater_additions = telemetry.underwater_additions.saturating_add(1);
+        telemetry.last_underwater_addition = Some(addition.to_owned());
+    }
+
+    /// Port of `LevelRenderer.tickRain`'s rain bed.
+    ///
+    /// While the level's rain level is audibly up (`> 0.05`) and the player
+    /// stands in a biome whose document enables precipitation, the level
+    /// renderer re-rolls the rain ambience on a tick slice: the open-sky id
+    /// (`minecraft:weather.rain`, volume `0.2`) while the sky is visible above
+    /// the player, and the roofed id (`minecraft:weather.rain.above`, volume
+    /// `0.1`) when a `MOTION_BLOCKING` cell sits within ten blocks overhead.
+    fn tick_rain_ambient(&mut self) {
+        self.rain_sound_cooldown = self.rain_sound_cooldown.saturating_sub(1);
+        if self.world.rain_level <= RAIN_SOUND_MIN_LEVEL {
+            return;
+        }
+        let Some(pose) = self.pose else {
+            return;
+        };
+        let Some(biome_id) = self.biome_id_at(pose.feet[0], pose.feet[1], pose.feet[2]) else {
+            return;
+        };
+        if !self.biome_has_precipitation(biome_id) {
+            return;
+        }
+        if self.rain_sound_cooldown > 0 {
+            return;
+        }
+        self.rain_sound_cooldown = RAIN_SOUND_INTERVAL_TICKS;
+        let (sound, volume) = if self.rain_cover_above(pose.feet) {
+            (RAIN_ABOVE_SOUND, RAIN_ABOVE_SOUND_VOLUME)
+        } else {
+            (RAIN_SOUND, RAIN_SOUND_VOLUME)
+        };
+        let position = [
+            pose.feet[0] as f32,
+            pose.feet[1] as f32 + self.eye_height,
+            pose.feet[2] as f32,
+        ];
+        self.emit_effect_sound(sound, SOUND_CATEGORY_WEATHER, volume, 1.0, position);
+        let telemetry = &mut self.ambient_telemetry;
+        telemetry.rain_sounds = telemetry.rain_sounds.saturating_add(1);
+        telemetry.last_rain_sound = Some(sound.to_owned());
+    }
+
+    /// `LevelRenderer.tickRain`'s roof probe: whether a `MOTION_BLOCKING` cell
+    /// (a collision shape or a non-empty fluid) sits within
+    /// [`RAIN_COVER_SCAN_BLOCKS`] above `feet`. An unloaded cell above the
+    /// player ends the probe as open sky — a missing column is not a roof.
+    fn rain_cover_above(&self, feet: [f64; 3]) -> bool {
+        let x = feet[0] as i32;
+        let z = feet[2] as i32;
+        let base = feet[1] as i32;
+        let mut scratch = Vec::new();
+        // One column, ten cells: reuse the column lookup the tall-scan path
+        // caches instead of resolving the chunk ten times.
+        let mut cached = None;
+        for step in 1..=RAIN_COVER_SCAN_BLOCKS {
+            let y = base.saturating_add(step);
+            let Some(state) = self
+                .world
+                .get_block_state_column_cached(x, y, z, &mut cached)
+            else {
+                return false;
+            };
+            if cell_blocks_motion(&self.world, state, &mut scratch) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The biome mood spec of the player's own biome
+    /// (`Biome.getMoodSound()`), `None` when the position is outside every
+    /// loaded column or the catalog carries no document for that biome.
+    fn player_mood_spec(&self) -> Option<&'static BiomeMoodSpec> {
+        let pose = self.pose?;
+        let biome_id = self.biome_id_at(pose.feet[0], pose.feet[1], pose.feet[2])?;
+        let name = Self::biome_name(biome_id)?;
+        self.biome_audio()?
+            .spec(name)?
+            .mood_sound
+            .as_ref()
+    }
+
+    /// Biome registry id at one world position, read from the loaded chunk's
+    /// own 4×4×4 `biomes` cells — the palette the chunk wire format and
+    /// `vanilla_world_facts_1211.json`'s `biome_visuals` order share.
+    fn biome_id_at(&self, x: f64, y: f64, z: f64) -> Option<u32> {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let (bx, by, bz) = (x as i32, y as i32, z as i32);
+        let column = self
+            .world
+            .columns
+            .get(&(bx.div_euclid(16), bz.div_euclid(16)))?;
+        let min_section = self.world.dimension.min_section_y();
+        let index = usize::try_from(by.div_euclid(16).checked_sub(min_section)?).ok()?;
+        let section = column.sections.get(index)?;
+        let cell = (by.rem_euclid(16) as usize / 4) * 16
+            + (bz.rem_euclid(16) as usize / 4) * 4
+            + (bx.rem_euclid(16) as usize / 4);
+        Some(section.biomes[cell])
+    }
+
+    /// Registry name of one biome palette id, from the pinned
+    /// `vanilla_world_facts_1211.json` `biome_visuals` order.
+    fn biome_name(biome_id: u32) -> Option<&'static str> {
+        let facts = megu_client::visual_facts::active_world_facts()?;
+        facts.biomes().nth(biome_id as usize).map(|(name, _)| name)
+    }
+
+    /// `Biome.hasPrecipitation()` at one palette id: the biome audio catalog's
+    /// own document field first, the world-facts artifact second (both are
+    /// generated from the same `worldgen/biome` documents), `false` when
+    /// neither is loaded — the observable no-fact path, never a guessed
+    /// precipitation.
+    fn biome_has_precipitation(&self, biome_id: u32) -> bool {
+        if let Some(name) = Self::biome_name(biome_id) {
+            if let Some(spec) = self.biome_audio().and_then(|catalog| catalog.spec(name)) {
+                return spec.has_precipitation;
+            }
+        }
+        megu_client::visual_facts::active_world_facts()
+            .and_then(|facts| facts.biomes().nth(biome_id as usize))
+            .is_some_and(|(_, biome)| biome.has_precipitation)
+    }
+
+    /// The session's biome audio catalog: an injected fixture wins, else the
+    /// process-wide one loaded from the datapack tree or client JAR.
+    pub fn biome_audio(&self) -> Option<&'static BiomeAudioCatalog> {
+        self.biome_audio_catalog_override
+            .or_else(|| biome_audio_catalog(&self.session_paths))
+    }
+
+    /// Install a fixture catalog; `None` restores the process-wide load.
+    pub fn set_biome_audio_catalog(&mut self, catalog: Option<&'static BiomeAudioCatalog>) {
+        self.biome_audio_catalog_override = catalog;
+    }
+
+    /// `megu:lod_v1` column summaries decoded so far, newest per chunk, in
+    /// chunk order. The map is the frame-ingest seam [`MAX_LOD_SERVER_COLUMNS`]
+    /// bounds; `LodManager` owns no entry point for one yet.
+    pub fn lod_server_columns(&self) -> &HashMap<(i32, i32), megu_client::lod::LodFrame> {
+        &self.lod_server_columns
+    }
+
+    /// Feed the GPU distant-LOD store from the live world: summarize every
+    /// loaded column whose mesh moved since the previous call into `lod`.
+    ///
+    /// Returns whether any LOD input changed, so a caller can skip the whole
+    /// distant-LOD draw pass on a steady frame. Steady state is *zero* work:
+    /// the world mutation epoch (`lod_world_epoch`) gates the column sweep, and
+    /// inside a sweep a column is only re-summarized when its own mesh
+    /// revision moved (tracked per column in `lod_column_revisions`).
+    ///
+    /// `megu:lod_v1` frames the server sent are already decoded into
+    /// [`Self::lod_server_columns`] by the receive arm;
+    /// Feed loaded full-detail world columns and decoded `megu:lod_v1` server
+    /// frames into `lod`, returning `true` only when at least one column
+    /// entered or changed. Steady frames compare one world epoch + one frame
+    /// counter and return `false` in O(1).
+    pub fn sync_lod_columns(&mut self, lod: &mut megu_client::lod::LodManager) -> bool {
+        let accepted = self.lod_frames_accepted;
+        let mut changed = false;
+        if accepted != self.lod_frames_synced {
+            self.lod_frames_synced = accepted;
+            let mut server_coords: Vec<(i32, i32)> =
+                self.lod_server_columns.keys().copied().collect();
+            server_coords.sort_unstable();
+            for coord in server_coords {
+                if self.world.columns.contains_key(&coord) {
+                    continue;
+                }
+                if let Some(frame) = self.lod_server_columns.get(&coord) {
+                    if lod.insert_frame(frame) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let epoch = self.lod_world_epoch();
+        if self.lod_sync_epoch == Some(epoch) {
+            return changed;
+        }
+        self.lod_sync_epoch = Some(epoch);
+        let min_section = self.world.dimension.min_section_y();
+        let mut coords: Vec<(i32, i32)> = self.world.columns.keys().copied().collect();
+        // Deterministic budget order: the manager evicts farthest-then-oldest,
+        // so a stable insert order keeps two identical sessions identical.
+        coords.sort_unstable();
+        for (cx, cz) in coords {
+            let revision = self.column_mesh_revision(cx, cz, min_section);
+            if self.lod_column_revisions.get(&(cx, cz)) == Some(&revision) {
+                continue;
+            }
+            let Some(sections) = self.world.column_sections(cx, cz) else {
+                continue;
+            };
+            let views: Vec<megu_client_mesh::SectionView<'_>> =
+                sections.iter().map(|section| section.view()).collect();
+            if lod.insert_column(cx, cz, &views) {
+                self.lod_column_revisions.insert((cx, cz), revision);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The world mutation epoch LOD summaries are keyed against: chunk
+    /// decodes, unloads and block edits are the only things that move a
+    /// column's summary, so an unchanged epoch means an unchanged store.
+    fn lod_world_epoch(&self) -> u64 {
+        self.world
+            .chunks_decoded
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self
+                .world
+                .chunks_unloaded
+                .wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ self.world.block_updates.wrapping_mul(0x1656_67B1_9E37_79F9)
+            ^ u64::try_from(self.world.columns.len()).unwrap_or(u64::MAX)
+    }
+
+    /// One column's LOD identity: the fold of its sections' mesh revisions.
+    fn column_mesh_revision(&self, cx: i32, cz: i32, min_section: i32) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for index in 0..self.world.dimension.section_count() {
+            let sy = min_section.saturating_add(i32::try_from(index).unwrap_or(i32::MAX));
+            let revision = self
+                .world
+                .section_mesh_revision(SectionCoord(cx, sy, cz))
+                .unwrap_or(0);
+            hash = (hash ^ revision).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// Chunk columns the full-detail section meshes currently cover — the
+    /// `loaded_full` set `LodManager::active_lod_columns` needs so a coarse
+    /// summary is never drawn over terrain the regular meshes already render.
+    ///
+    /// A column counts once any of its sections has a rebuilt mesh
+    /// (`WorldState::section_render_meta`, which survives the CPU-copy
+    /// release), so a fully meshed column costs one lookup per section until
+    /// the first hit.
+    pub fn active_full_detail_columns(&self) -> HashSet<(i32, i32)> {
+        let min_section = self.world.dimension.min_section_y();
+        let mut columns = HashSet::with_capacity(self.world.columns.len());
+        for (&(cx, cz), column) in self.world.columns.iter() {
+            let meshed = column.sections.iter().enumerate().any(|(index, _)| {
+                let sy = min_section.saturating_add(i32::try_from(index).unwrap_or(i32::MAX));
+                self.world
+                    .section_render_meta(SectionCoord(cx, sy, cz))
+                    .is_some()
+            });
+            if meshed {
+                columns.insert((cx, cz));
+            }
+        }
+        columns
+    }
+
+    /// The surface colour a [`megu_client::lod::LodCell`] draws with.
+    ///
+    /// `state_id` is the cell's top block state and `tint` the
+    /// `BlockColors`-resolved value `summarize_column` already stored for a
+    /// `TINTED`/`FLUID_TINTED` top (grass, foliage, water — a per-biome fact,
+    /// never a block table). Resolution order:
+    ///
+    /// 1. air / state `0` → transparent (the cell has no surface);
+    /// 2. a non-zero `tint` → that colour, the biome-resolved one;
+    /// 3. the block's own registry-constant tint (`Block::tint` /
+    ///    `Block::fluid_tint` from [`BlockTable::mesh_block`] — birch leaves,
+    ///    redstone wire, …);
+    /// 4. the state's pinned Vanilla 1.21.1 `BlockState.getMapColor` sRGB
+    ///    (`megu_client::world::state_map_color_rgb`, read from
+    ///    `assets/map_colors_1211.json` — stone, sand, snow, terracotta,
+    ///    netherrack, end stone, …);
+    /// 5. otherwise transparent (clean-room checkout without map-color data
+    ///    or `MapColor.NONE` states like barriers).
+    pub fn lod_block_color(&self, state_id: u32, tint: u32) -> [f32; 4] {
+        let transparent = [0.0; 4];
+        if state_id == 0 || self.world.blocks.is_air(state_id) {
+            return transparent;
+        }
+        let block = self.world.blocks.mesh_block(state_id);
+        for color in [tint, block.tint, block.fluid_tint] {
+            if color != 0 {
+                return srgb_normalized(color);
+            }
+        }
+        if let Some([r, g, b]) = megu_client::world::state_map_color_rgb(state_id) {
+            return [r, g, b, 1.0];
+        }
+        transparent
+    }
+
+    /// One SplitMix64 draw, the ambience lanes' deterministic
+    /// `RandomSource` stand-in.
+    fn next_ambience_u64(&mut self) -> u64 {
+        self.ambience_rng = self.ambience_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.ambience_rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// One draw in `[0, 1)`.
+    fn next_ambience_unit(&mut self) -> f32 {
+        let value = self.next_ambience_u64();
+        ((value >> 40) as f32) / (1u32 << 24) as f32
+    }
+
+    /// One draw in `[-extent, extent]` — the box vanilla samples its darkness
+    /// probe in (`random.nextDouble() * 2.0 * extent - extent`).
+    fn next_ambience_offset(&mut self, extent: i32) -> f64 {
+        let span = f64::from(extent.max(0));
+        f64::from(self.next_ambience_unit()) * 2.0 * span - span
     }
 
     /// Forward one tick's `MusicCommand`s to the audio runtime.
@@ -17090,11 +18141,10 @@ impl LiveSession {
     /// Every field is a fact this session already holds: the dimension, the
     /// End's dragon fight (the live dragon entity — vanilla asks
     /// `EndDragonFight`, whose only client-visible projection is that
-    /// entity), the eye's fluid state, the creative/spectator ability bits and
-    /// the credits screen hint. The two biome inputs stay `None`/`false`
-    /// until the biome's own `getBackgroundMusic` and the
-    /// `#minecraft:plays_underwater_music` tag have a client-side data path —
-    /// a documented no-fact path, not a guessed track.
+    /// entity), the eye's fluid state, the creative/spectator ability bits, the
+    /// credits screen hint, and the player's own biome (music + the
+    /// `#minecraft:plays_underwater_music` tag) resolved through
+    /// [`BiomeAudioCatalog`].
     fn music_context(&self) -> MusicContext<'static> {
         let dimension = match self.dimension_kind() {
             1 => Some(MusicDimension::Nether),
@@ -17104,17 +18154,55 @@ impl LiveSession {
             _ => Some(MusicDimension::Overworld),
         };
         let is_nether = matches!(dimension, Some(MusicDimension::Nether));
+        let (biome_music, biome_plays_underwater_music) = self.biome_music_context();
         MusicContext {
             // `Screen::B` — the credits/win screen asks for `MUSIC_CREDITS`.
             screen_music: self.music_credits.then_some(MUSIC_CREDITS),
             dimension,
             eye_in_water: self.physics_state.eye_in_water,
-            biome_plays_underwater_music: false,
+            biome_plays_underwater_music,
             creative_flight_abilities: self.player_abilities.instabuild()
                 && self.player_abilities.may_fly()
                 && !is_nether,
-            biome_music: None,
+            biome_music,
         }
+    }
+
+    /// `Biome.getBackgroundMusic()` and `BiomeTags.PLAYS_UNDERWATER_MUSIC` for
+    /// the player's own biome.
+    ///
+    /// The biome is the one at the player's feet, resolved from the loaded
+    /// chunk's biome palette through the registry order
+    /// `vanilla_world_facts_1211.json` pins; the two answers then come from the
+    /// biome's own `worldgen/biome` document. An unloaded position, an absent
+    /// catalog or a biome the documents do not cover answers `(None, false)` —
+    /// the documented no-fact path `getSituationalMusic` falls back from to
+    /// `music.game`, never a guessed track.
+    fn biome_music_context(&self) -> (Option<MusicTrack<'static>>, bool) {
+        let Some(pose) = self.pose else {
+            return (None, false);
+        };
+        let Some(biome_id) = self.biome_id_at(pose.feet[0], pose.feet[1], pose.feet[2]) else {
+            return (None, false);
+        };
+        let Some(name) = Self::biome_name(biome_id) else {
+            return (None, false);
+        };
+        let Some(catalog) = self.biome_audio() else {
+            return (None, false);
+        };
+        let Some(spec) = catalog.spec(name) else {
+            return (None, false);
+        };
+        let music = spec.music.as_ref().map(|music| {
+            MusicTrack::new(
+                music.sound.as_str(),
+                music.min_delay,
+                music.max_delay,
+                music.replace_current_music,
+            )
+        });
+        (music, catalog.plays_underwater_music(name))
     }
 
     /// `true` while an Ender Dragon is a live client entity — the client-side
@@ -17511,7 +18599,10 @@ impl LiveSession {
         let Some(state) = state else {
             return;
         };
-        let Some(name) = note_block_instrument_sound(&self.world, state) else {
+        let Some(instrument) = note_block_instrument(&self.world, state) else {
+            return;
+        };
+        let Some(name) = self.note_block_sound_for_instrument(&instrument) else {
             return;
         };
         // `NoteBlock.triggerEvent`: `SoundSource.RECORD`, volume `3.0F`, and
@@ -17528,6 +18619,35 @@ impl LiveSession {
             note_block_pitch(parameter),
             center,
         );
+    }
+
+    /// The `SoundEvents` entry one `NoteBlockInstrument` plays.
+    ///
+    /// Vanilla owner: `NoteBlockInstrument`'s own `SoundEvents` field — the 23
+    /// rows are `block.note_block.{harp,bass,…}` for the playable family plus
+    /// `block.note_block.imitate.{zombie,skeleton,creeper,dragon,
+    /// wither_skeleton,piglin}` for the mob-head rows. Megu owner: the v2
+    /// `assets/block_sound_facts_1211.json` instrument table, read through
+    /// [`crate::block_sound_facts::installed_note_block_instrument_sound`], so
+    /// every one of those rows resolves from data — the six mob-head
+    /// instruments included.
+    ///
+    /// `custom_head` is the one row that is not a `block.note_block.*` event:
+    /// vanilla stores `ui.button.click` there as a placeholder because the
+    /// real sound comes from the head block entity at the note's position. A
+    /// row outside the family therefore owns no synthesized note (the head lane
+    /// is a separate owner), which is why the family prefix — not a name list —
+    /// decides. An absent artifact (clean-room checkout) or an unknown
+    /// instrument falls back to the historical
+    /// `block.note_block.<instrument>` derivation, which the audio library
+    /// reports as a missing event rather than a guessed mob-head sound.
+    fn note_block_sound_for_instrument(&self, instrument: &str) -> Option<String> {
+        let Some(path) = crate::block_sound_facts::installed_note_block_instrument_sound(instrument)
+        else {
+            return Some(format!("minecraft:block.note_block.{instrument}"));
+        };
+        path.strip_prefix(NOTE_BLOCK_SOUND_FAMILY)
+            .map(|_| format!("minecraft:{path}"))
     }
 
     /// `BlockState.getParticleIcon` for one state id, as a normalized block
@@ -18094,8 +19214,26 @@ impl LiveSession {
             ClientCustomChannelEvent::Unknown { channel, payload }
                 if channel.as_str() == "megu:lod_v1" =>
             {
-                if megu_client::lod::decode_lod_v1(&payload).is_ok() {
-                    self.custom_payload_inbox.accept(&channel, &payload);
+                // A `LOD1` frame is a decoded column summary, not opaque mod
+                // bytes: decode it once here so the distant-LOD store gets a
+                // typed `LodFrame` per chunk (newest wins) and a malformed
+                // frame is counted instead of reaching the generic inbox.
+                match megu_client::lod::decode_lod_v1(&payload) {
+                    Ok(frame) => {
+                        self.lod_frames_accepted = self.lod_frames_accepted.saturating_add(1);
+                        let key = (frame.cx, frame.cz);
+                        if self.lod_server_columns.len() >= MAX_LOD_SERVER_COLUMNS
+                            && !self.lod_server_columns.contains_key(&key)
+                        {
+                            self.lod_frames_dropped = self.lod_frames_dropped.saturating_add(1);
+                        } else {
+                            self.lod_server_columns.insert(key, frame);
+                        }
+                        self.custom_payload_inbox.accept(&channel, &payload);
+                    }
+                    Err(_) => {
+                        self.lod_frames_rejected = self.lod_frames_rejected.saturating_add(1);
+                    }
                 }
             }
             ClientCustomChannelEvent::Unknown { channel, payload }
@@ -28644,7 +29782,7 @@ mod tests {
         // property — a block with no such property derives nothing.
         let (live, _tx) = session();
         assert_eq!(
-            note_block_instrument_sound(&live.world, u32::MAX),
+            note_block_instrument(&live.world, u32::MAX),
             None,
             "a note block whose state is unknown plays no synthesized note"
         );
@@ -28653,6 +29791,19 @@ mod tests {
             block_sound_group_fact(name).map(|g| format!("minecraft:{}", g.break_sound))
         };
         if crate::block_sound_facts::active().is_some() {
+            assert_eq!(
+                live.note_block_sound_for_instrument("dragon").as_deref(),
+                Some("minecraft:block.note_block.imitate.ender_dragon")
+            );
+            assert_eq!(
+                live.note_block_sound_for_instrument("piglin").as_deref(),
+                Some("minecraft:block.note_block.imitate.piglin")
+            );
+            assert_eq!(
+                live.note_block_sound_for_instrument("custom_head"),
+                None,
+                "custom_head placeholder ui.button.click must not play as a synthesized note"
+            );
             assert_eq!(
                 break_sound("minecraft:oak_log").as_deref(),
                 Some("minecraft:block.wood.break")
@@ -29336,7 +30487,7 @@ mod tests {
 
     /// Empty 24-section air column at `(0, 0)` bound to `state_count`
     /// so `get_block_state`/`apply_block_update` cover the scan box.
-    fn seed_air_column(live: &mut LiveSession, state_count: usize) {
+    pub(super) fn seed_air_column(live: &mut LiveSession, state_count: usize) {
         use megu_client::world::{ChunkColumn, StoredSection};
         let sections = (0..live.world.dimension.section_count())
             .map(|_| StoredSection {
@@ -29368,7 +30519,7 @@ mod tests {
     fn precipitation_columns_clip_at_the_motion_blocking_surface() {
         let (mut live, _tx) = session();
         let state_count = live.world.state_count;
-        seed_air_column(&mut live, state_count);
+        super::tests::seed_air_column(&mut live, state_count);
         // `Heightmap.Types.MOTION_BLOCKING` counts any non-empty collision
         // shape; pick a full-cube state out of the loaded table instead of
         // pinning an id.
@@ -29458,7 +30609,7 @@ mod tests {
         live.world.state_count = registry.state_count();
         live.world.registry = Some(registry);
         let state_count = live.world.state_count;
-        seed_air_column(&mut live, state_count);
+        super::tests::seed_air_column(&mut live, state_count);
 
         // Torch on the floor, lit + unlit lamps, powered wire and a
         // modded lantern — plus a stone floor under them all.
@@ -29597,7 +30748,7 @@ mod tests {
         live.world.state_count = registry.state_count();
         live.world.registry = Some(registry);
         let state_count = live.world.state_count;
-        seed_air_column(&mut live, state_count);
+        super::tests::seed_air_column(&mut live, state_count);
 
         // Baseline: all-air box scans once, then hits.
         let baseline = live.collect_dynamic_lights([0.0, 65.0, 0.0]);
@@ -29704,7 +30855,7 @@ mod tests {
         let (mut live, _tx) = session();
         live.vanilla_plus_cfg.nature.enabled = true;
         let state_count = live.world.state_count;
-        seed_air_column(&mut live, state_count);
+        super::tests::seed_air_column(&mut live, state_count);
         // Solid floor: fill the whole section under y=64 with an opaque
         // builtin state so the collision probe reports a top of 64.0.
         {
@@ -29771,7 +30922,7 @@ mod tests {
     fn entity_shadow_quads_walk_the_vanilla_block_scan() {
         let (mut live, _tx) = session();
         let state_count = live.world.state_count;
-        seed_air_column(&mut live, state_count);
+        super::tests::seed_air_column(&mut live, state_count);
         // The shadow gate needs `isFullCube` (unit collision box) *and*
         // `getMaxLocalRawBrightness > 3`: pick a real full-cube state out of
         // the loaded table rather than pinning an id, and drive the floor
@@ -32257,5 +33408,398 @@ mod client_audio_claims_tests {
             "a positional cue keeps the event's centre"
         );
         live.audio.finish();
+    }
+
+    // -----------------------------------------------------------------------
+    // Biome audio catalog + client-side ambience lanes + LOD feed
+    // -----------------------------------------------------------------------
+
+    /// One-biome fixture document: music + mood + precipitation, the three
+    /// facts the ambience lanes read.
+    const FIXTURE_PLAINS_BIOME: &str = r#"{
+        "has_precipitation": true,
+        "effects": {
+            "music": {
+                "sound": "minecraft:music.overworld.plains",
+                "min_delay": 12000,
+                "max_delay": 24000,
+                "replace_current_music": false
+            },
+            "mood_sound": {
+                "sound": "minecraft:ambient.cave",
+                "tick_delay": 1,
+                "block_search_extent": 0,
+                "offset": 2.0
+            },
+            "ambient_sound": "minecraft:ambient.crimson_forest.loop"
+        }
+    }"#;
+
+    /// A second fixture biome, reached only through the underwater tag.
+    const FIXTURE_RIVER_BIOME: &str = r#"{
+        "has_precipitation": true,
+        "effects": {
+            "music": {
+                "sound": "minecraft:music.overworld.river",
+                "min_delay": 12000,
+                "max_delay": 24000,
+                "replace_current_music": false
+            },
+            "mood_sound": {
+                "sound": "minecraft:ambient.cave",
+                "tick_delay": 6000,
+                "block_search_extent": 8,
+                "offset": 2.0
+            }
+        }
+    }"#;
+
+    /// A `worldgen/biome` fixture tree on disk, read through the production
+    /// directory loader and leaked for the session's lifetime. Tests therefore
+    /// never depend on `datapacks/vanilla/` (or the client JAR) being present.
+    fn fixture_biome_audio_catalog(tag: &str) -> &'static BiomeAudioCatalog {
+        let root =
+            std::env::temp_dir().join(format!("megu-biome-audio-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let biome_dir = root.join("data/minecraft/worldgen/biome");
+        std::fs::create_dir_all(&biome_dir).expect("biome fixture directory");
+        std::fs::write(biome_dir.join("plains.json"), FIXTURE_PLAINS_BIOME)
+            .expect("plains fixture document");
+        std::fs::write(biome_dir.join("river.json"), FIXTURE_RIVER_BIOME)
+            .expect("river fixture document");
+        let tag_dir = root.join("data/minecraft/tags/worldgen/biome");
+        std::fs::create_dir_all(&tag_dir).expect("biome tag fixture directory");
+        // `plays_underwater_music` names two nested tags, one of which names
+        // the other as well — the cycle guard must not recurse forever.
+        std::fs::write(
+            tag_dir.join("plays_underwater_music.json"),
+            r##"{"values": ["#minecraft:is_river", "#minecraft:is_ocean"]}"##,
+        )
+        .expect("underwater fixture tag");
+        std::fs::write(
+            tag_dir.join("is_river.json"),
+            r##"{"values": ["minecraft:river", "#minecraft:is_river"]}"##,
+        )
+        .expect("river fixture tag");
+        std::fs::write(
+            tag_dir.join("is_ocean.json"),
+            r##"{"values": ["#minecraft:is_deep_ocean"]}"##,
+        )
+        .expect("ocean fixture tag");
+        std::fs::write(
+            tag_dir.join("is_deep_ocean.json"),
+            r#"{"values": [{"id": "minecraft:deep_ocean", "required": false}]}"#,
+        )
+        .expect("deep ocean fixture tag");
+        let catalog =
+            BiomeAudioCatalog::from_datapack_root(&root).expect("the fixture catalog must parse");
+        Box::leak(Box::new(catalog))
+    }
+
+    /// Palette id of `minecraft:plains` in the pinned
+    /// `vanilla_world_facts_1211.json` biome order, or `None` in a clean-room
+    /// checkout without that artifact — the lane then has no biome fact, and a
+    /// test that needs one skips instead of guessing an id.
+    fn plains_biome_id() -> Option<u32> {
+        let facts = megu_client::visual_facts::active_world_facts()?;
+        facts
+            .biomes()
+            .position(|(name, _)| name == "minecraft:plains")
+            .and_then(|index| u32::try_from(index).ok())
+    }
+
+    /// Block-state id of one block's default state (`"water"`, `"stone"`),
+    /// matched by base name because `state_names` is property-complete
+    /// (`minecraft:water[level=0]`). `None` when the loaded table carries no
+    /// registry names (clean-room checkout).
+    fn state_id_named(live: &LiveSession, name: &str) -> Option<u32> {
+        live.world
+            .blocks
+            .state_names()
+            .iter()
+            .position(|candidate| {
+                block_state_base_name(candidate).trim_start_matches("minecraft:") == name
+            })
+            .and_then(|index| u32::try_from(index).ok())
+    }
+
+    /// Replace one section of the seeded column with a uniform state, so a
+    /// test can put the player inside stone, water or air.
+    fn uniform_section(state: u32, state_count: usize) -> megu_client::world::StoredSection {
+        megu_client::world::StoredSection {
+            palette: megu_kernel::PalettedSection::new_single_bounded(state, state_count)
+                .expect("uniform section state must fit the palette bound"),
+            block_light: megu_client_mesh::CompactLight::Uniform(0),
+            sky_light: megu_client_mesh::CompactLight::Uniform(0),
+            biomes: [0; 64],
+            has_non_air: state != 0,
+        }
+    }
+
+    /// Vanilla `BiomeAmbientSoundsHandler`: a dark enclosure ramps the mood
+    /// meter by `(15 - blockLight) / tickDelay` per tick and fires the biome's
+    /// own `mood_sound.sound` on the `AMBIENT` source once it fills; a lit
+    /// sample decays it instead.
+    #[test]
+    fn cave_mood_accumulates_in_dark_enclosure_and_fires_ambient_bus() {
+        let (mut live, _tx) = session();
+        force_placeholder_audio(&mut live, "cave-mood");
+        let Some(plains) = plains_biome_id() else {
+            // No biome artifact: the palette id cannot be resolved, so the lane
+            // has no biome fact to read. Never a guessed id.
+            return;
+        };
+        let state_count = live.world.state_count;
+        super::tests::seed_air_column(&mut live, state_count);
+        live.set_biome_audio_catalog(Some(fixture_biome_audio_catalog("cave-mood")));
+        {
+            let column = live.world.columns.get_mut(&(0, 0)).expect("seeded column");
+            for section in &mut column.sections {
+                // Air, no sky and no block light anywhere: every probe cell is
+                // enclosed, which is what arms the mood ramp.
+                section.sky_light = megu_client_mesh::CompactLight::Uniform(0);
+                section.block_light = megu_client_mesh::CompactLight::Uniform(0);
+                section.biomes = [plains; 64];
+            }
+        }
+        live.pose = Some(PlayerPose {
+            feet: [8.0, 100.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        assert_eq!(live.ambient_telemetry.mood_sounds, 0);
+        // One 20 Hz game tick: `tickDelay == 1` and `blockLight == 0` puts the
+        // meter past `1.0` on the first dark sample.
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(
+            live.ambient_telemetry.last_mood_sound.as_deref(),
+            Some("minecraft:ambient.cave"),
+            "the biome document's own mood id is what plays"
+        );
+        assert_eq!(live.ambient_telemetry.mood_sounds, 1);
+        assert!(
+            live.cave_mood < 1.0,
+            "the meter resets when it fires: {}",
+            live.cave_mood
+        );
+        live.pump_audio_frames(64);
+        assert!(
+            live.audio
+                .mixer
+                .has_live_voice_in_category(SOUND_CATEGORY_AMBIENT),
+            "a mood sound rides the Ambient bus"
+        );
+
+        // Sky light at the probe decays the meter and plays nothing more.
+        {
+            let column = live.world.columns.get_mut(&(0, 0)).expect("seeded column");
+            for section in &mut column.sections {
+                section.sky_light = megu_client_mesh::CompactLight::Uniform(15);
+            }
+        }
+        live.cave_mood = 0.5;
+        live.tick_gameplay_frame(0.05);
+        assert!(
+            live.cave_mood < 0.5,
+            "a lit sample decays the mood meter: {}",
+            live.cave_mood
+        );
+        assert_eq!(
+            live.ambient_telemetry.mood_sounds, 1,
+            "no second mood sound from a lit enclosure"
+        );
+        live.audio.finish();
+    }
+
+    /// Vanilla `UnderwaterAmbientSoundHandler`: the eye entering water starts
+    /// `ambient.underwater.loop` on the Ambient bus and re-rolls the additions
+    /// family; surfacing stops the loop and clears the submerged counters.
+    #[test]
+    fn underwater_submerge_starts_and_surface_stops_underwater_ambience() {
+        let (mut live, _tx) = session();
+        force_placeholder_audio(&mut live, "underwater");
+        let state_count = live.world.state_count;
+        super::tests::seed_air_column(&mut live, state_count);
+        let Some(water) = state_id_named(&live, "water") else {
+            return;
+        };
+        let min_section = live.world.dimension.min_section_y();
+        let section_index = usize::try_from(101_i32.div_euclid(16) - min_section)
+            .expect("the eye's section index must fit a usize");
+        live.world.columns.get_mut(&(0, 0)).expect("seeded column").sections[section_index] =
+            uniform_section(water, state_count);
+        live.pose = Some(PlayerPose {
+            feet: [8.0, 100.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        live.tick_gameplay_frame(0.05);
+        assert!(
+            live.underwater_ambience_active,
+            "a submerged eye owns the underwater bed"
+        );
+        assert_eq!(live.ambient_telemetry.underwater_loop_starts, 1);
+        assert_eq!(live.ambient_telemetry.underwater_loop_stops, 0);
+        assert_eq!(live.underwater_ticks, 1);
+        assert_eq!(
+            live.ambient_telemetry.underwater_additions, 1,
+            "the first submerged tick re-rolls the additions family"
+        );
+        assert!(live
+            .ambient_telemetry
+            .last_underwater_addition
+            .as_deref()
+            .is_some_and(|sound| sound.starts_with("minecraft:ambient.underwater.loop.additions")));
+        live.pump_audio_frames(64);
+        assert!(
+            live.audio
+                .mixer
+                .has_live_voice_in_category(SOUND_CATEGORY_AMBIENT),
+            "the underwater bed rides the Ambient bus"
+        );
+
+        // Surface: plain air at the eye stops the loop and resets the counters.
+        live.world.columns.get_mut(&(0, 0)).expect("seeded column").sections[section_index] =
+            uniform_section(0, state_count);
+        live.tick_gameplay_frame(0.05);
+        assert!(!live.underwater_ambience_active);
+        assert_eq!(live.ambient_telemetry.underwater_loop_stops, 1);
+        assert_eq!(live.underwater_ticks, 0);
+        assert_eq!(
+            live.ambient_telemetry.underwater_loop_starts, 1,
+            "surfacing does not restart the bed"
+        );
+        live.audio.finish();
+    }
+
+    /// Vanilla `LevelRenderer.tickRain`: the rain bed re-rolls while the rain
+    /// level is up, and the roof probe picks `weather.rain.above` over
+    /// `weather.rain` (with the quieter volume) once a solid cell sits overhead.
+    #[test]
+    fn rain_ambient_chooses_rain_vs_rain_above_from_overhead_cover() {
+        let (mut live, _tx) = session();
+        force_placeholder_audio(&mut live, "rain");
+        let Some(plains) = plains_biome_id() else {
+            return;
+        };
+        let state_count = live.world.state_count;
+        super::tests::seed_air_column(&mut live, state_count);
+        live.set_biome_audio_catalog(Some(fixture_biome_audio_catalog("rain")));
+        {
+            let column = live.world.columns.get_mut(&(0, 0)).expect("seeded column");
+            for section in &mut column.sections {
+                section.biomes = [plains; 64];
+            }
+        }
+        live.world.rain_level = 1.0;
+        live.pose = Some(PlayerPose {
+            feet: [8.0, 100.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        // Open sky: the seeded column holds no roof, so the level's rain bed is
+        // the open-sky id.
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(
+            live.ambient_telemetry.last_rain_sound.as_deref(),
+            Some("minecraft:weather.rain")
+        );
+        assert_eq!(live.ambient_telemetry.rain_sounds, 1);
+
+        // A stone roof four blocks above the feet is a `MOTION_BLOCKING` cell
+        // inside the probe depth: the roofed id takes over.
+        let Some(stone) = state_id_named(&live, "stone") else {
+            return;
+        };
+        let min_section = live.world.dimension.min_section_y();
+        let roof_section = usize::try_from(104_i32.div_euclid(16) - min_section)
+            .expect("the roof section index must fit a usize");
+        live.world.columns.get_mut(&(0, 0)).expect("seeded column").sections[roof_section]
+            .palette
+            .set(megu_client_mesh::section_index(8, 8, 8), stone)
+            .expect("the roof cell must fit the palette bound");
+        live.rain_sound_cooldown = 0;
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(
+            live.ambient_telemetry.last_rain_sound.as_deref(),
+            Some("minecraft:weather.rain.above"),
+            "a roof swaps the rain bed for the roofed one"
+        );
+        assert_eq!(live.ambient_telemetry.rain_sounds, 2);
+
+        // Below the audibility gate nothing plays at all.
+        live.world.rain_level = 0.0;
+        live.rain_sound_cooldown = 0;
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(
+            live.ambient_telemetry.rain_sounds, 2,
+            "a rain level under 0.05 owns no bed"
+        );
+        live.audio.finish();
+    }
+
+    /// The catalog reader: every fact comes from the `worldgen/biome`
+    /// documents and the biome tags, including transitive `#tag` expansion.
+    #[test]
+    fn biome_audio_catalog_loads_music_mood_and_underwater_tag_from_datapack() {
+        let catalog = fixture_biome_audio_catalog("catalog");
+        assert_eq!(catalog.biome_count(), 2, "two fixture documents");
+        let plains = catalog.spec("minecraft:plains").expect("plains document");
+        assert_eq!(
+            plains.music.as_ref().map(|music| music.sound.as_str()),
+            Some("minecraft:music.overworld.plains")
+        );
+        assert_eq!(
+            plains
+                .music
+                .as_ref()
+                .map(|music| (music.min_delay, music.max_delay, music.replace_current_music)),
+            Some((12_000, 24_000, false))
+        );
+        let mood = plains.mood_sound.as_ref().expect("plains mood sound");
+        assert_eq!(mood.sound, "minecraft:ambient.cave");
+        assert_eq!((mood.tick_delay, mood.block_search_extent), (1, 0));
+        assert!((mood.offset - 2.0).abs() < f32::EPSILON);
+        assert_eq!(
+            plains.ambient_sound.as_deref(),
+            Some("minecraft:ambient.crimson_forest.loop")
+        );
+        assert!(plains.has_precipitation);
+        // A bare file-name lookup resolves like the canonical id.
+        assert!(catalog.spec("plains").is_some());
+        assert!(catalog.spec("minecraft:the_void").is_none());
+
+        // `#minecraft:plays_underwater_music` -> `#is_river` (which names
+        // itself again) + `#is_ocean` -> `#is_deep_ocean` -> one id.
+        assert!(catalog.plays_underwater_music("river"));
+        assert!(catalog.plays_underwater_music("minecraft:deep_ocean"));
+        assert!(!catalog.plays_underwater_music("minecraft:plains"));
+        assert_eq!(
+            catalog.underwater_music_biomes().len(),
+            2,
+            "river + deep_ocean, the self-referential tag expanded once: {:?}",
+            catalog.underwater_music_biomes()
+        );
+
+        // The generated tree, when this checkout has one, carries the vanilla
+        // shape: 64 biomes, the 31 biome tracks and the 11 underwater biomes.
+        if let Some(real) = biome_audio_catalog(&SessionPaths::default()) {
+            assert_eq!(real.biome_count(), 64, "the 1.21.1 biome registry");
+            assert_eq!(
+                real.biome_ids()
+                    .filter(|id| real.spec(id).is_some_and(|spec| spec.music.is_some()))
+                    .count(),
+                31,
+                "every `effects.music` biome owns a track"
+            );
+            assert_eq!(
+                real.underwater_music_biomes().len(),
+                11,
+                "the ocean and river families the tag expands to"
+            );
+            assert!(real.plays_underwater_music("minecraft:ocean"));
+            assert!(real.plays_underwater_music("minecraft:deep_lukewarm_ocean"));
+            assert!(!real.plays_underwater_music("minecraft:plains"));
+        }
     }
 }

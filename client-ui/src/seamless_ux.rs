@@ -366,6 +366,7 @@ pub struct SearchHit {
 /// The complete searchable catalog — one entry per [`SettingKey`],
 /// covering all seven [`SettingsTab`] categories.
 const SEARCH_CATALOG: &[SettingsSearchEntry] = &[
+    entry(SettingKey::VideoGraphicsMode, SettingsTab::Video, "Graphics", "グラフィック", &["graphics", "fast", "fancy", "fabulous", "グラフィック", "品質", "高速", "ファンシー", "最高品質"]),
     entry(SettingKey::VideoPreset, SettingsTab::Video, "Quality Preset", "画質プリセット", &["preset", "quality", "画質", "プリセット", "performance", "設定"]),
     entry(SettingKey::VideoViewDistance, SettingsTab::Video, "View Distance", "描画距離", &["distance", "render", "chunks", "描画距離", "チャンク", "距離", "render distance"]),
     entry(SettingKey::VideoLod, SettingsTab::Video, "LOD", "遠景LOD", &["lod", "distant", "horizon", "遠景"]),
@@ -400,9 +401,7 @@ const SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     entry(SettingKey::ShadersEnabled, SettingsTab::Shaders, "Shaders", "シェーダー", &["shader", "shaders", "シェーダー", "影", "光影", "影mod"]),
     entry(SettingKey::VisualStylePreset, SettingsTab::Shaders, "Visual Style", "ビジュアルスタイル", &["style", "visual", "preset", "スタイル", "見た目"]),
     entry(SettingKey::ExternalShaderPack, SettingsTab::Shaders, "Shader Pack", "シェーダーパック", &["shader", "pack", "シェーダー", "パック", "shaderpack"]),
-    entry(SettingKey::BlocksAndSkins3d, SettingsTab::Shaders, "3D Blocks & Skins", "3Dブロックとスキン", &["3d", "skin", "skins", "スキン", "block", "blocks"]),
     entry(SettingKey::WorldEffects, SettingsTab::Shaders, "World Effects", "ワールドエフェクト", &["effects", "world", "エフェクト", "effect"]),
-    entry(SettingKey::WorldEffectsDetail, SettingsTab::Shaders, "Effects Detail", "エフェクト詳細度", &["effects", "detail", "エフェクト", "詳細"]),
     entry(SettingKey::CameraMicroMotion, SettingsTab::Qol, "Camera Micro-Motion", "カメラの微細モーション", &["camera", "motion", "カメラ", "shake", "揺れ"]),
     entry(SettingKey::FovDeg, SettingsTab::Qol, "Field of View", "視野角", &["fov", "field", "view", "視野角", "視野"]),
     entry(SettingKey::MouseSensitivityPct, SettingsTab::Controls, "Mouse Sensitivity", "マウス感度", &["sensitivity", "sens", "mouse", "感度", "マウス"]),

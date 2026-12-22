@@ -1,9 +1,9 @@
 {
   "artifact": "assets/block_sound_facts_1211.json",
-  "artifact_bytes": 83020,
-  "artifact_sha256": "65ce2bdf9d987f92618d5c25890c2f9b354b3f2fe0a1c559606a018aea1a4d5d",
+  "artifact_bytes": 84185,
+  "artifact_sha256": "96de05f2c1b8f369dd06c5aa75f83ce37c5aa135aa558505f5d665f77a81a6dc",
   "extractor": "tools/block_sound_facts.py",
-  "extractor_version": 1,
+  "extractor_version": 2,
   "format": 1,
   "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
   "minecraft": "1.21.1",

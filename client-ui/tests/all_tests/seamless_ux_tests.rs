@@ -207,10 +207,11 @@ fn catalog_covers_every_setting_and_tab() {
     let idx = index();
     assert_eq!(
         idx.entries().len(),
-        71,
-        "one search entry per SettingKey variant"
+        70,
+        "one search entry per active SettingKey widget"
     );
     for key in [
+        SettingKey::VideoGraphicsMode,
         SettingKey::VideoPreset,
         SettingKey::FovDeg,
         SettingKey::KeyBindings,

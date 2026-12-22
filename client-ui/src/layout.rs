@@ -3320,6 +3320,15 @@ fn particles_label(lang: UiLang, id: u8) -> &'static str {
     }
 }
 
+/// `Options.graphicsMode` value text: `0` Fast, `1` Fancy, `2` Fabulous!.
+fn graphics_mode_label(lang: UiLang, id: u8) -> &'static str {
+    match id.min(2) {
+        0 => tr(lang, "Fast", "高速"),
+        2 => tr(lang, "Fabulous!", "最高品質"),
+        _ => tr(lang, "Fancy", "ファンシー"),
+    }
+}
+
 /// `Options.prioritizeChunkUpdates` (`fgv`) value text.
 fn prioritize_chunk_updates_label(lang: UiLang, id: u8) -> &'static str {
     match id.min(2) {
@@ -4630,14 +4639,14 @@ fn shaders_tab(ctx: &mut Ctx, y0: i32) {
     }
     i += 1;
 
+    // Every toggle left on this page is backed by a live, persisted
+    // `VisualStyleSettings` bool that defaults OFF under `Vanilla`. The
+    // retired rows — `3D Blocks & Skins`, the duplicate `Night Sky` row and
+    // the two unwired `3D Flora` / `3D Blocks` passes — kept their config
+    // fields (`blocks_and_skins_3d`, `cubic_3d_flora`, `cubic_3d_blocks`,
+    // `world_effects_detail`) so an existing `megu-client.toml` still
+    // parses, but the page no longer paints a control it cannot honour.
     let rows = [
-        (
-            WidgetId::VisualBlocks3d,
-            SettingKey::BlocksAndSkins3d,
-            "3D Blocks & Skins",
-            "立体ブロック＆スキン",
-            vs.blocks_and_skins_3d,
-        ),
         (
             WidgetId::VisualWorldEffects,
             SettingKey::WorldEffects,
@@ -4652,30 +4661,9 @@ fn shaders_tab(ctx: &mut Ctx, y0: i32) {
             "カメラの微揺れ",
             vs.camera_micro_motion,
         ),
-        (
-            WidgetId::VisualNightSky,
-            SettingKey::WorldEffectsDetail,
-            "Night Sky",
-            "よぞら",
-            vs.world_effects_detail.night_sky,
-        ),
         // Independent opt-in cubic passes: each is a plain OFF/ON bool on
         // `VisualStyleSettings`, default `false` under `Vanilla`, and never
         // gated by the `MeguNatural` preset — they compose with it freely.
-        (
-            WidgetId::VisualCubic3dFlora,
-            SettingKey::Cubic3dFlora,
-            "3D Flora",
-            "3D フローラ・作物",
-            vs.cubic_3d_flora,
-        ),
-        (
-            WidgetId::VisualCubic3dBlocks,
-            SettingKey::Cubic3dBlocks,
-            "3D Blocks",
-            "3D ブロック＆レリーフ",
-            vs.cubic_3d_blocks,
-        ),
         (
             WidgetId::VisualHybridCubicClouds,
             SettingKey::HybridCubicClouds,
@@ -4687,7 +4675,7 @@ fn shaders_tab(ctx: &mut Ctx, y0: i32) {
             WidgetId::VisualStellarNightSky,
             SettingKey::StellarNightSky,
             "Stellar Sky",
-            "ほしぞら・あまのがわ",
+            "天空の光",
             vs.stellar_night_sky,
         ),
     ];
@@ -4724,9 +4712,9 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     opt_cycle(
         ctx,
         row(0, 0),
-        OptSlot::Inert,
+        OptSlot::Live(WidgetId::VideoGraphicsMode, SettingKey::VideoGraphicsMode),
         ("Graphics", "グラフィック"),
-        tr(lang, "Fancy", "ファンシー"),
+        graphics_mode_label(lang, ctx.state.settings.vanilla.graphics_mode),
     );
     // `Options.guiScale()`.
     let scale = if ctx.state.settings.gui_scale == 0 {

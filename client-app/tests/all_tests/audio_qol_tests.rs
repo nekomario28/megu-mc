@@ -303,31 +303,28 @@ fn qol_settings_toml_roundtrip_and_omitted_defaults() {
 }
 
 #[test]
-fn first_launch_audio_defaults_are_ear_safe_and_explicit_values_win() {
+fn first_launch_audio_defaults_match_vanilla_unity_and_explicit_values_win() {
     let fresh = ClientSettings::default();
-    assert!(
-        fresh.volume_master <= 60,
-        "first-launch master volume {} must stay ear-safe",
-        fresh.volume_master
+    assert_eq!(
+        fresh.volume_master, 100,
+        "first-launch master volume matches Vanilla 1.21.1 unity default"
     );
-    assert!(
-        fresh.volume_music <= 60,
-        "first-launch music volume {} must stay ear-safe",
-        fresh.volume_music
+    assert_eq!(
+        fresh.volume_music, 100,
+        "first-launch music volume matches Vanilla 1.21.1 unity default"
     );
-    assert!(
-        fresh.qol.max_volume_cap <= 0.90,
-        "first-launch max_volume_cap {} must stay ear-safe",
-        fresh.qol.max_volume_cap
+    assert_eq!(
+        fresh.qol.max_volume_cap, 1.0,
+        "first-launch Loud Sound Limiter is OFF (1.0) by default for strict Vanilla parity"
     );
     assert_eq!(fresh.qol.max_concurrent_same_sound, 4);
 
-    // A TOML file that explicitly asks for full volume is honored verbatim.
+    // A TOML file that explicitly dials down volume / enables the limiter is honored verbatim.
     let (explicit, warnings) = ClientSettings::from_toml(
-        "volume_master = 100\nvolume_music = 100\n[qol]\nmax_volume_cap = 1.0\n",
+        "volume_master = 50\nvolume_music = 45\n[qol]\nmax_volume_cap = 0.85\n",
     );
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    assert_eq!(explicit.volume_master, 100);
-    assert_eq!(explicit.volume_music, 100);
-    assert_eq!(explicit.qol.max_volume_cap, 1.0);
+    assert_eq!(explicit.volume_master, 50);
+    assert_eq!(explicit.volume_music, 45);
+    assert!((explicit.qol.max_volume_cap - 0.85).abs() < 1e-6);
 }

@@ -4693,6 +4693,12 @@ pub struct GpuApp {
     /// Opt-in distant-LOD column summary manager (`None` when `LodMode::Off`
     /// so the Pure Vanilla default allocates nothing and performs zero LOD work).
     lod_manager: Option<megu_client::lod::LodManager>,
+    /// Last camera chunk column staged into `LodTerrainPass`; `None` forces a
+    /// rebuild when LOD activates or after a dimension reset.
+    lod_last_camera_chunk: Option<(i32, i32)>,
+    /// Reusable distant-LOD vertex/index scratch buffers (empty when `LodMode::Off`).
+    lod_vertices_scratch: Vec<megu_client_mesh::lod::LodVertex>,
+    lod_indices_scratch: Vec<u32>,
     /// Per-frame live-particle staging scratch (tactile + ambience + VFX1
     /// billboards) — cleared and refilled only while particles exist.
     particle_scratch: Vec<VanillaParticleQuad>,
@@ -6070,6 +6076,9 @@ impl GpuApp {
             last_frame_work: Duration::ZERO,
             fatal: None,
             lod_manager: None,
+            lod_last_camera_chunk: None,
+            lod_vertices_scratch: Vec::new(),
+            lod_indices_scratch: Vec::new(),
         };
         for message in startup_status {
             app.status_line(message);
@@ -10356,7 +10365,17 @@ impl GpuApp {
         // (`LodMode::Off` stays `None` — zero allocation, zero CPU cost).
         self.camera.far = effective_camera_far(video.view_distance, video.lod);
         match resolve_lod_config(video.view_distance, video.lod) {
-            None => self.lod_manager = None,
+            None => {
+                self.lod_manager = None;
+                self.lod_last_camera_chunk = None;
+                self.lod_vertices_scratch.clear();
+                self.lod_indices_scratch.clear();
+                if let Some(active) = &mut self.active {
+                    if active.renderer.lod_index_count() > 0 {
+                        active.renderer.stage_lod_mesh(&[], &[]);
+                    }
+                }
+            }
             Some(cfg) => {
                 if self
                     .lod_manager
@@ -10365,6 +10384,7 @@ impl GpuApp {
                     != Some(cfg)
                 {
                     self.lod_manager = Some(megu_client::lod::LodManager::new(cfg));
+                    self.lod_last_camera_chunk = None;
                 }
             }
         }
@@ -10433,6 +10453,9 @@ impl GpuApp {
             active
                 .renderer
                 .set_mipmap_levels(settings.vanilla.mipmap_levels);
+            active
+                .renderer
+                .set_graphics_mode(settings.vanilla.graphics_mode);
             // Offer the pack (or the toggle-off) only when the selection
             // actually moved: re-reading an unchanged pack from disk on every
             // unrelated settings change would re-compile every module for a
@@ -17173,7 +17196,7 @@ impl GpuApp {
     fn sync_live_scene(&mut self, rain_level: f32, elapsed_secs: f32) {
         let (glint_speed, glint_strength) = self.glint_uniforms();
         let Some(live) = &mut self.live else {
-            // No session: never leave a stale first-person hand on screen.
+            // No session: never leave a stale first-person hand or LOD mesh on screen.
             if let Some(active) = self.active.as_mut() {
                 active
                     .renderer
@@ -17181,7 +17204,11 @@ impl GpuApp {
                 active
                     .renderer
                     .set_offhand_viewmodel(FirstPersonViewmodel::default());
+                if active.renderer.lod_index_count() > 0 {
+                    active.renderer.stage_lod_mesh(&[], &[]);
+                }
             }
+            self.lod_last_camera_chunk = None;
             return;
         };
         let active = self
@@ -17379,6 +17406,7 @@ impl GpuApp {
         // revision-gated delta sync replaces the old full-map clone:
         // steady frames compare one u64 and apply nothing.
         active.renderer.sync_external_sections_from(live);
+        let lod_force_rebuild = live.terrain_full_sync;
         if live.terrain_full_sync {
             // First sync / dimension change: full reconcile once.
             active.renderer.update_live_terrain(&live.world);
@@ -17400,6 +17428,72 @@ impl GpuApp {
                 .renderer
                 .update_live_terrain_tracked(&live.world, &dirty, order_sweep);
             live.terrain_dirty = false;
+        }
+        // Opt-in distant LOD mesh staging: `LodMode::Off` leaves `lod_manager`
+        // as `None` (zero CPU/GPU work). When enabled, rebuilds only when new
+        // columns arrive, the camera crosses a chunk boundary, or the world
+        // resets — steady frames compare one chunk tuple and one epoch.
+        if let Some(lod) = self.lod_manager.as_mut() {
+            let columns_changed = live.sync_lod_columns(lod);
+            let cam_chunk = (
+                (camera_position[0].floor() as i32).div_euclid(16),
+                (camera_position[2].floor() as i32).div_euclid(16),
+            );
+            if lod_force_rebuild
+                || columns_changed
+                || self.lod_last_camera_chunk != Some(cam_chunk)
+            {
+                let loaded_full = live.active_full_detail_columns();
+                let draw_cols = lod.active_lod_columns(cam_chunk, &loaded_full);
+                self.lod_vertices_scratch.clear();
+                self.lod_indices_scratch.clear();
+                let min_y = live.world.dimension.min_y;
+                for col in draw_cols {
+                    match col.tier {
+                        megu_client::lod::LodTier::Fine => {
+                            if let Some(cells) = lod.fine_cells(col.cx, col.cz) {
+                                megu_client_mesh::lod::build_lod_column_mesh(
+                                    col.cx,
+                                    col.cz,
+                                    min_y,
+                                    megu_client_mesh::LOD_FINE,
+                                    &cells,
+                                    |sid, tint| live.lod_block_color(sid, tint),
+                                    &mut self.lod_vertices_scratch,
+                                    &mut self.lod_indices_scratch,
+                                );
+                            }
+                        }
+                        megu_client::lod::LodTier::Coarse => {
+                            if let Some(cells) = lod.coarse_cells_with_mode(
+                                col.cx,
+                                col.cz,
+                                megu_client::lod::LodDownsampleMode::Faithful,
+                            ) {
+                                megu_client_mesh::lod::build_lod_column_mesh(
+                                    col.cx,
+                                    col.cz,
+                                    min_y,
+                                    megu_client_mesh::LOD_COARSE,
+                                    &cells,
+                                    |sid, tint| live.lod_block_color(sid, tint),
+                                    &mut self.lod_vertices_scratch,
+                                    &mut self.lod_indices_scratch,
+                                );
+                            }
+                        }
+                        megu_client::lod::LodTier::FullDetail
+                        | megu_client::lod::LodTier::Culled => {}
+                    }
+                }
+                active
+                    .renderer
+                    .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
+                self.lod_last_camera_chunk = Some(cam_chunk);
+            }
+        } else if active.renderer.lod_index_count() > 0 {
+            active.renderer.stage_lod_mesh(&[], &[]);
+            self.lod_last_camera_chunk = None;
         }
     }
 

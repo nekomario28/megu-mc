@@ -8,8 +8,8 @@
 
 use megu_client_ui::draw::UiCommand;
 use megu_client_ui::state::{
-    AudioSettings, LanguageSetting, Screen, SettingKey, StartupStageTiming, StartupTimeline,
-    UiAction, UiInputEvent, UiLang, UiModal, UiState, VisualStylePreset, WidgetId,
+    AudioSettings, LanguageSetting, Screen, SettingKey, SoundBus, StartupStageTiming,
+    StartupTimeline, UiAction, UiInputEvent, UiLang, UiModal, UiState, VisualStylePreset, WidgetId,
     LIVE_LOADING_OVERLAY_MIN_MS, SETTINGS_SESSION_UNDO_CAP,
 };
 use megu_core::i18n::{BuiltinLocale, ALL_BUILTIN_LOCALES};
@@ -167,6 +167,65 @@ fn external_shader_pack_always_wins_over_builtin_style() {
     assert!(has_region(&ui, WidgetId::VisualPreset));
 }
 
+/// Honesty guard for the decluttered Shaders page: every toggle it paints
+/// is live-wired and starts OFF under `Vanilla`, and the four retired dead
+/// rows (`3D Blocks & Skins`, the duplicate `Night Sky`, `3D Flora`,
+/// `3D Blocks`) own no widget at all — while their persisted config fields
+/// stay on `VisualStyleSettings` so old settings files keep parsing.
+#[test]
+fn shaders_tab_exposes_only_live_default_off_toggles() {
+    let mut ui = UiState::new();
+    open_settings(&mut ui);
+    click(&mut ui, WidgetId::TabShaders, 1280, 720);
+
+    const RETIRED: [WidgetId; 4] = [
+        WidgetId::VisualBlocks3d,
+        WidgetId::VisualNightSky,
+        WidgetId::VisualCubic3dFlora,
+        WidgetId::VisualCubic3dBlocks,
+    ];
+    let live = [
+        (
+            WidgetId::VisualWorldEffects,
+            ui.settings.visual.world_effects,
+        ),
+        (
+            WidgetId::VisualCameraMotion,
+            ui.settings.visual.camera_micro_motion,
+        ),
+        (
+            WidgetId::VisualHybridCubicClouds,
+            ui.settings.visual.hybrid_cubic_clouds,
+        ),
+        (
+            WidgetId::VisualStellarNightSky,
+            ui.settings.visual.stellar_night_sky,
+        ),
+    ];
+    for (id, on) in live {
+        assert!(!on, "{id:?} must default OFF");
+    }
+
+    // Walk the whole scroll range so no row can hide below the fold.
+    ui.scroll_menu(-10_000);
+    let mut seen: Vec<WidgetId> = Vec::new();
+    for _ in 0..24 {
+        ui.render(1280, 720);
+        for id in RETIRED {
+            assert!(!has_region(&ui, id), "{id:?} is still painted");
+        }
+        for (id, _) in live {
+            if has_region(&ui, id) && !seen.contains(&id) {
+                seen.push(id);
+            }
+        }
+        ui.scroll_menu(24);
+    }
+    for (id, _) in live {
+        assert!(seen.contains(&id), "{id:?} never reached the Shaders tab");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Clean two-way OFF/ON toggles
 // ---------------------------------------------------------------------------
@@ -184,15 +243,19 @@ fn experience_toggles_default_off_and_flip_two_way() {
 
     open_settings(&mut ui);
     click(&mut ui, WidgetId::TabShaders, 1280, 720);
+    ui.render(1280, 720);
 
-    let acts = click(&mut ui, WidgetId::VisualBlocks3d, 1280, 720);
+    // The retired `3D Blocks & Skins` row is gone: its persisted field
+    // survives so an old config still parses, but no widget paints it.
+    assert!(has_region(&ui, WidgetId::VisualWorldEffects));
+    assert!(!has_region(&ui, WidgetId::VisualBlocks3d));
+
+    let acts = click(&mut ui, WidgetId::VisualWorldEffects, 1280, 720);
     assert!(acts.contains(&UiAction::SettingsChanged));
-    assert!(ui.settings.visual.blocks_and_skins_3d);
-    click(&mut ui, WidgetId::VisualBlocks3d, 1280, 720);
-    assert!(!ui.settings.visual.blocks_and_skins_3d);
-
-    click(&mut ui, WidgetId::VisualWorldEffects, 1280, 720);
     assert!(ui.settings.visual.world_effects);
+    click(&mut ui, WidgetId::VisualWorldEffects, 1280, 720);
+    assert!(!ui.settings.visual.world_effects);
+
     click(&mut ui, WidgetId::VisualCameraMotion, 1280, 720);
     assert!(ui.settings.visual.camera_micro_motion);
 
@@ -585,26 +648,44 @@ fn boot_badge_click_opens_timeline_modal_and_ok_closes() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Ear-safe first-launch audio defaults
+// 6. Vanilla audio gain out of the box
 // ---------------------------------------------------------------------------
 
+/// Pure vanilla `SoundOptionsScreen` gain: every bus — master and music
+/// included — ships at `100` %, and the Megu `Loud Sound Limiter` ships at
+/// `100` (its own label reads `OFF (No Limit)`), so a fresh profile is
+/// bit-for-bit vanilla. Dialing a bus or the cap down is what enables
+/// limiting, from the live slider value alone.
 #[test]
-fn audio_settings_first_launch_defaults_are_ear_safe() {
+fn audio_defaults_match_vanilla_unity_gain_with_limiter_off() {
     let a = AudioSettings::default();
-    assert!(
-        a.master <= 60,
-        "first-launch master {} must stay ear-safe",
-        a.master
-    );
-    assert!(
-        a.music <= 60,
-        "first-launch music {} must stay ear-safe",
-        a.music
-    );
-    assert!(
-        a.max_volume_cap <= 90,
-        "first-launch cap {} must stay ear-safe",
-        a.max_volume_cap
+    assert_eq!(a.master, 100, "vanilla master volume ships at 100 %");
+    assert_eq!(a.music, 100, "vanilla music volume ships at 100 %");
+    assert_eq!(
+        a.max_volume_cap, 100,
+        "the limiter must ship off so the default mix is untouched"
     );
     assert_eq!(a.max_concurrent_same_sound, 4);
+    assert!(!a.directional_audio);
+    for bus in SoundBus::ALL {
+        assert_eq!(a.bus_percent(bus), 100, "{bus:?} must ship at unity");
+    }
+    let (master, categories) = a.category_gains();
+    assert_eq!(master, 1.0);
+    assert!(
+        categories.iter().all(|gain| *gain == 1.0),
+        "every category gain must be unity: {categories:?}"
+    );
+    assert_eq!(
+        a.max_volume_cap_label(UiLang::En),
+        "OFF (No Limit)",
+        "100 % is the limiter's off stop"
+    );
+
+    // Any cap below 100 % is audible attenuation — the opt-in path.
+    let tightened = AudioSettings {
+        max_volume_cap: 80,
+        ..AudioSettings::default()
+    };
+    assert_ne!(tightened.max_volume_cap_label(UiLang::En), "OFF (No Limit)");
 }

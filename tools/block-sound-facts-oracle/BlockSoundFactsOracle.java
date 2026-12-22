@@ -31,12 +31,25 @@ import java.util.*;
  * SoundEvent, {@code akr} = ResourceLocation) are spelled here, and the anchors
  * at the end prove each column against known vanilla answers.
  *
+ * <p>The note block is a second, independent fact: the {@code NoteBlock} state's
+ * {@code INSTRUMENT} property carries a {@code NoteBlockInstrument} enum, and the
+ * enum owns the {@code SoundEvent} an instrument plays. That enum is discovered
+ * from the live note block state rather than by class name — the one property of
+ * {@code note_block} whose values are enum constants — and each constant is read
+ * through its own two accessors: the zero-arity {@code String} method
+ * ({@code getSerializedName}) and the zero-arity method returning a holder whose
+ * zero-arity {@code value()} is a {@code SoundEvent} ({@code getSoundEvent}). The
+ * enum's three boolean accessors and its tuned-instrument array are skipped by
+ * shape, so an enum that grows a method still reads correctly.
+ *
  * <p>Row format: {@code G TAB index TAB volume TAB pitch TAB break TAB place
  * TAB step TAB hit TAB fall} for each distinct group signature, then
  * {@code B TAB blockName TAB groupIndex} for every block in
- * {@code assets/blocks_1211.json} order. Blocks that share a group share a row,
- * so the artifact carries a few dozen groups and 1060 indices rather than 1060
- * copies of the same five names.
+ * {@code assets/blocks_1211.json} order, then {@code N TAB instrument TAB sound}
+ * for every {@code NoteBlockInstrument} constant, sorted by serialized name.
+ * Blocks
+ * that share a group share a row, so the artifact carries a few dozen groups and
+ * 1060 indices rather than 1060 copies of the same five names.
  */
 public class BlockSoundFactsOracle {
     static final int BLOCK_COUNT = 1060;
@@ -184,6 +197,121 @@ public class BlockSoundFactsOracle {
         require(groupSigs.size() > 10 && groupSigs.size() < 200,
                 "group count " + groupSigs.size());
 
+        // ---- note block instruments: the note block state's enum property ----
+        // `BlockState.getProperties()` — the zero-arity accessor returning a Map.
+        // The note block is the block the registry names `note_block`, so no
+        // block class or property name is spelled here.
+        Method getProperties = null;
+        for (Method method : stateClass.getMethods()) {
+            if (method.getParameterCount() == 0
+                    && java.util.Map.class.isAssignableFrom(method.getReturnType())) {
+                require(getProperties == null, "more than one Map accessor on BlockState");
+                getProperties = method;
+            }
+        }
+        require(getProperties != null, "BlockState.getProperties");
+        String noteBlockName = "note_block";
+        Object noteBlock = blocksByName.get(noteBlockName);
+        require(noteBlock != null, "note_block block");
+        java.util.Map<?, ?> properties =
+                (java.util.Map<?, ?>) getProperties.invoke(defaultState.invoke(noteBlock));
+        require(!properties.isEmpty(), "note_block has no state properties");
+
+        // The instrument property is the only one whose possible values are enum
+        // constants: `note` is an int range and `powered` a pair of booleans.
+        Class<?> instrumentEnum = null;
+        Collection<?> instrumentValues = null;
+        for (Object property : properties.keySet()) {
+            // `Property` is abstract, so the accessor is looked up on the concrete
+            // property class and answers the enum's constants in declaration order.
+            Method possibleValues = null;
+            for (Method method : property.getClass().getMethods()) {
+                if (method.getParameterCount() == 0
+                        && Collection.class.isAssignableFrom(method.getReturnType())) {
+                    require(possibleValues == null,
+                            "more than one Collection accessor on " + property.getClass().getName());
+                    possibleValues = method;
+                }
+            }
+            require(possibleValues != null, "property " + property + " possible values");
+            Collection<?> possible = (Collection<?>) possibleValues.invoke(property);
+            if (possible.isEmpty()) continue;
+            if (!(possible.iterator().next() instanceof Enum<?>)) continue;
+            require(instrumentEnum == null, "more than one enum property on note_block");
+            instrumentEnum = possible.iterator().next().getClass();
+            instrumentValues = possible;
+        }
+        require(instrumentEnum != null, "note_block instrument property");
+        require(instrumentEnum.isEnum(), "note block instrument is not an enum");
+        Object[] constants = instrumentEnum.getEnumConstants();
+        require(constants.length == 23, "instrument count " + constants.length);
+        require(instrumentValues.size() == constants.length,
+                "instrument property values " + instrumentValues.size());
+
+        // The two per-constant accessors, resolved by shape: one zero-arity
+        // `String` method and one zero-arity method whose return type answers a
+        // zero-arity `SoundEvent` (the holder's `value()`).
+        Method serializedName = null;
+        Method soundEvent = null;
+        Method holderValue = null;
+        for (Method method : instrumentEnum.getDeclaredMethods()) {
+            if (Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 0) continue;
+            Class<?> returns = method.getReturnType();
+            if (returns == String.class) {
+                require(serializedName == null, "more than one String accessor on the instrument enum");
+                serializedName = method;
+                continue;
+            }
+            if (returns.isPrimitive() || returns.isArray()) continue;
+            for (Method inner : returns.getMethods()) {
+                if (inner.getParameterCount() != 0) continue;
+                if (!answersSoundEvent(inner, eventClass)) continue;
+                require(soundEvent == null,
+                        "more than one sound event accessor on the instrument enum");
+                soundEvent = method;
+                holderValue = inner;
+            }
+        }
+        require(serializedName != null, "instrument getSerializedName");
+        require(soundEvent != null, "instrument getSoundEvent");
+
+        Map<String, String> instruments = new TreeMap<>();
+        for (Object constant : constants) {
+            String name = (String) serializedName.invoke(constant);
+            require(name != null && !name.isEmpty(), "unnamed instrument constant " + constant);
+            Object holder = soundEvent.invoke(constant);
+            require(holder != null, name + " has no sound event holder");
+            Object event = holderValue.invoke(holder);
+            require(event != null, name + " sound event holder is unbound");
+            require(eventClass.isInstance(event), name + " sound event type " + event.getClass());
+            String text = eventId.invoke(event).toString();
+            require(text.startsWith("minecraft:"), name + " sound id " + text);
+            require(!instruments.containsKey(name), "duplicate instrument name " + name);
+            instruments.put(name, text.substring("minecraft:".length()));
+        }
+        require(instruments.size() == constants.length,
+                "instrument names " + instruments.size() + " != " + constants.length);
+
+        // ---- instrument anchors: base instruments, every mob-head imitation ----
+        require(instruments.get("harp").equals("block.note_block.harp"), "harp");
+        require(instruments.get("bass").equals("block.note_block.bass"), "bass");
+        require(instruments.get("bell").equals("block.note_block.bell"), "bell");
+        require(instruments.get("zombie").equals("block.note_block.imitate.zombie"), "zombie");
+        require(instruments.get("skeleton").equals("block.note_block.imitate.skeleton"), "skeleton");
+        require(instruments.get("creeper").equals("block.note_block.imitate.creeper"), "creeper");
+        require(instruments.get("dragon").equals("block.note_block.imitate.ender_dragon"), "dragon");
+        require(instruments.get("wither_skeleton").equals("block.note_block.imitate.wither_skeleton"),
+                "wither_skeleton");
+        require(instruments.get("piglin").equals("block.note_block.imitate.piglin"), "piglin");
+        require(instruments.get("custom_head") != null, "custom_head");
+        // Vanilla stores `SoundEvents.UI_BUTTON_CLICK` on the `custom_head`
+        // constant. It is a placeholder, not the sound a head plays: `NoteBlock`
+        // answers a real custom-head sound per position by building a direct
+        // holder from the head's own location, so a consumer must not play this
+        // path for a head.
+        require(instruments.get("custom_head").equals("ui.button.click"),
+                "custom_head sound " + instruments.get("custom_head"));
+
         List<String> rows = new ArrayList<>();
         for (int i = 0; i < groupSigs.size(); i++) {
             String sig = groupSigs.get(i);
@@ -198,8 +326,35 @@ public class BlockSoundFactsOracle {
         for (int i = 0; i < order.size(); i++) {
             rows.add("B\t" + order.get(i) + "\t" + blockGroup.get(i));
         }
+        for (Map.Entry<String, String> instrument : instruments.entrySet()) {
+            rows.add("N\t" + instrument.getKey() + "\t" + instrument.getValue());
+        }
         java.nio.file.Files.write(java.nio.file.Path.of(args[0]), rows);
         System.out.println(order.size() + " block and " + groupSigs.size() + " group fact rows");
+        System.out.println(instruments.size() + " note block instrument rows (custom_head -> "
+                + instruments.get("custom_head") + ")");
+    }
+
+    /**
+     * `true` when `method` answers a `SoundEvent`: either it returns one, or it is
+     * the type-argument accessor of a holder declared with a {@code SoundEvent}
+     * type argument. Vanilla's holder is unbounded ({@code Holder<T>}), so its
+     * {@code value()} erases to {@code Object}; that erased form is accepted here
+     * and the caller proves the type on the value it actually read.
+     */
+    static boolean answersSoundEvent(Method method, Class<?> eventClass) {
+        Type generic = method.getGenericReturnType();
+        if (generic instanceof TypeVariable<?> variable) {
+            for (Type bound : variable.getBounds()) {
+                if (bound == eventClass) return true;
+            }
+        }
+        if (generic instanceof ParameterizedType parameterized) {
+            for (Type argument : parameterized.getActualTypeArguments()) {
+                if (argument == eventClass) return true;
+            }
+        }
+        return method.getReturnType() == eventClass || method.getReturnType() == Object.class;
     }
 
     /** The `idx`-th sound (0=break 1=place 2=step 3=hit 4=fall) of `block`'s group. */

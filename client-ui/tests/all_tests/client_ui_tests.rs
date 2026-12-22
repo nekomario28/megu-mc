@@ -17,7 +17,8 @@ use megu_client_ui::recipe_browser::{
 use megu_client_ui::state::{
     CRASH_PREVIEW_MAX_BYTES, CraftingConflictOverlay, CrashReportMode, GamepadButton, HitRegion,
     HudSubtitle, LanguageSetting, CompactDebugHudPreset, MinimapMode, ModSyncEntry, PlayerRadarScope,
-    Screen, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiAction, UiInputEvent, UiKey, UiLang, UiModal,
+    Screen, SettingKey, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiAction, UiInputEvent,
+    UiKey, UiLang, UiModal,
     UiState, VisualStylePreset, WidgetId, invite_code_display, invite_code_parse,
 };
 use megu_core::crash_report::CrashContext;
@@ -958,6 +959,82 @@ fn vanilla_sub_screens_are_clean_vanilla_two_column_pages() {
             );
         }
     }
+}
+
+/// `Options.graphicsMode` is a live vanilla row on `VideoSettingsScreen`:
+/// a click walks Fast → Fancy → Fabulous! → Fast (Left/reverse input walks
+/// it back), each stop reaches `options.txt` as `graphicsMode:N`, and the
+/// choice survives a real `options.txt` round trip.
+#[test]
+fn graphics_mode_cycles_fast_fancy_fabulous_and_roundtrips_options_txt() {
+    use megu_client_ui::vanilla_options::{
+        VanillaOptions, GRAPHICS_MODE_FABULOUS, GRAPHICS_MODE_FANCY, GRAPHICS_MODE_FAST,
+    };
+
+    let (w, h) = (1280u32, 720u32);
+    let mut ui = UiState::new();
+    assert_eq!(
+        ui.settings.vanilla.graphics_mode, GRAPHICS_MODE_FANCY,
+        "vanilla `Options.graphicsMode` defaults to Fancy"
+    );
+
+    enter_vanilla_sub_screen(&mut ui, SettingsTab::Video, w, h);
+    ui.render(w, h);
+    assert!(
+        has_region(&ui, WidgetId::VideoGraphicsMode),
+        "Graphics row missing from the vanilla Video sub-screen"
+    );
+
+    // Forward: Fancy → Fabulous! → Fast → Fancy, each stop painting
+    // vanilla's own `Label: value` caption.
+    for (expected, caption) in [
+        (GRAPHICS_MODE_FABULOUS, "Graphics: Fabulous!"),
+        (GRAPHICS_MODE_FAST, "Graphics: Fast"),
+        (GRAPHICS_MODE_FANCY, "Graphics: Fancy"),
+    ] {
+        assert_eq!(
+            click(&mut ui, WidgetId::VideoGraphicsMode, w, h),
+            vec![UiAction::SettingsChanged],
+            "the Graphics row did not cycle"
+        );
+        assert_eq!(ui.settings.vanilla.graphics_mode, expected);
+        let list = ui.render(w, h);
+        assert!(
+            list.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::Text { text, .. } if text == caption)),
+            "the Graphics row must paint {caption:?}"
+        );
+    }
+
+    // The session transaction tracks it like every other video row.
+    assert!(!ui.is_setting_dirty(SettingKey::VideoGraphicsMode));
+    click(&mut ui, WidgetId::VideoGraphicsMode, w, h);
+    assert_eq!(ui.settings.vanilla.graphics_mode, GRAPHICS_MODE_FABULOUS);
+    assert!(ui.is_setting_dirty(SettingKey::VideoGraphicsMode));
+
+    // `options.txt` carries the bare enum id and reads it straight back.
+    let saved = ui.settings.vanilla.options_txt_lines();
+    let line = saved
+        .iter()
+        .find(|(key, _)| key == "graphicsMode")
+        .expect("graphicsMode line");
+    assert_eq!(line.1, "2");
+    let text: String = saved
+        .iter()
+        .map(|(key, value)| format!("{key}:{value}\n"))
+        .collect();
+    let mut reparsed = VanillaOptions::default();
+    assert!(reparsed.apply_options_txt(&text));
+    assert_eq!(reparsed.graphics_mode, GRAPHICS_MODE_FABULOUS);
+
+    // A hand-edited file drives the row too.
+    let mut edited = UiState::new();
+    assert!(edited
+        .settings
+        .vanilla
+        .apply_options_txt("graphicsMode:0\n"));
+    assert_eq!(edited.settings.vanilla.graphics_mode, GRAPHICS_MODE_FAST);
 }
 
 #[test]
@@ -2474,13 +2551,13 @@ fn death_screen_clear_returns_to_hud() {
     assert!(ui.death.cause_message.is_none());
 }
 
-// ---------- W10: independent opt-in cubic visual toggles ----------
+// ---------- Shaders tab: the live, default-OFF visual toggles ----------
 
-fn cubic_3d_flora_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
-    v.cubic_3d_flora
+fn world_effects_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
+    v.world_effects
 }
-fn cubic_3d_blocks_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
-    v.cubic_3d_blocks
+fn camera_micro_motion_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
+    v.camera_micro_motion
 }
 fn hybrid_cubic_clouds_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
     v.hybrid_cubic_clouds
@@ -2489,32 +2566,36 @@ fn stellar_night_sky_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool 
     v.stellar_night_sky
 }
 
-/// One cubic opt-in row: the `WidgetId` that flips it and the predicate that
-/// reads the resulting [`megu_client_ui::state::VisualStyleSettings`] field.
-type CubicVisualToggle = (
+/// One Shaders-tab toggle: the `WidgetId` that flips it and the predicate
+/// that reads the resulting [`megu_client_ui::state::VisualStyleSettings`]
+/// field.
+type ShadersVisualToggle = (
     WidgetId,
     fn(&megu_client_ui::state::VisualStyleSettings) -> bool,
 );
 
-/// The four independent opt-in toggles on `VisualStyleSettings`, paired
-/// with the `WidgetId` that flips each one inside Megu Settings.
-const CUBIC_VISUAL_TOGGLES: [CubicVisualToggle; 4] = [
-    (WidgetId::VisualCubic3dFlora, cubic_3d_flora_on),
-    (WidgetId::VisualCubic3dBlocks, cubic_3d_blocks_on),
+/// Every toggle `shaders_tab` paints, paired with the `WidgetId` that flips
+/// it inside Megu Settings. The retired rows (`3D Blocks & Skins`,
+/// `Night Sky`, `3D Flora`, `3D Blocks`) are gone from the page — their
+/// config fields survive so old settings files keep parsing, but no widget
+/// paints them any more.
+const SHADERS_TAB_TOGGLES: [ShadersVisualToggle; 4] = [
+    (WidgetId::VisualWorldEffects, world_effects_on),
+    (WidgetId::VisualCameraMotion, camera_micro_motion_on),
     (WidgetId::VisualHybridCubicClouds, hybrid_cubic_clouds_on),
     (WidgetId::VisualStellarNightSky, stellar_night_sky_on),
 ];
 
-/// Every cubic opt-in defaults `false` — including under `MeguNatural`,
-/// which owns the preset but must never flip an independent toggle — and
+/// Every Shaders-tab toggle defaults `false` — including under
+/// `MeguNatural`, which owns the preset but must never flip a toggle — and
 /// each one flips only its own field through the real click path.
 #[test]
-fn cubic_visual_toggles_default_off_and_flip_independently_of_preset() {
+fn shaders_tab_toggles_default_off_and_flip_independently_of_preset() {
     let mut ui = UiState::new();
     {
         let v = &ui.settings.visual;
-        assert!(!v.cubic_3d_flora);
-        assert!(!v.cubic_3d_blocks);
+        assert!(!v.world_effects);
+        assert!(!v.camera_micro_motion);
         assert!(!v.hybrid_cubic_clouds);
         assert!(!v.stellar_night_sky);
         assert_eq!(v.preset, VisualStylePreset::Vanilla);
@@ -2523,16 +2604,27 @@ fn cubic_visual_toggles_default_off_and_flip_independently_of_preset() {
     // `MeguNatural` is a style preset, not a bundle: every independent
     // opt-in stays OFF until the player flips it.
     ui.settings.visual.preset = VisualStylePreset::MeguNatural;
-    for &(id, read) in &CUBIC_VISUAL_TOGGLES {
+    for &(id, read) in &SHADERS_TAB_TOGGLES {
         assert!(!read(&ui.settings.visual), "{id:?} on under MeguNatural");
     }
 
     ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     ui.screen = Screen::Settings(SettingsTab::Shaders);
     let (w, h) = (1280u32, 720u32);
-    ui.render(w, h);
-    ui.scroll_menu(10_000);
-    for (idx, &(id, read)) in CUBIC_VISUAL_TOGGLES.iter().enumerate() {
+    for (idx, &(id, read)) in SHADERS_TAB_TOGGLES.iter().enumerate() {
+        // Bring the row on screen — the list scrolls at the canonical
+        // 720p logical viewport — then flip it through the real router.
+        ui.scroll_menu(10_000);
+        let mut reachable = false;
+        for _ in 0..16 {
+            ui.render(w, h);
+            if has_region(&ui, id) {
+                reachable = true;
+                break;
+            }
+            ui.scroll_menu(-20);
+        }
+        assert!(reachable, "{id:?} unreachable on the Shaders tab");
         assert_eq!(
             click(&mut ui, id, w, h),
             vec![UiAction::SettingsChanged],
@@ -2544,27 +2636,27 @@ fn cubic_visual_toggles_default_off_and_flip_independently_of_preset() {
             VisualStylePreset::MeguNatural,
             "{id:?} must not move the preset"
         );
-        // Exactly the toggles flipped so far are ON; every other opt-in
+        // Exactly the toggles flipped so far are ON; every other toggle
         // — and every pre-existing visual setting — is untouched.
-        for (j, &(_, other_read)) in CUBIC_VISUAL_TOGGLES.iter().enumerate() {
+        for (j, &(_, other_read)) in SHADERS_TAB_TOGGLES.iter().enumerate() {
             assert_eq!(
                 other_read(&ui.settings.visual),
                 j <= idx,
                 "{:?} independence broken by {id:?}",
-                CUBIC_VISUAL_TOGGLES[j].0
+                SHADERS_TAB_TOGGLES[j].0
             );
         }
     }
 }
 
-/// The four cubic opt-ins live only on Megu's Shaders/Visuals page: the
+/// The four live Shaders toggles stay on Megu's Shaders/Visuals page: the
 /// vanilla options grid and every vanilla 1.21.1 sub-screen (Video,
 /// Music & Sounds, Controls, Language) must never emit their widgets.
 #[test]
-fn cubic_visual_toggles_never_leak_onto_vanilla_screens() {
-    const NEW_IDS: [WidgetId; 4] = [
-        WidgetId::VisualCubic3dFlora,
-        WidgetId::VisualCubic3dBlocks,
+fn shaders_tab_toggles_never_leak_onto_vanilla_screens() {
+    const SHADERS_IDS: [WidgetId; 4] = [
+        WidgetId::VisualWorldEffects,
+        WidgetId::VisualCameraMotion,
         WidgetId::VisualHybridCubicClouds,
         WidgetId::VisualStellarNightSky,
     ];
@@ -2578,7 +2670,7 @@ fn cubic_visual_toggles_never_leak_onto_vanilla_screens() {
             SettingsLayoutMode::VanillaOptionsGrid
         );
         ui.render(w, h);
-        for id in NEW_IDS {
+        for id in SHADERS_IDS {
             assert!(!has_region(&ui, id), "{id:?} on the options grid @{w}x{h}");
         }
 
@@ -2598,7 +2690,7 @@ fn cubic_visual_toggles_never_leak_onto_vanilla_screens() {
             );
             ui.scroll_menu(10_000);
             ui.render(w, h);
-            for id in NEW_IDS {
+            for id in SHADERS_IDS {
                 assert!(
                     !has_region(&ui, id),
                     "{id:?} leaked onto the {tab:?} sub-screen @{w}x{h}"
@@ -2623,7 +2715,7 @@ fn cubic_visual_toggles_never_leak_onto_vanilla_screens() {
         ] {
             ui.screen = Screen::Settings(tab);
             ui.render(w, h);
-            for id in NEW_IDS {
+            for id in SHADERS_IDS {
                 assert!(
                     !has_region(&ui, id),
                     "{id:?} leaked onto Megu tab {tab:?} @{w}x{h}"
@@ -2639,7 +2731,7 @@ fn cubic_visual_toggles_never_leak_onto_vanilla_screens() {
 /// truncates, JA emits no tofu glyphs, and each toggle click-flips only
 /// its own field.
 #[test]
-fn cubic_visual_toggles_layout_clean_in_megu_shaders_tab() {
+fn shaders_tab_toggles_layout_clean_in_megu_shaders_tab() {
     use megu_client_ui::draw::glyph_is_covered;
     const AUDIT_SIZES: [(u32, u32); 4] = [(640, 360), (800, 480), (1280, 720), (3840, 2160)];
     for &(w, h) in &AUDIT_SIZES {
@@ -2666,12 +2758,12 @@ fn cubic_visual_toggles_layout_clean_in_megu_shaders_tab() {
                 } else {
                     assert!(
                         truncated.iter().all(|label| {
-                            !label.contains("3D Flora")
-                                && !label.contains("3D Blocks")
+                            !label.contains("World Effects")
+                                && !label.contains("Camera Motion")
                                 && !label.contains("Cubic Clouds")
                                 && !label.contains("Stellar Sky")
                         }),
-                        "{w}x{h} {lang:?}: cubic toggle truncated: {truncated:?}"
+                        "{w}x{h} {lang:?}: toggle truncated: {truncated:?}"
                     );
                 }
                 if lang == LanguageSetting::Japanese {
@@ -2692,7 +2784,7 @@ fn cubic_visual_toggles_layout_clean_in_megu_shaders_tab() {
             // The four toggles are the list's last rows; at the smallest
             // audited viewport only a few rows paint at once, so walk the
             // scroll position until each hit region is on screen.
-            for &(id, read) in &CUBIC_VISUAL_TOGGLES {
+            for &(id, read) in &SHADERS_TAB_TOGGLES {
                 ui.scroll_menu(10_000);
                 let mut reachable = false;
                 for _ in 0..16 {
