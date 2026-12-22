@@ -1,6 +1,7 @@
 # 100% Vanilla 1.21.1 Survival & Creative 完全プレイ可能化 実行計画
 
-基準時点: `v0.1.0-beta.15`（`bea45ca19` / CI 修正 `14c74f34b`）。
+状態: **全 Wave（Wave 0〜Wave 5）実装・検証完了**（`v0.1.0-beta.16` にて出荷）。
+基準時点: `v0.1.0-beta.15`（`bea45ca19` / CI 修正 `14c74f34b`）→ 完了時点: `0254245e5`（`v0.1.0-beta.16`）。
 本計画は、2 本のコード実測監査（サーバー側・クライアント側の全ライブ経路インデックス）と現行の負債台帳（`audit/hardcode_guard_baseline.json`・`tools/entity_physics_oracle.py`・`clippy ratchet`）に基づき、**Minecraft: Java Edition 1.21.1 のサバイバルおよびクリエイティブをシングルプレイ・マルチプレイの両方で 100% 同一に遊べる状態**へ到達するための波別実行計画を定める。
 
 数値・検証の正本は各監査ツールと [VANILLA_PARITY_CHECKLIST.md](../docs/VANILLA_PARITY_CHECKLIST.md) に置き、本計画では **何を・どの所有モジュールで・どの順序と出口条件で閉じるか** のみを固定する。

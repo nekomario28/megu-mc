@@ -430,7 +430,7 @@ fn auto_discover_sibling(explicit: &Option<PathBuf>, stem: &str) -> Option<PathB
     auto_discover_sibling_in(explicit, stem, &dirs)
 }
 
-const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.15";
+const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.16";
 const DEFAULT_GITHUB_REPO: &str = "nekomario28/megu-mc";
 /// The bootstrapper JAR asset every release publishes alongside its bundles;
 /// the install stages it under `libraries/`, so a release without it cannot
@@ -8065,7 +8065,7 @@ mod tests {
     fn default_release_tag_matches_the_published_release() {
         // A stale tag makes a standalone installer download 404 archives for
         // the version it claims to install.
-        assert_eq!(DEFAULT_RELEASE_TAG, "v0.1.0-beta.15");
+        assert_eq!(DEFAULT_RELEASE_TAG, "v0.1.0-beta.16");
     }
 
     #[test]
@@ -8156,7 +8156,7 @@ mod tests {
     #[test]
     fn pick_latest_release_tag_selects_newest_compatible_release_and_never_downgrades() {
         let bundle = release_bundle_for("linux", "x86_64", "gnu").expect("host lane");
-        let archive = bundle.archive_name("v0.1.0-beta.15");
+        let archive = bundle.archive_name("v0.1.0-beta.16");
         let complete = [archive.as_str(), BOOTSTRAPPER_JAR_ASSET];
         let listing = format!(
             "[{},{},{},{},{}]",
@@ -8165,41 +8165,41 @@ mod tests {
             // Missing the bootstrapper JAR the install stages.
             release_json("v0.1.0-beta.16", false, &[archive.as_str()]),
             // Missing this host's archive.
-            release_json("v0.1.0-beta.15", false, &[BOOTSTRAPPER_JAR_ASSET]),
+            release_json("v0.1.0-beta.16", false, &[BOOTSTRAPPER_JAR_ASSET]),
             // Older than the fallback: never a downgrade target.
             release_json("v0.1.0-beta.11", false, &complete),
-            release_json("v0.1.0-beta.15", false, &complete),
+            release_json("v0.1.0-beta.16", false, &complete),
         );
         assert_eq!(
-            pick_latest_release_tag(&listing, bundle, "v0.1.0-beta.15").as_deref(),
-            Some("v0.1.0-beta.15")
+            pick_latest_release_tag(&listing, bundle, "v0.1.0-beta.16").as_deref(),
+            Some("v0.1.0-beta.16")
         );
         // The fallback itself is an acceptable answer, and an older-only
         // listing yields none at all rather than a downgrade.
-        let only_newer = format!("[{}]", release_json("v0.1.0-beta.15", false, &complete));
+        let only_newer = format!("[{}]", release_json("v0.1.0-beta.16", false, &complete));
         assert_eq!(
-            pick_latest_release_tag(&only_newer, bundle, "v0.1.0-beta.15").as_deref(),
-            Some("v0.1.0-beta.15")
+            pick_latest_release_tag(&only_newer, bundle, "v0.1.0-beta.16").as_deref(),
+            Some("v0.1.0-beta.16")
         );
         let only_older = format!("[{}]", release_json("v0.1.0-beta.11", false, &complete));
         assert_eq!(
-            pick_latest_release_tag(&only_older, bundle, "v0.1.0-beta.15"),
+            pick_latest_release_tag(&only_older, bundle, "v0.1.0-beta.16"),
             None
         );
         // A release that only publishes another lane's archive cannot serve
         // this host: the opt-in lanes fetch a versioned asset name.
         let freebsd = release_bundle_for("freebsd", "x86_64", "").expect("freebsd lane");
         assert_eq!(
-            pick_latest_release_tag(&only_newer, freebsd, "v0.1.0-beta.15"),
+            pick_latest_release_tag(&only_newer, freebsd, "v0.1.0-beta.16"),
             None
         );
         // Malformed payloads fail closed instead of guessing a tag.
         assert_eq!(
-            pick_latest_release_tag("not json", bundle, "v0.1.0-beta.15"),
+            pick_latest_release_tag("not json", bundle, "v0.1.0-beta.16"),
             None
         );
         assert_eq!(
-            pick_latest_release_tag("{}", bundle, "v0.1.0-beta.15"),
+            pick_latest_release_tag("{}", bundle, "v0.1.0-beta.16"),
             None
         );
     }

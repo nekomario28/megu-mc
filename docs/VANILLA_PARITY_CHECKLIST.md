@@ -63,12 +63,15 @@ width axis and every one of them currently reports 0 gaps:
 | `python3 tools/vanilla_block_hook_completeness_audit.py --strict` | per-block hooks — `random_tick` 38/38, `entity_inside` 24/24, `server_tick` 8/8, `fall_on` 8/8, `step_on` 6/6 | 84 block hooks at 100% |
 | `python3 tools/vanilla_mechanics_completeness_audit.py --strict` | mechanics hooks — `spawn_placements` 74/74, `finalize_spawn` 38/38, `thunder_hit` 6/6, `custom_spawners` 5/5, `shearable` 4/4 | 166 mechanics hooks at 100% |
 | `python3 tools/vanilla_interaction_completeness_audit.py --strict` | interactions — `item_use_and_use_on` 53/53, `gamerules` 51/51, `mob_interact` 34/34, `mob_effects` 9/9, `mob_env_vulnerabilities` 5/5 | 213 interactions at 100% |
-| `python3 tools/v767_total_parity_audit.py` | Protocol 767 packet ids and registry entries against the pinned jar | Play C2S 58/58, Play S2C 124/124, Configuration S2C 17/17 and C2S 8/8, Login S2C 6/6 and C2S 5/5; registries `minecraft:block` 1060/1060, `minecraft:item` 1333/1333, `minecraft:entity_type` 130/130, `minecraft:menu` 25/25, `minecraft:data_component_type` 57/57, with the `missing_server` / `missing_client` lists empty |
+| `python3 tools/v767_total_parity_audit.py` | Protocol 767 packet ids and registry entries against the pinned jar | Play C2S 58/58, Play S2C 124/124, Configuration S2C 17/17 and C2S 8/8, Login S2C 6/6 and C2S 5/5; registries `minecraft:block` 1060/1060, `minecraft:item` 1333/1333, `minecraft:entity_type` 130/130, `minecraft:menu` 25/25, `minecraft:data_component_type` 57/57, `minecraft:custom_stat` 75/75, with the `missing_server` / `missing_client` lists empty |
+| `python3 tools/entity_physics_oracle.py --audit` | 1.21.1 entity physics & `WalkNodeEvaluator` contracts against the pinned jar | 31 pinned facts, 0 tracked gaps (24 Mob `setPathfindingMalus` subclasses + 7 jump/pounce behaviours) |
 
 `python3 tools/opt_wiring_audit.py` covers the optimisation seams the same
-way (64/64 invariants wired, 0 dead), and `python3 tools/run_fast_gates.py`
-runs 106 gates once `tests/live_playability_e2e_test.py` is present (105 in
-`GATES` plus that conditional entry).
+way (64/64 invariants wired, 0 dead), `python3 tools/run_fast_gates.py`
+runs the full fast-gate suite including `tests/survival_creative_100_e2e.py --self-test`
+and `tests/zero_setup_singleplayer_test.py --self-test`, and live Protocol 767
+end-to-end verification covers both zero-setup singleplayer (20/20) and full
+Survival + Creative + Singleplayer Pause + Persistence (57/57).
 
 A coverage count is not a behavioural proof: the gates above remain the
 authority for *what the hooks do*. The hook audits only prove that no hook
