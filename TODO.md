@@ -15,7 +15,13 @@
 - **Mod 互換ライブ E2E 検証** — NeoForge / Fabric の Tier-0/1/2/Superseded/Tier-3 JAR および Modrinth `.mrpack` / CurseForge `manifest.json` に対して、`megu-mod-check`・[tools/mod_launcher.py](tools/mod_launcher.py)・出荷構成 `megu --features mod-suite` 実起動の一致を [tests/mod_compat_live_e2e.py](tests/mod_compat_live_e2e.py) で自動検証済み。方針は [docs/mod-compatibility.md](docs/mod-compatibility.md)。
 - **ホットパスの割り当て削減** — フレーム毎・ブロック毎の割り当てを除去し、ループ不変量を巻き上げ済み。
 
-## 次にやる（beta.15 以降 → `0.1.0` stable）
+## 次にやる（`v0.1.0-beta.15` 以降 → 100% Vanilla 1.21.1 Survival & Creative / `0.1.0` stable）
 
-1. **実機 GUI での手動スモーク（Windows / macOS）** — 自動サンドボックス QA（[tools/native_launcher_qa.py](tools/native_launcher_qa.py)）を超えた部分として、実機の Official Minecraft Launcher / Prism GUI から `Megu (1.21.1)` を起動・プレイ・上書き更新し、OS 固有の IME・フルスクリーン・ウィンドウリサイズを目視確認する。
-2. **外部コミュニティ製 modpack での長期実地テスト** — 合成フィクスチャ検証（[tests/mod_compat_live_e2e.py](tests/mod_compat_live_e2e.py)）に加え、実在する大規模 NeoForge / Fabric modpack の実地稼働から未対応フックや互換課題を吸い上げて潰す。
+詳細な波別計画・所有モジュール・出口条件は [specs/SURVIVAL_CREATIVE_100_PLAN.md](specs/SURVIVAL_CREATIVE_100_PLAN.md) を正本とする。
+
+1. **Wave 0 — 全 CI 100% グリーン化** — [.github/workflows/release.yml](.github/workflows/release.yml) の JDK 21 判定修正、[tests/gate_scripts.py](tests/gate_scripts.py) の `vanilla_mechanics_audit_cases` フィクスチャ同期、全クレートの `clippy ratchet` 0 警告化。
+2. **Wave 1 — Creative Mode 100% パリティ & ワールド新規作成 / シングル一時停止** — クリエイティブ全 13 タブ（Spawn Eggs / Operator Utilities 追加）・分類済みカタログ＆実アイテムアイコン・右/中クリック/ドラッグ/Shift 操作・本物の Survival Inventory タブ、Pick Block（NBT・エンティティ・クリエイティブ生成）、Create New World の World タブ＆`allow_commands` 貫通、Adventure 攻撃修正、クリエイティブ炎上/凍結表示、シングルプレイ Esc 一時停止。
+3. **Wave 2 — Survival 進行ループ 100% パリティ** — 進捗全 49 トリガー扇出（122 進捗全取得可能化）、レシピブックのサーバー自動解放＋クライアント UI/ゴースト表示、統計全 9 カテゴリ＋データ駆動 Custom 統計、スカルク全 55 振動・レベルイベント 82 種・`SoundSource` カテゴリ扇出。
+4. **Wave 3 — クライアント UX・UI・BER 仕上げ** — チャット `ClickEvent` / `HoverEvent` / `insertion`、Tab リスト 8×8 スキン顔＆チーム列、独立 Resource Packs 画面、ドラゴン/ウィザーボスバー確認、スポナー回転ミニ Mob・ストラクチャーブロック枠線。
+5. **Wave 4 — 中長期負債ゼロ化** — [tools/entity_physics_oracle.py](tools/entity_physics_oracle.py) の 8 tracked gaps（24 Mob `setPathfindingMalus`＋ウサギ/スライム/マグマキューブ/スニッファー/キツネ/ヤギ/カエル跳躍）を 0 へ、`block_behaviour_facts` v7 と構造物/バイオームのデータ駆動化で [audit/hardcode_guard_baseline.json](audit/hardcode_guard_baseline.json) を極小化。
+6. **Wave 5 — ライブ完全通貫 E2E & 実機/コミュニティ QA** — Survival＋Creative 通貫自動 E2E（`tests/survival_creative_100_e2e.py`）＋全 5 OS リリースビルド緑化。その上で実機 Windows / macOS GUI スモークと外部大規模 modpack の長期実地テストを行う。

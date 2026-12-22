@@ -289,6 +289,19 @@ Alpha 6 の構造共通化・Delta 基盤・S1/S2 着地後に拡張するエコ
   - 既存 `FRL3` E2EE リレー・`VCR1` 近接ボイス・`ANM1` アニメーション・チャンクハッシュ差分同期＋ソフトリロードを統合し、`Public / Friends+ / Invite Only` インスタンスと超軽量エッジによる待機キュー／シグナリングを提供。
   - **ゼロトラスト安全境界**: 信頼済みフレンド間は P2P 直結、Public マッチは短命署名トークン付きブラインド E2EE リレーで実 IP を相互非公開化。リレーは Megu フレーム固定・帯域上限・増幅比 ≤ 1 で踏み台化を防止。クライアントはコード実行ゼロ（データ駆動＋燃料制限 WASM）＋`FrameBudgetGovernor` ハード上限＋ワンボタンセーフモードでクラッシャーを封じ込め、決定論ロックステップ＋Commit-Reveal 乱数＋過半数 `final_state_hash` 照合＋Host Migration（必要時は信頼済み専用ホスト切替可）で動作する。入室時は `mod_profile_tx`＋インプロセスソフトリロードにより通常サバイバル Mod 環境を非破壊で自動隔離し、退出時に自動復帰する。
 
+## Beta 15 以降 → `0.1.0` Stable（100% Vanilla 1.21.1 Survival & Creative 完全プレイ可能化＋負債ゼロ化）
+
+`v0.1.0-beta.15`（`bea45ca19`）までに、ランチャー導入・原子的アップグレード・クロス OS 自動 QA（[tools/native_launcher_qa.py](../tools/native_launcher_qa.py)）、ゼロ依存シングルプレイ（[tests/zero_setup_singleplayer_test.py](../tests/zero_setup_singleplayer_test.py)）、11 strict ゲート＆フック/パケット網羅 gap 0、`block_behaviour_facts` v6、実 GPU 6 シーン視覚パリティ自動ゲート（[tools/visual_parity_ci_gate.py](../tools/visual_parity_ci_gate.py)）、Mod 互換ライブ E2E（[tests/mod_compat_live_e2e.py](../tests/mod_compat_live_e2e.py)）、防具トリム・非 BMP Unifont 対応まで到達した。
+
+ここから **`0.1.0` stable（Minecraft: Java Edition 1.21.1 のサバイバル＆クリエイティブを 100% 同一に遊べる状態＋中長期負債ゼロ化）** へ収束させる Wave 0〜Wave 5 の詳細計画・所有モジュール・出口条件は [SURVIVAL_CREATIVE_100_PLAN.md](SURVIVAL_CREATIVE_100_PLAN.md) を正本とし、作業キューは [TODO.md](../TODO.md) で追跡する：
+
+- **Wave 0**: 全 CI 100% グリーン化（リリース CI の JDK 21 判定、`gate_scripts.py` 同期、全クレート `clippy ratchet = 0`）。
+- **Wave 1**: Creative Mode 完全バニラ化（全 13 タブ・実アイコン・分類カタログ・フルマウスモデル・Survival Inventory タブ・Pick Block NBT/エンティティ/クリエイティブ生成）・Create New World 全項目＆`allow_commands` 貫通・Adventure 攻撃修正・クリエイティブ環境状態・シングルプレイ Esc 一時停止。
+- **Wave 2**: Survival 進行ループ完全扇出（進捗全 49 トリガー／122 進捗・レシピブック自動解放＆UI・統計全 9 カテゴリ＋Custom・スカルク 55 振動・レベルイベント 82 種・`SoundSource` カテゴリ）。
+- **Wave 3**: チャット `ClickEvent` / `HoverEvent` / `insertion`・Tab 顔アイコン＆チーム列・独立 Resource Packs 画面・ドラゴン/ウィザーボスバー確認・スポナー回転ミニ Mob＆ストラクチャーブロック枠線。
+- **Wave 4**: 物理オラクル tracked gaps 8→0（24 Mob malus＋7 種跳躍挙動）および `block_behaviour_facts` v7＋構造物/バイオーム表のデータ駆動化による `hardcode_guard_baseline.json` 極小化。
+- **Wave 5**: Survival＋Creative ライブ完全通貫 E2E・全ゲート一括検証・全 5 プラットフォームの緑化リリース。
+
 ## 横断規律
 
 - [最小の因果差分から進める手順](worldgen-parity/investigation-workflow.md)を使う。既存captureの再利用→stage/writer特定→小さい実クラス対照→本番到達確認→compiling mutant→変更が固まった対象SHAの全gateと進める。原因の変わらない重い比較を繰り返さない。

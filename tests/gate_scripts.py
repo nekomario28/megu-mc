@@ -929,7 +929,7 @@ mod tests {
 VANILLA_MECHANICS_WAIVERS = {
     "unimplemented_damage_type": {"sonic_boom": {"reason": "fixture gap"}},
     "unavailable_mob_ai_goal": {
-        "AvoidEntityGoal<Cat>": {"reason": "fixture gap"}},
+        "unavailable:AvoidEntityGoal<Cat>": {"reason": "fixture gap"}},
     "unconsumed_gamerule": {"doBaz": {"reason": "fixture gap"}},
     "unapplied_status_effect": {"blindness": {"reason": "fixture gap"}},
     "unapplied_enchantment": {"wind_burst": {"reason": "fixture gap"}},
@@ -938,23 +938,105 @@ VANILLA_MECHANICS_WAIVERS = {
 
 def vanilla_fixture(*, gaps=False, test_only=False):
     """Clean wiring, the same tree with declared gaps, or test-only wiring."""
-    text = VANILLA_MECHANICS_CLEAN
+    # Pad each category above `MIN_SCANNED_FLOOR` so the audit's extractor
+    # drift guard stays unconditionally strict while testing gap detection.
+    gr_names = ["doFoo", "doBar"] + [f"doPad{i}" for i in range(48)]
     if gaps or test_only:
-        # Declare four more mechanics without any production consumer.
-        text = text.replace(
-            'const TYPES: &[&str] = &["fall", "fly_into_wall", "cramming"];',
-            'const TYPES: &[&str] = &["fall", "fly_into_wall", "cramming", '
-            '"sonic_boom"];'
-        ).replace(
-            '    ("doBar", false, 0),',
-            '    ("doBar", false, 0),\n    ("doBaz", true, 1),'
-        ).replace(
-            '    "wither",\n];',
-            '    "wither",\n    "blindness",\n];'
-        ).replace(
-            '        "frost_walker" => 14,',
-            '        "frost_walker" => 14,\n        "wind_burst" => 41,'
-        )
+        gr_names.append("doBaz")
+    gr_decls = "\n".join(f'    ("{n}", false, 0),' for n in gr_names)
+    gr_live_fns = []
+    gr_active = [n for n in gr_names if n != "doBaz"]
+    for i in range(0, len(gr_active), 2):
+        chunk = gr_active[i:i + 2]
+        body = "\n".join(f'    if gamerule_live_value("{n}") != 0 {{}}' for n in chunk)
+        gr_live_fns.append(f"fn gr_tick_{i}() {{\n{body}\n}}")
+    gr_live = "\n".join(gr_live_fns)
+
+    eff_names = ["speed", "poison", "regeneration", "luck", "wither"] + [
+        f"pad_eff_{i}" for i in range(30)
+    ]
+    if gaps or test_only:
+        eff_names.append("blindness")
+    eff_decls = "\n".join(f'    "{n}",' for n in eff_names)
+    eff_live_fns = []
+    eff_active = [n for n in eff_names if n != "blindness"]
+    for i in range(0, len(eff_active), 2):
+        chunk = eff_active[i:i + 2]
+        body = "\n".join(f'    let _ = effect_named_present(&[], "{n}");' for n in chunk)
+        eff_live_fns.append(f"fn eff_tick_{i}() {{\n{body}\n}}")
+    eff_live = "\n".join(eff_live_fns)
+
+    dmg_names = ["fall", "fly_into_wall", "cramming"] + [
+        f"pad_dmg_{i}" for i in range(37)
+    ]
+    if gaps or test_only:
+        dmg_names.append("sonic_boom")
+    dmg_decls = ", ".join(f'"{n}"' for n in dmg_names)
+    dmg_live_fns = []
+    dmg_active = [n for n in dmg_names if n != "sonic_boom"]
+    for i in range(0, len(dmg_active), 2):
+        chunk = dmg_active[i:i + 2]
+        body = "\n".join(f'    hurt("{n}", 1.0);' for n in chunk)
+        dmg_live_fns.append(f"fn apply_hit_{i}() {{\n{body}\n}}")
+    dmg_live = "\n".join(dmg_live_fns)
+
+    ench_pairs = [
+        ("sharpness", 32), ("protection", 27), ("unbreaking", 39),
+        ("mending", 22), ("frost_walker", 14),
+    ] + [(f"pad_ench_{i}", 100 + i) for i in range(35)]
+    if gaps or test_only:
+        ench_pairs.append(("wind_burst", 41))
+    ench_decls = "\n".join(f'        "{n}" => {eid},' for n, eid in ench_pairs)
+    ench_live = "\n".join(
+        f"    let _ = enchant_level(&[], {eid});"
+        for n, eid in ench_pairs if n != "wind_burst"
+    )
+
+    goal_variants = [f"PadGoal{i}" for i in range(24)]
+    goal_decls = "\n".join(f"    {v}," for v in goal_variants)
+    goal_live = "\n".join(
+        f"    let _ = MobGoalKind::{v};" for v in goal_variants
+    )
+
+    text = f"""\
+const COMMAND_GAMERULE_DEFAULTS: &[(&str, bool, i32)] = &[
+{gr_decls}
+];
+
+const EFFECT_REGISTRY: [&str; {len(eff_names)}] = [
+{eff_decls}
+];
+
+enum MobGoalKind {{
+{goal_decls}
+}}
+
+fn damage_type_known(name: &str) -> bool {{
+    const TYPES: &[&str] = &[{dmg_decls}];
+    TYPES.contains(&name)
+}}
+
+fn enchant_id(name: &str) -> Option<i64> {{
+    Some(match name {{
+{ench_decls}
+        _ => return None,
+    }})
+}}
+
+fn hurt(kind: &str, amount: f32) {{ let _ = (kind, amount); }}
+fn effect_named_present(ids: &[i32], name: &str) -> bool {{ let _ = (ids, name); true }}
+fn enchant_level(comps: &[i64], id: i64) -> i64 {{ let _ = (comps, id); 0 }}
+fn gamerule_live_value(name: &str) -> i32 {{ let _ = name; 0 }}
+
+{dmg_live}
+{gr_live}
+{eff_live}
+
+fn gameplay_tick() {{
+{ench_live}
+{goal_live}
+}}
+"""
     if test_only:
         # Every gap reference lives inside a cfg(test) module: none may count.
         text += VANILLA_TEST_ONLY_WIRING

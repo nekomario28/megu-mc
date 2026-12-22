@@ -273,14 +273,33 @@ jobs:
           mkdir -p "launcher-qa"
           # The published jar is built with the repo's own javac pass. The QA
           # only needs bootstrapper-shaped bytes, so a runner without JDK 21
-          # stages a deterministic synthetic jar instead of dropping the check.
-          if command -v javac >/dev/null 2>&1; then
+          # (e.g. ubuntu-22.04's default JDK 17) stages a deterministic
+          # synthetic jar instead of failing on --release 21.
+          JAVAC_BIN=""
+          for candidate_home in "${JAVA_HOME_21_X64:-}" "${JAVA_HOME_21_ARM64:-}" "${JAVA_HOME:-}"; do
+            if [[ -n "$candidate_home" && -x "$candidate_home/bin/javac" ]]; then
+              JAVAC_BIN="$candidate_home/bin/javac"
+              break
+            fi
+          done
+          if [[ -z "$JAVAC_BIN" ]] && command -v javac >/dev/null 2>&1; then
+            JAVAC_BIN="$(command -v javac)"
+          fi
+          HAS_JDK21=0
+          if [[ -n "$JAVAC_BIN" ]]; then
+            javac_major="$("$JAVAC_BIN" -version 2>&1 | sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p' | head -n1)"
+            if [[ -n "$javac_major" && "$javac_major" -ge 21 ]]; then
+              HAS_JDK21=1
+              export PATH="$(dirname "$JAVAC_BIN"):$PATH"
+            fi
+          fi
+          if [[ "$HAS_JDK21" == "1" ]]; then
             "$PY" tools/client_launcher/gen_launcher_profile.py \
               --out-dir "launcher-qa/profile" --mc-version 1.21.1 --build-jar
             cp "launcher-qa/profile/megu-bootstrapper.jar" \
               "launcher-qa/megu-bootstrapper.jar"
           else
-            echo "::notice::javac is not on PATH; using a synthetic bootstrapper jar for the launcher QA"
+            echo "::notice::JDK 21 javac is not available on this runner; using a synthetic bootstrapper jar for the launcher QA"
             "$PY" tools/native_launcher_qa.py \
               --write-synthetic-jar "launcher-qa/megu-bootstrapper.jar"
           fi
