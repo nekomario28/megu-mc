@@ -2109,11 +2109,27 @@ pub fn dispatch_server_tick_phase(pre: bool, tick: u64) {
     let _ = dispatch_event(kind, ctx);
 }
 
+/// The context one `EntityDamagePre` hands to guests: the damaged entity, the
+/// incoming amount, and the dimension the entity actually lives in. Split out of
+/// [`dispatch_damage_pre`] so the dimension a guest reads is a value the caller
+/// supplies rather than one this module invents at the call site.
+fn damage_pre_ctx(entity_id: i32, amount: f32, dim: DimId) -> Tier2EventCtx {
+    let mut ctx = Tier2EventCtx::global(dim);
+    ctx.entity = Some(entity_id);
+    ctx.damage = amount;
+    ctx
+}
+
 /// Dispatch `EntityDamagePre` to subscribed zero-JVM plugins, returning `None`
 /// if cancelled or `Some(damage)` with any finite non-negative rewrite guests
 /// wrote via `host_event_set_f32(EVENT_FIELD_DAMAGE)`. Single relaxed atomic
 /// fast-path when no plugin subscribes.
-pub fn dispatch_damage_pre(entity_id: i32, amount: f32) -> Option<f32> {
+///
+/// `dim` is the dimension the damaged entity actually lives in, carried from the
+/// damage owner rather than assumed: guests read it back off `Tier2EventCtx.dim`,
+/// and a Nether or End hit reported as Overworld is a vanilla parity defect no
+/// later stage can repair.
+pub fn dispatch_damage_pre(entity_id: i32, amount: f32, dim: DimId) -> Option<f32> {
     if TIER2_HOOK_MASK.load(Ordering::Relaxed) & hook_mask_bit(StandardEventHook::EntityDamagePre)
         == 0
         || !TIER2_ACTIVE.load(Ordering::Relaxed)
@@ -2124,9 +2140,7 @@ pub fn dispatch_damage_pre(entity_id: i32, amount: f32) -> Option<f32> {
         return Some(amount);
     };
     TIER2_SLOW_PATH_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    let mut ctx = Tier2EventCtx::global(DimId::Overworld);
-    ctx.entity = Some(entity_id);
-    ctx.damage = amount;
+    let ctx = damage_pre_ctx(entity_id, amount, dim);
     let (result, chat) = {
         let mut guard = tier2_slot()
             .lock()
@@ -3066,5 +3080,50 @@ mod tests {
         ));
         assert!(quarantined().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The dimension a damage event reports is the one the damaged entity lives
+    /// in, carried by the caller. `damage_pre_ctx` is the single place the
+    /// `EntityDamagePre` context is built, and `dispatch_damage_pre` hands that
+    /// exact context to the live fan-out — a Nether hit used to reach guests as
+    /// Overworld because this module named the dimension itself.
+    #[test]
+    fn damage_pre_reports_the_dimension_its_caller_supplies() {
+        let _serial = serialize();
+
+        let nether = damage_pre_ctx(7, 3.5, DimId::Nether);
+        assert_eq!(nether.dim, DimId::Nether, "the guest context carries `dim`");
+        assert_eq!(nether.entity, Some(7));
+        assert!((nether.damage - 3.5).abs() < f32::EPSILON);
+        assert_eq!(
+            damage_pre_ctx(9, 1.0, DimId::End).dim,
+            DimId::End,
+            "every dimension reaches the guest context unchanged"
+        );
+
+        // The armed bridge takes the slow path with that same context and leaves
+        // the amount untouched when no guest rewrites it.
+        let runtime = Tier2Runtime {
+            supervisor: PluginSupervisor::new(PluginKvLimits::default()),
+            vm_hooks: Vec::new(),
+            host: LiveServerMeguHost::default(),
+            census: Tier2Census::default(),
+            hook_mask: hook_mask_bit(StandardEventHook::EntityDamagePre),
+        };
+        let mask = runtime.hook_mask;
+        *tier2_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+        TIER2_HOOK_MASK.store(mask, Ordering::Release);
+        TIER2_ACTIVE.store(true, Ordering::Release);
+        let _fleet = TestFleet;
+
+        assert_eq!(dispatch_damage_pre(7, 4.0, DimId::Nether), Some(4.0));
+        assert_eq!(
+            census().events_dispatched,
+            1,
+            "the production body reached the live fan-out"
+        );
+        assert!(quarantined().is_empty());
     }
 }

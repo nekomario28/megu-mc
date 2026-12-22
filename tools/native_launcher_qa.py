@@ -440,9 +440,17 @@ def _check_pin(payload, expected_bin, doc, problems, where):
     pinned = Path(client_bin)
     if not pinned.is_file():
         problems.append(f"{where}: clientBin does not exist: {client_bin}")
-    elif Path(os.path.realpath(pinned)) != Path(os.path.realpath(expected_bin)):
-        problems.append(
-            f"{where}: clientBin {client_bin} is not the staged copy {expected_bin}")
+    else:
+        try:
+            same = os.path.samefile(pinned, expected_bin)
+        except OSError:
+            same = (
+                Path(os.path.realpath(pinned))
+                == Path(os.path.realpath(expected_bin))
+            )
+        if not same:
+            problems.append(
+                f"{where}: clientBin {client_bin} is not the staged copy {expected_bin}")
 
 
 def _same_bytes(expected, actual, problems, message):

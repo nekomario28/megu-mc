@@ -34,8 +34,7 @@
       "kernel_symbol": "F3Chord::A",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.b_hitboxes",
@@ -45,8 +44,7 @@
       "kernel_symbol": "F3Chord::B",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.c_copy_location",
@@ -56,8 +54,7 @@
       "kernel_symbol": "F3Chord::C",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.d_clear_chat",
@@ -67,8 +64,7 @@
       "kernel_symbol": "F3Chord::D",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.f4_game_mode_switcher",
@@ -78,8 +74,7 @@
       "kernel_symbol": "F3Chord::F4",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.g_chunk_borders",
@@ -89,8 +84,7 @@
       "kernel_symbol": "F3Chord::G",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.h_advanced_tooltips",
@@ -100,8 +94,7 @@
       "kernel_symbol": "F3Chord::H",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.i_copy_target_data",
@@ -111,8 +104,7 @@
       "kernel_symbol": "F3Chord::I",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.n_spectator_toggle",
@@ -122,8 +114,7 @@
       "kernel_symbol": "F3Chord::N",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.p_pause_on_focus_loss",
@@ -133,8 +124,7 @@
       "kernel_symbol": "F3Chord::P",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.q_help_overlay",
@@ -144,8 +134,7 @@
       "kernel_symbol": "F3Chord::Q",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.t_reload_resourcepacks",
@@ -155,8 +144,7 @@
       "kernel_symbol": "F3Chord::T",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.1_profiler_chart",
@@ -166,8 +154,7 @@
       "kernel_symbol": "F3Chord::Key1",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.2_fps_chart",
@@ -177,8 +164,7 @@
       "kernel_symbol": "F3Chord::Key2",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "f3.3_network_chart",
@@ -188,8 +174,7 @@
       "kernel_symbol": "F3Chord::Key3",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "menu.000_generic_9x1",
@@ -2259,8 +2244,7 @@
       "live_consumers": [
         "client-ui/src/layout.rs",
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "hud.actionbar",
@@ -2282,8 +2266,7 @@
       "live_consumers": [
         "client-ui/src/layout.rs",
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "hud.tab_list",
@@ -2328,8 +2311,7 @@
       "kernel_symbol": "DebugChordState::show_debug_overlay",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "hud.subtitles",
@@ -2351,8 +2333,7 @@
       "live_consumers": [
         "client-ui/src/layout.rs",
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "hud.mouse_tweaks",
@@ -2374,8 +2355,7 @@
       "live_consumers": [
         "client-ui/src/layout.rs",
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "physics.raycast_voxel_dda",
@@ -2519,8 +2499,7 @@
       "kernel_symbol": "swap_offhand",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "input.keybind_drop_q",
@@ -2530,8 +2509,7 @@
       "kernel_symbol": "drop_item",
       "live_consumers": [
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "render.block_atlas",
@@ -2618,8 +2596,7 @@
         "client-gpu/src/renderer.rs",
         "client-gpu/src/live_session.rs",
         "client-port/src/asset_pipeline.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "render.cascaded_shadows",
@@ -2875,8 +2852,7 @@
         "client-app/src/protocol.rs",
         "client-app/src/world.rs",
         "client-gpu/src/live_session.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.entity_s2c",
@@ -2887,8 +2863,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-app/src/world.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.ber_s2c",
@@ -2899,8 +2874,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-app/src/world.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.container_s2c",
@@ -2911,8 +2885,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-ui/src/container_screen.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.bossbar_s2c",
@@ -2923,8 +2896,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-ui/src/state.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.tab_list_s2c",
@@ -2935,8 +2907,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-ui/src/state.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.title_s2c",
@@ -2947,8 +2918,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-ui/src/state.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.scoreboard_s2c",
@@ -2959,8 +2929,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-ui/src/state.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.world_s2c_chunk",
@@ -3096,8 +3065,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     },
     {
       "id": "protocol.c2s_use_item",
@@ -3108,8 +3076,7 @@
       "live_consumers": [
         "client-gpu/src/live_session.rs",
         "client-gpu/src/window.rs"
-      ],
-      "status": "planned"
+      ]
     }
   ]
 }

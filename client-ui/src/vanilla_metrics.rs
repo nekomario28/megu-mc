@@ -682,6 +682,132 @@ pub fn chat_visible_rows(window_height: i32, line_height: i32) -> usize {
     (window_height.max(0) / line_height) as usize
 }
 
+// ---------------------------------------------------------------------------
+// Anvil (`AnvilScreen`)
+// ---------------------------------------------------------------------------
+
+/// `AnvilScreen`'s rename text-field sprite box:
+/// `AnvilScreen.renderBg` blits `container/anvil/text_field` — or
+/// `text_field_disabled` while slot 0 is empty — at `i + 59, j + 20` with the
+/// sprite's own `110 × 16` footprint.
+pub const ANVIL_TEXT_FIELD_SPRITE: (i32, i32, i32, i32) = (59, 20, 110, 16);
+
+/// `AnvilScreen.subInit`'s `EditBox`: `new EditBox(font, i + 62, j + 24, 103,
+/// 12, …)`.
+///
+/// This is the editable box *inside* [`ANVIL_TEXT_FIELD_SPRITE`], and it is
+/// the only rectangle that takes clicks: vanilla gives the widget
+/// `setBordered(false)`, so the sprite draws the frame and the box itself
+/// paints just its text at its own origin. The old `(29, 27, 96, 12)`
+/// rectangle sat on the panel's hammer artwork and over the input well.
+pub const ANVIL_TEXT_FIELD_EDIT: (i32, i32, i32, i32) = (62, 24, 103, 12);
+
+/// `AnvilScreen.renderLabels`' repair-cost baseline (`int n = 69`).
+pub const ANVIL_COST_LABEL_Y: i32 = 69;
+
+/// `AnvilScreen.renderLabels`' right inset: the label is drawn right-aligned
+/// at `imageWidth - 8 - font.width(label)`.
+pub const ANVIL_COST_LABEL_RIGHT_INSET: i32 = 8;
+
+/// Padding of the translucent backing box around the repair-cost label:
+/// vanilla fills `(x - 2, y - 2) … (imageWidth - 8 + 2, y + 9 + 2)`.
+pub const ANVIL_COST_BOX_PAD: i32 = 2;
+
+/// `AnvilScreen.renderLabels`' backing box for `text_w` px of cost text, in
+/// panel-local GUI px: `fill(x - 2, 67, imageWidth - 6, 80)` where
+/// `x = imageWidth - 8 - text_w`.
+pub const fn anvil_cost_box(panel_w: i32, text_w: i32) -> (i32, i32, i32, i32) {
+    let pad = ANVIL_COST_BOX_PAD;
+    let x = anvil_cost_label_x(panel_w, text_w) - pad;
+    let y = ANVIL_COST_LABEL_Y - pad;
+    let right = panel_w - ANVIL_COST_LABEL_RIGHT_INSET + pad;
+    let bottom = ANVIL_COST_LABEL_Y + FONT_LINE_HEIGHT as i32 + pad;
+    (x, y, right - x, bottom - y)
+}
+
+/// Right-aligned origin of the repair-cost label inside a `panel_w` panel.
+pub const fn anvil_cost_label_x(panel_w: i32, text_w: i32) -> i32 {
+    panel_w - ANVIL_COST_LABEL_RIGHT_INSET - text_w
+}
+
+// ---------------------------------------------------------------------------
+// Enchanting table (`EnchantmentScreen`)
+// ---------------------------------------------------------------------------
+
+/// `EnchantmentScreen.renderBg`'s offer-row origin (`int n = k + 60`,
+/// `int o = l + 14 + 19 * m`).
+pub const ENCHANT_OFFER_X: i32 = 60;
+/// First offer row's top edge (`l + 14`).
+pub const ENCHANT_OFFER_Y: i32 = 14;
+/// Vertical pitch between offer rows (`19 * m`).
+pub const ENCHANT_OFFER_PITCH: i32 = 19;
+/// Offer-row sprite width — the `108 × 19`
+/// `container/enchanting_table/enchantment_slot` footprint.
+pub const ENCHANT_OFFER_W: i32 = 108;
+/// Offer-row sprite height.
+pub const ENCHANT_OFFER_H: i32 = 19;
+/// Offer rows `EnchantmentMenu` exposes.
+pub const ENCHANT_OFFER_ROWS: usize = 3;
+
+/// Panel-local origin of offer row `row` (`0..3`).
+pub const fn enchant_offer_origin(row: usize) -> (i32, i32) {
+    (
+        ENCHANT_OFFER_X,
+        ENCHANT_OFFER_Y + ENCHANT_OFFER_PITCH * row as i32,
+    )
+}
+
+/// Level-badge inset inside the row sprite: vanilla draws `"" + (m + 1)` at
+/// `(n + 1, o + 1)` so the digit lands on the sprite's orb cell.
+pub const ENCHANT_BADGE_INSET: (i32, i32) = (1, 1);
+
+/// Riddle/name text inset inside the row, right of the orb cell.
+pub const ENCHANT_LABEL_INSET: (i32, i32) = (20, 5);
+
+/// Right inset of the level requirement (`n + 108 - 2 - font.width(cost)`).
+pub const ENCHANT_COST_RIGHT_INSET: i32 = 2;
+/// Baseline offset of the level requirement inside the row (`o + 10`).
+pub const ENCHANT_COST_Y_INSET: i32 = 10;
+
+/// Right-aligned origin of offer row `row`'s level requirement.
+pub const fn enchant_cost_x(row: usize, text_w: i32) -> i32 {
+    let (x, _) = enchant_offer_origin(row);
+    x + ENCHANT_OFFER_W - ENCHANT_COST_RIGHT_INSET - text_w
+}
+
+// ---------------------------------------------------------------------------
+// Beacon (`BeaconScreen`)
+// ---------------------------------------------------------------------------
+
+/// Left column's x inside the `230 × 219` beacon panel.
+pub const BEACON_CELL_X: i32 = 24;
+/// First power row's y — the four `BeaconBlockEntity.BEACON_EFFECTS` tiers
+/// stack from here.
+pub const BEACON_CELL_Y: i32 = 54;
+/// Horizontal distance between the primary (left) and secondary (right)
+/// power columns.
+pub const BEACON_CELL_COL_PITCH: i32 = 48;
+/// Vertical distance between two pyramid tiers.
+pub const BEACON_CELL_ROW_PITCH: i32 = 18;
+/// Power cell width.
+pub const BEACON_CELL_W: i32 = 44;
+/// Power cell height.
+pub const BEACON_CELL_H: i32 = 14;
+
+/// Panel-local origin of the power cell for pyramid `tier` (`1..=4`) in
+/// `column` (`0` = primary, `1` = secondary).
+pub const fn beacon_cell_origin(tier: i16, column: i16) -> (i32, i32) {
+    (
+        BEACON_CELL_X + BEACON_CELL_COL_PITCH * column as i32,
+        BEACON_CELL_Y + BEACON_CELL_ROW_PITCH * (tier as i32 - 1),
+    )
+}
+
+/// `BeaconScreen`'s confirm (`container/beacon/confirm`) cell, bottom right.
+pub const BEACON_CONFIRM_CELL: (i32, i32, i32, i32) = (158, 72, 30, 14);
+/// `BeaconScreen`'s cancel (`container/beacon/cancel`) cell, below confirm.
+pub const BEACON_CANCEL_CELL: (i32, i32, i32, i32) = (158, 90, 30, 14);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +1071,79 @@ mod tests {
         assert_eq!(title_top(720) - 48, 720 / 4);
         assert_eq!(death_btn1_y(720) - 72, 720 / 4);
         assert_eq!(FONT_LINE_HEIGHT, 9);
+    }
+
+    #[test]
+    fn anvil_text_field_is_the_vanilla_edit_box_inside_the_sprite() {
+        // `blitSprite(TEXT_FIELD_SPRITE, i + 59, j + 20, 110, 16)`.
+        assert_eq!(ANVIL_TEXT_FIELD_SPRITE, (59, 20, 110, 16));
+        // `new EditBox(font, i + 62, j + 24, 103, 12, …)` — the bordered=false
+        // box sits 3 px right and 4 px below the sprite's origin, and leaves
+        // a 4 px right margin inside the 110 px sprite (`3 + 103 + 4 = 110`).
+        assert_eq!(ANVIL_TEXT_FIELD_EDIT, (62, 24, 103, 12));
+        let (sx, sy, sw, sh) = ANVIL_TEXT_FIELD_SPRITE;
+        let (ex, ey, ew, eh) = ANVIL_TEXT_FIELD_EDIT;
+        assert!(ex > sx && ey > sy);
+        assert_eq!(ex - sx, 3);
+        assert_eq!(ey - sy, 4);
+        assert_eq!(sx + sw - (ex + ew), 4);
+        assert_eq!(sy + sh - (ey + eh), 0);
+        // The old invented rectangle started at `(29, 27)`, overlapping the
+        // hammer artwork on the left; vanilla's sprite starts at `59` (edit
+        // box at `62`), clear of the hammer.
+        assert!(sx > 29 && ex > 59, "the field starts right of the hammer");
+    }
+
+    #[test]
+    fn anvil_repair_cost_is_right_aligned_with_a_padded_box() {
+        // `AnvilScreen.renderLabels`: x = imageWidth - 8 - font.width(label).
+        assert_eq!(anvil_cost_label_x(176, 0), 168);
+        assert_eq!(anvil_cost_label_x(176, 40), 128);
+        assert_eq!(ANVIL_COST_LABEL_Y, 69);
+        // `fill(x - 2, 67, imageWidth - 6, 80)`.
+        let (x, y, w, h) = anvil_cost_box(176, 40);
+        assert_eq!((x, y), (128 - 2, 69 - 2));
+        assert_eq!(x + w, 176 - 8 + 2);
+        assert_eq!(y + h, 69 + FONT_LINE_HEIGHT as i32 + 2);
+        assert_eq!(w, 40 + 2 * ANVIL_COST_BOX_PAD);
+    }
+
+    #[test]
+    fn enchant_offer_rows_are_the_vanilla_60_14_108_19_grid() {
+        assert_eq!(enchant_offer_origin(0), (60, 14));
+        assert_eq!(enchant_offer_origin(1), (60, 33));
+        assert_eq!(enchant_offer_origin(2), (60, 52));
+        for row in 0..ENCHANT_OFFER_ROWS {
+            let (x, y) = enchant_offer_origin(row);
+            assert_eq!(x, ENCHANT_OFFER_X);
+            assert_eq!(y, ENCHANT_OFFER_Y + ENCHANT_OFFER_PITCH * row as i32);
+            // The three 19 px rows tile the table's left column without gaps.
+            assert_eq!(
+                enchant_offer_origin(row).1 + ENCHANT_OFFER_H,
+                enchant_offer_origin(row + 1).1
+            );
+        }
+        // Requirement right-aligned two pixels inside the 108 px row.
+        assert_eq!(enchant_cost_x(1, 0), 60 + 108 - 2);
+        assert_eq!(enchant_cost_x(1, 9), 60 + 108 - 2 - 9);
+        assert_eq!(ENCHANT_COST_Y_INSET, 10);
+        assert_eq!(ENCHANT_BADGE_INSET, (1, 1));
+    }
+
+    #[test]
+    fn beacon_cells_are_the_two_column_tier_grid() {
+        // `BeaconBlockEntity.BEACON_EFFECTS`'s four tiers, two columns.
+        assert_eq!(beacon_cell_origin(1, 0), (24, 54));
+        assert_eq!(beacon_cell_origin(1, 1), (72, 54));
+        assert_eq!(beacon_cell_origin(2, 0), (24, 72));
+        assert_eq!(beacon_cell_origin(2, 1), (72, 72));
+        assert_eq!(beacon_cell_origin(3, 0), (24, 90));
+        assert_eq!(beacon_cell_origin(4, 0), (24, 108));
+        assert_eq!(beacon_cell_origin(4, 1), (72, 108));
+        // No two cells collide, and the footer pair clears the last row.
+        assert_eq!(BEACON_CELL_Y + BEACON_CELL_ROW_PITCH * 4, 126);
+        assert_eq!(BEACON_CONFIRM_CELL.1, 72);
+        const { assert!(BEACON_CELL_W + BEACON_CELL_X <= BEACON_CELL_X + BEACON_CELL_COL_PITCH) };
+        assert_eq!(BEACON_CANCEL_CELL.1, BEACON_CONFIRM_CELL.1 + 18);
     }
 }

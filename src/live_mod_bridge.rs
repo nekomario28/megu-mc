@@ -12102,16 +12102,21 @@ pub(crate) fn live_mod_dispatch_server_tick_post(tick: u64) {
 /// `EntityDamagePre` on Tier-2 WASM). Returns `None` if cancelled or
 /// `Some(final_amount)` otherwise. Pure Vanilla / 0-mod servers pay only
 /// relaxed atomic checks (~1 ns, zero allocation, zero lock).
+///
+/// `dim` is the dimension the damaged entity lives in, threaded from the damage
+/// owner so the Tier-2 `Tier2EventCtx` reports the real dimension instead of the
+/// Overworld assumption this seam used to make.
 pub(crate) fn live_mod_dispatch_living_damage_pre(
+    dim: DimId,
     entity_id: i32,
     source: &str,
     amount: f32,
 ) -> Option<f32> {
-    let _ = (entity_id, source);
+    let _ = (dim, entity_id, source);
     let damage = amount;
     #[cfg(feature = "mod-suite")]
     let damage = if wasm_host_bridge::is_active() {
-        wasm_host_bridge::dispatch_damage_pre(entity_id, damage)?
+        wasm_host_bridge::dispatch_damage_pre(entity_id, damage, dim)?
     } else {
         damage
     };
@@ -21263,7 +21268,7 @@ mod w22_mod_s2_s4_bridge_tests {
         live_mod_dispatch_server_tick_pre(42);
         live_mod_dispatch_server_tick_post(42);
         assert_eq!(
-            live_mod_dispatch_living_damage_pre(7, "player_attack", 6.5),
+            live_mod_dispatch_living_damage_pre(DimId::Overworld, 7, "player_attack", 6.5),
             Some(6.5)
         );
         assert!(!live_mod_dispatch_custom_payload(

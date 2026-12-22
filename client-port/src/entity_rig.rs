@@ -2987,6 +2987,12 @@ fn fit_box_uv_to_net(mut box_uv: BoxUv, [width, height, depth]: [f32; 3]) -> Box
 }
 
 fn procedural_part_cube(spec: EntityRigSpec, shape: &RigBox, slim_arms: bool) -> PartCubeSpec {
+    // A box that names its own `ModelPart.Cube` skips the positional guess:
+    // the icon's authored part is the fact, and the net it resolves is the
+    // exact texel rectangle Vanilla maps that cube onto.
+    if let Some(slot) = shape.uv_slot {
+        return part_cube_spec(spec.entity_type_id, slot, slim_arms);
+    }
     part_cube_spec(spec.entity_type_id, procedural_uv_slot(spec, shape), slim_arms)
 }
 
@@ -3000,6 +3006,15 @@ struct RigBox {
     uv: Option<[f32; 4]>,
     inflate: f32,
     tint: i32,
+    /// The authored `ModelPart.Cube` this box is, when the rig knows it.
+    ///
+    /// [`procedural_uv_slot`] can only *guess* a slot from a box's position and
+    /// proportions, which is the right default for proxy anatomy but wrong for
+    /// an icon authored against a known `LayerDefinition`: a spider leg and a
+    /// spider abdomen are `LeftLeg` and `Core` no matter how wide the box came
+    /// out. Authoring the slot keeps the net exact; `None` keeps every
+    /// heuristic-derived box on the previous path.
+    uv_slot: Option<RigUvSlot>,
 }
 
 impl From<&CemBox> for RigBox {
@@ -3017,6 +3032,7 @@ impl From<&CemBox> for RigBox {
             uv: Some(value.uv),
             inflate: value.inflate,
             tint: RIG_TINT_DEFAULT,
+            uv_slot: None,
         }
     }
 }
@@ -3839,6 +3855,7 @@ fn add(
             uv: None,
             inflate,
             tint: RIG_TINT_DEFAULT,
+            uv_slot: None,
         },
     );
 }
@@ -3870,6 +3887,7 @@ fn add_tinted(
             uv: None,
             inflate,
             tint,
+            uv_slot: None,
         },
     );
 }
@@ -4015,6 +4033,111 @@ fn add_unit(
 
 /// Ender dragon accent palette slot shared by the sub-builders.
 const DRAGON_ACCENT: i32 = 8;
+
+/// Vanilla `ModelPart.Cube` authoring unit: one block is 16 model pixels.
+///
+/// `PartCubeSpec::model_size` and the `vanilla_cube_model_size` table are both
+/// in this same pixel space, so an icon authored here gets its authored UV net.
+const MODEL_PX_PER_BLOCK: f32 = 16.0;
+
+fn model_px(value: f32) -> f32 {
+    value / MODEL_PX_PER_BLOCK
+}
+
+/// Minimum `x` of a box that grows `width` pixels outward from `side * inner`.
+///
+/// Mirrored limbs hang off a pivot on the body side, so the box occupies
+/// `inner..inner + width` on the right and `-inner - width..-inner` on the left.
+fn outward_origin_x(side: f32, inner: f32, width: f32) -> f32 {
+    if side < 0.0 {
+        -inner - width
+    } else {
+        inner
+    }
+}
+
+/// Emit one authored Vanilla `ModelPart.Cube`.
+///
+/// `origin` is the model-pixel minimum corner (Vanilla's `addBox` origin) and
+/// `size` its model-pixel dimensions, both in this rig's space: feet at `y = 0`,
+/// forward `-Z`. `slot` names the cube's texture rectangle, so a box keeps the
+/// sheet region the `LayerDefinition` assigned it even when it is a detail
+/// plate rather than a limb — [`procedural_uv_slot`] could only guess that from
+/// proportions.
+///
+/// Authoring in pixels is what makes the icons pixel-accurate: the
+/// `vanilla_cube_model_size` net is in the same pixels, so the box UV lands on
+/// the exact texels and [`fit_box_uv_to_net`] never has to widen the sheet.
+#[allow(clippy::too_many_arguments)] // Authored box coordinates; mirrors `add`.
+fn add_px(
+    mesh: &mut ExtrudedMesh,
+    spec: EntityRigSpec,
+    pose: EntityRigPose,
+    part: EntityRigPart,
+    slot: RigUvSlot,
+    origin: [f32; 3],
+    size: [f32; 3],
+    pivot: [f32; 3],
+    rotation: [f32; 3],
+) {
+    add_px_tinted(
+        mesh,
+        spec,
+        pose,
+        part,
+        slot,
+        origin,
+        size,
+        pivot,
+        rotation,
+        RIG_TINT_DEFAULT,
+    );
+}
+
+/// [`add_px`] with an explicit `tint_index` palette slot.
+#[allow(clippy::too_many_arguments)] // Mirrors `add_px`; see its allow note.
+fn add_px_tinted(
+    mesh: &mut ExtrudedMesh,
+    spec: EntityRigSpec,
+    pose: EntityRigPose,
+    part: EntityRigPart,
+    slot: RigUvSlot,
+    origin: [f32; 3],
+    size: [f32; 3],
+    pivot: [f32; 3],
+    rotation: [f32; 3],
+    tint: i32,
+) {
+    let finite = origin
+        .iter()
+        .chain(size.iter())
+        .chain(pivot.iter())
+        .chain(rotation.iter())
+        .all(|v| v.is_finite());
+    if !finite || size.iter().any(|v| *v <= 0.0) {
+        return;
+    }
+    emit_box(
+        mesh,
+        spec,
+        pose,
+        RigBox {
+            part,
+            center: [
+                model_px(origin[0] + size[0] * 0.5),
+                model_px(origin[1] + size[1] * 0.5),
+                model_px(origin[2] + size[2] * 0.5),
+            ],
+            size: size.map(model_px),
+            pivot: pivot.map(model_px),
+            rotation,
+            uv: None,
+            inflate: 0.0,
+            tint,
+            uv_slot: Some(slot),
+        },
+    );
+}
 
 /// Pose-derived motion values shared by the dragon body-part builders.
 #[derive(Clone, Copy)]
@@ -4195,98 +4318,123 @@ fn add_vanilla_ender_dragon(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: 
     dragon_wings(mesh, spec, pose, m);
 }
 
-/// Wither (id 119): three independent skulls, ribcage, spine/tail bones, and
-/// an optional translucent armor shell for the half-health armored state.
+/// Wither (id 119), `WitherBossModel`.
+///
+/// Three independent skulls over a bone skeleton, all at their authored pixels
+/// on the 64×64 `wither.png`: the center `8×8×8` head, the two `6×6×6` flanking
+/// skulls on the shoulders, the `20×3×3` collar plate, a `3×10×3` spine, three
+/// `11×2×2` rib bars, and a two-segment `3×6×3` tail. The skeleton sways with
+/// locomotion while each skull scans on its own phase.
 fn add_vanilla_wither(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    let yaw = pose.base.head_yaw_deg.to_radians();
-    let pitch = pose.base.head_pitch_deg.to_radians();
-    let center_pivot = [0.0, h * 0.72, 0.0];
-    let head_size = [w * 0.72, h * 0.18, w * 0.72];
+    use RigUvSlot as Slot;
+    let base = pose.base;
+    let yaw = base.head_yaw_deg.to_radians();
+    let pitch = base.head_pitch_deg.to_radians();
+    let sway = base.limb_swing.sin() * base.limb_swing_amount * 0.16
+        + (base.swing_progress * PI).sin() * 0.12;
+    let tail_phase = base.age_ticks * 0.18 + base.limb_swing;
 
-    add(mesh, spec, pose, Torso, [0.0, h * 0.55, 0.0], [w * 0.56, h * 0.32, w * 0.48], center_pivot,
-        [0.0; 3], 0.0);
-    // Ribcage slats and the tapering spine/tail beneath the center head.
-    for i in 0..4 {
-        let f = i as f32;
-        add(mesh, spec, pose, Torso, [0.0, h * (0.49 - f * 0.065), 0.0],
-            [w * (0.86 - f * 0.12), h * 0.035, w * 0.42], center_pivot,
-            [0.0, 0.0, (f - 1.5) * 0.035], 0.0);
+    // Ribcage: three `11×2×2` bars, then the `3×10×3` spine behind them and the
+    // `20×3×3` collar across the shoulders.
+    for (index, y) in [15.0_f32, 19.0, 23.0].into_iter().enumerate() {
+        let f = index as f32;
+        add_px(mesh, spec, pose, Torso, Slot::Torso, [-5.5, y, -1.0], [11.0, 2.0, 2.0],
+            [0.0, 12.0, 0.0], [0.0, 0.0, sway * (0.30 + f * 0.18)]);
     }
-    let body_sway = pose.base.limb_swing.sin() * pose.base.limb_swing_amount * 0.12
-        + (pose.base.swing_progress * PI).sin() * 0.10;
-    for i in 0..3 {
-        let f = i as f32;
-        add(mesh, spec, pose, Tail, [0.0, h * (0.31 - f * 0.09), w * 0.03],
-            [w * (0.22 - f * 0.04), h * 0.12, w * (0.22 - f * 0.04)], [0.0, h * 0.38, 0.0],
-            [0.12 * f, body_sway * (f + 1.0), 0.0], 0.0);
+    add_px(mesh, spec, pose, Torso, Slot::Core, [-1.5, 11.0, -1.5], [3.0, 10.0, 3.0],
+        [0.0, 12.0, 0.0], [0.0, 0.0, sway * 0.22]);
+    add_px(mesh, spec, pose, Torso, Slot::Torso, [-10.0, 25.0, -1.5], [20.0, 3.0, 3.0],
+        [0.0, 26.0, 0.0], [0.0, 0.0, sway * 0.30]);
+    // Curved tail: two `3×6×3` segments swaying out of phase.
+    for index in 0..2 {
+        let f = index as f32;
+        let phase = tail_phase - f * 0.9;
+        add_px(mesh, spec, pose, Tail, Slot::Tail,
+            [-1.5 + phase.sin() * (0.4 + f * 0.9), 6.0 - f * 5.0, 0.5 + f * 1.6],
+            [3.0, 6.0, 3.0], [0.0, 12.0, 0.0],
+            [0.0, phase.cos() * 0.22, phase.sin() * 0.16]);
     }
 
-    add(mesh, spec, pose, Head, [0.0, h * 0.82, -w * 0.02], head_size, center_pivot,
-        [pitch, yaw, 0.0], 0.0);
-    // Side heads tilt outward and scan independently with a small age-driven nod.
+    add_px(mesh, spec, pose, Head, Slot::Head, [-4.0, 28.0, -4.0], [8.0, 8.0, 8.0],
+        [0.0, 28.0, 0.0], [pitch, yaw, 0.0]);
+    // The side skulls tilt outward and scan independently, each with its own
+    // inner-fire glint.
     for side in [-1.0_f32, 1.0] {
-        let nod = (pose.base.age_ticks * 0.35 + side).sin() * 0.08 + body_sway * side;
-        let pivot = [side * w * 0.58, h * 0.70, 0.0];
-        add(mesh, spec, pose, Head, [side * w * 0.76, h * 0.74, 0.0],
-            [w * 0.54, h * 0.14, w * 0.54], pivot,
-            [pitch * 0.5 + nod, yaw * 0.35 + side * 0.42, side * 0.10], 0.0);
+        let nod = (base.age_ticks * 0.30 + side).sin() * 0.10 + sway * side;
+        add_px(mesh, spec, pose, Head,
+            if side < 0.0 { Slot::EarLeft } else { Slot::EarRight },
+            [side * 10.0 - 3.0, 26.0, -3.0], [6.0, 6.0, 6.0], [side * 8.0, 28.0, 0.0],
+            [pitch * 0.4 + nod, yaw * 0.3, -side * 0.22]);
+        add_px_tinted(mesh, spec, pose, Core, Slot::Head,
+            [side * 10.0 - 1.5, 27.0, -4.8], [3.0, 3.0, 0.8], [side * 10.0, 28.0, 0.0],
+            [0.0; 3], 9);
     }
+    add_px_tinted(mesh, spec, pose, Core, Slot::Head, [-1.5, 29.0, -4.8], [3.0, 3.0, 0.8],
+        [0.0, 28.0, 0.0], [0.0; 3], 9);
     if pose.wither_armored {
-        // Transparent armor is represented by slightly inflated shell plates;
-        // the renderer resolves translucency from the shell part/material.
-        add(mesh, spec, pose, Shell, [0.0, h * 0.61, 0.0], [w * 0.92, h * 0.46, w * 0.72],
-            center_pivot, [0.0; 3], w * 0.025);
-        add(mesh, spec, pose, Shell, [0.0, h * 0.82, -w * 0.02], head_size, center_pivot,
-            [pitch, yaw, 0.0], w * 0.025);
+        // Below half health the wither is wrapped in the translucent armor
+        // shell; the renderer resolves translucency from the `Shell` part.
+        add_px(mesh, spec, pose, Shell, Slot::Torso, [-11.0, 12.0, -2.0], [22.0, 18.0, 4.0],
+            [0.0, 12.0, 0.0], [0.0; 3]);
+        add_px(mesh, spec, pose, Shell, Slot::Head, [-4.4, 27.6, -4.4], [8.8, 8.8, 8.8],
+            [0.0, 28.0, 0.0], [pitch, yaw, 0.0]);
     }
 }
 
-/// Warden (id 116): wide horned head with vibrating tendrils, barrel chest,
-/// pulsing soul core, and heavy articulated arms/legs.
+/// Warden (id 116), `WardenModel`.
+///
+/// The full authored skeleton on the 128×128 sheet: `16×16×10` head flanked by
+/// the two `16×16×1` sculk ear fins, four `1.5×10×1.5` face tendrils, the
+/// `18×21×11` ribcage with its `9×21×1` glowing core, `8×28×8` arms and
+/// `6×13×6` legs. The sculk accents (fins, tendrils, core) pulse together.
 fn add_vanilla_warden(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    let pulse = 1.0 + (pose.base.age_ticks * 0.45).sin() * 0.10;
-
-    add(mesh, spec, pose, Torso, [0.0, h * 0.58, 0.0], [w * 1.12, h * 0.38, w * 0.72],
-        [0.0, h * 0.68, 0.0], [0.0; 3], 0.0);
-    add_tinted(mesh, spec, pose, Core, [0.0, h * 0.62, -w * 0.39],
-        [w * 0.34 * pulse, h * 0.12 * pulse, w * 0.08], [0.0, h * 0.62, -w * 0.30], [0.0; 3], 0.0,
-        9);
-    let head_pivot = [0.0, h * 0.78, 0.0];
-    add(mesh, spec, pose, Head, [0.0, h * 0.86, -w * 0.02], [w * 1.12, h * 0.22, w * 0.86],
-        head_pivot, [0.0; 3], 0.0);
-    // Wide antler-like horns.
+    use RigUvSlot as Slot;
+    let base = pose.base;
+    let pulse = (base.age_ticks * 0.45).sin();
+    for (part, slot, side) in [
+        (LeftLeg, Slot::LeftLeg, -1.0_f32),
+        (RightLeg, Slot::RightLeg, 1.0_f32),
+    ] {
+        add_px(mesh, spec, pose, part, slot, [side * 6.0 - 3.0, 0.0, -3.0], [6.0, 13.0, 6.0],
+            [side * 6.0, 13.0, 0.0], [0.0; 3]);
+    }
+    add_px(mesh, spec, pose, Torso, Slot::Torso, [-9.0, 13.0, -5.5], [18.0, 21.0, 11.0],
+        [0.0, 13.0, 0.0], [0.0; 3]);
     for side in [-1.0_f32, 1.0] {
-        add(mesh, spec, pose, Head, [side * w * 0.70, h * 0.91, 0.0],
-            [w * 0.46, h * 0.07, w * 0.16], head_pivot, [0.0, 0.0, side * 0.35], 0.0);
-        add(mesh, spec, pose, Head, [side * w * 0.91, h * 0.98, 0.0],
-            [w * 0.15, h * 0.16, w * 0.13], head_pivot, [0.0, 0.0, side * 0.18], 0.0);
-        // Four independently vibrating tendrils (two per side).
+        let rib_x = if side < 0.0 { -10.0 } else { 9.0 };
+        add_px(mesh, spec, pose, Torso, Slot::Torso, [rib_x, 14.0, -4.0], [1.0, 18.0, 8.0],
+            [0.0, 24.0, 0.0], [0.0; 3]);
+    }
+    add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-4.5, 14.0, -6.2], [9.0, 21.0, 1.0],
+        [0.0, 24.0, 0.0], [0.0; 3], 9);
+    add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-2.5 + pulse * 0.3, 20.0, -6.8],
+        [5.0, 7.0, 0.6], [0.0, 24.0, 0.0], [0.0; 3], 9);
+    add_px(mesh, spec, pose, Head, Slot::Head, [-8.0, 34.0, -5.0], [16.0, 16.0, 10.0],
+        [0.0, 34.0, 0.0], [0.0; 3]);
+    for side in [-1.0_f32, 1.0] {
+        // The ear fins are `16×16×1` plates hinged at the head's own side, so
+        // they extend a full block outward instead of overlapping the skull.
+        let fin_x = if side < 0.0 { -24.0 } else { 8.0 };
+        add_px_tinted(mesh, spec, pose, Head,
+            if side < 0.0 { Slot::EarLeft } else { Slot::EarRight },
+            [fin_x, 34.0, -0.5], [16.0, 16.0, 1.0], [side * 8.0, 42.0, 0.0],
+            [0.0, side * (0.18 + pulse * 0.06), side * (0.10 + pulse * 0.05)], 9);
         for index in 0..2 {
             let f = index as f32;
-            let vibration = (pose.base.age_ticks * 1.7 + side * 0.8 + f * 1.9).sin() * 0.18;
-            add_tinted(mesh, spec, pose, Head,
-                [ side * w * (0.28 + f * 0.20), h * (0.76 - f * 0.035), -w * 0.34, ],
-                [w * 0.055, h * 0.18, w * 0.055], head_pivot,
-                [vibration, 0.0, side * (0.15 + f * 0.10)], 0.0, 9);
+            let sway = (base.age_ticks * 1.1 + side + f * 1.9).sin() * 0.20;
+            add_px_tinted(mesh, spec, pose, Head, Slot::Head,
+                [side * (5.0 - f * 2.0) - 0.75, 30.0 - f * 2.0, -5.0], [1.5, 10.0, 1.5],
+                [side * 5.0, 36.0, -4.0], [sway, 0.0, side * (0.12 + f * 0.10)], 9);
         }
     }
-    for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
-        let shoulder = [side * w * 0.70, h * 0.70, 0.0];
-        add(mesh, spec, pose, part, [side * w * 0.88, h * 0.47, 0.0],
-            [w * 0.34, h * 0.48, w * 0.38], shoulder, [0.0; 3], 0.0);
-        add(mesh, spec, pose, part, [side * w * 0.91, h * 0.20, -w * 0.02],
-            [w * 0.40, h * 0.17, w * 0.44], shoulder, [0.0; 3], 0.0);
-    }
-    for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
-        let hip = [side * w * 0.28, h * 0.39, 0.0];
-        add(mesh, spec, pose, part, [side * w * 0.30, h * 0.20, 0.0],
-            [w * 0.34, h * 0.40, w * 0.38], hip, [0.0; 3], 0.0);
+    for (part, slot, side) in [
+        (LeftArm, Slot::LeftArm, -1.0_f32),
+        (RightArm, Slot::RightArm, 1.0_f32),
+    ] {
+        add_px(mesh, spec, pose, part, slot, [side * 11.0 - 4.0, 5.0, -4.0], [8.0, 28.0, 8.0],
+            [side * 11.0, 33.0, 0.0], [0.0; 3]);
     }
 }
 
@@ -4332,25 +4480,30 @@ fn add_vanilla_guardian(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Enti
     }
 }
 
-/// Ghast (id 45): large floating cube head/body and nine independently waving
-/// tentacles hanging below it.
+/// Ghast (id 45), `GhastModel`.
+///
+/// One `16×16×16` cube and nine `4×9..11×4` tentacles hanging in a 3×3 grid,
+/// all in authored pixels. The uniform scale is the registry's own collision
+/// width, which carries the renderer's enlargement without a second constant:
+/// the tentacles end above the sole plane exactly as a floating ghast's do.
 fn add_vanilla_ghast(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    add(mesh, spec, pose, Core, [0.0, h * 0.69, 0.0], [w * 0.88, h * 0.55, w * 0.88],
-        [0.0, h * 0.82, 0.0], [0.0; 3], 0.0);
+    use RigUvSlot as Slot;
+    let base = pose.base;
+    let scale = spec.width.clamp(0.5, 8.0);
+    let px = |v: [f32; 3]| v.map(|value| value * scale);
+    add_px(mesh, spec, pose, Torso, Slot::Core, px([-8.0, 12.0, -8.0]),
+        px([16.0, 16.0, 16.0]), px([0.0, 16.0, 0.0]), [0.0; 3]);
     for ix in -1..=1 {
         for iz in -1..=1 {
             let index = (ix + 1) * 3 + (iz + 1);
-            let phase = pose.base.age_ticks * 0.55 + f32::from(index as u8) * 0.73;
-            let x = ix as f32 * w * 0.24;
-            let z = iz as f32 * w * 0.24;
-            let pivot = [x, h * 0.43, z];
-            add(mesh, spec, pose, Tail,
-                [ x + phase.sin() * w * 0.025, h * 0.25, z + phase.cos() * w * 0.018, ],
-                [w * 0.11, h * 0.38, w * 0.11], pivot,
-                [phase.sin() * 0.15, 0.0, phase.cos() * 0.13], 0.0);
+            let phase = base.age_ticks * 0.55 + index as f32 * 0.73;
+            let length = 9.0 + (index % 3) as f32;
+            let x = ix as f32 * 5.0;
+            let z = iz as f32 * 5.0;
+            add_px(mesh, spec, pose, Tail, Slot::Tail, px([x - 2.0, 12.0 - length, z - 2.0]),
+                px([4.0, length, 4.0]), px([x, 12.0, z]),
+                [phase.sin() * 0.16, 0.0, phase.cos() * 0.14]);
         }
     }
 }
@@ -4377,34 +4530,45 @@ fn add_vanilla_blaze(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityR
     }
 }
 
-/// Breeze (id 12): floating head, two orbiting wind-rod rings, and a tapered
-/// wind-cloak cone. Rods counter-rotate so even a static pose reads as moving air.
+/// Breeze (id 12), `BreezeModel`.
+///
+/// Floating `8×8×8` head with the two lowered brow plates and pale eye pair,
+/// the central `2×16×2` wind rod spinning on its own axis, and three concentric
+/// swirl tiers of four rods each that counter-rotate around it. Twelve swirl
+/// rods is exactly the count the wind overlay paints.
 fn add_vanilla_breeze(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    add(mesh, spec, pose, Head, [0.0, h * 0.83, 0.0], [w * 0.58, h * 0.24, w * 0.58],
-        [0.0, h * 0.72, 0.0], [0.0; 3], 0.0);
-    for tier in 0..2 {
-        let direction = if tier == 0 { 1.0_f32 } else { -1.0 };
-        for index in 0..6 {
-            let angle = direction * pose.base.age_ticks * 0.85
-                + index as f32 * TAU / 6.0
-                + tier as f32 * 0.4;
-            let radius = w * (0.48 + tier as f32 * 0.18);
-            let x = angle.cos() * radius;
-            let z = angle.sin() * radius;
-            let y = h * (0.54 + tier as f32 * 0.13);
-            add_tinted(mesh, spec, pose, Other, [x, y, z], [w * 0.075, h * 0.28, w * 0.075],
-                [x, y - h * 0.12, z], [0.2, angle, direction * 0.15], 0.0, 5);
-        }
+    use RigUvSlot as Slot;
+    let base = pose.base;
+    let spin = base.age_ticks * 0.55 + base.limb_swing * 0.35;
+    add_px(mesh, spec, pose, Head, Slot::Head, [-4.0, 18.0, -4.0], [8.0, 8.0, 8.0],
+        [0.0, 18.0, 0.0], [0.0; 3]);
+    for side in [-1.0_f32, 1.0] {
+        let brow_x = if side < 0.0 { -4.0 } else { 0.0 };
+        add_px(mesh, spec, pose, Head,
+            if side < 0.0 { Slot::EyeLeft } else { Slot::EyeRight },
+            [brow_x, 23.0, -4.6], [4.0, 2.0, 1.0], [0.0, 18.0, 0.0],
+            [0.0, 0.0, side * 0.22]);
+        add_px_tinted(mesh, spec, pose, Head, Slot::Head, [side * 3.0 - 1.0, 20.0, -4.4],
+            [2.0, 2.0, 0.8], [0.0, 18.0, 0.0], [0.0; 3], 10);
     }
-    // Cloak cone: stacked, yawed thin plates tapering downward.
-    for i in 0..4 {
-        let f = i as f32;
-        add(mesh, spec, pose, Torso, [0.0, h * (0.47 - f * 0.10), 0.0],
-            [w * (0.58 - f * 0.09), h * 0.09, w * (0.58 - f * 0.09)], [0.0, h * 0.58, 0.0],
-            [0.0, pose.base.age_ticks * 0.35 + f * 0.35, 0.0], 0.0);
+    add_px_tinted(mesh, spec, pose, Core, Slot::Rod, [-1.0, 2.0, -1.0], [2.0, 16.0, 2.0],
+        [0.0, 10.0, 0.0], [0.0, spin * 1.6, 0.0], 7);
+    for tier in 0..3 {
+        let f = tier as f32;
+        let direction = if tier % 2 == 0 { 1.0_f32 } else { -1.0 };
+        let radius = 6.0 + f * 2.0;
+        let y = 8.0 + f * 5.0;
+        for index in 0..4 {
+            let angle = direction * spin * (1.0 + f * 0.35)
+                + index as f32 * TAU / 4.0
+                + f * 0.4;
+            let (sine, cosine) = angle.sin_cos();
+            let x = cosine * radius;
+            let z = sine * radius;
+            add_px_tinted(mesh, spec, pose, Other, Slot::Rod, [x - 1.0, y - 4.0, z - 1.0],
+                [2.0, 8.0, 2.0], [x, y, z], [0.0, angle, direction * 0.12], 5);
+        }
     }
 }
 
@@ -5104,41 +5268,44 @@ fn add_humanoid_rig(
     add_humanoid_attachments(mesh, spec, pose, &dims);
 }
 
-/// Iron golem (id 57): broad torso, villager-like nose, very long arms, and
-/// heavy legs. The proportions intentionally dwarf the standard biped instead
-/// of merely scaling it uniformly.
+/// Iron golem (id 57), `IronGolemModel`.
+///
+/// The whole authored skeleton on the 128×128 sheet: `8×10×8` head with the
+/// `2×4×2` villager nose, the huge `18×12×11` chest over the narrow `9×5×6`
+/// waist, `4×30×6` arms hanging from the shoulders, and `6×16×5` legs. The
+/// arms are long enough that `IronGolemModel` lets the hands reach the sole
+/// plane, so their model-pixel origin sits two pixels under it.
 fn add_vanilla_iron_golem(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    let head_pivot = [0.0, h * 0.79, 0.0];
-    add(mesh, spec, pose, Torso, [0.0, h * 0.61, 0.0], [w * 0.95, h * 0.36, w * 0.55],
-        [0.0, h * 0.72, 0.0], [0.0; 3], 0.0);
-    add(mesh, spec, pose, Torso, [0.0, h * 0.38, 0.0], [w * 0.70, h * 0.16, w * 0.44],
-        [0.0, h * 0.72, 0.0], [0.0; 3], 0.0);
-    add(mesh, spec, pose, Head, [0.0, h * 0.86, -w * 0.02], [w * 0.55, h * 0.16, w * 0.50],
-        head_pivot, [0.0; 3], 0.0);
-    add(mesh, spec, pose, Head, [0.0, h * 0.81, -w * 0.36], [w * 0.14, h * 0.10, w * 0.20],
-        head_pivot, [0.0; 3], 0.0);
-    for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
-        let pivot = [side * w * 0.55, h * 0.73, 0.0];
-        add(mesh, spec, pose, part, [side * w * 0.66, h * 0.43, 0.0],
-            [w * 0.22, h * 0.62, w * 0.28], pivot, [0.0; 3], 0.0);
-        add(mesh, spec, pose, part, [side * w * 0.66, h * 0.12, -w * 0.01],
-            [w * 0.28, h * 0.13, w * 0.32], pivot, [0.0; 3], 0.0);
+    use RigUvSlot as Slot;
+    add_px(mesh, spec, pose, Head, Slot::Head, [-4.0, 28.0, -4.0], [8.0, 10.0, 8.0],
+        [0.0, 28.0, 0.0], [0.0; 3]);
+    add_px(mesh, spec, pose, Head, Slot::Nose, [-1.0, 30.0, -5.5], [2.0, 4.0, 2.0],
+        [0.0, 28.0, 0.0], [0.0; 3]);
+    add_px(mesh, spec, pose, Torso, Slot::Torso, [-9.0, 16.0, -5.5], [18.0, 12.0, 11.0],
+        [0.0, 17.0, 0.0], [0.0; 3]);
+    add_px(mesh, spec, pose, Torso, Slot::TorsoOverlay, [-4.5, 13.0, -3.0], [9.0, 5.0, 6.0],
+        [0.0, 16.0, 0.0], [0.0; 3]);
+    for (part, slot, side) in [
+        (LeftArm, Slot::LeftArm, -1.0_f32),
+        (RightArm, Slot::RightArm, 1.0_f32),
+    ] {
+        add_px(mesh, spec, pose, part, slot, [side * 11.0 - 2.0, -2.0, -3.0], [4.0, 30.0, 6.0],
+            [side * 11.0, 28.0, 0.0], [0.0, 0.0, side * 0.06]);
     }
-    for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
-        let pivot = [side * w * 0.24, h * 0.34, 0.0];
-        add(mesh, spec, pose, part, [side * w * 0.25, h * 0.17, 0.0],
-            [w * 0.28, h * 0.34, w * 0.34], pivot, [0.0; 3], 0.0);
+    for (part, slot, side) in [
+        (LeftLeg, Slot::LeftLeg, -1.0_f32),
+        (RightLeg, Slot::RightLeg, 1.0_f32),
+    ] {
+        add_px(mesh, spec, pose, part, slot, [side * 4.0 - 3.0, 0.0, -2.5], [6.0, 16.0, 5.0],
+            [side * 4.0, 16.0, 0.0], [0.0; 3]);
     }
     if pose.main_hand_item {
-        // The golem's poppy: stem and blossom attached to the right hand.
-        add_tinted(mesh, spec, pose, RightArm, [w * 0.68, h * 0.21, -w * 0.21],
-            [w * 0.035, h * 0.20, w * 0.035], [w * 0.55, h * 0.73, 0.0], [-0.35, 0.0, 0.0], 0.0,
-            25);
-        add_tinted(mesh, spec, pose, RightArm, [w * 0.68, h * 0.31, -w * 0.25],
-            [w * 0.12, h * 0.07, w * 0.12], [w * 0.55, h * 0.73, 0.0], [-0.35, 0.0, 0.0], 0.0, 26);
+        // The golem's poppy: stem and blossom held in the right hand.
+        add_px_tinted(mesh, spec, pose, RightArm, Slot::RightArm, [9.0, 1.0, -6.0],
+            [1.0, 6.0, 1.0], [11.0, 28.0, 0.0], [-0.35, 0.0, 0.0], 25);
+        add_px_tinted(mesh, spec, pose, RightArm, Slot::RightArm, [8.0, 7.0, -6.5],
+            [3.0, 2.0, 3.0], [11.0, 28.0, 0.0], [-0.35, 0.0, 0.0], 26);
     }
 }
 
@@ -5177,29 +5344,37 @@ fn add_vanilla_enderman(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Enti
     }
 }
 
-/// Creeper (id 23): tall headless-neck torso, four stubby diagonal-gait legs,
-/// and a swelling factor used by the primed flashing animation.
+/// Creeper (id 23), `CreeperModel`.
+///
+/// Authored at the model's own pixel size on the 64×32 `creeper.png`: the full
+/// `8×8×8` head fused onto an armless `8×12×4` torso, and four `4×6×4` corner
+/// legs hanging from `y = 6`. The legs are bound in diagonal pairs (`LeftLeg`
+/// takes front-left and back-right) so the shared [`articulation`] stride draws
+/// Vanilla's diagonal gait without a second animation path.
 fn add_vanilla_creeper(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
+    use RigUvSlot as Slot;
+    // A primed creeper swells by 28 % before the blast.
     let swell = 1.0 + pose.swell_amount * 0.28;
-    add(mesh, spec, pose, Torso, [0.0, h * 0.48, 0.0],
-        [w * 0.58 * swell, h * 0.58 * swell, w * 0.45 * swell], [0.0, h * 0.60, 0.0], [0.0; 3],
-        0.0);
-    // Creeper head is fused directly atop the torso: no visible neck.
-    add(mesh, spec, pose, Head, [0.0, h * 0.86, -w * 0.01],
-        [w * 0.66 * swell, h * 0.24 * swell, w * 0.66 * swell], [0.0, h * 0.72, 0.0], [0.0; 3],
-        0.0);
-    for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
-        for (z, phase) in [(-0.20_f32, 0.0_f32), (0.22, PI)] {
-            let pivot = [side * w * 0.20, h * 0.24, z * w];
-            let gait = (pose.base.limb_swing + phase + if side < 0.0 { 0.0 } else { PI }).cos()
-                * pose.base.limb_swing_amount
-                * 0.35;
-            add(mesh, spec, pose, part, [pivot[0], h * 0.11, pivot[2]],
-                [w * 0.22, h * 0.22, w * 0.24], pivot, [gait, 0.0, side * 0.06], 0.0);
-        }
+    let px = |v: [f32; 3]| v.map(|value| value * swell);
+    add_px(mesh, spec, pose, Head, Slot::Head, px([-4.0, 18.0, -4.0]), px([8.0, 8.0, 8.0]),
+        px([0.0, 18.0, 0.0]), [0.0; 3]);
+    // The creeper head is fused directly atop the torso: no visible neck.
+    add_px(mesh, spec, pose, Torso, Slot::Torso, px([-4.0, 6.0, -2.0]), px([8.0, 12.0, 4.0]),
+        px([0.0, 6.0, 0.0]), [0.0; 3]);
+    for (x, z) in [
+        (-2.0_f32, -3.0_f32),
+        (2.0, -3.0),
+        (-2.0, 3.0),
+        (2.0, 3.0),
+    ] {
+        let (part, slot) = if (x < 0.0) == (z < 0.0) {
+            (LeftLeg, Slot::LeftLeg)
+        } else {
+            (RightLeg, Slot::RightLeg)
+        };
+        add_px(mesh, spec, pose, part, slot, px([x - 2.0, 0.0, z - 2.0]), px([4.0, 6.0, 4.0]),
+            px([x, 6.0, z]), [0.0; 3]);
     }
 }
 
@@ -5710,47 +5885,56 @@ fn add_vanilla_rabbit(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Entity
 
 /// Spider/cave spider: cephalothorax, abdomen, eye cluster, and eight long
 /// jointed legs with alternating lift phase.
+/// Spider (id 100) and cave spider (id 16), `SpiderModel`.
+///
+/// The full arthropod on the 64×32 sheet: an `8×8×8` head ahead of the `6×6×6`
+/// thorax, the `10×8×12` abdomen behind it, two chelicerae under the face, and
+/// eight `16×2×2` legs splayed outward and downward from four pivots per side.
+/// `CaveSpiderRenderer` draws this same model under `scale(0.7)`, which the
+/// registry name — not the collision box — is the fact for.
 fn add_vanilla_spider(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    add(mesh, spec, pose, Core, [0.0, h * 0.58, w * 0.18], [w * 0.52, h * 0.48, w * 0.48],
-        [0.0, h * 0.55, 0.0], [0.0; 3], 0.0);
-    add(mesh, spec, pose, Torso, [0.0, h * 0.52, -w * 0.17], [w * 0.44, h * 0.36, w * 0.36],
-        [0.0, h * 0.55, 0.0], [0.0; 3], 0.0);
-    // Vanilla spiders have a distinct small head cube ahead of the
-    // cephalothorax; the eye accents below are only facial detail.
-    add(
-        mesh,
-        spec,
-        pose,
-        Head,
-        [0.0, h * 0.52, -w * 0.34],
-        [w * 0.28, h * 0.30, w * 0.22],
-        [0.0, h * 0.54, -w * 0.20],
-        [0.0; 3],
-        0.0,
-    );
+    use RigUvSlot as Slot;
+    // `CaveSpiderRenderer.scale` draws this same model under `scale(0.7)`.
+    // The species is the only fact that carries that constant: its protocol id
+    // and its canonical name are the same registry row, so either identifies
+    // it and neither can leave the scale silently at `1.0`.
+    let cave_spider = spec.entity_type_id == 16 || spec.name == "minecraft:cave_spider";
+    let scale = if cave_spider { 0.7 } else { 1.0 };
+    let px = |v: [f32; 3]| v.map(|value| value * scale);
+    add_px(mesh, spec, pose, Head, Slot::Head, px([-4.0, 8.0, -13.0]), px([8.0, 8.0, 8.0]),
+        px([0.0, 12.0, -9.0]), [0.0; 3]);
+    add_px(mesh, spec, pose, Torso, Slot::Torso, px([-3.0, 9.0, -4.0]), px([6.0, 6.0, 6.0]),
+        px([0.0, 12.0, 0.0]), [0.0; 3]);
+    add_px(mesh, spec, pose, Torso, Slot::Core, px([-5.0, 7.0, 2.0]), px([10.0, 8.0, 12.0]),
+        px([0.0, 11.0, 8.0]), [0.0; 3]);
     for side in [-1.0_f32, 1.0] {
-        for eye in 0..3 {
-            add_tinted(mesh, spec, pose, Head,
-                [ side * w * (0.06 + eye as f32 * 0.055), h * (0.58 - eye as f32 * 0.04), -w * 0.37, ],
-                [w * 0.045, h * 0.045, w * 0.025], [0.0, h * 0.54, -w * 0.20], [0.0; 3], 0.0, 43);
-        }
+        add_px(mesh, spec, pose, Head, Slot::Other, px([side * 3.0 - 1.0, 5.0, -15.0]),
+            px([2.0, 3.0, 2.0]), px([0.0, 12.0, -9.0]), [0.2, 0.0, 0.0]);
     }
-    for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+    // Alternate legs bind to `LeftLeg`/`RightLeg` so the shared stride draws
+    // Vanilla's diagonal stride; the fan-out comes from the authored yaw. Each
+    // leg is the `16×2×2` beam plus a claw pad at its tip, both sampling the
+    // `texOffs(18,0)` leg strip (`SpiderModel`'s mirrored pair).
+    for side in [-1.0_f32, 1.0] {
         for index in 0..4 {
             let f = index as f32;
-            let z = (f - 1.5) * w * 0.18;
-            let pivot = [side * w * 0.22, h * 0.52, z];
-            let lift = (pose.base.limb_swing + f * FRAC_PI_2 + if side < 0.0 { 0.0 } else { PI })
-                .cos()
-                * pose.base.limb_swing_amount
-                * 0.18;
-            add(mesh, spec, pose, part, [side * w * 0.43, h * 0.43, z],
-                [w * 0.48, h * 0.09, w * 0.07], pivot, [lift, (f - 1.5) * 0.14, side * 0.42], 0.0);
-            add(mesh, spec, pose, part, [side * w * 0.65, h * 0.25, z],
-                [w * 0.08, h * 0.38, w * 0.06], pivot, [lift, (f - 1.5) * 0.14, side * 0.15], 0.0);
+            let z = -3.0 + f * 2.0;
+            let group_left = (index + if side > 0.0 { 1 } else { 0 }) % 2 == 0;
+            let (part, slot) = if group_left {
+                (LeftLeg, Slot::LeftLeg)
+            } else {
+                (RightLeg, Slot::RightLeg)
+            };
+            let spread = (1.5 - f) * 0.34 * side;
+            let pivot = px([side * 4.0, 12.0, z]);
+            let rotation = [0.0, spread, -side * 0.76];
+            add_px(mesh, spec, pose, part, slot,
+                px([outward_origin_x(side, 4.0, 16.0), 11.0, z - 1.0]), px([16.0, 2.0, 2.0]),
+                pivot, rotation);
+            add_px(mesh, spec, pose, part, slot,
+                px([outward_origin_x(side, 20.0, 3.0), 11.0, z - 1.0]), px([3.0, 2.0, 2.0]),
+                pivot, rotation);
         }
     }
 }
@@ -6092,82 +6276,105 @@ fn add_cube_frame(
     }
 }
 
-/// Boat/chest boat: open hull with bottom, side walls, bow/stern transoms,
-/// seat slats, paddles, and an optional centered chest.
+/// Boat (id 10) and chest boat (id 17), `BoatModel`.
+///
+/// A hollow hull instead of a solid brick: one floor plank, two side walls and
+/// two transoms around an empty interior, gunwale rails on top, two seat slats
+/// and two paddles stowed along the sides. Id 17 drops a chest into the stern
+/// half. Every panel is authored on the 128×64 `boat.png` net.
 fn add_vanilla_boat(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    add(mesh, spec, pose, Core, [0.0, h * 0.16, 0.0], [w * 0.78, h * 0.16, w * 0.82], [0.0; 3],
-        [0.0; 3], 0.0);
+    use RigUvSlot as Slot;
+    add_px(mesh, spec, pose, Core, Slot::Shell, [-10.0, 2.0, -12.0], [20.0, 3.0, 24.0],
+        [0.0, 2.0, 0.0], [0.0; 3]);
     for side in [-1.0_f32, 1.0] {
-        add(mesh, spec, pose, Shell, [side * w * 0.43, h * 0.43, 0.0],
-            [w * 0.10, h * 0.52, w * 0.84], [0.0; 3], [0.0, 0.0, -side * 0.12], 0.0);
-        add(mesh, spec, pose, Shell, [side * w * 0.28, h * 0.49, -w * 0.43],
-            [w * 0.34, h * 0.45, w * 0.10], [0.0; 3], [0.0, side * 0.35, 0.0], 0.0);
-        // Paddles stowed along the gunwales.
-        add_tinted(mesh, spec, pose, Other, [side * w * 0.48, h * 0.70, w * 0.06],
-            [w * 0.055, h * 0.08, w * 0.62], [0.0; 3], [0.0, side * 0.08, 0.0], 0.0, 54);
-        add_tinted(mesh, spec, pose, Other, [side * w * 0.48, h * 0.70, -w * 0.32],
-            [w * 0.16, h * 0.10, w * 0.20], [0.0; 3], [0.0, side * 0.08, 0.0], 0.0, 54);
+        add_px(mesh, spec, pose, Shell, Slot::Shell,
+            [outward_origin_x(side, 10.0, 3.0), 3.0, -12.0], [3.0, 9.0, 24.0],
+            [0.0, 3.0, 0.0], [0.0; 3]);
+        add_px(mesh, spec, pose, Shell, Slot::Shell,
+            [outward_origin_x(side, 9.5, 4.0), 12.0, -12.5], [4.0, 1.5, 25.0],
+            [0.0, 12.0, 0.0], [0.0; 3]);
+        // Paddles lie along the gunwales; a boat has no arm articulation.
+        add_px(mesh, spec, pose, Other,
+            if side < 0.0 { Slot::LeftArm } else { Slot::RightArm },
+            [outward_origin_x(side, 10.0, 2.0), 6.0, -9.0], [2.0, 2.0, 18.0],
+            [0.0, 6.0, 0.0], [0.0, side * 0.08, 0.0]);
     }
-    add(mesh, spec, pose, Shell, [0.0, h * 0.43, w * 0.43], [w * 0.74, h * 0.48, w * 0.10],
-        [0.0; 3], [0.10, 0.0, 0.0], 0.0);
-    for z in [-0.16_f32, 0.18] {
-        add_tinted(mesh, spec, pose, Other, [0.0, h * 0.48, z * w], [w * 0.64, h * 0.08, w * 0.10],
-            [0.0; 3], [0.0; 3], 0.0, 55);
+    for z in [-13.0_f32, 10.0] {
+        add_px(mesh, spec, pose, Shell, Slot::Shell, [-10.0, 3.0, z], [20.0, 9.0, 3.0],
+            [0.0, 3.0, 0.0], [0.0; 3]);
+    }
+    for z in [-6.0_f32, 4.0] {
+        add_px(mesh, spec, pose, Core, Slot::Core, [-8.0, 6.0, z], [16.0, 2.0, 2.0],
+            [0.0, 6.0, 0.0], [0.0; 3]);
     }
     if spec.entity_type_id == 17 {
-        add_tinted(mesh, spec, pose, Core, [0.0, h * 0.72, w * 0.18],
-            [w * 0.42, h * 0.48, w * 0.34], [0.0; 3], [0.0; 3], 0.0, 56);
+        // Chest boat: the chest rides in the stern half of the open hull.
+        add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-5.0, 6.0, 3.0], [10.0, 8.0, 8.0],
+            [0.0, 6.0, 3.0], [0.0; 3], 56);
     }
 }
 
-/// Minecart tub plus optional chest/furnace/TNT/hopper/spawner/command-block
-/// cargo. The tub is five walls: bottom plus four side plates.
+/// Minecart and its cargo variants, `MinecartModel`.
+///
+/// An open-top metal tub: a floor plate, two side walls, two end walls and four
+/// corner caps around an empty interior, with floor ribs so the open volume
+/// reads as a cart. The cargo variants keep their own block cubes sitting on the
+/// floor instead of filling the tub.
 fn add_vanilla_minecart(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let w = spec.width;
-    let h = spec.height;
-    add(mesh, spec, pose, Core, [0.0, h * 0.18, 0.0], [w * 0.78, h * 0.12, w * 0.70], [0.0; 3],
-        [0.0; 3], 0.0);
+    use RigUvSlot as Slot;
+    let floor_top = 6.0_f32;
+    add_px(mesh, spec, pose, Core, Slot::Core, [-8.0, 3.0, -10.0], [16.0, 3.0, 20.0],
+        [0.0, 3.0, 0.0], [0.0; 3]);
     for side in [-1.0_f32, 1.0] {
-        add(mesh, spec, pose, Shell, [side * w * 0.43, h * 0.43, 0.0],
-            [w * 0.10, h * 0.48, w * 0.72], [0.0; 3], [0.0; 3], 0.0);
-        add(mesh, spec, pose, Shell, [0.0, h * 0.43, side * w * 0.39],
-            [w * 0.78, h * 0.48, w * 0.10], [0.0; 3], [0.0; 3], 0.0);
+        add_px(mesh, spec, pose, Shell, Slot::Torso,
+            [outward_origin_x(side, 8.0, 2.0), 4.0, -10.0], [2.0, 10.0, 20.0],
+            [0.0, 4.0, 0.0], [0.0; 3]);
+        for z in [-10.0_f32, 8.0] {
+            add_px(mesh, spec, pose, Shell, Slot::Torso,
+                [outward_origin_x(side, 7.0, 3.0), 13.0, z], [3.0, 1.5, 3.0],
+                [0.0, 13.0, 0.0], [0.0; 3]);
+        }
     }
-    let cargo_y = h * 0.72;
+    for z in [-10.0_f32, 8.0] {
+        add_px(mesh, spec, pose, Shell, Slot::Torso, [-8.0, 4.0, z], [16.0, 10.0, 2.0],
+            [0.0, 4.0, 0.0], [0.0; 3]);
+    }
+    for z in [-6.0_f32, 0.0, 6.0] {
+        add_px(mesh, spec, pose, Core, Slot::Core, [-7.0, 6.0, z], [14.0, 1.0, 1.5],
+            [0.0, 6.0, 0.0], [0.0; 3]);
+    }
     match spec.entity_type_id {
-        18 => add_tinted(mesh, spec, pose, Core, [0.0, cargo_y, 0.0], [w * 0.56, h * 0.52, w * 0.48],
-            [0.0; 3], [0.0; 3], 0.0, 56),
-        21 => add_tinted(mesh, spec, pose, Core, [0.0, cargo_y, 0.0], [w * 0.52, h * 0.48, w * 0.48],
-            [0.0; 3], [0.0; 3], 0.0, 57),
+        18 => add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-6.0, floor_top, -5.0],
+            [12.0, 10.0, 10.0], [0.0, floor_top, 0.0], [0.0; 3], 56),
+        21 => add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-6.0, floor_top, -5.0],
+            [12.0, 10.0, 10.0], [0.0, floor_top, 0.0], [0.0; 3], 57),
         44 => {
-            add_tinted(mesh, spec, pose, Core, [0.0, cargo_y, 0.0], [w * 0.54, h * 0.52, w * 0.50],
-                [0.0; 3], [0.0; 3], 0.0, 58);
-            add_tinted(mesh, spec, pose, Core, [0.0, cargo_y, -w * 0.26],
-                [w * 0.30, h * 0.28, w * 0.035], [0.0; 3], [0.0; 3], 0.0, 59);
+            add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-6.0, floor_top, -5.0],
+                [12.0, 10.0, 10.0], [0.0, floor_top, 0.0], [0.0; 3], 58);
+            add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-3.5, 12.0, -5.6],
+                [7.0, 3.0, 0.8], [0.0, floor_top, 0.0], [0.0; 3], 59);
         }
         52 => {
-            for i in 0..3 {
-                let f = i as f32;
-                add_tinted(mesh, spec, pose, Core, [0.0, h * (0.64 + f * 0.12), 0.0],
-                    [w * (0.62 - f * 0.14), h * 0.12, w * (0.56 - f * 0.12)], [0.0; 3], [0.0; 3],
-                    0.0, 60);
+            for index in 0..3 {
+                let f = index as f32;
+                add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-7.0, floor_top + f * 3.0, -6.5],
+                    [14.0, 2.0, 13.0], [0.0, floor_top, 0.0], [0.0; 3], 60);
             }
         }
         98 => {
-            add_cube_frame(mesh, spec, pose, [0.0, cargo_y, 0.0], [w * 0.58, h * 0.56, w * 0.52],
-                [0.0, cargo_y, 0.0], [0.0; 3], 61);
-            add_tinted(mesh, spec, pose, Core, [0.0, cargo_y, 0.0], [w * 0.18, h * 0.18, w * 0.18],
-                [0.0, cargo_y, 0.0], [0.0, pose.base.age_ticks * 0.8, 0.0], 0.0, 62);
+            add_cube_frame(mesh, spec, pose, [0.0, model_px(12.0), 0.0],
+                [model_px(13.0), model_px(12.0), model_px(11.0)], [0.0, model_px(12.0), 0.0],
+                [0.0; 3], 61);
+            add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-2.0, 10.0, -2.0],
+                [4.0, 4.0, 4.0], [0.0, 12.0, 0.0], [0.0, pose.base.age_ticks * 0.8, 0.0], 62);
         }
         107 => {
-            add_tinted(mesh, spec, pose, Core, [0.0, cargo_y, 0.0], [w * 0.54, h * 0.52, w * 0.50],
-                [0.0; 3], [0.0; 3], 0.0, 63);
-            add_tinted(mesh, spec, pose, Core, [0.0, cargo_y + h * 0.04, 0.0],
-                [w * 0.56, h * 0.09, w * 0.52], [0.0; 3], [0.0; 3], 0.0, 64);
+            add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-6.0, floor_top, -5.5],
+                [12.0, 10.0, 11.0], [0.0, floor_top, 0.0], [0.0; 3], 63);
+            add_px_tinted(mesh, spec, pose, Core, Slot::Core, [-6.5, floor_top + 9.0, -6.0],
+                [13.0, 2.0, 12.0], [0.0, floor_top, 0.0], [0.0; 3], 64);
         }
         _ => {}
     }
@@ -8608,6 +8815,524 @@ mod experience_orb_renderer_tests {
             assert_eq!(
                 cube.tex_size, expected_size,
                 "entity_type_id {entity_type_id} slot {slot:?}"
+            );
+        }
+    }
+}
+
+/// Iconic-model coverage: the ten 1.21.1 silhouettes this lane re-authored at
+/// their `ModelPart.Cube` pixel sizes.
+#[cfg(test)]
+mod iconic_entity_rig_tests {
+    use super::*;
+
+    /// `(id, canonical name, authored boxes)` for the rigs authored in model
+    /// pixels. Every box emits exactly six quads, so the emitted count is
+    /// `6 × boxes` — the cheapest possible proof that the part list, not a
+    /// coarse proxy, produced the mesh.
+    const PIXEL_ICONS: [(u16, &str, usize); 11] = [
+        (23, "minecraft:creeper", 6),       // head, torso, 4 corner legs
+        (119, "minecraft:wither", 13),      // 3 skulls, 3 ribs, spine, collar, 2 tail, 3 glints
+        (57, "minecraft:iron_golem", 8),    // head, nose, chest, waist, 2 arms, 2 legs
+        (100, "minecraft:spider", 21),      // head, thorax, abdomen, 2 fangs, 8 legs + 8 claws
+        (16, "minecraft:cave_spider", 21),  // the same `SpiderModel` at 0.7×
+        (45, "minecraft:ghast", 10),        // 16×16×16 body, 9 tentacles
+        (12, "minecraft:breeze", 18),       // head, 2 brows, 2 eyes, wind rod, 12 swirl rods
+        (116, "minecraft:warden", 16),      // legs, ribcage, core, glow, head, fins, tendrils, arms
+        (10, "minecraft:boat", 11),         // floor, 2 walls, 2 rails, 2 paddles, 2 transoms, 2 seats
+        (17, "minecraft:chest_boat", 12),   // + the stern chest
+        (69, "minecraft:minecart", 12),     // floor, 2 walls, 4 caps, 2 ends, 3 ribs
+    ];
+
+    fn spec_of(id: u16) -> EntityRigSpec {
+        classify_entity_rig(id).expect("protocol-767 id must classify")
+    }
+
+    fn bounds(mesh: &ExtrudedMesh) -> ([f32; 3], [f32; 3]) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for quad in &mesh.quads {
+            for point in &quad.positions {
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(point[axis]);
+                    hi[axis] = hi[axis].max(point[axis]);
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    fn centroid(quad: &ExtrudedQuad) -> [f32; 3] {
+        let mut sum = [0.0_f32; 3];
+        for point in &quad.positions {
+            for axis in 0..3 {
+                sum[axis] += point[axis];
+            }
+        }
+        sum.map(|value| value / 4.0)
+    }
+
+    fn quad_area(quad: &ExtrudedQuad) -> f32 {
+        let [a, b, c, _] = quad.positions;
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        0.5 * cross.iter().map(|value| value * value).sum::<f32>().sqrt()
+    }
+
+    /// Axis-aligned extent of one quad, in blocks.
+    fn extent(quad: &ExtrudedQuad) -> [f32; 3] {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for point in &quad.positions {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(point[axis]);
+                hi[axis] = hi[axis].max(point[axis]);
+            }
+        }
+        [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    }
+
+    fn assert_valid(mesh: &ExtrudedMesh) {
+        assert!(!mesh.quads.is_empty(), "empty rig");
+        assert!(mesh.quads.len() <= MAX_UPGRADE_QUADS);
+        for quad in &mesh.quads {
+            assert!(
+                quad.positions.iter().flatten().all(|value| value.is_finite()),
+                "non-finite vertex"
+            );
+            assert!(
+                quad.normal.iter().all(|value| value.is_finite()),
+                "non-finite normal"
+            );
+            assert!(quad.normal.iter().any(|value| value.abs() > 0.5), "zero normal");
+            assert!(
+                quad.uv
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+                "UV outside the sheet"
+            );
+            let [u0, v0, u1, v1] = quad_uv_rect(quad);
+            assert!(
+                u1 - u0 > 1e-6 || v1 - v0 > 1e-6,
+                "collapsed UV rect {u0} {v0} {u1} {v1}"
+            );
+            assert!(quad_area(quad) > 1e-9, "zero-area quad");
+        }
+    }
+
+    fn quad_uv_rect(quad: &ExtrudedQuad) -> [f32; 4] {
+        let mut rect = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for [u, v] in quad.uv {
+            rect[0] = rect[0].min(u);
+            rect[1] = rect[1].min(v);
+            rect[2] = rect[2].max(u);
+            rect[3] = rect[3].max(v);
+        }
+        rect
+    }
+
+    fn has_uv_rect(mesh: &ExtrudedMesh, rect: [f32; 4]) -> bool {
+        mesh.quads.iter().any(|quad| {
+            let [u0, v0, u1, v1] = quad_uv_rect(quad);
+            (u0 - rect[0]).abs() < 1e-5
+                && (v0 - rect[1]).abs() < 1e-5
+                && (u1 - rect[2]).abs() < 1e-5
+                && (v1 - rect[3]).abs() < 1e-5
+        })
+    }
+
+    #[test]
+    fn pixel_authored_icons_emit_one_box_six_quads() {
+        for (id, name, boxes) in PIXEL_ICONS {
+            let spec = spec_of(id);
+            if !canonical_entity_type_order().is_empty() {
+                assert_eq!(spec.name, name, "id {id} name");
+            }
+            let mesh = build_entity_rig_mesh(spec, EntityPose::default());
+            assert_valid(&mesh);
+            assert_eq!(
+                mesh.quads.len(),
+                boxes * 6,
+                "id {id}: {} quads for a {boxes}-box model",
+                mesh.quads.len()
+            );
+            assert_eq!(
+                mesh,
+                build_entity_rig_mesh(spec, EntityPose::default()),
+                "id {id} is not deterministic"
+            );
+        }
+    }
+
+    #[test]
+    fn iconic_parts_land_on_the_floor_with_real_world_extents() {
+        for (id, _, _) in PIXEL_ICONS {
+            let spec = spec_of(id);
+            let mesh = build_entity_rig_mesh(spec, EntityPose::default());
+            let (lo, hi) = bounds(&mesh);
+            // `IronGolemModel` hangs its 30 px arms two pixels under the sole
+            // plane; nothing else may sink further or float away.
+            assert!(lo[1] >= -0.15, "id {id} sinks to {}", lo[1]);
+            assert!(lo[1] <= 0.30, "id {id} floats at {}", lo[1]);
+            assert!(hi[1] > lo[1], "id {id} has no height");
+            assert!(
+                hi[1] - lo[1] <= spec.height * 2.2 + 0.2,
+                "id {id} is {} tall for a {} box",
+                hi[1] - lo[1],
+                spec.height
+            );
+        }
+    }
+
+    #[test]
+    fn creeper_keeps_the_creeper_model_silhouette() {
+        let spec = spec_of(23);
+        let mesh = build_entity_rig_mesh(spec, EntityPose::default());
+        let (lo, hi) = bounds(&mesh);
+        // Head `8×8×8` on an armless `8×12×4` torso: 26 model pixels tall.
+        assert!((hi[1] - 26.0 / 16.0).abs() < 1e-4, "head top {}", hi[1]);
+        assert!((hi[0] - lo[0] - 0.5).abs() < 1e-4, "body width {}", hi[0] - lo[0]);
+        // Four `4×6×4` legs sharing the `y = 6` joint, one in each corner of
+        // the `8×8` footprint (centres `±2` on X, `±3` on Z).
+        let feet: Vec<[f32; 3]> = mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.normal[1] < -0.9 && centroid(quad)[1] < 0.05)
+            .map(centroid)
+            .collect();
+        assert_eq!(feet.len(), 4, "four creeper feet");
+        for foot in &feet {
+            assert!((foot[0].abs() - 0.125).abs() < 1e-4, "foot x {foot:?}");
+            assert!((foot[2].abs() - 0.1875).abs() < 1e-4, "foot z {foot:?}");
+        }
+        assert!(
+            feet.iter().any(|foot| foot[0] < 0.0) && feet.iter().any(|foot| foot[0] > 0.0),
+            "legs must straddle the body"
+        );
+        // A primed creeper swells instead of changing its part list.
+        let swelled = build_entity_rig_mesh_with_pose(
+            spec,
+            EntityRigPose {
+                swell_amount: 1.0,
+                ..EntityRigPose::default()
+            },
+        );
+        assert_eq!(swelled.quads.len(), mesh.quads.len());
+        let (slo, _) = bounds(&swelled);
+        assert!(slo[0] < lo[0], "swell must widen the silhouette");
+    }
+
+    #[test]
+    fn wither_has_three_skulls_and_a_rib_skeleton() {
+        let mesh = build_entity_rig_mesh(spec_of(119), EntityPose::default());
+        let heads: Vec<[f32; 3]> = mesh
+            .quads
+            .iter()
+            .map(centroid)
+            .filter(|center| center[1] > 1.6)
+            .collect();
+        let left = heads.iter().filter(|center| center[0] < -0.3).count();
+        let center = heads.iter().filter(|center| center[0].abs() <= 0.3).count();
+        let right = heads.iter().filter(|center| center[0] > 0.3).count();
+        assert!(left >= 6, "left skull quads {left}");
+        assert!(center >= 6, "center skull quads {center}");
+        assert!(right >= 6, "right skull quads {right}");
+        let (lo, hi) = bounds(&mesh);
+        assert!(hi[0] - lo[0] > 1.2, "side skulls must flank the body");
+        // The armored half-health state adds shells without moving parts.
+        let armored = build_entity_rig_mesh_with_pose(
+            spec_of(119),
+            EntityRigPose {
+                wither_armored: true,
+                ..EntityRigPose::default()
+            },
+        );
+        assert!(armored.quads.len() > mesh.quads.len());
+    }
+
+    #[test]
+    fn spider_has_eight_splayed_legs_and_a_cave_spider_side() {
+        let spider = build_entity_rig_mesh(spec_of(100), EntityPose::default());
+        let (lo, hi) = bounds(&spider);
+        // Eight `16×2×2` legs splay outward and downward, so the mesh is
+        // wider than the `10×8×12` abdomen and the 8 px head.
+        assert!(hi[0] - lo[0] > 1.6, "leg span {}", hi[0] - lo[0]);
+        // Four legs per side, each a `16×2×2` beam plus a claw pad: the parts
+        // that reach past the abdomen can only be those sixteen leg boxes.
+        let legs = spider
+            .quads
+            .iter()
+            .filter(|quad| quad.positions.iter().any(|point| point[0].abs() > 0.55))
+            .count();
+        assert!(legs >= 8 * 5, "eight spider legs reach out: {legs}");
+        let cave = build_entity_rig_mesh(spec_of(16), EntityPose::default());
+        let (clo, chi) = bounds(&cave);
+        let ratio = (chi[0] - clo[0]) / (hi[0] - lo[0]);
+        assert!(
+            (ratio - 0.7).abs() < 0.02,
+            "cave spider must draw the same model at 0.7×, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn ghast_has_a_cube_body_and_nine_tentacles() {
+        let spec = spec_of(45);
+        let mesh = build_entity_rig_mesh(spec, EntityPose::default());
+        // Each tentacle contributes exactly one downward-facing tip.
+        let tips = mesh
+            .quads
+            .iter()
+            // Below one block: the tentacle tips, and nothing of the body.
+            .filter(|quad| quad.normal[1] < -0.9 && centroid(quad)[1] < 1.0)
+            .count();
+        assert_eq!(tips, 9, "nine ghast tentacles");
+        // A 16×16×16 cube at the registry's 4-block width (measured on the
+        // body quads themselves, since tilted outer tentacles swing slightly
+        // outside the cube).
+        let body_quads: Vec<_> = mesh
+            .quads
+            .iter()
+            .filter(|quad| centroid(quad)[1] > 3.0)
+            .collect();
+        let body_min_x = body_quads
+            .iter()
+            .flat_map(|q| q.positions.iter().map(|p| p[0]))
+            .fold(f32::INFINITY, f32::min);
+        let body_max_x = body_quads
+            .iter()
+            .flat_map(|q| q.positions.iter().map(|p| p[0]))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (body_max_x - body_min_x - spec.width).abs() < 0.05,
+            "body width: got {} expected {}",
+            body_max_x - body_min_x,
+            spec.width
+        );
+        let body = mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.normal[0].abs() > 0.9 && extent(quad)[1] > 3.5)
+            .count();
+        assert_eq!(body, 2, "one cube body, not a stack");
+    }
+
+    #[test]
+    fn breeze_spins_three_wind_tiers_around_a_central_rod() {
+        let mesh = build_entity_rig_mesh(spec_of(12), EntityPose::default());
+        // Twelve swirl rods is exactly the count the wind overlay paints.
+        let swirl = mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.tint_index == 5)
+            .count();
+        assert_eq!(swirl, 72, "twelve breeze swirl rods");
+        let rods: Vec<[f32; 3]> = mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.tint_index == 5)
+            .map(centroid)
+            .collect();
+        // Each rod is six consecutive quads, so their shared centre is the
+        // rod's own height: three tiers of four rods at three heights.
+        let centres: Vec<f32> = rods
+            .chunks(6)
+            .map(|rod| rod.iter().map(|center| center[1]).sum::<f32>() / 6.0)
+            .collect();
+        assert_eq!(centres.len(), 12, "twelve swirl rods");
+        let mut heights: Vec<f32> = centres.iter().map(|y| (y * 16.0).round()).collect();
+        heights.sort_by(f32::total_cmp);
+        heights.dedup();
+        assert_eq!(heights, vec![8.0, 13.0, 18.0], "three wind tiers");
+        let central = mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.tint_index == 7)
+            .count();
+        assert_eq!(central, 6, "one central wind rod");
+    }
+
+    #[test]
+    fn warden_keeps_its_sculk_tendrils_and_core() {
+        let mesh = build_entity_rig_mesh(spec_of(116), EntityPose::default());
+        let sculk = mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.tint_index == 9)
+            .count();
+        assert!(sculk >= 30, "warden sculk accents {sculk}");
+        let (lo, hi) = bounds(&mesh);
+        assert!(hi[2] - lo[2] >= 10.0 / 16.0, "head depth");
+        assert!(hi[0] - lo[0] > 1.5, "arm span");
+    }
+
+    #[test]
+    fn boats_and_minecarts_are_open_topped_hollow_hulls() {
+        for id in [10_u16, 69] {
+            let spec = spec_of(id);
+            let mesh = build_entity_rig_mesh(spec, EntityPose::default());
+            let (lo, hi) = bounds(&mesh);
+            let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+            let rim = lo[1] + span[1] * 0.85;
+            let mut rim_quads = 0;
+            for quad in &mesh.quads {
+                if quad.normal[1] < 0.7 {
+                    continue;
+                }
+                if centroid(quad)[1] < rim {
+                    continue;
+                }
+                rim_quads += 1;
+                // A solid brick's lid would span the whole footprint at the
+                // rim; a hollow hull only has the wall lips and rails there.
+                let size = extent(quad);
+                assert!(
+                    size[0].min(size[2]) < 0.35 * span[0].min(span[2]),
+                    "id {id}: a {size:?} plate caps the hull"
+                );
+            }
+            assert!(rim_quads > 0, "id {id} has no rim detail");
+            // No interior lid also means the floor is still a floor.
+            let floors = mesh
+                .quads
+                .iter()
+                .filter(|quad| quad.normal[1] < -0.9)
+                .count();
+            assert!(floors >= 1, "id {id} has no floor underside");
+            // Vehicles carry no limb animation: the pose cannot reshape them.
+            let moved = build_entity_rig_mesh_with_pose(
+                spec,
+                EntityRigPose {
+                    base: EntityPose {
+                        limb_swing: 1.3,
+                        limb_swing_amount: 1.0,
+                        age_ticks: 37.0,
+                        ..EntityPose::default()
+                    },
+                    ..EntityRigPose::default()
+                },
+            );
+            if id == 10 {
+                assert_eq!(moved, mesh, "a boat hull must not swing");
+            }
+        }
+    }
+
+    #[test]
+    fn iconic_limbs_wings_tentacles_and_wind_rings_animate() {
+        for id in [23_u16, 119, 57, 100, 45, 12, 116] {
+            let spec = spec_of(id);
+            let rest = build_entity_rig_mesh(spec, EntityPose::default());
+            let walking = build_entity_rig_mesh(
+                spec,
+                EntityPose {
+                    limb_swing: 0.7,
+                    limb_swing_amount: 1.0,
+                    age_ticks: 9.0,
+                    ..EntityPose::default()
+                },
+            );
+            assert_ne!(rest, walking, "id {id} does not animate");
+            assert_valid(&walking);
+        }
+        // The dragon's wings and neck react to the same pose inputs.
+        let dragon = spec_of(31);
+        let rest = build_entity_rig_mesh(dragon, EntityPose::default());
+        let flap = build_entity_rig_mesh(
+            dragon,
+            EntityPose {
+                limb_swing: 0.7,
+                limb_swing_amount: 1.0,
+                age_ticks: 9.0,
+                ..EntityPose::default()
+            },
+        );
+        assert_ne!(rest, flap, "dragon wings must flap");
+        assert_valid(&flap);
+        // A creeper's legs actually move: the foot prints shift in Z.
+        let creeper = spec_of(23);
+        let rest = build_entity_rig_mesh(creeper, EntityPose::default());
+        let walk = build_entity_rig_mesh(
+            creeper,
+            EntityPose {
+                limb_swing: 0.0,
+                limb_swing_amount: 1.0,
+                ..EntityPose::default()
+            },
+        );
+        let rear = |mesh: &ExtrudedMesh| bounds(mesh).1[2];
+        assert!(
+            rear(&walk) > rear(&rest) + 0.05,
+            "creeper legs must swing on the walk cycle: {} vs {}",
+            rear(&walk),
+            rear(&rest)
+        );
+    }
+
+    #[test]
+    fn pixel_icons_map_their_authored_texture_net() {
+        // Creeper head `8×8×8` at `texOffs(0,0)` on the 64×32 sheet: the
+        // north strip is `u 8..16, v 8..16`.
+        let creeper = build_entity_rig_mesh(spec_of(23), EntityPose::default());
+        assert!(
+            has_uv_rect(&creeper, [8.0 / 64.0, 8.0 / 32.0, 16.0 / 64.0, 16.0 / 32.0]),
+            "creeper head does not sample its authored net"
+        );
+        // Creeper torso `8×12×4` at `texOffs(16,16)`: `u 20..28, v 20..32`.
+        assert!(
+            has_uv_rect(
+                &creeper,
+                [20.0 / 64.0, 20.0 / 32.0, 28.0 / 64.0, 32.0 / 32.0]
+            ),
+            "creeper torso does not sample its authored net"
+        );
+        // Ghast body `16×16×16` at `texOffs(0,0)` on the 64×32 sheet.
+        let ghast = build_entity_rig_mesh(spec_of(45), EntityPose::default());
+        assert!(
+            has_uv_rect(
+                &ghast,
+                [16.0 / 64.0, 16.0 / 32.0, 32.0 / 64.0, 32.0 / 32.0]
+            ),
+            "ghast body does not sample its authored net"
+        );
+        // Every icon keeps its UVs inside the sheet with a live rect.
+        for (id, _, _) in PIXEL_ICONS {
+            assert_valid(&build_entity_rig_mesh(spec_of(id), EntityPose::default()));
+        }
+    }
+
+    #[test]
+    fn experience_orb_keeps_the_vanilla_billboard_quad() {
+        // `ExperienceOrbRenderer` (`gkn`) draws one camera-facing quad and no
+        // model, so the iconic orb is already the vanilla one: an octahedron
+        // here would be a parity regression, not an upgrade.
+        let mesh = build_entity_rig_mesh(spec_of(EXPERIENCE_ORB_ENTITY_TYPE_ID), EntityPose::default());
+        assert_eq!(mesh.quads.len(), 1, "`gkn` emits one quad and no model");
+        assert_valid(&mesh);
+        let size = extent(&mesh.quads[0]);
+        assert!(
+            (size[0] - EXPERIENCE_ORB_SCALE).abs() < 1e-4,
+            "orb quad width {}",
+            size[0]
+        );
+    }
+
+    #[test]
+    fn all_130_protocol_ids_classify_and_build_without_panic() {
+        for id in 0..=129u16 {
+            let spec = classify_entity_rig(id).expect("protocol-767 entity must classify");
+            assert_eq!(spec.entity_type_id, id);
+            let mesh = build_entity_rig_mesh(spec, EntityPose::default());
+            assert_valid(&mesh);
+            assert_eq!(
+                mesh,
+                build_entity_rig_mesh(spec, EntityPose::default()),
+                "id {id} is not deterministic"
             );
         }
     }

@@ -52,11 +52,15 @@
 //!   and [`recipe_search::NearbyChestCraftPlanner`] emitting atomic
 //!   transfer plans that pull from the player inventory and nearby
 //!   chests for 1-click and max-stack shift-crafts.
-//! * [`seamless_ux`] — the seamless-onboarding layer: one-click
-//!   bilingual quality presets + ranked settings search + the
-//!   translucent live-preview settings backdrop, the universal
-//!   drag-and-drop payload classifier with mandatory consent prompts,
-//!   and the secret-denylist-guarded existing-launcher importer.
+//! * [`seamless_ux`] — the seamless-onboarding layer. Of its five models only
+//!   the drag-and-drop payload classifier is wired into the shipped client
+//!   (`client-gpu`'s window drop handler calls
+//!   [`seamless_ux::DropPayloadClassifier::classify_path`], with the
+//!   mandatory consent prompt); the bilingual quality presets, the ranked
+//!   settings search, the live-preview backdrop geometry and the
+//!   secret-denylist-guarded existing-launcher importer are compiled,
+//!   unit-tested models whose screens have not landed. See the module docs
+//!   for the per-type status before promising any of them to a player.
 //! * [`gamepad`] — the Controllable-class native gamepad engine: brand
 //!   profiles and bilingual prompt glyphs for Xbox / PlayStation /
 //!   Switch / Steam Deck, radial-deadzone stick processing, console

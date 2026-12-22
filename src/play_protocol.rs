@@ -19357,6 +19357,24 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
         );
         return;
     };
+    if client_permission_level(me) < 4
+        && !can_vehicle_enter_claim(
+            dim,
+            from[0].floor() as i32,
+            from[2].floor() as i32,
+            step.pos[0].floor() as i32,
+            step.pos[2].floor() as i32,
+            Some(&uuid_text(&me.uuid)),
+        )
+    {
+        let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = send_packet(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x31,
+            encode_play_move_vehicle((p.0, p.1, p.2), p.3, p.4).1,
+        );
+        return;
+    }
     {
         let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         p.0 = step.pos[0];

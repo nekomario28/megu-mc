@@ -1046,9 +1046,11 @@ fn run_flow<W: Reader>(
     // therefore always true, so vanilla's DOWN gate allows spreading into a same-fluid *source*
     // — `canSpreadTo` carries no `isSourceBlockOfThisType` — while the gate below refuses it.
     // The fact has no owner in this module's vocabulary ([`FluidTypeSpec`] carries no
-    // `canBeReplacedWith`), and modelling it changes whether lava destroys a lava source, which
-    // needs a runtime oracle first. Recorded, not hidden: see `lane-rs-fluid-c-report.md`
-    // (P2: `canSpreadTo`'s `canBeReplacedWith` arm).
+    // `canBeReplacedWith`), and modelling it changes whether lava overwrites a lava source,
+    // so it stays unimplemented until a runtime oracle pins which of the two gate directions
+    // vanilla `canSpreadTo` actually settles on. The gap is this comment rather than a
+    // fallback: `can_pass` below is a strictly narrower predicate, so vanilla behaviour
+    // currently differs here only for the lava-under-lava source case described above.
     if cx.can_pass(p, down)? {
         let below_state = cx.get(below)?;
         if let LiquidCell::Fluid {

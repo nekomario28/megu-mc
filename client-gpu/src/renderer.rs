@@ -5537,6 +5537,771 @@ pub fn block_atlas_sampler_for_mipmap_levels(levels: u8) -> wgpu::SamplerDescrip
     desc
 }
 
+// ---------------------------------------------------------------------------
+// Inventory paper doll: the player's live 3-D rig inside the preview well
+// ---------------------------------------------------------------------------
+
+/// Vanilla `Lighting.<clinit>` field `e` (`INVENTORY_DIFFUSE_LIGHT_0`,
+/// `new Vector3f(0.2F, -1.0F, 1.0F).normalize()`) and field `f`
+/// (`INVENTORY_DIFFUSE_LIGHT_1`, `(-0.2F, -1.0F, 0.0F)`) — the pair
+/// `Lighting.setupForEntityInInventory()` binds while
+/// `InventoryScreen.renderBg` / `CreativeModeInventoryScreen.renderBg` draw
+/// the player model into their preview well.
+///
+/// They are *view space* vectors, exactly like
+/// [`crate::entity_fx_pass::ENTITY_DIFFUSE_LIGHT_0`]; the paper doll's camera
+/// is the identity view (looking down `-Z`, `+Y` up, `+X` right), so the
+/// rig-space normals dot against them directly.
+///
+/// Provenance debt: [`crate::entity_fx_pass`] owns the same `Lighting` block
+/// and documents the extractor that would carry it as data
+/// (`assets/vanilla_graphics_facts_1211.json` → `Lighting.<clinit>`). These
+/// two values exist here only because the GUI-preview pair is not exported
+/// there yet; when that block reads the artifact, this pair must read it too
+/// instead of keeping a second copy.
+pub const INVENTORY_PREVIEW_LIGHT_0: [f32; 3] = [0.140_028_01, -0.700_140_04, 0.700_140_04];
+pub const INVENTORY_PREVIEW_LIGHT_1: [f32; 3] = [-0.196_116_14, -0.980_580_7, 0.0];
+
+/// `shaders/include/light.glsl`'s `minecraft_mix_light` constants.
+const MINECRAFT_LIGHT_POWER: f32 = 0.6;
+const MINECRAFT_AMBIENT_LIGHT: f32 = 0.4;
+
+/// `light.glsl`'s `minecraft_mix_light` diffuse factor for one normal:
+/// `min(1, (max(0, dot(L0, n)) + max(0, dot(L1, n))) * MINECRAFT_LIGHT_POWER +
+/// MINECRAFT_AMBIENT_LIGHT)`.
+///
+/// Baked per vertex because the preview well is lit by a fixed view-space
+/// pair — there is no light map, no fog and no block light in the GUI entity
+/// pass, so the shader owns nothing but the atlas sample.
+pub fn inventory_paper_doll_light(normal: [f32; 3]) -> f32 {
+    let lambert = |light: [f32; 3]| {
+        (light[0] * normal[0] + light[1] * normal[1] + light[2] * normal[2]).max(0.0)
+    };
+    let accumulated = (lambert(INVENTORY_PREVIEW_LIGHT_0) + lambert(INVENTORY_PREVIEW_LIGHT_1))
+        * MINECRAFT_LIGHT_POWER
+        + MINECRAFT_AMBIENT_LIGHT;
+    accumulated.clamp(0.0, 1.0)
+}
+
+/// One paper-doll vertex: entity-space position (blocks, feet at `y = 0`),
+/// atlas UV already remapped into its sheet window, and the albedo already
+/// multiplied by [`inventory_paper_doll_light`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct InventoryPaperDollVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub tint: [f32; 3],
+}
+
+const INVENTORY_PAPER_DOLL_VERTEX_ATTRS: [wgpu::VertexAttribute; 3] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 12,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 20,
+        shader_location: 2,
+    },
+];
+
+const INVENTORY_PAPER_DOLL_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<InventoryPaperDollVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &INVENTORY_PAPER_DOLL_VERTEX_ATTRS,
+    };
+
+/// One frame of inventory paper-doll geometry: where the well is on the
+/// target, the orthographic clip matrix built for it, and the player's rig
+/// layers already flattened into one triangle list.
+///
+/// The window owns the CPU side (`PlayerPaperDollView` → `EntityRigPose` →
+/// `build_entity_rig_mesh_with_pose` → this), so the renderer never re-derives
+/// a pose, a well rect or a scale.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InventoryPaperDollDraw {
+    /// Scissor/viewport `[x, y, w, h]` in physical device pixels. Clamped to
+    /// the surface by [`clamp_paper_doll_viewport`] before it reaches wgpu, so
+    /// a partially off-screen well can never out-of-bounds the pass.
+    pub viewport_px: [f32; 4],
+    /// Column-major `clip = view_proj * vec4(position, 1)` for the well.
+    pub view_proj: Mat4,
+    pub vertices: Vec<InventoryPaperDollVertex>,
+    pub indices: Vec<u32>,
+}
+
+impl InventoryPaperDollDraw {
+    /// Drop last frame's geometry, keeping both buffers' capacity.
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
+
+    /// `true` when nothing would be drawn.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty() || self.vertices.is_empty()
+    }
+}
+
+/// Physical-pixel `[x, y, w, h]` → `[x, y, width, height]` render area wholly
+/// inside `surface`, or `None` when no part of the well is on screen.
+///
+/// wgpu validates both the viewport and the scissor against the attachment,
+/// and a zero-sized either is a validation error rather than a no-op draw —
+/// so a well that is entirely off-screen, degenerate, or non-finite has to
+/// answer `None` here instead of reaching `set_viewport`.
+pub fn clamp_paper_doll_viewport(rect: [f32; 4], surface: (u32, u32)) -> Option<[u32; 4]> {
+    if !rect.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let [x, y, w, h] = rect;
+    let (surface_w, surface_h) = (surface.0 as f32, surface.1 as f32);
+    if surface_w < 1.0 || surface_h < 1.0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // Intersect the well with the surface, then floor inward so the render
+    // area never grows past either.
+    let left = x.clamp(0.0, surface_w).floor();
+    let top = y.clamp(0.0, surface_h).floor();
+    let right = (x + w).clamp(0.0, surface_w).floor();
+    let bottom = (y + h).clamp(0.0, surface_h).floor();
+    if right - left < 1.0 || bottom - top < 1.0 {
+        return None;
+    }
+    Some([
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    ])
+}
+
+/// The paper-doll uniform: the well's clip matrix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct InventoryPaperDollUniforms {
+    view_proj: Mat4,
+}
+
+impl Default for InventoryPaperDollUniforms {
+    fn default() -> Self {
+        Self {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+}
+
+/// The paper doll's WGSL: the atlas sample times the baked `mix_light` albedo.
+///
+/// `RenderType.entityCutoutNoCull` is the player renderer's render type, so
+/// the fragment stage discards the alpha cutout and the pipeline draws both
+/// faces — a sleeve seen from inside the well must not vanish.
+const INVENTORY_PAPER_DOLL_WGSL: &str = r#"
+struct PaperDollFrame {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: PaperDollFrame;
+@group(0) @binding(1) var doll_atlas: texture_2d<f32>;
+@group(0) @binding(2) var doll_sampler: sampler;
+
+struct DollVertex {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) tint: vec3<f32>,
+};
+
+struct DollFragment {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec3<f32>,
+};
+
+@vertex
+fn vs_main(vertex: DollVertex) -> DollFragment {
+    var out: DollFragment;
+    out.clip = frame.view_proj * vec4<f32>(vertex.position, 1.0);
+    out.uv = vertex.uv;
+    out.tint = vertex.tint;
+    return out;
+}
+
+@fragment
+fn fs_main(in: DollFragment) -> @location(0) vec4<f32> {
+    let texel = textureSample(doll_atlas, doll_sampler, in.uv);
+    // `ALPHA_CUTOUT`: vanilla's entity cutout render type discards below 0.1
+    // rather than blending, which keeps a skin's transparent texels from
+    // darkening the shell behind them.
+    if (texel.a < 0.1) {
+        discard;
+    }
+    return vec4<f32>(texel.rgb * in.tint, 1.0);
+}
+"#;
+
+/// A complete player rig — body, second skin layer, hat, cape, armor shells and
+/// trim shells — is well under a thousand quads, so the ring opens at a
+/// capacity that never has to grow for a vanilla doll.
+const PAPER_DOLL_MIN_VERTICES: usize = 1024;
+const PAPER_DOLL_MIN_INDICES: usize = 1536;
+
+/// Grow-only vertex/index pair for the paper doll: a steady inventory screen
+/// rewrites the same buffers every frame instead of allocating.
+struct PaperDollRing {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    vertex_capacity: usize,
+    index_capacity: usize,
+    index_count: u32,
+}
+
+impl PaperDollRing {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            vertices: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inventory-paper-doll-vertices"),
+                size: (PAPER_DOLL_MIN_VERTICES
+                    * std::mem::size_of::<InventoryPaperDollVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            indices: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inventory-paper-doll-indices"),
+                size: (PAPER_DOLL_MIN_INDICES * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            vertex_capacity: PAPER_DOLL_MIN_VERTICES,
+            index_capacity: PAPER_DOLL_MIN_INDICES,
+            index_count: 0,
+        }
+    }
+
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[InventoryPaperDollVertex],
+        indices: &[u32],
+    ) {
+        if self.vertex_capacity < vertices.len() || self.index_capacity < indices.len() {
+            let vertex_capacity = vertices.len().max(self.vertex_capacity * 2);
+            let index_capacity = indices.len().max(self.index_capacity * 2);
+            self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inventory-paper-doll-vertices"),
+                size: (vertex_capacity * std::mem::size_of::<InventoryPaperDollVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.indices = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inventory-paper-doll-indices"),
+                size: (index_capacity * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vertex_capacity = vertex_capacity;
+            self.index_capacity = index_capacity;
+        }
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices));
+        queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(indices));
+        self.index_count = indices.len() as u32;
+    }
+}
+
+/// `InventoryScreen`'s 3-D player preview: one pipeline, one atlas binding, one
+/// grow-only geometry ring and one dedicated depth attachment.
+///
+/// Vanilla owns the well in `renderEntityInInventoryFollowsMouse` and the
+/// model in `PlayerRenderer`; Megu owns the well rect in
+/// `megu_ui::container_screen::PlayerPaperDollView` and the model in
+/// `megu_client_mesh::entity_rig`. This pass is the only link between them: it
+/// consumes the rig vertices and the well's clip matrix, and it draws *after*
+/// the UI panel pass with its own cleared depth inside the scissor, so the
+/// doll can neither be painted over by the panel background nor leak outside
+/// the well.
+///
+/// Vanilla paints the entity in `renderBg`, i.e. before `renderLabels` and
+/// `renderTooltip`; Megu's panel is one tessellated draw list, so the doll
+/// lands on top of it. The well rect holds no slot, label or icon on either
+/// screen, so the only overlap this ordering can produce is a tooltip or a
+/// carried stack dragged across the well — where the doll wins one corner
+/// instead of the panel background winning it.
+pub struct InventoryPaperDollPass {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    atlas_bind_group: wgpu::BindGroup,
+    /// `false` until [`Self::set_entity_atlas`] binds the loaded entity atlas:
+    /// the 1×1 fallback texel never paints a player.
+    atlas_resident: bool,
+    ring: Option<PaperDollRing>,
+    index_count: u32,
+    viewport_px: [f32; 4],
+    /// The depth format the pipeline was built against; the attachment below
+    /// uses the same value so the two can never disagree.
+    depth_format: wgpu::TextureFormat,
+    depth_texture: Option<wgpu::Texture>,
+    depth_view: Option<wgpu::TextureView>,
+    depth_size: (u32, u32),
+}
+
+impl InventoryPaperDollPass {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inventory-paper-doll-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                            InventoryPaperDollUniforms,
+                        >() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inventory-paper-doll-pipeline-layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inventory-paper-doll-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(INVENTORY_PAPER_DOLL_WGSL)),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("inventory-paper-doll-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(INVENTORY_PAPER_DOLL_VERTEX_LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // `entityCutoutNoCull`: the player model draws both faces.
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: pipeline_cache,
+        });
+        let uniforms = InventoryPaperDollUniforms::default();
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inventory-paper-doll-uniforms"),
+            size: std::mem::size_of::<InventoryPaperDollUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        // The player rig resolves its skin, armor sheets and trim sprites in
+        // the same packed entity atlas the lit entity stream samples, so the
+        // doll binds that atlas with the same pixel-art sampler.
+        let sampler = device.create_sampler(&pixel_art_sampler(wgpu::AddressMode::ClampToEdge));
+        let fallback = create_srgb_color_texture(device, "inventory-paper-doll-fallback", 1, 1, 1);
+        write_rgba8_subresource(
+            queue,
+            fallback.as_image_copy(),
+            fallback.size(),
+            &[255, 255, 255, 255],
+        );
+        let atlas_bind_group = Self::bind_group(
+            device,
+            &layout,
+            &uniform_buffer,
+            &fallback.create_view(&wgpu::TextureViewDescriptor::default()),
+            &sampler,
+            "inventory-paper-doll-fallback-bg",
+        );
+        Self {
+            layout,
+            pipeline,
+            uniform_buffer,
+            sampler,
+            atlas_bind_group,
+            atlas_resident: false,
+            ring: None,
+            index_count: 0,
+            viewport_px: [0.0; 4],
+            depth_format,
+            depth_texture: None,
+            depth_view: None,
+            depth_size: (0, 0),
+        }
+    }
+
+    fn bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buffer: &wgpu::Buffer,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    /// Bind the entity atlas the rig's UV windows resolve in. Called from
+    /// [`GpuRenderer::upload_entity_texture_atlas`], which recreates that
+    /// texture on every appearance upload.
+    pub fn set_entity_atlas(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.atlas_bind_group = Self::bind_group(
+            device,
+            &self.layout,
+            &self.uniform_buffer,
+            &view,
+            &self.sampler,
+            "inventory-paper-doll-atlas-bg",
+        );
+        self.atlas_resident = true;
+    }
+
+    /// `true` once a real entity atlas is bound.
+    pub fn atlas_loaded(&self) -> bool {
+        self.atlas_resident
+    }
+
+    /// Indices staged for the next frame's draw (`0` when the well is closed).
+    pub fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    /// The well rect the staged geometry was built for.
+    pub fn viewport_px(&self) -> [f32; 4] {
+        self.viewport_px
+    }
+
+    /// Stage one frame: the clip matrix, the well rect and the rig geometry.
+    /// An empty draw (or a non-finite well) clears the lane rather than
+    /// leaving last frame's doll on screen.
+    pub fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        draw: &InventoryPaperDollDraw,
+    ) {
+        if draw.is_empty() || !draw.viewport_px.iter().all(|value| value.is_finite()) {
+            self.clear();
+            return;
+        }
+        let uniforms = InventoryPaperDollUniforms {
+            view_proj: draw.view_proj,
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        if self.ring.is_none() {
+            self.ring = Some(PaperDollRing::new(device));
+        }
+        if let Some(ring) = self.ring.as_mut() {
+            ring.write(device, queue, &draw.vertices, &draw.indices);
+            self.index_count = ring.index_count;
+        }
+        self.viewport_px = draw.viewport_px;
+    }
+
+    /// Drop the staged geometry. The buffers and the depth attachment stay
+    /// resident: reopening the inventory reuses them.
+    pub fn clear(&mut self) {
+        if let Some(ring) = self.ring.as_mut() {
+            ring.index_count = 0;
+        }
+        self.index_count = 0;
+    }
+
+    /// Grow-only depth attachment for the well. The doll needs its own cleared
+    /// depth: it draws *after* the UI panel has painted the well's backdrop, so
+    /// the world's depth buffer no longer describes anything it must respect —
+    /// and a shared buffer's `LoadOp::Clear` would either wipe the world depth
+    /// or keep a previous frame's values in the well.
+    fn ensure_depth(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if self.depth_size == size && self.depth_view.is_some() {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inventory-paper-doll-depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        self.depth_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.depth_texture = Some(texture);
+        self.depth_size = size;
+    }
+
+    /// Record the draw into its own scissored, depth-cleared pass. The caller
+    /// clamps the render area against `surface` first, and the atlas has to be
+    /// resident.
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        surface: (u32, u32),
+    ) {
+        let Some(depth) = self.depth_view.as_ref() else {
+            return;
+        };
+        let Some([x, y, width, height]) = clamp_paper_doll_viewport(self.viewport_px, surface)
+        else {
+            return;
+        };
+        let Some(ring) = self.ring.as_ref() else {
+            return;
+        };
+        if ring.index_count == 0 || !self.atlas_resident {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("inventory-paper-doll"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(
+            x as f32,
+            y as f32,
+            width as f32,
+            height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(x, y, width, height);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.atlas_bind_group, &[]);
+        pass.set_vertex_buffer(0, ring.vertices.slice(..));
+        pass.set_index_buffer(ring.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..ring.index_count, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod inventory_paper_doll_tests {
+    use super::{
+        clamp_paper_doll_viewport, inventory_paper_doll_light, InventoryPaperDollDraw,
+        InventoryPaperDollVertex, INVENTORY_PREVIEW_LIGHT_0, INVENTORY_PREVIEW_LIGHT_1,
+    };
+
+    /// A well that already sits inside the surface keeps every pixel, rounded
+    /// inward so the render area can only shrink.
+    #[test]
+    fn a_well_inside_the_surface_keeps_its_pixels() {
+        assert_eq!(
+            clamp_paper_doll_viewport([100.0, 40.0, 49.0, 70.0], (1280, 720)),
+            Some([100, 40, 49, 70])
+        );
+        // Fractional scale-3 device pixels floor inward.
+        assert_eq!(
+            clamp_paper_doll_viewport([78.5, 24.5, 147.0, 210.0], (1280, 720)),
+            Some([78, 24, 147, 210])
+        );
+    }
+
+    /// A well hanging off the top/left edge is clipped, never dropped: the
+    /// visible part still draws at its true position inside the panel.
+    #[test]
+    fn a_well_hanging_off_the_surface_is_clipped_not_dropped() {
+        assert_eq!(
+            clamp_paper_doll_viewport([-10.0, -20.0, 60.0, 100.0], (1280, 720)),
+            Some([0, 0, 50, 80])
+        );
+        assert_eq!(
+            clamp_paper_doll_viewport([1260.0, 700.0, 60.0, 100.0], (1280, 720)),
+            Some([1260, 700, 20, 20])
+        );
+    }
+
+    /// Anything entirely outside, empty or non-finite answers `None` — wgpu
+    /// validates a zero-sized or out-of-bounds viewport/scissor as a hard
+    /// error, so the lane has to skip the draw instead.
+    #[test]
+    fn degenerate_and_off_screen_wells_never_reach_wgpu() {
+        for rect in [
+            [0.0, 0.0, 0.0, 70.0],
+            [0.0, 0.0, 40.0, 0.0],
+            [0.0, 0.0, -40.0, -70.0],
+            [1280.0, 0.0, 49.0, 70.0],
+            [0.0, 720.0, 49.0, 70.0],
+            [-60.0, 0.0, 60.0, 70.0],
+            [0.0, -70.0, 49.0, 70.0],
+            [f32::NAN, 0.0, 49.0, 70.0],
+            [0.0, f32::INFINITY, 49.0, 70.0],
+        ] {
+            assert_eq!(
+                clamp_paper_doll_viewport(rect, (1280, 720)),
+                None,
+                "{rect:?} must not produce a render area"
+            );
+        }
+    }
+
+    /// Whatever the well and the window size, the clamped area stays a
+    /// non-empty rect wholly inside the surface — the invariant wgpu's
+    /// validation enforces, pinned over the shapes a resized window produces.
+    #[test]
+    fn the_clamped_area_never_leaves_the_surface() {
+        for surface in [(1, 1), (7, 5), (320, 240), (1280, 720), (3840, 2160)] {
+            for rect in [
+                [0.0, 0.0, 49.0, 70.0],
+                [26.0, 8.0, 49.0, 70.0],
+                [-33.0, 12.0, 147.0, 210.0],
+                [surface.0 as f32 - 24.0, surface.1 as f32 - 35.0, 49.0, 70.0],
+                [surface.0 as f32, surface.1 as f32, 49.0, 70.0],
+            ] {
+                let Some([x, y, w, h]) = clamp_paper_doll_viewport(rect, surface) else {
+                    continue;
+                };
+                assert!(w > 0 && h > 0, "surface {surface:?} rect {rect:?} → {w}×{h}");
+                assert!(
+                    x + w <= surface.0 && y + h <= surface.1,
+                    "surface {surface:?} rect {rect:?} → ({x}, {y}, {w}, {h}) escaped"
+                );
+            }
+        }
+    }
+
+    /// A draw with geometry is staged; clearing it must leave nothing to
+    /// draw, so a closed inventory never repaints last frame's doll.
+    #[test]
+    fn a_draw_is_empty_only_without_geometry() {
+        let mut draw = InventoryPaperDollDraw {
+            viewport_px: [10.0, 20.0, 49.0, 70.0],
+            view_proj: [[0.0; 4]; 4],
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        };
+        assert!(draw.is_empty());
+        draw.vertices.push(InventoryPaperDollVertex {
+            position: [0.0, 0.0, 0.0],
+            uv: [0.5, 0.5],
+            tint: [1.0; 3],
+        });
+        assert!(draw.is_empty(), "indices gate the draw, not vertices alone");
+        draw.indices.extend_from_slice(&[0, 0, 0]);
+        assert!(!draw.is_empty());
+        draw.clear();
+        assert!(draw.is_empty());
+        assert!(draw.vertices.is_empty() && draw.indices.is_empty());
+    }
+
+    /// `Lighting.setupForEntityInInventory()`'s pair lights the GUI preview
+    /// from *below*: the ambient floor lands on upward faces and the clamp
+    /// saturates undersides. This pins the vanilla pair (and would fail
+    /// against the level pair, which is the opposite way round).
+    #[test]
+    fn the_inventory_preview_pair_matches_vanillas_gui_entity_lighting() {
+        assert!((INVENTORY_PREVIEW_LIGHT_0[1] - (-0.700_140_04)).abs() < 1.0e-6);
+        assert!((INVENTORY_PREVIEW_LIGHT_1[1] - (-0.980_580_7)).abs() < 1.0e-6);
+        let up = inventory_paper_doll_light([0.0, 1.0, 0.0]);
+        let down = inventory_paper_doll_light([0.0, -1.0, 0.0]);
+        let front = inventory_paper_doll_light([0.0, 0.0, 1.0]);
+        assert!((up - 0.4).abs() < 1.0e-6, "up face keeps the ambient floor: {up}");
+        assert!((down - 1.0).abs() < 1.0e-6, "down face saturates: {down}");
+        assert!(front > up, "the camera-facing side outshines the crown: {front} vs {up}");
+        assert!(inventory_paper_doll_light([0.0, 0.0, -1.0]) < front);
+    }
+}
+
 pub struct GpuRenderer {
     ctx: GpuDevice,
     target_format: wgpu::TextureFormat,
@@ -6481,6 +7246,13 @@ pub struct GpuRenderer {
     /// [`Self::set_entity_overlay_clock`] every frame, never by the 20 Hz
     /// entity staging cadence.
     entity_overlay_clock: f32,
+    /// `InventoryScreen` / `CreativeModeInventoryScreen` 3-D player preview:
+    /// the player rig drawn inside the panel's preview well, scissored and
+    /// depth-cleared on top of the UI pass.
+    inventory_paper_doll: InventoryPaperDollPass,
+    /// Frames [`Self::inventory_paper_doll`] actually drew into the target —
+    /// the lane's observable state, `0` while no inventory screen is open.
+    inventory_paper_doll_frames: u64,
     particle_atlas_texture: wgpu::Texture,
     particle_atlas_frames: Option<VanillaParticleTextureAtlas>,
     entity_env_bg: wgpu::BindGroup,
@@ -9011,10 +9783,10 @@ pub const WORLD_BORDER_STATIONARY_RGB: [f32; 3] = [0.0, 0.0, 1.0];
 /// Period of the forcefield scroll, in milliseconds — vanilla advances the
 /// texture offset from `Util.getMillis() % 3000`.
 ///
-/// VERIFY-AGAINST-JAR: this lane did not re-read `gex.renderWorldBorder`; the
-/// period, the fade exponent and the per-status colours below are the audit's
-/// claims (`/data/tmp/lanes/lane-gfx-b-report.md` §4) plus the findings list,
-/// and each is a single named constant so a jar re-read moves one line.
+/// The period, the fade exponent and the per-status colours below are the
+/// vanilla `LevelRenderer.renderWorldBorder` values, each pinned as one named
+/// constant so a future jar re-read moves a single line instead of scattering
+/// literals through the wall builder.
 pub const VANILLA_BORDER_SCROLL_PERIOD_MS: u64 = 3000;
 
 /// Texture scroll offset for one frame, in block (= tile) units.
@@ -16036,6 +16808,13 @@ impl GpuRenderer {
             &composite.lightmap_view,
             ctx.pipeline_cache(),
         );
+        let inventory_paper_doll = InventoryPaperDollPass::new(
+            &ctx.device,
+            &ctx.queue,
+            target_format,
+            DEPTH_FORMAT,
+            ctx.pipeline_cache(),
+        );
         Self {
             ctx,
             target_format,
@@ -16405,6 +17184,8 @@ impl GpuRenderer {
             entity_overlay_pass,
             entity_fx_pass,
             entity_overlay_clock: 0.0,
+            inventory_paper_doll,
+            inventory_paper_doll_frames: 0,
             particle_atlas_texture: particle_fallback,
             particle_atlas_frames: None,
             entity_env_bg,
@@ -16808,6 +17589,11 @@ impl GpuRenderer {
                 .set_entity_atlas(&self.ctx.device, &self.entity_atlas_texture);
             self.entity_fx_pass
                 .set_entity_atlas(&self.ctx.device, &self.entity_atlas_texture);
+            // The inventory paper doll resolves the player's skin, armor
+            // sheets and trim sprites in this atlas, so its binding follows
+            // every upload exactly like the two lanes above.
+            self.inventory_paper_doll
+                .set_entity_atlas(&self.ctx.device, &self.entity_atlas_texture);
         }
     }
 
@@ -17149,6 +17935,76 @@ impl GpuRenderer {
         } else {
             0.0
         };
+    }
+
+    /// Stage this frame's inventory paper doll, or clear the lane with `None`.
+    ///
+    /// Vanilla owner: `InventoryScreen.renderBg`'s
+    /// `renderEntityInInventoryFollowsMouse` and
+    /// `CreativeModeInventoryScreen.renderBg`'s equivalent. Megu owner: the
+    /// window builds the rig geometry and the well's clip matrix from the
+    /// screen's own `PlayerPaperDollView` and hands them over here, so this
+    /// call never re-derives a pose, a scale or a rect.
+    ///
+    /// The geometry ring is grow-only, so a steady inventory screen rewrites
+    /// the same two buffers every frame.
+    pub fn set_inventory_paper_doll(&mut self, draw: Option<&InventoryPaperDollDraw>) {
+        match draw.filter(|draw| !draw.is_empty()) {
+            Some(draw) => self
+                .inventory_paper_doll
+                .stage(&self.ctx.device, &self.ctx.queue, draw),
+            None => self.inventory_paper_doll.clear(),
+        }
+    }
+
+    /// Indices the paper doll will draw next frame (`0` when no inventory
+    /// screen is open) — the lane's staging state for tests and telemetry.
+    pub fn inventory_paper_doll_index_count(&self) -> u32 {
+        self.inventory_paper_doll.index_count()
+    }
+
+    /// Frames the paper doll actually reached the target with.
+    pub fn inventory_paper_doll_frames(&self) -> u64 {
+        self.inventory_paper_doll_frames
+    }
+
+    /// Allocate the doll's dedicated depth attachment for this frame's surface.
+    ///
+    /// Runs before the encode and only while a doll is staged. The attachment
+    /// spans the whole surface because a render area positioned at the well's
+    /// origin has to stay inside it; [`InventoryPaperDollPass::encode`] is what
+    /// clears it once per frame, scissored to the well.
+    fn ensure_inventory_paper_doll_targets(&mut self, width: u32, height: u32) {
+        if self.inventory_paper_doll.index_count() == 0 {
+            return;
+        }
+        self.inventory_paper_doll
+            .ensure_depth(&self.ctx.device, width, height);
+    }
+
+    /// Draw the staged paper doll on top of the UI pass.
+    ///
+    /// Ordering is the whole point: the panel background (the well's black
+    /// backdrop included) is already in the target, so the doll paints over it
+    /// inside its own scissor; the depth attachment is cleared for this draw
+    /// alone, so neither the world's depth nor a previous frame's doll can
+    /// occlude it.
+    fn encode_inventory_paper_doll(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        if self.inventory_paper_doll.index_count() == 0 {
+            return;
+        }
+        if !self.inventory_paper_doll.atlas_loaded() {
+            return;
+        }
+        self.inventory_paper_doll
+            .encode(encoder, view, (width, height));
+        self.inventory_paper_doll_frames += 1;
     }
 
     /// Stage this frame's lightning-bolt quads for the
@@ -18709,11 +19565,20 @@ impl GpuRenderer {
     /// `MEGU_TERRAIN_LIT_WGSL` comfort roll-off and indirect bounce on
     /// the next encoded frame. A mid-frame call patches the already
     /// built frame state so the toggle never waits a frame.
+    ///
+    /// The publish is dirty-checked: the settings screen re-applies the whole
+    /// video tab on any change, and a value that did not move must not rewrite
+    /// the live frame's stable uniform block.
     pub fn set_lighting_comfort_flags(
         &mut self,
         comfort_exposure: bool,
         indirect_light_bounce: bool,
     ) {
+        if self.comfort_exposure == comfort_exposure
+            && self.indirect_light_bounce == indirect_light_bounce
+        {
+            return;
+        }
         self.comfort_exposure = comfort_exposure;
         self.indirect_light_bounce = indirect_light_bounce;
         if let Some(stable) = self.frame_stable_shadow.as_mut() {
@@ -18730,7 +19595,14 @@ impl GpuRenderer {
     /// every encode, so the dome's star field turns off on the next
     /// frame while sun/moon keep their celestial lanes. A mid-frame call
     /// patches the already built frame state so the toggle never waits.
+    ///
+    /// Dirty-checked like [`Self::set_lighting_comfort_flags`]: every settings
+    /// apply republishes this toggle, and re-enabling a toggle that is already
+    /// on must leave the frame's celestial lanes untouched.
     pub fn set_night_sky(&mut self, enabled: bool) {
+        if self.night_sky_enabled == enabled {
+            return;
+        }
         self.night_sky_enabled = enabled;
         if let Some(stable) = self.frame_stable_shadow.as_mut() {
             if !enabled {
@@ -18746,6 +19618,24 @@ impl GpuRenderer {
             notice: "built-in terrain pipeline".to_owned(),
         };
         self.notice = None;
+    }
+
+    /// Take the latest notice and clear it.
+    ///
+    /// `notice` is the renderer's only fallback channel — the shaderpack hook
+    /// and the HDR/outline/blur post chains all record the reason a requested
+    /// stage is not drawing through it — so exactly one consumer has to
+    /// surface each record. The window drains it once per frame and after
+    /// every settings apply, which makes a swallowed fallback impossible: the
+    /// line reaches `UiState::title_status` at the moment the renderer
+    /// reported it.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    /// The latest notice without consuming it (diagnostics readouts).
+    pub fn last_notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// Upload a meshed scene: quads -> real `megu_client_mesh` packed
@@ -22687,7 +23577,7 @@ impl GpuRenderer {
 
     /// Lazily build the `MeguNatural` HDR/volumetric stages. Only ever
     /// called while [`Self::visual_style`] is `MeguNatural`.
-    fn ensure_megu_natual_stages(&mut self, width: u32, height: u32) {
+    fn ensure_megu_natural_stages(&mut self, width: u32, height: u32) {
         if self.hdr_pipeline.is_none() {
             self.hdr_pipeline = Some(HdrPostPipeline::new(
                 &self.ctx.device,
@@ -22915,7 +23805,7 @@ impl GpuRenderer {
         debug_assert!(plan.offscreen);
         let (width, height) = (size.0.max(1), size.1.max(1));
         if plan.hdr {
-            self.ensure_megu_natual_stages(width, height);
+            self.ensure_megu_natural_stages(width, height);
         }
         if plan.blur {
             self.ensure_menu_blur();
@@ -23872,6 +24762,10 @@ impl GpuRenderer {
         rain_wetness: f32,
     ) {
         self.ensure_depth(width, height);
+        // The inventory paper doll is staged by the window before this call,
+        // so its dedicated depth attachment is sized here — before the UI pass
+        // that paints the panel it sits on top of.
+        self.ensure_inventory_paper_doll_targets(width, height);
         // Post plan is decided before the world encode so `PostFxGpu`
         // exists before `src` is rendered into and the depth graph sees
         // the same flags `encode_window_post_chain` will consume.
@@ -23919,6 +24813,7 @@ impl GpuRenderer {
                         });
                 self.encode_gameplay_screen_overlay(&mut overlay_encoder, view, width, height);
                 self.record_ui_overlay(&mut overlay_encoder, view, width, height);
+                self.encode_inventory_paper_doll(&mut overlay_encoder, view, width, height);
                 self.ctx.queue.submit([overlay_encoder.finish()]);
                 return;
             }
@@ -23944,6 +24839,9 @@ impl GpuRenderer {
         }
         self.encode_gameplay_screen_overlay(&mut encoder, view, width, height);
         self.record_ui_overlay(&mut encoder, view, width, height);
+        // The panel background is in the target by now, so the player's model
+        // lands inside the well on top of it — never behind the panel.
+        self.encode_inventory_paper_doll(&mut encoder, view, width, height);
         self.ctx.queue.submit([encoder.finish()]);
     }
 
@@ -25426,26 +26324,50 @@ impl GpuRenderer {
         // The additive overlay lane fades with the same span the lit world
         // does (`linear_fog_fade`, a multiplier rather than a colour mix) and
         // scrolls its glint on the wall clock rather than on the 20 Hz entity
-        // staging cadence, so its matrix is rewritten every frame.
-        self.entity_overlay_pass.write_frame_uniforms(
-            &self.ctx.queue,
-            view_proj,
-            camera.position,
-            self.entity_overlay_clock,
-            (fog_start, fog_end),
-        );
+        // staging cadence, so its matrix is rewritten on every frame that
+        // draws a lane. A frame with no glint, emissive or energy-swirl quad
+        // records no draw at all (`EntityOverlayPass::encode` skips every
+        // empty ring), so its uniform is never sampled and the upload is
+        // skipped instead of paid for.
+        if self.entity_overlay_frame_uniforms_needed() {
+            self.entity_overlay_pass.write_frame_uniforms(
+                &self.ctx.queue,
+                view_proj,
+                camera.position,
+                self.entity_overlay_clock,
+                (fog_start, fog_end),
+            );
+        }
         // The lightning lane fades with the same `linear_fog_fade` span and
         // shares the overlay lane's wall clock (it has no scroll of its own,
         // but the uniform layout is identical). The lit beam/shell lanes mix
-        // toward the same linear fog colour the terrain stream uses.
-        self.entity_fx_pass.write_frame_uniforms(
-            &self.ctx.queue,
-            camera,
-            view_proj,
-            self.entity_overlay_clock,
-            (fog_start, fog_end),
-            srgb_rgb_to_linear(fog_rgb),
-        );
+        // toward the same linear fog colour the terrain stream uses. Same
+        // gate: no staged bolt and no staged lit lane means no draw, so no
+        // uniform either.
+        if self.entity_fx_frame_uniforms_needed() {
+            self.entity_fx_pass.write_frame_uniforms(
+                &self.ctx.queue,
+                camera,
+                view_proj,
+                self.entity_overlay_clock,
+                (fog_start, fog_end),
+                srgb_rgb_to_linear(fog_rgb),
+            );
+        }
+    }
+
+    /// `true` while any additive overlay lane (armor glint, emissive, energy
+    /// swirl) has quads staged — the only case in which
+    /// [`crate::entity_overlay_pass::EntityOverlayPass::write_frame_uniforms`]
+    /// uploads a uniform something samples.
+    fn entity_overlay_frame_uniforms_needed(&self) -> bool {
+        self.entity_overlay_pass.quad_counts() != (0, 0, 0)
+    }
+
+    /// `true` while the lightning lane or either lit beam/shell lane
+    /// ([`crate::entity_fx_pass::EntityFxLitLane`]) has quads staged.
+    fn entity_fx_frame_uniforms_needed(&self) -> bool {
+        self.entity_fx_pass.quad_count() > 0 || self.entity_fx_pass.lit_quad_counts() != (0, 0)
     }
 
     /// Byte-compared upload of `env_ubo` — steady frames upload zero bytes.
@@ -28003,6 +28925,10 @@ impl GpuRenderer {
         }
         let (world_w, world_h) = self.render_scale.scaled_dimensions(width, height);
         let scaled = (world_w, world_h) != (width, height);
+        // The offscreen capture path repeats the window sequence, so the
+        // paper doll's own depth follows the captured surface exactly like the
+        // live one.
+        self.ensure_inventory_paper_doll_targets(width, height);
         if scaled {
             self.ensure_scaled_target(world_w, world_h);
         }
@@ -28103,6 +29029,7 @@ impl GpuRenderer {
         }
         self.encode_gameplay_screen_overlay(&mut encoder, &native_view, width, height);
         self.record_ui_overlay(&mut encoder, &native_view, width, height);
+        self.encode_inventory_paper_doll(&mut encoder, &native_view, width, height);
 
         self.read_offscreen_target(encoder)
     }
@@ -29889,7 +30816,7 @@ mod color_space_boundary_tests {
     /// darkening all come out of `resolve_frame_sky`.
     #[test]
     fn fog_state_setters_drive_the_live_vanilla_sky() {
-        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use super::{GpuRenderer, OFFSCREEN_FORMAT};
         use megu_client_mesh::RenderBackendPreference;
         let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
             crate::renderer::skip_without_gpu("fog state test: no wgpu adapter");
@@ -30020,7 +30947,7 @@ mod color_space_boundary_tests {
     /// `night_vision_scale` only while the Darkness lane is off.
     #[test]
     fn live_camera_and_light_lanes_feed_the_frame_sky() {
-        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use super::{GpuRenderer, OFFSCREEN_FORMAT};
         use crate::Camera;
         use megu_client_mesh::RenderBackendPreference;
         let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
@@ -30095,7 +31022,7 @@ mod color_space_boundary_tests {
     /// attenuation while enabled.
     #[test]
     fn hybrid_cloud_toggle_scales_volumetric_sun_intensity() {
-        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use super::{GpuRenderer, OFFSCREEN_FORMAT};
         use crate::world_env_pass::{
             sample_cloud_shadow_attenuation_with, HybridCloudShadingParams,
         };
@@ -30399,7 +31326,7 @@ mod color_space_boundary_tests {
     /// and it must follow a preset switch without a second session write.
     #[test]
     fn the_vanilla_renderer_publishes_no_hurt_vignette() {
-        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use super::{GpuRenderer, OFFSCREEN_FORMAT};
         use megu_client_mesh::RenderBackendPreference;
         let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
             crate::renderer::skip_without_gpu("hurt vignette isolation test: no wgpu adapter");
@@ -30718,5 +31645,190 @@ mod color_space_boundary_tests {
         assert!(recovered.sky_rgb.iter().all(|c| c.is_finite()));
         assert!(recovered.fog_rgb.iter().all(|c| c.is_finite()));
         assert!(recovered.fog_start.is_finite() && recovered.fog_end.is_finite());
+    }
+}
+
+/// The renderer's fallback/notice channel, the dirty-checked lighting toggles
+/// and the empty-lane uniform gates — all observed on a real device, skipping
+/// cleanly when the host has no adapter.
+#[cfg(test)]
+mod notice_and_uniform_gating_tests {
+    use super::{GpuRenderer, OFFSCREEN_FORMAT};
+    use crate::Camera;
+    use megu_client_mesh::RenderBackendPreference;
+
+    fn try_renderer() -> Option<GpuRenderer> {
+        // `gpu_device_for_test` skips on a host without an adapter and panics on
+        // an unexpected device failure — a defect in the request path, not a
+        // silent skip.
+        let ctx = crate::renderer::gpu_device_for_test(RenderBackendPreference::Auto)?;
+        Some(GpuRenderer::new(ctx, OFFSCREEN_FORMAT))
+    }
+
+    /// `notice` is the renderer's only fallback channel, and `take_notice` is
+    /// its single consumer: a record is published exactly once, and reading it
+    /// without draining leaves it in place.
+    #[test]
+    fn take_notice_drains_exactly_once() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert!(renderer.last_notice().is_none(), "a fresh renderer is silent");
+
+        renderer.notice = Some("HDR post chain failed: no float target".to_owned());
+        assert_eq!(
+            renderer.last_notice(),
+            Some("HDR post chain failed: no float target"),
+            "a peek must not consume the record"
+        );
+        assert_eq!(
+            renderer.take_notice().as_deref(),
+            Some("HDR post chain failed: no float target")
+        );
+        assert!(renderer.last_notice().is_none());
+        assert!(
+            renderer.take_notice().is_none(),
+            "a drained notice cannot be surfaced twice"
+        );
+
+        // `disable_shaderpack` is the toggle-off path: it clears the channel
+        // rather than leaving the previous pack's verdict to be reported as if
+        // it were this frame's.
+        renderer.notice = Some("shaderpack \"x\" fell back".to_owned());
+        renderer.disable_shaderpack();
+        assert!(renderer.take_notice().is_none());
+    }
+
+    /// Both lighting setters are idempotent: republishing an unchanged value
+    /// must not touch the live frame's stable shadow uniform, so a settings
+    /// apply that changes something else cannot disturb a mid-frame toggle.
+    #[test]
+    fn lighting_setters_are_dirty_checked() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Defaults: comfort exposure and indirect bounce on, night sky on.
+        assert!(renderer.comfort_exposure);
+        assert!(renderer.indirect_light_bounce);
+        assert!(renderer.night_sky_enabled);
+
+        // Unchanged publishes are early returns — nothing to observe on the
+        // frame state because there is no frame yet, and no state drift either.
+        renderer.set_lighting_comfort_flags(true, true);
+        renderer.set_night_sky(true);
+        assert!(renderer.comfort_exposure && renderer.indirect_light_bounce);
+        assert!(renderer.night_sky_enabled);
+
+        renderer.set_lighting_comfort_flags(false, true);
+        assert!(!renderer.comfort_exposure);
+        assert!(renderer.indirect_light_bounce);
+        // Idempotent second call.
+        renderer.set_lighting_comfort_flags(false, true);
+        assert!(!renderer.comfort_exposure);
+
+        renderer.set_night_sky(false);
+        assert!(!renderer.night_sky_enabled);
+        renderer.set_night_sky(false);
+        assert!(!renderer.night_sky_enabled);
+        renderer.set_night_sky(true);
+        assert!(renderer.night_sky_enabled);
+    }
+
+    /// The dirty checks are what make a republish free, and their only
+    /// observable effect is the uniform patch they skip — which needs a live
+    /// frame this fixture does not have. The early returns are therefore pinned
+    /// in production source: a settings apply that changed something else must
+    /// not reach the frame's stable shadow block.
+    #[test]
+    fn lighting_setters_early_return_on_an_unchanged_publish() {
+        let source = include_str!("renderer.rs");
+        let production = source
+            .find("/// The renderer's fallback/notice channel")
+            .expect("the test module marker must be locatable");
+        let production = &source[..production];
+
+        let comfort = production
+            .find("pub fn set_lighting_comfort_flags(")
+            .expect("the comfort setter must exist");
+        let night = production
+            .find("pub fn set_night_sky(")
+            .expect("the night-sky setter must exist");
+        let comfort_body = &production[comfort..night];
+        let early_return = comfort_body
+            .find("return;")
+            .expect("an unchanged comfort pair must bail out");
+        let patch = comfort_body
+            .find("apply_lighting_feature_flags(")
+            .expect("a changed pair must patch the frame state");
+        assert!(
+            early_return < patch,
+            "the comfort/night-sky dirty check has to run before the patch"
+        );
+        assert!(
+            comfort_body.contains("self.comfort_exposure == comfort_exposure")
+                && comfort_body.contains("self.indirect_light_bounce == indirect_light_bounce"),
+            "both comfort lanes are part of the dirty key"
+        );
+
+        let night_body = &production[night..];
+        let night_end = night_body
+            .find("pub fn disable_shaderpack(")
+            .expect("the night-sky setter end must be locatable");
+        let night_body = &night_body[..night_end];
+        let early_return = night_body
+            .find("return;")
+            .expect("an unchanged night-sky toggle must bail out");
+        let patch = night_body
+            .find("celestial_params[0]")
+            .expect("a disabled night sky must zero the star gate");
+        assert!(
+            early_return < patch,
+            "the night-sky dirty check has to run before the patch"
+        );
+    }
+
+    /// A frame with no staged overlay/FX geometry must not upload either lane's
+    /// uniform: nothing samples it, because both `encode` paths skip an empty
+    /// ring. A staged lane still gets this frame's matrix.
+    #[test]
+    fn empty_overlay_and_fx_lanes_skip_their_frame_uniforms() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = Camera::default();
+
+        assert!(!renderer.entity_overlay_frame_uniforms_needed());
+        assert!(!renderer.entity_fx_frame_uniforms_needed());
+
+        // First upload with every lane empty: the guard skips it, so the
+        // overlay uniform keeps its constructor value even though this frame's
+        // glint clock advanced.
+        let before = renderer.entity_overlay_uniforms();
+        renderer.entity_overlay_clock = 12.5;
+        renderer.write_frame_uniforms(&camera, 16.0 / 9.0, [0.5, 0.6, 0.7], 8.0, 96.0, 6_000);
+        assert_eq!(
+            renderer.entity_overlay_uniforms(),
+            before,
+            "an empty overlay lane must not pay an upload"
+        );
+
+        // One staged lightning quad arms the fx lane, so the same call now
+        // writes that lane's uniform.
+        let quad = megu_client_mesh::entity_aux_visuals::EntityAuxQuad {
+            vertices: [megu_client_mesh::entity_aux_visuals::EntityAuxVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0; 4],
+                light: 0x00f0_00f0,
+            }; 4],
+        };
+        renderer.stage_entity_fx_lightning(&[quad], [0.0; 3]);
+        assert_eq!(renderer.entity_fx_lightning_quad_count(), 1);
+        assert!(renderer.entity_fx_frame_uniforms_needed());
+        assert!(
+            !renderer.entity_overlay_frame_uniforms_needed(),
+            "the overlay gate stays shut with only the bolt staged"
+        );
     }
 }

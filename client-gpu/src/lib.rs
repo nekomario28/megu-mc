@@ -188,8 +188,17 @@ pub struct GpuCliConfig {
     /// `--fullscreen` — start fullscreen instead of windowed.
     pub fullscreen: bool,
     /// `--shader-pack <path>` — directory or `.zip` holding a
-    /// `megu-shader.toml` Megu native WGSL pack (or an OptiFine/Iris pack,
-    /// which fails closed to built-in rendering with a notice).
+    /// `megu-shader.toml` Megu native WGSL pack.
+    ///
+    /// A pack that fails to open, is not a Megu native WGSL pack (an
+    /// OptiFine/Iris pack, say), or whose passes the device rejects never
+    /// crashes the client: [`GpuRenderer`](renderer::GpuRenderer) keeps the
+    /// built-in pipeline, records the reason on
+    /// [`GpuRenderer::notice`](renderer::GpuRenderer::notice), and leaves
+    /// `VisualStyleSettings::external_shader_pack_name` empty so the built-in
+    /// enhanced producers stay armed. The window drains that notice onto the
+    /// status line (see `GpuApp::surface_renderer_notice`), which is what makes
+    /// a fallback visible instead of silent.
     pub shader_pack: Option<PathBuf>,
     /// `--gpu-backend <auto|mesh-shader|compute-indirect|classic|classic-low-spec>`.
     pub gpu_backend: RenderBackendPreference,

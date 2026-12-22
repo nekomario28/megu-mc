@@ -11109,6 +11109,10 @@ mod world_mechanisms_tests {
             assert_eq!(parsed.render_type(), render, "{name}");
         }
         // Parameterized families keep their exact canonical names.
+        // Team-color criteria resolve their colour names from
+        // `block_behaviour_facts` (`chat_formattings`), so they are only
+        // asserted when that generated artifact is present.
+        let team_colour_ready = crate::block_behaviour_facts_test_ready();
         for name in [
             "teamkill.red",
             "teamkill.dark_blue",
@@ -11123,6 +11127,11 @@ mod world_mechanisms_tests {
             "minecraft.killed:minecraft.zombie",
             "minecraft.killed_by:minecraft.creeper",
         ] {
+            if !team_colour_ready
+                && (name.starts_with("teamkill.") || name.starts_with("killedByTeam."))
+            {
+                continue;
+            }
             let parsed = ScoreboardCriteria::parse(name)
                 .unwrap_or_else(|| panic!("{name} must parse"));
             assert_eq!(parsed.name(), name, "{name}");

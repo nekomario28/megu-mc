@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Seamless onboarding UX — the pure-logic core behind three
-//! player-facing flows, all `std`-only and deterministic:
+//! Seamless onboarding UX — `std`-only, deterministic models. Exactly one of
+//! them is wired into the shipped client today; the others are reusable
+//! models whose screens have not landed, and every doc comment below says
+//! which is which instead of implying a live surface.
 //!
-//! * [`QualityPreset`] — one-click quality presets
-//!   (`UltraLowLaptop` / `Balanced` / `Cinematic` / `SteamDeck60`) with
-//!   concrete render-distance / FPS-cap / shadow / shader parameters and
-//!   bilingual EN/JA names and descriptions, plus
-//!   [`SettingsSearchIndex`], a bilingual ranked search over every
-//!   [`SettingKey`], and [`LivePreviewBackdrop`], the translucent
-//!   split-panel layout that keeps the world live-rendered behind the
-//!   settings panel so shader/FOV/render-distance/font changes are
-//!   visible in real time.
+//! Wired (player-facing):
+//!
 //! * [`DropPayloadClassifier`] — the universal window drag-and-drop
 //!   classifier: turns a dropped filesystem path into a
 //!   [`DroppedAssetKind`] (`.mrpack`, Wasm mod, local Java `.jar`,
@@ -20,15 +15,33 @@
 //!   central directories and PNG headers in place — it never extracts,
 //!   never writes, and fail-closed rejects path traversal / zip-slip /
 //!   symlink payloads / oversized bombs. Nothing installs without the
-//!   player's explicit consent.
-//! * [`ExistingLauncherImporter`] — zero-pain import from an existing
+//!   player's explicit consent. `megu-client-gpu` calls
+//!   [`DropPayloadClassifier::classify_path`] from its window drop handler,
+//!   so this is the one entry point here with a live caller.
+//!
+//! Models only — compiled and unit-tested, but no screen or session reads
+//! them yet, so they change nothing a player sees:
+//!
+//! * [`QualityPreset`] — one-click quality presets
+//!   (`UltraLowLaptop` / `Balanced` / `Cinematic` / `SteamDeck60`) with
+//!   concrete render-distance / FPS-cap / shadow / shader parameters and
+//!   bilingual EN/JA names and descriptions. [`QualityPreset::apply`]
+//!   writes only the [`VideoSettings`] fields, which is a subset of the
+//!   spec (see that method for the two spec fields `VideoSettings` has no
+//!   owner for).
+//! * [`SettingsSearchIndex`] — a bilingual ranked search over every
+//!   [`SettingKey`].
+//! * [`LivePreviewBackdrop`] — the translucent split-panel geometry for
+//!   keeping the world live-rendered behind a settings panel. Geometry
+//!   only: it draws nothing and no renderer consumes it.
+//! * [`ExistingLauncherImporter`] — import from an existing
 //!   `.minecraft`, Flatpak, Prism Launcher or Modrinth App install:
 //!   discovers only safe user data (`servers.dat`, `options.txt`,
 //!   `saves/`, `resourcepacks/`) behind a hard-coded secret-file
 //!   denylist ([`ExistingLauncherImporter::is_forbidden_secret_path`])
 //!   so account tokens, credentials and session files are never opened,
 //!   listed or copied. All entry points take explicit base paths so
-//!   tests stay 100% hermetic.
+//!   tests stay 100% hermetic. No boot or settings flow calls it yet.
 
 #![forbid(unsafe_code)]
 
@@ -61,7 +74,7 @@ pub enum QualityPreset {
     /// desktop GPUs with all readability features on.
     Balanced,
     /// Maximum beauty for showcases and screenshots: extended far plane,
-    /// shaders on, high-resolution shadows, uncapped frame rate.
+    /// shader intent on, uncapped frame rate.
     Cinematic,
     /// Tuned for the Steam Deck (and similar handhelds): locked 60 fps,
     /// medium draw distance, modest shadows — smooth without cooking
@@ -99,10 +112,10 @@ impl QualityPreset {
                 "Minimum load for weak laptops: 6 chunks, no shaders or shadows, 30 fps cap."
             }
             (Self::Balanced, UiLang::En) => {
-                "Everyday default: 12 chunks, smooth lighting, VSync, all comfort effects on."
+                "Everyday default: 12 chunks, smooth lighting, fancy clouds, VSync, dynamic lights."
             }
             (Self::Cinematic, UiLang::En) => {
-                "Maximum beauty: 32 chunks + extended far plane, shaders, 2048px shadows, uncapped fps."
+                "Maximum beauty: 32 chunks + extended far plane, shaders, uncapped fps."
             }
             (Self::SteamDeck60, UiLang::En) => {
                 "Handheld sweet spot: 10 chunks, modest shadows, locked 60 fps."
@@ -114,7 +127,7 @@ impl QualityPreset {
                 "日常プレイの標準: 12チャンク・スムースライティング・垂直同期あり。"
             }
             (Self::Cinematic, UiLang::Ja) => {
-                "最高画質: 32チャンク+遠方距離・シェーダー・2048px影・fps無制限。"
+                "最高画質: 32チャンク+遠方距離・シェーダー・fps無制限。"
             }
             (Self::SteamDeck60, UiLang::Ja) => {
                 "携帯機向け最適化: 10チャンク・控えめな影・60fps固定。"
@@ -190,6 +203,14 @@ impl QualityPreset {
 
     /// Apply every concrete video parameter to `settings`. Fields the
     /// preset does not own (e.g. gameplay-only toggles) are left alone.
+    ///
+    /// Two [`QualityPresetSpec`] fields are *not* applied, because
+    /// [`VideoSettings`] has no field for them and inventing one here would
+    /// duplicate the owning setting: `shaders_enabled` is owned by the
+    /// Shaders toggle (`UiState::settings.shader_quick.shaders_enabled`) and
+    /// `shadow_map_resolution` by the renderer's `BuiltinShadowQuality`
+    /// tier. A caller that wants a preset to move shaders writes that toggle
+    /// itself; this method never reports shader intent as applied.
     pub fn apply(self, settings: &mut VideoSettings) {
         let spec = self.spec();
         settings.preset = spec.matched_video_preset;
@@ -229,9 +250,14 @@ pub struct QualityPresetSpec {
     pub clouds: CloudSetting,
     /// Entity contact shadows toggle.
     pub entity_shadows: bool,
-    /// Shadow-map texel size; `0` = shadow pass off.
+    /// Shadow-map texel size; `0` = shadow pass off. Informational:
+    /// [`QualityPreset::apply`] cannot write it, since [`VideoSettings`] has
+    /// no shadow-resolution field and the live shadow map is allocated by the
+    /// renderer's own shadow-quality tier.
     pub shadow_map_resolution: u16,
-    /// Whether the shader pipeline is enabled.
+    /// Whether the preset wants the shader pipeline on. Informational:
+    /// [`QualityPreset::apply`] cannot write it, since the live toggle is
+    /// `UiState::settings.shader_quick.shaders_enabled`.
     pub shaders_enabled: bool,
     /// Dynamic colored lights.
     pub dynamic_lights: bool,

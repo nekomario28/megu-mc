@@ -709,25 +709,140 @@ static CARTOGRAPHY_SLOTS: [SlotDef; 3] = slots([
     SlotDef::new(2, 145, 39, SlotKind::Output),
 ]);
 
-/// Beacon effect picker: `(effect id, x, y, pyramid tier, en, ja)`.
+/// The six powers `BeaconBlockEntity.BEACON_EFFECTS` stacks over a pyramid's
+/// four tiers — the effects `BeaconScreen` lets the player pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeaconPower {
+    Speed,
+    Haste,
+    Resistance,
+    JumpBoost,
+    Strength,
+    Regeneration,
+}
+
+impl BeaconPower {
+    /// Every power, in `BEACON_EFFECTS` tier order.
+    pub const ALL: [Self; 6] = [
+        Self::Speed,
+        Self::Haste,
+        Self::Resistance,
+        Self::JumpBoost,
+        Self::Strength,
+        Self::Regeneration,
+    ];
+
+    /// Canonical Vanilla effect id, i.e. the `Holder<MobEffect>` these powers
+    /// are named by in the registry and in `BeaconBlockEntity`'s saved data.
+    pub const fn vanilla_id(self) -> &'static str {
+        match self {
+            Self::Speed => "minecraft:speed",
+            Self::Haste => "minecraft:haste",
+            Self::Resistance => "minecraft:resistance",
+            Self::JumpBoost => "minecraft:jump_boost",
+            Self::Strength => "minecraft:strength",
+            Self::Regeneration => "minecraft:regeneration",
+        }
+    }
+
+    /// The protocol-767 `minecraft:mob_effect` registry slot the packet
+    /// carries: `ServerboundSetBeaconPacket` writes
+    /// `BuiltInRegistries.MOB_EFFECT.getId(effect)` for both slots.
+    ///
+    /// `assets/potion_facts_1211.json` is the pinned extraction of that
+    /// registry; `beacon_power_ids_match_the_potion_facts_registry` keeps
+    /// these slots and the artifact in step, so a shifted registry fails the
+    /// test instead of silently selecting the wrong potion effect.
+    pub const fn wire_id(self) -> i32 {
+        match self {
+            Self::Speed => 0,
+            Self::Haste => 2,
+            Self::Resistance => 10,
+            Self::JumpBoost => 7,
+            Self::Strength => 4,
+            Self::Regeneration => 9,
+        }
+    }
+}
+
+/// One cell of `BeaconScreen`'s tier-gated power grid.
 ///
-/// `effect` is the 0-based protocol-767 `minecraft:mob_effect` registry id
-/// (Speed=0, Haste=2, Strength=4, Jump=7, Regeneration=9, Resistance=10);
-/// `-1` marks the tier-4 secondary mirror of the chosen primary effect.
-const BEACON_CONTROLS: [(i32, i32, i32, i16, &str, &str); 7] = [
-    (0, 24, 54, 1, "Speed", "移動速度"),
-    (2, 72, 54, 1, "Haste", "採掘速度"),
-    (10, 24, 72, 2, "Resist", "耐性"),
-    (7, 72, 72, 2, "Jump", "跳躍"),
-    (4, 24, 90, 3, "Strength", "攻撃力"),
-    (9, 24, 108, 4, "Regen", "再生"),
-    (-1, 72, 108, 4, "Secondary", "第2効果"),
+/// Geometry is derived from [`ContainerScreenState`]'s shared grid
+/// ([`vm::beacon_cell_origin`]) rather than repeated per row, and the effect
+/// is a [`BeaconPower`] rather than a bare protocol id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeaconCell {
+    /// The power this cell selects, or `None` for the level-4 secondary
+    /// mirror cell, which copies the chosen primary effect.
+    pub power: Option<BeaconPower>,
+    /// Pyramid level `BeaconBlockEntity.updateBase` must reach (`levels >=
+    /// tier`) before the cell is offered.
+    pub tier: i16,
+    /// Grid column: `0` = primary (left), `1` = secondary (right).
+    pub column: i16,
+    /// `true` when the cell writes `BeaconMenu`'s secondary effect slot
+    /// instead of the primary one — regeneration and the level-4 mirror.
+    pub secondary: bool,
+    /// English/Japanese cell label.
+    pub label: (&'static str, &'static str),
+}
+
+impl BeaconCell {
+    const fn power(
+        power: BeaconPower,
+        tier: i16,
+        column: i16,
+        secondary: bool,
+        en: &'static str,
+        ja: &'static str,
+    ) -> Self {
+        Self {
+            power: Some(power),
+            tier,
+            column,
+            secondary,
+            label: (en, ja),
+        }
+    }
+
+    /// The level-4 cell that mirrors the chosen primary effect into the
+    /// secondary slot.
+    const MIRROR: Self = Self {
+        power: None,
+        tier: 4,
+        column: 1,
+        secondary: true,
+        label: ("Secondary", "第2効果"),
+    };
+
+    /// Panel-local origin of the cell's `vm::BEACON_CELL_W ×
+    /// vm::BEACON_CELL_H` face.
+    pub const fn origin(self) -> (i32, i32) {
+        vm::beacon_cell_origin(self.tier, self.column)
+    }
+
+    /// Layout id this cell carries in [`ContainerLayout::buttons`]: the
+    /// historical `100 +` wire id, kept stable for the host's hit swallow.
+    pub const fn layout_id(self) -> i32 {
+        match self.power {
+            Some(power) => 101 + power.wire_id(),
+            None => 100,
+        }
+    }
+}
+
+/// `BeaconScreen`'s picker: the four `BEACON_EFFECTS` tiers down the primary
+/// column, their second alternatives down the secondary column, and the
+/// level-4 mirror cell below the regeneration row.
+const BEACON_CELLS: [BeaconCell; 7] = [
+    BeaconCell::power(BeaconPower::Speed, 1, 0, false, "Speed", "移動速度"),
+    BeaconCell::power(BeaconPower::Haste, 1, 1, false, "Haste", "採掘速度"),
+    BeaconCell::power(BeaconPower::Resistance, 2, 0, false, "Resist", "耐性"),
+    BeaconCell::power(BeaconPower::JumpBoost, 2, 1, false, "Jump", "跳躍"),
+    BeaconCell::power(BeaconPower::Strength, 3, 0, false, "Strength", "攻撃力"),
+    BeaconCell::power(BeaconPower::Regeneration, 4, 0, true, "Regen", "再生"),
+    BeaconCell::MIRROR,
 ];
-const BEACON_CONTROL_W: i32 = 44;
-const BEACON_CONTROL_H: i32 = 14;
-/// Beacon footer buttons in content-box space.
-const BEACON_CONFIRM_RECT: (i32, i32, i32, i32) = (158, 72, 30, 14);
-const BEACON_CANCEL_RECT: (i32, i32, i32, i32) = (158, 90, 30, 14);
 
 const NO_BUTTONS: &[MenuButtonDef] = &[];
 const NO_BARS: &[PropertyBarDef] = &[];
@@ -968,10 +1083,35 @@ static DYNAMIC_MENU_SHELL: MenuScreenSchema = MenuScreenSchema {
     property_bars: NO_BARS,
     recipe_book: None,
 };
+/// `EnchantmentScreen`'s three offer rows, at the
+/// [`vm::enchant_offer_origin`] geometry the row painter and the hit test both
+/// read. Ids are the offer index, i.e. the `EnchantmentMenu` button id
+/// `clickMenuButton` receives.
 const ENCHANT_BUTTONS: &[MenuButtonDef] = &[
-    MenuButtonDef::new(0, 60, 14, 108, 19, "I"),
-    MenuButtonDef::new(1, 60, 33, 108, 19, "II"),
-    MenuButtonDef::new(2, 60, 52, 108, 19, "III"),
+    MenuButtonDef::new(
+        0,
+        vm::ENCHANT_OFFER_X,
+        vm::ENCHANT_OFFER_Y,
+        vm::ENCHANT_OFFER_W,
+        vm::ENCHANT_OFFER_H,
+        "1",
+    ),
+    MenuButtonDef::new(
+        1,
+        vm::ENCHANT_OFFER_X,
+        vm::ENCHANT_OFFER_Y + vm::ENCHANT_OFFER_PITCH,
+        vm::ENCHANT_OFFER_W,
+        vm::ENCHANT_OFFER_H,
+        "2",
+    ),
+    MenuButtonDef::new(
+        2,
+        vm::ENCHANT_OFFER_X,
+        vm::ENCHANT_OFFER_Y + 2 * vm::ENCHANT_OFFER_PITCH,
+        vm::ENCHANT_OFFER_W,
+        vm::ENCHANT_OFFER_H,
+        "3",
+    ),
 ];
 /// The lectern's two `PageButton`s, at the in-frame offsets `BookViewScreen`
 /// gives them. Ids are `LecternMenu`'s `pageBack` = 1 / `pageForward` = 2.
@@ -2912,10 +3052,18 @@ impl ContainerScreenState {
         Some(WorkstationAction::RenameItem(self.rename_text.clone()))
     }
 
+    /// `AnvilScreen.subInit`'s `EditBox` in GUI space — the anvil rename
+    /// field's click and text origin.
+    ///
+    /// Vanilla gives the box `setBordered(false)` and blits the frame
+    /// separately, so the widget rect is [`vm::ANVIL_TEXT_FIELD_EDIT`]
+    /// (`i + 62, j + 24, 103, 12`) while the sprite it sits in is
+    /// [`vm::ANVIL_TEXT_FIELD_SPRITE`] (`i + 59, j + 20, 110, 16`).
     pub fn rename_input_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<UiRect> {
         (self.schema.menu_id == 8).then(|| {
             let p = self.panel_rect(viewport_w, viewport_h);
-            UiRect::new(p.x + 29, p.y + 27, 96, 12)
+            let (x, y, w, h) = vm::ANVIL_TEXT_FIELD_EDIT;
+            UiRect::new(p.x + x, p.y + y, w as u32, h as u32)
         })
     }
 
@@ -3120,20 +3268,17 @@ impl ContainerScreenState {
     /// Beacon picker: tier-gated effect choice, then confirm/cancel.
     fn click_beacon_picker(&mut self, lx: i32, ly: i32) -> Option<WorkstationAction> {
         let level = self.property(0).clamp(0, 4);
-        for &(effect, x, y, tier, ..) in &BEACON_CONTROLS {
-            if level < tier
-                || !local_rect(x, y, BEACON_CONTROL_W, BEACON_CONTROL_H).contains(lx, ly)
+        for cell in &BEACON_CELLS {
+            let (x, y) = cell.origin();
+            if level < cell.tier
+                || !local_rect(x, y, vm::BEACON_CELL_W, vm::BEACON_CELL_H).contains(lx, ly)
             {
                 continue;
             }
-            match effect {
-                -1 => self.beacon_secondary = self.beacon_primary,
-                9 => self.beacon_secondary = Some(9),
-                _ => self.beacon_primary = Some(effect),
-            }
+            self.select_beacon_cell(*cell);
             return None;
         }
-        let (x, y, w, h) = BEACON_CONFIRM_RECT;
+        let (x, y, w, h) = vm::BEACON_CONFIRM_CELL;
         if local_rect(x, y, w, h).contains(lx, ly) {
             return self
                 .beacon_confirm_enabled()
@@ -3142,12 +3287,21 @@ impl ContainerScreenState {
                     secondary: self.beacon_secondary,
                 });
         }
-        let (x, y, w, h) = BEACON_CANCEL_RECT;
+        let (x, y, w, h) = vm::BEACON_CANCEL_CELL;
         if local_rect(x, y, w, h).contains(lx, ly) {
             self.beacon_close_requested = true;
             return Some(WorkstationAction::ClickButton(-9));
         }
         None
+    }
+
+    /// Write one picker cell into `BeaconMenu`'s synced effect slots.
+    fn select_beacon_cell(&mut self, cell: BeaconCell) {
+        match cell.power {
+            Some(power) if !cell.secondary => self.beacon_primary = Some(power.wire_id()),
+            Some(power) => self.beacon_secondary = Some(power.wire_id()),
+            None => self.beacon_secondary = self.beacon_primary,
+        }
     }
 
     /// Villager trade sidebar: pick the row under the pointer.
@@ -3407,17 +3561,20 @@ impl ContainerScreenState {
                 .into_iter()
                 .collect(),
             9 => {
-                // Layout ids are the historical 1-based effect ids offset by
-                // 100; `-1` is the secondary-effect mirror.
-                let mut buttons: Vec<UiButtonRect> = BEACON_CONTROLS
+                // Every cell's id is derived from its power's protocol slot
+                // (`100 +` the historical 1-based wire id).
+                let mut buttons: Vec<UiButtonRect> = BEACON_CELLS
                     .iter()
-                    .map(|&(effect, x, y, _, en, _)| UiButtonRect {
-                        id: if effect < 0 { 100 } else { effect + 101 },
-                        rect: content_rect(panel, x, y, BEACON_CONTROL_W, BEACON_CONTROL_H),
-                        label: en,
+                    .map(|cell| {
+                        let (x, y) = cell.origin();
+                        UiButtonRect {
+                            id: cell.layout_id(),
+                            rect: content_rect(panel, x, y, vm::BEACON_CELL_W, vm::BEACON_CELL_H),
+                            label: cell.label.0,
+                        }
                     })
                     .collect();
-                let (x, y, w, h) = BEACON_CANCEL_RECT;
+                let (x, y, w, h) = vm::BEACON_CANCEL_CELL;
                 buttons.push(UiButtonRect {
                     id: -9,
                     rect: content_rect(panel, x, y, w, h),
@@ -3803,8 +3960,8 @@ impl ContainerScreenState {
         self.draw_slots(&layout, panel_uv, out);
         self.draw_property_bars(&layout, skinned, out);
         self.draw_menu_buttons(&layout, out);
-        self.draw_station_chrome(panel, skinned, out);
-        self.draw_workstation_controls(panel, skinned, out);
+        self.draw_station_chrome(panel, skinned, atlas, out);
+        self.draw_workstation_controls(panel, skinned, atlas, out);
         // `EffectRenderingInventoryScreen.render` runs after the container
         // screen has painted, so the column lands on top of the panel's right
         // edge — and only on the inventory, the one Megu screen with that
@@ -4138,7 +4295,11 @@ impl ContainerScreenState {
                 continue;
             }
             match self.schema.menu_id {
-                13 => self.draw_enchant_tier_button(button, out),
+                // `EnchantmentScreen`'s offers are the three row sprites
+                // [`Self::draw_enchant_chrome`] paints at
+                // `vm::enchant_offer_origin`; there is no separate button face
+                // and no roman numeral over them.
+                13 => {}
                 18 | 24 => self.draw_recipe_button(button, out),
                 _ => {
                     draw_frame(out, button.rect, palette::BUTTON, palette::BUTTON_BORDER);
@@ -4146,16 +4307,6 @@ impl ContainerScreenState {
                 }
             }
         }
-    }
-
-    fn draw_enchant_tier_button(&self, button: &UiButtonRect, out: &mut UiDrawList) {
-        let tier = button.id as usize;
-        let enabled = self.enchanting_row_enabled(tier);
-        let selected = self.selected_enchant_tier == Some(tier);
-        draw_button(out, button.rect, button_face(enabled), selected);
-        let color = if enabled { palette::WARNING } else { palette::BUTTON_DISABLED_TEXT };
-        let label = ["I", "II", "III"][tier];
-        out.text_str(button.rect.x + 3, button.rect.y + 5, 1, color, label);
     }
 
     fn draw_recipe_button(&self, button: &UiButtonRect, out: &mut UiDrawList) {
@@ -4230,7 +4381,7 @@ impl ContainerScreenState {
             } else {
                 "recipe_book/button"
             };
-            if !draw_book_sprite(out, atlas, key, rect) {
+            if !draw_named_sprite(out, atlas, key, rect) {
                 let face = if open {
                     palette::SLOT_HOVER
                 } else {
@@ -4245,7 +4396,7 @@ impl ContainerScreenState {
         let Some(panel) = self.recipe_book_panel_rect(viewport_w, viewport_h) else {
             return;
         };
-        if !draw_book_sprite(out, atlas, "recipe_book", panel) {
+        if !draw_named_sprite(out, atlas, "recipe_book", panel) {
             draw_frame(out, panel, palette::PANEL, palette::PANEL_BORDER);
         }
         let lang = self.ui_language;
@@ -4258,7 +4409,7 @@ impl ContainerScreenState {
             } else {
                 "recipe_book/tab"
             };
-            if !draw_book_sprite(out, atlas, key, rect) {
+            if !draw_named_sprite(out, atlas, key, rect) {
                 draw_button(
                     out,
                     rect,
@@ -4308,7 +4459,7 @@ impl ContainerScreenState {
         } else {
             "recipe_book/filter_disabled"
         };
-        if !draw_book_sprite(out, atlas, key, filter) {
+        if !draw_named_sprite(out, atlas, key, filter) {
             draw_button(out, filter, button_face(true), book.filtering_craftable);
             out.text_str(
                 filter.x + 3,
@@ -4328,7 +4479,7 @@ impl ContainerScreenState {
                 (false, true) => "recipe_book/slot_many_uncraftable",
                 (false, false) => "recipe_book/slot_uncraftable",
             };
-            if !draw_book_sprite(out, atlas, key, rect) {
+            if !draw_named_sprite(out, atlas, key, rect) {
                 draw_frame(out, rect, palette::SLOT, palette::PANEL_BORDER);
             }
             if !entry.output.is_empty() {
@@ -4361,7 +4512,7 @@ impl ContainerScreenState {
                 (true, "recipe_book/page_forward"),
             ] {
                 let rect = self.recipe_book_page_rect(panel, forward);
-                if !draw_book_sprite(out, atlas, key, rect) {
+                if !draw_named_sprite(out, atlas, key, rect) {
                     draw_button(out, rect, palette::BUTTON, false);
                     out.text_str(
                         rect.x + 3,
@@ -4495,9 +4646,13 @@ fn content_rect(panel: UiRect, x: i32, y: i32, w: i32, h: i32) -> UiRect {
     UiRect::new(panel.x + local.x, panel.y + local.y, local.w, local.h)
 }
 
-/// Blit one book widget sprite when the host atlas carries it; `false` means
-/// the caller must paint its vector fallback.
-fn draw_book_sprite(
+/// Blit one named GUI sprite (`widget/*`, `container/*`) when the host atlas
+/// carries it; `false` means the caller must paint its vector fallback.
+///
+/// Every packed widget resolves through this one lookup, so a book page
+/// button, an anvil text field and a beacon button cannot disagree about what
+/// "the atlas carries it" means.
+fn draw_named_sprite(
     out: &mut UiDrawList,
     atlas: Option<&GuiSpriteAtlas>,
     key: &str,
@@ -4606,6 +4761,32 @@ fn draw_button(out: &mut UiDrawList, rect: UiRect, face: UiColor, selected: bool
 fn button_face(enabled: bool) -> UiColor {
     if enabled { palette::BUTTON } else { palette::BUTTON_DISABLED }
 }
+
+// ---------------------------------------------------------------------------
+// `AnvilScreen`'s repair-cost footer colours
+// ---------------------------------------------------------------------------
+
+/// `AnvilScreen.renderLabels`' payable repair cost, `8453920` (`0x80FF20`).
+pub const ANVIL_COST_AFFORDABLE: UiColor = UiColor::rgb(0x80, 0xff, 0x20);
+
+/// `AnvilScreen.renderLabels`' refused repair cost, `16736352` (`0xFF6060`) —
+/// the colour of both "Too Expensive!" and a cost the player cannot pay.
+pub const ANVIL_COST_TOO_EXPENSIVE: UiColor = UiColor::rgb(0xff, 0x60, 0x60);
+
+/// The cost label's backing box, `1325400064` (`0x4F000000`): 31 % black, so
+/// the label stays readable over the anvil panel and the item art behind it.
+pub const ANVIL_COST_BACKING: UiColor = UiColor::rgba(0, 0, 0, 0x4f);
+
+/// `EnchantmentScreen`'s level-requirement colour while the row is offered,
+/// `0x80FF20` — the same green `AnvilScreen` prints an affordable cost in.
+pub const ENCHANT_COST_ENABLED: UiColor = ANVIL_COST_AFFORDABLE;
+
+/// `EnchantmentScreen`'s level-requirement colour for a row the player cannot
+/// afford, `0x407F10`.
+pub const ENCHANT_COST_DISABLED: UiColor = UiColor::rgb(0x40, 0x7f, 0x10);
+
+/// `EnchantmentScreen`'s offer-number ink, `6839882` (`0x685E4A`).
+pub const ENCHANT_BADGE_INK: UiColor = UiColor::rgb(0x68, 0x5e, 0x4a);
 
 // ---------------------------------------------------------------------------
 // `GuiGraphics.renderItemDecorations` — the one item-decoration painter
@@ -4935,81 +5116,202 @@ impl RecipeGrid {
 impl ContainerScreenState {
     /// Menu-specific interactive controls (rename field, beacon picker,
     /// villager trade list) drawn above the static station chrome.
-    fn draw_workstation_controls(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
+    fn draw_workstation_controls(
+        &self,
+        panel: UiRect,
+        skinned: bool,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         match self.schema.menu_id {
             // The rename field carries the player's own text and the beacon
             // picker its own button faces; both are real widgets, not texture
             // stand-ins, so they paint over the panel too.
-            8 => self.draw_rename_field(panel, out),
-            9 => self.draw_beacon_picker(panel, out),
+            8 => self.draw_rename_field(panel, atlas, out),
+            9 => self.draw_beacon_picker(panel, atlas, out),
             19 => self.draw_merchant_offers(panel, skinned, out),
             _ => {}
         }
     }
 
-    /// Anvil rename field, its focus caret and the enchantment cost footer.
-    fn draw_rename_field(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x, panel.y);
-        let field = content_rect(panel, 29, 27, 96, 12);
-        let border = if self.rename_focused { palette::TEXT_FOCUSED } else { palette::TEXT_DIM };
-        draw_frame(out, field, palette::TOOLTIP_BG, border);
-        let mut text = clip_text(&self.rename_text, field.w.saturating_sub(6) as i32);
-        if self.rename_focused && text_width(&text, 1) + 8 <= field.w {
+    /// `AnvilScreen`'s rename field and its repair-cost footer.
+    ///
+    /// `renderBg` blits `container/anvil/text_field` — `text_field_disabled`
+    /// while slot 0 is empty — at [`vm::ANVIL_TEXT_FIELD_SPRITE`], and the
+    /// `EditBox` inside it paints its value at its own origin because vanilla
+    /// clears the box's border. Both halves come from `vanilla_metrics`, so
+    /// the hit test and the art cannot drift apart.
+    fn draw_rename_field(
+        &self,
+        panel: UiRect,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
+        let (sx, sy, sw, sh) = vm::ANVIL_TEXT_FIELD_SPRITE;
+        let sprite = content_rect(panel, sx, sy, sw, sh);
+        let slot_filled = self.slots.first().is_some_and(|stack| !stack.is_empty());
+        let key = if slot_filled {
+            "container/anvil/text_field"
+        } else {
+            "container/anvil/text_field_disabled"
+        };
+        if !draw_named_sprite(out, atlas, key, sprite) {
+            // No jar sprite: keep the field legible with the vector box.
+            let border = if self.rename_focused {
+                palette::TEXT_FOCUSED
+            } else {
+                palette::TEXT_DIM
+            };
+            draw_frame(out, sprite, palette::TOOLTIP_BG, border);
+        }
+        let (ex, ey, ew, _) = vm::ANVIL_TEXT_FIELD_EDIT;
+        let field = content_rect(panel, ex, ey, ew, 9);
+        let mut text = clip_text(&self.rename_text, ew.saturating_sub(4));
+        if self.rename_focused && text_width(&text, 1) + 4 <= ew as u32 {
             text.push('|');
         }
-        out.text(field.x + 3, field.y + 2, 1, palette::TEXT, text);
-        // Vanilla 1.21.1 `AnvilScreen.renderLabels`: hide footer when `cost <= 0`;
-        // show "Too Expensive!" only when `cost >= 40` outside creative mode.
+        out.text(field.x, field.y, 1, palette::TEXT, text);
+        self.draw_repair_cost(panel, out);
+    }
+
+    /// `AnvilScreen.renderLabels`' repair-cost footer: right-aligned at
+    /// `imageWidth - 8 - width`, `y = 69`, over a `#4F000000` backing box, in
+    /// `#80FF20` while the player can pay and `#FF6060` when the anvil refuses.
+    fn draw_repair_cost(&self, panel: UiRect, out: &mut UiDrawList) {
         let cost = self.property(0);
-        if cost > 0 {
-            let (footer, color) = if cost >= 40 && !self.has_infinite_materials {
-                (
-                    tr(self.ui_language, "Too Expensive!", "高すぎます！").to_owned(),
-                    palette::DANGER,
-                )
-            } else {
-                let can_afford = self.has_infinite_materials
-                    || self.player_experience_level.is_none_or(|lvl| lvl >= i32::from(cost));
-                (
-                    format!("Enchantment Cost: {cost}"),
-                    if can_afford { palette::ACCENT } else { palette::DANGER },
-                )
-            };
-            out.text(px + 8, py + 76, 1, color, clip_text(&footer, panel.w as i32 - 20));
+        if cost <= 0 {
+            // `if (k > 0)` — a free repair draws no label at all.
+            return;
+        }
+        let too_expensive = cost >= 40 && !self.has_infinite_materials;
+        let affordable = self.has_infinite_materials
+            || self
+                .player_experience_level
+                .is_none_or(|lvl| lvl >= i32::from(cost));
+        let (label, color) = if too_expensive {
+            (
+                tr(self.ui_language, "Too Expensive!", "高すぎます！").to_owned(),
+                ANVIL_COST_TOO_EXPENSIVE,
+            )
+        } else {
+            (
+                format!(
+                    "{}: {cost}",
+                    tr(self.ui_language, "Repair Cost", "修理コスト")
+                ),
+                if affordable {
+                    ANVIL_COST_AFFORDABLE
+                } else {
+                    ANVIL_COST_TOO_EXPENSIVE
+                },
+            )
+        };
+        let panel_w = panel.w as i32;
+        let text = clip_text(&label, panel_w - vm::ANVIL_COST_LABEL_RIGHT_INSET - 4);
+        let text_w = text_width(&text, 1) as i32;
+        let (bx, by, bw, bh) = vm::anvil_cost_box(panel_w, text_w);
+        out.fill_rect(content_rect(panel, bx, by, bw, bh), ANVIL_COST_BACKING);
+        out.text(
+            panel.x + vm::anvil_cost_label_x(panel_w, text_w),
+            panel.y + vm::ANVIL_COST_LABEL_Y,
+            1,
+            color,
+            text,
+        );
+    }
+
+    /// Whether a beacon picker cell is the current synced choice.
+    fn beacon_control_selected(&self, cell: BeaconCell) -> bool {
+        match cell.power {
+            Some(power) if !cell.secondary => self.beacon_primary == Some(power.wire_id()),
+            Some(power) => self.beacon_secondary == Some(power.wire_id()),
+            // The mirror cell is "selected" once the secondary slot is set.
+            None => self.beacon_secondary.is_some(),
         }
     }
 
-    /// Whether a beacon picker entry is the current primary/secondary choice.
-    fn beacon_control_selected(&self, effect: i32) -> bool {
-        match effect {
-            -1 => self.beacon_secondary.is_some(),
-            9 => self.beacon_secondary == Some(9),
-            _ => self.beacon_primary == Some(effect),
+    /// The atlas key of one power cell's `container/beacon/button*` sprite.
+    ///
+    /// `BeaconScreen.updateButtons` swaps three sprites per cell: the disabled
+    /// face below the cell's pyramid tier, the highlighted face under the
+    /// pointer, and the selected face once the cell holds the synced effect.
+    fn beacon_cell_sprite_key(enabled: bool, hovered: bool, selected: bool) -> &'static str {
+        if !enabled {
+            "container/beacon/button_disabled"
+        } else if selected {
+            "container/beacon/button_selected"
+        } else if hovered {
+            "container/beacon/button_highlighted"
+        } else {
+            "container/beacon/button"
         }
     }
 
     /// Tier-gated beacon effect picker plus the confirm/cancel footer pair.
-    fn draw_beacon_picker(&self, panel: UiRect, out: &mut UiDrawList) {
+    fn draw_beacon_picker(
+        &self,
+        panel: UiRect,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let lang = self.ui_language;
         let level = self.property(0).clamp(0, 4);
-        for &(effect, x, y, tier, en, ja) in &BEACON_CONTROLS {
-            let enabled = level >= tier;
-            let rect = content_rect(panel, x, y, BEACON_CONTROL_W, BEACON_CONTROL_H);
-            let selected = self.beacon_control_selected(effect);
-            draw_button(out, rect, button_face(enabled), selected);
-            let color = if enabled { palette::TEXT_DARK } else { palette::BUTTON_DISABLED_TEXT };
-            out.text(rect.x + 2, rect.y + 3, 1, color, tr(lang, en, ja));
+        for cell in &BEACON_CELLS {
+            let enabled = level >= cell.tier;
+            let (x, y) = cell.origin();
+            let rect = content_rect(panel, x, y, vm::BEACON_CELL_W, vm::BEACON_CELL_H);
+            let selected = self.beacon_control_selected(*cell);
+            let hovered = enabled && self.pointer.is_some_and(|(px, py)| rect.contains(px, py));
+            let key = Self::beacon_cell_sprite_key(enabled, hovered, selected);
+            if !draw_named_sprite(out, atlas, key, rect) {
+                draw_button(out, rect, button_face(enabled), selected);
+            }
+            let color = if enabled {
+                palette::TEXT_DARK
+            } else {
+                palette::BUTTON_DISABLED_TEXT
+            };
+            out.text(
+                rect.x + 2,
+                rect.y + 3,
+                1,
+                color,
+                tr(lang, cell.label.0, cell.label.1),
+            );
         }
         let confirm = self.beacon_confirm_enabled();
         let footer = [
-            (BEACON_CONFIRM_RECT, "Confirm", "決定", palette::ACCENT, confirm),
-            (BEACON_CANCEL_RECT, "Cancel", "キャンセル", palette::DANGER, true),
+            (
+                vm::BEACON_CONFIRM_CELL,
+                "container/beacon/confirm",
+                "Confirm",
+                "決定",
+                palette::ACCENT,
+                confirm,
+            ),
+            (
+                vm::BEACON_CANCEL_CELL,
+                "container/beacon/cancel",
+                "Cancel",
+                "キャンセル",
+                palette::DANGER,
+                true,
+            ),
         ];
-        for ((x, y, w, h), en, ja, color, enabled) in footer {
+        for ((x, y, w, h), key, en, ja, color, enabled) in footer {
             let rect = content_rect(panel, x, y, w, h);
-            draw_button(out, rect, button_face(enabled), false);
-            let color = if enabled { color } else { palette::BUTTON_DISABLED_TEXT };
-            out.text(rect.x + 2, rect.y + 3, 1, color, tr(lang, en, ja));
+            // The jar sprites are the ✓/✗ glyphs, so they replace the literal
+            // caption rather than sitting under it.
+            let skinned = enabled && draw_named_sprite(out, atlas, key, rect);
+            if !skinned {
+                draw_button(out, rect, button_face(enabled), false);
+                let color = if enabled {
+                    color
+                } else {
+                    palette::BUTTON_DISABLED_TEXT
+                };
+                out.text(rect.x + 2, rect.y + 3, 1, color, tr(lang, en, ja));
+            }
         }
     }
 
@@ -5169,7 +5471,13 @@ impl ContainerScreenState {
 
     /// Static station artwork: arrows, captions, dividers and station cards.
     /// Every offset is content-box local.
-    fn draw_station_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
+    fn draw_station_chrome(
+        &self,
+        panel: UiRect,
+        skinned: bool,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         // Every jar station texture already carries the vector this block used
         // to redraw — `container/furnace`'s flame and arrow outlines,
         // `container/brewing_stand`'s pipes, `container/loom`'s "Pattern"
@@ -5183,7 +5491,7 @@ impl ContainerScreenState {
         // the loom banner preview, the smithing result and the two recipe
         // scroll thumbs carry values no texture can.
         match self.schema.menu_id {
-            13 => self.draw_enchant_chrome(panel, skinned, out),
+            13 => self.draw_enchant_chrome(panel, skinned, atlas, out),
             18 => self.draw_loom_chrome(panel, skinned, out),
             21 => self.draw_smithing_chrome(panel, skinned, out),
             24 => self.draw_stonecutter_chrome(panel, skinned, out),
@@ -5253,14 +5561,23 @@ impl ContainerScreenState {
         out.text_str(px + 108, py + 50, 1, color, label);
     }
 
-    /// Enchantment table: the three clue/cost rows `EnchantmentScreen.render`
-    /// draws at `(60, 14 + 19 * i)` in `0x685E4A`, plus (no-skin fallback only)
-    /// the book-slot card and the "Enchantments" caption.
+    /// Enchantment table: the three offer rows `EnchantmentScreen.renderBg`
+    /// draws at `(60, 14 + 19 * i, 108, 19)`, plus (no-skin fallback only) the
+    /// book-slot card and the "Enchantments" caption.
     ///
-    /// The jar's `container/enchanting_table` carries the book slot and its
-    /// pedestal, so the card, the caption and the per-row tier pips are vector
-    /// chrome that the skinned path drops.
-    fn draw_enchant_chrome(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
+    /// Each row is one `container/enchanting_table/enchantment_slot` sprite —
+    /// `_highlighted` under the pointer, `_disabled` while the row is not on
+    /// offer — which already carries vanilla's numbered orb and the frame the
+    /// row's riddle, level badge and right-aligned requirement sit in. Over a
+    /// loaded panel the sprite *is* the row, so the vector face and its roman
+    /// numerals are fallback chrome only.
+    fn draw_enchant_chrome(
+        &self,
+        panel: UiRect,
+        skinned: bool,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         if !skinned {
@@ -5268,32 +5585,107 @@ impl ContainerScreenState {
             draw_frame(out, content_rect(panel, 17, 20, 22, 18), palette::BUTTON, palette::PANEL_BORDER);
             out.text_str(px + 22, py + 25, 1, palette::WARNING, tr(lang, "BOOK", "本"));
         }
-        for i in 0..3 {
-            let y = py + 14 + i * 19;
-            let (clue, level) = (self.property((4 + i) as i16), self.property((7 + i) as i16));
-            // Legacy unsynchronized states used to expose the raw clue pair.
-            // Keep it as a diagnostic suffix only until lapis/XP
-            // synchronization arrives; synchronized rows show the name alone.
-            let label = if clue >= 0 {
-                let resolved = enchantment_clue_label(clue, level);
-                if self.lapis_slot_synced || self.player_experience_level.is_some() {
-                    resolved
-                } else {
-                    format!("{resolved} {clue} {level}")
-                }
-            } else {
-                ["ᚠᚢᚦ", "ᚷᚺᚾ", "ᛁᛃᛇ"][i as usize].to_owned()
-            };
-            let enabled = self.enchanting_row_enabled(i as usize);
-            let text_color = if enabled { palette::TEXT } else { palette::BUTTON_DISABLED_TEXT };
-            let cost_color = if enabled { palette::ACCENT } else { palette::DANGER };
-            out.text(px + 69, y + 5, 1, text_color, label);
-            out.text(px + 146, y + 5, 1, cost_color, self.property(i as i16).to_string());
-            if !skinned {
-                out.fill_rect(UiRect::new(px + 62, y + 5, 7, 8), palette::ACCENT);
-                out.text(px + 64, y + 5, 1, palette::TEXT_DARK, (i + 1).to_string());
-            }
+        for row in 0..vm::ENCHANT_OFFER_ROWS {
+            self.draw_enchant_offer_row(panel, row, atlas, out);
         }
+    }
+
+    /// One `EnchantmentScreen` offer row: sprite face, level badge, riddle or
+    /// resolved enchantment, and the right-aligned level requirement.
+    fn draw_enchant_offer_row(
+        &self,
+        panel: UiRect,
+        row: usize,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
+        let (ox, oy) = vm::enchant_offer_origin(row);
+        let rect = content_rect(panel, ox, oy, vm::ENCHANT_OFFER_W, vm::ENCHANT_OFFER_H);
+        let cost = self.property(row as i16);
+        let enabled = self.enchanting_row_enabled(row);
+        let hovered = enabled && self.pointer.is_some_and(|(x, y)| rect.contains(x, y));
+        let key = if !enabled {
+            "container/enchanting_table/enchantment_slot_disabled"
+        } else if hovered {
+            "container/enchanting_table/enchantment_slot_highlighted"
+        } else {
+            "container/enchanting_table/enchantment_slot"
+        };
+        let (bx, by) = vm::ENCHANT_BADGE_INSET;
+        let skinned = draw_named_sprite(out, atlas, key, rect);
+        if !skinned {
+            draw_button(
+                out,
+                rect,
+                button_face(enabled),
+                self.selected_enchant_tier == Some(row),
+            );
+            out.fill_rect(UiRect::new(rect.x + bx, rect.y + by, 8, 9), palette::ACCENT);
+        }
+        if cost <= 0 {
+            // `if (r <= 0) continue;` — an empty row keeps its frame only.
+            return;
+        }
+        out.text(
+            rect.x + bx,
+            rect.y + by,
+            1,
+            if skinned {
+                ENCHANT_BADGE_INK
+            } else {
+                palette::TEXT_DARK
+            },
+            (row + 1).to_string(),
+        );
+        let (lx, ly) = vm::ENCHANT_LABEL_INSET;
+        // `drawString(font, name, n + 20, o + 5, color)` clips nothing: a long
+        // translated name reaches the requirement, exactly like vanilla.
+        out.text(
+            rect.x + lx,
+            rect.y + ly,
+            1,
+            if enabled {
+                palette::TEXT
+            } else {
+                palette::BUTTON_DISABLED_TEXT
+            },
+            self.enchant_offer_label(row),
+        );
+        let cost_text = cost.to_string();
+        let cost_w = text_width(&cost_text, 1) as i32;
+        out.text(
+            panel.x + vm::enchant_cost_x(row, cost_w),
+            rect.y + vm::ENCHANT_COST_Y_INSET,
+            1,
+            if enabled {
+                ENCHANT_COST_ENABLED
+            } else {
+                ENCHANT_COST_DISABLED
+            },
+            cost_text,
+        );
+    }
+
+    /// `EnchantmentScreen.renderBg`'s clue line for one offer.
+    ///
+    /// The resolved enchantment name prints while the row is affordable and its
+    /// clue is synchronized; otherwise the row keeps vanilla's galactic-
+    /// alphabet riddle, which is what `EnchantmentNames.getRandomName` supplies
+    /// for a row the player cannot read yet.
+    fn enchant_offer_label(&self, row: usize) -> String {
+        let clue = self.property((4 + row) as i16);
+        let level = self.property((7 + row) as i16);
+        if self.enchanting_row_enabled(row) && clue >= 0 {
+            let resolved = enchantment_clue_label(clue, level);
+            if self.lapis_slot_synced || self.player_experience_level.is_some() {
+                return resolved;
+            }
+            // Legacy unsynchronized states used to expose the raw clue pair.
+            // Keep it as a diagnostic suffix until lapis/XP synchronization
+            // arrives; synchronized rows show the name alone.
+            return format!("{resolved} {clue} {level}");
+        }
+        enchant_riddle(row, self.property(row as i16), clue, level)
     }
 
     /// Loom: the pattern grid's scroll thumb and the banner preview icon, plus
@@ -5389,6 +5781,62 @@ impl ContainerScreenState {
         let grid = RecipeGrid::STONECUTTER;
         grid.draw_scroll_thumb(out, panel, self.stonecutter_scroll_row, recipes, (119, 15, 38));
     }
+}
+
+/// The nine glyphs this client font carries from `EnchantmentNames`' galactic
+/// alphabet.
+///
+/// Vanilla renders a riddle through the jar's `enchantment` font, which maps
+/// ordinary letters onto `standard_galactic_alphabet` glyphs; that glyph map is
+/// not part of the client's bitmap font, so the riddle is spelled in these
+/// runes instead. Promoting it needs a `vanilla_graphics_facts` section for the
+/// SGA glyph table — tracked as debt, not as parity.
+const ENCHANT_RIDDLE_GLYPHS: [char; 9] = ['ᚠ', 'ᚢ', 'ᚦ', 'ᚷ', 'ᚺ', 'ᚾ', 'ᛁ', 'ᛃ', 'ᛇ'];
+
+/// `EnchantmentNames.getRandomName`'s stand-in for one unreadable offer.
+///
+/// Vanilla seeds the scrambler from the player's enchantment seed and draws one
+/// to three words inside the row's `86` px text budget. The client has no
+/// synced seed slot, so the row's own `DataSlot` triple — cost, clue and clue
+/// level — drives the same scramble: deterministic for every frame of one menu
+/// state, and re-rolled exactly when the server re-rolls the offers.
+fn enchant_riddle(row: usize, cost: i16, clue: i16, level: i16) -> String {
+    // Glyphs plus spaces a riddle may spend, so the line stays inside the
+    // offer row's text area instead of running under the level requirement.
+    const RIDDLE_BUDGET: usize = 12;
+    let mut state = 0x9e37_79b9u32
+        ^ (row as u32).wrapping_mul(0x85eb_ca6b)
+        ^ (cost as u32).wrapping_mul(0xc2b2_ae35)
+        ^ (clue as u32).wrapping_mul(0x27d4_eb2f)
+        ^ (level as u32).wrapping_mul(0x1656_67b1);
+    let words = 1 + enchant_riddle_step(&mut state, 3);
+    let mut out = String::new();
+    for word in 0..words {
+        if word > 0 {
+            if out.chars().count() + 2 > RIDDLE_BUDGET {
+                break;
+            }
+            out.push(' ');
+        }
+        let len = 2 + enchant_riddle_step(&mut state, 3);
+        for _ in 0..len {
+            if out.chars().count() >= RIDDLE_BUDGET {
+                break;
+            }
+            let index = enchant_riddle_step(&mut state, ENCHANT_RIDDLE_GLYPHS.len());
+            out.push(ENCHANT_RIDDLE_GLYPHS[index]);
+        }
+    }
+    if out.trim_end().is_empty() {
+        out.push(ENCHANT_RIDDLE_GLYPHS[0]);
+    }
+    out.trim_end().to_owned()
+}
+
+/// One step of the riddle's 32-bit LCG, reduced into `0..bound`.
+fn enchant_riddle_step(state: &mut u32, bound: usize) -> usize {
+    *state = (*state).wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    ((*state >> 16) as usize) % bound.max(1)
 }
 
 fn enchantment_clue_label(clue: i16, level: i16) -> String {
@@ -6631,11 +7079,11 @@ mod tests {
         assert!(menu_schema_or_generic(-1, None).is_none());
     }
 
-    fn test_state(menu_id: u32) -> ContainerScreenState {
+    pub(super) fn test_state(menu_id: u32) -> ContainerScreenState {
         ContainerScreenState::new(menu_schema(menu_id).unwrap(), 1, 0, "test")
     }
 
-    fn items(item_id: u32, count: u8) -> UiItemStack {
+    pub(super) fn items(item_id: u32, count: u8) -> UiItemStack {
         UiItemStack::new(item_id, count).with_name(format!("item {item_id}"))
     }
 
@@ -6946,9 +7394,9 @@ mod tests {
     // `GuiGraphics.renderItemDecorations`
     // -----------------------------------------------------------------------
 
-    type TextCommand = (i32, i32, u32, UiColor, String, bool);
+    pub(super) type TextCommand = (i32, i32, u32, UiColor, String, bool);
 
-    fn text_commands(list: &UiDrawList) -> Vec<TextCommand> {
+    pub(super) fn text_commands(list: &UiDrawList) -> Vec<TextCommand> {
         list.commands
             .iter()
             .filter_map(|command| match command {
@@ -6965,7 +7413,7 @@ mod tests {
             .collect()
     }
 
-    fn fill_rects(list: &UiDrawList) -> Vec<(UiRect, UiColor)> {
+    pub(super) fn fill_rects(list: &UiDrawList) -> Vec<(UiRect, UiColor)> {
         list.commands
             .iter()
             .filter_map(|command| match command {
@@ -7505,7 +7953,7 @@ mod tests {
 
     /// A vanilla container panel entry, 176×166 at the atlas origin — the
     /// shape `client-gpu` packs for a cropped `container/*.png`.
-    fn vanilla_panel_atlas(menu_id: u32) -> GuiSpriteAtlas {
+    pub(super) fn vanilla_panel_atlas(menu_id: u32) -> GuiSpriteAtlas {
         GuiSpriteAtlas::from_packed_with_container_panels(
             1,
             1,
@@ -7524,7 +7972,7 @@ mod tests {
         )
     }
 
-    fn painted_texts(list: &UiDrawList) -> Vec<(&str, UiColor)> {
+    pub(super) fn painted_texts(list: &UiDrawList) -> Vec<(&str, UiColor)> {
         list.commands
             .iter()
             .filter_map(|command| match command {
@@ -8364,5 +8812,589 @@ mod recipe_book_tests {
         );
         assert!(screen.recipe_book().unwrap().filtering_craftable);
         assert!(!screen.recipe_book_search_focused(), "the click leaves the field");
+    }
+}
+
+#[cfg(test)]
+mod workstation_ui_parity_tests {
+    use super::tests::{fill_rects, items, painted_texts, test_state, text_commands};
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // `AnvilScreen` / `EnchantmentScreen` / `BeaconScreen`
+    // -----------------------------------------------------------------------
+
+    /// An atlas carrying only named `container/*` widget sprites — the shape
+    /// `client-gpu` packs for `sprites/container/…`.
+    fn named_widget_atlas(keys: &[&str]) -> GuiSpriteAtlas {
+        let mut atlas = GuiSpriteAtlas::from_packed_with_container_panels(
+            1,
+            1,
+            vec![0, 0, 0, 255],
+            Vec::new(),
+            Vec::new(),
+        );
+        for key in keys {
+            atlas.insert_named_sprite(
+                *key,
+                GuiSpriteUv {
+                    uv_min: [0.0, 0.0],
+                    uv_max: [1.0, 1.0],
+                    width: 108,
+                    height: 19,
+                    nine_slice_border: [0; 4],
+                },
+            );
+        }
+        atlas
+    }
+
+    /// Destinations of the `@gui_uv:` sprite commands — i.e. jar artwork.
+    fn sprite_rects(list: &UiDrawList) -> Vec<UiRect> {
+        list.commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::ItemIcon { rect, item_id } if item_id.starts_with("@gui_uv:") => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anvil_rename_field_is_the_vanilla_edit_box_inside_the_sprite() {
+        let mut screen = test_state(8);
+        let panel = screen.panel_rect(854.0, 480.0);
+        let field = screen.rename_input_rect(854.0, 480.0).expect("anvil field");
+        // `new EditBox(font, i + 62, j + 24, 103, 12, …)`.
+        assert_eq!(field, UiRect::new(panel.x + 62, panel.y + 24, 103, 12));
+        // Inside the `container/anvil/text_field` sprite
+        // (`blitSprite(TEXT_FIELD_SPRITE, i + 59, j + 20, 110, 16)`).
+        let sprite = content_rect(panel, 59, 20, 110, 16);
+        assert!(field.x >= sprite.x && field.y >= sprite.y);
+        assert!(field.right() <= sprite.right());
+        assert_eq!(field.bottom(), sprite.bottom());
+        // The retired `(29, 27, 96, 12)` sat on the panel's hammer artwork and
+        // reached into the input wells; the vanilla box clears every slot.
+        for def in screen.schema().container_slots {
+            let well = content_rect(panel, def.x, def.y, SLOT_SIZE, SLOT_SIZE);
+            assert!(
+                !field.intersects(well),
+                "the rename field overlaps slot {}",
+                def.index
+            );
+        }
+        // It is the click target: inside focuses, outside drops focus.
+        assert_eq!(
+            screen.click_at(field.x + 1, field.y + 1, 854.0, 480.0),
+            None
+        );
+        assert!(screen.rename_focused);
+        assert_eq!(
+            screen.click_at(panel.x + 6, panel.y + 150, 854.0, 480.0),
+            None
+        );
+        assert!(!screen.rename_focused);
+    }
+
+    #[test]
+    fn anvil_rename_field_paints_the_jar_text_field_sprite() {
+        let mut screen = test_state(8);
+        let panel = screen.panel_rect(854.0, 480.0);
+        let sprite = content_rect(panel, 59, 20, 110, 16);
+        // Slot 0 empty → `text_field_disabled`.
+        let disabled_only = named_widget_atlas(&["container/anvil/text_field_disabled"]);
+        let mut list = UiDrawList::new();
+        screen.render_with_atlas(854.0, 480.0, None, &disabled_only, &mut list);
+        assert!(sprite_rects(&list).contains(&sprite));
+        assert!(
+            !fill_rects(&list)
+                .iter()
+                .any(|(rect, color)| *rect == sprite && *color == palette::TOOLTIP_BG),
+            "the vector box must yield to the jar sprite"
+        );
+
+        // Slot 0 filled → `text_field`; an atlas that only carries the disabled
+        // sprite falls back to the vector box rather than reusing it.
+        screen.set_slot(0, items(1, 1));
+        let mut filled = UiDrawList::new();
+        screen.render_with_atlas(854.0, 480.0, None, &disabled_only, &mut filled);
+        assert!(!sprite_rects(&filled).contains(&sprite));
+        assert!(fill_rects(&filled)
+            .iter()
+            .any(|(rect, color)| *rect == sprite && *color == palette::TOOLTIP_BG));
+
+        let both = named_widget_atlas(&[
+            "container/anvil/text_field",
+            "container/anvil/text_field_disabled",
+        ]);
+        let mut filled = UiDrawList::new();
+        screen.render_with_atlas(854.0, 480.0, None, &both, &mut filled);
+        assert!(sprite_rects(&filled).contains(&sprite));
+    }
+
+    #[test]
+    fn anvil_repair_cost_is_right_aligned_and_colour_coded() {
+        let mut screen = test_state(8);
+        let panel = screen.panel_rect(854.0, 480.0);
+        let panel_w = panel.w as i32;
+        let lang = screen.ui_language;
+        let label = |cost: i16| format!("{}: {cost}", tr(lang, "Repair Cost", "修理コスト"));
+
+        // A payable repair: right-aligned at `imageWidth - 8 - width`, `y = 69`,
+        // in `#80FF20` over its own translucent box.
+        screen.set_property(0, 7);
+        let mut list = UiDrawList::new();
+        screen.render(854.0, 480.0, &mut list);
+        let text = label(7);
+        let text_w = text_width(&text, 1) as i32;
+        let (x, y) = (panel.x + panel_w - 8 - text_w, panel.y + 69);
+        assert!(
+            text_commands(&list)
+                .iter()
+                .any(|(tx, ty, _, color, painted, _)| *painted == text
+                    && *color == ANVIL_COST_AFFORDABLE
+                    && (*tx, *ty) == (x, y)),
+            "the repair cost is not right-aligned at {x},{y} in #80FF20"
+        );
+        let backing = UiRect::new(
+            x - vm::ANVIL_COST_BOX_PAD,
+            y - vm::ANVIL_COST_BOX_PAD,
+            (text_w + 2 * vm::ANVIL_COST_BOX_PAD) as u32,
+            vm::FONT_LINE_HEIGHT + 2 * vm::ANVIL_COST_BOX_PAD as u32,
+        );
+        assert!(
+            fill_rects(&list)
+                .iter()
+                .any(|(rect, color)| *rect == backing && *color == ANVIL_COST_BACKING),
+            "the cost label has no #4F000000 backing box"
+        );
+
+        // A cost the player cannot pay keeps the label and turns it red.
+        screen.set_player_experience_level(Some(3));
+        let mut broke = UiDrawList::new();
+        screen.render(854.0, 480.0, &mut broke);
+        assert!(text_commands(&broke)
+            .iter()
+            .any(|(_, _, _, color, painted, _)| *painted == text
+                && *color == ANVIL_COST_TOO_EXPENSIVE));
+
+        // `cost >= 40` outside creative is "Too Expensive!".
+        screen.set_property(0, 40);
+        let mut refused = UiDrawList::new();
+        screen.render(854.0, 480.0, &mut refused);
+        let too = tr(screen.ui_language, "Too Expensive!", "高すぎます！");
+        assert!(text_commands(&refused)
+            .iter()
+            .any(|(_, _, _, color, painted, _)| painted.as_str() == too
+                && *color == ANVIL_COST_TOO_EXPENSIVE));
+
+        // Creative never refuses: the same cost prints as a payable repair.
+        screen.set_infinite_materials(true);
+        let mut creative = UiDrawList::new();
+        screen.render(854.0, 480.0, &mut creative);
+        let paid = label(40);
+        assert!(text_commands(&creative)
+            .iter()
+            .any(
+                |(_, _, _, color, painted, _)| *painted == paid && *color == ANVIL_COST_AFFORDABLE
+            ));
+
+        // A free repair (`cost <= 0`) draws no footer at all.
+        screen.set_property(0, 0);
+        let mut free = UiDrawList::new();
+        screen.render(854.0, 480.0, &mut free);
+        assert!(!text_commands(&free)
+            .iter()
+            .any(|(_, ty, _, _, painted, _)| {
+                *ty == panel.y + vm::ANVIL_COST_LABEL_Y && painted.contains("Repair Cost")
+            }));
+    }
+
+    #[test]
+    fn enchanting_offer_rows_are_the_vanilla_grid_and_hit_test() {
+        let mut screen = test_state(13);
+        for row in 0..vm::ENCHANT_OFFER_ROWS as i16 {
+            screen.set_property(row, (row + 1) * 3);
+        }
+        let panel = screen.panel_rect(1280.0, 720.0);
+        let layout = screen.layout(1280.0, 720.0);
+        for row in 0..vm::ENCHANT_OFFER_ROWS {
+            let (x, y) = vm::enchant_offer_origin(row);
+            let rect = UiRect::new(
+                panel.x + x,
+                panel.y + y,
+                vm::ENCHANT_OFFER_W as u32,
+                vm::ENCHANT_OFFER_H as u32,
+            );
+            let button = layout
+                .buttons
+                .iter()
+                .find(|button| button.id == row as i32)
+                .unwrap_or_else(|| panic!("offer row {row} missing from the layout"));
+            assert_eq!(button.rect, rect, "offer row {row} left the vanilla grid");
+            // The layout and the painter read one geometry.
+            assert_eq!(
+                screen.click_at(rect.x + 1, rect.y + 1, 1280.0, 720.0),
+                Some(WorkstationAction::ClickButton(row as i32))
+            );
+        }
+        // The three rows tile the column without overlapping each other.
+        for row in 1..vm::ENCHANT_OFFER_ROWS {
+            assert_eq!(
+                vm::enchant_offer_origin(row).1,
+                vm::enchant_offer_origin(row - 1).1 + vm::ENCHANT_OFFER_PITCH
+            );
+        }
+    }
+
+    #[test]
+    fn enchanting_offer_rows_paint_sprites_badges_and_level_requirements() {
+        let mut screen = test_state(13);
+        for row in 0..vm::ENCHANT_OFFER_ROWS as i16 {
+            screen.set_property(row, (row + 1) * 4);
+        }
+        let panel = screen.panel_rect(1280.0, 720.0);
+        let atlas = named_widget_atlas(&[
+            "container/enchanting_table/enchantment_slot",
+            "container/enchanting_table/enchantment_slot_disabled",
+        ]);
+        let mut list = UiDrawList::new();
+        screen.render_with_atlas(1280.0, 720.0, None, &atlas, &mut list);
+        let painted = text_commands(&list);
+        for row in 0..vm::ENCHANT_OFFER_ROWS {
+            let (ox, oy) = vm::enchant_offer_origin(row);
+            let rect = UiRect::new(
+                panel.x + ox,
+                panel.y + oy,
+                vm::ENCHANT_OFFER_W as u32,
+                vm::ENCHANT_OFFER_H as u32,
+            );
+            assert!(
+                sprite_rects(&list).contains(&rect),
+                "offer row {row} has no jar row sprite"
+            );
+            // The level badge sits on the sprite's orb cell.
+            let badge = (row + 1).to_string();
+            assert!(
+                painted
+                    .iter()
+                    .any(|(tx, ty, _, color, text, _)| *text == badge
+                        && *color == ENCHANT_BADGE_INK
+                        && (*tx, *ty)
+                            == (
+                                rect.x + vm::ENCHANT_BADGE_INSET.0,
+                                rect.y + vm::ENCHANT_BADGE_INSET.1
+                            )),
+                "offer row {row} paints no #685E4A level badge"
+            );
+            // The requirement is right-aligned inside the row, `+10` down.
+            let cost = screen.property(row as i16).to_string();
+            let cost_w = text_width(&cost, 1) as i32;
+            assert!(
+                painted
+                    .iter()
+                    .any(|(tx, ty, _, color, text, _)| *text == cost
+                        && *color == ENCHANT_COST_ENABLED
+                        && (*tx, *ty) == (panel.x + vm::enchant_cost_x(row, cost_w), rect.y + 10)),
+                "offer row {row} paints no right-aligned #80FF20 requirement"
+            );
+        }
+    }
+
+    #[test]
+    fn enchanting_rows_paint_free_and_unaffordable_states_vanilla_way() {
+        let mut screen = test_state(13);
+        // Row 0 free, row 1 affordable, row 2 beyond the player's level.
+        screen.set_property(0, 0);
+        screen.set_property(1, 3);
+        screen.set_property(2, 30);
+        screen.set_player_experience_level(Some(5));
+        // The same synchronized clue on all three rows.
+        for row in 0..vm::ENCHANT_OFFER_ROWS as i16 {
+            screen.set_property(4 + row, 9);
+            screen.set_property(7 + row, 3);
+        }
+        let panel = screen.panel_rect(1280.0, 720.0);
+        let mut list = UiDrawList::new();
+        screen.render(1280.0, 720.0, &mut list);
+        let painted = text_commands(&list);
+        let row_y = |row: usize| panel.y + vm::enchant_offer_origin(row).1;
+
+        // Row 0: `if (r <= 0) continue;` — no requirement and no badge.
+        assert!(
+            !painted.iter().any(|(_, ty, _, _, text, _)| {
+                *ty == row_y(0) + vm::ENCHANT_COST_Y_INSET && text.as_str() == "0"
+            }),
+            "a free row must not print a requirement"
+        );
+        // Row 1 is affordable: `#80FF20`.
+        assert!(painted.iter().any(|(_, ty, _, color, text, _)| {
+            *ty == row_y(1) + vm::ENCHANT_COST_Y_INSET
+                && text.as_str() == "3"
+                && *color == ENCHANT_COST_ENABLED
+        }));
+        // Row 2 needs 30 levels and the player has 5: `#407F10`.
+        assert!(painted.iter().any(|(_, ty, _, color, text, _)| {
+            *ty == row_y(2) + vm::ENCHANT_COST_Y_INSET
+                && text.as_str() == "30"
+                && *color == ENCHANT_COST_DISABLED
+        }));
+        // `EnchantmentNames.getRandomName` gates on what the player can pay:
+        // the affordable row resolves its clue, the unaffordable one stays a
+        // riddle even though the server synced the same clue.
+        let (lx, ly) = vm::ENCHANT_LABEL_INSET;
+        let label_at = |row: usize| {
+            painted
+                .iter()
+                .find(|(tx, ty, _, _, _, _)| {
+                    (*tx, *ty)
+                        == (
+                            panel.x + vm::enchant_offer_origin(row).0 + lx,
+                            panel.y + vm::enchant_offer_origin(row).1 + ly,
+                        )
+                })
+                .map(|(_, _, _, _, text, _)| text.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            label_at(1).starts_with("Feather Falling"),
+            "the affordable row must resolve its clue, got {:?}",
+            label_at(1)
+        );
+        assert!(
+            !label_at(2).starts_with("Feather Falling"),
+            "the unaffordable row must keep its riddle, got {:?}",
+            label_at(2)
+        );
+    }
+
+    #[test]
+    fn enchanting_riddles_are_distinct_seeded_and_stable() {
+        let mut screen = test_state(13);
+        for row in 0..vm::ENCHANT_OFFER_ROWS as i16 {
+            screen.set_property(row, (row + 1) * 4);
+            // `-1` is `EnchantmentMenu`'s "no clue": the row keeps vanilla's
+            // riddle instead of a resolved name.
+            screen.set_property(4 + row, -1);
+            screen.set_property(7 + row, -1);
+        }
+        let panel = screen.panel_rect(1280.0, 720.0);
+        let inscription = |list: &UiDrawList| -> Vec<String> {
+            let painted = text_commands(list);
+            (0..vm::ENCHANT_OFFER_ROWS)
+                .map(|row| {
+                    let (ox, oy) = vm::enchant_offer_origin(row);
+                    painted
+                        .iter()
+                        .find(|(tx, ty, _, _, _, _)| {
+                            (*tx, *ty)
+                                == (
+                                    panel.x + ox + vm::ENCHANT_LABEL_INSET.0,
+                                    panel.y + oy + vm::ENCHANT_LABEL_INSET.1,
+                                )
+                        })
+                        .map(|(_, _, _, _, text, _)| text.clone())
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
+        let mut list = UiDrawList::new();
+        screen.render(1280.0, 720.0, &mut list);
+        let first = inscription(&list);
+        assert!(first.iter().all(|text| !text.is_empty()));
+        // Seed-driven: no two rows share an inscription, and none of them is
+        // the retired static placeholder trio.
+        let unique: BTreeSet<&String> = first.iter().collect();
+        assert_eq!(unique.len(), first.len(), "rows repeat one inscription");
+        for text in &first {
+            assert!(
+                !["ᚠᚢᚦ", "ᚷᚺᚾ", "ᛁᛃᛇ"].contains(&text.as_str()),
+                "the static placeholder riddle survived"
+            );
+            assert!(
+                text.chars()
+                    .all(|c| c == ' ' || ENCHANT_RIDDLE_GLYPHS.contains(&c)),
+                "{text} is not a galactic-alphabet line"
+            );
+        }
+        // Deterministic: the same synced state paints the same lines.
+        let mut second = UiDrawList::new();
+        screen.render(1280.0, 720.0, &mut second);
+        assert_eq!(inscription(&second), first);
+        // Re-rolling the offers re-rolls the riddles.
+        for row in 0..vm::ENCHANT_OFFER_ROWS as i16 {
+            screen.set_property(row, (row + 1) * 7);
+        }
+        let mut rerolled = UiDrawList::new();
+        screen.render(1280.0, 720.0, &mut rerolled);
+        assert_ne!(inscription(&rerolled), first);
+    }
+
+    #[test]
+    fn beacon_cells_are_the_vanilla_tier_grid() {
+        let panel = UiRect::new(0, 0, 230, 219);
+        let mut seen = BTreeSet::new();
+        for cell in &BEACON_CELLS {
+            let (x, y) = cell.origin();
+            let rect = UiRect::new(
+                panel.x + x,
+                panel.y + y,
+                vm::BEACON_CELL_W as u32,
+                vm::BEACON_CELL_H as u32,
+            );
+            assert!(
+                seen.insert((x, y)),
+                "{:?} duplicates a cell origin",
+                cell.power
+            );
+            assert!(rect.right() <= panel.right() && rect.bottom() <= panel.bottom());
+            // Geometry is the shared grid, not a per-row literal.
+            assert_eq!(
+                cell.origin(),
+                vm::beacon_cell_origin(cell.tier, cell.column)
+            );
+            // Pyramid tier 1..=4 and column 0..=1.
+            assert!((1..=4).contains(&cell.tier));
+            assert!((0..=1).contains(&cell.column));
+            // Layout ids keep the historical `100 +` wire-id scheme.
+            assert_eq!(
+                cell.layout_id(),
+                cell.power.map_or(100, |power| 101 + power.wire_id())
+            );
+        }
+        // Every power appears exactly once and the mirror cell closes the grid.
+        let powers: BTreeSet<i32> = BEACON_CELLS
+            .iter()
+            .filter_map(|cell| cell.power.map(BeaconPower::wire_id))
+            .collect();
+        assert_eq!(powers.len(), BeaconPower::ALL.len());
+        assert!(BEACON_CELLS.iter().any(|cell| cell.power.is_none()));
+    }
+
+    #[test]
+    fn beacon_cells_write_the_canonical_effect_slots() {
+        let mut screen = test_state(9);
+        let panel = screen.panel_rect(854.0, 480.0);
+        screen.set_property(0, 0);
+        // Nothing is offered below the pyramid tier the cell needs.
+        for cell in &BEACON_CELLS {
+            let (x, y) = cell.origin();
+            assert_eq!(
+                screen.click_at(panel.x + x + 2, panel.y + y + 2, 854.0, 480.0),
+                None
+            );
+        }
+        assert_eq!(screen.beacon_primary, None);
+        assert_eq!(screen.beacon_secondary, None);
+
+        // At level 4 every cell resolves to its own protocol slot.
+        screen.set_property(0, 4);
+        for cell in &BEACON_CELLS {
+            let (x, y) = cell.origin();
+            assert_eq!(
+                screen.click_at(panel.x + x + 2, panel.y + y + 2, 854.0, 480.0),
+                None
+            );
+            match cell.power {
+                Some(power) if !cell.secondary => assert_eq!(
+                    screen.beacon_primary,
+                    Some(power.wire_id()),
+                    "{:?} must write the primary slot",
+                    power
+                ),
+                Some(power) => assert_eq!(
+                    screen.beacon_secondary,
+                    Some(power.wire_id()),
+                    "{:?} must write the secondary slot",
+                    power
+                ),
+                None => assert_eq!(
+                    screen.beacon_secondary, screen.beacon_primary,
+                    "the mirror cell copies the chosen primary effect"
+                ),
+            }
+        }
+
+        // Confirm emits exactly the synced pair.
+        screen.set_slot(
+            0,
+            UiItemStack::new(1, 1).with_namespaced_id("minecraft:iron_ingot"),
+        );
+        let (cx, cy, _, _) = vm::BEACON_CONFIRM_CELL;
+        assert_eq!(
+            screen.click_at(panel.x + cx + 1, panel.y + cy + 1, 854.0, 480.0),
+            Some(WorkstationAction::SetBeacon {
+                primary: screen.beacon_primary,
+                secondary: screen.beacon_secondary,
+            })
+        );
+    }
+
+    #[test]
+    fn beacon_buttons_use_the_jar_sprites_when_the_atlas_carries_them() {
+        let mut screen = test_state(9);
+        screen.set_property(0, 1);
+        let panel = screen.panel_rect(854.0, 480.0);
+        // Only the disabled face is packed: enabled cells must fall back, the
+        // gated ones must take the sprite.
+        let atlas = named_widget_atlas(&["container/beacon/button_disabled"]);
+        let mut list = UiDrawList::new();
+        screen.render_with_atlas(854.0, 480.0, None, &atlas, &mut list);
+        let sprites = sprite_rects(&list);
+        for cell in &BEACON_CELLS {
+            let (x, y) = cell.origin();
+            let rect = UiRect::new(
+                panel.x + x,
+                panel.y + y,
+                vm::BEACON_CELL_W as u32,
+                vm::BEACON_CELL_H as u32,
+            );
+            assert_eq!(
+                sprites.contains(&rect),
+                cell.tier > 1,
+                "{:?} painted the wrong face at pyramid level 1",
+                cell.power
+            );
+        }
+        // The footer keeps its vector face until the jar carries ✓/✗.
+        let (cx, cy, cw, ch) = vm::BEACON_CANCEL_CELL;
+        let cancel = UiRect::new(panel.x + cx, panel.y + cy, cw as u32, ch as u32);
+        assert!(!sprites.contains(&cancel));
+        assert!(painted_texts(&list)
+            .iter()
+            .any(|(text, _)| *text == tr(screen.ui_language, "Cancel", "キャンセル")));
+    }
+
+    #[test]
+    fn beacon_power_ids_match_the_potion_facts_registry() {
+        // `assets/potion_facts_1211.json` is the pinned extraction of the
+        // `minecraft:mob_effect` registry; the picker's slots must be its rows.
+        let path = format!(
+            "{}/../assets/potion_facts_1211.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("assets/potion_facts_1211.json absent (strict-public export); skipped");
+            return;
+        };
+        let facts = megu_core::json::parse_json(&text).expect("potion facts json");
+        let rows = facts
+            .get("mob_effects")
+            .and_then(|effects| effects.as_array())
+            .expect("potion facts mob_effects");
+        for power in BeaconPower::ALL {
+            let row = rows
+                .iter()
+                .find(|row| row.get_str("id") == Some(power.vanilla_id()))
+                .unwrap_or_else(|| panic!("{} is not in the registry", power.vanilla_id()));
+            assert_eq!(
+                row.get_i64("registry_id", -1),
+                i64::from(power.wire_id()),
+                "{} drifted off its protocol slot",
+                power.vanilla_id()
+            );
+        }
     }
 }

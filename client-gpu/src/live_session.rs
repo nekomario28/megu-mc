@@ -12620,6 +12620,58 @@ impl LiveSession {
             .collect()
     }
 
+    /// The local player's active effect ids, in the session's own table
+    /// order — `MobEffects` ids only, so a caller that needs to know *which*
+    /// effects are live (the HUD's poisoned/withered heart pick) never
+    /// allocates a row for each one.
+    pub fn live_status_effect_ids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.player_entity_id
+            .and_then(|eid| self.mob_effects.get(&eid))
+            .into_iter()
+            .flat_map(|effects| effects.keys().copied())
+    }
+
+    /// Allocation-free fingerprint of the local player's effect table: every
+    /// `(id, amplifier, whole display second, flags)` row plus the player id,
+    /// folded into one FNV-1a `u64`.
+    ///
+    /// It is the memo key for the HUD's formatted effect rows
+    /// ([`Self::live_status_effect_snapshot`] allocates a `Vec` and one
+    /// `String` per effect, and the localized row name adds two more), so a
+    /// steady frame costs one table walk instead of the whole projection. The
+    /// resolution is the whole second, not the tick: `MobEffectInstance`'s
+    /// countdown text is whole seconds, so a half-second refill of the row
+    /// would repaint the same glyphs.
+    pub fn live_status_effect_fingerprint(&self) -> u64 {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        fn mix(hash: &mut u64, word: u32) {
+            *hash ^= u64::from(word);
+            *hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        let mut hash = FNV_OFFSET_BASIS;
+        let Some(eid) = self.player_entity_id else {
+            return hash;
+        };
+        mix(&mut hash, eid as u32);
+        for (id, effect) in self.mob_effects.get(&eid).into_iter().flatten() {
+            mix(&mut hash, *id as u32);
+            mix(&mut hash, effect.amplifier as u32);
+            // `-1` is the protocol's infinite sentinel; every other duration
+            // is whole display seconds (`remainingTicks / 20`).
+            mix(
+                &mut hash,
+                if effect.duration < 0 {
+                    u32::MAX
+                } else {
+                    effect.duration as u32 / 20
+                },
+            );
+            mix(&mut hash, u32::from(effect.flags));
+        }
+        hash
+    }
+
     /// Typed local-player status effects, preserving duration, amplifier,
     /// ambient/particle/icon flags, and beneficial classification.
     pub fn live_status_effect_snapshot(&self) -> Vec<LiveStatusEffectView> {

@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+//! **Internal headless tooling.** This bridge activates external shaderpacks
+//! for the `megu-client --render-png` lane — `cli::CliConfig::render_png` read
+//! by `sim`/`render` to write an offline frame — plus its parity-capture tests.
+//! It is not the shipped client's shader path: `megu-client-gpu` loads a
+//! `MeguWgslPack` (`megu-shader.toml` manifest + `.wgsl` passes) directly in
+//! `renderer.apply_shaderpack` and never calls into this module. Keep that
+//! distinction in any doc, log line or UI string that describes what a
+//! player's client can render.
+//!
 //! Clean-room universal external shaderpack runtime bridge for `client-app`.
 //!
 //! Unifies four specification-based shaderpack families under one bounded,

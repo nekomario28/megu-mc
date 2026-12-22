@@ -2276,6 +2276,8 @@ fn mace_smash_pet_exempt(mob: &Arc<Mob>, attacker_uuid: [u8; 16]) -> bool {
 fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
     let heavy = if smash.fall > 5.0 { 2.0 } else { 1.0 };
     let attacker_uuid = c.uuid;
+    let attacker_uuid_str = uuid_text(&attacker_uuid);
+    let attacker_is_op = client_permission_level(c) >= 4;
     let attacker_team = p3b_team_of(&c.name);
     let nearby: Vec<_> = lk(mobs()).iter().cloned().collect();
     for m in nearby {
@@ -2287,6 +2289,17 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
             continue;
         }
         let (x, y, z, ..) = *lk(&m.pos);
+        if !attacker_is_op
+            && !can_entity_be_pushed_or_lured(
+                smash.dim,
+                x.floor() as i32,
+                z.floor() as i32,
+                &attacker_uuid_str,
+                false,
+            )
+        {
+            continue;
+        }
         let Some(impulse) = mace_smash_impulse(smash.center, [x, y, z], heavy, 0.0) else {
             continue;
         };
@@ -2355,6 +2368,17 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
                 continue;
             }
             let (mx, my, mz, ..) = *lk(&m.pos);
+            if !attacker_is_op
+                && !can_entity_be_pushed_or_lured(
+                    smash.dim,
+                    mx.floor() as i32,
+                    mz.floor() as i32,
+                    &attacker_uuid_str,
+                    false,
+                )
+            {
+                continue;
+            }
             let eye = my + f64::from(entity_eye_height_1211(m.etype));
             let Some(impulse) = wind_burst_explosion_impulse(
                 smash.origin,
@@ -8966,8 +8990,11 @@ fn live_mob_damage_player_typed(
     let Some(damage) = live_mod_entity_damage_pre(damage) else {
         return false;
     };
+    // The dimension the hit happened in is the victim's own, read before the
+    // dispatch so the fleet never sees a lock held across guest code.
+    let victim_dim = *lk(&player.dim);
     let Some(damage) =
-        live_mod_dispatch_living_damage_pre(player.eid, source.damage_type, damage)
+        live_mod_dispatch_living_damage_pre(victim_dim, player.eid, source.damage_type, damage)
     else {
         return false;
     };

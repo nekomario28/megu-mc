@@ -111,6 +111,21 @@ handlers such as the farm block arrived later than the tick loop itself
   bobbing, Adventure consumption/portal delay, generic `breg()` wall banners
   & hanging signs, melee attack preserving shield/bow/eat, multi-dim 2-GT
   gravity ticks).
+- **Visual & gameplay parity polish, Megu extras wiring & frame waste removal** (`v0.1.0-beta.18`) —
+  live 3D inventory player paper-doll (`InventoryPaperDollPass` with Vanilla
+  `Lighting.setupForEntityInInventory`, skin/cape/armor/trims/held-item,
+  cursor-tracking head & body in both Survival & Creative), exact Vanilla
+  1.21.1 Anvil / Enchanting Table / Beacon workstation layouts & sprites,
+  pixel-accurate 3D silhouettes for 10 iconic mobs/vehicles (Creeper, Wither,
+  Iron Golem, Spider/Cave Spider, Ghast, Breeze, Warden, Boat/Chest Boat,
+  Minecart/Spawner Minecart), wall banner/sign/hanging-sign `canSurvive` &
+  `updateShape` drop cascade, multi-dim `dispatch_damage_pre`, live
+  claim protection wiring for vehicle borders & Wind Burst/Mace displacement,
+  per-frame held/item-frame map staging, truthful shaderpack fallback notices,
+  live integrated-server sync for `shadowlight`/`lazycatchup` toggles,
+  per-frame HUD effect memoization, pre-projection nametag top-32 culling,
+  dirty-checked renderer uniforms, and `client_parity_gate` 266/266
+  `WIRED_LIVE`.
 
 These are visual and lifecycle facts, not survival gates, so they are
 recorded here as context rather than added to the gate table above.

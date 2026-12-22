@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
+//! **Internal headless tooling.** This Iris/OptiFine loader, preprocessor and
+//! pass planner serves the `megu-client --render-png` lane (`client-app`'s
+//! `sim`/`render` offline frame render and parity capture), reached through
+//! [`plan_shader_pipeline_with_options`] from `client-app`'s
+//! `shaderpack_runtime::activate_shaderpack`. It is not the shipped client's
+//! render path: `megu-client-gpu` loads a `MeguWgslPack` (`megu-shader.toml`
+//! manifest + `.wgsl` passes) and never calls the GLSL planning functions
+//! below. Describe these planners as tooling capability, not as player-facing
+//! renderer support.
+//!
 //! Clean-room Iris 1.7+ / OptiFine shaderpack loader, preprocessor, render-pass
 //! pipeline planner and GPU capability validator.
 //!

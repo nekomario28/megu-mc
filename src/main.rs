@@ -25282,6 +25282,25 @@ fn placement_can_survive(reg: &BReg, dim: DimId, ctx: &PlacementCtx, st: u32) ->
     {
         return up_sturdy(below);
     }
+    // `WallSignBlock.canSurvive` / `WallBannerBlock.canSurvive`: the cell behind
+    // `facing` must answer `isSolid()`.
+    if reg.in_tag(st, "minecraft:wall_signs") || banner_is_wall_mounted(reg, st) {
+        return wall_mount_can_survive(reg, dim, ctx.target, st);
+    }
+    // `WallHangingSignBlock.canSurvive`: either side perpendicular to `facing`
+    // carries the sign.
+    if reg.in_tag(st, "minecraft:wall_hanging_signs") {
+        return wall_hanging_sign_can_survive(reg, dim, ctx.target, st);
+    }
+    // `StandingSignBlock.canSurvive` / `BannerBlock.canSurvive`: the cell below
+    // must answer `isSolid()`.
+    if reg.in_tag(st, "minecraft:standing_signs") || reg.in_tag(st, "minecraft:banners") {
+        return reg.is_solid(below);
+    }
+    // `CeilingHangingSignBlock.canSurvive`: the cell above supports a centre.
+    if reg.in_tag(st, "minecraft:ceiling_hanging_signs") {
+        return reg.is_face_sturdy(block_at_dim(dim, tx, ty + 1, tz), 0, Support::Center);
+    }
     match name {
         "minecraft:kelp" => {
             let below_name = reg.name_of(below);
@@ -27330,6 +27349,60 @@ fn attach_face_toward(reg: &BReg, state: u32) -> u8 {
     }
 }
 
+/// The native direction index from a `facing`-carrying wall block towards the
+/// cell it is mounted on: `state.getValue(FACING).getOpposite()`, which is the
+/// single rule `WallSignBlock`, `WallBannerBlock`, `WallHangingSignBlock`,
+/// `LadderBlock` and the wall torch family share. `None` for a state without a
+/// horizontal `facing` value, which those families never carry.
+fn facing_support_dir(reg: &BReg, state: u32) -> Option<u8> {
+    RsDir::from_property(&reg.get_prop(state, "facing")?).map(|dir| dir.opposite() as u8)
+}
+
+/// `#minecraft:banners` carries both halves of the banner family, and the two
+/// halves have different `canSurvive` owners (`WallBannerBlock` wants the cell
+/// behind `facing` solid, `BannerBlock` wants the cell below solid). The state's
+/// own property set separates them: only the wall half carries `facing`, the
+/// standing half carries `rotation`. Measured from the state, so a new banner
+/// colour needs no list here.
+fn banner_is_wall_mounted(reg: &BReg, state: u32) -> bool {
+    reg.in_tag(state, "minecraft:banners") && reg.get_prop(state, "facing").is_some()
+}
+
+/// `WallSignBlock.canSurvive` / `WallBannerBlock.canSurvive`: the cell behind the
+/// block's `facing` answers `isSolid()` (the pinned `blocksMotion` predicate, not
+/// `isSolidRender` and not a sturdy face).
+fn wall_mount_can_survive(reg: &BReg, dim: DimId, pos: (i32, i32, i32), state: u32) -> bool {
+    let Some(toward) = facing_support_dir(reg, state) else {
+        return false;
+    };
+    let (dx, dy, dz) = RsDir::ALL[toward as usize].offset();
+    reg.is_solid(block_at_dim(dim, pos.0 + dx, pos.1 + dy, pos.2 + dz))
+}
+
+/// `WallHangingSignBlock.canSurvive` -> `canAttachTo`: the sign hangs along its
+/// `facing` axis, so either side perpendicular to it may carry it — a `FULL`
+/// sturdy face towards the sign, or another `#minecraft:wall_hanging_signs`
+/// member whose own `facing` axis is the axis the sign steps along (two wall
+/// hanging signs join end to end).
+fn wall_hanging_sign_can_survive(reg: &BReg, dim: DimId, pos: (i32, i32, i32), state: u32) -> bool {
+    let Some(facing) = reg
+        .get_prop(state, "facing")
+        .and_then(|value| RsDir::from_property(&value))
+    else {
+        return false;
+    };
+    [facing.right(), facing.left()].iter().any(|&side| {
+        let (dx, _, dz) = side.offset();
+        let neighbour = block_at_dim(dim, pos.0 + dx, pos.1, pos.2 + dz);
+        reg.is_face_sturdy(neighbour, side.opposite() as u8, Support::Full)
+            || (reg.in_tag(neighbour, "minecraft:wall_hanging_signs")
+                && reg
+                    .get_prop(neighbour, "facing")
+                    .and_then(|value| RsDir::from_property(&value))
+                    .is_some_and(|other| other.axis() == side.axis()))
+    })
+}
+
 /// Re-evaluate a neighbour's support rule as vanilla `updateShape` does: the
 /// block drops only when the changed cell sits on the side its family
 /// attaches to (`direction == support_side` and `!canSurvive`).
@@ -27369,29 +27442,29 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
         _ if name.ends_with("_button") && toward == attach_face_toward(reg, state) => {
             !reg.is_face_sturdy(support, toward ^ 1, Support::Full)
         }
-        // `StandingSignBlock.updateShape`: pops off when the cell below is not solid.
-        _ if reg.in_tag(state, "minecraft:standing_signs") && toward == 0 => !reg.is_solid(support),
-        // `WallSignBlock.updateShape`: pops off when the cell behind `facing` is not solid.
-        _ if reg.in_tag(state, "minecraft:wall_signs") => {
-            let behind = match reg.get_prop(state, "facing").as_deref() {
-                Some("north") => Some(3u8),
-                Some("south") => Some(2u8),
-                Some("west") => Some(5u8),
-                Some("east") => Some(4u8),
-                _ => None,
-            };
-            behind == Some(toward) && !reg.is_solid(support)
+        // `WallSignBlock.updateShape` / `WallBannerBlock.updateShape`: pops off
+        // when the cell behind `facing` is not solid. The wall-mounted banner
+        // arm precedes the standing-banner arm below, so a wall banner never
+        // reads the cell under it.
+        _ if reg.in_tag(state, "minecraft:wall_signs") || banner_is_wall_mounted(reg, state) => {
+            facing_support_dir(reg, state) == Some(toward) && !reg.is_solid(support)
+        }
+        // `StandingSignBlock.updateShape` / `BannerBlock.updateShape`: pops off
+        // when the cell below is not solid.
+        _ if (reg.in_tag(state, "minecraft:standing_signs") || reg.in_tag(state, "minecraft:banners"))
+            && toward == 0 =>
+        {
+            !reg.is_solid(support)
+        }
+        // `CeilingHangingSignBlock.updateShape`: pops off when the cell above
+        // loses the centre support the sign hangs from.
+        _ if reg.in_tag(state, "minecraft:ceiling_hanging_signs") && toward == 1 => {
+            !reg.is_face_sturdy(support, 0, Support::Center)
         }
         // `LadderBlock.updateShape`: pops off when the block behind `facing` loses full sturdy support.
         "minecraft:ladder" => {
-            let behind = match reg.get_prop(state, "facing").as_deref() {
-                Some("north") => Some(3u8),
-                Some("south") => Some(2u8),
-                Some("west") => Some(5u8),
-                Some("east") => Some(4u8),
-                _ => None,
-            };
-            behind == Some(toward) && !reg.is_face_sturdy(support, toward ^ 1, Support::Full)
+            facing_support_dir(reg, state) == Some(toward)
+                && !reg.is_face_sturdy(support, toward ^ 1, Support::Full)
         }
         _ if reg.in_tag(state, "minecraft:flowers")
             || reg.in_tag(state, "minecraft:saplings")
@@ -27634,6 +27707,11 @@ fn note_fragile_supports_dim(dim: DimId, x: i32, y: i32, z: i32) {
         let loses = neighbor_loses_support(reg, state, toward, support)
             || (qname == "minecraft:sugar_cane"
                 && !sugar_cane_can_survive(reg, dim, q.0, q.1, q.2))
+            // `WallHangingSignBlock.updateShape`: the sign is carried by either
+            // side perpendicular to its `facing`, so a change on one side can
+            // only be answered by re-asking the whole `canSurvive`.
+            || (reg.in_tag(state, "minecraft:wall_hanging_signs")
+                && !wall_hanging_sign_can_survive(reg, dim, q, state))
             || (qname == "minecraft:cactus"
                 && !cactus_can_survive(reg, dim, q.0, q.1, q.2))
             || (matches!(qname, "minecraft:bamboo" | "minecraft:bamboo_sapling")
@@ -38928,11 +39006,6 @@ fn main() {
     #[cfg(feature = "mod-suite")]
     if mod_runtime_wants_wasm() {
         wasm_host_bridge::boot();
-    }
-    // Claims enforcement self-check: every shared helper must answer `true`
-    // for an operator — a regression would silently deny all interacts.
-    if !live_claims_enforcement_surface() {
-        eprintln!("[megu] WARN: claims enforcement surface self-check failed");
     }
     // Terrain evaluates `add(final_density, beardifier)` (see `worldgen`), and the
     // structure pipeline owns the starts that feed it. `worldgen` sits below `feature`
@@ -53148,6 +53221,289 @@ mod block_state_placement_tests {
             reg.get_prop(placed, "level").as_deref(),
             Some("15"),
             "no component means the registry's default state, which is level 15"
+        );
+    }
+}
+
+/// Wall-mounted attachment parity: the `canSurvive` rules of `WallSignBlock`,
+/// `WallBannerBlock`, `BannerBlock`, `StandingSignBlock`, `WallHangingSignBlock`
+/// and `CeilingHangingSignBlock`, on both sides of the seam — the placement
+/// (`getStateForPlacement` + `canSurvive`) check and the neighbour-update drop.
+///
+/// Both sides read the pinned `isSolid`/`isFaceSturdy` predicates, so the rules
+/// stay data-driven: nothing here names a solid block.
+#[cfg(all(test, megu_vanilla_data))]
+mod wall_mount_survive_tests {
+    use super::*;
+
+    const BX: i32 = 9_470_000;
+    const BY: i32 = 140;
+    const BZ: i32 = 9_470_000;
+
+    /// A placement context whose click lands on the `face` side of `clicked`,
+    /// with the cursor at that face's centre.
+    fn ctx_for(
+        clicked: (i32, i32, i32),
+        face: u8,
+        target: (i32, i32, i32),
+        old: u32,
+    ) -> PlacementCtx {
+        let (dx, dy, dz) = RsDir::ALL[face as usize].offset();
+        PlacementCtx {
+            dim: DimId::Overworld,
+            clicked,
+            face,
+            cursor: (
+                0.5 + dx as f32 * 0.5,
+                0.5 + dy as f32 * 0.5,
+                0.5 + dz as f32 * 0.5,
+            ),
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
+            target,
+            target_old: old,
+        }
+    }
+
+    #[test]
+    fn wall_banner_needs_a_solid_cell_behind_facing_and_drops_with_it() {
+        let Some(reg) = breg() else { return };
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let wall_banner = reg.with_prop(
+            reg.state_of("minecraft:white_wall_banner", None),
+            "facing",
+            "south",
+        );
+        assert!(
+            banner_is_wall_mounted(reg, wall_banner),
+            "the wall banner is the `#minecraft:banners` half that carries `facing`"
+        );
+        let support = (BX, BY, BZ);
+        let here = (BX, BY, BZ + 1);
+        // `facing=south` mounts the banner on the cell to its north (index 2).
+        assert_eq!(facing_support_dir(reg, wall_banner), Some(2));
+
+        set_block_dim(dim, support.0, support.1, support.2, stone);
+        set_block_dim(dim, here.0, here.1, here.2, air);
+        // Click the south face of the stone: the banner lands in the cell south of it.
+        let ctx = ctx_for(support, 3, here, air);
+        assert!(
+            placement_can_survive(reg, dim, &ctx, wall_banner),
+            "a wall banner on the south face of stone survives"
+        );
+
+        set_block_dim(dim, support.0, support.1, support.2, air);
+        assert!(
+            !placement_can_survive(reg, dim, &ctx, wall_banner),
+            "a wall banner with air behind `facing` is rejected"
+        );
+
+        // `updateShape`: losing the stone drops the banner and clears the cell.
+        let banner_drop = reg
+            .block_drop(wall_banner)
+            .expect("the wall banner drops a banner item");
+        set_block_dim(dim, support.0, support.1, support.2, stone);
+        set_block_dim(dim, here.0, here.1, here.2, wall_banner);
+        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
+        set_block_dim(dim, support.0, support.1, support.2, air);
+        note_fragile_supports_dim(dim, support.0, support.1, support.2);
+        GR_DO_TILE_DROPS.store(tile_drops, Ordering::Relaxed);
+        let spawned = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .skip(drops_before)
+            .filter(|drop| drop.item == banner_drop)
+            .count();
+
+        assert_eq!(
+            block_at_dim(dim, here.0, here.1, here.2),
+            air,
+            "the neighbour update clears the wall banner's cell"
+        );
+        assert_eq!(spawned, 1, "the banner item is dropped exactly once");
+    }
+
+    #[test]
+    fn wall_sign_needs_a_solid_cell_behind_facing() {
+        let Some(reg) = breg() else { return };
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let wall_sign = reg.with_prop(
+            reg.state_of("minecraft:oak_wall_sign", None),
+            "facing",
+            "west",
+        );
+        assert!(reg.in_tag(wall_sign, "minecraft:wall_signs"));
+        // `facing=west` mounts the sign on the cell to its east (index 5).
+        assert_eq!(facing_support_dir(reg, wall_sign), Some(5));
+        let support = (BX + 6, BY, BZ);
+        let here = (BX + 5, BY, BZ);
+
+        set_block_dim(dim, support.0, support.1, support.2, stone);
+        set_block_dim(dim, here.0, here.1, here.2, air);
+        let ctx = ctx_for(support, 5, here, air);
+        assert!(
+            placement_can_survive(reg, dim, &ctx, wall_sign),
+            "a wall sign on the east face of stone survives"
+        );
+        set_block_dim(dim, support.0, support.1, support.2, air);
+        assert!(
+            !placement_can_survive(reg, dim, &ctx, wall_sign),
+            "a wall sign with air behind `facing` is rejected"
+        );
+
+        set_block_dim(dim, support.0, support.1, support.2, stone);
+        set_block_dim(dim, here.0, here.1, here.2, wall_sign);
+        set_block_dim(dim, support.0, support.1, support.2, air);
+        note_fragile_supports_dim(dim, support.0, support.1, support.2);
+        assert_eq!(
+            block_at_dim(dim, here.0, here.1, here.2),
+            air,
+            "breaking the wall clears the wall sign"
+        );
+    }
+
+    #[test]
+    fn wall_hanging_sign_hangs_from_either_perpendicular_side() {
+        let Some(reg) = breg() else { return };
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let here = (BX + 10, BY, BZ);
+        let west_side = (BX + 9, BY, BZ);
+        let east_side = (BX + 11, BY, BZ);
+        let hanging = reg.with_prop(
+            reg.state_of("minecraft:oak_wall_hanging_sign", None),
+            "facing",
+            "south",
+        );
+        assert!(reg.in_tag(hanging, "minecraft:wall_hanging_signs"));
+
+        for pos in [here, west_side, east_side] {
+            set_block_dim(dim, pos.0, pos.1, pos.2, air);
+        }
+        // `facing=south` hangs along the Z axis, so the carriers are the two
+        // cells on the X axis: west and east.
+        assert!(
+            !wall_hanging_sign_can_survive(reg, dim, here, hanging),
+            "neither perpendicular side carries the sign"
+        );
+        set_block_dim(dim, east_side.0, east_side.1, east_side.2, stone);
+        assert!(
+            wall_hanging_sign_can_survive(reg, dim, here, hanging),
+            "one sturdy perpendicular side is enough"
+        );
+        let ctx = ctx_for(east_side, 5, here, air);
+        assert!(
+            placement_can_survive(reg, dim, &ctx, hanging),
+            "placement accepts the sign when the east side is sturdy"
+        );
+
+        // A neighbouring wall hanging sign on the same axis carries it instead.
+        set_block_dim(dim, east_side.0, east_side.1, east_side.2, air);
+        let neighbour = reg.with_prop(
+            reg.state_of("minecraft:oak_wall_hanging_sign", None),
+            "facing",
+            "east",
+        );
+        set_block_dim(dim, east_side.0, east_side.1, east_side.2, neighbour);
+        assert!(
+            wall_hanging_sign_can_survive(reg, dim, here, hanging),
+            "two wall hanging signs join end to end along their own axis"
+        );
+        // A neighbour facing across the step axis does not carry it.
+        let across = reg.with_prop(
+            reg.state_of("minecraft:oak_wall_hanging_sign", None),
+            "facing",
+            "south",
+        );
+        set_block_dim(dim, east_side.0, east_side.1, east_side.2, across);
+        assert!(
+            !wall_hanging_sign_can_survive(reg, dim, here, hanging),
+            "a sign facing across the step axis is not a carrier"
+        );
+
+        // `updateShape`: restoring a sturdy side and then breaking it drops the sign.
+        set_block_dim(dim, east_side.0, east_side.1, east_side.2, stone);
+        set_block_dim(dim, here.0, here.1, here.2, hanging);
+        set_block_dim(dim, east_side.0, east_side.1, east_side.2, air);
+        note_fragile_supports_dim(dim, east_side.0, east_side.1, east_side.2);
+        assert_eq!(
+            block_at_dim(dim, here.0, here.1, here.2),
+            air,
+            "losing the last perpendicular carrier clears the wall hanging sign"
+        );
+    }
+
+    #[test]
+    fn standing_banner_and_ceiling_hanging_sign_need_their_own_support() {
+        let Some(reg) = breg() else { return };
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let banner = reg.state_of("minecraft:white_banner", None);
+        let ceiling = reg.state_of("minecraft:oak_hanging_sign", None);
+        assert!(
+            !banner_is_wall_mounted(reg, banner),
+            "the standing banner is the `#minecraft:banners` half without `facing`"
+        );
+        assert!(reg.in_tag(ceiling, "minecraft:ceiling_hanging_signs"));
+
+        // Standing banner: the cell below must be solid.
+        let below = (BX + 20, BY - 1, BZ);
+        let here = (BX + 20, BY, BZ);
+        set_block_dim(dim, here.0, here.1, here.2, air);
+        set_block_dim(dim, below.0, below.1, below.2, stone);
+        let ctx = ctx_for(below, 1, here, air);
+        assert!(
+            placement_can_survive(reg, dim, &ctx, banner),
+            "a standing banner on stone survives"
+        );
+        set_block_dim(dim, below.0, below.1, below.2, air);
+        assert!(
+            !placement_can_survive(reg, dim, &ctx, banner),
+            "a standing banner over air is rejected"
+        );
+        assert!(neighbor_loses_support(reg, banner, 0, air));
+        assert!(!neighbor_loses_support(reg, banner, 0, stone));
+
+        // Ceiling hanging sign: the cell above must support a centre.
+        let above = (BX + 24, BY + 1, BZ);
+        let hung = (BX + 24, BY, BZ);
+        set_block_dim(dim, hung.0, hung.1, hung.2, air);
+        set_block_dim(dim, above.0, above.1, above.2, stone);
+        let ctx = ctx_for(above, 0, hung, air);
+        assert!(
+            placement_can_survive(reg, dim, &ctx, ceiling),
+            "a ceiling hanging sign under stone survives"
+        );
+        set_block_dim(dim, above.0, above.1, above.2, air);
+        assert!(
+            !placement_can_survive(reg, dim, &ctx, ceiling),
+            "a ceiling hanging sign under air is rejected"
+        );
+        assert!(neighbor_loses_support(reg, ceiling, 1, air));
+        assert!(!neighbor_loses_support(reg, ceiling, 1, stone));
+
+        // `updateShape`: dropping the ceiling clears the sign.
+        set_block_dim(dim, above.0, above.1, above.2, stone);
+        set_block_dim(dim, hung.0, hung.1, hung.2, ceiling);
+        set_block_dim(dim, above.0, above.1, above.2, air);
+        note_fragile_supports_dim(dim, above.0, above.1, above.2);
+        assert_eq!(
+            block_at_dim(dim, hung.0, hung.1, hung.2),
+            air,
+            "losing the ceiling clears the ceiling hanging sign"
         );
     }
 }

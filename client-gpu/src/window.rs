@@ -18,6 +18,38 @@ struct BlockInspectorHudCache {
     list: UiDrawList,
 }
 
+/// The change set [`GpuApp::sync_live_hud_effects`] memoizes its published rows
+/// on.
+///
+/// Every field is something the painted text is derived from, so an unchanged
+/// key means the two `HudState` effect vectors already hold exactly the rows
+/// this frame would rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HudEffectsKey {
+    /// [`LiveSession::live_status_effect_fingerprint`] — the player's effect
+    /// table (id, amplifier, whole display second, flags).
+    effects: u64,
+    /// The locale the localized `MobEffectInstance.getEffectName` rows were
+    /// resolved in.
+    locale: &'static str,
+}
+
+/// Memoized status-effect HUD projection (`sync_live_hud_effects`).
+///
+/// [`LiveStatusEffectView::as_hud_state`] clones the registry name twice per
+/// effect and [`effect_instance_name`] resolves the localized name plus, for an
+/// amplified effect, its `enchantment.level.<n>` suffix — four to six heap
+/// allocations per active effect, per frame, for text that only changes when
+/// the effect set, an amplifier, the whole displayed second or the locale does.
+/// The rows therefore follow `f3_overlay_built`/`inspector_hud_cache`: rebuilt
+/// on a key change, republished untouched otherwise.
+#[derive(Default)]
+struct HudEffectsCache {
+    /// `None` until the first publish, and dropped whenever the language table
+    /// or `ui.hud` is replaced by another owner.
+    key: Option<HudEffectsKey>,
+}
+
 use crate::world_facts;
 use megu_client::audio_out::AudioCmd;
 use megu_client::audio_qol::{
@@ -66,7 +98,7 @@ use megu_client_mesh::entity_rig::{
     dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed, entity_rig_orientation,
     rotation_y, translucent_shell_slot, vanilla_cape_angles, EntityPose, EntityRigArchetype,
     EntityRigPose, EntityRigSpec, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD,
-    ARMOR_SLOT_LEGS, EXPERIENCE_ORB_ENTITY_TYPE_ID,
+    ARMOR_SLOT_LEGS, EXPERIENCE_ORB_ENTITY_TYPE_ID, PLAYER_ENTITY_TYPE_ID,
 };
 use megu_client_mesh::firework_particles::{
     pack_vanilla_particle_light, step_particle_20hz_with_collision, VanillaParticleLight,
@@ -105,9 +137,9 @@ use megu_proto::seamless_portal::{
 use megu_ui::container_screen::{
     menu_schema, menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState,
     GuiSpace,
-    InventorySortState, MenuScreenKind, MenuScreenSchema, MerchantOfferView, RecipeBookEntry,
-    RecipeBookKind, RecipeBookTab, RecipeBookUiState, SlotDef, SlotKind, UiItemStack,
-    WorkstationAction, RECIPE_BOOK_ALL_TAB,
+    InventorySortState, MenuScreenKind, MenuScreenSchema, MerchantOfferView, PlayerPaperDollView,
+    RecipeBookEntry, RecipeBookKind, RecipeBookTab, RecipeBookUiState, SlotDef, SlotKind,
+    UiItemStack, WorkstationAction, RECIPE_BOOK_ALL_TAB,
 };
 use megu_ui::draw::tessellate_draw_list;
 use megu_ui::draw::{text_width, UiColor, UiCommand, UiDrawList, UiRect};
@@ -145,7 +177,7 @@ use crate::atmosphere::{
 use crate::clipboard::{ClipboardOutcome, SystemClipboard};
 use crate::entity_appearance::{
     ArmorTrim, EntityAppearanceQuery, EntityArmorTrims, EntityEquipmentSlots, EntityOverlayKind,
-    EquipmentItem, RuntimeEntityAppearanceAtlas,
+    EntityVisualLayers, EquipmentItem, RuntimeEntityAppearanceAtlas,
 };
 use crate::entity_fx_pass::{entity_overlay, overlay_mix, EntityFxLitGeometry, EntityFxLitLane};
 use crate::held_item_model::HeldItemModelIndex;
@@ -161,11 +193,12 @@ use crate::live_session::{
 };
 use crate::panorama_pass::vanilla_panorama_angles_with_speed;
 use crate::renderer::{
-    build_nested_portal_camera_uniforms, build_portal_camera_uniforms, item_frame_map_light,
-    item_frame_map_pose, one_handed_map_pose, request_gpu_device, two_handed_map_pose,
-    EntityOutlineTriangle, FirstPersonUseKind,
-    FirstPersonViewmodel, GpuRenderer, LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp,
-    SeamlessPortalPassConfig, StainedCasterVertex, ITEM_FRAME_GLOW_MAP_LIGHT,
+    build_nested_portal_camera_uniforms, build_portal_camera_uniforms, inventory_paper_doll_light,
+    item_frame_map_light, item_frame_map_pose, one_handed_map_pose, request_gpu_device,
+    two_handed_map_pose, EntityOutlineTriangle, FirstPersonUseKind,
+    FirstPersonViewmodel, GpuRenderer, InventoryPaperDollDraw, InventoryPaperDollVertex,
+    LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp,
+    SeamlessPortalPassConfig, ShaderpackAttempt, StainedCasterVertex, ITEM_FRAME_GLOW_MAP_LIGHT,
 };
 use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
@@ -3890,6 +3923,12 @@ pub struct GpuApp {
     dynamic_menu_needs_content: bool,
     container_suspended_for_recipe: bool,
     creative_inventory: Option<megu_ui::creative_screen::CreativeInventoryState>,
+    /// Per-frame scratch for the inventory paper doll: the well's viewport,
+    /// its orthographic clip matrix and the player rig geometry handed to
+    /// [`crate::renderer::GpuRenderer::set_inventory_paper_doll`]. Owned here
+    /// so a steady `E`/creative screen reuses one vertex and one index buffer
+    /// on the CPU side as well as in the renderer's ring.
+    paper_doll_draw: crate::renderer::InventoryPaperDollDraw,
     /// The pointer button currently held on the creative screen, so a drag
     /// keeps being delivered as the same `dragMode` vanilla armed it with.
     creative_drag_button: Option<MouseButton>,
@@ -3953,6 +3992,15 @@ pub struct GpuApp {
     /// Controls list simply shows none.
     mod_keybind_provider: Option<ModKeybindProvider>,
     active_shaderpack_path: Option<String>,
+    /// `(directional_shadow_gameplay, lazy_catchup_gameplay)` as the running
+    /// integrated server last accepted them — `None` until the first apply, so
+    /// boot never forwards a command.
+    ///
+    /// The pair is the forwarding dedup: both toggles also reach a *new* server
+    /// through [`Self::apply_integrated_server_env`], and a live session accepts
+    /// them through `/megu shadowlight` and `/megu lazycatchup`. An unchanged
+    /// value therefore costs one compare, and only a real flip sends a command.
+    forwarded_gameplay_toggles: Option<(bool, bool)>,
     /// Where [`persisted_settings`](Self::persisted_settings) writes.
     settings_path: std::path::PathBuf,
     /// Debounced atomic writer for `persisted_settings` — dirty-only,
@@ -4148,6 +4196,13 @@ pub struct GpuApp {
     /// Dirty-checked cache for the generic block-inspector HUD card so steady
     /// frames skip string formatting and layout rebuilds completely.
     inspector_hud_cache: Option<Box<BlockInspectorHudCache>>,
+    /// Change set of the published status-effect HUD rows — steady frames skip
+    /// the localized-name projection entirely.
+    hud_effects_cache: HudEffectsCache,
+    /// Reused `(distance_sq, entity id)` ranking buffer for the nametag pass: the
+    /// frame ranks every in-range labelled entity here, keeps the nearest
+    /// `MAX_NAMETAGS`, and only then resolves anchors and label text.
+    nametag_candidates: Vec<(f64, i32)>,
     ui: UiState,
     /// Revision bus feeding the retained UI cache: the window bumps a
     /// `UiLayer` only when that layer's draw-list fingerprint moved, so
@@ -5489,6 +5544,7 @@ impl GpuApp {
             dynamic_menu_needs_content: false,
             container_suspended_for_recipe: false,
             creative_inventory: None,
+            paper_doll_draw: crate::renderer::InventoryPaperDollDraw::default(),
             creative_drag_button: None,
             creative_assets_installed: false,
             book_editor: None,
@@ -5511,6 +5567,7 @@ impl GpuApp {
             mod_keybind_presses: Vec::new(),
             mod_keybind_provider: None,
             active_shaderpack_path: None,
+            forwarded_gameplay_toggles: None,
             settings_path,
             clipboard: SystemClipboard::new(),
             modifiers: ModifiersState::empty(),
@@ -5576,6 +5633,8 @@ impl GpuApp {
             live_hud_metadata: None,
             live_ui_locale: None,
             inspector_hud_cache: None,
+            hud_effects_cache: HudEffectsCache::default(),
+            nametag_candidates: Vec::new(),
             ui,
             ui_layer_bus: megu_core::rev::UiLayerBus::new(),
             ui_retained: megu_ui::retained_cache::UiRetainedCache::new(),
@@ -5978,6 +6037,8 @@ impl GpuApp {
             self.sync_local_skin_settings(&settings_snapshot);
         }
         self.vanilla_runtime_assets = Some(runtime);
+        // A fresh language table invalidates the formatted effect rows.
+        self.hud_effects_cache.key = None;
         self.rebuild_entity_appearance();
     }
 
@@ -6055,6 +6116,10 @@ impl GpuApp {
         self.screen_ui_dirty_key = None;
         self.entity_appearance = None;
         self.gui_sprites_loaded = false;
+        // The language table is one of those layers: the memoized status-effect
+        // rows hold display names resolved against it, so they are stale the
+        // moment it is dropped.
+        self.hud_effects_cache.key = None;
     }
 
     /// `F3 + T` (`reloadResourcePacks`): mark every asset layer stale so the
@@ -7118,6 +7183,9 @@ impl GpuApp {
         self.live_hud_metadata = None;
         self.live_ui_locale = None;
         self.inspector_hud_cache = None;
+        // A new session's effect table can coincide with the previous one's, so
+        // the memoized HUD rows must not survive the attach.
+        self.hud_effects_cache.key = None;
         self.screen_ui_dirty_key = None;
         self.live_strategy_pending = true;
         let audio_settings = self.ui.settings.audio.clone();
@@ -9733,6 +9801,75 @@ impl GpuApp {
         }
     }
 
+    /// Publish the external-shaderpack identity every built-in visual producer
+    /// gates on, from what the device actually did with the pack.
+    ///
+    /// `VisualStyleSettings::external_shader_pack_name` is the one owner of
+    /// "a pack draws this frame": `builtin_shaders_yielded()` reads it, the
+    /// shader screen's status line names it, and the opt-in stellar night sky
+    /// and hybrid cubic clouds stand down while it is set. Claiming it from the
+    /// *request* instead of the *verdict* is what used to disable both
+    /// producers for a pack that never loaded — the settings state said "pack
+    /// active" while the built-in terrain pipeline drew every frame.
+    ///
+    /// * `attempt: Some(Active)` — the pack owns the frame; publish its file
+    ///   name.
+    /// * `attempt: Some(Fallback)` — the device kept the built-in pipeline;
+    ///   publish no name (so the built-in producers stay armed) and return the
+    ///   fallback notice.
+    /// * `attempt: None` — the selection did not move; the standing name
+    ///   (`accepted`) is still the device's verdict, so it is republished
+    ///   unchanged rather than re-derived from the requested path.
+    ///
+    /// The returned notice is the same string the renderer recorded on
+    /// [`GpuRenderer::notice`] for this attempt, so production surfaces it
+    /// through the single consumer
+    /// ([`Self::surface_renderer_notice`]) instead of publishing it here — a
+    /// second publication would double the line.
+    fn publish_external_shader_pack(
+        visual: &mut VisualStyleSettings,
+        active_pack_name: &mut String,
+        path: Option<&str>,
+        attempt: Option<&ShaderpackAttempt>,
+        accepted: &str,
+    ) -> Option<String> {
+        let name = match attempt {
+            Some(ShaderpackAttempt::Active { .. }) => path.map(|path| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map_or_else(|| path.to_owned(), str::to_owned)
+            }),
+            Some(ShaderpackAttempt::Fallback { .. }) => None,
+            None if path.is_some() => Some(accepted.to_owned()).filter(|name| !name.is_empty()),
+            None => None,
+        };
+        active_pack_name.clear();
+        active_pack_name.push_str(name.as_deref().unwrap_or_default());
+        visual.external_shader_pack_name = name;
+        match attempt {
+            Some(ShaderpackAttempt::Fallback { notice }) => Some(notice.clone()),
+            _ => None,
+        }
+    }
+
+    /// Surface the renderer's pending notice on the status line, if any.
+    ///
+    /// [`GpuRenderer::take_notice`] drains, so each record is published once —
+    /// a per-frame drain cannot repeat a line, and a notice the renderer
+    /// records mid-frame (HDR/outline/blur chain failure) reaches the player on
+    /// the frame that recorded it.
+    fn surface_renderer_notice(&mut self) {
+        let Some(notice) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.renderer.take_notice())
+        else {
+            return;
+        };
+        self.status_line(notice);
+    }
+
     /// Apply settings immediately, including the active swapchain and GPU.
     /// Video/visual presets ride the render config; camera values (FOV,
     /// sensitivity, zoom divisor) and the audio volume sliders apply here
@@ -9826,35 +9963,54 @@ impl GpuApp {
                     .map(|pack| resolve_shaderpack_path(self.config.game_dir.as_deref(), pack))
             })
             .flatten();
-        // Record the pack that owns the frame on the settings state every
-        // built-in visual producer reads through
-        // `VisualStyleSettings::builtin_shaders_yielded`: the shader screen's
-        // status line names it, and the enhanced built-in stages stand down
-        // instead of double-drawing over the pack. `None` — no pack, the
-        // vanilla default — leaves every built-in stage armed.
-        let external_pack_name = desired_shaderpack.as_deref().and_then(|path| {
-            std::path::Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-        });
-        self.ui.settings.visual.external_shader_pack_name = external_pack_name.clone();
-        self.ui.active_shaderpack_name = external_pack_name.unwrap_or_default();
-        let builtin_shaders_yielded = self.ui.settings.visual.builtin_shaders_yielded();
+        // The pack identity is decided by what the device *accepted*, never by
+        // what the settings asked for: `publish_external_shader_pack` runs
+        // after the load below and leaves `external_shader_pack_name` empty for
+        // a pack that fell back, so the enhanced built-in stages the player
+        // enabled keep drawing over the terrain the device actually uses.
+        let accepted_shaderpack_name = self
+            .ui
+            .settings
+            .visual
+            .external_shader_pack_name
+            .clone()
+            .unwrap_or_default();
         if let Some(active) = &mut self.active {
             active.renderer.set_gamma_pct(settings.gamma_pct);
             active.renderer.set_smooth_lighting(video.smooth_lighting);
             active
                 .renderer
                 .set_mipmap_levels(settings.vanilla.mipmap_levels);
-            if desired_shaderpack != self.active_shaderpack_path {
-                if let Some(path) = desired_shaderpack.as_deref() {
-                    active.renderer.load_shaderpack(std::path::Path::new(path));
-                } else {
-                    active.renderer.disable_shaderpack();
+            // Offer the pack (or the toggle-off) only when the selection
+            // actually moved: re-reading an unchanged pack from disk on every
+            // unrelated settings change would re-compile every module for a
+            // verdict already known.
+            let attempt = if desired_shaderpack != self.active_shaderpack_path {
+                match desired_shaderpack.as_deref() {
+                    Some(path) => {
+                        Some(active.renderer.load_shaderpack(std::path::Path::new(path)))
+                    }
+                    None => {
+                        active.renderer.disable_shaderpack();
+                        None
+                    }
                 }
-                self.active_shaderpack_path = desired_shaderpack;
-            }
+            } else {
+                None
+            };
+            // The verdict decides the identity; the *notice* half of the return
+            // value is not published here, because the renderer already recorded
+            // the same string and `surface_renderer_notice` below is its single
+            // consumer — publishing both would double the line.
+            let _ = Self::publish_external_shader_pack(
+                &mut self.ui.settings.visual,
+                &mut self.ui.active_shaderpack_name,
+                desired_shaderpack.as_deref(),
+                attempt.as_ref(),
+                &accepted_shaderpack_name,
+            );
+            self.active_shaderpack_path = desired_shaderpack;
+            let builtin_shaders_yielded = self.ui.settings.visual.builtin_shaders_yielded();
             // Realistic shadows ride the Megu Natural style only, and
             // only while a shadow consumer is on: the dedicated
             // `Shadows` toggle or the local shadow-light gameplay opt-in.
@@ -9909,15 +10065,12 @@ impl GpuApp {
                 .set_hybrid_cubic_clouds(
                     settings.visual.hybrid_cubic_clouds && !builtin_shaders_yielded,
                 );
-            stage_live_held_map(
-                &self.ui,
-                self.live.as_ref(),
-                &mut self.entity_render_cache,
-                self.vanilla_runtime_assets.as_ref(),
-                self.camera.position,
-                &mut active.renderer,
-            );
         }
+        // Every renderer notice — the shaderpack verdict above and the
+        // HDR/outline/blur post-chain failures recorded mid-frame — reaches the
+        // status line exactly once, through its single consumer. Nothing the
+        // renderer refused can be swallowed.
+        self.surface_renderer_notice();
         if let Some(live) = &mut self.live {
             live.set_vanilla_gameplay_options(&settings.vanilla);
             live.world
@@ -10012,6 +10165,39 @@ impl GpuApp {
                 video.view_distance as i8,
                 client_information_options_from_ui(settings),
             );
+        }
+        self.forward_gameplay_toggles(settings);
+    }
+
+    /// Forward a flipped `directional_shadow_gameplay`/`lazy_catchup_gameplay`
+    /// toggle to the running integrated server.
+    ///
+    /// Both values also reach the *next* server spawn through
+    /// [`Self::apply_integrated_server_env`], and the server owns live
+    /// `/megu shadowlight on|off` and `/megu lazycatchup on|off` commands for
+    /// exactly this case — so a mid-session flip has to be forwarded to the
+    /// session that is already running instead of waiting for a world restart.
+    ///
+    /// Deduped on [`Self::forwarded_gameplay_toggles`]: the first apply only
+    /// records the pair (nothing to forward at boot), an unchanged pair is one
+    /// compare, and forwarding needs both an integrated host and a session that
+    /// is actually playing — a remote server owns its own switch.
+    fn forward_gameplay_toggles(&mut self, settings: &UiSettings) {
+        let current = (
+            settings.video.directional_shadow_gameplay,
+            settings.video.lazy_catchup_gameplay,
+        );
+        let Some(previous) = self.forwarded_gameplay_toggles.replace(current) else {
+            return;
+        };
+        if previous == current || self.singleplayer_server.is_none() {
+            return;
+        }
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        for command in gameplay_toggle_commands(previous, current) {
+            live.send_chat(command);
         }
     }
 
@@ -12617,6 +12803,190 @@ impl GpuApp {
         ))
     }
 
+    /// Where the open screen's 3-D player preview belongs, in physical device
+    /// pixels, plus the cursor-tracked angles it must be drawn with.
+    ///
+    /// Vanilla owner: `InventoryScreen.renderBg`'s
+    /// `renderEntityInInventoryFollowsMouse` well (`26..75, 8..78`) and
+    /// `CreativeModeInventoryScreen.renderBg`'s survival-tab well
+    /// (`leftPos + 73, topPos + 6, 32 × 43`). Megu owner: the screens'
+    /// [`ContainerScreenState::inventory_paper_doll_rect_device`] /
+    /// [`ContainerScreenState::inventory_paper_doll_view`] and
+    /// [`Self::creative_paper_doll`], which this seam only *chooses* between —
+    /// it never re-derives a well rect or an angle. `None` for every screen
+    /// without a preview (chests, the creative content tabs, the HUD).
+    #[doc(hidden)]
+    pub fn active_inventory_paper_doll(
+        &self,
+        space: GuiSpace,
+    ) -> Option<([f32; 4], megu_ui::container_screen::PlayerPaperDollView)> {
+        // `CreativeModeInventoryScreen.renderBg` first: while the creative
+        // screen is up it replaces the container screen entirely.
+        if let Some((rect, view)) = self.creative_paper_doll() {
+            let device = space.to_device_rect(rect);
+            return Some((
+                [
+                    device.x as f32,
+                    device.y as f32,
+                    device.w as f32,
+                    device.h as f32,
+                ],
+                view,
+            ));
+        }
+        let screen = self.container_screen.as_ref()?;
+        let rect = screen.inventory_paper_doll_rect_device(space)?;
+        let view = screen.inventory_paper_doll_view(space.logical_w(), space.logical_h())?;
+        Some((rect, view))
+    }
+
+    /// Build this frame's inventory paper doll and hand it to the renderer.
+    ///
+    /// Vanilla owner: `InventoryScreen.renderBg` /
+    /// `CreativeModeInventoryScreen.renderBg`, which call
+    /// `renderEntityInInventoryFollowsMouse` for the local player entity. Megu
+    /// owner: [`Self::active_inventory_paper_doll`] picks the well, the live
+    /// session supplies the same facts the world entity lane reads (window-0
+    /// armor slots, the client information's skin parts), the appearance atlas
+    /// resolves the skin and armor sheets, and
+    /// [`GpuRenderer::set_inventory_paper_doll`] draws it.
+    ///
+    /// `None` reaches the renderer whenever no preview is up, so a closed
+    /// inventory never leaves last frame's doll inside the panel.
+    fn sync_inventory_paper_doll(&mut self, [w, h]: [u32; 2]) {
+        if self.stage_inventory_paper_doll([w, h]) {
+            return;
+        }
+        self.paper_doll_draw.clear();
+        if let Some(active) = self.active.as_mut() {
+            active.renderer.set_inventory_paper_doll(None);
+        }
+    }
+
+    /// [`Self::sync_inventory_paper_doll`]'s body: `true` once a doll was built
+    /// and handed to the renderer, `false` for every screen without a preview
+    /// (and for a session whose vanilla entity atlas never loaded).
+    fn stage_inventory_paper_doll(&mut self, [w, h]: [u32; 2]) -> bool {
+        let Some((viewport_px, view)) = GuiSpace::from_physical(
+            w as f32,
+            h as f32,
+            self.ui.effective_scale(h),
+        )
+        .and_then(|space| self.active_inventory_paper_doll(space))
+        else {
+            return false;
+        };
+        let Some(spec) =
+            megu_client_mesh::entity_rig::classify_entity_rig(PLAYER_ENTITY_TYPE_ID)
+        else {
+            return false;
+        };
+        let uuid = self.local_player_uuid();
+        let (equipment, trims) = self.paper_doll_equipment();
+        // `HumanoidArmorLayer.renderTrim` binds one pattern × material sprite
+        // per worn piece; the atlas synthesizes a sprite the first time it is
+        // worn, so stage, then re-pack (and re-upload) at most once.
+        let staged = match self.entity_appearance.as_mut() {
+            Some(appearance) => appearance.stage_worn_armor_trims(&equipment, &trims),
+            None => 0,
+        };
+        if staged > 0 {
+            if let Some(appearance) = self.entity_appearance.as_mut() {
+                appearance.flush_armor_trims();
+            }
+            // The re-pack moved every composite placement, so the resolved UV
+            // windows below only match the atlas once it is uploaded again.
+            self.upload_entity_appearance_if_dirty();
+        }
+        let query = EntityAppearanceQuery {
+            uuid: Some(uuid),
+            entity_name: Some("player"),
+            equipment: equipment.clone(),
+            armor_trims: trims,
+            ..Default::default()
+        };
+        let Some(layers) = self
+            .entity_appearance
+            .as_ref()
+            .map(|appearance| appearance.resolve_entity(&query))
+        else {
+            // A lane whose vanilla atlas never loaded paints nothing: the
+            // fallback texel is not a substitute for the player's skin.
+            return false;
+        };
+        let mut pose = EntityRigPose::from(EntityPose::default());
+        pose.base.slim_arms = layers.slim_arms;
+        // `PlayerRenderer.setModelProperties` (`gpo` 79-100): the announced
+        // `client_information` owns the `PlayerModelPart` mask and the main
+        // hand, exactly like the first-person viewmodel and the world lane.
+        pose.player_parts_mask =
+            ContainerScreenState::paper_doll_skin_parts_mask(&self.ui.settings.vanilla);
+        pose.base.enable_skin_3d_layers = spec.is_player;
+        pose.armor_slots = equipment.armor_slot_mask();
+        pose.elytra_equipped = equipment.chest_slot_has_elytra();
+        pose.armor_trim_slots = armor_trim_slot_mask(&trims);
+        // `HumanoidArmorLayer` only runs with a resolved layer, and the rig only
+        // grows the shells when it does.
+        pose.armor_visible = layers.overlays.iter().any(|layer| {
+            matches!(
+                layer.kind,
+                EntityOverlayKind::ArmorLayer1 | EntityOverlayKind::ArmorLayer2
+            )
+        });
+        if let Some(live) = self.live.as_ref() {
+            let options = live.client_information_options();
+            pose.main_hand_left = options.main_hand == 0;
+        }
+        // `ItemInHandLayer`: the stack the hotbar mirror announces as in hand.
+        pose.main_hand_item = self
+            .ui
+            .hud
+            .hotbar
+            .get(self.ui.hud.selected_slot)
+            .is_some_and(|name| name.as_deref().is_some_and(|name| !name.is_empty()));
+        build_inventory_paper_doll_draw(
+            viewport_px,
+            view,
+            spec,
+            pose,
+            &layers,
+            &mut self.paper_doll_draw,
+        );
+        let draw = &self.paper_doll_draw;
+        if let Some(active) = self.active.as_mut() {
+            active.renderer.set_inventory_paper_doll(Some(draw));
+        }
+        true
+    }
+
+    /// The local player's worn armor, in `HumanoidArmorLayer`'s head→feet
+    /// order, read from the window-0 player menu the open screen paints.
+    ///
+    /// The inventory menu is the authority while it is up, so the doll wears
+    /// what the panel's armor slots show instead of whatever a remote
+    /// `set_equipment` packet last said. `None` entries are empty slots.
+    fn paper_doll_equipment(&self) -> (EntityEquipmentSlots, EntityArmorTrims) {
+        let live = self.live.as_ref();
+        let [head, chest, legs, feet] = paper_doll_armor_slots();
+        let stack = |slot: i16| live.and_then(|live| live.player_inventory.get(&i32::from(slot)));
+        let piece = |slot: i16| stack(slot).and_then(equipment_item_for);
+        let trim = |slot: i16| stack(slot).and_then(armor_trim_for);
+        (
+            EntityEquipmentSlots {
+                head: piece(head),
+                chest: piece(chest),
+                legs: piece(legs),
+                feet: piece(feet),
+            },
+            EntityArmorTrims {
+                head: trim(head),
+                chest: trim(chest),
+                legs: trim(legs),
+                feet: trim(feet),
+            },
+        )
+    }
+
     /// Close the creative screen through the one path that also drops the
     /// carried stack and re-grabs the pointer.
     pub fn close_creative_inventory(&mut self) -> bool {
@@ -13215,7 +13585,20 @@ impl GpuApp {
         if self.persisted_settings.shaders_enabled {
             if let Some(pack) = self.persisted_settings.shader_pack.as_deref() {
                 let path = resolve_shaderpack_path(self.config.game_dir.as_deref(), pack);
-                active.renderer.load_shaderpack(std::path::Path::new(&path));
+                // The boot pack goes through the same verdict-first publish as
+                // the settings path: a pack the device refused must not claim
+                // the frame on a device that never accepted it, or the built-in
+                // stellar night sky and hybrid cubic clouds would have stood
+                // down for nothing. The notice is drained below, once the new
+                // window is published.
+                let attempt = active.renderer.load_shaderpack(std::path::Path::new(&path));
+                let _ = Self::publish_external_shader_pack(
+                    &mut self.ui.settings.visual,
+                    &mut self.ui.active_shaderpack_name,
+                    Some(path.as_str()),
+                    Some(&attempt),
+                    "",
+                );
                 self.active_shaderpack_path = Some(path);
             }
         }
@@ -13224,6 +13607,7 @@ impl GpuApp {
         // frame re-applies indirect/Hi-Z/MDI policy to the new device.
         self.live_strategy_pending = true;
         self.active = Some(active);
+        self.surface_renderer_notice();
         let settings = self.ui.settings.clone();
         self.apply_settings(&settings);
         // Same local-install scan feeds the font pipeline: a real
@@ -13478,9 +13862,10 @@ impl GpuApp {
                 //
                 // The identity test is `matches_open` (same `minecraft:menu`
                 // row) or, for a runtime menu, `matches_dynamic_open` (same
-                // `MenuType` id) — a dynamic screen borrows the shared
-                // `DYNAMIC_MENU_SHELL` static, so a pointer comparison would
-                // drop it every frame (`lane-mg-w4` §11).
+                // `MenuType` id). A dynamic screen borrows the shared
+                // `DYNAMIC_MENU_SHELL` layout static, so pointer identity would
+                // match every runtime menu against every other one — the
+                // resolved `MenuType` id is the only sound key.
                 let dynamic_menu_id = self
                     .dynamic_menu_open
                     .as_ref()
@@ -15733,20 +16118,46 @@ impl GpuApp {
 
     fn sync_live_hud_effects(
         ui: &mut UiState,
+        cache: &mut HudEffectsCache,
         live: &LiveSession,
         assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+        hud_replaced: bool,
     ) {
-        let effects = live.live_status_effect_snapshot();
+        // Poison/wither hearts come from the effect *ids*, so the heart style
+        // never needs a formatted row: one allocation-free walk of the table.
+        let (mut withered, mut poisoned) = (false, false);
+        for effect_id in live.live_status_effect_ids() {
+            match effect_id {
+                // `MobEffects.WITHER` / `MobEffects.POISON`.
+                20 => withered = true,
+                19 => poisoned = true,
+                _ => {}
+            }
+        }
         ui.hud.max_health = ui.hud.max_health.max(ui.hud.health).max(20.0);
-        ui.hud.heart_style = if effects.iter().any(|e| e.effect_id == 20) {
+        ui.hud.heart_style = if withered {
             megu_ui::state::HeartStyle::Withered
-        } else if effects.iter().any(|e| e.effect_id == 19) {
+        } else if poisoned {
             megu_ui::state::HeartStyle::Poisoned
         } else if ui.hud.hardcore {
             megu_ui::state::HeartStyle::Hardcore
         } else {
             megu_ui::state::HeartStyle::Normal
         };
+        // Memoized rows: the projection below is `MobEffectInstance`'s localized
+        // display name plus two name clones per effect, and vanilla only
+        // repaints it when the table, an amplifier, the whole displayed second
+        // or the locale moves. `hud_replaced` means `sync_hud_to` copied the
+        // session's own `HudState` over this one, so the published rows are no
+        // longer this projection's output and the rebuild has to run.
+        let key = HudEffectsKey {
+            effects: live.live_status_effect_fingerprint(),
+            locale: ui.settings.locale.code(),
+        };
+        if !hud_replaced && cache.key == Some(key) {
+            return;
+        }
+        let effects = live.live_status_effect_snapshot();
         // One snapshot, two projections: `status_effects` is the
         // `shouldShowIcon`-filtered HUD row, `active_effects` is
         // `Player.getActiveEffects()` for the inventory screen's column.
@@ -15764,6 +16175,7 @@ impl GpuApp {
         );
         ui.hud.active_effects.clear();
         ui.hud.active_effects.extend(effects.iter().map(&named));
+        cache.key = Some(key);
     }
 
     fn sync_looking_at_hud(ui: &mut UiState, live: &LiveSession) {
@@ -15847,8 +16259,17 @@ impl GpuApp {
         );
         let mod_overlay_rebuilt = self.refresh_mod_overlay(viewport, font_revision);
         self.upload_retained_ui(viewport, font_revision, screen_rebuilt, mod_overlay_rebuilt);
+        // The panel's preview well is published to the renderer *after*
+        // `build_frame_ui`, which is where the creative screen re-reads this
+        // frame's viewport and pointer: the doll therefore frames the same well
+        // the panel is about to paint, never last frame's.
+        self.sync_inventory_paper_doll(viewport);
 
         self.submit_surface_frame(viewport, &render_camera, rain_wetness);
+        // A post stage that failed on this frame (HDR, glowing outline, menu
+        // blur) recorded its reason on the renderer; draining here publishes it
+        // while the frame that refused it is still on screen.
+        self.surface_renderer_notice();
         self.observe_frame_budget(frame_begin);
     }
 
@@ -16573,7 +16994,13 @@ impl GpuApp {
             &mut self.title_tick_accum,
             dt,
         );
-        Self::sync_live_hud_effects(&mut self.ui, live, self.vanilla_runtime_assets.as_ref());
+        Self::sync_live_hud_effects(
+            &mut self.ui,
+            &mut self.hud_effects_cache,
+            live,
+            self.vanilla_runtime_assets.as_ref(),
+            hud_replaced,
+        );
         Self::sync_looking_at_hud(&mut self.ui, live);
         self.live_hud_metadata
     }
@@ -16959,6 +17386,21 @@ impl GpuApp {
                 .renderer
                 .stage_entity_fx_lit(&self.entity_fx_lit_scratch);
         }
+        // `ItemInHandRenderer.renderMap` + `ItemFrameRenderer`'s map branch:
+        // the held map's viewmodel surface and every framed map are per-frame
+        // surfaces, because the renderer drains its staged batches every frame.
+        // Staging them here — on the scene-frame path — is what keeps them on
+        // screen; an unchanged map costs no upload (the renderer's texture cache
+        // keys on the `Arc` snapshot's identity) and only the pose chain is
+        // rebuilt, exactly like the hand it hangs from.
+        stage_live_held_map(
+            &self.ui,
+            Some(&*live),
+            &mut self.entity_render_cache,
+            self.vanilla_runtime_assets.as_ref(),
+            camera.position,
+            &mut active.renderer,
+        );
         // `setupGlintTexturing` scrolls on `Util.getMillis()`, so the matrix
         // is rewritten every frame while the geometry above is only restaged
         // at 20 Hz — a frozen clock would freeze the foil.
@@ -17738,8 +18180,17 @@ impl GpuApp {
             .get(&self.local_player_uuid())
             .and_then(|p| p.name.as_deref())
             .unwrap_or(&self.config.username);
-        let matrix = camera.view_projection(w.max(1) as f32 / h.max(1) as f32);
-        let candidates = live.world.entities.iter().filter_map(|(&eid, entity)| {
+        // Rank *before* projecting. Only `MAX_NAMETAGS` labels can be painted,
+        // and each painted label costs an eye-height lookup and a full
+        // `project_nametag` matrix multiply — so the frame first ranks the
+        // in-range labelled entities by squared distance in a reused scratch
+        // buffer, cuts to the cap with one O(n) partition, and then resolves
+        // anchors/text for the survivors only. A world with hundreds of
+        // entities therefore never runs the projection for labels vanilla would
+        // discard anyway.
+        let mut ranked = std::mem::take(&mut self.nametag_candidates);
+        ranked.clear();
+        ranked.extend(live.world.entities.iter().filter_map(|(&eid, entity)| {
             let feet = self
                 .entity_render_cache
                 .entity_interpolation
@@ -17757,29 +18208,48 @@ impl GpuApp {
             if distance_sq > range * range {
                 return None;
             }
-            let (text, color) = live.entity_nametag(eid, viewer)?;
-            let y = feet[1] + f64::from(live.world.entity_eye_height(eid)?) + 0.45;
-            let anchor = project_nametag(&matrix, [feet[0] as f32, y as f32, feet[2] as f32])?;
-            Some((distance_sq, anchor, text, color))
-        });
-        let mut tags: Vec<_> = candidates.collect();
-        // Bounded selection on crowded servers: one O(n) partition keeps the
-        // nearest labels, so a world with hundreds of entities never pays a
-        // full sort — and only the labels actually painted become `String`.
-        if tags.len() > MAX_NAMETAGS {
-            tags.select_nth_unstable_by(MAX_NAMETAGS, |a, b| a.0.total_cmp(&b.0));
-            tags.truncate(MAX_NAMETAGS);
+            // `shouldShowName` first: an entity with no label is not a
+            // candidate at all, so it must not consume a cap slot.
+            live.entity_nametag(eid, viewer).map(|_| (distance_sq, eid))
+        }));
+        if ranked.len() > MAX_NAMETAGS {
+            ranked.select_nth_unstable_by(MAX_NAMETAGS, |a, b| a.0.total_cmp(&b.0));
+            ranked.truncate(MAX_NAMETAGS);
         }
         // Paint far to near.
-        tags.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let painted = tags
-            .into_iter()
-            .rev()
-            .map(|(_, anchor, text, color)| HudNametag {
+        ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let matrix = camera.view_projection(w.max(1) as f32 / h.max(1) as f32);
+        let mut painted: Vec<HudNametag> = Vec::with_capacity(ranked.len());
+        for (_, eid) in ranked.iter().rev() {
+            let Some(entity) = live.world.entities.get(eid) else {
+                continue;
+            };
+            let feet = self
+                .entity_render_cache
+                .entity_interpolation
+                .get(eid)
+                .map_or(entity.pos, |sample| sample.position);
+            let Some((text, color)) = live.entity_nametag(*eid, viewer) else {
+                // The label vanished between the ranking pass and this one
+                // (a team-visibility flip inside the same frame); vanilla
+                // paints nothing for it either.
+                continue;
+            };
+            let Some(eye_height) = live.world.entity_eye_height(*eid) else {
+                continue;
+            };
+            let y = feet[1] + f64::from(eye_height) + 0.45;
+            let Some(anchor) = project_nametag(&matrix, [feet[0] as f32, y as f32, feet[2] as f32])
+            else {
+                continue;
+            };
+            painted.push(HudNametag {
                 anchor,
                 text: text.into_owned(),
                 color,
             });
+        }
+        self.nametag_candidates = ranked;
         self.ui.hud.entity_nametags.extend(painted);
     }
 
@@ -21223,6 +21693,37 @@ fn lazy_catchup_env_value(on: bool) -> &'static str {
     }
 }
 
+/// The `/megu` operator commands that carry a flipped
+/// `(directional_shadow_gameplay, lazy_catchup_gameplay)` pair to an already
+/// running integrated server, in a fixed order (shadow light first).
+///
+/// [`GpuApp::apply_integrated_server_env`] covers the *next* spawn, and the
+/// server's `/megu shadowlight` / `/megu lazycatchup` live toggles cover the
+/// session that is already running — this is the mapping between the two, kept
+/// pure so the wire strings are pinned without a server. An unchanged lane
+/// contributes no command.
+fn gameplay_toggle_commands(
+    previous: (bool, bool),
+    current: (bool, bool),
+) -> Vec<&'static str> {
+    let mut commands = Vec::new();
+    if previous.0 != current.0 {
+        commands.push(if current.0 {
+            "/megu shadowlight on"
+        } else {
+            "/megu shadowlight off"
+        });
+    }
+    if previous.1 != current.1 {
+        commands.push(if current.1 {
+            "/megu lazycatchup on"
+        } else {
+            "/megu lazycatchup off"
+        });
+    }
+    commands
+}
+
 fn ui_gpu_backend(backend: GpuBackend) -> megu_client_mesh::RenderBackendPreference {
     match backend {
         GpuBackend::Auto => megu_client_mesh::RenderBackendPreference::Auto,
@@ -22857,6 +23358,197 @@ fn armor_trim_for(stack: &ItemStackComponents) -> Option<ArmorTrim> {
         .iter()
         .find(|patch| patch.type_id == COMPONENT_TRIM)?;
     decode_armor_trim(&patch.data)
+}
+
+/// Window-0 player-inventory armor slot indices in `HumanoidArmorLayer`'s
+/// head→feet pass order, read off [`PLAYER_INVENTORY_SCHEMA`] rather than a
+/// `5..=8` literal: the doll wears whatever the panel's armor column shows, so
+/// a schema change moves both together.
+fn paper_doll_armor_slots() -> [i16; 4] {
+    let mut slots = [0i16; 4];
+    let mut next = 0usize;
+    for slot in PLAYER_INVENTORY_SCHEMA.container_slots.iter() {
+        if slot.kind != SlotKind::Armor || next >= slots.len() {
+            continue;
+        }
+        slots[next] = slot.index;
+        next += 1;
+    }
+    slots
+}
+
+/// `HumanoidArmorLayer.renderTrim`'s per-piece `ARMOR_SLOT_*` bitmask — the
+/// same projection the world entity lane transports, so the trim shells and the
+/// trim sprites can never disagree about which pieces carry a pattern.
+fn armor_trim_slot_mask(trims: &EntityArmorTrims) -> u8 {
+    let bit = |trim: Option<ArmorTrim>, slot: u8| u8::from(trim.is_some()) * slot;
+    bit(trims.head, ARMOR_SLOT_HEAD)
+        | bit(trims.chest, ARMOR_SLOT_CHEST)
+        | bit(trims.legs, ARMOR_SLOT_LEGS)
+        | bit(trims.feet, ARMOR_SLOT_FEET)
+}
+
+/// Share of the preview well the rig's bounds fill. Vanilla passes
+/// `scale = 30` for the 70-pixel `InventoryScreen` well and `20` for the
+/// 43-pixel creative one, i.e. `0.77` / `0.84` of the well height for a
+/// 1.8-block player; Megu frames the rig at one shared share of whichever well
+/// the screen publishes so both screens read like the jar's.
+const PAPER_DOLL_WELL_FILL: f32 = 0.8;
+/// Floor for a degenerate extent, so the fit never divides by zero.
+const PAPER_DOLL_MIN_EXTENT: f32 = 0.05;
+
+/// Orthographic clip matrix for the preview well.
+///
+/// Entity space is the rig's own (blocks, feet at `y = 0`, front toward `+Z`);
+/// the well is `[x, y, w, h]` in device pixels. The rig's bounds are centred in
+/// the well and scaled isotropically to [`PAPER_DOLL_WELL_FILL`] of it, which
+/// is the framing vanilla gets from `renderEntityInInventory`'s
+/// `translate(x, y, 50)` + `scale(scale, scale, -scale)` pair.
+fn paper_doll_view_proj(min: [f32; 3], max: [f32; 3], viewport_px: [f32; 4]) -> crate::Mat4 {
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let extent = [
+        (max[0] - min[0]).max(PAPER_DOLL_MIN_EXTENT),
+        (max[1] - min[1]).max(PAPER_DOLL_MIN_EXTENT),
+        (max[2] - min[2]).max(PAPER_DOLL_MIN_EXTENT),
+    ];
+    let width = viewport_px[2].max(1.0);
+    let height = viewport_px[3].max(1.0);
+    // Vanilla scales the model into the well with one isotropic `scale`, so
+    // both axes take the tighter of the two fits.
+    let scale = (width / extent[0]).min(height / extent[1]).max(1.0e-4) * PAPER_DOLL_WELL_FILL;
+    // A generous z half-range keeps the rig's internal depth ordering inside
+    // NDC whatever the body yaw does to its footprint.
+    let half_depth = extent[2] * 0.5 + 1.0;
+    [
+        [2.0 * scale / width, 0.0, 0.0, 0.0],
+        [0.0, 2.0 * scale / height, 0.0, 0.0],
+        [0.0, 0.0, -0.5 / half_depth, 0.0],
+        [
+            -2.0 * scale * center[0] / width,
+            -2.0 * scale * center[1] / height,
+            0.5 + 0.5 * center[2] / half_depth,
+            1.0,
+        ],
+    ]
+}
+
+/// Grow `bounds` by one mesh's vertex extent; `None` while no quad has been
+/// seen, so a mesh that failed to build contributes nothing.
+fn paper_doll_extend_bounds(bounds: &mut Option<([f32; 3], [f32; 3])>, mesh: &ExtrudedMesh) {
+    for quad in &mesh.quads {
+        for point in quad.positions {
+            if !point.iter().all(|value| value.is_finite()) {
+                continue;
+            }
+            let (min, max) = bounds.get_or_insert((point, point));
+            for (axis, value) in point.into_iter().enumerate() {
+                min[axis] = min[axis].min(value);
+                max[axis] = max[axis].max(value);
+            }
+        }
+    }
+}
+
+/// Build one frame of the inventory paper doll: the player rig posed by the
+/// well's cursor-tracked angles, its worn armor and trim shells, flattened into
+/// the well's orthographic space.
+///
+/// Vanilla owner: `LivingEntityRenderer.render`'s model plus
+/// `HumanoidArmorLayer`/`ElytraLayer`/`CapeLayer` over it, drawn by
+/// `renderEntityInInventoryFollowsMouse`. Megu owner: the rig in
+/// `megu_client_mesh::entity_rig` and the resolved
+/// [`EntityVisualLayers`] the appearance atlas already hands the world lane —
+/// this function only re-poses and re-frames them.
+///
+/// Returns `false` when nothing could be built (no quad survived), in which
+/// case `out` is empty and the renderer draws no doll at all.
+fn build_inventory_paper_doll_draw(
+    viewport_px: [f32; 4],
+    view: PlayerPaperDollView,
+    spec: EntityRigSpec,
+    mut pose: EntityRigPose,
+    layers: &EntityVisualLayers,
+    out: &mut InventoryPaperDollDraw,
+) -> bool {
+    out.clear();
+    out.viewport_px = viewport_px;
+    // `renderEntityInInventoryFollowsMouse` overwrites the entity's body yaw,
+    // yaw and pitch from the pointer, so the model turns under the cursor:
+    // the body rides the rig orientation, the head keeps only the *relative*
+    // yaw vanilla's `setupAnim` computes (`yRot - yBodyRot`), and the pitch is
+    // the pointer's `xRot`.
+    pose.base.head_yaw_deg = Mth::wrap_degrees_f32(view.head_yaw_deg - view.body_yaw_deg);
+    pose.base.head_pitch_deg = view.head_pitch_deg;
+    let mut rig = build_entity_rig_mesh_with_pose(spec, pose);
+    rig.affine(entity_rig_orientation(view.body_yaw_deg), [0.0; 3], [0.0; 3]);
+    let shells = crate::entity_overlay_pass::EntityArmorShells::from_rig(&rig);
+    // `renderTrim`'s shells never ride the base draw — the same split the world
+    // lane applies, so a helmet's skin cannot bleed through its own trim.
+    let base = crate::entity_overlay_pass::without_armor_trim_shells(rig);
+    let mut bounds = None;
+    paper_doll_extend_bounds(&mut bounds, &base);
+    for overlay in crate::entity_overlay_pass::lit_overlays(layers) {
+        paper_doll_extend_bounds(&mut bounds, shells.for_layer(overlay).unwrap_or(&base));
+    }
+    let Some((min, max)) = bounds else {
+        return false;
+    };
+    out.view_proj = paper_doll_view_proj(min, max, viewport_px);
+    let mut push_layer = |mesh: &ExtrudedMesh, uv_window: Option<[f32; 4]>, tint: [f32; 3]| {
+        let window = uv_window.filter(|rect| {
+            rect.iter().all(|value| value.is_finite()) && rect[0] <= rect[2] && rect[1] <= rect[3]
+        });
+        for quad in &mesh.quads {
+            let positions = quad.positions;
+            if !quad.normal.iter().all(|value| value.is_finite())
+                || !positions.iter().flatten().all(|value| value.is_finite())
+            {
+                continue;
+            }
+            let uv = match window {
+                Some([u0, v0, u1, v1]) => quad
+                    .uv
+                    .map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v]),
+                None => quad.uv,
+            };
+            // `minecraft_mix_light`'s diffuse factor baked into the albedo: the
+            // GUI entity preview has no light map, no fog and no block light, so
+            // the fragment stage owns nothing but the atlas sample.
+            let light = inventory_paper_doll_light(quad.normal);
+            let tint = [tint[0] * light, tint[1] * light, tint[2] * light];
+            let base_index = out.vertices.len() as u32;
+            for (position, uv) in positions.into_iter().zip(uv) {
+                out.vertices.push(InventoryPaperDollVertex {
+                    position,
+                    uv,
+                    tint,
+                });
+            }
+            out.indices.extend_from_slice(&[
+                base_index,
+                base_index + 1,
+                base_index + 2,
+                base_index,
+                base_index + 2,
+                base_index + 3,
+            ]);
+        }
+    };
+    // `LivingEntityRenderer.render`: the skin model first, then one pass per lit
+    // layer (armor sheets, cape, per-piece trim) over the same rig.
+    push_layer(&base, layers.base_uv, layers.base_tint.unwrap_or([1.0; 3]));
+    for overlay in crate::entity_overlay_pass::lit_overlays(layers) {
+        push_layer(
+            shells.for_layer(overlay).unwrap_or(&base),
+            Some(overlay.uv),
+            overlay.tint,
+        );
+    }
+    !out.is_empty()
 }
 
 /// `ArmorTrim.STREAM_CODEC`'s payload: a `TrimMaterial` holder, a `TrimPattern`
@@ -25225,23 +25917,40 @@ fn live_map_snapshot(
     Some(snapshot)
 }
 
-/// `ItemInHandRenderer.renderMap` / `ItemFrameRenderer.render` map branch:
-/// stage every live map surface into the world pass — the first-person held
-/// map into the viewmodel pass, and each tracked item frame whose
-/// `DATA_ITEM` stack carries a `minecraft:map_id` component into world
-/// space. The overlay quad (`set_held_map_overlay`) stays the screen-space
-/// fallback; this is the `MapItemRenderer` path `stage_live_maps` owns.
-fn stage_live_held_map(
+/// One live map surface a frame draws: the map's `Arc` snapshot (the
+/// renderer's texture cache keys on that identity), the pose op chain relative
+/// to `parent`, the pass space it belongs to and its baked light colour.
+///
+/// The records are owned because [`crate::renderer::LiveMapStageRequest`]
+/// borrows its `HudMap`/pose ops: the map set has to be fully collected before
+/// any request references it (a growing `Vec` would invalidate earlier
+/// borrows).
+struct OwnedMapStage {
+    map: Arc<megu_ui::state::HudMap>,
+    pose_ops: Vec<MapPoseOp>,
+    parent: crate::Mat4,
+    viewmodel_space: bool,
+    kind: LiveMapSurfaceKind,
+    light_rgb: [f32; 3],
+}
+
+/// `ItemInHandRenderer.renderMap` / `ItemFrameRenderer.render` map branch as a
+/// pure projection: the first-person held map and every tracked item frame
+/// whose `DATA_ITEM` stack carries a `minecraft:map_id` component, resolved
+/// into [`OwnedMapStage`] records.
+///
+/// No device and no renderer: the GPU half is
+/// [`GpuRenderer::stage_live_maps`], which uploads a texture only for a map
+/// `Arc` it has never seen. Staging this set once per rendered frame is what
+/// keeps a held or framed map on screen — the renderer drains its staged
+/// batches every frame, so a scene that stops re-staging loses the surface.
+fn live_map_stages(
     ui: &UiState,
     live: Option<&LiveSession>,
     entity_cache: &mut LiveEntityRenderCache,
-    assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+    viewmodel: &FirstPersonViewmodel,
     camera_pos: [f32; 3],
-    renderer: &mut GpuRenderer,
-) {
-    let atlas = assets
-        .map(|a| &a.atlas_extras)
-        .filter(|atlas| atlas.from_jar_count() > 0);
+) -> Vec<OwnedMapStage> {
     let daylight = live.map_or(0.0, |live| {
         1.0 - crate::lightmap::vanilla_sky_darken(
             live.world_time_ticks(),
@@ -25250,22 +25959,10 @@ fn stage_live_held_map(
         )
     });
 
-    // Owned staging records first: a [`LiveMapStageRequest`] borrows its
-    // `HudMap`/pose ops, so the maps and op lists must be fully collected
-    // before any request references them (a growing `Vec` would invalidate
-    // earlier borrows).
-    struct OwnedMapStage {
-        map: Arc<megu_ui::state::HudMap>,
-        pose_ops: Vec<MapPoseOp>,
-        parent: crate::Mat4,
-        viewmodel_space: bool,
-        kind: LiveMapSurfaceKind,
-        light_rgb: [f32; 3],
-    }
     let mut staged: Vec<OwnedMapStage> = Vec::new();
 
     if let (Some(map), Some(live)) = (ui.hud.held_map.clone(), live) {
-        let vm = renderer.first_person_viewmodel().clone();
+        let vm = viewmodel.clone();
         let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, false, None).compose();
         let parent = hand_transform_mat4(&transform);
         let offhand_map = live
@@ -25364,6 +26061,29 @@ fn stage_live_held_map(
             .retain(|id, _| used_map_ids.contains(id));
     }
 
+    staged
+}
+
+/// [`live_map_stages`] plus the renderer hand-off: hand every projected map
+/// surface to [`GpuRenderer::stage_live_maps`], which owns the composed
+/// 128×128 texture upload (cached by `Arc` identity) and the batch rings the
+/// world/viewmodel passes draw. The screen-space quad
+/// (`set_held_map_overlay`) stays the fallback for a renderer-less frame.
+fn stage_live_held_map(
+    ui: &UiState,
+    live: Option<&LiveSession>,
+    entity_cache: &mut LiveEntityRenderCache,
+    assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+    camera_pos: [f32; 3],
+    renderer: &mut GpuRenderer,
+) {
+    let atlas = assets
+        .map(|a| &a.atlas_extras)
+        .filter(|atlas| atlas.from_jar_count() > 0);
+    // The pose chain reads the hand animation the frame will draw with, and
+    // the renderer is borrowed mutably for the staging below.
+    let viewmodel = renderer.first_person_viewmodel().clone();
+    let staged = live_map_stages(ui, live, entity_cache, &viewmodel, camera_pos);
     let requests: Vec<LiveMapStageRequest<'_>> = staged
         .iter()
         .map(|stage| LiveMapStageRequest {
@@ -26035,6 +26755,385 @@ mod tests {
             app.tick_toasts(1.0);
         }
         assert!(app.ui.toasts.is_empty());
+    }
+
+    // -- external shaderpack verdict + renderer notice channel --------------
+
+    /// A pack the device refused must not claim the frame.
+    ///
+    /// The settings path used to publish `external_shader_pack_name` from the
+    /// *requested* path before the load ran, so a pack that fell back still
+    /// reported "External Shader Active" and stood the opt-in built-in stellar
+    /// night sky / hybrid cubic clouds down — the player lost both producers and
+    /// got the built-in terrain pipeline anyway. The verdict now owns the name.
+    #[test]
+    fn a_failed_shaderpack_keeps_the_builtin_producers_armed() {
+        let mut visual = VisualStyleSettings {
+            stellar_night_sky: true,
+            hybrid_cubic_clouds: true,
+            ..VisualStyleSettings::default()
+        };
+        let mut active_pack_name = String::new();
+        let notice = GpuApp::publish_external_shader_pack(
+            &mut visual,
+            &mut active_pack_name,
+            Some("/packs/bsl.zip"),
+            Some(&ShaderpackAttempt::Fallback {
+                notice: "shaderpack \"bsl\" has no gbuffers graphics pass".to_owned(),
+            }),
+            "",
+        );
+
+        assert_eq!(
+            notice.as_deref(),
+            Some("shaderpack \"bsl\" has no gbuffers graphics pass"),
+            "the fallback reason must reach the status line"
+        );
+        assert!(visual.external_shader_pack_name.is_none());
+        assert!(active_pack_name.is_empty());
+        assert!(!visual.builtin_shaders_yielded());
+        // Exactly the arguments `apply_settings` hands the two producers: the
+        // player's toggles survive because no pack claimed the frame.
+        assert!(visual.stellar_night_sky && !visual.builtin_shaders_yielded());
+        assert!(visual.hybrid_cubic_clouds && !visual.builtin_shaders_yielded());
+
+        // A pack the device accepted is the only thing that claims the frame,
+        // and then both built-in producers do stand down.
+        let notice = GpuApp::publish_external_shader_pack(
+            &mut visual,
+            &mut active_pack_name,
+            Some("/packs/bsl.zip"),
+            Some(&ShaderpackAttempt::Active {
+                terrain_pass: "gbuffers_terrain".to_owned(),
+                modules_compiled: 3,
+            }),
+            "",
+        );
+        assert!(notice.is_none());
+        assert_eq!(visual.external_shader_pack_name.as_deref(), Some("bsl.zip"));
+        assert_eq!(active_pack_name, "bsl.zip");
+        assert!(visual.builtin_shaders_yielded());
+        assert!(!(visual.stellar_night_sky && !visual.builtin_shaders_yielded()));
+
+        // An unchanged selection republishes the standing verdict rather than
+        // re-deriving a name from the path — that is what keeps a failed pack's
+        // "no pack" decision stable across unrelated settings changes.
+        let mut failed = VisualStyleSettings::default();
+        let mut failed_name = String::new();
+        assert!(
+            GpuApp::publish_external_shader_pack(
+                &mut failed,
+                &mut failed_name,
+                Some("/packs/bsl.zip"),
+                None,
+                "",
+            )
+            .is_none()
+        );
+        assert!(failed.external_shader_pack_name.is_none());
+        assert!(!failed.builtin_shaders_yielded());
+    }
+
+    /// The apply path must offer the pack *before* publishing its identity, and
+    /// the pre-load assignment must be gone.
+    ///
+    /// A GPU-less environment cannot build the renderer this seam needs, so the
+    /// order is pinned in production source: `load_shaderpack` (or the toggle-off)
+    /// has to come before `publish_external_shader_pack`, and nothing may assign
+    /// `external_shader_pack_name` from the requested path any more.
+    #[test]
+    fn the_shaderpack_identity_is_published_from_the_device_verdict() {
+        let source = include_str!("window.rs");
+        let tests = source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("the first window test module must be locatable");
+        let production = &source[..tests];
+        assert!(
+            !production.contains("external_pack_name"),
+            "the requested pack name must never be derived before the load verdict"
+        );
+        let apply = production
+            .find("pub fn apply_settings(&mut self, settings: &UiSettings)")
+            .expect("apply_settings must be locatable");
+        let body = &production[apply..];
+        let body_end = body
+            .find("fn cursor_grab_order")
+            .expect("the apply_settings tail must be locatable");
+        let body = &body[..body_end];
+        let load = body
+            .find("load_shaderpack(")
+            .expect("apply_settings must offer the pack to the device");
+        let publish = body
+            .find("publish_external_shader_pack(")
+            .expect("apply_settings must publish the verdict");
+        assert!(
+            load < publish,
+            "the load verdict has to exist before the identity is published"
+        );
+        assert!(
+            body.contains("settings.visual.stellar_night_sky && !builtin_shaders_yielded"),
+            "the built-in night sky must read the post-verdict gate"
+        );
+        assert!(
+            body.contains("settings.visual.hybrid_cubic_clouds && !builtin_shaders_yielded"),
+            "the hybrid cubic clouds must read the post-verdict gate"
+        );
+    }
+
+    /// A renderer notice reaches the status channel, and the drain is safe with
+    /// no window at all.
+    ///
+    /// The drain-once half of the contract lives on the renderer
+    /// (`GpuRenderer::take_notice`, pinned by renderer.rs's
+    /// `take_notice_drains_exactly_once`); this is the window's publication end.
+    #[test]
+    fn renderer_notices_reach_the_status_channel() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        // No active window: nothing to drain, and no panic.
+        app.surface_renderer_notice();
+        assert!(app.ui.title_status.is_none());
+
+        // The published line is exactly the notice the renderer recorded, so a
+        // fallback reason (HDR chain, outline chain, menu blur) is legible.
+        app.status_line("HDR post chain failed: no float target");
+        assert_eq!(
+            app.ui.title_status.as_deref(),
+            Some("HDR post chain failed: no float target")
+        );
+        assert!(
+            app.debug_messages
+                .iter()
+                .any(|line| line == "HDR post chain failed: no float target"),
+            "the notice also joins the debug scrollback"
+        );
+    }
+
+    /// The held map is staged from the scene-frame path, not from a settings
+    /// apply.
+    ///
+    /// `GpuRenderer::take_map_stages` drains the staged batches every time the
+    /// world pass and the viewmodel pass record, so a map staged only by
+    /// `apply_settings` survived exactly one frame after a settings change and
+    /// then vanished. The projection is pure, so it is also pinned
+    /// behaviourally below.
+    #[test]
+    fn the_scene_frame_stages_the_held_map() {
+        let source = include_str!("window.rs");
+        let tests = source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("the first window test module must be locatable");
+        let production = &source[..tests];
+        let scene = production
+            .find("fn stage_live_scene_assets(")
+            .expect("the scene-frame staging entry point must exist");
+        let tail = &production[scene..];
+        let scene_end = tail
+            .find("fn sync_frame_hud(")
+            .expect("the scene staging end must be locatable");
+        assert!(
+            tail[..scene_end].contains("stage_live_held_map("),
+            "the scene frame must re-stage the live maps every time it renders"
+        );
+        let apply = production
+            .find("pub fn apply_settings(&mut self, settings: &UiSettings)")
+            .expect("apply_settings must be locatable");
+        let apply_tail = &production[apply..];
+        let apply_end = apply_tail
+            .find("fn cursor_grab_order")
+            .expect("the apply_settings tail must be locatable");
+        assert!(
+            !apply_tail[..apply_end].contains("stage_live_held_map("),
+            "a settings apply must not be the only thing that stages a held map"
+        );
+    }
+
+    /// A held map projects into one first-person surface without any renderer.
+    #[test]
+    fn a_held_map_projects_a_first_person_surface() {
+        let mut ui = UiState::new();
+        let pixels: Arc<[[u8; 4]]> = Arc::from(vec![[0u8; 4]; 128 * 128]);
+        ui.hud.held_map = Some(Arc::new(megu_ui::state::HudMap {
+            id: 0,
+            scale: 1,
+            locked: true,
+            pixels,
+            icons: Vec::new(),
+        }));
+        let (_event_tx, incoming) = mpsc::sync_channel(8);
+        let (outgoing, _command_rx) = mpsc::sync_channel(8);
+        let live = LiveSession::with_channels(incoming, outgoing);
+        let mut cache = LiveEntityRenderCache::default();
+        let viewmodel = FirstPersonViewmodel::default();
+
+        let staged = live_map_stages(
+            &ui,
+            Some(&live),
+            &mut cache,
+            &viewmodel,
+            [0.0, 0.0, 0.0],
+        );
+        assert_eq!(staged.len(), 1, "one held map, one staged surface");
+        assert_eq!(staged[0].kind, LiveMapSurfaceKind::FirstPerson);
+        assert!(staged[0].viewmodel_space, "the held map rides the hand pass");
+        assert!(
+            !staged[0].pose_ops.is_empty(),
+            "the pose chain is what places the surface in the hand"
+        );
+        assert!(Arc::ptr_eq(&staged[0].map, ui.hud.held_map.as_ref().unwrap()));
+
+        // No held map: the same frame stages nothing rather than an empty
+        // surface the renderer would have to filter.
+        ui.hud.held_map = None;
+        let staged = live_map_stages(&ui, Some(&live), &mut cache, &viewmodel, [0.0, 0.0, 0.0]);
+        assert!(staged.is_empty());
+    }
+
+    // -- memoized status-effect rows ---------------------------------------
+
+    /// The HUD effect rows are reformatted only when something the painted text
+    /// depends on moves.
+    #[test]
+    fn hud_effect_rows_memoize_until_the_effect_or_locale_moves() {
+        use megu_client::protocol::{ClientPlayEvent, DimensionMeta, PlayEvent};
+
+        let mut live = LiveSession::offline_with_null_audio();
+        live.status = SessionStatus::Playing;
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::JoinGame {
+            entity_id: 7,
+            dimension: DimensionMeta::default(),
+            hardcore: false,
+        }))
+        .expect("join game");
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::UpdateMobEffect {
+            eid: 7,
+            effect_id: 2,
+            amplifier: 1,
+            duration: 220,
+            flags: 0x07,
+        }))
+        .expect("effect add");
+
+        let mut ui = UiState::new();
+        let mut cache = HudEffectsCache::default();
+        GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, false);
+        assert_eq!(ui.hud.status_effects.len(), 1);
+        assert_eq!(ui.hud.active_effects.len(), 1);
+        assert_eq!(ui.hud.status_effects[0].name, "haste");
+        assert!(
+            !ui.hud.status_effects[0].display_name.is_empty(),
+            "the row carries a resolved display name"
+        );
+
+        // Poison the published rows: an unchanged frame must not re-format
+        // them, so the marker has to survive.
+        ui.hud.status_effects[0].display_name = "poisoned marker".to_owned();
+        GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, false);
+        assert_eq!(
+            ui.hud.status_effects[0].display_name, "poisoned marker",
+            "an unchanged effect table must not rebuild the rows"
+        );
+
+        // A documentedly different amplifier is a rebuild.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::UpdateMobEffect {
+            eid: 7,
+            effect_id: 2,
+            amplifier: 2,
+            duration: 220,
+            flags: 0x07,
+        }))
+        .expect("effect amplify");
+        GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, false);
+        assert_eq!(ui.hud.status_effects[0].amplifier, 2);
+        assert_ne!(
+            ui.hud.status_effects[0].display_name, "poisoned marker",
+            "an amplifier change must rebuild the localized name"
+        );
+
+        // A locale change rebuilds even though the effect table is identical.
+        ui.hud.status_effects[0].display_name = "poisoned marker".to_owned();
+        let previous_locale = ui.settings.locale;
+        ui.settings.locale = if previous_locale == megu_core::i18n::BuiltinLocale::EnUs {
+            megu_core::i18n::BuiltinLocale::JaJp
+        } else {
+            megu_core::i18n::BuiltinLocale::EnUs
+        };
+        GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, false);
+        assert_ne!(
+            ui.hud.status_effects[0].display_name, "poisoned marker",
+            "a locale change must rebuild the rows"
+        );
+
+        // `hud_replaced` means another owner copied its own rows over these, so
+        // the projection has to run even with an unchanged key.
+        ui.hud.status_effects[0].display_name = "poisoned marker".to_owned();
+        GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, true);
+        assert_ne!(
+            ui.hud.status_effects[0].display_name, "poisoned marker",
+            "a replaced HudState must be rebuilt from the snapshot"
+        );
+
+        // Wither drives the heart style from the effect *ids*, so it repaints
+        // the hearts whether or not any row is reformatted.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::UpdateMobEffect {
+            eid: 7,
+            effect_id: 20,
+            amplifier: 0,
+            duration: 40,
+            flags: 0x07,
+        }))
+        .expect("wither");
+        let before = ui.hud.status_effects.clone();
+        GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, false);
+        assert_eq!(
+            ui.hud.heart_style,
+            megu_ui::state::HeartStyle::Withered,
+            "wither repaints the hearts"
+        );
+        assert_ne!(before, ui.hud.status_effects);
+    }
+
+    /// A flipped gameplay toggle reaches the running integrated server, and an
+    /// unchanged pair sends nothing.
+    #[test]
+    fn a_flipped_gameplay_toggle_is_forwarded_to_the_running_server() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let mut settings = app.ui.settings.clone();
+        // First apply only records the pair: nothing to forward at boot.
+        app.forward_gameplay_toggles(&settings);
+        assert_eq!(app.forwarded_gameplay_toggles, Some((false, false)));
+
+        // No integrated host: a remote server owns its own switches.
+        settings.video.directional_shadow_gameplay = true;
+        app.forward_gameplay_toggles(&settings);
+        assert_eq!(app.forwarded_gameplay_toggles, Some((true, false)));
+        assert!(app.live.is_none(), "no session was attached in this fixture");
+
+        // Unchanged again: one compare, no command, no state drift.
+        app.forward_gameplay_toggles(&settings);
+        assert_eq!(app.forwarded_gameplay_toggles, Some((true, false)));
+    }
+
+    /// The wire mapping a flipped toggle produces: one `/megu` command per moved
+    /// lane, in a fixed order, and none at all for an unchanged pair.
+    #[test]
+    fn a_flipped_toggle_maps_to_its_operator_command() {
+        assert!(
+            gameplay_toggle_commands((false, false), (false, false)).is_empty(),
+            "an unchanged pair forwards nothing"
+        );
+        assert_eq!(
+            gameplay_toggle_commands((false, false), (true, false)),
+            vec!["/megu shadowlight on"]
+        );
+        assert_eq!(
+            gameplay_toggle_commands((true, true), (false, false)),
+            vec!["/megu shadowlight off", "/megu lazycatchup off"],
+        );
+        assert_eq!(
+            gameplay_toggle_commands((true, false), (true, true)),
+            vec!["/megu lazycatchup on"],
+            "only the lane that moved is forwarded"
+        );
     }
 
     // -- non-blocking singleplayer launch ----------------------------------
@@ -31230,13 +32329,13 @@ mod tests {
             body.contains(".flush_armor_trims()"),
             "the staged sprites must be packed once, not once per sprite"
         );
-        // Every assertion in this module lives after the file's test module
-        // header, so slicing it off leaves only production text to search — a
+        // Every test module in this file starts at a `#[cfg(test)]` header, so
+        // cutting at the first one leaves only production text to search — a
         // whole-file pin would match its own assertion line and could never
         // fail.
         let tests = source
-            .rfind("#[cfg(test)]\nmod tests {")
-            .expect("the window test module must be locatable");
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("the first window test module must be locatable");
         let production = &source[..tests];
         assert!(
             production.contains("stage_refresh_armor_trims("),
@@ -35412,11 +36511,223 @@ mod creative_host_tests {
         assert_eq!(view, app.creative_inventory.as_ref().unwrap().paper_doll_view());
     }
 
+    /// The unified seam answers for the survival inventory (`menu_id == 0`)
+    /// *and* the creative survival tab, and for nothing else: a chest is a
+    /// container screen without a preview, and no screen at all is the HUD.
+    #[test]
+    fn active_paper_doll_covers_both_inventory_screens_only() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let space = GuiSpace::from_physical(1280.0, 720.0, 2).expect("GUI space");
+        assert_eq!(
+            app.active_inventory_paper_doll(space),
+            None,
+            "the HUD carries no preview well"
+        );
+
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            "Crafting".to_owned(),
+        ));
+        let (rect, view) = app
+            .active_inventory_paper_doll(space)
+            .expect("the E-key inventory has a preview well");
+        let screen = app.container_screen.as_ref().expect("screen open");
+        assert_eq!(
+            rect,
+            screen
+                .inventory_paper_doll_rect_device(space)
+                .expect("inventory well exists")
+        );
+        assert_eq!(
+            view,
+            screen
+                .inventory_paper_doll_view(space.logical_w(), space.logical_h())
+                .expect("inventory view exists")
+        );
+
+        app.container_screen = Some(ContainerScreenState::new(
+            menu_schema(2).expect("generic_9x3 is menu id 2"),
+            0,
+            0,
+            "Chest".to_owned(),
+        ));
+        assert_eq!(
+            app.active_inventory_paper_doll(space),
+            None,
+            "a chest has no player preview"
+        );
+
+        let (mut app, _rx) = creative_app();
+        let mut state = app.creative_inventory.take().expect("screen open");
+        state.set_viewport(640, 360);
+        state.set_cursor(Some((320, 180)));
+        state.select_tab(CreativeTab::BuildingBlocks);
+        app.creative_inventory = Some(state);
+        assert_eq!(
+            app.active_inventory_paper_doll(space),
+            None,
+            "a creative content tab has no preview"
+        );
+
+        let mut state = app.creative_inventory.take().expect("screen open");
+        state.select_tab(CreativeTab::SurvivalInventory);
+        let expected = state.player_preview_rect(640, 360);
+        app.creative_inventory = Some(state);
+        let (rect, view) = app
+            .active_inventory_paper_doll(space)
+            .expect("the creative survival tab has a preview well");
+        let device = space.to_device_rect(expected);
+        assert_eq!(
+            rect,
+            [
+                device.x as f32,
+                device.y as f32,
+                device.w as f32,
+                device.h as f32,
+            ]
+        );
+        assert_eq!(view, app.creative_inventory.as_ref().unwrap().paper_doll_view());
+    }
+
+    /// Whatever the window size, the published well never produces an
+    /// out-of-bounds or zero-sized viewport/scissor once clamped.
+    #[test]
+    fn the_published_paper_doll_viewport_stays_inside_the_surface() {
+        use crate::renderer::clamp_paper_doll_viewport;
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            "Crafting".to_owned(),
+        ));
+        for (w, h, scale) in [(320u32, 240u32, 1u32), (320, 240, 3), (17, 13, 4), (1, 1, 1)] {
+            let Some(space) = GuiSpace::from_physical(w as f32, h as f32, scale) else {
+                continue;
+            };
+            let Some((rect, _)) = app.active_inventory_paper_doll(space) else {
+                continue;
+            };
+            if let Some([x, y, cw, ch]) = clamp_paper_doll_viewport(rect, (w, h)) {
+                assert!(cw > 0 && ch > 0, "{w}×{h} scale {scale}: {cw}×{ch}");
+                assert!(
+                    x + cw <= w && y + ch <= h,
+                    "{w}×{h} scale {scale}: ({x}, {y}, {cw}, {ch}) escaped"
+                );
+            }
+        }
+    }
+
+    /// The doll builder produces the player's rig inside the well and turns it
+    /// with the cursor: `renderEntityInInventoryFollowsMouse`'s body/head/pitch
+    /// offsets must move real vertices, and the clip matrix must keep the whole
+    /// rig inside NDC.
+    #[test]
+    fn the_paper_doll_builds_the_player_rig_and_turns_with_the_cursor() {
+        use crate::mat4_mul_vec4;
+        let spec = megu_client_mesh::entity_rig::classify_entity_rig(PLAYER_ENTITY_TYPE_ID)
+            .expect("the player rig is classified");
+        let layers = EntityVisualLayers {
+            base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            ..EntityVisualLayers::default()
+        };
+        let rect = [100.0, 40.0, 49.0, 70.0];
+        let idle = PlayerPaperDollView::from_rect_and_pointer(rect, None);
+        let mut draw = InventoryPaperDollDraw::default();
+        assert!(build_inventory_paper_doll_draw(
+            rect,
+            idle,
+            spec,
+            EntityRigPose::from(EntityPose::default()),
+            &layers,
+            &mut draw,
+        ));
+        assert!(!draw.vertices.is_empty(), "the rig emits geometry");
+        assert_eq!(draw.indices.len() % 6, 0);
+        assert_eq!(draw.viewport_px, rect);
+        for vertex in &draw.vertices {
+            assert!(vertex.position.iter().all(|value| value.is_finite()));
+            assert!(
+                vertex
+                    .uv
+                    .iter()
+                    .all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+                "uv {:?} left its sheet window",
+                vertex.uv
+            );
+            assert!(vertex.tint.iter().all(|value| value.is_finite()));
+            let clip = mat4_mul_vec4(
+                &draw.view_proj,
+                [
+                    vertex.position[0],
+                    vertex.position[1],
+                    vertex.position[2],
+                    1.0,
+                ],
+            );
+            let ndc = [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]];
+            assert!(
+                ndc[0].abs() <= 1.0 && ndc[1].abs() <= 1.0 && (0.0..=1.0).contains(&ndc[2]),
+                "vertex {:?} left NDC at {:?}",
+                vertex.position,
+                ndc
+            );
+        }
+
+        // Cursor right of the well centre: `look_x` rises, so the body yaw and
+        // the head yaw both move and every triangle follows.
+        let cursor = Some((rect[0] + rect[2] + 120.0, rect[1] + rect[3] * 0.5));
+        let turned = PlayerPaperDollView::from_rect_and_pointer(rect, cursor);
+        assert!(
+            turned.body_yaw_deg.abs() > 1.0 && turned.head_yaw_deg.abs() > 1.0,
+            "a cursor offset produces yaw: {turned:?}"
+        );
+        let mut turned_draw = InventoryPaperDollDraw::default();
+        assert!(build_inventory_paper_doll_draw(
+            rect,
+            turned,
+            spec,
+            EntityRigPose::from(EntityPose::default()),
+            &layers,
+            &mut turned_draw,
+        ));
+        assert!(
+            draw.vertices
+                .iter()
+                .zip(&turned_draw.vertices)
+                .any(|(idle, turned)| idle.position != turned.position),
+            "the cursor must rotate the rig"
+        );
+
+        // Same body, different head yaw: only the head group moves, so the
+        // relative `yRot - yBodyRot` term has to reach the rig.
+        let mut look = idle;
+        look.head_yaw_deg = 45.0;
+        look.body_yaw_deg = 0.0;
+        let mut head_draw = InventoryPaperDollDraw::default();
+        assert!(build_inventory_paper_doll_draw(
+            rect,
+            look,
+            spec,
+            EntityRigPose::from(EntityPose::default()),
+            &layers,
+            &mut head_draw,
+        ));
+        assert!(
+            draw.vertices
+                .iter()
+                .zip(&head_draw.vertices)
+                .any(|(idle, head)| idle.position != head.position),
+            "the head yaw must rotate the head"
+        );
+    }
+
     /// Every frame republishes the viewport, pointer, permission and inventory
     /// the panel paints from — the screen never re-derives its own.
     #[test]
-    fn frame_sync_publishes_viewport_pointer_permission_and_slots() {
-        let (mut app, _rx) = creative_app();
+    fn frame_sync_publishes_viewport_pointer_permission_and_slots() {        let (mut app, _rx) = creative_app();
         let space = GuiSpace::from_physical(1280.0, 720.0, 2).expect("GUI space");
         app.mouse_pos = (640, 360);
         if let Some(live) = app.live.as_mut() {

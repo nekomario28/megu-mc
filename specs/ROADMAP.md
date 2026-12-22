@@ -289,17 +289,20 @@ Alpha 6 の構造共通化・Delta 基盤・S1/S2 着地後に拡張するエコ
   - 既存 `FRL3` E2EE リレー・`VCR1` 近接ボイス・`ANM1` アニメーション・チャンクハッシュ差分同期＋ソフトリロードを統合し、`Public / Friends+ / Invite Only` インスタンスと超軽量エッジによる待機キュー／シグナリングを提供。
   - **ゼロトラスト安全境界**: 信頼済みフレンド間は P2P 直結、Public マッチは短命署名トークン付きブラインド E2EE リレーで実 IP を相互非公開化。リレーは Megu フレーム固定・帯域上限・増幅比 ≤ 1 で踏み台化を防止。クライアントはコード実行ゼロ（データ駆動＋燃料制限 WASM）＋`FrameBudgetGovernor` ハード上限＋ワンボタンセーフモードでクラッシャーを封じ込め、決定論ロックステップ＋Commit-Reveal 乱数＋過半数 `final_state_hash` 照合＋Host Migration（必要時は信頼済み専用ホスト切替可）で動作する。入室時は `mod_profile_tx`＋インプロセスソフトリロードにより通常サバイバル Mod 環境を非破壊で自動隔離し、退出時に自動復帰する。
 
-## Beta 16〜17 達成（100% Vanilla 1.21.1 Survival & Creative 完全プレイ可能化・バニラハードコード 0 表・実プレイ 13 欠陥修正・全 CI 緑化）
+## Beta 16〜18 達成（100% Vanilla 1.21.1 Survival & Creative 完全パリティ・バニラハードコード 0 表・Megu 拡張の本配線＆フレーム最適化・全 CI 緑化）
 
-`v0.1.0-beta.16`〜`v0.1.0-beta.17` にて、[SURVIVAL_CREATIVE_100_PLAN.md](SURVIVAL_CREATIVE_100_PLAN.md) の **Wave 0〜Wave 5 全項目** に加え、**残存バニラハードコード全 9 表の v8 オラクル化**・**実プレイ 13 欠陥修正**・**全 3 OS CI/リリース修正**・**12 Mod 複合耐久 E2E & 実機 QA ランブック** を完了した：
+`v0.1.0-beta.16`〜`v0.1.0-beta.18` にて、[SURVIVAL_CREATIVE_100_PLAN.md](SURVIVAL_CREATIVE_100_PLAN.md) の **Wave 0〜Wave 5 全項目** に加え、**残存バニラハードコード全 9 表の v8 オラクル化**・**実プレイ 13 欠陥修正**・**視覚＆プレイ最終パリティ（ライブ 3D ペーパードール・金床/エンチャント/ビーコン・10 象徴エンティティ・壁掛け支持連鎖）**・**Megu 拡張の本配線＆フレーム無駄計算撤去＆レガシー整理**・**全 5 OS リリース／全 CI 緑化** を完了した：
 
 - **Wave 0〜5（`beta.16`）**: 全ワークスペース clippy 0 警告、Creative 13 タブ＆Pick Block＆Create New World＆SP 一時停止、進捗 JSON 述語評価・レシピブック自動解放＆UI・全 9 統計＆`custom_stat` 75 種・スカルク 55 振動・レベルイベント 82 種・`SoundSource` 分離、チャット `ClickEvent`/`HoverEvent`・Tab 8×8 顔・独立 Resource Packs 画面・スポナー＆ストラクチャーブロック BER、物理オラクル tracked gaps 8→0、ライブ E2E（`survival_creative_100_e2e` 57/57、`zero_setup_singleplayer` 20/20、`mod_compat_live_e2e` 27/27）。
-- **Beta 17 仕上げ（バニラハードコード 0 表＆実プレイ修正＆全 CI 緑化）**:
+- **Beta 17（バニラハードコード 0 表＆実プレイ 13 欠陥修正＆Modpack 耐久）**:
   - `block_behaviour_facts` v8 へ残存 9 表すべてを抽出し Rust へ結線（`vanilla_tables` 0、`vanilla_registry_tables` 非バニラ独自 2 表のみ）；`live_runtime_seam_audit` も全 5 ルール 0 件。
-  - クライアント実プレイ修正（石切台リアルタイムレシピ同期・機織り機タグ順パターン＆4 列スクロール・作業台偽ゴースト＆ASCII 装飾撤去・`GameRenderer.bobView` カメラ揺れ・サバイバル 3D ペーパードール枠）とサーバー実プレイ修正（Adventure 無限設置＆ポータル 1 GT 修正・旗 16 種＆吊り看板 11 種 `breg()` 壁設置・攻撃時盾/弓/食事解除撤去・全次元 2 GT 落下予約・数値アイテム ID 全撤去）。
-  - `native_launcher_qa` 相対パス修正・Windows JDK 21 `cygpath` 修正・`ruff` 0 件化・クリーンルーム Rust テスト 16 件修正＋`test_support` `$HOME` 隔離・12 Mod 4 クライアント耐久 E2E（[tests/modpack_soak_e2e.py](../tests/modpack_soak_e2e.py)）＆3 OS デスクトップ QA ランブック（[docs/DESKTOP_QA_CHECKLIST.md](../docs/DESKTOP_QA_CHECKLIST.md)）。
+  - 石切台・機織り機・作業台・カメラ揺れ・Adventure・旗 16 種＆吊り看板 11 種 `breg()` 壁設置・攻撃時使用継続・全次元 2 GT 落下予約・数値アイテム ID 撤去・12 Mod 4 クライアント耐久 E2E（[tests/modpack_soak_e2e.py](../tests/modpack_soak_e2e.py)）＆3 OS デスクトップ QA ランブック（[docs/DESKTOP_QA_CHECKLIST.md](../docs/DESKTOP_QA_CHECKLIST.md)）。
+- **Beta 18（最終パリティ仕上げ・Megu 拡張本配線・フレーム無駄計算撤去・全 CI 緑化）**:
+  - **最終パリティ**: `InventoryPaperDollPass` によるライブ 3D プレイヤー・ペーパードール（Survival + Creative）、金床／エンチャント台／ビーコンの Vanilla 1.21.1 座標・スプライト刷新、10 象徴エンティティ（クリーパー・ウィザー・アイアンゴーレム・クモ／洞窟グモ・ガスト・ブリーズ・ウォーデン・ボート・トロッコ）の `ModelPart.Cube` 造形、壁掛け旗／看板／吊り看板の `canSurvive`＋`updateShape` 連鎖ドロップ、多次元 `dispatch_damage_pre`。
+  - **Megu 拡張の本配線＆最適化・整理**: 土地保護（Claims）の乗り物境界 (`step_live_vehicle`) およびメイス／ウィンドバースト吹き飛ばし (`wind_burst_apply`) 結線、手持ち／額縁地図の毎フレーム再ステージング、外部シェーダーパック失敗時のバニラ保護＋画面通知 (`take_notice`)、`shadowlight`/`lazycatchup` 統合サーバー即時反映、HUD エフェクト文字列メモ化、ネームタグ投影前 top-32 絞り込み、空パス uniform 書き込みスキップ、旧デッドコード回避シム撤去・`specs/client-1211-parity-manifest.json` 266/266 `WIRED_LIVE` 同期。
+  - **全 CI / 5 OS リリース緑化**: Windows `\\?\` パス正規化（`native_launcher_qa.py`）、クリーンルーム `scoreboard_criteria` テスト、クリーンルーム `vanilla_mechanics_coverage_audit.py` データ駆動エンチャント判定。
 
-次段の `0.1.0` stable に向けた残作業（実機 Windows/macOS 最終スモークおよび長期 modpack QA）は [TODO.md](../TODO.md) で追跡する。
+次段の `0.1.0` stable に向けた残作業（実機 Windows/macOS 最終スモークおよび Claims GUI 双方向配線）は [TODO.md](../TODO.md) で追跡する。
 
 ## 横断規律
 

@@ -1033,6 +1033,24 @@ def enchant_datapack_handlers(root, sources, scanner, names):
                     ename = match.group(1)
                     if ename in names:
                         live.add(ename)
+    else:
+        # Clean-room checkout without gitignored `datapacks/vanilla/`: the
+        # three purely data-driven vanilla enchantments (`fortune` via loot
+        # `apply_bonus`, `looting` via loot `enchanted_count_increase`, and
+        # `swift_sneak` via enchantment `attributes` + `sneaking_speed`) have
+        # no hardcoded per-enchantment branch in Rust by design. Verify their
+        # live generic evaluator strings are present in live code so removing
+        # the evaluator still fails closed.
+        if "apply_bonus" in live_literals and "fortune" in names:
+            live.add("fortune")
+        if "enchanted_count_increase" in live_literals and "looting" in names:
+            live.add("looting")
+        if (
+            "attributes" in live_literals
+            and "sneaking_speed" in live_literals
+            and "swift_sneak" in names
+        ):
+            live.add("swift_sneak")
     return live
 
 

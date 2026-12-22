@@ -3724,6 +3724,10 @@ pub(crate) fn can_explosion_damage_block(
 
 /// May `actor_uuid` body-push, knockback-displace or (`is_lure`) tempt/lure
 /// an entity out of the chunk holding `(bx, bz)`?
+///
+/// Called by `combat_and_health.rs`'s `wind_burst_apply` radial smash and
+/// Wind Burst displacement paths so an outsider cannot shove mobs out of a
+/// protected claim.
 pub(crate) fn can_entity_be_pushed_or_lured(
     dim: DimId,
     bx: i32,
@@ -3744,6 +3748,9 @@ pub(crate) fn can_entity_be_pushed_or_lured(
 /// May a vehicle (boat, minecart, modded ride) move from `(src_bx, src_bz)`
 /// into the chunk holding `(target_bx, target_bz)` — or may `actor_uuid`
 /// force an entity to board one across that border?
+///
+/// Called by `play_protocol.rs`'s `step_live_vehicle` so a driven boat,
+/// minecart, or rideable mob cannot carry an outsider across a claim border.
 pub(crate) fn can_vehicle_enter_claim(
     dim: DimId,
     src_bx: i32,
@@ -3764,19 +3771,6 @@ pub(crate) fn can_vehicle_enter_claim(
             actor_uuid: actor,
         },
     )
-}
-
-/// The live-claims enforcement surface, exercised end to end so every helper
-/// the `play_protocol`/`combat_and_health` lanes wire stays a live item —
-/// `pub` keeps it out of dead-code analysis while the callers land.
-#[doc(hidden)]
-pub fn live_claims_enforcement_surface() -> bool {
-    can_player_open_container(DimId::Overworld, 0, 0, "", "", true)
-        && can_player_interact_entity(DimId::Overworld, 0, 0, "", "", true)
-        && can_player_damage_entity(DimId::Overworld, 0, 0, "", "", true)
-        && can_explosion_damage_block(DimId::Overworld, 0, 0, 0, 0, None)
-        && can_entity_be_pushed_or_lured(DimId::Overworld, 0, 0, "", false)
-        && can_vehicle_enter_claim(DimId::Overworld, 0, 0, 0, 0, None)
 }
 
 // ------------------------------------------------------- backup & metrics

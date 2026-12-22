@@ -5378,6 +5378,15 @@ pub struct UiState {
     /// Current shaderpack display name, or empty for vanilla rendering.
     pub active_shaderpack_name: String,
     /// Current shaderpack profile label, if provided by the host.
+    ///
+    /// Host-supplied, not derived: [`Self::shader_packs`] carries the
+    /// per-pack profile the player picked on the shaders screen, while this
+    /// is the label of the profile the loader reports for the pack that
+    /// actually owns the frame. `megu-client-gpu` fills
+    /// [`Self::active_shaderpack_name`] from the resolved pack path but
+    /// reports no profile yet, so `layout`'s extra profile row is absent in
+    /// the shipped client until a host supplies one — the row and its
+    /// `settings_list_bottom` line are driven purely by this field.
     pub active_shaderpack_profile: String,
     /// Shaderpack selection and options supplied by the host loader.
     pub shader_packs: crate::shader_screen::ShaderPackScreenState,

@@ -385,15 +385,18 @@ fn golden_fingerprints_cover_all_eight_templates() {
             5605357194061650037,
             15085160042208170496,
             10736852550645372078,
-            8493232011285385773,
+            // Spider (100) moved when PAR-3 authored Vanilla 1.21.1's 21-part
+            // `SpiderModel` silhouette (splayed legs + claws).
+            11692723472323213371,
             // Slime (93) moved when the rig grew vanilla's `SlimeOuterLayer`
             // translucent shell quads — the pin now covers them.
             6103862331236024879,
-            // Aquatic (20), ProjectileOrItem (4), and VehicleOrHanging (10)
-            // moved when Wave 71 upgraded all 130/130 rigs to Vanilla UV atlas layouts.
+            // Aquatic (20) and ProjectileOrItem (4) moved when Wave 71 upgraded
+            // all 130/130 rigs to Vanilla UV atlas layouts; Boat (10) moved
+            // when PAR-3 authored Vanilla 1.21.1's 11-part hollow `BoatModel`.
             5673176279704591674,
             4468029731603237717,
-            8629806591224614200,
+            6404829146849605635,
         ]
     );
 }
