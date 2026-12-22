@@ -526,6 +526,124 @@ fn create_family_title(lang: UiLang, type_id: &str, ja: &str) -> String {
     }
 }
 
+/// Vanilla 1.21.1 recipe-book category: the recipe JSON `"category"` field
+/// (`CraftingBookCategory` / `CookingBookCategory`), which is the tab a recipe
+/// appears under in the recipe book.
+///
+/// This is **not** [`RecipeCategory`]: that one is Megu's serializer-family
+/// enum (shaped/shapeless/smelting/… plus every mod's `<ns>:<type>`); this one
+/// is the vanilla book tab carried verbatim by the recipe document.
+///
+/// The two vanilla enums share the `misc` constant, so one mutation list of six
+/// names covers both. Membership is the closed Java enum, not content data, so
+/// the name list lives here; ordinals are that enum's declaration order and are
+/// only meaningful per family (see the `*_ordinal` helpers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BookCategory {
+    /// `CraftingBookCategory.BUILDING` (`0`) — `"building"`.
+    Building,
+    /// `CraftingBookCategory.REDSTONE` (`1`) — `"redstone"`.
+    Redstone,
+    /// `CraftingBookCategory.EQUIPMENT` (`2`) — `"equipment"`.
+    Equipment,
+    /// `CraftingBookCategory.MISC` (`3`) / `CookingBookCategory.MISC` (`2`) —
+    /// `"misc"`.
+    Misc,
+    /// `CookingBookCategory.FOOD` (`0`) — `"food"`.
+    Food,
+    /// `CookingBookCategory.BLOCKS` (`1`) — `"blocks"`.
+    Blocks,
+    /// A name outside both vanilla enums, preserved verbatim.
+    ///
+    /// Vanilla's codec fails closed on such a document; folding it into `misc`
+    /// would silently claim a vanilla tab the document never declared, so the
+    /// raw name is carried instead and the mismatch stays visible.
+    Other(String),
+}
+
+impl BookCategory {
+    /// Decode the recipe JSON `"category"` string. `None` only for an empty
+    /// name (a document that carries no usable category).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(match trimmed {
+            "building" => Self::Building,
+            "redstone" => Self::Redstone,
+            "equipment" => Self::Equipment,
+            "misc" => Self::Misc,
+            "food" => Self::Food,
+            "blocks" => Self::Blocks,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+
+    /// The vanilla name — also the recipe-book tab id a
+    /// [`crate::container_screen::RecipeBookEntry::tab`] carries.
+    pub fn as_name(&self) -> &str {
+        match self {
+            Self::Building => "building",
+            Self::Redstone => "redstone",
+            Self::Equipment => "equipment",
+            Self::Misc => "misc",
+            Self::Food => "food",
+            Self::Blocks => "blocks",
+            Self::Other(name) => name.as_str(),
+        }
+    }
+
+    /// `CraftingBookCategory` wire ordinal: `0` building, `1` redstone,
+    /// `2` equipment, `3` misc (`update_recipes` `0x77` writes it as a VarInt,
+    /// see `client-app/src/protocol.rs` `read_crafting_book_category`). `None`
+    /// for the cooking-only constants and for [`Self::Other`].
+    pub const fn crafting_ordinal(&self) -> Option<u32> {
+        match self {
+            Self::Building => Some(0),
+            Self::Redstone => Some(1),
+            Self::Equipment => Some(2),
+            Self::Misc => Some(3),
+            Self::Food | Self::Blocks | Self::Other(_) => None,
+        }
+    }
+
+    /// Decode a `CraftingBookCategory` wire ordinal. Vanilla refuses an
+    /// ordinal above `3` instead of folding it into `misc`.
+    pub const fn from_crafting_ordinal(ordinal: u32) -> Option<Self> {
+        match ordinal {
+            0 => Some(Self::Building),
+            1 => Some(Self::Redstone),
+            2 => Some(Self::Equipment),
+            3 => Some(Self::Misc),
+            _ => None,
+        }
+    }
+
+    /// `CookingBookCategory` wire ordinal: `0` food, `1` blocks, `2` misc
+    /// (`smelting`/`blasting`/`smoking`/`campfire_cooking` payloads). `None`
+    /// for the crafting-only constants and for [`Self::Other`].
+    pub const fn cooking_ordinal(&self) -> Option<u32> {
+        match self {
+            Self::Food => Some(0),
+            Self::Blocks => Some(1),
+            Self::Misc => Some(2),
+            Self::Building | Self::Redstone | Self::Equipment | Self::Other(_) => None,
+        }
+    }
+
+    /// Decode a `CookingBookCategory` wire ordinal. Vanilla refuses an ordinal
+    /// above `2`.
+    pub const fn from_cooking_ordinal(ordinal: u32) -> Option<Self> {
+        match ordinal {
+            0 => Some(Self::Food),
+            1 => Some(Self::Blocks),
+            2 => Some(Self::Misc),
+            _ => None,
+        }
+    }
+}
+
 /// One operation inside a [`RecipeCategory::CreateSequencedAssembly`] recipe (`deploying`,
 /// `pressing`, `filling`, `cutting`, … from any mod).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,6 +671,12 @@ pub struct Recipe {
     /// Unique id (the datapack/mod recipe path).
     pub id: String,
     pub category: RecipeCategory,
+    /// The vanilla recipe-book tab this recipe declares (JSON `"category"`).
+    ///
+    /// `None` for a recipe type whose codec carries no book category
+    /// (stonecutting, smithing, most modded machine recipes) — never a
+    /// fabricated default.
+    pub book_category: Option<BookCategory>,
     pub inputs: Vec<RecipeIngredient>,
     pub outputs: Vec<ItemStack>,
     /// `(item_id, count, chance)` for probabilistic products.
@@ -583,6 +707,7 @@ impl Recipe {
         Self {
             id: id.to_owned(),
             category,
+            book_category: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
             chanced_outputs: Vec::new(),
@@ -611,6 +736,15 @@ impl Recipe {
     /// Whether `item` is produced by this recipe (guaranteed or chanced).
     pub fn produces(&self, item: &str) -> bool {
         self.output_count_for(item) > 0 || self.chanced_outputs.iter().any(|(i, ..)| i == item)
+    }
+
+    /// The recipe-book tab id this recipe belongs to: its vanilla
+    /// [`BookCategory`] name, or `None` when the recipe declares no book
+    /// category (the caller then shows it under the unconditional `All` tab).
+    pub fn book_tab_id(&self) -> Option<&str> {
+        self.book_category
+            .as_ref()
+            .map(|category| category.as_name())
     }
 
     /// Effective per-craft material cost as `(resolved_item, count)` pairs: tag slots resolve to
@@ -1439,6 +1573,15 @@ impl RecipeIndex {
         let ty = obj.get("type").and_then(Json::as_str)?;
         let category = self.category_for_type(ty)?;
         let mut r = Recipe::new(recipe_id, category.clone());
+        // The vanilla book tab the document declares. The JSON is the only
+        // authority: a crafting/cooking document names its `CraftingBookCategory`
+        // / `CookingBookCategory`, every other serializer has no such field, so
+        // `None` means "this type carries no book category" — the codec's own
+        // `misc` default is never substituted here.
+        r.book_category = obj
+            .get("category")
+            .and_then(Json::as_str)
+            .and_then(BookCategory::from_name);
         r.heat = obj
             .get("heatRequirement")
             .and_then(Json::as_str)
@@ -6389,5 +6532,204 @@ mod recipe_browser_generic_category_tests {
         assert!(is_category_lang_key("gui.jei.category.distilling"));
         assert!(!is_category_lang_key("item.any_mod.distilling"));
         assert!(!is_category_lang_key("emi.category"));
+    }
+}
+
+#[cfg(test)]
+mod recipe_book_category_tests {
+    use super::*;
+
+    /// A shaped crafting body: `category` is the vanilla `CraftingBookCategory`
+    /// field the recipe book's tabs read.
+    fn shaped(category: &str) -> String {
+        format!(
+            r#"{{"type": "minecraft:crafting_shaped",
+                "category": "{category}",
+                "pattern": ["AA"],
+                "key": {{"A": {{"item": "minecraft:oak_planks"}}}},
+                "result": {{"item": "minecraft:oak_planks", "count": 4}}}}"#
+        )
+    }
+
+    fn shapeless(category: &str) -> String {
+        format!(
+            r#"{{"type": "minecraft:crafting_shapeless",
+                "category": "{category}",
+                "ingredients": [{{"item": "minecraft:redstone"}},
+                               {{"item": "minecraft:oak_planks"}}],
+                "result": {{"item": "minecraft:redstone_torch", "count": 1}}}}"#
+        )
+    }
+
+    fn cooking(type_id: &str, category: &str) -> String {
+        format!(
+            r#"{{"type": "{type_id}",
+                "category": "{category}",
+                "ingredient": {{"item": "minecraft:beef"}},
+                "result": {{"item": "minecraft:cooked_beef", "count": 1}},
+                "experience": 0.35,
+                "cookingtime": 200}}"#
+        )
+    }
+
+    #[test]
+    fn crafting_recipes_keep_their_vanilla_book_category() {
+        let mut index = RecipeIndex::new();
+        for (expected, name) in [
+            (BookCategory::Building, "building"),
+            (BookCategory::Redstone, "redstone"),
+            (BookCategory::Equipment, "equipment"),
+            (BookCategory::Misc, "misc"),
+        ] {
+            let recipe = index
+                .load_recipe_json(&format!("minecraft:{name}_shaped"), &shaped(name))
+                .expect("shaped crafting recipe loads");
+            assert_eq!(recipe.book_category, Some(expected));
+            assert_eq!(recipe.book_tab_id(), Some(name));
+        }
+    }
+
+    #[test]
+    fn shapeless_recipes_keep_their_vanilla_book_category() {
+        let mut index = RecipeIndex::new();
+        let recipe = index
+            .load_recipe_json("minecraft:redstone_torch", &shapeless("redstone"))
+            .expect("shapeless crafting recipe loads");
+        assert_eq!(recipe.book_category, Some(BookCategory::Redstone));
+        assert_eq!(recipe.book_tab_id(), Some("redstone"));
+    }
+
+    #[test]
+    fn cooking_recipes_keep_their_vanilla_book_category() {
+        let mut index = RecipeIndex::new();
+        for (type_id, expected, name) in [
+            ("minecraft:smelting", BookCategory::Food, "food"),
+            ("minecraft:blasting", BookCategory::Blocks, "blocks"),
+            ("minecraft:smoking", BookCategory::Misc, "misc"),
+            ("minecraft:campfire_cooking", BookCategory::Food, "food"),
+        ] {
+            let recipe = index
+                .load_recipe_json(&format!("test:{name}_{type_id}"), &cooking(type_id, name))
+                .expect("cooking recipe loads");
+            assert_eq!(recipe.book_category, Some(expected), "{type_id}");
+            assert_eq!(recipe.book_tab_id(), Some(name), "{type_id}");
+        }
+    }
+
+    #[test]
+    fn a_recipe_type_without_a_book_category_field_stays_none() {
+        let mut index = RecipeIndex::new();
+        let recipe = index
+            .load_recipe_json(
+                "minecraft:oak_planks_from_stonecutting",
+                r#"{"type": "minecraft:stonecutting",
+                    "ingredient": {"item": "minecraft:oak_log"},
+                    "result": {"item": "minecraft:oak_planks", "count": 4}}"#,
+            )
+            .expect("stonecutting recipe loads");
+        assert_eq!(recipe.book_category, None);
+        assert_eq!(recipe.book_tab_id(), None);
+        // A shaped body that declares no category is `None` as well — the JSON
+        // is the only authority, never a fabricated `misc`.
+        let undeclared = index
+            .load_recipe_json(
+                "minecraft:sticks_undeclared",
+                r#"{"type": "minecraft:crafting_shaped",
+                    "pattern": ["A"],
+                    "key": {"A": {"item": "minecraft:oak_planks"}},
+                    "result": {"item": "minecraft:stick", "count": 4}}"#,
+            )
+            .expect("shaped recipe without a category loads");
+        assert_eq!(undeclared.book_category, None);
+    }
+
+    #[test]
+    fn a_non_vanilla_category_name_is_preserved_verbatim() {
+        let mut index = RecipeIndex::new();
+        let recipe = index
+            .load_recipe_json("test:odd", &shaped("test:odd_tab"))
+            .expect("a shaped recipe with an unknown category loads");
+        assert_eq!(
+            recipe.book_category,
+            Some(BookCategory::Other("test:odd_tab".to_owned()))
+        );
+        // Never folded into a vanilla tab it did not declare.
+        assert_eq!(recipe.book_tab_id(), Some("test:odd_tab"));
+        assert_ne!(recipe.book_category, Some(BookCategory::Misc));
+    }
+
+    #[test]
+    fn wire_category_ordinals_match_the_vanilla_enums() {
+        // `CraftingBookCategory` declaration order (`update_recipes` 0x77).
+        for (ordinal, expected, name) in [
+            (0, BookCategory::Building, "building"),
+            (1, BookCategory::Redstone, "redstone"),
+            (2, BookCategory::Equipment, "equipment"),
+            (3, BookCategory::Misc, "misc"),
+        ] {
+            assert_eq!(
+                BookCategory::from_crafting_ordinal(ordinal),
+                Some(expected.clone())
+            );
+            assert_eq!(expected.crafting_ordinal(), Some(ordinal));
+            assert_eq!(expected.as_name(), name);
+        }
+        // `CookingBookCategory` declaration order.
+        for (ordinal, expected, name) in [
+            (0, BookCategory::Food, "food"),
+            (1, BookCategory::Blocks, "blocks"),
+            (2, BookCategory::Misc, "misc"),
+        ] {
+            assert_eq!(
+                BookCategory::from_cooking_ordinal(ordinal),
+                Some(expected.clone())
+            );
+            assert_eq!(expected.cooking_ordinal(), Some(ordinal));
+            assert_eq!(expected.as_name(), name);
+        }
+        // Out-of-range ordinals are refused, exactly like vanilla's enum id
+        // decoder — no silent `misc`.
+        assert_eq!(BookCategory::from_crafting_ordinal(4), None);
+        assert_eq!(BookCategory::from_cooking_ordinal(3), None);
+        // The cooking-only constants have no crafting ordinal, and vice versa.
+        assert_eq!(BookCategory::Food.crafting_ordinal(), None);
+        assert_eq!(BookCategory::Blocks.crafting_ordinal(), None);
+        assert_eq!(BookCategory::Building.cooking_ordinal(), None);
+        assert_eq!(BookCategory::Equipment.cooking_ordinal(), None);
+        assert_eq!(BookCategory::Other("x".to_owned()).crafting_ordinal(), None);
+        assert_eq!(BookCategory::Other("x".to_owned()).cooking_ordinal(), None);
+    }
+
+    #[test]
+    fn category_names_decode_through_the_vanilla_spellings() {
+        assert_eq!(
+            BookCategory::from_name("building"),
+            Some(BookCategory::Building)
+        );
+        assert_eq!(
+            BookCategory::from_name("redstone"),
+            Some(BookCategory::Redstone)
+        );
+        assert_eq!(
+            BookCategory::from_name("equipment"),
+            Some(BookCategory::Equipment)
+        );
+        assert_eq!(BookCategory::from_name("misc"), Some(BookCategory::Misc));
+        assert_eq!(BookCategory::from_name("food"), Some(BookCategory::Food));
+        assert_eq!(
+            BookCategory::from_name("blocks"),
+            Some(BookCategory::Blocks)
+        );
+        assert_eq!(
+            BookCategory::from_name("mega_pack"),
+            Some(BookCategory::Other("mega_pack".to_owned()))
+        );
+        assert_eq!(BookCategory::from_name("  "), None);
+        // Case is significant, exactly as the vanilla `StringRepresentable`
+        // codec reads it.
+        assert_eq!(
+            BookCategory::from_name("Building"),
+            Some(BookCategory::Other("Building".to_owned()))
+        );
     }
 }

@@ -247,6 +247,160 @@ fn install_logical_gui_sprite_bindings(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hold-Tab player faces
+// ---------------------------------------------------------------------------
+//
+// Vanilla `PlayerTabOverlay` prints an 8x8 player face left of every name, taken
+// from that player's skin (`PlayerFaceRenderer` blits the head's front face at
+// 8,8 and its hat overlay at 40,8 of the 64x64 sheet). The HUD paints sprites
+// out of one GUI sprite atlas, so the faces have to live there: the packer below
+// appends one face and one hat tile per listed player to the bottom of the loaded
+// atlas and binds them as `player_face/<label>` / `player_hat/<label>` — the same
+// keys `layout::hud_player_list` resolves. Nothing is invented: the tiles are
+// copied out of the resolved skin (or the UUID's official default skin), and an
+// absent binding means the HUD draws its placeholder, not a fake face.
+
+/// Source offset of the head front face inside a normalised player skin.
+const SKIN_FACE_ORIGIN: (u32, u32) = (8, 8);
+/// Source offset of the hat overlay layer.
+const SKIN_HAT_ORIGIN: (u32, u32) = (40, 8);
+/// Vanilla's tab-list face size, in skin pixels.
+const TAB_FACE_PX: u32 = 8;
+/// Largest packed GUI atlas height this client will grow to; a roster that would
+/// exceed it keeps the placeholder heads.
+const MAX_PACKED_ATLAS_H: u32 = 4096;
+
+/// Copy one 8x8 layer out of a player skin sheet, or `None` for a sheet that is
+/// not a usable 64x64-or-larger RGBA image.
+fn skin_layer_rgba(sheet: &[u8], width: u32, height: u32, origin: (u32, u32)) -> Option<Vec<u8>> {
+    if width < 64
+        || height < 64
+        || sheet.len() != width as usize * height as usize * 4
+    {
+        return None;
+    }
+    let (ox, oy) = origin;
+    if ox + TAB_FACE_PX > width || oy + TAB_FACE_PX > height {
+        return None;
+    }
+    let row_bytes = TAB_FACE_PX as usize * 4;
+    let mut out = Vec::with_capacity(row_bytes * TAB_FACE_PX as usize);
+    for row in 0..TAB_FACE_PX {
+        let start = (((oy + row) * width + ox) * 4) as usize;
+        out.extend_from_slice(sheet.get(start..start + row_bytes)?);
+    }
+    Some(out)
+}
+
+/// Blit one 8x8 RGBA tile into a packed atlas image at `(x, y)`.
+fn blit_face_tile(dst: &mut [u8], atlas_w: u32, x: u32, y: u32, tile: &[u8]) -> Option<()> {
+    let row_bytes = TAB_FACE_PX as usize * 4;
+    if tile.len() != row_bytes * TAB_FACE_PX as usize {
+        return None;
+    }
+    for (row, source_row) in tile.chunks_exact(row_bytes).enumerate() {
+        let start = (((y + row as u32) * atlas_w + x) * 4) as usize;
+        dst.get_mut(start..start + row_bytes)?
+            .copy_from_slice(source_row);
+    }
+    Some(())
+}
+
+/// Append the roster's 8x8 faces (and hat layers) to `base` and bind them.
+///
+/// The atlas grows downwards, so every existing placement keeps its *pixel*
+/// rectangle — its normalised UVs are rescaled to the new height instead of
+/// being reinterpreted against a taller image, which would shift every widget's
+/// sprite. `None` when nothing could be packed, so the caller keeps the atlas it
+/// already had rather than shipping a half-written one.
+fn pack_player_faces(
+    base: &crate::vanilla_gui_sprites::VanillaGuiTextureAtlas,
+    faces: &[(String, Vec<u8>, Vec<u8>)],
+) -> Option<crate::vanilla_gui_sprites::VanillaGuiTextureAtlas> {
+    use crate::vanilla_gui_sprites::SpriteAtlasEntry;
+    if faces.is_empty() || base.width == 0 || base.height == 0 {
+        return None;
+    }
+    if base.rgba.len() != base.width as usize * base.height as usize * 4 {
+        return None;
+    }
+    // One face and its hat side by side per cell.
+    let cell = TAB_FACE_PX * 2;
+    let per_row = (base.width / cell) as usize;
+    if per_row == 0 {
+        return None;
+    }
+    let strip_rows = faces.len().div_ceil(per_row) as u32;
+    let new_h = base
+        .height
+        .checked_add(strip_rows.checked_mul(TAB_FACE_PX)?)?;
+    if new_h > MAX_PACKED_ATLAS_H {
+        return None;
+    }
+    let mut rgba = vec![0u8; base.width as usize * new_h as usize * 4];
+    rgba[..base.rgba.len()].copy_from_slice(&base.rgba);
+
+    let scale_v = base.height as f32 / new_h as f32;
+    let rescale = |entry: &SpriteAtlasEntry| SpriteAtlasEntry {
+        uv_min: [entry.uv_min[0], entry.uv_min[1] * scale_v],
+        uv_max: [entry.uv_max[0], entry.uv_max[1] * scale_v],
+        ..*entry
+    };
+    let mut grown = base.clone();
+    grown.height = new_h;
+    grown.entries = base
+        .entries
+        .iter()
+        .map(|(id, entry)| (*id, rescale(entry)))
+        .collect();
+    grown.named_entries = base
+        .named_entries
+        .iter()
+        .map(|(name, entry)| (name.clone(), rescale(entry)))
+        .collect();
+
+    let uv = |x: u32, y: u32| [x as f32 / base.width as f32, y as f32 / new_h as f32];
+    let mut packed = 0usize;
+    for (index, (label, face, hat)) in faces.iter().enumerate() {
+        let col = (index % per_row) as u32;
+        let row = (index / per_row) as u32;
+        let tile_y = base.height + row * TAB_FACE_PX;
+        let face_x = col * cell;
+        let hat_x = face_x + TAB_FACE_PX;
+        if blit_face_tile(&mut rgba, base.width, face_x, tile_y, face).is_none()
+            || blit_face_tile(&mut rgba, base.width, hat_x, tile_y, hat).is_none()
+        {
+            continue;
+        }
+        let face_entry = SpriteAtlasEntry {
+            uv_min: uv(face_x, tile_y),
+            uv_max: uv(face_x + TAB_FACE_PX, tile_y + TAB_FACE_PX),
+            width: TAB_FACE_PX,
+            height: TAB_FACE_PX,
+            nine_slice_border: None,
+        };
+        grown.named_entries.push((
+            megu_ui::hud_widgets::tab_face_sprite_key(label),
+            face_entry,
+        ));
+        grown.named_entries.push((
+            megu_ui::hud_widgets::tab_hat_sprite_key(label),
+            SpriteAtlasEntry {
+                uv_min: uv(hat_x, tile_y),
+                uv_max: uv(hat_x + TAB_FACE_PX, tile_y + TAB_FACE_PX),
+                ..face_entry
+            },
+        ));
+        packed += 1;
+    }
+    if packed == 0 {
+        return None;
+    }
+    grown.rgba = rgba;
+    Some(grown)
+}
+
 /// Event-loop wake interval while the surface is occluded: slow enough for
 /// zero-GPU sleep, fast enough to keep a live session's network pump alive.
 const OCCLUDED_TICK: Duration = Duration::from_millis(50);
@@ -767,11 +921,10 @@ fn recipe_book_entry(
         output_name: index.display_name(&output),
         output,
         output_count,
-        // The recipe JSON `"category"` field (the vanilla `CraftingBookCategory`
-        // / `CookingBookCategory` tab) is not transported by `recipe_ingest`
-        // yet, so every unlocked recipe reports the unconditional `All` tab.
-        // This is debt on the ingest side, not a lookup table here.
-        tab: RECIPE_BOOK_ALL_TAB.to_owned(),
+        tab: recipe
+            .book_tab_id()
+            .map(str::to_owned)
+            .unwrap_or_else(|| RECIPE_BOOK_ALL_TAB.to_owned()),
         craftable: recipe_book_craftable(index, counts, recipe),
         grid,
     }
@@ -2972,6 +3125,8 @@ enum DiskJob {
     ScanWorlds { saves: std::path::PathBuf },
     /// `<gameDir>/shaderpacks/` entries for the shader screen.
     ScanShaderPacks { root: std::path::PathBuf },
+    /// `<gameDir>/resourcepacks/` entries for the Resource Packs screen.
+    ScanResourcePacks { root: std::path::PathBuf },
     /// Transactional Mod Manager apply: stage a generation, resolve jars from
     /// the editable mods folder and publish it.
     StageModProfile(Box<ModProfileStageRequest>),
@@ -3006,6 +3161,7 @@ enum DiskReport {
     },
     Worlds(Vec<String>),
     ShaderPacks(Vec<megu_ui::shader_screen::ShaderPackScreenDefinition>),
+    ResourcePacks(Vec<megu_ui::resource_packs_screen::ResourcePackEntry>),
     /// Result of the Mod Manager "open mods folder" action.
     FolderOpened(Result<(), String>),
     ModProfileStaged(Result<crate::mod_profile_tx::ProfileActivationDiff, String>),
@@ -3026,6 +3182,7 @@ impl DiskJob {
             Self::OpenFolder { .. } => "Open mods folder",
             Self::ScanWorlds { .. } => "World list",
             Self::ScanShaderPacks { .. } => "Shader packs",
+            Self::ScanResourcePacks { .. } => "Resource packs",
             Self::StageModProfile(_) => "Mod profile apply",
             Self::NextReplayIndex { .. } => "Replay save",
             Self::DrawHostSecrets { .. } => "Invite",
@@ -3118,6 +3275,9 @@ fn run_disk_job(job: DiskJob) -> Option<DiskReport> {
         DiskJob::ScanWorlds { saves } => Some(DiskReport::Worlds(list_saved_worlds_at(&saves))),
         DiskJob::ScanShaderPacks { root } => {
             Some(DiskReport::ShaderPacks(scan_shader_packs(&root)))
+        }
+        DiskJob::ScanResourcePacks { root } => {
+            Some(DiskReport::ResourcePacks(scan_resource_packs(&root)))
         }
         DiskJob::StageModProfile(request) => Some(DiskReport::ModProfileStaged(
             stage_user_edit_generation(&request),
@@ -3311,6 +3471,88 @@ fn stage_user_edit_generation(
         crate::mod_profile_tx::SOURCE_USER_EDIT,
         entries,
     )
+}
+
+/// Read `pack.mcmeta` (`pack_format` + `description`) from a directory or `.zip`
+/// resource pack. Disk lane only.
+fn read_pack_mcmeta_summary(path: &std::path::Path) -> (Option<u32>, Option<String>) {
+    let raw = if path.is_dir() {
+        std::fs::read_to_string(path.join("pack.mcmeta")).ok()
+    } else if let Ok(index) =
+        megu_core::zip_archive::LazyZipIndex::open_filtered(path, |name| name == "pack.mcmeta")
+    {
+        index
+            .read_entry("pack.mcmeta", 64 * 1024)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    } else {
+        None
+    };
+    let Some(text) = raw else {
+        return (None, None);
+    };
+    let Ok(json) = megu_core::json::parse_json(&text) else {
+        return (None, None);
+    };
+    let Some(pack) = json.get("pack") else {
+        return (None, None);
+    };
+    let pack_format = pack
+        .get("pack_format")
+        .and_then(megu_core::json::JsonValue::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let description = pack.get("description").and_then(|value| {
+        if let Some(s) = value.as_str() {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            value
+                .get("text")
+                .and_then(megu_core::json::JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }
+    });
+    (pack_format, description)
+}
+
+/// Entries the Resource Packs screen lists under `<gameDir>/resourcepacks/`:
+/// every directory plus `.zip` archives with their `pack.mcmeta` summary. Disk
+/// lane only.
+fn scan_resource_packs(
+    root: &std::path::Path,
+) -> Vec<megu_ui::resource_packs_screen::ResourcePackEntry> {
+    use megu_ui::resource_packs_screen::{ResourcePackEntry, VANILLA_RESOURCE_PACK_FORMAT};
+    let mut packs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return packs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if !(path.is_dir() || name.ends_with(".zip")) {
+            continue;
+        }
+        let id = format!("file/{name}");
+        let (pack_format, description) = read_pack_mcmeta_summary(&path);
+        let compatible = pack_format.is_none_or(|fmt| fmt == VANILLA_RESOURCE_PACK_FORMAT);
+        packs.push(ResourcePackEntry {
+            id,
+            title: name.strip_suffix(".zip").unwrap_or(&name).to_owned(),
+            description: description.unwrap_or_else(|| "Custom resource pack".to_owned()),
+            pack_format,
+            compatible,
+            required: false,
+            fixed_position: false,
+        });
+    }
+    packs
 }
 
 /// Entries the shader screen lists under `<gameDir>/shaderpacks/`: every
@@ -3959,6 +4201,10 @@ pub struct GpuApp {
     /// `true` once the JAR scan for `gui_sprite_atlas` ran — bootstrap
     /// completion re-arms it.
     gui_sprites_loaded: bool,
+    /// Key of the roster + resolved skins last packed into `gui_sprite_atlas` as
+    /// 8x8 hold-Tab player faces; `None` until the first pack and after any
+    /// atlas reload.
+    tab_faces_key: Option<u64>,
     render_config: RenderConfig,
     policy: DisplayPresentationPolicy,
     governor: FrameBudgetGovernor,
@@ -5343,6 +5589,7 @@ impl GpuApp {
             viewmodel_item_use_hand: LiveSession::MAIN_HAND,
             player_skin_cache: None,
             gui_sprites_loaded: false,
+            tab_faces_key: None,
             render_config,
             policy,
             governor,
@@ -5687,6 +5934,9 @@ impl GpuApp {
         self.gui_sprite_atlas = runtime.gui_atlas.clone();
         install_logical_gui_sprite_bindings(&mut self.gui_sprite_atlas, &runtime.gui_textures);
         self.gui_sprites_loaded = true;
+        // The fresh atlas carries no player faces yet: let the next frame pack
+        // them again from the roster it has by then.
+        self.tab_faces_key = None;
         self.rebuild_entity_appearance();
         self.sync_official_builtin_pack_menu_entries();
         if let Some(active) = self.active.as_mut() {
@@ -5910,6 +6160,115 @@ impl GpuApp {
         }
         self.upload_entity_appearance_if_dirty();
         self.refresh_viewmodel_arm_skin();
+        self.sync_tab_player_faces();
+    }
+
+    /// Dimension/length identity of one player's face pixels — the repack key.
+    /// Never the pixels themselves: a steady frame must not copy a 16 KiB skin
+    /// sheet per player.
+    fn player_face_signature(&self, uuid: [u8; 16]) -> (u32, u32, usize, bool) {
+        if let Some(skin) = self
+            .player_skin_cache
+            .as_ref()
+            .and_then(|cache| cache.get_skin(uuid))
+        {
+            if !skin.skin_rgba.is_empty() {
+                return (skin.width, skin.height, skin.skin_rgba.len(), true);
+            }
+        }
+        let (name, slim) = crate::vanilla_official_extras::default_skin_for_uuid(uuid);
+        match self
+            .vanilla_official_extras
+            .as_ref()
+            .and_then(|extras| extras.skin_rgba(name, slim))
+        {
+            Some(image) => (image.width, image.height, image.rgba.len(), false),
+            None => (0, 0, 0, false),
+        }
+    }
+
+    /// The skin sheet one player's face comes from: the resolved session skin, or
+    /// the official default skin for the uuid (vanilla's own fallback, so an
+    /// unresolved player shows Steve/Alex rather than a blank square).
+    fn player_face_sheet(&self, uuid: [u8; 16]) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(skin) = self
+            .player_skin_cache
+            .as_ref()
+            .and_then(|cache| cache.get_skin(uuid))
+        {
+            if !skin.skin_rgba.is_empty() {
+                return Some((skin.width, skin.height, skin.skin_rgba.clone()));
+            }
+        }
+        let (name, slim) = crate::vanilla_official_extras::default_skin_for_uuid(uuid);
+        let image = self
+            .vanilla_official_extras
+            .as_ref()
+            .and_then(|extras| extras.skin_rgba(name, slim))?;
+        Some((image.width, image.height, image.rgba.clone()))
+    }
+
+    /// Pack the listed tab-list roster's 8x8 faces into `gui_sprite_atlas` so
+    /// `layout::hud_player_list` can paint real heads.
+    ///
+    /// Keyed on the roster plus each resolved skin, so a steady frame re-uploads
+    /// nothing; a roster change, a newly resolved skin or a fresh atlas repacks
+    /// once.
+    fn sync_tab_player_faces(&mut self) {
+        use std::hash::{Hash, Hasher};
+        if !self.gui_sprites_loaded {
+            return;
+        }
+        let Some(base) = self
+            .vanilla_runtime_assets
+            .as_ref()
+            .map(|assets| assets.gui_textures.clone())
+        else {
+            return;
+        };
+        let identities = match self.live.as_ref() {
+            Some(live) => live.tab_list_identities(),
+            None => return,
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (uuid, label) in identities
+            .iter()
+            .take(megu_ui::hud_widgets::MAX_TAB_ENTRIES)
+        {
+            label.hash(&mut hasher);
+            uuid.hash(&mut hasher);
+            self.player_face_signature(*uuid).hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if self.tab_faces_key == Some(key) {
+            return;
+        }
+        let mut faces = Vec::with_capacity(identities.len());
+        for (uuid, label) in identities
+            .iter()
+            .take(megu_ui::hud_widgets::MAX_TAB_ENTRIES)
+        {
+            let Some((width, height, sheet)) = self.player_face_sheet(*uuid) else {
+                continue;
+            };
+            let face = skin_layer_rgba(&sheet, width, height, SKIN_FACE_ORIGIN);
+            let hat = skin_layer_rgba(&sheet, width, height, SKIN_HAT_ORIGIN);
+            if let (Some(face), Some(hat)) = (face, hat) {
+                faces.push((label.clone(), face, hat));
+            }
+        }
+        let Some(packed) = pack_player_faces(&base, &faces) else {
+            return;
+        };
+        let mut atlas = packed.to_gui_sprite_atlas();
+        install_logical_gui_sprite_bindings(&mut atlas, &packed);
+        if let Some(active) = self.active.as_mut() {
+            active.renderer.upload_gui_sprite_atlas(&atlas);
+        }
+        self.gui_sprite_atlas = atlas;
+        self.tab_faces_key = Some(key);
+        // The cached draw list was built against the previous atlas bindings.
+        self.screen_ui_dirty_key = None;
     }
 
     /// RGBA sheet and `slim` flag for the local player's first-person arm: the
@@ -7557,6 +7916,9 @@ impl GpuApp {
                 if *screen == Screen::Multiplayer {
                     self.refresh_multiplayer_servers();
                 }
+                if *screen == Screen::ResourcePacks {
+                    self.refresh_resource_packs_screen();
+                }
                 // Both screens read `megu-friends.toml` + the FRL3
                 // identity; reload on entry so a hand-edited file or a
                 // late-bound relay address is picked up.
@@ -7797,6 +8159,17 @@ impl GpuApp {
                 self.leave_world_for_title();
             }
             UiAction::ModManager(action) => self.dispatch_mod_manager_action(action),
+            UiAction::OpenResourcePacks => {
+                self.refresh_resource_packs_screen();
+                self.ui.open_resource_packs();
+            }
+            UiAction::ApplyResourcePacks(ids) => {
+                self.apply_resource_pack_selection(ids);
+            }
+            UiAction::OpenResourcePackFolder => {
+                let dir = self.resource_packs_dir();
+                self.post_disk_job(DiskJob::OpenFolder { dir });
+            }
             UiAction::RecipeBrowser(action) => self.dispatch_recipe_browser_action(action),
             // Copy buttons on friend rows/guest links — same honest
             // reporting as `CopyInvite`: system store vs in-app buffer,
@@ -8618,6 +8991,11 @@ impl GpuApp {
                     self.apply_shader_pack_scan(packs);
                 }
             }
+            DiskReport::ResourcePacks(packs) => {
+                if self.ui.screen == Screen::ResourcePacks {
+                    self.apply_resource_pack_scan(packs);
+                }
+            }
             DiskReport::FolderOpened(status) => {
                 if let Err(err) = status {
                     self.status_line(format!("Open mods folder: {err}"));
@@ -8860,6 +9238,110 @@ impl GpuApp {
             live.set_ui_locale(&locale);
             self.live_ui_locale = Some(self.ui.settings.locale);
         }
+    }
+
+    fn resource_packs_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = self.session_paths.resource_pack_dir.clone() {
+            return dir;
+        }
+        self.session_paths
+            .game_dir
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("resourcepacks")
+    }
+
+    fn refresh_resource_packs_screen(&mut self) {
+        // Populate built-in packs immediately so the screen is never blank,
+        // then scan `<gameDir>/resourcepacks/` asynchronously on the disk lane.
+        self.apply_resource_pack_scan(Vec::new());
+        let root = self.resource_packs_dir();
+        self.post_disk_job(DiskJob::ScanResourcePacks { root });
+    }
+
+    fn apply_resource_pack_scan(
+        &mut self,
+        disk_packs: Vec<megu_ui::resource_packs_screen::ResourcePackEntry>,
+    ) {
+        use megu_ui::resource_packs_screen::{ResourcePackEntry, VANILLA_RESOURCE_PACK_FORMAT};
+        let mut by_id: std::collections::BTreeMap<String, ResourcePackEntry> =
+            std::collections::BTreeMap::new();
+        by_id.insert(
+            "vanilla".to_owned(),
+            ResourcePackEntry {
+                id: "vanilla".to_owned(),
+                title: "Default".to_owned(),
+                description: "The default look and feel of Minecraft".to_owned(),
+                pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+                compatible: true,
+                required: true,
+                fixed_position: true,
+            },
+        );
+        for (id, display_name, _path) in self.official_builtin_resource_packs() {
+            let key = format!("minecraft:{id}");
+            by_id.insert(
+                key.clone(),
+                ResourcePackEntry {
+                    id: key,
+                    title: display_name,
+                    description: "Built-in Minecraft resource pack".to_owned(),
+                    pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+                    compatible: true,
+                    required: false,
+                    fixed_position: false,
+                },
+            );
+        }
+        for entry in disk_packs {
+            by_id.entry(entry.id.clone()).or_insert(entry);
+        }
+        let mut selected = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Vanilla stores selected packs lowest-to-highest priority in options.txt;
+        // the PackSelectionScreen lists highest priority at the top.
+        for raw_id in self.resource_pack_selection.iter().rev() {
+            let key = if raw_id == "vanilla" || by_id.contains_key(raw_id) {
+                raw_id.clone()
+            } else if by_id.contains_key(&format!("file/{raw_id}")) {
+                format!("file/{raw_id}")
+            } else {
+                raw_id.clone()
+            };
+            if seen.insert(key.clone()) {
+                if let Some(entry) = by_id.remove(&key) {
+                    selected.push(entry);
+                }
+            }
+        }
+        if !seen.contains("vanilla") {
+            if let Some(vanilla) = by_id.remove("vanilla") {
+                selected.push(vanilla);
+            }
+        }
+        let mut available: Vec<ResourcePackEntry> = by_id.into_values().collect();
+        available.sort_by_key(|a| a.title.to_lowercase());
+        self.ui.resource_packs.available = available;
+        self.ui.resource_packs.selected = selected;
+        self.ui.resource_packs.scroll_available = 0;
+        self.ui.resource_packs.scroll_selected = 0;
+        self.ui.resource_packs.mark_clean();
+    }
+
+    fn apply_resource_pack_selection(&mut self, screen_order_ids: &[String]) {
+        self.prime_soft_reload_baseline();
+        // PackSelectionScreen emits top-to-bottom (highest priority first);
+        // options.txt stores lowest-to-highest (vanilla first).
+        let mut next: Vec<String> = screen_order_ids.iter().rev().cloned().collect();
+        if !next.iter().any(|id| id == "vanilla") {
+            next.insert(0, "vanilla".to_owned());
+        }
+        self.resource_pack_selection = next;
+        if let Some(game_dir) = self.session_paths.game_dir.clone() {
+            let merge = OptionsTxtMerge::ResourcePacks(self.resource_pack_selection.clone());
+            self.persist_options_txt(&game_dir, merge, Some("Resource pack selection save"));
+        }
+        self.soft_reload_in_process("resource packs updated");
     }
 
     fn dispatch_mod_manager_action(&mut self, action: &megu_ui::mod_manager::ModManagerAction) {
@@ -16421,7 +16903,119 @@ impl GpuApp {
             self.chat_bar.as_ref(),
             self.ui.settings.zsh_command_bar,
         );
+        // Vanilla `Screen.mouseMoved`: the chat scrollback resolves the hovered
+        // run from the pointer, so the position has to reach the state the
+        // layout pass reads.
+        self.ui.hud.chat_input.pointer = self.chat_hover_pointer();
         self.sync_singleplayer_pause();
+    }
+
+    /// Logical-px pointer position for the chat scrollback tooltip, `None`
+    /// while the chat bar is closed (the scrollback is not interactive then).
+    fn chat_hover_pointer(&self) -> Option<[i32; 2]> {
+        self.chat_bar.as_ref()?;
+        let active = self.active.as_ref()?;
+        let (w, h) = (active.size.width, active.size.height);
+        let space = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))?;
+        let (x, y) = space.to_logical_point(self.mouse_pos.0, self.mouse_pos.1);
+        Some([x, y])
+    }
+
+    /// Vanilla `Screen.handleComponentClicked` / `ChatScreen.mouseClicked` on
+    /// the chat scrollback.
+    ///
+    /// Shift+click with an `insertion` inserts that text into the input box
+    /// (and stops there, exactly like Vanilla). Otherwise a `clickEvent` acts:
+    /// `run_command` goes to the server, `suggest_command` replaces the draft,
+    /// `copy_to_clipboard` fills the clipboard, and `open_url` — only after the
+    /// scheme gate in [`megu_ui::hud_widgets::chat_open_url_allowed`] — goes to
+    /// the OS browser. Returns whether a component action consumed the click.
+    fn chat_component_click(&mut self, shift: bool) -> bool {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        let (w, h) = (active.size.width, active.size.height);
+        let Some(space) = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+        else {
+            return false;
+        };
+        let (x, y) = space.to_logical_point(self.mouse_pos.0, self.mouse_pos.1);
+        let (lw, lh) = space.logical_size();
+        let Some(hit) = megu_ui::layout::chat_span_at(&self.ui, lw as i32, lh as i32, x, y) else {
+            return false;
+        };
+        let Some(span) = self
+            .ui
+            .hud
+            .chat_input
+            .screen_lines
+            .get(hit.line_index)
+            .and_then(|line| line.spans.get(hit.span_index))
+            .cloned()
+        else {
+            return false;
+        };
+        if shift {
+            if let Some(insertion) = span.insertion.clone() {
+                self.chat_bar_insert(&insertion);
+                return true;
+            }
+        }
+        let Some(click) = span.click else {
+            return false;
+        };
+        match click {
+            megu_ui::hud_widgets::ChatClickEvent::RunCommand(command) => {
+                // Vanilla sends `ServerboundChatCommandPacket`; this session's
+                // `send_chat_message` picks the command packet from the `/`.
+                let message = if command.starts_with('/') {
+                    command
+                } else {
+                    format!("/{command}")
+                };
+                if let Some(live) = self.live.as_mut() {
+                    live.send_chat(&message);
+                }
+            }
+            megu_ui::hud_widgets::ChatClickEvent::SuggestCommand(command) => {
+                self.chat_bar_set_text(&command);
+            }
+            megu_ui::hud_widgets::ChatClickEvent::CopyToClipboard(text) => {
+                match self.clipboard.set_text(&text) {
+                    ClipboardOutcome::System => self.status_line("Copied to clipboard"),
+                    ClipboardOutcome::Fallback => self.status_line("Copied (in-app buffer)"),
+                }
+            }
+            megu_ui::hud_widgets::ChatClickEvent::OpenUrl(url) => {
+                if megu_ui::hud_widgets::chat_open_url_allowed(&url) {
+                    if let Err(error) = open_url(&url) {
+                        self.status_line(format!("Could not open the link: {error}"));
+                    }
+                } else {
+                    // A server controls this string: an unsafe scheme is refused
+                    // out loud instead of being opened or silently dropped.
+                    self.status_line("Blocked a chat link with an unsafe scheme".to_string());
+                }
+            }
+        }
+        true
+    }
+
+    /// Replace the chat-bar draft (`suggest_command`) with the caret at the end.
+    fn chat_bar_set_text(&mut self, text: &str) {
+        if let Some(bar) = self.chat_bar.as_mut() {
+            bar.set_text(text);
+            bar.move_cursor_end();
+            self.refresh_chat_suggestions();
+        }
+    }
+
+    /// Insert text at the chat bar's caret (`insertion`).
+    fn chat_bar_insert(&mut self, text: &str) {
+        if let Some(bar) = self.chat_bar.as_mut() {
+            bar.insert_str(text);
+            self.refresh_chat_suggestions();
+        }
     }
 
     /// Vanilla `Minecraft.setScreen`'s singleplayer pause: the world tick loop
@@ -18240,6 +18834,14 @@ impl GpuApp {
                             live.push_chat_line(message.clone());
                         } else {
                             self.ui.hud.chat_lines.push(message.clone());
+                            // Keep the styled mirror index-parallel: a missing
+                            // entry would disable component styles for every
+                            // later line.
+                            self.ui
+                                .hud
+                                .chat_input
+                                .screen_lines
+                                .push(megu_ui::hud_widgets::ChatLine::default());
                         }
                         self.debug_messages.push(message);
                     }
@@ -18250,12 +18852,20 @@ impl GpuApp {
                             }
                         } else {
                             self.ui.hud.chat_lines.extend(lines.iter().cloned());
+                            for _ in 0..lines.len() {
+                                self.ui
+                                    .hud
+                                    .chat_input
+                                    .screen_lines
+                                    .push(megu_ui::hud_widgets::ChatLine::default());
+                            }
                         }
                         self.debug_messages.extend(lines);
                     }
                     DebugChordAction::ClearChat => {
                         self.debug_messages.clear();
                         self.ui.hud.chat_lines.clear();
+                        self.ui.hud.chat_input.screen_lines.clear();
                         if let Some(live) = &mut self.live {
                             live.clear_chat_log();
                         }
@@ -19763,19 +20373,26 @@ impl ApplicationHandler for GpuApp {
                     // dispatch into the live session.
                     self.world_mouse_input(state, button);
                 } else if state == ElementState::Pressed && button == MouseButton::Left {
-                    if self.ui_wants_input() {
-                        let (x, y) = self.mouse_pos;
-                        let actions = self.ui.handle_input(UiInputEvent::Click { x, y });
-                        if !actions.is_empty() {
-                            if let Some(live) = &mut self.live {
-                                live.play_ui_click();
+                    // Vanilla chat screen: a click on a styled chat run carries
+                    // out that run's `clickEvent` (or inserts its `insertion`
+                    // under Shift) before the screen's own background handling.
+                    let consumed = self.chat_bar.is_some()
+                        && self.chat_component_click(shift_held(self.gui_modifiers, self.modifiers));
+                    if !consumed {
+                        if self.ui_wants_input() {
+                            let (x, y) = self.mouse_pos;
+                            let actions = self.ui.handle_input(UiInputEvent::Click { x, y });
+                            if !actions.is_empty() {
+                                if let Some(live) = &mut self.live {
+                                    live.play_ui_click();
+                                }
                             }
+                            for action in actions {
+                                self.apply_ui_action(&action, event_loop);
+                            }
+                        } else {
+                            self.maybe_regrab();
                         }
-                        for action in actions {
-                            self.apply_ui_action(&action, event_loop);
-                        }
-                    } else {
-                        self.maybe_regrab();
                     }
                 }
             }
@@ -19801,7 +20418,10 @@ impl ApplicationHandler for GpuApp {
                     return;
                 }
                 if steps != 0
-                    && matches!(self.ui.screen, Screen::RecipeBrowser | Screen::ModManager)
+                    && matches!(
+                        self.ui.screen,
+                        Screen::RecipeBrowser | Screen::ModManager | Screen::ResourcePacks
+                    )
                 {
                     let key = if steps > 0 { UiKey::Up } else { UiKey::Down };
                     for _ in 0..steps.unsigned_abs().min(64) {
@@ -34709,5 +35329,147 @@ mod creative_host_tests {
         }
         app.sync_creative_screen(space);
         assert!(!app.creative_inventory.as_ref().unwrap().operator_access);
+    }
+
+    // -----------------------------------------------------------------
+    // Hold-Tab player faces
+    // -----------------------------------------------------------------
+
+    /// A 2x8 base atlas: one 8x8 named sprite at (0,0) and its typed twin.
+    fn face_pack_base() -> crate::vanilla_gui_sprites::VanillaGuiTextureAtlas {
+        use crate::vanilla_gui_sprites::{SpriteAtlasEntry, VanillaGuiSpriteId};
+        let (w, h) = (16u32, 8u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        // Tag the existing sprite's first pixel so a botched blit shows up.
+        rgba[3] = 255;
+        let entry = SpriteAtlasEntry {
+            uv_min: [0.0, 0.0],
+            uv_max: [8.0 / 16.0, 1.0],
+            width: 8,
+            height: 8,
+            nine_slice_border: None,
+        };
+        crate::vanilla_gui_sprites::VanillaGuiTextureAtlas {
+            width: w,
+            height: h,
+            rgba,
+            entries: vec![(VanillaGuiSpriteId::Button, entry)],
+            named_entries: vec![("widget/button".to_string(), entry)],
+        }
+    }
+
+    /// A skin whose head face is a solid red and whose hat layer is a solid
+    /// blue, so the packed tiles can be told apart.
+    fn face_pack_skin() -> Vec<u8> {
+        let mut skin = vec![0u8; 64 * 64 * 4];
+        for y in 8..16 {
+            for x in 8..16 {
+                let offset = (y * 64 + x) * 4;
+                skin[offset..offset + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        for y in 8..16 {
+            for x in 40..48 {
+                let offset = (y * 64 + x) * 4;
+                skin[offset..offset + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        skin
+    }
+
+    /// The world renderer's face layout: an 8x8 head front face and its 8x8 hat
+    /// overlay, copied out of the 64x64 sheet.
+    #[test]
+    fn skin_face_and_hat_layers_are_copied_from_the_head() {
+        let skin = face_pack_skin();
+        let face = skin_layer_rgba(&skin, 64, 64, SKIN_FACE_ORIGIN).expect("face layer");
+        let hat = skin_layer_rgba(&skin, 64, 64, SKIN_HAT_ORIGIN).expect("hat layer");
+        assert_eq!(face.len(), 8 * 8 * 4);
+        assert_eq!(face[..4], [255, 0, 0, 255]);
+        assert_eq!(hat[..4], [0, 0, 255, 255]);
+        // A sheet that is not a usable skin yields nothing rather than garbage.
+        assert!(skin_layer_rgba(&skin, 32, 32, SKIN_FACE_ORIGIN).is_none());
+        assert!(skin_layer_rgba(&skin[..16], 64, 64, SKIN_FACE_ORIGIN).is_none());
+    }
+
+    /// Packing grows the atlas downwards: every existing placement keeps its
+    /// pixel rectangle, and each player gets `player_face/` + `player_hat/`
+    /// bindings over its own tile.
+    #[test]
+    fn packing_player_faces_keeps_existing_sprites_in_place() {
+        let base = face_pack_base();
+        let face = skin_layer_rgba(&face_pack_skin(), 64, 64, SKIN_FACE_ORIGIN).unwrap();
+        let hat = skin_layer_rgba(&face_pack_skin(), 64, 64, SKIN_HAT_ORIGIN).unwrap();
+        let grown = pack_player_faces(
+            &base,
+            &[("Steve".to_string(), face.clone(), hat.clone())],
+        )
+        .expect("faces pack into the atlas");
+
+        assert_eq!(grown.width, base.width);
+        assert_eq!(grown.height, base.height + TAB_FACE_PX);
+        assert_eq!(
+            grown.rgba.len(),
+            (grown.width * grown.height * 4) as usize
+        );
+
+        // The existing named sprite still covers the same eight rows.
+        let existing = grown
+            .named_entries
+            .iter()
+            .find(|(name, _)| name == "widget/button")
+            .map(|(_, entry)| *entry)
+            .expect("named sprite survives the repack");
+        let pixel_rect = |entry: &crate::vanilla_gui_sprites::SpriteAtlasEntry| {
+            (
+                (entry.uv_min[0] * grown.width as f32).round() as u32,
+                (entry.uv_min[1] * grown.height as f32).round() as u32,
+                (entry.uv_max[1] * grown.height as f32).round() as u32,
+            )
+        };
+        assert_eq!(pixel_rect(&existing), (0, 0, 8));
+        let typed = grown
+            .entry(crate::vanilla_gui_sprites::VanillaGuiSpriteId::Button)
+            .map(pixel_rect)
+            .expect("typed sprite survives the repack");
+        assert_eq!(typed, (0, 0, 8));
+
+        // The packed tiles land in the new strip and keep the skin's colours.
+        let face_entry = grown
+            .named_entries
+            .iter()
+            .find(|(name, _)| name == &megu_ui::hud_widgets::tab_face_sprite_key("Steve"))
+            .map(|(_, entry)| *entry)
+            .expect("face binding");
+        let hat_entry = grown
+            .named_entries
+            .iter()
+            .find(|(name, _)| name == &megu_ui::hud_widgets::tab_hat_sprite_key("Steve"))
+            .map(|(_, entry)| *entry)
+            .expect("hat binding");
+        assert_eq!((face_entry.width, face_entry.height), (8, 8));
+        let tile_px = |entry: &crate::vanilla_gui_sprites::SpriteAtlasEntry| {
+            (
+                (entry.uv_min[0] * grown.width as f32).round() as u32,
+                (entry.uv_min[1] * grown.height as f32).round() as u32,
+            )
+        };
+        let (fx, fy) = tile_px(&face_entry);
+        let (hx, hy) = tile_px(&hat_entry);
+        assert_eq!(fy, base.height, "faces live in the appended strip");
+        assert_eq!(hy, base.height, "the hat shares the face's rows");
+        assert_eq!(hx, fx + TAB_FACE_PX, "hat sits beside its face");
+        let texel = |x: u32, y: u32| {
+            let offset = ((y * grown.width + x) * 4) as usize;
+            grown.rgba[offset..offset + 4].to_vec()
+        };
+        assert_eq!(texel(fx, fy), vec![255, 0, 0, 255], "face texel");
+        assert_eq!(texel(hx, hy), vec![0, 0, 255, 255], "hat texel");
+        // The base image is not disturbed.
+        assert_eq!(texel(0, 0), vec![0, 0, 0, 255]);
+
+        // Nothing to pack, or an unusable sheet: keep the caller's atlas.
+        assert!(pack_player_faces(&base, &[]).is_none());
+        assert!(pack_player_faces(&base, &[("X".to_string(), vec![0; 4], vec![0; 4])]).is_none());
     }
 }

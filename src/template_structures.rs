@@ -2354,31 +2354,16 @@ pub(crate) fn holds_fluid(reg: &BReg, state: u32) -> bool {
     if refused {
         return false;
     }
-    if matches!(
-        name,
-        "minecraft:vine"
-            | "minecraft:cave_vines"
-            | "minecraft:cave_vines_plant"
-            | "minecraft:weeping_vines"
-            | "minecraft:weeping_vines_plant"
-            | "minecraft:twisting_vines"
-            | "minecraft:twisting_vines_plant"
-            | "minecraft:spore_blossom"
-            | "minecraft:moss_carpet"
-            | "minecraft:pink_petals"
-            | "minecraft:cobweb"
-            | "minecraft:redstone_wire"
-            | "minecraft:repeater"
-            | "minecraft:comparator"
-            | "minecraft:lever"
-            | "minecraft:tripwire"
-            | "minecraft:tripwire_hook"
-            | "minecraft:dead_bush"
-            | "minecraft:fern"
-            | "minecraft:large_fern"
-            | "minecraft:short_grass"
-            | "minecraft:tall_grass"
-    ) || name.ends_with("_carpet") {
+    // The empty-shape answer below already covers every block whose collision shape is empty and
+    // that blocks no motion — the plants, vines, roots, petals and wire the old list spelled out
+    // as names (`is_collision_empty && !blocksMotion` is true for every state of each of them,
+    // measured over the pinned state table). Three families survive because the empty-shape
+    // branch cannot see them: a redstone diode and a carpet keep a partial collision shape, and
+    // `cobweb` has an empty shape but blocks motion (`forceSolidOn`), which is the one cell the
+    // reference lets a fluid into without either predicate saying so.
+    if matches!(name, "minecraft:cobweb" | "minecraft:repeater" | "minecraft:comparator")
+        || name.ends_with("_carpet")
+    {
         return true;
     }
     reg.is_collision_empty(state) && !reg.blocks_motion(state)
@@ -9830,6 +9815,66 @@ mod support_shape_matrix_tests {
         }
         // Pressure plates: RIGID or CENTER, so a fence post supports them.
         assert_eq!(below_case(reg, "minecraft:stone_pressure_plate", "minecraft:oak_fence"), state(reg, "minecraft:stone_pressure_plate"));
+    }
+
+    /// `FlowingFluid.canHoldFluid`'s shape half: a cell whose collision shape is empty and that
+    /// blocks no motion holds a fluid, plus the three families the shape predicates cannot see
+    /// (a diode's and a carpet's partial shape, and `cobweb`, whose shape is empty but which
+    /// blocks motion). Every name the list used to spell out is answered by the same pinned
+    /// predicates, so the matrix below is what removing them from the list must reproduce.
+    #[test]
+    fn holds_fluid_reads_the_shape_predicates_and_the_three_shapeless_families() {
+        let Some(reg) = breg() else { return };
+        for name in [
+            "minecraft:vine",
+            "minecraft:cave_vines",
+            "minecraft:cave_vines_plant",
+            "minecraft:weeping_vines",
+            "minecraft:twisting_vines",
+            "minecraft:spore_blossom",
+            "minecraft:pink_petals",
+            "minecraft:redstone_wire",
+            "minecraft:short_grass",
+            "minecraft:tall_grass",
+            "minecraft:fern",
+            "minecraft:large_fern",
+            "minecraft:dead_bush",
+            "minecraft:lever",
+            "minecraft:tripwire",
+            "minecraft:tripwire_hook",
+            "minecraft:moss_carpet",
+            "minecraft:white_carpet",
+            "minecraft:repeater",
+            "minecraft:comparator",
+            "minecraft:cobweb",
+        ] {
+            assert!(holds_fluid(reg, state(reg, name)), "{name} holds a fluid");
+        }
+        // A shaped cell keeps its fluid out.
+        for name in [
+            "minecraft:stone",
+            "minecraft:oak_planks",
+            "minecraft:oak_slab",
+            "minecraft:oak_stairs",
+        ] {
+            assert!(!holds_fluid(reg, state(reg, name)), "{name} keeps a fluid out");
+        }
+        // The refusal classes answer false even though their shapes are empty, and a sign is
+        // refused through `#minecraft:signs`.
+        for name in [
+            "minecraft:ladder",
+            "minecraft:sugar_cane",
+            "minecraft:structure_void",
+            "minecraft:oak_sign",
+        ] {
+            assert!(!holds_fluid(reg, state(reg, name)), "{name} is refused outright");
+        }
+        // A waterlogged-capable state enters through `placeLiquid`, which this machine does not
+        // model, so it is not a hold.
+        assert!(!holds_fluid(
+            reg,
+            state(reg, "minecraft:oak_slab[type=bottom,waterlogged=true]")
+        ));
     }
 
     #[test]

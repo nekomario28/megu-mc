@@ -489,6 +489,336 @@ pub struct TabPlayerList {
 }
 
 // ---------------------------------------------------------------------------
+// Tab player list geometry (Vanilla `PlayerTabOverlay`)
+// ---------------------------------------------------------------------------
+//
+// Vanilla's hold-Tab overlay is a column-major grid of `maxRowsPerColumn = 20`
+// rows. Every row is an 8x8 player face, a 1 px gap, the team-formatted
+// display name, and a right-aligned latency icon — so the face column is part
+// of the row *pitch*, not a decoration the name can slide under. Both the live
+// HUD (`layout::hud_player_list`) and the widget pack read the numbers from
+// here instead of re-deriving the same three constants.
+
+/// Vanilla `PlayerTabOverlay`: the face is eight pixels square.
+pub const TAB_HEAD_SIZE: i32 = 8;
+/// Gap between the face and the display name.
+pub const TAB_HEAD_GAP: i32 = 1;
+/// Horizontal space a row reserves before its name starts (face + gap).
+pub const TAB_HEAD_COLUMN: i32 = TAB_HEAD_SIZE + TAB_HEAD_GAP;
+/// Rows per tab-list column — Vanilla `PlayerTabOverlay.MAX_ROWS_PER_COLUMN`.
+/// The widget pack's [`TAB_ROWS_PER_COLUMN`] is the same number for its own
+/// layout pass; this name is the one the geometry helpers below are defined
+/// against so a change lands in one place.
+pub const MAX_ROWS_PER_COLUMN: usize = 20;
+
+/// Logical sprite key prefix for one player's 8x8 face. The host binds
+/// `player_face/<row label>` into the GUI sprite atlas; a missing binding makes
+/// the live HUD draw its procedural head placeholder instead of nothing.
+pub const TAB_FACE_SPRITE_PREFIX: &str = "player_face/";
+/// Logical sprite key prefix for the face's hat overlay layer
+/// (`PlayerFaceRenderer` draws the hat over the face at the same 8x8 rect).
+pub const TAB_HAT_SPRITE_PREFIX: &str = "player_hat/";
+
+/// Atlas key for one player's 8x8 face.
+pub fn tab_face_sprite_key(label: &str) -> String {
+    let mut key = String::with_capacity(TAB_FACE_SPRITE_PREFIX.len() + label.len());
+    key.push_str(TAB_FACE_SPRITE_PREFIX);
+    key.push_str(label);
+    key
+}
+
+/// Atlas key for one player's hat overlay.
+pub fn tab_hat_sprite_key(label: &str) -> String {
+    let mut key = String::with_capacity(TAB_HAT_SPRITE_PREFIX.len() + label.len());
+    key.push_str(TAB_HAT_SPRITE_PREFIX);
+    key.push_str(label);
+    key
+}
+
+/// The 8x8 face rect for one tab row: `(x, y, w, h)`, one pixel below the row
+/// top so it sits centred under the name's glyph box.
+pub fn tab_head_rect(row_x: i32, row_y: i32) -> (i32, i32, i32, i32) {
+    (row_x, row_y + 1, TAB_HEAD_SIZE, TAB_HEAD_SIZE)
+}
+
+/// Rows one column holds for `entries` listed players: Vanilla
+/// `Math.min(players.size(), MAX_ROWS_PER_COLUMN)`.
+pub fn tab_rows_per_column(entries: usize) -> usize {
+    entries.clamp(1, MAX_ROWS_PER_COLUMN)
+}
+
+/// Column count for `entries` listed players (`Lists.partition` over the
+/// rows-per-column above), so 21 players already need two columns.
+pub fn tab_column_count(entries: usize) -> usize {
+    if entries == 0 {
+        return 0;
+    }
+    entries.div_ceil(tab_rows_per_column(entries))
+}
+
+// ---------------------------------------------------------------------------
+// Chat component interactive spans (Vanilla `Component` styles)
+// ---------------------------------------------------------------------------
+//
+// The wire decoder (`client-app`'s `decode_chat_spans_*`) flattens a chat
+// component into style-resolved runs; these are the display-side twins it hands
+// to the HUD. The style is already inherited, so nothing here re-walks a tree —
+// the HUD only has to paint runs, hit-test them and render their tooltips.
+
+/// Maximum spans kept on one chat-screen line.
+pub const MAX_CHAT_SPANS_PER_LINE: usize = 512;
+/// Maximum rows a `show_text` tooltip may occupy.
+pub const MAX_CHAT_TOOLTIP_LINES: usize = 12;
+/// Cell budget for one tooltip row.
+pub const MAX_CHAT_TOOLTIP_CELLS: usize = 96;
+
+/// `ClickEvent.Action` cases this client can carry out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatClickEvent {
+    /// `open_url` — gated by [`chat_open_url_allowed`] at the click site.
+    OpenUrl(String),
+    /// `run_command` — sent to the server.
+    RunCommand(String),
+    /// `suggest_command` — replaces the chat input buffer.
+    SuggestCommand(String),
+    /// `copy_to_clipboard`.
+    CopyToClipboard(String),
+}
+
+/// `HoverEvent.Action` cases with a tooltip rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatHoverEvent {
+    /// `show_text` — tooltip rows.
+    ShowText(Vec<String>),
+    /// `show_item` — the stack the tooltip stands for.
+    ShowItem {
+        /// Namespaced item id.
+        id: String,
+        /// Stack count.
+        count: i32,
+    },
+    /// `show_entity` — the entity the tooltip stands for.
+    ShowEntity {
+        /// Display name (`name`); empty when the payload carried none.
+        name: String,
+        /// Entity type id.
+        entity_type: String,
+        /// Entity UUID in canonical dashed form.
+        uuid: Option<String>,
+    },
+}
+
+/// One style-resolved chat run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatSpan {
+    pub text: String,
+    /// `Style.getColor()` resolved to RGB; `None` keeps the row's colour.
+    pub color: Option<[u8; 3]>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underlined: bool,
+    pub strikethrough: bool,
+    pub click: Option<ChatClickEvent>,
+    pub hover: Option<ChatHoverEvent>,
+    pub insertion: Option<String>,
+}
+
+impl ChatSpan {
+    /// One unstyled run.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The colour this run prints with; `base` when it carries none.
+    pub fn color_or(&self, base: UiColor) -> UiColor {
+        self.color.map_or(base, |[r, g, b]| UiColor::rgb(r, g, b))
+    }
+
+    /// `true` when `other` paints with exactly this run's style, so the two can
+    /// merge into one run.
+    fn renders_like(&self, other: &ChatSpan) -> bool {
+        self.color == other.color
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underlined == other.underlined
+            && self.strikethrough == other.strikethrough
+            && self.click == other.click
+            && self.hover == other.hover
+            && self.insertion == other.insertion
+    }
+}
+
+/// One chat-screen line: its ordered runs, oldest line first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatLine {
+    pub spans: Vec<ChatSpan>,
+}
+
+impl ChatLine {
+    /// A line with exactly one unstyled run.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            spans: vec![ChatSpan::plain(text)],
+        }
+    }
+
+    /// The line's text with every run concatenated — what a plain
+    /// `hud.chat_lines` entry carries for the same line.
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.iter().all(|span| span.text.is_empty())
+    }
+
+    /// Push one run, folding it into the previous run when both print
+    /// identically — the same run-merging the flattener does implicitly, kept
+    /// here so a payload that splits a word into per-character runs cannot
+    /// grow the line past [`MAX_CHAT_SPANS_PER_LINE`].
+    pub fn push(&mut self, span: ChatSpan) {
+        if self.spans.last().is_some_and(|last| last.renders_like(&span)) {
+            if let Some(last) = self.spans.last_mut() {
+                last.text.push_str(&span.text);
+            }
+            return;
+        }
+        if self.spans.len() < MAX_CHAT_SPANS_PER_LINE {
+            self.spans.push(span);
+        }
+    }
+
+    /// The run index under `offset_px`, a pen offset from the row's text
+    /// origin — Vanilla `Screen.handleComponentClicked` resolving the style at
+    /// the clicked character. A click past the last glyph stays on the last
+    /// run (the row's own background is drawn out to its padded edge).
+    pub fn span_at_offset(&self, offset_px: i32) -> Option<usize> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        let mut pen = 0i32;
+        for (index, span) in self.spans.iter().enumerate() {
+            pen += crate::draw::text_width(&span.text, 1) as i32;
+            if offset_px < pen {
+                return Some(index);
+            }
+        }
+        Some(self.spans.len() - 1)
+    }
+}
+
+/// `Screen.handleComponentClicked`'s `open_url` gate, fail-closed.
+///
+/// Only a plain `http://` or `https://` URL is handed to the OS browser: any
+/// other scheme (`file:`, `javascript:`, `data:`), any control/whitespace
+/// character, and any shell metacharacter rejects the whole URL instead of
+/// being percent-escaped or trimmed into something openable. A server controls
+/// this string, so a lenient parse here would be a remote "open this program"
+/// primitive.
+pub fn chat_open_url_allowed(url: &str) -> bool {
+    let rest = match url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    if rest.is_empty() || url.len() > MAX_CHAT_URL_BYTES {
+        return false;
+    }
+    if url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\u{7f}')
+    {
+        return false;
+    }
+    if url.chars().any(|ch| {
+        matches!(
+            ch,
+            '\\' | '|' | '`' | '$' | '<' | '>' | '"' | '\'' | ';' | '&' | '{' | '}'
+        )
+    }) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Host must start with a name character (or an IPv6 bracket); a port-only
+    // authority (`https://:8080/`) names no host.
+    let host = authority.split(':').next().unwrap_or_default();
+    if host.is_empty() {
+        return false;
+    }
+    host.chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '[')
+}
+
+/// Longest `open_url` payload accepted, in bytes.
+const MAX_CHAT_URL_BYTES: usize = 2048;
+
+/// `Screen.renderComponentHoverEffect`'s tooltip rows for one hover event.
+///
+/// `show_text` prints the component's own lines. `show_item` and `show_entity`
+/// name what they point at: the item id (this client carries no item language
+/// table, so the id *is* the name) plus its count, and the entity name, type
+/// and UUID. Every row is clipped to [`MAX_CHAT_TOOLTIP_CELLS`] cells and the
+/// list to [`MAX_CHAT_TOOLTIP_LINES`] rows.
+pub fn chat_hover_tooltip_lines(hover: &ChatHoverEvent) -> Vec<String> {
+    let mut lines: Vec<String> = match hover {
+        ChatHoverEvent::ShowText(rows) => rows.clone(),
+        ChatHoverEvent::ShowItem { id, count } => {
+            let mut rows = vec![id.clone()];
+            if *count != 1 {
+                rows.push(format!("x{count}"));
+            }
+            rows
+        }
+        ChatHoverEvent::ShowEntity {
+            name,
+            entity_type,
+            uuid,
+        } => {
+            let mut rows = Vec::with_capacity(3);
+            if !name.is_empty() {
+                rows.push(name.clone());
+            }
+            if !entity_type.is_empty() {
+                rows.push(entity_type.clone());
+            }
+            if let Some(uuid) = uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
+                rows.push(uuid.to_owned());
+            }
+            rows
+        }
+    };
+    lines.retain(|line| !line.is_empty());
+    lines.truncate(MAX_CHAT_TOOLTIP_LINES);
+    lines
+        .into_iter()
+        .map(|line| clip_cells(&line, MAX_CHAT_TOOLTIP_CELLS))
+        .collect()
+}
+
+/// Tooltip box size (`width`, `height`) for one block of already-clipped rows:
+/// Vanilla's 4 px body padding plus the 2 px border on each side, one row
+/// pitch per line.
+pub fn chat_tooltip_size(lines: &[String]) -> (i32, i32) {
+    let widest = lines
+        .iter()
+        .map(|line| crate::draw::text_width(line, 1) as i32)
+        .max()
+        .unwrap_or(0);
+    let width = (widest + 8).max(16);
+    let height = (lines.len() as i32 * ROW_H + 6).max(ROW_H + 6);
+    (width, height)
+}
+
+// ---------------------------------------------------------------------------
 // Chat input + Brigadier completion
 // ---------------------------------------------------------------------------
 
@@ -538,6 +868,18 @@ pub struct ChatInputOverlay {
     /// `ChatRenderOptions::allows_line_with_hidden` when `hide_matched_names`
     /// is enabled.
     pub hidden_senders: Vec<String>,
+    /// Style-resolved chat-screen lines, oldest first, index-parallel to
+    /// [`crate::state::HudState::chat_lines`] while both logs hold the same
+    /// number of lines. This is what carries Vanilla `Component` styles,
+    /// `clickEvent`s, `hoverEvent`s and `insertion`s to the chat screen — the
+    /// plain `chat_lines` string stays the text-only mirror every other
+    /// consumer reads. The host pushes one line per chat entry and drops them
+    /// with the same eviction the text log uses.
+    pub screen_lines: Vec<ChatLine>,
+    /// Logical-px pointer position while the chat screen is open (vanilla
+    /// `Screen.mouseMoved`). The HUD resolves the hovered run from it and
+    /// paints that run's tooltip; `None` paints no hover state at all.
+    pub pointer: Option<[i32; 2]>,
 }
 
 impl ChatInputOverlay {
@@ -3196,5 +3538,163 @@ mod hotbar_attack_indicator_tests {
         let mut list = UiDrawList::new();
         let rep_sug = renderer.render_with_options(&snap, &opts, 854, 480, &mut list);
         assert!(rep_sug.regions.iter().any(|r| r.name == "chat.completion"));
+    }
+
+    // -----------------------------------------------------------------
+    // Chat component spans
+    // -----------------------------------------------------------------
+
+    /// `Screen.handleComponentClicked` hands a server-supplied string to the
+    /// OS browser, so only a plain http(s) URL may pass: every other scheme and
+    /// every character an OS command line would re-interpret is rejected.
+    #[test]
+    fn chat_open_url_rejects_every_scheme_but_plain_http_and_https() {
+        assert!(chat_open_url_allowed("https://example.com/rules"));
+        assert!(chat_open_url_allowed("http://example.com:8080/a?b=c#d"));
+
+        for rejected in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "ftp://example.com/x",
+            "https://",
+            "https:///path",
+            "https://:8080/",
+            "https://user@example.com/",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/$(id)",
+            "https://example.com/`id`",
+            "HTTPS://EXAMPLE.COM/",
+            " https://example.com/",
+        ] {
+            assert!(
+                !chat_open_url_allowed(rejected),
+                "{rejected:?} must not reach the OS URL handler"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_hover_tooltip_names_the_item_entity_or_text() {
+        assert_eq!(
+            chat_hover_tooltip_lines(&ChatHoverEvent::ShowText(vec![
+                "first".into(),
+                "second".into()
+            ])),
+            ["first", "second"],
+        );
+        assert_eq!(
+            chat_hover_tooltip_lines(&ChatHoverEvent::ShowItem {
+                id: "minecraft:diamond".into(),
+                count: 1,
+            }),
+            ["minecraft:diamond"],
+        );
+        assert_eq!(
+            chat_hover_tooltip_lines(&ChatHoverEvent::ShowItem {
+                id: "minecraft:diamond".into(),
+                count: 3,
+            }),
+            ["minecraft:diamond", "x3"],
+        );
+        assert_eq!(
+            chat_hover_tooltip_lines(&ChatHoverEvent::ShowEntity {
+                name: "Piggy".into(),
+                entity_type: "minecraft:pig".into(),
+                uuid: Some("a1b2c3d4-0000-0000-0000-00000000abcd".into()),
+            }),
+            [
+                "Piggy",
+                "minecraft:pig",
+                "a1b2c3d4-0000-0000-0000-00000000abcd"
+            ],
+        );
+        // Control characters never reach a tooltip row.
+        assert_eq!(
+            chat_hover_tooltip_lines(&ChatHoverEvent::ShowText(vec!["a\nb".into()])),
+            ["a b"],
+        );
+        // The row count is bounded.
+        let many = vec!["x".to_string(); MAX_CHAT_TOOLTIP_LINES + 5];
+        assert_eq!(
+            chat_hover_tooltip_lines(&ChatHoverEvent::ShowText(many)).len(),
+            MAX_CHAT_TOOLTIP_LINES
+        );
+    }
+
+    #[test]
+    fn chat_span_offset_hit_test_follows_the_painted_advance() {
+        let mut line = ChatLine::default();
+        line.push(ChatSpan {
+            bold: true,
+            ..ChatSpan::plain("Gold")
+        });
+        line.push(ChatSpan::plain(" 12"));
+        assert_eq!(line.text(), "Gold 12");
+
+        // Pen advance follows Vanilla's proportional glyph width (`draw::text_width`).
+        let gold_w = crate::draw::text_width("Gold", 1) as i32;
+        assert!(gold_w > 0);
+        assert_eq!(line.span_at_offset(0), Some(0));
+        assert_eq!(line.span_at_offset(gold_w - 1), Some(0));
+        assert_eq!(line.span_at_offset(gold_w), Some(1));
+        // A click past the last glyph stays on the last run.
+        assert_eq!(line.span_at_offset(4_096), Some(1));
+        assert_eq!(ChatLine::default().span_at_offset(0), None);
+
+        // Identical neighbouring runs merge instead of growing the line.
+        let mut merged = ChatLine::default();
+        merged.push(ChatSpan::plain("a"));
+        merged.push(ChatSpan::plain("b"));
+        assert_eq!(merged.spans.len(), 1);
+        assert_eq!(merged.text(), "ab");
+    }
+
+    #[test]
+    fn chat_tooltip_box_grows_with_the_widest_row() {
+        let (narrow_w, narrow_h) = chat_tooltip_size(&["ab".to_string()]);
+        let (wide_w, wide_h) = chat_tooltip_size(&["abcdefgh".to_string()]);
+        assert!(wide_w > narrow_w);
+        assert_eq!(narrow_h, wide_h);
+        // Two rows are one row pitch taller.
+        let (_, two_h) = chat_tooltip_size(&["ab".to_string(), "cd".to_string()]);
+        assert_eq!(two_h, narrow_h + ROW_H);
+    }
+
+    // -----------------------------------------------------------------
+    // Tab list geometry
+    // -----------------------------------------------------------------
+
+    /// Vanilla `PlayerTabOverlay` reserves 8 px of face plus a 1 px gap before
+    /// the name, on every row.
+    #[test]
+    fn tab_head_slot_is_eight_pixels_then_a_one_pixel_gap() {
+        assert_eq!(TAB_HEAD_SIZE, 8);
+        assert_eq!(TAB_HEAD_GAP, 1);
+        assert_eq!(TAB_HEAD_COLUMN, 9);
+        assert_eq!(tab_head_rect(10, 20), (10, 21, 8, 8));
+        assert_eq!(
+            tab_head_rect(10, 20).0 + TAB_HEAD_COLUMN,
+            19,
+            "the name starts 9 px right of the row origin",
+        );
+        assert_eq!(tab_face_sprite_key("Steve"), "player_face/Steve");
+        assert_eq!(tab_hat_sprite_key("Steve"), "player_hat/Steve");
+    }
+
+    /// Vanilla `Lists.partition(players, min(size, 20))`: a roster of 21 already
+    /// wraps into a second column of twenty-row bands.
+    #[test]
+    fn tab_grid_wraps_after_twenty_rows_per_column() {
+        assert_eq!((tab_rows_per_column(0), tab_column_count(0)), (1, 0));
+        assert_eq!((tab_rows_per_column(1), tab_column_count(1)), (1, 1));
+        assert_eq!((tab_rows_per_column(20), tab_column_count(20)), (20, 1));
+        assert_eq!((tab_rows_per_column(21), tab_column_count(21)), (20, 2));
+        assert_eq!((tab_rows_per_column(40), tab_column_count(40)), (20, 2));
+        assert_eq!((tab_rows_per_column(41), tab_column_count(41)), (20, 3));
+        assert_eq!((tab_rows_per_column(80), tab_column_count(80)), (20, 4));
+        assert_eq!(MAX_ROWS_PER_COLUMN, TAB_ROWS_PER_COLUMN);
     }
 }

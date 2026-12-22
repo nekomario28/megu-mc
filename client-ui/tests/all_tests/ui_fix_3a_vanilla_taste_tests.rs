@@ -351,9 +351,15 @@ fn hold_tab_player_list_uses_multiple_vanilla_columns() {
             .next()
             .unwrap_or_else(|| panic!("missing player label {needle}"))
     };
+    // Vanilla `PlayerTabOverlay` fills 20 rows per column before wrapping.
+    assert_eq!(
+        x_for("Player00"),
+        x_for("Player19"),
+        "first 20 players stay in column 0"
+    );
     assert!(
-        x_for("Player00") != x_for("Player15"),
-        "30 players must flow into a second vanilla tab-list column"
+        x_for("Player00") != x_for("Player20"),
+        "30 players must flow into a second vanilla tab-list column at row 20"
     );
 }
 

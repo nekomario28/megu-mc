@@ -890,6 +890,15 @@ impl<'a> SynthBlock<'a> {
             fluid && (!matches!(name, "water" | "lava") || matches!(property("level"), "0" | ""));
         let boxes = self.collision(&property, air || liquid);
         let full = boxes.as_slice() == [FULL_BOX];
+        // DEBT (AGENTS.md exception): vanilla's owner is `BlockStateBase.blocksMotion()`, which
+        // `assets/block_state_facts_1211.bin` bit 0x04 already carries per state — so the normal
+        // path answers it exactly and this branch never runs. Only this synthesizer, which exists
+        // for a checkout with no pinned table at all, needs a shape guess, and the eight families
+        // below are the blocks whose collision shape is non-empty while `blocksMotion()` is false.
+        // It cannot be data-derived: no behaviour-facts column answers the predicate (measured
+        // against the pinned jar: `!collision_empty && isSolidRender` disagrees on 475 blocks,
+        // `isSuffocating` on 446), and the remaining extractable column would be a per-block
+        // `blocksMotion` fact folded the way `walkPathLand` folds its states.
         let partial_motion_exception = matches!(
             name,
             "ladder"
@@ -907,7 +916,17 @@ impl<'a> SynthBlock<'a> {
             || name.ends_with("_wall")
             || name.ends_with("_pressure_plate");
         let occlude = !self.transparent && (self.full_bounds || full) && !air && !liquid;
-        let solid_render = occlude && (full || name == "soul_sand");
+        // `isSolidRender` is vanilla's solid full-cube renderer. A block with one state has one
+        // answer, so the pinned behaviour fact is that answer (it names `soul_sand` and `mud`,
+        // which render solid without a full collision cube). A block whose states disagree — a
+        // slab's `type`, snow's `layers` — keeps the shape formula, which is what the fact's own
+        // default-state provenance warns about.
+        let solid_render = match crate::block_behaviour_facts()
+            .and_then(|facts| facts.solid_render_of(name))
+        {
+            Some(fact) if props.is_empty() => fact,
+            _ => occlude && full,
+        };
         // `DoublePlantBlock` (sunflower/lilac/rose_bush/peony/tall_grass/
         // large_fern/tall_seagrass/pitcher_plant): derived directly from the
         // loaded state schema — the exact vanilla blocks whose sole property
@@ -916,29 +935,13 @@ impl<'a> SynthBlock<'a> {
             && props[0].name == "half"
             && props[0].vals.iter().any(|v| v == "upper")
             && props[0].vals.iter().any(|v| v == "lower");
+        // `BlockStateBase.canBeReplaced()` is the pinned per-block fact. `air` and `liquid` are
+        // the registry's own flags, so a checkout without the generated artifact still refuses to
+        // overwrite anything but an empty or fluid cell instead of claiming every cell is free.
         let replaceable = air
             || liquid
-            || matches!(
-                name,
-                "short_grass"
-                    | "tall_grass"
-                    | "fern"
-                    | "large_fern"
-                    | "dead_bush"
-                    | "seagrass"
-                    | "tall_seagrass"
-                    | "fire"
-                    | "soul_fire"
-                    | "snow"
-                    | "vine"
-                    | "glow_lichen"
-                    | "light"
-                    | "structure_void"
-                    | "warped_roots"
-                    | "crimson_roots"
-                    | "nether_sprouts"
-                    | "hanging_roots"
-            );
+            || crate::block_behaviour_facts()
+                .is_some_and(|facts| facts.can_be_replaced(name));
         let flag = |set, mask| if set { mask } else { 0u8 };
         let mut opacity = self.opacity;
         if solid_render && name.ends_with("_slab") {
@@ -1523,23 +1526,23 @@ impl BReg {
                     k
                 }
             };
-            // The asset has no behaviour field, so this is the one hand-written table in
-            // the registry. It lives here, next to the data it accompanies, rather than at
-            // the call site, so the dispatch is an integer compare and a behaviour is added
-            // by one line instead of a new branch in the tick.
+            // The pack's per-block assets carry no behaviour column, so the behaviour id is
+            // resolved from the owning vanilla owner of each behaviour: the falling family from
+            // the pinned `FallingBlock` class membership
+            // (`assets/block_behaviour_facts_1211.json`'s `isFallingBlock`) and the sugar-cane
+            // random-tick growth from the block itself. It lives here, next to the data it
+            // accompanies, so the dispatch is an integer compare.
             reg.behaviour.push(match name.as_str() {
                 "minecraft:sugar_cane" => B_SUGAR_CANE,
-                "minecraft:sand"
-                | "minecraft:red_sand"
-                | "minecraft:gravel"
-                | "minecraft:anvil"
-                | "minecraft:chipped_anvil"
-                | "minecraft:damaged_anvil"
-                | "minecraft:suspicious_sand"
-                | "minecraft:suspicious_gravel"
-                | "minecraft:dragon_egg" => B_FALLING,
-                n if n.ends_with("_concrete_powder") => B_FALLING,
-                _ => B_NONE,
+                n => {
+                    if crate::block_behaviour_facts()
+                        .is_some_and(|facts| facts.is_falling_block(n))
+                    {
+                        B_FALLING
+                    } else {
+                        B_NONE
+                    }
+                }
             });
             reg.tool_kind
                 .push(from_material.or(from_tools).unwrap_or(-1));
@@ -2427,39 +2430,48 @@ impl BReg {
     pub(crate) fn is_collision_shape_full_block(&self, st: u32) -> bool {
         self.pred_of(st) & FACT_COLLISION_FULL != 0
     }
-    /// Pinned `BlockStateBase.isRedstoneConductor(level, pos)` (`dtb$a.g`):
-    /// default in `BlockBehaviour.Properties` is `blocksMotion && isCollisionShapeFullBlock`,
-    /// overridden in `Blocks.<clinit>` to `always` for `mud` and `soul_sand`, and `never` for
-    /// glass, stained_glass, tinted_glass, ice, frosted_ice, beacon, leaves, copper grates,
-    /// copper bulbs, glowstone, sea_lantern, redstone_block, tnt, observer, piston, and
-    /// sticky_piston. Verified across all 26,684 states of the pinned 1.21.1 server jar.
+    /// Pinned `BlockStateBase.isRedstoneConductor(level, pos)` (`dtb$a.g`).
+    ///
+    /// VANILLA OWNER: `BlockBehaviour.Properties.isRedstoneConductor`'s builder default
+    /// (`blocksMotion && isCollisionShapeFullBlock`) plus the per-block overrides
+    /// `Blocks.<clinit>` installs — `always` for `mud` and `soul_sand`, `never` for glass, the
+    /// stained and tinted glasses, ice, frosted ice, leaves, copper grates, copper bulbs, beacon,
+    /// glowstone, sea lantern, redstone block, TNT, observer, piston and sticky piston. Verified
+    /// across all 26,684 states of the pinned 1.21.1 server jar.
+    /// MEGU OWNER: `assets/block_behaviour_facts_1211.json`'s `isRedstoneConductor`
+    /// (`tools/block_behaviour_facts.py`, read on each block's default state) for which side of
+    /// the override the block is on, and this function's shape formula for every state — a
+    /// slab's `type=double` half and a piston's `extended` head still answer their own state,
+    /// because the fact's provenance is the default state alone.
     pub(crate) fn is_redstone_conductor(&self, st: u32) -> bool {
-        let name = self.name_of(st);
-        if matches!(name, "minecraft:mud" | "minecraft:soul_sand") {
-            return true;
-        }
-        if matches!(
-            name,
-            "minecraft:glass"
-                | "minecraft:tinted_glass"
-                | "minecraft:ice"
-                | "minecraft:frosted_ice"
-                | "minecraft:beacon"
-                | "minecraft:glowstone"
-                | "minecraft:sea_lantern"
-                | "minecraft:redstone_block"
-                | "minecraft:tnt"
-                | "minecraft:observer"
-                | "minecraft:piston"
-                | "minecraft:sticky_piston"
-        ) || name.ends_with("_stained_glass")
-            || name.ends_with("_leaves")
-            || name.ends_with("copper_grate")
-            || name.ends_with("copper_bulb")
-        {
-            return false;
+        if let Some(override_) = self.redstone_conductor_override(st) {
+            return override_;
         }
         self.blocks_motion(st) && self.is_collision_shape_full_block(st)
+    }
+
+    /// The block-level side of vanilla's `isRedstoneConductor` override, or `None` when the block
+    /// keeps the builder default and the shape formula answers every state.
+    ///
+    /// The classification is measured, not listed: the pinned default-state fact against the
+    /// formula's own answer for that same state. They disagree exactly for a block vanilla
+    /// overrode to `always` or `never`, and agree for every block left on the default — including
+    /// the shape-varying families the fact cannot speak for. The block and its default state are
+    /// read from the dense columns the state already has, so this is two indexed loads and one
+    /// hash look-up rather than a name allocation.
+    ///
+    /// A checkout with no generated artifact classifies nothing, so every block keeps the builder
+    /// default and the loader's single log line names the generator to run. That mode answers the
+    /// default for every fact-driven behaviour in this crate — friction, redstone components, the
+    /// replaceable set, the falling set — so it is the same degraded mode, not a second one.
+    fn redstone_conductor_override(&self, st: u32) -> Option<bool> {
+        let facts = crate::block_behaviour_facts()?;
+        let bi = *self.st_blk.get(st as usize)? as usize;
+        let name = self.bname.get(bi)?.as_str();
+        let fact = facts.redstone_conductor_of(name)?;
+        let default = *self.dfl.get(bi)?;
+        let formula = self.blocks_motion(default) && self.is_collision_shape_full_block(default);
+        (fact != formula).then_some(fact)
     }
     /// Pinned `isFaceSturdy(level, pos, direction, supportType)`. `direction` uses the native
     /// DOWN/UP/NORTH/SOUTH/WEST/EAST indices. `Support::Center` is the `canSupportCenter`
@@ -3013,6 +3025,12 @@ impl BReg {
     /// promoted. Exactly eleven `Blocks` identities in the pinned version — the set
     /// is by block, so the other fence woods, glass panes and the soul/redstone torch
     /// family are deliberately absent.
+    ///
+    /// DEBT (AGENTS.md exception): the set is a code identity list, not a tag — `#minecraft:fences`
+    /// holds the newer woods this set deliberately omits, so reading the tag would broaden it, and
+    /// no property, `block_state_facts` column or `block_behaviour_facts` column names it. The
+    /// missing piece is one extractor column (`shapeCheckBlock`) from a `StructurePiece` reflect in
+    /// `tools/block_state_facts_from_jar.py`; until then this list is the hand-carried copy.
     pub(crate) fn needs_postprocess_shape(&self, st: u32) -> bool {
         matches!(
             self.name_of(st),
@@ -4927,6 +4945,145 @@ mod synthesized_block_registry_tests {
         let furnace = reg.state_of("furnace", None);
         assert_eq!(reg.luminance_of(furnace), 0);
         assert_eq!(reg.luminance_of(reg.with_prop(furnace, "lit", "true")), 13);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The behaviour id, the replaced-ability predicate and the solid-render predicate the
+    /// synthesizer used to spell as hand-written vanilla tables come from the pinned behaviour
+    /// artifact, so a block the list forgot is answered by the jar's class rather than by the
+    /// list's silence.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn pinned_behaviour_facts_drive_the_falling_replaceable_and_render_predicates() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let bytes = fs::read(VersionAssetPaths::default_pack().blocks).unwrap();
+        let (dir, paths) = local_pack("pinned-behaviour", &bytes);
+        let reg = BReg::load_paths(&paths).unwrap();
+        let behaviour = |name: &str| reg.behaviour_of(reg.state_of(name, None));
+
+        // The `FallingBlock` class: the three anvils, the concrete powders and the dragon egg.
+        for name in [
+            "sand",
+            "red_sand",
+            "gravel",
+            "anvil",
+            "chipped_anvil",
+            "damaged_anvil",
+            "dragon_egg",
+            "white_concrete_powder",
+            "black_concrete_powder",
+        ] {
+            assert_eq!(behaviour(name), B_FALLING, "{name} is a FallingBlock");
+        }
+        // `suspicious_sand`/`suspicious_gravel` are `BrushableBlock`s, so the class membership
+        // says they never fall; the same artifact names the block entity that owns them, which is
+        // the fact the hand-written table had wrong.
+        let facts = crate::block_behaviour_facts().expect("artifact loaded");
+        for name in ["suspicious_sand", "suspicious_gravel"] {
+            assert_eq!(behaviour(name), B_NONE, "{name} is not a FallingBlock");
+            assert_eq!(
+                facts.block(name).and_then(|fact| fact.block_entity_type),
+                Some("minecraft:brushable_block"),
+                "{name}"
+            );
+        }
+        assert_eq!(behaviour("sugar_cane"), B_SUGAR_CANE);
+        assert_eq!(behaviour("stone"), B_NONE);
+
+        // `canBeReplaced`: a placement may overwrite these cells and may not overwrite those.
+        for name in [
+            "air",
+            "cave_air",
+            "void_air",
+            "water",
+            "lava",
+            "short_grass",
+            "seagrass",
+            "snow",
+            "vine",
+            "glow_lichen",
+            "structure_void",
+            "crimson_roots",
+        ] {
+            assert!(
+                reg.is_replaceable(reg.state_of(name, None)),
+                "{name} is replaceable in vanilla"
+            );
+        }
+        for name in ["stone", "oak_planks", "glass", "bedrock", "cactus", "oak_slab"] {
+            assert!(
+                !reg.is_replaceable(reg.state_of(name, None)),
+                "{name} is not replaceable in vanilla"
+            );
+        }
+
+        // `isSolidRender`: the two blocks that render solid without a full collision cube are
+        // the ones the shape formula used to miss (the table had `soul_sand` named by hand and
+        // `mud` not at all), and the thin shapes stay non-solid.
+        for name in ["soul_sand", "mud", "stone", "glowstone"] {
+            assert!(
+                reg.is_solid_render(reg.state_of(name, None)),
+                "{name} renders solid"
+            );
+        }
+        for name in ["glass", "ladder", "chain", "hopper", "torch"] {
+            assert!(
+                !reg.is_solid_render(reg.state_of(name, None)),
+                "{name} is not a solid renderer"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `isRedstoneConductor`'s per-block override is measured from the artifact instead of a
+    /// hand-written block list, and a shape-varying state still answers the builder default.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn pinned_redstone_conductor_override_matches_the_vanilla_blocks() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let bytes = fs::read(VersionAssetPaths::default_pack().blocks).unwrap();
+        let (dir, paths) = local_pack("pinned-conductor", &bytes);
+        let reg = BReg::load_paths(&paths).unwrap();
+        for name in [
+            "glass",
+            "tinted_glass",
+            "white_stained_glass",
+            "ice",
+            "frosted_ice",
+            "beacon",
+            "glowstone",
+            "sea_lantern",
+            "redstone_block",
+            "tnt",
+            "observer",
+            "piston",
+            "sticky_piston",
+            "oak_leaves",
+            "cherry_leaves",
+            "copper_grate",
+            "copper_bulb",
+        ] {
+            assert!(
+                !reg.is_redstone_conductor(reg.state_of(name, None)),
+                "{name} never conducts"
+            );
+        }
+        for name in ["stone", "dirt", "oak_planks", "sandstone", "mud", "soul_sand"] {
+            assert!(
+                reg.is_redstone_conductor(reg.state_of(name, None)),
+                "{name} conducts"
+            );
+        }
+        // A slab's default `type=bottom` half agrees with its block-level fact, so no override is
+        // classified and the formula answers every state: the `type=double` half is the full cube
+        // the builder default names.
+        let slab = reg.state_of("oak_slab", None);
+        assert!(!reg.is_redstone_conductor(slab));
+        assert!(reg.is_redstone_conductor(reg.with_prop(slab, "type", "double")));
         fs::remove_dir_all(dir).unwrap();
     }
 }

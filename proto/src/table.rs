@@ -23,7 +23,8 @@ use std::fmt;
 use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue as Json};
 
 use crate::data_v767::{
-    V767_BLOCKS, V767_COMPONENTS, V767_ENTITY_TYPES, V767_ITEMS, V767_MENUS, V767_PACKETS,
+    V767_BLOCKS, V767_COMPONENTS, V767_CUSTOM_STATS, V767_ENTITY_TYPES, V767_ITEMS, V767_MENUS,
+    V767_PACKETS,
 };
 use crate::data_v777::{V777_COMPONENTS, V777_MENUS, V777_PACKETS};
 use crate::wire::ProtoError;
@@ -199,7 +200,9 @@ impl ProtocolTable {
     /// `src/play_protocol.rs`/`src/menus_and_items.rs`/`src/entity_registry.rs`
     /// put on the wire today; `minecraft:item` mirrors `ITEM_NAMES` (verified
     /// against the 1.21.1 vanilla registry) and `minecraft:block` mirrors the
-    /// `blocks_1211.json` asset order.
+    /// `blocks_1211.json` asset order. `minecraft:custom_stat` is the server
+    /// jar's own `DataGenerator --reports` registry, so the award path resolves
+    /// every statistic id from here rather than from a literal.
     pub fn v767_builtin() -> Self {
         let mut table = Self::new();
         table.protocol_version = Some(767);
@@ -218,6 +221,10 @@ impl ProtocolTable {
         table.insert_registry(
             "minecraft:data_component_type",
             Registry::from_dense_names(&V767_COMPONENTS),
+        );
+        table.insert_registry(
+            "minecraft:custom_stat",
+            Registry::from_dense_names(&V767_CUSTOM_STATS),
         );
         table
     }
@@ -696,6 +703,57 @@ mod tests {
             Some(0)
         );
         assert_eq!(t.registry_id("minecraft:block", "minecraft:air"), Some(0));
+    }
+
+    #[test]
+    fn v767_custom_stat_ids_match_the_vanilla_registry() {
+        let t = ProtocolTable::v767_builtin();
+        // `BuiltInRegistries.CUSTOM_STAT` is bootstrap code (`Stats.register`),
+        // so these ids come from the pinned 1.21.1 server jar's
+        // `DataGenerator --reports` dump. Every Wave 2 statistic the award path
+        // sends is one of them, and a wrong id here awards the wrong row.
+        for (name, id) in [
+            ("minecraft:play_time", 1),
+            ("minecraft:walk_one_cm", 6),
+            ("minecraft:jump", 21),
+            ("minecraft:damage_dealt", 23),
+            ("minecraft:damage_taken", 26),
+            ("minecraft:deaths", 30),
+            ("minecraft:traded_with_villager", 36),
+            ("minecraft:interact_with_crafting_table", 56),
+            ("minecraft:open_chest", 57),
+            ("minecraft:sleep_in_bed", 58),
+            ("minecraft:raid_win", 70),
+            ("minecraft:interact_with_smithing_table", 74),
+        ] {
+            assert_eq!(
+                t.registry_id("minecraft:custom_stat", name),
+                Some(id),
+                "{name}"
+            );
+        }
+        // The registry is the extracted table index for index, forward and back.
+        let registry = t.registry("minecraft:custom_stat").unwrap();
+        assert_eq!(
+            registry.len(),
+            u32::try_from(V767_CUSTOM_STATS.len()).unwrap()
+        );
+        assert_eq!(
+            V767_CUSTOM_STATS.len(),
+            75,
+            "vanilla 1.21.1 registers 75 custom statistics"
+        );
+        for (id, name) in V767_CUSTOM_STATS.iter().enumerate() {
+            let name = *name;
+            let id = id as u32;
+            assert_eq!(registry.id(name), Some(id), "{name}");
+            assert_eq!(registry.name(id), Some(name), "{name}");
+        }
+        // A name the vanilla registry does not hold is a miss, never a guess.
+        assert_eq!(
+            t.registry_id("minecraft:custom_stat", "minecraft:not_a_stat"),
+            None
+        );
     }
 
     #[test]

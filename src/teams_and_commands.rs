@@ -13,6 +13,15 @@
 /// Vanilla `ChatFormatting` in wire-id order. Only 0..=15 (the named colours)
 /// and 21 (`reset`) are legal team colours; the formatting codes (16..=20) are
 /// rejected by `team_color_id` just like the vanilla brigadier suggestion set.
+///
+/// Vanilla owner: `net.minecraft.ChatFormatting`. The pinned 1.21.1 jar carries it as an
+/// enum whose `<clinit>` builds the ordinal order, and the serialized spelling is derived
+/// (`name().toLowerCase(Locale.ROOT)` with `[^a-z]` stripped) rather than stored — no
+/// datapack or jar-data document enumerates either, so this stays a code table and is
+/// debt, not parity completion. `tools/vanilla_data/Extract.java` is the extractor that
+/// should own it: it already maps yarn names onto the pinned jar and has an `enumConst`
+/// helper, so the order and the spellings can be dumped into a generated asset this file
+/// reads.
 const TEAM_FORMATTING_NAMES: [&str; 22] = [
     "black",
     "dark_blue",

@@ -349,6 +349,11 @@ pub enum Screen {
     /// recipe and resource browser — draw and input are delegated
     /// to [`UiState::recipe_browser`].
     RecipeBrowser,
+    /// Vanilla 1.21.1 `PackSelectionScreen` (Resource Packs): the available ⇄
+    /// selected pack lists — draw and input are delegated to
+    /// [`UiState::resource_packs`], and `Done` reports
+    /// [`UiAction::ApplyResourcePacks`].
+    ResourcePacks,
     /// In-game HUD (hotbar, vitals, bossbars, chat, tab list).
     InGameHud,
     /// Death & respawn screen (vanilla `DeathScreen`): driven by
@@ -3603,6 +3608,16 @@ pub enum UiAction {
     /// The recipe & resource browser produced a host action (crafting
     /// grid transfer). `Close` is flattened into [`UiAction::Back`].
     RecipeBrowser(crate::recipe_browser::RecipeBrowserAction),
+    /// Open the dedicated vanilla [`Screen::ResourcePacks`] screen — the
+    /// Resource Packs entry of the settings grid, or a host hotkey/menu entry.
+    OpenResourcePacks,
+    /// The Resource Packs screen's `Done`: persist this ordered pack stack
+    /// (`resourcePacks` in `options.txt`, highest priority first) and reload
+    /// the resource manager.
+    ApplyResourcePacks(Vec<String>),
+    /// The Resource Packs screen's `Open Pack Folder`: open
+    /// `<gameDir>/resourcepacks` in the OS file manager.
+    OpenResourcePackFolder,
     /// The claim-map overlay asks the host to run a claims operation
     /// (`claim`/`unclaim`/`SetPlayerPermission`/`RevokePlayer`) on the
     /// `ClaimsWorld` channel. `Close` is flattened into an internal
@@ -3758,6 +3773,10 @@ pub enum WidgetId {
     SettingsDone,
     SettingsAboutMegu,
     SettingsMods,
+    /// The vanilla options grid's `Resource Packs...` cell — opens the
+    /// dedicated [`Screen::ResourcePacks`] screen (vanilla `PackSelectionScreen`),
+    /// not the Mods & Packs manager.
+    SettingsResourcePacks,
     // About Megu
     AboutBack,
     TabVideo,
@@ -4036,6 +4055,9 @@ pub enum WidgetId {
     /// Native chrome on the recipe browser: the close/back button the
     /// sub-screen itself does not provide.
     RecipeBrowserDone,
+    /// A widget inside the vanilla Resource Packs (`PackSelectionScreen`)
+    /// screen — a pack row, one of its hover arrows, or a footer button.
+    ResourcePack(crate::resource_packs_screen::PackHit),
     // Server-driven sign editor overlay chrome.
     SignEditorDone,
     // In-game HUD (present only while a crafting conflict is active)
@@ -5378,6 +5400,12 @@ pub struct UiState {
     /// ([`Screen::RecipeBrowser`]). The host fills `index`/`machine_tutorial`;
     /// `lang`/`ui_scale` are re-synced every frame.
     pub recipe_browser: crate::recipe_browser::RecipeBrowserState,
+    /// The vanilla Resource Packs screen ([`Screen::ResourcePacks`],
+    /// `PackSelectionScreen`). The host fills `available`/`selected` from its
+    /// pack discovery and performs [`UiAction::ApplyResourcePacks`];
+    /// `ui_scale` is re-synced from this state on every
+    /// [`render`](Self::render).
+    pub resource_packs: crate::resource_packs_screen::ResourcePacksState,
 
     /// Bounded top-right toast stack
     /// ([`crate::qol_helpers::ToastQueue`]); rendered by
@@ -5480,6 +5508,7 @@ impl Default for UiState {
             startup_timeline: None,
             mod_manager: crate::mod_manager::ModManagerState::default(),
             recipe_browser: crate::recipe_browser::RecipeBrowserState::default(),
+            resource_packs: crate::resource_packs_screen::ResourcePacksState::default(),
             toasts: crate::qol_helpers::ToastQueue::default(),
             keybinds: crate::qol_helpers::KeyBindings::vanilla_defaults(),
             keybinds_view: KeyBindsView::Overview,
@@ -5912,6 +5941,7 @@ impl UiState {
         self.recipe_browser.lang = lang;
         self.recipe_browser.ui_scale = self.ui_scale;
         self.sync_recipe_browser_locale();
+        self.resource_packs.ui_scale = self.ui_scale;
         let mut regions = std::mem::take(&mut self.hit_regions);
         layout::layout_screen_into_with_gui_atlas(
             self,
@@ -6114,6 +6144,17 @@ impl UiState {
         self.sync_recipe_browser_locale();
         self.navigate(Screen::RecipeBrowser);
         vec![UiAction::OpenScreen(Screen::RecipeBrowser)]
+    }
+
+    /// Open the vanilla Resource Packs screen (`PackSelectionScreen`) — the
+    /// settings grid's `Resource Packs...` cell or a host menu entry. The
+    /// screen resolves `ui_scale` from this state on every
+    /// [`render`](Self::render); the host owns the pack lists themselves.
+    pub fn open_resource_packs(&mut self) -> Vec<UiAction> {
+        self.resource_packs.ui_scale = self.ui_scale;
+        self.resource_packs.hovered = None;
+        self.navigate(Screen::ResourcePacks);
+        vec![UiAction::OpenScreen(Screen::ResourcePacks)]
     }
 
     /// The 4 KiB redacted crash report preview shown on
@@ -6482,6 +6523,7 @@ impl UiState {
             match self.screen {
                 Screen::ModManager => return self.forward_to_mod_manager(ev),
                 Screen::RecipeBrowser => return self.forward_to_recipe_browser(ev),
+                Screen::ResourcePacks => return self.forward_to_resource_packs(ev),
                 _ => {}
             }
         }
@@ -6643,6 +6685,61 @@ impl UiState {
             }
         }
         out
+    }
+
+    /// Resource-packs counterpart of
+    /// [`forward_to_recipe_browser`](Self::forward_to_recipe_browser).
+    /// `PackSelectionScreen` owns its rows, arrows and the footer pair, so the
+    /// raw event goes to the screen and its three host-visible outcomes are
+    /// translated here.
+    fn forward_to_resource_packs(&mut self, ev: UiInputEvent) -> Vec<UiAction> {
+        match ev {
+            UiInputEvent::Click { x, y } => {
+                if let Some(region) = self.hit_regions.iter().find(|r| r.contains(x, y)).copied() {
+                    if !matches!(region.id, WidgetId::ResourcePack(_)) {
+                        return self.handle_click(x, y);
+                    }
+                }
+            }
+            UiInputEvent::MouseMove { x, y } => {
+                self.hover = self
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.contains(x, y))
+                    .map(|r| r.id);
+            }
+            _ => {}
+        }
+        let acts = self
+            .resource_packs
+            .handle_input(ev, self.render_w, self.render_h);
+        let mut out = Vec::with_capacity(acts.len());
+        for action in acts {
+            out.extend(self.dispatch_resource_packs_action(action));
+        }
+        out
+    }
+
+    /// Translate one `PackSelectionScreen` outcome into the host's
+    /// [`UiAction`]s, performing the screen's own Back transition.
+    fn dispatch_resource_packs_action(
+        &mut self,
+        action: crate::resource_packs_screen::ResourcePacksAction,
+    ) -> Vec<UiAction> {
+        match action {
+            crate::resource_packs_screen::ResourcePacksAction::ApplyAndClose(selection) => {
+                self.resource_packs.mark_clean();
+                self.back();
+                vec![UiAction::ApplyResourcePacks(selection), UiAction::Back]
+            }
+            crate::resource_packs_screen::ResourcePacksAction::OpenPackFolder => {
+                vec![UiAction::OpenResourcePackFolder]
+            }
+            crate::resource_packs_screen::ResourcePacksAction::CloseNoChange => {
+                self.back();
+                vec![UiAction::Back]
+            }
+        }
     }
 
     fn handle_click(&mut self, x: i32, y: i32) -> Vec<UiAction> {
@@ -7462,6 +7559,15 @@ impl UiState {
 
     /// Click-activation dispatch: `x`/`y` matter for sliders.
     fn activate(&mut self, id: WidgetId, x: i32, _y: i32, rect: UiRect) -> Vec<UiAction> {
+        // The Resource Packs screen's rows, arrows and footer buttons are its
+        // own hits: keyboard/gamepad focus activation runs the same
+        // `apply_hit` path the pointer does.
+        if let WidgetId::ResourcePack(hit) = id {
+            return match self.resource_packs.apply_hit(hit) {
+                Some(action) => self.dispatch_resource_packs_action(action),
+                None => Vec::new(),
+            };
+        }
         if let Some(actions) = self.activate_title(id) {
             return actions;
         }
@@ -8017,6 +8123,7 @@ impl UiState {
             WidgetId::AboutBack => self.back_action(),
             WidgetId::SettingsAboutMegu => self.open_screen(Screen::AboutMegu),
             WidgetId::SettingsMods => self.open_mod_manager(),
+            WidgetId::SettingsResourcePacks => self.open_resource_packs(),
             WidgetId::TabVideo => self.select_tab(SettingsTab::Video),
             WidgetId::TabAudio => self.select_tab(SettingsTab::Audio),
             WidgetId::TabShaders => self.select_tab(SettingsTab::Shaders),
@@ -11616,5 +11723,73 @@ mod vanilla_option_settings_tests {
         assert_eq!(ui.advancements.active_tab, AdvancementTab::Nether);
         assert_eq!(ui.advancements.tab_progress(AdvancementTab::Story), (1, 1));
         assert_eq!(ui.advancements.tab_progress(AdvancementTab::Nether), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod resource_packs_screen_state_tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_resource_packs_screen_navigates_and_escape_returns() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        let actions = ui.open_resource_packs();
+        assert_eq!(actions, vec![UiAction::OpenScreen(Screen::ResourcePacks)]);
+        assert_eq!(ui.screen, Screen::ResourcePacks);
+        assert_eq!(ui.resource_packs.ui_scale, ui.ui_scale);
+        // Vanilla `PackSelectionScreen` Escape: back one screen, pack stack
+        // untouched.
+        assert_eq!(
+            ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape)),
+            vec![UiAction::Back]
+        );
+        assert_eq!(ui.screen, Screen::Settings(SettingsTab::Video));
+        assert!(!ui.resource_packs.dirty);
+    }
+
+    #[test]
+    fn applying_the_resource_pack_stack_reports_the_host_action() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        ui.open_resource_packs();
+        ui.resource_packs =
+            crate::resource_packs_screen::ResourcePacksState::new(
+                vec![crate::resource_packs_screen::ResourcePackEntry::new(
+                    "file/alpha.zip",
+                    "Alpha",
+                    "Bright cartoon look",
+                )],
+                vec![
+                    crate::resource_packs_screen::ResourcePackEntry::vanilla_builtin(),
+                ],
+            );
+        assert!(ui.resource_packs.select_pack("file/alpha.zip"));
+        assert!(ui.resource_packs.dirty);
+        let selection = ui.resource_packs.selected_ids();
+        let actions = ui.dispatch_resource_packs_action(
+            crate::resource_packs_screen::ResourcePacksAction::ApplyAndClose(selection),
+        );
+        assert_eq!(
+            actions,
+            vec![
+                UiAction::ApplyResourcePacks(vec![
+                    "vanilla".to_owned(),
+                    "file/alpha.zip".to_owned()
+                ]),
+                UiAction::Back,
+            ]
+        );
+        assert!(!ui.resource_packs.dirty);
+        assert_eq!(ui.screen, Screen::Settings(SettingsTab::Video));
+    }
+
+    #[test]
+    fn the_open_pack_folder_action_reaches_the_host() {
+        let mut ui = UiState::new();
+        let actions = ui.dispatch_resource_packs_action(
+            crate::resource_packs_screen::ResourcePacksAction::OpenPackFolder,
+        );
+        assert_eq!(actions, vec![UiAction::OpenResourcePackFolder]);
     }
 }

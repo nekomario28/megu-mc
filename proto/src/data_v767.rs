@@ -4,10 +4,11 @@
 // name tables megu already drives its wire path with (`blocks_1211.json`,
 // `src/menus_and_items.rs` ITEM_NAMES, `src/entity_registry.rs`
 // ENTITY_REGISTRY_1211); `minecraft:menu` and `minecraft:data_component_type`
-// follow the vanilla registry order, and every entry the codebase exercises on
-// the wire is cross-checked against it. Packet names are the Mojang class name
-// minus its `Clientbound`/`Serverbound` prefix; every id megu sends or
-// receives appears here under the same numeric value.
+// follow the vanilla registry order, `minecraft:custom_stat` the pinned server
+// jar's own `DataGenerator --reports` dump, and every entry the codebase
+// exercises on the wire is cross-checked against it. Packet names are the
+// Mojang class name minus its `Clientbound`/`Serverbound` prefix; every id megu
+// sends or receives appears here under the same numeric value.
 use crate::table::{PacketDir, PacketPhase};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -595,6 +596,27 @@ pub(crate) static V767_COMPONENTS: [&str; 57] = [
 /// from the table instead of carrying its own copy of the literal — the
 /// duplication that lets a table growth leave a `Slot` skipper one id behind.
 pub const V767_COMPONENT_COUNT: usize = V767_COMPONENTS.len();
+
+/// minecraft:custom_stat names, index = protocol id (1.21.1).
+///
+/// `BuiltInRegistries.CUSTOM_STAT` is filled by code (`Stats.register`), so no
+/// `assets/` table carries it; these rows are the pinned 1.21.1 server jar's own
+/// `DataGenerator --reports` dump of `minecraft:custom_stat`, sorted by
+/// `protocol_id` (dense, no gaps). Every statistic the award path resolves —
+/// `play_time`, `walk_one_cm`, `deaths`, `interact_with_*`, `open_*` — reads its
+/// wire id here instead of a transcribed literal.
+pub const V767_CUSTOM_STATS: [&str; 75] = [
+    "minecraft:leave_game", "minecraft:play_time", "minecraft:total_world_time", "minecraft:time_since_death", "minecraft:time_since_rest", "minecraft:sneak_time", "minecraft:walk_one_cm", "minecraft:crouch_one_cm",
+    "minecraft:sprint_one_cm", "minecraft:walk_on_water_one_cm", "minecraft:fall_one_cm", "minecraft:climb_one_cm", "minecraft:fly_one_cm", "minecraft:walk_under_water_one_cm", "minecraft:minecart_one_cm", "minecraft:boat_one_cm",
+    "minecraft:pig_one_cm", "minecraft:horse_one_cm", "minecraft:aviate_one_cm", "minecraft:swim_one_cm", "minecraft:strider_one_cm", "minecraft:jump", "minecraft:drop", "minecraft:damage_dealt",
+    "minecraft:damage_dealt_absorbed", "minecraft:damage_dealt_resisted", "minecraft:damage_taken", "minecraft:damage_blocked_by_shield", "minecraft:damage_absorbed", "minecraft:damage_resisted", "minecraft:deaths", "minecraft:mob_kills",
+    "minecraft:animals_bred", "minecraft:player_kills", "minecraft:fish_caught", "minecraft:talked_to_villager", "minecraft:traded_with_villager", "minecraft:eat_cake_slice", "minecraft:fill_cauldron", "minecraft:use_cauldron",
+    "minecraft:clean_armor", "minecraft:clean_banner", "minecraft:clean_shulker_box", "minecraft:interact_with_brewingstand", "minecraft:interact_with_beacon", "minecraft:inspect_dropper", "minecraft:inspect_hopper", "minecraft:inspect_dispenser",
+    "minecraft:play_noteblock", "minecraft:tune_noteblock", "minecraft:pot_flower", "minecraft:trigger_trapped_chest", "minecraft:open_enderchest", "minecraft:enchant_item", "minecraft:play_record", "minecraft:interact_with_furnace",
+    "minecraft:interact_with_crafting_table", "minecraft:open_chest", "minecraft:sleep_in_bed", "minecraft:open_shulker_box", "minecraft:open_barrel", "minecraft:interact_with_blast_furnace", "minecraft:interact_with_smoker", "minecraft:interact_with_lectern",
+    "minecraft:interact_with_campfire", "minecraft:interact_with_cartography_table", "minecraft:interact_with_loom", "minecraft:interact_with_stonecutter", "minecraft:bell_ring", "minecraft:raid_trigger", "minecraft:raid_win", "minecraft:interact_with_anvil",
+    "minecraft:interact_with_grindstone", "minecraft:target_hit", "minecraft:interact_with_smithing_table",
+];
 
 /// Protocol-767 item name by dense registry id.
 pub fn item_name_by_id(id: u32) -> Option<&'static str> {

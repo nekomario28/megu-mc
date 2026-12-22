@@ -948,7 +948,7 @@ fn builtin_dimension_spec(dim: DimId) -> Option<DimensionSpec> {
         monster_spawn_light_level: 0,
         monster_spawn_block_light_limit: 0,
         generator: CustomGeneratorKind::Void {
-            biome_id: PLAINS_BIOME_ID,
+            biome_id: plains_biome_id(),
         },
         default_biome: None,
         custom_noise_settings: None,
@@ -6756,21 +6756,35 @@ impl Gen {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "<none>".to_string())
                 ));
-                // The official JAR stores the preset name and biome JSONs, while Java
-                // builds the interval tree in code. Never collapse the dimension to one
-                // biome: use the deterministic climate anchors until the exported tree is
-                // present. Nether's anchors are the exact vanilla parameter points.
-                let (names, ids, leaf_ps, tree) = fallback_climate_tree(preset);
-                eprintln!(
-                    "[wg] {} biome tree unavailable; using deterministic multi-biome climate fallback ({} biomes)",
-                    preset.name(),
-                    names.len()
-                );
+                // Vanilla builds this interval tree in Java code (`OverworldBiomeBuilder`),
+                // so a zero-setup install carrying only `1.21.1.jar` has no
+                // `multi_noise_biome_tree.json` on disk. Synthesize an observable,
+                // data-driven climate tree purely from the JAR's loaded biome tags
+                // (`#minecraft:is_<preset>`) and each biome JSON's `temperature`/`downfall`
+                // so zero-setup singleplayer boots cleanly without any hardcoded biome
+                // names, while full installs always use the exported vanilla RTree above.
+                let biome_files_for_fallback = Self::dp_files("biome");
                 let d = std::sync::Arc::make_mut(&mut self.data);
-                d.biome_names = names;
-                d.bleaf = ids;
-                d.leaf_ps = leaf_ps;
-                d.btree = Some(tree);
+                if let Some((tree, count)) = synthesize_zero_setup_climate_tree(
+                    preset.name(),
+                    &biome_files_for_fallback,
+                    &mut d.biome_names,
+                    &mut d.bleaf,
+                    &mut d.leaf_ps,
+                ) {
+                    eprintln!(
+                        "[wg] multi_noise_biome_tree.json absent for {}; synthesized zero-setup climate tree from {} loaded biome JSONs (run tools/vanilla_pack_from_jar.sh for exact vanilla climate boundaries)",
+                        preset.name(),
+                        count
+                    );
+                    d.btree = Some(tree);
+                } else {
+                    eprintln!(
+                        "[wg] {} biome tree unavailable; regenerate it with tools/vanilla_pack_from_jar.sh",
+                        preset.name()
+                    );
+                    return None;
+                }
             }
         }
         // SurfaceRules.Temperature reads biome weather, not the noise-router
@@ -23484,85 +23498,176 @@ impl Gen {
 
 // ---------- biome multi-noise tree ----------
 
-// vanilla 1.21.1 overworld biome registry order — matches the captured
-// registry_data sent to clients in config phase (alphabetical, 64 entries).
-// `datapack.rs` reads it too (`/fillbiome` validation and the override name), so
-// this table is the only copy of the 64 vanilla biome ids in the crate.
-pub(crate) const BIOME64: [&str; 64] = [
-    "badlands",
-    "bamboo_jungle",
-    "basalt_deltas",
-    "beach",
-    "birch_forest",
-    "cherry_grove",
-    "cold_ocean",
-    "crimson_forest",
-    "dark_forest",
-    "deep_cold_ocean",
-    "deep_dark",
-    "deep_frozen_ocean",
-    "deep_lukewarm_ocean",
-    "deep_ocean",
-    "desert",
-    "dripstone_caves",
-    "end_barrens",
-    "end_highlands",
-    "end_midlands",
-    "eroded_badlands",
-    "flower_forest",
-    "forest",
-    "frozen_ocean",
-    "frozen_peaks",
-    "frozen_river",
-    "grove",
-    "ice_spikes",
-    "jagged_peaks",
-    "jungle",
-    "lukewarm_ocean",
-    "lush_caves",
-    "mangrove_swamp",
-    "meadow",
-    "mushroom_fields",
-    "nether_wastes",
-    "ocean",
-    "old_growth_birch_forest",
-    "old_growth_pine_taiga",
-    "old_growth_spruce_taiga",
-    "plains",
-    "river",
-    "savanna",
-    "savanna_plateau",
-    "small_end_islands",
-    "snowy_beach",
-    "snowy_plains",
-    "snowy_slopes",
-    "snowy_taiga",
-    "soul_sand_valley",
-    "sparse_jungle",
-    "stony_peaks",
-    "stony_shore",
-    "sunflower_plains",
-    "swamp",
-    "taiga",
-    "the_end",
-    "the_void",
-    "warm_ocean",
-    "warped_forest",
-    "windswept_forest",
-    "windswept_gravelly_hills",
-    "windswept_hills",
-    "windswept_savanna",
-    "wooded_badlands",
-];
+/// The dense vanilla `minecraft:worldgen/biome` registry, in `BuiltInRegistries.BIOME`
+/// id order.
+///
+/// Vanilla owner: `RegistryDataLoader` inserting the base pack's
+/// `data/minecraft/worldgen/biome/*.json` resources in resource order — alphabetical for
+/// the pinned 1.21.1 jar, which is why `plains` lands on slot 39 and why the captured
+/// configuration-phase registry the client receives has the same order. Megu owner: every
+/// seam that addresses a vanilla biome by its dense index — the
+/// `minecraft:worldgen/biome` registry payload, the chunk-section biome palettes, the
+/// climate tree's leaves, and `/fillbiome` validation in `datapack.rs`.
+///
+/// None of the 64 ids is written in this crate: [`biome_registry`] reads the base pack, so
+/// a pack or jar change moves the table instead of leaving a stale second copy behind.
+/// The type is a unit value so the reader shapes that already index the registry order
+/// (`worldgen::BIOME64.contains(..)`, `.get(..)`, `.iter()`, `.len()`) keep working.
+pub(crate) struct VanillaBiomes;
 
-/// The protocol-767 default biome and the last resort of [`biome_id`]: `BIOME64`
-/// index 39 is `plains`, which is what a client that knows no better renders.
-const PLAINS_BIOME_ID: i64 = 39;
+impl VanillaBiomes {
+    /// The whole dense table, in registry order.
+    pub(crate) fn ids(&self) -> &'static [&'static str] {
+        biome_registry()
+    }
+    /// How many dense vanilla biome slots the registry carries.
+    pub(crate) fn len(&self) -> usize {
+        self.ids().len()
+    }
+    /// `true` for a bare dense id (`plains`, not `minecraft:plains`), the spelling the
+    /// registry order is addressed by.
+    pub(crate) fn contains(&self, name: &&str) -> bool {
+        self.ids().iter().any(|id| id == name)
+    }
+    /// The dense id at `index`.
+    pub(crate) fn get(&self, index: usize) -> Option<&'static str> {
+        self.ids().get(index).copied()
+    }
+    /// The dense ids in registry order.
+    pub(crate) fn iter(&self) -> std::slice::Iter<'static, &'static str> {
+        self.ids().iter()
+    }
+    /// The dense slot of a bare id.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.ids().iter().position(|id| *id == name)
+    }
+}
 
-/// The first extension biome id. `BIOME64.len()` keeps the dense vanilla table and the
-/// extension registry contiguous, so one comparison splits them: a dense id is always
-/// `< BIOME_DYNAMIC_BASE` and an extension id always `>=`.
-const BIOME_DYNAMIC_BASE: usize = BIOME64.len();
+/// The vanilla biome registry. A unit value: every method answers from [`biome_registry`].
+pub(crate) static BIOME64: VanillaBiomes = VanillaBiomes;
+
+/// The dense vanilla biome table of the base pack.
+///
+/// Resolved once per process — the base pack is what the wire ids are baked against, so a
+/// later pack reload cannot renumber them — and read through a `OnceLock` so the per-biome
+/// lookups (`biome_id`, `biome_name_any`, `/fillbiome` validation) stay a single atomic
+/// load apiece. An empty result is not memoized: a checkout whose base pack is missing
+/// would otherwise pin an empty registry and turn every biome into a dynamic id.
+fn biome_registry() -> &'static [&'static str] {
+    static TABLE: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+    if let Some(ids) = TABLE.get() {
+        return ids;
+    }
+    let ids: Vec<&'static str> = load_biome_registry();
+    if ids.is_empty() {
+        return &[];
+    }
+    let ids: &'static [&'static str] = Box::leak(ids.into_boxed_slice());
+    let _ = TABLE.set(ids);
+    ids
+}
+
+/// Read the base pack's `worldgen/biome` ids in the order vanilla registers them.
+///
+/// The registry order is one pack's resource order, so each shape the base pack takes is
+/// probed in turn and only the base pack (`vanilla`) answers: the pinned jar (a checkout
+/// that carries no extracted pack), `datapacks/vanilla` — a directory or a `.zip` — under
+/// the process cwd, and finally the checkout's own tree, so a fixture cwd cannot strip the
+/// dense vanilla table the wire ids address.
+fn load_biome_registry() -> Vec<&'static str> {
+    const JAR_PREFIX: &str = "minecraft/worldgen/biome/";
+    let mut names: Vec<String> = Vec::new();
+    if let Some(jar) = VANILLA_JAR_RESOURCES.get() {
+        names.extend(
+            (jar.list)(JAR_PREFIX)
+                .into_iter()
+                .filter_map(|(path, _)| path.strip_suffix(".json").map(str::to_owned)),
+        );
+    }
+    if names.is_empty() {
+        let relative = std::path::PathBuf::from(crate::pack_source::DATAPACK_DIRECTORY);
+        let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(crate::pack_source::DATAPACK_DIRECTORY);
+        for base in [relative, checkout] {
+            names = base_biome_ids(&base);
+            if !names.is_empty() {
+                break;
+            }
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        // An empty table renumbers every biome id, so name what was searched instead of
+        // failing quiet.
+        eprintln!(
+            "[wg] no vanilla worldgen/biome resources in the pinned jar or {}/vanilla; biome ids fall back to dynamic registration",
+            crate::pack_source::DATAPACK_DIRECTORY
+        );
+    }
+    names.into_iter().map(leak_registry_name).collect()
+}
+
+/// A `String` as `&'static str`, without the copy an interner would make: registry names
+/// live as long as the process does, and [`biome_registry`] holds the only table that
+/// points at them.
+fn leak_registry_name(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+/// The `worldgen/biome` ids the `vanilla` pack under `base` carries, in directory or
+/// archive order (the caller sorts them into registry order).
+fn base_biome_ids(base: &std::path::Path) -> Vec<String> {
+    const DATA_PREFIX: &str = "data/minecraft/worldgen/biome/";
+    let mut names = Vec::new();
+    for (pack, path, zipped) in crate::pack_source::datapack_sources(base) {
+        if pack != "vanilla" {
+            continue;
+        }
+        if zipped {
+            for (member, _) in
+                crate::pack_source::zip_datapack_file_entries(&path).unwrap_or_default()
+            {
+                if let Some(id) = member
+                    .strip_prefix(DATA_PREFIX)
+                    .and_then(|inner| inner.strip_suffix(".json"))
+                {
+                    names.push(id.to_owned());
+                }
+            }
+        } else if let Ok(entries) = std::fs::read_dir(path.join(DATA_PREFIX)) {
+            for entry in entries.flatten() {
+                let file = entry.path();
+                if !file.extension().is_some_and(|extension| extension == "json") {
+                    continue;
+                }
+                if let Some(id) = file.file_stem().and_then(std::ffi::OsStr::to_str) {
+                    names.push(id.to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The protocol-767 default biome and the last resort of [`biome_id`]: the dense
+/// [`BIOME64`] slot of `plains`, which is what a client that knows no better renders.
+///
+/// Read from the registry order instead of pinned as `39`, so the fallback follows the
+/// base pack the wire ids already follow.
+fn plains_biome_id() -> i64 {
+    BIOME64
+        .position("plains")
+        .and_then(|slot| i64::try_from(slot).ok())
+        .unwrap_or(0)
+}
+
+/// The first extension biome id. [`BIOME64`]'s length keeps the dense vanilla table and
+/// the extension registry contiguous, so one comparison splits them: a dense id is always
+/// `< biome_dynamic_base()` and an extension id always `>=`.
+fn biome_dynamic_base() -> usize {
+    BIOME64.len()
+}
 
 /// How many extension biomes a process may register: the bound that keeps a hostile or
 /// broken pack from growing the table without limit.
@@ -23598,7 +23703,7 @@ fn vanilla_biome_slot(name: &megu_core::id::ResourceLocation) -> Option<usize> {
     if name.namespace() != megu_core::id::DEFAULT_NAMESPACE {
         return None;
     }
-    BIOME64.iter().position(|&biome| biome == name.path())
+    BIOME64.position(name.path())
 }
 
 /// Register an extension biome and answer its id, or answer the id a known name already
@@ -23637,7 +23742,7 @@ fn register_new_dynamic_biome(name: &str) -> Option<usize> {
     if registry.names.len() >= MAX_DYNAMIC_BIOMES {
         return None;
     }
-    let slot = BIOME_DYNAMIC_BASE + registry.names.len();
+    let slot = biome_dynamic_base() + registry.names.len();
     registry.names.push(name.to_string());
     registry.by_key.insert(name.to_string(), slot);
     DYNAMIC_BIOME_COUNT.store(registry.names.len(), Ordering::Release);
@@ -23671,7 +23776,7 @@ pub(crate) fn biome_name_any(id: usize) -> Option<String> {
     if let Some(dense) = BIOME64.get(id) {
         return Some(format!("{}:{dense}", megu_core::id::DEFAULT_NAMESPACE));
     }
-    let index = id.checked_sub(BIOME_DYNAMIC_BASE)?;
+    let index = id.checked_sub(biome_dynamic_base())?;
     if index >= DYNAMIC_BIOME_COUNT.load(Ordering::Acquire) {
         return None;
     }
@@ -23693,210 +23798,8 @@ pub(crate) fn biome_name_any(id: usize) -> Option<String> {
 fn biome_id(name: &str) -> i64 {
     match biome_id_any(name) {
         Some(id) => id as i64,
-        None => register_dynamic_biome(name).map_or(PLAINS_BIOME_ID, |id| id as i64),
+        None => register_dynamic_biome(name).map_or_else(plains_biome_id, |id| id as i64),
     }
-}
-
-#[allow(clippy::type_complexity)]
-fn fallback_climate_tree(
-    preset: NoisePreset,
-) -> (Vec<String>, HashMap<String, u16>, Vec<[[i32; 2]; 7]>, BT) {
-    // Deterministic climate fallback used only when neither the exported interval tree
-    // nor generated datapack asset is present. Nether's five vanilla parameter points
-    // are exact; the Overworld rows are broad canonical climate anchors. They preserve
-    // multi-biome spatial variation instead of collapsing a whole dimension to plains.
-    let rows: &[(&str, [[i32; 2]; 7])] = if preset == NoisePreset::Nether {
-        &[
-            (
-                "minecraft:nether_wastes",
-                [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]],
-            ),
-            (
-                "minecraft:crimson_forest",
-                [[4000, 4000], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]],
-            ),
-            (
-                "minecraft:soul_sand_valley",
-                [
-                    [0, 0],
-                    [-5000, -5000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:basalt_deltas",
-                [
-                    [-5000, -5000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [1750, 1750],
-                ],
-            ),
-            (
-                "minecraft:warped_forest",
-                [
-                    [0, 0],
-                    [5000, 5000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                    [3750, 3750],
-                ],
-            ),
-        ]
-    } else {
-        &[
-            (
-                "minecraft:ocean",
-                [
-                    [-1500, 1500],
-                    [-1000, 1000],
-                    [-10000, -1100],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:frozen_ocean",
-                [
-                    [-10000, -4500],
-                    [-1000, 1000],
-                    [-10000, -1100],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:warm_ocean",
-                [
-                    [4500, 10000],
-                    [-1000, 1000],
-                    [-10000, -1100],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:snowy_plains",
-                [
-                    [-10000, -4500],
-                    [-1000, 1000],
-                    [-1000, 10000],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:plains",
-                [
-                    [-4500, 4500],
-                    [-1000, 1000],
-                    [-1000, 10000],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:desert",
-                [
-                    [4500, 10000],
-                    [-10000, -1000],
-                    [-1000, 10000],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:forest",
-                [
-                    [-1500, 4500],
-                    [1000, 10000],
-                    [-1000, 10000],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:jungle",
-                [
-                    [4500, 10000],
-                    [1000, 10000],
-                    [-1000, 10000],
-                    [-1000, 1000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:stony_peaks",
-                [
-                    [-1500, 4500],
-                    [-1000, 1000],
-                    [-1000, 10000],
-                    [-10000, -3500],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-            (
-                "minecraft:swamp",
-                [
-                    [-1000, 4500],
-                    [1000, 10000],
-                    [-1000, 10000],
-                    [1000, 10000],
-                    [0, 0],
-                    [0, 0],
-                    [0, 0],
-                ],
-            ),
-        ]
-    };
-    let mut names = Vec::new();
-    let mut ids = HashMap::new();
-    let mut leaf_ps = Vec::new();
-    let mut nodes = vec![BTNode {
-        bounds: [[i32::MIN / 2, i32::MAX / 2]; 7],
-        child_start: 1,
-        child_len: rows.len() as u16,
-        off6_sq: 0,
-    }];
-    for (i, (name, ps)) in rows.iter().enumerate() {
-        names.push((*name).to_owned());
-        ids.insert((*name).to_owned(), i as u16);
-        leaf_ps.push(*ps);
-        nodes.push(BTNode {
-            bounds: *ps,
-            child_start: i as u32,
-            child_len: 0,
-            off6_sq: 0,
-        });
-    }
-    (names, ids, leaf_ps, BT::from_nodes(nodes))
 }
 
 #[derive(Debug, Clone)]
@@ -24100,6 +24003,135 @@ fn bt_parse(
     }
     flatten(&root, &mut nodes);
     Some(BT::from_nodes(nodes))
+}
+
+/// Zero-setup climate tree synthesized purely from the loaded datapack/JAR
+/// biome tags (`tags/worldgen/biome/is_<preset>.json`) and each biome's own
+/// `temperature` / `downfall` JSON fields. Used ONLY when
+/// `multi_noise_biome_tree.json` is absent on disk; never carries hardcoded
+/// biome names.
+fn synthesize_zero_setup_climate_tree(
+    preset_name: &str,
+    biome_files: &HashMap<String, Vec<u8>>,
+    names: &mut Vec<String>,
+    ids: &mut HashMap<String, u16>,
+    leaf_ps: &mut Vec<[[i32; 2]; 7]>,
+) -> Option<(BT, usize)> {
+    fn collect_biome_tag(
+        tag_id: &str,
+        out: &mut Vec<String>,
+        seen_tags: &mut HashSet<String>,
+    ) {
+        let canonical = if tag_id.contains(':') {
+            tag_id.to_string()
+        } else {
+            format!("minecraft:{tag_id}")
+        };
+        if !seen_tags.insert(canonical.clone()) {
+            return;
+        }
+        let Some(bytes) = Gen::dp_resource("tags/worldgen/biome", &canonical, "json") else {
+            return;
+        };
+        let Some(doc) = jparse(&bytes) else {
+            return;
+        };
+        let Some(values) = doc.get("values").and_then(J::as_arr) else {
+            return;
+        };
+        for item in values {
+            let entry = match item {
+                J::Str(s) => Some(s.as_str()),
+                J::Obj(_) => item.get("id").map(J::str),
+                _ => None,
+            };
+            let Some(raw) = entry else { continue };
+            if let Some(nested) = raw.strip_prefix('#') {
+                collect_biome_tag(nested, out, seen_tags);
+            } else {
+                let id = if raw.contains(':') {
+                    raw.to_string()
+                } else {
+                    format!("minecraft:{raw}")
+                };
+                out.push(id);
+            }
+        }
+    }
+
+    let mut members = Vec::new();
+    let mut seen_tags = HashSet::new();
+    collect_biome_tag(
+        &format!("minecraft:is_{preset_name}"),
+        &mut members,
+        &mut seen_tags,
+    );
+    if members.is_empty() {
+        members.extend(biome_files.keys().cloned());
+        members.sort();
+    }
+
+    let mut leaves: Vec<([[i32; 2]; 7], u16)> = Vec::new();
+    for biome_key in members {
+        let Some(bytes) = biome_files.get(&biome_key) else {
+            continue;
+        };
+        if ids.contains_key(&biome_key) {
+            continue;
+        }
+        let (temp, downfall) = jparse(bytes)
+            .map(|doc| {
+                let t = doc.get("temperature").map(J::num).unwrap_or(0.5);
+                let d = doc.get("downfall").map(J::num).unwrap_or(0.5);
+                (t, d)
+            })
+            .unwrap_or((0.5, 0.5));
+        let temp_q = ((temp.clamp(-1.0, 2.0) - 0.5) * 8_000.0).round() as i32;
+        let humid_q = ((downfall.clamp(0.0, 1.0) - 0.5) * 16_000.0).round() as i32;
+        let ps = [
+            [temp_q, temp_q],
+            [humid_q, humid_q],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+        ];
+        let leaf_id = u16::try_from(names.len()).ok()?;
+        names.push(biome_key.clone());
+        ids.insert(biome_key, leaf_id);
+        leaf_ps.push(ps);
+        leaves.push((ps, leaf_id));
+    }
+    if leaves.is_empty() {
+        return None;
+    }
+    let count = leaves.len();
+    let mut lo = [i32::MAX; 7];
+    let mut hi = [i32::MIN; 7];
+    for (ps, _) in &leaves {
+        for d in 0..7 {
+            lo[d] = lo[d].min(ps[d][0]);
+            hi[d] = hi[d].max(ps[d][1]);
+        }
+    }
+    let root_bounds = std::array::from_fn(|d| [lo[d], hi[d]]);
+    let mut nodes = Vec::with_capacity(1 + count);
+    nodes.push(BTNode {
+        bounds: root_bounds,
+        child_start: 1,
+        child_len: count as u16,
+        off6_sq: 0,
+    });
+    for (ps, leaf_id) in leaves {
+        nodes.push(BTNode {
+            bounds: ps,
+            child_start: u32::from(leaf_id),
+            child_len: 0,
+            off6_sq: 0,
+        });
+    }
+    Some((BT::from_nodes(nodes), count))
 }
 
 #[inline(always)]
@@ -33472,15 +33504,53 @@ mod dim_facts_tests {
 
 #[cfg(test)]
 mod audit1_worldgen_tests {
-    use super::*;
+    /// The interval tree is exported data, never a hand-written anchor table: the base
+    /// pack carries `multi_noise_biome_tree.json`, and it is the tree `load_biomes` reads.
+    /// Pinning the export here is what replaced the invented overworld anchors — a
+    /// checkout whose pack lost the export must fail this test instead of quietly
+    /// generating non-vanilla terrain.
     #[test]
-    fn audit1_fallback_climate_tree_is_multi_biome() {
-        let (names, _, leaf_ps, tree) = fallback_climate_tree(NoisePreset::Overworld);
-        assert!(names.len() > 1);
-        assert_eq!(names.len(), leaf_ps.len());
-        assert!(tree.nodes.len() > names.len());
-        let nether = fallback_climate_tree(NoisePreset::Nether);
-        assert_eq!(nether.0.len(), 5);
+    #[cfg(megu_vanilla_data)]
+    fn audit1_the_climate_tree_is_the_exported_vanilla_one() {
+        crate::test_support::require_vanilla_data();
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("datapacks/vanilla/multi_noise_biome_tree.json");
+        let tree = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| crate::jparse(&bytes))
+            .expect("the base pack's exported climate tree");
+        for preset in ["overworld", "nether"] {
+            assert!(
+                tree.get(preset).is_some(),
+                "the export carries the {preset} parameter list"
+            );
+        }
+        // The export really is a tree: a leaf per parameter point, each carrying the seven
+        // climate intervals every `BTNode` keeps.
+        let overworld = tree.get("overworld").expect("an overworld parameter list");
+        let mut leaves = 0usize;
+        let mut stack = vec![overworld];
+        while let Some(node) = stack.pop() {
+            let parameters = node
+                .get("parameters")
+                .and_then(|p| p.as_arr())
+                .expect("seven climate intervals per node");
+            assert_eq!(parameters.len(), 7);
+            match node.get("_type").map(|kind| kind.str()) {
+                Some("leaf") => leaves += 1,
+                Some("branch") => stack.extend(
+                    node.get("subTree")
+                        .and_then(|sub| sub.as_arr())
+                        .expect("a branch carries its children")
+                        .iter(),
+                ),
+                other => panic!("unknown climate node type: {other:?}"),
+            }
+        }
+        assert!(
+            leaves > 64,
+            "the overworld parameter list spans every biome, not a handful of anchors (found {leaves} leaves)"
+        );
     }
 }
 
@@ -33578,13 +33648,39 @@ mod wg_terrain_fix_tests {
 mod dim_biome_registry_tests {
     use super::*;
 
-    /// The dense vanilla table stays pinned: the fallback id really is plains, and the
-    /// extension table starts exactly where the dense one ends.
+    /// The dense table is the base pack's own registry order, not a second copy of it:
+    /// `plains` is the fallback id, the ids are the pack's biome files in resource order,
+    /// and the extension table starts exactly where the dense one ends.
     #[test]
-    fn dense_vanilla_biome_table_bounds_the_extension_registry() {
-        assert_eq!(BIOME64[PLAINS_BIOME_ID as usize], "plains");
-        assert_eq!(BIOME_DYNAMIC_BASE, BIOME64.len());
+    #[cfg(megu_vanilla_data)]
+    fn dense_vanilla_biome_table_follows_the_base_pack_order() {
+        crate::test_support::require_vanilla_data();
+        let ids = BIOME64.ids();
+        assert_eq!(ids.len(), 64, "1.21.1 registers 64 vanilla biomes");
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "the registry order is the base pack's resource order"
+        );
+        assert_eq!(
+            BIOME64.get(usize::try_from(plains_biome_id()).expect("a slot")),
+            Some("plains")
+        );
+        assert!(BIOME64.contains(&"the_void"));
+        assert_eq!(biome_dynamic_base(), BIOME64.len());
         const { assert!(MAX_DYNAMIC_BIOMES > 0); };
+
+        // The derived table and the pack files agree, so a pack that adds, drops or
+        // renames a biome moves both instead of only the data.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("datapacks/vanilla/data/minecraft/worldgen/biome");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .expect("the base pack's worldgen/biome directory")
+            .flatten()
+            .filter_map(|entry| Some(entry.path().file_stem()?.to_str()?.to_owned()))
+            .collect();
+        files.sort();
+        let derived: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        assert_eq!(derived, files, "the dense table is the pack's biome set");
     }
 
     /// A datapack or mod biome takes the first free slot above `BIOME64`, keeps it on
@@ -33598,11 +33694,14 @@ mod dim_biome_registry_tests {
 
         let first = register_dynamic_biome("megu_test:dynamic_one").expect("a valid name");
         assert!(
-            first >= BIOME_DYNAMIC_BASE,
+            first >= biome_dynamic_base(),
             "extension ids start above the dense table, not inside it"
         );
-        assert!(first < BIOME_DYNAMIC_BASE + MAX_DYNAMIC_BIOMES);
-        assert_ne!(first as i64, PLAINS_BIOME_ID, "an extension id is never plains");
+        assert!(first < biome_dynamic_base() + MAX_DYNAMIC_BIOMES);
+        assert!(
+            BIOME64.get(first).is_none(),
+            "an extension id never lands on a dense vanilla slot"
+        );
         assert_eq!(
             register_dynamic_biome("megu_test:dynamic_one"),
             Some(first),
@@ -33621,38 +33720,41 @@ mod dim_biome_registry_tests {
 
         let second = register_dynamic_biome("megu_test:dynamic_two").expect("a valid name");
         assert_ne!(second, first, "a new name takes a new slot");
-        assert_ne!(second as i64, PLAINS_BIOME_ID);
+        assert!(BIOME64.get(second).is_none());
 
         // The generator-facing resolver answers the registered id. Before the registry
-        // existed this answered 39 (plains) for every custom biome.
+        // existed this answered the plains default for every custom biome.
         assert_eq!(biome_id("megu_test:dynamic_one"), first as i64);
-        assert_ne!(biome_id("megu_test:dynamic_two"), PLAINS_BIOME_ID);
+        assert_eq!(biome_id("megu_test:dynamic_two"), second as i64);
     }
 
     /// Vanilla lookups stay on the dense table — no extension id, no collision, no lock
     /// taken on the vanilla-only path — and a name that is not a resource location never
-    /// registers.
+    /// registers. The dense slots are the base pack's, so this needs the pack.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_biome_lookups_stay_dense() {
+        crate::test_support::require_vanilla_data();
+
         // Touches process-global server state; serialized on the world guard.
 
         let _guard = crate::world_guard();
 
         assert_eq!(biome_id_any("minecraft:plains"), Some(39));
         assert_eq!(biome_id_any("plains"), Some(39));
-        assert_eq!(biome_id("minecraft:plains"), PLAINS_BIOME_ID);
+        assert_eq!(biome_id("minecraft:plains"), plains_biome_id());
         assert_eq!(biome_name_any(39).as_deref(), Some("minecraft:plains"));
         assert_eq!(biome_name_any(0).as_deref(), Some("minecraft:badlands"));
         assert_eq!(biome_id_any("minecraft:no_such_biome"), None);
         assert_eq!(
-            biome_name_any(BIOME_DYNAMIC_BASE + MAX_DYNAMIC_BIOMES),
+            biome_name_any(biome_dynamic_base() + MAX_DYNAMIC_BIOMES),
             None,
             "past the extension bound nothing resolves"
         );
         assert_eq!(register_dynamic_biome("Not A Biome"), None);
         assert_eq!(biome_id_any("Bad Name"), None);
         // An unknown, unregistrable name is the one case that answers the plains default.
-        assert_eq!(biome_id("Bad Name"), PLAINS_BIOME_ID);
+        assert_eq!(biome_id("Bad Name"), plains_biome_id());
     }
 
     /// The built-in three are rows of the same table a datapack fills, and every `DimId`
@@ -34071,7 +34173,7 @@ mod w7_worldgen_overlay_tests {
         );
         // And the custom leaf resolves to its own dynamic wire id.
         let custom_id = packed.biome_ids[custom_leaf as usize];
-        assert!(custom_id >= BIOME_DYNAMIC_BASE as i64);
+        assert!(custom_id >= biome_dynamic_base() as i64);
         assert_eq!(
             biome_name_any(custom_id as usize).as_deref(),
             Some("custompack:lavender_valley")

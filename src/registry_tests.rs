@@ -1444,8 +1444,8 @@ fn the_falling_set_is_the_asset_set() {
     falling.dedup();
     assert_eq!(
         falling.len(),
-        25,
-        "sand, red_sand, gravel, 16 concrete powders, 3 anvils, suspicious_sand, suspicious_gravel, dragon_egg: {falling:?}"
+        23,
+        "sand, red_sand, gravel, 16 concrete powders, 3 anvils, dragon_egg (suspicious_sand/gravel are BrushableBlock, not FallingBlock): {falling:?}"
     );
     for expect in [
         "sand",

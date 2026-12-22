@@ -4,14 +4,13 @@
   },
   "namespace_traps": {},
   "vanilla_registry_tables": {
-    "src/block_registry.rs": 6,
+    "src/block_registry.rs": 3,
     "src/feature.rs": 1,
     "src/jigsaw_structures.rs": 1,
-    "src/main.rs": 2,
+    "src/main.rs": 1,
     "src/structure_template.rs": 1,
-    "src/template_structures.rs": 2,
-    "src/villager_raid.rs": 1,
-    "src/worldgen.rs": 2
+    "src/template_structures.rs": 1,
+    "src/villager_raid.rs": 1
   },
   "vanilla_tables": {
     "src/commands_core.rs": 1,

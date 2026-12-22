@@ -39,7 +39,10 @@ use crate::hud_sprite_catalog::{
     blink_visible, heart_row_for, hunger_food_keys, regeneration_bounces,
     regeneration_window_ticks, vehicle_heart_row,
 };
-use crate::hud_widgets::{HudSnapshot, HudWidgetsRenderer};
+use crate::hud_widgets::{
+    ChatLine, HudSnapshot, HudWidgetsRenderer, MAX_ROWS_PER_COLUMN, TAB_HEAD_COLUMN,
+    tab_face_sprite_key, tab_hat_sprite_key, tab_head_rect,
+};
 use crate::mod_sync_ui::ModSyncDiffKind;
 use crate::sign_and_chat::SIGN_LINE_COUNT;
 use crate::subtitle_hud::SubtitleHudState;
@@ -596,6 +599,7 @@ fn build_ctx<'a>(
         Screen::ModSyncConsent => mod_sync(&mut ctx),
         Screen::ModSyncPrompt => mod_sync_prompt(&mut ctx),
         Screen::ModManager => embedded_mod_manager(&mut ctx),
+        Screen::ResourcePacks => embedded_resource_packs(&mut ctx),
         Screen::RecipeBrowser => embedded_recipe_browser(&mut ctx),
         Screen::InGameHud => hud(&mut ctx),
         Screen::Death => death(&mut ctx),
@@ -4102,7 +4106,7 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     cell(ctx, 3, Some(WidgetId::OptionsGridTab(SettingsTab::Controls)), "Controls...", "操作設定...");
     cell(ctx, 4, Some(WidgetId::OptionsGridTab(SettingsTab::Language)), "Language...", "言語...");
     cell(ctx, 5, Some(WidgetId::OptionsGridTab(SettingsTab::ChatSettings)), "Chat Settings...", "チャット設定...");
-    cell(ctx, 6, Some(WidgetId::SettingsMods), "Resource Packs...", "リソースパック...");
+    cell(ctx, 6, Some(WidgetId::SettingsResourcePacks), "Resource Packs...", "リソースパック...");
     cell(ctx, 7, Some(WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings)), "Accessibility Settings...", "ユーザー補助...");
     cell(ctx, 8, Some(WidgetId::OptionsGridTab(SettingsTab::Telemetry)), "Telemetry Data...", "テレメトリーデータ...");
     cell(ctx, 9, None, "Credits & Attribution...", "クレジットと帰属...");
@@ -4351,6 +4355,135 @@ fn hud_row(text: &str, budget_px: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// One style run's slice inside a painted chat row.
+struct HudChatRun {
+    /// Index into the line's `ChatLine::spans`.
+    span: usize,
+    /// Pen offset from the row's text origin, logical px.
+    x: i32,
+    text: String,
+}
+
+/// One painted chat row.
+///
+/// `runs` carries the span slices when the styled log supplied them; `text` is
+/// what those runs spell (and the whole row when they did not). `line_index`
+/// points back into `hud.chat_input.screen_lines`, which is how a click or a
+/// hover resolves the run's `clickEvent` / `hoverEvent` / `insertion`.
+struct HudChatRow {
+    line_index: usize,
+    text: String,
+    runs: Vec<HudChatRun>,
+    y: i32,
+    width: i32,
+    badge: Option<ChatTrustBadge>,
+}
+
+/// One chat run resolved from a logical-px point — Vanilla
+/// `Screen.handleComponentClicked`'s result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatSpanHit {
+    /// Index into `hud.chat_lines` / `hud.chat_input.screen_lines`.
+    pub line_index: usize,
+    /// Index into that line's `ChatLine::spans`.
+    pub span_index: usize,
+}
+
+/// Logical-px x of every chat row's text origin (`ChatComponent`'s 4 px inset).
+const CHAT_TEXT_X: i32 = 4;
+
+/// The styled chat log, only while it is index-parallel to `hud.chat_lines`.
+///
+/// A mirror that fell out of step would attach one message's `clickEvent` to
+/// another message's glyphs, so a mismatch means "no styles", never "best
+/// guess".
+fn chat_span_lines(hud: &HudState) -> Option<&[ChatLine]> {
+    let styled = &hud.chat_input.screen_lines;
+    (!styled.is_empty() && styled.len() == hud.chat_lines.len()).then_some(styled.as_slice())
+}
+
+/// The wrapped rows of one chat line: style runs when the styled log supplied
+/// them, else one plain run per `split_lines` piece.
+///
+/// A styled entry with no spans (a line the host recorded before the component
+/// decoded, or a debug-chord line) is the plain path, never an empty row.
+fn chat_wrapped_rows<'a>(
+    styled: Option<&'a ChatLine>,
+    line: &'a str,
+    window_px: usize,
+) -> Vec<Vec<(usize, &'a str)>> {
+    match styled.filter(|styled| !styled.spans.is_empty()) {
+        Some(styled) => wrap_chat_runs(styled, window_px as i32),
+        None => crate::draw::split_lines(line, window_px)
+            .into_iter()
+            .map(|piece| vec![(0usize, piece)])
+            .collect(),
+    }
+}
+
+/// Wrap one styled line to `max_px`, keeping every piece attached to the span
+/// index it came from.
+///
+/// The word-break rule is the same pen advance [`crate::draw::first_px`] uses,
+/// so a styled line breaks exactly where the plain one would.
+fn wrap_chat_runs<'a>(line: &'a ChatLine, max_px: i32) -> Vec<Vec<(usize, &'a str)>> {
+    let max_px = max_px.max(1) as usize;
+    let mut rows: Vec<Vec<(usize, &'a str)>> = vec![Vec::new()];
+    let mut used = 0usize;
+    for (index, span) in line.spans.iter().enumerate() {
+        let mut rest = span.text.as_str();
+        while !rest.is_empty() {
+            let room = max_px.saturating_sub(used);
+            if room == 0 {
+                rows.push(Vec::new());
+                used = 0;
+                continue;
+            }
+            let mut take = crate::draw::first_px(rest, room);
+            if take.is_empty() {
+                // A single glyph wider than the window: take it whole instead of
+                // spinning on a zero-length slice.
+                let end = rest.chars().next().map_or(rest.len(), char::len_utf8);
+                take = &rest[..end];
+            }
+            used += text_width(take, 1) as usize;
+            if let Some(row) = rows.last_mut() {
+                row.push((index, take));
+            }
+            rest = &rest[take.len()..];
+        }
+    }
+    rows
+}
+
+/// Clip one wrapped row to `budget_px` and resolve each piece's pen offset.
+///
+/// `budget_px` is the width a row is *allowed* to paint: a row that runs into
+/// the vitals column, the actionbar or a subtitle is shortened here rather than
+/// re-wrapped, so moving another HUD element never moves a chat line break.
+fn chat_row_runs(wrapped: &[(usize, &str)], budget_px: i32) -> Vec<HudChatRun> {
+    let mut runs: Vec<HudChatRun> = Vec::with_capacity(wrapped.len());
+    let mut x = 0i32;
+    for &(span, text) in wrapped {
+        let room = budget_px - x;
+        if room <= 0 {
+            break;
+        }
+        let piece = hud_row(text, room as usize);
+        if piece.is_empty() {
+            break;
+        }
+        let width = text_width(&piece, 1) as i32;
+        runs.push(HudChatRun {
+            span,
+            x,
+            text: piece,
+        });
+        x += width;
+    }
+    runs
 }
 
 /// Visible chat-input window plus caret x in logical px, measured with
@@ -6757,6 +6890,22 @@ fn embedded_mod_manager(ctx: &mut Ctx) {
     );
 }
 
+fn embedded_resource_packs(ctx: &mut Ctx) {
+    let (w, h) = (ctx.pw as f32, ctx.ph as f32);
+    let mut list = UiDrawList::new();
+    ctx.state
+        .resource_packs
+        .render(w, h, ctx.lang, &mut list);
+    ctx.list.commands.extend(list.commands);
+    ctx.regions.extend(
+        ctx.state
+            .resource_packs
+            .hit_regions(w, h)
+            .into_iter()
+            .map(|hit| HitRegion::new(WidgetId::ResourcePack(hit.hit), hit.rect)),
+    );
+}
+
 fn embedded_recipe_browser(ctx: &mut Ctx) {
     let (list, hits) = ctx.state.recipe_browser.render(ctx.pw, ctx.ph);
     ctx.list.commands.extend(list.commands);
@@ -6810,6 +6959,11 @@ struct PlayerListGeometry {
     panel_h: i32,
     col_w: i32,
     rows_used: usize,
+    /// Rows one column holds — vanilla `PlayerTabOverlay`'s
+    /// `MAX_ROWS_PER_COLUMN` band, capped by the height that actually fits. The
+    /// painter uses it as the column stride so the last column is *short*
+    /// (20 then 5) instead of the roster being spread evenly (13 then 12).
+    stride: usize,
     shown: usize,
     extra: usize,
     header_rows: usize,
@@ -6842,9 +6996,14 @@ fn player_list_geometry(hud: &HudState, w: i32, h: i32, boss_bottom: i32) -> Pla
         .count()
         .min(4)
         .min(available_rows.saturating_sub(header_rows + 1));
-    let rows_per_col = (available_rows - header_rows - footer_rows).min(20);
+    let rows_per_col = (available_rows - header_rows - footer_rows).min(MAX_ROWS_PER_COLUMN);
     let fit_col_w = (w - 20).max(40);
-    let col_w = (max_name_w + 32).clamp(70, 256).min(fit_col_w);
+    // The 8 px face plus its 1 px gap is part of the row, so the name budget
+    // starts after it — vanilla `PlayerTabOverlay` lays the name out on the
+    // same row as the face instead of over it.
+    let col_w = (max_name_w + TAB_HEAD_COLUMN + 32)
+        .clamp(70, 256)
+        .min(fit_col_w);
     let max_cols = ((w - 8 - 12 + 4) / (col_w + 4)).max(1) as usize;
     let needed_cols = if rows_per_col == 0 {
         1
@@ -6860,10 +7019,12 @@ fn player_list_geometry(hud: &HudState, w: i32, h: i32, boss_bottom: i32) -> Pla
         (shown, player_count - shown)
     };
     let occupied_slots = shown + usize::from(extra > 0);
+    // Vanilla fills each column up to `MAX_ROWS_PER_COLUMN` and lets the last
+    // column run short, so the panel is as tall as the *tallest* column.
     let rows_used = if occupied_slots == 0 {
         0
     } else {
-        occupied_slots.div_ceil(cols).min(rows_per_col.max(1))
+        occupied_slots.min(rows_per_col).max(1)
     };
     let chrome_w = hud
         .tab_header
@@ -6884,6 +7045,7 @@ fn player_list_geometry(hud: &HudState, w: i32, h: i32, boss_bottom: i32) -> Pla
         panel_h: panel_h.max(14),
         col_w,
         rows_used,
+        stride: rows_per_col.max(1),
         shown,
         extra,
         header_rows,
@@ -6922,10 +7084,11 @@ struct HudStackGeom {
     stack_bottom: i32,
     /// Crafting-conflict switcher: `(label, rect)`.
     conflict: Option<(String, UiRect)>,
-    /// Drawn chat rows as `(text, y, width, trust badge)` — the badge
-    /// comes from [`UiState::chat_session`]'s log when it mirrors
-    /// `hud.chat_lines` one-to-one, else `None`.
-    chat_rows: Vec<(String, i32, i32, Option<ChatTrustBadge>)>,
+    /// Drawn chat rows — the line they came from, the style runs they paint,
+    /// their width/position and trust badge. The badge comes from
+    /// [`UiState::chat_session`]'s log when it mirrors `hud.chat_lines`
+    /// one-to-one, else `None`.
+    chat_rows: Vec<HudChatRow>,
     /// Chat row pitch — `ChatComponent.getLineHeight()`.
     chat_pitch: i32,
     /// Scroll-lock badge as `(label, y, width)`.
@@ -7128,8 +7291,11 @@ impl HudStackGeom {
         .max(0) as usize;
         let mut chat_top = i32::MAX;
         let mut chat_right = 0i32;
-        let mut chat_rows: Vec<(String, i32, i32, Option<ChatTrustBadge>)> = Vec::new();
+        let mut chat_rows: Vec<HudChatRow> = Vec::new();
         let mut row = 0usize;
+        // Styled chat lines, only while they are index-parallel to
+        // `hud.chat_lines` (see [`chat_span_lines`]).
+        let styled_lines = chat_span_lines(hud);
         // `ChatSession::chat_log` mirrors `hud.chat_lines` oldest-first;
         // badges only attach while the two logs are the same length —
         // a mismatched mirror would paint the wrong badge on a line.
@@ -7172,7 +7338,8 @@ impl HudStackGeom {
                 continue;
             }
             // Newest row of the newest message first: rows stack upward.
-            for wrapped in crate::draw::split_lines(line, window_px).into_iter().rev() {
+            let styled_line = styled_lines.and_then(|lines| lines.get(msg_index));
+            for wrapped in chat_wrapped_rows(styled_line, line, window_px).into_iter().rev() {
                 if row >= visible_rows {
                     break 'messages;
                 }
@@ -7197,11 +7364,19 @@ impl HudStackGeom {
                 if budget <= 0 {
                     continue;
                 }
-                let text = hud_row(wrapped, budget as usize);
+                let runs = chat_row_runs(&wrapped, budget);
+                let text: String = runs.iter().map(|run| run.text.as_str()).collect();
                 let tw = text_width(&text, 1) as i32;
                 chat_top = chat_top.min(y - 1);
                 chat_right = chat_right.max(8 + tw);
-                chat_rows.push((text, y, tw, badge));
+                chat_rows.push(HudChatRow {
+                    line_index: msg_index,
+                    text,
+                    runs,
+                    y,
+                    width: tw,
+                    badge,
+                });
             }
         }
         // Scroll-lock badge in the freed bottom slot.
@@ -7243,6 +7418,33 @@ impl HudStackGeom {
             chat_top,
             chat_right,
         }
+    }
+    /// The chat run under a logical-px point: the row whose band contains `y`
+    /// and the run whose pen span contains `x`.
+    ///
+    /// The clickable area is the run's *painted* width, so a click in the row
+    /// background right of a short line resolves nothing instead of the last
+    /// run — vanilla's `ActiveTextCollector` bounds the same way.
+    fn chat_span_at(&self, x: i32, y: i32) -> Option<ChatSpanHit> {
+        let offset = x - CHAT_TEXT_X;
+        if offset < 0 {
+            return None;
+        }
+        for row in &self.chat_rows {
+            if y < row.y - 1 || y >= row.y - 1 + self.chat_pitch {
+                continue;
+            }
+            for run in &row.runs {
+                let width = text_width(&run.text, 1) as i32;
+                if offset >= run.x && offset < run.x + width {
+                    return Some(ChatSpanHit {
+                        line_index: row.line_index,
+                        span_index: run.span,
+                    });
+                }
+            }
+        }
+        None
     }
 }
 
@@ -8410,21 +8612,110 @@ fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
     );
     let chat_fg =
         pal::TEXT.with_alpha(((van.chat_opacity * 0.9 + 0.1).clamp(0.0, 1.0) * 255.0) as u8);
-    for (text, y, tw, badge) in &stack.chat_rows {
-        ctx.fill(2, y - 1, tw + 6, stack.chat_pitch, chat_bg);
+    // Styled log, only while it mirrors `hud.chat_lines` index for index.
+    let styled_lines = chat_span_lines(hud);
+    for row in &stack.chat_rows {
+        ctx.fill(2, row.y - 1, row.width + 6, stack.chat_pitch, chat_bg);
         // Vanilla `MessageSignature` trust badge: a subtle 2px left bar
         // on every wrapped row of the line (Secure green, Modified
         // yellow, NotSecure gray; System lines carry no bar).
-        if let Some(color) = (*badge).and_then(chat_badge_color) {
-            ctx.fill(2, y - 1, 2, stack.chat_pitch, color);
+        if let Some(color) = row.badge.and_then(chat_badge_color) {
+            ctx.fill(2, row.y - 1, 2, stack.chat_pitch, color);
         }
-        ctx.text(4, *y, 1, chat_fg, text);
+        // Style runs paint one span at a time (`ChatComponent` styles are
+        // per-run); a row with no runs is the plain text mirror.
+        let styled = styled_lines
+            .and_then(|lines| lines.get(row.line_index))
+            .filter(|line| !line.spans.is_empty())
+            .filter(|_| !row.runs.is_empty());
+        match styled {
+            Some(line) => {
+                for run in &row.runs {
+                    let Some(span) = line.spans.get(run.span) else {
+                        continue;
+                    };
+                    let color = span.color_or(chat_fg);
+                    ctx.text(CHAT_TEXT_X + run.x, row.y, 1, color, &run.text);
+                    let run_w = text_width(&run.text, 1) as i32;
+                    if span.bold {
+                        // The bitmap font has no bold face: vanilla re-blits the
+                        // glyphs one pixel right, which is the same ink.
+                        ctx.text(CHAT_TEXT_X + run.x + 1, row.y, 1, color, &run.text);
+                    }
+                    if span.underlined {
+                        ctx.fill(CHAT_TEXT_X + run.x, row.y + 8, run_w, 1, color);
+                    }
+                    if span.strikethrough {
+                        ctx.fill(CHAT_TEXT_X + run.x, row.y + 4, run_w, 1, color);
+                    }
+                }
+            }
+            None => ctx.text(CHAT_TEXT_X, row.y, 1, chat_fg, &row.text),
+        }
+    }
+    // `Screen.renderComponentHoverEffect`: the hovered run's tooltip, drawn
+    // above the whole chat stack so it is never clipped by a later row.
+    if hud.chat_input.open {
+        hud_chat_tooltip(ctx, hud, stack);
     }
     if let Some((badge, y, bw)) = &stack.chat_badge {
         ctx.fill(2, y - 1, bw + 2, 10, UiColor::rgba(0, 0, 0, 110));
         ctx.text(4, *y, 1, pal::WARNING, badge);
     }
     hud_chat_input(ctx, hud, stack.w, stack.h);
+}
+
+/// Vanilla `Screen.renderComponentHoverEffect`: the tooltip for the chat run
+/// under the pointer.
+///
+/// The box is vanilla's dark-purple-bordered plate positioned beside the
+/// cursor and clamped inside the viewport, so a tooltip on the last row can
+/// never be cut off by the screen edge. An open chat screen with no
+/// `hoverEvent` under the pointer paints nothing at all.
+fn hud_chat_tooltip(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
+    let Some([px, py]) = hud.chat_input.pointer else {
+        return;
+    };
+    let Some(hit) = stack.chat_span_at(px, py) else {
+        return;
+    };
+    let span = chat_span_lines(hud)
+        .and_then(|lines| lines.get(hit.line_index))
+        .and_then(|line| line.spans.get(hit.span_index));
+    let Some(hover) = span.and_then(|span| span.hover.as_ref()) else {
+        return;
+    };
+    let lines = crate::hud_widgets::chat_hover_tooltip_lines(hover);
+    if lines.is_empty() {
+        return;
+    }
+    let (tw, th) = crate::hud_widgets::chat_tooltip_size(&lines);
+    let x = (px + 8).clamp(2, (stack.w - 2 - tw).max(2));
+    let y = (py - 4 - th).clamp(2, (stack.h - 2 - th).max(2));
+    ctx.fill(x, y, tw, th, pal::TOOLTIP_BG);
+    // `GuiGraphics.renderTooltip`'s gradient border: the purple plate edge.
+    ctx.border(x, y, tw, th, UiColor::rgb(80, 0, 255));
+    for (index, line) in lines.iter().enumerate() {
+        ctx.text(x + 4, y + 3 + index as i32 * 10, 1, pal::TEXT, line);
+    }
+}
+
+/// Vanilla `Screen.handleComponentClicked` / `renderComponentHoverEffect`'s hit
+/// test: the chat run under a logical-px point, while the chat screen is open.
+///
+/// This rebuilds the same [`HudStackGeom`] the painter builds, so a click or a
+/// hover can never resolve a different run than the one on screen.
+pub fn chat_span_at(state: &UiState, w: i32, h: i32, x: i32, y: i32) -> Option<ChatSpanHit> {
+    if state.hud.hud_hidden
+        || !state.hud.chat_input.open
+        || state.hud.chat_input.screen_lines.len() != state.hud.chat_lines.len()
+    {
+        return None;
+    }
+    let hotbar = HotbarLayout::new(w, h);
+    let show_vitals = state.hud.game_mode != 1 && state.hud.game_mode != 3;
+    let stack = HudStackGeom::new(state, w, h, hotbar, show_vitals, "");
+    stack.chat_span_at(x, y)
 }
 
 /// Chat/command input bar (open chat screen): a dark input strip at the
@@ -8583,16 +8874,25 @@ fn hud_player_list(
             hud.players.len()
         ),
     );
-    let rows_per_col = geo.rows_used.max(1);
+    let rows_per_col = geo.stride.max(1);
     for (i, (name, ping)) in hud.players.iter().take(geo.shown).enumerate() {
         let col = i / rows_per_col;
         let row = i % rows_per_col;
         let x = px + 6 + col as i32 * (geo.col_w + 4);
         let y = roster_y + row as i32 * TAB_LINE_H;
+        player_head_icon(ctx, name, x, y);
         let tint = hud_color(hud.player_colors.get(i).copied().flatten());
         ctx.hud_scratch.clear();
         write_hud_str(name, 32, &mut ctx.hud_scratch);
-        ctx.paint_hud_text(x, y, 1, tint, geo.col_w - 30);
+        // Name box stops one latency-icon column short of the right edge so the
+        // ping bars can never overlap the label.
+        ctx.paint_hud_text(
+            x + TAB_HEAD_COLUMN,
+            y,
+            1,
+            tint,
+            geo.col_w - 30 - TAB_HEAD_COLUMN,
+        );
         ping_bars(ctx, x + geo.col_w - 24, y, *ping);
     }
     if geo.extra > 0 {
@@ -8600,7 +8900,7 @@ fn hud_player_list(
         let col = slot / rows_per_col;
         let row = slot % rows_per_col;
         ctx.text(
-            px + 6 + col as i32 * (geo.col_w + 4),
+            px + 6 + col as i32 * (geo.col_w + 4) + TAB_HEAD_COLUMN,
             roster_y + row as i32 * TAB_LINE_H,
             1,
             pal::TEXT_DIM,
@@ -8617,6 +8917,30 @@ fn hud_player_list(
             line,
         );
     }
+}
+
+/// Vanilla `PlayerTabOverlay.render`'s 8x8 player face, plus the hat layer
+/// drawn over it (`PlayerFaceRenderer.render`).
+///
+/// The pixels come from the GUI sprite atlas: the host packs one face and one
+/// hat sprite per listed player under [`tab_face_sprite_key`] /
+/// [`tab_hat_sprite_key`], keyed by the same display label this row prints. A
+/// label with no binding — an atlas that never loaded, or a roster that arrived
+/// after the last pack — gets a visibly distinct placeholder instead of a
+/// transparent hole, because a silently blank head column reads as a layout bug
+/// rather than as missing assets.
+fn player_head_icon(ctx: &mut Ctx, label: &str, row_x: i32, row_y: i32) {
+    let (x, y, w, h) = tab_head_rect(row_x, row_y);
+    let face = tab_face_sprite_key(label);
+    if !ctx.hud_sprite(&face, x, y, w, h) {
+        ctx.fill(x, y, w, h, UiColor::rgb(48, 52, 60));
+        ctx.border(x, y, w, h, pal::TEXT_DIM);
+        return;
+    }
+    // Hat layer: its own binding, drawn over the face. Absent is legitimate
+    // (the player's skin has no hat pixels), so a missing hat key draws nothing.
+    let hat = tab_hat_sprite_key(label);
+    ctx.hud_sprite(&hat, x, y, w, h);
 }
 
 /// Compact Debug HUD box: clipped lines in the configured corner, capped
@@ -9366,8 +9690,8 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
         if let Some((_, r)) = &stack.conflict {
             add(r.x, r.y, r.w as i32, r.h as i32);
         }
-        for (_, y, tw, _) in &stack.chat_rows {
-            add(2, y - 1, tw + 6, stack.chat_pitch);
+        for row in &stack.chat_rows {
+            add(2, row.y - 1, row.width + 6, stack.chat_pitch);
         }
         // Scroll-lock badge in the freed bottom slot (`hud()` mirror).
         if let Some((_, y, bw)) = &stack.chat_badge {
@@ -11738,7 +12062,7 @@ mod tests {
                     WidgetId::OptionsGridTab(SettingsTab::Audio),
                     WidgetId::OptionsGridTab(SettingsTab::Controls),
                     WidgetId::OptionsGridTab(SettingsTab::Language),
-                    WidgetId::SettingsMods,
+                    WidgetId::SettingsResourcePacks,
                     WidgetId::SettingsMeguSettings,
                     WidgetId::SettingsDone,
                 ] {
@@ -12318,5 +12642,252 @@ mod tests {
             "actionbar box {} overruns its own cell budget",
             r.w
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Tab player list: 8x8 heads, team columns, 20-row wrapping
+    // -------------------------------------------------------------------
+
+    /// One `8x8` head placeholder and one name row from a `layout_screen`
+    /// draw list. The head is anchored to the name it belongs to, so another
+    /// `8x8` rect elsewhere in the HUD can never be mistaken for it.
+    fn tab_head_and_name(draw: &UiDrawList, name: &str) -> (UiRect, (i32, i32)) {
+        let (x, y) = draw
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                UiCommand::Text { x, y, text, .. } if text == name => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no tab row for {name:?}"));
+        let head = draw
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                UiCommand::FillRect { rect, .. }
+                    if rect.w == 8
+                        && rect.h == 8
+                        && rect.x == x - TAB_HEAD_COLUMN
+                        && rect.y == y + 1 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no 8x8 head slot for {name:?}"));
+        (head, (x, y))
+    }
+
+    /// Vanilla `PlayerTabOverlay`: every row is an 8x8 face, a 1 px gap, then
+    /// the display name — the name starts nine pixels right of the face.
+    #[test]
+    fn tab_list_paints_eight_pixel_heads_before_each_name() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::InGameHud);
+        ui.hud.show_player_list = true;
+        ui.hud.players = vec![("Steve".to_string(), 40)];
+        ui.hud.player_colors = vec![Some([255, 85, 85])];
+        // 640x360 pins GUI scale 1 so logical and physical pixels coincide.
+        let (draw, _) = layout_screen(&ui, 640, 360);
+        let (head, (name_x, name_y)) = tab_head_and_name(&draw, "Steve");
+        assert_eq!((head.w, head.h), (8u32, 8u32), "the face is eight pixels square");
+        assert_eq!(name_x, head.x + TAB_HEAD_COLUMN, "name follows the gap");
+        assert_eq!(
+            name_y + 1,
+            head.y,
+            "the face sits one pixel below the name's glyph top",
+        );
+        // Team colour still reaches the name.
+        assert!(draw.commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::Text { text, color, .. } if text == "Steve" && *color == UiColor::rgb(255, 85, 85)
+        )));
+    }
+
+    /// Vanilla fills each column to `MAX_ROWS_PER_COLUMN` (20) and lets the
+    /// last column run short, so the 21st player starts the second column.
+    #[test]
+    fn tab_list_wraps_its_second_column_after_twenty_rows() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::InGameHud);
+        ui.hud.show_player_list = true;
+        ui.hud.players = (0..25).map(|i| (format!("P{i:02}"), 20u16)).collect();
+        let (draw, _) = layout_screen(&ui, 640, 360);
+        let (head0, (x0, y0)) = tab_head_and_name(&draw, "P00");
+        let (head19, (x19, y19)) = tab_head_and_name(&draw, "P19");
+        let (head20, (x20, y20)) = tab_head_and_name(&draw, "P20");
+        assert_eq!(x0, x19, "the first twenty players share one column");
+        assert!(x20 > x19, "the 21st player starts the second column");
+        assert_eq!(y20, y0, "the second column starts on the first row");
+        assert_eq!(
+            y19 - y0,
+            19 * TAB_LINE_H,
+            "twenty rows at the tab row pitch",
+        );
+        assert_eq!(head0.x, head20.x - (x20 - x0), "heads follow their names");
+        assert_eq!(head19.x, x19 - TAB_HEAD_COLUMN);
+        assert_eq!(head20.x, x20 - TAB_HEAD_COLUMN);
+
+        // Latency icons stay inside their own column: no bar reaches the next
+        // column's head.
+        let bars: Vec<UiRect> = draw
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                UiCommand::FillRect { rect, .. } if rect.w == 3 => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert!(!bars.is_empty(), "latency bars missing");
+        for bar in &bars {
+            assert!(
+                bar.x >= head0.x,
+                "latency bar {} starts left of its column",
+                bar.x
+            );
+            if bar.x < head20.x {
+                assert!(
+                    bar.right() <= head20.x,
+                    "latency bar {} spills into the second column",
+                    bar.x
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Chat component spans: hit testing, styles, hover tooltip
+    // -------------------------------------------------------------------
+
+    /// Vanilla `Screen.handleComponentClicked`: the run under the pointer
+    /// resolves to the painted line and span, and the row background right of
+    /// the text resolves nothing.
+    #[test]
+    fn chat_span_hit_test_resolves_the_painted_run() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::InGameHud);
+        ui.hud.chat_input.open = true;
+        ui.hud.chat_lines = vec!["Join now".to_string()];
+        let mut line = ChatLine::default();
+        line.push(crate::hud_widgets::ChatSpan::plain("Join "));
+        line.push(crate::hud_widgets::ChatSpan {
+            click: Some(crate::hud_widgets::ChatClickEvent::RunCommand("/spawn".into())),
+            ..crate::hud_widgets::ChatSpan::plain("now")
+        });
+        ui.hud.chat_input.screen_lines = vec![line];
+
+        let (w, h) = (640, 360);
+        let y = HotbarLayout::new(w, h).y0() - 12;
+        assert_eq!(
+            chat_span_at(&ui, w, h, CHAT_TEXT_X, y),
+            Some(ChatSpanHit {
+                line_index: 0,
+                span_index: 0
+            }),
+        );
+        let join_w = text_width("Join ", 1) as i32;
+        assert_eq!(
+            chat_span_at(&ui, w, h, CHAT_TEXT_X + join_w, y),
+            Some(ChatSpanHit {
+                line_index: 0,
+                span_index: 1
+            }),
+            "pen crosses into span 1 after the proportional advance of \"Join \"",
+        );
+        // Right of the painted text and left of the inset: nothing to click.
+        assert_eq!(chat_span_at(&ui, w, h, CHAT_TEXT_X + 400, y), None);
+        assert_eq!(chat_span_at(&ui, w, h, 1, y), None);
+        // Closed chat screen: the scrollback is not interactive.
+        ui.hud.chat_input.open = false;
+        assert_eq!(chat_span_at(&ui, w, h, CHAT_TEXT_X, y), None);
+        // A styled log that fell out of step with `chat_lines` styles nothing,
+        // so it is not clickable either.
+        ui.hud.chat_input.open = true;
+        ui.hud.chat_lines.push("extra".to_string());
+        assert_eq!(chat_span_at(&ui, w, h, CHAT_TEXT_X, y), None);
+    }
+
+    /// The chat painter prints each run in its own style, draws the underline,
+    /// and paints the vanilla tooltip plate for a hovered run.
+    #[test]
+    fn chat_spans_paint_their_style_and_hover_tooltip() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::InGameHud);
+        ui.hud.chat_input.open = true;
+        ui.hud.chat_lines = vec!["Red".to_string()];
+        let mut line = ChatLine::default();
+        line.push(crate::hud_widgets::ChatSpan {
+            color: Some([255, 85, 85]),
+            underlined: true,
+            hover: Some(crate::hud_widgets::ChatHoverEvent::ShowItem {
+                id: "minecraft:diamond".into(),
+                count: 2,
+            }),
+            ..crate::hud_widgets::ChatSpan::plain("Red")
+        });
+        ui.hud.chat_input.screen_lines = vec![line];
+
+        let (w, h) = (640, 360);
+        let row_y = HotbarLayout::new(w, h).y0() - 12;
+        ui.hud.chat_input.pointer = Some([CHAT_TEXT_X + 2, row_y]);
+        let (draw, _) = layout_screen(&ui, w as u32, h as u32);
+
+        assert!(
+            draw.commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::Text { text, color, .. }
+                    if text == "Red" && *color == UiColor::rgb(255, 85, 85)
+            )),
+            "the span's own colour must reach the painter",
+        );
+        let red_w = text_width("Red", 1);
+        assert!(
+            draw.commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::FillRect { rect, .. }
+                    if rect.x == CHAT_TEXT_X && rect.y == row_y + 8 && rect.w == red_w && rect.h == 1u32
+            )),
+            "the underlined decoration paints an underline of the run width ({red_w})",
+        );
+
+        // Tooltip plate: dark plate, vanilla purple border, both rows.
+        let (tw, th) = crate::hud_widgets::chat_tooltip_size(&[
+            "minecraft:diamond".to_string(),
+            "x2".to_string(),
+        ]);
+        let (tw, th) = (tw as u32, th as u32);
+        assert!(
+            draw.commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::FillRect { rect, color }
+                    if rect.w == tw && rect.h == th && *color == pal::TOOLTIP_BG
+            )),
+            "hover tooltip plate missing",
+        );
+        assert!(
+            draw.commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::BorderRect { rect, color, .. }
+                    if rect.w == tw && *color == UiColor::rgb(80, 0, 255)
+            )),
+            "hover tooltip border missing",
+        );
+        for needle in ["minecraft:diamond", "x2"] {
+            assert!(
+                draw.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    UiCommand::Text { text, .. } if text == needle
+                )),
+                "tooltip row {needle:?} missing",
+            );
+        }
+
+        // Pointer off the run: no tooltip at all.
+        ui.hud.chat_input.pointer = Some([w - 4, row_y]);
+        let (draw, _) = layout_screen(&ui, w as u32, h as u32);
+        assert!(!draw.commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::FillRect { rect, color } if rect.w == tw && *color == pal::TOOLTIP_BG
+        )));
     }
 }

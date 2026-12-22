@@ -21,12 +21,12 @@ Two halves, split the way `.gitignore` splits the tree:
              outputs, kept out of the index, never redistributed.
 
 Two pinned jars, split by what the extractor reads: the client jar for the
-visual/resource tier (`graphics_facts`, `world_facts`) and the bundler server jar
-for the live-registry tier (`behaviour_facts`, `block_entity_facts`,
-`villager_type_facts`, whose oracles boot the server's `Bootstrap` and read
-`BlockStateBase`/`Item`/`BlockEntityType`/`VillagerType` objects). A server-tier
-extractor takes no `--mappings`: it resolves names through the jar's own
-registries, not through obfuscated class names.
+visual/resource tier (`graphics_facts`, `world_facts`, `level_event_sounds`) and
+the bundler server jar for the live-registry tier (`behaviour_facts`,
+`block_entity_facts`, `villager_type_facts`, whose oracles boot the server's
+`Bootstrap` and read `BlockStateBase`/`Item`/`BlockEntityType`/`VillagerType`
+objects). A server-tier extractor takes no `--mappings`: it resolves names
+through the jar's own registries, not through obfuscated class names.
 
 Modes:
 
@@ -226,6 +226,19 @@ REGISTRY = (
           depends_on=(),
           jar=SERVER_JAR,
           mappings=False),
+    # The level-event switch is the jar's own case table: `LevelRenderer`'s
+    # `levelEvent`/`globalLevelEvent` bytecode gives each event id the
+    # `SoundEvents` entry it plays, the `SoundSource` category and the
+    # volume/pitch it pushes, so nothing here is transcribed. Break/place
+    # sound groups resolve per block through `block_sound_facts` at runtime,
+    # not at generation, so only the shared javap/mappings tier
+    # (`graphics_facts`) has to be prepared first.
+    Entry(id='level_event_sounds',
+          extractor='tools/level_event_sounds.py',
+          artifact='assets/level_event_sounds_1211.json',
+          pin='tools/level_event_sounds.pin.json',
+          requires=(),
+          depends_on=('graphics_facts',)),
 )
 
 # Tracked-path classes `.gitignore` keeps out of the index. A tracked match means

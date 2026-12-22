@@ -298,6 +298,7 @@ python3 tests/install_windows_test.py
 python3 tests/installer_cross_os_test.py
 python3 tests/native_launcher_qa_test.py
 python3 tests/zero_setup_singleplayer_test.py --self-test
+python3 tests/survival_creative_100_e2e.py --self-test
 python3 tests/visual_parity_ci_gate_test.py
 python3 tests/mod_compat_live_e2e.py --self-test
 python3 tests/item_interaction_audit_test.py

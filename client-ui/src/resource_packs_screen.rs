@@ -1,0 +1,1471 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#![deny(unsafe_code)]
+//! Vanilla 1.21.1 `PackSelectionScreen` — the dedicated Resource Packs
+//! manager (available ⇄ selected pack lists).
+//!
+//! **Vanilla owner:** `net.minecraft.client.gui.screens.packs.PackSelectionScreen`
+//! (two `TransferableSelectionList`s plus the `Open Pack Folder` / `Done`
+//! footer row), `PackSelectionModel` (the two lists and the transfer rules)
+//! and `Pack`/`PackCompatibility` for the per-row facts.
+//!
+//! **Megu owner:** this module — the two lists, the transfer/priority rules,
+//! the deterministic geometry and the hit-testing. [`crate::state::UiState`]
+//! owns the navigation entry (`Screen::ResourcePacks`) and the
+//! [`crate::state::UiAction`]s the embedding host performs; the host owns the
+//! authoritative pack stack (`resourcePacks` in `options.txt`) and the
+//! `pack.mcmeta`/`pack.png` reads that fill [`ResourcePackEntry`].
+//!
+//! The screen resolves its **own** GUI scale from the framebuffer, exactly like
+//! the Vanilla screen does before it builds its lists, then lays out in logical
+//! GUI pixels and emits physical-pixel draw commands and hit regions. That is
+//! the contract [`crate::mod_manager`] and [`crate::recipe_browser`] already
+//! honour, so the frame builder embeds this screen with one dispatch call.
+//!
+//! Pure `std` + [`crate::draw`]: no I/O, no GPU resources, no external crates.
+
+use std::cmp::Ordering;
+
+use megu_core::ui_contract::compute_gui_scale;
+
+use crate::draw::{glyph_advance, palette, text_width, UiDrawList, UiRect};
+use crate::state::{tr, UiInputEvent, UiKey, UiLang};
+
+// ---------------------------------------------------------------------------
+// Vanilla constants
+// ---------------------------------------------------------------------------
+
+/// `pack.mcmeta` resource format vanilla 1.21.1 reads and writes.
+///
+/// Read from the canonical version registry instead of repeated here, so the
+/// `Incompatible` badge can never drift away from the client's target version.
+pub const VANILLA_RESOURCE_PACK_FORMAT: u32 = megu_core::version::TargetVersion::V1_21_1
+    .resource_pack_format()
+    .0;
+
+/// `TransferableSelectionList` row height (`ObjectSelectionList` item height):
+/// a 32×32 pack icon box plus its title and wrapped description.
+const ROW_HEIGHT: f32 = 36.0;
+/// `PackSelectionScreen.init` list top — below the title and the
+/// drag-and-drop hint.
+const LIST_TOP: f32 = 32.0;
+/// `PackSelectionScreen.init` list bottom = `height - 55`: the footer button
+/// row (`height - 48`, 20 high) plus its bottom margin.
+const LIST_BOTTOM_GAP: f32 = 55.0;
+/// The 32×32 pack icon box the screen draws `pack.png` into.
+const ICON_BOX: f32 = 32.0;
+/// Outer screen margin, and the gap between the two column lists.
+const OUTER_MARGIN: f32 = 12.0;
+const COLUMN_GAP: f32 = 8.0;
+/// Footer button metrics (`Button` 150×20 at `height - 48`).
+const FOOTER_BUTTON_W: f32 = 150.0;
+const FOOTER_BUTTON_H: f32 = 20.0;
+const FOOTER_GAP: f32 = 8.0;
+const FOOTER_BOTTOM_GAP: f32 = 28.0;
+/// Width of the hover-arrow gutter at a row's right edge.
+const ARROW_BOX: f32 = 12.0;
+/// Description lines under a row title (vanilla wraps to two) and their pitch.
+const DESCRIPTION_LINES: usize = 2;
+const DESCRIPTION_TOP: f32 = 13.0;
+const DESCRIPTION_PITCH: f32 = 8.0;
+
+// ---------------------------------------------------------------------------
+// Pack rows
+// ---------------------------------------------------------------------------
+
+/// One pack row: the facts `PackSelectionScreen` prints for a `Pack`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourcePackEntry {
+    /// Pack id the host persists into `options.txt`'s `resourcePacks` list — a
+    /// pack-directory entry (`"file/<name>.zip"`, `"file/<name>"`) or
+    /// `"vanilla"` for the built-in pack.
+    pub id: String,
+    /// `Pack.getTitle()` (`pack.mcmeta` `pack.description`, or the file name).
+    pub title: String,
+    /// `Pack.getDescription()` — the dimmer second line.
+    pub description: String,
+    /// `pack.mcmeta` `pack.pack_format`; `None` for a pack whose metadata the
+    /// host's loader could not read (a legacy pack, or a plain directory).
+    pub pack_format: Option<u32>,
+    /// `Pack.getCompatibility() == PackCompatibility.COMPATIBLE`.
+    pub compatible: bool,
+    /// `Pack.isRequired()` — the built-in vanilla pack: it can never leave the
+    /// selected list.
+    pub required: bool,
+    /// `Pack.isFixedPosition()` — pinned row: no transfer arrows and no
+    /// priority reorder.
+    pub fixed_position: bool,
+}
+
+impl ResourcePackEntry {
+    /// A plain optional pack: movable, deselectable, and compatible until the
+    /// host's pack reader says otherwise.
+    pub fn new(id: &str, title: &str, description: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: description.to_owned(),
+            pack_format: None,
+            compatible: true,
+            required: false,
+            fixed_position: false,
+        }
+    }
+
+    /// The built-in vanilla pack: required, pinned, and exactly the 1.21.1
+    /// resource format (`PackSelectionScreen` always starts with it selected).
+    pub fn vanilla_builtin() -> Self {
+        Self {
+            id: "vanilla".to_owned(),
+            title: "Default".to_owned(),
+            description: "The default look and feel of Minecraft".to_owned(),
+            pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+            compatible: true,
+            required: true,
+            fixed_position: true,
+        }
+    }
+
+    /// `true` when the host's pack reader and the declared format both accept
+    /// this pack for 1.21.1.
+    pub fn is_compatible(&self) -> bool {
+        self.compatible
+            && self
+                .pack_format
+                .is_some_and(|format| format == VANILLA_RESOURCE_PACK_FORMAT)
+    }
+
+    /// The `Incompatible` row badge: vanilla prints it in red for a pack whose
+    /// declared format is not this version's, or that the loader marked
+    /// incompatible.
+    pub fn needs_compatibility_badge(&self) -> bool {
+        !self.compatible
+            || self
+                .pack_format
+                .is_some_and(|format| format != VANILLA_RESOURCE_PACK_FORMAT)
+    }
+
+    /// Whether the row shows transfer/priority arrows at all
+    /// (`!Pack.isFixedPosition()`).
+    pub fn is_transferable(&self) -> bool {
+        !self.fixed_position
+    }
+}
+
+/// `Available`-list order: title, then id — deterministic, so a pack's row
+/// never moves between frames for no reason.
+fn pack_order(a: &ResourcePackEntry, b: &ResourcePackEntry) -> Ordering {
+    a.title
+        .to_lowercase()
+        .cmp(&b.title.to_lowercase())
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+// ---------------------------------------------------------------------------
+// Hits and actions
+// ---------------------------------------------------------------------------
+
+/// Every interactive element of the screen. Indices address
+/// [`ResourcePacksState::available`] / [`ResourcePacksState::selected`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackHit {
+    /// An `Available` row — the `→` transfer affordance on hover; clicking the
+    /// row selects the pack.
+    Available(usize),
+    /// A `Selected` row body (hover paints its `↑`/`↓`/`←` arrows).
+    Selected(usize),
+    /// `←` on a `Selected` row: unselect (refused for a `required` pack).
+    Unselect(usize),
+    /// `↑` on a `Selected` row: raise the pack's priority.
+    MoveUp(usize),
+    /// `↓` on a `Selected` row: lower the pack's priority.
+    MoveDown(usize),
+    /// Footer `Open Pack Folder`.
+    OpenFolder,
+    /// Footer `Done`.
+    Done,
+}
+
+impl PackHit {
+    /// The row this hit belongs to (`(is_available_list, index)`), so hovering
+    /// a child arrow still highlights its row.
+    pub const fn row(self) -> Option<(bool, usize)> {
+        match self {
+            Self::Available(index) => Some((true, index)),
+            Self::Selected(index)
+            | Self::Unselect(index)
+            | Self::MoveUp(index)
+            | Self::MoveDown(index) => Some((false, index)),
+            Self::OpenFolder | Self::Done => None,
+        }
+    }
+}
+
+/// One hit region of the screen, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourcePackHitRegion {
+    pub rect: UiRect,
+    pub hit: PackHit,
+}
+
+/// What the host must do after a click on this screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourcePacksAction {
+    /// `Done`: apply this ordered pack list (highest priority first) and close.
+    ApplyAndClose(Vec<String>),
+    /// `Open Pack Folder`: open `<gameDir>/resourcepacks` in the OS file
+    /// manager.
+    OpenPackFolder,
+    /// `Escape`/back: close without touching the host's pack selection.
+    CloseNoChange,
+}
+
+/// Which list a row belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListRow {
+    available: bool,
+    index: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Screen state
+// ---------------------------------------------------------------------------
+
+/// The two `PackSelectionScreen` lists plus their scroll/hover state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResourcePacksState {
+    /// Unselected packs (the left list), sorted by title then id.
+    pub available: Vec<ResourcePackEntry>,
+    /// Selected packs, highest priority first (the right list).
+    pub selected: Vec<ResourcePackEntry>,
+    /// First visible row of the available list (row units).
+    pub scroll_available: i32,
+    /// First visible row of the selected list (row units).
+    pub scroll_selected: i32,
+    /// What the pointer is over this frame.
+    pub hovered: Option<PackHit>,
+    /// `true` once the player changed the selection since the host last
+    /// applied/persisted it.
+    pub dirty: bool,
+    /// The host's `guiScale` option (`0` = auto), so this screen resolves the
+    /// same GUI scale as the rest of the frame.
+    pub ui_scale: u8,
+}
+
+impl ResourcePacksState {
+    /// Build both lists from the host's pack discovery. `available` is sorted
+    /// deterministically the way the Vanilla left list reads.
+    pub fn new(mut available: Vec<ResourcePackEntry>, selected: Vec<ResourcePackEntry>) -> Self {
+        available.sort_by(pack_order);
+        Self {
+            available,
+            selected,
+            scroll_available: 0,
+            scroll_selected: 0,
+            hovered: None,
+            dirty: false,
+            ui_scale: 0,
+        }
+    }
+
+    /// Ordered ids of the selected list (highest priority first) — exactly the
+    /// `resourcePacks` stack the host writes to `options.txt`.
+    pub fn selected_ids(&self) -> Vec<String> {
+        self.selected.iter().map(|pack| pack.id.clone()).collect()
+    }
+
+    /// Mark the selection as applied/persisted.
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Move the pack `id` from the available list to the top of the selected
+    /// list. A fixed-position pack stays where it is (vanilla draws no transfer
+    /// arrow for one), and the moved pack lands below the pinned prefix so a
+    /// fixed row never shifts.
+    pub fn select_pack(&mut self, id: &str) -> bool {
+        let Some(index) = self.available.iter().position(|pack| pack.id == id) else {
+            return false;
+        };
+        if !self.available[index].is_transferable() {
+            return false;
+        }
+        let pack = self.available.remove(index);
+        let insert_at = self
+            .selected
+            .iter()
+            .position(|pinned| !pinned.fixed_position)
+            .unwrap_or(self.selected.len());
+        self.selected.insert(insert_at, pack);
+        self.after_change();
+        true
+    }
+
+    /// Move the pack `id` from the selected list back to the available list.
+    /// A `required` pack (the built-in vanilla pack) can never be unselected.
+    pub fn unselect_pack(&mut self, id: &str) -> bool {
+        let Some(index) = self.selected.iter().position(|pack| pack.id == id) else {
+            return false;
+        };
+        if !self.selected[index].is_transferable() || self.selected[index].required {
+            return false;
+        }
+        let pack = self.selected.remove(index);
+        self.available.push(pack);
+        self.available.sort_by(pack_order);
+        self.after_change();
+        true
+    }
+
+    /// Raise the pack's priority (swap with the row above). Refused for a
+    /// fixed-position pack and for a pack sitting directly under a pinned row,
+    /// so the pinned prefix never moves.
+    pub fn move_up(&mut self, id: &str) -> bool {
+        let Some(index) = self.selected.iter().position(|pack| pack.id == id) else {
+            return false;
+        };
+        if !self.selected[index].is_transferable() || index == 0 {
+            return false;
+        }
+        if self.selected[index - 1].fixed_position {
+            return false;
+        }
+        self.selected.swap(index, index - 1);
+        self.after_change();
+        true
+    }
+
+    /// Lower the pack's priority (swap with the row below). Symmetric with
+    /// [`Self::move_up`].
+    pub fn move_down(&mut self, id: &str) -> bool {
+        let Some(index) = self.selected.iter().position(|pack| pack.id == id) else {
+            return false;
+        };
+        if !self.selected[index].is_transferable() || index + 1 >= self.selected.len() {
+            return false;
+        }
+        if self.selected[index + 1].fixed_position {
+            return false;
+        }
+        self.selected.swap(index, index + 1);
+        self.after_change();
+        true
+    }
+
+    /// Scroll the list under the pointer by `delta` rows.
+    pub fn scroll(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        match self.hovered.and_then(PackHit::row) {
+            Some((true, _)) => self.scroll_available = (self.scroll_available + delta).max(0),
+            Some((false, _)) => self.scroll_selected = (self.scroll_selected + delta).max(0),
+            None => {}
+        }
+    }
+
+    /// The GUI scale this screen resolves for a `width`×`height` framebuffer
+    /// (vanilla `Minecraft.getWindow().getGuiScale()` semantics, honouring the
+    /// host's `guiScale` option).
+    pub fn effective_scale(&self, width: f32, height: f32) -> u32 {
+        let w = width.max(1.0).min(u32::MAX as f32).round() as u32;
+        let h = height.max(1.0).min(u32::MAX as f32).round() as u32;
+        compute_gui_scale(w, h, u32::from(self.ui_scale))
+    }
+
+    fn frame(&self, width: f32, height: f32) -> PackFrame {
+        PackFrame::new(self.effective_scale(width, height), width, height)
+    }
+
+    /// First visible row index of each list for `frame`.
+    fn scrolls(&self, frame: PackFrame) -> (usize, usize) {
+        let rows = frame.rows();
+        (
+            clamp_scroll(self.scroll_available, self.available.len(), rows),
+            clamp_scroll(self.scroll_selected, self.selected.len(), rows),
+        )
+    }
+
+    /// Every hit region of the screen, back to front: row bodies first, then
+    /// the arrow gutters (which win a click over their row body), then the
+    /// footer buttons.
+    pub fn hit_regions(&self, width: f32, height: f32) -> Vec<ResourcePackHitRegion> {
+        let frame = self.frame(width, height);
+        if !frame.paints() {
+            return Vec::new();
+        }
+        let (scroll_available, scroll_selected) = self.scrolls(frame);
+        let mut regions = Vec::new();
+        for (page, index) in page_rows(scroll_available, self.available.len(), frame.rows()) {
+            regions.push(ResourcePackHitRegion {
+                rect: frame.row_rect(frame.left_x(), page),
+                hit: PackHit::Available(index),
+            });
+        }
+        for (page, index) in page_rows(scroll_selected, self.selected.len(), frame.rows()) {
+            let rect = frame.row_rect(frame.right_x(), page);
+            regions.push(ResourcePackHitRegion {
+                rect,
+                hit: PackHit::Selected(index),
+            });
+            if self.selected[index].is_transferable() {
+                let (up, down, left) = frame.selected_arrows(rect);
+                regions.push(ResourcePackHitRegion {
+                    rect: up,
+                    hit: PackHit::MoveUp(index),
+                });
+                regions.push(ResourcePackHitRegion {
+                    rect: down,
+                    hit: PackHit::MoveDown(index),
+                });
+                regions.push(ResourcePackHitRegion {
+                    rect: left,
+                    hit: PackHit::Unselect(index),
+                });
+            }
+        }
+        let (open_folder, done) = frame.footer();
+        regions.push(ResourcePackHitRegion {
+            rect: open_folder,
+            hit: PackHit::OpenFolder,
+        });
+        regions.push(ResourcePackHitRegion {
+            rect: done,
+            hit: PackHit::Done,
+        });
+        regions
+    }
+
+    /// Update [`Self::hovered`] for a pointer position in **physical** pixels.
+    pub fn hover_at(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.hovered = self.hit_test(x, y, width, height);
+    }
+
+    fn hit_test(&self, x: f32, y: f32, width: f32, height: f32) -> Option<PackHit> {
+        let px = x.round().min(i32::MAX as f32).max(i32::MIN as f32) as i32;
+        let py = y.round().min(i32::MAX as f32).max(i32::MIN as f32) as i32;
+        self.hit_regions(width, height)
+            .iter()
+            .rev()
+            .find(|region| region.rect.contains(px, py))
+            .map(|region| region.hit)
+    }
+
+    /// Perform the action under a click at **physical** pixel `(x, y)`.
+    ///
+    /// List transfers and priority moves mutate this state directly (they are
+    /// screen-local, exactly like vanilla's `PackSelectionModel`); only the
+    /// three host-visible outcomes come back as a [`ResourcePacksAction`].
+    pub fn click_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Option<ResourcePacksAction> {
+        let hit = self.hit_test(x, y, width, height);
+        self.hovered = hit;
+        match hit {
+            Some(hit) => self.apply_hit(hit),
+            None => None,
+        }
+    }
+
+    /// Apply one hit — the pointer path through [`Self::click_at`] and the
+    /// keyboard/gamepad path through the focused
+    /// [`crate::state::WidgetId::ResourcePack`] region share it.
+    pub fn apply_hit(&mut self, hit: PackHit) -> Option<ResourcePacksAction> {
+        match hit {
+            PackHit::OpenFolder => Some(ResourcePacksAction::OpenPackFolder),
+            PackHit::Done => Some(ResourcePacksAction::ApplyAndClose(self.selected_ids())),
+            PackHit::Available(index) => {
+                if let Some(id) = self.available.get(index).map(|pack| pack.id.clone()) {
+                    self.select_pack(&id);
+                }
+                None
+            }
+            // A `Selected` row body only holds the hover that reveals its
+            // arrows; the arrows themselves are separate hits.
+            PackHit::Selected(_) => None,
+            PackHit::Unselect(index) => {
+                if let Some(id) = self.selected.get(index).map(|pack| pack.id.clone()) {
+                    self.unselect_pack(&id);
+                }
+                None
+            }
+            PackHit::MoveUp(index) => {
+                if let Some(id) = self.selected.get(index).map(|pack| pack.id.clone()) {
+                    self.move_up(&id);
+                }
+                None
+            }
+            PackHit::MoveDown(index) => {
+                if let Some(id) = self.selected.get(index).map(|pack| pack.id.clone()) {
+                    self.move_down(&id);
+                }
+                None
+            }
+        }
+    }
+
+    /// Device-agnostic input, mirroring [`crate::mod_manager`]'s and
+    /// [`crate::recipe_browser`]'s screen contract.
+    pub fn handle_input(
+        &mut self,
+        ev: UiInputEvent,
+        width: u32,
+        height: u32,
+    ) -> Vec<ResourcePacksAction> {
+        let (w, h) = (width as f32, height as f32);
+        match ev {
+            UiInputEvent::MouseMove { x, y } => {
+                self.hover_at(x as f32, y as f32, w, h);
+                Vec::new()
+            }
+            UiInputEvent::Click { x, y } => self
+                .click_at(x as f32, y as f32, w, h)
+                .map(|action| vec![action])
+                .unwrap_or_default(),
+            UiInputEvent::KeyPressed(UiKey::Escape) => vec![ResourcePacksAction::CloseNoChange],
+            // The host forwards the wheel as `Up`/`Down` to embedded screens;
+            // the list under the pointer scrolls one row per step.
+            UiInputEvent::KeyPressed(UiKey::Up) => {
+                self.scroll(-1);
+                Vec::new()
+            }
+            UiInputEvent::KeyPressed(UiKey::Down) => {
+                self.scroll(1);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn after_change(&mut self) {
+        self.dirty = true;
+        self.hovered = None;
+        // Keep the stored offsets inside the lists; the frame-time clamp in
+        // [`Self::scrolls`] then bounds them by the visible row count.
+        self.scroll_available = self
+            .scroll_available
+            .clamp(0, self.available.len().min(i32::MAX as usize) as i32);
+        self.scroll_selected = self
+            .scroll_selected
+            .clamp(0, self.selected.len().min(i32::MAX as usize) as i32);
+    }
+
+    /// Paint the screen into `out`; `width`/`height` are **physical** pixels.
+    pub fn render(&self, width: f32, height: f32, lang: UiLang, out: &mut UiDrawList) {
+        let frame = self.frame(width, height);
+        if !frame.paints() {
+            return;
+        }
+        out.fill_rect(frame.whole(), palette::BACKGROUND_TOP);
+        self.paint_header(frame, lang, out);
+        let (scroll_available, scroll_selected) = self.scrolls(frame);
+        self.paint_column(frame, lang, out, true, scroll_available);
+        self.paint_column(frame, lang, out, false, scroll_selected);
+        self.paint_footer(frame, lang, out);
+    }
+
+    fn paint_header(&self, frame: PackFrame, lang: UiLang, out: &mut UiDrawList) {
+        let title = tr(lang, "Resource Packs", "リソースパック");
+        let title_scale = 2 * frame.scale;
+        let title_w = text_width(title, title_scale);
+        out.text(
+            frame.px((frame.w - title_w as f32 / frame.scale as f32) / 2.0),
+            frame.px(8.0),
+            title_scale,
+            palette::TEXT,
+            title,
+        );
+        let hint = tr(
+            lang,
+            "Drag and drop packs here to add them",
+            "ここにパックをドロップして追加",
+        );
+        let hint_w = text_width(hint, frame.scale);
+        out.text(
+            frame.px((frame.w - hint_w as f32 / frame.scale as f32) / 2.0),
+            frame.px(24.0),
+            frame.scale,
+            palette::TEXT_DIM,
+            hint,
+        );
+    }
+
+    fn paint_column(
+        &self,
+        frame: PackFrame,
+        lang: UiLang,
+        out: &mut UiDrawList,
+        available: bool,
+        scroll: usize,
+    ) {
+        let column_x = if available {
+            frame.left_x()
+        } else {
+            frame.right_x()
+        };
+        let panel = frame.column_rect(column_x);
+        out.fill_rect(panel, palette::PANEL);
+        out.border_rect(panel, palette::PANEL_BORDER, frame.scale);
+        let packs = if available {
+            &self.available
+        } else {
+            &self.selected
+        };
+        if packs.is_empty() {
+            let empty = if available {
+                tr(lang, "No packs found", "パックが見つかりません")
+            } else {
+                tr(lang, "No packs selected", "選択されたパックはありません")
+            };
+            out.text(
+                panel.x + frame.px(6.0),
+                panel.y + frame.px(6.0),
+                frame.scale,
+                palette::TEXT_DIM,
+                empty,
+            );
+            return;
+        }
+        let badge = tr(lang, "Incompatible", "互換性なし");
+        for (page, index) in page_rows(scroll, packs.len(), frame.rows()) {
+            self.paint_row(
+                frame,
+                out,
+                frame.row_rect(column_x, page),
+                &packs[index],
+                badge,
+                ListRow { available, index },
+            );
+        }
+    }
+
+    fn paint_row(
+        &self,
+        frame: PackFrame,
+        out: &mut UiDrawList,
+        row: UiRect,
+        pack: &ResourcePackEntry,
+        badge: &str,
+        list_row: ListRow,
+    ) {
+        let hovered =
+            self.hovered.and_then(PackHit::row) == Some((list_row.available, list_row.index));
+        out.fill_rect(
+            row,
+            if hovered {
+                palette::BUTTON_HOVER
+            } else {
+                palette::SLOT
+            },
+        );
+        let pad = frame.px(2.0);
+        let icon = UiRect::new(
+            row.x + pad,
+            row.y + pad,
+            frame.px(ICON_BOX).max(1) as u32,
+            frame.px(ICON_BOX).max(1) as u32,
+        );
+        // The host paints `pack.png` through the GUI sprite atlas over this
+        // frame; the recessed slot is what vanilla draws for a pack whose icon
+        // is missing, never a stand-in for a loaded texture.
+        out.fill_rect(icon, palette::PANEL);
+        out.border_rect(icon, palette::SLOT_INNER_DARK, frame.scale);
+        let text_x = icon.right() + frame.px(6.0);
+        let text_w = (row.right() - frame.px(ARROW_BOX + 2.0) - text_x).max(frame.px(8.0)) as u32;
+        out.text(
+            text_x,
+            row.y + pad,
+            frame.scale,
+            palette::TEXT,
+            clip_to_width(&pack.title, text_w, frame.scale),
+        );
+        if pack.needs_compatibility_badge() {
+            // Vanilla appends the warning as one more line under the
+            // description, so the description keeps one line and the badge
+            // takes the second.
+            let lines = wrap_lines(&pack.description, text_w, frame.scale, 1);
+            let next_line = if lines.is_empty() { 0 } else { lines.len() };
+            for (line, text) in lines.into_iter().enumerate() {
+                out.text(
+                    text_x,
+                    row.y + frame.px(DESCRIPTION_TOP + DESCRIPTION_PITCH * line as f32),
+                    frame.scale,
+                    palette::TEXT_DIM,
+                    text,
+                );
+            }
+            out.text(
+                text_x,
+                row.y + frame.px(DESCRIPTION_TOP + DESCRIPTION_PITCH * next_line as f32),
+                frame.scale,
+                palette::DANGER,
+                badge,
+            );
+        } else {
+            for (line, text) in
+                wrap_lines(&pack.description, text_w, frame.scale, DESCRIPTION_LINES)
+                    .into_iter()
+                    .enumerate()
+            {
+                out.text(
+                    text_x,
+                    row.y + frame.px(DESCRIPTION_TOP + DESCRIPTION_PITCH * line as f32),
+                    frame.scale,
+                    palette::TEXT_DIM,
+                    text,
+                );
+            }
+        }
+        if !hovered || !pack.is_transferable() {
+            return;
+        }
+        if list_row.available {
+            let (arrow, box_rect) = frame.available_arrow(row);
+            let (x, y) = frame.centered_glyph(box_rect, arrow);
+            out.text(x, y, frame.scale, palette::TEXT_FOCUSED, arrow);
+        } else {
+            let (up, down, left) = frame.selected_arrows(row);
+            for (box_rect, arrow) in [(up, "^"), (down, "v"), (left, "<")] {
+                let (x, y) = frame.centered_glyph(box_rect, arrow);
+                out.text(x, y, frame.scale, palette::TEXT_FOCUSED, arrow);
+            }
+        }
+    }
+
+    fn paint_footer(&self, frame: PackFrame, lang: UiLang, out: &mut UiDrawList) {
+        let (open_folder, done) = frame.footer();
+        let buttons = [
+            (
+                open_folder,
+                PackHit::OpenFolder,
+                tr(lang, "Open Pack Folder", "パックフォルダーを開く"),
+            ),
+            (done, PackHit::Done, tr(lang, "Done", "完了")),
+        ];
+        for (rect, hit, label) in buttons {
+            out.fill_rect(
+                rect,
+                if self.hovered == Some(hit) {
+                    palette::BUTTON_HOVER
+                } else {
+                    palette::BUTTON
+                },
+            );
+            out.border_rect(rect, palette::BUTTON_BORDER, frame.scale);
+            let label = clip_to_width(
+                label,
+                rect.w.saturating_sub(frame.px(8.0).max(0) as u32),
+                frame.scale,
+            );
+            let label_w = text_width(&label, frame.scale);
+            let line_h = 8 * frame.scale;
+            out.text(
+                rect.x + (rect.w.saturating_sub(label_w) / 2) as i32,
+                rect.y + (rect.h.saturating_sub(line_h) / 2) as i32,
+                frame.scale,
+                palette::TEXT,
+                label,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// One resolved frame: the GUI scale the screen picked plus the logical
+/// dimensions it lays out in.
+#[derive(Clone, Copy, Debug)]
+struct PackFrame {
+    scale: u32,
+    /// Logical (GUI) width/height.
+    w: f32,
+    h: f32,
+}
+
+impl PackFrame {
+    fn new(scale: u32, width: f32, height: f32) -> Self {
+        let scale = scale.max(1);
+        Self {
+            scale,
+            w: (width.max(1.0) / scale as f32).max(1.0),
+            h: (height.max(1.0) / scale as f32).max(1.0),
+        }
+    }
+
+    /// `false` when the framebuffer cannot hold the two lists plus the footer:
+    /// the screen then paints nothing instead of squeezing rows into overlap.
+    fn paints(&self) -> bool {
+        self.w >= 2.0 * OUTER_MARGIN + COLUMN_GAP + 2.0 && self.h >= LIST_TOP + ROW_HEIGHT
+    }
+
+    /// A logical coordinate converted to physical pixels.
+    fn px(&self, logical: f32) -> i32 {
+        (logical * self.scale as f32).round() as i32
+    }
+
+    fn whole(&self) -> UiRect {
+        UiRect::new(
+            0,
+            0,
+            self.px(self.w).max(1) as u32,
+            self.px(self.h).max(1) as u32,
+        )
+    }
+
+    fn col_width(&self) -> f32 {
+        ((self.w - 2.0 * OUTER_MARGIN - COLUMN_GAP) / 2.0).max(1.0)
+    }
+
+    fn left_x(&self) -> f32 {
+        OUTER_MARGIN
+    }
+
+    fn right_x(&self) -> f32 {
+        OUTER_MARGIN + self.col_width() + COLUMN_GAP
+    }
+
+    fn list_top(&self) -> f32 {
+        LIST_TOP
+    }
+
+    fn list_bottom(&self) -> f32 {
+        (self.h - LIST_BOTTOM_GAP).max(self.list_top() + ROW_HEIGHT)
+    }
+
+    /// Rows one column holds.
+    fn rows(&self) -> usize {
+        (((self.list_bottom() - self.list_top()) / ROW_HEIGHT)
+            .floor()
+            .max(1.0)) as usize
+    }
+
+    fn column_rect(&self, column_x: f32) -> UiRect {
+        let top = self.list_top();
+        let height = (self.list_bottom() - top).max(ROW_HEIGHT);
+        UiRect::new(
+            self.px(column_x),
+            self.px(top),
+            self.px(self.col_width()).max(1) as u32,
+            self.px(height).max(1) as u32,
+        )
+    }
+
+    fn row_rect(&self, column_x: f32, page: usize) -> UiRect {
+        let y = self.list_top() + ROW_HEIGHT * page as f32;
+        UiRect::new(
+            self.px(column_x),
+            self.px(y),
+            self.px(self.col_width()).max(1) as u32,
+            self.px(ROW_HEIGHT).max(1) as u32,
+        )
+    }
+
+    /// The `→` affordance of an available row: a gutter at the row's right
+    /// edge.
+    fn available_arrow(&self, row: UiRect) -> (&'static str, UiRect) {
+        let box_w = self.px(ARROW_BOX).max(1) as u32;
+        (
+            ">",
+            UiRect::new((row.right() - box_w as i32).max(row.x), row.y, box_w, row.h),
+        )
+    }
+
+    /// Top-left corner that centres one glyph run inside `box_rect`.
+    fn centered_glyph(&self, box_rect: UiRect, glyph: &str) -> (i32, i32) {
+        let width = text_width(glyph, self.scale);
+        (
+            box_rect.x + (box_rect.w.saturating_sub(width) / 2) as i32,
+            box_rect.y + (box_rect.h.saturating_sub(8 * self.scale) / 2) as i32,
+        )
+    }
+
+    /// The `↑`/`↓`/`←` affordances of a selected row, stacked at the row's
+    /// right edge.
+    fn selected_arrows(&self, row: UiRect) -> (UiRect, UiRect, UiRect) {
+        let box_w = self.px(ARROW_BOX).max(1) as u32;
+        let box_h = self.px(ARROW_BOX).max(1) as u32;
+        let x = (row.right() - box_w as i32).max(row.x);
+        // Three boxes plus three equal gaps fill the row height exactly: on a
+        // row too short for the boxes they stack flush instead of overflowing
+        // onto the next row.
+        let slack = row.h.saturating_sub(box_h.saturating_mul(3)) as i32;
+        let gap = (slack / 4).max(0);
+        let step = box_h as i32 + gap;
+        (
+            UiRect::new(x, row.y + gap, box_w, box_h),
+            UiRect::new(x, row.y + gap + step, box_w, box_h),
+            UiRect::new(x, row.y + gap + 2 * step, box_w, box_h),
+        )
+    }
+
+    fn footer(&self) -> (UiRect, UiRect) {
+        let button_w = FOOTER_BUTTON_W.min(self.col_width()).max(1.0);
+        let total = 2.0 * button_w + FOOTER_GAP;
+        let x0 = ((self.w - total) / 2.0).max(0.0);
+        let y = (self.h - FOOTER_BOTTOM_GAP - FOOTER_BUTTON_H).max(self.list_bottom());
+        let button = |offset: f32| {
+            UiRect::new(
+                self.px(x0 + offset),
+                self.px(y),
+                self.px(button_w).max(1) as u32,
+                self.px(FOOTER_BUTTON_H).max(1) as u32,
+            )
+        };
+        (button(0.0), button(button_w + FOOTER_GAP))
+    }
+}
+
+/// Visible `(page_row, list_index)` pairs for one list.
+fn page_rows(scroll: usize, len: usize, rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..rows)
+        .map(move |page| (page, scroll + page))
+        .filter(move |(_, index)| *index < len)
+}
+
+fn clamp_scroll(scroll: i32, len: usize, rows: usize) -> usize {
+    let max = len.saturating_sub(rows);
+    (scroll.max(0) as usize).min(max)
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+/// Clip `text` to `max_width` device pixels, ending in an ASCII ellipsis (the
+/// built-in bitmap font carries no `…` glyph).
+fn clip_to_width(text: &str, max_width: u32, scale: u32) -> String {
+    if text_width(text, scale) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "...";
+    let ellipsis_w = text_width(ellipsis, scale);
+    if ellipsis_w >= max_width {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut width = 0u32;
+    let mut styled = false;
+    for ch in text.chars() {
+        if styled {
+            out.push(ch);
+            styled = false;
+            continue;
+        }
+        if ch == '§' {
+            out.push(ch);
+            styled = true;
+            continue;
+        }
+        let advance = glyph_advance(ch) * scale;
+        if width + advance + ellipsis_w > max_width {
+            break;
+        }
+        out.push(ch);
+        width += advance;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
+/// Greedy word wrap into at most `max_lines` lines, each clipped to
+/// `max_width`. A single unspaced run (a CJK description, or one very long
+/// word) is clipped rather than split mid-glyph.
+fn wrap_lines(text: &str, max_width: u32, scale: u32, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            let mut joined = current.clone();
+            joined.push(' ');
+            joined.push_str(word);
+            joined
+        };
+        if current.is_empty() || text_width(&candidate, scale) <= max_width {
+            current = candidate;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current = word.to_owned();
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines.truncate(max_lines);
+    lines
+        .iter()
+        .map(|line| clip_to_width(line, max_width, scale))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ResourcePacksState {
+        let available = vec![
+            ResourcePackEntry {
+                pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+                ..ResourcePackEntry::new("file/beta.zip", "Beta", "Older textures")
+            },
+            ResourcePackEntry {
+                pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+                ..ResourcePackEntry::new("file/alpha.zip", "Alpha", "Bright cartoon look")
+            },
+            ResourcePackEntry {
+                pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+                ..ResourcePackEntry::new("file/gamma.zip", "Gamma", "A third pack")
+            },
+        ];
+        ResourcePacksState::new(available, vec![ResourcePackEntry::vanilla_builtin()])
+    }
+
+    #[test]
+    fn selected_starts_with_the_required_vanilla_pack() {
+        let state = state();
+        assert_eq!(state.selected_ids(), vec!["vanilla".to_owned()]);
+        assert!(state.selected[0].required);
+        assert!(state.selected[0].fixed_position);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn new_sorts_the_available_list_by_title() {
+        let state = state();
+        let ids: Vec<&str> = state
+            .available
+            .iter()
+            .map(|pack| pack.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["file/alpha.zip", "file/beta.zip", "file/gamma.zip"]
+        );
+    }
+
+    #[test]
+    fn select_moves_a_pack_below_the_pinned_prefix() {
+        let mut state = state();
+        assert!(state.select_pack("file/beta.zip"));
+        assert!(state.dirty);
+        // The required, fixed-position vanilla row stays first.
+        assert_eq!(
+            state.selected_ids(),
+            vec!["vanilla".to_owned(), "file/beta.zip".to_owned()]
+        );
+        assert!(!state
+            .available
+            .iter()
+            .any(|pack| pack.id == "file/beta.zip"));
+    }
+
+    #[test]
+    fn select_is_refused_for_a_fixed_position_pack() {
+        let mut state = state();
+        state.available.push(ResourcePackEntry {
+            fixed_position: true,
+            ..ResourcePackEntry::new("file/pinned.zip", "Pinned", "stays put")
+        });
+        assert!(!state.select_pack("file/pinned.zip"));
+        assert!(!state.dirty);
+        assert!(state
+            .available
+            .iter()
+            .any(|pack| pack.id == "file/pinned.zip"));
+    }
+
+    #[test]
+    fn select_is_refused_for_an_unknown_id() {
+        let mut state = state();
+        assert!(!state.select_pack("file/missing.zip"));
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn unselect_is_refused_for_the_required_vanilla_pack() {
+        let mut state = state();
+        assert!(!state.unselect_pack("vanilla"));
+        assert!(!state.dirty);
+        assert_eq!(state.selected_ids(), vec!["vanilla".to_owned()]);
+    }
+
+    #[test]
+    fn unselect_returns_a_pack_to_the_sorted_available_list() {
+        let mut state = state();
+        state.select_pack("file/beta.zip");
+        assert!(state.unselect_pack("file/beta.zip"));
+        assert_eq!(state.selected_ids(), vec!["vanilla".to_owned()]);
+        let ids: Vec<&str> = state
+            .available
+            .iter()
+            .map(|pack| pack.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["file/alpha.zip", "file/beta.zip", "file/gamma.zip"]
+        );
+    }
+
+    #[test]
+    fn priority_reorder_swaps_selected_rows() {
+        let mut state = state();
+        state.select_pack("file/alpha.zip");
+        state.select_pack("file/beta.zip");
+        // The newest selection sits on top, under the pinned vanilla row.
+        assert_eq!(
+            state.selected_ids(),
+            vec![
+                "vanilla".to_owned(),
+                "file/beta.zip".to_owned(),
+                "file/alpha.zip".to_owned()
+            ]
+        );
+        assert!(state.move_down("file/beta.zip"));
+        assert_eq!(
+            state.selected_ids(),
+            vec![
+                "vanilla".to_owned(),
+                "file/alpha.zip".to_owned(),
+                "file/beta.zip".to_owned()
+            ]
+        );
+        assert!(state.move_up("file/beta.zip"));
+        assert_eq!(state.selected_ids()[1], "file/beta.zip");
+    }
+
+    #[test]
+    fn priority_reorder_never_crosses_the_pinned_prefix() {
+        let mut state = state();
+        state.select_pack("file/alpha.zip");
+        // The vanilla row is fixed-position: nothing may take its slot.
+        assert!(!state.move_up("file/alpha.zip"));
+        assert_eq!(state.selected_ids()[0], "vanilla");
+        assert!(!state.move_up("vanilla"));
+        assert!(!state.move_down("vanilla"));
+        // The last row cannot move down.
+        assert!(!state.move_down("file/alpha.zip"));
+    }
+
+    #[test]
+    fn compatibility_badge_follows_the_1211_resource_format() {
+        assert_eq!(VANILLA_RESOURCE_PACK_FORMAT, 34);
+        assert_eq!(
+            VANILLA_RESOURCE_PACK_FORMAT,
+            megu_core::version::TargetVersion::V1_21_1
+                .resource_pack_format()
+                .0
+        );
+        let current = ResourcePackEntry {
+            pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
+            ..ResourcePackEntry::new("file/current.zip", "Current", "")
+        };
+        assert!(!current.needs_compatibility_badge());
+        let outdated = ResourcePackEntry {
+            pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT - 1),
+            ..ResourcePackEntry::new("file/old.zip", "Old", "")
+        };
+        assert!(outdated.needs_compatibility_badge());
+        let host_marked = ResourcePackEntry {
+            compatible: false,
+            ..ResourcePackEntry::new("file/broken.zip", "Broken", "")
+        };
+        assert!(host_marked.needs_compatibility_badge());
+        let unknown_format = ResourcePackEntry::new("file/plain.zip", "Plain", "");
+        assert!(!unknown_format.needs_compatibility_badge());
+    }
+
+    #[test]
+    fn two_column_geometry_is_disjoint_and_inside_the_frame() {
+        for (width, height) in [(854.0, 480.0), (1280.0, 720.0), (3840.0, 2160.0)] {
+            let mut state = state();
+            state.select_pack("file/alpha.zip");
+            let frame = state.frame(width, height);
+            let left = frame.column_rect(frame.left_x());
+            let right = frame.column_rect(frame.right_x());
+            assert!(
+                left.right() <= right.x,
+                "columns overlap at {width}x{height}: {left:?} {right:?}"
+            );
+            let (open_folder, done) = frame.footer();
+            assert!(open_folder.right() <= done.x, "{open_folder:?} {done:?}");
+            assert!(left.bottom() <= open_folder.y, "{left:?} {open_folder:?}");
+            assert!(right.bottom() <= open_folder.y, "{right:?} {open_folder:?}");
+            assert!(done.right() <= frame.px(frame.w), "{done:?}");
+            // Row bodies never overlap each other, and each row's arrow gutter
+            // stays inside its own row.
+            let regions = state.hit_regions(width, height);
+            let bodies: Vec<ResourcePackHitRegion> = regions
+                .iter()
+                .copied()
+                .filter(|region| matches!(region.hit, PackHit::Available(_) | PackHit::Selected(_)))
+                .collect();
+            assert_eq!(
+                bodies.len(),
+                state.available.len() + state.selected.len(),
+                "one body hit per visible row"
+            );
+            for (index, a) in bodies.iter().enumerate() {
+                for b in bodies.iter().skip(index + 1) {
+                    let overlap_x = a.rect.x.max(b.rect.x) < a.rect.right().min(b.rect.right());
+                    let overlap_y = a.rect.y.max(b.rect.y) < a.rect.bottom().min(b.rect.bottom());
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "overlapping row bodies {:?} and {:?} at {width}x{height}",
+                        a.hit,
+                        b.hit
+                    );
+                }
+            }
+            for region in &regions {
+                if region.hit.row().is_none() {
+                    assert!(
+                        region.rect.y >= left.bottom(),
+                        "footer button above the lists: {region:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_testing_transfers_between_the_two_columns() {
+        let mut state = state();
+        let (width, height) = (854.0, 480.0);
+        let frame = state.frame(width, height);
+        let available_row = frame.row_rect(frame.left_x(), 0);
+        assert_eq!(
+            state.hit_test(
+                (available_row.x + 4) as f32,
+                (available_row.y + 4) as f32,
+                width,
+                height
+            ),
+            Some(PackHit::Available(0))
+        );
+        // The `→` gutter belongs to the same row body.
+        assert_eq!(
+            state.hit_test(
+                (available_row.right() - 2) as f32,
+                (available_row.y + 4) as f32,
+                width,
+                height
+            ),
+            Some(PackHit::Available(0))
+        );
+        assert!(state
+            .click_at(
+                (available_row.x + 4) as f32,
+                (available_row.y + 4) as f32,
+                width,
+                height
+            )
+            .is_none());
+        assert_eq!(
+            state.selected_ids(),
+            vec!["vanilla".to_owned(), "file/alpha.zip".to_owned()]
+        );
+        // The `←` gutter of the selected row unselects it again.
+        let selected_row = frame.row_rect(frame.right_x(), 1);
+        let (_, _, left) = frame.selected_arrows(selected_row);
+        assert_eq!(
+            state.hit_test((left.x + 2) as f32, (left.y + 1) as f32, width, height),
+            Some(PackHit::Unselect(1))
+        );
+        assert!(state
+            .click_at((left.x + 2) as f32, (left.y + 1) as f32, width, height)
+            .is_none());
+        assert_eq!(state.selected_ids(), vec!["vanilla".to_owned()]);
+    }
+
+    #[test]
+    fn the_required_row_shows_no_arrows() {
+        let mut state = state();
+        let (width, height) = (854.0, 480.0);
+        let frame = state.frame(width, height);
+        let row = frame.row_rect(frame.right_x(), 0);
+        state.hovered = Some(PackHit::Selected(0));
+        for y in [row.y + 2, row.y + row.h as i32 / 2, row.bottom() - 2] {
+            assert_eq!(
+                state.hit_test((row.right() - 2) as f32, y as f32, width, height),
+                Some(PackHit::Selected(0))
+            );
+        }
+    }
+
+    #[test]
+    fn footer_buttons_report_host_actions() {
+        let mut state = state();
+        let (width, height) = (854.0, 480.0);
+        let (open_folder, done) = state.frame(width, height).footer();
+        assert_eq!(
+            state.click_at(
+                (open_folder.x + 3) as f32,
+                (open_folder.y + 3) as f32,
+                width,
+                height
+            ),
+            Some(ResourcePacksAction::OpenPackFolder)
+        );
+        state.select_pack("file/gamma.zip");
+        assert_eq!(
+            state.click_at((done.x + 3) as f32, (done.y + 3) as f32, width, height),
+            Some(ResourcePacksAction::ApplyAndClose(vec![
+                "vanilla".to_owned(),
+                "file/gamma.zip".to_owned()
+            ]))
+        );
+    }
+
+    #[test]
+    fn escape_closes_without_changing_the_selection() {
+        let mut state = state();
+        state.select_pack("file/alpha.zip");
+        assert_eq!(
+            state.handle_input(UiInputEvent::KeyPressed(UiKey::Escape), 854, 480),
+            vec![ResourcePacksAction::CloseNoChange]
+        );
+        assert_eq!(
+            state.selected_ids(),
+            vec!["vanilla".to_owned(), "file/alpha.zip".to_owned()]
+        );
+    }
+
+    #[test]
+    fn hover_tracks_the_pointer_and_drives_the_arrows() {
+        let mut state = state();
+        let (width, height) = (854.0, 480.0);
+        let frame = state.frame(width, height);
+        let row = frame.row_rect(frame.left_x(), 1);
+        state.handle_input(
+            UiInputEvent::MouseMove {
+                x: row.x + 2,
+                y: row.y + 2,
+            },
+            854,
+            480,
+        );
+        assert_eq!(state.hovered, Some(PackHit::Available(1)));
+        assert_eq!(state.hovered.and_then(PackHit::row), Some((true, 1)));
+        state.handle_input(UiInputEvent::MouseMove { x: -10, y: -10 }, 854, 480);
+        assert_eq!(state.hovered, None);
+    }
+
+    #[test]
+    fn the_wheel_keys_scroll_the_hovered_list() {
+        let mut state = state();
+        for index in 0..40 {
+            state.available.push(ResourcePackEntry::new(
+                &format!("file/pack{index}.zip"),
+                &format!("Pack {index:02}"),
+                "",
+            ));
+        }
+        let (width, height) = (854.0, 480.0);
+        let row = state.frame(width, height).row_rect(OUTER_MARGIN, 0);
+        state.hover_at((row.x + 2) as f32, (row.y + 2) as f32, width, height);
+        assert!(state
+            .handle_input(UiInputEvent::KeyPressed(UiKey::Down), 854, 480)
+            .is_empty());
+        assert_eq!(state.scroll_available, 1);
+        state.handle_input(UiInputEvent::KeyPressed(UiKey::Up), 854, 480);
+        assert_eq!(state.scroll_available, 0);
+        // With nothing hovered the wheel is inert instead of guessing a list.
+        state.handle_input(UiInputEvent::MouseMove { x: -10, y: -10 }, 854, 480);
+        state.handle_input(UiInputEvent::KeyPressed(UiKey::Down), 854, 480);
+        assert_eq!(state.scroll_available, 0);
+    }
+
+    #[test]
+    fn scroll_clamps_to_the_list_under_the_pointer() {
+        let mut state = state();
+        for index in 0..40 {
+            state.available.push(ResourcePackEntry::new(
+                &format!("file/pack{index}.zip"),
+                &format!("Pack {index:02}"),
+                "",
+            ));
+        }
+        let (width, height) = (854.0, 480.0);
+        let row = state.frame(width, height).row_rect(OUTER_MARGIN, 0);
+        state.hover_at((row.x + 2) as f32, (row.y + 2) as f32, width, height);
+        state.scroll(3);
+        assert_eq!(state.scroll_available, 3);
+        state.scroll(-10);
+        assert_eq!(state.scroll_available, 0);
+        assert_eq!(state.scroll_selected, 0);
+        // A change re-clamps the stored offset into the list, and the frame
+        // clamp keeps the page inside the visible rows.
+        state.scroll_available = 1_000;
+        state.select_pack("file/alpha.zip");
+        assert!(state.scroll_available <= state.available.len() as i32);
+        let frame = state.frame(width, height);
+        let (scroll, _) = state.scrolls(frame);
+        assert!(scroll + frame.rows() <= state.available.len().max(frame.rows()));
+    }
+
+    #[test]
+    fn render_emits_the_vanilla_chrome_for_both_languages() {
+        let mut state = state();
+        state.select_pack("file/alpha.zip");
+        state.hovered = Some(PackHit::Available(0));
+        let mut english = UiDrawList::new();
+        state.render(854.0, 480.0, UiLang::En, &mut english);
+        assert!(english.len() > 10, "draw list too short: {}", english.len());
+        let mut japanese = UiDrawList::new();
+        state.render(854.0, 480.0, UiLang::Ja, &mut japanese);
+        // The bilingual labels differ, so the Japanese pass cannot be a copy of
+        // the English one.
+        assert_ne!(
+            format!("{:?}", english.commands),
+            format!("{:?}", japanese.commands)
+        );
+    }
+
+    #[test]
+    fn render_draws_the_compatibility_badge_for_an_outdated_pack() {
+        let state = ResourcePacksState {
+            available: vec![ResourcePackEntry {
+                pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT - 1),
+                ..ResourcePackEntry::new("file/old.zip", "Old", "")
+            }],
+            ..Default::default()
+        };
+        let mut list = UiDrawList::new();
+        state.render(854.0, 480.0, UiLang::En, &mut list);
+        let commands = format!("{:?}", list.commands);
+        assert!(commands.contains("Incompatible"), "{commands}");
+        let mut ja = UiDrawList::new();
+        state.render(854.0, 480.0, UiLang::Ja, &mut ja);
+        assert!(format!("{:?}", ja.commands).contains("互換性なし"));
+    }
+
+    #[test]
+    fn a_tiny_framebuffer_paints_nothing_instead_of_overlapping_rows() {
+        let state = state();
+        let mut list = UiDrawList::new();
+        state.render(40.0, 40.0, UiLang::En, &mut list);
+        assert!(list.is_empty());
+        assert!(state.hit_regions(40.0, 40.0).is_empty());
+    }
+
+    #[test]
+    fn clipping_and_wrapping_respect_the_row_width() {
+        let wide = "a".repeat(200);
+        let clipped = clip_to_width(&wide, 60, 1);
+        assert!(clipped.ends_with("..."));
+        assert!(text_width(&clipped, 1) <= 60);
+        let lines = wrap_lines("one two three four five six seven eight", 40, 1, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| text_width(line, 1) <= 40));
+        assert!(wrap_lines("", 40, 1, 2).is_empty());
+    }
+}

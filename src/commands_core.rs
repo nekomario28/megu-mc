@@ -6528,6 +6528,13 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
         }
         ("set", [field @ ("color" | "style"), value]) => {
             if *field == "color" {
+                // Vanilla `BossBarColor.values()` order — the ordinal is the wire id and the
+                // names are the enum's `StringRepresentable` spellings. The pinned 1.21.1
+                // jar keeps both in the class initializer; no datapack or jar-data document
+                // enumerates them, so this stays a code table and is debt, not parity
+                // completion. `tools/vanilla_data/Extract.java` is the extractor that should
+                // own it (see `TEAM_FORMATTING_NAMES` in `teams_and_commands.rs` for the same
+                // enum-dump shape).
                 let colors = ["pink", "blue", "red", "green", "yellow", "purple", "white"];
                 let Some(color) = colors.iter().position(|name| name == value) else {
                     return "Unknown bossbar color".into();

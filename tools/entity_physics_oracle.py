@@ -36,15 +36,25 @@ uses (``cfy`` = ``Rabbit`` in 1.21.1, so ``Rabbit.getJumpPower`` is ``cfy.fd()``
 * ``Rabbit.getJumpPower`` -> ``0.3`` flat, ``0.5`` on a horizontal collision or a
   step-up target above ``y + 0.5``, ``0.2`` below a ``0.6`` speed modifier.
 * ``Mob.setPathfindingMalus`` overrides in subclass constructors (water, lava,
-  fire, danger, fence and leaves costs).
+  fire, danger, fence and leaves costs), and the class chain each mob resolves
+  them through (``setPathfindingMalus`` + the mob class tree below).
+* ``LivingEntity.jumpFromGround`` and the four overrides that replace it
+  (``Rabbit``/``Sniffer``'s look-direction impulse, ``Slime``/``MagmaCube``'s
+  size-scaled hop).
+* ``Fox$FoxPounceGoal``, and ``LongJumpUtil.calculateJumpVectorForAngle`` as the
+  goat's ``LongJumpToRandomPos`` and the frog's ``LongJumpToPreferredBlock`` use
+  it.
 * ``WalkNodeEvaluator.getFloorLevel`` / ``getPathTypeFromState`` (fence, wall,
   closed fence gate exclusion; ground carpet walkability).
 
 Tracked gaps, not silence: every vanilla override the extractor finds must be
-either covered by a production contract with a regression test, or listed in the
-explicit shrink-only ledger below. A fact that is neither fails ``--audit`` (a new
-gap must be decided, not discovered later); a ledger entry that becomes
-implemented also fails (the entry is stale and must be removed).
+either implemented by a ``CONTRACTS`` entry — a production ``fn``, the literals
+it has to keep, the live call site that reaches it, and a regression test — or
+listed in the explicit shrink-only ``LEDGER`` below. A fact that is neither fails
+``--audit`` (a new gap must be decided, not discovered later); a ledger entry that
+becomes implemented also fails (the entry is stale and must be removed). The
+malus table is Rust code because the tick needs it, so ``--audit`` reads it back
+and compares it to ``PINNED_FACTS`` class by class, chain by chain.
 """
 
 from __future__ import annotations
@@ -125,6 +135,64 @@ PINNED_FACTS: dict[str, object] = {
         "Wolf": {"POWDER_SNOW": -1.0, "DANGER_POWDER_SNOW": -1.0},
         "ZombifiedPiglin": {"LAVA": 8.0},
     },
+    # Which mobs reach which declaring class, base-most class first. This is the
+    # Mob class hierarchy the jar carries (`getSuperclass()`), reduced to the
+    # ancestors that declare a malus, joined with the `entity_class` each entity
+    # type registration names in `assets/vanilla_world_facts_1211.json`.
+    "malus_chains": {
+        "armadillo": ["Animal"],
+        "axolotl": ["Animal", "Axolotl"],
+        "bee": ["Animal", "Bee"],
+        "blaze": ["Blaze"],
+        "breeze": ["Breeze"],
+        "camel": ["Animal"],
+        "cat": ["Animal"],
+        "chicken": ["Animal", "Chicken"],
+        "cod": ["WaterAnimal"],
+        "cow": ["Animal"],
+        "dolphin": ["WaterAnimal"],
+        "donkey": ["Animal"],
+        "drowned": ["Drowned"],
+        "elder_guardian": ["Guardian"],
+        "enderman": ["EnderMan"],
+        "fox": ["Animal", "Fox"],
+        "frog": ["Animal", "Frog"],
+        "glow_squid": ["WaterAnimal"],
+        "goat": ["Animal", "Goat"],
+        "guardian": ["Guardian"],
+        "hoglin": ["Animal"],
+        "horse": ["Animal"],
+        "llama": ["Animal"],
+        "mooshroom": ["Animal"],
+        "mule": ["Animal"],
+        "ocelot": ["Animal"],
+        "panda": ["Animal"],
+        "parrot": ["Animal", "Parrot"],
+        "pig": ["Animal"],
+        "piglin": ["AbstractPiglin"],
+        "piglin_brute": ["AbstractPiglin"],
+        "polar_bear": ["Animal"],
+        "pufferfish": ["WaterAnimal"],
+        "rabbit": ["Animal"],
+        "ravager": ["Ravager"],
+        "salmon": ["WaterAnimal"],
+        "sheep": ["Animal"],
+        "skeleton_horse": ["Animal"],
+        "sniffer": ["Animal", "Sniffer"],
+        "squid": ["WaterAnimal"],
+        "strider": ["Animal", "Strider"],
+        "tadpole": ["WaterAnimal"],
+        "trader_llama": ["Animal"],
+        "tropical_fish": ["WaterAnimal"],
+        "turtle": ["Animal", "Turtle"],
+        "villager": ["AbstractVillager"],
+        "wandering_trader": ["AbstractVillager"],
+        "warden": ["Warden"],
+        "wither_skeleton": ["WitherSkeleton"],
+        "wolf": ["Animal", "Wolf"],
+        "zombie_horse": ["Animal"],
+        "zombified_piglin": ["ZombifiedPiglin"],
+    },
     "walk_node_evaluator": {
         # `getPathTypeFromState`: a state in the FENCES or WALLS tag, or a fence
         # gate whose `open` property is false, is PathType.FENCE.
@@ -157,52 +225,212 @@ PINNED_FACTS: dict[str, object] = {
 # ---------------------------------------------------------------------------
 # Production contracts ``--audit`` verifies. Each id here must be implemented in
 # the named sources and pinned by a regression test in the same file.
+#
+# A contract names, in the vocabulary the live code uses:
+#
+#   ``produces``  the ``fn`` that owns the vanilla behaviour
+#   ``values``    literals that ``fn`` must still carry, with the bytecode reason
+#   ``needles``   literals the file must carry outside a single ``fn``
+#                 (constants, dispatch arms)
+#   ``wired``     the production symbol a call site must still call, so the
+#                 behaviour cannot survive as a library the tick never reads
+#   ``tests``     a ``#[test]`` whose name or body names the symbol
+#
+# Every contract covers one or more pinned facts; ``COVERED_BY`` maps the
+# remaining single-fact contracts. A pinned fact that no contract or covered id
+# classifies fails the audit.
 # ---------------------------------------------------------------------------
-LEDGER: dict[str, dict[str, object]] = {
+CONTRACTS: dict[str, dict[str, object]] = {
     "malus_overrides": {
         "covers": ["malus:*"],
-        "evidence": "24 Mob subclasses call setPathfindingMalus in <init>; Megu "
-        "implements only PathType's own defaults, not the per-mob table",
-        "probes": [("src/mob_ai.rs", "set_pathfinding_malus"), ("src/main.rs", "set_pathfinding_malus")],
+        "evidence": "24 Mob subclasses call setPathfindingMalus in <init>; the live "
+        "WalkNodeEvaluator reads the mob's own malus for passability and node cost",
+        "produces": [
+            ("src/mob_ai.rs", "set_pathfinding_malus"),
+            ("src/mob_ai.rs", "for_etype"),
+            ("src/mob_ai.rs", "of"),
+        ],
+        "values": [
+            ("src/mob_ai.rs", "of", "set_pathfinding_malus(", "the resolver call"),
+            ("src/mob_ai.rs", "set_pathfinding_malus", "default_malus(",
+             "PathType's own default before the overrides"),
+            ("src/mob_ai.rs", "set_pathfinding_malus", "malus = entry.malus;",
+             "the override write, which is the whole point of the class table"),
+        ],
+        "wired": [
+            ("src/mob_ai.rs", "clear_body", ".malus.of(", "the passability test"),
+            ("src/mob_ai.rs", "accepted_node", ".malus.of(", "the node's cost"),
+            ("src/mob_ai.rs", "follow_path", "PathfindingMalus::for_etype(",
+             "the live profile's own class chain"),
+            ("src/main.rs", "live_mob_jump_launch", "mob_jump_from_ground(",
+             "the jumpFromGround dispatch"),
+        ],
+        "tests": [
+            ("src/mob_ai.rs", "malus_overrides_resolve_through_the_vanilla_class_chain"),
+            ("src/mob_ai.rs", "walk_node_evaluator_reads_the_mobs_own_malus"),
+            ("src/mob_ai.rs", "malus_class_table_covers_every_overriding_mob_subclass"),
+        ],
     },
     "rabbit_jump_from_ground_hop": {
         "covers": ["jump_from_ground:Rabbit"],
         "evidence": "cfy.ff() adds a 0.1 look-direction impulse after super.jumpFromGround",
-        "probes": [("src/main.rs", "rabbit_jump_from_ground")],
+        "produces": [
+            ("src/main.rs", "rabbit_jump_from_ground"),
+            ("src/main.rs", "hop_with_look_impulse"),
+        ],
+        "values": [
+            ("src/main.rs", "hop_with_look_impulse", "0.1",
+             "the moveRelative scaler from cfy.ff()"),
+            ("src/main.rs", "hop_with_look_impulse", "0.01",
+             "the horizontalDistanceSqr gate from cfy.ff()"),
+            ("src/main.rs", "hop_with_look_impulse", "speed_modifier > 0.0",
+             "the getSpeedModifier() gate from cfy.ff()"),
+        ],
+        "wired": [
+            ("src/main.rs", "mob_jump_from_ground", "rabbit_jump_from_ground(",
+             "the Rabbit arm"),
+            ("src/main.rs", "live_mob_move", "live_mob_jump_launch(",
+             "the live jump tick"),
+            ("src/main.rs", "live_mob_move", "apply_mob_jump_launch(",
+             "the live launch application"),
+        ],
+        "tests": [
+            ("src/main.rs", "rabbit_jump_from_ground_adds_the_look_impulse"),
+            ("src/main.rs", "mob_jump_from_ground_dispatches_the_class_override"),
+        ],
     },
-    "magma_cube_jump_from_ground": {
-        "covers": ["jump_from_ground:MagmaCube"],
-        "evidence": "ckc.ff() replaces jumpFromGround with the slime-style size-scaled hop",
-        "probes": [("src/main.rs", "magma_cube_jump"), ("src/mob_ai.rs", "magma_cube_jump")],
-    },
-    "slime_jump_from_ground": {
-        "covers": ["jump_from_ground:Slime"],
-        "evidence": "ckm.ff() replaces jumpFromGround with the size-scaled hop",
-        "probes": [("src/main.rs", "slime_jump"), ("src/mob_ai.rs", "slime_jump")],
-    },
-    "sniffer_jump_from_ground": {
+    "sniffer_jump_from_ground_hop": {
         "covers": ["jump_from_ground:Sniffer"],
-        "evidence": "chv.ff() replaces jumpFromGround for the sniffer's heavy hop",
-        "probes": [("src/main.rs", "sniffer_jump"), ("src/mob_ai.rs", "sniffer_jump")],
+        "evidence": "chv.ff() adds the same 0.1 look-direction impulse as the rabbit",
+        "produces": [("src/main.rs", "sniffer_jump_from_ground")],
+        "values": [],
+        "wired": [
+            ("src/main.rs", "mob_jump_from_ground", "sniffer_jump_from_ground(",
+             "the Sniffer arm"),
+        ],
+        "tests": [("src/main.rs", "sniffer_jump_from_ground_shares_the_impulse_arm")],
+    },
+    "slime_jump_from_ground_hop": {
+        "covers": ["jump_from_ground:Slime"],
+        "evidence": "ckm.ff() sets vy = getJumpPower() (0.42 flat), keeps vx/vz and "
+        "sets hasImpulse",
+        "produces": [("src/main.rs", "slime_jump_from_ground")],
+        "values": [
+            ("src/main.rs", "slime_jump_from_ground", "MobJumpLaunch::vertical(",
+             "the preserved horizontal delta of ckm.ff()"),
+        ],
+        "wired": [
+            ("src/main.rs", "mob_jump_from_ground", "slime_jump_from_ground(",
+             "the Slime arm"),
+        ],
+        "tests": [("src/main.rs", "slime_jump_from_ground_keeps_the_flat_living_entity_launch")],
+    },
+    "magma_cube_jump_from_ground_hop": {
+        "covers": ["jump_from_ground:MagmaCube"],
+        "evidence": "ckc.ff() adds (float)getSize() * 0.1F to getJumpPower() as floats",
+        "produces": [("src/main.rs", "magma_cube_jump_from_ground")],
+        "values": [
+            ("src/main.rs", "magma_cube_jump_from_ground", "0.1",
+             "the (float)getSize() * 0.1F scale from ckc.ff()"),
+            ("src/main.rs", "magma_cube_jump_from_ground", "jump_power as f32",
+             "the fadd-before-f2d widening of ckc.ff()"),
+        ],
+        "wired": [
+            ("src/main.rs", "mob_jump_from_ground", "magma_cube_jump_from_ground(",
+             "the MagmaCube arm"),
+        ],
+        "tests": [("src/main.rs", "magma_cube_jump_from_ground_scales_the_launch_by_its_size")],
     },
     "fox_pounce": {
         "covers": ["behaviour:Fox$FoxPounceGoal"],
-        "evidence": "cfo$o (Fox$FoxPounceGoal) owns the pounce arc; no Megu owner",
-        "probes": [("src/mob_ai.rs", "FoxPounce"), ("src/main.rs", "fox_pounce")],
+        "evidence": "cfo$o owns the pounce launch and the arc pitch",
+        "produces": [
+            ("src/main.rs", "fox_pounce"),
+            ("src/main.rs", "fox_pounce_pitch"),
+        ],
+        "values": [
+            ("src/main.rs", "fox_pounce", "0.9", "the liftoff from cfo$o.d()"),
+            ("src/main.rs", "fox_pounce", "0.8", "the horizontal scale from cfo$o.d()"),
+            ("src/main.rs", "fox_pounce", "1.0e-4",
+             "Vec3.normalize()'s zero length guard"),
+            ("src/main.rs", "fox_pounce_pitch", "0.03",
+             "the vy * vy gate from cfo$o.a()"),
+            ("src/main.rs", "fox_pounce_pitch", "0.2",
+             "Mth.lerp(0.2F, ...) from cfo$o.a()"),
+            ("src/main.rs", "fox_pounce_pitch", "180.0",
+             "the toDegrees factor from cfo$o.a()"),
+        ],
+        "wired": [
+            ("src/main.rs", "live_mob_jump_launch", "fox_pounce(", "the live pounce"),
+            ("src/main.rs", "live_mob_move", "fox_pounce_pitch(", "the live pounce pitch"),
+        ],
+        "tests": [
+            ("src/main.rs", "fox_pounce_adds_the_normalized_prey_impulse"),
+            ("src/main.rs", "fox_pounce_pitch_follows_the_arc_then_levels_out"),
+        ],
     },
     "goat_long_jump": {
         "covers": ["behaviour:Goat.initLongJumpActivity"],
-        "evidence": "che.d(LongJumpUtil) owns the goat long jump; no Megu owner",
-        "probes": [("src/mob_ai.rs", "goat_long_jump"), ("src/main.rs", "goat_long_jump")],
+        "evidence": "che's GoatAi registers LongJumpToRandomPos, which solves the arc "
+        "with LongJumpUtil.calculateJumpVectorForAngle",
+        "produces": [
+            ("src/main.rs", "goat_long_jump"),
+            ("src/main.rs", "long_jump_launch"),
+            ("src/main.rs", "long_jump_vector"),
+            ("src/main.rs", "long_jump_angles"),
+        ],
+        "values": [
+            ("src/main.rs", "long_jump_vector", "0.5",
+             "the normalize().scale(0.5) lead from bwl.a"),
+            ("src/main.rs", "long_jump_vector", "atan2",
+             "the heading from bwl.a"),
+            ("src/main.rs", "long_jump_vector", "heading.cos() * 0.95",
+             "the x component's final 0.95 scale from bwl.a"),
+            ("src/main.rs", "long_jump_vector", "vertical * 0.95",
+             "the y component's final 0.95 scale from bwl.a"),
+            ("src/main.rs", "long_jump_vector", "heading.sin() * 0.95",
+             "the z component's final 0.95 scale from bwl.a"),
+        ],
+        "needles": [
+            ("src/main.rs", "[65, 70, 75, 80]",
+             "LongJumpToRandomPos.ANGLES from bwk.<clinit>"),
+            ("src/main.rs", "3.571_428_8",
+             "the LongJumpToRandomPos velocity multiplier from chf.d"),
+        ],
+        "wired": [
+            ("src/main.rs", "live_mob_jump_launch", "goat_long_jump(", "the live goat arc"),
+            ("src/main.rs", "goat_long_jump", "long_jump_launch(", "the shared arc solver"),
+        ],
+        "tests": [
+            ("src/main.rs", "goat_long_jump_only_targets_within_the_behaviour_range"),
+            ("src/main.rs", "long_jump_vector_solves_the_ballistic_arc"),
+            ("src/main.rs", "long_jump_angles_are_the_vanilla_constants_in_draw_order"),
+        ],
     },
     "frog_long_jump": {
         "covers": ["behaviour:Frog.jump"],
-        "evidence": "cgy owns the frog jump arc (LongJumpUtil-shaped); no Megu owner",
-        "probes": [("src/mob_ai.rs", "frog_long_jump"), ("src/main.rs", "frog_long_jump")],
+        "evidence": "cgz's FrogAi registers LongJumpToPreferredBlock over "
+        "LongJumpToRandomPos with the #minecraft:frog_prefer_jump_to tag",
+        "produces": [("src/main.rs", "frog_long_jump")],
+        "values": [
+            ("src/main.rs", "frog_long_jump", "2.0..=4.0",
+             "the 2..=4 block range from cgz"),
+        ],
+        "wired": [
+            ("src/main.rs", "live_mob_jump_launch", "frog_long_jump(", "the live frog arc"),
+            ("src/main.rs", "frog_long_jump", "long_jump_launch(", "the shared arc solver"),
+        ],
+        "tests": [("src/main.rs", "frog_long_jump_uses_the_preferred_block_range")],
     },
 }
 
-# Which contract owns each pinned fact. Anything unmatched must be a ledger gap.
+# Shrink-only. Every entry must name the production symbol that would own the
+# missing vanilla behaviour; the gap closes (and the entry must be deleted) as
+# soon as that symbol exists. Empty means every pinned fact is implemented.
+LEDGER: dict[str, dict[str, object]] = {}
+
+# Which contract owns each pinned fact. Anything unmatched must be a contract
+# ``covers`` pattern or a ledger gap.
 COVERED_BY: dict[str, str] = {
     "jump_power:Rabbit": "rabbit_jump_power",
     "walk_node_evaluator:getPathTypeFromState": "walknode_fence_path_type",
@@ -891,6 +1119,32 @@ def extract(jar: Path, mappings_path: Path) -> dict[str, object]:
             "entries": [{"path_type": call.path_type, "malus": call.malus} for call in entries],
         })
 
+    # Each entity type names its own class in the world facts artifact; walking
+    # that class's superclasses in the jar gives the malus rows it inherits.
+    declaring = {official(obf) for obf in malus_obf}
+    chains: dict[str, list[str]] = {}
+    entity_facts = ROOT / "assets" / "vanilla_world_facts_1211.json"
+    if entity_facts.is_file():
+        facts = json.loads(entity_facts.read_text(encoding="utf-8"))
+        for row in facts.get("entity_types", []):
+            start = mappings.classes.get(str(row.get("entity_class") or ""))
+            if not start or start not in parsed:
+                continue
+            resolved: list[str] = []
+            seen: set[str] = set()
+            cursor: str | None = start
+            while cursor and cursor in parsed and cursor not in seen:
+                seen.add(cursor)
+                if official(cursor) in declaring:
+                    resolved.append(official(cursor))
+                cursor = parsed[cursor].super_name
+            if resolved:
+                entity = str(row.get("id", "")).split(":", 1)[-1]
+                chains[entity] = list(reversed(resolved))
+    else:
+        raise SystemExit(
+            f"entity physics oracle: no {entity_facts.name} to join the mob class tree with")
+
     entity_args = (block_getter, block_pos)
     floor_body = method_body(bodies[walk_node], floor_level, params=entity_args, ret="double")
     state_body = method_body(bodies[walk_node], path_type_from_state, params=entity_args,
@@ -929,6 +1183,7 @@ def extract(jar: Path, mappings_path: Path) -> dict[str, object]:
         "mappings": mappings_path.name,
         "mob_subclasses": len(mobs),
         "mob_clears_fence_apex": {"rabbit_0_5": 1.708834, "living_default_0_42": 1.252203},
+        "malus_chains": dict(sorted(chains.items())),
         "overrides": overrides,
     }
 
@@ -998,6 +1253,100 @@ def _negative_arm(body: str, needle: str) -> bool:
         if numbers and all(number < 0.0 for number in numbers):
             return True
     return False
+
+
+# The Rust malus tables. `MALUS_CLASSES` is one row per Vanilla `<init>`,
+# `MOB_MALUS_CHAINS` one row per mob and the classes it extends.
+MALUS_TABLE_RE = re.compile(
+    r"const\s+MALUS_CLASSES\s*:\s*&\[MalusClass\]\s*=\s*&\[(?P<body>.*?)\n\];", re.S)
+MALUS_ROW_RE = re.compile(
+    r"MalusClass\s*\{\s*class\s*:\s*\"(?P<class>\w+)\"\s*,\s*entries\s*:\s*&\[(?P<entries>.*?)\],\s*\}",
+    re.S)
+MALUS_ENTRY_RE = re.compile(
+    r"PathMalus\s*\{\s*path_type\s*:\s*(?:BlockPathType::)?(?P<path_type>\w+)\s*,\s*malus\s*:\s*(?P<malus>-?\d+(?:\.\d+)?)\s*\}")
+MALUS_CHAIN_RE = re.compile(
+    r"MobMalusChain\s*\{\s*entity\s*:\s*\"(?P<entity>[a-z0-9_]+)\"\s*,\s*"
+    r"classes\s*:\s*&\[(?P<classes>[^\]]*)\],\s*\}", re.S)
+
+
+def pinned_path_types() -> set[str]:
+    """Every `PathType` constant the pinned malus overrides name."""
+    return {path_type for entries in PINNED_FACTS["malus_overrides"].values()
+            for path_type in entries}
+
+
+def path_type_name(variant: str) -> str:
+    """`DangerFire` -> `DANGER_FIRE`: the Rust variant back to its `PathType` name.
+
+    The mapping is derived from `PINNED_FACTS` rather than restated, so a new
+    pinned path type is resolved without editing this function.
+    """
+    squashed = variant.upper()
+    for name in pinned_path_types():
+        if name.replace("_", "") == squashed:
+            return name
+    return variant
+
+
+def audit_malus_table(text: str) -> list[str]:
+    """`MALUS_CLASSES` must equal `PINNED_FACTS["malus_overrides"]`, chain by chain.
+
+    The table is code because the runtime needs it, so the extractor's pinned
+    facts are the only thing that keeps it honest: a reordered row is fine, a
+    changed value, a dropped class or a chain that no longer reaches a declaring
+    class is not.
+    """
+    failures: list[str] = []
+    table = MALUS_TABLE_RE.search(text)
+    if table is None:
+        return ["malus_overrides: src/mob_ai.rs has no `const MALUS_CLASSES: "
+                "&[MalusClass] = &[...]` table"]
+    want: dict[str, dict[str, float]] = PINNED_FACTS["malus_overrides"]
+    got: dict[str, dict[str, float]] = {}
+    for row in MALUS_ROW_RE.finditer(table.group("body")):
+        entries = {path_type_name(entry.group("path_type")): float(entry.group("malus"))
+                   for entry in MALUS_ENTRY_RE.finditer(row.group("entries"))}
+        got[row.group("class")] = entries
+    for name, entries in sorted(want.items()):
+        if name not in got:
+            failures.append(
+                f"malus_overrides: MALUS_CLASSES has no row for {name}, so its "
+                "setPathfindingMalus calls are gone")
+        elif got[name] != entries:
+            failures.append(
+                f"malus_overrides: {name} declares {got[name]}, pinned {entries}")
+    for name in sorted(set(got) - set(want)):
+        failures.append(
+            f"malus_overrides: MALUS_CLASSES carries {name}, which the pinned jar does not "
+            "declare")
+
+    chains = list(MALUS_CHAIN_RE.finditer(text))
+    if not chains:
+        failures.append("malus_overrides: src/mob_ai.rs has no `const MOB_MALUS_CHAINS` "
+                        "table, so no mob resolves its class chain")
+    want_chains: dict[str, list[str]] = PINNED_FACTS["malus_chains"]
+    got_chains: dict[str, list[str]] = {}
+    for chain in chains:
+        entity = chain.group("entity")
+        classes = [name.strip().strip('"')
+                   for name in chain.group("classes").split(",") if name.strip()]
+        if not classes:
+            failures.append(f"malus_overrides: the chain for {entity} is empty")
+        got_chains[entity] = classes
+    for entity, classes in sorted(want_chains.items()):
+        if entity not in got_chains:
+            failures.append(
+                f"malus_overrides: MOB_MALUS_CHAINS has no row for {entity}, so it loses "
+                f"{classes}")
+        elif got_chains[entity] != classes:
+            failures.append(
+                f"malus_overrides: the chain for {entity} is {got_chains[entity]}, "
+                f"pinned {classes}")
+    for entity in sorted(set(got_chains) - set(want_chains)):
+        failures.append(
+            f"malus_overrides: MOB_MALUS_CHAINS carries {entity}, which the pinned jar's "
+            "class tree does not resolve to a malus row")
+    return failures
 
 
 def audit(root: Path, oracle_json: Path | None = None) -> list[str]:
@@ -1070,6 +1419,10 @@ def audit(root: Path, oracle_json: Path | None = None) -> list[str]:
             failures.append(
                 "rabbit_jump_wiring: live_mob_move does not launch with `mob_jump_power(`, so a "
                 "rabbit still steps up with the flat LivingEntity 0.42 apex")
+        if "jump_power: mob_jump_power(" not in live:
+            failures.append(
+                "rabbit_jump_wiring: live_mob_move no longer feeds `jump_power: "
+                "mob_jump_power(` into the launch, so `jumpFromGround` runs at the wrong speed")
         if "vanilla_jump_apex(" not in live:
             failures.append(
                 "rabbit_jump_wiring: live_mob_move gates the step-up on something other than "
@@ -1139,16 +1492,58 @@ def audit(root: Path, oracle_json: Path | None = None) -> list[str]:
             "floor_level_collision: no production decision compares a collision height, so the "
             "floor level is not derived from the block's own shape")
 
-    # 8. Every pinned vanilla fact is classified, and the ledger only shrinks.
+    # 8. Every contract is implemented, wired into the live tick, and tested.
+    for contract, spec in CONTRACTS.items():
+        for relative, symbol in spec["produces"]:
+            text = texts.get(relative) or _read(root, relative) or ""
+            if _fn_body(text, symbol) is None:
+                failures.append(
+                    f"{contract}: {relative} has no `fn {symbol}(` owning the behaviour "
+                    f"({spec['evidence']})")
+        for relative, symbol, needle, why in spec["values"]:
+            text = texts.get(relative) or _read(root, relative) or ""
+            body = _fn_body(text, symbol)
+            if body is None:
+                continue  # already reported by the produces pass
+            if needle not in body:
+                failures.append(f"{contract}: `{symbol}` lost {why} (`{needle}`)")
+        for relative, needle, why in spec.get("needles", []):
+            text = texts.get(relative) or _read(root, relative) or ""
+            if needle not in text:
+                failures.append(f"{contract}: {relative} lost {why} (`{needle}`)")
+        for relative, symbol, needle, why in spec["wired"]:
+            text = texts.get(relative) or _read(root, relative) or ""
+            body = _fn_body(text, symbol)
+            if body is None:
+                failures.append(
+                    f"{contract}: {relative} has no `fn {symbol}(` to wire it through, so "
+                    f"the behaviour never reaches {why}")
+                continue
+            if needle not in body:
+                failures.append(
+                    f"{contract}: `{symbol}` no longer calls `{needle}`, so the behaviour "
+                    f"never reaches {why}")
+        for relative, needle in spec["tests"]:
+            if _test_body(texts.get(relative) or _read(root, relative) or "", needle) is None:
+                failures.append(
+                    f"{contract}: {relative} has no regression test naming {needle}")
+
+    # 9. The malus table itself equals the extractor's pinned facts.
+    failures.extend(audit_malus_table(ai or ""))
+
+    # 10. Every pinned vanilla fact is classified, and the ledger only shrinks.
     for fact in pinned_fact_ids():
         if fact in COVERED_BY:
             continue
-        owners = [gap for gap, spec in LEDGER.items()
+        owners = [contract for contract, spec in CONTRACTS.items()
                   if any(_matches(pattern, fact) for pattern in spec["covers"])]
+        owners += [gap for gap, spec in LEDGER.items()
+                   if any(_matches(pattern, fact) for pattern in spec["covers"])]
         if not owners:
             failures.append(
                 f"unclassified vanilla fact {fact}: it is neither implemented with a regression "
-                "test nor tracked in LEDGER, so a new entity-physics gap would land silently")
+                "test nor tracked in LEDGER or CONTRACTS, so a new entity-physics gap would land "
+                "silently")
     for gap, spec in LEDGER.items():
         # A probe names the production symbol that would own the missing vanilla
         # behaviour; the gap is closed as soon as any owner exists, so an entry can
@@ -1242,6 +1637,12 @@ def main(argv: list[str] | None = None) -> int:
             got = extracted_malus.get(name)
             if got != want:
                 failures.append(f"malus:{name} is {got}, pinned {want}")
+        pinned_chains = PINNED_FACTS["malus_chains"]
+        extracted_chains = document.get("malus_chains") or {}
+        for entity in sorted(set(pinned_chains) | set(extracted_chains)):
+            if extracted_chains.get(entity) != pinned_chains.get(entity):
+                failures.append(f"malus chain for {entity} is {extracted_chains.get(entity)}, "
+                                f"pinned {pinned_chains.get(entity)}")
         pinned_walk = PINNED_FACTS["walk_node_evaluator"]
         rules_entry = extracted.get("walk_node_evaluator:getPathTypeFromState") or {}
         if rules_entry.get("fence_guards") != pinned_walk["fence_guards"]:

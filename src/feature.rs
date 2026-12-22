@@ -3404,6 +3404,15 @@ fn gen_basalt_columns(
 }
 
 /// The fixed `CANNOT_PLACE_ON` list (`ebi.a`): the blocks a column may not start on.
+///
+/// Vanilla owner: `BasaltColumnsFeature.CANNOT_PLACE_ON`. In the pinned 1.21.1 jar
+/// `ebi.<clinit>` loads ten `Blocks` statics and stores
+/// `ImmutableList.of(...)` into `private static final ImmutableList<Block> a` — there is no
+/// datapack, tag or `configured_feature` field that carries the membership, so this stays
+/// a code table and is debt, not parity completion. The extractor that should own it is
+/// `tools/vanilla_data/Extract.java`: it already resolves yarn names against the pinned
+/// jar and can run a class initializer, so the ten blocks can be dumped into a generated
+/// asset this file reads instead of being spelled here.
 const BC_CANNOT_PLACE_ON: [&str; 10] = [
     "minecraft:lava",
     "minecraft:bedrock",

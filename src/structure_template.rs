@@ -642,12 +642,14 @@ impl CappedLimit {
 ///
 /// Vanilla owner: `BlackstoneReplaceProcessor`, which builds the map in a static
 /// initializer from code — no `processor_list` document, datapack entry or registry file
-/// expresses it, so there is no extractor to point at and the pairs are vanilla content
-/// itself. Per `AGENTS.md` that makes this debt, not parity completion: it stays a code
-/// table because vanilla keeps it as a code table. The *opt-in* is data-driven already: a
-/// `ruined_portal` variant's `setups[].replace_with_blackstone` flag (read by
-/// `PortalSetup::parse`) is what selects the `BlackstoneReplace` processor for a
-/// placement.
+/// expresses it (the pack's 40 `processor_list` files carry `rule` processors and
+/// degradation percentages, never this replacement map). Per `AGENTS.md` that makes this
+/// debt, not parity completion: it stays a code table because vanilla keeps it as a code
+/// table, and the extractor that should own it is `tools/vanilla_data/Extract.java`,
+/// which already runs a class initializer against the pinned jar. The *opt-in* is
+/// data-driven already: a `ruined_portal` variant's `setups[].replace_with_blackstone`
+/// flag (read by `PortalSetup::parse`) is what selects the `BlackstoneReplace` processor
+/// for a placement.
 ///
 /// Keep it a table: do not spread these pairs into per-block conditionals, and do not
 /// widen it — the map's membership is a bytecode fact, not a heuristic.

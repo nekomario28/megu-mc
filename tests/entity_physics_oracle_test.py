@@ -7,12 +7,14 @@ Three things they hold down, because each one makes the gate decorative:
 * the gate passes on the real tree — an audit that fails on the tree it ships
   with is a gate nobody runs;
 * planted regressions make it fail — removing the rabbit's `0.5f` boost, the
-  FENCE malus or the fence/gate tag rules must each turn `--audit` red, and each
-  planted mutation is asserted to have actually changed the file, so a no-op
-  edit cannot masquerade as a passing negative test;
-* the `javap` parsers read the vanilla shapes the extractor relies on, proven on
-  synthetic snippets of `Rabbit.getJumpPower` (`cfy.fd()`) and a
-  `setPathfindingMalus` constructor rather than on a jar CI does not carry.
+  FENCE malus, the fence/gate tag rules, a `setPathfindingMalus` row, a
+  `jumpFromGround` dispatch arm or a contract's regression test must each turn
+  `--audit` red, and each planted mutation is asserted to have actually changed
+  the file, so a no-op edit cannot masquerade as a passing negative test;
+* the parsers read the vanilla shapes the extractor relies on, proven on
+  synthetic snippets of `Rabbit.getJumpPower` (`cfy.fd()`), a
+  `setPathfindingMalus` constructor and the Rust malus tables rather than on a
+  jar CI does not carry.
 """
 import shutil
 import subprocess
@@ -209,8 +211,22 @@ class AuditPassesOnTheRealTree(unittest.TestCase):
         for fact in facts:
             covered = fact in oracle.COVERED_BY or any(
                 oracle._matches(pattern, fact)
-                for spec in oracle.LEDGER.values() for pattern in spec["covers"])
+                for spec in oracle.CONTRACTS.values() for pattern in spec["covers"])
             self.assertTrue(covered, f"{fact} has no coverage decision")
+
+    def test_the_ledger_is_empty_because_every_gap_has_an_owner(self):
+        # The ledger is only for behaviour with no Megu owner left; the eight
+        # entity-physics gaps this gate tracked are all implemented now.
+        self.assertEqual(oracle.LEDGER, {})
+
+    def test_every_contract_names_a_production_symbol_and_a_test(self):
+        for contract, spec in oracle.CONTRACTS.items():
+            self.assertTrue(spec["produces"], contract)
+            self.assertTrue(spec["tests"], contract)
+            for relative, symbol in spec["produces"]:
+                self.assertIn(relative, oracle.SOURCES, contract)
+            for relative, _needle in spec["tests"]:
+                self.assertIn(relative, oracle.SOURCES, contract)
 
 
 class PlantedRegressionsFail(unittest.TestCase):
@@ -240,7 +256,8 @@ class PlantedRegressionsFail(unittest.TestCase):
         self.assertTrue(any("1.25" in failure for failure in failures), failures)
 
     def test_dropping_the_jump_power_from_the_live_tick_fails(self):
-        self.tree.mutate("src/main.rs", "let jump_power = mob_jump_power(", "let jump_power = 0.0 * (")
+        self.tree.mutate("src/main.rs", "jump_power: mob_jump_power(",
+                         "jump_power: LIVING_ENTITY_JUMP_POWER + 0.0 * (")
         failures = self.failures()
         self.assertTrue(any("mob_jump_power" in failure for failure in failures), failures)
 
@@ -274,6 +291,8 @@ class PlantedRegressionsFail(unittest.TestCase):
     def test_closing_a_tracked_gap_without_removing_the_ledger_entry_fails(self):
         # The ledger is shrink-only: once production owns the shape, the entry is
         # stale and must move into a covered contract instead of staying silent.
+        # `set_pathfinding_malus` is implemented now, so the gate itself needs the
+        # entry back to see the tail; plant both the gap and the symbol.
         self.tree.mutate("src/mob_ai.rs",
                          "pub(crate) fn default_malus(path_type: BlockPathType) -> f32 {",
                          "fn set_pathfinding_malus(etype: i64) -> f32 {\n"
@@ -281,8 +300,90 @@ class PlantedRegressionsFail(unittest.TestCase):
                          "    0.0\n"
                          "}\n\n"
                          "pub(crate) fn default_malus(path_type: BlockPathType) -> f32 {")
-        failures = self.failures()
+        ledger = dict(oracle.LEDGER)
+        try:
+            oracle.LEDGER["a_closed_gap"] = {
+                "covers": ["nothing:*"],
+                "evidence": "planted",
+                "probes": [("src/mob_ai.rs", "set_pathfinding_malus")],
+            }
+            failures = self.failures()
+        finally:
+            oracle.LEDGER.clear()
+            oracle.LEDGER.update(ledger)
         self.assertTrue(any("stale ledger entry" in failure for failure in failures), failures)
+
+    def test_removing_the_malus_resolver_fails(self):
+        # The contract owns the resolver: the table is code, so the production
+        # symbol must exist, carry PathType's default, and be wired into the
+        # evaluator's passability test and node cost.
+        self.tree.mutate("src/mob_ai.rs",
+                         "    let mut malus = default_malus(path_type);\n"
+                         "    for entry in mob.entries() {\n"
+                         "        if entry.path_type == path_type {\n"
+                         "            malus = entry.malus;\n"
+                         "        }\n"
+                         "    }\n"
+                         "    malus\n",
+                         "    let _ = mob;\n"
+                         "    default_malus(path_type)\n")
+        failures = self.failures()
+        self.assertTrue(any("malus_overrides" in failure for failure in failures), failures)
+
+    def test_changing_a_pinned_malus_value_fails(self):
+        self.tree.mutate("src/mob_ai.rs",
+                         "class: \"Ravager\",\n"
+                         "        entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 0.0 }],",
+                         "class: \"Ravager\",\n"
+                         "        entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 2.0 }],")
+        failures = self.failures()
+        self.assertTrue(any("Ravager" in failure for failure in failures), failures)
+
+    def test_dropping_a_malus_class_row_fails(self):
+        self.tree.mutate("src/mob_ai.rs",
+                         "    MalusClass {\n"
+                         "        class: \"WitherSkeleton\",\n"
+                         "        entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }],\n"
+                         "    },\n",
+                         "")
+        failures = self.failures()
+        self.assertTrue(any("WitherSkeleton" in failure for failure in failures), failures)
+
+    def test_rewiring_a_chain_to_the_wrong_class_fails(self):
+        # `cod` extends WaterAnimal, which extends PathfinderMob — not Animal.
+        self.tree.mutate("src/mob_ai.rs",
+                         "entity: \"cod\",\n        classes: &[\"WaterAnimal\"],",
+                         "entity: \"cod\",\n        classes: &[\"Animal\"],")
+        failures = self.failures()
+        self.assertTrue(any("the chain for cod" in failure for failure in failures), failures)
+
+    def test_unwiring_the_malus_from_the_pathfinder_fails(self):
+        self.tree.mutate("src/mob_ai.rs",
+                         "malus: PathfindingMalus::for_etype(self.etype),",
+                         "malus: PathfindingMalus::default(),")
+        failures = self.failures()
+        self.assertTrue(any("follow_path" in failure for failure in failures), failures)
+
+    def test_dropping_a_jumpfromground_dispatch_arm_fails(self):
+        self.tree.mutate("src/main.rs", "return slime_jump_from_ground(jump_power);",
+                         "return living_entity_jump_from_ground(jump_power);")
+        failures = self.failures()
+        self.assertTrue(any("slime_jump_from_ground" in failure for failure in failures), failures)
+
+    def test_dropping_the_long_jump_angle_constants_fails(self):
+        self.tree.mutate("src/main.rs",
+                         "const LONG_JUMP_ANGLES: [i32; 4] = [65, 70, 75, 80];",
+                         "const LONG_JUMP_ANGLES: [i32; 4] = [60, 70, 75, 80];")
+        failures = self.failures()
+        self.assertTrue(any("ANGLES" in failure for failure in failures), failures)
+
+    def test_renaming_a_contract_regression_test_fails(self):
+        self.tree.mutate("src/main.rs",
+                         "fn fox_pounce_pitch_follows_the_arc_then_levels_out()",
+                         "fn fox_pounce_pitch_moved()")
+        failures = self.failures()
+        self.assertTrue(
+            any("no regression test naming" in failure for failure in failures), failures)
 
     def test_cli_audit_exits_one_on_a_broken_tree(self):
         self.tree.mutate("src/main.rs", "const LIVING_ENTITY_JUMP_POWER: f64 = 0.42;",
@@ -399,6 +500,51 @@ class WalkNodeEvaluatorParserTests(unittest.TestCase):
             "dga", {}, {"dix": "net.minecraft.world.level.block.FenceGateBlock"})
         self.assertEqual([rule.path_type for rule in rules], ["FENCE", "OPEN"])
         self.assertEqual(rules[0].guards, ["tag:FENCES", "tag:WALLS", "class:FenceGateBlock"])
+
+
+# One row of each Rust malus table, written in the shape `src/mob_ai.rs` uses.
+RUST_MALUS_TABLE = """
+pub(crate) const MALUS_CLASSES: &[MalusClass] = &[
+    MalusClass {
+        class: "Blaze",
+        entries: &[PathMalus { path_type: Water, malus: -1.0 }, PathMalus { path_type: Lava, malus: 8.0 }, PathMalus { path_type: DangerFire, malus: 0.0 }, PathMalus { path_type: DamageFire, malus: 0.0 }],
+    },
+];
+
+pub(crate) const MOB_MALUS_CHAINS: &[MobMalusChain] = &[
+    MobMalusChain {
+        entity: "blaze",
+        classes: &["Blaze"],
+    },
+];
+"""
+
+
+class RustMalusTableTests(unittest.TestCase):
+    """The Rust table is code, so the oracle has to read it back exactly."""
+
+    def test_parser_reads_a_rust_row(self):
+        failures = oracle.audit_malus_table(RUST_MALUS_TABLE)
+        # Every other pinned class is missing from this one-row snippet...
+        self.assertTrue(any("no row for Animal" in failure for failure in failures), failures)
+        # ...but the row that is there parses into the pinned values.
+        self.assertFalse(any("Blaze" in failure for failure in failures), failures)
+        self.assertFalse(any("chain for blaze" in failure for failure in failures), failures)
+
+    def test_parser_reports_a_value_drift(self):
+        broken = RUST_MALUS_TABLE.replace("Lava, malus: 8.0", "Lava, malus: 9.0")
+        failures = oracle.audit_malus_table(broken)
+        self.assertTrue(any("Blaze declares" in failure for failure in failures), failures)
+
+    def test_parser_reports_a_missing_table(self):
+        failures = oracle.audit_malus_table("pub(crate) fn default_malus() {}")
+        self.assertTrue(any("no `const MALUS_CLASSES" in failure for failure in failures), failures)
+
+    def test_path_type_name_maps_the_rust_variant_back(self):
+        self.assertEqual(oracle.path_type_name("DangerPowdersnow"), "DANGER_POWDER_SNOW")
+        self.assertEqual(oracle.path_type_name("UnpassableRail"), "UNPASSABLE_RAIL")
+        self.assertEqual(oracle.path_type_name("WaterBorder"), "WATER_BORDER")
+        self.assertEqual(oracle.path_type_name("NotAPathType"), "NotAPathType")
 
 
 class MappingsTests(unittest.TestCase):

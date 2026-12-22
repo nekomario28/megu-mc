@@ -921,6 +921,12 @@ fn vanilla_advancement_dir() -> Option<std::path::PathBuf> {
                     return Some(candidate);
                 }
             }
+            if let Some(parent) = base.parent() {
+                let sibling = parent.join("datapacks/vanilla/data/minecraft/advancement");
+                if sibling.is_dir() {
+                    return Some(sibling);
+                }
+            }
             return None;
         }
     }
@@ -1209,33 +1215,66 @@ fn vanilla_tick_advancements() -> &'static [JoinTickAdvancement] {
 fn core_advancements() -> &'static [AdvancementDefinition] {
     static LOADED: OnceLock<&'static [AdvancementDefinition]> = OnceLock::new();
     LOADED.get_or_init(|| {
-        let Some(base) = vanilla_advancement_dir() else {
-            return &[];
-        };
         const TABS: &[&str] = &["story", "nether", "end", "adventure", "husbandry"];
         let mut raw = Vec::new();
-        for tab in TABS {
-            let tab_dir = base.join(tab);
-            let Ok(entries) = std::fs::read_dir(&tab_dir) else {
-                continue;
-            };
-            let mut files: Vec<std::path::PathBuf> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-                .collect();
-            files.sort();
-            for path in files {
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        if let Some(base) = vanilla_advancement_dir() {
+            for tab in TABS {
+                let tab_dir = base.join(tab);
+                let Ok(entries) = std::fs::read_dir(&tab_dir) else {
                     continue;
                 };
-                let Ok(bytes) = std::fs::read(&path) else {
-                    continue;
-                };
-                if let Some(def) = parse_advancement_json(format!("minecraft:{tab}/{stem}"), &bytes)
-                {
-                    raw.push(def);
+                let mut files: Vec<std::path::PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|entry| entry.path()))
+                    .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+                    .collect();
+                files.sort();
+                for path in files {
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    if let Some(def) =
+                        parse_advancement_json(format!("minecraft:{tab}/{stem}"), &bytes)
+                    {
+                        raw.push(def);
+                    }
                 }
             }
+        } else if let Some(jar_data) = vanilla_jar_data() {
+            // Zero-setup fallback: load the 122 vanilla gameplay advancements directly
+            // from the discovered official 1.21.1 JAR when no extracted datapack exists.
+            for tab in TABS {
+                let prefix = format!("minecraft/advancement/{tab}/");
+                let mut rels: Vec<&str> = jar_data
+                    .list_prefix(&prefix)
+                    .into_iter()
+                    .filter(|rel| rel.ends_with(".json"))
+                    .collect();
+                rels.sort_unstable();
+                for rel in rels {
+                    let Some(stem) = rel
+                        .strip_prefix(&prefix)
+                        .and_then(|rest| rest.strip_suffix(".json"))
+                    else {
+                        continue;
+                    };
+                    if stem.contains('/') {
+                        continue;
+                    }
+                    let Some(bytes) = jar_data.read_data_entry(rel) else {
+                        continue;
+                    };
+                    if let Some(def) =
+                        parse_advancement_json(format!("minecraft:{tab}/{stem}"), bytes)
+                    {
+                        raw.push(def);
+                    }
+                }
+            }
+        } else {
+            return &[];
         }
         // Topological parent-before-child ordering preserving deterministic tab/name order.
         let mut ordered = Vec::with_capacity(raw.len());

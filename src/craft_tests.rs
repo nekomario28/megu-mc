@@ -291,7 +291,8 @@ fn crafting_shift_click_moves_each_available_result_and_consumes_inputs() {
     let mut grid = HashMap::from([(1, (log, 2, Vec::new()))]);
     let mut inv = HashMap::new();
 
-    let overflow = quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result, 0);
+    let (overflow, _) =
+        quick_move_crafting_result_with_takes(&mut inv, &mut grid, 1..=4, craft_result, 0);
 
     assert!(overflow.is_empty());
     // The result moves into the player slots reversed — hotbar first — so the

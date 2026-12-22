@@ -67,8 +67,6 @@ const SEARCH_TEXT_INSET_Y: i32 = 1;
 /// 26 px tabs keep a 1 px seam).
 const TAB_W: i32 = vm::CREATIVE_TAB_W;
 const TAB_H: i32 = vm::CREATIVE_TAB_H;
-#[cfg(test)]
-const TAB_PITCH: i32 = vm::CREATIVE_TAB_PITCH;
 /// `fpi.<clinit>` builds seven-entry tab-sprite arrays; `Mth.clamp(column, 0, 6)`
 /// selects the entry.
 const TAB_COLUMNS: usize = vm::CREATIVE_TAB_COLUMNS;
@@ -3534,7 +3532,7 @@ mod tests {
             .enumerate()
         {
             assert_eq!(tab.row(), CreativeTabRow::Top, "{tab:?}");
-            assert_eq!(tab.tab_x(), (column as i32) * TAB_PITCH, "{tab:?}");
+            assert_eq!(tab.tab_x(), (column as i32) * vm::CREATIVE_TAB_PITCH, "{tab:?}");
             assert_eq!(tab.sprite_key(false), format!(
                 "{}top_unselected_{}",
                 creative_sprite_ids::TAB_PREFIX,
@@ -3548,7 +3546,7 @@ mod tests {
             .enumerate()
         {
             assert_eq!(tab.row(), CreativeTabRow::Bottom, "{tab:?}");
-            assert_eq!(tab.tab_x(), (column as i32) * TAB_PITCH, "{tab:?}");
+            assert_eq!(tab.tab_x(), (column as i32) * vm::CREATIVE_TAB_PITCH, "{tab:?}");
         }
         assert_eq!(SpawnEggs.layout().column, 4);
         assert_eq!(SpawnEggs.icon(), "minecraft:pig_spawn_egg");

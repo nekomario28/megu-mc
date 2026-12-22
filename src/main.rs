@@ -6938,6 +6938,390 @@ fn live_mob_speed_modifier(etype: i64, dx: f64, dz: f64) -> f64 {
     stride / base
 }
 
+// ---------------------------------------------------------------------------
+// `jumpFromGround` overrides, `LongJumpUtil`, and the fox pounce.
+//
+// `LivingEntity.jumpFromGround` (`btn.ff()`) sets `deltaMovement` and
+// `hasImpulse`; vanilla then moves by that delta on the same tick and integrates
+// `vy = (vy - 0.08) * 0.98` from the next one, which is exactly
+// `vanilla_jump_apex`. The live tick is displacement based, so a launch is
+// carried as the tick's vertical displacement plus the residual velocity the
+// gravity step continues from.
+// ---------------------------------------------------------------------------
+
+/// `Entity.getGravity()` (`bsr.ba()`): `generic.gravity`, 0.08 for every mob.
+const LIVING_ENTITY_GRAVITY: f64 = 0.08;
+
+/// `LongJumpToRandomPos.ANGLES` (`bwk.<clinit>`): the launch angles the goat and
+/// frog `LongJumpToRandomPos` behaviours shuffle through.
+const LONG_JUMP_ANGLES: [i32; 4] = [65, 70, 75, 80];
+
+/// `GoatAi`/`FrogAi`'s `LongJumpToRandomPos` velocity cap multiplier (`bwk.g`):
+/// `3.5714288f`, multiplied by the mob's `generic.jump_strength` attribute.
+const LONG_JUMP_VELOCITY_MULTIPLIER: f32 = 3.571_428_8;
+
+/// One `jumpFromGround` launch, as the live displacement tick applies it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MobJumpLaunch {
+    /// Vertical speed `Entity.travel` moves by on the jump tick.
+    vy: f64,
+    /// Horizontal delta the override adds, in world space (rabbit and sniffer's
+    /// `moveRelative(0.1F, new Vec3(0, 0, 1))`, the fox pounce, a long jump).
+    horizontal: (f64, f64),
+}
+
+impl MobJumpLaunch {
+    fn vertical(vy: f64) -> Self {
+        Self {
+            vy,
+            horizontal: (0.0, 0.0),
+        }
+    }
+}
+
+/// `Entity.getInputVector` as `moveRelative` uses it, for the `(0, 0, 1)`
+/// direction the rabbit and sniffer overrides pass: `(-sin(yaw), cos(yaw))`
+/// times the scaler.
+fn look_direction_impulse(yaw_degrees: f32, scaler: f64) -> (f64, f64) {
+    let yaw = f64::from(yaw_degrees) * (std::f64::consts::PI / 180.0);
+    (-scaler * yaw.sin(), scaler * yaw.cos())
+}
+
+/// `LivingEntity.jumpFromGround` (`btn.ff()`): `setDeltaMovement(vx,
+/// getJumpPower(), vz)` plus `hasImpulse = true`. `vx`/`vz` are preserved, so the
+/// base override adds no horizontal delta of its own.
+fn living_entity_jump_from_ground(jump_power: f64) -> MobJumpLaunch {
+    MobJumpLaunch::vertical(jump_power)
+}
+
+/// `Slime.jumpFromGround` (`ckm.ff()`):
+/// `Vec3 v = getDeltaMovement(); setDeltaMovement(v.x, getJumpPower(), v.z);
+/// hasImpulse = true;` — the flat `LivingEntity` 0.42, because `Slime` does not
+/// override `getJumpPower` (its hop distance comes from its stride, not its
+/// launch speed).
+fn slime_jump_from_ground(jump_power: f64) -> MobJumpLaunch {
+    MobJumpLaunch::vertical(jump_power)
+}
+
+/// `MagmaCube.jumpFromGround` (`ckc.ff()`):
+/// `float f = (float)getSize() * 0.1F; setDeltaMovement(v.x,
+/// (double)(getJumpPower() + f), v.z); hasImpulse = true;`. The two floats are
+/// added before the widening, so the sum is computed in `f32`.
+fn magma_cube_jump_from_ground(size: i32, jump_power: f64) -> MobJumpLaunch {
+    let scaled = size as f32 * 0.1_f32;
+    MobJumpLaunch::vertical(f64::from(jump_power as f32 + scaled))
+}
+
+/// The shared shape of `Rabbit.jumpFromGround` (`cfy.ff()`) and
+/// `Sniffer.jumpFromGround` (`chv.ff()`): `super.jumpFromGround()`, then
+/// `double d = moveControl.getSpeedModifier(); if (d > 0.0 &&
+/// getDeltaMovement().horizontalDistanceSqr() < 0.01)
+/// moveRelative(0.1F, new Vec3(0.0, 0.0, 1.0));` — a small hop that adds a
+/// tenth of a block in the look direction when the mob is barely moving.
+fn hop_with_look_impulse(
+    jump_power: f64,
+    speed_modifier: f64,
+    horizontal_sqr: f64,
+    yaw: f32,
+) -> MobJumpLaunch {
+    let mut launch = living_entity_jump_from_ground(jump_power);
+    if speed_modifier > 0.0 && horizontal_sqr < 0.01 {
+        launch.horizontal = look_direction_impulse(yaw, 0.1);
+    }
+    launch
+}
+
+/// `Rabbit.jumpFromGround` (`cfy.ff()`). The rabbit also broadcasts entity event
+/// `1` to its clients on every jump, which `apply_mob_jump_launch` sends.
+fn rabbit_jump_from_ground(
+    jump_power: f64,
+    speed_modifier: f64,
+    horizontal_sqr: f64,
+    yaw: f32,
+) -> MobJumpLaunch {
+    hop_with_look_impulse(jump_power, speed_modifier, horizontal_sqr, yaw)
+}
+
+/// `Sniffer.jumpFromGround` (`chv.ff()`): the same impulse without the rabbit's
+/// entity event.
+fn sniffer_jump_from_ground(
+    jump_power: f64,
+    speed_modifier: f64,
+    horizontal_sqr: f64,
+    yaw: f32,
+) -> MobJumpLaunch {
+    hop_with_look_impulse(jump_power, speed_modifier, horizontal_sqr, yaw)
+}
+
+/// The `jumpFromGround` override `etype` declares, or the `LivingEntity` base
+/// launch every other mob inherits.
+fn mob_jump_from_ground(
+    etype: i64,
+    eid: i32,
+    jump_power: f64,
+    speed_modifier: f64,
+    horizontal_sqr: f64,
+    yaw: f32,
+) -> MobJumpLaunch {
+    if etype_is(etype, "rabbit") {
+        return rabbit_jump_from_ground(jump_power, speed_modifier, horizontal_sqr, yaw);
+    }
+    if etype_is(etype, "sniffer") {
+        return sniffer_jump_from_ground(jump_power, speed_modifier, horizontal_sqr, yaw);
+    }
+    if etype_is(etype, "slime") {
+        return slime_jump_from_ground(jump_power);
+    }
+    if etype_is(etype, "magma_cube") {
+        return magma_cube_jump_from_ground(live_mob_slime_size(eid), jump_power);
+    }
+    living_entity_jump_from_ground(jump_power)
+}
+
+/// `generic.jump_strength` for a live mob: the attribute `LongJumpToRandomPos`
+/// multiplies by its velocity cap.
+fn live_mob_jump_strength(eid: i32) -> f64 {
+    with_entity_key(eid, |key| attr_effective_of(key, "generic.jump_strength"))
+}
+
+/// Everything one live jump decision reads, resolved once per tick.
+#[derive(Clone, Copy)]
+struct LiveMobJumpInput {
+    etype: i64,
+    eid: i32,
+    /// Feet position, the arc's start.
+    origin: (f64, f64, f64),
+    /// `Entity.getYRot()`.
+    yaw: f32,
+    /// `getJumpPower()` for this mob.
+    jump_power: f64,
+    /// `MoveControl.getSpeedModifier()`.
+    speed_modifier: f64,
+    /// `getDeltaMovement().horizontalDistanceSqr()`.
+    horizontal_sqr: f64,
+    /// Whether the goal selector asked for a jump this tick.
+    jump: bool,
+    /// The running goal's own target, for the long-jump owners.
+    move_target: Option<(f64, f64, f64)>,
+    /// The fox pounce's prey.
+    prey: Option<(f64, f64, f64)>,
+}
+
+/// The launch this tick's jump behaviour produces, if any.
+///
+/// The fox pounces whenever it has prey in reach and its feet are down, the goat
+/// and frog run their `LongJumpToRandomPos` arc when the goal asked for a jump,
+/// and everything else uses its `jumpFromGround` override.
+fn live_mob_jump_launch(input: LiveMobJumpInput) -> Option<MobJumpLaunch> {
+    if etype_is(input.etype, "fox") {
+        return input.prey.map(|prey| fox_pounce(input.origin, prey));
+    }
+    if !input.jump {
+        return None;
+    }
+    let long_jump = input.move_target.and_then(|target| {
+        let strength = live_mob_jump_strength(input.eid);
+        let draw = world_rng::next_below;
+        if etype_is(input.etype, "goat") {
+            goat_long_jump(input.origin, target, strength, draw)
+        } else if etype_is(input.etype, "frog") {
+            frog_long_jump(input.origin, target, strength, draw)
+        } else {
+            None
+        }
+    });
+    if let Some(launch) = long_jump {
+        return Some(launch);
+    }
+    Some(mob_jump_from_ground(
+        input.etype,
+        input.eid,
+        input.jump_power,
+        input.speed_modifier,
+        input.horizontal_sqr,
+        input.yaw,
+    ))
+}
+
+/// `Fox$FoxPounceGoal.start()` (`cfo$o.d()`):
+/// `Vec3 v = new Vec3(prey.x - fox.x, prey.y - fox.y, prey.z - fox.z).normalize();
+/// fox.setDeltaMovement(fox.getDeltaMovement().add(v.x * 0.8, 0.9, v.z * 0.8));`
+///
+/// The fox launches from the ground, so its `deltaMovement` is zero and the added
+/// delta is the whole launch.
+fn fox_pounce(fox: (f64, f64, f64), prey: (f64, f64, f64)) -> MobJumpLaunch {
+    let (dx, dy, dz) = (prey.0 - fox.0, prey.1 - fox.1, prey.2 - fox.2);
+    let length = (dx * dx + dy * dy + dz * dz).sqrt();
+    // `Vec3.normalize()` answers `ZERO` below 1.0E-4.
+    if length < 1.0e-4 {
+        return MobJumpLaunch::vertical(0.9);
+    }
+    MobJumpLaunch {
+        vy: 0.9,
+        horizontal: (dx / length * 0.8, dz / length * 0.8),
+    }
+}
+
+/// `Fox$FoxPounceGoal.tick()` (`cfo$o.a()`)'s pitch: while the vertical speed is
+/// still tiny the fox levels out with `Mth.lerp(0.2, pitch, 0)`, otherwise the
+/// pitch follows the arc as `signum(-vy) * toDegrees(acos(horizontal / |v|))`.
+fn fox_pounce_pitch(velocity: (f64, f64, f64), pitch: f32) -> f32 {
+    let (vx, vy, vz) = velocity;
+    if vy * vy < 0.03 {
+        // `Mth.lerp(0.2F, pitch, 0.0F)`.
+        return pitch + (0.0 - pitch) * 0.2;
+    }
+    let horizontal = (vx * vx + vz * vz).sqrt();
+    let length = (horizontal * horizontal + vy * vy).sqrt();
+    if length == 0.0 {
+        return pitch;
+    }
+    let degrees =
+        (-vy).signum() * (horizontal / length).acos() * (180.0 / std::f64::consts::PI);
+    degrees as f32
+}
+
+/// `LongJumpUtil.calculateJumpVectorForAngle` (`bwl.a(Lbtp;Lexc;FIZ)`) for one
+/// launch angle.
+///
+/// `delta_movement` is `mob.getDeltaMovement()`, `target` the jump target,
+/// `gravity` `mob.getGravity()` and `max_velocity` the behaviour's
+/// `jump_strength * multiplier` cap. The arc solves
+/// `v² = (h² * g) / (h * sin(2a) - 2 * dy * cos²a)` and answers `None` when that
+/// is negative or the launch speed exceeds the cap, exactly like the bytecode's
+/// two `Optional.empty()` arms. `target` is aimed half a block short of the
+/// mob's own horizontal drift, which is what the `normalize().scale(0.5)` lead is
+/// for.
+fn long_jump_vector(
+    delta_movement: (f64, f64, f64),
+    target: (f64, f64, f64),
+    gravity: f64,
+    max_velocity: f64,
+    angle_degrees: i32,
+) -> Option<(f64, f64, f64)> {
+    let lead = (target.0 - delta_movement.0, 0.0, target.2 - delta_movement.2);
+    let lead_length = (lead.0 * lead.0 + lead.2 * lead.2).sqrt();
+    let lead = if lead_length < 1.0e-4 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (lead.0 / lead_length * 0.5, 0.0, lead.2 / lead_length * 0.5)
+    };
+    let aimed = (target.0 - lead.0, target.1 - lead.1, target.2 - lead.2);
+    let dx = aimed.0 - delta_movement.0;
+    let dy = aimed.1 - delta_movement.1;
+    let dz = aimed.2 - delta_movement.2;
+    let angle = f64::from(angle_degrees) * (std::f64::consts::PI / 180.0);
+    let heading = dz.atan2(dx);
+    let horizontal_sqr = dx * dx + dz * dz;
+    let horizontal = horizontal_sqr.sqrt();
+    let speed_sqr = (horizontal_sqr * gravity)
+        / (horizontal * (2.0 * angle).sin() - 2.0 * dy * angle.cos().powi(2));
+    if speed_sqr < 0.0 {
+        return None;
+    }
+    let speed = speed_sqr.sqrt();
+    if speed > max_velocity {
+        return None;
+    }
+    let level = speed * angle.cos();
+    let vertical = speed * angle.sin();
+    // The bytecode scales the finished vector by 0.95 before returning it.
+    Some((
+        level * heading.cos() * 0.95,
+        vertical * 0.95,
+        level * heading.sin() * 0.95,
+    ))
+}
+
+/// The shuffled angle order `LongJumpToRandomPos` walks: `Collections.shuffle` on
+/// the four constants. `draw` supplies the bound (`level.getRandom()`), so the
+/// live caller passes `world_rng::next_below` and tests pass a fixed sequence.
+fn long_jump_angles(mut draw: impl FnMut(u32) -> u32) -> [i32; 4] {
+    let mut angles = LONG_JUMP_ANGLES;
+    let mut index = angles.len();
+    while index > 1 {
+        let pick = (draw(index as u32) as usize) % index;
+        angles.swap(index - 1, pick);
+        index -= 1;
+    }
+    angles
+}
+
+/// The velocity cap `LongJumpToRandomPos.calculateJumpVector` passes:
+/// `(float)(jump_strength * 3.5714288f)`.
+fn long_jump_max_velocity(jump_strength: f64) -> f64 {
+    f64::from((jump_strength * f64::from(LONG_JUMP_VELOCITY_MULTIPLIER)) as f32)
+}
+
+/// `LongJumpToRandomPos.calculateJumpVector` (`bwk.a(Lbtp;Lexc;)`): walk the
+/// shuffled angles and take the first arc the cap accepts.
+fn long_jump_launch(
+    delta_movement: (f64, f64, f64),
+    target: (f64, f64, f64),
+    gravity: f64,
+    jump_strength: f64,
+    draw: impl FnMut(u32) -> u32,
+) -> Option<MobJumpLaunch> {
+    let max_velocity = long_jump_max_velocity(jump_strength);
+    for angle in long_jump_angles(draw) {
+        if let Some((vx, vy, vz)) =
+            long_jump_vector(delta_movement, target, gravity, max_velocity, angle)
+        {
+            return Some(MobJumpLaunch {
+                vy,
+                horizontal: (vx, vz),
+            });
+        }
+    }
+    None
+}
+
+/// `GoatAi`'s `LongJumpToRandomPos` (`chf.d`): range 5..=5 blocks, the shared
+/// angle list and velocity cap. The goat's `generic.jump_strength` is the only
+/// per-mob input.
+fn goat_long_jump(
+    from: (f64, f64, f64),
+    target: (f64, f64, f64),
+    jump_strength: f64,
+    draw: impl FnMut(u32) -> u32,
+) -> Option<MobJumpLaunch> {
+    // `bwk`'s min/max range: the goat only ever aims at a target five blocks out.
+    if (from.0 - target.0).hypot(from.2 - target.2) > 5.0 {
+        return None;
+    }
+    long_jump_launch(
+        (0.0, 0.0, 0.0),
+        target,
+        LIVING_ENTITY_GRAVITY,
+        jump_strength,
+        draw,
+    )
+}
+
+/// `FrogAi`'s `LongJumpToPreferredBlock` (`bwj`) over `LongJumpToRandomPos`
+/// (`cgz`): range 2..=4 blocks, the same angles and velocity cap, and a
+/// `#minecraft:frog_prefer_jump_to` landing preferred on half of the jumps. The
+/// preferred-block scan itself is the goal's target selection; the arc it feeds
+/// is this one.
+fn frog_long_jump(
+    from: (f64, f64, f64),
+    target: (f64, f64, f64),
+    jump_strength: f64,
+    draw: impl FnMut(u32) -> u32,
+) -> Option<MobJumpLaunch> {
+    let reach = (from.0 - target.0).hypot(from.2 - target.2);
+    if !(2.0..=4.0).contains(&reach) {
+        return None;
+    }
+    long_jump_launch(
+        (0.0, 0.0, 0.0),
+        target,
+        LIVING_ENTITY_GRAVITY,
+        jump_strength,
+        draw,
+    )
+}
+
 #[cfg(test)]
 mod rabbit_jump_power_tests {
     use super::*;
@@ -7025,6 +7409,177 @@ mod rabbit_jump_power_tests {
     }
 }
 
+#[cfg(test)]
+mod jump_behaviour_tests {
+    use super::*;
+
+    fn close(left: f64, right: f64) -> bool {
+        (left - right).abs() < 1e-9
+    }
+
+    #[test]
+    fn rabbit_jump_from_ground_adds_the_look_impulse() {
+        // `cfy.ff()`: `super.jumpFromGround()` launches the rabbit's own power...
+        let still = rabbit_jump_from_ground(0.5, 1.0, 0.0, 0.0);
+        assert_eq!(still.vy, 0.5);
+        // ...then `moveRelative(0.1F, new Vec3(0, 0, 1))` adds a tenth of a block
+        // in the look direction: at yaw 0 that is +Z.
+        assert!(close(still.horizontal.0, 0.0));
+        assert!(close(still.horizontal.1, 0.1));
+        // `getSpeedModifier() > 0.0` gates the impulse arm.
+        assert_eq!(
+            rabbit_jump_from_ground(0.5, 0.0, 0.0, 0.0).horizontal,
+            (0.0, 0.0)
+        );
+        // `horizontalDistanceSqr() < 0.01` gates it too: a running rabbit gets none.
+        assert_eq!(
+            rabbit_jump_from_ground(0.5, 1.0, 0.01, 0.0).horizontal,
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            rabbit_jump_from_ground(0.5, 1.0, 0.009_999, 0.0).horizontal,
+            (0.0, 0.1)
+        );
+        // Yaw 90 turns the impulse onto -X.
+        let turned = rabbit_jump_from_ground(0.5, 1.0, 0.0, 90.0);
+        assert!(close(turned.horizontal.0, -0.1));
+        assert!(close(turned.horizontal.1, 0.0));
+    }
+
+    #[test]
+    fn sniffer_jump_from_ground_shares_the_impulse_arm() {
+        // `chv.ff()` is `cfy.ff()` without the rabbit's entity event.
+        let launch = sniffer_jump_from_ground(0.42, 1.0, 0.0, 180.0);
+        assert!(close(launch.vy, 0.42));
+        assert!(close(launch.horizontal.0, 0.0));
+        assert!(close(launch.horizontal.1, -0.1));
+        assert_eq!(
+            sniffer_jump_from_ground(0.42, 1.0, 0.25, 0.0).horizontal,
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn slime_jump_from_ground_keeps_the_flat_living_entity_launch() {
+        // `ckm.ff()`: `setDeltaMovement(v.x, getJumpPower(), v.z)`, and `Slime`
+        // does not override `getJumpPower`.
+        let launch = slime_jump_from_ground(0.42);
+        assert_eq!(launch.vy, 0.42);
+        assert_eq!(launch.horizontal, (0.0, 0.0));
+    }
+
+    #[test]
+    fn magma_cube_jump_from_ground_scales_the_launch_by_its_size() {
+        // `ckc.ff()`: `float f = (float)getSize() * 0.1F;` then
+        // `getJumpPower() + f` added as floats before the widening.
+        for size in [1, 2, 4] {
+            let launch = magma_cube_jump_from_ground(size, 0.42);
+            let expected = f64::from(0.42_f32 + size as f32 * 0.1_f32);
+            assert_eq!(launch.vy, expected, "size {size}");
+            assert_eq!(launch.horizontal, (0.0, 0.0));
+        }
+        assert!(magma_cube_jump_from_ground(4, 0.42).vy > slime_jump_from_ground(0.42).vy);
+    }
+
+    #[test]
+    fn mob_jump_from_ground_dispatches_the_class_override() {
+        let rabbit = name_to_etype("rabbit").expect("rabbit is a registry entity");
+        let launch = mob_jump_from_ground(rabbit, 0, 0.3, 1.0, 0.0, 0.0);
+        assert_eq!(launch.vy, 0.3);
+        assert!(close(launch.horizontal.1, 0.1));
+        let cow = name_to_etype("cow").expect("cow is a registry entity");
+        assert_eq!(
+            mob_jump_from_ground(cow, 0, 0.42, 1.0, 0.0, 0.0).horizontal,
+            (0.0, 0.0)
+        );
+        assert_eq!(mob_jump_from_ground(cow, 0, 0.42, 1.0, 0.0, 0.0).vy, 0.42);
+        let slime = name_to_etype("slime").expect("slime is a registry entity");
+        assert_eq!(mob_jump_from_ground(slime, 0, 0.42, 1.0, 0.0, 0.0).vy, 0.42);
+    }
+
+    #[test]
+    fn fox_pounce_adds_the_normalized_prey_impulse() {
+        // `cfo$o.d()`: `deltaMovement.add(n.x * 0.8, 0.9, n.z * 0.8)`.
+        let launch = fox_pounce((0.0, 1.0, 0.0), (3.0, 1.0, 4.0));
+        assert_eq!(launch.vy, 0.9);
+        // normalize(3, 0, 4) = (0.6, 0, 0.8), scaled by 0.8.
+        assert!(close(launch.horizontal.0, 0.48));
+        assert!(close(launch.horizontal.1, 0.64));
+        // `Vec3.normalize()` answers `ZERO` below 1.0E-4: the hop stays vertical.
+        assert_eq!(
+            fox_pounce((0.0, 1.0, 0.0), (0.0, 1.0, 0.0)).horizontal,
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn fox_pounce_pitch_follows_the_arc_then_levels_out() {
+        // Climbing: `signum(-vy)` is negative, so the nose points up.
+        let rising = fox_pounce_pitch((0.2, 0.5, 0.0), 0.0);
+        assert!(rising < 0.0, "{rising}");
+        // Dropping straight down: `acos(0)` is 90 degrees, nose down.
+        let falling = fox_pounce_pitch((0.0, -0.5, 0.0), 0.0);
+        assert!(close(f64::from(falling), 90.0), "{falling}");
+        // `vy * vy < 0.03` levels out with `Mth.lerp(0.2F, pitch, 0.0F)`.
+        assert!(close(f64::from(fox_pounce_pitch((0.1, 0.1, 0.0), 60.0)), 48.0));
+        assert_eq!(fox_pounce_pitch((0.1, 0.1, 0.0), 0.0), 0.0);
+    }
+
+    #[test]
+    fn long_jump_vector_solves_the_ballistic_arc() {
+        // `LongJumpToRandomPos` caps at `jump_strength * 3.5714288f`; the default
+        // 0.42 attribute is exactly 1.5 blocks a tick.
+        let max = long_jump_max_velocity(0.419_999_986_886_978_15);
+        assert!((max - 1.5).abs() < 1e-6, "{max}");
+        let target = (5.0, 0.0, 0.0);
+        let arc = long_jump_vector((0.0, 0.0, 0.0), target, LIVING_ENTITY_GRAVITY, max, 65)
+            .expect("a 5-block arc at 65 degrees fits the cap");
+        // `bwl.a` aims half a block short of the mob's horizontal drift, so the
+        // arc solves over 4.5 blocks, and the finished vector is scaled by 0.95.
+        let horizontal = 4.5;
+        let angle = f64::from(65) * (std::f64::consts::PI / 180.0);
+        let speed =
+            (horizontal * horizontal * LIVING_ENTITY_GRAVITY / (horizontal * (2.0 * angle).sin()))
+                .sqrt();
+        assert!(close(arc.0, speed * angle.cos() * 0.95), "{arc:?}");
+        assert!(close(arc.1, speed * angle.sin() * 0.95), "{arc:?}");
+        assert!(close(arc.2, 0.0), "{arc:?}");
+        // A cap below the solved speed is the bytecode's second empty arm.
+        assert!(long_jump_vector((0.0, 0.0, 0.0), target, LIVING_ENTITY_GRAVITY, 0.1, 65).is_none());
+        // A target far above the arc makes v² negative: the first empty arm.
+        assert!(long_jump_vector((0.0, 0.0, 0.0), (5.0, 50.0, 0.0), LIVING_ENTITY_GRAVITY, max, 65)
+            .is_none());
+    }
+
+    #[test]
+    fn goat_long_jump_only_targets_within_the_behaviour_range() {
+        // `chf.d` builds `LongJumpToRandomPos` with a 5..=5 block range.
+        assert!(goat_long_jump((0.0, 1.0, 0.0), (6.0, 1.0, 0.0), 0.42, |_| 0).is_none());
+        let near = goat_long_jump((0.0, 1.0, 0.0), (4.0, 1.0, 0.0), 0.42, |_| 0)
+            .expect("a 4-block arc is inside the goat's range");
+        assert!(near.vy > 0.0);
+    }
+
+    #[test]
+    fn frog_long_jump_uses_the_preferred_block_range() {
+        // `cgz` builds `LongJumpToPreferredBlock` with a 2..=4 block range.
+        assert!(frog_long_jump((0.0, 1.0, 0.0), (1.0, 1.0, 0.0), 0.42, |_| 0).is_none());
+        assert!(frog_long_jump((0.0, 1.0, 0.0), (5.0, 1.0, 0.0), 0.42, |_| 0).is_none());
+        let reachable = frog_long_jump((0.0, 1.0, 0.0), (3.0, 1.0, 0.0), 0.42, |_| 0)
+            .expect("a 3-block arc is inside the frog's range");
+        assert!(reachable.vy > 0.0);
+    }
+
+    #[test]
+    fn long_jump_angles_are_the_vanilla_constants_in_draw_order() {
+        let mut shuffled = long_jump_angles(|_| 0);
+        shuffled.sort_unstable();
+        assert_eq!(shuffled, LONG_JUMP_ANGLES);
+        // A zero draw reproduces `Collections.shuffle`'s first-step permutation.
+        assert_eq!(long_jump_angles(|_| 0), [70, 75, 80, 65]);
+    }
+}
+
 fn mob_has_no_gravity(eid: i32) -> bool {
     with_entity_key(eid, |key| {
         data_entity_extras()
@@ -7055,6 +7610,65 @@ fn mob_has_no_ai(eid: i32) -> bool {
     })
 }
 
+/// `Slime.getSize()` for a live slime or magma cube, read from its behaviour
+/// state; 0 for every other mob (`MagmaCube` scales its hop by this).
+fn live_mob_slime_size(eid: i32) -> i32 {
+    let states = live_mob_states();
+    let states = states.lock().unwrap_or_else(|e| e.into_inner());
+    match states.get(&eid).map(|state| &state.behavior) {
+        Some(Some(MobBehaviorState::Slime { behavior, .. })) => behavior.size as i32,
+        _ => 0,
+    }
+}
+
+/// Applies one launch to the live mob: rises by `vy` through collision, adds the
+/// override's horizontal impulse, and leaves `vy` in `Entity.deltaMovement` so
+/// `mob_gravity_step`'s `(vy - 0.08) * 0.98` continues the same arc
+/// `vanilla_jump_apex` models.
+///
+/// Returns whether the launch happened: a mob that is not standing on a block
+/// cannot have asked `jumpFromGround` at all.
+fn apply_mob_jump_launch(
+    dim: DimId,
+    mob: &Arc<Mob>,
+    pos: &mut (f64, f64, f64, f32, f32),
+    launch: MobJumpLaunch,
+) -> bool {
+    if !mob_has_support_dim(dim, mob.etype, pos.0, pos.1, pos.2) {
+        return false;
+    }
+    let (width, height) = mob_dimensions(mob.etype);
+    let (risen, _) = step_entity_move_dim(
+        dim,
+        [pos.0, pos.1, pos.2],
+        width,
+        height,
+        [0.0, launch.vy, 0.0],
+        false,
+        0.0,
+    );
+    let (moved, _) = step_entity_move_dim(
+        dim,
+        risen,
+        width,
+        height,
+        [launch.horizontal.0, 0.0, launch.horizontal.1],
+        false,
+        0.0,
+    );
+    pos.0 = moved[0];
+    pos.1 = moved[1];
+    pos.2 = moved[2];
+    lk(&mob.vel)[1] = launch.vy;
+    mob_reset_fall_distance(mob.eid);
+    if etype_is(mob.etype, "rabbit") {
+        // `Rabbit.jumpFromGround`'s `broadcastEntityEvent(this, (byte)1)`.
+        let eid = mob.eid;
+        broadcast_seen(eid, move |_| (0x1f, entity_event_pkt(eid, 1)));
+    }
+    true
+}
+
 fn live_mob_move(
     mob: &Arc<Mob>,
     waypoint_y: Option<f64>,
@@ -7062,6 +7676,8 @@ fn live_mob_move(
     reg: &crate::block_registry::BReg,
     result: MobAiStepResult,
     in_fluid: bool,
+    // Position of this mob's attack target when it has one: the fox pounce's prey.
+    prey: Option<(f64, f64, f64)>,
 ) {
     let no_gravity = mob_has_no_gravity(mob.eid);
     let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -7077,7 +7693,35 @@ fn live_mob_move(
     let flying = etype_any(mob.etype, &["bat", "blaze", "ender_dragon", "ghast", "wither"]);
     if !flying && !in_fluid {
         let mut jumped = false;
-        if let Some(next_y) = waypoint_y.filter(|_| result.jump) {
+        // The mob's own `jumpFromGround`, pounce or long jump. Vanilla resolves
+        // the launch before `travel`, so it owns this tick's vertical movement and
+        // the residual `vy` carries the arc into `mob_gravity_step`.
+        let speed_modifier = live_mob_speed_modifier(mob.etype, dx, dz);
+        let horizontal_sqr = {
+            let vel = lk(&mob.vel);
+            vel[0] * vel[0] + vel[2] * vel[2]
+        };
+        let launch = live_mob_jump_launch(LiveMobJumpInput {
+            etype: mob.etype,
+            eid: mob.eid,
+            origin: (pos.0, pos.1, pos.2),
+            yaw: pos.3,
+            jump_power: mob_jump_power(
+                mob.etype,
+                false,
+                waypoint_y.unwrap_or(pos.1),
+                pos.1,
+                speed_modifier,
+            ),
+            speed_modifier,
+            horizontal_sqr,
+            jump: result.jump,
+            move_target: result.move_target,
+            prey,
+        });
+        let launched =
+            launch.is_some_and(|launch| apply_mob_jump_launch(dim, mob, &mut pos, launch));
+        if let Some(next_y) = waypoint_y.filter(|_| result.jump && !launched) {
             let rise = next_y - pos.1;
             // The path asks for a jump; how far that jump can carry the mob is the
             // ballistic apex of its own `getJumpPower`, not a round cap. A rabbit
@@ -7105,7 +7749,26 @@ fn live_mob_move(
                 }
             }
         }
-        if !jumped {
+        if launched {
+            // `Entity.move` for the jump tick's horizontal stride. The launch
+            // already resolved this tick's vertical movement, so the gravity step
+            // must not also run: the residual `vy` continues on the next tick.
+            if dx != 0.0 || dz != 0.0 {
+                let (w, h) = mob_dimensions(mob.etype);
+                let (next_pos, _) = step_entity_move_dim(
+                    dim,
+                    [pos.0, pos.1, pos.2],
+                    w,
+                    h,
+                    [dx, 0.0, dz],
+                    false,
+                    0.0,
+                );
+                pos.0 = next_pos[0];
+                pos.1 = next_pos[1];
+                pos.2 = next_pos[2];
+            }
+        } else if !jumped {
             if dx != 0.0 || dz != 0.0 {
                 if no_gravity {
                     let (w, h) = mob_dimensions(mob.etype);
@@ -7142,6 +7805,16 @@ fn live_mob_move(
     }
     if let Some(pitch) = result.look_pitch {
         pos.4 = pitch;
+    }
+    // `Fox$FoxPounceGoal.tick()` keeps the fox's pitch on the pounce arc while it
+    // is in the air: `signum(-vy) * toDegrees(acos(horizontal / |v|))`, levelling
+    // out with `Mth.lerp(0.2F, pitch, 0.0F)` once the vertical speed dies.
+    if !flying
+        && etype_is(mob.etype, "fox")
+        && !mob_has_support_dim(dim, mob.etype, pos.0, pos.1, pos.2)
+    {
+        let vy = lk(&mob.vel)[1];
+        pos.4 = fox_pounce_pitch((dx, vy, dz), pos.4);
     }
     let (x, y, z, yaw, pitch) = *pos;
     drop(pos);
@@ -12384,6 +13057,16 @@ fn commit_live_mob_dimension(
             && live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).get(&m.eid).is_some_and(|state| {
                 matches!(&state.behavior, Some(MobBehaviorState::Cat(pet) | MobBehaviorState::Wolf(pet)) if pet.sitting)
             });
+        // The fox pounce's prey: whichever entity this tick's attack target is.
+        let prey = result.attack_target.and_then(|target_eid| {
+            if let Some(player) = target.filter(|p| p.client.eid == target_eid) {
+                return Some(player.pos);
+            }
+            by_eid.get(&target_eid).map(|&idx| {
+                let (x, y, z, ..) = *mobs_snap[idx].pos.lock().unwrap_or_else(|e| e.into_inner());
+                (x, y, z)
+            })
+        });
         live_mob_move(
             m,
             waypoint_y,
@@ -12395,6 +13078,7 @@ fn commit_live_mob_dimension(
                 result
             },
             in_water || in_lava,
+            prey,
         );
         if let Some(player) = target.filter(|p| result.attack_target == Some(p.client.eid)) {
             if etype_is(m.etype, "skeleton") {
@@ -16061,11 +16745,19 @@ fn mob_passable(st: u32) -> bool {
         | 22800..=22927 | 24748..=24901 | 26572..=26572)
 }
 fn mob_cell_solid_dim(dim: DimId, x: f64, y: f64, z: f64) -> bool {
-    // Vanilla `Entity.isInWall`: suffocates only inside non-passable, light-blocking blocks
-    // (not transparent glass/leaves/ice where `isSuffocating` is false).
+    // Vanilla `Entity.isInWall`: suffocates only inside blocks where
+    // `BlockStateBase.isSuffocating` holds (excludes glass, leaves, ice,
+    // trial_spawner, vault, etc.).
     let [cx, cy, cz] = [x, y, z].map(|v| v.floor() as i32);
     let st = block_at_cached_dim(dim, cx, cy, cz);
-    !mob_passable(st) && breg().is_none_or(|reg| reg.opacity_of(st) > 0)
+    if mob_passable(st) {
+        return false;
+    }
+    match (breg(), block_behaviour_facts()) {
+        (Some(reg), Some(facts)) => facts.is_suffocating(reg.name_of(st)),
+        (Some(reg), None) => reg.opacity_of(st) > 0,
+        (None, _) => true,
+    }
 }
 
 fn mob_fluid_travel_tick_dim(
@@ -19236,41 +19928,15 @@ fn crop_random_tick(
     }
 }
 
-/// The vanilla catch-fire cover: blocks `BaseFireBlock` lights on a random
-/// tick. There is no flammable tag in the assets, so this names the common
-/// combustible materials directly.
+/// Vanilla `FireBlock.canBurn` / `getIgniteOdds`/`getBurnOdds`: backed by the
+/// pinned `block_behaviour_facts` v7 `fireOdds` table extracted directly from
+/// Vanilla 1.21.1 `FireBlock`.
 fn fire_flammable(reg: &crate::block_registry::BReg, st: u32) -> bool {
     let name = reg.name_of(st);
-    let non_flammable_wood = if vanilla_datapack_loaded() {
-        datapack_tag_contains("item", "minecraft:non_flammable_wood", name)
-    } else {
-        name.contains("crimson_") || name.contains("warped_")
-    };
-    if non_flammable_wood {
-        return false;
+    if let Some(facts) = block_behaviour_facts() {
+        return facts.fire_odds(name).is_some();
     }
-    if reg.in_tag(st, "minecraft:logs_that_burn") || reg.in_tag(st, "minecraft:leaves") {
-        return true;
-    }
-    name.ends_with("_planks")
-        || name.ends_with("_wool")
-        || name.ends_with("_carpet")
-        || name.ends_with("_log")
-        || name.ends_with("_wood")
-        || (name.ends_with("_fence") || name.ends_with("_fence_gate"))
-            && !name.contains("nether_brick")
-        || is_target_name(name)
-        || matches!(
-            name,
-            "minecraft:tnt"
-                | "minecraft:coal_block"
-                | "minecraft:hay_block"
-                | "minecraft:dried_kelp_block"
-                | "minecraft:composter"
-                | "minecraft:beehive"
-                | "minecraft:bookshelf"
-                | "minecraft:bamboo"
-        )
+    false
 }
 
 /// `FireBlock.tick` reduced to its observable outcomes: rain and the

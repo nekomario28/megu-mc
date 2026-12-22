@@ -1744,6 +1744,535 @@ pub struct WireChatEvent {
     pub overlay: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Chat component interactive spans
+// ---------------------------------------------------------------------------
+//
+// Vanilla `net.minecraft.network.chat.Component` is a *style tree*: every node
+// carries a `Style` (`color`, the five decorations, `clickEvent`,
+// `hoverEvent`, `insertion`) and its `extra` children inherit whatever they do
+// not override (`Style.applyTo`). `Component.getString` — the only thing this
+// tree used to expose — throws all of that away, so a clickable
+// `run_command` span or a `show_item` tooltip vanished before the HUD could
+// see it.
+//
+// The decoders below flatten one component into display-ready runs: the style
+// is resolved during the walk (so no consumer re-walks the tree or inherits
+// twice), the colour is packed `0xRRGGBB`, and the bounded walk fails closed on
+// a hostile payload instead of allocating per node. Both wire forms decode
+// through the same walk — the anonymous NBT one `system_chat` /
+// `player_chat` / `disguised_chat` carry, and the JSON one a resource pack or
+// a legacy plugin still speaks.
+
+/// Bound on the flattened run count of one chat component. Vanilla bounds
+/// component nesting (§512 siblings) but a legitimately styled message still
+/// prints far fewer runs than this, so the cap never truncates a real line.
+pub const MAX_CHAT_SPANS: usize = 512;
+
+/// Bound on the component tree walk depth — deeper nesting is dropped rather
+/// than recursed into.
+const CHAT_COMPONENT_DEPTH: usize = 32;
+
+/// `ClickEvent.Action` cases this client can act on. `open_file` and
+/// `change_page` are deliberately absent: one is a filesystem open and the
+/// other only means something inside a written book, so neither becomes a
+/// live chat action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireClickEvent {
+    /// `open_url` — the click site validates the scheme, never this decoder.
+    OpenUrl(String),
+    /// `run_command` — sent to the server as-is (a leading `/` is optional in
+    /// the packet form).
+    RunCommand(String),
+    /// `suggest_command` — replaces the chat input buffer.
+    SuggestCommand(String),
+    /// `copy_to_clipboard`.
+    CopyToClipboard(String),
+}
+
+/// `HoverEvent.Action` cases with a rendering rule this client owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireHoverEvent {
+    /// `show_text` — the contents component flattened to display lines.
+    ShowText(Vec<String>),
+    /// `show_item` — the item stack the tooltip stands for.
+    ShowItem {
+        /// Namespaced item id (`minecraft:stone`).
+        id: String,
+        /// Stack count (`count`, or the legacy `Count` tag).
+        count: i32,
+    },
+    /// `show_entity` — the entity the tooltip stands for.
+    ShowEntity {
+        /// Display name flattened to text (`name`), empty when absent.
+        name: String,
+        /// Entity type id (`minecraft:pig`).
+        entity_type: String,
+        /// Entity UUID in canonical dashed form, when the payload names one.
+        uuid: Option<String>,
+    },
+}
+
+/// One flattened chat run: the text plus the *resolved* style it prints with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireChatStyle {
+    /// `Style.getColor().getValue()` packed as `0xRRGGBB`; `None` keeps the
+    /// chat row's own foreground colour.
+    pub color: Option<u32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underlined: bool,
+    pub strikethrough: bool,
+    pub obfuscated: bool,
+    pub click: Option<WireClickEvent>,
+    pub hover: Option<WireHoverEvent>,
+    pub insertion: Option<String>,
+}
+
+impl WireChatStyle {
+    /// `Style.applyTo` in the child direction: the child's own values win, the
+    /// parent fills in the rest.
+    fn with_patch(&self, patch: &WireStylePatch) -> Self {
+        Self {
+            color: patch.color.or(self.color),
+            bold: patch.bold.unwrap_or(self.bold),
+            italic: patch.italic.unwrap_or(self.italic),
+            underlined: patch.underlined.unwrap_or(self.underlined),
+            strikethrough: patch.strikethrough.unwrap_or(self.strikethrough),
+            obfuscated: patch.obfuscated.unwrap_or(self.obfuscated),
+            click: patch.click.clone().or_else(|| self.click.clone()),
+            hover: patch.hover.clone().or_else(|| self.hover.clone()),
+            insertion: patch.insertion.clone().or_else(|| self.insertion.clone()),
+        }
+    }
+}
+
+/// One flattened chat run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireChatSpan {
+    pub text: String,
+    pub style: WireChatStyle,
+}
+
+/// The style fields a component node *declares*; `None` means "inherit".
+#[derive(Clone, Debug, Default)]
+struct WireStylePatch {
+    color: Option<u32>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
+    click: Option<WireClickEvent>,
+    hover: Option<WireHoverEvent>,
+    insertion: Option<String>,
+}
+
+/// One component node in wire-independent form.
+#[derive(Clone, Debug, Default)]
+struct ChatComponentNode {
+    text: String,
+    patch: WireStylePatch,
+    extra: Vec<ChatComponentNode>,
+}
+
+/// Flatten one anonymous-NBT chat component into display-ready runs.
+pub fn decode_chat_spans_nbt(nbt_bytes: &[u8]) -> Result<Vec<WireChatSpan>, String> {
+    if nbt_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value = WireReader::new(nbt_bytes).read_nbt()?;
+    Ok(chat_spans_from_node(&chat_component_from_nbt(&value, 0)))
+}
+
+/// Flatten one JSON chat component (`Component.Serializer.fromJson`) into
+/// display-ready runs.
+pub fn decode_chat_spans_json(text: &str) -> Result<Vec<WireChatSpan>, String> {
+    let limits = megu_core::json::JsonLimits {
+        max_depth: CHAT_COMPONENT_DEPTH,
+        max_nodes: 20_000,
+        max_bytes: 1 << 20,
+    };
+    let value = megu_core::json::parse_json_with_limits(text, limits, true)
+        .map_err(|error| error.to_string())?;
+    Ok(chat_spans_from_node(&chat_component_from_json(&value, 0)))
+}
+
+/// Flatten a component tree into style-resolved runs.
+fn chat_spans_from_node(node: &ChatComponentNode) -> Vec<WireChatSpan> {
+    let mut spans = Vec::new();
+    push_chat_spans(node, &WireChatStyle::default(), &mut spans);
+    spans
+}
+
+fn push_chat_spans(node: &ChatComponentNode, parent: &WireChatStyle, out: &mut Vec<WireChatSpan>) {
+    if out.len() >= MAX_CHAT_SPANS {
+        return;
+    }
+    let style = parent.with_patch(&node.patch);
+    if !node.text.is_empty() {
+        out.push(WireChatSpan {
+            text: node.text.clone(),
+            style: style.clone(),
+        });
+    }
+    for child in &node.extra {
+        if out.len() >= MAX_CHAT_SPANS {
+            return;
+        }
+        push_chat_spans(child, &style, out);
+    }
+}
+
+fn chat_component_from_nbt(value: &NbtValue, depth: usize) -> ChatComponentNode {
+    if depth >= CHAT_COMPONENT_DEPTH {
+        return ChatComponentNode::default();
+    }
+    match value {
+        NbtValue::String(text) => ChatComponentNode {
+            text: text.clone(),
+            ..ChatComponentNode::default()
+        },
+        NbtValue::List(items) => ChatComponentNode {
+            extra: items
+                .iter()
+                .map(|item| chat_component_from_nbt(item, depth + 1))
+                .collect(),
+            ..ChatComponentNode::default()
+        },
+        NbtValue::Compound(map) => {
+            let mut node = ChatComponentNode {
+                text: chat_component_text(
+                    map.get("text"),
+                    map.get("translate"),
+                ),
+                patch: WireStylePatch {
+                    color: map
+                        .get("color")
+                        .and_then(nbt_str)
+                        .and_then(parse_chat_color),
+                    bold: map.get("bold").and_then(NbtValue::as_bool),
+                    italic: map.get("italic").and_then(NbtValue::as_bool),
+                    underlined: map.get("underlined").and_then(NbtValue::as_bool),
+                    strikethrough: map.get("strikethrough").and_then(NbtValue::as_bool),
+                    obfuscated: map.get("obfuscated").and_then(NbtValue::as_bool),
+                    click: map.get("clickEvent").and_then(click_event_from_nbt),
+                    hover: map
+                        .get("hoverEvent")
+                        .and_then(|hover| hover_event_from_nbt(hover, depth + 1)),
+                    insertion: map.get("insertion").and_then(nbt_str).map(str::to_owned),
+                },
+                extra: Vec::new(),
+            };
+            if let Some(NbtValue::List(extra)) = map.get("extra") {
+                node.extra = extra
+                    .iter()
+                    .map(|item| chat_component_from_nbt(item, depth + 1))
+                    .collect();
+            }
+            node
+        }
+        _ => ChatComponentNode::default(),
+    }
+}
+
+fn chat_component_from_json(value: &megu_core::json::JsonValue, depth: usize) -> ChatComponentNode {
+    use megu_core::json::JsonValue;
+    if depth >= CHAT_COMPONENT_DEPTH {
+        return ChatComponentNode::default();
+    }
+    match value {
+        JsonValue::Null => ChatComponentNode::default(),
+        JsonValue::String(text) => ChatComponentNode {
+            text: text.clone(),
+            ..ChatComponentNode::default()
+        },
+        // Vanilla's JSON codec accepts a bare number/bool as literal text.
+        JsonValue::Number(number) => ChatComponentNode {
+            text: trim_json_number(*number),
+            ..ChatComponentNode::default()
+        },
+        JsonValue::Bool(flag) => ChatComponentNode {
+            text: flag.to_string(),
+            ..ChatComponentNode::default()
+        },
+        JsonValue::Array(items) => ChatComponentNode {
+            extra: items
+                .iter()
+                .map(|item| chat_component_from_json(item, depth + 1))
+                .collect(),
+            ..ChatComponentNode::default()
+        },
+        JsonValue::Object(_) => {
+            let mut node = ChatComponentNode {
+                text: chat_component_text_json(value.get("text"), value.get("translate")),
+                patch: WireStylePatch {
+                    color: parse_chat_color(value.get_str("color").unwrap_or_default()),
+                    bold: value.get("bold").and_then(JsonValue::as_bool),
+                    italic: value.get("italic").and_then(JsonValue::as_bool),
+                    underlined: value.get("underlined").and_then(JsonValue::as_bool),
+                    strikethrough: value.get("strikethrough").and_then(JsonValue::as_bool),
+                    obfuscated: value.get("obfuscated").and_then(JsonValue::as_bool),
+                    click: value.get("clickEvent").and_then(click_event_from_json),
+                    hover: value
+                        .get("hoverEvent")
+                        .and_then(|hover| hover_event_from_json(hover, depth + 1)),
+                    insertion: value.get_str("insertion").map(str::to_owned),
+                },
+                extra: Vec::new(),
+            };
+            if let Some(extra) = value.get("extra").and_then(JsonValue::as_array) {
+                node.extra = extra
+                    .iter()
+                    .map(|item| chat_component_from_json(item, depth + 1))
+                    .collect();
+            }
+            node
+        }
+    }
+}
+
+/// The text a single node contributes: `text`, else the `translate` key. A
+/// translatable component with no language table renders its key — the same
+/// text `NbtValue::extract_text` has always produced for this tree — and
+/// `score` / `selector` / `keybind` / `nbt` nodes resolve to nothing, exactly
+/// as they did before the style was carried.
+fn chat_component_text(text: Option<&NbtValue>, translate: Option<&NbtValue>) -> String {
+    if let Some(text) = text.and_then(nbt_str) {
+        return text.to_owned();
+    }
+    translate.and_then(nbt_str).map(str::to_owned).unwrap_or_default()
+}
+
+/// [`chat_component_text`] over the JSON wire form.
+fn chat_component_text_json(
+    text: Option<&megu_core::json::JsonValue>,
+    translate: Option<&megu_core::json::JsonValue>,
+) -> String {
+    use megu_core::json::JsonValue;
+    if let Some(text) = text.and_then(JsonValue::as_str) {
+        return text.to_owned();
+    }
+    translate
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
+fn nbt_str(value: &NbtValue) -> Option<&str> {
+    match value {
+        NbtValue::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn trim_json_number(number: f64) -> String {
+    if number.fract() == 0.0 && number.abs() < 1e15 {
+        (number as i64).to_string()
+    } else {
+        format!("{number}")
+    }
+}
+
+/// `TextColor.fromSerialized` — `#RRGGBB` or one of `ChatFormatting`'s sixteen
+/// colour names. The names are the enum's own codec constant (the same sixteen
+/// `vanilla_team_color` carries for team colours), not content data.
+fn parse_chat_color(name: &str) -> Option<u32> {
+    let name = name.trim();
+    if let Some(hex) = name.strip_prefix('#') {
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    const NAMED: [(&str, u32); 16] = [
+        ("black", 0x000000),
+        ("dark_blue", 0x0000aa),
+        ("dark_green", 0x00aa00),
+        ("dark_aqua", 0x00aaaa),
+        ("dark_red", 0xaa0000),
+        ("dark_purple", 0xaa00aa),
+        ("gold", 0xffaa00),
+        ("gray", 0xaaaaaa),
+        ("dark_gray", 0x555555),
+        ("blue", 0x5555ff),
+        ("green", 0x55ff55),
+        ("aqua", 0x55ffff),
+        ("red", 0xff5555),
+        ("light_purple", 0xff55ff),
+        ("yellow", 0xffff55),
+        ("white", 0xffffff),
+    ];
+    NAMED
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|(_, rgb)| *rgb)
+}
+
+fn click_event_from_nbt(value: &NbtValue) -> Option<WireClickEvent> {
+    let map = match value {
+        NbtValue::Compound(map) => map,
+        _ => return None,
+    };
+    let action = map.get("action").and_then(nbt_str)?;
+    let value = map.get("value").and_then(nbt_str)?;
+    click_event(action, value)
+}
+
+fn click_event_from_json(value: &megu_core::json::JsonValue) -> Option<WireClickEvent> {
+    click_event(value.get_str("action")?, value.get_str("value")?)
+}
+
+fn click_event(action: &str, value: &str) -> Option<WireClickEvent> {
+    Some(match action {
+        "open_url" => WireClickEvent::OpenUrl(value.to_owned()),
+        "run_command" => WireClickEvent::RunCommand(value.to_owned()),
+        "suggest_command" => WireClickEvent::SuggestCommand(value.to_owned()),
+        "copy_to_clipboard" => WireClickEvent::CopyToClipboard(value.to_owned()),
+        _ => return None,
+    })
+}
+
+fn hover_event_from_nbt(value: &NbtValue, depth: usize) -> Option<WireHoverEvent> {
+    let map = match value {
+        NbtValue::Compound(map) => map,
+        _ => return None,
+    };
+    let action = map.get("action").and_then(nbt_str)?;
+    // 1.21.1 renamed the payload key to `contents`; `value` is the 1.16 spelling
+    // older servers and datapacks still emit.
+    let contents = map.get("contents").or_else(|| map.get("value"))?;
+    Some(match action {
+        "show_text" => WireHoverEvent::ShowText(hover_text_lines(
+            chat_component_from_nbt(contents, depth),
+        )),
+        "show_item" => {
+            let item = match contents {
+                NbtValue::Compound(item) => item,
+                _ => return None,
+            };
+            WireHoverEvent::ShowItem {
+                id: item.get("id").and_then(nbt_str)?.to_owned(),
+                count: item
+                    .get("count")
+                    .or_else(|| item.get("Count"))
+                    .and_then(NbtValue::as_i32)
+                    .unwrap_or(1),
+            }
+        }
+        "show_entity" => {
+            let entity = match contents {
+                NbtValue::Compound(entity) => entity,
+                _ => return None,
+            };
+            WireHoverEvent::ShowEntity {
+                name: hover_entity_name(entity.get("name"), depth),
+                entity_type: entity
+                    .get("type")
+                    .or_else(|| entity.get("id"))
+                    .and_then(nbt_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                uuid: entity_string_uuid(entity.get("id")),
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn hover_event_from_json(
+    value: &megu_core::json::JsonValue,
+    depth: usize,
+) -> Option<WireHoverEvent> {
+    use megu_core::json::JsonValue;
+    let action = value.get_str("action")?;
+    let contents = value.get("contents").or_else(|| value.get("value"))?;
+    Some(match action {
+        "show_text" => WireHoverEvent::ShowText(hover_text_lines(chat_component_from_json(
+            contents, depth,
+        ))),
+        "show_item" => WireHoverEvent::ShowItem {
+            id: contents.get_str("id")?.to_owned(),
+            count: contents
+                .get("count")
+                .or_else(|| contents.get("Count"))
+                .and_then(JsonValue::as_i64)
+                .and_then(|count| i32::try_from(count).ok())
+                .unwrap_or(1),
+        },
+        "show_entity" => WireHoverEvent::ShowEntity {
+            name: hover_entity_name_json(contents.get("name"), depth),
+            entity_type: contents
+                .get("type")
+                .or_else(|| contents.get("id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            uuid: contents
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|id| !is_entity_type_id(id))
+                .map(str::to_owned),
+        },
+        _ => return None,
+    })
+}
+
+/// The `show_text` tooltip body: the flattened component split on hard line
+/// breaks, one tooltip row per line.
+fn hover_text_lines(node: ChatComponentNode) -> Vec<String> {
+    let spans = chat_spans_from_node(&node);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for span in spans {
+        for (index, piece) in span.text.split('\n').enumerate() {
+            if index > 0 {
+                lines.push(std::mem::take(&mut current));
+            }
+            current.push_str(piece);
+        }
+    }
+    lines.push(current);
+    lines.retain(|line| !line.is_empty());
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn hover_entity_name(name: Option<&NbtValue>, depth: usize) -> String {
+    name.map(|name| {
+        chat_spans_from_node(&chat_component_from_nbt(name, depth))
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>()
+    })
+    .unwrap_or_default()
+}
+
+fn hover_entity_name_json(name: Option<&megu_core::json::JsonValue>, depth: usize) -> String {
+    name.map(|name| {
+        chat_spans_from_node(&chat_component_from_json(name, depth))
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>()
+    })
+    .unwrap_or_default()
+}
+
+/// `show_entity.id` is the entity UUID in the modern form. Keep it only when it
+/// parses as one, so a payload that spells a type id there cannot render as a
+/// UUID row.
+fn entity_string_uuid(id: Option<&NbtValue>) -> Option<String> {
+    let id = id.and_then(nbt_str)?;
+    parse_uuid(id).ok()?;
+    Some(id.to_owned())
+}
+
+fn is_entity_type_id(id: &str) -> bool {
+    id.contains(':') && parse_uuid(id).is_err()
+}
+
 /// Decode `sound_effect`/`sound_entity` payloads (`entity_bound` selects
 /// entity-id vs fixed-point-position layout) on the 767 wire.
 pub fn decode_play_sound_body(body: &[u8], entity_bound: bool) -> Result<WireSoundEvent, String> {
@@ -11925,5 +12454,238 @@ mod tests {
         peer.read_exact(&mut received)
             .expect("unframed 2-byte legacy ping");
         assert_eq!(received, [0xFE, 0x01]);
+    }
+
+    // ---------------------------------------------------------------------
+    // Chat component interactive spans
+    // ---------------------------------------------------------------------
+
+    /// One named child tag of an anonymous-NBT compound (`tag`, `name`, then the
+    /// tag's payload).
+    fn nbt_child(tag: u8, name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A stand-alone compound value: `TAG_Compound`, the children, `TAG_End` —
+    /// exactly what `WireReader::read_nbt` reads at the root.
+    fn nbt_root(children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![10];
+        out.extend_from_slice(&nbt_body(children));
+        out
+    }
+
+    /// The payload of a compound after its tag and name: the children plus
+    /// `TAG_End`.
+    fn nbt_body(children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for child in children {
+            out.extend_from_slice(child);
+        }
+        out.push(0);
+        out
+    }
+
+    /// A list payload: element tag, element count, then each element's payload.
+    fn nbt_list(elem_tag: u8, items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![elem_tag];
+        out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn nbt_text(value: &str) -> Vec<u8> {
+        let mut payload = (value.len() as u16).to_be_bytes().to_vec();
+        payload.extend_from_slice(value.as_bytes());
+        payload
+    }
+
+    fn nbt_bool(value: bool) -> Vec<u8> {
+        vec![u8::from(value)]
+    }
+
+    fn nbt_int(value: i32) -> Vec<u8> {
+        value.to_be_bytes().to_vec()
+    }
+
+    /// `{action, value}` — the 1.21.1 `clickEvent` shape.
+    fn nbt_click(action: &str, value: &str) -> Vec<u8> {
+        nbt_body(&[
+            nbt_child(8, "action", &nbt_text(action)),
+            nbt_child(8, "value", &nbt_text(value)),
+        ])
+    }
+
+    /// `{action, contents}` — the 1.21.1 `hoverEvent` shape.
+    fn nbt_hover(action: &str, contents: &[Vec<u8>]) -> Vec<u8> {
+        nbt_body(&[
+            nbt_child(8, "action", &nbt_text(action)),
+            nbt_child(10, "contents", &nbt_body(contents)),
+        ])
+    }
+
+    #[test]
+    fn nbt_chat_spans_inherit_parent_style_and_click_event_into_extra() {
+        let extra = nbt_list(
+            10,
+            &[
+                // First child overrides the colour, keeps the inherited click event.
+                nbt_body(&[
+                    nbt_child(8, "text", &nbt_text(" click")),
+                    nbt_child(8, "color", &nbt_text("#ff5555")),
+                    nbt_child(1, "underlined", &nbt_bool(true)),
+                ]),
+                // Second child adds its own insertion + hover, keeping parent colour.
+                nbt_body(&[
+                    nbt_child(8, "text", &nbt_text(" me")),
+                    nbt_child(8, "insertion", &nbt_text("Steve")),
+                    nbt_child(
+                        10,
+                        "hoverEvent",
+                        &nbt_hover("show_text", &[nbt_child(8, "text", &nbt_text("hello"))]),
+                    ),
+                ]),
+            ],
+        );
+        let component = nbt_root(&[
+            nbt_child(8, "text", &nbt_text("Server")),
+            nbt_child(8, "color", &nbt_text("gold")),
+            nbt_child(10, "clickEvent", &nbt_click("run_command", "/spawn")),
+            nbt_child(9, "extra", &extra),
+        ]);
+
+        let spans = decode_chat_spans_nbt(&component).expect("component decodes");
+        assert_eq!(
+            spans.iter().map(|span| span.text.as_str()).collect::<Vec<_>>(),
+            ["Server", " click", " me"],
+            "the parent literal and both extra children flatten in order",
+        );
+
+        let parent = &spans[0];
+        assert_eq!(parent.style.color, Some(0xffaa00), "named colour resolves");
+        assert_eq!(
+            parent.style.click,
+            Some(WireClickEvent::RunCommand("/spawn".into())),
+        );
+
+        // `Style.applyTo`: the child's own colour/decoration win, the parent's
+        // click event still applies to it.
+        let overridden = &spans[1];
+        assert_eq!(overridden.style.color, Some(0xff5555), "hex colour resolves");
+        assert!(overridden.style.underlined);
+        assert_eq!(
+            overridden.style.click,
+            Some(WireClickEvent::RunCommand("/spawn".into())),
+            "extra children inherit the parent click event",
+        );
+
+        let hovered = &spans[2];
+        assert_eq!(hovered.style.color, Some(0xffaa00), "inherited parent colour");
+        assert_eq!(hovered.style.insertion.as_deref(), Some("Steve"));
+        assert_eq!(
+            hovered.style.hover,
+            Some(WireHoverEvent::ShowText(vec!["hello".into()])),
+        );
+    }
+
+    #[test]
+    fn nbt_chat_spans_decode_show_item_and_show_entity_hover_payloads() {
+        let show_item = nbt_hover(
+            "show_item",
+            &[
+                nbt_child(8, "id", &nbt_text("minecraft:diamond")),
+                nbt_child(3, "count", &nbt_int(3)),
+            ],
+        );
+        let entity = nbt_hover(
+            "show_entity",
+            &[
+                nbt_child(8, "type", &nbt_text("minecraft:pig")),
+                nbt_child(
+                    8,
+                    "id",
+                    &nbt_text("a1b2c3d4-0000-0000-0000-00000000abcd"),
+                ),
+                nbt_child(10, "name", &nbt_body(&[nbt_child(8, "text", &nbt_text("Piggy"))])),
+            ],
+        );
+
+        let item_component = nbt_root(&[
+            nbt_child(8, "text", &nbt_text("item")),
+            nbt_child(10, "hoverEvent", &show_item),
+        ]);
+        let spans = decode_chat_spans_nbt(&item_component).expect("show_item decodes");
+        assert_eq!(
+            spans[0].style.hover,
+            Some(WireHoverEvent::ShowItem {
+                id: "minecraft:diamond".into(),
+                count: 3,
+            }),
+        );
+
+        let entity_component = nbt_root(&[
+            nbt_child(8, "text", &nbt_text("pig")),
+            nbt_child(10, "hoverEvent", &entity),
+        ]);
+        let spans = decode_chat_spans_nbt(&entity_component).expect("show_entity decodes");
+        assert_eq!(
+            spans[0].style.hover,
+            Some(WireHoverEvent::ShowEntity {
+                name: "Piggy".into(),
+                entity_type: "minecraft:pig".into(),
+                uuid: Some("a1b2c3d4-0000-0000-0000-00000000abcd".into()),
+            }),
+        );
+    }
+
+    #[test]
+    fn json_chat_spans_decode_click_url_and_nested_style() {
+        let json = r##"{
+            "text": "Join",
+            "color": "red",
+            "clickEvent": {"action": "open_url", "value": "https://example.invalid/rules"},
+            "extra": [
+                {"text": " now", "bold": true, "insertion": "go"},
+                {"text": "", "extra": [{"text": "!", "color": "#00aa00"}]},
+                " plain"
+            ]
+        }"##;
+        let spans = decode_chat_spans_json(json).expect("json component decodes");
+        assert_eq!(
+            spans.iter().map(|span| span.text.as_str()).collect::<Vec<_>>(),
+            ["Join", " now", "!", " plain"],
+        );
+        assert_eq!(spans[0].style.color, Some(0xff5555));
+        assert_eq!(
+            spans[0].style.click,
+            Some(WireClickEvent::OpenUrl(
+                "https://example.invalid/rules".into()
+            )),
+        );
+        assert!(spans[1].style.bold);
+        assert_eq!(spans[1].style.insertion.as_deref(), Some("go"));
+        assert_eq!(
+            spans[1].style.click,
+            Some(WireClickEvent::OpenUrl(
+                "https://example.invalid/rules".into()
+            )),
+            "nested children inherit the parent click event",
+        );
+        assert_eq!(spans[2].style.color, Some(0x00aa00));
+        assert!(!spans[2].style.bold, "a grandchild overrides nothing by default");
+
+        // A malformed document fails closed instead of producing a partial line.
+        assert!(decode_chat_spans_json("{\"text\": ").is_err());
+        // Unknown click actions (open_file) never become a live chat action.
+        let spans = decode_chat_spans_json(
+            r#"{"text":"x","clickEvent":{"action":"open_file","value":"/etc/passwd"}}"#,
+        )
+        .expect("component decodes");
+        assert_eq!(spans[0].style.click, None);
     }
 }

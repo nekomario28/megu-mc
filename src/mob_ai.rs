@@ -18,7 +18,6 @@ pub(crate) enum BlockPathType {
     Water,
     WaterBorder,
     Rail,
-    #[cfg(test)]
     UnpassableRail,
     DangerFire,
     DamageFire,
@@ -42,7 +41,6 @@ pub(crate) fn default_malus(path_type: BlockPathType) -> f32 {
     match path_type {
         Blocked | PowderSnow | Fence | Lava | DamageOther | DoorWoodClosed
         | DoorIronClosed | Leaves => -1.0,
-        #[cfg(test)]
         UnpassableRail => -1.0,
         Water | WaterBorder | DangerFire | DangerOther | StickyHoney => 8.0,
         DamageFire => 16.0,
@@ -53,6 +51,431 @@ pub(crate) fn default_malus(path_type: BlockPathType) -> f32 {
         #[cfg(test)]
         WalkableDoor => 0.0,
     }
+}
+
+/// One `setPathfindingMalus(PathType, float)` call (`btp.a(Lepv;F)V`) from a
+/// Vanilla mob's `<init>`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PathMalus {
+    pub path_type: BlockPathType,
+    pub malus: f32,
+}
+
+/// The malus calls one Vanilla `Mob` subclass makes in its own constructor.
+pub(crate) struct MalusClass {
+    pub class: &'static str,
+    pub entries: &'static [PathMalus],
+}
+
+/// Every 1.21.1 `Mob` subclass whose `<init>` calls `setPathfindingMalus`.
+///
+/// These are `tools/entity_physics_oracle.py`'s
+/// `PINNED_FACTS["malus_overrides"]`, which the oracle re-derives from the pinned
+/// server jar with `--extract --check-pinned`. `--audit` reads this table back
+/// and fails on a missing class, a missing path type or a changed value, so the
+/// numbers cannot drift from the bytecode that produced them.
+pub(crate) const MALUS_CLASSES: &[MalusClass] = &[
+    MalusClass {
+        class: "AbstractPiglin",
+        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "AbstractVillager",
+        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Animal",
+        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Axolotl",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Bee",
+        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::WaterBorder, malus: 16.0 }, PathMalus { path_type: BlockPathType::Cocoa, malus: -1.0 }, PathMalus { path_type: BlockPathType::Fence, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Blaze",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Breeze",
+        entries: &[PathMalus { path_type: BlockPathType::DangerTrapdoor, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Chicken",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Drowned",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "EnderMan",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Fox",
+        entries: &[PathMalus { path_type: BlockPathType::DangerOther, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageOther, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Frog",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 4.0 }, PathMalus { path_type: BlockPathType::Trapdoor, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Goat",
+        entries: &[PathMalus { path_type: BlockPathType::PowderSnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Guardian",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Parrot",
+        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::Cocoa, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Ravager",
+        entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Sniffer",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageCautious, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Strider",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 0.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "Turtle",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }, PathMalus { path_type: BlockPathType::DoorIronClosed, malus: -1.0 }, PathMalus { path_type: BlockPathType::DoorWoodClosed, malus: -1.0 }, PathMalus { path_type: BlockPathType::DoorOpen, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "Warden",
+        entries: &[PathMalus { path_type: BlockPathType::UnpassableRail, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageOther, malus: 8.0 }, PathMalus { path_type: BlockPathType::PowderSnow, malus: 8.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "WaterAnimal",
+        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
+    },
+    MalusClass {
+        class: "WitherSkeleton",
+        entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }],
+    },
+    MalusClass {
+        class: "Wolf",
+        entries: &[PathMalus { path_type: BlockPathType::PowderSnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }],
+    },
+    MalusClass {
+        class: "ZombifiedPiglin",
+        entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }],
+    },
+];
+
+/// A Vanilla mob and the malus-declaring classes it extends, base-most first.
+pub(crate) struct MobMalusChain {
+    pub entity: &'static str,
+    pub classes: &'static [&'static str],
+}
+
+/// The 1.21.1 mob class tree, reduced to the ancestors that declare a malus.
+///
+/// This is the structure a Java port would get from `getSuperclass()`, which no
+/// Megu artifact carries yet: `assets/vanilla_world_facts_1211.json#entity_types`
+/// names each entity's `entity_class`, but not its superclasses, so the chain is
+/// ported as code until the extractor emits the hierarchy. The *values* stay in
+/// `MALUS_CLASSES`, and the oracle decides both tables.
+pub(crate) const MOB_MALUS_CHAINS: &[MobMalusChain] = &[
+    MobMalusChain {
+        entity: "armadillo",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "axolotl",
+        classes: &["Animal", "Axolotl"],
+    },
+    MobMalusChain {
+        entity: "bee",
+        classes: &["Animal", "Bee"],
+    },
+    MobMalusChain {
+        entity: "blaze",
+        classes: &["Blaze"],
+    },
+    MobMalusChain {
+        entity: "breeze",
+        classes: &["Breeze"],
+    },
+    MobMalusChain {
+        entity: "camel",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "cat",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "chicken",
+        classes: &["Animal", "Chicken"],
+    },
+    MobMalusChain {
+        entity: "cod",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "cow",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "dolphin",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "donkey",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "drowned",
+        classes: &["Drowned"],
+    },
+    MobMalusChain {
+        entity: "elder_guardian",
+        classes: &["Guardian"],
+    },
+    MobMalusChain {
+        entity: "enderman",
+        classes: &["EnderMan"],
+    },
+    MobMalusChain {
+        entity: "fox",
+        classes: &["Animal", "Fox"],
+    },
+    MobMalusChain {
+        entity: "frog",
+        classes: &["Animal", "Frog"],
+    },
+    MobMalusChain {
+        entity: "glow_squid",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "goat",
+        classes: &["Animal", "Goat"],
+    },
+    MobMalusChain {
+        entity: "guardian",
+        classes: &["Guardian"],
+    },
+    MobMalusChain {
+        entity: "hoglin",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "horse",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "llama",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "mooshroom",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "mule",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "ocelot",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "panda",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "parrot",
+        classes: &["Animal", "Parrot"],
+    },
+    MobMalusChain {
+        entity: "pig",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "piglin",
+        classes: &["AbstractPiglin"],
+    },
+    MobMalusChain {
+        entity: "piglin_brute",
+        classes: &["AbstractPiglin"],
+    },
+    MobMalusChain {
+        entity: "polar_bear",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "pufferfish",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "rabbit",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "ravager",
+        classes: &["Ravager"],
+    },
+    MobMalusChain {
+        entity: "salmon",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "sheep",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "skeleton_horse",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "sniffer",
+        classes: &["Animal", "Sniffer"],
+    },
+    MobMalusChain {
+        entity: "squid",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "strider",
+        classes: &["Animal", "Strider"],
+    },
+    MobMalusChain {
+        entity: "tadpole",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "trader_llama",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "tropical_fish",
+        classes: &["WaterAnimal"],
+    },
+    MobMalusChain {
+        entity: "turtle",
+        classes: &["Animal", "Turtle"],
+    },
+    MobMalusChain {
+        entity: "villager",
+        classes: &["AbstractVillager"],
+    },
+    MobMalusChain {
+        entity: "wandering_trader",
+        classes: &["AbstractVillager"],
+    },
+    MobMalusChain {
+        entity: "warden",
+        classes: &["Warden"],
+    },
+    MobMalusChain {
+        entity: "wither_skeleton",
+        classes: &["WitherSkeleton"],
+    },
+    MobMalusChain {
+        entity: "wolf",
+        classes: &["Animal", "Wolf"],
+    },
+    MobMalusChain {
+        entity: "zombie_horse",
+        classes: &["Animal"],
+    },
+    MobMalusChain {
+        entity: "zombified_piglin",
+        classes: &["ZombifiedPiglin"],
+    },
+];
+
+/// `Warden`'s `<init>` makes the most calls (six); every chain below fits.
+pub(crate) const MAX_MALUS_OVERRIDES: usize = 8;
+
+/// A mob's `setPathfindingMalus` overrides, flattened in inheritance order.
+///
+/// `PathfindingMalus::for_etype` resolves the class chain once per AI profile so
+/// the A* inner loop only reads this array.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PathfindingMalus {
+    entries: [PathMalus; MAX_MALUS_OVERRIDES],
+    len: u8,
+}
+
+impl Default for PathfindingMalus {
+    fn default() -> Self {
+        Self {
+            entries: [PathMalus {
+                path_type: BlockPathType::Open,
+                malus: 0.0,
+            }; MAX_MALUS_OVERRIDES],
+            len: 0,
+        }
+    }
+}
+
+impl PathfindingMalus {
+    /// The overrides of `etype`'s class chain, base-most class first.
+    pub(crate) fn for_etype(etype: i64) -> Self {
+        let mut malus = Self::default();
+        let Some(spec) = entity_spec_by_id(etype) else {
+            return malus;
+        };
+        let bare = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
+        let Some(chain) = MOB_MALUS_CHAINS.iter().find(|chain| chain.entity == bare) else {
+            return malus;
+        };
+        for class in chain.classes {
+            let Some(declared) = MALUS_CLASSES.iter().find(|declared| declared.class == *class)
+            else {
+                continue;
+            };
+            for entry in declared.entries {
+                malus.push(*entry);
+            }
+        }
+        malus
+    }
+
+    fn push(&mut self, entry: PathMalus) {
+        let slot = usize::from(self.len);
+        if slot < MAX_MALUS_OVERRIDES {
+            self.entries[slot] = entry;
+            self.len += 1;
+        }
+    }
+
+    /// Every override this mob resolves to, subclass last.
+    pub(crate) fn entries(&self) -> &[PathMalus] {
+        &self.entries[..usize::from(self.len)]
+    }
+
+    /// `Mob.getPathfindingMalus(PathType)` for this mob.
+    pub(crate) fn of(self, path_type: BlockPathType) -> f32 {
+        set_pathfinding_malus(self, path_type)
+    }
+}
+
+/// `Mob.getPathfindingMalus` (`btp.b(Lepv;)F`): `PathType`'s own default, with
+/// every override the mob's class chain declares applied in inheritance order, so
+/// the subclass's value wins. The same cell is therefore passable for a strider
+/// (`LAVA` 0.0) and impossible for a blaze (`WATER` -1.0).
+pub(crate) fn set_pathfinding_malus(mob: PathfindingMalus, path_type: BlockPathType) -> f32 {
+    let mut malus = default_malus(path_type);
+    for entry in mob.entries() {
+        if entry.path_type == path_type {
+            malus = entry.malus;
+        }
+    }
+    malus
 }
 
 pub(crate) trait PathWorld {
@@ -407,6 +830,11 @@ pub(crate) struct WalkNodeEvaluator {
     /// those mobs path through the leaf while their door interaction goal owns
     /// the actual world mutation.
     pub can_pass_closed_wooden_doors: bool,
+    /// `Mob.getPathfindingMalus`, resolved for the mob's class chain: the
+    /// `PathType` default with each `setPathfindingMalus` override the mob's
+    /// classes declare. A negative value means the cell is impassable for this
+    /// mob even though the state's `PathType` is a positive default.
+    pub malus: PathfindingMalus,
 }
 
 impl Default for WalkNodeEvaluator {
@@ -415,6 +843,7 @@ impl Default for WalkNodeEvaluator {
             mob_height: 1.8,
             max_fall_distance: 3,
             can_pass_closed_wooden_doors: false,
+            malus: PathfindingMalus::default(),
         }
     }
 }
@@ -455,7 +884,7 @@ impl WalkNodeEvaluator {
             {
                 continue;
             }
-            if default_malus(path_type) < 0.0 {
+            if self.malus.of(path_type) < 0.0 {
                 return false;
             }
         }
@@ -518,7 +947,7 @@ impl WalkNodeEvaluator {
             y: pos.1,
             z: pos.2,
             path_type,
-            malus: default_malus(path_type),
+            malus: self.malus.of(path_type),
         }
     }
 
@@ -4178,6 +4607,11 @@ impl MobAiProfile {
                 evaluator: WalkNodeEvaluator {
                     mob_height: ctx.height,
                     can_pass_closed_wooden_doors: door_capable(self.etype),
+                    // `WalkNodeEvaluator` reads `Mob.getPathfindingMalus`, so the
+                    // live node cost and the passability test are the mob's own:
+                    // a blaze refuses water a zombie wades through, a strider
+                    // walks lava no other mob paths into.
+                    malus: PathfindingMalus::for_etype(self.etype),
                     ..WalkNodeEvaluator::default()
                 },
                 ..PathFinder::default()
@@ -7524,5 +7958,208 @@ mod mob_ai_tests {
                 "{name} must not receive generic melee goal"
             );
         }
+    }
+
+    /// `Mob.setPathfindingMalus` calls, resolved for one registry entity.
+    fn malus_of(entity: &str, path_type: BlockPathType) -> f32 {
+        let etype = entity_spec_by_name(entity)
+            .expect("vanilla entity in the protocol registry")
+            .id;
+        PathfindingMalus::for_etype(etype).of(path_type)
+    }
+
+    #[test]
+    fn malus_class_table_covers_every_overriding_mob_subclass() {
+        // 24 subclasses call `setPathfindingMalus` in `<init>` in 1.21.1.
+        assert_eq!(MALUS_CLASSES.len(), 24);
+        let names: Vec<&str> = MALUS_CLASSES.iter().map(|declared| declared.class).collect();
+        assert!(names.is_sorted(), "the table is ordered by class name");
+        for class in [
+            "AbstractPiglin",
+            "AbstractVillager",
+            "Animal",
+            "Axolotl",
+            "Bee",
+            "Blaze",
+            "Breeze",
+            "Chicken",
+            "Drowned",
+            "EnderMan",
+            "Fox",
+            "Frog",
+            "Goat",
+            "Guardian",
+            "Parrot",
+            "Ravager",
+            "Sniffer",
+            "Strider",
+            "Turtle",
+            "Warden",
+            "WaterAnimal",
+            "WitherSkeleton",
+            "Wolf",
+            "ZombifiedPiglin",
+        ] {
+            assert!(names.contains(&class), "{class} has no malus row");
+        }
+    }
+
+    #[test]
+    fn malus_overrides_resolve_through_the_vanilla_class_chain() {
+        use BlockPathType::*;
+        // `Animal.<init>` raises fire danger and forbids fire damage.
+        assert_eq!(malus_of("rabbit", DangerFire), 16.0);
+        assert_eq!(malus_of("rabbit", DamageFire), -1.0);
+        // A path type Animal does not override keeps `PathType`'s default.
+        assert_eq!(malus_of("rabbit", Water), 8.0);
+        // `Chicken.<init>` adds WATER 0.0 on top of `Animal`'s row.
+        assert_eq!(malus_of("chicken", Water), 0.0);
+        assert_eq!(malus_of("chicken", DangerFire), 16.0);
+        // `Strider` (extends Animal) overwrites all four: lava is a floor.
+        assert_eq!(malus_of("strider", Lava), 0.0);
+        assert_eq!(malus_of("strider", Water), -1.0);
+        assert_eq!(malus_of("strider", DangerFire), 0.0);
+        assert_eq!(malus_of("strider", DamageFire), 0.0);
+        // `Blaze` wades lava at cost and refuses water.
+        assert_eq!(malus_of("blaze", Lava), 8.0);
+        assert_eq!(malus_of("blaze", Water), -1.0);
+        assert_eq!(malus_of("blaze", DangerFire), 0.0);
+        // `Bee` refuses fences as well as water, and charges for the border.
+        assert_eq!(malus_of("bee", Fence), -1.0);
+        assert_eq!(malus_of("bee", Water), -1.0);
+        assert_eq!(malus_of("bee", WaterBorder), 16.0);
+        assert_eq!(malus_of("bee", Cocoa), -1.0);
+        // `Warden` makes powder snow, lava and cactus cost, and rails free.
+        assert_eq!(malus_of("warden", PowderSnow), 8.0);
+        assert_eq!(malus_of("warden", Lava), 8.0);
+        assert_eq!(malus_of("warden", DamageOther), 8.0);
+        assert_eq!(malus_of("warden", UnpassableRail), 0.0);
+        // `ZombifiedPiglin` extends Zombie, not AbstractPiglin: its fire rows
+        // stay at `PathType`'s defaults and only lava is overridden.
+        assert_eq!(malus_of("zombified_piglin", Lava), 8.0);
+        assert_eq!(malus_of("zombified_piglin", DangerFire), 8.0);
+        assert_eq!(malus_of("zombified_piglin", DamageFire), 16.0);
+        // `WaterAnimal` (which extends PathfinderMob, not Animal) breathes water.
+        assert_eq!(malus_of("cod", Water), 0.0);
+        assert_eq!(malus_of("cod", DangerFire), 8.0);
+        // `Frog` wades water at a cost and refuses trapdoors.
+        assert_eq!(malus_of("frog", Water), 4.0);
+        assert_eq!(malus_of("frog", Trapdoor), -1.0);
+        // `Turtle` opens its doors for nobody.
+        assert_eq!(malus_of("turtle", Water), 0.0);
+        assert_eq!(malus_of("turtle", DoorOpen), -1.0);
+        assert_eq!(malus_of("turtle", DoorWoodClosed), -1.0);
+        assert_eq!(malus_of("turtle", DoorIronClosed), -1.0);
+        // `Goat` and `Sniffer` refuse powder snow.
+        assert_eq!(malus_of("goat", PowderSnow), -1.0);
+        assert_eq!(malus_of("goat", DangerPowdersnow), -1.0);
+        assert_eq!(malus_of("sniffer", DangerPowdersnow), -1.0);
+        assert_eq!(malus_of("sniffer", DamageCautious), -1.0);
+        // `Fox` shrugs off cactus and berry bushes.
+        assert_eq!(malus_of("fox", DangerOther), 0.0);
+        assert_eq!(malus_of("fox", DamageOther), 0.0);
+        assert_eq!(malus_of("fox", DangerFire), 16.0);
+        // `Ravager` walks through leaves.
+        assert_eq!(malus_of("ravager", Leaves), 0.0);
+        // `EnderMan` refuses water outright.
+        assert_eq!(malus_of("enderman", Water), -1.0);
+        // `AbstractVillager` shares Animal's fire rows without being an Animal.
+        assert_eq!(malus_of("villager", DangerFire), 16.0);
+        assert_eq!(malus_of("villager", DamageFire), -1.0);
+        // A mob with no malus row sees only `PathType`'s defaults.
+        assert_eq!(malus_of("zombie", Water), 8.0);
+        assert_eq!(malus_of("zombie", Lava), -1.0);
+        assert_eq!(malus_of("zombie", DangerFire), 8.0);
+    }
+
+    #[test]
+    fn set_pathfinding_malus_keeps_the_path_type_default_without_a_chain() {
+        use BlockPathType::*;
+        let none = PathfindingMalus::default();
+        assert!(none.entries().is_empty());
+        for path_type in [Blocked, Open, Water, Lava, DamageFire, DangerFire, Leaves] {
+            assert_eq!(
+                set_pathfinding_malus(none, path_type).to_bits(),
+                default_malus(path_type).to_bits(),
+                "{path_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_node_evaluator_reads_the_mobs_own_malus() {
+        // One lava cell on an otherwise clear floor: a strider walks it, a zombie
+        // refuses it. The difference is `Mob.getPathfindingMalus`, not the block.
+        let mut world = GridWorld::default();
+        world.set(2, 1, 0, BlockPathType::Lava);
+        let evaluator = |entity: &str| WalkNodeEvaluator {
+            mob_height: 1.8,
+            malus: PathfindingMalus::for_etype(
+                entity_spec_by_name(entity).expect("vanilla entity").id,
+            ),
+            ..WalkNodeEvaluator::default()
+        };
+        let strider = PathFinder {
+            evaluator: evaluator("strider"),
+            ..PathFinder::default()
+        };
+        let path = strider.find_path(&world, (0, 1, 0), (4, 1, 0));
+        let lava = path
+            .nodes
+            .iter()
+            .find(|node| (node.x, node.y, node.z) == (2, 1, 0));
+        assert!(
+            lava.is_some_and(|node| node.malus == 0.0),
+            "a strider paths across lava at no cost"
+        );
+        let zombie = PathFinder {
+            evaluator: evaluator("zombie"),
+            ..PathFinder::default()
+        };
+        let detour = zombie.find_path(&world, (0, 1, 0), (4, 1, 0));
+        assert!(
+            detour
+                .nodes
+                .iter()
+                .all(|node| (node.x, node.y, node.z) != (2, 1, 0)),
+            "a zombie must not path into lava"
+        );
+        // A warden's powder snow is passable at cost 8.0 where a goat refuses it.
+        // Place a wide wall at x=2 with a single powder-snow doorway at z=0 so
+        // walking around the wall costs more than wading the 8.0-malus doorway.
+        let mut snow = GridWorld::default();
+        for z in -12..=12 {
+            if z == 0 {
+                continue;
+            }
+            for y in 1..=2 {
+                snow.set(2, y, z, BlockPathType::Blocked);
+            }
+        }
+        snow.set(2, 1, 0, BlockPathType::PowderSnow);
+        let warden = PathFinder {
+            evaluator: evaluator("warden"),
+            ..PathFinder::default()
+        };
+        let path = warden.find_path(&snow, (0, 1, 0), (4, 1, 0));
+        let wading = path
+            .nodes
+            .iter()
+            .find(|node| (node.x, node.y, node.z) == (2, 1, 0));
+        assert!(
+            wading.is_some_and(|node| node.malus == 8.0),
+            "a warden wades powder snow its class prices at 8.0"
+        );
+        let goat = PathFinder {
+            evaluator: evaluator("goat"),
+            ..PathFinder::default()
+        };
+        let path = goat.find_path(&snow, (0, 1, 0), (4, 1, 0));
+        assert!(
+            path.nodes
+                .iter()
+                .all(|node| (node.x, node.y, node.z) != (2, 1, 0)),
+            "a goat refuses powder snow its class forbids"
+        );
     }
 }

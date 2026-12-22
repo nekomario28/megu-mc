@@ -99,6 +99,7 @@ pub mod mod_sync_ui;
 pub mod qol_helpers;
 pub mod recipe_browser;
 pub mod recipe_search;
+pub mod resource_packs_screen;
 pub mod retained_cache;
 pub mod screen_effects;
 pub mod seamless_ux;

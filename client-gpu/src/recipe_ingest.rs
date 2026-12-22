@@ -111,6 +111,11 @@ pub struct IngestReport {
     pub recipes_loaded: usize,
     /// Recipe JSONs that failed closed (`load_recipe_json` → `None`).
     pub recipes_failed: usize,
+    /// Loaded recipes that declared a vanilla recipe-book `"category"` (the
+    /// `CraftingBookCategory` / `CookingBookCategory` tab the recipe book
+    /// filters on). Zero here means every loaded document was a serializer
+    /// without a book category, not that the transport is missing.
+    pub recipes_with_book_category: usize,
     /// Item-tag documents parsed.
     pub tags_loaded: usize,
     /// Concrete `(item, tag)` assignments applied.
@@ -1603,6 +1608,9 @@ impl<'a> IngestWork<'a> {
                 match self.index.load_recipe_json(&recipe_id, &normalized) {
                     Some(recipe) => {
                         self.report.recipes_loaded += 1;
+                        if recipe.book_category.is_some() {
+                            self.report.recipes_with_book_category += 1;
+                        }
                         self.register_recipe_items(&recipe);
                     }
                     None => {
@@ -2768,5 +2776,119 @@ mod crafting_conflict_tests {
         assert_eq!(sync_crafting_conflict_overlay(&index, &[], &mut hud), 0);
         assert!(!hud.crafting_conflict.is_active());
         assert_eq!(hud.crafting_conflict.selected_index, 0);
+    }
+}
+
+#[cfg(test)]
+mod recipe_book_category_ingest_tests {
+    use super::*;
+    use megu_ui::recipe_browser::BookCategory;
+
+    /// Ingest one `data/<ns>/recipe/<rel>.json` document through the same
+    /// `DataKind::Recipe` path a mod JAR or datapack takes.
+    fn ingest(doc: &str, rel: &str) -> (RecipeIndex, IngestReport) {
+        let mut index = RecipeIndex::new();
+        let mut work = IngestWork::new(&mut index);
+        work.ingest_document("test.jar", doc, DataKind::Recipe { ns: "minecraft", rel });
+        let report = work.finish();
+        (index, report)
+    }
+
+    fn shaped(category: &str) -> String {
+        format!(
+            r#"{{"type": "minecraft:crafting_shaped",
+                "category": "{category}",
+                "group": "planks",
+                "pattern": ["AA"],
+                "key": {{"A": {{"item": "minecraft:oak_planks"}}}},
+                "result": {{"item": "minecraft:oak_planks", "count": 4}},
+                "show_notification": true}}"#
+        )
+    }
+
+    fn cooking(type_id: &str, category: &str) -> String {
+        format!(
+            r#"{{"type": "{type_id}",
+                "category": "{category}",
+                "ingredient": {{"item": "minecraft:beef"}},
+                "result": {{"item": "minecraft:cooked_beef", "count": 1}},
+                "experience": 0.35,
+                "cookingtime": 200}}"#
+        )
+    }
+
+    #[test]
+    fn ingest_preserves_the_crafting_book_category() {
+        for name in ["building", "redstone", "equipment", "misc"] {
+            let (index, report) = ingest(&shaped(name), &format!("{name}_craft"));
+            assert_eq!(report.recipes_loaded, 1, "{name}");
+            assert_eq!(report.recipes_with_book_category, 1, "{name}");
+            let recipe = &index.recipes[0];
+            assert_eq!(
+                recipe.book_category,
+                BookCategory::from_name(name),
+                "{name} lost its book category"
+            );
+            assert_eq!(recipe.book_tab_id(), Some(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn ingest_preserves_the_cooking_book_category() {
+        for (type_id, name) in [
+            ("minecraft:smelting", "food"),
+            ("minecraft:blasting", "blocks"),
+            ("minecraft:smoking", "misc"),
+            ("minecraft:campfire_cooking", "food"),
+        ] {
+            let (index, report) = ingest(&cooking(type_id, name), name);
+            assert_eq!(report.recipes_loaded, 1, "{type_id}");
+            assert_eq!(report.recipes_with_book_category, 1, "{type_id}");
+            assert_eq!(
+                index.recipes[0].book_category,
+                BookCategory::from_name(name),
+                "{type_id} lost its book category"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_counts_only_recipes_that_declare_a_book_category() {
+        let (index, report) = ingest(
+            r#"{"type": "minecraft:stonecutting",
+                "ingredient": {"item": "minecraft:oak_log"},
+                "result": {"item": "minecraft:oak_planks", "count": 4}}"#,
+            "planks_from_log",
+        );
+        assert_eq!(report.recipes_loaded, 1);
+        assert_eq!(index.recipes[0].book_category, None);
+        // A serializer with no book category is not a transport failure.
+        assert_eq!(report.recipes_with_book_category, 0);
+    }
+
+    #[test]
+    fn neoforge_normalization_keeps_the_category_field() {
+        // The normalization pass rewrites compound ingredients and nested
+        // results; the vanilla `category` field must pass through untouched.
+        let doc = r#"{"type": "minecraft:crafting_shapeless",
+            "category": "equipment",
+            "ingredients": [{"type": "neoforge:compound",
+                             "children": [{"item": "minecraft:leather"}]},
+                            {"item": "minecraft:string"}],
+            "result": {"item": {"id": "minecraft:leather_boots", "count": 1}}}"#;
+        let normalized = normalize_recipe_document(doc);
+        let root = parse_recipe_json(&normalized).expect("normalized document parses");
+        let category = root
+            .as_object()
+            .and_then(|obj| obj.get("category"))
+            .and_then(Json::as_str);
+        assert_eq!(category, Some("equipment"));
+        let (index, report) = ingest(doc, "leather_boots_from_ingest");
+        assert_eq!(report.recipes_loaded, 1);
+        assert_eq!(
+            index.recipes[0].book_category,
+            Some(BookCategory::Equipment),
+            "the normalized ingest path dropped the category"
+        );
     }
 }

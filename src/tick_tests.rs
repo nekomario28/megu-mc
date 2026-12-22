@@ -5337,7 +5337,7 @@ fn every_falling_block_becomes_an_entity_and_lands() {
         .filter(|&st| reg.behaviour_of(st) == crate::block_registry::B_FALLING)
         .map(|st| reg.name_of(st).trim_start_matches("minecraft:").to_string())
         .collect();
-    assert_eq!(names.len(), 25, "the asset set changed: {names:?}");
+    assert_eq!(names.len(), 23, "the asset set changed: {names:?}");
     let base = 150;
     let mut x = 20;
     for n in &names {

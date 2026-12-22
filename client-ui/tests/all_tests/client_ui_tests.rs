@@ -782,7 +782,7 @@ fn settings_opens_on_the_authentic_vanilla_options_grid() {
                 WidgetId::OptionsGridTab(SettingsTab::Audio),
                 WidgetId::OptionsGridTab(SettingsTab::Controls),
                 WidgetId::OptionsGridTab(SettingsTab::Language),
-                WidgetId::SettingsMods,
+                WidgetId::SettingsResourcePacks,
                 WidgetId::SettingsMeguSettings,
                 WidgetId::SettingsDone,
             ] {
@@ -2030,8 +2030,19 @@ fn mod_manager_opens_from_title_and_settings_and_closes_back() {
     assert_eq!(acts, vec![UiAction::Back]);
     assert_eq!(ui.screen, Screen::Title);
 
-    // Settings chrome exposes the same screen.
+    // Settings chrome opens the dedicated Vanilla Resource Packs screen from
+    // the options grid, and Mod Manager via Megu Settings.
     click(&mut ui, WidgetId::TitleSettings, w, h);
+    let acts = click(&mut ui, WidgetId::SettingsResourcePacks, w, h);
+    assert_eq!(acts, vec![UiAction::OpenScreen(Screen::ResourcePacks)]);
+    assert_eq!(ui.screen, Screen::ResourcePacks);
+    let acts = key(&mut ui, UiKey::Escape);
+    assert_eq!(acts, vec![UiAction::Back]);
+    assert!(matches!(ui.screen, Screen::Settings(SettingsTab::Video)));
+
+    // Megu Settings footer exposes Mod Manager when the gutter fits all 3 buttons.
+    ui.ui_scale = 2;
+    click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
     let acts = click(&mut ui, WidgetId::SettingsMods, w, h);
     assert_eq!(acts, vec![UiAction::OpenScreen(Screen::ModManager)]);
     assert_eq!(ui.screen, Screen::ModManager);
@@ -2039,7 +2050,7 @@ fn mod_manager_opens_from_title_and_settings_and_closes_back() {
     // Escape closes via the sub-screen's own Close action.
     let acts = key(&mut ui, UiKey::Escape);
     assert_eq!(acts, vec![UiAction::Back]);
-    assert!(matches!(ui.screen, Screen::Settings(SettingsTab::Video)));
+    assert!(matches!(ui.screen, Screen::Settings(_)));
 }
 
 #[test]

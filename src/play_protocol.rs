@@ -7185,17 +7185,6 @@ fn quick_move_crafting_result_with_takes(
     (drops, takes)
 }
 
-#[cfg(test)]
-fn quick_move_crafting_result(
-    inv: &mut HashMap<i16, Stack>,
-    grid: &mut HashMap<i16, Stack>,
-    slots: std::ops::RangeInclusive<i16>,
-    result: fn(&HashMap<i16, Stack>) -> Option<Stack>,
-    selected: i16,
-) -> Vec<Stack> {
-    quick_move_crafting_result_with_takes(inv, grid, slots, result, selected).0
-}
-
 /// Hurt Animation (`0x24`): entity id + the hurt direction yaw vanilla computes
 /// in `ServerPlayer.indicateDamage` (`getHurtDir`).
 fn hurt_anim_yaw(eid: i32, yaw: f32) -> Vec<u8> {
@@ -7382,8 +7371,8 @@ fn spawn_falling_pkt(eid: i32, state: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
 // it exists here only for the codec pin that asserts a body written at source 0
 // decodes as master, so it is test-only and a production emitter cannot
 // silently inherit it.
-#[cfg(test)]
-const SOUND_SOURCE_MASTER: u32 = 0;
+// `SoundSource.MASTER` (= 0) is deliberately absent from production scope so no
+// live world sound emitter can accidentally inherit it.
 /// `SoundSource.WEATHER`
 const SOUND_SOURCE_WEATHER: u32 = 3;
 /// `SoundSource.BLOCKS`
@@ -7513,8 +7502,12 @@ fn level_event_packet(event: i32, x: i32, y: i32, z: i32, data: i32, global: boo
 /// a parameter because a level event is a world fact, not a player-targeted
 /// one; a caller that must spare one recipient, or that owns a *local* event,
 /// goes through [`sync_local_world_event`].
+fn global_level_event_is_worldwide() -> bool {
+    gamerule_live_value("globalSoundEvents") != 0
+}
+
 pub(crate) fn sync_world_event(dim: DimId, x: i32, y: i32, z: i32, event: i32, data: i32) {
-    if gamerule_live_value("globalSoundEvents") != 0 {
+    if global_level_event_is_worldwide() {
         let p = level_event_packet(event, x, y, z, data, true);
         broadcast_packet(-1, 0x28, &p);
         return;
@@ -26472,6 +26465,8 @@ mod decoration_placement_tests {
             gen.frames.truncate(self.frames_before);
         }
     }
+
+    const SOUND_SOURCE_MASTER: u32 = 0;
 
     #[test]
     #[cfg(megu_vanilla_data)]

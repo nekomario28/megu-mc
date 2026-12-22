@@ -31,7 +31,10 @@ use megu_client::protocol::{
     PlayerInfoUpdateEntry, ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget,
     VibrationSource, WireReader, WireRecipeBookUpdate, WireSoundEvent, WireStopSound,
 };
+use megu_ui::hud_widgets::{ChatClickEvent, ChatHoverEvent, ChatLine, ChatSpan};
 use megu_client::render::ClientVfxHost;
+
+type TabListRow = ([u8; 16], String, u16, Option<[u8; 3]>);
 use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::sound_assets::{
@@ -567,6 +570,16 @@ pub(crate) enum WorkerMessage {
     },
     Sound(WireSoundEvent),
     StopSound(WireStopSound),
+    /// One `system_chat` line with its raw component: the plain text the
+    /// `PlayEvent` carries plus the anonymous-NBT bytes of the same packet
+    /// (from the client's bounded `chat_events` side channel), so the HUD can
+    /// paint the component's styles, `clickEvent`s and `hoverEvent`s instead of
+    /// only the flattened text.
+    ChatLine {
+        text: String,
+        overlay: bool,
+        component_nbt: Vec<u8>,
+    },
     /// `ClientLevelData.is_flat` changed on the wire (login/respawn
     /// spawn-info tail) — mirrored onto [`LiveSession::world_is_flat`].
     WorldFlat(bool),
@@ -7411,6 +7424,11 @@ impl LiveSession {
                 }
                 Ok(WorkerMessage::Sound(event)) => self.ingest_sound_event(event),
                 Ok(WorkerMessage::StopSound(event)) => self.audio.ingest_stop(&event),
+                Ok(WorkerMessage::ChatLine {
+                    text,
+                    overlay,
+                    component_nbt,
+                }) => self.apply_chat_line(text, overlay, &component_nbt),
                 Ok(WorkerMessage::WorldFlat(is_flat)) => self.world_is_flat = is_flat,
                 Ok(WorkerMessage::Closed(reason)) => {
                     self.status = SessionStatus::Disconnected(reason);
@@ -9635,10 +9653,11 @@ impl LiveSession {
         self.push_chat_line_keyed(line, None);
     }
 
-    /// Wipe the HUD scrollback plus its retraction keys (debug clear /
-    /// reconnect reset paths that host code owns).
+    /// Wipe the HUD scrollback plus its retraction keys and styled mirror
+    /// (debug clear / reconnect reset paths that host code owns).
     pub fn clear_chat_log(&mut self) {
         self.hud.chat_lines.clear();
+        self.hud.chat_input.screen_lines.clear();
         self.chat_log_keys.clear();
         self.hud_revision += 1;
     }
@@ -9654,6 +9673,7 @@ impl LiveSession {
             .saturating_sub(self.chat_history_limit);
         if excess > 0 {
             self.hud.chat_lines.drain(..excess);
+            drain_chat_prefix(&mut self.hud.chat_input.screen_lines, excess);
             self.chat_log_keys
                 .drain(..excess.min(self.chat_log_keys.len()));
             self.hud_revision += 1;
@@ -9664,15 +9684,47 @@ impl LiveSession {
     /// deletion key (`index` + `signature`) so `delete_chat` can retract
     /// the line later.
     fn push_chat_line_keyed(&mut self, line: String, key: Option<ChatMessageKey>) {
+        self.push_chat_line_styled(line, key, ChatLine::default());
+    }
+
+    /// [`push_chat_line_keyed`](Self::push_chat_line_keyed) with the line's
+    /// style runs, which mirror into `hud.chat_input.screen_lines` index for
+    /// index so the HUD can paint styles and resolve `clickEvent`s.
+    fn push_chat_line_styled(
+        &mut self,
+        line: String,
+        key: Option<ChatMessageKey>,
+        styled: ChatLine,
+    ) {
         self.hud.chat_lines.push(line);
+        self.hud.chat_input.screen_lines.push(styled);
         self.chat_log_keys.push_back(key);
         if self.hud.chat_lines.len() > self.chat_history_limit {
             let excess = self.hud.chat_lines.len() - self.chat_history_limit;
             self.hud.chat_lines.drain(..excess);
+            drain_chat_prefix(&mut self.hud.chat_input.screen_lines, excess);
             self.chat_log_keys
                 .drain(..excess.min(self.chat_log_keys.len()));
         }
         self.hud_revision += 1;
+    }
+
+    /// One `system_chat` packet: `text` is the flattened line the `PlayEvent`
+    /// carries, `component_nbt` the same packet's anonymous-NBT component.
+    ///
+    /// The styled runs are kept only when the component decodes; a failure
+    /// leaves an empty (aligned) line so the row still paints its plain text
+    /// instead of losing the message.
+    fn apply_chat_line(&mut self, text: String, overlay: bool, component_nbt: &[u8]) {
+        if overlay {
+            self.hud.actionbar = text.clone();
+            self.hud_revision += 1;
+            self.chat_message = Some(text);
+            return;
+        }
+        let styled = chat_line_from_component(component_nbt);
+        self.push_chat_line_styled(text.clone(), None, styled);
+        self.chat_message = Some(text);
     }
 
     /// Keep `chat_log_keys` exactly parallel to `hud.chat_lines`: host
@@ -9690,7 +9742,12 @@ impl LiveSession {
     /// Mirror the tab-list roster into `hud.players` (name + ping rows
     /// the hold-Tab overlay renders; `listed = false` entries hide like
     /// vanilla).
-    fn sync_hud_players(&mut self) {
+    /// The listed tab-list roster as `(uuid, display label, ping, team tint)`.
+    ///
+    /// One builder feeds both `hud.players` and the HUD's 8x8 face column, so a
+    /// row's head sprite and its name can never disagree about which player they
+    /// stand for.
+    fn tab_list_rows(&self) -> Vec<TabListRow> {
         let mut players: Vec<_> = self
             .player_info
             .values()
@@ -9707,18 +9764,34 @@ impl LiveSession {
                         (uuid_label(&entry.uuid), None)
                     };
                 (
-                    (
-                        label,
-                        entry.latency.unwrap_or(0).clamp(0, i32::from(u16::MAX)) as u16,
-                    ),
+                    entry.uuid,
+                    label,
+                    entry.latency.unwrap_or(0).clamp(0, i32::from(u16::MAX)) as u16,
                     color,
                 )
             })
             .collect();
-        players.sort_by_cached_key(|((label, _), _)| label.to_lowercase());
-        let (rows, colors) = players.into_iter().unzip();
-        self.hud.players = rows;
-        self.hud.player_colors = colors;
+        players.sort_by_cached_key(|(_, label, _, _)| label.to_lowercase());
+        players
+    }
+
+    fn sync_hud_players(&mut self) {
+        let players = self.tab_list_rows();
+        self.hud.players = players
+            .iter()
+            .map(|(_, label, ping, _)| (label.clone(), *ping))
+            .collect();
+        self.hud.player_colors = players.into_iter().map(|(_, _, _, color)| color).collect();
+    }
+
+    /// `(uuid, display label)` for every listed tab-list player, aligned with
+    /// `hud.players` — the roster the HUD's 8x8 face column resolves its
+    /// atlas sprites by.
+    pub fn tab_list_identities(&self) -> Vec<([u8; 16], String)> {
+        self.tab_list_rows()
+            .into_iter()
+            .map(|(uuid, label, _, _)| (uuid, label))
+            .collect()
     }
 
     fn sync_hud_tab_list(&mut self) {
@@ -13945,15 +14018,20 @@ impl LiveSession {
         });
         if let Some(position) = position {
             self.hud.chat_lines.remove(position);
+            if position < self.hud.chat_input.screen_lines.len() {
+                self.hud.chat_input.screen_lines.remove(position);
+            }
             self.chat_log_keys.remove(position);
             self.hud_revision += 1;
         }
     }
 
     /// `reset_chat` S2C: the server cleared the whole chat history —
-    /// drop every line plus its deletion key (vanilla wipes the log).
+    /// drop every line plus its deletion key and its styled mirror (vanilla
+    /// wipes the log).
     fn apply_reset_chat(&mut self) {
         self.hud.chat_lines.clear();
+        self.hud.chat_input.screen_lines.clear();
         self.chat_log_keys.clear();
         self.hud_revision += 1;
     }
@@ -17954,9 +18032,35 @@ fn run_connection(
                     },
                 )?;
             }
+            Some(ClientPlayEvent::Play(PlayEvent::SystemChat { text, overlay })) => {
+                // The styled component rides the client's bounded `chat_events`
+                // side channel, and its front entry *is* this packet: the
+                // play-event decoder ingests the component while it decodes the
+                // same frame. Pairing them here keeps the display side to one
+                // ordered stream instead of reconciling two.
+                let component = client
+                    .chat_events
+                    .pop_front()
+                    .filter(|event| event.overlay == overlay);
+                enqueue(
+                    &mut pending,
+                    WorkerMessage::ChatLine {
+                        text,
+                        overlay,
+                        component_nbt: component
+                            .map(|event| event.nbt_bytes)
+                            .unwrap_or_default(),
+                    },
+                )?;
+            }
             Some(event) => enqueue(&mut pending, WorkerMessage::Play(event))?,
             None => {}
         }
+        // Any `system_chat` component whose event was consumed elsewhere (an
+        // overlay line already paired, or a frame that produced no event) still
+        // leaves the deque; keeping it would pair the next chat line with a
+        // stale component.
+        client.chat_events.clear();
         for event in client.sound_events.drain(..) {
             enqueue(&mut pending, WorkerMessage::Sound(event))?;
         }
@@ -18355,6 +18459,75 @@ fn vanilla_team_color(id: u32) -> Option<[u8; 3]> {
     ];
     let rgb = *COLORS.get(id as usize)?;
     Some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8])
+}
+
+/// `0xRRGGBB` → RGB triple. The wire decoder has already resolved the named
+/// `ChatFormatting` colours to this packed form.
+fn packed_rgb(rgb: u32) -> [u8; 3] {
+    [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]
+}
+
+/// Drop the oldest `count` styled chat lines so the mirror stays aligned with
+/// `hud.chat_lines`.
+fn drain_chat_prefix(lines: &mut Vec<ChatLine>, count: usize) {
+    let count = count.min(lines.len());
+    lines.drain(..count);
+}
+
+/// One `system_chat` component as the UI crate's display line.
+///
+/// The two span type families are the same seam the rest of the HUD uses
+/// (`client-app` decodes the wire component into `megu_client::protocol` runs,
+/// `client-ui` paints its own zero-dependency twins), so this is the one place
+/// they are mapped. A component that fails to decode yields an empty line — the
+/// row then paints through the plain `hud.chat_lines` text instead of losing
+/// the message.
+fn chat_line_from_component(component_nbt: &[u8]) -> ChatLine {
+    let spans = match megu_client::protocol::decode_chat_spans_nbt(component_nbt) {
+        Ok(spans) => spans,
+        Err(_) => return ChatLine::default(),
+    };
+    let mut line = ChatLine::default();
+    for span in spans {
+        let mut display = ChatSpan::plain(span.text);
+        display.color = span.style.color.map(packed_rgb);
+        display.bold = span.style.bold;
+        display.italic = span.style.italic;
+        display.underlined = span.style.underlined;
+        display.strikethrough = span.style.strikethrough;
+        display.insertion = span.style.insertion;
+        display.click = span.style.click.map(chat_click_event);
+        display.hover = span.style.hover.map(chat_hover_event);
+        line.push(display);
+    }
+    line
+}
+
+fn chat_click_event(event: megu_client::protocol::WireClickEvent) -> ChatClickEvent {
+    use megu_client::protocol::WireClickEvent;
+    match event {
+        WireClickEvent::OpenUrl(url) => ChatClickEvent::OpenUrl(url),
+        WireClickEvent::RunCommand(command) => ChatClickEvent::RunCommand(command),
+        WireClickEvent::SuggestCommand(command) => ChatClickEvent::SuggestCommand(command),
+        WireClickEvent::CopyToClipboard(text) => ChatClickEvent::CopyToClipboard(text),
+    }
+}
+
+fn chat_hover_event(event: megu_client::protocol::WireHoverEvent) -> ChatHoverEvent {
+    use megu_client::protocol::WireHoverEvent;
+    match event {
+        WireHoverEvent::ShowText(lines) => ChatHoverEvent::ShowText(lines),
+        WireHoverEvent::ShowItem { id, count } => ChatHoverEvent::ShowItem { id, count },
+        WireHoverEvent::ShowEntity {
+            name,
+            entity_type,
+            uuid,
+        } => ChatHoverEvent::ShowEntity {
+            name,
+            entity_type,
+            uuid,
+        },
+    }
 }
 
 fn scoreboard_uuid(uuid: [u8; 16]) -> String {

@@ -118,6 +118,7 @@ GATES = (
     "tests/install_windows_test.py",
     "tests/native_launcher_qa_test.py",
     "tests/zero_setup_singleplayer_test.py --self-test",
+    "tests/survival_creative_100_e2e.py --self-test",
     "tests/visual_parity_ci_gate_test.py",
     "tests/mod_compat_live_e2e.py --self-test",
     "tests/startup_bench_test.py",
