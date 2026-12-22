@@ -35,6 +35,24 @@ The facts, and the vanilla object each one is read from by
                      crafter, note block, TNT, lamp, bell, tripwire, structure block, command
                      blocks, big dripleaf). A container a comparator can read but nothing
                      else reacts to (chest, barrel, furnace, ...) is not a device.
+  suspiciousStewEffects
+                     SuspiciousEffectHolder.getSuspiciousEffects(): the
+                     `SuspiciousStewEffects` the suspicious-stew recipe copies into the bowl,
+                     each entry as the MobEffect's registry id and its duration in game ticks
+                     (null for a block that is not a holder)
+  walkPathLand       BlockStateBase.isPathfindable(PathComputationType.LAND), the predicate
+                     WalkNodeEvaluator.getPathTypeFromState asks last (false answers BLOCKED,
+                     true answers OPEN or WATER). Read for all 26,684 states and folded into
+                     the smallest rule that reproduces every state of the block: a constant,
+                     the boolean property the answer follows (doors, trapdoors and gates
+                     answer their `open`), or an integer threshold (snow answers
+                     `layers < 5`)
+  placementFacing    Block.getStateForPlacement(BlockPlaceContext), classified by probing the
+                     block's own class with a fixed horizontal direction over all six clicked
+                     faces: opposite_horizontal, horizontal, right_horizontal,
+                     left_horizontal, clicked_face, vertical_up, vertical_down,
+                     fixed_<direction>, probe_dependent, or none (null for a block whose
+                     default state carries no `facing` property)
   nutrition          FoodProperties.nutrition() from the item's DataComponents.FOOD
   saturation         FoodProperties.saturation(), already nutrition * modifier * 2
   composterChance    ComposterBlock.COMPOSTABLES' value for the item
@@ -47,11 +65,13 @@ that order against the tracked `proto/src/data_v767.rs` `V767_ITEMS` table, so a
 drifted item id fails the export instead of writing a plausible table.
 
 The oracle reflection reads the jar's live registries; the obfuscated class names it
-spells (`dfy`, `dtb$a`, `dqj`, `bqk`, `jz`, `lt`, `cul`, `kq`, `cpr`, `dhj`, `dpv`) are
-the pinned mappings' names for Block, BlockStateBase, BlockEntityType, Container,
-Registry, BuiltInRegistries, Item, DataComponents, FoodProperties, ComposterBlock and
-AbstractFurnaceBlockEntity, and the oracle asserts named anchors per column so a
-wrong name fails the run.
+spells (`dfy`, `dtb$a`, `dqj`, `bqk`, `jz`, `lt`, `cul`, `kq`, `cpr`, `dhj`, `dpv`, `dob`,
+`cxw`, `ept`, `cye`, `jd`, `ji`, `exc`, `ewy`, `dwy` and `aqu`) are the pinned mappings'
+names for Block, BlockStateBase, BlockEntityType, Container, Registry, BuiltInRegistries,
+Item, DataComponents, FoodProperties, ComposterBlock, AbstractFurnaceBlockEntity,
+SuspiciousEffectHolder, SuspiciousStewEffects, PathComputationType, BlockPlaceContext,
+BlockPos, Direction, Vec3, BlockHitResult, DimensionType and ServerLevel, and the oracle
+asserts named anchors per column so a wrong name fails the run.
 
 Exit status: 0 match, 1 mismatch, 2 invalid input (including a missing oracle input,
 which is never reported as a pass).
@@ -78,10 +98,14 @@ EXTRACTOR = "tools/block_behaviour_facts.py"
 # `ButtonBlock`, `BasePressurePlateBlock` (`BlockSetType` click on/off), and container
 # blocks (`ChestBlock`, `EnderChestBlock`, `BarrelBlock`, `ShulkerBoxBlock`). 5: the block
 # rows carry `redstoneComponent` (`BlockStateBase.isSignalSource()` plus redstone device
-# class membership). The artifact `format` stays 1 because the columns are additive and a
-# reader may omit them; the extractor version moves so a stale artifact that predates a
-# column is distinguishable from a current one.
-EXTRACTOR_VERSION = 5
+# class membership). 6: the block rows carry `suspiciousStewEffects`
+# (`SuspiciousEffectHolder.getSuspiciousEffects()`), `walkPathLand`
+# (`BlockStateBase.isPathfindable(LAND)` folded into one rule per block) and
+# `placementFacing` (`Block.getStateForPlacement` classified against the context inputs).
+# The artifact `format` stays 1 because the columns are additive and a reader may omit them;
+# the extractor version moves so a stale artifact that predates a column is distinguishable
+# from a current one.
+EXTRACTOR_VERSION = 6
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -97,6 +121,20 @@ INSTRUMENTS = (
 # so the pinned jar answers inside `0.0 .. 1.0`; the anchor test lives in the oracle, this
 # is only the range a row may carry.
 FRICTION_RANGE = (0.0, 1.0)
+# `SuspiciousStewEffects.Entry.duration()` is a tick count; the pinned flowers answer 7..240.
+STEW_DURATION_RANGE = (1, 100_000)
+# The `walkPathLand` rule vocabulary: one constant, one boolean property (`open`) and one
+# integer threshold (`layers < 5`). The oracle fails if a block needs a fourth shape.
+LAND_RULES = ("constant", "property", "below")
+# `DirectionProperty` values a rule may name; the oracle discovers the property itself.
+LAND_BELOW_RANGE = (0, 16)
+# The `placementFacing` vocabulary. `fixed_<direction>` is one absolute direction whatever
+# the context; the oracle's anchors pin which block answers which token.
+PLACEMENT_FACINGS = (
+    "opposite_horizontal", "horizontal", "right_horizontal", "left_horizontal",
+    "clicked_face", "vertical_up", "vertical_down", "probe_dependent", "none",
+)
+PLACEMENT_FIXED = "fixed_"
 DERIVATION = {
     "bytecode": (
         "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
@@ -105,6 +143,12 @@ DERIVATION = {
         "BlockStateBase.isSignalSource() plus the vanilla redstone device classes (the "
         "nearest common ancestor of each family's registered witness blocks) for "
         "redstoneComponent, "
+        "SuspiciousEffectHolder.getSuspiciousEffects() with each entry's MobEffect resolved "
+        "through BuiltInRegistries.MOB_EFFECT for suspiciousStewEffects, "
+        "BlockStateBase.isPathfindable(PathComputationType.LAND) over every state, folded "
+        "into the smallest rule that reproduces them, for walkPathLand, "
+        "Block.getStateForPlacement(BlockPlaceContext) over three horizontal directions and "
+        "six clicked faces for placementFacing, "
         "the DoorBlock/TrapDoorBlock/ButtonBlock/BasePressurePlateBlock BlockSetType, "
         "FenceGateBlock WoodType, and container block SoundEvents for openSound/closeSound, "
         "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
@@ -162,6 +206,59 @@ def read_proto_items(path=None):
     return [name.removeprefix(PREFIX) for name in names]
 
 
+def parse_stew_effects(name, text):
+    """`SuspiciousEffectHolder.getSuspiciousEffects()`: `-`, or `effect=ticks` entries."""
+    if text == "-":
+        return None
+    entries = []
+    for part in text.split(";"):
+        effect, _, duration = part.partition("=")
+        if not effect or not re.fullmatch(r"[a-z0-9_]+", effect):
+            fail(f"{name}: invalid suspiciousStewEffects entry {part}")
+        if not duration.isdigit():
+            fail(f"{name}: suspiciousStewEffects duration {duration} is not a tick count")
+        ticks = int(duration)
+        if not STEW_DURATION_RANGE[0] <= ticks <= STEW_DURATION_RANGE[1]:
+            fail(f"{name}: suspiciousStewEffects duration {ticks} outside {STEW_DURATION_RANGE}")
+        entries.append({"effect": effect, "duration": ticks})
+    if len({entry["effect"] for entry in entries}) != len(entries):
+        fail(f"{name}: suspiciousStewEffects repeats an effect")
+    return entries
+
+
+def parse_walk_path_land(name, text):
+    """The folded `isPathfindable(LAND)` rule: a constant, a property, or a threshold."""
+    if text.startswith("="):
+        value = text[1:]
+        if value not in ("true", "false"):
+            fail(f"{name}: invalid walkPathLand constant {text}")
+        return {"rule": "constant", "value": value == "true"}
+    if "=" in text:
+        prop, _, value = text.partition("=")
+        if value != "true" or not re.fullmatch(r"[a-z0-9_]+", prop):
+            fail(f"{name}: invalid walkPathLand property rule {text}")
+        return {"rule": "property", "property": prop}
+    prop, separator, below = text.partition("<")
+    if not separator or not re.fullmatch(r"[a-z0-9_]+", prop) or not below.isdigit():
+        fail(f"{name}: invalid walkPathLand threshold rule {text}")
+    bound = int(below)
+    if not LAND_BELOW_RANGE[0] <= bound <= LAND_BELOW_RANGE[1]:
+        fail(f"{name}: walkPathLand threshold {bound} outside {LAND_BELOW_RANGE}")
+    return {"rule": "below", "property": prop, "below": bound}
+
+
+def parse_placement_facing(name, text):
+    """`Block.getStateForPlacement`'s facing formula, or `None` for a block without FACING."""
+    if text == "-":
+        return None
+    if text in PLACEMENT_FACINGS:
+        return text
+    if text.startswith(PLACEMENT_FIXED) and text[len(PLACEMENT_FIXED):] in (
+            "north", "south", "east", "west", "up", "down"):
+        return text
+    fail(f"{name}: invalid placementFacing {text}")
+
+
 def parse(rows, blocks, proto_items):
     """Turn the oracle's TSV into the artifact's two sections."""
     by_block = {}
@@ -169,10 +266,10 @@ def parse(rows, blocks, proto_items):
     for row in rows.splitlines():
         fields = row.split("\t")
         if fields[0] == "B":
-            if len(fields) != 10:
+            if len(fields) != 13:
                 fail("invalid block row: " + row)
             (_, name, push, instrument, entity_type, slots, friction,
-             open_sound, close_sound, redstone) = fields
+             open_sound, close_sound, redstone, stew, walk_land, placement) = fields
             if name in by_block:
                 fail("duplicate block row: " + name)
             if push.lower() not in PUSH_REACTIONS:
@@ -204,6 +301,9 @@ def parse(rows, blocks, proto_items):
                 "openSound": None if open_sound == "-" else open_sound,
                 "closeSound": None if close_sound == "-" else close_sound,
                 "redstoneComponent": redstone == "true",
+                "suspiciousStewEffects": parse_stew_effects(name, stew),
+                "walkPathLand": parse_walk_path_land(name, walk_land),
+                "placementFacing": parse_placement_facing(name, placement),
             }
         elif fields[0] == "I":
             if len(fields) != 7:

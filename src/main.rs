@@ -24119,6 +24119,16 @@ fn placement_look(yaw: f32) -> RsDir {
     [RsDir::South, RsDir::West, RsDir::North, RsDir::East]
         [((yaw / 90.0).round() as i32).rem_euclid(4) as usize]
 }
+/// `Block.getStateForPlacement`'s facing formula for one block, read from
+/// `assets/block_behaviour_facts_1211.json`'s `placementFacing` column.
+///
+/// The column is the block's own class's answer, classified against a context whose horizontal
+/// direction and clicked face are walked; `None` means the block's default state carries no
+/// `facing` property (or the artifact is absent, which the loader reports).
+fn placement_facing(block: &str) -> Option<crate::PlacementFacing> {
+    crate::block_behaviour_facts()?.placement_facing(block)
+}
+
 fn placement_near(yaw: f32, pitch: f32) -> RsDir {
     if pitch > 45.0 {
         RsDir::Down
@@ -24951,28 +24961,17 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
     } else if reg.has_prop(&full, "rotation") {
         let rot = ((ctx.yaw as f64 * 16.0 / 360.0 + 0.5).floor() as i64) & 15;
         st = reg.with_prop(st, "rotation", &rot.to_string());
-    } else if matches!(
-        n,
-        "lectern"
-            | "loom"
-            | "stonecutter"
-            | "furnace"
-            | "smoker"
-            | "blast_furnace"
-            | "carved_pumpkin"
-            | "jack_o_lantern"
-            | "end_portal_frame"
-            | "bee_nest"
-            | "beehive"
-            | "chiseled_bookshelf"
-            | "decorated_pot"
-            | "big_dripleaf"
-            | "small_dripleaf"
-            | "mangrove_roots"
-            | "jukebox"
-    ) || (n.ends_with("_glazed_terracotta") && reg.has_prop(&full, "facing"))
-    {
+    } else if placement_facing(n) == Some(crate::PlacementFacing::OppositeHorizontal) {
+        // `HorizontalDirectionalBlock`-style placement: the block faces the player, i.e. the
+        // opposite of the horizontal direction the context carries. The membership is the
+        // artifact's `placementFacing` column, measured from each block's own
+        // `getStateForPlacement`, so a new vanilla block of this family needs no edit here.
         st = reg.with_prop(st, "facing", look.opposite().property());
+    } else if placement_facing(n) == Some(crate::PlacementFacing::Horizontal) {
+        // The family that keeps the horizontal direction itself (stairs, doors, fence gates and
+        // the few blocks whose placement assigns it directly). The earlier arms above own the
+        // ones with extra context-dependent properties.
+        st = reg.with_prop(st, "facing", look.property());
     } else if matches!(n, "anvil" | "chipped_anvil" | "damaged_anvil") {
         st = reg.with_prop(st, "facing", look.right().property());
     } else if is("_copper_bulb") {

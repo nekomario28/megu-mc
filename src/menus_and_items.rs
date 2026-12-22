@@ -19470,27 +19470,18 @@ fn fireworks_data(flight: i64, explosions: &[Vec<u8>]) -> Vec<u8> {
     data
 }
 
-// DEBT (AGENTS.md exception): the vanilla owner is `FlowerBlock.getSuspiciousEffects()`
-// — each flower block's `SuspiciousStewEffects` list of (MobEffect, duration), which
-// `assets/block_behaviour_facts_1211.json` could carry as another blocks column. The
-// missing extractor is that column (the oracle would read the `FlowerBlock` field and
-// resolve the effect holder's registry key); the server then needs a
-// `effects::effect_registry_id(name)` lookup per entry, which exists but is unused here
-// because the artifact has no column to feed it yet.
-fn suspicious_stew_flower_effect(item: i64) -> Option<(i64, i64)> {
-    // Vanilla `SuspiciousStewEffects` flower table. Durations are game ticks.
-    Some(match item_to_name(item)? {
-        "oxeye_daisy" => (10, 160),      // regeneration
-        "cornflower" => (8, 120),        // jump boost
-        "lily_of_the_valley" => (19, 240), // poison
-        "wither_rose" => (20, 160),      // wither
-        "poppy" | "torchflower" => (16, 100), // night vision
-        "dandelion" | "blue_orchid" => (23, 7), // saturation
-        "allium" => (12, 80),            // fire resistance
-        "azure_bluet" => (15, 160),      // blindness
-        "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" => (18, 180), // weakness
-        _ => return None,
-    })
+/// `SuspiciousEffectHolder.getSuspiciousEffects()` for one crafting input: the
+/// `SuspiciousStewEffects` the suspicious-stew recipe copies into the bowl, read from
+/// `assets/block_behaviour_facts_1211.json`'s `suspiciousStewEffects` column.
+///
+/// `None` is the recipe's own input test — a bowl, a mushroom or any block that is not an effect
+/// holder contributes no effect and invalidates the craft. Before the column existed this was a
+/// hand-written per-flower table in this file, which is the copy of a jar fact the data-driven
+/// rule targets.
+fn suspicious_stew_flower_effects(
+    item: i64,
+) -> Option<&'static [crate::StewEffect]> {
+    block_behaviour_facts()?.suspicious_stew_effects(item_to_name(item)?)
 }
 
 fn shulker_box_item(item: i64) -> bool {
@@ -19868,12 +19859,14 @@ fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<Special
         }
     }
 
-    // `crafting_special_suspiciousstew`: bowl, both mushrooms and one effect flower.
+    // `crafting_special_suspiciousstew`: bowl, both mushrooms and one effect flower. Vanilla
+    // copies the holder's whole `SuspiciousStewEffects` list, so the component is the artifact's
+    // entries in the jar's order rather than one effect the server picked.
     if entries.len() == 4 {
         let mut bowl = false;
         let mut red = false;
         let mut brown = false;
-        let mut effect = None;
+        let mut effect: Option<&'static [crate::StewEffect]> = None;
         let mut valid = true;
         for (_, stack) in &entries {
             match name(stack) {
@@ -19881,7 +19874,7 @@ fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<Special
                 "red_mushroom" => red = true,
                 "brown_mushroom" => brown = true,
                 _ => {
-                    if let Some(flower) = suspicious_stew_flower_effect(stack.0) {
+                    if let Some(flower) = suspicious_stew_flower_effects(stack.0) {
                         effect = Some(flower);
                     } else {
                         valid = false;
@@ -19890,11 +19883,10 @@ fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<Special
             }
         }
         if valid && bowl && red && brown {
-            if let Some((effect_id, duration)) = effect {
-                let mut data = Vec::new();
-                write_varint(&mut data, 1);
-                write_varint(&mut data, effect_id);
-                write_varint(&mut data, duration);
+            if let Some(flower) = effect {
+                let effects: Vec<(String, i32)> =
+                    flower.iter().map(|entry| (entry.effect.to_owned(), entry.duration)).collect();
+                let data = loot_stew_effects_payload(&effects, "suspicious_stew_effects").ok()?;
                 let stew = name_to_item("suspicious_stew")?;
                 return no_remainders((stew, 1, vec![(COMP_SUSPICIOUS_STEW_EFFECTS, data)]));
             }

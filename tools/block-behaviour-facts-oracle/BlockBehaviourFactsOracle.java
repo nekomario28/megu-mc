@@ -32,6 +32,23 @@ import java.util.*;
  *       "this state emits a redstone signal") OR membership of a redstone device class, whose
  *       identity is the nearest common ancestor of the registered blocks each family must
  *       cover. See the {@code redstone components} section for the exact families.</li>
+ *   <li>{@code suspiciousStewEffects} — {@code SuspiciousEffectHolder.getSuspiciousEffects()},
+ *       the {@code SuspiciousStewEffects} component `crafting_special_suspiciousstew` copies
+ *       into the stew, with each entry's {@code MobEffect} resolved to its registry key and
+ *       its {@code duration} in game ticks. Asked of every registered block that implements
+ *       the interface, so the flower set is the jar's.</li>
+ *   <li>{@code walkPathLand} — {@code BlockStateBase.isPathfindable(PathComputationType.LAND)},
+ *       the last predicate {@code WalkNodeEvaluator.getPathTypeFromState} consults (it answers
+ *       {@code BLOCKED} when that predicate is false and {@code OPEN}/{@code WATER} when it is
+ *       true). Read for all 26,684 states, then folded into the smallest rule that reproduces
+ *       every state of the block: a constant, a boolean property the answer follows
+ *       ({@code open} on doors, trapdoors and gates), or an integer property threshold
+ *       ({@code layers < 5} on snow).</li>
+ *   <li>{@code placementFacing} — {@code Block.getStateForPlacement(BlockPlaceContext)} for the
+ *       block's own class, probed with a context whose horizontal direction is fixed and whose
+ *       clicked face takes each of the six directions, and classified against how vanilla's
+ *       formula relates {@code FACING} to those inputs. See the {@code placement facing}
+ *       section for the vocabulary and the anchors.</li>
  *   <li>{@code nutrition}/{@code saturation} — the {@code FoodProperties} record the item's
  *       {@code DataComponents.FOOD} default carries.</li>
  *   <li>{@code composterChance} — {@code ComposterBlock.COMPOSTABLES}'s value for the item.</li>
@@ -48,10 +65,21 @@ import java.util.*;
  * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity) are spelled here.
  *
  * <p>Row format: {@code B TAB name TAB pushReaction TAB instrument TAB blockEntityType[-]
- * TAB containerSlots TAB friction TAB openSound[-] TAB closeSound[-] TAB redstoneComponent} and
+ * TAB containerSlots TAB friction TAB openSound[-] TAB closeSound[-] TAB redstoneComponent
+ * TAB suspiciousStewEffects TAB walkPathLand TAB placementFacing} and
  * {@code I TAB protocolId TAB name TAB nutrition[-] TAB saturation[-] TAB composterChance[-]
  * TAB burnTicks[-]}. Item rows are emitted in {@code Item.getId} order, i.e. the protocol item
  * registry order, so the extractor can check the exported ids are dense.
+ *
+ * <p>{@code suspiciousStewEffects} is {@code -} for a block that is not a
+ * {@code SuspiciousEffectHolder}, else {@code effect=duration} entries joined by {@code ;}.
+ * {@code walkPathLand} is {@code =true}/{@code =false} for a block whose states all answer the
+ * same, {@code <property>=<true|false>} for one whose states follow a boolean property and
+ * {@code <property><<bound>} for one that follows an integer property below a bound.
+ * {@code placementFacing} is one of {@code opposite_horizontal}, {@code horizontal},
+ * {@code right_horizontal}, {@code left_horizontal}, {@code clicked_face}, {@code vertical_up},
+ * {@code vertical_down}, {@code fixed_<direction>}, {@code probe_dependent} or {@code none}, and
+ * {@code -} for a block whose default state carries no {@code facing} property.
  *
  * <p>The anchors at the end pin every column: a shifted field, a swapped enum, or a container
  * that resolved against the wrong block entity fails the run instead of writing a plausible
@@ -131,6 +159,107 @@ public class BlockBehaviourFactsOracle {
     static final String[][] REDSTONE_FAMILY_COUNTS = {
         {"_button", "13"}, {"_door", "20"}, {"_fence_gate", "11"}, {"_trapdoor", "20"},
         {"_pressure_plate", "15"}, {"copper_bulb", "8"},
+    };
+    /**
+     * Every flower's suspicious stew effect, as (block, effect id without the namespace, game
+     * ticks). This is the retired hand-written Rust table's whole content, so an effect that
+     * resolves against the wrong registry, a duration read from the wrong entry or a flower
+     * that stops implementing {@code SuspiciousEffectHolder} fails the run.
+     */
+    static final String[][] STEW_ANCHORS = {
+        {"poppy", "night_vision", "100"},
+        {"blue_orchid", "saturation", "7"},
+        {"allium", "fire_resistance", "80"},
+        {"azure_bluet", "blindness", "160"},
+        {"red_tulip", "weakness", "180"},
+        {"orange_tulip", "weakness", "180"},
+        {"white_tulip", "weakness", "180"},
+        {"pink_tulip", "weakness", "180"},
+        {"oxeye_daisy", "regeneration", "160"},
+        {"cornflower", "jump_boost", "120"},
+        {"lily_of_the_valley", "poison", "240"},
+        {"wither_rose", "wither", "160"},
+        {"torchflower", "night_vision", "100"},
+        {"dandelion", "saturation", "7"},
+    };
+    /** One entry per flower: a multi-effect flower is not vanilla in the pinned version. */
+    static final int STEW_FLOWER_COUNT = 14;
+    /**
+     * The blocks the folded {@code walkPathLand} rule is pinned by, through both sides of the
+     * boundary the server's LAND dispatch cares about: the passable partial shapes (a
+     * carpet, a bud, a comparator, a turtle egg, a climbing ladder), the solid shapes that
+     * block a path (stone, a slab, stairs, a moving piston), the fluid cases, and the three
+     * families whose answer is their {@code open} property plus snow's layer threshold.
+     */
+    static final String[][] LAND_RULE_ANCHORS = {
+        {"air", "=true"}, {"stone", "=false"}, {"oak_planks", "=false"},
+        {"amethyst_cluster", "=true"}, {"azalea", "=true"}, {"flowering_azalea", "=true"},
+        {"comparator", "=true"}, {"daylight_detector", "=true"}, {"repeater", "=true"},
+        {"large_amethyst_bud", "=true"}, {"medium_amethyst_bud", "=true"},
+        {"small_amethyst_bud", "=true"}, {"moss_carpet", "=true"}, {"white_carpet", "=true"},
+        {"pitcher_crop", "=true"}, {"sculk_shrieker", "=true"}, {"turtle_egg", "=true"},
+        {"ladder", "=true"}, {"water", "=true"}, {"lava", "=true"},
+        {"oak_slab", "=false"}, {"oak_stairs", "=false"}, {"stone", "=false"},
+        {"moving_piston", "=false"}, {"piston_head", "=false"},
+        {"oak_trapdoor", "open=true"}, {"oak_door", "open=true"},
+        {"oak_fence_gate", "open=true"}, {"iron_trapdoor", "open=true"},
+        {"iron_door", "open=true"}, {"snow", "layers<5"},
+    };
+    /**
+     * Counts of the folded rules over the whole registry. The three are exhaustive in the
+     * pinned version: every block answers one constant except the 20 doors, 20 trapdoors and
+     * 11 fence gates ({@code open}) and snow ({@code layers < 5}), and a block whose states
+     * need any other rule fails the run rather than being folded into a constant.
+     */
+    static final int LAND_CONSTANT_COUNT = 1008;
+    static final int LAND_OPEN_COUNT = 51;
+    static final int LAND_LAYERS_COUNT = 1;
+    /**
+     * The placement vocabulary, pinned by the blocks each answer belongs to. The first group is
+     * the retired hand-written Rust list (a furnace-class horizontal block faces the player, so
+     * {@code getHorizontalDirection().getOpposite()}); the rest are the neighbours that must NOT
+     * be classified with it: an anvil rotates clockwise, stairs, doors and fence gates keep the
+     * horizontal direction itself, a dispenser and a piston take the nearest looking direction,
+     * a shulker box takes the clicked face, an observer takes the nearest direction unflipped,
+     * and a hopper flips the clicked face unless it is the top face.
+     */
+    static final String[][] PLACEMENT_FACING_ANCHORS = {
+        {"furnace", "opposite_horizontal"}, {"smoker", "opposite_horizontal"},
+        {"blast_furnace", "opposite_horizontal"}, {"stonecutter", "opposite_horizontal"},
+        {"loom", "opposite_horizontal"}, {"lectern", "opposite_horizontal"},
+        {"carved_pumpkin", "opposite_horizontal"}, {"jack_o_lantern", "opposite_horizontal"},
+        {"end_portal_frame", "opposite_horizontal"}, {"bee_nest", "opposite_horizontal"},
+        {"beehive", "opposite_horizontal"}, {"chiseled_bookshelf", "opposite_horizontal"},
+        {"big_dripleaf", "opposite_horizontal"}, {"small_dripleaf", "opposite_horizontal"},
+        {"white_glazed_terracotta", "opposite_horizontal"},
+        {"black_glazed_terracotta", "opposite_horizontal"},
+        {"chest", "opposite_horizontal"}, {"trapped_chest", "opposite_horizontal"},
+        {"ender_chest", "opposite_horizontal"}, {"oak_trapdoor", "opposite_horizontal"},
+        {"repeater", "opposite_horizontal"}, {"comparator", "opposite_horizontal"},
+        {"pink_petals", "opposite_horizontal"}, {"vault", "opposite_horizontal"},
+        {"anvil", "right_horizontal"}, {"chipped_anvil", "right_horizontal"},
+        {"damaged_anvil", "right_horizontal"},
+        {"oak_stairs", "horizontal"}, {"oak_door", "horizontal"},
+        {"oak_fence_gate", "horizontal"}, {"campfire", "horizontal"},
+        {"grindstone", "horizontal"}, {"decorated_pot", "horizontal"},
+        {"calibrated_sculk_sensor", "horizontal"},
+        {"dispenser", "vertical_up"}, {"dropper", "vertical_up"}, {"piston", "vertical_up"},
+        {"sticky_piston", "vertical_up"}, {"barrel", "vertical_up"},
+        {"observer", "vertical_down"},
+        {"shulker_box", "clicked_face"}, {"white_shulker_box", "clicked_face"},
+        {"hopper", "probe_dependent"},
+        {"piston_head", "fixed_north"}, {"moving_piston", "fixed_north"},
+    };
+    /**
+     * How many blocks carry each answer. Every block whose default state has a
+     * {@code facing} property is classified, so the counts sum to the block count with one and
+     * a bucket that moves fails the run.
+     */
+    static final String[][] PLACEMENT_FACING_COUNTS = {
+        {"opposite_horizontal", "57"}, {"horizontal", "92"}, {"right_horizontal", "3"},
+        {"left_horizontal", "0"}, {"clicked_face", "23"}, {"vertical_up", "8"},
+        {"vertical_down", "1"}, {"fixed_north", "5"}, {"probe_dependent", "1"},
+        {"none", "92"},
     };
 
     public static void main(String[] args) throws Exception {
@@ -309,6 +438,89 @@ public class BlockBehaviourFactsOracle {
             if ((boolean) signalSource.invoke(defaultState.invoke(block))
                     || memberOf(deviceFamilies, block))
                 redstoneComponents.add(entry.getKey());
+        }
+
+        installPlacementProbe(blockClass, stateBase, stateClass, builtin);
+        // ---- suspicious stew effects ----
+        // `FlowerBlock.getSuspiciousEffects()` answers the `SuspiciousStewEffects` component the
+        // `crafting_special_suspiciousstew` recipe copies into the stew. The list belongs to the
+        // block (`SuspiciousEffectHolder`), so the probe asks every registered block that
+        // implements the interface and resolves each entry's `MobEffect` through the mob-effect
+        // registry instead of spelling the flower set.
+        Class<?> holderInterface = Class.forName("dob");
+        Method holderEffects = holderInterface.getMethod("b");
+        Method effectsList = Class.forName("cxw").getMethod("a");
+        Method entryEffect = Class.forName("cxw$a").getMethod("b");
+        Method entryDuration = Class.forName("cxw$a").getMethod("c");
+        Method holderValue = Class.forName("jm").getMethod("a");
+        Object effectRegistry = builtin.getField("d").get(null);
+        Map<String, List<String[]>> stewEffects = new HashMap<>();
+        for (Map.Entry<String, Object> entry : blocksByName.entrySet()) {
+            Object block = entry.getValue();
+            if (!holderInterface.isInstance(block))
+                continue;
+            List<String[]> entries = new ArrayList<>();
+            for (Object item : (List<?>) effectsList.invoke(holderEffects.invoke(block))) {
+                Object key = registryKey.invoke(effectRegistry, holderValue.invoke(entryEffect.invoke(item)));
+                require(key != null, entry.getKey() + ": stew effect without a registry key");
+                String effect = key.toString();
+                require(effect.startsWith("minecraft:"), "stew effect id " + effect);
+                entries.add(new String[]{effect.substring("minecraft:".length()),
+                        String.valueOf(entryDuration.invoke(item))});
+            }
+            require(!entries.isEmpty(),
+                    entry.getKey() + " is a SuspiciousEffectHolder with no effects");
+            stewEffects.put(entry.getKey(), entries);
+        }
+
+        // ---- walkPathLand ----
+        // `BlockStateBase.isPathfindable(PathComputationType.LAND)` is the predicate
+        // `WalkNodeEvaluator.getPathTypeFromState` (`eqa.b(dcc, jd)`) asks last: after the
+        // trapdoor/fire/door/rail/leaf/fence classes it answers `BLOCKED` when the predicate is
+        // false and `OPEN`/`WATER` when it is true. Reading it for all 26,684 states and folding
+        // each block's answers into one rule keeps the server from carrying a per-state copy of a
+        // boolean, and fails the run if a block needs a rule this vocabulary cannot express.
+        Class<?> computationType = Class.forName("ept");
+        Object landType = computationType.getField("a").get(null);
+        Method isPathfindable = stateBase.getMethod("a", computationType);
+        LinkedHashMap<String, List<Object>> statesByBlock = new LinkedHashMap<>();
+        for (Object state : (Iterable<?>) stateRegistry) {
+            String text = state.toString();
+            statesByBlock.computeIfAbsent(
+                    text.substring("Block{minecraft:".length(), text.indexOf('}', 6)),
+                    name -> new ArrayList<>()).add(state);
+        }
+        Map<String, String> landRules = new HashMap<>();
+        int landConstants = 0;
+        int landOpen = 0;
+        int landLayers = 0;
+        for (Map.Entry<String, List<Object>> entry : statesByBlock.entrySet()) {
+            String rule = landRule(entry.getKey(), entry.getValue(), isPathfindable, landType);
+            if (rule.startsWith("=")) {
+                landConstants++;
+            } else if (rule.contains("=")) {
+                landOpen++;
+            } else {
+                landLayers++;
+            }
+            landRules.put(entry.getKey(), rule);
+        }
+
+        // ---- placementFacing ----
+        // `Block.getStateForPlacement(BlockPlaceContext)` is the owner of the placement facing;
+        // the retired Rust table approximated it with a block-name list. The probe fixes the
+        // context's horizontal direction and walks the clicked face over all six directions,
+        // then classifies how the returned FACING relates to those inputs. See
+        // `placementFacing` for the vocabulary and the context reconstruction.
+        Map<String, String> placementFacing = new HashMap<>();
+        Map<String, Integer> placementFacingCounts = new HashMap<>();
+        for (Map.Entry<String, Object> entry : blocksByName.entrySet()) {
+            Object facingProperty = directionPropertyNamed(states.get(entry.getKey()), "facing");
+            if (facingProperty == null)
+                continue;
+            String kind = placementFacing(entry.getValue(), facingProperty);
+            placementFacing.put(entry.getKey(), kind);
+            placementFacingCounts.merge(kind, 1, Integer::sum);
         }
 
         // ---- block entity types: valid-block sets, their registry ids, container size ----
@@ -569,6 +781,50 @@ public class BlockBehaviourFactsOracle {
             require(found == expected, family[0] + " redstone components " + found
                     + ", expected " + expected);
         }
+        // Suspicious stew effects: every flower's single entry, through the registry key and the
+        // recorded duration, so a swapped pair or a stray duration fails here.
+        require(stewEffects.size() == STEW_FLOWER_COUNT,
+                "suspicious stew flowers " + stewEffects.size() + ", expected " + STEW_FLOWER_COUNT);
+        for (String[] anchor : STEW_ANCHORS) {
+            List<String[]> entries = stewEffects.get(anchor[0]);
+            require(entries != null, anchor[0] + " carries no suspicious stew effect");
+            require(entries.size() == 1, anchor[0] + " carries " + entries.size() + " stew effects");
+            require(entries.get(0)[0].equals(anchor[1]) && entries.get(0)[1].equals(anchor[2]),
+                    anchor[0] + " stew effect " + entries.get(0)[0] + "/" + entries.get(0)[1]
+                            + ", expected " + anchor[1] + "/" + anchor[2]);
+        }
+        require(stewEffects.get("stone") == null, "stone is not a SuspiciousEffectHolder");
+        // LAND path types: the folded rules are pinned from both sides of the predicate, and the
+        // three-rule vocabulary is pinned by its counts, so a block whose states follow some
+        // other property cannot be folded into a constant silently.
+        for (String[] anchor : LAND_RULE_ANCHORS) {
+            require(anchor[1].equals(landRules.get(anchor[0])),
+                    anchor[0] + " walkPathLand " + landRules.get(anchor[0])
+                            + ", expected " + anchor[1]);
+        }
+        require(landConstants == LAND_CONSTANT_COUNT, "constant LAND rules " + landConstants
+                + ", expected " + LAND_CONSTANT_COUNT);
+        require(landOpen == LAND_OPEN_COUNT, "property LAND rules " + landOpen
+                + ", expected " + LAND_OPEN_COUNT);
+        require(landLayers == LAND_LAYERS_COUNT, "threshold LAND rules " + landLayers
+                + ", expected " + LAND_LAYERS_COUNT);
+        // Placement facing: the token each block's own class computes, and the size of every
+        // bucket, so a formula that shifts between answers fails instead of writing a plausible
+        // token.
+        for (String[] anchor : PLACEMENT_FACING_ANCHORS) {
+            require(anchor[1].equals(placementFacing.get(anchor[0])),
+                    anchor[0] + " placementFacing " + placementFacing.get(anchor[0])
+                            + ", expected " + anchor[1]);
+        }
+        int facingRows = 0;
+        for (String[] family : PLACEMENT_FACING_COUNTS) {
+            int expected = Integer.parseInt(family[1]);
+            int found = placementFacingCounts.getOrDefault(family[0], 0);
+            require(found == expected, family[0] + " placementFacing rows " + found
+                    + ", expected " + expected);
+            facingRows += expected;
+        }
+        require(facingRows == 282, "blocks with a facing property " + facingRows);
 
         List<String> rows = new ArrayList<>();
         for (Map.Entry<String, Object> entry : states.entrySet()) {
@@ -579,7 +835,10 @@ public class BlockBehaviourFactsOracle {
                     + "\t" + friction(blocksByName, name)
                     + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[0])
                     + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[1])
-                    + "\t" + (redstoneComponents.contains(name) ? "true" : "false"));
+                    + "\t" + (redstoneComponents.contains(name) ? "true" : "false")
+                    + "\t" + stewEffectsText(stewEffects.get(name))
+                    + "\t" + landRules.get(name)
+                    + "\t" + placementFacing.getOrDefault(name, "-"));
         }
         for (int id = 0; id < ITEM_COUNT; id++) {
             Object[] f = itemFacts.get(items[id]);
@@ -592,6 +851,410 @@ public class BlockBehaviourFactsOracle {
     }
 
     static final Map<String, Object[]> itemFacts = new HashMap<>();
+
+    /**
+     * The rule that reproduces {@code BlockStateBase.isPathfindable(LAND)} for every state of one
+     * block, as the row text: {@code =true}/{@code =false} when every state answers the same,
+     * {@code <property>=<true|false>} when the answer is that boolean property (doors, trapdoors
+     * and fence gates answer their {@code open} state), and {@code <property><<bound>} when the
+     * answer is an integer property below a bound (snow answers {@code layers < 5}).
+     *
+     * <p>The property is discovered by matching, never by name, so a version that renames or adds
+     * a property still resolves; a block whose states follow none of the three shapes fails the
+     * run instead of being folded into a constant that is wrong for some of its states.
+     */
+    static String landRule(String name, List<Object> blockStates, Method isPathfindable,
+            Object landType) throws Exception {
+        boolean first = landAnswer(blockStates.get(0), isPathfindable, landType);
+        boolean constant = true;
+        for (Object state : blockStates)
+            if (landAnswer(state, isPathfindable, landType) != first)
+                constant = false;
+        if (constant)
+            return "=" + first;
+        for (Object property : properties(blockStates.get(0))) {
+            boolean matches = true;
+            for (Object state : blockStates) {
+                String text = propertyText(state, property);
+                if (!"true".equals(text) && !"false".equals(text))
+                    matches = false;
+                else if (landAnswer(state, isPathfindable, landType) != text.equals("true"))
+                    matches = false;
+            }
+            if (matches)
+                return propertyName(property) + "=true";
+        }
+        int highest = 0;
+        for (Object property : properties(blockStates.get(0)))
+            for (Object state : blockStates) {
+                String text = propertyText(state, property);
+                if (text != null && text.matches("\\d{1,3}"))
+                    highest = Math.max(highest, Integer.parseInt(text));
+            }
+        for (Object property : properties(blockStates.get(0))) {
+            for (int below = 0; below <= highest + 1; below++) {
+                boolean matches = true;
+                for (Object state : blockStates) {
+                    String text = propertyText(state, property);
+                    if (text == null || !text.matches("\\d{1,3}")) {
+                        matches = false;
+                        break;
+                    }
+                    if (landAnswer(state, isPathfindable, landType)
+                            != (Integer.parseInt(text) < below))
+                        matches = false;
+                }
+                if (matches)
+                    return propertyName(property) + "<" + below;
+            }
+        }
+        throw new IllegalStateException(name
+                + ": no rule reproduces isPathfindable(LAND) for all of its states");
+    }
+
+    static boolean landAnswer(Object state, Method isPathfindable, Object landType)
+            throws Exception {
+        return (boolean) isPathfindable.invoke(state, landType);
+    }
+
+    static List<Object> properties(Object state) throws Exception {
+        return new ArrayList<>((Collection<?>) STATE_PROPERTIES.invoke(state));
+    }
+
+    static String propertyName(Object property) throws Exception {
+        return (String) PROPERTY_NAME.invoke(property);
+    }
+
+    static String propertyText(Object state, Object property) throws Exception {
+        if (!(boolean) STATE_HAS_PROPERTY.invoke(state, property))
+            return null;
+        return String.valueOf(STATE_PROPERTY_VALUE.invoke(state, property));
+    }
+
+    /**
+     * The {@code DirectionProperty} named {@code name} on a state, or {@code null}.
+     *
+     * <p>Resolved through {@code StateHolder.getProperties()} and {@code Property.getName()}, so
+     * the column covers exactly the blocks whose default state carries the property instead of a
+     * block list, and every {@code facing} value is read through the property instance that state
+     * actually holds.
+     */
+    static Object directionPropertyNamed(Object state, String name) throws Exception {
+        for (Object property : properties(state)) {
+            if (!name.equals(propertyName(property)))
+                continue;
+            Class<?> valueClass = (Class<?>) PROPERTY_VALUE_CLASS.invoke(property);
+            require(DIRECTION_TYPE.isAssignableFrom(valueClass), "facing property of "
+                    + state + " holds " + valueClass.getName());
+            return property;
+        }
+        return null;
+    }
+
+    /**
+     * How {@code Block.getStateForPlacement} relates the {@code facing} value it returns to the
+     * placement context's inputs, probed over three horizontal directions and all six clicked
+     * faces:
+     *
+     * <ul>
+     *   <li>{@code opposite_horizontal} — the horizontal direction's opposite (a furnace, a
+     *       lectern, glazed terracotta, a chest).</li>
+     *   <li>{@code horizontal} — the horizontal direction itself (stairs, doors, fence gates,
+     *       campfires, grindstone, a decorated pot).</li>
+     *   <li>{@code right_horizontal}/{@code left_horizontal} — that direction rotated
+     *       (an anvil rotates clockwise).</li>
+     *   <li>{@code vertical_up}/{@code vertical_down} — the nearest looking direction, flipped or
+     *       not (a dispenser, a piston, a barrel; an observer is not flipped).</li>
+     *   <li>{@code clicked_face} — the clicked face (a shulker box).</li>
+     *   <li>{@code fixed_<direction>} — one absolute direction whatever the context (a piston
+     *       head, which is never placed by a player).</li>
+     *   <li>{@code probe_dependent} — a formula the vocabulary does not name (a hopper flips the
+     *       clicked face except on the top face, which is the horizontal direction).</li>
+     *   <li>{@code none} — the block answered no placement state (or needs a world read the probe
+     *       level cannot answer).</li>
+     * </ul>
+     */
+    static String placementFacing(Object block, Object facingProperty) throws Exception {
+        String[] answers = new String[PLACEMENT_BASES.length * PLACEMENT_FACES.length];
+        for (int base = 0; base < PLACEMENT_BASES.length; base++) {
+            for (int face = 0; face < PLACEMENT_FACES.length; face++) {
+                Object placed;
+                try {
+                    placed = PLACE_STATE.invoke(block,
+                            placementContext(PLACEMENT_BASES[base], PLACEMENT_FACES[face]));
+                } catch (InvocationTargetException error) {
+                    return "none";
+                }
+                answers[base * PLACEMENT_FACES.length + face] = placed == null ? "none"
+                        : String.valueOf(STATE_PROPERTY_VALUE.invoke(placed, facingProperty));
+            }
+        }
+        for (String answer : answers)
+            if ("none".equals(answer))
+                return "none";
+        if (relation(answers, "opposite"))
+            return "opposite_horizontal";
+        if (relation(answers, "same"))
+            return "horizontal";
+        if (relation(answers, "clockwise"))
+            return "right_horizontal";
+        if (relation(answers, "counterclockwise"))
+            return "left_horizontal";
+        if (constantAnswer(answers, "up"))
+            return "vertical_up";
+        if (constantAnswer(answers, "down"))
+            return "vertical_down";
+        boolean clicked = true;
+        for (int i = 0; i < answers.length; i++)
+            if (!answers[i].equals(String.valueOf(PLACEMENT_FACES[i % PLACEMENT_FACES.length])))
+                clicked = false;
+        if (clicked)
+            return "clicked_face";
+        if (constantAnswer(answers, answers[0]))
+            return "fixed_" + answers[0];
+        return "probe_dependent";
+    }
+
+    /** Whether every (basis, clicked face) probe answers the basis moved as {@code kind} says. */
+    static boolean relation(String[] answers, String kind) {
+        for (int base = 0; base < PLACEMENT_BASES.length; base++) {
+            Object direction = PLACEMENT_BASES[base];
+            Object want = "opposite".equals(kind) ? rotate(direction, "opposite")
+                    : "same".equals(kind) ? direction
+                    : "clockwise".equals(kind) ? rotate(direction, "clockwise")
+                    : rotate(direction, "counterclockwise");
+            require(want != null, "placement base " + direction + " has no " + kind);
+            for (int face = 0; face < PLACEMENT_FACES.length; face++) {
+                if (!answers[base * PLACEMENT_FACES.length + face].equals(String.valueOf(want)))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean constantAnswer(String[] answers, String want) {
+        for (String answer : answers)
+            if (!answer.equals(want))
+                return false;
+        return true;
+    }
+
+    /**
+     * One placement context: a {@code DirectionalPlaceContext} allocated without its constructor
+     * and filled by field type, because the real constructor reads the clicked state out of a live
+     * {@code Level} (`cyd.<init>` asks `level.getBlockState(pos).canBeReplaced(this)`), which a
+     * registry probe must not start.
+     *
+     * <p>Every field is set from its declared type, so the mapping's field letters are never
+     * spelled: the direction field carries the horizontal basis, the hit result carries the
+     * clicked face at the block position, the item stack is `ItemStack.EMPTY`, the hand is the
+     * main hand, the level is the air probe world below, and the two booleans stay false (the
+     * clicked block is not replaced, so the placement target is the clicked position itself).
+     */
+    static Object placementContext(Object basis, Object face) throws Exception {
+        Object context = PLACE_CONTEXT_ALLOCATE.invoke(PLACE_UNSAFE, PLACE_CONTEXT_TYPE);
+        Object location = VEC3_CONSTRUCTOR.newInstance(0.5, 1.0, 0.5);
+        Object hitResult = HIT_RESULT_CONSTRUCTOR.newInstance(location, face, PLACE_ZERO, false);
+        for (Class<?> type = PLACE_CONTEXT_TYPE; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()))
+                    continue;
+                field.setAccessible(true);
+                Class<?> fieldType = field.getType();
+                if (fieldType == DIRECTION_TYPE)
+                    field.set(context, basis);
+                else if (fieldType == BLOCK_POS_TYPE)
+                    field.set(context, PLACE_ZERO);
+                else if (fieldType == ITEM_STACK_TYPE)
+                    field.set(context, PLACE_EMPTY_STACK);
+                else if (fieldType == HIT_RESULT_TYPE)
+                    field.set(context, hitResult);
+                else if (fieldType == HAND_TYPE)
+                    field.set(context, PLACE_MAIN_HAND);
+                else if (fieldType == PLACE_LEVEL_TYPE)
+                    field.set(context, PLACE_LEVEL);
+                else if (fieldType == boolean.class)
+                    field.setBoolean(context, false);
+            }
+        }
+        return context;
+    }
+
+    /**
+     * A {@code Level} that answers air and an empty fluid for every cell: a {@code ServerLevel}
+     * allocated without its constructor, whose {@code dimensionType} is a
+     * {@code DimensionType} with an empty build range (every `y` is outside it), so
+     * {@code Level.getBlockState}/{@code getFluidState} answer {@code VOID_AIR}/{@code EMPTY}
+     * before they reach a chunk source. A placement probe needs no world beyond that: the vanilla
+     * formulas only ask whether the clicked cell is air.
+     */
+    static Object placementLevel() throws Exception {
+        Class<?> dimensionType = Class.forName("dwy");
+        Class<?> monsterSettings = Class.forName("dwy$a");
+        Constructor<?> monsterConstructor = null;
+        for (Constructor<?> candidate : monsterSettings.getDeclaredConstructors())
+            if (candidate.getParameterCount() == 4)
+                monsterConstructor = candidate;
+        require(monsterConstructor != null, "DimensionType.MonsterSettings constructor");
+        monsterConstructor.setAccessible(true);
+        Object intProvider = Class.forName("bpt").getField("a").get(null);
+        Object monster = monsterConstructor.newInstance(false, false, intProvider, 0);
+        Object infiniburn = null;
+        for (Field field : Class.forName("awe").getFields())
+            if (field.getType() == Class.forName("awu") && infiniburn == null)
+                infiniburn = field.get(null);
+        require(infiniburn != null, "BlockTags TagKey for the probe dimension type");
+        Constructor<?> dimensionConstructor = null;
+        for (Constructor<?> candidate : dimensionType.getDeclaredConstructors())
+            if (candidate.getParameterCount() == 15)
+                dimensionConstructor = candidate;
+        require(dimensionConstructor != null, "DimensionType constructor");
+        dimensionConstructor.setAccessible(true);
+        Object dimension = dimensionConstructor.newInstance(OptionalLong.empty(), false, false,
+                false, false, 1.0, false, false, 16, 16, 16, infiniburn,
+                RESOURCE_LOCATION_WITH_NAMESPACE.invoke(null, "overworld"), 0.0F, monster);
+        Constructor<?> holderConstructor = null;
+        for (Constructor<?> candidate : Class.forName("jm$a").getDeclaredConstructors())
+            if (candidate.getParameterCount() == 1)
+                holderConstructor = candidate;
+        require(holderConstructor != null, "Holder.Direct constructor");
+        holderConstructor.setAccessible(true);
+        Object holder = holderConstructor.newInstance(dimension);
+        Object level = PLACE_CONTEXT_ALLOCATE.invoke(PLACE_UNSAFE, Class.forName("aqu"));
+        Field dimensionField = Class.forName("dcw").getDeclaredField("D");
+        dimensionField.setAccessible(true);
+        dimensionField.set(level, holder);
+        return level;
+    }
+
+    /**
+     * Reads the property machinery and the placement-probe context classes once. Everything is
+     * discovered from the pinned mappings' class names plus behaviour (`StateHolder`'s own
+     * accessors), and {@link #placementLevel()} supplies the world the context constructor would
+     * otherwise demand.
+     */
+    static void installPlacementProbe(Class<?> blockClass, Class<?> stateBase, Class<?> stateClass,
+            Object builtin) throws Exception {
+        Class<?> stateHolder = Class.forName("dte");
+        STATE_PROPERTIES = stateHolder.getMethod("B");
+        STATE_HAS_PROPERTY = stateHolder.getMethod("b", Class.forName("duf"));
+        STATE_PROPERTY_VALUE = stateHolder.getMethod("c", Class.forName("duf"));
+        PROPERTY_NAME = Class.forName("duf").getMethod("f");
+        PROPERTY_VALUE_CLASS = Class.forName("duf").getMethod("g");
+        DIRECTION_TYPE = Class.forName("ji");
+        PLACE_CONTEXT_TYPE = Class.forName("cye");
+        BLOCK_POS_TYPE = Class.forName("jd");
+        ITEM_STACK_TYPE = Class.forName("cuq");
+        HIT_RESULT_TYPE = Class.forName("ewy");
+        HAND_TYPE = Class.forName("bqq");
+        Class<?> vec3 = Class.forName("exc");
+        PLACE_LEVEL_TYPE = Class.forName("dcw");
+        PLACE_STATE = blockClass.getMethod("a", Class.forName("cyd"));
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        PLACE_UNSAFE = theUnsafe.get(null);
+        PLACE_CONTEXT_ALLOCATE = unsafeClass.getMethod("allocateInstance", Class.class);
+        VEC3_CONSTRUCTOR = vec3.getConstructor(double.class, double.class, double.class);
+        HIT_RESULT_CONSTRUCTOR = HIT_RESULT_TYPE
+                .getConstructor(vec3, DIRECTION_TYPE, BLOCK_POS_TYPE, boolean.class);
+        RESOURCE_LOCATION_WITH_NAMESPACE = Class.forName("akr").getMethod("b", String.class);
+        PLACE_ZERO = BLOCK_POS_TYPE.getConstructor(int.class, int.class, int.class)
+                .newInstance(0, 0, 0);
+        PLACE_EMPTY_STACK = ITEM_STACK_TYPE.getField("l").get(null);
+        PLACE_MAIN_HAND = HAND_TYPE.getField("a").get(null);
+        for (String name : PLACEMENT_DIRECTION_NAMES) {
+            Object value = null;
+            for (Object constant : DIRECTION_TYPE.getEnumConstants())
+                if (name.equals(String.valueOf(constant)))
+                    value = constant;
+            require(value != null, "Direction." + name);
+            PLACEMENT_DIRECTIONS.put(name, value);
+        }
+        PLACEMENT_BASES = new Object[]{PLACEMENT_DIRECTIONS.get("east"),
+                PLACEMENT_DIRECTIONS.get("south"), PLACEMENT_DIRECTIONS.get("north")};
+        PLACEMENT_FACES = new Object[]{PLACEMENT_DIRECTIONS.get("up"),
+                PLACEMENT_DIRECTIONS.get("north"), PLACEMENT_DIRECTIONS.get("south"),
+                PLACEMENT_DIRECTIONS.get("down"), PLACEMENT_DIRECTIONS.get("east"),
+                PLACEMENT_DIRECTIONS.get("west")};
+        PLACE_LEVEL = placementLevel();
+        require(stateClass.isAssignableFrom(PLACE_STATE.getReturnType()),
+                "Block.getStateForPlacement does not answer a BlockState");
+    }
+
+    static final String[] PLACEMENT_DIRECTION_NAMES = {
+        "north", "south", "west", "east", "up", "down"
+    };
+    static final Map<String, Object> PLACEMENT_DIRECTIONS = new LinkedHashMap<>();
+    static Object[] PLACEMENT_BASES;
+    static Object[] PLACEMENT_FACES;
+    static Method STATE_PROPERTIES;
+    static Method STATE_HAS_PROPERTY;
+    static Method STATE_PROPERTY_VALUE;
+    static Method PROPERTY_NAME;
+    static Method PROPERTY_VALUE_CLASS;
+    static Method PLACE_STATE;
+    static Method PLACE_CONTEXT_ALLOCATE;
+    static Method RESOURCE_LOCATION_WITH_NAMESPACE;
+    static Constructor<?> VEC3_CONSTRUCTOR;
+    static Constructor<?> HIT_RESULT_CONSTRUCTOR;
+    static Class<?> DIRECTION_TYPE;
+    static Class<?> PLACE_CONTEXT_TYPE;
+    static Class<?> BLOCK_POS_TYPE;
+    static Class<?> ITEM_STACK_TYPE;
+    static Class<?> HIT_RESULT_TYPE;
+    static Class<?> HAND_TYPE;
+    static Class<?> PLACE_LEVEL_TYPE;
+    static Object PLACE_UNSAFE;
+    static Object PLACE_ZERO;
+    static Object PLACE_EMPTY_STACK;
+    static Object PLACE_MAIN_HAND;
+    static Object PLACE_LEVEL;
+
+    /**
+     * One of the six `Direction` constants moved as the classifier expects: the opposite, the
+     * clockwise quarter turn, and the counter-clockwise quarter turn. Vertical directions are
+     * their own axis, so only an opposite exists for them.
+     */
+    static Object rotate(Object direction, String kind) {
+        String name = String.valueOf(direction);
+        if ("opposite".equals(kind)) {
+            switch (name) {
+                case "north": return PLACEMENT_DIRECTIONS.get("south");
+                case "south": return PLACEMENT_DIRECTIONS.get("north");
+                case "east": return PLACEMENT_DIRECTIONS.get("west");
+                case "west": return PLACEMENT_DIRECTIONS.get("east");
+                case "up": return PLACEMENT_DIRECTIONS.get("down");
+                default: return PLACEMENT_DIRECTIONS.get("up");
+            }
+        }
+        if ("clockwise".equals(kind)) {
+            switch (name) {
+                case "north": return PLACEMENT_DIRECTIONS.get("east");
+                case "east": return PLACEMENT_DIRECTIONS.get("south");
+                case "south": return PLACEMENT_DIRECTIONS.get("west");
+                case "west": return PLACEMENT_DIRECTIONS.get("north");
+                default: return null;
+            }
+        }
+        switch (name) {
+            case "north": return PLACEMENT_DIRECTIONS.get("west");
+            case "west": return PLACEMENT_DIRECTIONS.get("south");
+            case "south": return PLACEMENT_DIRECTIONS.get("east");
+            case "east": return PLACEMENT_DIRECTIONS.get("north");
+            default: return null;
+        }
+    }
+
+    static String stewEffectsText(List<String[]> entries) {
+        if (entries == null)
+            return "-";
+        List<String> parts = new ArrayList<>();
+        for (String[] entry : entries)
+            parts.add(entry[0] + "=" + entry[1]);
+        return String.join(";", parts);
+    }
 
     /**
      * {@code BlockStateBase.isSignalSource()}, the hook vanilla's signal queries ask before they

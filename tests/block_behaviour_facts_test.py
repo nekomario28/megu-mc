@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pinned per-block `friction` and `redstoneComponent`: artifact anchors, pin parity,
-parser shapes.
+"""Pinned per-block `friction`, `redstoneComponent`, `suspiciousStewEffects`,
+`walkPathLand` and `placementFacing`: artifact anchors, pin parity, parser shapes.
 
 The first column this file guards is `BlockBehaviour.getFriction()`, the value
 `BlockBehaviour.Properties.friction(...)` sets and `Entity.move` multiplies the
@@ -20,15 +20,33 @@ boundary, because the boundary is the point: a comparator-readable container
 (`chest`, `barrel`, `furnace`) lets a comparator read it but reacts to nothing, so
 its placement must not wake a redstone pass.
 
+The three columns added with extractor_version 6 are guarded the same way:
+
+  suspiciousStewEffects  `SuspiciousEffectHolder.getSuspiciousEffects()`, the component the
+                         suspicious-stew recipe copies into the bowl: all fourteen flowers
+                         with the jar's effect id and duration, and a plain block or a
+                         mushroom answering "no effect" (the recipe's own input test).
+  walkPathLand           `BlockStateBase.isPathfindable(PathComputationType.LAND)`, the last
+                         predicate `WalkNodeEvaluator.getPathTypeFromState` asks, folded into
+                         one rule per block. Both sides of the boundary are pinned — a
+                         comparator, a carpet, a bud and a ladder are passable, stone, a slab
+                         and a moving piston are not — plus the only two non-constant shapes
+                         (a gate's `open`, snow's `layers < 5`).
+  placementFacing        `Block.getStateForPlacement`'s facing formula: the retired Rust list's
+                         whole membership answers opposite_horizontal, and the neighbours that
+                         must not be folded into it (an anvil rotates, stairs and a decorated
+                         pot keep the direction, a dispenser flips the nearest direction, a
+                         shulker box takes the clicked face) are pinned beside it.
+
 Groups are separated by what they need:
 
   ArtifactFacts    the generated artifact alone. Skips with a printed reason in a
                    checkout that carries no generated data.
   PinParity        the tracked digest manifest against the artifact. No jar.
   ParserShapes     synthetic oracle rows. Proves a row without a column, or a
-                   value outside the vanilla range or not a boolean, fails instead
-                   of being absorbed as the `0.6`/`false` default — the difference
-                   between a measured column and a plausible one.
+                   value outside the vanilla range or not a boolean or outside the
+                   vocabulary, fails instead of being absorbed as a default — the
+                   difference between a measured column and a plausible one.
   GeneratorParity  the pinned 1.21.1 server jar. Regenerates the artifact and
                    compares the bytes, so the table cannot drift from the oracle
                    that produced it. Skips with a printed reason without the jar.
@@ -63,6 +81,62 @@ FRICTION_OVERRIDES = {
 # `getJumpFactor` is 0.5 for honey, while their friction stays at the default.
 SPEED_FACTOR_BLOCKS = {"soul_sand": 0.4, "honey_block": 0.4}
 JUMP_FACTOR_BLOCKS = {"honey_block": 0.5}
+# `SuspiciousEffectHolder.getSuspiciousEffects()`: every flower, its effect id and its
+# duration in game ticks. Vanilla's whole set — a flower that gains a second effect or a
+# different duration is a change this table must not absorb silently.
+STEW_FLOWERS = {
+    "oxeye_daisy": ("regeneration", 160),
+    "cornflower": ("jump_boost", 120),
+    "lily_of_the_valley": ("poison", 240),
+    "wither_rose": ("wither", 160),
+    "poppy": ("night_vision", 100),
+    "torchflower": ("night_vision", 100),
+    "dandelion": ("saturation", 7),
+    "blue_orchid": ("saturation", 7),
+    "allium": ("fire_resistance", 80),
+    "azure_bluet": ("blindness", 160),
+    "red_tulip": ("weakness", 180),
+    "pink_tulip": ("weakness", 180),
+    "orange_tulip": ("weakness", 180),
+    "white_tulip": ("weakness", 180),
+}
+# `BlockStateBase.isPathfindable(LAND)` on the default state: the passable partial shapes and
+# the fluids on one side, the solid shapes (and the moving piston the retired Rust code had to
+# special-case by name) on the other.
+LAND_PASSABLE = ("air", "amethyst_cluster", "azalea", "flowering_azalea", "comparator",
+                 "daylight_detector", "repeater", "large_amethyst_bud", "medium_amethyst_bud",
+                 "small_amethyst_bud", "moss_carpet", "white_carpet", "pitcher_crop",
+                 "sculk_shrieker", "turtle_egg", "ladder", "water", "lava", "pink_petals",
+                 "small_dripleaf")
+LAND_BLOCKED = ("stone", "oak_planks", "oak_slab", "oak_stairs", "moving_piston",
+                "piston_head", "oak_fence", "cobblestone_wall", "chest", "lectern",
+                "decorated_pot")
+# The three families whose states answer differently, and nothing else in the pinned version:
+# a gate's `open`, a door's and a trapdoor's `open`, and snow's layer threshold.
+LAND_OPEN_RULE = ("oak_door", "iron_door", "waxed_copper_door", "oak_trapdoor",
+                  "iron_trapdoor", "oak_fence_gate", "crimson_fence_gate")
+# `getStateForPlacement`'s facing formula, pinned from both sides: the retired Rust list's
+# whole membership, and the neighbours a name-shaped approximation gets wrong.
+PLACEMENT_OPPOSITE = ("furnace", "smoker", "blast_furnace", "stonecutter", "loom", "lectern",
+                      "carved_pumpkin", "jack_o_lantern", "end_portal_frame", "bee_nest",
+                      "beehive", "chiseled_bookshelf", "big_dripleaf", "small_dripleaf",
+                      "white_glazed_terracotta", "black_glazed_terracotta", "vault")
+PLACEMENT_OTHER = {
+    "anvil": "right_horizontal",
+    "chipped_anvil": "right_horizontal",
+    "oak_stairs": "horizontal",
+    "oak_door": "horizontal",
+    "oak_fence_gate": "horizontal",
+    "decorated_pot": "horizontal",
+    "dispenser": "vertical_up",
+    "piston": "vertical_up",
+    "observer": "vertical_down",
+    "shulker_box": "clicked_face",
+    "hopper": "probe_dependent",
+    "piston_head": "fixed_north",
+    "stone": None,
+    "jukebox": None,
+}
 
 
 def block_rows():
@@ -85,12 +159,16 @@ def behaviour_row(**overrides):
         "openSound": "-",
         "closeSound": "-",
         "redstoneComponent": "false",
+        "suspiciousStewEffects": "-",
+        "walkPathLand": "=false",
+        "placementFacing": "-",
     }
     fields.update(overrides)
     return "\t".join(["B", fields["name"], fields["push"], fields["instrument"],
                       fields["blockEntityType"], fields["slots"], fields["friction"],
                       fields["openSound"], fields["closeSound"],
-                      fields["redstoneComponent"]])
+                      fields["redstoneComponent"], fields["suspiciousStewEffects"],
+                      fields["walkPathLand"], fields["placementFacing"]])
 
 
 def parse_rows(*rows, blocks=("stone", "ice"), proto_items=()):
@@ -188,6 +266,61 @@ class ArtifactFacts(unittest.TestCase):
                      "piston_head", "moving_piston"):
             self.assertFalse(self.rows[name]["redstoneComponent"], name)
 
+    def test_the_stew_column_carries_every_flower_and_the_jar_values(self):
+        flowers = {name: row["suspiciousStewEffects"] for name, row in self.rows.items()
+                   if row["suspiciousStewEffects"]}
+        # The column's whole membership: exactly the effect holders, and each of them one
+        # entry with the jar's effect and duration.
+        self.assertEqual(sorted(flowers), sorted(STEW_FLOWERS))
+        for name, (effect, duration) in STEW_FLOWERS.items():
+            self.assertEqual(flowers[name], [{"effect": effect, "duration": duration}], name)
+
+    def test_the_stew_column_answers_no_effect_for_anything_else(self):
+        # The recipe's own input test: a mushroom, a sapling or a plain block contributes no
+        # effect, so the crafting special recipe refuses it instead of brewing a stew.
+        for name in ("red_mushroom", "brown_mushroom", "stone", "oak_sapling", "sunflower"):
+            self.assertIsNone(self.rows[name]["suspiciousStewEffects"], name)
+
+    def test_the_land_rule_column_covers_the_pathfindable_boundary(self):
+        for name in LAND_PASSABLE:
+            self.assertEqual(self.rows[name]["walkPathLand"],
+                             {"rule": "constant", "value": True}, name)
+        for name in LAND_BLOCKED:
+            self.assertEqual(self.rows[name]["walkPathLand"],
+                             {"rule": "constant", "value": False}, name)
+
+    def test_the_land_rule_column_names_the_two_state_shapes(self):
+        # Doors, trapdoors and fence gates answer their `open` property; snow answers
+        # `layers < 5`. Those are the only two rules that are not a constant, and the set is
+        # exactly the tags the LAND fallback's callers own.
+        for name in LAND_OPEN_RULE:
+            self.assertEqual(self.rows[name]["walkPathLand"],
+                             {"rule": "property", "property": "open"}, name)
+        self.assertEqual(self.rows["snow"]["walkPathLand"],
+                         {"rule": "below", "property": "layers", "below": 5})
+        shaped = {name: row["walkPathLand"] for name, row in self.rows.items()
+                  if row["walkPathLand"]["rule"] != "constant"}
+        self.assertEqual(len(shaped), 52)
+        for name in shaped:
+            if name == "snow":
+                continue
+            self.assertTrue(name.endswith(("_door", "_trapdoor", "_fence_gate")), name)
+        # Every block carries a rule, so a consumer never falls back to an approximation for a
+        # vanilla block.
+        self.assertTrue(all(row["walkPathLand"] for row in self.rows.values()))
+
+    def test_the_placement_facing_column_pins_both_sides_of_the_formula(self):
+        for name in PLACEMENT_OPPOSITE:
+            self.assertEqual(self.rows[name]["placementFacing"], "opposite_horizontal", name)
+        for name, token in PLACEMENT_OTHER.items():
+            self.assertEqual(self.rows[name]["placementFacing"], token, name)
+
+    def test_only_the_blocks_with_a_facing_property_carry_a_placement_facing(self):
+        carrying = {name for name, row in self.rows.items() if row["placementFacing"]}
+        self.assertEqual(len(carrying), 282)
+        for name in ("stone", "oak_planks", "water", "jukebox", "mangrove_roots"):
+            self.assertNotIn(name, carrying)
+
 
 class PinParity(unittest.TestCase):
     """The tracked manifest is exactly what the generator writes for this artifact."""
@@ -248,6 +381,57 @@ class ParserShapes(unittest.TestCase):
         for value in ("yes", "1", ""):
             with self.assertRaises(SystemExit):
                 parse_rows(behaviour_row(redstoneComponent=value))
+
+    def test_parser_keeps_the_suspicious_stew_effect_column(self):
+        facts = parse_rows(
+            behaviour_row(name="poppy", suspiciousStewEffects="night_vision=100"),
+            behaviour_row(name="ice", instrument="chime", friction="0.98"),
+            blocks=("poppy", "ice"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertEqual(rows["poppy"]["suspiciousStewEffects"],
+                         [{"effect": "night_vision", "duration": 100}])
+        # A block that is not a holder answers `null`, not an empty list: the recipe's input
+        # test asks "does this carry effects", and an empty list is a broken row.
+        self.assertIsNone(rows["ice"]["suspiciousStewEffects"])
+
+    def test_parser_rejects_a_malformed_stew_column(self):
+        for value in ("night_vision", "night_vision=", "=100", "night_vision=0",
+                      "night_vision=999999", "Night Vision=100",
+                      "night_vision=100;night_vision=80", ""):
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(suspiciousStewEffects=value))
+
+    def test_parser_keeps_the_land_rule_column(self):
+        facts = parse_rows(
+            behaviour_row(name="stone", walkPathLand="=false"),
+            behaviour_row(name="ice", instrument="chime", walkPathLand="open=true"),
+            behaviour_row(name="snow", instrument="snare", walkPathLand="layers<5"),
+            blocks=("stone", "ice", "snow"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertEqual(rows["stone"]["walkPathLand"], {"rule": "constant", "value": False})
+        self.assertEqual(rows["ice"]["walkPathLand"], {"rule": "property", "property": "open"})
+        self.assertEqual(rows["snow"]["walkPathLand"],
+                         {"rule": "below", "property": "layers", "below": 5})
+
+    def test_parser_rejects_a_malformed_land_rule(self):
+        for value in ("", "true", "=maybe", "open=false", "layers", "layers<",
+                      "layers<99", "layers<-1", "Open=true"):
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(walkPathLand=value))
+
+    def test_parser_keeps_the_placement_facing_column(self):
+        facts = parse_rows(
+            behaviour_row(name="stone", placementFacing="opposite_horizontal"),
+            behaviour_row(name="ice", instrument="chime", placementFacing="fixed_south"),
+            blocks=("stone", "ice"))
+        rows = {row["name"]: row for row in facts["blocks"]}
+        self.assertEqual(rows["stone"]["placementFacing"], "opposite_horizontal")
+        self.assertEqual(rows["ice"]["placementFacing"], "fixed_south")
+
+    def test_parser_rejects_a_placement_facing_outside_the_vocabulary(self):
+        for value in ("sideways", "fixed_north_east", "Opposite_Horizontal", "north", ""):
+            with self.assertRaises(SystemExit):
+                parse_rows(behaviour_row(placementFacing=value))
 
 
 class GeneratorParity(unittest.TestCase):

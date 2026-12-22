@@ -171,47 +171,30 @@ pub(crate) fn classify_block_state_path_type(
     }
 }
 
-// LAND dispatch for the states which reach the fallback in getPathTypeFromState.
-// For those states, the pinned 1.21.1 collision-emptiness predicate agrees with
-// LAND except for moving pistons and the passable partial shapes below.
+/// LAND dispatch for the states which reach the fallback in `getPathTypeFromState`:
+/// `BlockStateBase.isPathfindable(PathComputationType.LAND)`, the predicate vanilla asks last
+/// (it answers `BLOCKED` when the predicate is false and `OPEN`/`WATER` when it is true).
+///
+/// The answer comes from `assets/block_behaviour_facts_1211.json`'s `walkPathLand` column, which
+/// the oracle folded from all 26,684 states, so the three families whose states disagree come
+/// from the artifact as well: door, trapdoor and fence-gate states answer their `open` property
+/// and snow answers `layers < 5`. This function therefore carries no block names, no tag tests
+/// and no per-state formula of its own.
 fn land_pathfindable(reg: &crate::block_registry::BReg, state: u32, name: &str) -> bool {
-    if reg.is_collision_empty(state) {
-        return name != "minecraft:moving_piston";
+    use crate::WalkPathLand;
+    match crate::block_behaviour_facts().and_then(|facts| facts.walk_path_land(name)) {
+        Some(WalkPathLand::Constant(answer)) => answer,
+        Some(WalkPathLand::Property(property)) => {
+            reg.get_prop(state, property).as_deref() == Some("true")
+        }
+        Some(WalkPathLand::Below { property, below }) => reg
+            .get_prop(state, property)
+            .and_then(|value| value.parse::<u8>().ok())
+            .is_some_and(|value| value < below),
+        // No artifact: the collision-emptiness predicate this column replaced, and the loader's
+        // own missing-artifact line is what reports it.
+        None => reg.is_collision_empty(state) && name != "minecraft:moving_piston",
     }
-    if name == "minecraft:snow" {
-        return reg
-            .get_prop(state, "layers")
-            .and_then(|layers| layers.parse::<u8>().ok())
-            .is_some_and(|layers| layers < 5);
-    }
-    // DEBT (AGENTS.md exception): the vanilla owner is
-    // `WalkNodeEvaluator.getBlockPathTypeStatic` -> `getPathTypeFromState`, whose LAND
-    // answer is `!state.isCollisionShapeFullBlock(...)` plus the class-specific
-    // overrides this list approximates for the partial shapes the collision table does
-    // not classify. The tags below are real datapack data; the `matches!` names are not,
-    // and no oracle exports "LAND path type" per state. The missing extractor is a
-    // WalkNodeEvaluator oracle (run against a fixed getter like
-    // `tools/block-state-facts-oracle` does) — reading `isPathfindable` alone would
-    // answer the wrong half of the predicate.
-    reg.in_tag(state, "minecraft:climbable")
-        || reg.in_tag(state, "minecraft:candles")
-        || reg.in_tag(state, "minecraft:wool_carpets")
-        || matches!(
-            name,
-            "minecraft:amethyst_cluster"
-                | "minecraft:azalea"
-                | "minecraft:comparator"
-                | "minecraft:daylight_detector"
-                | "minecraft:flowering_azalea"
-                | "minecraft:large_amethyst_bud"
-                | "minecraft:medium_amethyst_bud"
-                | "minecraft:moss_carpet"
-                | "minecraft:pitcher_crop"
-                | "minecraft:repeater"
-                | "minecraft:sculk_shrieker"
-                | "minecraft:small_amethyst_bud"
-                | "minecraft:turtle_egg"
-        )
 }
 
 /// Reads protocol block states from a dimension or a bounded snapshot.
@@ -4564,6 +4547,56 @@ mod mob_ai_tests {
             digest.update_str(&format!("{path_type:?}\n"));
         }
         assert_eq!(digest.finish(), 0x54a74560ce1a30cc);
+    }
+
+    /// The LAND fallback answers from the artifact's folded `walkPathLand` rules, so both
+    /// non-constant shapes and the passable partial shapes the retired name list approximated
+    /// are pinned through the production classifier rather than through a helper.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn land_path_dispatch_reads_the_folded_rules() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        use BlockPathType::*;
+        let registry = crate::block_registry::breg().unwrap();
+        for (name, props, expected) in [
+            // The two state shapes the artifact names: a gate's `open` state, and snow's
+            // `layers < 5` threshold.
+            ("oak_fence_gate", &[("open", "false")][..], Fence),
+            ("oak_fence_gate", &[("open", "true")], Open),
+            ("snow", &[("layers", "4")], Open),
+            ("snow", &[("layers", "5")], Blocked),
+            ("snow", &[("layers", "8")], Blocked),
+            // The passable partial shapes the collision table does not classify, which the
+            // retired `matches!` list spelled by name.
+            ("amethyst_cluster", &[], Open),
+            ("azalea", &[], Open),
+            ("comparator", &[], Open),
+            ("daylight_detector", &[], Open),
+            ("flowering_azalea", &[], Open),
+            ("large_amethyst_bud", &[], Open),
+            ("medium_amethyst_bud", &[], Open),
+            ("moss_carpet", &[], Open),
+            ("pitcher_crop", &[("age", "3"), ("half", "lower")], Open),
+            ("sculk_shrieker", &[], Open),
+            ("small_amethyst_bud", &[], Open),
+            ("turtle_egg", &[], Open),
+            ("ladder", &[], Open),
+            // And the neighbours: a solid shape stays blocked, including the moving piston the
+            // old approximation had to exempt by name.
+            ("stone", &[], Blocked),
+            ("oak_slab", &[], Blocked),
+            ("oak_stairs", &[], Blocked),
+            ("moving_piston", &[], Blocked),
+        ] {
+            let state = state(name, props);
+            assert_eq!(
+                classify_block_state_path_type(registry, state),
+                expected,
+                "{name} {props:?}"
+            );
+        }
     }
 
     #[test]

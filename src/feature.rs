@@ -7230,6 +7230,7 @@ mod empty_registry_tests {
     #[cfg(megu_vanilla_data)]
     #[test]
     fn preset_biome_tags_match_the_pinned_possible_biome_sets() {
+        use super::{jarr, jparse, preset_biomes, NoisePreset, J};
         // Reads the process-global pack inventory; serialized on the world guard.
         let _guard = crate::world_guard();
         let asset = crate::structure_transform::pinned_data_bytes("assets/feature_order_1211.json")

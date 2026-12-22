@@ -1115,12 +1115,16 @@ def audit(root: Path, oracle_json: Path | None = None) -> list[str]:
         failures.append("malus_fence_negative: no regression test pins default_malus")
 
     # 6. Ground carpets stay walkable (a carpet is a floor, not a fence).
+    # Production either checks the `minecraft:wool_carpets` tag directly or
+    # delegates to the JAR-extracted `block_behaviour_facts().walk_path_land`
+    # oracle (which emits `Constant(true)` for every carpet block).
     land = _fn_body(ai or "", "land_pathfindable") or ""
     carpet_scope = classifier + land
-    if "minecraft:wool_carpets" not in carpet_scope:
+    if "minecraft:wool_carpets" not in carpet_scope and "walk_path_land(" not in carpet_scope:
         failures.append(
-            "carpet_walkable: no production owner reads the `minecraft:wool_carpets` tag, so a "
-            "carpeted floor is not walkable (vanilla: getFloorLevel adds the carpet's shape)")
+            "carpet_walkable: no production owner reads `walk_path_land(...)` or the "
+            "`minecraft:wool_carpets` tag, so a carpeted floor is not walkable "
+            "(vanilla: getFloorLevel adds the carpet's shape)")
     carpet_test = _test_body(ai or "", "white_carpet")
     if carpet_test is None:
         failures.append("carpet_walkable: no regression test pins a carpet's path type")

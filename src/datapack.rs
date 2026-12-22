@@ -6351,12 +6351,14 @@ static BLOCK_BEHAVIOUR_FACTS: OnceLock<Option<BlockBehaviourFacts>> = OnceLock::
 /// rejected instead of being read as data.
 const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
 /// Format and extractor versions the loader understands. The `friction`,
-/// `openSound`/`closeSound` and `redstoneComponent` columns are additive — a row without
-/// them still loads and answers the builder default, "no sound" and "not a redstone
-/// device" — so `format` stays 1; `extractor_version` moves with each column so an
-/// artifact written before one existed cannot pass as one whose every block carries it.
+/// `openSound`/`closeSound`, `redstoneComponent`, `suspiciousStewEffects`, `walkPathLand` and
+/// `placementFacing` columns are additive — a row without them still loads and answers the
+/// builder default, "no sound", "not a redstone device", "no suspicious stew effect", "no
+/// pathfinding answer" and "no placement facing" — so `format` stays 1; `extractor_version`
+/// moves with each column so an artifact written before one existed cannot pass as one whose
+/// every block carries it.
 const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
-const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 5;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 6;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -6403,6 +6405,94 @@ pub(crate) struct BlockBehaviourFact {
     /// comparator can read but nothing else reacts to (`chest`, `barrel`, `furnace`, ...) is
     /// not a device, so its placement does not wake a redstone pass.
     pub(crate) redstone_component: bool,
+    /// `SuspiciousEffectHolder.getSuspiciousEffects()`: what the suspicious-stew recipe copies
+    /// into the bowl. `None` for a block that is not an effect holder (and for a row written
+    /// before the column existed), which is the answer the recipe's own input test asks.
+    pub(crate) suspicious_stew_effects: Option<&'static [StewEffect]>,
+    /// The rule that reproduces `BlockStateBase.isPathfindable(PathComputationType.LAND)` for
+    /// every state of the block — the predicate `WalkNodeEvaluator.getPathTypeFromState` asks
+    /// last. `None` only when the row predates the column.
+    pub(crate) walk_path_land: Option<WalkPathLand>,
+    /// How `Block.getStateForPlacement(BlockPlaceContext)` derives `FACING`, or `None` when the
+    /// block's default state carries no `facing` property (and for a row written before the
+    /// column existed).
+    pub(crate) placement_facing: Option<PlacementFacing>,
+}
+
+/// One `SuspiciousStewEffects.Entry`: a `MobEffect` registry id (bare, no namespace) and the
+/// effect's duration in game ticks.
+pub(crate) struct StewEffect {
+    pub(crate) effect: &'static str,
+    pub(crate) duration: i32,
+}
+
+/// The `walkPathLand` column's rule vocabulary. Each variant reproduces
+/// `BlockStateBase.isPathfindable(PathComputationType.LAND)` for every state of one block, so a
+/// caller answers the predicate from one rule instead of a per-state copy of a boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkPathLand {
+    /// Every state of the block answers the same.
+    Constant(bool),
+    /// The answer is this boolean property's value: doors, trapdoors and fence gates answer
+    /// their `open` state.
+    Property(&'static str),
+    /// The answer is `value < below` on this integer property: snow answers `layers < 5`.
+    Below { property: &'static str, below: u8 },
+}
+
+/// The `placementFacing` column's vocabulary: how the block's own
+/// `getStateForPlacement` derives `FACING` from the placement context, measured by probing
+/// three horizontal directions against all six clicked faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementFacing {
+    /// The opposite of the player's horizontal direction (a furnace, a lectern, glazed
+    /// terracotta).
+    OppositeHorizontal,
+    /// The player's horizontal direction itself (stairs, doors, fence gates, a decorated pot).
+    Horizontal,
+    /// That direction rotated clockwise (an anvil).
+    RightHorizontal,
+    /// That direction rotated counter-clockwise.
+    LeftHorizontal,
+    /// The clicked face (a shulker box).
+    ClickedFace,
+    /// The nearest looking direction, flipped (a dispenser, a piston, a barrel).
+    VerticalUp,
+    /// The nearest looking direction, unflipped (an observer).
+    VerticalDown,
+    /// One absolute direction whatever the context, and a block no player places (a piston
+    /// head).
+    Fixed(&'static str),
+    /// A formula the vocabulary does not name (a hopper flips the clicked face except on the
+    /// top face, which is the horizontal direction).
+    ProbeDependent,
+    /// The block answered no placement state.
+    NoState,
+}
+
+impl PlacementFacing {
+    /// The artifact token for this answer, or `None` for a token outside the vocabulary (which
+    /// a reader treats as "no fact" rather than as one of the answers).
+    fn from_token(token: &str) -> Option<PlacementFacing> {
+        Some(match token {
+            "opposite_horizontal" => PlacementFacing::OppositeHorizontal,
+            "horizontal" => PlacementFacing::Horizontal,
+            "right_horizontal" => PlacementFacing::RightHorizontal,
+            "left_horizontal" => PlacementFacing::LeftHorizontal,
+            "clicked_face" => PlacementFacing::ClickedFace,
+            "vertical_up" => PlacementFacing::VerticalUp,
+            "vertical_down" => PlacementFacing::VerticalDown,
+            "fixed_north" => PlacementFacing::Fixed("north"),
+            "fixed_south" => PlacementFacing::Fixed("south"),
+            "fixed_east" => PlacementFacing::Fixed("east"),
+            "fixed_west" => PlacementFacing::Fixed("west"),
+            "fixed_up" => PlacementFacing::Fixed("up"),
+            "fixed_down" => PlacementFacing::Fixed("down"),
+            "probe_dependent" => PlacementFacing::ProbeDependent,
+            "none" => PlacementFacing::NoState,
+            _ => return None,
+        })
+    }
 }
 
 /// The per-item behaviour facts a consumer needs.
@@ -6470,6 +6560,32 @@ impl BlockBehaviourFacts {
         self.block(name).is_some_and(|fact| fact.redstone_component)
     }
 
+    /// `SuspiciousEffectHolder.getSuspiciousEffects()` for a block id that is bare or
+    /// `minecraft:`-prefixed: the effect list the suspicious-stew recipe copies into the bowl.
+    ///
+    /// `None` means the block is not an effect holder (or the artifact predates the column), and
+    /// that is exactly the answer the recipe's input test asks — a mushroom, a bowl or a modded
+    /// block is not a flower.
+    pub(crate) fn suspicious_stew_effects(&self, name: &str) -> Option<&'static [StewEffect]> {
+        self.block(name).and_then(|fact| fact.suspicious_stew_effects)
+    }
+
+    /// The rule that reproduces `BlockStateBase.isPathfindable(PathComputationType.LAND)` for
+    /// every state of the block, or `None` for an id outside the artifact.
+    ///
+    /// A caller needs the rule rather than a value because three vanilla families answer their
+    /// states differently: doors, trapdoors and fence gates answer their `open` property and snow
+    /// answers `layers < 5`. Both come out of the artifact, so the caller carries no formula.
+    pub(crate) fn walk_path_land(&self, name: &str) -> Option<WalkPathLand> {
+        self.block(name).and_then(|fact| fact.walk_path_land)
+    }
+
+    /// How the block's `getStateForPlacement` derives `FACING`, or `None` when the block has no
+    /// `facing` property or the artifact predates the column.
+    pub(crate) fn placement_facing(&self, name: &str) -> Option<PlacementFacing> {
+        self.block(name).and_then(|fact| fact.placement_facing)
+    }
+
     /// Parse one artifact document. Header fields are checked here, not at the call
     /// site, so every consumer gets the same fail-closed answer.
     fn parse(bytes: &[u8]) -> Result<BlockBehaviourFacts, String> {
@@ -6525,6 +6641,12 @@ impl BlockBehaviourFacts {
                 // `false`, which is the answer for "not a vanilla redstone device" that a
                 // consumer may act on, never a signal to wake a pass.
                 redstone_component: crate::json::jbool(row, "redstoneComponent", false),
+                suspicious_stew_effects: behaviour_stew_effects(row, "suspiciousStewEffects")
+                    .map_err(|error| format!("{name}: {error}"))?,
+                walk_path_land: behaviour_walk_path_land(row, "walkPathLand")
+                    .map_err(|error| format!("{name}: {error}"))?,
+                placement_facing: behaviour_placement_facing(row, "placementFacing")
+                    .map_err(|error| format!("{name}: {error}"))?,
             };
             if blocks.insert(leak_str(name), fact).is_some() {
                 return Err("artifact repeats a block name".to_string());
@@ -6577,6 +6699,89 @@ fn behaviour_number(row: &J, key: &str) -> Option<f64> {
         Some(J::Num(value)) => Some(*value),
         _ => None,
     }
+}
+
+/// The `suspiciousStewEffects` column: `null` for a block that is not a
+/// `SuspiciousEffectHolder`, else the `SuspiciousStewEffects` entries in the jar's own order.
+///
+/// An empty list, a missing effect id and a duration outside the tick range are broken rows
+/// rather than "no effect": the column either names the effects vanilla copies into the stew or
+/// says the block has none.
+fn behaviour_stew_effects(row: &J, key: &str) -> Result<Option<&'static [StewEffect]>, String> {
+    let entries = match crate::json::js(row, key) {
+        None | Some(J::Null) => return Ok(None),
+        Some(J::Arr(entries)) => entries,
+        Some(_) => return Err(format!("{key} is not a list")),
+    };
+    if entries.is_empty() {
+        return Err(format!("{key} is an empty list"));
+    }
+    let mut effects = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let effect = behaviour_text(entry, "effect").ok_or("stew effect without an id")?;
+        let duration = behaviour_number(entry, "duration")
+            .ok_or("stew effect without a duration")?;
+        if !(1.0..=100_000.0).contains(&duration) || duration.fract() != 0.0 {
+            return Err(format!("stew effect duration {duration} out of range"));
+        }
+        effects.push(StewEffect { effect: leak_str(effect), duration: duration as i32 });
+    }
+    for (index, entry) in effects.iter().enumerate() {
+        if effects[..index].iter().any(|earlier| earlier.effect == entry.effect) {
+            return Err(format!("{key} repeats an effect"));
+        }
+    }
+    Ok(Some(Box::leak(effects.into_boxed_slice())))
+}
+
+/// The `walkPathLand` column: the folded `isPathfindable(LAND)` rule for the block.
+///
+/// The three rules the extractor can write are the three shapes vanilla answers in —
+/// a constant, a boolean property, or an integer threshold — so an unknown rule is a broken row,
+/// not a value to guess at.
+fn behaviour_walk_path_land(row: &J, key: &str) -> Result<Option<WalkPathLand>, String> {
+    let rule = match crate::json::js(row, key) {
+        None | Some(J::Null) => return Ok(None),
+        Some(value) => behaviour_text(value, "rule").ok_or(format!("{key} without a rule"))?,
+    };
+    let value = crate::json::js(row, key).ok_or(format!("{key} disappeared"))?;
+    let property = || {
+        behaviour_text(value, "property")
+            .ok_or(format!("{key} {rule} rule without a property"))
+    };
+    match rule.as_str() {
+        "constant" => {
+            let flag = match crate::json::js(value, "value") {
+                Some(J::Num(number)) => *number != 0.0,
+                Some(J::Str(text)) => text == "true",
+                _ => return Err(format!("{key} constant without a boolean value")),
+            };
+            Ok(Some(WalkPathLand::Constant(flag)))
+        }
+        "property" => Ok(Some(WalkPathLand::Property(leak_str(property()?)))),
+        "below" => {
+            let below = behaviour_number(value, "below")
+                .ok_or(format!("{key} below rule without a bound"))?;
+            if !(0.0..=255.0).contains(&below) || below.fract() != 0.0 {
+                return Err(format!("{key} bound {below} out of range"));
+            }
+            Ok(Some(WalkPathLand::Below { property: leak_str(property()?), below: below as u8 }))
+        }
+        other => Err(format!("{key} rule {other} is not one of constant/property/below")),
+    }
+}
+
+/// The `placementFacing` column: how the block's own `getStateForPlacement` derives `FACING`.
+///
+/// `null` is "this block has no `facing` property"; a token outside the vocabulary is a broken
+/// row, because a consumer must never mistake an unknown answer for one it acts on.
+fn behaviour_placement_facing(row: &J, key: &str) -> Result<Option<PlacementFacing>, String> {
+    let Some(token) = behaviour_text(row, key) else {
+        return Ok(None);
+    };
+    PlacementFacing::from_token(&token)
+        .map(Some)
+        .ok_or(format!("{key} {token} is not in the vocabulary"))
 }
 
 /// The bare-name key for a registry id: `minecraft:oak_planks` -> `oak_planks`, a
@@ -6670,19 +6875,30 @@ mod block_behaviour_facts_tests {
     /// the loader's header and key handling without the generated artifact. Only `stone`
     /// carries `friction` and only `oak_door` carries `redstoneComponent`, so the same
     /// document pins each column and the answer for a row written before it existed.
+    /// A minimal provenance-valid document with three blocks and two items, used to prove
+    /// the loader's header and key handling without the generated artifact. Only `stone`
+    /// carries `friction`, only `oak_door` carries `redstoneComponent`, only `stone` carries
+    /// `suspiciousStewEffects` (an empty list would be a broken row), only `oak_door` carries a
+    /// non-constant `walkPathLand` rule and only `oak_door` carries `placementFacing`. That pins
+    /// each column's shape and the answer for a row written before the column existed; which
+    /// block carries which answer here is not a claim about vanilla.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":5,
+        r#"{"format":1,"extractor_version":6,
             "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "blocks":[
               {"name":"stone","pushReaction":"normal","instrument":"basedrum",
-               "blockEntityType":null,"containerSlots":0,"friction":0.98},
+               "blockEntityType":null,"containerSlots":0,"friction":0.98,
+               "suspiciousStewEffects":[{"effect":"regeneration","duration":160}],
+               "walkPathLand":{"rule":"constant","value":false}},
               {"name":"chest","pushReaction":"normal","instrument":"bass",
                "blockEntityType":"minecraft:chest","containerSlots":27},
               {"name":"oak_door","pushReaction":"normal","instrument":"bass",
                "blockEntityType":null,"containerSlots":0,
                "openSound":"block.wooden_door.open","closeSound":"block.wooden_door.close",
-               "redstoneComponent":true}],
+               "redstoneComponent":true,
+               "walkPathLand":{"rule":"property","property":"open"},
+               "placementFacing":"horizontal"}],
             "items":[
               {"name":"apple","nutrition":4,"saturation":2.4,"composterChance":0.65,
                "burnTicks":0},
@@ -6752,6 +6968,104 @@ mod block_behaviour_facts_tests {
         assert!(!facts.is_redstone_component("chest"));
         // A modded id has no vanilla fact at all.
         assert!(!facts.is_redstone_component("create:oak_door"));
+    }
+
+    #[test]
+    fn facts_loader_reads_the_suspicious_stew_effect_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        let effects = facts.suspicious_stew_effects("stone").expect("stone carries effects");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect, "regeneration");
+        assert_eq!(effects[0].duration, 160);
+        assert_eq!(facts.suspicious_stew_effects("minecraft:stone").map(|effects| effects.len()),
+                   Some(1));
+        // A block that is not a `SuspiciousEffectHolder` and a row written before the column
+        // both answer "no effect", which is exactly the recipe's own input test.
+        assert!(facts.suspicious_stew_effects("chest").is_none());
+        assert!(facts.suspicious_stew_effects("create:stone").is_none());
+
+        // A broken row is not "no effect": an empty list, a missing id and a duration outside
+        // the tick range all fail the whole document.
+        for (from, to) in [
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]", "[]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]", "[{\"duration\":160}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]", "[{\"effect\":\"regeneration\"}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]",
+             "[{\"effect\":\"regeneration\",\"duration\":0}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]",
+             "[{\"effect\":\"regeneration\",\"duration\":-5}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]",
+             "[{\"effect\":\"regeneration\",\"duration\":160},{\"effect\":\"regeneration\",\"duration\":80}]"),
+        ] {
+            let edited = fixture().replacen(from, to, 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                    "{to} is not a SuspiciousStewEffects list");
+        }
+    }
+
+    #[test]
+    fn facts_loader_reads_the_walk_path_land_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        assert_eq!(facts.walk_path_land("stone"), Some(WalkPathLand::Constant(false)));
+        assert_eq!(facts.walk_path_land("minecraft:stone"), Some(WalkPathLand::Constant(false)));
+        assert_eq!(facts.walk_path_land("oak_door"), Some(WalkPathLand::Property("open")));
+        // A row written before the column and a modded id answer no rule at all.
+        assert_eq!(facts.walk_path_land("chest"), None);
+        assert_eq!(facts.walk_path_land("create:stone"), None);
+
+        // The threshold rule and the vocabulary are read from the artifact's own words.
+        let threshold = fixture().replacen("{\"rule\":\"property\",\"property\":\"open\"}",
+                                           "{\"rule\":\"below\",\"property\":\"layers\",\"below\":5}", 1);
+        let facts = BlockBehaviourFacts::parse(threshold.as_bytes()).expect("threshold parses");
+        assert_eq!(facts.walk_path_land("oak_door"),
+                   Some(WalkPathLand::Below { property: "layers", below: 5 }));
+
+        for (from, to) in [
+            ("{\"rule\":\"constant\",\"value\":false}", "{\"rule\":\"guessed\",\"value\":false}"),
+            ("{\"rule\":\"constant\",\"value\":false}", "{\"rule\":\"constant\"}"),
+            ("{\"rule\":\"property\",\"property\":\"open\"}", "{\"rule\":\"property\"}"),
+            ("{\"rule\":\"property\",\"property\":\"open\"}", "{\"rule\":\"below\",\"property\":\"open\"}"),
+            ("{\"rule\":\"property\",\"property\":\"open\"}",
+             "{\"rule\":\"below\",\"property\":\"layers\",\"below\":-1}"),
+        ] {
+            let edited = fixture().replacen(from, to, 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                    "{to} is not a walkPathLand rule");
+        }
+    }
+
+    #[test]
+    fn facts_loader_reads_the_placement_facing_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        assert_eq!(facts.placement_facing("oak_door"), Some(PlacementFacing::Horizontal));
+        assert_eq!(facts.placement_facing("minecraft:oak_door"),
+                   Some(PlacementFacing::Horizontal));
+        // A block without a `facing` property and a row written before the column answer no
+        // facing at all, so a consumer never acts on a default.
+        assert_eq!(facts.placement_facing("stone"), None);
+        assert_eq!(facts.placement_facing("create:oak_door"), None);
+
+        // Every token the extractor can write resolves; one it cannot is a broken row.
+        for (token, expected) in [
+            ("opposite_horizontal", PlacementFacing::OppositeHorizontal),
+            ("right_horizontal", PlacementFacing::RightHorizontal),
+            ("left_horizontal", PlacementFacing::LeftHorizontal),
+            ("clicked_face", PlacementFacing::ClickedFace),
+            ("vertical_up", PlacementFacing::VerticalUp),
+            ("vertical_down", PlacementFacing::VerticalDown),
+            ("fixed_north", PlacementFacing::Fixed("north")),
+            ("probe_dependent", PlacementFacing::ProbeDependent),
+            ("none", PlacementFacing::NoState),
+        ] {
+            let edited = fixture().replacen("\"placementFacing\":\"horizontal\"",
+                                            &format!("\"placementFacing\":\"{token}\""), 1);
+            let facts = BlockBehaviourFacts::parse(edited.as_bytes()).expect("token parses");
+            assert_eq!(facts.placement_facing("oak_door"), Some(expected), "{token}");
+        }
+        let edited = fixture().replacen("\"placementFacing\":\"horizontal\"",
+                                        "\"placementFacing\":\"sideways\"", 1);
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "a token outside the vocabulary is not a fact");
     }
 
     #[test]
@@ -6874,6 +7188,106 @@ mod block_behaviour_facts_tests {
                       "piston_head", "moving_piston"] {
             assert!(!facts.is_redstone_component(block), "{block} is not a redstone device");
         }
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_suspicious_stew_effects() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `SuspiciousEffectHolder.getSuspiciousEffects()`: every flower's one entry, with the
+        // jar's effect and the jar's duration.
+        for (block, effect, duration) in [
+            ("oxeye_daisy", "regeneration", 160),
+            ("cornflower", "jump_boost", 120),
+            ("lily_of_the_valley", "poison", 240),
+            ("wither_rose", "wither", 160),
+            ("poppy", "night_vision", 100),
+            ("torchflower", "night_vision", 100),
+            ("dandelion", "saturation", 7),
+            ("blue_orchid", "saturation", 7),
+            ("allium", "fire_resistance", 80),
+            ("azure_bluet", "blindness", 160),
+            ("red_tulip", "weakness", 180),
+            ("pink_tulip", "weakness", 180),
+            ("orange_tulip", "weakness", 180),
+            ("white_tulip", "weakness", 180),
+        ] {
+            let effects = facts.suspicious_stew_effects(block)
+                .unwrap_or_else(|| panic!("{block} carries a stew effect"));
+            assert_eq!(effects.len(), 1, "{block}");
+            assert_eq!(effects[0].effect, effect, "{block}");
+            assert_eq!(effects[0].duration, duration, "{block}");
+        }
+        // The recipe's own out-of-list answer: a mushroom, a sapling or a plain block is not a
+        // holder, so the special crafting recipe must reject it.
+        for block in ["red_mushroom", "brown_mushroom", "stone", "oak_sapling", "sunflower"] {
+            assert!(facts.suspicious_stew_effects(block).is_none(), "{block}");
+        }
+        assert_eq!(facts.suspicious_stew_effects("minecraft:poppy").map(|e| e.len()), Some(1));
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_land_path_rules() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `BlockStateBase.isPathfindable(LAND)`: the passable partial shapes and the fluids.
+        for block in ["air", "amethyst_cluster", "azalea", "comparator", "daylight_detector",
+                      "large_amethyst_bud", "medium_amethyst_bud", "small_amethyst_bud",
+                      "moss_carpet", "white_carpet", "pitcher_crop", "sculk_shrieker",
+                      "turtle_egg", "ladder", "water", "lava", "flowering_azalea"] {
+            assert_eq!(facts.walk_path_land(block), Some(WalkPathLand::Constant(true)), "{block}");
+        }
+        // The solid shapes that block a path, including the moving piston the retired Rust
+        // approximation had to special-case by name.
+        for block in ["stone", "oak_planks", "oak_slab", "oak_stairs", "moving_piston",
+                      "piston_head", "oak_fence"] {
+            assert_eq!(facts.walk_path_land(block), Some(WalkPathLand::Constant(false)), "{block}");
+        }
+        // The two shapes that are not a constant: a gate's `open` state and snow's layers.
+        for block in ["oak_door", "iron_door", "oak_trapdoor", "oak_fence_gate",
+                      "crimson_fence_gate", "waxed_copper_trapdoor"] {
+            assert_eq!(facts.walk_path_land(block), Some(WalkPathLand::Property("open")), "{block}");
+        }
+        assert_eq!(facts.walk_path_land("snow"),
+                   Some(WalkPathLand::Below { property: "layers", below: 5 }));
+        assert_eq!(facts.walk_path_land("create:stone"), None);
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_placement_facings() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `getStateForPlacement` faces the player for a furnace-class block, and the retired
+        // hand-written Rust list's whole membership answers the same.
+        for block in ["furnace", "smoker", "blast_furnace", "stonecutter", "loom", "lectern",
+                      "carved_pumpkin", "jack_o_lantern", "end_portal_frame", "bee_nest",
+                      "beehive", "chiseled_bookshelf", "big_dripleaf", "small_dripleaf",
+                      "white_glazed_terracotta", "black_glazed_terracotta", "vault"] {
+            assert_eq!(facts.placement_facing(block),
+                       Some(PlacementFacing::OppositeHorizontal), "{block}");
+        }
+        // The neighbouring formulas that must not be folded into it.
+        assert_eq!(facts.placement_facing("anvil"), Some(PlacementFacing::RightHorizontal));
+        assert_eq!(facts.placement_facing("oak_stairs"), Some(PlacementFacing::Horizontal));
+        assert_eq!(facts.placement_facing("decorated_pot"), Some(PlacementFacing::Horizontal));
+        assert_eq!(facts.placement_facing("dispenser"), Some(PlacementFacing::VerticalUp));
+        assert_eq!(facts.placement_facing("piston"), Some(PlacementFacing::VerticalUp));
+        assert_eq!(facts.placement_facing("observer"), Some(PlacementFacing::VerticalDown));
+        assert_eq!(facts.placement_facing("shulker_box"), Some(PlacementFacing::ClickedFace));
+        assert_eq!(facts.placement_facing("hopper"), Some(PlacementFacing::ProbeDependent));
+        assert_eq!(facts.placement_facing("piston_head"),
+                   Some(PlacementFacing::Fixed("north")));
+        // A block whose default state carries no `facing` property has no placement facing.
+        for block in ["stone", "oak_planks", "water", "jukebox"] {
+            assert_eq!(facts.placement_facing(block), None, "{block}");
+        }
+        assert_eq!(facts.placement_facing("create:furnace"), None);
     }
 
     #[test]

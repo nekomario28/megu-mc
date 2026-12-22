@@ -265,8 +265,9 @@ class PlantedRegressionsFail(unittest.TestCase):
         self.assertTrue(any("walknode_fence_path_type" in failure for failure in failures), failures)
 
     def test_dropping_carpet_walkability_fails(self):
-        self.tree.mutate("src/mob_ai.rs", 'reg.in_tag(state, "minecraft:wool_carpets")',
-                         'reg.in_tag(state, "minecraft:never_a_tag")')
+        self.tree.mutate("src/mob_ai.rs",
+                         "facts.walk_path_land(name)",
+                         "None::<crate::WalkPathLand>")
         failures = self.failures()
         self.assertTrue(any("carpet_walkable" in failure for failure in failures), failures)
 
