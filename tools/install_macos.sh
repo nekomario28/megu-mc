@@ -100,7 +100,8 @@ for _cmd in tar awk mktemp rm; do
 done
 
 BASE_URL="${MEGU_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/megu-install.XXXXXXXX")"
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+WORK="$(mktemp -d "${TMP_ROOT%/}/megu-install.XXXXXXXX")"
 
 # Everything this installer wrote lives inside $WORK; nothing survives except
 # the launcher profile megu-installer registers.

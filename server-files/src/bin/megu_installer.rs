@@ -839,10 +839,10 @@ fn fetch_scratch_dir() -> Option<PathBuf> {
 /// automatically fetch and verify the newest release bundle from GitHub
 /// Releases into a per-run temp directory the returned [`FetchedBundle`] owns.
 /// The caller decides whether to try via [`should_auto_fetch_release_bundle`];
-/// the network is skipped outright when `MEGU_NO_AUTO_FETCH` or `MEGU_OFFLINE`
-/// is set, and never touched by unit tests.
-fn auto_fetch_release_bundle(base_dir: &Path) -> Option<FetchedBundle> {
-    if cfg!(test)
+/// the network is skipped outright when `allow_network` is `false` or when
+/// `MEGU_NO_AUTO_FETCH` / `MEGU_OFFLINE` is set.
+fn auto_fetch_release_bundle(base_dir: &Path, allow_network: bool) -> Option<FetchedBundle> {
+    if !allow_network
         || std::env::var_os("MEGU_NO_AUTO_FETCH").is_some()
         || std::env::var_os("MEGU_OFFLINE").is_some()
     {
@@ -5594,6 +5594,10 @@ fn run_empty_args() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> std::io::Result<()> {
+    run_with_auto_fetch(cli, true)
+}
+
+fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()> {
     debug_assert!(!(cli.interactive && cli.non_interactive));
     match cli.command {
         Command::Client => {
@@ -5614,7 +5618,7 @@ fn run(cli: &Cli) -> std::io::Result<()> {
                 bootstrap_jar.is_some(),
                 client_bin.is_some(),
             ) {
-                fetched = auto_fetch_release_bundle(&mc_dir);
+                fetched = auto_fetch_release_bundle(&mc_dir, allow_auto_fetch);
                 if let Some(bundle) = &fetched {
                     let dirs = vec![bundle.bundle_dir.clone()];
                     if bootstrap_jar.is_none() {
@@ -5673,7 +5677,7 @@ fn run(cli: &Cli) -> std::io::Result<()> {
                 bootstrap_jar.is_some(),
                 client_bin.is_some(),
             ) {
-                fetched = auto_fetch_release_bundle(&instances);
+                fetched = auto_fetch_release_bundle(&instances, allow_auto_fetch);
                 if let Some(bundle) = &fetched {
                     let dirs = vec![bundle.bundle_dir.clone()];
                     if bootstrap_jar.is_none() {
@@ -8020,7 +8024,7 @@ mod tests {
             client.to_str().unwrap(),
             "--no-runtime-data",
         ]);
-        run(&cli).unwrap();
+        run_with_auto_fetch(&cli, false).unwrap();
         let staged = mc.join("bin/megu-client-gpu").canonicalize().unwrap();
         assert_eq!(std::fs::read(&staged).unwrap(), b"fake client");
         let version = mc.join("versions/megu-1.21.1/megu-1.21.1.json");
@@ -8051,7 +8055,7 @@ mod tests {
             "--no-runtime-data",
             "--no-profile",
         ]);
-        run(&cli).unwrap();
+        run_with_auto_fetch(&cli, false).unwrap();
         assert!(!mc.join("bin/megu-client-gpu").exists());
         assert!(!mc.join("launcher_profiles.json").exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -8080,10 +8084,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_fetch_never_touches_the_network_under_test() {
+    fn auto_fetch_never_touches_the_network_when_disabled() {
         let base = scratch_dir("auto-fetch-inert");
         std::fs::create_dir_all(&base).unwrap();
-        assert!(auto_fetch_release_bundle(&base).is_none());
+        assert!(auto_fetch_release_bundle(&base, false).is_none());
         assert!(!base.join("megu-runtime").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -8243,7 +8247,7 @@ mod tests {
                 jar.to_str().unwrap(),
                 "--no-runtime-data",
             ]);
-            run(&cli).unwrap();
+            run_with_auto_fetch(&cli, false).unwrap();
         };
         install(v1.as_path());
         let client_name = "megu-client-gpu";
@@ -8315,7 +8319,7 @@ mod tests {
                 jar.to_str().unwrap(),
                 "--no-runtime-data",
             ]);
-            run(&cli).unwrap();
+            run_with_auto_fetch(&cli, false).unwrap();
         };
         install(v1.as_path());
         install(v2.as_path());
@@ -8365,7 +8369,7 @@ mod tests {
             jar.to_str().unwrap(),
             "--no-runtime-data",
         ]);
-        run(&cli).unwrap();
+        run_with_auto_fetch(&cli, false).unwrap();
         let instance = instances.join("Megu-1.21.1");
         let staged = instance.join(".minecraft/bin/megu-client-gpu");
         assert_eq!(std::fs::read(&staged).unwrap(), b"fake client");

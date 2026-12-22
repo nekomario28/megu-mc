@@ -40,7 +40,7 @@
     "src/lighting.rs": 5,
     "src/live_mod_bridge.rs": 5,
     "src/main.rs": 79,
-    "src/menus_and_items.rs": 32,
+    "src/menus_and_items.rs": 28,
     "src/mineshaft.rs": 11,
     "src/mineshaft_layout.rs": 7,
     "src/mob_ai.rs": 15,

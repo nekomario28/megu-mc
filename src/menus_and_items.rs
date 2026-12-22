@@ -12976,16 +12976,16 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                     }
                 }
                 COMP_BANNER_PATTERNS => {
-                    let layers = decode_banner_layers(data);
-                    let mut list = Vec::with_capacity(layers.len());
-                    for layer in layers {
-                        let Some(cname) = base_color_name_for_id(i64::from(layer.color)) else {
+                    let banner_patterns = decode_banner_layers(data);
+                    let mut list = Vec::with_capacity(banner_patterns.len());
+                    for pattern in banner_patterns {
+                        let Some(cname) = base_color_name_for_id(i64::from(pattern.color)) else {
                             continue;
                         };
-                        let pattern_id = if layer.pattern.contains(':') {
-                            layer.pattern
+                        let pattern_id = if pattern.pattern.contains(':') {
+                            pattern.pattern
                         } else {
-                            format!("minecraft:{}", layer.pattern)
+                            format!("minecraft:{}", pattern.pattern)
                         };
                         let mut entry_fields = std::collections::BTreeMap::new();
                         entry_fields.insert(
