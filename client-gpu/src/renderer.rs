@@ -18119,9 +18119,13 @@ impl GpuRenderer {
             &crate::lightmap::LightTexture::default().upload_bytes(),
         );
         let lightmap_view = lightmap_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // `GL_NEAREST` + clamp like Vanilla's light map sampler: the terrain
-        // vertex stages look up one texel per corner and interpolate the
-        // colour, so the sampler must never blend two light levels.
+        // `GL_LINEAR` + clamp, exactly like `LightTexture.turnOnLightLayer()`
+        // (9729/9729 with `GL_CLAMP_TO_EDGE`): `minecraft_sample_lightmap`
+        // samples `clamp(uv / 256.0, 0.5/16, 15.5/16)`, so sky level 15
+        // (`240/256 = 15/16`) lands midway between texels 14 and 15 and relies
+        // on the hardware's bilinear tap. The terrain vertex stages resolve the
+        // pair once per corner and interpolate the *colour*, so a nearest
+        // sampler here would flatten vanilla's light falloff.
         let lightmap_sampler = device.create_sampler(&vanilla_lightmap_sampler());
         let env_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite-env-bind-group"),

@@ -1601,7 +1601,11 @@ fn write_hand_model_geometry(
     match kind {
         ViewmodelGeometryKind::BareArm => writer.append_box(
             arm_model.half_extents(),
-            [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
+            // Vanilla shades the arm through `minecraft_mix_light` on the
+            // *pose-transformed* normal (`putBulkData`), exactly like the held
+            // item below, so the swing's rotation has to reach the face
+            // shades. A frozen table lit the wrong faces through a swing.
+            shade.box_shades(),
             [1.0; 4],
             arm_model.face_uvs_for(left_arm),
         ),
@@ -2421,7 +2425,10 @@ fn build_hand_geometry(
     {
         let _ = writer.append_box(
             arm_model.half_extents(),
-            [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
+            // Same pose-derived shading as the arm it overlays: the sleeve is
+            // baked from the same `renderPlayerArm` pose, so a frozen table
+            // would light the overlay differently from the skin under it.
+            shade.box_shades(),
             [1.0; 4],
             arm_overlay_face_uvs(arm_model, left_arm),
         );
@@ -3788,14 +3795,24 @@ mod tests {
         assert_eq!((info.vertex_count, info.index_count), (48, 72));
         // The off-hand pass of a right-handed player draws the physical left
         // arm, whose cuboid unwraps from `texOffs(32, 48)` — not the right
-        // arm's `(40, 16)` region.
+        // arm's `(40, 16)` region. Face shades come from `minecraft_mix_light`
+        // over the `renderPlayerArm` pose's transformed normals, so they are
+        // derived from the same chain the geometry is posed by — not a frozen
+        // per-face table.
+        let left_arm = hand_draws_left_arm(&vm, true);
+        let mut arm_chain =
+            viewmodel_transform_chain_with(&vm, ArmModel::Wide, left_arm, None).compose();
+        if left_arm {
+            arm_chain = arm_chain.mirrored_x();
+        }
+        let arm_shades = FaceShade::new(&arm_chain).box_shades();
         let faces = [
-            (LEFT_ARM_UVS[0], 1.0),
-            (LEFT_ARM_UVS[1], 0.55),
-            (LEFT_ARM_UVS[2], 0.82),
-            (LEFT_ARM_UVS[3], 0.90),
-            (LEFT_ARM_UVS[4], 0.68),
-            (LEFT_ARM_UVS[5], 0.78),
+            (LEFT_ARM_UVS[0], arm_shades[0]),
+            (LEFT_ARM_UVS[1], arm_shades[1]),
+            (LEFT_ARM_UVS[2], arm_shades[2]),
+            (LEFT_ARM_UVS[3], arm_shades[3]),
+            (LEFT_ARM_UVS[4], arm_shades[4]),
+            (LEFT_ARM_UVS[5], arm_shades[5]),
         ];
         for (face, (texels, shade)) in vertices[..24].as_chunks::<4>().0.iter().zip(faces) {
             for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {

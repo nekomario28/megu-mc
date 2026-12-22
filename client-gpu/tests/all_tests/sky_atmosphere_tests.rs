@@ -233,8 +233,8 @@ fn end_sky_tiles_sixteen_times_with_the_forty_step_tint() {
     assert!((VANILLA_END_SKY_EXTENT - 100.0).abs() < 1.0e-6);
     let sky = CELESTIAL_WEATHER_WGSL;
     assert!(
-        sky.contains("end_sky.rgb * environment.sky_params.z"),
-        "the End sky tint must ride the sky uniform"
+        sky.contains("end_sky.rgb * display_scale_to_linear(environment.sky_params.z)"),
+        "the End sky tint must ride the sky uniform and decode display space"
     );
     assert!(sky.contains("texture_index == 6u"), "star branch");
     assert!(sky.contains("texture_index == 7u"), "sunrise branch");

@@ -4258,13 +4258,30 @@ fn hud_str(text: &str, limit: usize) -> String {
     out
 }
 
+/// Flatten control characters and clip to `limit` **glyph cells**.
+///
+/// The budget is a cell budget, not a character budget: every caller derives
+/// `limit` from a pixel width as `px / 8`, i.e. one 8-px cell per unit, and a
+/// full-width glyph occupies *two* cells. Counting characters here handed a
+/// CJK string twice the cells it was allotted — 12 px of pen per 8 px of
+/// budget — so a "clipped" actionbar/bossbar/subtitle/user-supplied line could
+/// run out of its panel (the actionbar even started left of the viewport,
+/// since its centred rect is `cx - width / 2`). Cutting on
+/// [`crate::draw::glyph_cells`] is the same rule
+/// [`crate::draw::first_cells`] applies, so the budget means what it says and
+/// the painted advance stays inside `limit * 8` px.
 fn write_hud_str(text: &str, limit: usize, out: &mut String) {
     out.clear();
-    out.extend(
-        text.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(limit),
-    );
+    let mut cells = 0usize;
+    for c in text.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        let width = crate::draw::glyph_cells(c) as usize;
+        if cells + width > limit {
+            break;
+        }
+        cells += width;
+        out.push(c);
+    }
 }
 
 /// One wrapped chat row, clipped to `budget_px` logical px.
@@ -4294,7 +4311,15 @@ fn hud_row(text: &str, budget_px: usize) -> String {
 /// real glyph advances (CJK = 12px, ASCII = 8px at scale 1). The window
 /// scrolls just enough to keep the caret inside the box, then admits as
 /// much text after the caret as fits.
-fn chat_input_window(text: &str, cursor_chars: usize, avail_px: usize) -> (String, i32) {
+///
+/// Shared with [`crate::hud_widgets`]'s standalone input bar: the caret is a
+/// pen position, so both painters must scroll and measure the same way
+/// instead of advancing by a fixed cell width.
+pub(crate) fn chat_input_window(
+    text: &str,
+    cursor_chars: usize,
+    avail_px: usize,
+) -> (String, i32) {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor_chars.min(chars.len());
     let width = |slice: &[char]| -> usize {
@@ -12086,5 +12111,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `write_hud_str`'s budget is a **cell** budget: every caller derives it
+    /// from a pixel width as `px / 8`, and a full-width glyph spends two
+    /// cells. Counting characters instead handed CJK lines twice the budget
+    /// they were allotted, so the clipped text could paint wider than the
+    /// panel it was sized for.
+    #[test]
+    fn hud_cell_budget_counts_full_width_glyphs_as_two_cells() {
+        let mut out = String::new();
+        // 8 cells = four ideographs, i.e. 48 px of pen inside the 64 px the
+        // caller reserved.
+        write_hud_str("あいうえおかきくけこ", 8, &mut out);
+        assert_eq!(out, "あいうえ");
+        assert!(
+            text_width(&out, 1) <= 8 * 8,
+            "full-width pen {} overruns the 8-cell budget",
+            text_width(&out, 1)
+        );
+        // Half-width text is one cell per character, unchanged.
+        write_hud_str("abcdefghij", 4, &mut out);
+        assert_eq!(out, "abcd");
+        // A full-width glyph that only half-fits is dropped whole.
+        write_hud_str("abあ", 3, &mut out);
+        assert_eq!(out, "ab");
+        // Control characters flatten to a space instead of wrapping the HUD.
+        write_hud_str("a\nb", 3, &mut out);
+        assert_eq!(out, "a b");
+    }
+
+    /// The actionbar is the caller that overflows visibly: both its centred
+    /// rect (`cx - width / 2`) and the occupancy rectangle mirrors use the
+    /// *unclamped* measured width, so an over-budget line reports a box that
+    /// starts left of the viewport and ends past its right edge — which then
+    /// mis-drives the subtitle lift and the chat-scrollback width.
+    #[test]
+    fn japanese_actionbar_occupancy_stays_inside_the_viewport() {
+        let mut ui = menu_state(UiLang::Ja, Screen::InGameHud);
+        let w = 320u32;
+        let h = 240u32;
+        ui.hud.actionbar = "あいうえおかきくけこさしすせそたちつてとなにぬねの".repeat(4);
+        let mut rects = Vec::new();
+        hud_occupied_rects_into(&ui, w, h, &mut rects);
+        let band_y = (h as i32) - ACTIONBAR_Y_FROM_BOTTOM;
+        let row = rects
+            .iter()
+            .copied()
+            .filter(|r| r.y == band_y)
+            .max_by_key(|r| r.w);
+        let Some(r) = row else {
+            panic!("actionbar occupancy row missing for a {w}x{h} viewport");
+        };
+        assert!(r.x >= 0, "actionbar starts off-screen at x = {}", r.x);
+        assert!(
+            r.right() <= w as i32,
+            "actionbar occupancy {} overflows the {} px viewport",
+            r.right(),
+            w
+        );
+        assert!(
+            r.w <= w - 8,
+            "actionbar box {} overruns its own cell budget",
+            r.w
+        );
     }
 }

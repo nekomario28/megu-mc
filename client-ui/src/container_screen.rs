@@ -3542,12 +3542,28 @@ pub fn render_item_decorations(
     if decorations.count != 1 || decorations.label.is_some() {
         // 59–90: `drawString(font, label, x + 19 - 2 - font.width(label),
         // y + 6 + 3, 0xFFFFFF, shadow = true)`.
-        let label = match decorations.label {
-            Some(label) => label.to_owned(),
-            None => decorations.count.to_string(),
-        };
-        let width = text_width(&label, px) as i32;
-        out.text_shadowed(
+        //
+        // `count` is a `u8`, so its decimal form is three ASCII bytes at most
+        // and never needs an owned `String`: the digit buffer is stack-local
+        // and `text_shadowed_str` copies into the draw list's string pool.
+        // A container renders every slot each frame, so the per-slot
+        // `to_string()`/`to_owned()` pair used to be two heap allocations per
+        // occupied slot per frame.
+        let mut digits = [0u8; 3];
+        let mut start = digits.len();
+        let mut rest = decorations.count;
+        loop {
+            start -= 1;
+            digits[start] = b'0' + rest % 10;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        let counted = std::str::from_utf8(&digits[start..]).unwrap_or("");
+        let label = decorations.label.unwrap_or(counted);
+        let width = text_width(label, px) as i32;
+        out.text_shadowed_str(
             icon.x + 17 * unit - width,
             icon.y + 9 * unit,
             px,

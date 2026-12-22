@@ -1035,14 +1035,26 @@ impl HudWidgetsRenderer {
         logical_h: i32,
         right_y: i32,
     ) -> Vec<String> {
-        let right = debug_right_lines(dbg);
+        Self::debug_right_column_from(&debug_right_lines(dbg), logical_w, logical_h, right_y)
+    }
+
+    /// [`debug_right_column_lines`](Self::debug_right_column_lines) against the
+    /// frame's already-built right-column lines, so a render pass formats them
+    /// once instead of per query.
+    fn debug_right_column_from(
+        right: &[String],
+        logical_w: i32,
+        logical_h: i32,
+        right_y: i32,
+    ) -> Vec<String> {
         if right.is_empty() {
             return Vec::new();
         }
         let cap = ((logical_w - 2 * EDGE - DEBUG_COL_GAP) / 2 / 8).max(1) as usize;
         let right_budget =
             ((logical_h - ACTIONBAR_LIFT - EDGE - right_y) / ROW_H).max(0) as usize;
-        right.iter()
+        right
+            .iter()
             .take(MAX_DEBUG_LINES.min(right_budget))
             .map(|l| clip_cells(l, cap))
             .collect()
@@ -1119,6 +1131,8 @@ impl HudWidgetsRenderer {
             h: lh as i32,
             claims: Vec::new(),
             top_left_reserve: 0,
+            debug_left: &[],
+            debug_right: &[],
         };
         ctx.auxiliary_with_options(state, options);
         report.regions = ctx
@@ -1209,13 +1223,25 @@ impl HudWidgetsRenderer {
         if lw < 96 || lh < 96 {
             return;
         }
+        // Format the F3 columns once per frame; every debug query below reads
+        // these instead of rebuilding them.
+        let (debug_left, debug_right) = if snapshot.debug.enabled {
+            (
+                debug_left_lines(&snapshot.debug),
+                debug_right_lines(&snapshot.debug),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut ctx = Ctx {
             out,
             s,
             w: lw as i32,
             h: lh as i32,
             claims: Vec::new(),
-            top_left_reserve: debug_left_reserve(&snapshot.debug, lw as i32),
+            top_left_reserve: debug_left_reserve(&debug_left, &debug_right, lw as i32),
+            debug_left: &debug_left,
+            debug_right: &debug_right,
         };
         // Claim order = layout priority: top corners first, then the
         // top-center stack, bottom chrome, and finally the widgets that
@@ -1267,6 +1293,8 @@ impl HudWidgetsRenderer {
             h: lh as i32,
             claims: Vec::new(),
             top_left_reserve: 0,
+            debug_left: &[],
+            debug_right: &[],
         };
         const LABEL: &str = "Saving World...";
         let tw = crate::draw::text_width(LABEL, 1) as i32;
@@ -1485,6 +1513,13 @@ struct Ctx<'a> {
     /// status-effect grid must stay clear of it (computed before any
     /// claims exist, from the snapshot alone).
     top_left_reserve: i32,
+    /// F3 debug columns for this frame, formatted once. Each
+    /// `debug_{left,right}_lines` call builds a dozen `String`s, and the
+    /// overlay used to rebuild them for every query it answered (reserve,
+    /// reduced-info filter, draw, right-column clip) — five formats of the
+    /// same lines per frame.
+    debug_left: &'a [String],
+    debug_right: &'a [String],
 }
 
 impl Ctx<'_> {
@@ -1745,18 +1780,6 @@ impl Ctx<'_> {
             return;
         }
         let reduced = options.is_some_and(|o| o.reduced_debug_info);
-        let left: Vec<String> = if reduced {
-            debug_left_lines(dbg)
-                .into_iter()
-                .filter(|line| !is_reduced_debug_hidden_line(line))
-                .collect()
-        } else {
-            debug_left_lines(dbg)
-        };
-        let right = debug_right_lines(dbg);
-        if left.is_empty() && right.is_empty() {
-            return;
-        }
         // Right column drops below the status-effect grid when both are
         // present (they share the top-right corner).
         let right_y = self
@@ -1769,19 +1792,24 @@ impl Ctx<'_> {
             ((self.h - ACTIONBAR_LIFT - EDGE) / ROW_H).max(0) as usize;
         // Each column is width-capped so both fit with a gap; when the right
         // column is absent the left column can use the full viewport width.
-        let left_px = if right.is_empty() {
+        let left_px = if self.debug_right.is_empty() {
             self.w - 2 * EDGE
         } else {
             (self.w - 2 * EDGE - DEBUG_COL_GAP) / 2
         };
         let cap = (left_px / 8).max(1) as usize;
-        let left_lines: Vec<String> = left
+        let left_lines: Vec<String> = self
+            .debug_left
             .iter()
+            .filter(|l| !reduced || !is_reduced_debug_hidden_line(l.as_str()))
             .take(MAX_DEBUG_LINES.min(left_budget))
             .map(|l| clip_cells(l, cap))
             .collect();
+        if left_lines.is_empty() && self.debug_right.is_empty() {
+            return;
+        }
         let right_lines =
-            HudWidgetsRenderer::debug_right_column_lines(dbg, self.w, self.h, right_y);
+            HudWidgetsRenderer::debug_right_column_from(self.debug_right, self.w, self.h, right_y);
         let left_w = left_lines
             .iter()
             .map(|l| crate::draw::text_width(l, 1) as i32)
@@ -2030,18 +2058,14 @@ fn debug_right_lines(d: &F3DebugOverlay) -> Vec<String> {
 /// Logical px reserved at the top-left edge for the debug column's
 /// claim (shadow pad + inter-column gap), or 0 when the column will
 /// not render. Computed before any claims exist so the status-effect
-/// grid can keep clear; it mirrors `Ctx::debug`'s width math, so it
-/// may overestimate (height-truncated tail lines) but never
-/// underestimate the drawn claim.
-fn debug_left_reserve(d: &F3DebugOverlay, w: i32) -> i32 {
-    if !d.enabled {
-        return 0;
-    }
-    let left = debug_left_lines(d);
+/// grid can keep clear; it mirrors `Ctx::debug_with_options`'s width math
+/// from the frame's already-built columns, so it may overestimate
+/// (height-truncated tail lines) but never underestimate the drawn claim.
+fn debug_left_reserve(left: &[String], right: &[String], w: i32) -> i32 {
     if left.is_empty() {
         return 0;
     }
-    let left_px = if debug_right_lines(d).is_empty() {
+    let left_px = if right.is_empty() {
         w - 2 * EDGE
     } else {
         (w - 2 * EDGE - DEBUG_COL_GAP) / 2
@@ -2588,10 +2612,15 @@ impl Ctx<'_> {
             .map(|e| crate::draw::text_cells(&e.score.to_string()) as i32)
             .max()
             .unwrap_or(0);
+        // Measured in the same unit as `label_cells`: a cell, not a character.
+        // `chars().count()` charged a full-width title one cell per glyph while
+        // the clip budget charges two, so a Japanese objective name sized the
+        // panel 8 px per glyph and then had its own clip budget spend 16 px per
+        // glyph — the title lost half its characters inside a panel it could
+        // have filled.
         let title_cells = if has_title {
-            clip_cells(sb.title.as_deref().unwrap_or(""), MAX_LABEL_CELLS)
-                .chars()
-                .count() as i32
+            crate::draw::text_cells(&clip_cells(sb.title.as_deref().unwrap_or(""), MAX_LABEL_CELLS))
+                as i32
         } else {
             0
         };
@@ -2665,10 +2694,23 @@ impl Ctx<'_> {
                 let box_h = CHAT_INPUT_H;
                 self.fill(box_x, box_y, box_w, box_h, palette::TOOLTIP_BG);
                 self.border(box_x, box_y, box_w, box_h, palette::PANEL_BORDER, 1);
-                let text = clip_cells(&chat.text, ((box_w - 6) / 8).max(0) as usize);
-                self.emit(box_x + 3, box_y + 1, 1, palette::TEXT, &text);
-                // Caret: 1-px bar at the cursor's cell, clamped inside.
-                let caret_x = (box_x + 3 + chat.cursor() as i32 * 8).min(box_x + box_w - 2);
+                // The caret is a *pen* position, so the visible window and its
+                // offset come from the measured advance
+                // ([`crate::layout::chat_input_window`]) — never a
+                // `cursor * 8` cell guess, which stalled the caret in the
+                // middle of Japanese text and left the tail of a long line
+                // unscrolled and permanently invisible. The prefix is
+                // flattened and cell-clipped *without* an ellipsis so the
+                // caret offset still indexes it.
+                let mut flat = String::with_capacity(chat.text.len());
+                flat.extend(chat.text.chars().map(|c| if c.is_control() { ' ' } else { c }));
+                let flat = first_chars(&flat, MAX_CHAT_INPUT_CELLS);
+                let avail_px = (box_w - 6).max(0) as usize;
+                let (visible, caret_px) =
+                    crate::layout::chat_input_window(flat, chat.cursor(), avail_px);
+                self.emit(box_x + 3, box_y + 1, 1, palette::TEXT, &visible);
+                // Caret: 1-px bar at the caret's pen, clamped inside.
+                let caret_x = (box_x + 3 + caret_px).min(box_x + box_w - 2);
                 self.fill(caret_x, box_y + 2, 1, 6, palette::TEXT);
                 self.claim("chat.input", box_x, box_y, box_w, box_h);
                 anchor = Some(box_y - 2);
@@ -2876,6 +2918,114 @@ mod tests {
         assert!(long.ends_with(" (Megu)"), "{long}");
         // `Minecraft ` (10 cells) + a 16-cell clipped version + ` (Megu)`.
         assert!(crate::draw::text_cells(&long) <= 10 + 16 + 7);
+    }
+
+    /// Every `1 x height` text fill in `list` (the chat caret is the only one
+    /// the widget pack emits at `height = 6`).
+    fn caret_rect(list: &UiDrawList) -> Option<UiRect> {
+        list.commands.iter().find_map(|command| match command {
+            crate::draw::UiCommand::FillRect { rect, .. } if rect.w == 1 && rect.h == 6 => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+    }
+
+    /// The chat input's own text run — emitted at `box_x + 3` (`EDGE + 3`) and
+    /// scale 1, the only text the empty default snapshot produces.
+    fn painted_chat_input(list: &UiDrawList) -> Option<String> {
+        list.commands.iter().find_map(|command| match command {
+            crate::draw::UiCommand::Text { x, text, .. } if *x == 4 + 3 => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// The caret sits on the *pen*. A `cursor * 8` cell guess put it eight
+    /// pixels past every half-width start, so Japanese input found the caret
+    /// two thirds of the way into the glyph it had already passed.
+    #[test]
+    fn chat_input_caret_tracks_the_measured_pen() {
+        let snapshot = HudSnapshot {
+            chat: ChatInputOverlay {
+                open: true,
+                text: "あ".into(),
+                cursor: 1,
+                ..ChatInputOverlay::default()
+            },
+            ..HudSnapshot::default()
+        };
+        let mut out = UiDrawList::new();
+        HudWidgetsRenderer::new().render(&snapshot, 320, 240, &mut out);
+        let caret = caret_rect(&out).expect("open chat must paint a caret");
+        // Box at x = EDGE = 4, text inset 3, plus the glyph's 12 px advance.
+        assert_eq!(
+            caret.x,
+            4 + 3 + crate::draw::glyph_advance('あ') as i32,
+            "caret must advance by the full-width pen, not an 8 px cell"
+        );
+    }
+
+    /// A draft wider than the box scrolls around the caret instead of showing
+    /// a prefix with the caret pinned to the right border: the tail the player
+    /// just typed must stay visible.
+    #[test]
+    fn chat_input_scrolls_to_keep_the_caret_tail_visible() {
+        let draft = "あいうえおかきくけこさしすせそたちつてと";
+        let snapshot = HudSnapshot {
+            chat: ChatInputOverlay {
+                open: true,
+                text: draft.into(),
+                cursor: draft.chars().count(),
+                ..ChatInputOverlay::default()
+            },
+            ..HudSnapshot::default()
+        };
+        let mut out = UiDrawList::new();
+        HudWidgetsRenderer::new().render(&snapshot, 320, 240, &mut out);
+        let painted = painted_chat_input(&out).expect("chat input text");
+        assert!(
+            painted.ends_with('と'),
+            "the caret tail must stay visible: {painted:?}"
+        );
+        assert!(
+            !painted.starts_with('あ'),
+            "an over-wide draft must scroll, not just clip: {painted:?}"
+        );
+        let caret = caret_rect(&out).expect("caret");
+        // The box is `4..65`, so the caret never leaves it.
+        assert!(
+            caret.x >= 4 && caret.x <= 63,
+            "caret escaped the input box: {caret:?}"
+        );
+    }
+
+    /// The scoreboard sizes itself from its own measured content. A
+    /// `chars().count()` title width charged one cell per full-width glyph
+    /// while the clip budget charged two, so a Japanese objective name lost
+    /// half its characters inside a panel it could have filled.
+    #[test]
+    fn scoreboard_title_is_sized_for_full_width_glyphs() {
+        let title = "討伐スコアボード";
+        let snapshot = HudSnapshot {
+            scoreboard: ScoreboardSidebar {
+                title: Some(title.into()),
+                entries: Vec::new(),
+            },
+            ..HudSnapshot::default()
+        };
+        let mut out = UiDrawList::new();
+        HudWidgetsRenderer::new().render(&snapshot, 320, 240, &mut out);
+        let painted = out
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                crate::draw::UiCommand::Text { text, .. } if text.starts_with('討') => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("scoreboard title");
+        assert_eq!(painted, title, "full-width title must not lose characters");
     }
 }
 

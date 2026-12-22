@@ -515,14 +515,23 @@ pub fn draw_vanilla_text_field(
         );
     }
     let pad = kit.px(4);
-    let mut tx = rect.x + pad;
     let ty = rect.y + ((rect.h as i32 - (8 * kit.scale) as i32) / 2).max(0);
-    if !field.text.is_empty() {
-        list.text_str(tx, ty, kit.scale, palette::TEXT, field.text);
-        tx += text_width(field.text, kit.scale) as i32;
+    // `EditBox` paints its visible window only. Drawing the raw `text` let a
+    // long value run straight through the field's border and over whatever
+    // widget sits to its right, so the budget is the field's own interior
+    // measured in the scale-1 pixels [`crate::draw::first_px`] works in.
+    let inner_px = (rect.w as i32 - 2 * pad).max(0) as usize;
+    let shown = crate::draw::first_px(field.text, inner_px / kit.scale.max(1) as usize);
+    let mut tx = rect.x + pad;
+    if !shown.is_empty() {
+        list.text_str(tx, ty, kit.scale, palette::TEXT, shown);
+        tx += text_width(shown, kit.scale) as i32;
     }
     if field.focused && field.cursor_visible {
-        let cur = UiRect::new(tx + 1, ty - 1, kit.px(1).max(1) as u32, (9 * kit.scale).min(rect.h));
+        let caret_w = kit.px(1).max(1);
+        // Keep the caret inside the field even when the value fills it.
+        let caret_x = (tx + 1).min(rect.right() - caret_w).max(rect.x + pad);
+        let cur = UiRect::new(caret_x, ty - 1, caret_w as u32, (9 * kit.scale).min(rect.h));
         list.fill_rect(cur, palette::TEXT);
     }
 }
@@ -992,5 +1001,104 @@ mod tests {
         for slot in UiExtensionSlot::ALL {
             assert!(!slot.overlays_title_screen());
         }
+    }
+
+    /// `EditBox` paints its visible window only: a value wider than the field
+    /// must be clipped to the interior instead of running through the border
+    /// and over the next widget, and the caret must stay inside the field.
+    #[test]
+    fn text_field_clips_its_value_to_the_interior() {
+        let kit = VanillaWidgets::new(1);
+        // 60 px field, 4 px padding each side -> 52 px of interior.
+        let draw = |text: &str| {
+            let mut list = UiDrawList::new();
+            draw_vanilla_text_field(
+                &mut list,
+                &kit,
+                4,
+                4,
+                60,
+                VanillaTextField {
+                    text,
+                    focused: true,
+                    cursor_visible: true,
+                },
+            );
+            list
+        };
+        for text in [
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+            "いろはにほへとちりぬるをわかよたれそつね",
+        ] {
+            let list = draw(text);
+            let painted = list
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    crate::draw::UiCommand::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("text field must paint its value");
+            assert!(
+                painted != text,
+                "an over-wide value must be clipped: {painted:?}"
+            );
+            assert!(
+                text_width(painted, 1) <= 52u32,
+                "{painted:?} paints {} px into a 52 px interior",
+                text_width(painted, 1)
+            );
+            // Field spans x = 4..64; the caret bar must stay inside it.
+            let caret = list
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    crate::draw::UiCommand::FillRect { rect, .. } if rect.w == 1 => Some(*rect),
+                    _ => None,
+                })
+                .expect("focused field must paint a caret");
+            assert!(
+                caret.x >= 4 && caret.x + caret.w as i32 <= 64,
+                "caret escapes the field: {caret:?}"
+            );
+        }
+    }
+
+    /// A field that already fits keeps painting the whole value and puts the
+    /// caret one pixel past it — the pre-existing layout.
+    #[test]
+    fn text_field_keeps_the_caret_one_pixel_past_a_fitting_value() {
+        let kit = VanillaWidgets::new(1);
+        let mut list = UiDrawList::new();
+        draw_vanilla_text_field(
+            &mut list,
+            &kit,
+            4,
+            4,
+            60,
+            VanillaTextField {
+                text: "abc",
+                focused: true,
+                cursor_visible: true,
+            },
+        );
+        let painted = list
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                crate::draw::UiCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("value");
+        assert_eq!(painted, "abc");
+        let caret = list
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                crate::draw::UiCommand::FillRect { rect, .. } if rect.w == 1 => Some(*rect),
+                _ => None,
+            })
+            .expect("caret");
+        assert_eq!(caret.x, 4 + 4 + text_width("abc", 1) as i32 + 1);
     }
 }

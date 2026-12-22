@@ -58,8 +58,14 @@ pub const CRACK_STAGE_MAX: u8 = (CRACK_STAGE_COUNT - 1) as u8;
 /// decides the discard).
 pub const CRACK_ALPHA_DISCARD: f32 = 0.1;
 
-/// WGSL for the block-model crack decal. Every vertex already carries its
-/// world position and its final destroy-strip UV, so the shader only applies
+/// WGSL for the block-model crack decal.
+///
+/// Every vertex carries its world position and the *unwrapped* decal UV
+/// [`crack_decal_uv`] produces. The stage's own texture is bound per draw
+/// ([`BlockBreakCrackPass`]) and the sampler wraps with `REPEAT` — the state
+/// Vanilla's crumbling `TextureStateShard` leaves untouched, since it only ever
+/// sets the filters — so the wrap happens after perspective-correct
+/// interpolation, exactly like `GL_REPEAT`, and the shader itself only applies
 /// the view-projection and the Vanilla alpha coverage test.
 pub const CRACK_OVERLAY_WGSL: &str = r#"
 struct CrackUniforms {
@@ -67,28 +73,28 @@ struct CrackUniforms {
 };
 
 @group(0) @binding(0) var<uniform> uniforms: CrackUniforms;
-@group(0) @binding(1) var crack_strip: texture_2d<f32>;
+@group(0) @binding(1) var crack_stage: texture_2d<f32>;
 @group(0) @binding(2) var crack_sampler: sampler;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) strip_uv: vec2<f32>,
+    @location(0) decal_uv: vec2<f32>,
 };
 
 @vertex
 fn vs_crack_overlay(
     @location(0) world_position: vec3<f32>,
-    @location(1) strip_uv: vec2<f32>,
+    @location(1) decal_uv: vec2<f32>,
 ) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = uniforms.view_proj * vec4<f32>(world_position, 1.0);
-    out.strip_uv = strip_uv;
+    out.decal_uv = decal_uv;
     return out;
 }
 
 @fragment
 fn fs_crack_overlay(in: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = textureSample(crack_strip, crack_sampler, in.strip_uv);
+    let texel = textureSample(crack_stage, crack_sampler, in.decal_uv);
     if (texel.a < 0.1) {
         discard;
     }
@@ -96,7 +102,7 @@ fn fs_crack_overlay(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// One crack-decal vertex: world position plus the finished destroy-strip UV.
+/// One crack-decal vertex: world position plus the unwrapped decal UV.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CrackVertex {
@@ -371,8 +377,15 @@ fn cube_face(normal: [f32; 3], positions: [[f32; 3]; 4]) -> BakedModelQuad {
     }
 }
 
-/// Fractional part, the wrap a GL `REPEAT` sampler would give the unbounded
-/// decal UV inside one destroy-stage tile.
+/// Fractional part, the wrap a GL `REPEAT` sampler gives the unbounded decal
+/// UV inside one destroy-stage tile.
+///
+/// Retired from the render path: the pass binds one texture per destroy stage
+/// and lets the sampler wrap, because folding at each *vertex* destroys the
+/// interpolation across a face (`decal_fract(1.0) == 0.0` collapses both ends
+/// of a full-block face onto the same texel). The mapping is kept as the
+/// documented form of the packed-strip layout the packer still produces, and
+/// [`crack_strip_uv`] remains the CPU definition its unit tests pin.
 fn decal_fract(value: f32) -> f32 {
     let fract = value - value.floor();
     if fract >= 1.0 {
@@ -384,6 +397,11 @@ fn decal_fract(value: f32) -> f32 {
 
 /// Map a projected decal UV into the packed destroy-stage strip: the stage
 /// picks the tile, the wrapped coordinates pick the texel inside it.
+///
+/// This is the *packed-strip* form of the mapping. The render path no longer
+/// samples a strip — each stage is its own `REPEAT`-wrapped texture — so this
+/// is the CPU reference for [`pack_destroy_stage_strip`]'s layout, not a
+/// per-vertex UV the shader consumes.
 pub fn crack_strip_uv(decal: [f32; 2], stage: u8) -> [f32; 2] {
     let stage = f32::from(stage.min(CRACK_STAGE_MAX));
     let tile = f32::from(CRACK_STAGE_COUNT as u16);
@@ -408,6 +426,26 @@ impl CrackTarget {
     }
 }
 
+/// The destroy stage a target draws with: `LevelRenderer` indexes
+/// `ModelBakery.DESTROY_TYPES` with the progress value directly, so anything
+/// past the last entry clamps onto it instead of sampling off the end.
+fn target_stage(target: &CrackTarget) -> u8 {
+    target.stage.min(CRACK_STAGE_MAX)
+}
+
+/// Emission order for `targets`: their indices grouped by destroy stage,
+/// because one texture per stage means one draw per stage. Filling a caller
+/// owned buffer keeps the per-frame path allocation free once it has grown.
+fn stage_grouped_order(targets: &[CrackTarget], order: &mut Vec<u32>) {
+    order.clear();
+    for stage in 0..CRACK_STAGE_COUNT as u8 {
+        order.extend(
+            (0..targets.len() as u32)
+                .filter(|index| target_stage(&targets[*index as usize]) == stage),
+        );
+    }
+}
+
 /// Emit one target's vertices and indices into the shared staging buffers.
 fn push_target_geometry(
     target: &CrackTarget,
@@ -428,7 +466,11 @@ fn push_target_geometry(
                     origin[1] + quad.positions[corner][1],
                     origin[2] + quad.positions[corner][2],
                 ],
-                uv: crack_strip_uv(quad.uv[corner], target.stage),
+                // The raw decal, not a pre-wrapped one: `SheetedDecalTextureGenerator`
+                // emits the unbounded `-x/-y` of the rotated vertex and GL's
+                // `REPEAT` wrap applies *after* interpolation, so folding here
+                // would map both ends of a full-block face onto one texel.
+                uv: quad.uv[corner],
             });
         }
         // The baker emits outward counterclockwise corners.
@@ -721,9 +763,13 @@ pub fn procedural_destroy_stage_rgba(stage: u8, width: u32, height: u32) -> Vec<
     rgba
 }
 
-fn create_strip_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+/// One destroy stage's texture: Vanilla binds `destroy_stage_N` (16×16)
+/// standalone with GL's default `REPEAT` wrap, so each stage owns its own
+/// texture here instead of a shared strip whose neighbouring tile a wrapped
+/// coordinate would fall into.
+fn create_stage_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("block-break-crack-strip"),
+        label: Some("block-break-crack-stage"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -738,11 +784,11 @@ fn create_strip_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu:
     })
 }
 
-fn create_strip_bind_group(
+fn create_stage_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform_buffer: &wgpu::Buffer,
-    strip_view: &wgpu::TextureView,
+    stage_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -755,7 +801,7 @@ fn create_strip_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(strip_view),
+                resource: wgpu::BindingResource::TextureView(stage_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -765,30 +811,54 @@ fn create_strip_bind_group(
     })
 }
 
+/// The destroy-stage sampler: Vanilla's `TextureStateShard` for the crumbling
+/// render type only sets the filters (`false, false`, i.e. `GL_NEAREST` mag and
+/// min), so the texture keeps GL's default `REPEAT` wrap on every axis — which
+/// is what folds the unbounded decal UV back into one 16×16 stage.
+fn crack_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+    wgpu::SamplerDescriptor {
+        label: Some("block-break-crack-nearest-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    }
+}
+
 /// Retained GPU state for the block-break crack overlay.
 pub struct BlockBreakCrackPass {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
+    /// One bind group per destroy stage, because `RenderType.crumbling` binds
+    /// `destroy_stage_N` itself rather than a strip that a wrapped coordinate
+    /// could escape.
+    bind_groups: [wgpu::BindGroup; CRACK_STAGE_COUNT as usize],
     uniform_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     index_capacity: usize,
     index_count: u32,
+    /// `(index_start, index_count)` of each stage's contiguous run, so the
+    /// encode path issues one draw per non-empty stage.
+    stage_ranges: [(u32, u32); CRACK_STAGE_COUNT as usize],
     staged: Vec<CrackTarget>,
+    staging_order: Vec<u32>,
     scratch_vertices: Vec<CrackVertex>,
     scratch_indices: Vec<u32>,
-    strip_texture: wgpu::Texture,
+    stage_textures: [wgpu::Texture; CRACK_STAGE_COUNT as usize],
+    stage_views: [wgpu::TextureView; CRACK_STAGE_COUNT as usize],
     sampler: wgpu::Sampler,
-    strip_width: u32,
-    strip_height: u32,
+    tile_size: (u32, u32),
 }
 
 impl BlockBreakCrackPass {
     /// Allocate every static resource used by the render pass. The initial
-    /// strip is transparent until [`upload_destroy_stages`] is called and the
-    /// geometry buffers stay empty until [`prepare`] stages a target.
+    /// stage textures are transparent until [`upload_destroy_stages`] is called
+    /// and the geometry buffers stay empty until [`prepare`] stages a target.
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
@@ -806,20 +876,17 @@ impl BlockBreakCrackPass {
         let vertex_buffer = create_vertex_buffer(device, vertex_capacity);
         let index_buffer = create_index_buffer(device, index_capacity);
 
-        let initial_width = 16 * CRACK_STAGE_COUNT;
+        let initial_width = 16;
         let initial_height = 16;
-        let strip_texture = create_strip_texture(device, initial_width, initial_height);
-        let strip_view = strip_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("block-break-crack-nearest-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
+        let stage_textures: [wgpu::Texture; CRACK_STAGE_COUNT as usize] =
+            std::array::from_fn(|_| create_stage_texture(device, initial_width, initial_height));
+        let stage_views: [wgpu::TextureView; CRACK_STAGE_COUNT as usize] =
+            std::array::from_fn(|index| {
+                stage_textures[index].create_view(&wgpu::TextureViewDescriptor::default())
+            });
+        // Vanilla's crumbling texture state leaves GL's default wrap in place,
+        // so the decal UV wraps at the sampler rather than on the CPU.
+        let sampler = device.create_sampler(&crack_sampler_descriptor());
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("block-break-crack-layout"),
             entries: &[
@@ -853,13 +920,16 @@ impl BlockBreakCrackPass {
                 },
             ],
         });
-        let bind_group = create_strip_bind_group(
-            device,
-            &bind_group_layout,
-            &uniform_buffer,
-            &strip_view,
-            &sampler,
-        );
+        let bind_groups: [wgpu::BindGroup; CRACK_STAGE_COUNT as usize] =
+            std::array::from_fn(|index| {
+                create_stage_bind_group(
+                    device,
+                    &bind_group_layout,
+                    &uniform_buffer,
+                    &stage_views[index],
+                    &sampler,
+                )
+            });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("block-break-crack-pipeline-layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
@@ -907,20 +977,22 @@ impl BlockBreakCrackPass {
         Self {
             pipeline,
             bind_group_layout,
-            bind_group,
+            bind_groups,
             uniform_buffer,
             vertex_buffer,
             index_buffer,
             vertex_capacity,
             index_capacity,
             index_count: 0,
+            stage_ranges: [(0, 0); CRACK_STAGE_COUNT as usize],
             staged: Vec::new(),
+            staging_order: Vec::new(),
             scratch_vertices: Vec::new(),
             scratch_indices: Vec::new(),
-            strip_texture,
+            stage_textures,
+            stage_views,
             sampler,
-            strip_width: initial_width,
-            strip_height: initial_height,
+            tile_size: (initial_width, initial_height),
         }
     }
 
@@ -940,12 +1012,23 @@ impl BlockBreakCrackPass {
 
         self.scratch_vertices.clear();
         self.scratch_indices.clear();
-        for target in targets {
+        self.stage_ranges = [(0, 0); CRACK_STAGE_COUNT as usize];
+        // One texture per stage, so the vertex stream is grouped by stage and
+        // each group becomes one contiguous index range.
+        stage_grouped_order(targets, &mut self.staging_order);
+        for order_index in 0..self.staging_order.len() {
+            let target = &targets[self.staging_order[order_index] as usize];
+            let stage = target_stage(target) as usize;
+            if self.stage_ranges[stage].1 == 0 {
+                self.stage_ranges[stage].0 = self.scratch_indices.len() as u32;
+            }
             push_target_geometry(
                 target,
                 &mut self.scratch_vertices,
                 &mut self.scratch_indices,
             );
+            self.stage_ranges[stage].1 =
+                self.scratch_indices.len() as u32 - self.stage_ranges[stage].0;
         }
         self.staged.clear();
         self.staged.extend_from_slice(targets);
@@ -974,8 +1057,10 @@ impl BlockBreakCrackPass {
         );
     }
 
-    /// Encode every staged decal in one indexed draw. `None` staging records no
-    /// work. The whole pass costs one 64-byte uniform write plus one draw.
+    /// Encode every staged decal: one 64-byte uniform write, then one indexed
+    /// draw per non-empty destroy stage (Vanilla binds a stage texture per
+    /// draw too, so holding one crack is a single draw). `None` staging records
+    /// no work.
     pub fn encode(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -988,13 +1073,18 @@ impl BlockBreakCrackPass {
         let uniforms = crack_uniform(view_proj);
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
+        for (stage, (start, count)) in self.stage_ranges.iter().enumerate() {
+            if *count == 0 {
+                continue;
+            }
+            pass.set_bind_group(0, &self.bind_groups[stage], &[]);
+            pass.draw_indexed(*start..*start + *count, 0, 0..1);
+        }
     }
 
-    /// Upload all ten Vanilla destroy stages as one horizontal GPU strip.
+    /// Upload the ten Vanilla destroy stages, one texture each.
     /// Blank or malformed stages are replaced by the deterministic procedural
     /// fracture pattern before upload.
     pub fn upload_destroy_stages(
@@ -1005,47 +1095,66 @@ impl BlockBreakCrackPass {
     ) {
         let packed = pack_destroy_stage_strip(assets);
         let max_dimension = device.limits().max_texture_dimension_2d;
-        let packed = if packed.width > max_dimension || packed.height > max_dimension {
+        let packed = if packed.tile_width > max_dimension || packed.height > max_dimension {
             procedural_strip()
         } else {
             packed
         };
 
-        if packed.width != self.strip_width || packed.height != self.strip_height {
-            self.strip_texture = create_strip_texture(device, packed.width, packed.height);
-            let strip_view = self
-                .strip_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            self.bind_group = create_strip_bind_group(
-                device,
-                &self.bind_group_layout,
-                &self.uniform_buffer,
-                &strip_view,
-                &self.sampler,
-            );
-            self.strip_width = packed.width;
-            self.strip_height = packed.height;
+        if (packed.tile_width, packed.height) != self.tile_size {
+            let textures: [wgpu::Texture; CRACK_STAGE_COUNT as usize] = std::array::from_fn(|_| {
+                create_stage_texture(device, packed.tile_width, packed.height)
+            });
+            let views: [wgpu::TextureView; CRACK_STAGE_COUNT as usize] =
+                std::array::from_fn(|index| {
+                    textures[index].create_view(&wgpu::TextureViewDescriptor::default())
+                });
+            let layout = &self.bind_group_layout;
+            let uniforms = &self.uniform_buffer;
+            let sampler = &self.sampler;
+            let bind_groups: [wgpu::BindGroup; CRACK_STAGE_COUNT as usize] =
+                std::array::from_fn(|index| {
+                    create_stage_bind_group(device, layout, uniforms, &views[index], sampler)
+                });
+            self.stage_textures = textures;
+            self.stage_views = views;
+            self.bind_groups = bind_groups;
+            self.tile_size = (packed.tile_width, packed.height);
         }
 
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.strip_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &packed.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(packed.width * 4),
-                rows_per_image: Some(packed.height),
-            },
-            wgpu::Extent3d {
-                width: packed.width,
-                height: packed.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        // The packer's strip is the packing format; each stage is uploaded as
+        // its own tight tile, which is the layout `destroy_stage_N` has in the
+        // jar and what the per-stage binding samples.
+        let tile_w = packed.tile_width as usize;
+        let tile_h = packed.height as usize;
+        let strip_stride = packed.width as usize * 4;
+        let mut tile = vec![0u8; tile_w * tile_h * 4];
+        for stage in 0..CRACK_STAGE_COUNT as usize {
+            for row in 0..tile_h {
+                let src = row * strip_stride + stage * tile_w * 4;
+                let dst = row * tile_w * 4;
+                tile[dst..dst + tile_w * 4].copy_from_slice(&packed.rgba[src..src + tile_w * 4]);
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.stage_textures[stage],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &tile,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(packed.tile_width * 4),
+                    rows_per_image: Some(packed.height),
+                },
+                wgpu::Extent3d {
+                    width: packed.tile_width,
+                    height: packed.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 }
 
@@ -1082,15 +1191,122 @@ mod tests {
     use megu_client_mesh::RenderBackendPreference;
 
     #[test]
-    fn crack_strip_uses_srgb_sampling() {
+    fn crack_stage_textures_use_srgb_sampling() {
         let backend = RenderBackendPreference::Auto;
         if probe_adapters(backend).is_empty() {
-            crate::renderer::skip_without_gpu("crack strip format test: no wgpu adapter available");
+            crate::renderer::skip_without_gpu("crack stage format test: no wgpu adapter available");
             return;
         }
         let ctx = request_gpu_device(backend, None, None).expect("request crack test device");
-        let strip = create_strip_texture(&ctx.device, CRACK_STAGE_COUNT, 1);
-        assert_eq!(strip.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+        let stage = create_stage_texture(&ctx.device, 16, 16);
+        assert_eq!(stage.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    }
+
+    /// Vanilla's crumbling texture state sets only the filters, so the stage
+    /// texture keeps GL's default `REPEAT` wrap. The decal UV is unbounded
+    /// (`SheetedDecalTextureGenerator` emits `-x/-y` of the rotated vertex), and
+    /// the wrap has to happen *after* interpolation — folding it per vertex
+    /// collapses `0..1` onto one texel because `decal_fract(1.0) == 0.0`.
+    #[test]
+    fn crack_sampler_wraps_the_decal_after_interpolation() {
+        let sampler = crack_sampler_descriptor();
+        for address in [
+            sampler.address_mode_u,
+            sampler.address_mode_v,
+            sampler.address_mode_w,
+        ] {
+            assert_eq!(address, wgpu::AddressMode::Repeat);
+        }
+        assert_eq!(sampler.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(sampler.min_filter, wgpu::FilterMode::Nearest);
+        // The shader samples the raw decal; no CPU-side fold may survive.
+        assert!(CRACK_OVERLAY_WGSL.contains("in.decal_uv"));
+        assert!(!CRACK_OVERLAY_WGSL.contains("fract("));
+        assert!(!CRACK_OVERLAY_WGSL.contains("strip_uv"));
+    }
+
+    /// The regression this pass shipped with: a full-block face spans exactly
+    /// one decal period per axis, and pre-wrapping each corner destroyed the
+    /// interpolation (`up` face corners `(0,0),(1,0),(1,1),(0,1)` all became
+    /// `0`). The vertices now carry the raw decal, so the corner values keep
+    /// the unit span the sampler wraps.
+    #[test]
+    fn full_block_faces_carry_an_unwrapped_decal_period() {
+        let cube = crack_fallback_cube();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        push_target_geometry(
+            &CrackTarget {
+                pos: [4, 5, 6],
+                stage: 3,
+                quads: cube.into(),
+            },
+            &mut vertices,
+            &mut indices,
+        );
+        assert!(!vertices.is_empty());
+        for quad in vertices.chunks(4) {
+            let span_u = quad
+                .iter()
+                .map(|v| v.uv[0])
+                .fold(f32::NEG_INFINITY, f32::max)
+                - quad.iter().map(|v| v.uv[0]).fold(f32::INFINITY, f32::min);
+            let span_v = quad
+                .iter()
+                .map(|v| v.uv[1])
+                .fold(f32::NEG_INFINITY, f32::max)
+                - quad.iter().map(|v| v.uv[1]).fold(f32::INFINITY, f32::min);
+            // Every cube face is a full unit square in decal space, so both
+            // axes span a whole texture period (the retired per-vertex fold
+            // collapsed this to ~0 on every face).
+            assert!((span_u - 1.0).abs() < 1.0e-5, "u span {span_u}");
+            assert!((span_v - 1.0).abs() < 1.0e-5, "v span {span_v}");
+        }
+        // World positions still land on the target block.
+        for vertex in &vertices {
+            assert!(vertex.position[0] >= 4.0 && vertex.position[0] <= 5.0);
+        }
+    }
+
+    /// One texture per destroy stage means one draw per stage, so the vertex
+    /// stream is grouped by stage and each group's index range is contiguous.
+    #[test]
+    fn staged_geometry_is_grouped_by_destroy_stage() {
+        let quad: Arc<[CrackQuad]> = Arc::from(crack_quads(&[cube_face(
+            [0.0, 1.0, 0.0],
+            [
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+        )]));
+        let targets = [
+            CrackTarget {
+                pos: [0, 0, 0],
+                stage: 4,
+                quads: quad.clone(),
+            },
+            CrackTarget {
+                pos: [1, 0, 0],
+                stage: 1,
+                quads: quad.clone(),
+            },
+            CrackTarget {
+                pos: [2, 0, 0],
+                stage: 200,
+                quads: quad.clone(),
+            },
+        ];
+        let mut order = Vec::new();
+        stage_grouped_order(&targets, &mut order);
+        // Stage order 1, 4, then the clamped 9 — never the caller's order.
+        assert_eq!(order, vec![1, 0, 2]);
+        assert_eq!(target_stage(&targets[2]), CRACK_STAGE_MAX);
+        // Reusing the buffer keeps the per-frame path allocation free.
+        let capacity = order.capacity();
+        stage_grouped_order(&targets, &mut order);
+        assert_eq!(order.capacity(), capacity);
     }
 
     /// `CRUMBLING_TRANSPARENCY` is `blendFuncSeparate(GL_DST_COLOR,

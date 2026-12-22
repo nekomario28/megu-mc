@@ -1670,6 +1670,45 @@ mod subworld_sync_tests {
         assert!((transform.quaternion.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
     }
 
+    /// `SubWorldGpuCache::sync` runs once per composed frame and documents that
+    /// a steady frame allocates nothing, so its live-id snapshots are retained
+    /// buffers rather than two `collect()`s per frame. The removal pass reads
+    /// the same (sorted, deduped) view of the bank either way.
+    #[test]
+    fn live_id_snapshots_reuse_their_buffers() {
+        let mut bank = SubWorldRenderBank::new();
+        bank.apply_sync_frame(&SubWorldSyncFrame {
+            poses: vec![
+                pose(1, 0.0, [0.0, 0.0, 0.0, 1.0]),
+                pose(2, 8.0, [0.0, 0.0, 0.0, 1.0]),
+            ],
+        });
+        let mut keys: Vec<SubworldBankKey> = Vec::new();
+        collect_live_keys(&bank, &mut keys);
+        assert_eq!(keys.len(), 2);
+        let capacity = keys.capacity();
+        assert!(capacity >= 2);
+
+        // A second frame into the grown buffer reuses it.
+        collect_live_keys(&bank, &mut keys);
+        assert_eq!(keys.capacity(), capacity);
+
+        // Removal shrinks the snapshot but keeps the allocation.
+        bank.apply_sync_frame(&SubWorldSyncFrame {
+            poses: vec![pose(1, 0.0, [0.0, 0.0, 0.0, 1.0])],
+        });
+        collect_live_keys(&bank, &mut keys);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys.capacity(), capacity);
+
+        // Batch kinds follow the same retained path.
+        let mut kinds: Vec<u32> = Vec::new();
+        collect_live_batch_kinds(&bank, &mut kinds);
+        let kinds_len = kinds.len();
+        collect_live_batch_kinds(&bank, &mut kinds);
+        assert_eq!(kinds.len(), kinds_len);
+    }
+
     /// Same sub-world id live in two dimensions at once (a stale ghost plus
     /// the authoritative hull): a pose delta routed under one dimension must
     /// move only that dimension's entry. The interpolator is keyed
@@ -2024,6 +2063,18 @@ fn instance_upload_buffer(
     (buffer, capacity)
 }
 
+/// Fill `live` with the bank's sorted entry keys, reusing its allocation.
+fn collect_live_keys(bank: &SubWorldRenderBank, live: &mut Vec<SubworldBankKey>) {
+    live.clear();
+    live.extend(bank.keyed_entries().map(|(key, _)| key));
+}
+
+/// Fill `live` with the bank's sorted batch kinds, reusing its allocation.
+fn collect_live_batch_kinds(bank: &SubWorldRenderBank, live: &mut Vec<u32>) {
+    live.clear();
+    live.extend(bank.batches().map(|batch| batch.mesh_kind));
+}
+
 /// GPU-resident mirror of [`SubWorldRenderBank`]: per-entry vertex/index
 /// buffers and per-batch template/instance buffers. `sync` re-uploads only
 /// dirty payloads and releases removed ids, so a steady frame allocates
@@ -2035,6 +2086,9 @@ pub struct SubWorldGpuCache {
     /// The bank's `view_dim` at the last `sync`, mirrored so composed passes
     /// can tag the main view without reaching back into the bank.
     view_dim: Option<u32>,
+    /// Retained live-id scratch, so a steady [`Self::sync`] allocates nothing.
+    live_scratch: Vec<SubworldBankKey>,
+    live_batch_scratch: Vec<u32>,
 }
 
 impl SubWorldGpuCache {
@@ -2080,10 +2134,14 @@ impl SubWorldGpuCache {
         let view_dim = bank.view_dim();
         self.view_dim = view_dim;
         // Drop GPU entries whose sub-world was removed (both sides are
-        // sorted, so binary search keeps this O(n log n)).
-        let live: Vec<SubworldBankKey> = bank.keyed_entries().map(|(key, _)| key).collect();
+        // sorted, so binary search keeps this O(n log n)). The live-id lists
+        // are reused rather than collected, because the doc invariant above is
+        // that a steady frame allocates nothing and this runs every frame.
+        collect_live_keys(bank, &mut self.live_scratch);
+        let live = &self.live_scratch;
         self.entries.retain(|key, _| live.binary_search(key).is_ok());
-        let live_batches: Vec<u32> = bank.batches().map(|b| b.mesh_kind).collect();
+        collect_live_batch_kinds(bank, &mut self.live_batch_scratch);
+        let live_batches = &self.live_batch_scratch;
         self.batches
             .retain(|kind, _| live_batches.binary_search(kind).is_ok());
 
@@ -4146,13 +4204,24 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         // The flags byte is the alpha byte in this lane, so the sheet read is
         // unconditional: the producer already mapped this quad's UVs into its
         // atlas window (`vanilla_ber_appearance_uv`), and the beam/portal
-        // sheets keep vanilla's 0.1 cutout.
-        texel = textureSample(atlas_tex, atlas_sampler, in.uv);
+        // sheets keep vanilla's 0.1 cutout. `RenderType.beaconBeam` and
+        // `endPortal` both build `TextureStateShard(texture, false, false)` —
+        // GL_NEAREST with no mip levels at all — so the sheet is read at LOD 0
+        // instead of letting the block atlas's mip chain average a 16-texel
+        // beam sheet into one flat texel at distance. An explicit level also
+        // keeps the sample out of the undefined-derivative case, since the
+        // branch is not uniform control flow.
+        texel = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0);
         if texel.a < 0.1 {
             discard;
         }
     } else if (in.mat_flags & MAT_FLAG_ENTITY_TEXTURE_BIT) != 0u {
-        texel = textureSample(atlas_tex, atlas_sampler, in.uv);
+        // `entity_cutout`/`cutout` ship the same `(false, false)` texture
+        // state, so entity sprites and the burning-entity flame sheets are
+        // nearest, LOD 0 — never the block atlas's mip chain, which would
+        // dissolve a 16×16 flame into a flat blob as soon as the billboard
+        // tilts away from the eye.
+        texel = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0);
         // Entity/BER geometry and the shaped cutout splice are vanilla
         // `cutout`/`entity_cutout`, where every block keeps the 0.1 alpha
         // test; `cutout_mipped` is a chunk-render-type decision, so the
@@ -4583,6 +4652,43 @@ mod light_parity_tests {
         assert!(!lit.contains("0.25 + 0.75 * light"));
         assert!(terrain_f16.contains("let lightmap = in.light;"));
         assert!(lit_f16.contains("light = in.light;"));
+    }
+
+    /// TF-1's other half: the entity/BER lanes sample the *block* atlas, which
+    /// carries a real mip chain (`Options.mipmapLevels`, 4 levels) behind a
+    /// linear mip filter, while every vanilla consumer of an entity sheet binds
+    /// `TextureStateShard(location, false, false)` — `GL_NEAREST`, no mip
+    /// levels. An implicit-LOD `textureSample` in those two branches dissolved a
+    /// 16×16 flame/beam sheet into a flat blob once the billboard tilted away
+    /// from the eye, and asked for derivatives inside non-uniform control flow.
+    /// Every atlas read in the module is an explicit LOD 0 instead, which is
+    /// also what the particle branch already did.
+    #[test]
+    fn entity_and_ber_lanes_read_the_atlas_at_lod_zero() {
+        for (name, source) in [
+            ("f32", COMPOSITE_LIT_WGSL),
+            ("f16", lit_wgsl_f16().as_ref()),
+        ] {
+            assert!(
+                !source.contains("textureSample(atlas_tex"),
+                "{name}: an implicit-LOD atlas sample came back"
+            );
+            assert!(
+                source
+                    .contains("texel = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0);"),
+                "{name}: both atlas-space lanes must pin LOD 0"
+            );
+        }
+        // The lanes sample the block atlas, so a zero LOD is only `GL_NEAREST`
+        // while that atlas keeps its mip chain: the sampler must stay the
+        // mipmapped one, not a nearest-mip sampler with clamped levels.
+        assert!(crate::gpu_texture::VANILLA_BLOCK_ATLAS_MAX_MIP_LEVEL > 0.0);
+        assert_eq!(
+            crate::gpu_texture::block_atlas_sampler().mag_filter,
+            wgpu::FilterMode::Nearest
+        );
+        // The 0.1 coverage test stays on the texel the branch actually read.
+        assert!(COMPOSITE_LIT_WGSL.contains("if texel.a < 0.1 {"));
     }
 
     /// Audits TM-2/LGHT-1: baked-model AO rides the per-corner albedo and the
@@ -6541,6 +6647,10 @@ pub struct ShapedPackedGpu {
     /// range. A clamp is a visual defect, so it is counted instead of hidden;
     /// vanilla model geometry never triggers one.
     quantize_clamps: u64,
+    /// Retained live/stale id scratch for [`Self::sync`], so the doc invariant
+    /// above (a steady frame allocates nothing) holds for the removal pass too.
+    live_scratch: Vec<u64>,
+    stale_scratch: Vec<u64>,
     /// Records packed since construction.
     packed_quads: u64,
     scratch: Vec<[u32; PACKED_BAKED_QUAD_WORDS]>,
@@ -6795,16 +6905,23 @@ impl ShapedPackedGpu {
         layout: &wgpu::BindGroupLayout,
         bank: &mut SubWorldRenderBank,
     ) {
-        let mut live: Vec<u64> = bank.entries().map(|entry| entry.id).collect();
-        live.sort_unstable();
-        live.dedup();
-        let stale: Vec<u64> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|id| live.binary_search(id).is_err())
-            .collect();
-        for id in stale {
+        // Both live-id lists and the stale list are retained: this runs once
+        // per composed frame, and a steady frame must touch no allocator.
+        self.live_scratch.clear();
+        self.live_scratch
+            .extend(bank.entries().map(|entry| entry.id));
+        self.live_scratch.sort_unstable();
+        self.live_scratch.dedup();
+        self.stale_scratch.clear();
+        let live = &self.live_scratch;
+        self.stale_scratch.extend(
+            self.entries
+                .keys()
+                .copied()
+                .filter(|id| live.binary_search(id).is_err()),
+        );
+        for index in 0..self.stale_scratch.len() {
+            let id = self.stale_scratch[index];
             if let Some(entry) = self.entries.remove(&id) {
                 self.arena.release(entry.first_quad, entry.quad_capacity);
             }

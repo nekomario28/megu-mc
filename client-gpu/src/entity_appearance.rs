@@ -471,6 +471,13 @@ impl RuntimeEntityAppearanceAtlas {
     /// paths below `textures/`, entity-relative paths, or the resolver's
     /// canonical `entity/...` / `models/armor/...` keys.
     pub fn texture_uv(&self, key: &str) -> Option<[f32; 4]> {
+        // Fast path for the canonical keys `resolve_entity` itself builds
+        // (`dynamic_skin_key`, the layer paths): the map only ever holds
+        // canonical keys, so a direct hit is the same answer `lookup_key` would
+        // normalize to, and it costs no `String` on the per-entity staging path.
+        if let Some(rect) = self.texture_uvs.get(key) {
+            return Some(*rect);
+        }
         self.texture_uvs.get(&lookup_key(key)).copied()
     }
 
@@ -2389,6 +2396,39 @@ mod tests {
     /// sprite id is the *base* name plus the material suffix: the leggings
     /// marker sits inside the base (`coast_leggings`), never between base and
     /// material, and a raw item id or texture path normalises to the same key.
+    /// [`RuntimeEntityAppearanceAtlas::texture_uv`]'s fast path answers a
+    /// direct map hit without normalizing, which is only the same answer when
+    /// `lookup_key` is idempotent on the canonical keys `resolve_entity` emits
+    /// (`dynamic_skin_key`, the layer paths, `models/armor/...`). The map never
+    /// holds a non-canonical key, so a hit implies idempotence; these pin the
+    /// idempotence itself, not just the shortcut.
+    #[test]
+    fn lookup_key_is_idempotent_on_canonical_keys() {
+        for key in [
+            "entity/zombie/zombie.png",
+            "entity/player/wide/steve.png",
+            "entity/villager/profession_level/gold.png",
+            "models/armor/iron_layer_1.png",
+            "block/stone.png",
+        ] {
+            assert_eq!(
+                lookup_key(key),
+                key,
+                "canonical key {key} must normalize to itself"
+            );
+        }
+        // The aliases the API still accepts keep normalizing.
+        assert_eq!(
+            lookup_key("textures/entity/zombie/zombie"),
+            "entity/zombie/zombie.png"
+        );
+        assert_eq!(
+            lookup_key(" entity/zombie/zombie "),
+            "entity/zombie/zombie.png"
+        );
+        assert_eq!(lookup_key("zombie/zombie"), "entity/zombie/zombie.png");
+    }
+
     #[test]
     fn armor_trim_sprite_id_appends_the_palette_after_the_pattern() {
         assert_eq!(

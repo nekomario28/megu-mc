@@ -504,6 +504,51 @@ impl NineSliceBorder {
     pub const fn is_zero(&self) -> bool {
         self.left == 0 && self.top == 0 && self.right == 0 && self.bottom == 0
     }
+
+    /// Shrink both sides of each axis proportionally until the border fits
+    /// the *source* sprite, so the 9-slice split never runs past the image
+    /// it is cutting.
+    ///
+    /// The `.mcmeta` path already reports a non-fitting border as malformed
+    /// ([`Self::scaled_to_source`]), but
+    /// [`VanillaGuiSpriteId::default_nine_slice_border`] has no image at all
+    /// and is chosen before the sprite is decoded. A resource pack that
+    /// replaces `widget/button.png` with an image narrower than the vanilla
+    /// 3+3 px border therefore reaches
+    /// [`tessellate_nine_slice`] with `left + right > width`, which inverts
+    /// the middle column's source UVs (`u_min + 0.75·du` past
+    /// `u_max - 0.75·du`) and mirrors the stretched centre. Clamping here
+    /// keeps `left + right <= width` and `top + bottom <= height`, the
+    /// invariant every slice boundary is derived from.
+    #[must_use]
+    pub const fn clamped_to_source(self, width: u32, height: u32) -> Self {
+        let (left, right) = clamp_pair(self.left, self.right, width);
+        let (top, bottom) = clamp_pair(self.top, self.bottom, height);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+            logical_width: self.logical_width,
+            logical_height: self.logical_height,
+        }
+    }
+}
+
+/// Split `total` into a `(first, second)` pair that keeps the original ratio
+/// but never exceeds it.
+const fn clamp_pair(first: u32, second: u32, total: u32) -> (u32, u32) {
+    let sum = match first.checked_add(second) {
+        Some(sum) => sum,
+        None => return (0, 0),
+    };
+    if sum <= total || sum == 0 {
+        return (first, second);
+    }
+    (
+        (first as u64 * total as u64 / sum as u64) as u32,
+        (second as u64 * total as u64 / sum as u64) as u32,
+    )
 }
 
 /// Find `"key"` followed (after whitespace) by `:` in `text`; returns
@@ -1427,7 +1472,14 @@ pub struct TexturedUiQuad {
 /// top row, middle row, bottom row, left-to-right within each row.
 pub fn tessellate_nine_slice(dest: [f32; 4], entry: &SpriteAtlasEntry) -> Vec<TexturedUiQuad> {
     let [x, y, w, h] = dest;
-    let Some(b) = entry.nine_slice_border.filter(|b| !b.is_zero()) else {
+    // A caller-built entry can still carry a border wider than its own source
+    // sprite; clamp before any slice boundary is derived so the middle
+    // column/row UVs stay monotone (see `NineSliceBorder::clamped_to_source`).
+    let Some(b) = entry
+        .nine_slice_border
+        .filter(|b| !b.is_zero())
+        .map(|b| b.clamped_to_source(entry.width, entry.height))
+    else {
         return vec![TexturedUiQuad {
             pos: [x, y, w, h],
             uv: [
@@ -1577,6 +1629,135 @@ mod tests {
         GUI_TEX_PREFIX, VANILLA_WORKSTATION_SPRITES, VanillaGuiSpriteId, gui_texture_entry,
         gui_texture_full_path, gui_texture_key, load_vanilla_gui_from_jar_bytes,
     };
+
+    /// A 9-slice entry with exact, independently chosen UV bounds.
+    fn slice_entry(
+        width: u32,
+        height: u32,
+        border: super::NineSliceBorder,
+    ) -> super::SpriteAtlasEntry {
+        super::SpriteAtlasEntry {
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            width,
+            height,
+            nine_slice_border: Some(border),
+        }
+    }
+
+    /// Every emitted quad must tile `dest` exactly and keep its source UV span
+    /// monotone. A border wider than its own source sprite used to invert the
+    /// middle column (`u1 > u2`), which mirrored and bled the stretched centre.
+    fn assert_monotone_and_exact(dest: [f32; 4], quads: &[super::TexturedUiQuad]) {
+        let mut covered = 0.0f32;
+        for quad in quads {
+            assert!(
+                quad.pos[2] > 0.0 && quad.pos[3] > 0.0,
+                "degenerate quad {quad:?}"
+            );
+            assert!(
+                quad.uv[0] <= quad.uv[2] && quad.uv[1] <= quad.uv[3],
+                "inverted source UV span {quad:?}"
+            );
+            assert!(
+                quad.pos[0] >= dest[0] - 1.0e-4
+                    && quad.pos[1] >= dest[1] - 1.0e-4
+                    && quad.pos[0] + quad.pos[2] <= dest[0] + dest[2] + 1.0e-4
+                    && quad.pos[1] + quad.pos[3] <= dest[1] + dest[3] + 1.0e-4,
+                "quad escapes dest {dest:?}: {quad:?}"
+            );
+            covered += quad.pos[2] * quad.pos[3];
+        }
+        assert!(
+            (covered - dest[2] * dest[3]).abs() <= 1.0e-3,
+            "quads must tile dest exactly: covered {covered} vs {}",
+            dest[2] * dest[3]
+        );
+    }
+
+    #[test]
+    fn nine_slice_border_clamps_to_the_source_sprite() {
+        // The vanilla 3 px default against a pack's 4 px replacement: 3+3 > 4,
+        // so each side scales to `3 * 4 / 6 = 2` and the pair still fits.
+        let clamped = super::NineSliceBorder::uniform(3).clamped_to_source(4, 4);
+        assert_eq!((clamped.left, clamped.right), (2, 2));
+        assert_eq!((clamped.top, clamped.bottom), (2, 2));
+        // A border that already fits is untouched.
+        assert_eq!(
+            super::NineSliceBorder::uniform(3).clamped_to_source(200, 20),
+            super::NineSliceBorder::uniform(3)
+        );
+        // Asymmetric borders keep their ratio (4:8 across a 6 px source is 2:4)
+        // and each axis stays inside its own total.
+        let asymmetric = super::NineSliceBorder {
+            left: 4,
+            top: 1,
+            right: 8,
+            bottom: 5,
+            logical_width: 0,
+            logical_height: 0,
+        };
+        let shrunk = asymmetric.clamped_to_source(6, 3);
+        assert_eq!((shrunk.left, shrunk.right), (2, 4));
+        assert!(
+            shrunk.top + shrunk.bottom <= 3,
+            "vertical pair {} exceeds the 3 px source",
+            shrunk.top + shrunk.bottom
+        );
+        // Zero total means zero sides on that axis, never a division by zero.
+        let empty = super::NineSliceBorder::uniform(0).clamped_to_source(0, 0);
+        assert_eq!((empty.left, empty.right), (0, 0));
+    }
+
+    #[test]
+    fn nine_slice_vanilla_button_splits_into_nine_exact_quads() {
+        // 200×20 vanilla button skin, 3 px corners, drawn at its native size.
+        let entry = slice_entry(200, 20, super::NineSliceBorder::uniform(3));
+        let quads = super::tessellate_nine_slice([10.0, 20.0, 200.0, 20.0], &entry);
+        assert_eq!(quads.len(), 9);
+        assert_monotone_and_exact([10.0, 20.0, 200.0, 20.0], &quads);
+        // Corner quads keep the 3 px source span on both axes.
+        assert_eq!(quads[0].pos, [10.0, 20.0, 3.0, 3.0]);
+        assert_eq!(quads[1].pos, [13.0, 20.0, 194.0, 3.0]);
+        // The centre row is the interior source span, not an inverted one.
+        assert!((quads[4].uv[0] - 3.0 / 200.0).abs() < 1.0e-6);
+        assert!((quads[4].uv[2] - 197.0 / 200.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn nine_slice_survives_a_sprite_narrower_than_its_default_border() {
+        // A pack replacing `widget/button.png` with 4×18 px and no `.mcmeta`:
+        // the unclamped 3+3 border would emit `u1 = 0.75 > u2 = 0.25`.
+        let raw = super::NineSliceBorder::uniform(3);
+        let entry = slice_entry(4, 18, raw);
+        for dest in [
+            [0.0, 0.0, 40.0, 20.0],
+            [0.0, 0.0, 3.0, 3.0],
+            [5.0, 7.0, 200.0, 20.0],
+        ] {
+            assert_monotone_and_exact(dest, &super::tessellate_nine_slice(dest, &entry));
+        }
+        assert_eq!(
+            raw.clamped_to_source(4, 18).left,
+            2,
+            "the loader stores the clamped border"
+        );
+    }
+
+    #[test]
+    fn nine_slice_squashes_borders_when_the_destination_is_too_small() {
+        // 200 px wide source into a 4 px destination: the corners shrink
+        // uniformly and the middle column collapses instead of overlapping.
+        let entry = slice_entry(200, 20, super::NineSliceBorder::uniform(3));
+        for dest in [
+            [0.0, 0.0, 4.0, 4.0],
+            [0.0, 0.0, 5.0, 20.0],
+            [0.0, 0.0, 6.0, 6.0],
+        ] {
+            let quads = super::tessellate_nine_slice(dest, &entry);
+            assert_monotone_and_exact(dest, &quads);
+        }
+    }
 
     /// Minimal stored-mode ZIP writer for synthetic JAR fixtures: local
     /// headers, central directory, EOCD — the layout `AssetLayer` indexes,

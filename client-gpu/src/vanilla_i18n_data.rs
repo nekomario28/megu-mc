@@ -66,11 +66,22 @@ fn normalize_locale(locale: &str) -> Option<String> {
     .then(|| locale.to_ascii_lowercase())
 }
 
+/// Read one language JSON into `key -> translation`.
+///
+/// Vanilla's `Language.appendFrom` accepts an entry only when its value is a
+/// JSON string (`GsonHelper.isStringValue`) and logs the rest, so a pack that
+/// carries one non-string value loses **that key**, not the file. Failing the
+/// whole map on the first non-string value — what this did before — dropped
+/// every translation in the same file, which on a localized client means each
+/// label in it falls back to English (or to the human-readable id), i.e. the
+/// whole language silently degrades instead of one key.
 fn language_map(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     let root = parse_bounded_json(bytes)?;
     let mut out = BTreeMap::new();
     for (k, v) in root.as_object()? {
-        out.insert(k.clone(), v.as_str()?.to_owned());
+        if let Some(translation) = v.as_str() {
+            out.insert(k.clone(), translation.to_owned());
+        }
     }
     Some(out)
 }
@@ -790,4 +801,50 @@ fn resolve_tag(tag: &str, tags: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         }
     }
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::language_map;
+
+    /// One non-string value in a language file must cost that key only.
+    /// Vanilla's `Language.appendFrom` skips entries that are not JSON strings;
+    /// failing the whole map instead dropped every other translation in the
+    /// file, so a pack with a single malformed value silently un-translated the
+    /// entire locale.
+    #[test]
+    fn a_non_string_value_loses_its_own_key_only() {
+        let map = language_map(br#"{"hello":"Hello","nested":{"a":"b"},"count":3,"bye":"Bye"}"#)
+            .expect("a well-formed JSON document still loads");
+        assert_eq!(map.get("hello").map(String::as_str), Some("Hello"));
+        assert_eq!(map.get("bye").map(String::as_str), Some("Bye"));
+        assert!(!map.contains_key("nested"));
+        assert!(!map.contains_key("count"));
+        assert_eq!(map.len(), 2);
+    }
+
+    /// A translation value keeps its multi-byte characters exactly: the reader
+    /// is a JSON decode, not a lossy one, so Japanese text survives it.
+    #[test]
+    fn multibyte_translations_round_trip() {
+        let map = language_map(
+            r#"{"hello":"こんにちは","sym":"「」『』・ー〜、。！？（）【】","accent":"éüñ","esc":"a\"b\\c\nx"}"#
+                .as_bytes(),
+        )
+        .expect("valid JSON");
+        assert_eq!(map.get("hello").map(String::as_str), Some("こんにちは"));
+        assert_eq!(
+            map.get("sym").map(String::as_str),
+            Some("「」『』・ー〜、。！？（）【】")
+        );
+        assert_eq!(map.get("accent").map(String::as_str), Some("éüñ"));
+        assert_eq!(map.get("esc").map(String::as_str), Some("a\"b\\c\nx"));
+    }
+
+    /// Malformed JSON still fails closed, and a non-object root yields no keys.
+    #[test]
+    fn invalid_language_json_still_fails_closed() {
+        assert!(language_map(b"{broken").is_none());
+        assert!(language_map(b"[\"a\"]").is_none());
+    }
 }

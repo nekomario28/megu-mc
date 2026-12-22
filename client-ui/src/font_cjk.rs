@@ -6341,6 +6341,7 @@ pub const UNIHEX_BOX_H: u32 = 8;
 /// division (`fls$d.getAdvance()`: `c()` → `iconst_2; idiv; iconst_1; iadd`
 /// over `right - left + 1`). A standard 16-px CJK ideograph therefore advances
 /// `16 / 2 + 1 = 9` px and paints an `8` px box, not a 12-px cell.
+#[inline]
 pub fn unihex_advance_span(span: u32) -> u32 {
     span / UNIHEX_OVERSAMPLE + 1
 }
@@ -6366,6 +6367,7 @@ pub struct UnihexInkSpan {
 
 impl UnihexInkSpan {
     /// `right - left + 1` — Vanilla `fls$d.c()`.
+    #[inline]
     pub fn columns(self) -> u32 {
         u32::from(self.right).saturating_sub(u32::from(self.left)) + 1
     }
@@ -6373,11 +6375,13 @@ impl UnihexInkSpan {
     /// Painted box width in scale-1 font pixels: `pixelWidth / oversample`
     /// (`fls$d$1.a()` `span` over `d()` `2.0f`), i.e. `span / 2.0` — a
     /// fractional value for an odd span, exactly like the bytecode.
+    #[inline]
     pub fn box_w(self) -> f32 {
         self.columns() as f32 / UNIHEX_OVERSAMPLE as f32
     }
 
     /// Vanilla `getAdvance()`: [`unihex_advance_span`] of [`Self::columns`].
+    #[inline]
     pub fn advance(self) -> u32 {
         unihex_advance_span(self.columns())
     }
@@ -6442,11 +6446,13 @@ impl GlyphRows16 {
     }
 
     /// Vanilla `UnihexProvider$Glyph.getAdvance()` for a `unihex` glyph.
+    #[inline]
     pub fn unihex_advance(&self) -> Option<u32> {
         self.ink.map(UnihexInkSpan::advance)
     }
 
     /// Source columns the cropped art actually occupies.
+    #[inline]
     pub fn ink_columns(&self) -> u32 {
         match self.ink {
             Some(ink) => ink.columns(),
@@ -6472,6 +6478,7 @@ impl GlyphRows16 {
 
     /// `true` when source pixel `(col, row)` is set — `col` is measured from
     /// the cropped box origin (column `ink.left` of the provider grid).
+    #[inline]
     pub fn lit(&self, col: u32, row: u32) -> bool {
         // A zero-glyph span can be one wider than the source grid
         // (`fls$f.d()` returns `right = width`), so bound on both.
@@ -6530,6 +6537,7 @@ impl ProviderCell {
     }
 
     /// `true` when native cell pixel `(x, y)` is opaque.
+    #[inline]
     pub fn lit(&self, x: u32, y: u32) -> bool {
         x < u32::from(self.cell_w)
             && y < u32::from(self.cell_h)
@@ -6603,6 +6611,7 @@ impl GlyphAtlas {
     /// Vanilla `UnihexProvider$Glyph.getAdvance()` for `c` — the painted glyph
     /// box plus its one-pixel gutter (`span / 2 + 1`), or `None` when `c` is
     /// not a `unihex` glyph.
+    #[inline]
     pub fn unihex_advance(&self, c: char) -> Option<u32> {
         self.glyphs
             .get(&(c as u32))

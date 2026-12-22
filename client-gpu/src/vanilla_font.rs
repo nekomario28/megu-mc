@@ -1143,7 +1143,11 @@ fn rgb24(rgb: u32) -> [u8; 3] { [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]
 
 /// Parse Vanilla legacy `§` formatting into styled spans. Recognized color
 /// codes clear every active style, style codes accumulate, `§r` resets, and
-/// unrecognized pairs remain literal text.
+/// unrecognized pairs remain literal text — the original pair, byte for byte:
+/// `§Z` stays `§Z`, because the case-fold is only the *lookup* key. Lowercasing
+/// the emitted character (what this did before) rewrote the payload and made
+/// this parser disagree with `megu_ui::draw::styled_chars`, which keeps the
+/// pair literal for both painters.
 pub fn parse_legacy_formatting(text: &str) -> Vec<VanillaFormattedSpan> {
     let mut spans = Vec::new();
     let mut style = VanillaTextStyle::default();
@@ -1154,10 +1158,11 @@ pub fn parse_legacy_formatting(text: &str) -> Vec<VanillaFormattedSpan> {
             current.push(c);
             continue;
         }
-        let Some(code) = chars.next().map(|c| c.to_ascii_lowercase()) else {
+        let Some(emitted) = chars.next() else {
             current.push('§');
             break;
         };
+        let code = emitted.to_ascii_lowercase();
         let mut next_style = style;
         let recognized = match code {
             '0'..='9' | 'a'..='f' => {
@@ -1180,7 +1185,7 @@ pub fn parse_legacy_formatting(text: &str) -> Vec<VanillaFormattedSpan> {
             style = next_style;
         } else {
             current.push('§');
-            current.push(code);
+            current.push(emitted);
         }
     }
     if !current.is_empty() {
@@ -2571,5 +2576,34 @@ mod tests {
             let c = channel as u8;
             assert_eq!(vanilla_text_shadow_color([c; 3]), [c / 4; 3]);
         }
+    }
+
+    /// An unrecognized `§x` pair stays literal **as written**: the case-fold is
+    /// the lookup key only, so `§Z` is not rewritten to `§z` on its way to the
+    /// pen. `megu_ui::draw::styled_chars` (both painters) keeps the pair
+    /// untouched, so a lowered copy here made the measure and the paint disagree
+    /// about the very characters they are supposed to be measuring.
+    #[test]
+    fn unrecognized_formatting_pairs_survive_verbatim() {
+        let spans = parse_legacy_formatting("§Zab");
+        assert_eq!(spans.len(), 1, "one plain run: {:?}", spans);
+        assert_eq!(spans[0].text, "§Zab");
+        assert_eq!(spans[0].style, VanillaTextStyle::default());
+
+        // A recognized code still consumes its pair and switches the style, and
+        // the text around it is untouched.
+        let mixed = parse_legacy_formatting("a§Lb§Qc");
+        assert_eq!(
+            mixed
+                .iter()
+                .map(|span| (span.text.as_str(), span.style.bold))
+                .collect::<Vec<_>>(),
+            vec![("a", false), ("b§Qc", true)]
+        );
+
+        // A trailing lone `§` is literal too, and a non-ASCII character after
+        // `§` is not a code at all.
+        assert_eq!(parse_legacy_formatting("a§")[0].text, "a§");
+        assert_eq!(parse_legacy_formatting("§あ")[0].text, "§あ");
     }
 }

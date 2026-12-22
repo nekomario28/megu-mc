@@ -4563,6 +4563,39 @@ fn interpolate_angle(current: f32, target: f32, amount: f32) -> f32 {
 /// and frame rate (`exp_decay_exact`).
 const ENTITY_SMOOTH_RATE: f64 = std::f64::consts::LN_2 / 0.05;
 
+/// Smallest per-sample entity jump that can only be a server teleport.
+///
+/// Vanilla never eases a teleport: `ClientPacketListener.handleTeleportEntity`
+/// calls `Entity.absMoveTo`, so the next frame draws the entity at its new
+/// position, while an ordinary `ClientboundMoveEntityPacket` rides a three-tick
+/// `lerpTo`. The render cache sees only the resolved position, so the delimiter
+/// is the wire format itself: a move packet encodes its delta as `short * 4096`,
+/// i.e. at most **8 blocks** per refresh — anything past that arrived as a
+/// teleport and must snap instead of smearing a 30-block enderman jump across
+/// the world over ~72 ms of easing.
+const ENTITY_TELEPORT_SNAP_BLOCKS: f64 = 8.0;
+
+/// Fastest entity speed the smear model treats as plausible, in blocks/second.
+/// A firework-boosted elytra tops out near 60 blocks/s, so a jump beyond
+/// `dt * 64` cannot have been walked — it teleported. Scaling the threshold by
+/// the frame step keeps a stalled frame (which legitimately covers a lot of
+/// ground) from snapping.
+const ENTITY_MAX_PLAUSIBLE_BLOCKS_PER_SEC: f64 = 64.0;
+
+/// `true` when the resolved-position delta since the last sample is a
+/// teleport rather than motion the entity could have walked in `step` seconds.
+fn entity_jump_is_teleport(jump: f64, step: f64) -> bool {
+    if !jump.is_finite() {
+        return false;
+    }
+    let step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        0.0
+    };
+    jump > ENTITY_TELEPORT_SNAP_BLOCKS.max(ENTITY_MAX_PLAUSIBLE_BLOCKS_PER_SEC * step)
+}
+
 fn interpolate_entity(
     cache: &mut LiveEntityRenderCache,
     eid: i32,
@@ -4594,14 +4627,6 @@ fn interpolate_entity(
     if !sample.initialized {
         *sample = target;
     } else {
-        let dx = target_position[0] - sample.target_position[0];
-        let dz = target_position[2] - sample.target_position[2];
-        let stride = dx.hypot(dz);
-        if stride.is_finite() {
-            sample.limb_swing =
-                (sample.limb_swing + stride as f32 * 4.0).rem_euclid(std::f32::consts::TAU);
-        }
-        sample.target_position = target_position;
         // dt-independent exponential decay: the same curve for a 20 Hz
         // refresh, a 240 Hz frame, or a stalled frame that samples late.
         let step = if dt.is_finite() && dt > 0.0 {
@@ -4609,20 +4634,47 @@ fn interpolate_entity(
         } else {
             0.0
         };
-        let amount = exp_decay_exact(0.0, 1.0, ENTITY_SMOOTH_RATE, step) as f32;
-        for axis in 0..3 {
-            sample.position[axis] = exp_decay_exact(
-                sample.position[axis],
-                target.position[axis],
-                ENTITY_SMOOTH_RATE,
-                step,
-            );
+        let dx = target_position[0] - sample.target_position[0];
+        let dz = target_position[2] - sample.target_position[2];
+        let stride = dx.hypot(dz);
+        sample.target_position = target_position;
+        // A teleport is not locomotion: it must neither ease in nor advance the
+        // walk cycle (`Entity.calculateEntityAnimation` measures a *tick*
+        // delta, and `absMoveTo` zeroes the delta behind the jump).
+        let jump = {
+            let jump = std::array::from_fn::<_, 3, _>(|axis| {
+                target.position[axis] - sample.position[axis]
+            });
+            (jump[0] * jump[0] + jump[1] * jump[1] + jump[2] * jump[2]).sqrt()
+        };
+        if entity_jump_is_teleport(jump, step) {
+            sample.position = target.position;
+            sample.body_yaw = target.body_yaw;
+            sample.head_yaw = target.head_yaw;
+            sample.pitch = target.pitch;
+            sample.hurt_ticks = target.hurt_ticks;
+            sample.limb_swing_amount = target.limb_swing_amount;
+        } else {
+            if stride.is_finite() {
+                sample.limb_swing =
+                    (sample.limb_swing + stride as f32 * 4.0).rem_euclid(std::f32::consts::TAU);
+            }
+            let amount = exp_decay_exact(0.0, 1.0, ENTITY_SMOOTH_RATE, step) as f32;
+            for axis in 0..3 {
+                sample.position[axis] = exp_decay_exact(
+                    sample.position[axis],
+                    target.position[axis],
+                    ENTITY_SMOOTH_RATE,
+                    step,
+                );
+            }
+            sample.body_yaw = interpolate_angle(sample.body_yaw, target.body_yaw, amount);
+            sample.head_yaw = interpolate_angle(sample.head_yaw, target.head_yaw, amount);
+            sample.pitch += (target.pitch - sample.pitch) * amount;
+            sample.hurt_ticks += (target.hurt_ticks - sample.hurt_ticks) * amount;
+            sample.limb_swing_amount +=
+                (target.limb_swing_amount - sample.limb_swing_amount) * amount;
         }
-        sample.body_yaw = interpolate_angle(sample.body_yaw, target.body_yaw, amount);
-        sample.head_yaw = interpolate_angle(sample.head_yaw, target.head_yaw, amount);
-        sample.pitch += (target.pitch - sample.pitch) * amount;
-        sample.hurt_ticks += (target.hurt_ticks - sample.hurt_ticks) * amount;
-        sample.limb_swing_amount += (target.limb_swing_amount - sample.limb_swing_amount) * amount;
     }
     if sample.first_seen.is_none() {
         sample.first_seen = Some(Instant::now());
@@ -5584,6 +5636,11 @@ impl GpuApp {
         }
         self.item_icon_atlas_uploaded = false;
         self.invalidate_vanilla_runtime_assets();
+        // Vanilla's `reloadResourcePacks` reloads the font alongside the
+        // textures: a pack that ships its own `font/ascii.png` (or a
+        // `font/default.json` provider chain) must show on this keybind, not
+        // after a restart.
+        self.reload_vanilla_font_pack();
         true
     }
 
@@ -5825,6 +5882,21 @@ impl GpuApp {
             megu_ui::draw::install_font_atlas(sheet.clone());
             active.renderer.upload_font_atlas(&sheet);
         }
+    }
+
+    /// Re-resolve the font provider chain after an asset-layer change.
+    ///
+    /// Vanilla's `FontManager.reload` runs on every resource reload because a
+    /// pack may replace `assets/minecraft/font/default.json` or the
+    /// `font/ascii.png` bitmap the atlas bakes. Both load latches are cleared
+    /// first, otherwise `maybe_load_vanilla_fonts` returns on its "already
+    /// loaded" gate and the pack's glyphs stay invisible until a restart
+    /// (the tofu/mojibake-after-pack-toggle defect). The probe commits the
+    /// glyph atlas, the baked sheet and the GPU upload together.
+    fn reload_vanilla_font_pack(&mut self) {
+        self.vanilla_ascii_loaded = false;
+        self.vanilla_unifont_loaded = false;
+        self.maybe_load_vanilla_fonts();
     }
 
     /// Snapshot the live session + renderer into the two-column F3
@@ -7870,6 +7942,11 @@ impl GpuApp {
         self.item_icon_atlas_uploaded = false;
         self.invalidate_vanilla_runtime_assets();
         self.load_gui_sprite_atlas();
+        // A mod/resource-pack toggle can replace the font provider chain
+        // (`font/default.json`) or the `ascii.png` bitmap, so the glyph atlas
+        // is re-resolved in the same pass as the GUI sprites — otherwise a
+        // translated pack shows tofu until the process restarts.
+        self.reload_vanilla_font_pack();
         self.ui.recipe_browser.index = megu_ui::recipe_browser::RecipeIndex::default();
         self.recipe_ingest = crate::recipe_ingest::ingest_mod_recipes_into_ui(
             &self.session_paths,
@@ -9004,14 +9081,12 @@ impl GpuApp {
         };
         if crate::vanilla_font::font_options() != desired_font_options {
             crate::vanilla_font::set_font_options(desired_font_options);
-            self.vanilla_ascii_loaded = false;
-            self.vanilla_unifont_loaded = false;
             // Dropping the latches only helps if something re-probes:
             // Vanilla re-resolves the provider chain (`flb`) on this exact
             // change, so run the probe now. It commits the glyph atlas,
             // baked sheet and GPU upload together and defers itself while
             // no renderer exists (boot apply before `init_gpu`).
-            self.maybe_load_vanilla_fonts();
+            self.reload_vanilla_font_pack();
         }
         // Built-in sorting stays off unless the player opted in *and* no
         // installed mod already owns the feature: the Mod Manager's deference
@@ -9454,9 +9529,19 @@ impl GpuApp {
     /// deltas use vanilla's 24px row pitch; pixel deltas keep their native
     /// resolution.
     fn scroll_menu_from_wheel(&mut self, delta: winit::event::MouseScrollDelta) -> bool {
+        // The scroll slots and the keyboard step are both GUI units, so a
+        // touchpad's physical `PixelDelta` is divided by this frame's GUI
+        // scale — raw framebuffer pixels scrolled `gui_scale` times too far on
+        // every window taller than vanilla's 240 GUI lines.
+        let gui_scale = self
+            .active
+            .as_ref()
+            .map_or(1, |active| self.ui.effective_scale(active.size.height.max(1)));
         let menu_pixels = match delta {
             winit::event::MouseScrollDelta::LineDelta(_, y) => -y * 24.0,
-            winit::event::MouseScrollDelta::PixelDelta(pos) => -pos.y as f32,
+            winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                -scroll_pixels_to_gui(pos.y, gui_scale)
+            }
         };
         let scroll_px = menu_pixels.round() as i32;
         if scroll_px == 0
@@ -9548,33 +9633,43 @@ impl GpuApp {
     }
 
     /// Physical-pixel rect the IME candidate window should hug while a
-    /// text surface owns typing: the chat input strip at the bottom-left
-    /// (mirroring `hud_widgets::chat_chrome` — EDGE=4,
-    /// ACTIONBAR_LIFT=64, CHAT_INPUT_H=10, width cap 280), the focused
-    /// widget's hit region (server address, world name/seed, FPS and
-    /// join-code fields), a mid-screen band for the sign editor, or a
-    /// bottom strip fallback so the popup never lands on the center
-    /// crosshair.
+    /// text surface owns typing: the open chat/command input strip, the
+    /// sign editor's edit band, the focused widget's hit region (server
+    /// address, world name/seed, FPS and join-code fields), or a bottom
+    /// strip fallback so the popup never lands on the center crosshair.
+    ///
+    /// Every box is authored in vanilla GUI units and converted once
+    /// through [`GuiSpace`] — `set_ime_cursor_area` takes *physical* pixels,
+    /// so handing it the GUI-unit rectangle anchored the Fcitx5/IBus popup
+    /// `gui_scale` times too low (off the bottom of the screen at scale 2+).
     fn ime_cursor_area(&self) -> (i32, i32, u32, u32) {
         let (w, h) = self
             .active
             .as_ref()
             .map(|active| (active.size.width as i32, active.size.height as i32))
             .unwrap_or((0, 0));
-        if self.chat_bar.is_some() {
-            let box_w = 280.min((w - 8).max(40)).max(1);
-            return (4, (h - 76).max(0), box_w as u32, 10);
-        }
-        if self.ui.sign_editor.is_some() {
-            return (w / 4, h / 2, (w / 2).max(1) as u32, 12);
-        }
-        if let Some(id) = self.ui.focused() {
-            if let Some(region) = self.ui.hit_regions.iter().find(|r| r.id == id) {
-                let rect = region.rect;
-                return (rect.x, rect.y, rect.w.max(1), rect.h.max(8));
-            }
-        }
-        (4, (h - 40).max(0), 280.min(w).max(1) as u32, 12)
+        let source = if self.chat_bar.is_some() {
+            ImeAnchorSource::ChatInput
+        } else if self.ui.sign_editor.is_some() {
+            ImeAnchorSource::SignEditor
+        } else if let Some(rect) = self
+            .ui
+            .focused()
+            .and_then(|id| self.ui.hit_regions.iter().find(|r| r.id == id))
+            // Hit regions are already device pixels — the painter emitted
+            // them through `Ctx::region`, so they need no scaling.
+            .map(|region| region.rect)
+        {
+            ImeAnchorSource::Widget(rect)
+        } else {
+            ImeAnchorSource::Fallback
+        };
+        let gui_scale = ime_gui_scale(
+            w,
+            self.ui.effective_scale(h.max(1) as u32),
+            self.ui.screen == Screen::InGameHud,
+        );
+        ime_anchor_device_rect(source, w, h, gui_scale).unwrap_or((0, 0, 1, 1))
     }
 
     /// Route committed text — an `Ime::Commit` string, a sanitized
@@ -10581,7 +10676,14 @@ impl GpuApp {
     /// once per event-loop turn from `about_to_wait`. `Ready` attaches the
     /// server, mirrors the world's host settings and connects; `Failed` reports
     /// the reason through the same status line the synchronous path used.
-    fn poll_pending_singleplayer_launch(&mut self) {
+    /// Whether a background singleplayer launch worker is currently in flight.
+    pub fn has_pending_singleplayer_launch(&self) -> bool {
+        self.pending_singleplayer_launch.is_some()
+    }
+
+    /// Advance an in-flight background singleplayer launch, attaching the
+    /// server or publishing its failure once the worker settles.
+    pub fn poll_pending_singleplayer_launch(&mut self) {
         let Some(step) = self
             .pending_singleplayer_launch
             .as_mut()
@@ -14880,21 +14982,37 @@ impl GpuApp {
         }
     }
 
-    fn render_viewport(&self) -> Option<[u32; 2]> {
+    fn render_viewport(&mut self) -> Option<[u32; 2]> {
         // Occluded (minimized / fully covered): zero GPU work. The live
         // session above still polls so the connection stays alive.
         if self.occluded && !occlusion_sleep_disabled() {
             return None;
         }
 
-        let active = self.active.as_ref()?;
         // Zero extent means a minimized window (Windows reports `0x0`):
         // acquiring or presenting a zero-sized swapchain panics inside
         // DXGI `ResizeBuffers`/`vkCreateSwapchainKHR`, so the policy skips
         // all GPU work here — the live-session poll above stays alive.
-        if self.policy.skip_zero_extent_present
-            && (active.size.width == 0 || active.size.height == 0)
-        {
+        //
+        // Re-read the live extent first so a restore whose `Resized` was
+        // coalesced or swallowed by a compositor remap still recovers instead
+        // of freezing on the collapsed size forever.
+        let collapsed = self
+            .active
+            .as_ref()
+            .is_some_and(|active| !extent_is_presentable(active.size));
+        if collapsed {
+            let size = self
+                .active
+                .as_ref()
+                .map(|active| active.window.inner_size());
+            if let Some(size) = size {
+                self.reconfigure(size);
+            }
+        }
+
+        let active = self.active.as_ref()?;
+        if self.policy.skip_zero_extent_present && !extent_is_presentable(active.size) {
             return None;
         }
 
@@ -17662,10 +17780,15 @@ impl GpuApp {
         let Some(active) = &mut self.active else {
             return;
         };
-        if size.width == 0 || size.height == 0 {
+        // Record the reported extent *before* the zero check: `render_viewport`
+        // skips all GPU work on a collapsed `active.size`, so keeping the last
+        // non-zero size here would leave the frame presenting into a `0x0`
+        // swapchain — exactly the DXGI `ResizeBuffers` / `vkCreateSwapchainKHR`
+        // panic the zero-extent guard exists to prevent (a minimized Windows
+        // window reports `0x0` through this event).
+        if !record_window_extent(&mut active.size, size) {
             return;
         }
-        active.size = size;
         let caps = active
             .surface
             .get_capabilities(&active.renderer.gpu().adapter);
@@ -18227,6 +18350,119 @@ fn parse_missing_mod_disconnect(reason: &str) -> Option<Vec<crate::mod_sync_auto
     (!requirements.is_empty()).then_some(requirements)
 }
 
+/// Which text surface owns the caret, resolved into the geometry source the
+/// IME candidate anchor needs. Kept as a value so [`ime_anchor_device_rect`]
+/// is pure and testable without a real window.
+#[derive(Clone, Copy, Debug)]
+enum ImeAnchorSource {
+    /// The open chat/command input strip.
+    ChatInput,
+    /// The sign editor's centre band.
+    SignEditor,
+    /// A focused widget's hit region — already in device pixels.
+    Widget(UiRect),
+    /// Bottom-left strip so the popup never lands on the crosshair.
+    Fallback,
+}
+
+/// GUI-unit rect of the open chat/command input strip.
+///
+/// The owner of this box is `layout::hud_chat_input` (`x = 2`, `h - 13`, three
+/// fifths of the viewport clamped into `80..=w-8`, height `11`). Its numbers are
+/// mirrored here because the painter's helper is private to `client-ui`; if the
+/// box moves, both move together — the IME anchor is the only consumer outside
+/// that module.
+fn chat_input_logical_rect(w: i32, h: i32) -> UiRect {
+    let max_w = (w - 8).max(16);
+    let min_w = 80.min(max_w);
+    let box_w = ((w * 3) / 5).clamp(min_w, max_w);
+    UiRect::new(2, h - 13, box_w.max(1) as u32, 11)
+}
+
+/// The GUI grid the anchored surface is actually painted on.
+///
+/// `layout::layout_scale` clamps vanilla's scale by the hotbar width
+/// (`width / HotbarLayout::TOTAL_WIDTH`) while the in-game HUD is up, so the
+/// chat strip can sit one scale step below `effective_scale` on a narrow
+/// window. The anchor has to use that same grid or it points at the wrong row.
+fn ime_gui_scale(w: i32, effective: u32, in_game_hud: bool) -> u32 {
+    let effective = effective.max(1);
+    if !in_game_hud {
+        return effective;
+    }
+    let width_limit = (w.max(1) as u32 / megu_ui::layout::HotbarLayout::TOTAL_WIDTH as u32).max(1);
+    effective.min(width_limit)
+}
+
+/// Device-pixel IME candidate anchor for one text surface.
+///
+/// `w`/`h` are the framebuffer extent and `gui_scale` the frame's integer GUI
+/// scale; every GUI-unit box is scaled once here, because
+/// `Window::set_ime_cursor_area` reads physical pixels. `None` for a
+/// degenerate viewport — the caller then keeps the popup off-screen rather
+/// than inventing a coordinate space.
+fn ime_anchor_device_rect(
+    source: ImeAnchorSource,
+    w: i32,
+    h: i32,
+    gui_scale: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    if let ImeAnchorSource::Widget(rect) = source {
+        // Hit regions come from `Ctx::region`, which already scaled them to
+        // device pixels — scaling again would double the offset.
+        return Some((rect.x, rect.y, rect.w.max(1), rect.h.max(8)));
+    }
+    let space = GuiSpace::from_physical(w as f32, h as f32, gui_scale)?;
+    let (logical_w, logical_h) = space.logical_size();
+    let (logical_w, logical_h) = (logical_w as i32, logical_h as i32);
+    let rect = if let ImeAnchorSource::ChatInput = source {
+        chat_input_logical_rect(logical_w, logical_h)
+    } else if let ImeAnchorSource::SignEditor = source {
+        UiRect::new(
+            logical_w / 4,
+            logical_h / 2,
+            (logical_w / 2).max(1) as u32,
+            12,
+        )
+    } else {
+        UiRect::new(
+            2,
+            (logical_h - 40).max(0),
+            280.min(logical_w).max(1) as u32,
+            12,
+        )
+    };
+    let device = space.to_device_rect(rect);
+    Some((
+        device.x.max(0),
+        device.y.max(0),
+        device.w.max(1),
+        device.h.max(1),
+    ))
+}
+
+/// `true` when `size` can drive a swapchain configuration and a present.
+///
+/// A minimized Windows window reports `0x0`; DXGI `ResizeBuffers` and
+/// `vkCreateSwapchainKHR` both reject a zero extent, so this one predicate
+/// owns the answer for the configure path ([`GpuApp::reconfigure`]) and the
+/// present path ([`GpuApp::render_viewport`]).
+fn extent_is_presentable(size: PhysicalSize<u32>) -> bool {
+    size.width > 0 && size.height > 0
+}
+
+/// Store the extent the window reported and answer whether it can be
+/// configured.
+///
+/// The collapsed size *must* land in `active.size`: the present gate reads
+/// it, so keeping the last non-zero extent would leave the frame acquiring a
+/// `0x0` swapchain. `false` means "recorded, but no valid configuration
+/// exists — keep the previous one and skip GPU work".
+fn record_window_extent(active: &mut PhysicalSize<u32>, size: PhysicalSize<u32>) -> bool {
+    *active = size;
+    extent_is_presentable(size)
+}
+
 /// The effective surface configuration for the current size/caps under the
 /// detected display server's [`DisplayPresentationPolicy`].
 fn surface_config_for(
@@ -18778,7 +19014,9 @@ impl ApplicationHandler for GpuApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 let delta_y = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                    winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y / 40.0,
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                        scroll_pixels_to_lines(pos.y, self.scale_factor)
+                    }
                 };
                 let steps = resolve_scroll_steps(
                     &mut self.scroll_accum_y,
@@ -19686,6 +19924,38 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.custom_skin_path = ui.custom_skin_path.clone();
     out.skin_model = ui.skin_model.clone();
     out
+}
+
+/// Physical pixels a touchpad reports for one wheel line at 100 % display
+/// scaling.
+///
+/// The line normalization, `mouseWheelSensitivity` and the menu scroll slots
+/// are all authored in logical pixels, so a raw winit `PixelDelta` (typed as a
+/// `PhysicalPosition`) is divided by this constant times the window's scale
+/// factor before it reaches them.
+const PIXELS_PER_SCROLL_LINE: f64 = 40.0;
+
+/// Normalize a touchpad's physical `PixelDelta` into wheel lines.
+///
+/// Winit reports scroll in physical pixels; without dividing by the display
+/// scale factor the same physical gesture scrolls 1.5×/2× as far at 150 %/200 %
+/// display scaling, so a HiDPI desktop had a faster wheel than a 100 % one.
+fn scroll_pixels_to_lines(pixels: f64, scale_factor: f64) -> f64 {
+    let scale = if scale_factor.is_finite() {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    pixels / (PIXELS_PER_SCROLL_LINE * scale)
+}
+
+/// Physical touchpad pixels → GUI units, the space the menu scroll slots and
+/// `keyboard_edge_scroll`'s row pitch use.
+fn scroll_pixels_to_gui(pixels: f64, gui_scale: u32) -> f32 {
+    if !pixels.is_finite() {
+        return 0.0;
+    }
+    (pixels / f64::from(gui_scale.max(1))) as f32
 }
 
 /// Convert a raw vertical wheel/trackpad scroll delta into discrete integer
@@ -25734,6 +26004,17 @@ mod tests {
             name: "New World".to_string(),
             seed: Some(7),
         });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending_singleplayer_launch.is_some()
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_pending_singleplayer_launch();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.pending_singleplayer_launch.is_none(),
+            "background singleplayer launch did not settle within 5s"
+        );
         // The failure is visible on Title/Singleplayer screens, not just
         // the HUD chat line those screens never draw (BUG-SP2).
         let status = app.ui.title_status.as_deref().unwrap_or_default();
@@ -27960,11 +28241,11 @@ mod tests {
     fn ime_cursor_area_tracks_active_text_surface() {
         let mut app = GpuApp::new(GpuCliConfig::default());
 
-        // No window: anchors compute from a 0-size surface but never panic.
+        // No window: there is no framebuffer to anchor against, so the anchor
+        // collapses to a unit rect rather than inventing a GUI space from a
+        // 0×0 extent (it used to report `(4, 0, 40, 10)` there).
         app.chat_bar = Some(ZshCommandBar::new());
-        let (x, _y, w, _h) = app.ime_cursor_area();
-        assert_eq!(x, 4);
-        assert_eq!(w, 40); // minimum width clamp
+        assert_eq!(app.ime_cursor_area(), (0, 0, 1, 1));
         app.chat_bar = None;
 
         // A focused UI text field anchors to its own hit region.
@@ -32533,5 +32814,159 @@ mod set_window_2_consumer_tests {
         }
         assert!(menu_schema(99).is_none());
         assert!(menu_schema_or_generic(99, Some(27)).is_some());
+    }
+
+    /// A minimized Windows window reports `0x0`; the extent must still be
+    /// recorded, because `render_viewport` reads it to skip the zero-sized
+    /// swapchain. Keeping the last non-zero size (the old early return) left
+    /// the present gate blind and the frame acquired a `0x0` surface.
+    #[test]
+    fn zero_extent_resize_is_recorded_but_never_configured() {
+        let mut size = PhysicalSize::new(1280, 720);
+        assert!(!record_window_extent(&mut size, PhysicalSize::new(0, 0)));
+        assert_eq!((size.width, size.height), (0, 0));
+        assert!(!extent_is_presentable(size));
+
+        // A single collapsed axis is just as unconfigurable.
+        assert!(!record_window_extent(&mut size, PhysicalSize::new(1280, 0)));
+        assert_eq!((size.width, size.height), (1280, 0));
+
+        // Restoring the window records and configures the real extent.
+        assert!(record_window_extent(
+            &mut size,
+            PhysicalSize::new(1920, 1080)
+        ));
+        assert_eq!((size.width, size.height), (1920, 1080));
+        assert!(extent_is_presentable(size));
+    }
+
+    /// The IME candidate anchor is consumed by `set_ime_cursor_area`, which
+    /// takes **physical** pixels: the GUI-unit chat box has to be scaled, or
+    /// the Fcitx5/IBus popup lands `gui_scale` times too low.
+    #[test]
+    fn ime_anchor_scales_the_chat_box_into_device_pixels() {
+        // 1280x720 at GUI scale 2 → 640x360 GUI units: the input strip starts
+        // `h - 13` lines down and is three fifths of the width, so its device
+        // rect is (2, 347, 384, 11) * 2. Reporting the GUI-unit rectangle
+        // unscaled put the popup at y = 644 instead of 694.
+        let anchor = ime_anchor_device_rect(ImeAnchorSource::ChatInput, 1280, 720, 2)
+            .expect("a live viewport resolves a GUI space");
+        assert_eq!(anchor, (4, 694, 768, 22));
+
+        // Scale 1 leaves the same box untouched (240 GUI lines tall).
+        let anchor =
+            ime_anchor_device_rect(ImeAnchorSource::ChatInput, 320, 240, 1).expect("scale 1");
+        assert_eq!(anchor, (2, 227, 192, 11));
+
+        // A degenerate framebuffer invents no coordinate space.
+        assert!(ime_anchor_device_rect(ImeAnchorSource::ChatInput, 0, 0, 2).is_none());
+    }
+
+    /// The chat-input box the anchor hugs is `layout::hud_chat_input`'s:
+    /// `x = 2`, `h - 13`, three fifths of the viewport clamped into
+    /// `80..=w-8`, height 11.
+    #[test]
+    fn chat_input_anchor_rect_matches_the_painted_strip() {
+        let wide = chat_input_logical_rect(640, 360);
+        assert_eq!((wide.x, wide.y, wide.w, wide.h), (2, 347, 384, 11));
+        // Narrow viewport: the three-fifths width clamps up to the 80 px
+        // minimum, which itself is clamped by `w - 8`.
+        let narrow = chat_input_logical_rect(100, 200);
+        assert_eq!((narrow.x, narrow.y, narrow.w, narrow.h), (2, 187, 80, 11));
+    }
+
+    /// A focused widget's hit region is already device pixels, so the anchor
+    /// must pass it through instead of double-scaling it.
+    #[test]
+    fn ime_anchor_passes_device_pixel_widget_regions_through() {
+        let rect = UiRect::new(300, 120, 200, 20);
+        let anchor = ime_anchor_device_rect(ImeAnchorSource::Widget(rect), 1280, 720, 3)
+            .expect("widget regions need no GUI space");
+        assert_eq!(anchor, (300, 120, 200, 20));
+    }
+
+    /// The in-game HUD is painted on `layout_scale`, which clamps vanilla's
+    /// scale by the hotbar width; the chat strip can therefore sit one step
+    /// below `effective_scale` and the anchor must follow it.
+    #[test]
+    fn ime_gui_scale_follows_the_hud_hotbar_width_clamp() {
+        // 400 px of width fits one 211 px hotbar block, so scale 2 becomes 1.
+        assert_eq!(ime_gui_scale(400, 2, true), 1);
+        // Wide enough for two blocks: the requested scale survives.
+        assert_eq!(ime_gui_scale(1280, 2, true), 2);
+        // Non-HUD screens never take the hotbar clamp.
+        assert_eq!(ime_gui_scale(400, 2, false), 2);
+        // A degenerate width still answers at least scale 1.
+        assert_eq!(ime_gui_scale(0, 3, true), 1);
+    }
+
+    /// Vanilla snaps a teleport (`Entity.absMoveTo`) and eases ordinary motion;
+    /// the render cache must do the same or a 30-block enderman teleport smears
+    /// across the world.
+    #[test]
+    fn entity_teleport_snaps_instead_of_smearing_across_the_world() {
+        let mut cache = LiveEntityRenderCache::default();
+        let mut walk = |x: f64| interpolate_entity(&mut cache, 7, [x, 64.0, 0.0], None, 1.0 / 60.0);
+        // Seeded at the origin, then one frame of ordinary walking.
+        assert_eq!(walk(0.0).position, [0.0, 64.0, 0.0]);
+        let eased = walk(0.5).position;
+        assert!(
+            eased[0] > 0.0 && eased[0] < 0.5,
+            "ordinary motion eases, got {eased:?}"
+        );
+
+        // A server teleport lands on the target immediately.
+        let snapped = walk(40.0).position;
+        assert_eq!(snapped, [40.0, 64.0, 0.0]);
+        // …and the next frame is still exactly on the target (no residual
+        // smear left to ease in).
+        assert_eq!(walk(40.0).position, [40.0, 64.0, 0.0]);
+    }
+
+    /// A stalled frame legitimately covers many blocks, so the plausibility
+    /// threshold scales with the step instead of snapping long frames.
+    #[test]
+    fn entity_teleport_threshold_scales_with_the_frame_step() {
+        // Below the wire delta limit a move is always eased, even at 240 Hz.
+        assert!(!entity_jump_is_teleport(7.9, 1.0 / 240.0));
+        assert!(entity_jump_is_teleport(8.5, 1.0 / 240.0));
+        // A 0.25 s catch-up frame can legitimately accumulate several
+        // 8-block deltas: 64 blocks/s * 0.25 s = 16 blocks stay eased.
+        assert!(!entity_jump_is_teleport(12.0, 0.25));
+        assert!(entity_jump_is_teleport(20.0, 0.25));
+        // Non-finite samples never snap (a NaN pose stays a smoothing no-op).
+        assert!(!entity_jump_is_teleport(f64::NAN, 1.0 / 60.0));
+    }
+
+    /// `F3 + T` is vanilla `reloadResourcePacks`: a pack that ships its own
+    /// `font/ascii.png` or `font/default.json` must re-bake the glyph atlas on
+    /// the keybind. Both load latches are what gate the probe, so they must be
+    /// cleared even when no renderer is live (the probe then defers itself).
+    #[test]
+    fn resource_reload_clears_the_font_latches_so_the_pack_rebakes() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.vanilla_ascii_loaded = true;
+        app.vanilla_unifont_loaded = true;
+        app.reload_vanilla_font_pack();
+        assert!(!app.vanilla_ascii_loaded);
+        assert!(!app.vanilla_unifont_loaded);
+    }
+
+    /// Winit's `PixelDelta` is physical; the wheel steps and the menu scroll
+    /// slots are logical/GUI, so the delta is normalized on both paths.
+    #[test]
+    fn hidpi_scroll_deltas_are_normalized_into_logical_units() {
+        // One wheel line's worth of physical pixels.
+        assert!((scroll_pixels_to_lines(40.0, 1.0) - 1.0).abs() < 1e-9);
+        // The same gesture at 200 % display scaling is still one line…
+        assert!((scroll_pixels_to_lines(80.0, 2.0) - 1.0).abs() < 1e-9);
+        // …and a non-finite scale factor falls back to 100 %.
+        assert!((scroll_pixels_to_lines(40.0, f64::NAN) - 1.0).abs() < 1e-9);
+
+        // Menu scroll slots live in GUI units: 80 physical px at scale 4 is
+        // 20 GUI px (it used to be 80, four rows instead of one).
+        assert!((scroll_pixels_to_gui(80.0, 4) - 20.0).abs() < 1e-6);
+        assert!((scroll_pixels_to_gui(80.0, 0) - 80.0).abs() < 1e-6);
+        assert_eq!(scroll_pixels_to_gui(f64::NAN, 2), 0.0);
     }
 }

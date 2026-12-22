@@ -419,9 +419,12 @@ fn textured_cloud_deck_is_visible_above_a_ground_level_camera() {
         &cloudy[center..center + 3],
         &clear[center..center + 3]
     );
+    // Vanilla's underside cloud shade is 0.7 in display space (~178/255 before
+    // blending at alpha 0.8 over the blue sky), so a white cloud deck must sit
+    // clearly above 160 across RGB and > 40 brighter than clear sky.
     assert!(cloudy[center..center + 3]
         .iter()
-        .all(|channel| *channel > 200));
+        .all(|channel| *channel > 160));
 }
 
 #[test]

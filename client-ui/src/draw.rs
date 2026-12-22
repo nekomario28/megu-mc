@@ -1565,6 +1565,7 @@ pub fn glyph_cells(c: char) -> u32 {
 }
 
 /// Horizontal ink bounds in an 8×8 cell, with MSB at the left edge.
+#[inline]
 fn ascii_ink_bounds(bitmap: &[u8; 8]) -> (u32, u32) {
     let columns = bitmap.iter().fold(0, |columns, row| columns | row);
     if columns == 0 {
@@ -1653,10 +1654,23 @@ fn estimated_ascii_advance(c: char, ink_span: u32) -> u32 {
 /// rather than the old 12-px cell guess. A codepoint no provider answered for
 /// (_and_ a chain is installed) advances Vanilla's `MissingGlyph` `6.0f`.
 pub fn glyph_advance(c: char) -> u32 {
-    if let Some(advance) = installed_advance(c) {
+    let metrics = TEXT_METRICS.read().unwrap_or_else(|e| e.into_inner());
+    glyph_advance_with(c, metrics.as_ref())
+}
+
+/// [`glyph_advance`] against an already-read advance table.
+///
+/// The pen asks the table three times per glyph without it — once for the
+/// installed advance, once inside [`ascii_glyph`], once for
+/// [`text_metrics_resolved`] — and every acquisition is a process-wide lock the
+/// other threads' install writes contend on. Reading it once and threading the
+/// reference through the same decision keeps the answer identical while the hot
+/// glyph loop pays one read, not three.
+fn glyph_advance_with(c: char, metrics: Option<&TextMetrics>) -> u32 {
+    if let Some(advance) = metrics.and_then(|metrics| metrics.advance(c)) {
         return advance;
     }
-    if let Some(glyph) = ascii_glyph(c) {
+    if let Some(glyph) = ascii_glyph_with(c, metrics) {
         return glyph.advance;
     }
     if let Some(advance) = crate::font_cjk::external_unifont_glyph(c)
@@ -1664,7 +1678,7 @@ pub fn glyph_advance(c: char) -> u32 {
     {
         return advance;
     }
-    if glyph_is_missing(c) {
+    if glyph_is_missing_with(c, metrics.is_some_and(|metrics| !metrics.is_empty())) {
         return crate::font_cjk::MISSING_GLYPH_ADVANCE;
     }
     if glyph_cells(c) >= 2 {
@@ -1683,7 +1697,14 @@ pub fn glyph_advance(c: char) -> u32 {
 /// assets has no chain to ask, so its clean-room width classes keep owning the
 /// pen — the documented debt `glyph_advance` describes.
 fn glyph_is_missing(c: char) -> bool {
-    !glyph_is_covered(c) && text_metrics_resolved()
+    glyph_is_missing_with(c, text_metrics_resolved())
+}
+
+/// [`glyph_is_missing`] against an already-resolved "a chain published
+/// advances" verdict, for callers that hold the table.
+#[inline]
+fn glyph_is_missing_with(c: char, resolved: bool) -> bool {
+    !glyph_is_covered(c) && resolved
 }
 
 /// Which provider branch owns one codepoint's art — the single decision point
@@ -1709,9 +1730,22 @@ enum GlyphSource {
 /// Resolve `c`'s owning provider branch, in Vanilla's first-provider-wins order
 /// (`default.json` = `bitmap` ∪ `space` before `unifont.json`).
 fn glyph_source(c: char) -> GlyphSource {
-    if sheet_cell(c).is_some() {
+    let baked = sheet_cell(c).is_some();
+    let ascii = !baked && ascii_glyph(c).is_some();
+    glyph_source_with(c, baked, ascii)
+}
+
+/// [`glyph_source`] given the sheet and `ascii.png` lookups the caller has
+/// already made, in Vanilla's same first-provider-wins order.
+///
+/// Both painters resolve a codepoint once per draw and then paint through the
+/// branch it names, so the branch arm can reuse the resolved cell instead of
+/// probing the process-wide atlas and advance table a second time for the same
+/// glyph.
+fn glyph_source_with(c: char, baked: bool, ascii: bool) -> GlyphSource {
+    if baked {
         GlyphSource::Baked
-    } else if ascii_glyph(c).is_some() {
+    } else if ascii {
         GlyphSource::Ascii
     } else if crate::font_cjk::external_unifont_glyph(c).is_some() {
         GlyphSource::Unifont
@@ -1726,6 +1760,7 @@ fn glyph_source(c: char) -> GlyphSource {
 /// default of `ezl.a()`, or the `0.5f` `UnihexProvider$Glyph` override
 /// (`fls$d.a()` → `ldc 0.5f`). The bold second draw sits this far right of the
 /// first, and the advance grows by the same amount (`ezl.a(boolean)`).
+#[inline]
 fn bold_offset_of(source: GlyphSource) -> f32 {
     match source {
         GlyphSource::Unifont => 0.5,
@@ -1739,6 +1774,7 @@ fn bold_offset_of(source: GlyphSource) -> f32 {
 /// `0.5f` (`fls$d.b()`). `Font$TextRenderOutput.accept` adds it to both x and y
 /// of the drop-shadow pass, so a CJK shadow sits half a pixel closer than a
 /// Latin one.
+#[inline]
 fn shadow_offset_of(source: GlyphSource) -> f32 {
     match source {
         GlyphSource::Unifont => 0.5,
@@ -1754,6 +1790,7 @@ fn shadow_offset_of(source: GlyphSource) -> f32 {
 /// collide with the one after it. It is 1 px for the `1.0f` default and 1 px for
 /// the `0.5f` unihex override at scale 1 (0.5 px is not addressable), and 1 px
 /// against ASCII's 2 px at scale 2, exactly where Vanilla's half-pixel shows.
+#[inline]
 fn bold_step(source: GlyphSource, scale: u32) -> i32 {
     (bold_offset_of(source) * scale as f32).ceil() as i32
 }
@@ -1766,6 +1803,7 @@ fn bold_step(source: GlyphSource, scale: u32) -> i32 {
 /// so the shear grows with GUI scale exactly as Vanilla's scaled geometry does;
 /// rounded to whole device pixels because these painters address whole pixels.
 /// A `[0, 8)` box therefore leans `+1 … −1` px across its height.
+#[inline]
 fn italic_shift(italic: bool, dy: i32, scale: u32) -> i32 {
     if !italic || scale == 0 {
         return 0;
@@ -1780,6 +1818,7 @@ fn italic_shift(italic: bool, dy: i32, scale: u32) -> i32 {
 /// painters emit whole-pixel quads, so `round` is the closest reproducible
 /// placement (1 px for a `1.0` offset at any scale, 1 px for a `0.5` unihex
 /// offset at scale 1 and at scale 2 against ASCII's 2 px).
+#[inline]
 fn shadow_shift(source: GlyphSource, scale: u32) -> i32 {
     (shadow_offset_of(source) * scale as f32).round() as i32
 }
@@ -1787,6 +1826,7 @@ fn shadow_shift(source: GlyphSource, scale: u32) -> i32 {
 /// Pen advance of one glyph in device px for `style`, given its resolved
 /// [`GlyphSource`] — the exact number both painters step `cx` by, and the one
 /// `styled_advance` derives for the measuring path.
+#[inline]
 fn styled_advance_from(c: char, style: TextStyle, source: GlyphSource, scale: u32) -> i32 {
     let plain = glyph_advance(c) as i32 * scale as i32;
     if style.bold {
@@ -1812,6 +1852,7 @@ pub fn styled_advance(c: char, style: TextStyle, scale: u32) -> i32 {
 /// Rule band top in device px below the line top: Vanilla's `4.5 − 1.0` /
 /// `9.0 − 1.0` edges (`fhx$b.accept`) floored, which is the row containing the
 /// band's upper edge — 1 px tall at every scale.
+#[inline]
 fn rule_top(edge: f32, scale: u32) -> i32 {
     (edge * scale as f32) as i32
 }
@@ -1966,22 +2007,43 @@ pub fn measure_text_px(text: &str, scale: u32) -> (u32, u32) {
 /// from the running count, `§x` codes consumed). Use [`text_width`] for
 /// pixel-width budgets.
 pub fn text_cells(text: &str) -> usize {
-    let mut cells = 0usize;
-    for (_, c, _) in styled_chars(text) {
-        if c != '\n' {
-            cells += glyph_cells(c) as usize;
-        }
+    styled_chars(text).map(|(_, c, _)| budget_cells(c)).sum()
+}
+
+/// Cell cost of one glyph for the `limit`-budget helpers. A line break is not
+/// ink: it costs no cell (and no pixel, see [`budget_px`]), so [`text_cells`],
+/// [`first_cells`] and [`last_cells`] cannot disagree about how much of a
+/// multi-line label fits — the mismatch that truncated such a label one cell
+/// short.
+#[inline]
+fn budget_cells(c: char) -> usize {
+    if c == '\n' {
+        0
+    } else {
+        glyph_cells(c) as usize
     }
-    cells
+}
+
+/// Pixel advance of one glyph for the `limit_px` budget helpers, at scale 1 —
+/// the same number [`text_width`] accumulates, so a `'\n'` resets a line
+/// instead of costing a pen advance.
+#[inline]
+fn budget_px(c: char, style: TextStyle) -> usize {
+    if c == '\n' {
+        0
+    } else {
+        styled_advance(c, style, 1).max(0) as usize
+    }
 }
 
 /// Longest prefix of `text` that fits `limit` glyph cells (no allocation).
 /// A full-width glyph that would only half-fit is dropped whole — glyphs
-/// are never clipped mid-cell. A `§x` code contributes no cell.
+/// are never clipped mid-cell. A `§x` code contributes no cell, and neither
+/// does a `'\n'` (see [`budget_cells`]).
 pub fn first_cells(text: &str, limit: usize) -> &str {
     let mut used = 0usize;
     for (end, c, _) in styled_chars(text) {
-        let cells = glyph_cells(c) as usize;
+        let cells = budget_cells(c);
         if used + cells > limit {
             return &text[..end];
         }
@@ -1995,12 +2057,13 @@ pub fn first_cells(text: &str, limit: usize) -> &str {
 ///
 /// Unformatted text keeps the allocation-free reverse scan; a `§`-formatted
 /// string collects its `(index, cells)` pairs first, because a glyph's active
-/// style is only known after walking forward from the start.
+/// style is only known after walking forward from the start. Both scans charge
+/// a `'\n'` nothing, like [`budget_cells`].
 pub fn last_cells(text: &str, limit: usize) -> &str {
     if !text.contains(LEGACY_FORMATTING_CHAR) {
         let mut used = 0usize;
         for (start, c) in text.char_indices().rev() {
-            let cells = glyph_cells(c) as usize;
+            let cells = budget_cells(c);
             if used + cells > limit {
                 return &text[start + c.len_utf8()..];
             }
@@ -2011,7 +2074,7 @@ pub fn last_cells(text: &str, limit: usize) -> &str {
     // `(end of this glyph, its cells)` — the suffix starts after a glyph that
     // does not fit, exactly like the reverse scan above.
     let glyphs: Vec<(usize, usize)> = styled_chars(text)
-        .map(|(index, c, _)| (index + c.len_utf8(), glyph_cells(c) as usize))
+        .map(|(index, c, _)| (index + c.len_utf8(), budget_cells(c)))
         .collect();
     let mut used = 0usize;
     for &(end, cells) in glyphs.iter().rev() {
@@ -2028,11 +2091,12 @@ pub fn last_cells(text: &str, limit: usize) -> &str {
 /// budgets: the fit uses [`styled_advance`], so a full-width glyph costs its
 /// provider advance (9 px for a Unihex ideograph) and a `§l` span its bold
 /// offset — pixel-budget callers get the true fit instead of under-filling
-/// Japanese text.
+/// Japanese text. A `'\n'` costs no advance, exactly as [`text_width`]
+/// measures it.
 pub fn first_px(text: &str, limit_px: usize) -> &str {
     let mut used = 0usize;
     for (end, c, style) in styled_chars(text) {
-        let w = styled_advance(c, style, 1).max(0) as usize;
+        let w = budget_px(c, style);
         if used + w > limit_px {
             return &text[..end];
         }
@@ -2048,7 +2112,7 @@ pub fn last_px(text: &str, limit_px: usize) -> &str {
     if !text.contains(LEGACY_FORMATTING_CHAR) {
         let mut used = 0usize;
         for (start, c) in text.char_indices().rev() {
-            let w = glyph_advance(c) as usize;
+            let w = budget_px(c, TextStyle::default());
             if used + w > limit_px {
                 return &text[start + c.len_utf8()..];
             }
@@ -2057,12 +2121,7 @@ pub fn last_px(text: &str, limit_px: usize) -> &str {
         return text;
     }
     let glyphs: Vec<(usize, usize)> = styled_chars(text)
-        .map(|(index, c, style)| {
-            (
-                index + c.len_utf8(),
-                styled_advance(c, style, 1).max(0) as usize,
-            )
-        })
+        .map(|(index, c, style)| (index + c.len_utf8(), budget_px(c, style)))
         .collect();
     let mut used = 0usize;
     for &(end, w) in glyphs.iter().rev() {
@@ -2078,8 +2137,16 @@ pub fn last_px(text: &str, limit_px: usize) -> &str {
 /// per line (`9` px in the shipped font), so an `n`-line block is
 /// `9n × scale` tall — the same measure `ChatComponent` rows, tooltip rows
 /// and book pages step by.
+///
+/// The row count is [`split_lines`]' own (`LineBreakFinder.splitLines`): one
+/// row per `'\n'` plus the row after it, so a block ending in a line break
+/// keeps that trailing empty row instead of letting the next widget sit one
+/// line inside it. Only `'\n'` separates rows — the splitter tests `case 10`
+/// alone, so `'\r'` is an ordinary glyph and cannot shorten a `\r\n` label.
+/// Empty text is still one row, the empty component
+/// `ComponentRenderUtils.wrapComponents` substitutes.
 pub fn text_height(text: &str, scale: u32) -> u32 {
-    let lines = text.lines().count().max(1) as u32;
+    let lines = 1 + text.bytes().filter(|&byte| byte == b'\n').count() as u32;
     lines * line_height() * scale
 }
 
@@ -2175,6 +2242,22 @@ fn tile_uv(tile: u32) -> [f32; 4] {
         (tx + GLYPH_SIZE as f32) / width as f32,
         (ty + GLYPH_SIZE as f32) / height as f32,
     ]
+}
+
+/// [`tile_uv`] narrowed to the `[left, left + width)` source columns of the
+/// built-in tile — the painted ink span of a clean-room face, so the quad
+/// samples the glyph's own columns instead of the transparent ones beside it.
+///
+/// The divider is the **active** sheet width, not [`FONT_ATLAS_WIDTH`]: a host
+/// that baked provider cells samples a wider sheet, and dividing the crop by
+/// the built-in width would scale it by `sheet_width / FONT_ATLAS_WIDTH` and
+/// sample texels outside the tile it belongs to.
+fn tile_uv_cropped(tile: u32, left: u32, width: u32) -> [f32; 4] {
+    let mut uv = tile_uv(tile);
+    let sheet_width = atlas_dims().0.max(1) as f32;
+    uv[0] += left as f32 / sheet_width;
+    uv[2] = uv[0] + width as f32 / sheet_width;
+    uv
 }
 
 // ---------------------------------------------------------------------------
@@ -3363,10 +3446,14 @@ fn tessellate_styled_text(
     let cell = GLYPH_SIZE * scale;
     let line = line_height() * scale;
     let passes = [(true, text_shadow_color(color)), (false, color)];
+    // One rule buffer for both passes: Vanilla queues a pass's
+    // `BakedGlyph.Effect` quads and flushes them after that pass's glyphs, so
+    // the scratch is emptied per pass instead of reallocated per pass.
+    let mut rules: Vec<UiRect> = Vec::new();
     for (shadowing, ink) in passes.into_iter().skip(usize::from(!shadow)) {
         let (mut cx, mut cy) = (x, y);
         let mut ordinal = 0usize;
-        let mut rules: Vec<UiRect> = Vec::new();
+        rules.clear();
         for (_, ch, style) in styled_chars(text) {
             if ch == '\n' {
                 cx = x;
@@ -3382,7 +3469,17 @@ fn tessellate_styled_text(
                 ch
             };
             ordinal += 1;
-            let source = glyph_source(drawn);
+            // Resolve the sheet cell and the `ascii.png` face once: the branch
+            // that paints this glyph reads the same lookups, and re-probing the
+            // process-wide installs per arm would take their locks twice for
+            // one codepoint.
+            let baked = sheet_cell(drawn);
+            let ascii = if baked.is_none() {
+                ascii_glyph(drawn)
+            } else {
+                None
+            };
+            let source = glyph_source_with(drawn, baked.is_some(), ascii.is_some());
             let jump = if shadowing {
                 shadow_shift(source, scale)
             } else {
@@ -3405,19 +3502,19 @@ fn tessellate_styled_text(
                     // own cell, box top at `7 - ascent` (a 9×12 accented cell
                     // hangs 3 px below the baseline).
                     GlyphSource::Baked => {
-                        if let Some(baked) = sheet_cell(drawn) {
-                            if baked.box_w > 0 && baked.box_h > 0 {
+                        if let Some(sheet) = baked {
+                            if sheet.box_w > 0 && sheet.box_h > 0 {
                                 push_glyph_band(
                                     vertices,
                                     indices,
                                     clip,
                                     GlyphBand {
-                                        uv: baked.uv,
+                                        uv: sheet.uv,
                                         rect: UiRect::new(
                                             gx + bdx,
-                                            gy + baked.up * scale as i32,
-                                            baked.box_w * scale,
-                                            baked.box_h * scale,
+                                            gy + sheet.up * scale as i32,
+                                            sheet.box_w * scale,
+                                            sheet.box_h * scale,
                                         ),
                                         color: ink,
                                         italic: style.italic,
@@ -3428,7 +3525,7 @@ fn tessellate_styled_text(
                         }
                     }
                     GlyphSource::Ascii => {
-                        if let Some(glyph) = ascii_glyph(drawn) {
+                        if let Some(glyph) = ascii.as_ref() {
                             if glyph.width > 0 && drawn != ' ' {
                                 if glyph.external {
                                     // External faces own no baked atlas tile.
@@ -3455,16 +3552,16 @@ fn tessellate_styled_text(
                                         );
                                     }
                                 } else {
-                                    let mut uv = tile_uv(glyph_index(drawn));
-                                    uv[0] += glyph.left as f32 / FONT_ATLAS_WIDTH as f32;
-                                    uv[2] =
-                                        uv[0] + glyph.width as f32 / FONT_ATLAS_WIDTH as f32;
                                     push_glyph_band(
                                         vertices,
                                         indices,
                                         clip,
                                         GlyphBand {
-                                            uv,
+                                            uv: tile_uv_cropped(
+                                                glyph_index(drawn),
+                                                glyph.left,
+                                                glyph.width,
+                                            ),
                                             rect: UiRect::new(
                                                 gx + bdx + (glyph.bearing * scale) as i32,
                                                 gy,
@@ -3600,7 +3697,7 @@ fn tessellate_styled_text(
             }
             cx += advance;
         }
-        for rule in rules {
+        for &rule in &rules {
             push_ui_quad_clipped(vertices, indices, rule, white, ink, clip);
         }
     }
@@ -4117,10 +4214,13 @@ impl Frame<'_> {
     fn text(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: &str, shadow: bool) {
         let line = (line_height() * scale) as i32;
         let passes = [(true, text_shadow_color(color)), (false, color)];
+        // Shared by both passes: the rule scratch is emptied, not reallocated,
+        // so a shadowed run allocates nothing per pass.
+        let mut rules: Vec<(i32, i32, u32)> = Vec::new();
         for (shadowing, ink) in passes.into_iter().skip(usize::from(!shadow)) {
             let (mut cx, mut cy) = (x, y);
             let mut ordinal = 0usize;
-            let mut rules: Vec<(i32, i32, u32)> = Vec::new();
+            rules.clear();
             for (_, ch, style) in styled_chars(text) {
                 if ch == '\n' {
                     cx = x;
@@ -4161,7 +4261,7 @@ impl Frame<'_> {
                 }
                 cx += advance;
             }
-            for (rx, ry, rw) in rules {
+            for &(rx, ry, rw) in &rules {
                 self.fill(UiRect::new(rx, ry, rw, scale), ink);
             }
         }
@@ -4386,6 +4486,75 @@ mod tests {
             text_shadow_color(UiColor::rgba(0xff, 0xaa, 0x7f, 128)),
             UiColor::rgba(0x3f, 0x2a, 0x1f, 128),
         );
+    }
+
+    /// `splitLines` emits the row after a trailing `'\n'`, so the block measure
+    /// that stacks widgets must reserve it too — otherwise whatever follows a
+    /// label ending in a line break is drawn one line inside it.
+    #[test]
+    fn text_height_reserves_the_row_after_a_trailing_newline() {
+        let _guard = font_lock();
+        clear_text_metrics();
+
+        assert_eq!(text_height("a\n", 1), 2 * 9, "the empty tail row counts");
+        assert_eq!(text_height("a\nb", 1), 2 * 9);
+        assert_eq!(text_height("a\nb\n", 1), 3 * 9);
+        assert_eq!(text_height("\n", 1), 2 * 9);
+        assert_eq!(text_height("", 1), 9, "empty text is one empty component");
+        assert_eq!(text_height("a\nb\nc", 2), 3 * 9 * 2);
+        // Only `'\n'` separates rows: `'\r'` is an ordinary glyph to the
+        // splitter, so a CRLF label is still one row per line break.
+        assert_eq!(text_height("a\r\nb", 1), 2 * 9);
+
+        // The wrap and the block measure must agree row for row, or a wrapped
+        // tooltip and its own height disagree about where it ends.
+        for text in ["a\n", "a\nb", "a\nb\n", "\n\n", "あ\nい\n", ""] {
+            let rows = split_lines(text, 10_000).len();
+            let rows = rows.max(1) as u32;
+            assert_eq!(
+                text_height(text, 1),
+                rows * 9,
+                "split_lines and text_height disagree about {text:?}"
+            );
+        }
+    }
+
+    /// The `limit`-budget helpers charge a line break nothing: the same rule
+    /// [`text_cells`] documents and [`text_width`] applies. Charging it a cell
+    /// or a pixel truncated a multi-line label one glyph early.
+    #[test]
+    fn budget_helpers_do_not_charge_for_a_line_break() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        install_text_metrics(
+            TextMetrics::vanilla()
+                .with_advance('a', 6)
+                .with_advance('b', 6)
+                .with_advance('c', 6),
+        );
+
+        // Cells: one per glyph, none for the break — `text_cells` already
+        // agrees, so the prefix/suffix helpers must too.
+        assert_eq!(text_cells("a\nb"), text_cells("ab"));
+        assert_eq!(text_cells("a\nb"), 2);
+        assert_eq!(first_cells("a\nb", 2), "a\nb");
+        assert_eq!(first_cells("a\nbc", 2), "a\nb");
+        assert_eq!(last_cells("a\nb", 2), "a\nb");
+        assert_eq!(last_cells("ab\nc", 2), "b\nc");
+
+        // Pixels: the break costs no advance, exactly as `text_width` measures.
+        assert_eq!(
+            text_width("a\nb", 1),
+            6,
+            "text_width resets per line instead of adding one"
+        );
+        assert_eq!(first_px("a\nb", 12), "a\nb");
+        assert_eq!(first_px("a\nb", 11), "a\n");
+        assert_eq!(last_px("a\nb", 12), "a\nb");
+        assert_eq!(last_px("a\nb", 11), "\nb");
+        assert_eq!(first_px("a\nbc", 12), "a\nb");
+
+        clear_text_metrics();
     }
 
     // -------------------------------------------------------------------
@@ -4705,6 +4874,67 @@ mod tests {
 
         crate::font_cjk::clear_external_font();
         clear_text_metrics();
+    }
+
+    /// One `bitmap` provider cell: 8×8 at the `ascii.png` height/ascent, ink in
+    /// the top-left pixel only.
+    fn provider_cell_fixture() -> crate::font_cjk::ProviderCell {
+        let mut rows = [0u16; 16];
+        rows[0] = 0x8000;
+        crate::font_cjk::ProviderCell {
+            cell_w: 8,
+            cell_h: 8,
+            height: 8,
+            ascent: 7,
+            provider: 0,
+            rows,
+        }
+    }
+
+    /// A host whose chain resolved a provider cell but no `ascii.png`: the baked
+    /// sheet is wider than the built-in tile region, and printable ASCII still
+    /// paints the clean-room face — a **cropped** sub-rect of a built-in tile.
+    /// The crop must be divided by the active sheet width; dividing it by
+    /// [`FONT_ATLAS_WIDTH`] scales it by `sheet_width / FONT_ATLAS_WIDTH` and
+    /// samples texels outside the glyph's own tile.
+    #[test]
+    fn builtin_face_crop_uses_the_active_sheet_width() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        clear_font_atlas();
+        let mut atlas = crate::font_cjk::GlyphAtlas::default();
+        atlas.insert_cell('\u{e9}', provider_cell_fixture());
+        crate::font_cjk::install_external_font(atlas);
+        let sheet = build_font_atlas();
+        assert!(
+            sheet.width > FONT_ATLAS_WIDTH,
+            "the provider shelf must widen the sheet, got {}",
+            sheet.width
+        );
+        let sheet_width = sheet.width as f32;
+        install_font_atlas(sheet);
+
+        // 'a' is neither baked nor an external face: the built-in tile rules.
+        let mesh = styled_mesh("a", 1);
+        assert_eq!(mesh.vertices.len(), 4, "one glyph quad");
+        let (left, width) = ascii_ink_bounds(&FONT_8X8['a' as usize - ' ' as usize]);
+        assert!(width > 0, "the fixture glyph must have ink");
+        let tile_x = (glyph_index('a') % ATLAS_COLS) * GLYPH_SIZE;
+        let expected_u0 = (tile_x + left) as f32 / sheet_width;
+        let expected_u1 = expected_u0 + width as f32 / sheet_width;
+        assert!(
+            (mesh.vertices[0].uv[0] - expected_u0).abs() < 1e-6,
+            "U origin must be the ink column on the active sheet: got {} want {expected_u0}",
+            mesh.vertices[0].uv[0]
+        );
+        assert!(
+            (mesh.vertices[2].uv[0] - expected_u1).abs() < 1e-6,
+            "U span must be the ink width on the active sheet: got {} want {expected_u1}",
+            mesh.vertices[2].uv[0]
+        );
+
+        clear_font_atlas();
+        crate::font_cjk::clear_external_font();
     }
 
     /// The painted box comes from the provider's **cropped** ink span, so a

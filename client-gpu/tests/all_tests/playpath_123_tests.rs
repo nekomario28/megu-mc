@@ -210,6 +210,15 @@ fn e_key_opens_and_closes_own_player_inventory_and_title_actions_dispatch() {
     });
     assert_eq!(solo.screen(), Screen::Title);
     solo.dispatch_ui_action(&UiAction::StartSingleplayer);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while solo.has_pending_singleplayer_launch() && std::time::Instant::now() < deadline {
+        solo.poll_pending_singleplayer_launch();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        !solo.has_pending_singleplayer_launch(),
+        "background singleplayer launch did not settle within 5s"
+    );
     assert_eq!(solo.screen(), Screen::Title);
     assert!(
         solo.status_messages()

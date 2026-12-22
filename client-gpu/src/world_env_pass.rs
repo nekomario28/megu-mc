@@ -329,6 +329,28 @@ fn vs_main(
     return out;
 }
 
+// Vanilla composites every primitive of this pass into a `GL_RGBA8`
+// framebuffer, so the factors it multiplies a sprite with — `getCloudColor`,
+// the `buildClouds` face shade, `renderEndSky`'s `setShaderColor` and
+// `getSunriseColor` — are *display-space* (sRGB-encoded) byte values. This
+// pass samples its sprites through `Rgba8UnormSrgb` views, so `texture.rgb`
+// is already linear light and the render target re-encodes on store, which
+// means a display-space factor has to be decoded once before it can scale
+// linear light. Reproducing the byte-space product exactly needs
+// `linear(c · t)`, and the sRGB EOTF is multiplicative everywhere above its
+// linear toe (`linear(c · t) = linear(c) · linear(t)`), which is the whole
+// range `getCloudColor` and the cloud shades produce; without the decode a
+// midnight deck tint of `0.07` writes byte `74` instead of vanilla's `18`.
+fn display_tint_to_linear(tint: vec3<f32>) -> vec3<f32> {
+    return srgb_to_linear_rgb(clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+// Scalar form for a `setShaderColor` factor that arrives in the uniform
+// rather than in the per-vertex tint lane (the End sky's `0x282828`).
+fn display_scale_to_linear(scale: f32) -> f32 {
+    return srgb_to_linear_rgb(vec3<f32>(clamp(scale, 0.0, 1.0))).x;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let sun = textureSample(sun_texture, environment_sampler, input.uv);
@@ -340,11 +362,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
     var color = sun;
     var opacity = input.alpha;
+    // Precipitation columns carry the light map sample of their own column,
+    // which is already linear light; the cloud deck, the End sky and the
+    // sunrise fan carry vanilla display-space factors and are decoded below.
+    var tint = input.tint;
     if (input.texture_index == 1u) {
         color = moon;
     }
     if (input.texture_index == 2u) {
         color = clouds;
+        // `ClientLevel.getCloudColor · buildClouds`' bottom-face shade.
+        tint = display_tint_to_linear(tint);
         let distance_to_camera = distance(input.world_position, environment.camera_cloud_range.xyz);
         let range = environment.camera_cloud_range.w;
         opacity *= 1.0 - smoothstep(range * 0.75, range, distance_to_camera);
@@ -356,8 +384,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         color = snow;
     }
     if (input.texture_index == 5u) {
-        // Vanilla tints the tiled End sky by `0x282828` (40/255 per channel).
-        color = vec4<f32>(end_sky.rgb * environment.sky_params.z, end_sky.a);
+        // Vanilla tints the tiled End sky by `0x282828` (40/255 per channel)
+        // through `setShaderColor`, i.e. in display space.
+        color = vec4<f32>(
+            end_sky.rgb * display_scale_to_linear(environment.sky_params.z),
+            end_sky.a,
+        );
     }
     // Sun (0) and Moon (1) are uploaded as `Rgba8Unorm` (raw sRGB bytes) and
     // blended additively over the sky. Vanilla's `GL_RGBA8` additive blend
@@ -385,6 +417,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (input.texture_index == 7u) {
         // The sunrise/sunset horizon fan: `input.tint` carries
         // `vanilla_sunrise_color` RGB and `opacity` carries per-vertex alpha.
+        // `getSunriseColor` is a display-space colour vanilla draws with
+        // `setShaderColor`, so the fan decodes it like the cloud deck.
+        tint = display_tint_to_linear(tint);
         color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
     if (input.texture_index == 8u) {
@@ -392,9 +427,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // `buildSkyDisc`'s untextured disc, i.e. opaque black.
         color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    // `color.rgb` is the sprite colour; `input.tint` is the per-vertex light
-    // tint (vanilla samples the lightmap with `.light(pos)` on every vertex).
-    return vec4<f32>(color.rgb * input.tint, clamp(color.a * opacity, 0.0, 1.0));
+    // `color.rgb` is the sprite colour; `tint` is the per-vertex lane — the
+    // linear light map sample for precipitation, the decoded Vanilla
+    // display-space factor for the cloud deck, End sky and sunrise fan.
+    return vec4<f32>(color.rgb * tint, clamp(color.a * opacity, 0.0, 1.0));
 }
 "#);
 
@@ -4328,6 +4364,67 @@ mod tests {
         }
         // The deck's own alpha is still vanilla's `0.8`.
         assert!((vertices[0].data[3] - 0.8).abs() < 1.0e-6);
+    }
+
+    /// Vanilla multiplies the cloud deck, the End sky and the sunrise fan by
+    /// `setShaderColor` / `getCloudColor` factors in a `GL_RGBA8` *display-space*
+    /// framebuffer, while this pass samples an `Rgba8UnormSrgb` sprite (already
+    /// linear light) and writes an sRGB target. Scaling linear light by the raw
+    /// byte factor therefore brightens the result: the midnight deck's `0.07`
+    /// writes byte `74` instead of vanilla's `18`. The shader decodes those
+    /// three lanes once (`display_tint_to_linear`) so the product lands back on
+    /// the byte-space result, and leaves precipitation's light-map tint (already
+    /// linear) untouched.
+    #[test]
+    fn display_space_tints_are_decoded_before_scaling_linear_sprites() {
+        // sRGB OETF, i.e. what the attachment's store does to a linear value.
+        let encode = |linear: f32| {
+            if linear <= 0.003_130_8 {
+                linear * 12.92
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let decode = megu_client_mesh::color::srgb_to_linear;
+        // A white cloud texel is linear `1.0`; the deck's midnight tint is
+        // `getCloudColor[0.1] · bottomShade[0.7] = 0.07` in display space.
+        let tint = 0.07_f32;
+        let decoded = encode(1.0 * decode(tint));
+        let raw = encode(1.0 * tint);
+        assert!(
+            (decoded - tint).abs() < 1.5 / 255.0,
+            "decoded deck writes byte {}, vanilla writes {}",
+            (decoded * 255.0).round(),
+            (tint * 255.0).round()
+        );
+        // The retired path is the failure this test is meant to catch.
+        assert!(
+            (raw * 255.0).round() >= 70.0,
+            "raw byte factor must be visibly brighter, got {}",
+            (raw * 255.0).round()
+        );
+
+        // The shader applies the decode to exactly the display-space lanes.
+        for term in [
+            "fn display_tint_to_linear(tint: vec3<f32>) -> vec3<f32>",
+            "tint = display_tint_to_linear(tint);",
+            "end_sky.rgb * display_scale_to_linear(environment.sky_params.z)",
+            "return vec4<f32>(color.rgb * tint, clamp(color.a * opacity, 0.0, 1.0));",
+        ] {
+            assert!(
+                CELESTIAL_WEATHER_WGSL.contains(term),
+                "missing display-space decode term {term}"
+            );
+        }
+        // Two lanes decode the per-vertex tint (clouds, sunrise fan), the End
+        // sky decodes its uniform factor, and the exit consumes the local.
+        assert_eq!(
+            CELESTIAL_WEATHER_WGSL
+                .matches("display_tint_to_linear")
+                .count(),
+            3
+        );
+        assert!(!CELESTIAL_WEATHER_WGSL.contains("color.rgb * input.tint"));
     }
 
     #[test]
