@@ -1904,17 +1904,20 @@ pub fn moving_piston_offset_blocks(
 
 /// Type-erased input accepted by the compatibility-preserving generic
 /// [`build_ber_mesh`]. Legacy pairs continue through the legacy mesh builder;
-/// extended pairs use the full 1.21.1 catalogue.
+/// extended pairs use the full 1.21.1 catalogue; overlay pairs reach the
+/// renderers that draw no block model ([`VanillaBerOverlayKind`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VanillaBerKindInput {
     Legacy(VanillaBerKind),
     Extended(VanillaBerExtendedKind),
+    Overlay(VanillaBerOverlayKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VanillaBerStateInput {
     Legacy(VanillaBerState),
     Extended(VanillaBerExtendedState),
+    Overlay(VanillaBerOverlayState),
 }
 
 pub trait IntoVanillaBerKindInput {
@@ -1926,6 +1929,9 @@ impl IntoVanillaBerKindInput for VanillaBerKind {
 impl IntoVanillaBerKindInput for VanillaBerExtendedKind {
     fn into_ber_kind_input(self) -> VanillaBerKindInput { VanillaBerKindInput::Extended(self) }
 }
+impl IntoVanillaBerKindInput for VanillaBerOverlayKind {
+    fn into_ber_kind_input(self) -> VanillaBerKindInput { VanillaBerKindInput::Overlay(self) }
+}
 pub trait IntoVanillaBerStateInput {
     fn into_ber_state_input(self) -> VanillaBerStateInput;
 }
@@ -1935,11 +1941,16 @@ impl IntoVanillaBerStateInput for VanillaBerState {
 impl IntoVanillaBerStateInput for VanillaBerExtendedState {
     fn into_ber_state_input(self) -> VanillaBerStateInput { VanillaBerStateInput::Extended(self) }
 }
+impl IntoVanillaBerStateInput for VanillaBerOverlayState {
+    fn into_ber_state_input(self) -> VanillaBerStateInput { VanillaBerStateInput::Overlay(self) }
+}
 
 /// Backwards-compatible BER mesh constructor. Existing calls using
 /// [`VanillaBerKind`]/[`VanillaBerState`] compile and keep bit-identical
 /// legacy geometry; new calls may pass [`VanillaBerExtendedKind`] and
-/// [`VanillaBerExtendedState`] to reach the complete 1.21.1 catalogue.
+/// [`VanillaBerExtendedState`] to reach the complete 1.21.1 catalogue, or
+/// [`VanillaBerOverlayKind`] and [`VanillaBerOverlayState`] for the two
+/// renderers that draw no block model.
 pub fn build_ber_mesh<K, S>(kind: K, state: S) -> ExtrudedMesh
 where
     K: IntoVanillaBerKindInput,
@@ -1948,6 +1959,7 @@ where
     match (kind.into_ber_kind_input(), state.into_ber_state_input()) {
         (VanillaBerKindInput::Legacy(k), VanillaBerStateInput::Legacy(s)) => build_legacy_ber_mesh(k, s),
         (VanillaBerKindInput::Extended(k), VanillaBerStateInput::Extended(s)) => build_extended_ber_mesh(k, s),
+        (VanillaBerKindInput::Overlay(k), VanillaBerStateInput::Overlay(s)) => build_overlay_ber_mesh(k, s),
         _ => ExtrudedMesh::new(),
     }
 }
@@ -2900,6 +2912,471 @@ pub fn default_extended_ber_state(kind: VanillaBerExtendedKind) -> VanillaBerExt
         VanillaBerExtendedKind::BrewingStand => S::BrewingStand { bottle_mask: 0 },
         VanillaBerExtendedKind::EndPortal => S::EndPortal,
         VanillaBerExtendedKind::EndGateway => S::EndGateway { spin_rad: 0.0, active: false },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 1.21.1 BER families that draw no block model
+// ---------------------------------------------------------------------------
+
+/// The two 1.21.1 `BlockEntityRenderer`s whose output is neither a block model
+/// nor a slot in the 22-family [`VanillaBerExtendedKind`] catalogue:
+///
+/// * `StructureBlockRenderer` (`ghq`, `net/minecraft/class_838`) — the
+///   configured structure bounding box, drawn as a wireframe outline while the
+///   block entity is in `SAVE`/`LOAD` mode.
+/// * `MobSpawnerBlockEntityRenderer` (`ghp`, `net/minecraft/class_839`) — the
+///   spawner's current entity, drawn as a spinning mini-mob inside the cage
+///   the block model supplies.
+///
+/// Both are overlay passes that read state the extended catalogue's exhaustive
+/// dispatch table has no slot for, so they travel through this additive lane
+/// and still reach the one shared emit path, [`build_ber_mesh`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaBerOverlayKind {
+    StructureBlock,
+    Spawner,
+}
+
+/// Every overlay renderer in a fixed order, for template caches.
+pub const VANILLA_BER_OVERLAY_KINDS: [VanillaBerOverlayKind; 2] = [
+    VanillaBerOverlayKind::StructureBlock,
+    VanillaBerOverlayKind::Spawner,
+];
+
+/// Material id of the structure bounding-box wireframe. Continues the family
+/// lane above [`BER_MAT_END_GATEWAY_BEAM`] and past the `213 + dye` glowing
+/// sign-text lane.
+pub const BER_MAT_STRUCTURE_OUTLINE: i32 = 230;
+/// Material id of the spawner's rotating mini-mob silhouette.
+pub const BER_MAT_SPAWNER_MOB: i32 = 231;
+
+/// Half-thickness of one wireframe edge bar, in blocks.
+///
+/// `ghq` submits its 12 edges to `RenderLayer.getLines()`, which a rasteriser
+/// expands to one screen pixel with no world-space cross-section. A quad mesh
+/// needs a finite one; a full width of `1/16` block (one model texel) keeps
+/// the bar sub-pixel thin at vanilla viewing distances.
+pub const BER_STRUCTURE_EDGE_HALF_WIDTH: f32 = 0.03125;
+
+/// `MobSpawnerBlockEntityRenderer`'s `0.53125F` preview scale: the largest
+/// preview dimension always occupies `17/32` of a block.
+pub const SPAWNER_PREVIEW_SCALE: f32 = 0.53125;
+
+/// `ghp`'s `Axis.YP.rotationDegrees(f * 10.0F)` multiplier: one unit of the
+/// stored `rotation`/`lastRotation` fields becomes ten degrees of preview yaw.
+/// `MobSpawnerLogic` advances the field by `1000 / (spawnDelay + 200)` units
+/// per tick, so a spawner on its default 200-tick delay turns 25 degrees of
+/// preview yaw per tick.
+pub const SPAWNER_YAW_DEGREES_PER_ROTATION: f64 = 10.0;
+
+/// Vanilla `StructureMode` (`dum`, `net/minecraft/class_2776`), declared in
+/// `SAVE, LOAD, CORNER, DATA` order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BerStructureMode {
+    #[default]
+    Save,
+    Load,
+    Corner,
+    Data,
+}
+
+/// Vanilla `Mirror` (`dkv`, `net/minecraft/class_2415`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BerStructureMirror {
+    #[default]
+    None,
+    LeftRight,
+    FrontBack,
+}
+
+/// Vanilla `Rotation` (`dmm`, `net/minecraft/class_2470`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BerStructureRotation {
+    #[default]
+    None,
+    Clockwise90,
+    Clockwise180,
+    Counterclockwise90,
+}
+
+/// Per-family state for [`VanillaBerOverlayKind`]. Field names mirror the
+/// vanilla block-entity getters the renderer reads, so a wire/session decoder
+/// fills them from NBT or the `SET_STRUCTURE_BLOCK` payload unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VanillaBerOverlayState {
+    /// `StructureBlockBlockEntity` (`drx`) state `ghq` reads.
+    StructureBlock {
+        /// `getOffset()` — the box' minimum corner, relative to the block.
+        offset: [i32; 3],
+        /// `getSize()` — the box extent along each axis.
+        size: [i32; 3],
+        mode: BerStructureMode,
+        mirror: BerStructureMirror,
+        rotation: BerStructureRotation,
+        /// `shouldShowBoundingBox()` (the `showboundingbox` NBT flag).
+        show_bounding_box: bool,
+    },
+    /// `MobSpawnerLogic` (`dby`) state `ghp` reads.
+    Spawner {
+        /// `getRotation()` (`field_9161`), degrees.
+        rotation: f64,
+        /// `getLastRotation()` (`field_9159`), degrees.
+        last_rotation: f64,
+        /// Frame progress between `last_rotation` and `rotation`.
+        partial_tick: f32,
+        /// `Entity.getWidth()` of the entity the logic resolved.
+        mob_width: f32,
+        /// `Entity.getHeight()` of the entity the logic resolved.
+        mob_height: f32,
+        /// `getRenderedEntity` returned a live entity; without one the
+        /// renderer draws nothing.
+        active: bool,
+    },
+}
+
+impl VanillaBerOverlayState {
+    pub fn kind(self) -> VanillaBerOverlayKind {
+        match self {
+            Self::StructureBlock { .. } => VanillaBerOverlayKind::StructureBlock,
+            Self::Spawner { .. } => VanillaBerOverlayKind::Spawner,
+        }
+    }
+
+    /// Spawner preview for a running world clock.
+    ///
+    /// `time_seconds` maps to the vanilla tick counter at 20 ticks per second,
+    /// and the `rotation`/`lastRotation` pair comes from
+    /// [`spawner_rotation_pair`]. A caller that already tracks the block
+    /// entity's own fields should build [`Self::Spawner`] directly instead.
+    pub fn spawner_at(
+        time_seconds: f32,
+        spawn_delay: i32,
+        mob_width: f32,
+        mob_height: f32,
+        active: bool,
+    ) -> Self {
+        let seconds = if time_seconds.is_finite() {
+            time_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let ticks = f64::from(seconds) * 20.0;
+        let whole = ticks.floor();
+        let (last_rotation, rotation) = spawner_rotation_pair(whole as i64, spawn_delay);
+        Self::Spawner {
+            rotation,
+            last_rotation,
+            partial_tick: (ticks - whole) as f32,
+            mob_width,
+            mob_height,
+            active,
+        }
+    }
+}
+
+/// Neutral per-family state, primarily for template caches and tests.
+pub fn default_overlay_ber_state(kind: VanillaBerOverlayKind) -> VanillaBerOverlayState {
+    match kind {
+        VanillaBerOverlayKind::StructureBlock => VanillaBerOverlayState::StructureBlock {
+            offset: [0, 0, 0],
+            size: [1, 1, 1],
+            mode: BerStructureMode::Save,
+            mirror: BerStructureMirror::None,
+            rotation: BerStructureRotation::None,
+            show_bounding_box: false,
+        },
+        VanillaBerOverlayKind::Spawner => VanillaBerOverlayState::Spawner {
+            rotation: 0.0,
+            last_rotation: 0.0,
+            partial_tick: 0.0,
+            mob_width: 0.6,
+            mob_height: 1.95,
+            active: true,
+        },
+    }
+}
+
+/// Classify a Java-edition block-entity registry id into the overlay lane.
+/// `minecraft:trial_spawner` stays with [`VanillaBerExtendedKind::TrialSpawner`]:
+/// it has its own renderer state and already owns a catalogue slot.
+pub fn classify_vanilla_ber_overlay(registry_id: &str) -> Option<VanillaBerOverlayKind> {
+    match registry_id.strip_prefix("minecraft:").unwrap_or(registry_id) {
+        "structure_block" => Some(VanillaBerOverlayKind::StructureBlock),
+        "mob_spawner" | "spawner" => Some(VanillaBerOverlayKind::Spawner),
+        _ => None,
+    }
+}
+
+/// `MobSpawnerLogic.clientTick` (`dby.a(Ldcw;Ljd;)V`) rotation step in
+/// degrees per client tick: `1000.0F / (spawnDelay + 200.0F)`.
+pub fn spawner_spin_step_degrees(spawn_delay: i32) -> f64 {
+    1000.0 / (f64::from(spawn_delay.max(0)) + 200.0)
+}
+
+/// `(lastRotation, rotation)` for a client tick counter, both wrapped to
+/// `0..360` exactly as `MobSpawnerLogic` stores them.
+pub fn spawner_rotation_pair(ticks: i64, spawn_delay: i32) -> (f64, f64) {
+    let step = spawner_spin_step_degrees(spawn_delay);
+    let tick = ticks.max(0) as f64;
+    let rotation = (tick * step).rem_euclid(360.0);
+    let last_rotation = ((tick - 1.0).max(0.0) * step).rem_euclid(360.0);
+    (last_rotation, rotation)
+}
+
+/// `ghp`'s preview yaw in radians:
+/// `Axis.YP.rotationDegrees((float)Mth.lerp(partialTick, lastRotation, rotation) * 10.0F)`.
+pub fn spawner_preview_yaw_rad(last_rotation: f64, rotation: f64, partial_tick: f32) -> f32 {
+    let delta = if partial_tick.is_finite() {
+        f64::from(partial_tick.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let blended = last_rotation + delta * (rotation - last_rotation);
+    if !blended.is_finite() {
+        return 0.0;
+    }
+    ber_yaw(((blended * SPAWNER_YAW_DEGREES_PER_ROTATION) as f32).to_radians())
+}
+
+/// `StructureBlockRenderer.render`'s bounding box in block-local coordinates.
+///
+/// Ports both switches of `ghq.a(drx,FLfbi;Lgez;II)V`. The `(dx, dz)` pair is
+/// the mirror-mapped size (`LEFT_RIGHT` negates z, `FRONT_BACK` negates x) and
+/// the rotation branch anchors the box on `offset`, adding `1` on the axis a
+/// negative extent starts from — that `+1` is a block corner, which is why the
+/// returned bounds are corner coordinates rather than block indices.
+///
+/// Returns `None` for every case the renderer draws nothing: a size axis below
+/// one, a mode other than `SAVE`/`LOAD`, and `LOAD` while
+/// `shouldShowBoundingBox()` is false (`SAVE` draws unconditionally). The
+/// first two gates precede the `showboundingbox` check in the bytecode, so
+/// `CORNER`/`DATA` never render a box even when the flag is set.
+pub fn ber_structure_block_box(
+    offset: [i32; 3],
+    size: [i32; 3],
+    mode: BerStructureMode,
+    mirror: BerStructureMirror,
+    rotation: BerStructureRotation,
+    show_bounding_box: bool,
+) -> Option<([f32; 3], [f32; 3])> {
+    if size.iter().any(|axis| *axis < 1) {
+        return None;
+    }
+    if !matches!(mode, BerStructureMode::Save | BerStructureMode::Load) {
+        return None;
+    }
+    if mode == BerStructureMode::Load && !show_bounding_box {
+        return None;
+    }
+    let [ox, oy, oz] = offset.map(|value| value as f32);
+    let (dx, dz) = match mirror {
+        BerStructureMirror::LeftRight => (size[0] as f32, -(size[2] as f32)),
+        BerStructureMirror::FrontBack => (-(size[0] as f32), size[2] as f32),
+        BerStructureMirror::None => (size[0] as f32, size[2] as f32),
+    };
+    let (min_x, min_z, max_x, max_z) = match rotation {
+        BerStructureRotation::Clockwise90 => {
+            let min_x = if dz < 0.0 { ox } else { ox + 1.0 };
+            let min_z = if dx < 0.0 { oz + 1.0 } else { oz };
+            (min_x, min_z, min_x - dz, min_z + dx)
+        }
+        BerStructureRotation::Clockwise180 => {
+            let min_x = if dx < 0.0 { ox } else { ox + 1.0 };
+            let min_z = if dz < 0.0 { oz } else { oz + 1.0 };
+            (min_x, min_z, min_x - dx, min_z - dz)
+        }
+        BerStructureRotation::Counterclockwise90 => {
+            let min_x = if dz < 0.0 { ox + 1.0 } else { ox };
+            let min_z = if dx < 0.0 { oz } else { oz + 1.0 };
+            (min_x, min_z, min_x + dz, min_z - dx)
+        }
+        BerStructureRotation::None => {
+            let min_x = if dx < 0.0 { ox + 1.0 } else { ox };
+            let min_z = if dz < 0.0 { oz + 1.0 } else { oz };
+            (min_x, min_z, min_x + dx, min_z + dz)
+        }
+    };
+    let min = [min_x.min(max_x), oy, min_z.min(max_z)];
+    let max = [
+        min_x.max(max_x),
+        oy + size[1] as f32,
+        min_z.max(max_z),
+    ];
+    Some((min, max))
+}
+
+/// One thin box centred on an edge, the quad-mesh form of a vanilla line.
+fn ber_edge_bar(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32) {
+    let half = BER_STRUCTURE_EDGE_HALF_WIDTH;
+    let low = [0usize, 1, 2].map(|axis| from[axis].min(to[axis]) - half);
+    let high = [0usize, 1, 2].map(|axis| from[axis].max(to[axis]) + half);
+    ber_box(mesh, low, high, tint);
+}
+
+/// The 12 edges of the box `min..max` as thin bars: 4 bottom, 4 top, 4
+/// vertical, emitted in a fixed order so the mesh is deterministic.
+fn ber_edge_bars(mesh: &mut ExtrudedMesh, min: [f32; 3], max: [f32; 3], tint: i32) {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    let corners = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+    for (index, [ax, az]) in corners.iter().copied().enumerate() {
+        let [bx, bz] = corners[(index + 1) % corners.len()];
+        ber_edge_bar(mesh, [ax, y0, az], [bx, y0, bz], tint);
+        ber_edge_bar(mesh, [ax, y1, az], [bx, y1, bz], tint);
+    }
+    for [cx, cz] in corners {
+        ber_edge_bar(mesh, [cx, y0, cz], [cx, y1, cz], tint);
+    }
+}
+
+/// `MobSpawnerBlockEntityRenderer.render`'s pose chain, with a three-part
+/// silhouette standing in for the resolved entity's model:
+///
+/// ```text
+/// translate(0.5, 0.0, 0.5)
+/// scale = 0.53125 / max(width, height)   when that max exceeds one block
+/// translate(0.0, 0.4, 0.0)
+/// mulPose(Axis.YP.rotationDegrees((float)Mth.lerp(partialTick, lastRotation, rotation) * 10.0F))
+/// translate(0.0, -0.2, 0.0)
+/// mulPose(Axis.XP.rotationDegrees(-30.0F))
+/// scale(scale, scale, scale)
+/// ```
+///
+/// The mesh carries no entity rig, so the drawn model is a legs/torso/head
+/// silhouette inside the entity's own `width x height` box (feet at `y = 0`,
+/// centred on the entity origin). Every transform above is applied unchanged,
+/// which is what keeps the preview the same size and attitude as vanilla.
+fn ber_spawner_preview(
+    rotation: f64,
+    last_rotation: f64,
+    partial_tick: f32,
+    mob_width: f32,
+    mob_height: f32,
+) -> ExtrudedMesh {
+    let width = if mob_width.is_finite() {
+        mob_width.clamp(1.0 / 16.0, 16.0)
+    } else {
+        1.0 / 16.0
+    };
+    let height = if mob_height.is_finite() {
+        mob_height.clamp(1.0 / 16.0, 16.0)
+    } else {
+        1.0 / 16.0
+    };
+    let mut mesh = ExtrudedMesh::new();
+    for (half_factor, bottom, top) in [
+        (0.30_f32, 0.0_f32, 0.36_f32),
+        (0.50, 0.30, 0.74),
+        (0.34, 0.72, 1.0),
+    ] {
+        let half = width * half_factor;
+        ber_box(
+            &mut mesh,
+            [-half, height * bottom, -half],
+            [half, height * top, half],
+            BER_MAT_SPAWNER_MOB,
+        );
+    }
+    let extent = width.max(height);
+    let scale = if extent > 1.0 {
+        SPAWNER_PREVIEW_SCALE / extent
+    } else {
+        SPAWNER_PREVIEW_SCALE
+    };
+    ber_scale(&mut mesh, [scale; 3]);
+    ber_rotate_x(&mut mesh, -std::f32::consts::FRAC_PI_6, [0.0; 3]);
+    mesh.translate([0.0, -0.2, 0.0]);
+    ber_rotate_y_origin(
+        &mut mesh,
+        spawner_preview_yaw_rad(last_rotation, rotation, partial_tick),
+    );
+    mesh.translate([0.0, 0.4, 0.0]);
+    mesh.translate([0.5, 0.0, 0.5]);
+    mesh
+}
+
+/// Mesh for one overlay family. A mismatched `(kind, state)` pair returns an
+/// empty mesh, matching the other catalogue builders.
+pub fn build_overlay_ber_mesh(
+    kind: VanillaBerOverlayKind,
+    state: VanillaBerOverlayState,
+) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    if state.kind() != kind {
+        return mesh;
+    }
+    match state {
+        VanillaBerOverlayState::StructureBlock {
+            offset,
+            size,
+            mode,
+            mirror,
+            rotation,
+            show_bounding_box,
+        } => {
+            let Some((min, max)) =
+                ber_structure_block_box(offset, size, mode, mirror, rotation, show_bounding_box)
+            else {
+                return mesh;
+            };
+            ber_edge_bars(&mut mesh, min, max, BER_MAT_STRUCTURE_OUTLINE);
+        }
+        VanillaBerOverlayState::Spawner {
+            rotation,
+            last_rotation,
+            partial_tick,
+            mob_width,
+            mob_height,
+            active,
+        } => {
+            if !active {
+                return mesh;
+            }
+            mesh.append(&ber_spawner_preview(
+                rotation,
+                last_rotation,
+                partial_tick,
+                mob_width,
+                mob_height,
+            ));
+        }
+    }
+    mesh
+}
+
+/// Per-quad material slots for one overlay mesh — the counterpart of
+/// [`ber_material_slot_specs`] for [`VanillaBerOverlayKind`].
+///
+/// Only two [`BerMaterialRole`] values are reused: `client-gpu` resolves a role
+/// through an exhaustive match over the extended catalogue's `(kind, state)`
+/// pair, so a dedicated overlay role would require that crate to change in the
+/// same commit. `Frame` names the structure block's bounding-box wireframe (the
+/// role a cage, bracket or housing already takes) and `Primary` names the
+/// spawner's mini-mob silhouette.
+///
+/// Three facts stay together here on purpose: [`BER_MAT_STRUCTURE_OUTLINE`] and
+/// [`BER_MAT_SPAWNER_MOB`] extend the family material lane, this table says what
+/// each id is, and the `overlay_material_slots_cover_every_emitted_quad` test
+/// pins that no overlay quad ever emits an id outside it. The sheet a role
+/// resolves to is the renderer's concern: `client-gpu` has no overlay pass yet,
+/// so these ids name their part but resolve to no atlas rect until one lands.
+pub fn ber_overlay_material_slot_specs(
+    kind: VanillaBerOverlayKind,
+    state: VanillaBerOverlayState,
+) -> Vec<BerMaterialSlotSpec> {
+    use BerMaterialRole as R;
+    use BerMaterialSlotSpec as S;
+    if state.kind() != kind {
+        return Vec::new();
+    }
+    match state {
+        VanillaBerOverlayState::StructureBlock { .. } => {
+            vec![S::new(BER_MAT_STRUCTURE_OUTLINE as u16, R::Frame)]
+        }
+        VanillaBerOverlayState::Spawner { .. } => {
+            vec![S::new(BER_MAT_SPAWNER_MOB as u16, R::Primary)]
+        }
     }
 }
 
@@ -6242,5 +6719,327 @@ mod multi_material_ber_tests {
             .count();
         assert_eq!(glyph_quads, 14);
         assert!(mesh.quads.iter().all(|q| ids.contains(&q.tint_index)));
+    }
+}
+
+#[cfg(test)]
+mod structure_and_spawner_overlay_tests {
+    use super::*;
+
+    fn mesh_bounds(mesh: &ExtrudedMesh) -> ([f32; 3], [f32; 3]) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for point in mesh.quads.iter().flat_map(|quad| quad.positions.iter()) {
+            for (axis, value) in point.iter().enumerate() {
+                lo[axis] = lo[axis].min(*value);
+                hi[axis] = hi[axis].max(*value);
+            }
+        }
+        (lo, hi)
+    }
+
+    fn quad_extent(quad: &ExtrudedQuad) -> [f32; 3] {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for point in &quad.positions {
+            for (axis, value) in point.iter().enumerate() {
+                lo[axis] = lo[axis].min(*value);
+                hi[axis] = hi[axis].max(*value);
+            }
+        }
+        [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    }
+
+    fn structure_state(
+        offset: [i32; 3],
+        size: [i32; 3],
+        mode: BerStructureMode,
+        show_bounding_box: bool,
+    ) -> VanillaBerOverlayState {
+        VanillaBerOverlayState::StructureBlock {
+            offset,
+            size,
+            mode,
+            mirror: BerStructureMirror::None,
+            rotation: BerStructureRotation::None,
+            show_bounding_box,
+        }
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() <= 1e-5,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn structure_block_emits_twelve_edge_bars_over_offset_and_size() {
+        let mesh = build_overlay_ber_mesh(
+            VanillaBerOverlayKind::StructureBlock,
+            structure_state([2, 5, -3], [3, 4, 5], BerStructureMode::Save, true),
+        );
+        // 12 edges, each a six-face bar.
+        assert_eq!(mesh.quads.len(), 72, "expected 12 edge bars");
+        assert!(mesh
+            .quads
+            .iter()
+            .all(|quad| quad.tint_index == BER_MAT_STRUCTURE_OUTLINE));
+        // Every quad is a bar: at least two axes are within one edge width.
+        for quad in &mesh.quads {
+            let extent = quad_extent(quad);
+            let thin = extent
+                .iter()
+                .filter(|axis| **axis <= 2.0 * BER_STRUCTURE_EDGE_HALF_WIDTH + 1e-5)
+                .count();
+            assert!(thin >= 2, "quad extents {extent:?} are not a thin bar");
+        }
+        let (lo, hi) = mesh_bounds(&mesh);
+        let half = BER_STRUCTURE_EDGE_HALF_WIDTH;
+        // The box spans `[offset, offset + size]`, inflated by the bar width.
+        for (axis, (origin, length)) in [(2_i32, 3_i32), (5, 4), (-3, 5)].iter().copied().enumerate() {
+            assert_close(lo[axis], origin as f32 - half);
+            assert_close(hi[axis], origin as f32 + length as f32 + half);
+        }
+    }
+
+    #[test]
+    fn structure_block_outline_is_gated_by_mode_flag_and_size() {
+        let cases = [
+            (structure_state([0; 3], [0, 2, 2], BerStructureMode::Save, true), 0usize),
+            (structure_state([0; 3], [2, 0, 2], BerStructureMode::Load, true), 0usize),
+            (structure_state([0; 3], [2, 2, 0], BerStructureMode::Save, true), 0usize),
+            (structure_state([0; 3], [2, 2, 2], BerStructureMode::Corner, true), 0usize),
+            (structure_state([0; 3], [2, 2, 2], BerStructureMode::Data, true), 0usize),
+            (structure_state([0; 3], [2, 2, 2], BerStructureMode::Load, false), 0usize),
+            (structure_state([0; 3], [2, 2, 2], BerStructureMode::Load, true), 72usize),
+            // `SAVE` draws the box whether or not `showboundingbox` is set.
+            (structure_state([0; 3], [2, 2, 2], BerStructureMode::Save, false), 72usize),
+        ];
+        for (state, expected) in cases {
+            let mesh = build_overlay_ber_mesh(VanillaBerOverlayKind::StructureBlock, state);
+            assert_eq!(mesh.quads.len(), expected, "state {state:?}");
+        }
+    }
+
+    #[test]
+    fn structure_block_mirror_and_rotation_place_the_box_like_vanilla() {
+        // offset `[2, 0, 3]`, size `[3, 2, 5]`, as
+        // `(mirror, rotation, min_x, max_x, min_z, max_z)`.
+        //
+        // The mirror signs `(dx, dz)` and the rotation branch anchors the box
+        // on `offset`, adding `1` on the axis a negative extent starts from.
+        // `LEFT_RIGHT` negates z, so its box starts one block along +z and runs
+        // back towards -z; a quarter turn swaps the extents.
+        let cases = [
+            (BerStructureMirror::None, BerStructureRotation::None, 2.0_f32, 5.0_f32, 3.0_f32, 8.0_f32),
+            (BerStructureMirror::None, BerStructureRotation::Clockwise90, 3.0, -2.0, 3.0, 6.0),
+            (BerStructureMirror::None, BerStructureRotation::Clockwise180, 3.0, 0.0, 4.0, -1.0),
+            (
+                BerStructureMirror::None,
+                BerStructureRotation::Counterclockwise90,
+                2.0,
+                7.0,
+                4.0,
+                1.0,
+            ),
+            (BerStructureMirror::LeftRight, BerStructureRotation::None, 2.0, 5.0, 4.0, -1.0),
+            (BerStructureMirror::FrontBack, BerStructureRotation::None, 3.0, 0.0, 3.0, 8.0),
+        ];
+        let half = BER_STRUCTURE_EDGE_HALF_WIDTH;
+        for (mirror, rotation, min_x, max_x, min_z, max_z) in cases {
+            let state = VanillaBerOverlayState::StructureBlock {
+                offset: [2, 0, 3],
+                size: [3, 2, 5],
+                mode: BerStructureMode::Save,
+                mirror,
+                rotation,
+                show_bounding_box: true,
+            };
+            let (lo, hi) = mesh_bounds(&build_overlay_ber_mesh(
+                VanillaBerOverlayKind::StructureBlock,
+                state,
+            ));
+            assert_close(lo[0], min_x.min(max_x) - half);
+            assert_close(hi[0], min_x.max(max_x) + half);
+            assert_close(lo[2], min_z.min(max_z) - half);
+            assert_close(hi[2], min_z.max(max_z) + half);
+            // The y span is never mirrored or rotated.
+            assert_close(lo[1], -half);
+            assert_close(hi[1], 2.0 + half);
+        }
+    }
+
+    #[test]
+    fn spawner_preview_emits_centred_mini_mob_inside_the_cage() {
+        // Tall, cube and wide entity bounds all normalise through the renderer
+        // scale, so the preview stays orthotopic to the cage.
+        for (width, height) in [(0.6_f32, 1.95_f32), (0.4, 0.4), (1.95, 2.2)] {
+            let state = VanillaBerOverlayState::spawner_at(0.0, 200, width, height, true);
+            let mesh = build_overlay_ber_mesh(VanillaBerOverlayKind::Spawner, state);
+            assert!(!mesh.quads.is_empty(), "empty preview for {width}x{height}");
+            assert!(mesh
+                .quads
+                .iter()
+                .all(|quad| quad.tint_index == BER_MAT_SPAWNER_MOB));
+            assert!(
+                mesh.quads
+                    .iter()
+                    .flat_map(|quad| quad.positions.iter().flatten())
+                    .all(|value| value.is_finite()),
+                "non-finite preview vertex"
+            );
+            let (lo, hi) = mesh_bounds(&mesh);
+            assert!(lo[1] >= 0.1 && hi[1] <= 0.9, "y span {lo:?}..{hi:?}");
+            assert!(lo[0] >= 0.0 && hi[0] <= 1.0, "x span {lo:?}..{hi:?}");
+            assert!(lo[2] >= 0.0 && hi[2] <= 1.0, "z span {lo:?}..{hi:?}");
+
+            let count = mesh.quads.iter().map(|quad| quad.positions.len()).sum::<usize>() as f32;
+            let mut centre = [0.0_f32; 3];
+            for point in mesh.quads.iter().flat_map(|quad| quad.positions.iter()) {
+                for (axis, value) in point.iter().enumerate() {
+                    centre[axis] += *value;
+                }
+            }
+            let centre = centre.map(|axis| axis / count);
+            assert!((centre[0] - 0.5).abs() <= 0.2, "x centre {centre:?}");
+            assert!((centre[2] - 0.5).abs() <= 0.2, "z centre {centre:?}");
+        }
+    }
+
+    #[test]
+    fn spawner_preview_rotates_monotonically_with_time() {
+        let mut previous: Option<f32> = None;
+        let mut advanced = 0usize;
+        // Start at 0.1s: `MobSpawnerLogic` initialises both rotation fields to
+        // zero, so the whole first tick interpolates zero to zero and the
+        // preview only starts turning on the second tick.
+        for step in 0..20 {
+            let time_seconds = 0.1 + step as f32 * 0.01;
+            let state = VanillaBerOverlayState::spawner_at(time_seconds, 200, 0.6, 1.95, true);
+            let mesh = build_overlay_ber_mesh(VanillaBerOverlayKind::Spawner, state);
+            // The highest vertex keeps its height through a yaw rotation, so
+            // tracking it isolates the spin from the fixed -30 degree pitch.
+            let mut top = [0.0_f32; 3];
+            for point in mesh.quads.iter().flat_map(|quad| quad.positions.iter()) {
+                if point[1] > top[1] {
+                    top = *point;
+                }
+            }
+            let bearing = (top[2] - 0.5).atan2(top[0] - 0.5).rem_euclid(std::f32::consts::TAU);
+            if let Some(last) = previous {
+                // `Axis.YP.rotationDegrees` turns +X towards -Z, so a positive
+                // yaw lowers the bearing of the tracked corner by the yaw step.
+                let delta = (last - bearing).rem_euclid(std::f32::consts::TAU);
+                assert!(
+                    delta > 0.0 && delta < std::f32::consts::FRAC_PI_2,
+                    "spin did not advance at {time_seconds}s: {last} -> {bearing}"
+                );
+                advanced += 1;
+            }
+            previous = Some(bearing);
+        }
+        assert_eq!(advanced, 19);
+        // The rendered yaw itself is the vanilla `lerp * 10` chain, so it must
+        // advance with the tick clock too.
+        let early = spawner_preview_yaw_rad(0.0, spawner_spin_step_degrees(200), 0.0);
+        let late = spawner_preview_yaw_rad(0.0, spawner_spin_step_degrees(200), 1.0);
+        assert!(late > early);
+        assert!(early.is_finite() && late.is_finite());
+    }
+
+    #[test]
+    fn spawner_clock_matches_mob_spawner_logic() {
+        // `1000 / (spawnDelay + 200)` degrees per tick, wrapped to 0..360.
+        assert_close(spawner_spin_step_degrees(200) as f32, 2.5);
+        assert_close(spawner_spin_step_degrees(800) as f32, 1.0);
+        let (last, current) = spawner_rotation_pair(1, 200);
+        assert_close(last as f32, 0.0);
+        assert_close(current as f32, 2.5);
+        // Tick 144 reaches 360 degrees and wraps back to zero.
+        let (last, current) = spawner_rotation_pair(145, 200);
+        assert_close(last as f32, 0.0);
+        assert_close(current as f32, 2.5);
+    }
+
+    #[test]
+    fn overlay_lane_dispatches_through_the_shared_emit_path() {
+        let spawner = default_overlay_ber_state(VanillaBerOverlayKind::Spawner);
+        let direct = build_overlay_ber_mesh(VanillaBerOverlayKind::Spawner, spawner);
+        let routed = build_ber_mesh(VanillaBerOverlayKind::Spawner, spawner);
+        assert!(!direct.quads.is_empty());
+        assert_eq!(direct.quads.len(), routed.quads.len());
+
+        // A mismatched pair stays empty instead of panicking.
+        let mismatched = build_ber_mesh(VanillaBerOverlayKind::StructureBlock, spawner);
+        assert!(mismatched.quads.is_empty());
+
+        // An inactive spawner draws no mini-mob.
+        let dormant = VanillaBerOverlayState::Spawner {
+            rotation: 0.0,
+            last_rotation: 0.0,
+            partial_tick: 0.0,
+            mob_width: 0.6,
+            mob_height: 1.95,
+            active: false,
+        };
+        assert!(build_ber_mesh(VanillaBerOverlayKind::Spawner, dormant)
+            .quads
+            .is_empty());
+
+        // The legacy and extended lanes are untouched by the overlay variant.
+        let legacy = build_ber_mesh(
+            VanillaBerKind::Chest,
+            VanillaBerState::Chest {
+                lid_open: 0.0,
+                double: false,
+                facing: VanillaBerFacing::North,
+            },
+        );
+        assert!(!legacy.quads.is_empty());
+    }
+
+    #[test]
+    fn overlay_material_slots_cover_every_emitted_quad() {
+        for kind in VANILLA_BER_OVERLAY_KINDS {
+            let state = default_overlay_ber_state(kind);
+            let specs = ber_overlay_material_slot_specs(kind, state);
+            assert_eq!(specs.len(), 1, "expected one material per overlay family");
+            let ids: Vec<i32> = specs.iter().map(|spec| i32::from(spec.material)).collect();
+            let mesh = build_overlay_ber_mesh(kind, state);
+            assert!(!mesh.quads.is_empty());
+            for quad in &mesh.quads {
+                assert!(
+                    ids.contains(&quad.tint_index),
+                    "{kind:?} emitted tint_index {} outside the slot specs",
+                    quad.tint_index
+                );
+            }
+        }
+        // A mismatched pair carries no slots, mirroring the empty mesh.
+        let spawner = default_overlay_ber_state(VanillaBerOverlayKind::Spawner);
+        assert!(ber_overlay_material_slot_specs(VanillaBerOverlayKind::StructureBlock, spawner)
+            .is_empty());
+    }
+
+    #[test]
+    fn overlay_classification_covers_the_two_remaining_renderers() {
+        assert_eq!(
+            classify_vanilla_ber_overlay("minecraft:structure_block"),
+            Some(VanillaBerOverlayKind::StructureBlock)
+        );
+        assert_eq!(
+            classify_vanilla_ber_overlay("mob_spawner"),
+            Some(VanillaBerOverlayKind::Spawner)
+        );
+        // The trial spawner keeps its own extended catalogue slot and state.
+        assert_eq!(classify_vanilla_ber_overlay("minecraft:trial_spawner"), None);
+        assert_eq!(
+            classify_vanilla_ber_extended("minecraft:trial_spawner"),
+            Some(VanillaBerExtendedKind::TrialSpawner)
+        );
+        for kind in VANILLA_BER_OVERLAY_KINDS {
+            assert_eq!(default_overlay_ber_state(kind).kind(), kind);
+        }
     }
 }
