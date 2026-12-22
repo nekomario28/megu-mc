@@ -3669,6 +3669,13 @@ pub enum WidgetId {
     /// "Allow Commands" toggle on Create New World — disabled (locked
     /// off, no hit region) while `game_mode` is `Hardcore`.
     SingleplayerAllowCommands,
+    /// World generator cycle on Create New World (`CreateWorldScreen`'s
+    /// World tab).
+    SingleplayerWorldType,
+    /// "Generate Structures" toggle on Create New World.
+    SingleplayerGenerateStructures,
+    /// "Bonus Chest" toggle on Create New World.
+    SingleplayerBonusChest,
     SingleplayerEdit,
     SingleplayerDelete,
     SingleplayerEditNameField,
@@ -4224,6 +4231,26 @@ const RELAY_FIELD_MAX_LEN: usize = 260;
 const WORLD_NAME_FIELD_MAX_LEN: usize = 64;
 /// Largest accepted seed field text on [`Screen::Singleplayer`].
 const WORLD_SEED_FIELD_MAX_LEN: usize = 64;
+/// Vanilla cycle-button / edit-box height on `CreateWorldScreen`.
+pub const CREATE_ROW_H: i32 = 20;
+/// Height of the embedded Create New World form: World Name / Game Mode,
+/// Seed / Difficulty, then the World tab's generator, structure toggle,
+/// bonus-chest toggle and Allow Commands toggle — one full-column row each,
+/// because a half-column cell cannot hold those captions in either language.
+///
+/// `crate::layout` paints exactly this box and
+/// [`UiState::active_menu_scroll_limit`] clamps the wheel against it, so the
+/// painted form and the scroll range read one number.
+pub const CREATE_BLOCK_H: i32 = 168;
+/// Gap between the create form and the footer band it anchors above.
+pub const CREATE_FOOTER_GAP: i32 = 4;
+/// Smallest y the create form may scroll up to when no saved worlds exist.
+pub const CREATE_TOP_MIN: i32 = 36;
+/// Smallest y the create form may anchor to when saved worlds exist: reserves
+/// at least one 36-px world row (`48 + 4 + 36 = 88`) plus the 8-px heading gap
+/// so a short viewport (e.g. 1280×720 at Auto scale 3 = 426×240 logical px)
+/// never crushes the saved-world list to zero rows.
+pub const CREATE_TOP_MIN_WITH_WORLDS: i32 = 96;
 /// Crash report preview cap: 4 KiB of already-redacted markdown.
 pub const CRASH_PREVIEW_MAX_BYTES: usize = 4096;
 
@@ -4263,6 +4290,12 @@ pub struct SingleplayerState {
     /// afterwards game-mode cycling leaves the choice alone. Vanilla
     /// still forces the toggle back off when cycling into Hardcore.
     pub allow_commands_overridden: bool,
+    /// World tab: the generator preset the new world is created with.
+    pub world_type: SingleplayerWorldType,
+    /// World tab: vanilla `generate-structures` (jar default `true`).
+    pub generate_structures: bool,
+    /// World tab: vanilla bonus chest next to the spawn point (default off).
+    pub bonus_chest: bool,
     name_focused: bool,
     seed_focused: bool,
     edit_name_focused: bool,
@@ -4305,6 +4338,58 @@ pub enum SingleplayerDifficulty {
     Hard,
 }
 
+/// Vanilla `WorldPresets` entries `CreateWorldScreen`'s World tab offers, in
+/// the order the screen cycles them.
+///
+/// The variants are the presets, not a registry copy: the host forwards
+/// [`SingleplayerWorldType::level_type`] to the integrated server, which reads
+/// the preset JSON (`worldgen/world_preset/<path>.json`) from the vanilla jar
+/// the same way `DedicatedServerProperties` resolves `level-type`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SingleplayerWorldType {
+    #[default]
+    Default,
+    Superflat,
+    LargeBiomes,
+    Amplified,
+    SingleBiome,
+}
+
+impl SingleplayerWorldType {
+    /// The cycle order the World tab's button walks.
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Superflat,
+        Self::LargeBiomes,
+        Self::Amplified,
+        Self::SingleBiome,
+    ];
+
+    /// The next preset in [`Self::ALL`].
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Superflat,
+            Self::Superflat => Self::LargeBiomes,
+            Self::LargeBiomes => Self::Amplified,
+            Self::Amplified => Self::SingleBiome,
+            Self::SingleBiome => Self::Default,
+        }
+    }
+
+    /// `MEGU_LEVEL_TYPE`'s value for this preset. `default` is the server's own
+    /// `minecraft:normal`; the rest are the wire spellings the integrated
+    /// server's `resolve_overworld_generator` accepts.
+    pub const fn level_type(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Superflat => "flat",
+            Self::LargeBiomes => "large_biomes",
+            Self::Amplified => "amplified",
+            Self::SingleBiome => "single_biome",
+        }
+    }
+}
+
 /// Create-world options selected on the Singleplayer screen. Kept as a
 /// small copyable payload because `UiAction::PlayWorld` is a stable
 /// cross-crate contract; hosts forward this alongside that action.
@@ -4312,6 +4397,14 @@ pub enum SingleplayerDifficulty {
 pub struct WorldLaunchOptions {
     pub game_mode: SingleplayerGameMode,
     pub difficulty: SingleplayerDifficulty,
+    /// "Allow Commands" (cheats) as the create screen resolved it.
+    pub allow_commands: bool,
+    /// The World tab's generator preset.
+    pub world_type: SingleplayerWorldType,
+    /// Vanilla `generate-structures`.
+    pub generate_structures: bool,
+    /// Vanilla `LevelSettings#bonusChest`.
+    pub bonus_chest: bool,
 }
 
 /// Full create-and-play payload after field validation/defaulting.
@@ -4324,6 +4417,27 @@ pub struct CreateWorldPayload {
     /// "Allow Commands" (cheats) exactly as the create screen resolved
     /// it — already forced `false` for Hardcore.
     pub allow_commands: bool,
+    /// The World tab's generator preset.
+    pub world_type: SingleplayerWorldType,
+    /// Vanilla `generate-structures`.
+    pub generate_structures: bool,
+    /// Vanilla `LevelSettings#bonusChest`.
+    pub bonus_chest: bool,
+}
+
+impl CreateWorldPayload {
+    /// The cross-crate launch payload for `UiAction::PlayWorld`: everything the
+    /// create screen chose that survives the stable action contract.
+    pub fn launch_options(&self) -> WorldLaunchOptions {
+        WorldLaunchOptions {
+            game_mode: self.game_mode,
+            difficulty: self.difficulty,
+            allow_commands: self.allow_commands,
+            world_type: self.world_type,
+            generate_structures: self.generate_structures,
+            bonus_chest: self.bonus_chest,
+        }
+    }
 }
 
 impl SingleplayerState {
@@ -4339,6 +4453,10 @@ impl SingleplayerState {
         WorldLaunchOptions {
             game_mode: self.game_mode,
             difficulty: self.difficulty,
+            allow_commands: self.effective_allow_commands(),
+            world_type: self.world_type,
+            generate_structures: self.generate_structures,
+            bonus_chest: self.bonus_chest,
         }
     }
 
@@ -4389,6 +4507,9 @@ impl Default for SingleplayerState {
             difficulty: SingleplayerDifficulty::Normal,
             allow_commands: SingleplayerGameMode::Survival.vanilla_allow_commands(),
             allow_commands_overridden: false,
+            world_type: SingleplayerWorldType::default(),
+            generate_structures: true,
+            bonus_chest: false,
             name_focused: false,
             seed_focused: false,
             edit_name_focused: false,
@@ -6144,12 +6265,17 @@ impl UiState {
         }
         match self.screen {
             Screen::Singleplayer if self.singleplayer.create_expanded() => {
-                // Mirror layout.rs: the create block is anchored above the
-                // footer (`band_top - 104`, minimum y=36) and is 96px tall.
+                // Mirror layout.rs: the create block anchors above the footer
+                // (`band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H`, minimum
+                // y=`CREATE_TOP_MIN`) and is `CREATE_BLOCK_H` tall.
                 let band_top = logical_h - 44;
-                let anchor = (band_top - 104).max(36);
-                (anchor + 96 - band_top).max(0) as usize
-            }
+                let min_top = if self.singleplayer.worlds.is_empty() {
+                    CREATE_TOP_MIN
+                } else {
+                    CREATE_TOP_MIN_WITH_WORLDS
+                };
+                let anchor = (band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H).max(min_top);
+                (anchor + CREATE_BLOCK_H - band_top).max(0) as usize            }
             Screen::Friends => {
                 let bottom = if logical_w < 360 { 438 } else { 292 };
                 (bottom - (logical_h - 32)).max(0) as usize
@@ -6991,6 +7117,9 @@ impl UiState {
             game_mode: self.singleplayer.game_mode,
             difficulty: self.singleplayer.difficulty,
             allow_commands: self.singleplayer.effective_allow_commands(),
+            world_type: self.singleplayer.world_type,
+            generate_structures: self.singleplayer.generate_structures,
+            bonus_chest: self.singleplayer.bonus_chest,
         }
     }
 
@@ -7518,6 +7647,18 @@ impl UiState {
                     SingleplayerDifficulty::Normal => SingleplayerDifficulty::Hard,
                     SingleplayerDifficulty::Hard => SingleplayerDifficulty::Peaceful,
                 };
+                Vec::new()
+            }
+            WidgetId::SingleplayerWorldType => {
+                self.singleplayer.world_type = self.singleplayer.world_type.next();
+                Vec::new()
+            }
+            WidgetId::SingleplayerGenerateStructures => {
+                self.singleplayer.generate_structures = !self.singleplayer.generate_structures;
+                Vec::new()
+            }
+            WidgetId::SingleplayerBonusChest => {
+                self.singleplayer.bonus_chest = !self.singleplayer.bonus_chest;
                 Vec::new()
             }
             WidgetId::SingleplayerBack => self.back_action(),
@@ -10041,6 +10182,83 @@ mod sign_editor_overlay_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `CreateWorldScreen`'s World tab: the three controls must reach
+    /// `CreateWorldPayload` and survive the trip to `WorldLaunchOptions`, the
+    /// only structure `UiAction::PlayWorld` crosses the crate boundary in.
+    #[test]
+    fn create_world_world_tab_controls_reach_the_launch_payload() {
+        let mut ui = UiState::new();
+        ui.screen = Screen::Singleplayer;
+        let defaults = ui.create_world_payload();
+        assert_eq!(defaults.world_type, SingleplayerWorldType::Default);
+        assert!(defaults.generate_structures, "vanilla default is on");
+        assert!(!defaults.bonus_chest, "vanilla default is off");
+
+        let _ = ui.activate(
+            WidgetId::SingleplayerWorldType,
+            0,
+            0,
+            UiRect::new(0, 0, 10, 10),
+        );
+        let _ = ui.activate(
+            WidgetId::SingleplayerGenerateStructures,
+            0,
+            0,
+            UiRect::new(0, 0, 10, 10),
+        );
+        let _ = ui.activate(
+            WidgetId::SingleplayerBonusChest,
+            0,
+            0,
+            UiRect::new(0, 0, 10, 10),
+        );
+        let payload = ui.create_world_payload();
+        assert_eq!(payload.world_type, SingleplayerWorldType::Superflat);
+        assert!(!payload.generate_structures);
+        assert!(payload.bonus_chest);
+        assert_eq!(payload.launch_options(), ui.singleplayer.launch_options());
+        assert_eq!(payload.launch_options().world_type.level_type(), "flat");
+
+        // The cycle order and the forwarded spellings are the wire contract.
+        assert_eq!(
+            SingleplayerWorldType::ALL.map(SingleplayerWorldType::level_type),
+            [
+                "default",
+                "flat",
+                "large_biomes",
+                "amplified",
+                "single_biome"
+            ]
+        );
+        let mut walk = SingleplayerWorldType::Default;
+        for expected in SingleplayerWorldType::ALL.into_iter().skip(1) {
+            walk = walk.next();
+            assert_eq!(walk, expected);
+        }
+        assert_eq!(walk.next(), SingleplayerWorldType::Default);
+    }
+
+    /// The wheel clamp and the painted create block read one height: a
+    /// viewport tall enough for the form scrolls nothing, a short one scrolls
+    /// exactly the overflow.
+    #[test]
+    fn create_world_scroll_limit_matches_the_painted_block() {
+        let mut ui = UiState::new();
+        ui.screen = Screen::Singleplayer;
+        // 360 logical px: anchor = max(360 - 44 - 4 - 120, 36) = 192, so the
+        // form's bottom row at 192 + 120 = 312 sits 4 px above the band.
+        assert_eq!(ui.active_menu_scroll_limit(640, 360), 0);
+        // Unclamped, the anchor is `band_top - 4 - block`, so the form always
+        // fits when `h >= 44 + 4 + 168 + 36 = 252`; below that it hits the 36
+        // px floor and scrolls exactly the overflow.
+        assert_eq!(ui.active_menu_scroll_limit(640, 256), 0);
+        let short = ui.active_menu_scroll_limit(640, 180);
+        let band_top = 180 - 44;
+        let anchor = (band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H).max(CREATE_TOP_MIN);
+        assert_eq!(short as i32, (anchor + CREATE_BLOCK_H - band_top).max(0));
+        assert!(short > 0, "a 180-px viewport must scroll the create form");
+    }
 
     #[test]
     fn recipe_browser_locale_mirrors_the_selected_locale_on_every_frame() {

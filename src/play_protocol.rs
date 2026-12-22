@@ -22551,10 +22551,11 @@ fn try_use_block_family(
         }
         return true;
     }
-    // `LightBlock.useWithoutItem`: `canUseGameMasterBlocks` cycles `level`
-    // 0->15->0.
+    // `LightBlock.useWithoutItem`: `player.canUseGameMasterBlocks()` cycles
+    // `level` 15->0->1..., and that gate is `hasPermissions(2) && isCreative()`
+    // — not the permission half alone, so a survival operator PASSes here.
     if name == "minecraft:light" {
-        if client_permission_level(me) < 2 {
+        if !sender_gamemaster_permitted(me) {
             return false;
         }
         let level = reg.get_prop(clicked, "level").unwrap_or_default();
@@ -40995,6 +40996,49 @@ mod block_use_parity_tests {
             "minecraft:light must PASS for a survival player"
         );
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), light);
+
+        // `LightBlock`'s gate is the whole of `canUseGameMasterBlocks`, so the
+        // permission half alone is not enough: an operator in survival still
+        // PASSes, and only an operator in Creative cycles the level. A dedicated
+        // name keeps the shared fixture's own identity out of the op list.
+        let (mut op_client, _op_peer) = effect_tests::client_pair_with_eid(970_301);
+        op_client.name = "w1c-light-op".into();
+        *op_client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *op_client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *op_client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(pos.0) + 0.5,
+            f64::from(pos.1),
+            f64::from(pos.2) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let op = Arc::new(op_client);
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set("w1c-light-op", 4, false);
+        assert!(
+            !try_use_block_family(&op, dim, pos, light, 0, 1),
+            "an operator in survival must still PASS on minecraft:light"
+        );
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), light);
+        *op.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        // The default light level is 15, so the first cycle wraps to 0.
+        assert!(try_use_block_family(&op, dim, pos, light, 0, 1));
+        let dimmed = block_at_dim(dim, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(dimmed, "level").as_deref(), Some("0"));
+        assert!(try_use_block_family(&op, dim, pos, dimmed, 0, 1));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "level").as_deref(),
+            Some("1"),
+            "the level cycles (level + 1) % 16"
+        );
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("w1c-light-op");
+        set_block_dim(dim, pos.0, pos.1, pos.2, light);
 
         let comparator = reg.state_of("minecraft:comparator", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, comparator);

@@ -150,6 +150,16 @@ pub struct CliConfig {
     /// Explicit override for the integrated world's default command permissions.
     pub allow_commands: Option<bool>,
     pub difficulty: Option<String>,
+    /// Vanilla `level-type` for a new integrated world (`default` / `flat` /
+    /// `large_biomes` / `amplified` / `single_biome`), forwarded as
+    /// `MEGU_LEVEL_TYPE`. `None` leaves the server's own default.
+    pub world_type: Option<String>,
+    /// Vanilla `generate-structures` for a new integrated world, forwarded as
+    /// `MEGU_GENERATE_STRUCTURES`.
+    pub generate_structures: Option<bool>,
+    /// Vanilla bonus chest for a new integrated world, forwarded as
+    /// `MEGU_BONUS_CHEST`.
+    pub bonus_chest: Option<bool>,
     /// `--hardcore`: request a hardcore singleplayer world.
     pub hardcore: bool,
     pub assets_json: Option<PathBuf>,
@@ -286,6 +296,9 @@ impl Default for CliConfig {
             game_mode: None,
             allow_commands: None,
             difficulty: None,
+            world_type: None,
+            generate_structures: None,
+            bonus_chest: None,
             hardcore: false,
             assets_json: None,
             script: ScriptMode::Idle,
@@ -375,6 +388,9 @@ impl fmt::Debug for CliConfig {
             .field("game_mode", &self.game_mode)
             .field("allow_commands", &self.allow_commands)
             .field("difficulty", &self.difficulty)
+            .field("world_type", &self.world_type)
+            .field("generate_structures", &self.generate_structures)
+            .field("bonus_chest", &self.bonus_chest)
             .field("hardcore", &self.hardcore)
             .field("assets_json", &self.assets_json)
             .field("script", &self.script)
@@ -1121,6 +1137,28 @@ fn parse_args_inner<S: AsRef<str>>(args: &[S], secrets: Vec<String>) -> Result<C
                 }
                 cfg.difficulty = Some(value);
             }
+            "--world-type" => {
+                let value = take_val(flag, &mut i)?.to_ascii_lowercase();
+                if !matches!(
+                    value.as_str(),
+                    "default" | "flat" | "large_biomes" | "amplified" | "single_biome"
+                ) {
+                    return Err(format!("invalid --world-type '{value}'"));
+                }
+                cfg.world_type = Some(value);
+            }
+            "--generate-structures" => {
+                let value = take_val(flag, &mut i)?;
+                cfg.generate_structures = Some(value.parse().map_err(|_| {
+                    format!("invalid --generate-structures '{value}': expected true or false")
+                })?);
+            }
+            "--bonus-chest" => {
+                let value = take_val(flag, &mut i)?;
+                cfg.bonus_chest = Some(value.parse().map_err(|_| {
+                    format!("invalid --bonus-chest '{value}': expected true or false")
+                })?);
+            }
             "--join-code" => {
                 let raw = take_val(flag, &mut i)?;
                 cfg.join_code = Some(
@@ -1340,6 +1378,10 @@ LAUNCHER COMPATIBILITY FLAGS:
   --gamemode <mode>                  Singleplayer default: survival, creative, adventure, spectator
   --allow-commands <true|false>       Override singleplayer command permissions
   --difficulty <level>               Singleplayer difficulty: peaceful, easy, normal, hard
+  --world-type <type>                Singleplayer world generator: default, flat,
+                                     large_biomes, amplified, single_biome
+  --generate-structures <true|false> Generate structures in a new singleplayer world
+  --bonus-chest <true|false>         Spawn the vanilla bonus chest in a new world
   --hardcore                          Request a hardcore singleplayer world
 
 NATIVE CLIENT FLAGS:
@@ -1490,6 +1532,48 @@ mod tests {
         assert_eq!(parse_args(&["--allow-commands=true"]).unwrap().allow_commands, Some(true));
         assert_eq!(parse_args(&["--allow-commands", "false"]).unwrap().allow_commands, Some(false));
         assert!(parse_args(&["--allow-commands", "maybe"]).is_err());
+    }
+
+    /// `CreateWorldScreen`'s World tab: the generator, the structure toggle and
+    /// the bonus chest reach the integrated server only through the CLI config,
+    /// so the flag spellings and their validation are the contract.
+    #[test]
+    fn parses_create_world_world_tab_flags() {
+        let defaults = CliConfig::default();
+        assert_eq!(defaults.world_type, None);
+        assert_eq!(defaults.generate_structures, None);
+        assert_eq!(defaults.bonus_chest, None);
+
+        for (spelling, expected) in [
+            ("default", "default"),
+            ("flat", "flat"),
+            ("Large_Biomes", "large_biomes"),
+            ("amplified", "amplified"),
+            ("single_biome", "single_biome"),
+        ] {
+            let cfg = parse_args(&["--world-type", spelling]).unwrap();
+            assert_eq!(cfg.world_type.as_deref(), Some(expected));
+        }
+        assert!(parse_args(&["--world-type", "superflat"]).is_err());
+
+        assert_eq!(
+            parse_args(&["--generate-structures=false"])
+                .unwrap()
+                .generate_structures,
+            Some(false)
+        );
+        assert_eq!(
+            parse_args(&["--bonus-chest", "true"]).unwrap().bonus_chest,
+            Some(true)
+        );
+        assert!(parse_args(&["--generate-structures", "sometimes"]).is_err());
+        assert!(parse_args(&["--bonus-chest", "yes"]).is_err());
+
+        // The help text is the discoverability path for the whole screen.
+        let help = help_text();
+        for flag in ["--world-type", "--generate-structures", "--bonus-chest"] {
+            assert!(help.contains(flag), "{flag} missing from usage text");
+        }
     }
 
     fn write_file(dir: &Path, name: &str, text: &str) -> PathBuf {

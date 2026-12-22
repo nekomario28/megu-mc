@@ -179,6 +179,7 @@ use crate::{
     present_mode_for, select_display_presentation_policy, vanilla_mouse_deg_per_px, Camera,
     DisplayPresentationPolicy, GpuCliConfig, MoveInput,
 };
+use crate::vanilla_i18n_data::VanillaLanguageTable;
 
 /// Window title.
 pub const WINDOW_TITLE: &str = "Megu 1.21.1";
@@ -866,6 +867,11 @@ fn control_held(gui_modifiers: u8, modifiers: ModifiersState) -> bool {
     gui_modifiers & 12 != 0
         || modifiers.control_key()
         || (cfg!(target_os = "macos") && modifiers.super_key())
+}
+
+/// Vanilla `Screen.hasShiftDown()`: the real Shift key.
+fn shift_held(gui_modifiers: u8, modifiers: ModifiersState) -> bool {
+    gui_modifiers & 3 != 0 || modifiers.shift_key()
 }
 
 /// The configured `[keys]` input of `action`, read from the player's settings.
@@ -2724,9 +2730,7 @@ impl PendingSingleplayerLaunch<integrated::SingleplayerServer> {
         world: String,
         config: GpuCliConfig,
         settings: ClientSettings,
-        game_mode: &'static str,
-        difficulty: &'static str,
-        hardcore: bool,
+        options: WorldLaunchOptions,
         blocks_json: Option<std::path::PathBuf>,
     ) -> Self {
         let stage = Arc::new(Mutex::new(SingleplayerLaunchProgress::Launching(format!(
@@ -2745,9 +2749,7 @@ impl PendingSingleplayerLaunch<integrated::SingleplayerServer> {
                         &config,
                         &worker_world,
                         &settings,
-                        Some(game_mode),
-                        Some(difficulty),
-                        hardcore,
+                        options,
                         blocks_json.as_deref(),
                     )
                 }));
@@ -3500,7 +3502,11 @@ pub struct GpuApp {
     dynamic_menu_needs_content: bool,
     container_suspended_for_recipe: bool,
     creative_inventory: Option<megu_ui::creative_screen::CreativeInventoryState>,
-    creative_carried: Option<megu_ui::creative_screen::CreativeItem>,
+    /// The pointer button currently held on the creative screen, so a drag
+    /// keeps being delivered as the same `dragMode` vanilla armed it with.
+    creative_drag_button: Option<MouseButton>,
+    /// The creative screen's process-wide catalog and label rows were installed.
+    creative_assets_installed: bool,
     book_editor: Option<megu_ui::gameplay_screens::BookEditorState>,
     credits_screen: Option<megu_ui::gameplay_screens::EndCreditsState>,
     credits_ack_pending: bool,
@@ -5079,7 +5085,8 @@ impl GpuApp {
             dynamic_menu_needs_content: false,
             container_suspended_for_recipe: false,
             creative_inventory: None,
-            creative_carried: None,
+            creative_drag_button: None,
+            creative_assets_installed: false,
             book_editor: None,
             credits_screen: None,
             credits_ack_pending: false,
@@ -7470,11 +7477,8 @@ impl GpuApp {
                         .worlds
                         .iter()
                         .any(|world| world == name);
-                let create_options =
-                    (seed.is_some() || blank_seed_create).then_some(WorldLaunchOptions {
-                        game_mode: payload.game_mode,
-                        difficulty: payload.difficulty,
-                    });
+                let create_options = (seed.is_some() || blank_seed_create)
+                    .then(|| payload.launch_options());
                 if let Err(err) = self.start_singleplayer_world(name, *seed, create_options) {
                     self.status_line(format!("Singleplayer {name:?}: {err}"));
                 }
@@ -10544,9 +10548,29 @@ impl GpuApp {
         hardcore: bool,
     ) -> Result<integrated::SingleplayerServer, String> {
         Self::apply_integrated_server_env(settings);
-        Self::launch_singleplayer_with_blocks(
-            config, world, settings, game_mode, difficulty, hardcore, None,
-        )
+        let mode = if hardcore {
+            megu_ui::state::SingleplayerGameMode::Hardcore
+        } else {
+            match game_mode {
+                Some("creative") => megu_ui::state::SingleplayerGameMode::Creative,
+                _ => megu_ui::state::SingleplayerGameMode::Survival,
+            }
+        };
+        let diff = match difficulty {
+            Some("peaceful") => megu_ui::state::SingleplayerDifficulty::Peaceful,
+            Some("easy") => megu_ui::state::SingleplayerDifficulty::Easy,
+            Some("hard") => megu_ui::state::SingleplayerDifficulty::Hard,
+            _ => megu_ui::state::SingleplayerDifficulty::Normal,
+        };
+        let options = WorldLaunchOptions {
+            game_mode: mode,
+            difficulty: diff,
+            allow_commands: !hardcore && mode == megu_ui::state::SingleplayerGameMode::Creative,
+            world_type: megu_ui::state::SingleplayerWorldType::Default,
+            generate_structures: true,
+            bonus_chest: false,
+        };
+        Self::launch_singleplayer_with_blocks(config, world, settings, options, None)
     }
 
     /// Policy environment every spawned `megu` child inherits: the
@@ -10588,9 +10612,7 @@ impl GpuApp {
         config: &GpuCliConfig,
         world: &str,
         settings: &ClientSettings,
-        game_mode: Option<&str>,
-        difficulty: Option<&str>,
-        hardcore: bool,
+        options: WorldLaunchOptions,
         blocks_json: Option<&std::path::Path>,
     ) -> Result<integrated::SingleplayerServer, String> {
         let mut cli = megu_client::cli::CliConfig::default();
@@ -10598,9 +10620,19 @@ impl GpuApp {
         cli.server_bin = config.server_bin.clone();
         cli.game_dir = config.game_dir.clone();
         cli.seed = config.seed;
-        cli.game_mode = game_mode.map(str::to_owned);
-        cli.difficulty = difficulty.map(str::to_owned);
+        let (game_mode, difficulty, hardcore) = Self::singleplayer_wire_options(options);
+        cli.game_mode = Some(game_mode.to_owned());
+        cli.difficulty = Some(difficulty.to_owned());
         cli.hardcore = hardcore;
+        // Create New World's "Allow Commands" decides whether the host gets an
+        // `ops.json` entry; without this line the toggle never reached the
+        // integrated server's seeding step.
+        cli.allow_commands = Some(options.allow_commands);
+        // The World tab's generator and world options, forwarded as
+        // `MEGU_LEVEL_TYPE` / `MEGU_GENERATE_STRUCTURES` / `MEGU_BONUS_CHEST`.
+        cli.world_type = Some(options.world_type.level_type().to_owned());
+        cli.generate_structures = Some(options.generate_structures);
+        cli.bonus_chest = Some(options.bonus_chest);
         cli.client_settings = settings.clone();
         if integrated::has_complete_runtime(&cli) {
             return integrated::launch(&cli);
@@ -10705,15 +10737,12 @@ impl GpuApp {
         let mut config = self.config.clone();
         config.seed = seed.or(config.seed);
         let options = create_options.unwrap_or_else(|| self.ui.singleplayer.launch_options());
-        let (game_mode, difficulty, hardcore) = Self::singleplayer_wire_options(options);
         self.status_line(format!("Starting world '{world}'..."));
         self.pending_singleplayer_launch = Some(PendingSingleplayerLaunch::begin(
             world.to_owned(),
             config,
             self.persisted_settings.clone(),
-            game_mode,
-            difficulty,
-            hardcore,
+            options,
             self.bootstrapped_blocks_json.clone(),
         ));
         Ok(())
@@ -11776,26 +11805,51 @@ impl GpuApp {
         self.localized_menu_title(menu_id, "Container")
     }
 
-    fn open_creative_inventory(&mut self) {
-        let Some(live) = self.live.as_ref().filter(|live| live.game_mode == 1) else {
+    /// Install the creative screen's process-wide catalog and localized labels,
+    /// once per process.
+    ///
+    /// Vanilla owner: `CreativeModeTabs`' thirteen registrations (each
+    /// `accept`s an ordered item list) and `CreativeModeInventoryScreen`'s
+    /// `getTabTitle`. Megu owner: `megu_ui::creative_screen`, which carries no
+    /// registry copy — the tab split comes from the jar-derived
+    /// `creative_tabs` section of `assets/vanilla_world_facts_1211.json`, and
+    /// every numeric id from the `minecraft:item` wire registry. When the
+    /// artifact is absent the catalog falls back to registry classification,
+    /// which is the same rule the artifact was generated from.
+    fn ensure_creative_assets(&mut self) {
+        if self.creative_assets_installed {
             return;
-        };
-        let mut state = megu_ui::creative_screen::CreativeInventoryState::default();
-        let items = vanilla_creative_catalog();
-        for (slot, stack) in &live.player_inventory {
-            if stack.count <= 0 {
-                continue;
-            }
-            if (36..45).contains(slot) {
-                state.hotbar[(slot - 36) as usize] = Some(megu_ui::creative_screen::CreativeItem {
-                    item_id: stack.item_id,
-                    name: crate::recipe_ingest::item_name_for_id(stack.item_id.max(0) as u32),
-                    count: stack.count,
-                });
-            }
         }
-        state.set_items(items);
+        self.creative_assets_installed = true;
+        let table = protocol_767_table();
+        let blocks = creative_registry_entries(table, "minecraft:block");
+        let items = creative_registry_entries(table, "minecraft:item");
+        let dirs = creative_artifact_dirs(&self.config);
+        megu_ui::creative_screen::set_creative_catalog(creative_catalog(&dirs, &blocks, &items));
+        if let Some(language) = self
+            .vanilla_runtime_assets
+            .as_ref()
+            .map(|assets| &assets.i18n.language)
+        {
+            megu_ui::creative_screen::set_creative_translations(creative_translation_rows(
+                language, &items,
+            ));
+        }
+    }
+
+    fn open_creative_inventory(&mut self) {
+        if !self.live.as_ref().is_some_and(|live| live.game_mode == 1) {
+            return;
+        }
+        self.ensure_creative_assets();
+        let slots: Vec<(i16, Option<megu_ui::creative_screen::CreativeItem>)> =
+            (CREATIVE_FIRST_SLOT..=CREATIVE_LAST_SLOT)
+                .map(|slot| (slot, self.creative_slot_item(slot)))
+                .collect();
+        let mut state = megu_ui::creative_screen::CreativeInventoryState::default();
+        state.sync_player_inventory(slots);
         self.creative_inventory = Some(state);
+        self.creative_drag_button = None;
         self.own_inventory_open = false;
         self.container_screen = None;
         self.close_runtime_menu();
@@ -11803,98 +11857,210 @@ impl GpuApp {
         self.set_cursor_grab(false);
     }
 
-    pub fn dispatch_creative_action(
-        &mut self,
-        action: megu_ui::creative_screen::CreativeInventoryAction,
-    ) {
-        match action {
-            megu_ui::creative_screen::CreativeInventoryAction::SetCreativeSlot {
-                slot,
-                item_id,
-                count,
-            } => {
-                if slot == -1 {
-                    if let Some(state) = &self.creative_inventory {
-                        self.creative_carried = state
-                            .filtered_items()
-                            .find(|item| item.item_id == item_id)
-                            .cloned();
-                    }
-                    return;
-                }
-                if let Some(live) = &mut self.live {
-                    live.send_creative_mode_slot(slot, item_id, count);
-                    live.play_ui_click();
-                }
-            }
-            megu_ui::creative_screen::CreativeInventoryAction::ClearSlot { slot } => {
-                if slot == -1 {
-                    self.creative_carried = None;
-                    return;
-                }
-                if let Some(live) = &mut self.live {
-                    live.send_creative_mode_slot(slot, 0, 0);
-                    live.play_ui_click();
-                }
-            }
-            megu_ui::creative_screen::CreativeInventoryAction::Close => {
-                self.creative_inventory = None;
-                self.creative_carried = None;
-                self.maybe_regrab();
-            }
-        }
+    /// One player-menu slot as the creative screen shows it.
+    ///
+    /// The mirror speaks the catalog's id language (`minecraft:<path>`), so a
+    /// stack the server sent and a stack the catalog lists for the same item
+    /// compare equal.
+    fn creative_slot_item(&self, slot: i16) -> Option<megu_ui::creative_screen::CreativeItem> {
+        let stack = self
+            .live
+            .as_ref()?
+            .player_inventory
+            .get(&i32::from(slot))?;
+        let item_id = stack.item_id.max(0);
+        (stack.count > 0).then(|| megu_ui::creative_screen::CreativeItem {
+            item_id,
+            name: crate::recipe_ingest::item_name_for_id(item_id as u32),
+            count: stack.count,
+        })
     }
 
-    fn creative_mouse_click(&mut self, x: i32, y: i32) -> bool {
-        let (w, h) = self
-            .active
+    /// Publish this frame's inputs into the creative screen before it paints.
+    ///
+    /// Vanilla owner: `CreativeModeInventoryScreen` reading the frame's window,
+    /// pointer and `hasPermissions`, plus `AbstractContainerMenu` broadcasting
+    /// the player menu's contents. Megu owner: the state's `set_viewport` /
+    /// `set_cursor` / `set_operator_access` / `sync_player_inventory` — the
+    /// screen never re-derives a coordinate space or an inventory of its own.
+    fn sync_creative_screen(&mut self, space: GuiSpace) {
+        let logical_w = space.logical_w().max(0.0) as u32;
+        let logical_h = space.logical_h().max(0.0) as u32;
+        let (mouse_x, mouse_y) = self.mouse_pos;
+        let cursor = space.to_logical_point(mouse_x, mouse_y);
+        // `CreativeModeInventoryScreen.hasPermissions` — the Operator Utilities
+        // tab is a permission *and* an options toggle.
+        let operator_access = self
+            .live
             .as_ref()
-            .map_or((0, 0), |a| (a.size.width, a.size.height));
-        // The tab/slot the click lands on is the rectangle the creative
-        // painter drew: both resolve through `GuiSpace` and the screen's own
-        // rect accessors. The pre-fix hit test re-derived a second 194x166
-        // panel at raw framebuffer scale and disagreed with the painter at
-        // every gui scale but one.
-        let Some(space) = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
-        else {
-            return false;
+            .is_some_and(|live| live.permission_level >= 2)
+            && megu_ui::container_screen::operator_items_tab_visible(
+                true,
+                &self.ui.settings.vanilla,
+            );
+        let slots: Vec<(i16, Option<megu_ui::creative_screen::CreativeItem>)> =
+            (CREATIVE_FIRST_SLOT..=CREATIVE_LAST_SLOT)
+                .map(|slot| (slot, self.creative_slot_item(slot)))
+                .collect();
+        let Some(state) = self.creative_inventory.as_mut() else {
+            return;
         };
-        use megu_ui::creative_screen::CreativeClick;
-        let target = self
+        state.set_viewport(logical_w, logical_h);
+        state.set_cursor(Some(cursor));
+        state.set_operator_access(operator_access);
+        state.sync_player_inventory(slots);
+    }
+
+    /// Where the survival tab's 3-D player preview belongs, and the
+    /// cursor-tracked angles it must be drawn with.
+    ///
+    /// Vanilla owner: `CreativeModeInventoryScreen.renderBg`'s
+    /// `renderEntityInInventoryFollowsMouse` well
+    /// (`leftPos + 73, topPos + 6, 32 × 43`). Megu owner: the screen's
+    /// `player_preview_rect` / `paper_doll_view`, which this window republishes
+    /// so the renderer never re-derives the well. `None` unless the survival
+    /// tab is the open tab.
+    #[doc(hidden)]
+    pub fn creative_paper_doll(
+        &self,
+    ) -> Option<(
+        megu_ui::draw::UiRect,
+        megu_ui::container_screen::PlayerPaperDollView,
+    )> {
+        let state = self
             .creative_inventory
             .as_ref()
-            .and_then(|state| state.hit_test_device(space, x, y));
-        let Some(state) = self.creative_inventory.as_mut() else {
+            .filter(|state| state.tab == megu_ui::creative_screen::CreativeTab::SurvivalInventory)?;
+        let (viewport_w, viewport_h) = state.viewport();
+        Some((
+            state.player_preview_rect(viewport_w, viewport_h),
+            state.paper_doll_view(),
+        ))
+    }
+
+    /// Close the creative screen through the one path that also drops the
+    /// carried stack and re-grabs the pointer.
+    pub fn close_creative_inventory(&mut self) -> bool {
+        if self.creative_inventory.take().is_none() {
             return false;
-        };
-        if let Some(target) = target {
-            if let CreativeClick::Hotbar(index) = target {
-                if let Some(item) = self.creative_carried.take() {
-                    let slot = 36 + i16::from(index);
-                    state.hotbar[index as usize] = Some(item.clone());
-                    self.dispatch_creative_action(
-                        megu_ui::creative_screen::CreativeInventoryAction::SetCreativeSlot {
-                            slot,
-                            item_id: item.item_id,
-                            count: item.count,
-                        },
-                    );
-                    return true;
-                }
-            }
-            if matches!(target, CreativeClick::Trash) && self.creative_carried.is_some() {
-                self.creative_carried = None;
-                return true;
-            }
-            if let Some(action) = state.click(target) {
-                self.dispatch_creative_action(action);
-            } else if let Some(live) = &mut self.live {
-                live.play_ui_click();
-            }
         }
+        self.creative_drag_button = None;
+        self.maybe_regrab();
         true
     }
 
+    /// Every mouse button, modifier, drag and release the creative panel sees.
+    ///
+    /// Vanilla owner: `CreativeModeInventoryScreen.mouseClicked` /
+    /// `mouseDragged` / `mouseReleased`, whose outcomes the server applies from
+    /// `ServerboundSetCreativeModeSlotPacket` (`0x32`). Megu owner: the
+    /// screen's `handle_mouse_*` returning [`CreativeMouseAction`]s, dispatched
+    /// here.
+    fn creative_mouse_input(&mut self, element: ElementState, button: MouseButton) -> bool {
+        let Some(creative_button) = creative_mouse_button(button) else {
+            return false;
+        };
+        let (width, height) = self
+            .active
+            .as_ref()
+            .map_or((0, 0), |active| (active.size.width, active.size.height));
+        let Some(space) = GuiSpace::from_physical(width as f32, height as f32, self.ui.effective_scale(height))
+        else {
+            return true;
+        };
+        let (mouse_x, mouse_y) = self.mouse_pos;
+        let pos = space.to_logical_point(mouse_x, mouse_y);
+        let shift = self.shift_held();
+        let ctrl = control_held(self.gui_modifiers, self.modifiers);
+        // The press/release split is `GuiEventListener.mouseClicked` vs
+        // `mouseReleased`; the armed button is published after the borrow of the
+        // model ends so a drag keeps delivering the same `dragMode`.
+        let pressed = element == ElementState::Pressed;
+        let actions = match self.creative_inventory.as_mut() {
+            Some(state) if pressed => state.handle_mouse_click(pos, creative_button, shift, ctrl),
+            Some(state) => state.handle_mouse_release(pos, creative_button),
+            None => return false,
+        };
+        self.creative_drag_button = if pressed {
+            Some(button)
+        } else if self.creative_drag_button == Some(button) {
+            None
+        } else {
+            self.creative_drag_button
+        };
+        self.dispatch_creative_mouse_actions(actions);
+        true
+    }
+
+    /// Vanilla `fpl.mouseDragged`: the scroller follows the pointer while its
+    /// press is held, and a press on a player slot quick-crafts across every
+    /// slot the pointer crosses.
+    fn creative_cursor_moved(&mut self) {
+        let Some(button) = self.creative_drag_button else {
+            return;
+        };
+        let Some(creative_button) = creative_mouse_button(button) else {
+            return;
+        };
+        let (width, height) = self
+            .active
+            .as_ref()
+            .map_or((0, 0), |active| (active.size.width, active.size.height));
+        let Some(space) = GuiSpace::from_physical(width as f32, height as f32, self.ui.effective_scale(height))
+        else {
+            return;
+        };
+        let (mouse_x, mouse_y) = self.mouse_pos;
+        let pos = space.to_logical_point(mouse_x, mouse_y);
+        let Some(state) = self.creative_inventory.as_mut() else {
+            return;
+        };
+        let actions = state.handle_mouse_drag(pos, creative_button);
+        self.dispatch_creative_mouse_actions(actions);
+    }
+
+    /// Emit the wire shape each [`megu_ui::creative_screen::CreativeMouseAction`]
+    /// stands for.
+    pub fn dispatch_creative_mouse_actions(
+        &mut self,
+        actions: Vec<megu_ui::creative_screen::CreativeMouseAction>,
+    ) {
+        use megu_ui::creative_screen::CreativeMouseAction;
+        for action in actions {
+            match action {
+                CreativeMouseAction::SetSlot { slot, item } => {
+                    let (item_id, count) = creative_wire_stack(item.as_ref());
+                    if let Some(live) = &mut self.live {
+                        live.send_creative_mode_slot(slot, item_id, count);
+                        live.play_ui_click();
+                    }
+                }
+                CreativeMouseAction::DropCarried { stack } => {
+                    let (item_id, count) = creative_wire_stack(stack.as_ref());
+                    if let Some(live) = &mut self.live {
+                        live.send_creative_mode_slot(-1, item_id, count);
+                        live.play_ui_click();
+                    }
+                }
+                CreativeMouseAction::ClearAllInventory => {
+                    if let Some(live) = &mut self.live {
+                        for slot in CREATIVE_FIRST_SLOT..=CREATIVE_LAST_SLOT {
+                            live.send_creative_mode_slot(slot, 0, 0);
+                        }
+                        live.play_ui_click();
+                    }
+                }
+                CreativeMouseAction::Close => {
+                    self.close_creative_inventory();
+                }
+                // Screen-local outcomes: the click already moved the tab, the
+                // search focus or the page inside the model.
+                CreativeMouseAction::SelectTab { .. }
+                | CreativeMouseAction::FocusSearch
+                | CreativeMouseAction::Scroll { .. } => {}
+            }
+        }
+    }
     #[doc(hidden)]
     pub fn book_editor_state_for_test(
         &self,
@@ -12981,45 +13147,16 @@ impl GpuApp {
         // would mean an action reaching into another action's state.
         if attack {
             if pressed {
-                let Some(live) = &mut self.live else { return };
-                if live.game_mode == 3 {
-                    return;
-                }
-                match live.crosshair_pick() {
-                    Some(CrosshairPick::Entity(hit)) => {
-                        live.attack_entity(hit.entity_id);
-                    }
-                    Some(CrosshairPick::Block(hit)) => {
-                        if let Some((damage, max_damage)) =
-                            held_tool_durability(live, LiveSession::MAIN_HAND)
-                        {
-                            match check_tool_durability_warning(
-                                damage,
-                                max_damage,
-                                warn_percent,
-                                prevent_tool_break,
-                            ) {
-                                ToolDurability::BlockLastUse => {
-                                    live.hud.actionbar = "Tool protected from breaking".to_owned();
-                                    live.hud_revision += 1;
-                                    return;
-                                }
-                                ToolDurability::LowWarning { remaining } => {
-                                    live.hud.actionbar =
-                                        format!("Tool durability low ({remaining})");
-                                    live.hud_revision += 1;
-                                }
-                                ToolDurability::Ok => {}
-                            }
-                        }
-                        live.begin_mining(hit.block_pos, hit.face as i8);
-                        live.trigger_arm_swing();
-                        self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
-                    }
-                    None => {}
-                }
-                live.swing(0);
-                self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
+                // Vanilla `Minecraft.startAttack` gates the click on
+                // `!player.isSpectator()` — spectator (wire id 3) neither
+                // attacks nor breaks, while adventure (2) does both: the
+                // `CanDestroy` block predicate is `Player
+                // .blockActionRestricted`, which the server evaluates on the
+                // `player_action` this dispatch sends. The gate is scoped to
+                // this press, so a spectator's right-click and pick still reach
+                // the server (its container peek happens before
+                // `skip_block_use`).
+                self.start_attack(warn_percent, prevent_tool_break);
             } else if let Some(live) = &mut self.live {
                 live.cancel_mining();
             }
@@ -13040,18 +13177,117 @@ impl GpuApp {
             }
         }
         if pick_block && pressed {
-            let Some(live) = &mut self.live else { return };
-            if let Some(CrosshairPick::Block(hit)) = live.crosshair_pick() {
-                let name = live
+            let control = control_held(self.gui_modifiers, self.modifiers);
+            self.pick_block(control);
+        }
+    }
+
+    /// Vanilla `Minecraft.startAttack`: the left-click press, for the mode that
+    /// is allowed to have one.
+    ///
+    /// Survival, creative and adventure all reach this; spectator does not
+    /// (`Player.isSpectator` is the only bar — adventurers may hit entities and
+    /// may start a dig the server will allow through the held item's
+    /// `CanDestroy` predicate).
+    fn start_attack(&mut self, warn_percent: u8, prevent_tool_break: bool) {
+        let Some(live) = &mut self.live else { return };
+        if !live.can_attack() {
+            return;
+        }
+        match live.crosshair_pick() {
+            Some(CrosshairPick::Entity(hit)) => {
+                live.attack_entity(hit.entity_id);
+            }
+            Some(CrosshairPick::Block(hit)) => {
+                if let Some((damage, max_damage)) = held_tool_durability(live, LiveSession::MAIN_HAND)
+                {
+                    match check_tool_durability_warning(
+                        damage,
+                        max_damage,
+                        warn_percent,
+                        prevent_tool_break,
+                    ) {
+                        ToolDurability::BlockLastUse => {
+                            live.hud.actionbar = "Tool protected from breaking".to_owned();
+                            live.hud_revision += 1;
+                            return;
+                        }
+                        ToolDurability::LowWarning { remaining } => {
+                            live.hud.actionbar = format!("Tool durability low ({remaining})");
+                            live.hud_revision += 1;
+                        }
+                        ToolDurability::Ok => {}
+                    }
+                }
+                live.begin_mining(hit.block_pos, hit.face as i8);
+                live.trigger_arm_swing();
+                self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
+            }
+            None => {}
+        }
+        live.swing(0);
+        self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
+    }
+
+    /// Vanilla `Minecraft.pickBlock`: clone the hovered block or entity's item
+    /// into the player's hand.
+    ///
+    /// `control` is `Screen.hasControlDown()`, which vanilla's creative
+    /// `pickBlock` reads as "clone the block entity's NBT too"
+    /// (`ClientboundBlockEntityDataPacket`-shaped `ServerboundBlockEntityTagQuery`
+    /// round trip). The clone item comes from the registries — never from a
+    /// table — through `LiveSession`'s `clone_item_for_block` /
+    /// `clone_item_for_entity`.
+    fn pick_block(&mut self, control: bool) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        match live.crosshair_pick() {
+            Some(CrosshairPick::Block(hit)) => {
+                let block_name = live
                     .looking_at_block
                     .as_ref()
                     .filter(|(pos, _)| *pos == hit.block_pos)
                     .map(|(_, name)| name.clone())
                     .unwrap_or_default();
-                if !name.is_empty() {
-                    live.send_pick_item_for_block(&name);
+                if block_name.is_empty() {
+                    return;
                 }
+                let Some(item_id) = crate::live_session::clone_item_for_block(
+                    protocol_767_table(),
+                    &block_name,
+                ) else {
+                    // Vanilla picks air for a block with no item (`water`,
+                    // `lava`, `fire`) and adds nothing to the inventory.
+                    return;
+                };
+                // Control-pick in creative also clones the block entity's NBT.
+                if control && live.game_mode == crate::live_session::GAME_MODE_CREATIVE {
+                    live.query_block_entity_tag(hit.block_pos);
+                }
+                live.pick_item(item_id);
             }
+            Some(CrosshairPick::Entity(hit)) => {
+                let Some(entity_type) = live
+                    .world
+                    .entities
+                    .get(&hit.entity_id)
+                    .map(|entity| entity.entity_type)
+                else {
+                    return;
+                };
+                let Some(entity_name) = entity_type_registry_name(entity_type) else {
+                    return;
+                };
+                let Some(item_id) = crate::live_session::clone_item_for_entity(
+                    protocol_767_table(),
+                    entity_name,
+                ) else {
+                    return;
+                };
+                live.pick_item(item_id);
+            }
+            None => {}
         }
     }
 
@@ -13894,6 +14130,11 @@ impl GpuApp {
                     .map(|r| r.id)
             })
             .flatten();
+    }
+
+    /// Vanilla `Screen.hasShiftDown()` for this frame's modifier state.
+    fn shift_held(&self) -> bool {
+        shift_held(self.gui_modifiers, self.modifiers)
     }
 
     /// Recompute the chat bar's `/` suggestions through the session's
@@ -15892,6 +16133,24 @@ impl GpuApp {
             self.chat_bar.as_ref(),
             self.ui.settings.zsh_command_bar,
         );
+        self.sync_singleplayer_pause();
+    }
+
+    /// Vanilla `Minecraft.setScreen`'s singleplayer pause: the world tick loop
+    /// lives in the integrated child, so the pause screen's state is pushed to
+    /// it over the stdin channel `SingleplayerServer::set_paused` owns.
+    ///
+    /// A shared world keeps ticking: an open LAN / friend-relay world is still
+    /// ticking for its guests, exactly like vanilla's `IntegratedServer` staying
+    /// unpaused while other players are connected. `set_paused` deduplicates, so
+    /// a steady frame writes nothing.
+    fn sync_singleplayer_pause(&mut self) {
+        let paused = self.paused;
+        let shared = self.friend_share.is_some() || self.friend_host.is_some();
+        let Some(server) = self.singleplayer_server.as_mut() else {
+            return;
+        };
+        server.set_paused(paused && !shared);
     }
 
     fn build_frame_ui(
@@ -16217,6 +16476,14 @@ impl GpuApp {
         if let Some(book) = &self.book_editor {
             if let Some(space) = space {
                 book.render_device(space, &mut self.ui_overlay_list);
+            }
+        }
+        if self.creative_inventory.is_some() {
+            if let Some(space) = space {
+                // Publish this frame's viewport, pointer, permissions and
+                // inventory into the model before it paints: the panel, its hit
+                // testing and the player menu all read those four inputs.
+                self.sync_creative_screen(space);
             }
         }
         if let Some(creative) = &self.creative_inventory {
@@ -17400,7 +17667,7 @@ impl GpuApp {
             return;
         }
         if pressed && code == KeyCode::Escape && self.creative_inventory.is_some() {
-            self.dispatch_creative_action(megu_ui::creative_screen::CreativeInventoryAction::Close);
+            self.close_creative_inventory();
             return;
         }
         if pressed && code == KeyCode::Escape && self.live_is_sleeping() {
@@ -17808,8 +18075,7 @@ impl GpuApp {
                     && self.container_screen.is_none()
                 {
                     if self.creative_inventory.is_some() {
-                        self.creative_inventory = None;
-                        self.maybe_regrab();
+                        self.close_creative_inventory();
                     } else {
                         self.open_creative_inventory();
                     }
@@ -18647,6 +18913,125 @@ fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// First and last player-menu slot the creative screen mirrors.
+///
+/// Vanilla `InventoryMenu` indices: `0` crafting result, `1..=4` crafting grid,
+/// `5..=8` armour, `9..=35` main inventory, `36..=44` hotbar, `45` offhand. The
+/// picker menu never paints the five crafting slots, so `5` is the first.
+const CREATIVE_FIRST_SLOT: i16 = 5;
+const CREATIVE_LAST_SLOT: i16 = 45;
+
+/// The creative screen's view of one physical pointer button; `None` for the
+/// back/forward buttons vanilla's `GuiEventListener.mouseClicked` never sees.
+fn creative_mouse_button(
+    button: MouseButton,
+) -> Option<megu_ui::creative_screen::CreativeMouseButton> {
+    match button {
+        MouseButton::Left => Some(megu_ui::creative_screen::CreativeMouseButton::Left),
+        MouseButton::Right => Some(megu_ui::creative_screen::CreativeMouseButton::Right),
+        MouseButton::Middle => Some(megu_ui::creative_screen::CreativeMouseButton::Middle),
+        _ => None,
+    }
+}
+
+/// `(item_id, count)` for one creative stack: the empty slot is `(0, 0)`, the
+/// exact shape `ServerboundSetCreativeModeSlotPacket`'s `Slot` encodes for
+/// "no stack".
+fn creative_wire_stack(stack: Option<&megu_ui::creative_screen::CreativeItem>) -> (i32, i32) {
+    stack.map_or((0, 0), |item| (item.item_id, item.count))
+}
+
+/// Canonical `minecraft:<path>` registry entries with their wire ids, in id
+/// order — the names the creative catalog and its artifact section use.
+fn creative_registry_entries(
+    table: &megu_proto::ProtocolTable,
+    registry: &str,
+) -> Vec<megu_ui::creative_screen::RegistryEntry> {
+    table.registry(registry).map_or_else(Vec::new, |registry| {
+        registry
+            .entries()
+            .map(|(id, name)| {
+                megu_ui::creative_screen::RegistryEntry::new(name, id as i32)
+            })
+            .collect()
+    })
+}
+
+/// Directories that may hold the creative-tab artifact, in probe order.
+///
+/// The jar-derived artifacts ship beside the game's `assets/` directory; the
+/// executable's ancestors cover a packaged install, and the working directory
+/// covers a checkout run.
+fn creative_artifact_dirs(config: &GpuCliConfig) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(assets) = config.assets_dir.as_ref() {
+        dirs.push(assets.clone());
+    }
+    if let Some(game_dir) = config.game_dir.as_ref() {
+        dirs.push(game_dir.join("assets"));
+    }
+    // The checkout layout (`assets/` beside the crate) and the packaged layout
+    // (`assets/` beside the executable) — the same two spellings
+    // `world_facts::default_candidates` searches.
+    dirs.push(std::path::PathBuf::from("assets"));
+    dirs.push(std::path::PathBuf::from("../assets"));
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            dirs.push(ancestor.join("assets"));
+        }
+    }
+    dirs
+}
+
+/// The catalog the host installs.
+///
+/// `CreativeCatalog::from_assets_dir` reads the jar-derived `creative_tabs`
+/// section — the authoritative tab split, its ordering and its icons — and
+/// carries no numeric ids, so every row is remapped from the wire item registry
+/// through `set_item_id`. A checkout without the artifact falls back to
+/// `from_registries`, which classifies the same registries with the same rules.
+fn creative_catalog(
+    dirs: &[std::path::PathBuf],
+    blocks: &[megu_ui::creative_screen::RegistryEntry],
+    items: &[megu_ui::creative_screen::RegistryEntry],
+) -> megu_ui::creative_screen::CreativeCatalog {
+    let mut catalog = dirs
+        .iter()
+        .find_map(megu_ui::creative_screen::CreativeCatalog::from_assets_dir)
+        .unwrap_or_else(|| {
+            megu_ui::creative_screen::CreativeCatalog::from_registries(blocks, items)
+        });
+    for entry in items {
+        catalog.set_item_id(&entry.name, entry.id);
+    }
+    catalog
+}
+
+/// Localized rows for the creative screen: every item's display name keyed by
+/// its canonical id (the `getDescriptionId` spelling the screen's label lookup
+/// uses), plus each tab's `itemGroup.*` title.
+///
+/// Vanilla owner: `Language`/`I18n` resolving `item.minecraft.<path>` and
+/// `itemGroup.<name>` out of the loaded language file. Megu owner: the loaded
+/// [`VanillaLanguageTable`], whose rows are the jar's own text.
+fn creative_translation_rows(
+    language: &VanillaLanguageTable,
+    items: &[megu_ui::creative_screen::RegistryEntry],
+) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::with_capacity(
+        items.len() + megu_ui::creative_screen::CreativeTab::ALL.len(),
+    );
+    for entry in items {
+        rows.push((entry.name.clone(), language.item_display_name(&entry.name)));
+    }
+    for tab in megu_ui::creative_screen::CreativeTab::ALL {
+        if let Some(text) = language.translate(tab.title_key()) {
+            rows.push((tab.title_key().to_owned(), text.to_owned()));
+        }
+    }
+    rows
+}
+
 pub fn vanilla_creative_catalog() -> Vec<megu_ui::creative_screen::CreativeItem> {
     static TABLE: std::sync::OnceLock<megu_proto::ProtocolTable> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(megu_proto::ProtocolTable::v767_builtin);
@@ -18936,6 +19321,7 @@ impl ApplicationHandler for GpuApp {
                     }
                 }
                 self.container_cursor_moved();
+                self.creative_cursor_moved();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 // Key Binds capture owns the next mouse button: it becomes the
@@ -19035,11 +19421,14 @@ impl ApplicationHandler for GpuApp {
                         }
                     }
                 } else if self.creative_inventory.is_some()
-                    && button == MouseButton::Left
-                    && state == ElementState::Pressed
+                    && matches!(
+                        button,
+                        MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                    )
                 {
-                    let (x, y) = self.mouse_pos;
-                    self.creative_mouse_click(x, y);
+                    // The creative panel owns all three vanilla pointer buttons:
+                    // left/right place and split, middle is the pick gesture.
+                    self.creative_mouse_input(state, button);
                 } else if state == ElementState::Pressed
                     && button == MouseButton::Left
                     && self.live.as_ref().is_some_and(LiveSession::is_sleeping)
@@ -19141,7 +19530,10 @@ impl ApplicationHandler for GpuApp {
                 }
                 if steps != 0 {
                     if let Some(creative) = self.creative_inventory.as_mut() {
-                        creative.scroll_by(-steps * 9);
+                        // Vanilla `CreativeModeInventoryScreen.mouseScrolled` →
+                        // `fpi$b.a(float, double)`: one fraction step per notch,
+                        // snapped onto the page.
+                        creative.scroll_wheel(-f64::from(steps));
                         return;
                     }
                 }
@@ -33598,5 +33990,284 @@ mod set_window_2_consumer_tests {
         assert!((scroll_pixels_to_gui(80.0, 4) - 20.0).abs() < 1e-6);
         assert!((scroll_pixels_to_gui(80.0, 0) - 80.0).abs() < 1e-6);
         assert_eq!(scroll_pixels_to_gui(f64::NAN, 2), 0.0);
+    }
+}
+
+/// The creative screen's host wiring: catalog provenance, the id remap, the
+/// label rows, and the `CreativeMouseAction` → `0x32` packet mapping.
+#[cfg(test)]
+mod creative_host_tests {
+    use super::*;
+    use megu_ui::creative_screen::{
+        CreativeItem, CreativeMouseAction, CreativeMouseButton, CreativeTab,
+    };
+
+    fn table() -> &'static megu_proto::ProtocolTable {
+        protocol_767_table()
+    }
+
+    fn registry(name: &str) -> Vec<megu_ui::creative_screen::RegistryEntry> {
+        creative_registry_entries(table(), name)
+    }
+
+    fn item_id(name: &str) -> i32 {
+        let id = table()
+            .registry("minecraft:item")
+            .and_then(|items| items.id(name))
+            .unwrap_or_else(|| panic!("{name} is a protocol-767 item"));
+        i32::try_from(id).expect("item ids fit i32")
+    }
+
+    /// The catalog is the jar-derived tab split, and every row carries the wire
+    /// item registry's id — the artifact itself has no id column.
+    #[test]
+    fn catalog_comes_from_the_artifact_with_registry_ids() {
+        let blocks = registry("minecraft:block");
+        let items = registry("minecraft:item");
+        assert!(items.len() > 1000, "the item registry is the id source");
+        let dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets"
+        ))];
+        let catalog = creative_catalog(&dirs, &blocks, &items);
+        // The 1.21.1 section lists 1505 rows across 14 registrations; the
+        // registry classifier alone produces a different (per-item) split.
+        assert!(catalog.len() > 1400, "{} rows", catalog.len());
+        let resolved = catalog.items().filter(|item| item.item_id > 0).count();
+        assert!(
+            resolved + 8 >= catalog.len(),
+            "{} of {} rows resolved an id",
+            resolved,
+            catalog.len()
+        );
+        // An apple is `Food & Drinks` in the jar's split, with the registry id.
+        let apple = catalog
+            .tab_items(CreativeTab::FoodDrinks)
+            .find(|item| item.name == "minecraft:apple")
+            .expect("apple is a food tab row");
+        assert_eq!(apple.item_id, item_id("minecraft:apple"));
+    }
+
+    /// Item names are installed under their `getDescriptionId` spelling and the
+    /// tab titles under `itemGroup.*`, which is exactly what the screen's label
+    /// lookup reads.
+    #[test]
+    fn translation_rows_cover_items_and_tab_titles() {
+        let items = registry("minecraft:item");
+        let language = VanillaLanguageTable::default();
+        let rows = creative_translation_rows(&language, &items);
+        assert!(rows.len() >= items.len());
+        // The item keys are the `getDescriptionId` spelling the jar's language
+        // file uses, so an installed locale answers them directly; with no
+        // language loaded the provider's own fallback still reads as words.
+        let apple = rows
+            .iter()
+            .find(|(key, _)| key == "minecraft:apple")
+            .expect("item row missing");
+        assert_eq!(apple.1, "Apple");
+        // Tab titles are looked up under their own `itemGroup.*` key, which is
+        // the one row shape the screen cannot derive from an item id.
+        for tab in CreativeTab::ALL {
+            assert!(
+                tab.title_key().starts_with("itemGroup."),
+                "{} is not an itemGroup key",
+                tab.title_key()
+            );
+        }
+        assert!(rows.iter().all(|(key, _)| !key.is_empty()));
+    }
+
+    #[test]
+    fn mouse_buttons_and_wire_stacks_map_one_to_one() {
+        assert_eq!(
+            creative_mouse_button(MouseButton::Left),
+            Some(CreativeMouseButton::Left)
+        );
+        assert_eq!(
+            creative_mouse_button(MouseButton::Middle),
+            Some(CreativeMouseButton::Middle)
+        );
+        assert_eq!(creative_mouse_button(MouseButton::Back), None);
+        assert_eq!(creative_wire_stack(None), (0, 0));
+        assert_eq!(
+            creative_wire_stack(Some(&CreativeItem {
+                item_id: 7,
+                name: "minecraft:stone".into(),
+                count: 64,
+            })),
+            (7, 64)
+        );
+    }
+
+    fn creative_app() -> (
+        GpuApp,
+        std::sync::mpsc::Receiver<crate::live_session::WorkerCommand>,
+    ) {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, rx) = std::sync::mpsc::sync_channel(256);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+        live.game_mode = crate::live_session::GAME_MODE_CREATIVE;
+        live.hud.game_mode = crate::live_session::GAME_MODE_CREATIVE;
+        app.live = Some(live);
+        app.ensure_creative_assets();
+        app.open_creative_inventory();
+        assert!(app.creative_inventory.is_some(), "creative screen opened");
+        (app, rx)
+    }
+
+    /// A shift-click on a catalog cell moves a whole stack into the player's own
+    /// inventory, and the window turns that into one `0x32` packet.
+    #[test]
+    fn catalog_shift_click_emits_a_creative_slot_packet() {
+        let (mut app, rx) = creative_app();
+        let mut state = app.creative_inventory.take().expect("screen open");
+        state.set_viewport(640, 360);
+        let rect = state
+            .catalog_slot_rect(0, 640, 360)
+            .expect("first catalog cell is on the page");
+        let actions = state.handle_mouse_click(
+            (rect.x + 8, rect.y + 8),
+            CreativeMouseButton::Left,
+            true,
+            false,
+        );
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        let (slot, placed) = match &actions[0] {
+            CreativeMouseAction::SetSlot { slot, item } => (
+                *slot,
+                item.clone().expect("the placed stack is not empty"),
+            ),
+            other => panic!("a shift-click places a stack: {other:?}"),
+        };
+        assert!((5..=45).contains(&slot));
+        app.creative_inventory = Some(state);
+        app.dispatch_creative_mouse_actions(actions);
+        match rx.try_recv() {
+            Ok(crate::live_session::WorkerCommand::CreativeModeSlot {
+                slot: sent,
+                item_id,
+                count,
+            }) => {
+                assert_eq!(sent, slot);
+                assert_eq!(item_id, placed.item_id);
+                assert_eq!(count, placed.count);
+            }
+            _ => panic!("expected a creative slot packet"),
+        }
+    }
+
+    /// The destroy well's shift-click clears every mirrored player slot, and a
+    /// drop outside the panel is `slot = -1`.
+    #[test]
+    fn clear_all_and_drop_emit_the_vanilla_packet_shapes() {
+        let (mut app, rx) = creative_app();
+        app.dispatch_creative_mouse_actions(vec![CreativeMouseAction::ClearAllInventory]);
+        let mut cleared = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                crate::live_session::WorkerCommand::CreativeModeSlot {
+                    slot,
+                    item_id,
+                    count,
+                } => {
+                    assert_eq!((item_id, count), (0, 0), "cleared slots send no stack");
+                    cleared.push(slot);
+                }
+                _ => panic!("unexpected worker command while clearing creative inventory"),
+            }
+        }
+        let expected: Vec<i16> = (CREATIVE_FIRST_SLOT..=CREATIVE_LAST_SLOT).collect();
+        assert_eq!(cleared, expected);
+
+        app.dispatch_creative_mouse_actions(vec![CreativeMouseAction::DropCarried {
+            stack: Some(CreativeItem {
+                item_id: item_id("minecraft:stone"),
+                name: "minecraft:stone".into(),
+                count: 64,
+            }),
+        }]);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::live_session::WorkerCommand::CreativeModeSlot {
+                slot: -1,
+                count: 64,
+                ..
+            })
+        ));
+    }
+
+    /// `Close` takes the screen down through the one path that re-grabs the
+    /// pointer, and an already-closed screen is a no-op.
+    #[test]
+    fn close_action_closes_the_screen_once() {
+        let (mut app, _rx) = creative_app();
+        app.dispatch_creative_mouse_actions(vec![CreativeMouseAction::Close]);
+        assert!(app.creative_inventory.is_none());
+        assert!(!app.close_creative_inventory());
+    }
+
+    /// The survival tab's paper-doll seam publishes the well the model paints and
+    /// the cursor-tracked angles it must be drawn with; a content tab has none.
+    #[test]
+    fn paper_doll_seam_follows_the_survival_tab() {
+        let (mut app, _rx) = creative_app();
+        let mut state = app.creative_inventory.take().expect("screen open");
+        state.set_viewport(640, 360);
+        state.set_cursor(Some((320, 180)));
+        state.select_tab(CreativeTab::SurvivalInventory);
+        let expected_rect = state.player_preview_rect(640, 360);
+        state.select_tab(CreativeTab::BuildingBlocks);
+        app.creative_inventory = Some(state);
+        assert_eq!(app.creative_paper_doll(), None, "no well on a content tab");
+
+        let mut state = app.creative_inventory.take().expect("screen open");
+        state.select_tab(CreativeTab::SurvivalInventory);
+        app.creative_inventory = Some(state);
+        let (rect, view) = app.creative_paper_doll().expect("survival tab has a well");
+        assert_eq!(rect, expected_rect);
+        assert_eq!(view, app.creative_inventory.as_ref().unwrap().paper_doll_view());
+    }
+
+    /// Every frame republishes the viewport, pointer, permission and inventory
+    /// the panel paints from — the screen never re-derives its own.
+    #[test]
+    fn frame_sync_publishes_viewport_pointer_permission_and_slots() {
+        let (mut app, _rx) = creative_app();
+        let space = GuiSpace::from_physical(1280.0, 720.0, 2).expect("GUI space");
+        app.mouse_pos = (640, 360);
+        if let Some(live) = app.live.as_mut() {
+            live.permission_level = 2;
+            live.player_inventory.insert(
+                40,
+                ItemStackComponents {
+                    count: 3,
+                    item_id: item_id("minecraft:stone"),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+            );
+        }
+        app.ui.settings.vanilla.operator_items_tab = true;
+        app.sync_creative_screen(space);
+        let state = app.creative_inventory.as_ref().expect("screen open");
+        assert_eq!(state.viewport(), (640, 360));
+        assert_eq!(state.cursor, Some((320, 180)));
+        assert!(state.operator_access, "op level 2 + the options toggle");
+        let hotbar = state.player_slot(40).expect("slot 40 mirrors the hotbar");
+        assert_eq!(hotbar.count, 3);
+        assert_eq!(hotbar.name, "minecraft:stone");
+
+        // The permission and the option are both required.
+        app.ui.settings.vanilla.operator_items_tab = false;
+        app.sync_creative_screen(space);
+        assert!(!app.creative_inventory.as_ref().unwrap().operator_access);
+        app.ui.settings.vanilla.operator_items_tab = true;
+        if let Some(live) = app.live.as_mut() {
+            live.permission_level = 1;
+        }
+        app.sync_creative_screen(space);
+        assert!(!app.creative_inventory.as_ref().unwrap().operator_access);
     }
 }

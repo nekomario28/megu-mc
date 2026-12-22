@@ -17,7 +17,9 @@ use std::borrow::Cow;
 
 use crate::state::{
     AdvancementFrame, AdvancementTab, AttackIndicator, ChatTrustBadge, CompactDebugHudAnchor,
-    CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle, HitRegion, HudState, HudSubtitle,
+    CompactDebugHudPreset, CREATE_BLOCK_H, CREATE_FOOTER_GAP, CREATE_ROW_H, CREATE_TOP_MIN,
+    CREATE_TOP_MIN_WITH_WORLDS,
+    FPS_CAP_STEPS, HeartStyle, HitRegion, HudState, HudSubtitle,
     KeyBindsView, LiveStatusEffect, MinimapMode, ModSyncChange, Screen, SettingKey,
     SettingsLayoutMode, SettingsTab, SoundBus, SubtitleDirection, UiLang, UiModal, UiState,
     VanillaPage, VisualStylePreset, WidgetId, tr,
@@ -1534,14 +1536,6 @@ impl WorldListLayout {
 /// Vanilla `CreateWorldScreen` column width: its Game tab is one 210-px
 /// column of 20-px controls.
 const CREATE_COLUMN_W: i32 = 210;
-/// Vanilla cycle-button / edit-box height.
-const CREATE_ROW_H: i32 = 20;
-/// Inline height reserved for the embedded create block.
-///
-/// `UiState::active_menu_scroll_limit` mirrors this value: it anchors the
-/// block at `band_top - 104` and measures a 96-px form, so the wheel
-/// clamp and the painted form only agree while the two stay in step.
-const CREATE_BLOCK_H: i32 = 96;
 
 fn singleplayer(ctx: &mut Ctx) {
     match ctx.state.singleplayer.sub_view {
@@ -1574,7 +1568,12 @@ fn singleplayer(ctx: &mut Ctx) {
     // The create block shares this surface with the list, so it anchors
     // above the footer and only scrolls on viewports too short to hold
     // it — through the slot `UiState::scroll_menu` already drives.
-    let create_anchor = (ctx.band_top - 4 - CREATE_BLOCK_H).max(36);
+    let create_min_top = if ctx.state.singleplayer.worlds.is_empty() {
+        CREATE_TOP_MIN
+    } else {
+        CREATE_TOP_MIN_WITH_WORLDS
+    };
+    let create_anchor = (ctx.band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H).max(create_min_top);
     let create_scroll = ctx
         .state
         .menu_scroll
@@ -1696,6 +1695,9 @@ fn singleplayer(ctx: &mut Ctx) {
         tr(lang, "Create New World", "新しいワールド"),
     );
     ctx.clip_top = create_top.max(0);
+    // One 210-px column: the Game tab's four controls sit in two 101-px cells
+    // with an 8-px gutter, and the World tab's rows span the whole column. The
+    // column narrows with the viewport but never below a readable 120 px.
     let bw = CREATE_COLUMN_W.min(ctx.w - 16).max(120);
     let half = (bw - 8) / 2;
     let left = cx - bw / 2;
@@ -1758,12 +1760,56 @@ fn singleplayer(ctx: &mut Ctx) {
         lr(right, create_top + 44, half, CREATE_ROW_H),
         difficulty,
     );
+    // `CreateWorldScreen`'s World tab. The rows are full-column because a
+    // 101-px cell cannot hold `Generate Structures: ON` (144 px) and the
+    // Japanese captions are full-width advances, not half — the Caption audit
+    // pins every one of these whole at 640×360.
+    let world_type = match ctx.state.singleplayer.world_type {
+        crate::state::SingleplayerWorldType::Default => tr(lang, "Default", "デフォルト"),
+        crate::state::SingleplayerWorldType::Superflat => tr(lang, "Superflat", "スーパーフラット"),
+        crate::state::SingleplayerWorldType::LargeBiomes => {
+            tr(lang, "Large Biomes", "大きなバイオーム")
+        }
+        crate::state::SingleplayerWorldType::Amplified => tr(lang, "Amplified", "アンプリファイド"),
+        crate::state::SingleplayerWorldType::SingleBiome => {
+            tr(lang, "Single Biome", "単一バイオーム")
+        }
+    };
+    ctx.button(
+        WidgetId::SingleplayerWorldType,
+        lr(left, create_top + 68, bw, CREATE_ROW_H),
+        // The jar's own caption; at the full 210-px column it fits beside
+        // every preset the World tab offers, in both languages.
+        &value_label(lang, "World Type", "ワールドタイプ", world_type),
+        true,
+    );
+    ctx.button(
+        WidgetId::SingleplayerGenerateStructures,
+        lr(left, create_top + 92, bw, CREATE_ROW_H),
+        &format!(
+            "{}: {}",
+            tr(lang, "Generate Structures", "構造物を生成"),
+            onoff(ctx.state.singleplayer.generate_structures)
+        ),
+        true,
+    );
+    ctx.button(
+        WidgetId::SingleplayerBonusChest,
+        lr(left, create_top + 116, bw, CREATE_ROW_H),
+        &format!(
+            "{}: {}",
+            tr(lang, "Bonus Chest", "ボーナスチェスト"),
+            onoff(ctx.state.singleplayer.bonus_chest)
+        ),
+        true,
+    );
     // Vanilla's "Allow Commands" toggle — locked off (disabled chrome,
     // no hit region) while Hardcore is selected.
-    let hardcore = ctx.state.singleplayer.game_mode == crate::state::SingleplayerGameMode::Hardcore;
+    let hardcore =
+        ctx.state.singleplayer.game_mode == crate::state::SingleplayerGameMode::Hardcore;
     ctx.button(
         WidgetId::SingleplayerAllowCommands,
-        lr(left, create_top + 68, bw, CREATE_ROW_H),
+        lr(left, create_top + 140, bw, CREATE_ROW_H),
         &format!(
             "{}: {}",
             tr(lang, "Allow Commands", "コマンドを許可"),
@@ -10560,28 +10606,62 @@ mod tests {
         };
         // CreateWorldScreen's Game tab: one 210-px column of 20-px rows,
         // split into 101-px cells with an 8-px gutter, anchored above the
-        // footer at 360 - 44 - 4 - 96 = 216 logical px.
+        // footer at 360 - 44 - 4 - 168 = 144 logical px.
         assert_eq!(
             rect(WidgetId::SingleplayerNameField),
-            UiRect::new(430, 452, 202, 40)
+            UiRect::new(430, 308, 202, 40)
         );
         assert_eq!(
             rect(WidgetId::SingleplayerGameMode),
-            UiRect::new(648, 452, 202, 40)
+            UiRect::new(648, 308, 202, 40)
         );
         assert_eq!(
             rect(WidgetId::SingleplayerSeedField),
-            UiRect::new(430, 520, 202, 40)
+            UiRect::new(430, 376, 202, 40)
         );
         assert_eq!(
             rect(WidgetId::SingleplayerDifficulty),
-            UiRect::new(648, 520, 202, 40)
+            UiRect::new(648, 376, 202, 40)
         );
-        // "Allow Commands" spans the full column, no hit region in Hardcore.
+        // The World tab's four rows span the whole 210-px column, and the
+        // Allow Commands toggle is still locked off (no hit region) in
+        // Hardcore.
+        assert_eq!(
+            rect(WidgetId::SingleplayerWorldType),
+            UiRect::new(430, 424, 420, 40)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerGenerateStructures),
+            UiRect::new(430, 472, 420, 40)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerBonusChest),
+            UiRect::new(430, 520, 420, 40)
+        );
         assert_eq!(
             rect(WidgetId::SingleplayerAllowCommands),
             UiRect::new(430, 568, 420, 40)
         );
+        // Every create control stays inside the create block the scroll
+        // limit measures, so no row can be painted below the anchored box.
+        let block_top = 360 - 44 - CREATE_FOOTER_GAP - CREATE_BLOCK_H;
+        for id in [
+            WidgetId::SingleplayerNameField,
+            WidgetId::SingleplayerGameMode,
+            WidgetId::SingleplayerSeedField,
+            WidgetId::SingleplayerDifficulty,
+            WidgetId::SingleplayerWorldType,
+            WidgetId::SingleplayerGenerateStructures,
+            WidgetId::SingleplayerBonusChest,
+            WidgetId::SingleplayerAllowCommands,
+        ] {
+            let r = rect(id);
+            let (top, bottom) = (r.y / 2, (r.y + r.h as i32) / 2);
+            assert!(
+                top >= block_top && bottom <= block_top + CREATE_BLOCK_H,
+                "{id:?} ({top}..{bottom}) escapes the {CREATE_BLOCK_H}px create block at {block_top}"
+            );
+        }
         ui.singleplayer.game_mode = crate::state::SingleplayerGameMode::Hardcore;
         let (_draw, hardcore) = layout_screen(&ui, 1280, 720);
         assert!(
@@ -10590,6 +10670,69 @@ mod tests {
                 .any(|r| r.id == WidgetId::SingleplayerAllowCommands),
             "Hardcore must lock the Allow Commands row"
         );
+    }
+
+    /// The World tab's generator/toggle labels must be readable in both UI
+    /// languages and stay bounded from 640×360 to 1920×1080 — the range the
+    /// window can actually report.
+    #[test]
+    fn singleplayer_world_tab_labels_fit_every_viewport() {
+        for (w, h, scale) in [(640, 360, 1), (1280, 720, 2), (1920, 1080, 3)] {
+            for lang in [UiLang::En, UiLang::Ja] {
+                let mut ui = UiState::default();
+                ui.ui_scale = scale;
+                ui.screen = Screen::Singleplayer;
+                ui.settings.locale = match lang {
+                    UiLang::Ja => megu_core::i18n::BuiltinLocale::JaJp,
+                    UiLang::En => megu_core::i18n::BuiltinLocale::EnUs,
+                };
+                let (draw, regions) = layout_screen(&ui, w, h);
+                let labels: Vec<&str> = draw
+                    .commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        UiCommand::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for (id, en, ja) in [
+                    (
+                        WidgetId::SingleplayerWorldType,
+                        "World Type",
+                        "ワールドタイプ",
+                    ),
+                    (
+                        WidgetId::SingleplayerGenerateStructures,
+                        "Generate Structures",
+                        "構造物を生成",
+                    ),
+                    (WidgetId::SingleplayerBonusChest, "Bonus Chest", "ボーナスチェスト"),
+                    (
+                        WidgetId::SingleplayerAllowCommands,
+                        "Allow Commands",
+                        "コマンドを許可",
+                    ),
+                ] {
+                    let region = regions
+                        .iter()
+                        .find(|r| r.id == id)
+                        .unwrap_or_else(|| panic!("missing {id:?} at {w}x{h} {lang:?}"));
+                    assert!(
+                        region.rect.x >= 0
+                            && region.rect.y >= 0
+                            && region.rect.x + region.rect.w as i32 <= w as i32
+                            && region.rect.y + region.rect.h as i32 <= h as i32,
+                        "{id:?} escapes {w}x{h}: {:?}",
+                        region.rect
+                    );
+                    let needle = tr(lang, en, ja);
+                    assert!(
+                        labels.iter().any(|t| t.contains(needle)),
+                        "{needle} missing from {lang:?} labels at {w}x{h}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -27,9 +27,9 @@ use megu_client::protocol::{
     pack_position, parse_entity_metadata, parse_uuid, write_string, write_varint,
     ClientCustomChannelEvent, ClientPlayEvent, CustomPayloadInbox, DecodedBossBarAction,
     DecodedMagicCastState, DecodedMagicSync, DecodedMotionTrigger, DecodedParticleOptions,
-    DimensionMeta, EntityMetaValue, ItemStackComponents, PlayEvent, PlayerInfoUpdateEntry,
-    ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget, VibrationSource, WireReader,
-    WireSoundEvent, WireStopSound,
+    DimensionMeta, EntityMetaValue, ItemStackComponents, NbtValue, PlayEvent,
+    PlayerInfoUpdateEntry, ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget,
+    VibrationSource, WireReader, WireSoundEvent, WireStopSound,
 };
 use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
@@ -964,6 +964,12 @@ pub(crate) enum WorkerCommand {
     },
     PickItem {
         slot: i32,
+    },
+    /// `block_entity_tag_query` (`0x01`): read one block entity's live NBT, the
+    /// reply arriving as `tag_query` (`0x6e`).
+    BlockEntityTagQuery {
+        transaction_id: i32,
+        pos: [i32; 3],
     },
     CreativeModeSlot {
         slot: i16,
@@ -2947,6 +2953,15 @@ const MAX_ENTITY_SHADOW_QUADS: usize = 8192;
 /// packet carry, and the one [`LiveSession::game_mode`] stores.
 pub const GAME_MODE_SPECTATOR: i32 = 3;
 
+/// `GameType.CREATIVE`'s wire id — the mode whose pick block creates stacks and
+/// whose `hasInfiniteMaterials` unlocks the creative container paths.
+pub const GAME_MODE_CREATIVE: i32 = 1;
+
+/// `GameType.ADVENTURE`'s wire id. Adventure may attack entities and may start
+/// breaking a block; the server owns `Player.blockActionRestricted`, so the
+/// client only has to stop treating it like spectator.
+pub const GAME_MODE_ADVENTURE: i32 = 2;
+
 /// Per-entity scan-cell ceiling inside [`LiveSession::entity_shadow_quads`]:
 /// a radius-32 entity scans ~140k cells; real radii stay far below.
 const MAX_ENTITY_SHADOW_CELLS: usize = 4096;
@@ -3531,6 +3546,14 @@ pub struct LiveSession {
     /// Vanilla use-item/container sequence counter echoed on `use_item`,
     /// `use_item_on`, `player_action`, and `container_click` packets.
     use_item_sequence: i32,
+    /// Transaction counter for `block_entity_tag_query` (`0x01`) — the debug
+    /// query a creative Ctrl-pick block uses to clone block-entity NBT.
+    tag_query_sequence: i32,
+    /// In-flight Ctrl-pick block-entity queries, keyed by the position that
+    /// asked and valued by the transaction id the reply will echo. The answer
+    /// itself arrives on `WorldState::tag_query_responses` (`tag_query`, S2C
+    /// `0x6e`), which this map joins on.
+    pending_tag_queries: BTreeMap<[i32; 3], i32>,
     /// Block positions each in-flight interaction sequence may have
     /// predicted: `use_item_on` records the clicked block plus the
     /// face-adjacent placement cell, `player_action` (dig) records the
@@ -5019,6 +5042,8 @@ impl LiveSession {
             pending_sign_editor: None,
             pending_open_book_hands: VecDeque::new(),
             use_item_sequence: 0,
+            tag_query_sequence: 0,
+            pending_tag_queries: BTreeMap::new(),
             pending_interaction_seqs: BTreeMap::new(),
             highest_acknowledged_sequence: 0,
             view_center_chunk: None,
@@ -9116,26 +9141,104 @@ impl LiveSession {
             .try_send(WorkerCommand::PaddleBoat { left, right });
     }
 
-    pub fn send_pick_item_for_block(&mut self, block_name: &str) -> bool {
+    /// Vanilla `Minecraft.pickBlock` for one already-resolved item.
+    ///
+    /// The three arms are `Minecraft.pickBlock`'s:
+    ///
+    /// * the stack is in the hotbar (`36..=44`) — just select that slot
+    ///   (`Inventory.selected`, `set_carried_item`), no packet;
+    /// * the stack is in the main inventory (`9..=35`) — survival asks the
+    ///   server to swap it in (`pick_item`, `0x20`), while creative performs the
+    ///   swap itself with two `set_creative_mode_slot` packets: the stack into
+    ///   the selected hotbar slot, then the source slot emptied;
+    /// * the player does not own the item — creative creates it in an empty
+    ///   hotbar slot, or overwrites the selected slot when all nine are full
+    ///   (`handleCreativeModeItemAdd`). Survival does nothing, exactly like
+    ///   vanilla.
+    ///
+    /// Returns `true` when the pick reached the wire or moved the selection.
+    pub fn pick_item(&mut self, item_id: i32) -> bool {
+        if item_id <= 0 {
+            return false;
+        }
         let found = self
             .player_inventory
             .iter()
             .filter_map(|(&slot, stack)| {
-                ((9..=44).contains(&slot) && stack.count > 0).then_some((slot, stack))
+                (stack.count > 0 && stack.item_id == item_id).then_some(slot)
             })
-            .find(|(_, stack)| {
-                crate::recipe_ingest::item_name_for_id(stack.item_id as u32) == block_name
-            })
-            .map(|(slot, _)| slot);
-        let Some(slot) = found else { return false };
-        if (36..=44).contains(&slot) {
-            self.set_carried_item(slot - 36);
-        } else {
+            .min_by_key(|slot| if (36..=44).contains(slot) { 0 } else { 1 });
+        if let Some(slot) = found {
+            if (36..=44).contains(&slot) {
+                self.set_carried_item(slot - 36);
+                return true;
+            }
+            if self.game_mode == GAME_MODE_CREATIVE {
+                let selected = 36 + self.hud.selected_slot as i32;
+                let count = self
+                    .player_inventory
+                    .get(&slot)
+                    .map_or(1, |stack| stack.count);
+                self.send_creative_mode_slot(selected as i16, item_id, count);
+                self.send_creative_mode_slot(slot as i16, 0, 0);
+                return true;
+            }
             let _ = self.outgoing.try_send(WorkerCommand::PickItem { slot });
+            return true;
         }
+        if self.game_mode != GAME_MODE_CREATIVE {
+            return false;
+        }
+        // Creative creates the stack: the first empty hotbar slot, else the
+        // selected one (vanilla's `if (i == -1) { slot = 36 + selected }`).
+        let empty = (36..=44).find(|slot| {
+            self.player_inventory
+                .get(slot)
+                .is_none_or(|stack| stack.count <= 0)
+        });
+        let target = empty.unwrap_or(36 + self.hud.selected_slot as i32);
+        self.send_creative_mode_slot(target as i16, item_id, 1);
         true
     }
 
+    /// Vanilla `MultiPlayerGameMode.handlePickItem` — ask the server to move the
+    /// stack at `slot` into the selected hotbar slot (`pick_item`, `0x20`).
+    pub fn send_pick_item(&mut self, slot: i32) {
+        let _ = self.outgoing.try_send(WorkerCommand::PickItem { slot });
+    }
+
+    /// `block_entity_tag_query` (`0x01`) for the creative Ctrl-pick NBT clone.
+    ///
+    /// Vanilla queries the block entity's `saveWithFullMetadata` output through
+    /// the debug stick's data path; the reply lands in `tag_query` (`0x6e`) and
+    /// is carried on [`Self::picked_block_entity_tag`] for the pick to attach.
+    /// Returns `false` when the bounded worker queue refused the packet.
+    pub fn query_block_entity_tag(&mut self, pos: [i32; 3]) -> bool {
+        self.tag_query_sequence = self.tag_query_sequence.wrapping_add(1);
+        let transaction_id = self.tag_query_sequence;
+        self.pending_tag_queries.insert(pos, transaction_id);
+        self.outgoing
+            .try_send(WorkerCommand::BlockEntityTagQuery {
+                transaction_id,
+                pos,
+            })
+            .is_ok()
+    }
+
+    /// Take the block-entity NBT a Ctrl-pick collected for `pos`, if the server
+    /// has answered by now.
+    ///
+    /// The reply lands on `WorldState::tag_query_responses` keyed by the
+    /// transaction id this session issued for `pos`; the pending entry is
+    /// consumed, so one query answers one pick.
+    pub fn take_picked_block_entity_tag(&mut self, pos: [i32; 3]) -> Option<NbtValue> {
+        let transaction_id = self.pending_tag_queries.remove(&pos)?;
+        self.world
+            .tag_query_responses
+            .iter()
+            .find(|(id, _)| *id == transaction_id)
+            .and_then(|(_, nbt)| nbt.clone())
+    }
     pub fn send_creative_mode_slot(&mut self, slot: i16, item_id: i32, count: i32) {
         let _ = self.outgoing.try_send(WorkerCommand::CreativeModeSlot {
             slot,
@@ -10788,6 +10891,21 @@ impl LiveSession {
     /// against a server that never collides it.
     pub fn no_physics(&self) -> bool {
         self.game_mode == GAME_MODE_SPECTATOR
+    }
+
+    /// Vanilla `Player.isSpectator()` (`GameType.SPECTATOR`, wire id `3`).
+    pub fn is_spectator(&self) -> bool {
+        self.game_mode == GAME_MODE_SPECTATOR
+    }
+
+    /// Vanilla `Minecraft.startAttack`'s gate: `!player.isSpectator()`.
+    ///
+    /// Adventure (`2`) is *not* spectator — it may attack entities and may
+    /// begin breaking a block, with `Player.blockActionRestricted` (the held
+    /// item's `CanDestroy` predicate) deciding on the server. Only spectator is
+    /// barred from both.
+    pub fn can_attack(&self) -> bool {
+        !self.is_spectator()
     }
 
     /// Vanilla `LocalPlayer.setSprinting`: the entity flag and the
@@ -17377,6 +17495,10 @@ fn run_connection(
                     client.send_paddle_boat(left, right)?
                 }
                 Ok(WorkerCommand::PickItem { slot }) => client.send_pick_item(slot)?,
+                Ok(WorkerCommand::BlockEntityTagQuery {
+                    transaction_id,
+                    pos,
+                }) => client.send_block_entity_tag_query(transaction_id, pos)?,
                 Ok(WorkerCommand::CreativeModeSlot {
                     slot,
                     item_id,
@@ -20256,6 +20378,147 @@ pub fn vanilla_spawner_spin_degrees(spin: f64, spin_previous: f64, partial_ticks
     (lerped as f32) * VANILLA_SPAWNER_SPIN_DEGREES_PER_UNIT
 }
 
+/// Strips a `minecraft:` namespace, leaving the registry path.
+fn registry_path(name: &str) -> &str {
+    name.split_once(':').map_or(name, |(_, path)| path)
+}
+
+/// The item id `minecraft:<path>` has in `items`, if the registry binds it.
+fn item_id_of(items: &megu_proto::table::Registry, path: &str) -> Option<i32> {
+    items
+        .id(&format!("minecraft:{path}"))
+        .map(|id| i32::try_from(id).unwrap_or(0))
+        .filter(|id| *id > 0)
+}
+
+/// Drop one trailing `s` — the plural crop block paths (`carrots`,
+/// `potatoes`, `beetroots`) against their singular item ids.
+fn singular(path: &str) -> Option<&str> {
+    if let Some(prefix) = path.strip_suffix("oes") {
+        if !prefix.is_empty() {
+            return Some(&path[..prefix.len() + 1]);
+        }
+    }
+    path.strip_suffix('s').filter(|stripped| !stripped.is_empty())
+}
+
+/// The item a middle-click on `block_path` clones.
+///
+/// Vanilla owner: `BlockState#getCloneItemStack`, whose default is
+/// `new ItemStack(this.asItem())`; every other answer here is the *shape* a
+/// vanilla block class overrides, resolved through the item registry rather
+/// than a copy of it:
+///
+/// * `<plant>_wall_sign` / `<plant>_wall_hanging_sign` / `<colour>_wall_banner`
+///   — `WallSignBlock`/`WallHangingSignBlock`/`WallBannerBlock` have no item of
+///   their own (their `asItem()` is air), and the floor-standing block of the
+///   same wood/colour is what the player gets;
+/// * `wall_<x>` — `WallTorchBlock` (and `wall_redstone_torch`, the soul
+///   variant's floor block) likewise clone the standing block;
+/// * `redstone_wire`, `tripwire` — `RedStoneWireBlock`/`TripWireBlock` clone the
+///   placeable item (`redstone`, `string`) that creates the block;
+/// * crops — `CropBlock#getCloneItemStack` answers `getBaseSeedId()`, so the
+///   seed shapes are probed *before* the block's own item: `<crop>_seeds`,
+///   `<crop-singular>_seeds`, `<stem>_seeds` (`melon_stem`→`melon_seeds`, and
+///   the `attached_` twin), then the singular item (`carrots`→`carrot`,
+///   `potatoes`→`potato`). `wheat` is both a block and an item, and vanilla
+///   hands over `wheat_seeds` — which is why the order matters;
+/// * `potted_<x>` — the plant inside the pot, per this lane's brief. Vanilla
+///   `FlowerPotBlock#getCloneItemStack` answers the *pot*; the per-plant answer
+///   needs a `getCloneItemStack` extractor that does not exist yet, so this is
+///   recorded debt rather than parity (`tools/vanilla_world_facts.py` carries no
+///   clone-item section);
+/// * blocks with no item at all (`water`, `lava`, `fire`) — `None`, because
+///   vanilla picks air and adds nothing.
+pub fn clone_item_for_block(
+    table: &megu_proto::ProtocolTable,
+    block_path: &str,
+) -> Option<i32> {
+    let items = table.registry("minecraft:item")?;
+    let path = registry_path(block_path);
+    let mut candidates: Vec<Cow<'_, str>> = Vec::with_capacity(9);
+    // `CropBlock#getCloneItemStack` answers `getBaseSeedId()`, which is the
+    // crop's seed item, not the block's own item: `wheat` is *both* a block and
+    // the wheat item, and vanilla hands over `wheat_seeds`, so the seed shapes
+    // are probed before the exact item match.
+    candidates.push(Cow::Owned(format!("{path}_seeds")));
+    if let Some(stem) = singular(path) {
+        candidates.push(Cow::Owned(format!("{stem}_seeds")));
+    }
+    let stem_path = path
+        .strip_prefix("attached_")
+        .unwrap_or(path)
+        .strip_suffix("_stem")
+        .unwrap_or(path.strip_prefix("attached_").unwrap_or(path));
+    if stem_path != path {
+        candidates.push(Cow::Owned(format!("{stem_path}_seeds")));
+    }
+    // `Block#getCloneItemStack`'s default: the block's own item.
+    candidates.push(Cow::Borrowed(path));
+    // `WallTorchBlock`/`WallRedstoneTorchBlock`: the standing block.
+    if let Some(rest) = path.strip_prefix("wall_") {
+        candidates.push(Cow::Borrowed(rest));
+    }
+    // `FlowerPotBlock`: the plant inside the pot (see the parity note above).
+    if let Some(rest) = path.strip_prefix("potted_") {
+        candidates.push(Cow::Borrowed(rest));
+    }
+    for (suffix, replacement) in [
+        ("_wall_hanging_sign", "_hanging_sign"),
+        ("_wall_sign", "_sign"),
+        ("_wall_banner", "_banner"),
+        ("_wall_torch", "_torch"),
+        ("_wall_skull", "_skull"),
+        ("_wall_head", "_head"),
+        ("_wall_fan", "_fan"),
+    ] {
+        if let Some(stem) = path.strip_suffix(suffix) {
+            candidates.push(Cow::Owned(format!("{stem}{replacement}")));
+        }
+    }
+    // `RedStoneWireBlock`/`TripWireBlock`: the item that places the block.
+    if path == "redstone_wire" {
+        candidates.push(Cow::Borrowed("redstone"));
+    } else if path == "tripwire" {
+        candidates.push(Cow::Borrowed("string"));
+    }
+    // Plural crop blocks (`carrots`, `potatoes`) against their singular items.
+    if let Some(stem) = singular(path) {
+        candidates.push(Cow::Owned(stem.to_owned()));
+    }
+    candidates
+        .iter()
+        .find_map(|candidate| item_id_of(items, candidate))
+}
+///   `AbstractMinecart` subtype's own item path matches its entity path
+///   (`MinecartChest.getPickResult` → `getDropItem()` → `chest_minecart`);
+/// * `<x>_boat` / `<x>_chest_boat` → `oak_<…>`: `Boat.getPickResult` answers the
+///   variant's item, and an entity snapshot carries no wood type here, so the
+///   vanilla default variant (`BoatEntity.Type.OAK`) is the honest answer;
+/// * `leash_knot` → `lead`: the one entity whose item shares no registry path
+///   with it (`LeashFenceKnotEntity#getPickResult`), and the one literal here —
+///   the pick-result extractor that would publish it as data does not exist, so
+///   this is recorded debt rather than a table.
+pub fn clone_item_for_entity(
+    table: &megu_proto::ProtocolTable,
+    entity_path: &str,
+) -> Option<i32> {
+    let items = table.registry("minecraft:item")?;
+    let path = registry_path(entity_path);
+    if let Some(id) = item_id_of(items, &format!("{path}_spawn_egg")) {
+        return Some(id);
+    }
+    if let Some(id) = item_id_of(items, path) {
+        return Some(id);
+    }
+    if path == "boat" || path.ends_with("_boat") {
+        return item_id_of(items, &format!("oak_{path}"));
+    }
+    if path == "leash_knot" {
+        return item_id_of(items, "lead");
+    }
+    None
+}
 /// The mob a `mob_spawner` block entity displays, from its raw NBT.
 ///
 /// Vanilla owner: `BaseSpawner.getOrCreateDisplayEntity`, which builds the
@@ -20264,7 +20527,6 @@ pub fn vanilla_spawner_spin_degrees(spin: f64, spin_previous: f64, partial_ticks
 /// names no entity yields `None` so the lane draws nothing rather than
 /// guessing a mob.
 pub fn parse_spawner_mob_id(nbt: &[u8]) -> Option<String> {
-    use megu_client::protocol::{NbtValue, WireReader};
     if nbt.is_empty() {
         return None;
     }
@@ -29522,5 +29784,265 @@ mod ride_pose_owner_tests {
         live.apply_event(ClientPlayEvent::Play(PlayEvent::SetChunkCacheRadius(8)))
             .expect("chunk cache radius");
         assert_eq!(live.world.server_chunk_cache_radius, Some(8));
+    }
+}
+
+/// Pick block: the clone-item resolution and the three vanilla pick arms.
+///
+/// Every case is driven through the production entry points
+/// (`clone_item_for_block`/`clone_item_for_entity`/`LiveSession::pick_item`)
+/// against the real Protocol 767 registries, so a wrong mapping or a wrong
+/// packet shape fails here rather than in a hand-built expectation.
+#[cfg(test)]
+mod pick_block_tests {
+    use super::*;
+
+    fn table() -> &'static megu_proto::ProtocolTable {
+        static TABLE: OnceLock<megu_proto::ProtocolTable> = OnceLock::new();
+        TABLE.get_or_init(megu_proto::ProtocolTable::v767_builtin)
+    }
+
+    fn item_id(name: &str) -> i32 {
+        let id = table()
+            .registry("minecraft:item")
+            .and_then(|items| items.id(name))
+            .unwrap_or_else(|| panic!("{name} is a protocol-767 item"));
+        i32::try_from(id).expect("item ids fit i32")
+    }
+
+    fn session(game_mode: i32) -> (LiveSession, Receiver<WorkerCommand>) {
+        let (_tx, incoming) = mpsc::sync_channel(8);
+        let (outgoing, rx) = mpsc::sync_channel(64);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+        live.player_entity_id = Some(11);
+        live.game_mode = game_mode;
+        live.hud.game_mode = game_mode;
+        (live, rx)
+    }
+
+    fn stack(item_id: i32, count: i32) -> ItemStackComponents {
+        ItemStackComponents {
+            count,
+            item_id,
+            added: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn clone_item_follows_the_vanilla_block_overrides() {
+        for (block, item) in [
+            ("minecraft:stone", "minecraft:stone"),
+            ("minecraft:oak_planks", "minecraft:oak_planks"),
+            // `WallTorchBlock`: the standing block is what the player gets.
+            ("minecraft:wall_torch", "minecraft:torch"),
+            ("minecraft:soul_wall_torch", "minecraft:soul_torch"),
+            ("minecraft:oak_wall_sign", "minecraft:oak_sign"),
+            (
+                "minecraft:oak_wall_hanging_sign",
+                "minecraft:oak_hanging_sign",
+            ),
+            ("minecraft:black_wall_banner", "minecraft:black_banner"),
+            // `RedStoneWireBlock` / `TripWireBlock` clone their placing item.
+            ("minecraft:redstone_wire", "minecraft:redstone"),
+            ("minecraft:tripwire", "minecraft:string"),
+            // `CropBlock#getCloneItemStack` → `getBaseSeedId()`.
+            ("minecraft:wheat", "minecraft:wheat_seeds"),
+            ("minecraft:carrots", "minecraft:carrot"),
+            ("minecraft:potatoes", "minecraft:potato"),
+            ("minecraft:beetroots", "minecraft:beetroot_seeds"),
+        ] {
+            assert_eq!(
+                clone_item_for_block(table(), block),
+                Some(item_id(item)),
+                "{block} clones {item}"
+            );
+        }
+        // A block with no item is a vanilla no-op pick, not an invented stack.
+        for block in ["minecraft:water", "minecraft:lava", "minecraft:fire"] {
+            assert_eq!(clone_item_for_block(table(), block), None, "{block}");
+        }
+    }
+
+    #[test]
+    fn clone_item_follows_the_vanilla_entity_pick_results() {
+        for (entity, item) in [
+            // `LivingEntity#getPickResult` → the mob's spawn egg.
+            ("minecraft:zombie", "minecraft:zombie_spawn_egg"),
+            ("minecraft:cow", "minecraft:cow_spawn_egg"),
+            // Entities that are also items.
+            ("minecraft:painting", "minecraft:painting"),
+            ("minecraft:item_frame", "minecraft:item_frame"),
+            ("minecraft:glow_item_frame", "minecraft:glow_item_frame"),
+            ("minecraft:armor_stand", "minecraft:armor_stand"),
+            ("minecraft:end_crystal", "minecraft:end_crystal"),
+            // `AbstractMinecart` subtypes.
+            ("minecraft:minecart", "minecraft:minecart"),
+            ("minecraft:chest_minecart", "minecraft:chest_minecart"),
+            ("minecraft:hopper_minecart", "minecraft:hopper_minecart"),
+            // `Boat#getPickResult` for the default `OAK` variant.
+            ("minecraft:boat", "minecraft:oak_boat"),
+            ("minecraft:chest_boat", "minecraft:oak_chest_boat"),
+            // `LeashFenceKnotEntity#getPickResult`.
+            ("minecraft:leash_knot", "minecraft:lead"),
+        ] {
+            assert_eq!(
+                clone_item_for_entity(table(), entity),
+                Some(item_id(item)),
+                "{entity} clones {item}"
+            );
+        }
+        assert_eq!(clone_item_for_entity(table(), "minecraft:lightning_bolt"), None);
+    }
+
+    /// Survival: a hotbar match moves the selection, a main-inventory match
+    /// asks the server (`pick_item`), and an item the player does not own does
+    /// nothing at all.
+    #[test]
+    fn survival_pick_selects_asks_and_stops() {
+        let (mut live, rx) = session(0);
+        let sword = item_id("minecraft:iron_sword");
+        live.player_inventory.insert(38, stack(sword, 1));
+
+        assert!(live.pick_item(sword));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::SetCarriedItem { slot: 2 })
+        ));
+
+        let dirt = item_id("minecraft:dirt");
+        live.player_inventory.insert(12, stack(dirt, 64));
+        assert!(live.pick_item(dirt));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::PickItem { slot: 12 })
+        ));
+
+        // Not owned: survival has no creative-create arm.
+        assert!(!live.pick_item(item_id("minecraft:diamond")));
+        assert!(rx.try_recv().is_err());
+        // The wire encodes "no stack" as item id 0, which is never a pick.
+        assert!(!live.pick_item(0));
+    }
+
+    /// Creative: a main-inventory match is swapped into the selected hotbar
+    /// slot with two `set_creative_mode_slot` packets; an item the player does
+    /// not own is created in an empty hotbar slot, or over the selected one
+    /// when all nine are full.
+    #[test]
+    fn creative_pick_swaps_then_creates() {
+        let (mut live, rx) = session(GAME_MODE_CREATIVE);
+        live.hud.selected_slot = 3;
+        let diamond = item_id("minecraft:diamond");
+        live.player_inventory.insert(20, stack(diamond, 5));
+
+        assert!(live.pick_item(diamond));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::CreativeModeSlot {
+                slot: 39,
+                item_id: id,
+                count: 5,
+            }) if id == diamond
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::CreativeModeSlot {
+                slot: 20,
+                item_id: 0,
+                count: 0,
+            })
+        ));
+
+        // Slot 36 is the one free hotbar slot: creative creates there.
+        let emerald = item_id("minecraft:emerald");
+        for slot in 36..=44 {
+            if slot != 36 {
+                live.player_inventory.insert(slot, stack(diamond, 1));
+            }
+        }
+        assert!(live.pick_item(emerald));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::CreativeModeSlot {
+                slot: 36,
+                item_id: id,
+                count: 1,
+            }) if id == emerald
+        ));
+
+        // Every hotbar slot occupied: overwrite the selected one (36 + 3).
+        live.player_inventory.insert(36, stack(diamond, 1));
+        assert!(live.pick_item(item_id("minecraft:gold_ingot")));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::CreativeModeSlot { slot: 39, .. })
+        ));
+    }
+
+    /// The Ctrl-pick block-entity query: one `block_entity_tag_query` per pick,
+    /// a repeated query on the same position re-arms the slot, and a taken slot
+    /// answers once.
+    #[test]
+    fn ctrl_pick_queries_block_entity_nbt_once() {
+        let (mut live, rx) = session(GAME_MODE_CREATIVE);
+        assert!(live.query_block_entity_tag([3, 64, -2]));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::BlockEntityTagQuery {
+                transaction_id: 1,
+                pos: [3, 64, -2],
+            })
+        ));
+        // The reply has not arrived yet: the pick carries no NBT and the join
+        // slot is consumed, so a second take cannot invent one.
+        assert_eq!(live.take_picked_block_entity_tag([3, 64, -2]), None);
+        assert_eq!(live.take_picked_block_entity_tag([3, 64, -2]), None);
+
+        // A server answer keyed by the issued transaction id is what the pick
+        // reads back, and only for the position that asked.
+        assert!(live.query_block_entity_tag([3, 64, -2]));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::BlockEntityTagQuery {
+                transaction_id: 2,
+                ..
+            })
+        ));
+        live.world.tag_query_responses.push_back((
+            2,
+            Some(NbtValue::String("{\"id\":\"minecraft:chest\"}".to_owned())),
+        ));
+        assert_eq!(
+            live.take_picked_block_entity_tag([3, 64, -2]),
+            Some(NbtValue::String("{\"id\":\"minecraft:chest\"}".to_owned()))
+        );
+        assert_eq!(live.take_picked_block_entity_tag([3, 64, -2]), None);
+        assert_eq!(live.take_picked_block_entity_tag([0, 0, 0]), None);
+    }
+
+    /// Adventure (2) may attack and dig; spectator (3) may do neither. The gate
+    /// is `Minecraft.startAttack`'s single `isSpectator` check — mistaking 2 for
+    /// spectator silently disabled every adventure server's combat.
+    #[test]
+    fn adventure_can_attack_while_spectator_cannot() {
+        for (mode, expected) in [
+            (0, true),
+            (GAME_MODE_CREATIVE, true),
+            (GAME_MODE_ADVENTURE, true),
+            (GAME_MODE_SPECTATOR, false),
+        ] {
+            let (live, _rx) = session(mode);
+            assert_eq!(live.game_mode, mode);
+            assert_eq!(
+                live.can_attack(),
+                expected,
+                "game mode {mode} can_attack"
+            );
+            assert_eq!(live.is_spectator(), mode == GAME_MODE_SPECTATOR);
+        }
+        assert_eq!(GAME_MODE_ADVENTURE, 2);
+        assert_eq!(GAME_MODE_SPECTATOR, 3);
     }
 }

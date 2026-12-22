@@ -399,13 +399,16 @@ fn live_mining_item_use_hotkeys_creative_sleep_book_and_credits_dispatch() {
     ] {
         assert!(app.handle_container_slot_hotkey(key));
     }
-    app.dispatch_creative_action(
-        megu_ui::creative_screen::CreativeInventoryAction::SetCreativeSlot {
+    app.dispatch_creative_mouse_actions(vec![
+        megu_ui::creative_screen::CreativeMouseAction::SetSlot {
             slot: 36,
-            item_id: 1,
-            count: 64,
+            item: Some(megu_ui::creative_screen::CreativeItem {
+                item_id: 1,
+                name: "minecraft:stone".into(),
+                count: 64,
+            }),
         },
-    );
+    ]);
     assert!(app.live_is_sleeping());
     assert!(app.leave_bed());
     assert!(!app.live_is_sleeping());

@@ -25695,6 +25695,33 @@ fn waterlog_block_state(reg: &BReg, state: u32) -> (u32, Option<&'static str>) {
     (wl, None)
 }
 
+/// `minecraft:block_state` (`COMP_BLOCK_STATE`) as `BlockItem.place` applies it:
+/// the component is a `{property: value}` map the item carries, and each entry
+/// overrides one property of the state the block is about to be placed in. It is
+/// how the creative menu's "light block, level 7" and "furnace, lit" stacks carry
+/// their state, and the only reader of the property names is the registry — no
+/// block or property is named here.
+fn item_block_state_override(st: &Stack, base: u32) -> u32 {
+    let Some(reg) = breg() else { return base };
+    let Some(data) = comp_get(&st.2, COMP_BLOCK_STATE) else {
+        return base;
+    };
+    let mut p = 0;
+    let Ok(n) = usize::try_from(slot_read_varint(data, &mut p).unwrap_or(0)) else {
+        return base;
+    };
+    let mut state = base;
+    for _ in 0..n.min(256) {
+        let (Some(name), Some(value)) =
+            (comp_read_string(data, &mut p), comp_read_string(data, &mut p))
+        else {
+            return state;
+        };
+        state = reg.with_prop(state, &name, &value);
+    }
+    state
+}
+
 fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     let Some(item_name) = item_to_name(used_item) else {
         return false;
@@ -33893,30 +33920,10 @@ mod v1211_comp_tests {
     }
 
     /// `minecraft:block_state`: `{property: value}` overrides applied to the
-    /// placed block state, like vanilla `BlockItem.updateCustomBlockEntityTag`'s
-    /// state application.
-    #[cfg(megu_vanilla_data)]
-    fn item_block_state_override(st: &Stack, base: u32) -> u32 {
-        let Some(reg) = breg() else { return base };
-        let Some(data) = comp_get(&st.2, COMP_BLOCK_STATE) else {
-            return base;
-        };
-        let mut p = 0;
-        let Ok(n) = usize::try_from(slot_read_varint(data, &mut p).unwrap_or(0)) else {
-            return base;
-        };
-        let mut state = base;
-        for _ in 0..n.min(256) {
-            let (Some(name), Some(value)) =
-                (comp_read_string(data, &mut p), comp_read_string(data, &mut p))
-            else {
-                return state;
-            };
-            state = reg.with_prop(state, &name, &value);
-        }
-        state
-    }
-
+    /// placed block state. The production reader is
+    /// [`item_block_state_override`](crate::item_block_state_override), which
+    /// `try_live_block_placement` applies to the state it is about to write, so
+    /// this test drives that one instead of a copy of the rule.
     #[test]
     #[cfg(megu_vanilla_data)]
     fn v1211_comp_block_state_override() {

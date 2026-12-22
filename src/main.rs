@@ -2532,6 +2532,32 @@ fn tick_environment_weather(_t: u64, __prof: bool, __t: &mut Option<std::time::I
     }
 }
 
+/// `LivingEntity.baseTick` for a Spectator, which `Player.isInvulnerableTo`
+/// keeps out of every hazard pass: the burn timer and the freeze ramp are the
+/// state those passes feed, so the mode leaves them cleared instead of frozen
+/// at whatever they held when the game mode changed. Vanilla's
+/// `Entity.extinguish()` is what the cleared timer means on the wire, so the
+/// client is told the `on_fire` metadata bit is down.
+fn spectator_environment_reset(c: &Client) {
+    let was_burning = player_fire_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&c.eid)
+        .is_some_and(|ticks| ticks > 0);
+    if was_burning {
+        sync_entity_fire_flag(c.eid, false);
+    }
+    w1_frozen_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&c.eid);
+    let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
+    let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
+    if *air < max_air {
+        *air = max_air;
+    }
+}
+
 fn tick_environment_players(
     env_clients: &[Arc<Client>],
     t: u64,
@@ -2566,9 +2592,22 @@ fn tick_environment_players(
             if invul > 0 {
                 c.spawn_invulnerable.store(invul - 1, Ordering::Relaxed);
             }
-            if matches!(gm, 1 | 3) {
+            if gm == 3 {
+                // Spectator: `Player.isInvulnerableTo` refuses every
+                // environmental source, so vanilla never enters a hazard pass —
+                // and the burn/freeze/air bookkeeping below is only fed by those
+                // passes. Clear the state the mode is leaving behind instead of
+                // skipping the tick and leaving it frozen.
+                spectator_environment_reset(c);
                 continue;
             }
+            // Creative is NOT skipped here: vanilla `Entity.baseTick` still
+            // ignites, extinguishes, freezes and refills air for an invulnerable
+            // player, which is why a creative player visibly burns in lava and
+            // thaws back out of powder snow. `Player.isInvulnerableTo` only
+            // refuses *damage*, so `is_creative` gates each damage arm below and
+            // nothing else.
+            let is_creative = gm == 1;
             let (px, py, pz, ..) = {
                 let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
                 *p
@@ -2582,7 +2621,12 @@ fn tick_environment_players(
             // drop pose 1 — so the start heuristic (`py < ff - 0.1`) only
             // applies while the pose is not already up. `can_glide` is the
             // same equipment/environment answer `tryToStartFallFlying` uses.
-            {
+            //
+            // The glide pose, its elytra wear and the wall-collision sample are
+            // the *movement* half of the tick, not the environmental half: they
+            // stay on the survival path exactly as they were, `is_creative`
+            // included.
+            if !is_creative {
                 let ff = *c.fall_from.lock().unwrap_or_else(|e| e.into_inner());
                 let was_gliding = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
                 let glide = elytra_glide_gate(
@@ -2647,6 +2691,9 @@ fn tick_environment_players(
                     broadcast_seen(c.eid, |_c| (0x58, p.clone()));
                 }
             }
+            // `Player.isInvulnerableTo` already answers for Creative and
+            // Spectator here: the sample stays fresh in every mode, the
+            // `fly_into_wall` damage arm does not fire for them.
             elytra_wall_collision_tick(
                 c,
                 *c.dim.lock().unwrap_or_else(|e| e.into_inner()),
@@ -2661,21 +2708,31 @@ fn tick_environment_players(
                 py,
                 pz,
             );
-            // ServerPlayer decrements the damage cooldown on its own tick.
+            // ServerPlayer decrements the damage cooldown on its own tick, in
+            // every mode.
             {
                 let mut invulnerable = c.invulnerable.lock().unwrap_or_else(|e| e.into_inner());
                 *invulnerable = (*invulnerable - 1).max(0);
             }
-            tick_player_item_use(c);
-            let exhaustion = player_movement_exhaustion(c, (px, py, pz));
-            let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-            let mut dirty = tick_player_food(c, &mut h, max_hp_of(&c.name), exhaustion, t);
+            // Hunger is the other survival-only pass: vanilla `Player.tick`
+            // feeds `causeFoodExhaustion`, which returns early for an invulnerable
+            // (creative) player, so a creative player's food never moves — and
+            // `FoodData.starve` can therefore never reach them either.
+            let (mut h, mut dirty) = if is_creative {
+                (c.hp.lock().unwrap_or_else(|e| e.into_inner()), false)
+            } else {
+                tick_player_item_use(c);
+                let exhaustion = player_movement_exhaustion(c, (px, py, pz));
+                let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let dirty = tick_player_food(c, &mut h, max_hp_of(&c.name), exhaustion, t);
+                if *h <= 0.0 {
+                    drop(h);
+                    totem_check(c);
+                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                }
+                (h, dirty)
+            };
             let mut lethal_damage_type: Option<&str> = None;
-            if *h <= 0.0 {
-                drop(h);
-                totem_check(c);
-                h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-            }
             let player_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
             let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
             let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
@@ -2710,7 +2767,8 @@ fn tick_environment_players(
                         if resp == 0 || t.is_multiple_of((resp + 1) as u64) {
                             *air -= 1;
                         }
-                    } else if t.is_multiple_of(server_ticks(20))
+                    } else if !is_creative
+                        && t.is_multiple_of(server_ticks(20))
                         && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
                     {
                         drop(h);
@@ -2726,6 +2784,7 @@ fn tick_environment_players(
                 // lava: 1.21.1 Entity.isInLava (fluidHeight[LAVA] > 0.0 with deflate(0.001))
                 let raw_in_lava = player_in_lava(player_dim, px, py, pz, sneaking, fall_fly);
                 let in_lava = !fire_immune
+                    && !is_creative
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                     && raw_in_lava;
                 if in_lava && t.is_multiple_of(server_ticks(10)) {
@@ -2741,6 +2800,7 @@ fn tick_environment_players(
                 let in_soul_fire = block_name_is(feet_st, "minecraft:soul_fire");
                 let raw_in_fire = in_soul_fire || block_name_is(feet_st, "minecraft:fire");
                 let in_fire = !fire_immune
+                    && !is_creative
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                     && raw_in_fire;
                 if in_fire && t.is_multiple_of(server_ticks(20)) {
@@ -2758,10 +2818,11 @@ fn tick_environment_players(
                     let in_water_cell = submerged
                         || block_name_is(feet_st, "minecraft:water")
                         || block_name_is(feet_st, "minecraft:bubble_column");
-                    let fire_dmg_tick = {
+                    let (fire_dmg_tick, was_burning, is_burning) = {
                         let mut timers =
                             player_fire_ticks().lock().unwrap_or_else(|e| e.into_inner());
-                        if in_water_cell {
+                        let was_burning = timers.get(&c.eid).is_some_and(|&left| left > 0);
+                        let fire_dmg_tick = if in_water_cell {
                             timers.remove(&c.eid);
                             false
                         } else {
@@ -2782,9 +2843,23 @@ fn tick_environment_players(
                             } else {
                                 false
                             }
-                        }
+                        };
+                        let is_burning = timers.get(&c.eid).is_some_and(|&left| left > 0);
+                        (fire_dmg_tick, was_burning, is_burning)
                     };
-                    if fire_dmg_tick && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
+                    // `remainingFireTicks` *is* the `on_fire` metadata bit every
+                    // client reads, so the flame a creative player catches in
+                    // lava (and loses in water) is a metadata sync, not a damage
+                    // side effect. Only the two transitions emit, and the socket
+                    // family is locked without the `hp` guard held — the same
+                    // order the damage arms below use.
+                    if was_burning != is_burning {
+                        drop(h);
+                        sync_entity_fire_flag(c.eid, is_burning);
+                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                    if fire_dmg_tick && !is_creative && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
+                    {
                         drop(h);
                         if live_env_damage(c, 1.0, "on_fire").is_some() {
                             lethal_damage_type = Some("on_fire");
@@ -2824,7 +2899,8 @@ fn tick_environment_players(
                             0
                         }
                     };
-                    if frozen >= max_frozen
+                    if !is_creative
+                        && frozen >= max_frozen
                         && t.is_multiple_of(server_ticks(40))
                         && gr_freeze_damage()
                     {
@@ -2836,7 +2912,9 @@ fn tick_environment_players(
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                // void: 4hp per 0.5s below y=-64, ignores armor (vanilla)
+                // void: 4hp per 0.5s below y=-64, ignores armor (vanilla). This
+                // is the one environmental source `BYPASSES_INVULNERABILITY`
+                // names, so it reaches Creative and Spectator alike.
                 if py < -64.0 && t.is_multiple_of(server_ticks(10)) {
                     drop(h);
                     if live_env_damage(c, 4.0, "out_of_world").is_some() {
@@ -2846,7 +2924,8 @@ fn tick_environment_players(
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
                 // suffocation: solid block at head height, 1hp/0.5s (vanilla)
-                if t.is_multiple_of(server_ticks(10))
+                if !is_creative
+                    && t.is_multiple_of(server_ticks(10))
                     && head_st != u32::MAX
                     && !mob_passable(head_st)
                 {
@@ -2859,7 +2938,7 @@ fn tick_environment_players(
                 }
                 // contact damage: cactus adjacent (1hp/0.5s), magma underfoot
                 // (1hp/0.5s, sneaking & frost walker safe, fire kind), berry bush inside
-                if t.is_multiple_of(server_ticks(10)) {
+                if !is_creative && t.is_multiple_of(server_ticks(10)) {
                     let near_cactus = t.is_multiple_of(server_ticks(20))
                         && [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]].iter().any(|&[dx, dz]| {
                             let st =
@@ -25295,12 +25374,28 @@ fn try_live_block_placement(
         });
         return true;
     }
-    let Some(writes) = placement_states(reg, item_name, &ctx) else {
+    let Some(mut writes) = placement_states(reg, item_name, &ctx) else {
         if prof {
             eprintln!("[place-prof] {item_name} target=({tx},{ty},{tz}) states-none");
         }
         return false;
     };
+    // `BlockItem.place` hands the state it is about to write the stack's
+    // `minecraft:block_state` component (`LightBlock` with `{level:"7"}` lands at
+    // light level 7, `FurnaceBlock` with `{lit:"true"}` lands lit). The component
+    // shapes the *primary* cell only: the cells the block derives from it — a
+    // door's upper half, a bed's head — keep the properties the block's own
+    // `getStateForPlacement` gave them, or the derived half would collapse onto
+    // the primary one.
+    let placed_stack = {
+        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        inv.get(&(36 + held))
+            .filter(|stack| stack.0 == item && stack.1 > 0)
+            .cloned()
+    };
+    if let (Some(stack), Some(first)) = (placed_stack.as_ref(), writes.first_mut()) {
+        first.1 = item_block_state_override(stack, first.1);
+    }
     if !reg.is_replaceable(ctx.target_old)
         && !snow_can_stack_onto(reg, ctx.target_old, item_name, ctx.face)
         && !turtle_egg_can_stack_onto(reg, ctx.target_old, item_name)
@@ -25369,15 +25464,6 @@ fn try_live_block_placement(
         return true;
     }
     let __pt = prof.then(Instant::now);
-    // The components that ride the placed cell are the ones on the stack the
-    // player actually holds; the packet's item id only names the block. Read
-    // before `ac_consume_placed_item` shrinks the stack.
-    let placed_stack = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-        inv.get(&(36 + held))
-            .filter(|stack| stack.0 == item && stack.1 > 0)
-            .cloned()
-    };
     let mut components_applied = false;
     // The state the primary cell committed, captured inside the save guard so
     // the place sound below names the block that actually landed (a neighbour
@@ -36304,12 +36390,139 @@ fn can_short_circuit_idle_tick(online_players: usize) -> bool {
         .all(|edits| edits.is_empty())
 }
 
+// ---------------------------------------------------- singleplayer world pause
+//
+// A singleplayer world stops advancing while its own player has the ESC menu
+// open (vanilla `IntegratedServer.setPaused` / `MinecraftServer.tickServer`
+// returning before `tickChildren`), and it must never keep a pause once the
+// world is not singleplayer any more: a second player joining, or the world
+// being opened to LAN, resumes the world immediately.
+//
+// This process is the integrated server, so a launcher tells it about the pause
+// through the only channel they share — one line on the server's stdin console.
+// The line is deliberately not a command: it takes no argument the player can
+// type, and it is never answered, because a reply would land in the player's
+// own chat.
+
+/// `MEGU_SINGLEPLAYER_INTEGRATED=1`: the launcher started this process as a
+/// singleplayer world's integrated server, which is the only deployment that may
+/// pause.
+static SINGLEPLAYER_INTEGRATED: OnceLock<bool> = OnceLock::new();
+
+/// The launcher's most recent pause request. Read only through
+/// [`should_suspend_world_tick`], so an armed pause in a multiplayer world still
+/// suspends nothing.
+static SINGLEPLAYER_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// The console line that carries [`SINGLEPLAYER_PAUSED`]: `__megu_sp_pause 1` /
+/// `__megu_sp_pause 0`.
+const SINGLEPLAYER_PAUSE_COMMAND: &str = "__megu_sp_pause";
+
+/// Latched once, like every other boot-only switch: a launcher cannot turn
+/// singleplayer on halfway through a run.
+fn singleplayer_integrated() -> bool {
+    *SINGLEPLAYER_INTEGRATED.get_or_init(|| {
+        std::env::var("MEGU_SINGLEPLAYER_INTEGRATED").as_deref() == Ok("1")
+    })
+}
+
+fn singleplayer_paused() -> bool {
+    SINGLEPLAYER_PAUSED.load(Ordering::Relaxed)
+}
+
+/// Vanilla "Open to LAN": the world is advertised on the local network, so it is
+/// a multiplayer world whatever its game mode says.
+fn lan_open_to_players() -> bool {
+    LAN_ANNOUNCER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+/// Whether this tick must leave the world alone. Vanilla's rule, spelled out:
+/// an integrated server only pauses its own singleplayer world — never with a
+/// second player connected, and never once the world is on the LAN.
+fn should_suspend_world_tick(
+    integrated: bool,
+    paused: bool,
+    connected_players: usize,
+    lan_open: bool,
+) -> bool {
+    integrated && paused && !lan_open && connected_players <= 1
+}
+
+/// One `__megu_sp_pause <0|1>` line. `None` for every other line (including a
+/// malformed argument), so the console keeps dispatching it as the command it
+/// looks like.
+fn singleplayer_pause_command(line: &str) -> Option<bool> {
+    let line = line.trim().trim_start_matches('/').trim();
+    let (command, argument) = line.split_once(char::is_whitespace)?;
+    if command != SINGLEPLAYER_PAUSE_COMMAND {
+        return None;
+    }
+    match argument.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Arm or drop the pause. Arming is refused unless the world would actually
+/// suspend, so the latch can never claim a pause the tick is not honoring.
+fn set_singleplayer_paused(paused: bool) {
+    if !paused {
+        SINGLEPLAYER_PAUSED.store(false, Ordering::Release);
+        return;
+    }
+    let connected = client_snapshot().len();
+    if should_suspend_world_tick(
+        singleplayer_integrated(),
+        true,
+        connected,
+        lan_open_to_players(),
+    ) {
+        SINGLEPLAYER_PAUSED.store(true, Ordering::Release);
+    }
+}
+
+/// Drop an armed pause the moment the world stops being singleplayer: the tick
+/// predicate alone would silently ignore it, leaving a stale latch behind for a
+/// later transition back to one player.
+fn singleplayer_pause_observe(connected_players: usize, lan_open: bool) {
+    if !singleplayer_paused() {
+        return;
+    }
+    if should_suspend_world_tick(singleplayer_integrated(), true, connected_players, lan_open) {
+        return;
+    }
+    SINGLEPLAYER_PAUSED.store(false, Ordering::Release);
+    eprintln!("[pause] resumed: the world is no longer a singleplayer world");
+}
+
+/// Handle one stdin console line for the pause channel. Returns whether the line
+/// belonged to the channel: the caller then skips command dispatch and prints no
+/// reply. Outside an integrated server the line is not this channel's at all.
+fn consume_singleplayer_pause_line(line: &str) -> bool {
+    if !singleplayer_integrated() {
+        return false;
+    }
+    let Some(paused) = singleplayer_pause_command(line) else {
+        return false;
+    };
+    set_singleplayer_paused(paused);
+    true
+}
+
 fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     // §5.2③: drain leftover coalesced WAL frames even when this tick is
     // frozen, so `/tick freeze` (or a skipped tick) cannot strand journaled
     // edits in RAM past the next save boundary. No-op while empty/disarmed.
     dwal_flush_pending();
     let online_players = client_snapshot().len();
+    // A pause only ever suspends a singleplayer world, so a second player or an
+    // Open-to-LAN advertisement retires the latch on the same tick it appears.
+    let lan_open = lan_open_to_players();
+    singleplayer_pause_observe(online_players, lan_open);
     match lifecycle_on_tick(Instant::now(), online_players) {
         LifecycleAction::SaveAndHibernate => {
             save_world();
@@ -36375,6 +36588,28 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
             step(name, f);
         }
     };
+    if should_suspend_world_tick(
+        singleplayer_integrated(),
+        singleplayer_paused(),
+        online_players,
+        lan_open,
+    ) {
+        // Paused singleplayer world: `MinecraftServer.tickServer` never reaches
+        // `tickChildren`, so world time, weather, mob AI/spawning/despawning,
+        // hunger and the environmental pass, fluids, crops, redstone, raids and
+        // projectiles all stand still. Only the stages that are not world state
+        // still run — the same quiescent set the 0-player fast path uses, plus
+        // the restart countdown so a scheduled shutdown is not held hostage to
+        // the pause. Per-connection keepalives, disconnect checks and the
+        // shutdown signals live on the play threads and the signal handler, so
+        // they are serviced whatever this tick decides.
+        run("restart_countdown", restart_countdown_tick);
+        run("auto_unload", auto_unload_tick);
+        run("plugins", plugin_tick);
+        run("anvil_save_tick", live_anvil_save_tick_if_enabled);
+        run("gamerules", gamerule_watch_tick);
+        return;
+    }
     run("environment", environment_time_tick);
     TICK_IDX.fetch_add(1, Ordering::Relaxed);
     run("restart_countdown", restart_countdown_tick);
@@ -37399,6 +37634,85 @@ fn write_server_fatal_crash_report(panic_msg: &str) {
     }
 }
 
+/// Vanilla `BonusChestFeature`: the chest a "Create New World → Bonus Chest"
+/// world plants at spawn, plus the four torches around it.
+///
+/// The contents are not this function's table: `RandomizableContainer` sets the
+/// chest's `LootTable` to `minecraft:chests/spawn_bonus_chest` and the fill runs
+/// through the same loot materializer every generated chest uses, so a datapack
+/// that replaces the table replaces this chest too.
+///
+/// Returns whether a chest was written. Only ever called for a world this boot
+/// created: an existing save already has (or deliberately never had) its chest,
+/// and vanilla's `LevelSettings.bonusChest` is not re-read on load.
+fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
+    let Some(reg) = breg() else { return false };
+    let Some(chest_state) = name_to_state("chest") else {
+        return false;
+    };
+    let Some(torch_state) = name_to_state("torch") else {
+        return false;
+    };
+    let dim = DimId::Overworld;
+    let (sx, sy, sz) = (spawn.0.floor() as i32, spawn.1.floor() as i32, spawn.2.floor() as i32);
+    // `BonusChestFeature` writes the chest at its origin unconditionally
+    // (`WorldGenLevel.setBlock(origin, Blocks.CHEST.defaultBlockState(), 2)`), so
+    // this does not probe the cell first: a fresh world's spawn column is where
+    // the chest belongs whether or not that chunk has already been generated —
+    // the write creates the overlay the later generation reads over.
+    let pos = (sx, sy, sz);
+    set_block_dim(dim, pos.0, pos.1, pos.2, chest_state);
+    note_block_update_dim(dim, pos.0, pos.1, pos.2, chest_state);
+    let slots = roll_loot_container_slots(
+        crate::generation_payload::ContainerKind::Chest,
+        "minecraft:chests/spawn_bonus_chest",
+        None,
+    );
+    {
+        let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = store.entry(ContainerKey::at(dim, pos)).or_default();
+        for (slot, stack) in slots {
+            entry.insert(slot, stack);
+        }
+    }
+    // `BonusChestFeature` places its torches on the four horizontal neighbours
+    // that are open above solid ground, and stops at four.
+    let mut torches = 0;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if torches >= 4 {
+            break;
+        }
+        let (tx, ty, tz) = (pos.0 + dx, pos.1, pos.2 + dz);
+        let Some(at) = block_at_loaded_dim(dim, tx, ty, tz) else {
+            continue;
+        };
+        if !reg.is_air(at) {
+            continue;
+        }
+        let Some(below) = block_at_loaded_dim(dim, tx, ty - 1, tz) else {
+            continue;
+        };
+        if !reg.is_face_sturdy(below, 1, Support::Full) {
+            continue;
+        }
+        set_block_dim(dim, tx, ty, tz, torch_state);
+        note_block_update_dim(dim, tx, ty, tz, torch_state);
+        torches += 1;
+    }
+    eprintln!(
+        "[spine] bonus chest at {} {} {} ({} stacks, {torches} torches)",
+        pos.0,
+        pos.1,
+        pos.2,
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ContainerKey::at(dim, pos))
+            .map_or(0, std::collections::HashMap::len)
+    );
+    true
+}
+
 /// The overworld `ChunkGenerator` this boot installs, resolved like vanilla's
 /// persisted `WorldGenSettings`: an existing save_v2 world's `WGS1` record wins
 /// (a pre-record save means the normal preset), then an imported Anvil
@@ -37434,8 +37748,13 @@ fn boot_overworld_generator(anvil_level: Option<&AnvilLevelDat>) -> worldgen::Ov
             }
         }
     }
+    // The create-world options reach the worldgen owner through the config
+    // layer, not through a second `env::var` read here: `level_type_setting`
+    // carries whichever of `server.toml`, `server.properties` or the environment
+    // decided the preset, and `resolve_overworld_generator` stays the one place
+    // that gives the name its meaning.
     worldgen::resolve_overworld_generator(
-        &std::env::var("MEGU_LEVEL_TYPE").unwrap_or_default(),
+        &level_type_setting(),
         &std::env::var("MEGU_GENERATOR_SETTINGS").unwrap_or_default(),
         name_to_state,
     )
@@ -39057,6 +39376,22 @@ fn main() {
         }
     }
     boot_prof.mark("spawn-prewarm");
+    // Vanilla `LevelSettings.bonusChest`, applied once to the world this boot
+    // created: a loaded save already decided it (`fresh_world` is false), and
+    // vanilla never re-reads the option on load either.
+    if fresh_world && bonus_chest_setting() {
+        place_spawn_bonus_chest(prewarm_spawn_xyz);
+    }
+    // Observable, not silent: the structure pipeline has no gate to read this
+    // option from yet (the owner is the worldgen structure pass), so the world
+    // generates exactly as it would with structures on. An operator who asked for
+    // a structure-free world is told here instead of discovering it later.
+    if fresh_world && !generate_structures_setting() {
+        eprintln!(
+            "[wg] generate-structures=false was requested, but this build's structure pipeline \
+             does not read the option: the new world still generates its vanilla structures"
+        );
+    }
     if let Some(keygen) = online_auth {
         // One RSA keypair serves the process lifetime, before accepting any
         // connection whose identity must be verified by Mojang. The keygen was
@@ -39175,10 +39510,17 @@ fn main() {
     // has already returned). Lines run as level-4 console commands; `stop` ends
     // the loop (the dispatched `/stop` shuts the process down itself), and EOF
     // exits silently so headless/non-TTY runs are unaffected.
+    //
+    // The one exception is the integrated server's pause line: it is the
+    // launcher's channel, not an operator command, so it is consumed here — no
+    // dispatch, no reply, nothing broadcast to the players' chat.
     if resolved_console_mode() != ServerConsoleMode::Tui {
         thread::spawn(|| {
             let stdin = std::io::stdin();
             let _ = run_stdin_console_loop(stdin.lock(), |line| {
+                if consume_singleplayer_pause_line(line) {
+                    return String::new();
+                }
                 let mut none: Option<&Client> = None;
                 let reply = run_command_ctx(
                     &CmdCtx {
@@ -51077,6 +51419,508 @@ mod wave5_main_dimension_and_data_tests {
             block_at_dim(DimId::Overworld, x, y, z),
             stone,
             "the Overworld cell at the same coordinates must survive"
+        );
+    }
+}
+
+/// Lane W1-C: `Entity.baseTick` in Creative. Vanilla `Player.isInvulnerableTo`
+/// refuses *damage*, not the environmental state machine — a creative player
+/// standing in lava enters the burn state and visibly catches fire, extinguishes
+/// in water, and freezes in powder snow, while taking no HP from any of it.
+/// The state has to be reached through the production tick, so this drives
+/// `tick_environment_players` instead of the bookkeeping helpers.
+#[cfg(all(test, megu_vanilla_data))]
+mod creative_environment_state_tests {
+    use super::*;
+
+    /// One player standing at `pos` with `game_mode`. It is also registered in
+    /// `clients()` — `WorldStateSnapshot` parks and restores that registry — so
+    /// the `0x58` metadata the tick broadcasts to the player's own socket is
+    /// observable here, exactly as it is on a live connection.
+    fn player_at(
+        eid: i32,
+        game_mode: u8,
+        pos: (i32, i32, i32),
+    ) -> (Arc<Client>, std::net::TcpStream) {
+        let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = game_mode;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(pos.0) + 0.5,
+            f64::from(pos.1),
+            f64::from(pos.2) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let client = Arc::new(client);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&client));
+        (client, peer)
+    }
+
+    /// Every frame the server wrote to `peer` so far, as `(packet id, body)`.
+    /// The 50 ms read timeout is what ends the drain, so a test that expects no
+    /// frame simply sees none.
+    fn drain_frames(peer: &mut std::net::TcpStream) -> Vec<(i64, Vec<u8>)> {
+        use std::io::Read;
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .ok();
+        let mut pending = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(read) = peer.read(&mut buf) {
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&buf[..read]);
+        }
+        let mut out = Vec::new();
+        let mut rest: &[u8] = &pending;
+        while !rest.is_empty() {
+            let Some(len) = read_varint(&mut rest) else { break };
+            let Ok(len) = usize::try_from(len) else { break };
+            if rest.len() < len {
+                break;
+            }
+            let (body, tail) = rest.split_at(len);
+            rest = tail;
+            let mut body_ref = body;
+            let Some(id) = read_varint(&mut body_ref) else {
+                continue;
+            };
+            out.push((id, body_ref.to_vec()));
+        }
+        out
+    }
+
+    /// The `on_fire` byte of every `0x58` metadata frame in `frames`, in order.
+    /// The packet is `index, serializer, value, 0xff`, so the flag is the byte
+    /// before the terminator.
+    fn fire_flag_bytes(frames: &[(i64, Vec<u8>)]) -> Vec<u8> {
+        frames
+            .iter()
+            .filter(|(id, _)| *id == 0x58)
+            .filter_map(|(_, body)| body.len().checked_sub(2).map(|i| body[i]))
+            .collect()
+    }
+
+    fn tick_once(c: &Arc<Client>, t: u64) {
+        let clients = [Arc::clone(c)];
+        tick_environment_players(&clients, t, false, &mut None);
+    }
+
+    fn fire_ticks(eid: i32) -> i32 {
+        player_fire_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&eid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_creative_player_burns_in_lava_takes_no_damage_and_extinguishes_in_water() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = breg().expect("vanilla block registry");
+        let (x, y, z) = (2_700_401, 70, -2_700_401);
+        let lava = reg.state_of("minecraft:lava", None);
+        let water = reg.state_of("minecraft:water", None);
+
+        let (creative, mut peer) = player_at(970_101, 1, (x, y, z));
+        let before = *creative.hp.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_block_dim(DimId::Overworld, x, y, z, lava);
+        tick_once(&creative, 20);
+        assert!(
+            fire_ticks(creative.eid) > 0,
+            "a creative player standing in lava must enter the burn state"
+        );
+        assert!(
+            fire_flag_bytes(&drain_frames(&mut peer)).contains(&0x01),
+            "the burning creative player must be told so on the wire"
+        );
+        assert_eq!(
+            *creative.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            before,
+            "creative lava damage must be refused"
+        );
+
+        set_block_dim(DimId::Overworld, x, y, z, water);
+        tick_once(&creative, 21);
+        assert_eq!(
+            fire_ticks(creative.eid),
+            0,
+            "water must extinguish the creative player"
+        );
+        let extinguished = fire_flag_bytes(&drain_frames(&mut peer));
+        assert!(
+            extinguished.contains(&0x00),
+            "the extinguished player's on_fire bit must go back down: {extinguished:?}"
+        );
+        assert_eq!(
+            *creative.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            before,
+            "the water cell deals no damage either"
+        );
+        player_fire_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&creative.eid);
+    }
+
+    #[test]
+    fn a_spectator_never_lights_and_extinguishes_what_it_carried() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = breg().expect("vanilla block registry");
+        let (x, y, z) = (2_700_402, 70, -2_700_402);
+        let lava = reg.state_of("minecraft:lava", None);
+        set_block_dim(DimId::Overworld, x, y, z, lava);
+
+        let (spectator, _peer) = player_at(970_102, 3, (x, y, z));
+        tick_once(&spectator, 20);
+        assert_eq!(
+            fire_ticks(spectator.eid),
+            0,
+            "a spectator in lava must not enter the burn state"
+        );
+
+        // A mode change into Spectator has to clear what the previous mode
+        // accumulated, or the client keeps the fire flag forever.
+        player_fire_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(spectator.eid, 120);
+        w1_frozen_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(spectator.eid, 60);
+        tick_once(&spectator, 21);
+        assert_eq!(fire_ticks(spectator.eid), 0, "spectator extinguishes");
+        assert!(
+            !w1_frozen_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&spectator.eid),
+            "the freeze ramp is cleared with the burn"
+        );
+        assert_eq!(
+            *spectator.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            20.0,
+            "environmental damage never reaches a spectator"
+        );
+        w1_frozen_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&spectator.eid);
+    }
+
+    /// The Creative arm must still keep the survival arm's arrival: a survival
+    /// player in the same lava cell takes the damage the creative one refuses.
+    #[test]
+    fn the_same_lava_cell_still_damages_a_survival_player() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = breg().expect("vanilla block registry");
+        let (x, y, z) = (2_700_403, 70, -2_700_403);
+        set_block_dim(DimId::Overworld, x, y, z, reg.state_of("minecraft:lava", None));
+
+        let (survival, _peer) = player_at(970_103, 0, (x, y, z));
+        // `ServerPlayer.doTick` zeroes the hurt window, so the first sample is
+        // not rejected by an inherited invulnerability cooldown.
+        *survival
+            .invulnerable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = 0;
+        tick_once(&survival, 20);
+        assert!(
+            *survival.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            "the survival arm must still take lava damage in the same cell"
+        );
+        player_fire_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&survival.eid);
+        w1_frozen_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&survival.eid);
+    }
+}
+
+/// Lane W1-C: the singleplayer-only world pause. The predicate and the console
+/// channel are the two seams the tick and the launcher meet at, so each is
+/// pinned on its own; the latch itself is exercised through
+/// `consume_singleplayer_pause_line`, which is the only door into it.
+#[cfg(test)]
+mod singleplayer_pause_tests {
+    use super::*;
+
+    #[test]
+    fn an_integrated_paused_world_with_one_player_suspends() {
+        assert!(should_suspend_world_tick(true, true, 1, false));
+        // Nobody connected is still "at most one player": the world is paused
+        // before the first join too.
+        assert!(should_suspend_world_tick(true, true, 0, false));
+    }
+
+    #[test]
+    fn a_multiplayer_or_non_integrated_world_never_suspends() {
+        assert!(
+            !should_suspend_world_tick(true, true, 2, false),
+            "a second player resumes the world"
+        );
+        assert!(
+            !should_suspend_world_tick(true, true, 1, true),
+            "Open-to-LAN resumes the world"
+        );
+        assert!(
+            !should_suspend_world_tick(false, true, 1, false),
+            "a dedicated server has no pause"
+        );
+        assert!(
+            !should_suspend_world_tick(true, false, 1, false),
+            "an unarmed pause suspends nothing"
+        );
+    }
+
+    #[test]
+    fn the_pause_line_parses_both_arguments_and_rejects_everything_else() {
+        assert_eq!(singleplayer_pause_command("__megu_sp_pause 1"), Some(true));
+        assert_eq!(singleplayer_pause_command("__megu_sp_pause 0"), Some(false));
+        assert_eq!(
+            singleplayer_pause_command("  __megu_sp_pause   1  "),
+            Some(true),
+            "the console trims the line it hands over"
+        );
+        assert_eq!(
+            singleplayer_pause_command("/__megu_sp_pause 1"),
+            Some(true),
+            "a slash is the console's own decoration, not the argument"
+        );
+        assert_eq!(singleplayer_pause_command("__megu_sp_pause"), None);
+        assert_eq!(singleplayer_pause_command("__megu_sp_pause 2"), None);
+        assert_eq!(singleplayer_pause_command("__megu_sp_pause 1 2"), None);
+        assert_eq!(singleplayer_pause_command("say __megu_sp_pause 1"), None);
+        assert_eq!(singleplayer_pause_command("stop"), None);
+    }
+
+    /// A dedicated server must not answer the launcher's line at all: the line
+    /// would otherwise be a second, unlogged way to freeze a public world.
+    #[test]
+    fn a_non_integrated_server_ignores_the_pause_line() {
+        if singleplayer_integrated() {
+            // An integrated harness sets the variable for the whole process;
+            // the assertion would only re-prove its own environment.
+            return;
+        }
+        assert!(!consume_singleplayer_pause_line("__megu_sp_pause 1"));
+        assert!(!consume_singleplayer_pause_line("__megu_sp_pause 0"));
+        assert!(!singleplayer_paused(), "the latch must stay down");
+    }
+
+    /// The latch is only ever armed when the world would suspend: the arming
+    /// check and the tick predicate are the same function, so this pins that a
+    /// refused arm leaves the latch down.
+    #[test]
+    fn arming_is_refused_where_the_tick_would_not_suspend() {
+        if singleplayer_integrated() {
+            return;
+        }
+        set_singleplayer_paused(true);
+        assert!(!singleplayer_paused());
+        // Dropping is always allowed, so a stale arm cannot outlive its world.
+        set_singleplayer_paused(false);
+        assert!(!singleplayer_paused());
+    }
+
+    #[test]
+    fn the_observer_retires_an_armed_pause_when_the_world_becomes_multiplayer() {
+        if singleplayer_integrated() {
+            return;
+        }
+        SINGLEPLAYER_PAUSED.store(true, Ordering::Release);
+        singleplayer_pause_observe(1, false);
+        assert!(
+            !singleplayer_paused(),
+            "a non-integrated world must not keep the latch"
+        );
+        SINGLEPLAYER_PAUSED.store(false, Ordering::Release);
+    }
+}
+
+/// Lane W1-C: the "Create New World" bonus chest. Vanilla `BonusChestFeature`
+/// plants one chest at the spawn column and lights up to four open sides; its
+/// contents come from `minecraft:chests/spawn_bonus_chest`, so the chest is
+/// filled through the shared loot materializer rather than from a table here.
+#[cfg(all(test, megu_vanilla_data))]
+mod spawn_bonus_chest_tests {
+    use super::*;
+
+    #[test]
+    fn the_bonus_chest_lands_at_spawn_lit_on_all_four_sides() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = breg().expect("vanilla block registry");
+        let stone = reg.state_of("minecraft:stone", None);
+        let (x, y, z) = (2_700_501, 70, -2_700_501);
+        let key = ContainerKey::at(DimId::Overworld, (x, y, z));
+        // Solid ground under the chest and its four sides, open air above it.
+        for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            set_block_dim(DimId::Overworld, x + dx, y - 1, z + dz, stone);
+            set_block_dim(DimId::Overworld, x + dx, y, z + dz, 0);
+        }
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+
+        assert!(place_spawn_bonus_chest((
+            f64::from(x) + 0.5,
+            f64::from(y),
+            f64::from(z) + 0.5
+        )));
+        assert_eq!(
+            reg.name_of(block_at_dim(DimId::Overworld, x, y, z)),
+            "minecraft:chest",
+            "the chest is written at the spawn column"
+        );
+        let torches = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .filter(|&&(dx, dz)| {
+                reg.name_of(block_at_dim(DimId::Overworld, x + dx, y, z + dz))
+                    == "minecraft:torch"
+            })
+            .count();
+        assert_eq!(
+            torches, 4,
+            "every open side with a solid floor under it gets a torch"
+        );
+        // The contents are the datapack table's, so only assert them where the
+        // install actually mounts `minecraft:chests/spawn_bonus_chest`.
+        if crate::chest_loot::loot_table_available("minecraft:chests/spawn_bonus_chest") {
+            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                store.get(&key).is_some_and(|slots| !slots.is_empty()),
+                "the spawn chest must be filled from its loot table"
+            );
+        }
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// The chest is a `RandomizableContainer` in vanilla, so it must stay
+    /// openable through the same container slot store every other chest uses.
+    #[test]
+    fn the_bonus_chest_registers_as_a_container() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let (x, y, z) = (2_700_502, 70, -2_700_502);
+        assert!(place_spawn_bonus_chest((
+            f64::from(x) + 0.5,
+            f64::from(y),
+            f64::from(z) + 0.5
+        )));
+        assert!(
+            container_kind(block_at_dim(DimId::Overworld, x, y, z)).is_some(),
+            "the placed cell must answer as a container"
+        );
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ContainerKey::at(DimId::Overworld, (x, y, z)));
+    }
+}
+
+/// Lane W1-C: the `minecraft:block_state` component on the placement leg. The
+/// creative menu's "light block, level N" stack carries its level in that
+/// component, so the production placement path — not a helper — has to apply it.
+#[cfg(all(test, megu_vanilla_data))]
+mod block_state_placement_tests {
+    use super::*;
+
+    /// The `{level: "N"}` payload a creative light-block stack carries: one
+    /// property override, then the `(name, value)` pair. `None` is the plain
+    /// `minecraft:light` item, which carries no component at all.
+    fn light_stack(level: Option<&str>) -> Stack {
+        let item = name_to_item("light").expect("minecraft:light item");
+        let Some(level) = level else {
+            return (item, 1, Vec::new());
+        };
+        let mut payload = Vec::new();
+        write_varint(&mut payload, 1);
+        comp_write_string(&mut payload, "level");
+        comp_write_string(&mut payload, level);
+        (item, 1, vec![(COMP_BLOCK_STATE, payload)])
+    }
+
+    fn place_light(level: Option<&str>) -> u32 {
+        let reg = breg().expect("vanilla block registry");
+        let dim = DimId::Overworld;
+        let (x, y, z) = (2_700_601, 70, -2_700_601);
+        let stone = reg.state_of("minecraft:stone", None);
+        set_block_dim(dim, x, y, z, stone);
+        set_block_dim(dim, x, y + 1, z, 0);
+        let stack = light_stack(level);
+        let (client, _peer) = crate::effect_tests::client_pair_with_eid(970_401);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(x) + 0.5,
+            f64::from(y) + 1.0,
+            f64::from(z) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, stack.clone());
+        // Up-face click on the stone below: the light lands at (x, y+1, z).
+        assert!(try_live_block_placement(
+            &Arc::new(client),
+            (dim, x, y, z),
+            1,
+            (0.5, 1.0, 0.5),
+            0,
+            stack.0,
+            stone
+        ));
+        block_at_dim(dim, x, y + 1, z)
+    }
+
+    #[test]
+    fn a_light_block_stack_places_at_its_component_level() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = breg().expect("vanilla block registry");
+        let placed = place_light(Some("7"));
+        assert_eq!(reg.name_of(placed), "minecraft:light");
+        assert_eq!(
+            reg.get_prop(placed, "level").as_deref(),
+            Some("7"),
+            "the block_state component sets the placed light level"
+        );
+    }
+
+    #[test]
+    fn a_light_block_stack_without_the_component_keeps_the_default_level() {
+        crate::test_support::require_vanilla_data();
+        let _snapshot = crate::test_support::WorldStateSnapshot::take();
+        let reg = breg().expect("vanilla block registry");
+        let placed = place_light(None);
+        assert_eq!(reg.name_of(placed), "minecraft:light");
+        assert_eq!(
+            reg.get_prop(placed, "level").as_deref(),
+            Some("15"),
+            "no component means the registry's default state, which is level 15"
         );
     }
 }

@@ -65,6 +65,11 @@ fn world_row_click_plays_that_world() {
             seed: None
         }]
     );
+    // With the Create New World World-tab controls inline, 720p@2x reserves
+    // one row plus the pager strip; page down twice to bring Gamma (index 2)
+    // into view.
+    click(&mut ui, WidgetId::SingleplayerListDown, w, h);
+    click(&mut ui, WidgetId::SingleplayerListDown, w, h);
     assert_eq!(
         click(&mut ui, WidgetId::SingleplayerWorld(2), w, h),
         Vec::<UiAction>::new()

@@ -69,11 +69,47 @@ pub struct SingleplayerServer {
     pub port: u16,
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<thread::JoinHandle<()>>,
+    /// Last world-pause state written to the child's command stdin, so a frame
+    /// loop that re-asserts the same state writes nothing (`None` = nothing
+    /// written yet, i.e. "not paused", the server's boot state).
+    paused: Option<bool>,
 }
 
 impl SingleplayerServer {
     pub fn addr(&self) -> SocketAddr {
         SocketAddr::from((INTEGRATED_BIND_IP, self.port))
+    }
+
+    /// Vanilla `Minecraft.setScreen` + `IntegratedServer.setDefaultGameType`
+    /// pause plumbing: the singleplayer world stops ticking while the pause
+    /// menu is up, and resumes when it closes.
+    ///
+    /// The client owns the pause *screen*; the world tick loop lives in the
+    /// integrated `megu` child, which reads one command per line from the
+    /// stdin this guard keeps piped. `true` writes `__megu_sp_pause 1`,
+    /// `false` writes `__megu_sp_pause 0`, and a repeated state is
+    /// deduplicated here so a per-frame caller writes only on transitions.
+    ///
+    /// Returns `true` only when bytes actually reached the child.
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        if self.paused == Some(paused) {
+            return false;
+        }
+        let Some(stdin) = self.child.stdin.as_mut() else {
+            return false;
+        };
+        let line = if paused {
+            "__megu_sp_pause 1\n"
+        } else {
+            "__megu_sp_pause 0\n"
+        };
+        if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+            // A dead child already lost its world; the pause request is
+            // unreachable, so the next poll retries rather than claiming it.
+            return false;
+        }
+        self.paused = Some(paused);
+        true
     }
 
     /// Bounded child-stderr capture, mirrored to this process's stderr while the
@@ -1032,6 +1068,40 @@ impl IntegratedServerConfig {
     }
 }
 
+/// Marks the spawned child as this client's in-process world host. The server
+/// reads it to accept `__megu_sp_pause` lines on stdin, which is the
+/// singleplayer pause channel (a dedicated server keeps stdin for its console).
+pub const SINGLEPLAYER_INTEGRATED_ENV: &str = "MEGU_SINGLEPLAYER_INTEGRATED";
+
+/// Vanilla `server.properties` `level-type`: the `CreateWorldScreen` World tab's
+/// generator. Values are the client's own spellings; the server resolves them
+/// through `resolve_overworld_generator`.
+pub const WORLD_TYPE_ENV: &str = "MEGU_LEVEL_TYPE";
+/// Vanilla `server.properties` `generate-structures`.
+pub const GENERATE_STRUCTURES_ENV: &str = "MEGU_GENERATE_STRUCTURES";
+/// Vanilla `createWorld`'s bonus chest (`LevelSettings#bonusChest`), which has no
+/// `server.properties` key.
+pub const BONUS_CHEST_ENV: &str = "MEGU_BONUS_CHEST";
+
+/// The `Create New World` World-tab environment for a spawned integrated server.
+///
+/// Every key is optional: an absent CLI value forwards nothing, so the server's
+/// own default (`minecraft:normal`, structures on, no bonus chest) stands.
+/// Returns `(name, value)` pairs in a fixed order.
+pub fn world_generation_env_pairs(cfg: &CliConfig) -> Vec<(&'static str, String)> {
+    let mut pairs: Vec<(&'static str, String)> = Vec::with_capacity(3);
+    if let Some(world_type) = cfg.world_type.as_deref() {
+        pairs.push((WORLD_TYPE_ENV, world_type.to_owned()));
+    }
+    if let Some(structures) = cfg.generate_structures {
+        pairs.push((GENERATE_STRUCTURES_ENV, structures.to_string()));
+    }
+    if let Some(bonus_chest) = cfg.bonus_chest {
+        pairs.push((BONUS_CHEST_ENV, bonus_chest.to_string()));
+    }
+    pairs
+}
+
 fn seed_host_operator(cfg: &CliConfig, world_dir: &Path) -> io::Result<()> {
     let allowed = cfg.allow_commands
         .unwrap_or(!cfg.hardcore && cfg.game_mode.as_deref() == Some("creative"));
@@ -1105,9 +1175,16 @@ pub fn launch_with_runtime_assets(
         .env("MEGU_BIND_ADDR", INTEGRATED_BIND_IP.to_string())
         .env("MEGU_PORT", port.to_string())
         .env("MEGU_WORLD_DIR", &world_dir)
-        .stdin(Stdio::null())
+        // Marks the child as an in-process world host so it accepts the
+        // client's singleplayer pause commands on stdin instead of treating
+        // stdin as a dedicated-server console.
+        .env(SINGLEPLAYER_INTEGRATED_ENV, "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    for (name, value) in world_generation_env_pairs(cfg) {
+        command.env(name, value);
+    }
     if let Some(view) = server_view_distance(cfg) {
         command.env("MEGU_VIEW_DISTANCE", view.to_string());
     }
@@ -1173,6 +1250,7 @@ pub fn launch_with_runtime_assets(
                 port,
                 stderr,
                 stderr_thread: Some(stderr_thread),
+                paused: None,
             });
         }
         if Instant::now() >= deadline {
@@ -1244,6 +1322,82 @@ mod tests {
             "megu-integrated-{name}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    /// `Create New World`'s World tab reaches the server only through these
+    /// three variables, and an untouched tab must forward none of them so the
+    /// server's own vanilla defaults stand.
+    #[test]
+    fn create_world_tab_env_pairs_forward_only_explicit_choices() {
+        let mut cfg = CliConfig::default();
+        assert!(world_generation_env_pairs(&cfg).is_empty());
+
+        cfg.world_type = Some("amplified".into());
+        cfg.generate_structures = Some(false);
+        cfg.bonus_chest = Some(true);
+        assert_eq!(
+            world_generation_env_pairs(&cfg),
+            vec![
+                (WORLD_TYPE_ENV, "amplified".to_owned()),
+                (GENERATE_STRUCTURES_ENV, "false".to_owned()),
+                (BONUS_CHEST_ENV, "true".to_owned()),
+            ]
+        );
+        assert_eq!(WORLD_TYPE_ENV, "MEGU_LEVEL_TYPE");
+        assert_eq!(GENERATE_STRUCTURES_ENV, "MEGU_GENERATE_STRUCTURES");
+        assert_eq!(BONUS_CHEST_ENV, "MEGU_BONUS_CHEST");
+        assert_eq!(SINGLEPLAYER_INTEGRATED_ENV, "MEGU_SINGLEPLAYER_INTEGRATED");
+    }
+
+    /// The pause screen owns the client, the tick loop lives in the child: the
+    /// `__megu_sp_pause` line is the whole contract, and a repeated state must
+    /// not write a second line (the frame loop re-asserts it every frame).
+    #[cfg(unix)]
+    #[test]
+    fn singleplayer_pause_writes_once_per_transition() {
+        let root = synthetic_root("sp-pause");
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("stdin.log");
+        let script = format!(
+            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done",
+            log.display()
+        );
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh must spawn");
+        let stdin_ok = child.stdin.is_some();
+        let mut server = SingleplayerServer {
+            child,
+            port: 0,
+            stderr: Arc::new(Mutex::new(String::new())),
+            stderr_thread: None,
+            paused: None,
+        };
+        assert!(stdin_ok, "launch must pipe the child's stdin");
+        assert!(server.set_paused(true));
+        assert!(!server.set_paused(true), "repeat state must not write");
+        assert!(server.set_paused(false));
+        assert!(!server.set_paused(false), "repeat state must not write");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("__megu_sp_pause 0") || Instant::now() >= deadline {
+                assert_eq!(
+                    text, "__megu_sp_pause 1\n__megu_sp_pause 0\n",
+                    "one line per pause transition, and nothing else"
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(server);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn write_complete_runtime(root: &Path) {

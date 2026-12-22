@@ -135,6 +135,60 @@ pub(crate) fn live_allow_flight() -> bool {
     LIVE_ALLOW_FLIGHT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// ------------------------------------------- create-world environment options
+//
+// The three choices a vanilla "Create New World" screen sends before the world
+// exists: the world preset (`level-type`), whether structures generate, and
+// whether the spawn bonus chest is planted. They are **creation** options, so
+// their only correct reader is the boot path that creates the world — an
+// existing save's recorded generator and its already-materialized structures win
+// over every one of them, exactly like vanilla's `WorldGenSettings`.
+
+/// `level-type` for the world this boot creates (`MEGU_LEVEL_TYPE`, which a
+/// dropped-in `server.properties` `level-type` and a `server.toml`
+/// `level_type` both fill).
+///
+/// Transport only: the name's meaning — the legacy `default`/`largebiomes`
+/// spellings, the `minecraft:` preset lookup and the unknown-name diagnostic —
+/// belongs to `worldgen::resolve_overworld_generator`, which reads this string.
+/// A launch script that leaves a trailing newline on the value still names the
+/// preset it meant, so the value is trimmed here rather than in the consumer.
+fn level_type_from_env(env: Option<&str>) -> String {
+    env.unwrap_or_default().trim().to_string()
+}
+
+pub(crate) fn level_type_setting() -> String {
+    level_type_from_env(std::env::var("MEGU_LEVEL_TYPE").ok().as_deref())
+}
+
+/// `generate-structures` (`MEGU_GENERATE_STRUCTURES`): the environment wins
+/// over the dropped-in file, and a world nobody configured keeps vanilla's
+/// default of generating structures.
+fn resolve_generate_structures(env: Option<&str>, from_file: bool) -> bool {
+    env.and_then(ops_bool_str).unwrap_or(from_file)
+}
+
+/// Whether this boot's new world asked for structures.
+pub(crate) fn generate_structures_setting() -> bool {
+    resolve_generate_structures(
+        std::env::var("MEGU_GENERATE_STRUCTURES").ok().as_deref(),
+        vanilla_properties().generate_structures,
+    )
+}
+
+/// `bonus_chest` (`MEGU_BONUS_CHEST`, or `bonus_chest` in `server.toml`): the
+/// spawn chest a vanilla "Create New World" screen can request. It is not a
+/// `server.properties` key — vanilla keeps it in the world's `LevelSettings`,
+/// not the dedicated-server file — so there is no file layer underneath.
+fn resolve_bonus_chest(env: Option<&str>) -> bool {
+    env.and_then(ops_bool_str).unwrap_or(false)
+}
+
+/// Whether this boot's new world asked for the spawn bonus chest.
+pub(crate) fn bonus_chest_setting() -> bool {
+    resolve_bonus_chest(std::env::var("MEGU_BONUS_CHEST").ok().as_deref())
+}
+
 // ------------------------------- Vanilla `server.properties` runtime view ----
 //
 // `DedicatedServerProperties` reads 60+ keys. The boot export above carries the
@@ -818,6 +872,15 @@ const SERVER_CONFIG_KEYS: &[(&str, &str)] = &[
     // save's WGS1 record wins, like vanilla's level.dat WorldGenSettings.
     ("level_type", "MEGU_LEVEL_TYPE"),
     ("generator_settings", "MEGU_GENERATOR_SETTINGS"),
+    // The other two "Create New World" choices. Both are creation options: they
+    // only ever describe the world a *new* save creates, never one already on
+    // disk. `generate_structures` fills `MEGU_GENERATE_STRUCTURES`, which
+    // `generate_structures_setting` resolves over a dropped-in
+    // `server.properties` value; `bonus_chest` has no properties key at all
+    // (vanilla keeps it in the world's `LevelSettings`), so the variable is its
+    // only layer.
+    ("generate_structures", "MEGU_GENERATE_STRUCTURES"),
+    ("bonus_chest", "MEGU_BONUS_CHEST"),
     ("compression_threshold", "MEGU_COMPRESSION_THRESHOLD"),
     ("allowlist", "MEGU_ALLOWLIST"),
     ("idle_timeout_secs", "MEGU_IDLE_TIMEOUT_SECS"),
@@ -1922,6 +1985,78 @@ mod server_config_tests {
             unknown,
             vec!["unknown key `speed_limit` in [anticheat]".to_owned()]
         );
+    }
+
+    /// The three "Create New World" choices reach the boot path as variables,
+    /// from either layer: `level_type`/`generate_structures`/`bonus_chest` in
+    /// `server.toml`, or the same names' `MEGU_*` variables directly.
+    #[test]
+    fn the_create_world_options_export_from_the_server_table() {
+        let (doc, warnings) = server_config_parse(
+            "[server]\nlevel_type = \"single_biome\"\ngenerate_structures = false\nbonus_chest = true\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let env: BTreeMap<&str, String> = server_config_server_env(&doc, |_| false)
+            .into_iter()
+            .collect();
+        assert_eq!(env["MEGU_LEVEL_TYPE"], "single_biome");
+        assert_eq!(env["MEGU_GENERATE_STRUCTURES"], "false");
+        assert_eq!(env["MEGU_BONUS_CHEST"], "true");
+        // The higher layer still wins: an exported variable is never overwritten.
+        let env: BTreeMap<&str, String> =
+            server_config_server_env(&doc, |name| name == "MEGU_BONUS_CHEST")
+                .into_iter()
+                .collect();
+        assert!(!env.contains_key("MEGU_BONUS_CHEST"));
+    }
+
+    /// `MEGU_LEVEL_TYPE` is transport only — the preset's meaning is
+    /// `worldgen::resolve_overworld_generator`'s. What this layer owes is the
+    /// value exactly as the create-world screen names it, whitespace apart.
+    #[test]
+    fn level_type_transports_the_create_world_names_verbatim() {
+        for name in [
+            "default",
+            "flat",
+            "large_biomes",
+            "amplified",
+            "single_biome",
+        ] {
+            assert_eq!(level_type_from_env(Some(name)), name);
+        }
+        assert_eq!(level_type_from_env(Some(" flat \n")), "flat");
+        assert_eq!(level_type_from_env(Some("")), "");
+        assert_eq!(level_type_from_env(None), "");
+    }
+
+    /// `generate-structures`: the environment wins over a dropped-in
+    /// `server.properties`, and an unset pair keeps vanilla's default.
+    #[test]
+    fn generate_structures_layers_the_environment_over_the_file() {
+        assert!(resolve_generate_structures(None, true));
+        assert!(!resolve_generate_structures(None, false));
+        assert!(
+            !resolve_generate_structures(Some("false"), true),
+            "an exported variable overrides the file"
+        );
+        assert!(resolve_generate_structures(Some("TRUE"), false));
+        assert!(resolve_generate_structures(Some("1"), false));
+        assert!(
+            !resolve_generate_structures(Some("nonsense"), false),
+            "an unreadable value falls through to the file layer"
+        );
+    }
+
+    /// `bonus_chest` has no `server.properties` layer (vanilla keeps it in the
+    /// world's `LevelSettings`), so unset means off.
+    #[test]
+    fn bonus_chest_defaults_off_and_parses_the_usual_spellings() {
+        assert!(!resolve_bonus_chest(None));
+        assert!(resolve_bonus_chest(Some("true")));
+        assert!(resolve_bonus_chest(Some("on")));
+        assert!(!resolve_bonus_chest(Some("false")));
+        assert!(!resolve_bonus_chest(Some("")));
+        assert!(!resolve_bonus_chest(Some("nonsense")));
     }
 
     #[test]
