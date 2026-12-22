@@ -549,6 +549,76 @@ struct ZeroSetupRuntime {
 const BLOCKS_JSON: &str = "blocks_1211.json";
 const ZERO_SETUP_MARKER: &str = ".megu-zero-setup";
 
+/// Environment roots Megu's per-user cache directory resolves from. Populating
+/// it from the process environment is the only OS-dependent part of the lookup.
+#[derive(Clone, Debug, Default)]
+struct CacheEnv {
+    home: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+    localappdata: Option<PathBuf>,
+}
+
+impl CacheEnv {
+    fn from_process_env() -> Self {
+        let get = |key: &str| {
+            env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+        };
+        Self {
+            home: get("HOME").or_else(|| get("USERPROFILE")),
+            xdg_cache_home: get("XDG_CACHE_HOME"),
+            localappdata: get("LOCALAPPDATA"),
+        }
+    }
+}
+
+/// Key of the per-OS cache layout matching the running target.
+fn current_os_key() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Per-user cache root that holds downloaded runtimes and bootstrapped assets:
+/// `%LOCALAPPDATA%\megu`, `~/Library/Caches/megu`, or `$XDG_CACHE_HOME/megu`.
+fn megu_cache_root_for_os(os: &str, env: &CacheEnv) -> Option<PathBuf> {
+    if os == "windows" {
+        env.localappdata
+            .clone()
+            .or_else(|| env.home.as_ref().map(|h| h.join("AppData/Local")))
+    } else if os == "macos" {
+        env.home.as_ref().map(|h| h.join("Library/Caches"))
+    } else {
+        env.xdg_cache_home
+            .clone()
+            .or_else(|| env.home.as_ref().map(|h| h.join(".cache")))
+    }
+    .map(|base| base.join("megu"))
+}
+
+fn megu_cache_root() -> Option<PathBuf> {
+    megu_cache_root_for_os(current_os_key(), &CacheEnv::from_process_env())
+}
+
+/// `blocks_1211.json` locations inside the Megu cache dir: a staged zero-setup
+/// runtime bundle first, then the flat asset a download writes beside it.
+fn megu_cache_blocks_candidates(os: &str, env: &CacheEnv) -> Vec<PathBuf> {
+    let Some(cache) = megu_cache_root_for_os(os, env) else {
+        return Vec::new();
+    };
+    vec![
+        cache
+            .join("megu-runtime/zero-setup/assets")
+            .join(BLOCKS_JSON),
+        cache.join("assets").join(BLOCKS_JSON),
+    ]
+}
+
 fn local_vanilla_jar_candidates(game_dir: &Path) -> Vec<PathBuf> {
     const VERSION_JAR: &str = "versions/1.21.1/1.21.1.jar";
     const PRISM_JAR: &str =
@@ -556,24 +626,14 @@ fn local_vanilla_jar_candidates(game_dir: &Path) -> Vec<PathBuf> {
     let mut jars = vec![game_dir.join(VERSION_JAR), game_dir.join("1.21.1.jar")];
     let get = |key| env::var_os(key).map(PathBuf::from);
     let home = get("HOME").or_else(|| get("USERPROFILE"));
-    let (launcher, data, cache) = if cfg!(target_os = "windows") {
+    let (launcher, data) = if cfg!(target_os = "windows") {
         let roaming = get("APPDATA").or_else(|| home.as_ref().map(|h| h.join("AppData/Roaming")));
-        let local = get("LOCALAPPDATA").or_else(|| home.as_ref().map(|h| h.join("AppData/Local")));
-        (
-            roaming.as_ref().map(|r| r.join(".minecraft")),
-            roaming,
-            local,
-        )
+        (roaming.as_ref().map(|r| r.join(".minecraft")), roaming)
     } else if cfg!(target_os = "macos") {
         let app = home.as_ref().map(|h| h.join("Library/Application Support"));
-        (
-            app.as_ref().map(|a| a.join("minecraft")),
-            app,
-            home.as_ref().map(|h| h.join("Library/Caches")),
-        )
+        (app.as_ref().map(|a| a.join("minecraft")), app)
     } else {
         let data = get("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local/share")));
-        let cache = get("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
         if let Some(h) = &home {
             jars.push(
                 h.join(".var/app/com.mojang.Minecraft/.minecraft")
@@ -584,7 +644,7 @@ fn local_vanilla_jar_candidates(game_dir: &Path) -> Vec<PathBuf> {
                     .join(PRISM_JAR),
             );
         }
-        (home.map(|h| h.join(".minecraft")), data, cache)
+        (home.map(|h| h.join(".minecraft")), data)
     };
     if let Some(launcher) = launcher {
         jars.push(launcher.join(VERSION_JAR));
@@ -593,8 +653,8 @@ fn local_vanilla_jar_candidates(game_dir: &Path) -> Vec<PathBuf> {
         jars.push(data.join(PRISM_JAR));
         jars.push(data.join("ModrinthApp/meta").join(VERSION_JAR));
     }
-    if let Some(cache) = cache {
-        jars.push(cache.join("megu").join(VERSION_JAR));
+    if let Some(cache) = megu_cache_root() {
+        jars.push(cache.join(VERSION_JAR));
     }
     jars
 }
@@ -625,13 +685,36 @@ fn find_zero_setup_runtime(
     vanilla_jar: Option<&Path>,
     blocks_json: Option<&Path>,
 ) -> Option<ZeroSetupRuntime> {
+    let cache_blocks =
+        megu_cache_blocks_candidates(current_os_key(), &CacheEnv::from_process_env());
+    find_zero_setup_runtime_with_cache(
+        server_bin,
+        game_dir,
+        vanilla_jar,
+        blocks_json,
+        &cache_blocks,
+    )
+}
+
+/// Zero-setup discovery with the Megu cache candidates passed in, so the search
+/// order stays testable without touching the process environment. The caller
+/// has already ruled out a complete runtime root, so `blocks_1211.json` is
+/// looked up in the runtime-root tree first and in the Megu cache dir last.
+fn find_zero_setup_runtime_with_cache(
+    server_bin: &Path,
+    game_dir: &Path,
+    vanilla_jar: Option<&Path>,
+    blocks_json: Option<&Path>,
+    cache_blocks: &[PathBuf],
+) -> Option<ZeroSetupRuntime> {
     let blocks_json = if let Some(path) = blocks_json {
         path.is_file().then(|| path.to_path_buf())?
     } else {
         runtime_root_candidates(server_bin, game_dir)
             .into_iter()
             .map(|root| root.join("assets").join(BLOCKS_JSON))
-            .find(|p| p.is_file())?
+            .chain(cache_blocks.iter().cloned())
+            .find(|path| path.is_file())?
     };
     let explicit_jar = vanilla_jar
         .map(Path::to_path_buf)
@@ -678,6 +761,9 @@ fn runtime_root_error(server_bin: &Path, game_dir: &Path) -> String {
         "\nstage the generated runtime data in one of these locations or in a direct child of {}; incomplete roots are skipped",
         bundle_dir.display()
     ));
+    error.push_str(
+        "\nzero-setup instead needs a vanilla 1.21.1.jar plus blocks_1211.json in the game dir, a Minecraft launcher install, or the megu cache dir",
+    );
     error
 }
 
@@ -1285,6 +1371,199 @@ mod tests {
         write_test_jar(&jar, &["assets/minecraft/textures/placeholder.png"]);
         assert!(find_zero_setup_runtime(&game.join("megu"), &game, Some(&jar), None).is_none());
         assert!(!game.join("saves").exists());
+        fs::remove_dir_all(game).unwrap();
+    }
+
+    /// A synthetic JAR carrying the data markers the server JAR fallback needs.
+    fn write_zero_setup_jar(path: &Path) {
+        write_test_jar(
+            path,
+            &[
+                "data/minecraft/dimension_type/overworld.json",
+                "data/minecraft/worldgen/noise_settings/overworld.json",
+                "data/minecraft/worldgen/biome/plains.json",
+                "data/minecraft/tags/block/mineable/pickaxe.json",
+            ],
+        );
+    }
+
+    fn cache_blocks_for(cache_root: &Path) -> Vec<PathBuf> {
+        megu_cache_blocks_candidates(
+            "linux",
+            &CacheEnv {
+                xdg_cache_home: Some(cache_root.to_path_buf()),
+                ..CacheEnv::default()
+            },
+        )
+    }
+
+    #[test]
+    fn megu_cache_blocks_candidates_cover_windows_macos_linux() {
+        let windows_home = PathBuf::from(r"C:\Users\player");
+        let windows_local = windows_home.join("AppData").join("Local");
+        assert_eq!(
+            megu_cache_blocks_candidates(
+                "windows",
+                &CacheEnv {
+                    home: Some(windows_home.clone()),
+                    localappdata: Some(windows_local.clone()),
+                    ..CacheEnv::default()
+                }
+            ),
+            vec![
+                windows_local.join("megu/megu-runtime/zero-setup/assets/blocks_1211.json"),
+                windows_local.join("megu/assets/blocks_1211.json"),
+            ]
+        );
+        // `%LOCALAPPDATA%` falls back to the documented `%USERPROFILE%` default.
+        assert_eq!(
+            megu_cache_blocks_candidates(
+                "windows",
+                &CacheEnv {
+                    home: Some(windows_home),
+                    ..CacheEnv::default()
+                }
+            ),
+            vec![
+                windows_local.join("megu/megu-runtime/zero-setup/assets/blocks_1211.json"),
+                windows_local.join("megu/assets/blocks_1211.json"),
+            ]
+        );
+
+        let macos_cache = Path::new("/Users/player/Library/Caches");
+        assert_eq!(
+            megu_cache_blocks_candidates(
+                "macos",
+                &CacheEnv {
+                    home: Some(PathBuf::from("/Users/player")),
+                    ..CacheEnv::default()
+                }
+            ),
+            vec![
+                macos_cache.join("megu/megu-runtime/zero-setup/assets/blocks_1211.json"),
+                macos_cache.join("megu/assets/blocks_1211.json"),
+            ]
+        );
+
+        let linux_cache = Path::new("/var/cache");
+        assert_eq!(
+            megu_cache_blocks_candidates(
+                "linux",
+                &CacheEnv {
+                    home: Some(PathBuf::from("/home/player")),
+                    xdg_cache_home: Some(linux_cache.to_path_buf()),
+                    ..CacheEnv::default()
+                }
+            ),
+            vec![
+                linux_cache.join("megu/megu-runtime/zero-setup/assets/blocks_1211.json"),
+                linux_cache.join("megu/assets/blocks_1211.json"),
+            ]
+        );
+        // Unset XDG cache root resolves to `~/.cache`.
+        let home_cache = Path::new("/home/player/.cache/megu");
+        assert_eq!(
+            megu_cache_blocks_candidates(
+                "linux",
+                &CacheEnv {
+                    home: Some(PathBuf::from("/home/player")),
+                    ..CacheEnv::default()
+                }
+            ),
+            vec![
+                home_cache.join("megu-runtime/zero-setup/assets/blocks_1211.json"),
+                home_cache.join("assets/blocks_1211.json"),
+            ]
+        );
+        assert!(megu_cache_blocks_candidates("linux", &CacheEnv::default()).is_empty());
+        // The JAR search reuses the same cache root, so both halves of
+        // zero-setup agree on where a downloaded runtime lives.
+        assert_eq!(
+            megu_cache_root_for_os(
+                "linux",
+                &CacheEnv {
+                    home: Some(PathBuf::from("/home/player")),
+                    ..CacheEnv::default()
+                }
+            ),
+            Some(PathBuf::from("/home/player/.cache/megu"))
+        );
+    }
+
+    #[test]
+    fn zero_setup_falls_back_to_megu_cache_blocks_json() {
+        let game = synthetic_root("zero-setup-cache");
+        let cache_root = game.join("cache");
+        let jar = game.join("versions/1.21.1/1.21.1.jar");
+        write_zero_setup_jar(&jar);
+        let bin = game.join("bin/megu");
+        assert!(find_runtime_root(&bin, &game).is_none());
+
+        // No runtime root and an empty cache: nothing to fall back to.
+        assert!(find_zero_setup_runtime_with_cache(
+            &bin,
+            &game,
+            Some(&jar),
+            None,
+            &cache_blocks_for(&cache_root)
+        )
+        .is_none());
+
+        let flat = cache_root.join("megu/assets").join(BLOCKS_JSON);
+        fs::create_dir_all(flat.parent().unwrap()).unwrap();
+        fs::write(&flat, b"synthetic cache block metadata").unwrap();
+        let runtime = find_zero_setup_runtime_with_cache(
+            &bin,
+            &game,
+            Some(&jar),
+            None,
+            &cache_blocks_for(&cache_root),
+        )
+        .expect("cache asset must satisfy zero-setup");
+        assert_eq!(runtime.blocks_json, absolute_path_best_effort(&flat));
+        assert_eq!(runtime.vanilla_jar, absolute_path_best_effort(&jar));
+
+        // A staged bundle under the same cache wins over the flat asset.
+        let bundled = cache_root
+            .join("megu/megu-runtime/zero-setup/assets")
+            .join(BLOCKS_JSON);
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::write(&bundled, b"synthetic bundle block metadata").unwrap();
+        let runtime = find_zero_setup_runtime_with_cache(
+            &bin,
+            &game,
+            Some(&jar),
+            None,
+            &cache_blocks_for(&cache_root),
+        )
+        .expect("cached bundle must satisfy zero-setup");
+        assert_eq!(runtime.blocks_json, absolute_path_best_effort(&bundled));
+        fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    fn zero_setup_accepts_explicit_blocks_json_with_synthetic_jar() {
+        let game = synthetic_root("zero-setup-explicit-blocks");
+        let jar = game.join("versions/1.21.1/1.21.1.jar");
+        write_zero_setup_jar(&jar);
+        let blocks = game.join("downloaded").join(BLOCKS_JSON);
+        fs::create_dir_all(blocks.parent().unwrap()).unwrap();
+        fs::write(&blocks, b"synthetic block metadata").unwrap();
+        let bin = game.join("bin/megu");
+        assert!(find_runtime_root(&bin, &game).is_none());
+
+        let runtime = find_zero_setup_runtime(&bin, &game, Some(&jar), Some(&blocks))
+            .expect("explicit blocks json plus a valid jar must launch");
+        assert_eq!(runtime.blocks_json, absolute_path_best_effort(&blocks));
+        assert_eq!(runtime.vanilla_jar, absolute_path_best_effort(&jar));
+        // A missing explicit blocks json fails closed instead of searching on.
+        assert!(find_zero_setup_runtime(
+            &bin,
+            &game,
+            Some(&jar),
+            Some(&game.join("downloaded/missing.json"))
+        )
+        .is_none());
         fs::remove_dir_all(game).unwrap();
     }
 

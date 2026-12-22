@@ -177,36 +177,171 @@ fn extracted_vanilla_pack_is_valid() -> bool {
     is_valid_extracted_vanilla_pack(&Path::new(DATAPACK_DIRECTORY).join("vanilla"))
 }
 
+/// Launcher/cache locations differ only by which environment roots they hang
+/// off, so discovery reads them once into this struct. Populating it from the
+/// process environment is the only OS-dependent part of the search.
+#[derive(Clone, Debug, Default)]
+struct JarDiscoveryEnv {
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    localappdata: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+}
+
+impl JarDiscoveryEnv {
+    fn from_process_env() -> Self {
+        let get = |key: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+        };
+        Self {
+            home: get("HOME").or_else(|| get("USERPROFILE")),
+            appdata: get("APPDATA"),
+            localappdata: get("LOCALAPPDATA"),
+            xdg_data_home: get("XDG_DATA_HOME"),
+            xdg_cache_home: get("XDG_CACHE_HOME"),
+        }
+    }
+}
+
+/// Key of the candidate list matching the running target. Unix targets other
+/// than macOS share the Linux list, which also carries the Flatpak layouts.
+fn current_jar_discovery_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Relative locations of a 1.21.1 client JAR inside each launcher/cache root.
+const VERSION_JAR: &str = "versions/1.21.1/1.21.1.jar";
+const PRISM_CLIENT_JAR: &str = "libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar";
+
+/// JAR candidates in search order: the working directory first (a manual or
+/// dev-server install), then the launcher and Megu cache locations for `os`.
+/// The list is pure so the layout of every supported OS stays pinned offline.
+fn vanilla_jar_candidates_for_os(os: &str, env: &JarDiscoveryEnv) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = ["1.21.1.jar", "server.jar", "minecraft_server.1.21.1.jar"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let home = env.home.as_ref();
+    if os == "windows" {
+        // `%APPDATA%`/`%LOCALAPPDATA%` are absent in shells that never loaded a
+        // user profile; the documented defaults under `%USERPROFILE%` still are.
+        let roaming = env
+            .appdata
+            .clone()
+            .or_else(|| home.map(|h| h.join("AppData/Roaming")));
+        let local = env
+            .localappdata
+            .clone()
+            .or_else(|| home.map(|h| h.join("AppData/Local")));
+        if let Some(roaming) = roaming {
+            push_jar_candidate(
+                &mut candidates,
+                roaming.join(".minecraft").join(VERSION_JAR),
+            );
+            push_jar_candidate(
+                &mut candidates,
+                roaming.join("PrismLauncher").join(PRISM_CLIENT_JAR),
+            );
+            push_jar_candidate(
+                &mut candidates,
+                roaming.join("ModrinthApp/meta").join(VERSION_JAR),
+            );
+        }
+        if let Some(local) = local {
+            push_jar_candidate(&mut candidates, local.join("megu").join(VERSION_JAR));
+        }
+        return candidates;
+    }
+    if os == "macos" {
+        if let Some(home) = home {
+            let app = home.join("Library/Application Support");
+            push_jar_candidate(&mut candidates, app.join("minecraft").join(VERSION_JAR));
+            push_jar_candidate(
+                &mut candidates,
+                app.join("PrismLauncher").join(PRISM_CLIENT_JAR),
+            );
+            push_jar_candidate(
+                &mut candidates,
+                app.join("ModrinthApp/meta").join(VERSION_JAR),
+            );
+            push_jar_candidate(
+                &mut candidates,
+                home.join("Library/Caches/megu").join(VERSION_JAR),
+            );
+        }
+        return candidates;
+    }
+    let data = env
+        .xdg_data_home
+        .clone()
+        .or_else(|| home.map(|h| h.join(".local/share")));
+    let cache = env
+        .xdg_cache_home
+        .clone()
+        .or_else(|| home.map(|h| h.join(".cache")));
+    if let Some(home) = home {
+        push_jar_candidate(&mut candidates, home.join(".minecraft").join(VERSION_JAR));
+        push_jar_candidate(
+            &mut candidates,
+            home.join(".var/app/com.mojang.Minecraft/.minecraft")
+                .join(VERSION_JAR),
+        );
+    }
+    if let Some(data) = data.as_ref() {
+        push_jar_candidate(
+            &mut candidates,
+            data.join("PrismLauncher").join(PRISM_CLIENT_JAR),
+        );
+    }
+    if let Some(home) = home {
+        push_jar_candidate(
+            &mut candidates,
+            home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher")
+                .join(PRISM_CLIENT_JAR),
+        );
+    }
+    if let Some(data) = data.as_ref() {
+        push_jar_candidate(
+            &mut candidates,
+            data.join("ModrinthApp/meta").join(VERSION_JAR),
+        );
+    }
+    if let Some(cache) = cache {
+        push_jar_candidate(&mut candidates, cache.join("megu").join(VERSION_JAR));
+    }
+    if let Some(data) = data.as_ref() {
+        push_jar_candidate(&mut candidates, data.join("megu").join(VERSION_JAR));
+    }
+    candidates
+}
+
+fn push_jar_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidates.contains(&candidate) {
+        candidates.push(candidate);
+    }
+}
+
 fn discover_vanilla_jar() -> Option<(PathBuf, VanillaJarDataFallback)> {
     if let Some(configured) = std::env::var_os("MEGU_VANILLA_JAR") {
         // An explicit override is authoritative: report its failure rather than silently
         // falling through to a different installation the operator did not ask for.
         return usable_vanilla_jar(&PathBuf::from(configured));
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
-    let local = ["1.21.1.jar", "server.jar", "minecraft_server.1.21.1.jar"]
-        .into_iter()
-        .map(PathBuf::from);
-    let installed = home
-        .into_iter()
-        .map(|h| h.join(".minecraft/versions/1.21.1/1.21.1.jar"))
-        .chain(
-            xdg.into_iter()
-                .map(|x| x.join("megu/versions/1.21.1/1.21.1.jar")),
-        );
-    let mut seen = std::collections::HashSet::new();
-    for path in local.chain(installed) {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        if let Some(found) = usable_vanilla_jar(&path) {
-            return Some(found);
-        }
-    }
-    None
+    vanilla_jar_candidates_for_os(
+        current_jar_discovery_os(),
+        &JarDiscoveryEnv::from_process_env(),
+    )
+    .into_iter()
+    .find_map(|path| usable_vanilla_jar(&path))
 }
 
 fn vanilla_jar_data() -> Option<&'static VanillaJarDataFallback> {
@@ -493,6 +628,140 @@ mod jar_datapack_tests {
                 false,
             ),
         ]
+    }
+
+    fn jar_env(home: Option<&str>) -> JarDiscoveryEnv {
+        JarDiscoveryEnv {
+            home: home.map(PathBuf::from),
+            ..JarDiscoveryEnv::default()
+        }
+    }
+
+    /// The three working-directory JARs a manual/dev install drops next to the
+    /// server, always searched before any launcher location.
+    fn local_jar_candidates() -> Vec<PathBuf> {
+        ["1.21.1.jar", "server.jar", "minecraft_server.1.21.1.jar"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    #[test]
+    fn windows_jar_candidates_cover_launchers_and_megu_cache() {
+        let home = PathBuf::from(r"C:\Users\player");
+        let roaming = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let env = JarDiscoveryEnv {
+            home: Some(home),
+            appdata: Some(roaming.clone()),
+            localappdata: Some(local.clone()),
+            ..JarDiscoveryEnv::default()
+        };
+        let mut expected = local_jar_candidates();
+        expected.extend([
+            roaming.join(".minecraft/versions/1.21.1/1.21.1.jar"),
+            roaming.join(
+                "PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            ),
+            roaming.join("ModrinthApp/meta/versions/1.21.1/1.21.1.jar"),
+            local.join("megu/versions/1.21.1/1.21.1.jar"),
+        ]);
+        assert_eq!(vanilla_jar_candidates_for_os("windows", &env), expected);
+        // `%APPDATA%`/`%LOCALAPPDATA%` fall back to the documented
+        // `%USERPROFILE%\AppData\...` defaults instead of losing the entries.
+        assert_eq!(
+            vanilla_jar_candidates_for_os("windows", &jar_env(Some(r"C:\Users\player"))),
+            expected
+        );
+    }
+
+    #[test]
+    fn macos_jar_candidates_cover_launchers_and_megu_cache() {
+        let env = jar_env(Some("/Users/player"));
+        let app = Path::new("/Users/player/Library/Application Support");
+        let mut expected = local_jar_candidates();
+        expected.extend([
+            app.join("minecraft/versions/1.21.1/1.21.1.jar"),
+            app.join(
+                "PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            ),
+            app.join("ModrinthApp/meta/versions/1.21.1/1.21.1.jar"),
+            Path::new("/Users/player/Library/Caches/megu/versions/1.21.1/1.21.1.jar").to_path_buf(),
+        ]);
+        assert_eq!(vanilla_jar_candidates_for_os("macos", &env), expected);
+    }
+
+    #[test]
+    fn linux_jar_candidates_cover_flatpak_launchers_and_megu_cache() {
+        let env = JarDiscoveryEnv {
+            home: Some(PathBuf::from("/home/player")),
+            xdg_data_home: Some(PathBuf::from("/data/share")),
+            xdg_cache_home: Some(PathBuf::from("/var/cache")),
+            ..JarDiscoveryEnv::default()
+        };
+        let mut expected = local_jar_candidates();
+        expected.extend([
+            PathBuf::from("/home/player/.minecraft/versions/1.21.1/1.21.1.jar"),
+            PathBuf::from(
+                "/home/player/.var/app/com.mojang.Minecraft/.minecraft/versions/1.21.1/1.21.1.jar",
+            ),
+            PathBuf::from(
+                "/data/share/PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            ),
+            PathBuf::from(
+                "/home/player/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            ),
+            PathBuf::from("/data/share/ModrinthApp/meta/versions/1.21.1/1.21.1.jar"),
+            PathBuf::from("/var/cache/megu/versions/1.21.1/1.21.1.jar"),
+            PathBuf::from("/data/share/megu/versions/1.21.1/1.21.1.jar"),
+        ]);
+        assert_eq!(vanilla_jar_candidates_for_os("linux", &env), expected);
+        // Unset XDG roots resolve to the documented per-user defaults.
+        let defaults = vanilla_jar_candidates_for_os("linux", &jar_env(Some("/home/player")));
+        assert!(defaults.contains(&PathBuf::from(
+            "/home/player/.local/share/PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar"
+        )));
+        assert!(defaults.contains(&PathBuf::from(
+            "/home/player/.cache/megu/versions/1.21.1/1.21.1.jar"
+        )));
+        assert!(defaults.contains(&PathBuf::from(
+            "/home/player/.local/share/megu/versions/1.21.1/1.21.1.jar"
+        )));
+    }
+
+    #[test]
+    fn jar_candidates_deduplicate_shared_cache_roots_and_need_no_home() {
+        // A cache root that is also the data root must not be searched twice.
+        let env = JarDiscoveryEnv {
+            home: Some(PathBuf::from("/home/player")),
+            xdg_data_home: Some(PathBuf::from("/shared")),
+            xdg_cache_home: Some(PathBuf::from("/shared")),
+            ..JarDiscoveryEnv::default()
+        };
+        let candidates = vanilla_jar_candidates_for_os("linux", &env);
+        let shared = Path::new("/shared/megu/versions/1.21.1/1.21.1.jar");
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|path| path.as_path() == shared)
+                .count(),
+            1
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            candidates.len()
+        );
+        // Without any home root only the working-directory JARs remain.
+        for os in ["windows", "macos", "linux"] {
+            assert_eq!(
+                vanilla_jar_candidates_for_os(os, &JarDiscoveryEnv::default()),
+                local_jar_candidates(),
+                "{os}"
+            );
+        }
     }
 
     #[test]

@@ -2614,6 +2614,161 @@ fn spawn_deferred_asset_resolver(
 }
 
 // ---------------------------------------------------------------------------
+// Off-thread singleplayer launch
+// ---------------------------------------------------------------------------
+
+/// Stage one singleplayer launch worker publishes to the UI thread. `S` is the
+/// launched server guard; the parameter keeps the state machine testable
+/// without spawning a real `megu` child process.
+enum SingleplayerLaunchProgress<S> {
+    /// Still running; the text is the human-readable step in progress.
+    Launching(String),
+    Ready(Box<S>),
+    Failed(String),
+}
+
+/// One [`PendingSingleplayerLaunch::poll`] result.
+enum LaunchStep<S> {
+    /// Still launching — carries the status text only when it just changed, so
+    /// a multi-second spawn does not rewrite the status line every turn.
+    Working(Option<String>),
+    Ready(Box<S>),
+    Failed(String),
+}
+
+/// Pollable handle for the launch worker `start_singleplayer_world` starts.
+///
+/// `integrated::launch` performs the HTTP `blocks_1211.json` bootstrap, spawns
+/// the `megu` child and polls its loopback socket for up to 15 s. Running that
+/// on the winit thread is what made Wayland and Windows mark the window "Not
+/// Responding", so every one of those steps lives on `megu-sp-launch` and the
+/// event loop only ever reads the published stage.
+struct PendingSingleplayerLaunch<S = integrated::SingleplayerServer> {
+    world: String,
+    stage: Arc<Mutex<SingleplayerLaunchProgress<S>>>,
+    /// Last stage line already shown, so identical text is not re-reported.
+    reported: Option<String>,
+}
+
+impl<S> PendingSingleplayerLaunch<S> {
+    fn new(world: String, stage: Arc<Mutex<SingleplayerLaunchProgress<S>>>) -> Self {
+        Self {
+            world,
+            stage,
+            reported: None,
+        }
+    }
+
+    /// Non-blocking read of the worker's stage. A terminal stage is taken
+    /// exactly once — the slot resets to `Launching` — so a repeated poll can
+    /// never hand the same server guard out twice. A poisoned lock (the worker
+    /// panicked mid-publish) is tolerated: the published stage is the data the
+    /// UI needs, not an invariant worth aborting the world launch over.
+    fn poll(&mut self) -> LaunchStep<S> {
+        let mut guard = self.stage.lock().unwrap_or_else(|err| err.into_inner());
+        match std::mem::replace(
+            &mut *guard,
+            SingleplayerLaunchProgress::Launching(String::new()),
+        ) {
+            SingleplayerLaunchProgress::Launching(text) => {
+                let changed = !text.is_empty() && self.reported.as_deref() != Some(text.as_str());
+                if changed {
+                    self.reported = Some(text.clone());
+                }
+                *guard = SingleplayerLaunchProgress::Launching(text.clone());
+                if changed {
+                    LaunchStep::Working(Some(text))
+                } else {
+                    LaunchStep::Working(None)
+                }
+            }
+            SingleplayerLaunchProgress::Ready(server) => LaunchStep::Ready(server),
+            SingleplayerLaunchProgress::Failed(reason) => LaunchStep::Failed(reason),
+        }
+    }
+}
+
+impl PendingSingleplayerLaunch<integrated::SingleplayerServer> {
+    /// Start the `megu-sp-launch` worker for `world`. Every blocking step runs
+    /// there; the returned handle is polled from `about_to_wait`. A worker that
+    /// cannot start publishes `Failed` instead, so the launch still reports a
+    /// reason rather than hanging in `Launching` forever.
+    fn begin(
+        world: String,
+        config: GpuCliConfig,
+        settings: ClientSettings,
+        game_mode: &'static str,
+        difficulty: &'static str,
+        hardcore: bool,
+        blocks_json: Option<std::path::PathBuf>,
+    ) -> Self {
+        let stage = Arc::new(Mutex::new(SingleplayerLaunchProgress::Launching(format!(
+            "Starting world '{world}' — launching the integrated server"
+        ))));
+        let worker_stage = Arc::clone(&stage);
+        let worker_world = world.clone();
+        // Process-global policy env is set here, on the UI thread, before the
+        // worker exists; `megu` inherits it when the worker spawns the child.
+        GpuApp::apply_integrated_server_env(&settings);
+        let spawned = thread::Builder::new()
+            .name("megu-sp-launch".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    GpuApp::launch_singleplayer_with_blocks(
+                        &config,
+                        &worker_world,
+                        &settings,
+                        Some(game_mode),
+                        Some(difficulty),
+                        hardcore,
+                        blocks_json.as_deref(),
+                    )
+                }));
+                let progress = match outcome {
+                    Ok(Ok(server)) => SingleplayerLaunchProgress::Ready(Box::new(server)),
+                    Ok(Err(reason)) => SingleplayerLaunchProgress::Failed(reason),
+                    Err(_) => SingleplayerLaunchProgress::Failed(
+                        "the singleplayer launch worker crashed".to_owned(),
+                    ),
+                };
+                *worker_stage.lock().unwrap_or_else(|err| err.into_inner()) = progress;
+            })
+            .is_ok();
+        if !spawned {
+            *stage.lock().unwrap_or_else(|err| err.into_inner()) =
+                SingleplayerLaunchProgress::Failed(
+                    "the singleplayer launch thread could not start".to_owned(),
+                );
+        }
+        Self::new(world, stage)
+    }
+}
+
+/// Human-readable integrated-launch failure. The zero-setup runtime needs both
+/// a 1.21.1 client JAR and `blocks_1211.json`; naming whichever is missing (and
+/// the bootstrap error that produced it) is what turns a raw "no runtime root"
+/// string into a message the player can act on.
+fn singleplayer_launch_error_message(
+    vanilla_jar_missing: bool,
+    blocks_error: Option<&str>,
+    launch_error: &str,
+) -> String {
+    if vanilla_jar_missing {
+        format!(
+            "Minecraft 1.21.1 client JAR not found — Megu downloads it on first \
+             launch, so check the connection and retry ({launch_error})"
+        )
+    } else if let Some(blocks_error) = blocks_error {
+        format!(
+            "blocks_1211.json could not be downloaded — check the connection and \
+             retry ({blocks_error}; {launch_error})"
+        )
+    } else {
+        launch_error.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Background disk lane
 //
 // Every filesystem action a frame or input handler reaches — `options.txt`
@@ -3532,6 +3687,14 @@ pub struct GpuApp {
     /// found; polled non-blockingly from the event loop.
     vanilla_bootstrap: Option<crate::vanilla_bootstrap::VanillaJarBootstrap>,
     server_blocks_bootstrap: Option<crate::vanilla_bootstrap::VanillaJarBootstrap>,
+    /// Verified `blocks_1211.json` the background worker installed, carried
+    /// into integrated-server launches so the UI thread never re-downloads it.
+    bootstrapped_blocks_json: Option<std::path::PathBuf>,
+    /// Human-readable reason the last `blocks_1211.json` bootstrap failed.
+    server_blocks_error: Option<String>,
+    /// In-flight `start_singleplayer_world` launch worker, polled from
+    /// `about_to_wait` — the UI thread never waits on the server spawn.
+    pending_singleplayer_launch: Option<PendingSingleplayerLaunch>,
     /// `true` once the bootstrap was spawned (or deliberately skipped) so
     /// a `Failed` download is not retried on every surface re-creation.
     bootstrap_attempted: bool,
@@ -4888,6 +5051,9 @@ impl GpuApp {
             friend_join_sas: None,
             vanilla_bootstrap: None,
             server_blocks_bootstrap: None,
+            bootstrapped_blocks_json: None,
+            server_blocks_error: None,
+            pending_singleplayer_launch: None,
             bootstrap_attempted: false,
             bootstrap_version: String::new(),
             bootstrap_banner: None,
@@ -5852,7 +6018,12 @@ impl GpuApp {
     /// but no complete Mojang object store. Resolve metadata and fill that
     /// store off-thread, then reload the runtime bundle in-place (P1.1).
     fn ensure_vanilla_assets_bootstrap(&mut self) {
-        if self.server_blocks_bootstrap.is_none() && crate::vanilla_bootstrap::auto_fetch_enabled()
+        // `server_blocks_error` doubles as the no-retry latch: the launch worker
+        // resolves the table inline when the cache bootstrap failed, so a second
+        // request from here would only re-download and re-report the same reason.
+        if self.server_blocks_bootstrap.is_none()
+            && self.server_blocks_error.is_none()
+            && crate::vanilla_bootstrap::auto_fetch_enabled()
         {
             let game_dir = self
                 .config
@@ -5929,6 +6100,38 @@ impl GpuApp {
                 self.status_line(format!("Vanilla asset bundle download: {reason}"));
             }
             P::FetchingIndex | P::Downloading { .. } => {}
+        }
+    }
+
+    /// Non-blocking poll of the background `blocks_1211.json` worker, called
+    /// once per event-loop turn from `about_to_wait`. It used to be spawned in
+    /// `ensure_vanilla_assets_bootstrap` and never polled, so a first-launch
+    /// download left no path for the launch to use and a failure vanished
+    /// entirely. The verified path now lands in
+    /// `bootstrapped_blocks_json`, a failure in `server_blocks_error`, and both
+    /// are reported where the player can see them.
+    fn poll_server_blocks_bootstrap(&mut self) {
+        let Some(progress) = self
+            .server_blocks_bootstrap
+            .as_ref()
+            .map(crate::vanilla_bootstrap::VanillaJarBootstrap::progress)
+        else {
+            return;
+        };
+        use crate::vanilla_bootstrap::BootstrapProgress as P;
+        match progress {
+            P::Ready(blocks_json) => {
+                self.server_blocks_bootstrap = None;
+                self.bootstrapped_blocks_json = Some(blocks_json);
+                self.server_blocks_error = None;
+            }
+            P::Failed(reason) => {
+                self.server_blocks_bootstrap = None;
+                self.bootstrapped_blocks_json = None;
+                self.status_line(format!("Block metadata download: {reason}"));
+                self.server_blocks_error = Some(reason);
+            }
+            _ => {}
         }
     }
 
@@ -10171,6 +10374,56 @@ impl GpuApp {
         difficulty: Option<&str>,
         hardcore: bool,
     ) -> Result<integrated::SingleplayerServer, String> {
+        Self::apply_integrated_server_env(settings);
+        Self::launch_singleplayer_with_blocks(
+            config, world, settings, game_mode, difficulty, hardcore, None,
+        )
+    }
+
+    /// Policy environment every spawned `megu` child inherits: the
+    /// `MEGU_DIRECTIONAL_SHADOW_LIGHT` the server reads at boot
+    /// (`[server] directional_shadow_light` in server.toml fills the same var)
+    /// and the opt-in unloaded-chunk catch-up lane `MEGU_LAZY_CATCHUP`. The
+    /// spawn path is shared by singleplayer, friend-relay hosting and world
+    /// restarts, so the Settings toggles reach all of them with no config-file
+    /// edit.
+    ///
+    /// Called on the thread that owns the spawn decision, never from inside a
+    /// worker: `std::env::set_var` mutates process-global state that other
+    /// threads read concurrently.
+    fn apply_integrated_server_env(settings: &ClientSettings) {
+        std::env::set_var(
+            "MEGU_DIRECTIONAL_SHADOW_LIGHT",
+            directional_shadow_light_env_value(settings.directional_shadow_gameplay),
+        );
+        std::env::set_var(
+            "MEGU_LAZY_CATCHUP",
+            lazy_catchup_env_value(settings.lazy_catchup_gameplay),
+        );
+    }
+
+    /// [`Self::launch_singleplayer`] with an already-bootstrapped
+    /// `blocks_1211.json`. `Some(path)` reuses the table
+    /// `poll_server_blocks_bootstrap` finished downloading; `None` resolves it
+    /// inline, which is what `--quickPlaySingleplayer` startup and world
+    /// restarts still need.
+    ///
+    /// A failed resolution is carried into the returned error instead of being
+    /// dropped with `.ok()`: `launch_with_runtime_assets` can then only report
+    /// a missing runtime root, which names neither the missing client JAR nor
+    /// the failed metadata download that actually caused it.
+    ///
+    /// The caller applies [`Self::apply_integrated_server_env`] first, so this
+    /// body is safe to run on `megu-sp-launch`.
+    fn launch_singleplayer_with_blocks(
+        config: &GpuCliConfig,
+        world: &str,
+        settings: &ClientSettings,
+        game_mode: Option<&str>,
+        difficulty: Option<&str>,
+        hardcore: bool,
+        blocks_json: Option<&std::path::Path>,
+    ) -> Result<integrated::SingleplayerServer, String> {
         let mut cli = megu_client::cli::CliConfig::default();
         cli.quick_play_singleplayer = Some(world.to_owned());
         cli.server_bin = config.server_bin.clone();
@@ -10180,24 +10433,6 @@ impl GpuApp {
         cli.difficulty = difficulty.map(str::to_owned);
         cli.hardcore = hardcore;
         cli.client_settings = settings.clone();
-        // The child server reads `MEGU_DIRECTIONAL_SHADOW_LIGHT` at boot
-        // ([server] `directional_shadow_light` in server.toml fills the
-        // same var). `integrated::launch` never sets it, so the spawned
-        // `megu` inherits this process env — the Settings → Video toggle
-        // reaches local/hosted worlds with no config-file edit. The same
-        // spawn path serves friend-relay hosting, so the policy applies
-        // to every world this client hosts.
-        std::env::set_var(
-            "MEGU_DIRECTIONAL_SHADOW_LIGHT",
-            directional_shadow_light_env_value(settings.directional_shadow_gameplay),
-        );
-        // Same spawn path for the opt-in unloaded-chunk catch-up lane:
-        // `MEGU_LAZY_CATCHUP` reaches `server_config_boot` through the
-        // inherited environment.
-        std::env::set_var(
-            "MEGU_LAZY_CATCHUP",
-            lazy_catchup_env_value(settings.lazy_catchup_gameplay),
-        );
         if integrated::has_complete_runtime(&cli) {
             return integrated::launch(&cli);
         }
@@ -10214,9 +10449,25 @@ impl GpuApp {
             .game_dir
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let blocks_json =
-            crate::vanilla_bootstrap::discover_or_bootstrap_blocks_json(&game_dir).ok();
-        integrated::launch_with_runtime_assets(&cli, vanilla_jar.as_deref(), blocks_json.as_deref())
+        let (resolved_blocks, blocks_error) = match blocks_json {
+            Some(path) => (Some(path.to_path_buf()), None),
+            None => match crate::vanilla_bootstrap::discover_or_bootstrap_blocks_json(&game_dir) {
+                Ok(path) => (Some(path), None),
+                Err(reason) => (None, Some(reason)),
+            },
+        };
+        integrated::launch_with_runtime_assets(
+            &cli,
+            vanilla_jar.as_deref(),
+            resolved_blocks.as_deref(),
+        )
+        .map_err(|launch_error| {
+            singleplayer_launch_error_message(
+                vanilla_jar.is_none(),
+                blocks_error.as_deref(),
+                &launch_error,
+            )
+        })
     }
 
     /// Title Singleplayer: launch the integrated loopback world named by
@@ -10248,37 +10499,93 @@ impl GpuApp {
         (game_mode, difficulty, hardcore)
     }
 
-    /// Singleplayer world-select/"Create & Play": launch the integrated
-    /// server for `world` (fail-closed `validate_world_name` inside
-    /// `integrated::launch`), honoring the UI seed when given and
-    /// falling back to `--seed` otherwise, then connect to it. New-world
-    /// launches carry the Create World form's game-mode/difficulty payload;
-    /// preexisting world-row launches keep the historical UI defaults.
+    /// Singleplayer world-select/"Create & Play": start the integrated server
+    /// for `world` on `megu-sp-launch` (fail-closed `validate_world_name` runs
+    /// here first), honoring the UI seed when given and falling back to
+    /// `--seed` otherwise. New-world launches carry the Create World form's
+    /// game-mode/difficulty payload; preexisting world-row launches keep the
+    /// historical UI defaults.
+    ///
+    /// The spawn itself — `blocks_1211.json` bootstrap, `megu` child, bounded
+    /// loopback readiness probe — is blocking work the winit thread must never
+    /// do: [`Self::poll_pending_singleplayer_launch`] connects once it lands.
     fn start_singleplayer_world(
         &mut self,
         world: &str,
         seed: Option<i64>,
         create_options: Option<WorldLaunchOptions>,
     ) -> Result<(), String> {
+        // A second Play click while a launch is in flight would spawn a second
+        // `megu` child on the same world save. Ignoring the click is the
+        // correct answer, not an error banner.
+        if self.pending_singleplayer_launch.is_some() {
+            return Ok(());
+        }
+        // Fail closed before any thread exists: an invalid name can only end in
+        // a worker that dies on its own validation.
+        integrated::validate_world_name(world)?;
+        // First launch downloads the 1.21.1 client JAR in the background. The
+        // zero-setup runtime cannot boot without it, so say exactly that
+        // instead of letting the launch worker fail with "no runtime root".
+        if self.vanilla_bootstrap.is_some() {
+            let message =
+                "Downloading Minecraft 1.21.1 assets — please wait a moment and try again";
+            self.status_line(message);
+            return Err(message.to_owned());
+        }
         let mut config = self.config.clone();
         config.seed = seed.or(config.seed);
         let options = create_options.unwrap_or_else(|| self.ui.singleplayer.launch_options());
         let (game_mode, difficulty, hardcore) = Self::singleplayer_wire_options(options);
-        let server = Self::launch_singleplayer(
-            &config,
-            world,
-            &self.persisted_settings,
-            Some(game_mode),
-            Some(difficulty),
+        self.status_line(format!("Starting world '{world}'..."));
+        self.pending_singleplayer_launch = Some(PendingSingleplayerLaunch::begin(
+            world.to_owned(),
+            config,
+            self.persisted_settings.clone(),
+            game_mode,
+            difficulty,
             hardcore,
-        )?;
-        let addr = server.addr();
-        self.singleplayer_server = Some(server);
-        self.active_singleplayer_world = Some(world.to_owned());
-        self.load_host_anticheat_for_world(world);
-        self.connect_to(addr.ip().to_string(), addr.port());
-        self.maybe_start_friend_share();
+            self.bootstrapped_blocks_json.clone(),
+        ));
         Ok(())
+    }
+
+    /// Non-blocking poll of [`Self::start_singleplayer_world`]'s worker, called
+    /// once per event-loop turn from `about_to_wait`. `Ready` attaches the
+    /// server, mirrors the world's host settings and connects; `Failed` reports
+    /// the reason through the same status line the synchronous path used.
+    fn poll_pending_singleplayer_launch(&mut self) {
+        let Some(step) = self
+            .pending_singleplayer_launch
+            .as_mut()
+            .map(PendingSingleplayerLaunch::poll)
+        else {
+            return;
+        };
+        let Some(world) = self
+            .pending_singleplayer_launch
+            .as_ref()
+            .map(|pending| pending.world.clone())
+        else {
+            return;
+        };
+        match step {
+            LaunchStep::Working(Some(line)) => self.status_line(line),
+            LaunchStep::Working(None) => {}
+            LaunchStep::Ready(server) => {
+                self.pending_singleplayer_launch = None;
+                let addr = server.addr();
+                self.singleplayer_server = Some(*server);
+                self.active_singleplayer_world = Some(world.clone());
+                self.load_host_anticheat_for_world(&world);
+                self.connect_to(addr.ip().to_string(), addr.port());
+                self.maybe_start_friend_share();
+            }
+            LaunchStep::Failed(reason) => {
+                self.pending_singleplayer_launch = None;
+                self.status_line(format!("Singleplayer {world:?}: {reason}"));
+            }
+        }
     }
 
     /// `<gameDir>/saves/<world>` for the currently hosted singleplayer
@@ -18580,6 +18887,12 @@ impl ApplicationHandler for GpuApp {
         // still lands `Ready` and re-arms asset discovery.
         self.poll_vanilla_bootstrap();
         self.poll_vanilla_assets_bootstrap();
+        // The 1.21.1 block table and the singleplayer launch worker are the
+        // two other background lanes a first launch depends on; both are polled
+        // here so neither a download nor a `megu` spawn ever runs on this
+        // thread.
+        self.poll_server_blocks_bootstrap();
+        self.poll_pending_singleplayer_launch();
         self.poll_missing_dependency_workers();
         self.poll_plamo_worker();
         self.poll_live_mod_sync_diff();
@@ -23744,6 +24057,184 @@ mod tests {
             app.tick_toasts(1.0);
         }
         assert!(app.ui.toasts.is_empty());
+    }
+
+    // -- non-blocking singleplayer launch ----------------------------------
+
+    /// The launch stage is polled once per transition and a terminal payload is
+    /// handed out exactly once, so `poll_pending_singleplayer_launch` can never
+    /// attach the same server guard twice or lose a failure.
+    #[test]
+    fn singleplayer_launch_stage_reports_each_transition_once() {
+        let stage = Arc::new(Mutex::new(SingleplayerLaunchProgress::<u32>::Launching(
+            "starting the integrated server".to_owned(),
+        )));
+        let mut pending =
+            PendingSingleplayerLaunch::new("New World".to_owned(), Arc::clone(&stage));
+        assert_eq!(pending.world, "New World");
+        match pending.poll() {
+            LaunchStep::Working(Some(line)) => assert_eq!(line, "starting the integrated server"),
+            _ => panic!("the first poll reports the current step"),
+        }
+        assert!(
+            matches!(pending.poll(), LaunchStep::Working(None)),
+            "an unchanged step must not rewrite the status line every turn"
+        );
+
+        *stage.lock().unwrap_or_else(|err| err.into_inner()) =
+            SingleplayerLaunchProgress::Ready(Box::new(7u32));
+        match pending.poll() {
+            LaunchStep::Ready(server) => assert_eq!(*server, 7),
+            _ => panic!("a finished worker reports Ready"),
+        }
+        assert!(
+            matches!(pending.poll(), LaunchStep::Working(None)),
+            "a taken server guard is never handed out twice"
+        );
+
+        *stage.lock().unwrap_or_else(|err| err.into_inner()) =
+            SingleplayerLaunchProgress::Failed("cannot find the megu server binary".to_owned());
+        match pending.poll() {
+            LaunchStep::Failed(reason) => assert!(reason.contains("megu server binary")),
+            _ => panic!("a failed worker reports its reason"),
+        }
+        assert!(matches!(pending.poll(), LaunchStep::Working(None)));
+    }
+
+    /// A worker that panics mid-publish poisons the stage mutex; the poll must
+    /// still read the published failure instead of aborting the world launch.
+    #[test]
+    fn a_poisoned_launch_stage_still_reports_its_failure() {
+        let stage = Arc::new(Mutex::new(SingleplayerLaunchProgress::<u32>::Launching(
+            "spawning".to_owned(),
+        )));
+        let poison = Arc::clone(&stage);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap_or_else(|err| err.into_inner());
+            panic!("poison the launch stage");
+        })
+        .join();
+        *stage.lock().unwrap_or_else(|err| err.into_inner()) =
+            SingleplayerLaunchProgress::Failed("megu exited during startup".to_owned());
+        let mut pending = PendingSingleplayerLaunch::new("New World".to_owned(), stage);
+        match pending.poll() {
+            LaunchStep::Failed(reason) => assert!(reason.contains("megu exited during startup")),
+            _ => panic!("a poisoned stage must still report Failed"),
+        }
+    }
+
+    /// Clicking Play twice must not spawn a second `megu` child against the same
+    /// world save: the second click is absorbed while a launch is in flight.
+    #[test]
+    fn a_second_play_click_never_starts_a_second_launch() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let stage = Arc::new(Mutex::new(SingleplayerLaunchProgress::Launching(
+            "starting the integrated server".to_owned(),
+        )));
+        app.pending_singleplayer_launch = Some(PendingSingleplayerLaunch::new(
+            "New World".to_owned(),
+            Arc::clone(&stage),
+        ));
+        assert_eq!(
+            app.start_singleplayer_world("New World", Some(1), None),
+            Ok(())
+        );
+        assert_eq!(
+            app.pending_singleplayer_launch
+                .as_ref()
+                .map(|pending| pending.world.as_str()),
+            Some("New World")
+        );
+        let untouched = {
+            let guard = stage.lock().unwrap_or_else(|err| err.into_inner());
+            matches!(&*guard, SingleplayerLaunchProgress::Launching(text)
+                if text.as_str() == "starting the integrated server")
+        };
+        assert!(untouched, "the in-flight worker is left alone");
+    }
+
+    /// An invalid world name fails closed on the UI thread, before any launch
+    /// worker (and therefore any `megu` child) exists.
+    #[test]
+    fn an_invalid_world_name_fails_before_a_launch_worker_starts() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let error = app
+            .start_singleplayer_world("../escape", None, None)
+            .expect_err("path traversal is not a world name");
+        assert!(error.contains("invalid"), "{error}");
+        assert!(app.pending_singleplayer_launch.is_none());
+        assert!(app.singleplayer_server.is_none());
+    }
+
+    /// The `blocks_1211.json` worker was spawned and never polled, so both its
+    /// success and its failure vanished. The poll must record exactly one of
+    /// them, and a failure must reach the status line the player reads.
+    #[test]
+    fn a_failed_blocks_bootstrap_is_reported_not_swallowed() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let dir = std::env::temp_dir().join(format!(
+            "megu-window-blocks-bootstrap-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let Some(handle) = crate::vanilla_bootstrap::spawn_server_blocks_bootstrap(&dir) else {
+            panic!("the blocks bootstrap worker must start");
+        };
+        app.server_blocks_bootstrap = Some(handle);
+        for _ in 0..2_000 {
+            let terminal = app
+                .server_blocks_bootstrap
+                .as_ref()
+                .is_some_and(|handle| handle.progress().is_terminal());
+            if terminal {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.poll_server_blocks_bootstrap();
+        assert!(app.server_blocks_bootstrap.is_none());
+        match (
+            app.bootstrapped_blocks_json.as_ref(),
+            app.server_blocks_error.as_deref(),
+        ) {
+            (Some(path), None) => assert!(path.ends_with("blocks_1211.json")),
+            (None, Some(reason)) => {
+                assert!(
+                    app.ui.title_status.as_deref().is_some_and(|line| {
+                        line.starts_with("Block metadata download")
+                    }),
+                    "{:?}",
+                    app.ui.title_status
+                );
+                assert!(reason.contains("auto-fetch is disabled"), "{reason}");
+            }
+            other => panic!("exactly one outcome must be recorded: {other:?}"),
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A failed bootstrap is named in the launch error instead of being dropped
+    /// with `.ok()`, which used to leave only "no runtime root" behind.
+    #[test]
+    fn a_launch_failure_names_the_missing_runtime_input() {
+        assert_eq!(
+            singleplayer_launch_error_message(false, None, "no runtime root"),
+            "no runtime root"
+        );
+        let missing_jar =
+            singleplayer_launch_error_message(true, Some("offline"), "no runtime root");
+        assert!(missing_jar.contains("Minecraft 1.21.1 client JAR"), "{missing_jar}");
+        assert!(missing_jar.contains("no runtime root"), "{missing_jar}");
+        let missing_blocks = singleplayer_launch_error_message(
+            false,
+            Some("blocks_1211.json SHA-256 mismatch"),
+            "no runtime root",
+        );
+        assert!(
+            missing_blocks.contains("blocks_1211.json could not be downloaded"),
+            "{missing_blocks}"
+        );
+        assert!(missing_blocks.contains("SHA-256 mismatch"), "{missing_blocks}");
     }
 
     /// Opt-in chat scroll lock: a reader scrolled up keeps their place while

@@ -116,6 +116,7 @@ GATES = (
     "tests/install_linux_test.py",
     "tests/install_macos_test.py",
     "tests/install_windows_test.py",
+    "tests/zero_setup_singleplayer_test.py --self-test",
     "tests/startup_bench_test.py",
     "tests/cf5_pixel_proof_test.py",
     "tests/client_visual_smoke_test.py",

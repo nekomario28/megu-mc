@@ -157,9 +157,13 @@ FRESH_WORLD_SPAWN_MARKERS = (
     "safe world spawn at",
 )
 
-# Stderr text that must never appear during a clean session.
+# Stderr text that must never appear during a clean session. Note that Megu's
+# clean listener-shutdown summary prints `panicked=0`; we match actual panic
+# reports and non-zero panic counters instead of the bare substring `panic`.
 FATAL_STDERR_MARKERS = (
-    "panic",
+    "panicked at",
+    "panic:",
+    "fatal runtime error",
     "world save failed",
     "configuration exchange not ready",
     "missing config_packets.bin and no complete vanilla datapack stream",
@@ -444,6 +448,7 @@ def decode_join_game(body):
         reader.string()   # death dimension name
         reader.take(8)    # death location
     portal_cooldown = reader.varint()
+    enforces_secure_chat = reader.boolean()
     reader.end()
     return {
         "entity_id": entity_id,
@@ -463,6 +468,7 @@ def decode_join_game(body):
         "is_debug": is_debug,
         "is_flat": is_flat,
         "portal_cooldown": portal_cooldown,
+        "enforces_secure_chat": enforces_secure_chat,
     }
 
 
@@ -1035,8 +1041,15 @@ class Report:
 
 
 def stderr_fatal_lines(text):
-    return [line for line in text.splitlines()
-            if any(marker in line.lower() for marker in FATAL_STDERR_MARKERS)]
+    hits = []
+    for line in text.splitlines():
+        low = line.lower()
+        if any(marker in low for marker in FATAL_STDERR_MARKERS):
+            hits.append(line)
+            continue
+        if "panicked=" in low and "panicked=0" not in low:
+            hits.append(line)
+    return hits
 
 
 def missing_zero_setup_markers(text):
@@ -1347,6 +1360,7 @@ def synthetic_join_game_body(dimension="minecraft:overworld", view=2):
     body += bytes([0, 0])                   # debug, flat
     body += bytes([0])                      # no death location
     body += varint(0)                       # portal cooldown
+    body += bytes([0])                      # enforces secure chat
     return bytes(body)
 
 

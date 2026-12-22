@@ -296,6 +296,7 @@ python3 tests/install_linux_test.py
 python3 tests/install_macos_test.py
 python3 tests/install_windows_test.py
 python3 tests/installer_cross_os_test.py
+python3 tests/zero_setup_singleplayer_test.py --self-test
 python3 tests/item_interaction_audit_test.py
 python3 tests/neoforge_s1s4_boundary_test.py
 python3 tests/public_hygiene_test.py

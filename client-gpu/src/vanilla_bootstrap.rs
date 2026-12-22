@@ -1294,12 +1294,42 @@ pub(crate) fn asset_file_candidates(
         .collect()
 }
 
-fn server_blocks_candidates(game_dir: &Path) -> Vec<PathBuf> {
-    asset_file_candidates(
-        Some(game_dir),
+/// Every `<root>/…/blocks_1211.json` the zero-setup runtime may already own, in
+/// priority order: the launcher/`--gameDir` roots plus the checkout anchor from
+/// [`asset_file_candidates`], then Megu's own OS cache dir — the destination
+/// [`download_server_blocks`] falls back to when no launcher root is writable.
+///
+/// The cache slots are appended *after* the explicit roots so `--gameDir` stays
+/// authoritative, and they are what makes a table downloaded by an earlier run
+/// findable from any working directory (`megu-client-gpu` with no `--gameDir`
+/// used to re-download or fail here). Pure: the OS layout and environment roots
+/// are explicit, so Linux/macOS/Windows are covered by offline unit tests.
+pub(crate) fn server_blocks_candidates_for_os(
+    os: LauncherOs,
+    env: &OsEnv,
+    game_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = asset_file_candidates(
+        game_dir,
         "server-files/src/bin/megu_installer.rs",
         BLOCKS_JSON_FILE,
-    )
+    );
+    if let Some(cache) = megu_cache_dir(os, env) {
+        for root in [
+            cache.join("megu-runtime").join("zero-setup"),
+            cache.clone(),
+        ] {
+            let path = root.join("assets").join(BLOCKS_JSON_FILE);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn server_blocks_candidates(game_dir: &Path) -> Vec<PathBuf> {
+    server_blocks_candidates_for_os(host_os(), &OsEnv::from_env(), Some(game_dir))
 }
 
 fn read_server_blocks(reader: impl Read, expected: &str) -> Result<Vec<u8>, String> {
@@ -1350,22 +1380,69 @@ fn blocks_url_allowed(url: &str) -> bool {
     }
 }
 
+/// Atomically install verified table bytes under `<root>` and report the path
+/// the runtime probes (`<root>/megu-runtime/zero-setup/assets/blocks_1211.json`).
+fn install_server_blocks(root: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dir = CacheDirectory::open(root)
+        .and_then(|dir| dir.child("megu-runtime"))
+        .and_then(|dir| dir.child("zero-setup"))
+        .and_then(|dir| dir.child("assets"))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    install_bytes(&dir.file(BLOCKS_JSON_FILE), bytes)
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    Ok(root
+        .join("megu-runtime/zero-setup/assets")
+        .join(BLOCKS_JSON_FILE))
+}
+
+/// Install under `game_dir` first, then under Megu's OS cache dir when that root
+/// cannot be created or written. A `--gameDir`-less launch runs with the process
+/// CWD, which may be read-only (AppImage mount, sandbox, `Program Files`), and
+/// the cache dir is exactly the slot an earlier cache-only run reads back.
+fn install_server_blocks_preferring_game_dir(
+    game_dir: &Path,
+    cache_dir: Option<&Path>,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let game_dir_error = match install_server_blocks(game_dir, bytes) {
+        Ok(path) => return Ok(path),
+        Err(error) => error,
+    };
+    let Some(cache_dir) = cache_dir else {
+        return Err(format!(
+            "install verified blocks_1211.json: {game_dir_error}"
+        ));
+    };
+    install_server_blocks(cache_dir, bytes).map_err(|cache_error| {
+        format!(
+            "install verified blocks_1211.json: {game_dir_error}; {cache_error}"
+        )
+    })
+}
+
 fn download_server_blocks(game_dir: &Path, url: &str, expected: &str) -> Result<PathBuf, String> {
+    download_server_blocks_with_cache(
+        game_dir,
+        default_vanilla_cache_dir().as_deref(),
+        url,
+        expected,
+    )
+}
+
+/// [`download_server_blocks`] with the fallback cache root injected, so the
+/// read-only-`--gameDir` fallback is testable without touching the real cache.
+fn download_server_blocks_with_cache(
+    game_dir: &Path,
+    cache_dir: Option<&Path>,
+    url: &str,
+    expected: &str,
+) -> Result<PathBuf, String> {
     if !blocks_url_allowed(url) {
         return Err(format!("refusing unpinned block metadata URL {url}"));
     }
     let mut response = successful_response(&http_agent(), url)?;
     let bytes = read_server_blocks(response.body_mut().as_reader(), expected)?;
-    let dir = CacheDirectory::open(game_dir)
-        .and_then(|dir| dir.child("megu-runtime"))
-        .and_then(|dir| dir.child("zero-setup"))
-        .and_then(|dir| dir.child("assets"))
-        .map_err(|e| format!("create zero-setup runtime cache: {e}"))?;
-    install_bytes(&dir.file(BLOCKS_JSON_FILE), &bytes)
-        .map_err(|e| format!("install verified blocks_1211.json: {e}"))?;
-    Ok(game_dir
-        .join("megu-runtime/zero-setup/assets")
-        .join(BLOCKS_JSON_FILE))
+    install_server_blocks_preferring_game_dir(game_dir, cache_dir, &bytes)
 }
 
 /// Resolve a local block table or download the pinned MIT table when online.
@@ -2710,6 +2787,117 @@ mod tests {
             find_server_blocks(server_blocks_candidates(&dir), &digest),
             Some(local)
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `megu-client-gpu` with no `--gameDir` runs with the process CWD, so a
+    /// table an earlier run installed into Megu's own cache dir must stay
+    /// findable: the cache slots are appended *after* the explicit roots (an
+    /// explicit `--gameDir` still wins) and never duplicated.
+    #[test]
+    fn server_blocks_candidates_append_the_os_cache_dir_last() {
+        let home = pb("/home/player");
+        let cache = home.join(".cache").join("megu");
+        let linux_env = OsEnv {
+            home: Some(home.clone()),
+            xdg_cache_home: Some(home.join(".cache")),
+            ..OsEnv::default()
+        };
+        let game_dir = pb("/launcher/instance");
+        let candidates =
+            server_blocks_candidates_for_os(LauncherOs::Linux, &linux_env, Some(&game_dir));
+        assert_eq!(
+            candidates.first(),
+            Some(&game_dir.join("assets").join(BLOCKS_JSON_FILE)),
+            "an explicit --gameDir root outranks the shared cache"
+        );
+        let cached_zero_setup = cache
+            .join("megu-runtime")
+            .join("zero-setup")
+            .join("assets")
+            .join(BLOCKS_JSON_FILE);
+        let cached_assets = cache.join("assets").join(BLOCKS_JSON_FILE);
+        assert!(candidates.contains(&cached_zero_setup), "{candidates:?}");
+        assert!(candidates.contains(&cached_assets), "{candidates:?}");
+        let mut unique = candidates.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), candidates.len(), "{candidates:?}");
+
+        // Windows and macOS resolve their own cache roots from the same
+        // environment snapshot, so no slot ever crosses layouts.
+        let windows_candidates = server_blocks_candidates_for_os(
+            LauncherOs::Windows,
+            &OsEnv {
+                localappdata: Some(pb("C:\\Users\\player\\AppData\\Local")),
+                ..OsEnv::default()
+            },
+            None,
+        );
+        assert!(windows_candidates.contains(
+            &pb("C:\\Users\\player\\AppData\\Local")
+                .join("megu")
+                .join("megu-runtime")
+                .join("zero-setup")
+                .join("assets")
+                .join(BLOCKS_JSON_FILE)
+        ), "{windows_candidates:?}");
+        assert!(!windows_candidates.contains(&cached_zero_setup));
+        let macos_candidates =
+            server_blocks_candidates_for_os(LauncherOs::MacOs, &linux_env, None);
+        assert!(macos_candidates.contains(
+            &home
+                .join("Library")
+                .join("Caches")
+                .join("megu")
+                .join("assets")
+                .join(BLOCKS_JSON_FILE)
+        ), "{macos_candidates:?}");
+    }
+
+    /// A read-only/absent `--gameDir` root (AppImage mount, sandbox, plain CWD)
+    /// must not turn a verified download into an error: the table lands in
+    /// Megu's OS cache dir, which is also a discovery candidate next launch.
+    #[test]
+    fn server_blocks_download_falls_back_to_the_os_cache_dir() {
+        let dir = test_dir("server-blocks-cache-fallback");
+        // A regular file where the game dir should be: opening it as a
+        // directory fails, exactly like an unwritable launcher root.
+        let blocked_game_dir = dir.join("read-only-game-dir");
+        fs::write(&blocked_game_dir, b"not a directory").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bytes = b"[{\"name\":\"stone\"}]";
+        let digest = sha256_hex(bytes);
+        std::thread::spawn(move || {
+            serve_once(&listener, Duration::ZERO, |_| (200, bytes.to_vec()));
+        });
+        let xdg_cache = dir.join("cache");
+        let megu_cache = xdg_cache.join("megu");
+        let installed = download_server_blocks_with_cache(
+            &blocked_game_dir,
+            Some(megu_cache.as_path()),
+            &base,
+            &digest,
+        )
+        .unwrap();
+        let expected = megu_cache
+            .join("megu-runtime/zero-setup/assets")
+            .join(BLOCKS_JSON_FILE);
+        assert_eq!(installed, expected);
+        assert_eq!(fs::read(&expected).unwrap(), bytes);
+        let rediscovered = find_server_blocks(
+            server_blocks_candidates_for_os(
+                LauncherOs::Linux,
+                &OsEnv {
+                    xdg_cache_home: Some(xdg_cache),
+                    ..OsEnv::default()
+                },
+                None,
+            ),
+            &digest,
+        );
+        assert_eq!(rediscovered, Some(expected));
         fs::remove_dir_all(dir).unwrap();
     }
 
