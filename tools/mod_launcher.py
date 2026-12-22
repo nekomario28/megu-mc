@@ -127,6 +127,8 @@ BUILTIN_SUPERSEDED_PERF_MODS = frozenset({
     "optifabric", "canvas", "canvas-renderer", "exordium",
     "badoptimizations", "enhancedblockentities", "cullleaves",
     "cull-less-leaves",
+    # Shader pipeline (native shaderpack subsystem).
+    "iris", "oculus",
     # Server tick / lighting / memory / startup.
     "lithium", "radium", "canary", "starlight", "scalablelux", "phosphor", "scalpel",
     "ferritecore", "modernfix", "noisium", "c2me", "krypton", "lazydfu",

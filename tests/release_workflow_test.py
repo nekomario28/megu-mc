@@ -341,6 +341,35 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("CycloneDX", job)
         self.assertIn("sbom.cdx.json", job)
 
+    def test_native_launcher_qa_runs_after_build_on_native_lanes_only(self):
+        job = self.jobs["build-matrix"]
+        self.assertIn("tools/native_launcher_qa.py", job)
+        # The QA executes the installer it was handed, so it must run only on
+        # the lanes whose runner is the target: the native desktop lanes carry
+        # an empty rust_target. The musl, FreeBSD, RISC-V and cross-compiled
+        # macos-x86_64 slices all set one and cannot run the artifact.
+        self.assertIn("if: matrix.kind == 'desktop' && matrix.rust_target == ''", job)
+        for lane_kind in ("musl", "musl-client", "bsd", "riscv", "cross"):
+            with self.subTest(lane=lane_kind):
+                self.assertNotIn(
+                    f"if: matrix.kind == '{lane_kind}' && matrix.target",
+                    job,
+                )
+        # The step consumes the binaries this lane just built, under the same
+        # per-target release directory the packaging step uses.
+        for binary in ("megu-installer", "megu-client-gpu", "megu"):
+            with self.subTest(binary=binary):
+                self.assertIn(f"{binary}$suffix", job)
+        self.assertIn('rel_dir=\'release\'', job)
+        self.assertIn('rel_dir="$RUST_TARGET/release"', job)
+        self.assertIn("--bootstrap-jar", job)
+        self.assertIn("--sandbox", job)
+        # The jar the QA installs is staged by the neighbouring step: either
+        # the repo's own reproducible javac build or the tool's deterministic
+        # synthetic jar, so the lane never depends on a second job.
+        self.assertIn("--write-synthetic-jar", job)
+        self.assertIn("tools/client_launcher/gen_launcher_profile.py", job)
+
     def test_client_gpu_headless_probe_smoke(self):
         job = self.jobs["build-matrix"]
         self.assertIn(

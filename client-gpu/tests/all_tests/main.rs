@@ -73,6 +73,7 @@ mod vanilla_renderer_visuals_tests;
 mod vanilla_world_assets_tests;
 mod viewmodel_pass_tests;
 mod visibility_graph_flood_tests;
+mod visual_parity_ci_tests;
 mod visual_parity_end_to_end_tests;
 mod visual_parity_tests;
 mod volumetric_and_lighting_tests;

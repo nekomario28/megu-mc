@@ -258,6 +258,57 @@ jobs:
             if [[ "$RUST_TARGET" == aarch64-* && "$RUNNER_ARCH" != "ARM64" ]]; then run_probe=0; fi
             if [[ "$run_probe" == 1 ]]; then "$probe" --headless-probe; fi
           fi
+      # Launcher QA needs an installer that can execute on its own host, so it
+      # is restricted to the native desktop lanes (linux-x64, linux-arm64,
+      # windows-x64, windows-arm64 and macos-arm64). The cross-compiled
+      # macos-x86_64 slice, the musl lanes and the FreeBSD/RISC-V server lanes
+      # build binaries their runner cannot run.
+      - name: Stage bootstrapper jar for launcher QA
+        if: matrix.kind == 'desktop' && matrix.rust_target == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          mkdir -p "launcher-qa"
+          # The published jar is built with the repo's own javac pass. The QA
+          # only needs bootstrapper-shaped bytes, so a runner without JDK 21
+          # stages a deterministic synthetic jar instead of dropping the check.
+          if command -v javac >/dev/null 2>&1; then
+            "$PY" tools/client_launcher/gen_launcher_profile.py \
+              --out-dir "launcher-qa/profile" --mc-version 1.21.1 --build-jar
+            cp "launcher-qa/profile/megu-bootstrapper.jar" \
+              "launcher-qa/megu-bootstrapper.jar"
+          else
+            echo "::notice::javac is not on PATH; using a synthetic bootstrapper jar for the launcher QA"
+            "$PY" tools/native_launcher_qa.py \
+              --write-synthetic-jar "launcher-qa/megu-bootstrapper.jar"
+          fi
+      - name: Native launcher install/upgrade QA
+        if: matrix.kind == 'desktop' && matrix.rust_target == ''
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix='.exe'; fi
+          rel_dir='release'
+          if [[ -n "$RUST_TARGET" ]]; then rel_dir="$RUST_TARGET/release"; fi
+          # A fresh Official Launcher install followed by an in-place atomic
+          # upgrade of the binaries this lane just built, then the same pair for
+          # a Prism instance: foreign launcher state must survive, every staged
+          # payload and the -Dmegu.clientSha256 pin must follow the new release
+          # byte-for-byte, and no staging debris may be left behind.
+          # MEGU_NO_AUTO_FETCH=1 keeps the run fully offline.
+          "$PY" tools/native_launcher_qa.py \
+            --installer "server-files/target/$rel_dir/megu-installer$suffix" \
+            --client-bin "client-gpu/target/$rel_dir/megu-client-gpu$suffix" \
+            --server-bin "target/$rel_dir/megu$suffix" \
+            --bootstrap-jar "launcher-qa/megu-bootstrapper.jar" \
+            --sandbox "launcher-qa/sandbox"
       - name: Package and verify release archive
         shell: bash
         env:
