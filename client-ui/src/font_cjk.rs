@@ -6248,8 +6248,12 @@ pub fn is_fullwidth_codepoint(cp: u32) -> bool {
 pub const MAX_UNIFONT_HEX_BYTES: usize = 8 * 1024 * 1024;
 /// Most glyphs a pack may define (the whole BMP plus slack).
 pub const MAX_UNIFONT_GLYPHS: usize = 65_536;
-/// Longest accepted source line (`FFFFFF:` + 64 hex digits = 71 chars).
-const MAX_UNIFONT_LINE: usize = 96;
+/// Longest accepted source line: `FFFFFF:` (7) plus the widest vanilla row
+/// class — 128 hex digits for a 32-px glyph — is 135 chars. Vanilla bounds no
+/// line at all, so this only stops hostile input; it must not be tighter than
+/// the widest class `UnihexProvider` accepts, or a legal 96/128-nibble line
+/// would reject the whole pack.
+const MAX_UNIFONT_LINE: usize = 7 + 4 * 32;
 
 /// A rejected `.hex` pack: line number (1-based, 0 = whole-file limits) and
 /// a static reason. Everything is checked before use, so loading either
@@ -6283,6 +6287,55 @@ fn hex_val(b: u8) -> Option<u32> {
     }
 }
 
+/// Provider columns one container row can hold — a single crop of the
+/// [`GlyphRows16`] word. Wider vanilla row classes are folded into it.
+const UNIHEX_GRID_MAX: u8 = 16;
+
+/// Row width in pixels of a `.hex` glyph, decided by its hex-digit count, or
+/// `None` when vanilla rejects the line.
+///
+/// This is the single owner of the accepted row classes: Vanilla 1.21.1
+/// `UnihexProvider.readFromStream` (`fls.a(InputStream, fls$h)`) fills a row
+/// buffer and then **lookupswitches on `buffer.size()`** with exactly four
+/// targets — offset 184 `32` → `UnihexProvider$ByteContents` (8 px), 192 `64`
+/// → `$ShortContents` (16 px), 200 `96` → `$IntContents` 24-bit (24 px), 208
+/// `128` → `$IntContents` 32-bit (32 px) — and `default:` (216) throws
+/// `IllegalArgumentException` naming the glyph index. Every class is 16 rows
+/// (`bipush 16; newarray` in each contents parser), so a class of `p` pixels
+/// carries `16 * p / 4` digits, i.e. `4 * p`: the four accepted lengths are
+/// exactly the multiples of eight pixels from 8 to 32 px inclusive.
+///
+/// The metric pass in `megu_client_gpu::vanilla_font` calls this instead of
+/// re-listing the lengths, so the advance table and the art loader can never
+/// disagree about which lines exist.
+pub fn unihex_row_pixels(nibbles: usize) -> Option<u8> {
+    let pixels = nibbles / 4;
+    let whole_row = nibbles % 4 == 0 && pixels % 8 == 0;
+    (whole_row && (8..=32).contains(&pixels)).then_some(pixels as u8)
+}
+
+/// Decode one `.hex` glyph's digit run into the provider's own scanline grid:
+/// 16 rows, each `pixels` wide and left-justified in a `u32`, bit 31 = provider
+/// column 0.
+///
+/// This is exactly how Vanilla's three contents classes store a row —
+/// `ByteContents` keeps a `byte` and reports it as `byte << 24`,
+/// `ShortContents` a `short` reported as `short << 16`, and `IntContents` the
+/// already-left-justified `int` with `6` digits shifted `20..0` then `<< 8`
+/// (24 px) or `8` digits shifted `28..0` (32 px). Left-justifying every class
+/// identically is what lets one ink-bounds rule cover all four.
+fn provider_rows(bits: &[u8], pixels: u8) -> Option<[u32; 16]> {
+    let per_row = usize::from(pixels / 4);
+    let mut rows = [0u32; 16];
+    for (dst, chunk) in rows.iter_mut().zip(bits.chunks(per_row)) {
+        for &hb in chunk {
+            *dst = (*dst << 4) | hex_val(hb)?;
+        }
+        *dst <<= 32 - u32::from(pixels);
+    }
+    Some(rows)
+}
+
 /// Vanilla `UnihexProvider$LineData.d()` over one glyph's 16 rows: OR every
 /// scanline, then
 ///
@@ -6290,38 +6343,67 @@ fn hex_val(b: u8) -> Option<u32> {
 ///   which makes the span one px wider than the grid on purpose;
 /// * otherwise `left = Integer.numberOfLeadingZeros(combined)` and
 ///   `right = 32 - Integer.numberOfTrailingZeros(combined) - 1`, measured over
-///   the provider's 32-bit left-justified row word. The rows here are already
-///   left-justified in a 16-bit word, so the same counts apply directly.
-fn ink_span_of(rows: &[u16; 16], cols: u8) -> UnihexInkSpan {
-    let combined = rows.iter().fold(0u16, |acc, &row| acc | row);
+///   the provider's 32-bit left-justified row word.
+///
+/// `pixels` is the row width, so a blank glyph reports the span `0..=pixels` —
+/// 17 columns for a 16-px glyph, 33 for a 32-px one, exactly like the bytecode.
+fn ink_span_of(rows: &[u32; 16], pixels: u8) -> UnihexInkSpan {
+    let combined = rows.iter().fold(0u32, |acc, &row| acc | row);
     if combined == 0 {
         return UnihexInkSpan {
             left: 0,
-            right: (u32::from(cols.max(1)) * 8) as u8,
+            right: pixels,
         };
     }
     UnihexInkSpan {
         left: combined.leading_zeros() as u8,
-        right: 16 - combined.trailing_zeros() as u8 - 1,
+        right: (32 - combined.trailing_zeros()) as u8 - 1,
     }
 }
 
-/// Crop the 16 rows to `span`: shift the ink left by `span.left` so the
-/// provider's first inked column sits on the glyph box origin, and blank every
-/// column outside `span`. Vanilla uploads only columns `[left, right]` into the
-/// sheet (`fls.a(IntBuffer, LineData, int, int)`), so a glyph whose ink starts
-/// mid-grid lands flush at the pen instead of `left / 2` px to its right.
-fn crop_to_ink(rows: &[u16; 16], span: UnihexInkSpan) -> [u16; 16] {
-    let shift = u32::from(span.left);
-    let columns = span.columns().min(16);
-    let mask = if columns >= 16 {
+/// Crop the provider rows to `span` and fit them into the container's 16
+/// columns.
+///
+/// Cropping is Vanilla's: the ink is shifted so the provider's first inked
+/// column sits on the glyph box origin, and every column outside `span` is
+/// blanked, because the bake uploads only columns `[left, right]`
+/// (`fls.a(IntBuffer, LineData, int, int)`) — a glyph whose ink starts mid-grid
+/// lands flush at the pen instead of `left / 2` px to its right.
+///
+/// Fitting is Megu's, for the two classes wider than one `u16` row. Vanilla
+/// paints every Unifont glyph at `oversample` 2 (`fls$d$1.d()` returns `2.0f`),
+/// so destination pixel `dx` covers provider columns `[2dx, 2dx+2)` — the
+/// painter's own max-pool. Folding `fold` provider columns into one container
+/// column by OR therefore keeps **every** stroke and paints the byte-identical
+/// box: with the ink span still carried in provider pixels, the painter samples
+/// `ink_columns()` (= the span over `fold`, rounded up) container columns across
+/// `box_w()` (= the span over 2) destination pixels, which is 1:1 for the folded
+/// classes and 2:1 for the native ones. The alternative — dropping 96/128-nibble
+/// glyphs — is what the bytecode forbids.
+fn crop_to_ink(rows: &[u32; 16], span: UnihexInkSpan, fold: u8) -> [u16; 16] {
+    let fold = u32::from(fold.max(1));
+    let grid = u32::from(UNIHEX_GRID_MAX);
+    // Round up: a span narrower than one folded column still needs a column, and
+    // `span.columns()` is never 0, so a partial fold can never blank the art.
+    let columns = span.columns().div_ceil(fold).min(grid);
+    let mask = if columns >= grid {
         u16::MAX
     } else {
-        u16::MAX << (16 - columns)
+        u16::MAX << (grid - columns)
     };
     let mut out = [0u16; 16];
     for (dst, &row) in out.iter_mut().zip(rows.iter()) {
-        *dst = row.checked_shl(shift).unwrap_or(0) & mask;
+        let cropped = row.checked_shl(u32::from(span.left)).unwrap_or(0);
+        for col in 0..columns {
+            let lit = (0..fold).any(|sub| {
+                let src = col * fold + sub;
+                src < 32 && (cropped >> (31 - src)) & 1 != 0
+            });
+            if lit {
+                *dst |= 0x8000u16 >> col;
+            }
+        }
+        *dst &= mask;
     }
     out
 }
@@ -6431,11 +6513,26 @@ pub struct GlyphRows16 {
     /// `unihex` provider (a decimated `bitmap` cell has no provider ink
     /// bounds — its box comes from [`ProviderCell`]).
     pub ink: Option<UnihexInkSpan>,
+    /// Container columns per provider pixel: `1` for the 8- and 16-px vanilla
+    /// row classes, `2` for the 24- and 32-px classes, whose provider grid is
+    /// wider than the 16-column container and is folded 2:1 on load (see
+    /// `crop_to_ink`). Carried rather than re-derived because `ink` alone
+    /// cannot tell a folded 32-px glyph from a blank 16-px one, whose
+    /// zero-glyph span is also wider than the grid. `0` — the `Default` — reads
+    /// as `1`.
+    pub fold: u8,
     /// The 16 scanlines, cropped to the ink span and left-justified.
     pub rows: [u16; 16],
 }
 
 impl GlyphRows16 {
+    /// Container columns per provider pixel — [`Self::fold`] with `0` read as
+    /// `1`.
+    #[inline]
+    pub fn fold_scale(&self) -> u32 {
+        u32::from(self.fold).max(1)
+    }
+
     /// Painted box width in scale-1 font pixels for a `unihex` glyph, or the
     /// full source width when the span is unknown.
     pub fn box_w(&self) -> f32 {
@@ -6451,11 +6548,13 @@ impl GlyphRows16 {
         self.ink.map(UnihexInkSpan::advance)
     }
 
-    /// Source columns the cropped art actually occupies.
+    /// Container columns the cropped art occupies: the provider ink span over
+    /// [`Self::fold_scale`], rounded up like the crop. Both the crop width and
+    /// the span the painters sample, so art and box cannot disagree.
     #[inline]
     pub fn ink_columns(&self) -> u32 {
         match self.ink {
-            Some(ink) => ink.columns(),
+            Some(ink) => ink.columns().div_ceil(self.fold_scale()),
             None => u32::from(self.cells.max(1)) * 8,
         }
     }
@@ -6476,8 +6575,10 @@ impl GlyphRows16 {
         }
     }
 
-    /// `true` when source pixel `(col, row)` is set — `col` is measured from
-    /// the cropped box origin (column `ink.left` of the provider grid).
+    /// `true` when container pixel `(col, row)` is set — `col` is measured from
+    /// the cropped box origin: container column 0 is provider column
+    /// `ink.left`, and for a folded class one container column holds
+    /// [`Self::fold_scale`] provider columns (the painter's own 2:1 pool).
     #[inline]
     pub fn lit(&self, col: u32, row: u32) -> bool {
         // A zero-glyph span can be one wider than the source grid
@@ -6705,6 +6806,8 @@ impl GlyphAtlas {
                 // A decimated `bitmap` cell has no provider ink span; its box
                 // is [`ProviderCell`]'s, not a unihex `left`/`right`.
                 ink: None,
+                // Provider-cell art is never folded: the grid is the cell.
+                fold: 1,
                 rows,
             },
         );
@@ -6748,11 +6851,15 @@ impl GlyphAtlas {
     }
 
     /// Parse a GNU Unifont `.hex` pack: one `CODEPOINT:HEXBITS` record per
-    /// line where `HEXBITS` is 32 nibbles (8×16 half-width) or 64 nibbles
-    /// (16×16 full-width). Rows are big-endian bit strings exactly like the
-    /// built-ins. Blank lines are skipped; every other deviation — bad
-    /// digits, wrong hex length, out-of-BMP codepoint, duplicate entry,
-    /// oversized input — is a hard error.
+    /// line where `HEXBITS` is 32, 64, 96 or 128 nibbles — Vanilla
+    /// `UnihexProvider`'s 8-, 16-, 24- and 32-px row classes, all 16 rows tall
+    /// ([`unihex_row_pixels`]). Rows are big-endian bit strings exactly like the
+    /// built-ins. Blank lines are skipped; every other deviation — bad digits,
+    /// a hex length outside those four classes, an out-of-BMP codepoint,
+    /// duplicate entry, oversized input — is a hard error, matching the
+    /// `IllegalArgumentException`s `fls.a(InputStream, fls$h)` throws. Classes
+    /// wider than the 16-column container are folded 2:1 on load rather than
+    /// rejected, so a mixed pack keeps every glyph.
     ///
     /// Every glyph is cropped to its own ink bounds, exactly like Vanilla's
     /// `UnihexProvider$Definition` → `$Glyph` step: the box starts at the
@@ -6790,7 +6897,7 @@ impl GlyphAtlas {
             if trimmed.len() > MAX_UNIFONT_LINE {
                 return Err(FontPackError {
                     line,
-                    reason: "line exceeds the 96-char bound",
+                    reason: "line exceeds the source-line bound",
                 });
             }
             let (cp_text, bits_text) = trimmed.split_once(':').ok_or(FontPackError {
@@ -6819,38 +6926,21 @@ impl GlyphAtlas {
                     reason: "codepoint outside the BMP",
                 });
             }
-            let nibble = bits_text.len();
-            let (cols, expected) = match nibble {
-                32 => (1u8, 32usize),
-                64 => (2u8, 64usize),
-                _ => {
-                    return Err(FontPackError {
-                        line,
-                        reason: "hexbits must be 32 (8x16) or 64 (16x16) digits",
-                    })
-                }
+            let Some(pixels) = unihex_row_pixels(bits_text.len()) else {
+                return Err(FontPackError {
+                    line,
+                    reason: "hexbits must be 32, 64, 96 or 128 digits (8/16/24/32 px)",
+                });
             };
-            debug_assert_eq!(nibble, expected);
-            // Unifont rows are `cols*2` hex digits each (8 or 16 px wide),
-            // 16 rows top-to-bottom — stored un-squashed, left-justified
-            // in u16 so bit `0x8000 >> col` is one uniform test.
-            let mut rows = [0u16; 16];
-            let row_digits = cols as usize * 2;
-            for (src_row, chunk) in bits_text.as_bytes().chunks(row_digits).enumerate() {
-                let mut bits = [0u8; 2];
-                for (col_idx, &hb) in chunk.iter().enumerate() {
-                    let Some(v) = hex_val(hb) else {
-                        return Err(FontPackError {
-                            line,
-                            reason: "non-hex digit in hexbits",
-                        });
-                    };
-                    bits[col_idx / 2] = (bits[col_idx / 2] << 4) | (v as u8 & 0xF);
-                }
-                if src_row < 16 {
-                    rows[src_row] = ((bits[0] as u16) << 8) | bits[1] as u16;
-                }
-            }
+            let Some(rows) = provider_rows(bits_text.as_bytes(), pixels) else {
+                return Err(FontPackError {
+                    line,
+                    reason: "non-hex digit in hexbits",
+                });
+            };
+            // Provider grid wider than one container row: fold it 2:1 on load
+            // instead of rejecting the glyph (and with it the whole pack).
+            let fold = pixels.div_ceil(UNIHEX_GRID_MAX);
             let span = overrides
                 .iter()
                 .find(|row| cp >= row.from && cp <= row.to)
@@ -6858,11 +6948,15 @@ impl GlyphAtlas {
                     left: row.left,
                     right: row.right,
                 })
-                .unwrap_or_else(|| ink_span_of(&rows, cols));
+                .unwrap_or_else(|| ink_span_of(&rows, pixels));
             let glyph = GlyphRows16 {
-                cells: cols,
+                // The container holds two 8-px cells at most, so every class
+                // wider than 8 px is the full-width class; the provider grid
+                // width itself travels in `ink` and `fold`.
+                cells: if pixels > 8 { 2 } else { 1 },
                 ink: Some(span),
-                rows: crop_to_ink(&rows, span),
+                fold,
+                rows: crop_to_ink(&rows, span, fold),
             };
             if glyphs.insert(cp, glyph).is_some() {
                 return Err(FontPackError {
@@ -7116,6 +7210,97 @@ mod tests {
         let narrow = half.unifont_glyph(' ').expect("packed glyph");
         assert_eq!(narrow.ink, Some(UnihexInkSpan { left: 0, right: 8 }));
         assert_eq!(narrow.unihex_advance(), Some(5));
+    }
+
+    /// Vanilla 1.21.1 `UnihexProvider.readFromStream` (`fls.a(InputStream,
+    /// fls$h)`) accepts exactly four hex-digit counts — 32/64/96/128, i.e.
+    /// 8/16/24/32-px rows, always 16 rows tall. A pack that mixes all four must
+    /// load whole: a 96/128-nibble line may never fail the pack and drop every
+    /// CJK glyph to tofu.
+    #[test]
+    fn unifont_pack_mixes_every_vanilla_row_class() {
+        assert!(
+            MAX_UNIFONT_LINE >= 7 + 128,
+            "the widest vanilla class must fit the source-line bound"
+        );
+        let pack: String = [
+            (0x4E00u32, "FF"),
+            (0x4E01, "FFFF"),
+            (0x4E02, "FFFFFF"),
+            (0x4E03, "FFFFFFFF"),
+        ]
+        .iter()
+        .map(|(cp, row)| format!("{cp:04X}:{}\n", row.repeat(16)))
+        .collect();
+        let atlas = GlyphAtlas::load_unifont_hex(&pack).expect("every vanilla row class loads");
+        assert_eq!(atlas.glyph_count(), 4, "no row class may be dropped");
+
+        // Full-bleed ink is `left 0`, `right` = the provider's last column, so
+        // the span is the whole grid: `getAdvance()` = `span / 2 + 1` gives
+        // 5/9/13/17 and the box is `span / 2` px. `columns` is the container
+        // width the art occupies — the span over `fold`, so a 24-px grid keeps
+        // 12 folded columns and a 32-px grid fills all 16.
+        for (c, pixels, fold, columns, advance, box_w) in [
+            ('\u{4E00}', 8u8, 1u8, 8u32, 5u32, 4.0f32),
+            ('\u{4E01}', 16, 1, 16, 9, 8.0),
+            ('\u{4E02}', 24, 2, 12, 13, 12.0),
+            ('\u{4E03}', 32, 2, 16, 17, 16.0),
+        ] {
+            let glyph = atlas.unifont_glyph(c).expect("packed glyph");
+            assert_eq!(glyph.ink, Some(UnihexInkSpan { left: 0, right: pixels - 1 }));
+            assert_eq!(glyph.fold_scale(), u32::from(fold), "{pixels} px grid");
+            assert_eq!(glyph.ink_columns(), columns, "{pixels} px grid");
+            assert_eq!(glyph.unihex_advance(), Some(advance), "{pixels} px grid");
+            assert_eq!(atlas.unihex_advance(c), Some(advance));
+            assert_eq!(glyph.box_w(), box_w, "{pixels} px grid");
+            // The art survives the fit: the first and last container column
+            // carry ink on every row, nothing is kept past the span, and the
+            // painted box samples exactly `ink_columns()` columns over
+            // `box_w()` destination pixels.
+            assert!(glyph.lit(0, 0) && glyph.lit(columns - 1, 15), "{pixels} px ink");
+            assert!(!glyph.lit(columns, 0), "{pixels} px kept columns past the span");
+        }
+    }
+
+    /// A wide row is folded 2:1, which is exactly the max-pool the painter does
+    /// (`scaled_unifont_lit` samples provider columns `[2dx, 2dx+2)`), so a
+    /// stroke on either column of a pair must light the container column — no
+    /// stroke may be dropped by the fit.
+    #[test]
+    fn wide_row_fold_keeps_every_stroke_like_the_painter_pool() {
+        // Ink only on provider column 17 — the odd column of the 16/17 pair — of
+        // an otherwise blank 32-px glyph. One hex digit spans four provider
+        // columns, so digit 4 covers columns 16..19 and its `4` bit is column 17.
+        let mut row = ['0'; 128];
+        row[4] = '4';
+        let pack = format!("4E04:{}\n", row.iter().collect::<String>());
+        let atlas = GlyphAtlas::load_unifont_hex(&pack).expect("32-px glyph loads");
+        let glyph = atlas.unifont_glyph('\u{4E04}').expect("packed glyph");
+        assert_eq!(glyph.ink, Some(UnihexInkSpan { left: 17, right: 17 }));
+        // One provider pixel rounds up to one folded column (never zero), and
+        // Vanilla's `1 / 2 + 1` advance follows the span, not the fit.
+        assert_eq!(glyph.ink_columns(), 1);
+        assert_eq!(glyph.unihex_advance(), Some(1));
+        assert!(glyph.lit(0, 0), "the odd stroke survives the pairwise OR");
+        assert!(!glyph.lit(1, 0), "the fold invents no second column");
+        assert!(!glyph.lit(0, 1), "the fold moves no row");
+    }
+
+    /// The accepted row classes are Vanilla's closed set of four, and a length
+    /// outside it still fails the pack — the `IllegalArgumentException`
+    /// `fls.a(InputStream, fls$h)` throws at its `default:` arm.
+    #[test]
+    fn non_vanilla_hex_length_is_still_rejected() {
+        assert_eq!(unihex_row_pixels(32), Some(8));
+        assert_eq!(unihex_row_pixels(64), Some(16));
+        assert_eq!(unihex_row_pixels(96), Some(24));
+        assert_eq!(unihex_row_pixels(128), Some(32));
+        for bogus in [0, 16, 48, 80, 130, 160] {
+            assert_eq!(unihex_row_pixels(bogus), None, "{bogus} is no vanilla class");
+        }
+        let err = GlyphAtlas::load_unifont_hex(&format!("4E05:{}\n", "FF".repeat(40)))
+            .expect_err("80 digits is no vanilla class");
+        assert_eq!(err.line, 1);
     }
 
     #[test]

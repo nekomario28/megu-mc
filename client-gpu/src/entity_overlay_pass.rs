@@ -52,6 +52,10 @@
 //! Deferred: the 2-D item-icon foil layer, which composites over the GUI sprite
 //! sheet instead of world geometry (a different owner: the HUD item draw).
 
+use megu_client_mesh::entity_rig::{
+    armor_shell_mesh, armor_shell_mesh_for_slots, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET,
+    ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+};
 use megu_client_mesh::glint::{
     glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default, GlintVariant,
     DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH, GLINT_ROLL_RADIANS,
@@ -238,6 +242,85 @@ pub struct EntityAdditiveOverlay<'a> {
 /// at least one worn piece reported `ItemStack.hasFoil()`.
 pub fn armor_glint_requested(layers: &EntityVisualLayers) -> bool {
     layers.armor_glint
+}
+
+/// The armor **model** one worn armor layer re-renders.
+///
+/// Vanilla `HumanoidArmorLayer` (`gol`) picks its model by equipment slot, not
+/// by texture: `getArmorModel(HEAD|CHEST|FEET)` is the layer-1 outer model
+/// (`fyh`, `CubeDeformation(1.0f)`) and `getArmorModel(LEGS)` is the layer-2
+/// leggings model (`CubeDeformation(0.5f)`). The sheet a piece paints follows
+/// the same split — `models/armor/*_layer_1.png` for head/chest/feet and
+/// `*_layer_2.png` for legs — so one sheet may only ever paint its own model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmorShellLayer {
+    /// Layer 1 — the head, chest and feet slots.
+    Outer,
+    /// Layer 2 — the leggings slot.
+    Leggings,
+}
+
+impl ArmorShellLayer {
+    /// The `ARMOR_SLOT_*` mask whose shells this model re-renders, as packed
+    /// into the rig quads' armor-shell tint by `armor_shell_tint`.
+    fn slot_mask(self) -> u8 {
+        match self {
+            Self::Outer => ARMOR_SLOT_HEAD | ARMOR_SLOT_CHEST | ARMOR_SLOT_FEET,
+            Self::Leggings => ARMOR_SLOT_LEGS,
+        }
+    }
+}
+
+/// The armor model a lit overlay re-renders, or `None` for a layer that
+/// re-renders the whole entity model (every non-armor layer).
+pub fn armor_shell_layer(kind: EntityOverlayKind) -> Option<ArmorShellLayer> {
+    match kind {
+        EntityOverlayKind::ArmorLayer1 => Some(ArmorShellLayer::Outer),
+        EntityOverlayKind::ArmorLayer2 => Some(ArmorShellLayer::Leggings),
+        _ => None,
+    }
+}
+
+/// The armor-model selections one cached entity rig carries, split once per
+/// rig rebuild.
+///
+/// `HumanoidArmorLayer` re-renders a *slot-filtered* humanoid model per worn
+/// piece, so a lit armor sheet (and the trim/glint passes over it) must paint
+/// that model and nothing else. The rig already marks exactly those quads
+/// (`ARMOR_SHELL_TINT_INDEX` plus the worn slot mask), so this is a filter over
+/// one built rig rather than a second geometry pass. Painting the whole rig
+/// instead would smear one armor sheet across the mob's skin, the unworn slots
+/// and the other layer's parts.
+#[derive(Default)]
+pub struct EntityArmorShells {
+    /// Every worn shell — the geometry `RenderType.armorEntityGlint` paints.
+    pub worn: ExtrudedMesh,
+    /// Layer 1: the head, chest and feet slots.
+    pub outer: ExtrudedMesh,
+    /// Layer 2: the leggings slot.
+    pub leggings: ExtrudedMesh,
+}
+
+impl EntityArmorShells {
+    /// Split `rig` into the three selections. A rig with no armor shells —
+    /// an entity wearing no armor, or one whose sheets did not resolve —
+    /// yields three empty meshes, never a fallback to the body.
+    pub fn from_rig(rig: &ExtrudedMesh) -> Self {
+        Self {
+            worn: armor_shell_mesh(rig),
+            outer: armor_shell_mesh_for_slots(rig, ArmorShellLayer::Outer.slot_mask()),
+            leggings: armor_shell_mesh_for_slots(rig, ArmorShellLayer::Leggings.slot_mask()),
+        }
+    }
+
+    /// The selection `layer` paints, or `None` when the layer re-renders the
+    /// whole model.
+    pub fn for_layer(&self, layer: &EntityOverlayLayer) -> Option<&ExtrudedMesh> {
+        match armor_shell_layer(layer.kind)? {
+            ArmorShellLayer::Outer => Some(&self.outer),
+            ArmorShellLayer::Leggings => Some(&self.leggings),
+        }
+    }
 }
 
 /// One `ItemStack.hasFoil()` **world item** — a dropped item, a held item or an

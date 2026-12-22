@@ -937,13 +937,9 @@ impl RuntimeEntityAppearanceAtlas {
                         0.015,
                     );
                 }
-                let level = match query.villager_level.clamp(1, 5) {
-                    1 => "stone",
-                    2 => "iron",
-                    3 => "gold",
-                    4 => "diamond",
-                    _ => "emerald",
-                };
+                // `VillagerProfessionLayer`'s `LEVEL_LOCATIONS`, indexed by
+                // `Mth.clamp(level, 1, size())`.
+                let level = villager_level_badge(query.villager_level);
                 self.push_overlay(
                     out,
                     &format!("entity/villager/profession_level/{level}.png"),
@@ -1070,6 +1066,25 @@ impl RuntimeEntityAppearanceAtlas {
                 kind,
             });
         }
+    }
+}
+
+/// `VillagerProfessionLayer`'s profession-level badge sheet for level `1..=5`.
+///
+/// Vanilla fills `LEVEL_LOCATIONS` in its static initializer
+/// (`gpg.<clinit>` invoking `gpg.a(Int2ObjectOpenHashMap)`: `put(1, "stone")`,
+/// `put(2, "iron")`, `put(3, "gold")`, `put(4, "emerald")`, `put(5,
+/// "diamond")`) and reads it back with `Mth.clamp(data.getLevel(), 1,
+/// LEVEL_LOCATIONS.size())` — so the journeyman badge is `gold`, the **expert**
+/// badge is `emerald` and the **master** badge is `diamond`. The level is
+/// clamped, not defaulted: an out-of-range level renders the nearest end badge.
+fn villager_level_badge(level: u8) -> &'static str {
+    match level.clamp(1, 5) {
+        1 => "stone",
+        2 => "iron",
+        3 => "gold",
+        4 => "emerald",
+        _ => "diamond",
     }
 }
 
@@ -2213,6 +2228,24 @@ mod tests {
     use super::*;
     #[cfg(megu_vanilla_data)]
     use megu_core::json::JsonValue;
+
+    /// `VillagerProfessionLayer.LEVEL_LOCATIONS` as the 1.21.1 bytecode fills
+    /// it (`gpg.<clinit>` -> `gpg.a(Int2ObjectOpenHashMap)`): novice `stone`,
+    /// apprentice `iron`, journeyman `gold`, **expert `emerald`**, **master
+    /// `diamond`**. The old order had expert/master swapped, which painted the
+    /// master badge on an expert and vice versa; the level is clamped to
+    /// `1..=LEVEL_LOCATIONS.size()`, exactly like `Mth.clamp` upstream.
+    #[test]
+    fn villager_level_badges_follow_level_locations_bytecode_order() {
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(villager_level_badge),
+            ["stone", "iron", "gold", "emerald", "diamond"],
+            "level 4 is the emerald expert badge, level 5 the diamond master badge"
+        );
+        // `Mth.clamp(level, 1, size())`: out-of-range levels take the end badge.
+        assert_eq!(villager_level_badge(0), "stone");
+        assert_eq!(villager_level_badge(u8::MAX), "diamond");
+    }
 
     /// The horse coat catalogue is the artifact's `Variant` order, not a
     /// retyped list: seven coats, with `dark_brown` flattened to `darkbrown`

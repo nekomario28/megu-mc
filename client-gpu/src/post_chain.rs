@@ -19,6 +19,7 @@
 //! chains surface as [`PostChainError`], never a panic.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -1028,28 +1029,161 @@ struct KindResources {
 }
 
 /// One pass's GPU state: which program to draw, where its output lands, and
-/// the bind group the draw uses. The pass uniform buffer is not retained
-/// here — the bind group owns the buffer for as long as the binding lives
-/// (wgpu clones the handle in `create_bind_group`), and nothing re-uploads
-/// per-pass uniforms after [`PostChainRuntime::new`].
+/// the bind group the draw uses. The uniform buffer and the resolved uniform
+/// values are retained alongside the bind group so [`PostChainRuntime::resize`]
+/// rewrites the size-dependent uniforms and rebuilds the group against fresh
+/// target views — no chain re-parse, no pipeline recompile.
 struct CompiledPass {
     kind: PassKind,
     outtarget: String,
+    /// Target this pass samples; retained to rebuild its bind group.
+    intarget: String,
+    /// First `auxtargets` id for the dual-texture pass kinds, if any.
+    aux_target: Option<String>,
+    /// `use_linear_filter` from the chain document — picks the sampler.
+    linear_filter: bool,
+    /// Uniform values resolved from the pass plus its program defaults.
+    uniforms: BTreeMap<String, Vec<f32>>,
+    /// This pass's uniform buffer — the same handle the bind group binds.
+    uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
+/// Allocation ledger for one [`PostChainRuntime`], separating the two
+/// execution contracts: the CPU-readback path ([`PostChainRuntime::run`]) buys
+/// a `MAP_READ` staging buffer every frame, while the GPU-resident path
+/// ([`PostChainRuntime::run_resident`]) must allocate nothing at all — and a
+/// steady resolution must not reallocate the ping-pong target set either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostChainExecCounters {
+    /// `MAP_READ` staging buffers the readback path allocated.
+    pub readback_staging_buffers: u64,
+    /// Times the ping-pong target set was allocated: once from
+    /// [`PostChainRuntime::new`], then once per real size change from
+    /// [`PostChainRuntime::resize`].
+    pub target_reallocations: u64,
+}
+
 /// One compiled vanilla post chain over ping-pong intermediate textures.
-/// Construct once per (chain, size, format); call [`Self::run`] per frame.
+/// Construct once per (chain, size, format); call [`Self::run_resident`] per
+/// frame on the live GPU path, or [`Self::run`] only when the pixels are
+/// genuinely needed on the CPU.
 pub struct PostChainRuntime {
     spec_name: String,
     width: u32,
     height: u32,
+    /// Format every target was allocated with — [`Self::resize`] preserves it.
+    format: wgpu::TextureFormat,
     last_outtarget: String,
     kinds: BTreeMap<PassKind, KindResources>,
     /// `minecraft:main` plus every declared scratch target.
     textures: BTreeMap<String, wgpu::Texture>,
     views: BTreeMap<String, wgpu::TextureView>,
     passes: Vec<CompiledPass>,
+    /// Both filter modes `use_linear_filter` selects between, kept so a resize
+    /// can rebuild every bind group.
+    sampler_linear: wgpu::Sampler,
+    sampler_nearest: wgpu::Sampler,
+    /// `Cell`s because both execution paths take `&self`: a frame runs an
+    /// already-compiled chain and has no exclusive borrow to offer.
+    readback_staging_buffers: Cell<u64>,
+    target_reallocations: Cell<u64>,
+}
+
+/// Allocate the ping-pong target set for `names` at `width`x`height`. The
+/// texture and view maps are returned together so a caller either swaps the
+/// whole set in (resize) or owns it outright (construction); `COPY_SRC` is
+/// declared because the CPU-readback path copies `last_outtarget` from it —
+/// the resident path simply never issues that copy.
+fn allocate_targets(
+    device: &wgpu::Device,
+    names: &[String],
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> (
+    BTreeMap<String, wgpu::Texture>,
+    BTreeMap<String, wgpu::TextureView>,
+) {
+    let mut textures = BTreeMap::new();
+    let mut views = BTreeMap::new();
+    for name in names {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("post-chain-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        textures.insert(name.clone(), texture);
+        views.insert(name.clone(), view);
+    }
+    (textures, views)
+}
+
+/// Build one pass bind group: uniform (0), `intarget` (1), the aux view (2) and
+/// sampler (3) for the dual-texture kinds, or the sampler at 2 for the rest.
+fn create_pass_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    intarget_view: &wgpu::TextureView,
+    aux_view: Option<&wgpu::TextureView>,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    match aux_view {
+        Some(aux_view) => device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post-chain-spider-bind-group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(intarget_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(aux_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        }),
+        None => device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post-chain-bind-group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(intarget_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        }),
+    }
 }
 
 impl PostChainRuntime {
@@ -1097,30 +1231,7 @@ impl PostChainRuntime {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut textures = BTreeMap::new();
-        let mut views = BTreeMap::new();
-        for name in &target_names {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("post-chain-target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            textures.insert(name.clone(), texture);
-            views.insert(name.clone(), view);
-        }
+        let (textures, views) = allocate_targets(device, &target_names, width, height, format);
 
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post-chain-linear-sampler"),
@@ -1173,64 +1284,33 @@ impl PostChainRuntime {
                     pass.name, pass.intarget
                 ))
             })?;
-            let bind_group = if kind.has_aux_sampler() {
+            let aux_target = if kind.has_aux_sampler() {
                 // `spider`: binding 2 is the first `auxtargets` texture.
-                let aux_view = pass
-                    .auxtargets
-                    .first()
-                    .and_then(|aux| views.get(&aux.id))
-                    .ok_or_else(|| {
-                        malformed(format!(
-                            "pass {:?} declares no usable auxtarget",
-                            pass.name
-                        ))
-                    })?;
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("post-chain-spider-bind-group"),
-                    layout: &resources.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(intarget_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(aux_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                    ],
-                })
+                let aux = pass.auxtargets.first().ok_or_else(|| {
+                    malformed(format!("pass {:?} declares no usable auxtarget", pass.name))
+                })?;
+                Some(aux.id.clone())
             } else {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("post-chain-bind-group"),
-                    layout: &resources.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(intarget_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                    ],
-                })
+                None
             };
+            let aux_view = aux_target.as_ref().and_then(|id| views.get(id));
+            let bind_group = create_pass_bind_group(
+                device,
+                &resources.layout,
+                &uniform,
+                intarget_view,
+                aux_view,
+                sampler,
+            );
 
             passes.push(CompiledPass {
                 kind,
                 outtarget: pass.outtarget.clone(),
+                intarget: pass.intarget.clone(),
+                aux_target,
+                linear_filter: pass.use_linear_filter,
+                uniforms,
+                uniform,
                 bind_group,
             });
         }
@@ -1244,11 +1324,16 @@ impl PostChainRuntime {
             spec_name: spec.name.clone(),
             width,
             height,
+            format,
             last_outtarget,
             kinds,
             textures,
             views,
             passes,
+            sampler_linear,
+            sampler_nearest,
+            readback_staging_buffers: Cell::new(0),
+            target_reallocations: Cell::new(1),
         })
     }
 
@@ -1262,9 +1347,38 @@ impl PostChainRuntime {
         self.passes.len()
     }
 
-    /// The target [`Self::run`] reads back (last pass's `outtarget`).
+    /// The last pass's `outtarget` — the target [`Self::run`] reads back and
+    /// [`Self::run_resident`] leaves on the GPU.
     pub fn last_outtarget(&self) -> &str {
         &self.last_outtarget
+    }
+
+    /// Texel size every target in this runtime is allocated at.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Allocation ledger (see [`PostChainExecCounters`]) — the seam that makes
+    /// "the live path allocates no readback staging buffer" observable instead
+    /// of a claim about the source text.
+    pub fn exec_counters(&self) -> PostChainExecCounters {
+        PostChainExecCounters {
+            readback_staging_buffers: self.readback_staging_buffers.get(),
+            target_reallocations: self.target_reallocations.get(),
+        }
+    }
+
+    /// The final outtarget texture. [`Self::run`] copies it into a staging
+    /// buffer; the live path composites it through [`Self::output_view`]
+    /// instead.
+    pub fn output_texture(&self) -> Option<&wgpu::Texture> {
+        self.textures.get(&self.last_outtarget)
+    }
+
+    /// The final outtarget as a sampled view — bind this in the pass that
+    /// composites the chain output, with no pixel ever crossing to the CPU.
+    pub fn output_view(&self) -> Option<&wgpu::TextureView> {
+        self.views.get(&self.last_outtarget)
     }
 
     /// Target names this runtime allocated (`minecraft:main` first).
@@ -1272,132 +1386,115 @@ impl PostChainRuntime {
         self.textures.keys().map(String::as_str)
     }
 
+    /// Reallocate the ping-pong target set for `width`x`height`, keeping the
+    /// compiled pipelines and pass bind-group recipes. A window resize costs
+    /// one target set plus the size-dependent uniform rewrites — never a WGSL
+    /// pipeline recompile. A no-op at the current size.
+    pub fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) -> Result<(), PostChainError> {
+        if width == 0 || height == 0 {
+            return Err(PostChainError::Malformed {
+                document: format!("post/{}.json", self.spec_name),
+                reason: "target size must be nonzero".to_owned(),
+            });
+        }
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+        let names: Vec<String> = self.textures.keys().cloned().collect();
+        let (textures, views) = allocate_targets(device, &names, width, height, self.format);
+        self.textures = textures;
+        self.views = views;
+        self.width = width;
+        self.height = height;
+        self.target_reallocations
+            .set(self.target_reallocations.get() + 1);
+        self.rebind_resized_passes(device, queue)
+    }
+
+    /// Rewrite each pass's size-dependent uniform bytes and rebuild its bind
+    /// group against the fresh target views. Only [`Self::resize`] calls this:
+    /// the target names are fixed at construction, so a missing one is a
+    /// corrupt runtime rather than a caller error.
+    fn rebind_resized_passes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<(), PostChainError> {
+        let size = [self.width as f32, self.height as f32];
+        let chain = self.spec_name.clone();
+        let document = format!("post/{chain}.json");
+        // `self.passes` is borrowed mutably for the walk; every other field is
+        // read through its own borrow, so the resize rebuilds in place.
+        for pass in self.passes.iter_mut() {
+            let bytes = uniform_bytes(pass.kind, &pass.uniforms, size);
+            queue.write_buffer(&pass.uniform, 0, &bytes);
+            let resources = self
+                .kinds
+                .get(&pass.kind)
+                .ok_or_else(|| PostChainError::Malformed {
+                    document: document.clone(),
+                    reason: format!("pass kind {:?} has no resources", pass.kind),
+                })?;
+            let intarget_view = self.views.get(&pass.intarget).ok_or_else(|| {
+                PostChainError::UnknownTarget {
+                    chain: chain.clone(),
+                    target: pass.intarget.clone(),
+                }
+            })?;
+            let aux_view = match &pass.aux_target {
+                Some(id) => Some(self.views.get(id).ok_or_else(|| {
+                    PostChainError::UnknownTarget {
+                        chain: chain.clone(),
+                        target: id.clone(),
+                    }
+                })?),
+                None => None,
+            };
+            let sampler = if pass.linear_filter {
+                &self.sampler_linear
+            } else {
+                &self.sampler_nearest
+            };
+            pass.bind_group = create_pass_bind_group(
+                device,
+                &resources.layout,
+                &pass.uniform,
+                intarget_view,
+                aux_view,
+                sampler,
+            );
+        }
+        Ok(())
+    }
+
     /// Upload `inputs`, execute every pass in order, and read back the final
-    /// outtarget. Targets without a supplied input are cleared to transparent
-    /// black first, so undeclared scratch never leaks stale frames.
+    /// outtarget through a `MAP_READ` staging buffer — which parks the caller
+    /// until the copy lands. Tests and one-shot captures are the intended
+    /// callers; the live render path uses [`Self::run_resident`], because a
+    /// full-screen staging buffer plus a synchronous poll is exactly the
+    /// per-frame stall a glowing entity must not pay.
     pub fn run(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         inputs: &[PostChainInput<'_>],
     ) -> Result<PostChainOutput, PostChainError> {
-        let expected = (self.width * self.height * 4) as usize;
-        for input in inputs {
-            if input.rgba.len() != expected {
-                return Err(PostChainError::InvalidInput {
-                    target: input.target.to_owned(),
-                    expected,
-                    got: input.rgba.len(),
-                });
-            }
-            if !self.textures.contains_key(input.target) {
-                return Err(PostChainError::UnknownTarget {
-                    chain: self.spec_name.clone(),
-                    target: input.target.to_owned(),
-                });
-            }
-        }
+        self.upload_inputs(queue, inputs)?;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("post-chain-encoder"),
         });
-
-        // Clear every target that has no supplied input, then let inputs
-        // overwrite theirs. `queue.write_texture` lands before this encoder's
-        // submit, so a cleared-then-uploaded target would lose its input —
-        // input targets are skipped here because the upload covers them
-        // texel-for-texel anyway.
-        let supplied: std::collections::BTreeSet<&str> =
-            inputs.iter().map(|input| input.target).collect();
-        for (name, view) in &self.views {
-            if supplied.contains(name.as_str()) {
-                continue;
-            }
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post-chain-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            drop(pass);
-        }
-
-        for input in inputs {
-            let texture = self.textures.get(input.target).ok_or_else(|| {
-                PostChainError::UnknownTarget {
-                    chain: self.spec_name.clone(),
-                    target: input.target.to_owned(),
-                }
-            })?;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                input.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.width * 4),
-                    rows_per_image: Some(self.height),
-                },
-                wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-
-        for compiled in &self.passes {
-            let resources = self.kinds.get(&compiled.kind).ok_or_else(|| {
-                PostChainError::Malformed {
-                    document: format!("post/{}.json", self.spec_name),
-                    reason: format!("pass kind {:?} has no resources", compiled.kind),
-                }
-            })?;
-            let out_view = self.views.get(&compiled.outtarget).ok_or_else(|| {
-                PostChainError::UnknownTarget {
-                    chain: self.spec_name.clone(),
-                    target: compiled.outtarget.clone(),
-                }
-            })?;
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post-chain-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: out_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&resources.pipeline);
-            pass.set_bind_group(0, &compiled.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.encode_chain(&mut encoder, inputs)?;
 
         // Read back the final outtarget through the same encoder.
         let out_texture = self
-            .textures
-            .get(&self.last_outtarget)
+            .output_texture()
             .ok_or_else(|| PostChainError::UnknownTarget {
                 chain: self.spec_name.clone(),
                 target: self.last_outtarget.clone(),
@@ -1409,6 +1506,8 @@ impl PostChainRuntime {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        self.readback_staging_buffers
+            .set(self.readback_staging_buffers.get() + 1);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: out_texture,
@@ -1447,6 +1546,144 @@ impl PostChainRuntime {
             height: self.height,
             rgba,
         })
+    }
+
+    /// Execute every pass and leave the final outtarget resident on the GPU.
+    ///
+    /// Same WGSL passes, same cached ping-pong targets, same submission order
+    /// as [`Self::run`]; the difference is the sink. Nothing is copied back —
+    /// no `COPY_SRC` staging buffer is allocated, no `map_async` is armed and
+    /// no `device.poll` happens — so the frame composites
+    /// [`Self::output_view`] in a later GPU pass instead of parking the render
+    /// thread on an 8 MiB readback.
+    pub fn run_resident(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        inputs: &[PostChainInput<'_>],
+    ) -> Result<(), PostChainError> {
+        self.upload_inputs(queue, inputs)?;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("post-chain-resident"),
+        });
+        self.encode_chain(&mut encoder, inputs)?;
+        queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Upload `inputs` into their targets. Targets without an input are left
+    /// to [`Self::encode_chain`], which clears them.
+    fn upload_inputs(
+        &self,
+        queue: &wgpu::Queue,
+        inputs: &[PostChainInput<'_>],
+    ) -> Result<(), PostChainError> {
+        let expected = (self.width * self.height * 4) as usize;
+        for input in inputs {
+            if input.rgba.len() != expected {
+                return Err(PostChainError::InvalidInput {
+                    target: input.target.to_owned(),
+                    expected,
+                    got: input.rgba.len(),
+                });
+            }
+            let texture =
+                self.textures
+                    .get(input.target)
+                    .ok_or_else(|| PostChainError::UnknownTarget {
+                        chain: self.spec_name.clone(),
+                        target: input.target.to_owned(),
+                    })?;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                input.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.width * 4),
+                    rows_per_image: Some(self.height),
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Clear every target without a supplied input, then run the passes in
+    /// document order into `encoder`. Shared verbatim by the readback and the
+    /// resident path, so the two can never diverge in what they draw.
+    fn encode_chain(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &[PostChainInput<'_>],
+    ) -> Result<(), PostChainError> {
+        // Input targets are skipped because the upload covers them texel for
+        // texel; clearing one afterwards would erase the input.
+        for (name, view) in &self.views {
+            if inputs.iter().any(|input| input.target == name.as_str()) {
+                continue;
+            }
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post-chain-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            drop(pass);
+        }
+
+        for compiled in &self.passes {
+            let resources = self.kinds.get(&compiled.kind).ok_or_else(|| {
+                PostChainError::Malformed {
+                    document: format!("post/{}.json", self.spec_name),
+                    reason: format!("pass kind {:?} has no resources", compiled.kind),
+                }
+            })?;
+            let out_view = self.views.get(&compiled.outtarget).ok_or_else(|| {
+                PostChainError::UnknownTarget {
+                    chain: self.spec_name.clone(),
+                    target: compiled.outtarget.clone(),
+                }
+            })?;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post-chain-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&resources.pipeline);
+            pass.set_bind_group(0, &compiled.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        Ok(())
     }
 }
 
@@ -2183,3 +2420,266 @@ pub const VANILLA_PROGRAM_JSON: &[(&str, &str)] = &[
 }"#,
     ),
 ];
+
+// ---------------------------------------------------------------------------
+// Runtime execution-shape tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::{gpu_device_for_test, GpuDevice, OFFSCREEN_FORMAT};
+    use megu_client_mesh::RenderBackendPreference;
+
+    /// One flat opaque frame of `texel` at `width`x`height`.
+    fn flat_frame(width: u32, height: u32, texel: [u8; 4]) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&texel);
+        }
+        rgba
+    }
+
+    /// The glowing-entity silhouette: opaque white inside the middle half,
+    /// transparent outside — what vanilla renders glowing entities into.
+    fn glow_mask(width: u32, height: u32) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in (height / 4)..(height * 3 / 4) {
+            for x in (width / 4)..(width * 3 / 4) {
+                let at = ((y * width + x) * 4) as usize;
+                rgba[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        rgba
+    }
+
+    fn entity_outline_runtime(ctx: &GpuDevice, width: u32, height: u32) -> PostChainRuntime {
+        let spec = PostChainSpec::parse("entity_outline", VANILLA_ENTITY_OUTLINE_POST_JSON)
+            .expect("entity_outline document parses");
+        PostChainRuntime::new(
+            &ctx.device,
+            &ctx.queue,
+            &spec,
+            &ProgramSpec::vanilla_defaults(),
+            width,
+            height,
+            OFFSCREEN_FORMAT,
+            ctx.pipeline_cache(),
+        )
+        .expect("entity_outline runtime compiles")
+    }
+
+    /// Copy the runtime's resident output to the CPU. Test-only proof harness:
+    /// the production resident path never issues this copy.
+    fn resident_pixels(ctx: &GpuDevice, runtime: &PostChainRuntime) -> Vec<u8> {
+        let (width, height) = runtime.size();
+        let padded_bpr = crate::aligned_copy_bytes_per_row(width);
+        let texture = runtime.output_texture().expect("resident output texture");
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post-chain-test-readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("post-chain-test-readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue.submit([encoder.finish()]);
+        crate::renderer::map_rgba_readback(&ctx.device, &buffer, width, padded_bpr, height)
+            .expect("resident output readback")
+    }
+
+    #[test]
+    fn resident_execution_skips_staging_buffers_and_reuses_steady_targets() {
+        let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+            return;
+        };
+        let (width, height) = (32u32, 32u32);
+        let mut runtime = entity_outline_runtime(&ctx, width, height);
+
+        // Construction allocated the target set exactly once.
+        assert_eq!(
+            runtime.exec_counters(),
+            PostChainExecCounters {
+                readback_staging_buffers: 0,
+                target_reallocations: 1,
+            },
+            "a fresh runtime must own one target set and no staging buffer"
+        );
+
+        let world = flat_frame(width, height, [96, 96, 96, 255]);
+        let mask = glow_mask(width, height);
+        let inputs = [
+            PostChainInput {
+                target: "minecraft:main",
+                rgba: &world,
+            },
+            PostChainInput {
+                target: "final",
+                rgba: &mask,
+            },
+        ];
+
+        // A run of live frames is the regression under test: the glowing
+        // entity path must not allocate a readback staging buffer or drop the
+        // cached ping-pong targets, frame after frame.
+        for _ in 0..4 {
+            runtime
+                .run_resident(&ctx.device, &ctx.queue, &inputs)
+                .expect("resident entity_outline chain runs");
+        }
+        assert_eq!(
+            runtime.exec_counters(),
+            PostChainExecCounters {
+                readback_staging_buffers: 0,
+                target_reallocations: 1,
+            },
+            "steady-resolution resident frames must allocate nothing"
+        );
+        assert!(
+            runtime.output_view().is_some(),
+            "resident execution must leave a compositable output view"
+        );
+
+        let resident = resident_pixels(&ctx, &runtime);
+        let glowing = resident
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|texel| texel[3] > 0)
+            .count();
+        assert!(
+            glowing > 8,
+            "resident chain output must carry the silhouette glow, got {glowing} glowing texels"
+        );
+
+        // The resident path is the same chain: byte-identical to the readback
+        // path for the same inputs. This fails if the two ever diverge.
+        let readback = runtime
+            .run(&ctx.device, &ctx.queue, &inputs)
+            .expect("readback entity_outline chain runs");
+        assert_eq!(
+            resident, readback.rgba,
+            "resident and readback execution must produce identical pixels"
+        );
+        assert_eq!(
+            runtime.exec_counters(),
+            PostChainExecCounters {
+                readback_staging_buffers: 1,
+                target_reallocations: 1,
+            },
+            "only the explicit readback call may allocate a staging buffer"
+        );
+
+        // Same size is a no-op: no reallocation, no work.
+        runtime
+            .resize(&ctx.device, &ctx.queue, width, height)
+            .expect("same-size resize is a no-op");
+        assert_eq!(
+            runtime.exec_counters().target_reallocations,
+            1,
+            "a same-size resize must not reallocate the target set"
+        );
+
+        // A real size change reallocates once and keeps the pipelines.
+        let (wide, tall) = (64u32, 48u32);
+        runtime
+            .resize(&ctx.device, &ctx.queue, wide, tall)
+            .expect("resize reallocates the target set");
+        assert_eq!(runtime.size(), (wide, tall));
+        assert_eq!(
+            runtime.exec_counters(),
+            PostChainExecCounters {
+                readback_staging_buffers: 1,
+                target_reallocations: 2,
+            },
+            "a real resize reallocates the targets exactly once"
+        );
+
+        // The resized runtime still runs the same chain into its new targets.
+        let world = flat_frame(wide, tall, [64, 64, 64, 255]);
+        let mask = glow_mask(wide, tall);
+        runtime
+            .run_resident(
+                &ctx.device,
+                &ctx.queue,
+                &[
+                    PostChainInput {
+                        target: "minecraft:main",
+                        rgba: &world,
+                    },
+                    PostChainInput {
+                        target: "final",
+                        rgba: &mask,
+                    },
+                ],
+            )
+            .expect("resized resident chain runs");
+        let resized = resident_pixels(&ctx, &runtime);
+        assert_eq!(resized.len(), (wide * tall * 4) as usize);
+        let glowing = resized
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|texel| texel[3] > 0)
+            .count();
+        assert!(
+            glowing > 8,
+            "resized chain must still carry the silhouette glow, got {glowing} glowing texels"
+        );
+        assert_eq!(
+            runtime.exec_counters().readback_staging_buffers,
+            1,
+            "resizing must not reintroduce readback on the resident path"
+        );
+    }
+
+    #[test]
+    fn resident_execution_rejects_a_mis_sized_input_without_allocating() {
+        let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+            return;
+        };
+        let (width, height) = (16u32, 16u32);
+        let runtime = entity_outline_runtime(&ctx, width, height);
+        let short = vec![0u8; (width * height * 4 - 4) as usize];
+        let err = runtime
+            .run_resident(
+                &ctx.device,
+                &ctx.queue,
+                &[PostChainInput {
+                    target: "final",
+                    rgba: &short,
+                }],
+            )
+            .expect_err("a mis-sized input is rejected");
+        assert!(matches!(err, PostChainError::InvalidInput { .. }));
+        assert_eq!(
+            runtime.exec_counters().readback_staging_buffers,
+            0,
+            "a rejected frame must not have allocated a staging buffer"
+        );
+    }
+}

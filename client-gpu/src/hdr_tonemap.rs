@@ -719,6 +719,56 @@ const COMPOSITE_UNIFORM: usize = 1 + 2 * TONEMAP_BLOOM_MIP_COUNT;
 const UNIFORM_COUNT: usize = COMPOSITE_UNIFORM + 1;
 
 // ---------------------------------------------------------------------------
+// Static Kawase uniform write cache
+// ---------------------------------------------------------------------------
+
+/// Everything the ten dual-Kawase down/up uniforms are a pure function of: the
+/// input and output texel sizes, plus the bloom threshold the first downsample
+/// pass folds into its Karis average. Nothing else in a frame reaches those
+/// bytes — exposure, adapted EV and bloom intensity live in the composite
+/// uniform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KawaseUniformKey {
+    input: (u32, u32),
+    output: (u32, u32),
+    /// `HdrTonemapConfig::bloom_threshold` in `f32::to_bits` form, so the key
+    /// stays `Eq` and two configs with the same threshold never differ.
+    bloom_threshold_bits: u32,
+}
+
+impl KawaseUniformKey {
+    fn new(input: (u32, u32), output: (u32, u32), config: &HdrTonemapConfig) -> Self {
+        Self {
+            input,
+            output,
+            bloom_threshold_bits: config.bloom_threshold.to_bits(),
+        }
+    }
+}
+
+/// Write cache for the static Kawase uniforms. The GPU already holds exactly
+/// these bytes whenever the key matches, so a steady frame skips all ten
+/// `queue.write_buffer` calls instead of re-uploading constants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KawaseUniformCache {
+    /// Key of the bytes the GPU holds, `None` before the first write.
+    written: Option<KawaseUniformKey>,
+}
+
+impl KawaseUniformCache {
+    /// `true` when the GPU does not already hold `key`'s uniforms — the caller
+    /// must rewrite them. The new key is recorded either way, so a steady
+    /// frame answers `false` forever after.
+    fn needs_write(&mut self, key: KawaseUniformKey) -> bool {
+        if self.written == Some(key) {
+            return false;
+        }
+        self.written = Some(key);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
@@ -823,6 +873,9 @@ pub struct HdrPostPipeline {
     hist_latest_bins: Option<[u32; TONEMAP_HISTOGRAM_BINS]>,
     hist_counters: HistogramReadbackCounters,
     targets: Option<BloomTargets>,
+    /// Which frame shape the ten static Kawase uniforms currently on the GPU
+    /// were written for; steady frames skip the rewrite.
+    kawase_cache: KawaseUniformCache,
 }
 
 impl HdrPostPipeline {
@@ -1055,10 +1108,13 @@ impl HdrPostPipeline {
             hist_latest_bins: None,
             hist_counters: HistogramReadbackCounters::default(),
             targets: None,
+            kawase_cache: KawaseUniformCache::default(),
         }
     }
 
-    /// Replace the runtime config (normalized before storing).
+    /// Replace the runtime config (normalized before storing). The static
+    /// Kawase uniforms are keyed on the bloom threshold, so the next
+    /// [`Self::apply`] rewrites them only if the normalized threshold moved.
     pub fn set_config(&mut self, config: HdrTonemapConfig) {
         self.config = config.normalized();
     }
@@ -1147,7 +1203,16 @@ impl HdrPostPipeline {
             TonemapMode::VanillaBypass.wgsl_index()
         };
 
-        self.write_uniforms(input_size, output_size, exposure, mode_index, queue);
+        // The ten dual-Kawase blur uniforms are a pure function of the two
+        // sizes and the bloom threshold, so they are written on creation, on a
+        // resize and on a bloom-config change only — a steady frame skips all
+        // ten `write_buffer` calls. The composite uniform carries the
+        // per-frame exposure meter and always uploads.
+        let kawase_key = KawaseUniformKey::new(input_size, output_size, &self.config);
+        if self.kawase_cache.needs_write(kawase_key) {
+            self.write_kawase_uniforms(input_size, output_size, queue);
+        }
+        self.write_composite_uniform(exposure, mode_index, queue);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hdr-tonemap-encoder"),
@@ -1198,7 +1263,8 @@ impl HdrPostPipeline {
 
         // Internal-pass bind groups reference only mip views + uniform
         // buffers, so they are built once per resize (uniform *contents* are
-        // rewritten per frame via `write_uniforms`).
+        // rewritten through `write_kawase_uniforms` when the size or bloom
+        // threshold moves).
         let mut down_tail_bind_groups = Vec::with_capacity(TONEMAP_BLOOM_MIP_COUNT - 1);
         for i in 1..TONEMAP_BLOOM_MIP_COUNT {
             down_tail_bind_groups.push(self.kawase_bind_group(
@@ -1275,15 +1341,15 @@ impl HdrPostPipeline {
         );
     }
 
-    /// Write the bloom + composite uniforms for this frame. Contents depend
-    /// only on sizes/config, so they are rewritten each apply (cheap 64B
-    /// writes). Must land before the main encoder submit.
-    fn write_uniforms(
+    /// Write the static dual-Kawase bloom uniforms for this frame shape.
+    /// Contents depend only on the input/output sizes and the bloom threshold,
+    /// so [`Self::apply`] calls this through [`KawaseUniformCache`] — creation,
+    /// resize and bloom-config change only. Must land before the main encoder
+    /// submit.
+    fn write_kawase_uniforms(
         &self,
         input_size: (u32, u32),
         output_size: (u32, u32),
-        exposure: f32,
-        mode_index: f32,
         queue: &wgpu::Queue,
     ) {
         for i in 0..TONEMAP_BLOOM_MIP_COUNT {
@@ -1345,7 +1411,13 @@ impl HdrPostPipeline {
                 bytemuck::bytes_of(&up),
             );
         }
+    }
 
+    /// Write the composite uniform: exposure, bloom intensity and the tonemap
+    /// mode. These change every frame (the exposure meter is temporal), so this
+    /// one always uploads — it is a single 48-byte write. Must land before the
+    /// main encoder submit.
+    fn write_composite_uniform(&self, exposure: f32, mode_index: f32, queue: &wgpu::Queue) {
         let composite = CompositeUniforms {
             params0: [exposure, self.config.bloom_intensity, mode_index, 0.0],
             params1: [0.0; 4],
@@ -1648,5 +1720,117 @@ mod tests {
         }
         .normalized();
         assert_eq!(repaired.bloom_threshold, DEFAULT_BLOOM_THRESHOLD);
+    }
+}
+
+/// The static dual-Kawase uniforms are the largest block of per-frame
+/// `queue.write_buffer` calls in the HDR post chain (ten of them). These tests
+/// pin the write-cache contract that lets a steady frame skip all ten.
+#[cfg(test)]
+mod kawase_uniform_cache_tests {
+    use super::*;
+
+    fn key(input: (u32, u32), output: (u32, u32), config: &HdrTonemapConfig) -> KawaseUniformKey {
+        KawaseUniformKey::new(input, output, config)
+    }
+
+    #[test]
+    fn steady_frames_write_the_static_kawase_uniforms_once() {
+        let config = HdrTonemapConfig::default();
+        let mut cache = KawaseUniformCache::default();
+        let frame = key((1920, 1080), (1920, 1080), &config);
+
+        assert!(
+            cache.needs_write(frame),
+            "the first frame has nothing on the GPU and must upload the ten Kawase uniforms"
+        );
+        for frame_index in 1..=120 {
+            assert!(
+                !cache.needs_write(frame),
+                "frame {frame_index} at an unchanged size and bloom config must skip the upload"
+            );
+        }
+        assert_eq!(
+            cache.written,
+            Some(frame),
+            "the cache must still describe the bytes the GPU holds"
+        );
+    }
+
+    #[test]
+    fn resize_invalidates_the_kawase_uniform_cache_at_every_size() {
+        let config = HdrTonemapConfig::default();
+        let mut cache = KawaseUniformCache::default();
+
+        let mut written = 0;
+        for (width, height) in [(1280u32, 720u32), (1600, 900), (3840, 2160)] {
+            let frame = key((width, height), (width, height), &config);
+            assert!(
+                cache.needs_write(frame),
+                "{width}x{height} must rewrite the size-dependent Kawase uniforms"
+            );
+            written += 1;
+            assert!(
+                !cache.needs_write(frame),
+                "{width}x{height} must settle after the first write"
+            );
+        }
+        assert_eq!(written, 3, "one write per distinct size");
+    }
+
+    #[test]
+    fn input_size_and_bloom_change_invalidate_the_kawase_uniform_cache() {
+        let config = HdrTonemapConfig::default();
+        let mut cache = KawaseUniformCache::default();
+
+        let full = key((1600, 900), (1600, 900), &config);
+        assert!(cache.needs_write(full));
+        assert!(!cache.needs_write(full));
+
+        // Pass 0 samples the caller's input, so a half-resolution input must
+        // rewrite the uniforms even at an unchanged output size.
+        let downsampled = key((800, 450), (1600, 900), &config);
+        assert!(
+            cache.needs_write(downsampled),
+            "an input size change must rewrite the Kawase uniforms"
+        );
+        assert!(!cache.needs_write(downsampled));
+
+        // The first downsample folds the bloom threshold into its Karis
+        // average, so a config change must invalidate — and an equal value
+        // must not.
+        let brighter = HdrTonemapConfig {
+            bloom_threshold: config.bloom_threshold + 1.0,
+            ..config
+        }
+        .normalized();
+        assert_ne!(brighter.bloom_threshold, config.bloom_threshold);
+        let after = key((800, 450), (1600, 900), &brighter);
+        assert!(
+            cache.needs_write(after),
+            "a bloom threshold change must rewrite the Kawase uniforms"
+        );
+        assert!(!cache.needs_write(after));
+    }
+
+    #[test]
+    fn bloom_intensity_alone_does_not_invalidate_the_kawase_uniforms() {
+        // Bloom intensity lands in the composite uniform, which every frame
+        // rewrites, so it must not drag the ten static uniforms along.
+        let config = HdrTonemapConfig::default();
+        let mut cache = KawaseUniformCache::default();
+        let frame = key((640, 360), (640, 360), &config);
+        assert!(cache.needs_write(frame));
+
+        let boosted = HdrTonemapConfig {
+            bloom_intensity: (config.bloom_intensity * 2.0).min(MAX_BLOOM_INTENSITY),
+            ..config
+        }
+        .normalized();
+        assert_ne!(boosted.bloom_intensity, config.bloom_intensity);
+        assert!(
+            !cache.needs_write(key((640, 360), (640, 360), &boosted)),
+            "bloom intensity belongs to the composite uniform, not the Kawase set"
+        );
     }
 }

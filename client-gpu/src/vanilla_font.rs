@@ -976,18 +976,23 @@ fn parse_unihex_line(line: &str) -> Option<(u32, i32, i32)> {
     let (cp_text, bits) = line.trim().split_once(':')?;
     if cp_text.len() < 4 || cp_text.len() > 6 { return None; }
     let cp = u32::from_str_radix(cp_text, 16).ok()?;
-    let width = match bits.len() { 32 => 8, 64 => 16, 96 => 24, 128 => 32, _ => return None };
-    let digits_per_row = bits.len() / 16;
+    // One owner for the accepted row classes: `megu_ui::font_cjk` decides which
+    // hex lengths are a Vanilla row class and how many pixels a row spans, so
+    // this metric pass cannot accept a line the art loader rejects — or reject
+    // one it loads. Vanilla `UnihexProvider.readFromStream` accepts exactly
+    // 32/64/96/128 nibbles (8/16/24/32-px rows, always 16 rows tall).
+    let pixels = usize::from(megu_ui::font_cjk::unihex_row_pixels(bits.len())?);
+    let digits_per_row = pixels / 4;
     let mut combined = 0u32;
     for row in 0..16 {
         let mut bits32 = 0u32;
         for index in 0..digits_per_row {
             bits32 = (bits32 << 4) | hex_nibble(bits.as_bytes()[row * digits_per_row + index])?;
         }
-        combined |= bits32 << (32 - width);
+        combined |= bits32 << (32 - pixels);
     }
     let (left, right) = if combined == 0 {
-        (0, width)
+        (0, pixels as i32)
     } else {
         (combined.leading_zeros() as i32, (32 - combined.trailing_zeros() - 1) as i32)
     };
@@ -2455,6 +2460,101 @@ mod tests {
         );
         assert_eq!(megu_ui::draw::installed_advance('一'), Some(9));
         assert_eq!(megu_ui::draw::installed_advance('丁'), Some(4));
+        megu_ui::draw::clear_text_metrics();
+    }
+
+    #[test]
+    fn unihex_lines_accept_every_vanilla_row_class() {
+        // `fls.a(InputStream, fls$h)` lookupswitches the hex-digit count over
+        // exactly 32/64/96/128 (8/16/24/32-px rows, always 16) and throws at
+        // `default:`. The ink bounds are `numberOfLeadingZeros` and
+        // `32 - numberOfTrailingZeros - 1` over the left-justified row word, so
+        // a full-bleed glyph spans its whole grid and the advance is
+        // `span / 2 + 1`.
+        for (cp, row, bounds, advance) in [
+            (0x4E00u32, "FF", (0, 7), 5.0f32),
+            (0x4E01, "FFFF", (0, 15), 9.0),
+            (0x4E02, "FFFFFF", (0, 23), 13.0),
+            (0x4E03, "FFFFFFFF", (0, 31), 17.0),
+        ] {
+            let line = hex_line(cp, row);
+            let (parsed, left, right) = parse_unihex_line(&line).expect("vanilla row class");
+            assert_eq!(parsed, cp);
+            assert_eq!((left, right), bounds, "{row} is full-bleed");
+            assert_eq!(unihex_advance(left, right), advance, "{row}: span / 2 + 1");
+        }
+        // 80 digits is not one of the four classes, and `fls.a` also requires
+        // 4-6 codepoint digits: neither line may contribute a glyph.
+        assert_eq!(parse_unihex_line(&hex_line(0x4E04, "FF00F")), None);
+        assert_eq!(parse_unihex_line("4E0:FF"), None);
+        assert_eq!(parse_unihex_line("1004E:FF"), None);
+    }
+
+    #[test]
+    fn mixed_row_class_hex_archive_loads_in_the_metric_and_art_pass() {
+        // One `.hex` object carrying all four vanilla row classes: the metric
+        // pass (`parse_unihex_line`) and the art loader
+        // (`GlyphAtlas::load_unifont_hex_with_overrides`) must agree on every
+        // codepoint, and no class may fail the pack.
+        let hex = [
+            (0x4E00u32, "FF"),
+            (0x4E01, "FFFF"),
+            (0x4E02, "FFFFFF"),
+            (0x4E03, "FFFFFFFF"),
+        ]
+        .iter()
+        .map(|(cp, row)| hex_line(*cp, *row))
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let zip = stored_zip(&[("unifont.hex", hex.as_bytes())]);
+        let font = r#"{"providers":[
+            {"type":"unihex","hex_file":"minecraft:font/mixed.zip"}
+        ]}"#;
+        let tmp = TempDir::new("unihex-row-classes");
+        let version_dir = tmp.0.join("versions").join("1.21.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.21.1.jar"),
+            stored_zip(&[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/font/mixed.zip", &zip),
+            ]),
+        )
+        .unwrap();
+
+        let load = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[], None)
+            .expect("a mixed-class hex archive loads");
+        assert!(load.unifont_loaded);
+        assert!(
+            !load.unifont_used_fallback,
+            "a readable unihex provider must not fall back to the index-key scan"
+        );
+        let atlas = load.atlas;
+        for (c, columns, advance) in [
+            ('\u{4E00}', 8, 5),
+            ('\u{4E01}', 16, 9),
+            ('\u{4E02}', 24, 13),
+            ('\u{4E03}', 32, 17),
+        ] {
+            let glyph = atlas.unifont_glyph(c).expect("art for every row class");
+            assert_eq!(
+                glyph.ink,
+                Some(megu_ui::font_cjk::UnihexInkSpan {
+                    left: 0,
+                    right: columns - 1
+                }),
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(atlas.unihex_advance(c), Some(advance), "art advance");
+            assert_eq!(
+                megu_ui::draw::installed_advance(c),
+                Some(advance),
+                "the metric pass publishes the same advance as the art for U+{:04X}",
+                c as u32
+            );
+        }
         megu_ui::draw::clear_text_metrics();
     }
 

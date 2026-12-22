@@ -62,11 +62,11 @@ use megu_client_mesh::entity_aux_visuals::{
 #[cfg(test)]
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
 use megu_client_mesh::entity_rig::{
-    armor_shell_mesh, build_entity_rig_mesh_with_pose, classify_entity_rig_or_fallback,
-    dropped_item_layer_count, dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed,
-    entity_rig_orientation, rotation_y, translucent_shell_slot, vanilla_cape_angles, EntityPose,
-    EntityRigArchetype, EntityRigPose, EntityRigSpec, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET,
-    ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS, EXPERIENCE_ORB_ENTITY_TYPE_ID,
+    build_entity_rig_mesh_with_pose, classify_entity_rig_or_fallback, dropped_item_layer_count,
+    dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed, entity_rig_orientation,
+    rotation_y, translucent_shell_slot, vanilla_cape_angles, EntityPose, EntityRigArchetype,
+    EntityRigPose, EntityRigSpec, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD,
+    ARMOR_SLOT_LEGS, EXPERIENCE_ORB_ENTITY_TYPE_ID,
 };
 use megu_client_mesh::firework_particles::{
     pack_vanilla_particle_light, step_particle_20hz_with_collision, VanillaParticleLight,
@@ -4345,8 +4345,8 @@ impl PortalWorldView {
     }
 }
 
-/// One cached rig mesh, its pose fingerprint, and the worn-armor shell subset
-/// the additive `ARMOR_ENTITY_GLINT` lane paints.
+/// One cached rig mesh, its pose fingerprint, and the worn-armor shell
+/// selections the armor overlay lanes paint.
 ///
 /// The shells are selected once per rig rebuild (they follow `armor_visible`,
 /// already part of the pose key) instead of being filtered per frame, and they
@@ -4354,7 +4354,11 @@ impl PortalWorldView {
 struct CachedEntityMesh {
     key: u64,
     mesh: ExtrudedMesh,
-    armor_shells: ExtrudedMesh,
+    /// Every worn shell for the additive `ARMOR_ENTITY_GLINT` lane, plus the
+    /// per-model split the **lit** armor layers paint: vanilla's layer-1 sheet
+    /// only ever covers the head/chest/feet model and the layer-2 sheet the
+    /// leggings model.
+    armor_shells: crate::entity_overlay_pass::EntityArmorShells,
     /// The slime's `TRANSLUCENT_SHELL_TINT_INDEX` quads, split out at rig
     /// rebuild — `SlimeOuterLayer` (`gpa`) paints exactly these through
     /// `entity_translucent` while `mesh` keeps the opaque inner model.
@@ -4465,6 +4469,20 @@ struct LiveEntityRenderCache {
     /// the skip is correct behaviour, but it is logged once per name so a
     /// misclassified id is never a silent absence.
     noop_renderer_reported: std::collections::HashSet<&'static str>,
+    /// Per-refresh staging scratch: the lit draw refs
+    /// `(eid, origin, tint, packed light, overlay)` this refresh assembled.
+    /// Taken and cleared by [`Self::refresh_live_entity_and_ber`] and put back
+    /// at its end, so a steady world reuses one buffer instead of allocating a
+    /// fresh `Vec` every refresh.
+    entity_refs: Vec<LiveEntityRef>,
+    /// Per-refresh scratch: the static block-entity draw refs.
+    ber_refs: Vec<StaticBerRef>,
+    /// Per-refresh scratch: the animated block-entity draw refs.
+    animated_ber_refs: Vec<AnimatedBerRef>,
+    /// Per-refresh scratch: the per-quad `BerMaterialSlot` tables the refs
+    /// index into. Owned here — not by the renderer — because the refs borrow
+    /// slices of it for the duration of one staging call.
+    material_arena: Vec<Vec<crate::renderer::BerMaterialSlot>>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -4495,6 +4513,10 @@ impl Default for LiveEntityRenderCache {
             stained_casters: Vec::new(),
             next_stained_refresh: None,
             noop_renderer_reported: std::collections::HashSet::new(),
+            entity_refs: Vec::new(),
+            ber_refs: Vec::new(),
+            animated_ber_refs: Vec::new(),
+            material_arena: Vec::new(),
         }
     }
 }
@@ -6872,7 +6894,14 @@ impl GpuApp {
         // Pass 1 mutates the caches (new/pose-changed meshes only); pass
         // 2 then borrows them immutably to assemble the draw list — the
         // renderer consumes `&ExtrudedMesh` refs so no mesh is cloned.
-        let mut entity_refs: Vec<LiveEntityRef> = Vec::new();
+        //
+        // The four staging buffers below live on the cache to be reused: a
+        // refresh runs at 20 Hz and a busy world stages hundreds of refs, so
+        // reallocating them every refresh is pure churn. `take` hands them to
+        // this call's locals (the staging helpers borrow `cache` mutably
+        // alongside them) and they go back — cleared — at the end.
+        let mut entity_refs: Vec<LiveEntityRef> = std::mem::take(&mut cache.entity_refs);
+        entity_refs.clear();
         // Vanilla keeps the vehicle the local player rides drawn even when
         // its box misses the frustum (`hasIndirectPassenger`).
         let ridden = live.riding_vehicle_id();
@@ -6979,12 +7008,17 @@ impl GpuApp {
             eye,
             &mut cache.vanilla_shadow_quads,
         );
-        let mut ber_refs: Vec<StaticBerRef> = Vec::new();
-        let mut animated_ber_refs: Vec<AnimatedBerRef> = Vec::new();
-        // Per-quad material tables live here for the frame: a table is pushed
+        let mut ber_refs: Vec<StaticBerRef> = std::mem::take(&mut cache.ber_refs);
+        ber_refs.clear();
+        let mut animated_ber_refs: Vec<AnimatedBerRef> =
+            std::mem::take(&mut cache.animated_ber_refs);
+        animated_ber_refs.clear();
+        // Per-quad material tables live here for the refresh: a table is pushed
         // before any slice of it is borrowed, and `meshes` is assembled only
         // after every slot exists.
-        let mut material_arena: Vec<Vec<crate::renderer::BerMaterialSlot>> = Vec::new();
+        let mut material_arena: Vec<Vec<crate::renderer::BerMaterialSlot>> =
+            std::mem::take(&mut cache.material_arena);
+        material_arena.clear();
         for (block_pos, be) in &live.world.block_entities {
             let be_visual = live.world.block_entity_visual_state(*block_pos);
             let be_snapshot = live.world.block_entity_visual_snapshot(*block_pos);
@@ -7129,11 +7163,9 @@ impl GpuApp {
         // lane — collected beside the loop because `cached`/`layers` hold
         // immutable borrows of `cache` for its whole body.
         let mut translucent_shell_refs: Vec<TranslucentShellRef> = Vec::new();
-        for (eid, origin, tint, light, overlay) in entity_refs {
+        for &(eid, origin, tint, light, overlay) in &entity_refs {
             if let Some(cached) = cache.entity_meshes.get(&eid) {
-                let mesh = &cached.mesh;
                 let layers = cache.entity_visuals.get(&eid).map(|(_, layers)| layers);
-                let base_uv = layers.and_then(|layers| layers.base_uv);
                 // `TropicalFishRenderer` dyes the whole model with the
                 // variant's body `DyeColor`; multiply it into the same tint
                 // slot the hurt flash uses so both still compose.
@@ -7144,11 +7176,18 @@ impl GpuApp {
                 // One packed light for the model and for every lit layer over
                 // it — Vanilla forwards the entity's single
                 // `getPackedLightCoords` int to the model and each layer.
-                meshes.push((mesh, origin, tint, base_uv, Some(light), None));
+                meshes.push((
+                    &cached.mesh,
+                    origin,
+                    tint,
+                    layers.and_then(|layers| layers.base_uv),
+                    Some(light),
+                    None,
+                ));
                 if let Some(layers) = layers {
                     for overlay in crate::entity_overlay_pass::lit_overlays(layers) {
                         meshes.push((
-                            mesh,
+                            lit_overlay_mesh(cached, overlay),
                             origin,
                             overlay.tint,
                             Some(overlay.uv),
@@ -7182,7 +7221,7 @@ impl GpuApp {
                     // light and the slime sheet's atlas window — the same
                     // facts the lit stream forwards to the inner model.
                     if !cached.translucent_shell.quads.is_empty() {
-                        if let Some(uv) = base_uv {
+                        if let Some(uv) = layers.base_uv {
                             // The gel layer keeps the entity's own
                             // `ColorModulator` (its dye tint, white otherwise):
                             // the hurt overlay rides the vertex attribute on
@@ -7208,7 +7247,8 @@ impl GpuApp {
                 // own origin.
                 if glint_enabled && cache.foil_entity_ids.contains(&eid) {
                     additive_overlays.push(crate::entity_overlay_pass::entity_glint_overlay(
-                        mesh, origin,
+                        &cached.mesh,
+                        origin,
                     ));
                 }
             }
@@ -7232,13 +7272,13 @@ impl GpuApp {
             // and the entity's packed light rides the lit-mesh lane.
             meshes.push((held_mesh, [0.0, 0.0, 0.0], *tint, None, Some(*light), None));
         }
-        for (slot, origin, tint, uv, materials) in ber_refs {
+        for &(slot, origin, tint, uv, materials) in &ber_refs {
             if let Some(mesh) = cache.ber_meshes[slot].as_ref() {
                 let materials = materials.map(|index| material_arena[index].as_slice());
                 meshes.push((mesh, origin, tint, uv, None, materials));
             }
         }
-        for (pos, tint, uv, materials) in animated_ber_refs {
+        for &(pos, tint, uv, materials) in &animated_ber_refs {
             if let Some((_, _, mesh)) = cache.dynamic_ber_meshes.get(&pos) {
                 let materials = materials.map(|index| material_arena[index].as_slice());
                 meshes.push((
@@ -7259,12 +7299,19 @@ impl GpuApp {
                 });
                 cache.staged = false;
             }
-            return;
+        } else {
+            cache.staged = true;
+            renderer.set_entity_and_ber_meshes_textured(meshes, |x, y, z| {
+                sample_live_entity_light(live, x, y, z)
+            });
         }
-        cache.staged = true;
-        renderer.set_entity_and_ber_meshes_textured(meshes, |x, y, z| {
-            sample_live_entity_light(live, x, y, z)
-        });
+        // Hand the staging scratch back, cleared, so the next refresh reuses
+        // these buffers. Every row above is consumed by now, so `meshes`
+        // (which borrows slices of `material_arena`) no longer holds them.
+        cache.entity_refs = entity_refs;
+        cache.ber_refs = ber_refs;
+        cache.animated_ber_refs = animated_ber_refs;
+        cache.material_arena = material_arena;
     }
 
     /// Expand every live particle system (tactile sim, nature ambience,
@@ -21824,13 +21871,14 @@ fn stage_live_entity(
     {
         let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
         mesh.affine(orientation, [0.0; 3], [0.0; 3]);
-        // `HumanoidArmorLayer` re-renders exactly the shell quads under
-        // `ARMOR_ENTITY_GLINT`; keep them beside the rig so the additive lane
-        // never re-filters per frame and never paints the mob's skin.
+        // `HumanoidArmorLayer` re-renders exactly the shell quads — the whole
+        // worn set under `ARMOR_ENTITY_GLINT`, and per model under the lit
+        // armor layers — so they are split out beside the rig once, here, and
+        // never re-filtered per frame.
         let armor_shells = if pose.armor_visible {
-            armor_shell_mesh(&mesh)
+            crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh)
         } else {
-            ExtrudedMesh::new()
+            crate::entity_overlay_pass::EntityArmorShells::default()
         };
         // `SlimeOuterLayer` (`gpa`): the rig stamps the outer gel cube with
         // `TRANSLUCENT_SHELL_TINT_INDEX`; those quads belong to the
@@ -21948,6 +21996,27 @@ fn stage_cached_translucent_shells(
     }
 }
 
+/// The geometry one **lit** overlay paints: that layer's own vanilla model.
+///
+/// `HumanoidArmorLayer` (`gol`) re-renders a slot-filtered humanoid model per
+/// worn piece — head/chest/feet under the layer-1 model, legs under the layer-2
+/// leggings model — so an armor sheet paints
+/// [`EntityArmorShells`](crate::entity_overlay_pass::EntityArmorShells) and
+/// never the whole rig. A whole-rig row smeared one sheet across the mob's
+/// skin, the unworn slots and the other layer's parts. Every other lit layer
+/// (`SheepWoolLayer`, the collars, `VillagerProfessionLayer`,
+/// `HorseArmorLayer`, the cape, the tropical-fish pattern) re-renders the whole
+/// model, so it keeps the rig.
+fn lit_overlay_mesh<'a>(
+    cached: &'a CachedEntityMesh,
+    layer: &crate::entity_appearance::EntityOverlayLayer,
+) -> &'a ExtrudedMesh {
+    cached
+        .armor_shells
+        .for_layer(layer)
+        .unwrap_or(&cached.mesh)
+}
+
 /// Turn one staged entity's additive facts into overlay draws.
 ///
 /// The two vanilla owners are `HumanoidArmorLayer`'s foil pass
@@ -21970,9 +22039,10 @@ fn stage_additive_overlays<'a>(
         armor_glint_requested, emissive_overlays, energy_swirl_overlays, EntityAdditiveOverlay,
         EntityOverlayLane,
     };
-    if glint_enabled && armor_glint_requested(layers) && !cached.armor_shells.quads.is_empty() {
+    if glint_enabled && armor_glint_requested(layers) && !cached.armor_shells.worn.quads.is_empty()
+    {
         out.push(EntityAdditiveOverlay {
-            mesh: &cached.armor_shells,
+            mesh: &cached.armor_shells.worn,
             origin,
             // `TextureMat` transforms the model UV, so the glint sheet is
             // bound standalone and no atlas window applies.
@@ -28911,9 +28981,9 @@ mod tests {
             let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
             mesh.affine(entity_rig_orientation(0.0), [0.0; 3], [0.0; 3]);
             let armor_shells = if pose.armor_visible {
-                armor_shell_mesh(&mesh)
+                crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh)
             } else {
-                ExtrudedMesh::new()
+                crate::entity_overlay_pass::EntityArmorShells::default()
             };
             let rig_quads = mesh.quads.len();
             let cached = CachedEntityMesh {
@@ -29044,6 +29114,195 @@ mod tests {
         );
     }
 
+    /// `HumanoidArmorLayer` (`gol`) re-renders its **own** slot-filtered model
+    /// per worn piece: `getArmorModel(HEAD|CHEST|FEET)` is the layer-1 outer
+    /// model and `getArmorModel(LEGS)` the layer-2 leggings model, and the
+    /// sheet a piece paints follows that same split. So a lit `ArmorLayer1` row
+    /// may only ever cover the head/chest/feet shells and an `ArmorLayer2` row
+    /// only the leggings shells.
+    ///
+    /// Red-on-old: both rows used the whole rig, so one armor sheet painted the
+    /// player's skin, every unworn slot and the other layer's parts.
+    #[test]
+    fn lit_armor_overlays_paint_only_their_own_slot_shells() {
+        use crate::entity_appearance::{EntityOverlayKind, EntityVisualLayers};
+        use megu_client_mesh::entity_rig::{
+            ARMOR_SLOT_ALL, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+        };
+
+        let player = classify_entity_rig_or_fallback(128, None);
+        assert!(
+            player.is_player,
+            "the player rig is the humanoid owner here"
+        );
+
+        /// An armor-layer fact shaped the way the appearance atlas emits one.
+        fn armor_overlay(
+            kind: crate::entity_appearance::EntityOverlayKind,
+        ) -> crate::entity_appearance::EntityOverlayLayer {
+            crate::entity_appearance::EntityOverlayLayer {
+                uv: [0.10, 0.10, 0.20, 0.20],
+                tint: [1.0; 3],
+                emissive: false,
+                inflated: 0.018,
+                kind,
+            }
+        }
+
+        /// Stage one player rig wearing `armor_slots` with `layers` resolved,
+        /// through the production seam: the model row plus one row per lit
+        /// overlay, each carrying `lit_overlay_mesh`'s choice. Returns
+        /// `(rig quads, one (quad count, armor slot masks, which mesh) fact per
+        /// staged row, [worn, outer, leggings] shell quads)`. Only data escapes
+        /// — the rows themselves borrow the cached mesh.
+        fn stage_armor_rows(
+            player: EntityRigSpec,
+            armor_slots: u8,
+            layers: &crate::entity_appearance::EntityVisualLayers,
+        ) -> (usize, Vec<(usize, Vec<u8>, &'static str)>, [usize; 3]) {
+            let mesh = build_entity_rig_mesh_with_pose(
+                player,
+                EntityRigPose {
+                    armor_visible: true,
+                    armor_slots,
+                    ..EntityRigPose::default()
+                },
+            );
+            let rig_quads = mesh.quads.len();
+            let armor_shells = crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh);
+            let shells = [
+                armor_shells.worn.quads.len(),
+                armor_shells.outer.quads.len(),
+                armor_shells.leggings.quads.len(),
+            ];
+            let cached = CachedEntityMesh {
+                key: 0,
+                mesh,
+                armor_shells,
+                translucent_shell: ExtrudedMesh::new(),
+            };
+            let fact = |mesh: &ExtrudedMesh| {
+                let which = if std::ptr::eq(mesh, &cached.mesh) {
+                    "rig"
+                } else if std::ptr::eq(mesh, &cached.armor_shells.outer) {
+                    "outer"
+                } else if std::ptr::eq(mesh, &cached.armor_shells.leggings) {
+                    "leggings"
+                } else {
+                    "worn"
+                };
+                (
+                    mesh.quads.len(),
+                    mesh.quads
+                        .iter()
+                        .filter_map(|quad| {
+                            megu_client_mesh::entity_rig::armor_shell_slot(quad.tint_index)
+                        })
+                        .collect::<Vec<u8>>(),
+                    which,
+                )
+            };
+            // The production shape: the model row, then one row per lit overlay.
+            let mut staged = vec![fact(&cached.mesh)];
+            for overlay in crate::entity_overlay_pass::lit_overlays(layers) {
+                staged.push(fact(lit_overlay_mesh(&cached, overlay)));
+            }
+            (rig_quads, staged, shells)
+        }
+
+        // A player wearing only a helmet: the layer-1 sheet paints the head
+        // shell and nothing else.
+        let helmet = EntityVisualLayers {
+            overlays: vec![armor_overlay(EntityOverlayKind::ArmorLayer1)],
+            ..EntityVisualLayers::default()
+        };
+        let (_, rows, shells) = stage_armor_rows(player, ARMOR_SLOT_HEAD, &helmet);
+        assert_eq!(rows.len(), 2, "one rig row, one lit armor row");
+        assert_eq!(rows[0].2, "rig", "the model itself keeps the whole rig");
+        assert_eq!(
+            rows[1].2, "outer",
+            "a layer-1 sheet paints the layer-1 model, never the whole rig"
+        );
+        assert!(
+            rows[1].0 > 0 && rows[1].0 < rows[0].0,
+            "the armor row is a strict subset of the player rig ({} of {})",
+            rows[1].0,
+            rows[0].0
+        );
+        assert!(
+            rows[1].1.iter().all(|slot| *slot == ARMOR_SLOT_HEAD),
+            "a helmet-only wearer's layer-1 row covers the head shell only, got {:?}",
+            rows[1].1
+        );
+        assert_eq!(
+            shells[2], 0,
+            "no leggings, so no layer-2 shell geometry exists to smear"
+        );
+
+        // A player wearing only leggings: the layer-2 sheet paints the leg
+        // shells and nothing else.
+        let leggings = EntityVisualLayers {
+            overlays: vec![armor_overlay(EntityOverlayKind::ArmorLayer2)],
+            ..EntityVisualLayers::default()
+        };
+        let (_, rows, shells) = stage_armor_rows(player, ARMOR_SLOT_LEGS, &leggings);
+        assert_eq!(rows[1].2, "leggings");
+        assert!(rows[1].0 > 0 && rows[1].0 < rows[0].0);
+        assert!(
+            rows[1].1.iter().all(|slot| *slot == ARMOR_SLOT_LEGS),
+            "a leggings-only wearer's layer-2 row covers the leg shells only, got {:?}",
+            rows[1].1
+        );
+        assert_eq!(shells[1], 0, "no layer-1 shell without head/chest/feet");
+
+        // The whole kit: one row per sheet, each on its own model, and the
+        // glint's worn-shell selection stays the union of the two.
+        let kit = EntityVisualLayers {
+            overlays: vec![
+                armor_overlay(EntityOverlayKind::ArmorLayer1),
+                armor_overlay(EntityOverlayKind::ArmorLayer2),
+            ],
+            armor_glint: true,
+            ..EntityVisualLayers::default()
+        };
+        let (_, rows, shells) = stage_armor_rows(player, ARMOR_SLOT_ALL, &kit);
+        assert_eq!(rows.len(), 3, "the rig plus one row per armor sheet");
+        assert_eq!(rows[1].2, "outer");
+        assert_eq!(rows[2].2, "leggings");
+        for slot in [ARMOR_SLOT_HEAD, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET] {
+            assert!(
+                rows[1].1.contains(&slot),
+                "the layer-1 row covers the {slot} shell, got {:?}",
+                rows[1].1
+            );
+        }
+        assert!(
+            rows[1]
+                .1
+                .iter()
+                .all(|slot| [ARMOR_SLOT_HEAD, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET].contains(slot)),
+            "the layer-1 row never picks up leggings geometry, got {:?}",
+            rows[1].1
+        );
+        assert!(rows[2].1.iter().all(|slot| *slot == ARMOR_SLOT_LEGS));
+        assert_eq!(
+            shells[0],
+            shells[1] + shells[2],
+            "the glint's worn selection is exactly the two sheets' shells"
+        );
+
+        // A whole-model layer (sheep wool, collars, villager sheets, the cape)
+        // still re-renders the rig — the armor split must not touch it.
+        let wool = EntityVisualLayers {
+            overlays: vec![armor_overlay(EntityOverlayKind::SheepWool)],
+            ..EntityVisualLayers::default()
+        };
+        let (rig_quads, rows, shells) = stage_armor_rows(player, ARMOR_SLOT_ALL, &wool);
+        assert!(shells[0] > 0, "the rig does carry worn shells here");
+        assert_eq!(rows[1].2, "rig", "a whole-model layer keeps the rig");
+        assert_eq!(rows[1].0, rig_quads);
+    }
+
     /// `gny`/`gog` (`CreeperPowerLayer`/`EnergySwirlLayer`): a powered
     /// creeper's charge layer must stage onto the `energy_swirl` lane —
     /// additive `ONE, ONE`, the `0xFF808080` tint and the armor sheet's
@@ -29075,7 +29334,7 @@ mod tests {
         let cached = CachedEntityMesh {
             key: 0,
             mesh,
-            armor_shells: ExtrudedMesh::new(),
+            armor_shells: crate::entity_overlay_pass::EntityArmorShells::default(),
             translucent_shell: ExtrudedMesh::new(),
         };
         let mut out = Vec::new();
@@ -29322,7 +29581,7 @@ mod tests {
             CachedEntityMesh {
                 key: 0,
                 mesh: megu_client_mesh::vanilla_plus_3d::extrude_alpha_mask_16x16(&[255; 256], 0.5),
-                armor_shells: ExtrudedMesh::new(),
+                armor_shells: crate::entity_overlay_pass::EntityArmorShells::default(),
                 translucent_shell: ExtrudedMesh::new(),
             },
         );

@@ -5574,7 +5574,10 @@ pub struct GpuRenderer {
     /// `final` input. `None` runs the chain over a transparent mask —
     /// cleanly inert until a mask producer lands.
     entity_outline_mask: Option<(u32, u32, Vec<u8>)>,
-    entity_outline: Option<EntityOutlineSlot>,
+    /// Compiled `entity_outline` chain. It owns its size and its ping-pong
+    /// targets, so a frame-size change is a [`PostChainRuntime::resize`] and
+    /// never a recompile.
+    entity_outline: Option<PostChainRuntime>,
     /// Latched when the embedded `entity_outline` document fails to
     /// compile — stops per-frame re-parse/retry while glowing entities
     /// remain.
@@ -7672,12 +7675,6 @@ struct PostFxGpu {
     /// [`HdrPostPipeline`] input. Lazily allocated only when `plan.hdr` is
     /// active so Pure Vanilla never pays for a 64-bit HDR buffer.
     hdr_view: Option<wgpu::TextureView>,
-    /// `entity_outline` chain output mask (`OFFSCREEN_FORMAT`), uploaded
-    /// from CPU only on frames the chain produced non-zero alpha. Lazily
-    /// allocated only when `plan.outline` is active. The texture handle is
-    /// retained because `queue.write_texture` targets it directly.
-    outline_texture: Option<wgpu::Texture>,
-    outline_view: Option<wgpu::TextureView>,
     /// `UI_BLIT_WGSL` pipelines: lazy world->HDR ingest, world->LDR copy,
     /// LDR->surface present, and the alpha-blended outline overlay.
     to_hdr_pipeline: Option<wgpu::RenderPipeline>,
@@ -7688,14 +7685,6 @@ struct PostFxGpu {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     size: (u32, u32),
-}
-
-/// Compiled `entity_outline` chain plus the size it was built for — the
-/// runtime is recreated when the frame size changes.
-struct EntityOutlineSlot {
-    runtime: PostChainRuntime,
-    width: u32,
-    height: u32,
 }
 
 fn post_fx_target_texture(
@@ -7775,7 +7764,6 @@ impl PostFxGpu {
         size: (u32, u32),
         pipeline_cache: Option<&wgpu::PipelineCache>,
         need_hdr: bool,
-        need_outline: bool,
     ) -> Self {
         let (width, height) = (size.0.max(1), size.1.max(1));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -7825,20 +7813,11 @@ impl PostFxGpu {
         } else {
             (None, None)
         };
-        let (outline_texture, outline_view) = if need_outline {
-            let (tex, view) =
-                post_fx_target_texture(device, "post-fx-outline", width, height, OFFSCREEN_FORMAT);
-            (Some(tex), Some(view))
-        } else {
-            (None, None)
-        };
         Self {
             src_view,
             ldr_a_view,
             ldr_b_view,
             hdr_view,
-            outline_texture,
-            outline_view,
             to_hdr_pipeline,
             to_ldr_pipeline: post_blit_pipeline(
                 device,
@@ -7873,8 +7852,10 @@ impl PostFxGpu {
     }
 
     /// Recreate every target when `size`/`target_format` changed, or lazily
-    /// allocate/release optional HDR and outline targets to match the active
-    /// plan; returns `true` when the full target set was rebuilt.
+    /// allocate/release the optional HDR target to match the active plan;
+    /// returns `true` when the full target set was rebuilt. The
+    /// `entity_outline` chain needs no target here — it owns its own
+    /// ping-pong set inside [`PostChainRuntime`].
     fn ensure_size(
         &mut self,
         device: &wgpu::Device,
@@ -7882,17 +7863,9 @@ impl PostFxGpu {
         size: (u32, u32),
         pipeline_cache: Option<&wgpu::PipelineCache>,
         need_hdr: bool,
-        need_outline: bool,
     ) -> bool {
         if self.size != size {
-            *self = Self::new(
-                device,
-                target_format,
-                size,
-                pipeline_cache,
-                need_hdr,
-                need_outline,
-            );
+            *self = Self::new(device, target_format, size, pipeline_cache, need_hdr);
             return true;
         }
         let (width, height) = (size.0.max(1), size.1.max(1));
@@ -7921,22 +7894,6 @@ impl PostFxGpu {
         } else {
             self.hdr_view = None;
             self.to_hdr_pipeline = None;
-        }
-        if need_outline {
-            if self.outline_texture.is_none() || self.outline_view.is_none() {
-                let (tex, view) = post_fx_target_texture(
-                    device,
-                    "post-fx-outline",
-                    width,
-                    height,
-                    OFFSCREEN_FORMAT,
-                );
-                self.outline_texture = Some(tex);
-                self.outline_view = Some(view);
-            }
-        } else {
-            self.outline_texture = None;
-            self.outline_view = None;
         }
         false
     }
@@ -22640,7 +22597,7 @@ impl GpuRenderer {
     }
 
     /// Lazily build/rebuild the shared post-fx targets at `size`, allocating
-    /// optional HDR and outline targets only when `plan` requires them.
+    /// the optional HDR target only when `plan` requires it.
     fn ensure_post_fx(&mut self, width: u32, height: u32, plan: PostFramePlan) {
         let size = (width.max(1), height.max(1));
         match &mut self.post_fx {
@@ -22651,7 +22608,6 @@ impl GpuRenderer {
                     size,
                     self.ctx.pipeline_cache(),
                     plan.hdr,
-                    plan.outline,
                 );
             }
             None => {
@@ -22661,7 +22617,6 @@ impl GpuRenderer {
                     size,
                     self.ctx.pipeline_cache(),
                     plan.hdr,
-                    plan.outline,
                 ));
             }
         }
@@ -22680,18 +22635,29 @@ impl GpuRenderer {
         }
     }
 
-    /// Lazily compile the `entity_outline` chain at `width`x`height`;
-    /// returns `false` (and latches) when the embedded vanilla document
-    /// fails to parse/validate — a broken chain must never kill the
-    /// frame loop.
+    /// Lazily compile the `entity_outline` chain, then resize its own
+    /// ping-pong targets in place when the frame size changes — the runtime
+    /// owns the size, so a resize reallocates textures instead of reparsing
+    /// the document and recompiling WGSL. Returns `false` (and latches) when
+    /// the embedded vanilla document fails to parse/validate — a broken chain
+    /// must never kill the frame loop.
     fn ensure_entity_outline(&mut self, width: u32, height: u32) -> bool {
+        let size = (width.max(1), height.max(1));
         if self.entity_outline_failed {
             return false;
         }
-        if let Some(slot) = &self.entity_outline {
-            if slot.width == width && slot.height == height {
+        if let Some(runtime) = self.entity_outline.as_mut() {
+            if runtime.size() == size {
                 return true;
             }
+            return match runtime.resize(&self.ctx.device, &self.ctx.queue, size.0, size.1) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("megu-client-gpu: entity_outline post chain resize failed: {err}");
+                    self.entity_outline_failed = true;
+                    false
+                }
+            };
         }
         let built = PostChainSpec::parse("entity_outline", VANILLA_ENTITY_OUTLINE_POST_JSON)
             .and_then(|spec| {
@@ -22700,19 +22666,15 @@ impl GpuRenderer {
                     &self.ctx.queue,
                     &spec,
                     &ProgramSpec::vanilla_defaults(),
-                    width.max(1),
-                    height.max(1),
+                    size.0,
+                    size.1,
                     OFFSCREEN_FORMAT,
                     self.ctx.pipeline_cache(),
                 )
             });
         match built {
             Ok(runtime) => {
-                self.entity_outline = Some(EntityOutlineSlot {
-                    runtime,
-                    width,
-                    height,
-                });
+                self.entity_outline = Some(runtime);
                 true
             }
             Err(err) => {
@@ -23086,86 +23048,58 @@ impl GpuRenderer {
             }
         }
 
-        // Stage 3: `entity_outline` chain -> alpha-blended overlay on the
-        // LDR image (before blur, matching vanilla's in-framebuffer
-        // composite). The chain consumes the staged silhouette mask as
-        // `final`; a missing/mis-sized mask degrades to a transparent
-        // input, which the alpha scan below turns into a skipped
-        // overlay — the chain still executes, so dispatch counters
-        // prove the path ran.
+        // Stage 3: `entity_outline` chain, executed GPU-resident — the chain
+        // draws into its own ping-pong targets and its final outtarget is
+        // alpha-blended straight onto the LDR image (before blur, matching
+        // vanilla's in-framebuffer composite). No staging buffer, no
+        // `map_async`, no `device.poll`: a glowing entity costs the chain's
+        // passes, never a full-screen round trip to the CPU. The chain
+        // consumes the staged silhouette mask as `final`; a missing or
+        // mis-sized mask supplies no input at all, which the chain clears to
+        // transparent — an all-zero Sobel field composites as nothing, so the
+        // frame is unchanged and no zero-filled 8 MiB upload is needed.
         if outline_ready {
             let mask_len = (width * height * 4) as usize;
-            let mask_storage;
-            let mask_rgba: &[u8] = match &self.entity_outline_mask {
+            let outline_input;
+            let inputs: &[PostChainInput<'_>] = match &self.entity_outline_mask {
                 Some((mw, mh, rgba)) if *mw == width && *mh == height && rgba.len() == mask_len => {
-                    rgba.as_slice()
+                    outline_input = [PostChainInput {
+                        target: "final",
+                        rgba: rgba.as_slice(),
+                    }];
+                    &outline_input
                 }
-                _ => {
-                    mask_storage = vec![0u8; mask_len];
-                    mask_storage.as_slice()
-                }
+                _ => &[],
             };
-            let runtime = &self
-                .entity_outline
-                .as_ref()
-                .expect("outline ensured")
-                .runtime;
-            let inputs = [PostChainInput {
-                target: "final",
-                rgba: mask_rgba,
-            }];
-            match runtime.run(&self.ctx.device, &self.ctx.queue, &inputs) {
-                Ok(output) => {
-                    let texels = output.rgba.as_chunks::<4>().0;
-                    let has_ink = texels.iter().any(|texel| texel[3] != 0);
-                    if has_ink {
-                        if let (Some(outline_texture), Some(outline_view)) = (
-                            post_fx.outline_texture.as_ref(),
-                            post_fx.outline_view.as_ref().cloned(),
-                        ) {
-                            let extent = wgpu::Extent3d {
-                                width,
-                                height,
-                                depth_or_array_layers: 1,
-                            };
-                            self.ctx.queue.write_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: outline_texture,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                &output.rgba,
-                                wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some(width * 4),
-                                    rows_per_image: Some(height),
-                                },
-                                extent,
-                            );
+            let device = &self.ctx.device;
+            if let Some(runtime) = self.entity_outline.as_ref() {
+                match runtime.run_resident(device, &self.ctx.queue, inputs) {
+                    Ok(()) => {
+                        if let Some(output_view) = runtime.output_view().cloned() {
                             let ldr_a_view = post_fx.ldr_a_view.clone();
-                            let outline_bg = post_fx.bind_group(&self.ctx.device, &outline_view);
-                            let mut encoder = self.ctx.device.create_command_encoder(
+                            let outline_bg = post_fx.bind_group(device, &output_view);
+                            let mut encoder = device.create_command_encoder(
                                 &wgpu::CommandEncoderDescriptor {
                                     label: Some("post-fx-outline"),
                                 },
                             );
-                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("post-fx-outline-overlay"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &ldr_a_view,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Load,
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                    depth_slice: None,
-                                })],
-                                depth_stencil_attachment: None,
-                                timestamp_writes: None,
-                                occlusion_query_set: None,
-                                multiview_mask: None,
-                            });
+                            let mut pass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("post-fx-outline-overlay"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &ldr_a_view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Load,
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                        depth_slice: None,
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                    multiview_mask: None,
+                                });
                             pass.set_pipeline(&post_fx.overlay_pipeline);
                             pass.set_bind_group(0, &outline_bg, &[]);
                             pass.draw(0..3, 0..1);
@@ -23173,9 +23107,9 @@ impl GpuRenderer {
                             self.ctx.queue.submit([encoder.finish()]);
                         }
                     }
-                }
-                Err(err) => {
-                    self.notice = Some(format!("entity_outline post chain failed: {err}"));
+                    Err(err) => {
+                        self.notice = Some(format!("entity_outline post chain failed: {err}"));
+                    }
                 }
             }
         }
@@ -30571,8 +30505,8 @@ mod color_space_boundary_tests {
         assert!(spec.targets.iter().any(|t| t == "final"));
         // The chain consumes the uploaded silhouette mask as `final`...
         assert_eq!(spec.passes[0].intarget, "final");
-        // ...and its last pass writes `final` — the mask the overlay
-        // stage uploads back to `PostFxGpu::outline_texture`.
+        // ...and its last pass writes `final` — the texture the resident
+        // overlay stage composites straight off the GPU.
         let last = spec.passes.last().expect("passes exist");
         assert_eq!(last.outtarget, "final");
     }
