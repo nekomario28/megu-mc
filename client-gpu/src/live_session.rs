@@ -9044,7 +9044,7 @@ impl LiveSession {
         };
         self.player_inventory
             .get(&slot)
-            .and_then(|stack| item_stack_food_component(stack))
+            .and_then(item_stack_food_component)
     }
 
     /// The `client_information` options last announced to the server —

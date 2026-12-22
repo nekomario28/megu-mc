@@ -2686,7 +2686,10 @@ pub(crate) fn global_beard_resolver() -> Option<BeardResolver> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
+// Both callers live in generated-world fixtures (`cfg(all(test,
+// megu_vanilla_data))`), so a checkout without the 1.21.1 artifacts would
+// otherwise leave this guard compiled but unreachable.
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) mod beard_resolver_test_guard {
     use super::{BeardResolver, GLOBAL_BEARD_RESOLVER};
 

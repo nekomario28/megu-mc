@@ -592,7 +592,9 @@ fn visual_parity_sky_and_clouds_day_night_end() {
     );
     assert!(
         noon.rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[2] > px[0].saturating_add(20)),
         "the noon frame must still show blue sky around the deck"
     );
@@ -630,7 +632,7 @@ fn visual_parity_sky_and_clouds_day_night_end() {
     let brightest = (0..w * h)
         .map(|index| {
             let at = (index * 4) as usize;
-            u8::from(end.rgba[at])
+            end.rgba[at]
                 .max(end.rgba[at + 1])
                 .max(end.rgba[at + 2])
         })
@@ -639,7 +641,7 @@ fn visual_parity_sky_and_clouds_day_night_end() {
     let darkest = (0..w * h)
         .map(|index| {
             let at = (index * 4) as usize;
-            u8::from(end.rgba[at])
+            end.rgba[at]
                 .min(end.rgba[at + 1])
                 .min(end.rgba[at + 2])
         })
@@ -655,7 +657,7 @@ fn visual_parity_sky_and_clouds_day_night_end() {
         "end sky lost its dark end: darkest channel {darkest} is below {floor:.1}"
     );
     let mut sums = [0.0f64; 3];
-    for px in end.rgba.chunks_exact(4) {
+    for px in end.rgba.as_chunks::<4>().0 {
         for channel in 0..3 {
             sums[channel] += f64::from(px[channel]);
         }
@@ -907,7 +909,9 @@ fn opaque_pixels(rgba: &[u8]) -> usize {
 
 fn distinct_colors(rgba: &[u8]) -> usize {
     let mut seen: Vec<[u8; 3]> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| [px[0], px[1], px[2]])
         .collect();
     seen.sort_unstable();
@@ -1130,7 +1134,7 @@ fn visual_parity_entity_armor_and_glowing_outline() {
         "the entity silhouette is too small to outline: {covered} texels"
     );
     let mut mask = vec![0u8; silhouette.len()];
-    for (index, px) in silhouette.chunks_exact(4).enumerate() {
+    for (index, px) in silhouette.as_chunks::<4>().0.iter().enumerate() {
         if px[0] != 0 || px[1] != 0 || px[2] != 0 {
             mask[index * 4..index * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
         }
@@ -1200,7 +1204,7 @@ fn visual_parity_entity_armor_and_glowing_outline() {
         ARMOR_EXTENT,
     );
     let halo = count_matching(&glow, |px| px[3] > 0);
-    let brightest_halo = glow.chunks_exact(4).map(|px| px[3]).max().unwrap_or(0);
+    let brightest_halo = glow.as_chunks::<4>().0.iter().map(|px| px[3]).max().unwrap_or(0);
     assert!(
         halo > 24,
         "the glowing outline must draw a halo, got {halo} texels"
@@ -1219,7 +1223,7 @@ fn visual_parity_entity_armor_and_glowing_outline() {
     // Composite the halo over the dark scene into the dumped frame, exactly
     // how the live path alpha-blends `output_view` onto the LDR image.
     let mut composed = scene;
-    for (index, px) in composed.chunks_exact_mut(4).enumerate() {
+    for (index, px) in composed.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let alpha = u16::from(glow[index * 4 + 3]);
         if alpha == 0 {
             continue;

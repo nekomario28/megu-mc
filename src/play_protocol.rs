@@ -10529,10 +10529,10 @@ fn stream_chunks(
     // is the trigger; whether the client still needs the frame is decided by
     // the per-connection record, so a pass for the centre the join burst
     // already announced sends nothing (radius-only changes use 0x55).
-    if announce_center || previous.is_some_and(|old| old.center != window.center) {
-        if !announce_chunk_cache_center(sock, window.center) {
-            return;
-        }
+    if (announce_center || previous.is_some_and(|old| old.center != window.center))
+        && !announce_chunk_cache_center(sock, window.center)
+    {
+        return;
     }
     if news.is_empty() {
         return;
@@ -13681,10 +13681,10 @@ fn chunk_send_pass_locked(
     // request waits for even when nothing new is to be sent. Same per-
     // connection record as the initial stream: the join burst already put this
     // chunk on the wire, so the first tick pass for it is a no-op.
-    if announce_center || previous.is_some_and(|old| old.center != window.center) {
-        if !announce_chunk_cache_center(sock, window.center) {
-            return true;
-        }
+    if (announce_center || previous.is_some_and(|old| old.center != window.center))
+        && !announce_chunk_cache_center(sock, window.center)
+    {
+        return true;
     }
     // Feed `pendingChunks`: vanilla's ChunkMap marks a chunk when it reaches
     // FULL; here the equivalent is light-final — every emitter the frame's
@@ -21618,12 +21618,16 @@ fn try_place_decoration(
     true
 }
 
+/// Slot echoes buffered for one `with_inventory_resync` frame:
+/// `(resyncing entity id, [(window-0 slot, stack)])`.
+type Window0SyncedSlots = Option<(i32, Vec<(i16, Stack)>)>;
+
 thread_local! {
     /// Tracks window-0 `0x15` slot echoes emitted inside `with_inventory_resync`
     /// so the post-handler diff never duplicates an already-emitted slot update.
     /// Scoped strictly to one call frame (`SyncGuard` restores on drop) and
     /// bounded by the 46 window-0 slots.
-    static WINDOW0_SYNCED: std::cell::RefCell<Option<(i32, Vec<(i16, Stack)>)>> =
+    static WINDOW0_SYNCED: std::cell::RefCell<Window0SyncedSlots> =
         const { std::cell::RefCell::new(None) };
 }
 

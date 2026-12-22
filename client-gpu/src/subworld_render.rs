@@ -4682,7 +4682,12 @@ mod light_parity_tests {
         // The lanes sample the block atlas, so a zero LOD is only `GL_NEAREST`
         // while that atlas keeps its mip chain: the sampler must stay the
         // mipmapped one, not a nearest-mip sampler with clamped levels.
-        assert!(crate::gpu_texture::VANILLA_BLOCK_ATLAS_MAX_MIP_LEVEL > 0.0);
+        const {
+            assert!(
+                crate::gpu_texture::VANILLA_BLOCK_ATLAS_MAX_MIP_LEVEL > 0.0,
+                "a zero-mip atlas would make LOD 0 indistinguishable from a nearest-mip sampler"
+            )
+        };
         assert_eq!(
             crate::gpu_texture::block_atlas_sampler().mag_filter,
             wgpu::FilterMode::Nearest

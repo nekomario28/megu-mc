@@ -6340,7 +6340,7 @@ const UNIHEX_GRID_MAX: u8 = 16;
 /// disagree about which lines exist.
 pub fn unihex_row_pixels(nibbles: usize) -> Option<u8> {
     let pixels = nibbles / 4;
-    let whole_row = nibbles % 4 == 0 && pixels % 8 == 0;
+    let whole_row = nibbles.is_multiple_of(4) && pixels.is_multiple_of(8);
     (whole_row && (8..=32).contains(&pixels)).then_some(pixels as u8)
 }
 
@@ -7262,10 +7262,12 @@ mod tests {
     /// CJK glyph to tofu.
     #[test]
     fn unifont_pack_mixes_every_vanilla_row_class() {
-        assert!(
-            MAX_UNIFONT_LINE >= 7 + 128,
-            "the widest vanilla class must fit the source-line bound"
-        );
+        const {
+            assert!(
+                MAX_UNIFONT_LINE >= 7 + 128,
+                "the widest vanilla class must fit the source-line bound"
+            );
+        };
         let pack: String = [
             (0x4E00u32, "FF"),
             (0x4E01, "FFFF"),
@@ -7427,25 +7429,29 @@ mod tests {
     fn glyph_cap_holds_the_full_unifont_plane_coverage() {
         // Planes 0–2 are 3 × 65,536 codepoints; the cap keeps a third of
         // headroom over them so no real `unifont_all` pack can hit it.
-        assert!(
-            MAX_UNIFONT_GLYPHS >= 3 * 65_536,
-            "cap {} must hold the BMP plus planes 1 and 2",
-            MAX_UNIFONT_GLYPHS
-        );
+        const {
+            assert!(
+                MAX_UNIFONT_GLYPHS >= 3 * 65_536,
+                "the cap must hold the BMP plus planes 1 and 2"
+            );
+        };
         // Both bounds have to be real, and neither may be dead weight:
         //  * the byte bound must admit every glyph the count bound allows, in
         //    the shortest legal record, so the count bound is not unreachable;
-        assert!(
-            MAX_UNIFONT_HEX_BYTES >= MAX_UNIFONT_GLYPHS * MIN_UNIFONT_RECORD,
-            "the byte bound must admit {} glyphs of {MIN_UNIFONT_RECORD}-byte records",
-            MAX_UNIFONT_GLYPHS
-        );
+        const {
+            assert!(
+                MAX_UNIFONT_HEX_BYTES >= MAX_UNIFONT_GLYPHS * MIN_UNIFONT_RECORD,
+                "the byte bound must admit every glyph of the shortest legal record"
+            );
+        };
         //  * and it must still bite before a worst-case read of the widest
         //    legal record, so a hostile archive is rejected for its size.
-        assert!(
-            MAX_UNIFONT_HEX_BYTES < MAX_UNIFONT_GLYPHS * (MAX_UNIFONT_LINE + 1),
-            "the byte bound must still bound a pack of widest-class records"
-        );
+        const {
+            assert!(
+                MAX_UNIFONT_HEX_BYTES < MAX_UNIFONT_GLYPHS * (MAX_UNIFONT_LINE + 1),
+                "the byte bound must still bound a pack of widest-class records"
+            );
+        };
         // Boundary behaviour of the count gate itself, at its exact edge.
         assert!(!unifont_glyph_cap_reached(0));
         assert!(!unifont_glyph_cap_reached(MAX_UNIFONT_GLYPHS - 1));

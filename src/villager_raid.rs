@@ -8262,12 +8262,12 @@ fn live_raid_step() {
             totals.insert((dim, after), total);
         }
         drop(totals);
-        for (_, tracked) in village_lock(live_raid_mobs()).iter_mut() {
+        for tracked in village_lock(live_raid_mobs()).values_mut() {
             if tracked.0 == dim && tracked.1 == before {
                 tracked.1 = after;
             }
         }
-        for (_, captain) in village_lock(live_raid_captains()).iter_mut() {
+        for captain in village_lock(live_raid_captains()).values_mut() {
             if *captain == (dim, before) {
                 *captain = (dim, after);
             }

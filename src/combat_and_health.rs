@@ -9037,7 +9037,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         if diff == 0 {
             0.0
         } else {
-            warden_melee_damage(diff as u8)
+            warden_melee_damage(diff)
         }
     } else {
         diff_mob_dmg(amount)
@@ -12123,7 +12123,7 @@ mod p1_combat_tests {
         let players = [LiveMobPlayer::new(&client)];
 
         // Spawn -> Action 0 (Add) with translate key `entity.minecraft.wither` and PURPLE (5).
-        sync_live_entity_bossbars(&[wither.clone()], &players);
+        sync_live_entity_bossbars(std::slice::from_ref(&wither), &players);
         let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
             .expect("wither bossbar Add packet");
         assert_eq!(pid, 0x0a);
@@ -12136,7 +12136,7 @@ mod p1_combat_tests {
 
         // Damage -> Action 2 (UpdateHealth) with 0.5 progress.
         *lk(&wither.hp) = 150.0;
-        sync_live_entity_bossbars(&[wither.clone()], &players);
+        sync_live_entity_bossbars(std::slice::from_ref(&wither), &players);
         let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
             .expect("wither bossbar UpdateHealth packet");
         assert_eq!(pid, 0x0a);

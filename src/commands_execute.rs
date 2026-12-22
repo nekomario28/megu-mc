@@ -4700,9 +4700,9 @@ fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
             if block_tag_has(inner, st, depth + 1) {
                 return true;
             }
-        } else if breg().is_some_and(|reg| state_is_block(reg, st, &m)) {
-            return true;
-        } else if name_to_state(&m).map(|w| w == st).unwrap_or(false) {
+        } else if breg().is_some_and(|reg| state_is_block(reg, st, &m))
+            || name_to_state(&m).map(|w| w == st).unwrap_or(false)
+        {
             return true;
         }
     }

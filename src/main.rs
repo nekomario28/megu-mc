@@ -1454,13 +1454,12 @@ fn plate_is_powered(reg: &crate::block_registry::BReg, st: u32) -> bool {
 fn emit_plate_transition_sound(
     reg: &crate::block_registry::BReg,
     dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
+    pos: RsPos,
     st: u32,
     was_active: bool,
     now_active: bool,
 ) {
+    let RsPos(x, y, z) = pos;
     if was_active == now_active {
         return;
     }
@@ -1572,7 +1571,14 @@ fn pressure_plate_tick() {
                     }
                     set_block_dim(dim, x, y, z, next);
                     note_block_update_dim(dim, x, y, z, next);
-                    emit_plate_transition_sound(reg, dim, x, y, z, st, was_active, active);
+                    emit_plate_transition_sound(
+                        reg,
+                        dim,
+                        RsPos(x, y, z),
+                        st,
+                        was_active,
+                        active,
+                    );
                 }
                 if active {
                     if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
@@ -1608,7 +1614,14 @@ fn pressure_plate_tick() {
                 if released != st {
                     set_block_dim(dim, x, y, z, released);
                     note_block_update_dim(dim, x, y, z, released);
-                    emit_plate_transition_sound(reg, dim, x, y, z, st, was_active, active);
+                    emit_plate_transition_sound(
+                        reg,
+                        dim,
+                        RsPos(x, y, z),
+                        st,
+                        was_active,
+                        active,
+                    );
                 }
             }
         }
@@ -8395,12 +8408,16 @@ fn retire_entity_bossbar(eid: i32) {
     }
 }
 
+/// One live boss bar as this pass computes it, before it reaches the packet
+/// layer: `(health progress, (translate key, colour, style, flags), viewer
+/// entity ids)`.
+type ActiveEntityBossBar = (f32, (&'static str, u8, u8, u8), HashSet<i32>);
+
 /// Vanilla `EndDragonFight.updatePlayers` / `WitherBoss.startSeenByPlayer` +
 /// `stopSeenByPlayer` + `customServerAiStep`: sync live dragon/wither `0x0a`
 /// boss bars (add, health progress, and removal on death/despawn/out-of-range).
 fn sync_live_entity_bossbars(mobs_snap: &[Arc<Mob>], players: &[LiveMobPlayer<'_>]) {
-    let mut active_bosses: EntityIntMap<(f32, (&'static str, u8, u8, u8), HashSet<i32>)> =
-        EntityIntMap::default();
+    let mut active_bosses: EntityIntMap<ActiveEntityBossBar> = EntityIntMap::default();
     for mob in mobs_snap {
         let Some((title_key, color, style, flags, radius)) = entity_bossbar_spec(mob.etype) else {
             continue;
@@ -9731,20 +9748,36 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
     }
 }
 
+/// The per-mob snapshot one W1 hostile-family `mob_tick` step needs. The
+/// families below are dispatched from the generic tick with exactly the inputs
+/// the generic profile already consumed, so they travel as one value instead of
+/// eight positional arguments.
+struct W1HostileTick<'a, 'p> {
+    mob: &'a Arc<Mob>,
+    dim: DimId,
+    pos: [f64; 3],
+    target: Option<&'a LiveMobPlayer<'p>>,
+    perception: Option<AiEntityPerception>,
+    players: &'a [LiveMobPlayer<'p>],
+    mobs_snap: &'a [Arc<Mob>],
+    no_ai: bool,
+}
+
 /// One live `mob_tick` step for the four P6a families `MobBehaviorState` does
 /// not enumerate. `target`/`perception` are the same snapshot the generic
 /// profile consumed this tick. Returns `true` when this handler owned the
 /// mob's movement for the tick and the caller should skip the generic AI move.
-fn w1_hostile_mob_tick(
-    m: &Arc<Mob>,
-    dim: DimId,
-    pos: [f64; 3],
-    target: Option<&LiveMobPlayer<'_>>,
-    perception: Option<AiEntityPerception>,
-    players: &[LiveMobPlayer<'_>],
-    mobs_snap: &[Arc<Mob>],
-    no_ai: bool,
-) -> bool {
+fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
+    let W1HostileTick {
+        mob: m,
+        dim,
+        pos,
+        target,
+        perception,
+        players,
+        mobs_snap,
+        no_ai,
+    } = tick;
     if no_ai {
         return false;
     }
@@ -11930,7 +11963,16 @@ fn commit_live_mob_dimension(
         }
 
         if w1_hostile_ai_owns(m.etype)
-            && w1_hostile_mob_tick(m, dim, pos, target, perception, players, mobs_snap, is_no_ai)
+            && w1_hostile_mob_tick(W1HostileTick {
+                mob: m,
+                dim,
+                pos,
+                target,
+                perception,
+                players,
+                mobs_snap,
+                no_ai: is_no_ai,
+            })
         {
             continue;
         }
@@ -50730,6 +50772,10 @@ mod wave49_phase7_parity_tests {
 /// so the shape cannot regress into a hand-kept table or an Overworld-only tick.
 #[cfg(test)]
 mod wave5_main_dimension_and_data_tests {
+    // Every item below is a generated-fixture test, so the glob only has a
+    // consumer when `build.rs` found the 1.21.1 artifacts; a strict-public
+    // checkout compiles the module empty and the import must go with it.
+    #[cfg(megu_vanilla_data)]
     use super::*;
 
     #[cfg(megu_vanilla_data)]

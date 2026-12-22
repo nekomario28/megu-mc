@@ -2580,7 +2580,10 @@ enum MobBehaviorState {
     Hoglin(HoglinBehavior),
     Enderman,
     Shulker(ShulkerBehavior),
-    EnderDragon(EnderDragonBehavior),
+    /// Boxed: `EnderDragonBehavior` is the only variant that carries the
+    /// 24-node flight graph (~380 B) alongside its phase state, and every other
+    /// `MobBehaviorState` in `live_mob_states` would pay for it.
+    EnderDragon(Box<EnderDragonBehavior>),
     Slime {
         behavior: SlimeBehavior,
         split_roll: u8,
@@ -2637,7 +2640,7 @@ impl MobBehaviorState {
             "hoglin" => Self::Hoglin(HoglinBehavior::default()),
             "enderman" => Self::Enderman,
             "shulker" => Self::Shulker(ShulkerBehavior::new(0)),
-            "ender_dragon" => Self::EnderDragon(EnderDragonBehavior::new(false)),
+            "ender_dragon" => Self::EnderDragon(Box::new(EnderDragonBehavior::new(false))),
             "magma_cube" | "slime" => Self::Slime {
                 behavior: SlimeBehavior {
                     kind: if bare == "magma_cube" {
@@ -6570,7 +6573,7 @@ mod mob_behaviors_tests {
                 xp: 12_000
             }]
         );
-        let repeat_kill = MobBehaviorState::EnderDragon(EnderDragonBehavior::new(true));
+        let repeat_kill = MobBehaviorState::EnderDragon(Box::new(EnderDragonBehavior::new(true)));
         assert_eq!(
             repeat_kill.on_death(),
             [OpenEndExitPortal {

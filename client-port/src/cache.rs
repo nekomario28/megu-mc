@@ -895,8 +895,14 @@ fn fill_fingerprint_streams<'a>(
     }
 }
 
+/// The three streams [`fill_fingerprint_streams`] fills — packed block words,
+/// packed light bytes, and the palette-entry word quadruples a compact section
+/// reuses per cell — kept together so a thread can recycle all three between
+/// fingerprints.
+type FingerprintStreams = (Vec<u32>, Vec<u8>, Vec<[u32; 4]>);
+
 thread_local! {
-    static INPUT_FP_SCRATCH: std::cell::RefCell<(Vec<u32>, Vec<u8>, Vec<[u32; 4]>)> =
+    static INPUT_FP_SCRATCH: std::cell::RefCell<FingerprintStreams> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 

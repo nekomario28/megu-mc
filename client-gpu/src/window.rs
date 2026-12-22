@@ -29317,17 +29317,22 @@ mod tests {
             }
         }
 
+        /// One staged overlay row's facts: quad count, the armor slot masks it
+        /// covers, and which mesh `lit_overlay_mesh` chose.
+        type StagedRowFact = (usize, Vec<u8>, &'static str);
+        /// `stage_armor_rows`'s result: rig quads, one fact per staged row, and
+        /// the `[worn, outer, leggings]` shell quads.
+        type StagedArmorRows = (usize, Vec<StagedRowFact>, [usize; 3]);
+
         /// Stage one player rig wearing `armor_slots` with `layers` resolved,
         /// through the production seam: the model row plus one row per lit
-        /// overlay, each carrying `lit_overlay_mesh`'s choice. Returns
-        /// `(rig quads, one (quad count, armor slot masks, which mesh) fact per
-        /// staged row, [worn, outer, leggings] shell quads)`. Only data escapes
+        /// overlay, each carrying `lit_overlay_mesh`'s choice. Only data escapes
         /// — the rows themselves borrow the cached mesh.
         fn stage_armor_rows(
             player: EntityRigSpec,
             armor_slots: u8,
             layers: &crate::entity_appearance::EntityVisualLayers,
-        ) -> (usize, Vec<(usize, Vec<u8>, &'static str)>, [usize; 3]) {
+        ) -> StagedArmorRows {
             let mesh = build_entity_rig_mesh_with_pose(
                 player,
                 EntityRigPose {

@@ -987,7 +987,7 @@ fn parse_unihex_line(line: &str) -> Option<(u32, i32, i32)> {
     // both passes agree that the codepoint never reaches a renderer.
     if !(4..=6).contains(&cp_text.len()) { return None; }
     let cp = u32::from_str_radix(cp_text, 16).ok()?;
-    if char::from_u32(cp).is_none() { return None; }
+    char::from_u32(cp)?;
     // One owner for the accepted row classes: `megu_ui::font_cjk` decides which
     // hex lengths are a Vanilla row class and how many pixels a row spans, so
     // this metric pass cannot accept a line the art loader rejects — or reject
@@ -2545,12 +2545,14 @@ mod tests {
     /// (tofu for every CJK string), not a partial font.
     #[test]
     fn hex_object_bound_never_exceeds_the_art_loader_bound() {
-        assert!(
-            megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES <= MAX_HEX_OBJECT_BYTES,
-            "the art loader accepts {} bytes but the client reads {}",
-            megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES,
-            MAX_HEX_OBJECT_BYTES
-        );
+        // Both bounds are compile-time constants, so the ordering is checked
+        // when this target is built rather than only when the test runs.
+        const {
+            assert!(
+                megu_ui::font_cjk::MAX_UNIFONT_HEX_BYTES <= MAX_HEX_OBJECT_BYTES,
+                "the art loader's .hex bound must not exceed the client object bound"
+            )
+        };
     }
 
     /// A codepoint no `char` can hold contributes no metric: a UTF-16 surrogate
@@ -2591,7 +2593,7 @@ mod tests {
             (0x4E03, "FFFFFFFF"),
         ]
         .iter()
-        .map(|(cp, row)| hex_line(*cp, *row))
+        .map(|(cp, row)| hex_line(*cp, row))
         .collect::<Vec<_>>()
         .join("\n")
             + "\n";
