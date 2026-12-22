@@ -796,7 +796,7 @@ check "a block that drops twice keeps its second drop" \
   a_potted_plant_drops_both_entries_the_asset_lists
 
 check "a falling block does not move in a cold chunk" \
-  src/main.rs '            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
+  src/main.rs '            if !region.is_warm(f.x as i32, f.z as i32) {
                 keep.push(f);
                 continue;
             }' \
@@ -829,11 +829,11 @@ check "a conversion does not leave a second drop behind" \
   a_save_during_entity_conversion_has_no_duplicate_drop
 
 check "a block in a cold chunk keeps its position across ticks" \
-  src/main.rs '            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
+  src/main.rs '            if !region.is_warm(f.x as i32, f.z as i32) {
                 keep.push(f);
                 continue;
             }' \
-  '            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
+  '            if !region.is_warm(f.x as i32, f.z as i32) {
             }' \
   region_change_mid_fall_keeps_the_entity
 check "breaking a chest drops the slots it owned" \
@@ -2380,11 +2380,11 @@ check "template loot container materialization rolls mineshaft cart loot" \
   structure_template::tests::loot_table_chest_and_decorative_block_entities_place_and_materialize
 
 check "template placement updates inside boundary block shapes" \
-  src/structure_template.rs '        if let Some(state) = template_shape_at(ctx, reg, p, inside, outside, direction) {
+  src/structure_template.rs '        if let Some(state) = template_shape_at(ctx, reg, air, p, inside, outside, direction) {
             ctx.set(p.0, p.1, p.2, state);
             inside = state;
         }
-        if let Some(state) = template_shape_at(ctx, reg, q, outside, inside, direction ^ 1) {
+        if let Some(state) = template_shape_at(ctx, reg, air, q, outside, inside, direction ^ 1) {
             ctx.set(q.0, q.1, q.2, state);
         }
         match reg.fluid_name(inside) {
@@ -2423,7 +2423,7 @@ fn finalize_neighbour_shapes(ctx: &mut crate::generation_context::FC, reg: &BReg
             ctx.set(p.0, p.1, p.2, state);
             inside = state;
         }
-        if let Some(state) = template_shape_at(ctx, reg, q, outside, inside, direction ^ 1) {
+        if let Some(state) = template_shape_at(ctx, reg, air, q, outside, inside, direction ^ 1) {
             ctx.set(q.0, q.1, q.2, state);
         }
         match reg.fluid_name(inside) {

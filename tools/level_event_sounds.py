@@ -1110,7 +1110,7 @@ def sound_type_member(extractor, producer, frame):
              if call_owner == owner]
     if producer is not None and producer[0] == owner:
         calls.insert(0, (producer[0], producer[1], None))
-    for call_owner, name, descriptor in calls:
+    for _call_owner, name, descriptor in calls:
         named = extractor.mappings.try_overload_name(owner, name, descriptor)
         if named is None:
             continue

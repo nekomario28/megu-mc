@@ -788,7 +788,7 @@ class InstallLinuxLauncherArgsTest(unittest.TestCase):
             home = work / "home"
             mc_bin = home / ".minecraft" / "bin"
             legacy_root = home / ".local" / "share" / "megu"
-            legacy_bundle = legacy_root / f"megu-v0.1.0-beta.11-linux-x64"
+            legacy_bundle = legacy_root / "megu-v0.1.0-beta.11-linux-x64"
             user_bin = home / ".local" / "bin"
             for directory in (mc_bin, legacy_bundle, user_bin):
                 directory.mkdir(parents=True)
