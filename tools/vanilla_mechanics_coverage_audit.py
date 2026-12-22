@@ -1047,7 +1047,10 @@ def enchant_datapack_handlers(root, sources, scanner, names):
             live.add("looting")
         if (
             "attributes" in live_literals
-            and "sneaking_speed" in live_literals
+            and (
+                "player.sneaking_speed" in live_literals
+                or "minecraft:player.sneaking_speed" in live_literals
+            )
             and "swift_sneak" in names
         ):
             live.add("swift_sneak")
