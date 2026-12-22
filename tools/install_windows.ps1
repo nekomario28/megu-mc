@@ -7,7 +7,7 @@
 #   irm https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_windows.ps1 | iex
 #
 # Options:
-#   -Version <tag>       Release tag to install (default: v0.1.0-beta.13)
+#   -Version <tag>       Release tag to install (default: v0.1.0-beta.14)
 #   -Prism               Register the version in Prism Launcher instead
 #   -MinecraftDir <dir>  Custom .minecraft directory (Official Launcher)
 #   -Uninstall           Remove `Megu (1.21.1)` from the Official Launcher and
@@ -23,7 +23,7 @@
 # second installation behind.
 [CmdletBinding()]
 param(
-    [string]$Version = 'v0.1.0-beta.13',
+    [string]$Version = 'v0.1.0-beta.14',
     [switch]$Prism,
     [switch]$Uninstall,
     [string]$MinecraftDir = ''

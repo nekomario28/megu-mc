@@ -27,14 +27,14 @@
 #   MEGU_TARGET         Override the detected release target: linux-x64 or
 #                       linux-arm64 for the universal bundles, or an opt-in
 #                       extra lane such as linux-x86_64-musl
-#   MEGU_VERSION        Release tag to install (default: v0.1.0-beta.13)
+#   MEGU_VERSION        Release tag to install (default: v0.1.0-beta.14)
 #   MEGU_GITHUB_REPO    owner/repo override (default: nekomario28/megu-mc)
 #   MEGU_RELEASE_BASE_URL  Full base URL override for mirrors
 
 set -eu
 
 REPO="${MEGU_GITHUB_REPO:-nekomario28/megu-mc}"
-VERSION="${MEGU_VERSION:-v0.1.0-beta.13}"
+VERSION="${MEGU_VERSION:-v0.1.0-beta.14}"
 INSTALL_ROOT="${MEGU_INSTALL_DIR:-$HOME/.local/share/megu}"
 BIN_DIR="${MEGU_BIN_DIR:-$HOME/.local/bin}"
 
@@ -304,7 +304,7 @@ case "$1" in
 esac
 
 # cleanup_legacy_local_links: erase the ~/.local footprint that installer
-# scripts up to v0.1.0-beta.13 created on *every* run, including plain version
+# scripts up to v0.1.0-beta.14 created on *every* run, including plain version
 # installs that should leave nothing outside the launcher profile.
 #
 # Only two things are touched: symlinks in $BIN_DIR whose target lives inside

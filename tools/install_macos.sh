@@ -22,14 +22,14 @@
 # Dock or Desktop item, no shell profile or PATH edit.
 #
 # Environment:
-#   MEGU_VERSION           Release tag to install (default: v0.1.0-beta.13)
+#   MEGU_VERSION           Release tag to install (default: v0.1.0-beta.14)
 #   MEGU_GITHUB_REPO       owner/repo override (default: nekomario28/megu-mc)
 #   MEGU_RELEASE_BASE_URL  Full base URL override for mirrors
 
 set -eu
 
 REPO="${MEGU_GITHUB_REPO:-nekomario28/megu-mc}"
-VERSION="${MEGU_VERSION:-v0.1.0-beta.13}"
+VERSION="${MEGU_VERSION:-v0.1.0-beta.14}"
 TARGET="macos-universal"
 ARCHIVE="megu-${TARGET}.tar.gz"
 JAR="megu-bootstrapper.jar"

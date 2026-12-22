@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_windows.ps1"
-VERSION = "v0.1.0-beta.13"
+VERSION = "v0.1.0-beta.14"
 
 
 def _code_lines(text):
