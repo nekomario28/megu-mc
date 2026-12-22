@@ -7220,38 +7220,38 @@ mod empty_registry_tests {
         assert!(reg.order.is_empty());
         assert!(reg.step_entries.is_empty());
     }
-}
 
-/// The partition `load_freg` derives when the order fixture is absent must be the
-/// one vanilla's biome sources report, in their order: `feature_order_1211.json`
-/// pins both per preset, and `sort_features` numbers a feature by the biome it is
-/// first seen in, so a reordered list is a different worldgen. Fails if a
-/// transcribed biome list creeps back into the derivation, if the tag data drifts
-/// from the export, or if the derived path starts sorting the tag's sequence.
-#[cfg(megu_vanilla_data)]
-#[test]
-fn preset_biome_tags_match_the_pinned_possible_biome_sets() {
-    // Reads the process-global pack inventory; serialized on the world guard.
-    let _guard = crate::world_guard();
-    let asset = crate::structure_transform::pinned_data_bytes("assets/feature_order_1211.json")
-        .expect("feature order fixture");
-    let native = jparse(&asset).expect("feature order fixture is JSON");
-    for preset in [
-        NoisePreset::Overworld,
-        NoisePreset::Nether,
-        NoisePreset::End,
-    ] {
-        let expected: Vec<&str> = jarr(
-            native.get(preset.name()).expect("pinned preset"),
-            "biomes",
-        )
-        .expect("pinned possible biomes")
-        .iter()
-        .map(J::str)
-        .collect();
-        let actual: Vec<String> = preset_biomes(preset)
-            .expect("the biome tag is in the loaded packs");
-        assert_eq!(actual, expected, "{preset:?}");
+    /// The partition `load_freg` derives when the order fixture is absent must be the
+    /// one vanilla's biome sources report, in their order: `feature_order_1211.json`
+    /// pins both per preset, and `sort_features` numbers a feature by the biome it is
+    /// first seen in, so a reordered list is a different worldgen. Fails if a
+    /// transcribed biome list creeps back into the derivation, if the tag data drifts
+    /// from the export, or if the derived path starts sorting the tag's sequence.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn preset_biome_tags_match_the_pinned_possible_biome_sets() {
+        // Reads the process-global pack inventory; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let asset = crate::structure_transform::pinned_data_bytes("assets/feature_order_1211.json")
+            .expect("feature order fixture");
+        let native = jparse(&asset).expect("feature order fixture is JSON");
+        for preset in [
+            NoisePreset::Overworld,
+            NoisePreset::Nether,
+            NoisePreset::End,
+        ] {
+            let expected: Vec<&str> = jarr(
+                native.get(preset.name()).expect("pinned preset"),
+                "biomes",
+            )
+            .expect("pinned possible biomes")
+            .iter()
+            .map(J::str)
+            .collect();
+            let actual: Vec<String> = preset_biomes(preset)
+                .expect("the biome tag is in the loaded packs");
+            assert_eq!(actual, expected, "{preset:?}");
+        }
     }
 }
 

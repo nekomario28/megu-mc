@@ -283,7 +283,8 @@ report "production .unwrap()/.expect() calls in src/" \
 # the two brigadier ports cannot be pruned without editing a file another consumer compiles
 # whole or another lane owns, and `connection_limits::MAX_PRELOGIN_FRAME_BYTES` waits on the
 # one-line wire at `src/play_protocol.rs:1476` (still a literal `64 * 1024` there).
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 11 \
+# 11 -> 10: W5-A retired the stale `#[allow(dead_code)]` on `Actor.eid`.
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 10 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,
