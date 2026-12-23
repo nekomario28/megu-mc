@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, OnceLock};
@@ -111,6 +112,7 @@ use megu_proto::item_components::VerifiedComponent;
 use megu_proto::mod_wire as proto_mod_wire;
 use megu_proto::seamless_portal::SEAMLESS_PORTAL_CHANNEL;
 use megu_proto::subworld_wire::legacy_dimension_id;
+use megu_proto::voice_relay::{decode_voice_config, VoiceConfigNotice, VOICE_CONFIG_CHANNEL};
 use mod_offload::portal_link::{
     quaternion_apply as portal_quaternion_apply, BodyCrossingOutcome, PortalLinkError,
     PortalLinkTable, RigidBodyPose, DEFAULT_CROSSING_HYSTERESIS, PORTAL_LINK_MAGIC,
@@ -590,6 +592,10 @@ pub(crate) enum WorkerMessage {
     /// `ClientLevelData.is_flat` changed on the wire (login/respawn
     /// spawn-info tail) — mirrored onto [`LiveSession::world_is_flat`].
     WorldFlat(bool),
+    /// The address the worker's TCP connection actually reached, reported once
+    /// after login so [`LiveSession::server_peer_ip`] can name the host of the
+    /// `VCR1` relay a `megu:voice_v1` notice's port belongs to.
+    ServerPeer(SocketAddr),
     Closed(String),
 }
 
@@ -4633,6 +4639,22 @@ pub struct LiveSession {
     /// Malformed `megu:claims_v1` frames, counted so a dropped update is never
     /// mistaken for a server that sent nothing.
     pub claims_s2c_frames_rejected: u32,
+    /// Latest decoded `megu:voice_v1` (`VCFG`) proximity-voice notice: the
+    /// server's `VCR1` UDP port, this session's 16-byte auth secret and the
+    /// two earshot radii. `None` on a vanilla server, so the opt-in voice lane
+    /// never opens a socket until a server actually advertises a relay.
+    voice_config: Option<VoiceConfigNotice>,
+    /// Malformed `megu:voice_v1` frames, counted so a dropped notice is never
+    /// mistaken for a server that never offered a relay. Rejection is
+    /// fail-closed: a bad frame leaves the previous notice (if any) in place and
+    /// never half-applies fields.
+    pub voice_config_frames_rejected: u32,
+    /// IP of the game server this session connected to — the host half of the
+    /// `VCR1` relay address, since [`megu_proto::voice_relay::VoiceConfigNotice`]
+    /// carries only the port (the relay shares the game host). Reported once by
+    /// the network worker through [`WorkerMessage::ServerPeer`]; `None` until
+    /// then and on offline fixtures.
+    server_peer_ip: Option<IpAddr>,
     /// Locally toggled crafter grid state, keyed by `(window, slot)`.
     crafter_disabled_slots: BTreeMap<(u8, i32), bool>,
     /// `container_set_data` properties keyed by `(window_id, property)` —
@@ -6279,6 +6301,9 @@ impl LiveSession {
             claims_s2c_queue: RefCell::new(VecDeque::new()),
             claims_server_announced: false,
             claims_s2c_frames_rejected: 0,
+            voice_config: None,
+            voice_config_frames_rejected: 0,
+            server_peer_ip: None,
             crafter_disabled_slots: BTreeMap::new(),
             container_properties: BTreeMap::new(),
             player_abilities: LivePlayerAbilities::default(),
@@ -8610,6 +8635,7 @@ impl LiveSession {
                     component_nbt,
                 }) => self.apply_chat_line(text, overlay, &component_nbt),
                 Ok(WorkerMessage::WorldFlat(is_flat)) => self.world_is_flat = is_flat,
+                Ok(WorkerMessage::ServerPeer(addr)) => self.server_peer_ip = Some(addr.ip()),
                 Ok(WorkerMessage::Closed(reason)) => {
                     self.status = SessionStatus::Disconnected(reason);
                     break;
@@ -19262,6 +19288,24 @@ impl LiveSession {
                 }
             }
             ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == VOICE_CONFIG_CHANNEL =>
+            {
+                // `megu:voice_v1` carries the server's `VCFG` relay notice, a
+                // typed frame with an exact-length codec, so it is decoded here
+                // before the generic inbox: the window builds a `VCR1` client
+                // from the decoded notice (`voice_config`), never from raw
+                // bytes. A malformed frame is counted and leaves any previous
+                // notice untouched — fail closed, because a half-read port or
+                // secret would open a socket to the wrong relay.
+                match decode_voice_config(&payload) {
+                    Ok(notice) => self.voice_config = Some(notice),
+                    Err(_) => {
+                        self.voice_config_frames_rejected =
+                            self.voice_config_frames_rejected.saturating_add(1);
+                    }
+                }
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
                 if matches!(
                     channel.as_str(),
                     "megu:accessory_v1" | megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL
@@ -19348,6 +19392,118 @@ impl LiveSession {
             || self
                 .custom_payload_inbox
                 .is_registered(CHANNEL_MEGU_CLAIMS_V1)
+    }
+
+    /// The latest decoded `megu:voice_v1` (`VCFG`) proximity-voice notice — the
+    /// server's `VCR1` UDP port, this session's 16-byte auth secret and the two
+    /// earshot radii.
+    ///
+    /// `None` until a server that offers a voice relay sends the notice, and on
+    /// every vanilla server, which is what keeps the opt-in voice lane from ever
+    /// opening a socket on the default path. The window reads it every frame and
+    /// builds a `Vcr1VoiceClient` only when the player turned proximity voice on.
+    pub fn voice_config(&self) -> Option<VoiceConfigNotice> {
+        self.voice_config
+    }
+
+    /// IP of the game server this session is connected to.
+    ///
+    /// A [`megu_proto::voice_relay::VoiceConfigNotice`] carries only the relay's
+    /// port because the relay shares the game host, so the caller forms
+    /// `SocketAddr::new(ip, notice.udp_port)` from this and never from a guess.
+    /// The worker reports the address it actually reached (the first resolved
+    /// candidate, which is the one `TcpStream::connect` prefers) once, right
+    /// after login; offline fixtures and pre-connect frames answer `None`.
+    pub fn server_peer_ip(&self) -> Option<IpAddr> {
+        self.server_peer_ip
+    }
+
+    /// The account uuid this session joined with, as the raw 16 wire bytes —
+    /// the `player_uuid` a `VCR1` `Auth` binds the relay session to.
+    pub fn local_player_uuid_bytes(&self) -> Option<[u8; 16]> {
+        self.local_player_uuid
+    }
+
+    /// Live world position of a remote player, by uuid, for `VCR1` proximity
+    /// panning.
+    ///
+    /// Vanilla binds a player entity to its profile by the uuid the server puts
+    /// on `add_entity`, and the tab-list roster carries the same uuid, so a
+    /// `PlayerSound` frame's `sender_uuid` resolves through the tracked entity
+    /// table. Positions prefer the `entity_positions` mirror the audio listener
+    /// already uses and fall back to the tracker's own accumulated `pos`.
+    /// `None` means "not on screen" — the caller then lets
+    /// `AudioRuntime::push_voice_pcm` fall back to centered, distance-attenuated
+    /// playback instead of panning against a guessed origin.
+    pub fn player_position_by_uuid(&self, uuid: &[u8; 16]) -> Option<[f32; 3]> {
+        let eid = self
+            .world
+            .entities
+            .iter()
+            .find(|(_, entity)| {
+                entity.uuid == *uuid && entity.entity_type == i32::from(PLAYER_ENTITY_TYPE_ID)
+            })
+            .map(|(eid, _)| *eid)?;
+        let pos = self
+            .entity_positions
+            .get(&eid)
+            .copied()
+            .or_else(|| self.world.entities.get(&eid).map(|entity| entity.pos))?;
+        Some([pos[0] as f32, pos[1] as f32, pos[2] as f32])
+    }
+
+    /// Push one decoded `VCR1` voice frame into the audio runtime, which owns the
+    /// distance fade, stereo pan and whisper drop (see
+    /// [`AudioRuntime::push_voice_pcm`]). `false` when the bounded audio command
+    /// ring is full, so a saturated frame drops instead of blocking the frame
+    /// loop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_voice_pcm(
+        &mut self,
+        sender_hash: u64,
+        samples: Arc<[f32]>,
+        pos: Option<[f32; 3]>,
+        distance_sq: f32,
+        max_distance: f32,
+        whispering: bool,
+        gain: f32,
+    ) -> bool {
+        self.audio.push_voice_pcm(
+            sender_hash,
+            samples,
+            pos,
+            distance_sq,
+            max_distance,
+            whispering,
+            gain,
+        )
+    }
+
+    /// Advertise this client's `megu:voice_v1` receive capability with a
+    /// `minecraft:register` payload naming just that channel.
+    ///
+    /// Sent when the player turns proximity voice on, never at join: a
+    /// pure-vanilla client must not signal a voice lane it will not use. The
+    /// registration is what puts this peer in the server's `megu:*` capability
+    /// set — the channel-negotiation model `megu:lod_v1` already gates on — so a
+    /// server that starts gating the `VCFG` notice on registration finds this
+    /// client ready. (Today's join burst sends the notice whether or not the
+    /// peer registered.) `false` while the session has not reached `Playing` (a
+    /// plugin channel is a play-phase packet, so the caller retries next frame)
+    /// and when the bounded worker queue is full.
+    pub fn advertise_voice_channel(&self) -> bool {
+        if !matches!(self.status, SessionStatus::Playing) {
+            return false;
+        }
+        let mut payload = Vec::with_capacity(VOICE_CONFIG_CHANNEL.len() + 1);
+        payload.extend_from_slice(VOICE_CONFIG_CHANNEL.as_bytes());
+        payload.push(0);
+        self.outgoing
+            .try_send(WorkerCommand::SendCustomPayload {
+                channel: CHANNEL_MINECRAFT_REGISTER.to_owned(),
+                payload,
+            })
+            .is_ok()
     }
 
     /// `true` when the connected server advertised
@@ -19729,7 +19885,13 @@ fn run_connection(
     client_information: ClientInformationOptions,
 ) -> Result<(), String> {
     let protocol = megu_client::cli::parse_mc_version(version)?;
-    let (mut client, _) = ProtocolClient::connect_for_version_with_auth_and_info(
+    // The resolver is the seam that also names the connected peer: the
+    // `VCFG` voice notice carries only the relay's UDP port, so the session
+    // needs the host it actually reached. `connect_resolved_with_info` hands
+    // its own resolver the `(host, port)` pair and connects to the returned
+    // slice in order, so the first candidate is the peer it prefers.
+    let mut resolved_peer: Option<SocketAddr> = None;
+    let (mut client, _) = ProtocolClient::connect_resolved_with_info(
         host,
         port,
         username,
@@ -19737,12 +19899,23 @@ fn run_connection(
         view_distance,
         Duration::from_secs(8),
         protocol,
+        |host, port| {
+            let addrs = megu_proto::resolve_server_address(host, port)
+                .map_err(|error| error.to_string())?;
+            resolved_peer = addrs.first().copied();
+            Ok(addrs)
+        },
         auth,
         client_information,
     )?;
     // GPU session owns the sink and spatial world. Prevent any global
     // headless audio configuration from creating a second active playback.
     client.audio = None;
+    if let Some(addr) = resolved_peer {
+        if tx.send(WorkerMessage::ServerPeer(addr)).is_err() {
+            return Ok(());
+        }
+    }
     if tx.send(WorkerMessage::Connected).is_err() {
         return Ok(());
     }
@@ -26435,6 +26608,89 @@ mod tests {
             live.custom_payload_inbox.stats().rejected_malformed_channel,
             1
         );
+    }
+
+    #[test]
+    fn voice_config_notice_decodes_from_the_megu_voice_channel() {
+        use megu_proto::voice_relay::encode_voice_config;
+
+        let (mut live, _tx) = session();
+        // A vanilla server never offers a relay: no notice, so the window has
+        // nothing to build a `VCR1` client from and opens no socket.
+        assert!(live.voice_config().is_none());
+
+        let notice = VoiceConfigNotice {
+            udp_port: 24454,
+            secret: [0x5a; 16],
+            max_distance: 48.0,
+            whisper_distance: 8.0,
+        };
+        let payload = encode_voice_config(&notice).expect("VCFG frame encodes");
+        live.ingest_custom_channel_payload_for_test(
+            megu_proto::voice_relay::VOICE_CONFIG_CHANNEL,
+            &payload,
+        );
+        assert_eq!(live.voice_config(), Some(notice));
+        assert_eq!(live.voice_config_frames_rejected, 0);
+        // The typed arm owns the frame: the notice is decoded state, not opaque
+        // mod bytes, so the generic inbox stays empty.
+        assert_eq!(live.custom_payload_inbox.queued_len(), 0);
+    }
+
+    #[test]
+    fn malformed_voice_config_frames_fail_closed() {
+        use megu_proto::voice_relay::encode_voice_config;
+
+        let (mut live, _tx) = session();
+        // Wrong magic / wrong length / port 0 are all rejected and counted, and
+        // never leave a partially-applied notice behind.
+        live.ingest_custom_channel_payload_for_test(
+            megu_proto::voice_relay::VOICE_CONFIG_CHANNEL,
+            b"not-a-vcfg-frame",
+        );
+        assert!(live.voice_config().is_none());
+        assert_eq!(live.voice_config_frames_rejected, 1);
+        assert_eq!(live.custom_payload_inbox.queued_len(), 0);
+
+        let notice = VoiceConfigNotice {
+            udp_port: 24454,
+            secret: [0x11; 16],
+            max_distance: 32.0,
+            whisper_distance: 4.0,
+        };
+        let good = encode_voice_config(&notice).expect("VCFG frame encodes");
+        live.ingest_custom_channel_payload_for_test(
+            megu_proto::voice_relay::VOICE_CONFIG_CHANNEL,
+            &good,
+        );
+        assert_eq!(live.voice_config(), Some(notice));
+
+        // A truncated frame after a good one is still fail-closed: the previous
+        // notice survives, so a corrupt re-advertisement can never silently
+        // repoint a live session at a half-decoded relay port or secret.
+        live.ingest_custom_channel_payload_for_test(
+            megu_proto::voice_relay::VOICE_CONFIG_CHANNEL,
+            &good[..good.len() - 1],
+        );
+        assert_eq!(live.voice_config(), Some(notice));
+        assert_eq!(live.voice_config_frames_rejected, 2);
+    }
+
+    #[test]
+    fn server_peer_and_local_uuid_seed_the_voice_relay_address() {
+        let (mut live, tx) = session();
+        assert!(live.server_peer_ip().is_none());
+        assert!(live.local_player_uuid_bytes().is_none());
+
+        live.set_local_player_uuid([7; 16]);
+        assert_eq!(live.local_player_uuid_bytes(), Some([7; 16]));
+
+        // The worker reports the address it reached before `Connected`, so the
+        // play-phase drain has the host half of the relay address in hand.
+        let peer = SocketAddr::from(([203, 0, 113, 9], 25565));
+        tx.send(WorkerMessage::ServerPeer(peer)).unwrap();
+        live.poll([0.0; 3], &[]);
+        assert_eq!(live.server_peer_ip(), Some(peer.ip()));
     }
 
     #[test]

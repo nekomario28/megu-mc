@@ -276,8 +276,7 @@ fn push_lod_quad(
 /// append-only: it never clears `out_vertices`/`out_indices`, which lets a
 /// caller stage a whole LOD ring into one tall draw.
 pub fn build_lod_column_mesh(
-    cx: i32,
-    cz: i32,
+    chunk: [i32; 2],
     min_y: i32,
     edge: usize,
     cells: &[LodCell],
@@ -285,6 +284,7 @@ pub fn build_lod_column_mesh(
     out_vertices: &mut Vec<LodVertex>,
     out_indices: &mut Vec<u32>,
 ) {
+    let [cx, cz] = chunk;
     assert!(matches!(edge, LOD_COARSE | LOD_FINE));
     assert!(cells.len() >= edge * edge);
     let foot = (EDGE / edge) as i32;
@@ -305,9 +305,9 @@ pub fn build_lod_column_mesh(
                 continue;
             }
             let color = color_of(cell.state_id, cell.tint);
-            // `> 0.0` rather than `!= 0.0` so a `NaN` alpha skips instead of
-            // reaching the pipeline as an invisible-but-drawn quad.
-            if !(color[3] > 0.0) {
+            // Skip non-positive or `NaN` alpha so unloaded/transparent cells
+            // never reach the pipeline as invisible-but-drawn quads.
+            if !color[3].is_finite() || color[3] <= 0.0 {
                 continue;
             }
             let light = lod_light_scale(cell.light);
@@ -394,10 +394,8 @@ mod tests {
     /// the emit order back without a second buffer.
     fn quads(vertices: &[LodVertex]) -> Vec<[LodVertex; 4]> {
         assert_eq!(vertices.len() % 4, 0, "every quad appends four vertices");
-        vertices
-            .chunks_exact(4)
-            .map(|q| [q[0], q[1], q[2], q[3]])
-            .collect()
+        let (chunks, _) = vertices.as_chunks::<4>();
+        chunks.to_vec()
     }
 
     fn cell(state_id: u32, tint: u32, top_y: i16, light: u8) -> LodCell {
@@ -425,8 +423,7 @@ mod tests {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         build_lod_column_mesh(
-            0,
-            0,
+            [0, 0],
             -64,
             LOD_COARSE,
             &cells,
@@ -519,8 +516,7 @@ mod tests {
             [0.5f32, 0.5, 0.5, 1.0]
         };
         build_lod_column_mesh(
-            2,
-            -3,
+            [2, -3],
             0,
             LOD_FINE,
             &fine,
@@ -556,8 +552,7 @@ mod tests {
         let mut indices = Vec::new();
         let opaque = |_: u32, _: u32| [1.0f32, 1.0, 1.0, 1.0];
         build_lod_column_mesh(
-            0,
-            0,
+            [0, 0],
             0,
             LOD_COARSE,
             &cells,
@@ -573,8 +568,7 @@ mod tests {
         cells[5] = cell(9, 0, 4, 0xff);
         let clear = |_: u32, _: u32| [1.0f32, 1.0, 1.0, 0.0];
         build_lod_column_mesh(
-            0,
-            0,
+            [0, 0],
             0,
             LOD_COARSE,
             &cells,
@@ -589,8 +583,7 @@ mod tests {
 
         let transparent = |_: u32, _: u32| [1.0f32, 1.0, 1.0, f32::NAN];
         build_lod_column_mesh(
-            0,
-            0,
+            [0, 0],
             0,
             LOD_COARSE,
             &cells,
@@ -609,8 +602,7 @@ mod tests {
             [1.0f32, 1.0, 1.0, 1.0]
         };
         build_lod_column_mesh(
-            0,
-            0,
+            [0, 0],
             0,
             LOD_COARSE,
             &cells,
@@ -631,8 +623,7 @@ mod tests {
 
         let staged = vertices.len();
         build_lod_column_mesh(
-            0,
-            0,
+            [0, 0],
             0,
             LOD_COARSE,
             &cells,

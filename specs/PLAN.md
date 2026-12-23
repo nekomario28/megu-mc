@@ -4,9 +4,23 @@ Status: 実装中。現在の作業状態は[状態ページ](README.md)、個�
 この文書は目標・検証契約・作業順を持ち、過去のチェックポイントやソースの行数を複製しない。
 **ユーザー指示により実画面・KDE経由の試験は不要。接続と操作はCLI経由で検証する。**
 
-## 現在のcheckpoint（2026-10-27）
+## Current Status（2026-12-23、`main`）
 
-**M2/M3は未達。** `5b0e4a2` のcheckpointで、R1の限定した生成境界・700回の通常game_tick後・5 tickで保存して別プロセスで695 tick再開した後のいずれも、同じsource順のnativeと3×3全セル一致を確認しました。現在は[全worldgenの実装](worldgen-parity/README.md)へ範囲を拡張しています。checkpointの測定を、その後の未検証変更や全worldgenの合格へ読み替えません。
+外部読者向けの現在値。**下の「現在のcheckpoint（2026-10-27）」節は履歴**であり、`M2/M3 は未達` はその時点の記録で現在値ではない。
+
+| 条件 | 現在の結果 |
+|---|---|
+| **M2 同じ結果（全範囲ワールド生成）** | **PASS — 0 差**。85,065,728 / 85,065,728 セル・970 チャンク・ブロック差 0・ブロックエンティティ差 0（6 つの全範囲符号付きシード × 3 次元 × 到達可能 63 バイオーム × 34 構造物）。receipt: `/data/m2/unified-full-proof/receipt-unified-pass.json`（`tools/m2_worldgen_parity_proof.py --compare` / `--verify-receipt`）。**限界**: 一般シードの populate 順は記録／明示入力であり vanilla の非同期スレッドスケジューラの再現ではない |
+| **プロトコル 767 被覆** | **gap 0**。Play C2S 58/58・S2C 124/124、Configuration 17/17 & 8/8、Login 6/6 & 5/5、registry 全 100%、strict 監査 11/11 PASS |
+| **M2 gameplay（サバイバル＆クリエイティブ）** | Vanilla 1.21.1 のサバイバル／クリエイティブを完走（Beta 16 以降、live E2E 57/57・20/20・27/27・12 Mod 4 クライアント耐久） |
+| **M3 同じ仕事で軽量** | **未了**。equal-work live スループット比較と G3 50 ms tick 予算の証明が残る |
+| **任意の Java Mixin 実行 / 第三者 Modpack 長期 QA** | **未了 / 未検証**（対象外ではなく残作業） |
+
+現在の「次」は[状態ページ](README.md)と[TODO](../TODO.md)、順序と出口条件は[ロードマップ](ROADMAP.md)。
+
+## 現在のcheckpoint（2026-10-27・履歴）
+
+**当時は M2/M3 未達**（現在は M2 の全範囲ワールド生成が 0 差 PASS、M3 equal-work は未了 — 冒頭の Current Status を参照）。`5b0e4a2` のcheckpointで、R1の限定した生成境界・700回の通常game_tick後・5 tickで保存して別プロセスで695 tick再開した後のいずれも、同じsource順のnativeと3×3全セル一致を確認しました。現在は[全worldgenの実装](worldgen-parity/README.md)へ範囲を拡張しています。checkpointの測定を、その後の未検証変更や全worldgenの合格へ読み替えません。
 
 | 現在できていること | 現在できていないこと |
 |---|---|

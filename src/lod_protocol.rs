@@ -572,11 +572,12 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
 
 /// C2S `0x12` (Custom Payload) dispatch. `minecraft:register`,
 /// `minecraft:unregister`, the `megu:lod_v1` request channel and every native
-/// Megu channel (`megu:claims_v1`, `megu:portal_seamless_v1`) are handled here
-/// unconditionally, so they work in a default build and a `mod-suite` build
-/// alike; every other non-`minecraft:` channel keeps flowing to the mod
-/// runtime when the `neoforge-events` feature is built. A `megu:*` channel
-/// nothing consumes is counted and reported instead of vanishing.
+/// Megu channel (`megu:claims_v1`, `megu:portal_seamless_v1`,
+/// `megu:chunk_hash_sync_v1`) are handled here unconditionally, so they work in
+/// a default build and a `mod-suite` build alike; every other non-`minecraft:`
+/// channel keeps flowing to the mod runtime when the `neoforge-events` feature
+/// is built. A `megu:*` channel nothing consumes is counted and reported
+/// instead of vanishing.
 fn custom_payload_c2s(client: &Client, body: &[u8]) {
     let mut sl = body;
     let Some(len) = read_protocol_i32(&mut sl).and_then(|n| usize::try_from(n).ok()) else {
@@ -604,6 +605,10 @@ fn custom_payload_c2s(client: &Client, body: &[u8]) {
         LOD_V1_CHANNEL => lod_v1_request(client, payload),
         megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1 => handle_claims_c2s(client, payload),
         SEAMLESS_PORTAL_CHANNEL => seamless_portal_c2s(client, payload),
+        // `megu:chunk_hash_sync_v1` (`CKH1`) is decoded here in every build, so a
+        // default server answers a malformed frame with a counted rejection
+        // instead of leaving the channel to the feature-gated mod runtime.
+        megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL => chunk_hash_c2s(client, payload),
         _ => {
             if channel.starts_with("minecraft:") {
                 return;
@@ -614,6 +619,71 @@ fn custom_payload_c2s(client: &Client, body: &[u8]) {
                 }
                 #[cfg(feature = "neoforge-events")]
                 neoforge_payload(client, body);
+            }
+        }
+    }
+}
+
+/// `CKH1` frames this server decoded as a client `ClientHaveHashes` request.
+static CKH1_ACCEPTED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// `CKH1` frames rejected on the client→server channel: malformed bytes, or a
+/// relay→client packet arriving from a client (a direction violation). Both
+/// fail closed — nothing is relayed and nothing panics on attacker-controlled
+/// bytes — and the counter is what makes the class observable.
+static CKH1_REJECTED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Decode one client→server `CKH1` frame and count it. `Ok` carries the number
+/// of chunk hashes the client listed; `Err` is the fail-closed reason, already
+/// counted, so the caller only has to report it.
+///
+/// This is deliberately the whole handler for the channel: Megu's server keeps
+/// no per-chunk hash index, so there is no match or delta to answer with and no
+/// reply is fabricated. The chunks themselves already stream over the normal
+/// chunk path; the request is registered here so an operator can see that a
+/// capable client asked and heard nothing back.
+fn decode_ckh1_c2s(payload: &[u8]) -> Result<usize, String> {
+    match megu_proto::chunk_hash_sync::decode_ckh1(payload) {
+        Ok(megu_proto::chunk_hash_sync::ChunkHashSyncPacket::ClientHaveHashes {
+            entries, ..
+        }) => {
+            CKH1_ACCEPTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            Ok(entries.len())
+        }
+        Ok(_) => {
+            CKH1_REJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            Err("a relay→client CKH1 packet arrived from a client".to_owned())
+        }
+        Err(error) => {
+            CKH1_REJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            Err(error.to_string())
+        }
+    }
+}
+
+/// `megu:chunk_hash_sync_v1` (`CKH1`) C2S entry. The accepted path is reported
+/// once (a second capable client is not news, and the counter keeps moving), and
+/// rejections are reported on the first and then sparsely, so a flood of
+/// malformed frames cannot turn the play thread into a log stream.
+fn chunk_hash_c2s(client: &Client, payload: &[u8]) {
+    match decode_ckh1_c2s(payload) {
+        Ok(chunks) => {
+            if CKH1_ACCEPTED_FRAMES.load(Ordering::Relaxed) == 1 {
+                eprintln!(
+                    "[spine] {} sent a CKH1 have-hashes request ({chunks} chunk(s)); this server \
+                     keeps no chunk-hash index, so the chunks resync over the normal chunk path",
+                    client.name
+                );
+            }
+        }
+        Err(why) => {
+            let rejected = CKH1_REJECTED_FRAMES.load(Ordering::Relaxed);
+            if rejected == 1 || rejected.is_multiple_of(1024) {
+                eprintln!(
+                    "[spine] {} sent a rejected CKH1 frame ({} byte(s)): {why} ({rejected} rejected so far)",
+                    client.name,
+                    payload.len()
+                );
             }
         }
     }
@@ -706,6 +776,56 @@ mod lod_protocol_tests {
         let mut bad = encode_lod_v1(0, 0, LOD_RES_FINE, &cells_filled(256, 0)).unwrap();
         bad.truncate(LOD_V1_HEADER + 10 * LOD_V1_CELL_BYTES);
         assert!(rejects(&bad), "fine frame truncated mid-body");
+    }
+
+    #[test]
+    fn ckh1_c2s_decodes_have_hashes_and_rejects_malformed_and_wrong_direction() {
+        use megu_proto::chunk_hash_sync::{
+            encode_ckh1, ChunkHashEntry, ChunkHashSyncPacket, CHUNK_HASH_SYNC_CHANNEL,
+        };
+        assert_eq!(CHUNK_HASH_SYNC_CHANNEL, "megu:chunk_hash_sync_v1");
+        let request = encode_ckh1(&ChunkHashSyncPacket::ClientHaveHashes {
+            worldgen_epoch: "epoch-1".to_owned(),
+            dim_id: 0,
+            entries: vec![
+                ChunkHashEntry {
+                    cx: 0,
+                    cz: 0,
+                    hash: [7u8; 32],
+                },
+                ChunkHashEntry {
+                    cx: 1,
+                    cz: -2,
+                    hash: [9u8; 32],
+                },
+            ],
+        })
+        .expect("a have-hashes request encodes");
+        let accepted = CKH1_ACCEPTED_FRAMES.load(Ordering::Relaxed);
+        let rejected = CKH1_REJECTED_FRAMES.load(Ordering::Relaxed);
+        assert_eq!(decode_ckh1_c2s(&request), Ok(2), "both hashes are counted");
+        assert_eq!(CKH1_ACCEPTED_FRAMES.load(Ordering::Relaxed), accepted + 1);
+
+        // Wrong magic, a truncated frame and a relay→client packet all fail
+        // closed into the same counter: nothing panics on attacker bytes.
+        let mut bad_magic = request.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_ckh1_c2s(&bad_magic).is_err());
+        assert!(decode_ckh1_c2s(&request[..request.len() - 1]).is_err());
+        let wrong_direction = encode_ckh1(&ChunkHashSyncPacket::ServerChunkMatch {
+            dim_id: 0,
+            chunks: vec![(0, 0)],
+        })
+        .expect("a match packet encodes");
+        assert!(decode_ckh1_c2s(&wrong_direction).is_err());
+        assert_eq!(
+            CKH1_REJECTED_FRAMES.load(Ordering::Relaxed),
+            rejected + 3,
+            "every rejected frame is counted exactly once"
+        );
+        // An empty payload is malformed rather than a zero-chunk request.
+        assert!(decode_ckh1_c2s(&[]).is_err());
+        assert_eq!(CKH1_ACCEPTED_FRAMES.load(Ordering::Relaxed), accepted + 1);
     }
 
     #[test]

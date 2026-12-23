@@ -3412,7 +3412,7 @@ fn gen_basalt_columns(
 /// `tools/block_behaviour_facts.py` out of that class initializer). A checkout without the
 /// artifact answers `false`, which starts no column on a cell the data cannot judge.
 fn bc_cannot_place_on(reg: &BReg, st: u32) -> bool {
-    crate::block_behaviour_facts()
+    crate::block_registry::block_behaviour_facts()
         .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)))
 }
 

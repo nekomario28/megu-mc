@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::state::{tr, UiLang, UiSettings};
+use crate::state::{AudioSettings, UiLang, UiSettings, tr};
 
 /// `Options.chatVisibility` (`cmv`): `0` Shown, `1` Commands Only,
 /// `2` Hidden. Serialized as the bare enum id (`Codec.INT.xmap`).
@@ -742,6 +742,50 @@ impl VanillaOptions {
         body.push('\n');
         body
     }
+}
+
+// ---------------------------------------------------------------------------
+// Megu extension keys on the sound screen — opt-in proximity voice
+// ---------------------------------------------------------------------------
+
+/// `options.txt` key of the opt-in `Proximity Voice` (`VCR1`) switch.
+///
+/// These three keys are **Megu extensions**, not vanilla `fgs` options, so
+/// they live beside [`VanillaOptions`] instead of inside it: a vanilla
+/// `options.txt` carries none of them and the player state falls back to
+/// [`AudioSettings::default`]'s `false` / `true` / `false`. Vanilla's own
+/// loader ignores keys it does not know, so writing them keeps the file
+/// readable by a stock 1.21.1 client.
+pub const MEGU_PROXIMITY_VOICE_KEY: &str = "meguProximityVoice";
+/// `options.txt` key of the `Voice Mode` row — `true` Push-to-Talk.
+pub const MEGU_VOICE_PTT_KEY: &str = "meguVoicePtt";
+/// `options.txt` key of the `Microphone` row — `true` muted.
+pub const MEGU_VOICE_MUTED_KEY: &str = "meguVoiceMuted";
+
+/// The proximity-voice lines an `options.txt` save writes, in row order.
+pub fn megu_voice_options_txt_lines(audio: &AudioSettings) -> Vec<(String, String)> {
+    vec![
+        (
+            MEGU_PROXIMITY_VOICE_KEY.into(),
+            bool_str(audio.proximity_voice_enabled),
+        ),
+        (MEGU_VOICE_PTT_KEY.into(), bool_str(audio.voice_push_to_talk)),
+        (MEGU_VOICE_MUTED_KEY.into(), bool_str(audio.voice_mic_muted)),
+    ]
+}
+
+/// Apply one `key:value` pair to `audio`. Returns `false` when `key` is not
+/// one of the three Megu voice keys, so an unknown key stays ignored
+/// exactly like a vanilla loader ignores it.
+pub fn apply_megu_voice_pair(audio: &mut AudioSettings, key: &str, raw: &str) -> bool {
+    let value = parse_bool(unquote(raw));
+    match key {
+        MEGU_PROXIMITY_VOICE_KEY => audio.proximity_voice_enabled = value,
+        MEGU_VOICE_PTT_KEY => audio.voice_push_to_talk = value,
+        MEGU_VOICE_MUTED_KEY => audio.voice_mic_muted = value,
+        _ => return false,
+    }
+    true
 }
 
 fn bool_str(v: bool) -> String {

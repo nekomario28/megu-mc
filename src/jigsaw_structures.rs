@@ -2874,7 +2874,8 @@ fn parse_final_state(raw: &str, reg: &BReg) -> Option<u32> {
 /// draws, while `decorated_pot` has 1 and `hopper` 5 and both do). A checkout without the artifact
 /// answers `false`, spending no draw the data cannot justify.
 fn is_randomizable_container_be(name: &str) -> bool {
-    crate::block_behaviour_facts().is_some_and(|facts| facts.is_randomizable_container(name))
+    crate::block_registry::block_behaviour_facts()
+        .is_some_and(|facts| facts.is_randomizable_container(name))
 }
 
 fn can_place_water_liquid(reg: &BReg, st: u32) -> bool {

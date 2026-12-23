@@ -17,13 +17,14 @@
 
 Megu は、**Minecraft: Java Edition 1.21.1** のオープンソース・クリーンルーム再実装です。専用サーバー（`megu`）と純 `wgpu` ネイティブ GPU クライアント（`megu-client-gpu`）を Rust で構築し、低 CPU / 省メモリ・高速起動・JVM / OpenGL 依存ゼロを実現しています。
 
-> **Beta（`v0.1.0-beta.18`）**: 1.21.1 の基本サバイバル、純 Vulkan / DX12 / Metal 描画、データ駆動 Mod が動作します。全シードでの完全ワールド生成一致や任意の Java Mixin 実行は開発進行中です（[ロードマップ](specs/ROADMAP.md) · [運用ガイド](docs/operator-guide.md)）。
+> **Beta（`v0.1.0-beta.18`）** — 現在動作する範囲：**Vanilla 1.21.1 のサバイバル＆クリエイティブ完全プレイ**、**全範囲ワールド生成パリティ**（6 つの符号付きシード × 3 次元 × 到達可能 63 バイオーム × 34 構造物で **85,065,728 / 85,065,728 セル、ブロック差 0・ブロックエンティティ差 0**）、GPU 遠景 LOD を含む純 Vulkan / DX12 / Metal 描画、データ駆動／段階的 Mod。開発進行中：任意の Java Mixin 実行、第三者実 Modpack の長時間 QA（[ロードマップ](specs/ROADMAP.md) · [運用ガイド](docs/operator-guide.md)）。
 
 ## 主な特長
 
 - **専用サーバー（`megu`）**: バニラ 1.21.1 プロトコル 767（既定ポート `25565`）、非同期チャンク配信、Aeronautics などの物理系 Mod に配慮した既定値のアンチチート、強化認証・DDoS 制限、可逆な Anvil ワールドのインポート／エクスポート、TTY TUI / `--cli`、`systemd` `sd_notify`、Docker に対応。
-- **ネイティブ GPU クライアント（`megu-client-gpu`）**: 純 `wgpu`（Vulkan / DX12 / Metal）による **Pure Vanilla** 既定パス（ポストプロセス負荷ゼロ）、明示オプトインの **Rich** 描画・オーディオ切替、初回ハードウェア自動調整、任意 RAM 上限スライダー、E2EE フレンド、隔離 `127.0.0.1` LAN ホストを搭載。公式ランチャー・PrismLauncher・Modrinth App の 1.21.1 JAR を再利用（未導入時は Mojang CDN から SHA-1 検証付きで取得。本リポジトリに Mojang 資産は含みません）。
-- **オプトイン拡張（すべて既定 OFF）**: **Immersive / Seamless Portals**（再帰透過ポータル描画）、QoL 機能（自動再接続、シュルカー中身プレビュー、クイックスタック、満腹度プレビュー）、拡張ライティング＆ワールドルール。
+- **ネイティブ GPU クライアント（`megu-client-gpu`）**: 純 `wgpu`（Vulkan / DX12 / Metal）による **Pure Vanilla** 既定パス（ポストプロセス負荷ゼロ）、ライブな Vanilla **`Graphics: Fast / Fancy / Fabulous!`**（`options.txt` `graphicsMode:` 永続化）、**GPU 遠景 LOD**（オプトイン `LodMode`・状態ごとの Vanilla マップ色・`Off` 時は計算ゼロ）、明示オプトインの **Rich** 描画・オーディオ切替、初回ハードウェア自動調整、任意 RAM 上限スライダー、E2EE フレンド、隔離 `127.0.0.1` LAN ホストを搭載。公式ランチャー・PrismLauncher・Modrinth App の 1.21.1 JAR を再利用（未導入時は Mojang CDN から SHA-1 検証付きで取得。本リポジトリに Mojang 資産は含みません）。
+- **データ駆動の Vanilla オーディオ**: データパック／JAR のバイオーム BGM と `#minecraft:plays_underwater_music`、洞窟の環境音（mood）、水中ループ／追加音、雨の環境音、そして全 23 種の Vanilla `NoteBlockInstrument` 音（モブヘッドの `imitate.*` を含む）を実 `SoundSource` バスで再生。初回起動時は純 Vanilla のユニティゲイン（`master: 100`・`music: 100`・`Loud Sound Limiter` は `100%` で OFF）。
+- **オプトイン拡張（すべて既定 OFF）**: **Immersive / Seamless Portals**（再帰透過ポータル描画）、QoL 機能（自動再接続、シュルカー中身プレビュー、クイックスタック、満腹度プレビュー）、拡張ライティング＆ワールドルール、**`VCR1` 近接ボイス**（追加依存ゼロ：`MEGU_VOICE_*` で有効化する埋め込み UDP リレー（既定 OFF・ループバック既定・セッション秘密鍵を `megu:voice_v1` / `VCFG` で配布）と、IMA-ADPCM 48 kHz フレーム・OS マイク取り込み・Settings → Audio トグル・`KeyV` 押して話す／`KeyN` ミュートを備えたクライアントコア）。
 - **Mod・ネイティブ SDK**: データ駆動 Mod は `mods/` に置くだけで Java 不要。JVM なしの段階的 NeoForge / Fabric 互換（`--compat-jar`、Create オフロード、`megu-mod-check` / [megu.megumin.tech/#checker](https://megu.megumin.tech/#checker) による事前検査）、および [`sdk/megu-mod-sdk`](sdk/megu-mod-sdk) によるネイティブ `.mmod` / サンドボックス WASM Mod に対応。
 
 ## 実測パフォーマンス

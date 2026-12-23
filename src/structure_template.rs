@@ -650,7 +650,8 @@ impl CappedLimit {
 /// A block the map does not carry — and every block in a checkout with no artifact — answers
 /// `None`, which leaves the placement untouched instead of guessing a replacement.
 fn blackstone_replacement(name: &str) -> Option<&'static str> {
-    crate::block_behaviour_facts().and_then(|facts| facts.blackstone_replacement(name))
+    crate::block_registry::block_behaviour_facts()
+        .and_then(|facts| facts.blackstone_replacement(name))
 }
 
 fn sample_inclusive_lcg(a: i32, b: i32, rng: &mut crate::generation_math::Lcg) -> i32 {

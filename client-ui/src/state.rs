@@ -1119,6 +1119,21 @@ pub struct AudioSettings {
     pub max_volume_cap: u8,
     /// Max instances of the same `(sound, cell)` per tick, `1..=32`.
     pub max_concurrent_same_sound: u8,
+    /// `Proximity Voice` (`VCR1`) — the opt-in native spatial voice chat
+    /// master switch. Default `false`: a pure-vanilla client captures no
+    /// microphone, draws no voice HUD and sends no voice packets, and the
+    /// two companion rows below stay off the Audio page entirely until
+    /// the player turns this on.
+    pub proximity_voice_enabled: bool,
+    /// `Voice Mode` — `true` Push-to-Talk (mic open only while the
+    /// [`KEYBIND_VOICE_PTT`] hold is down), `false` Voice Activity.
+    pub voice_push_to_talk: bool,
+    /// `Microphone` — `true` mutes local capture without leaving
+    /// proximity voice, so the player keeps hearing nearby voices.
+    pub voice_mic_muted: bool,
+    /// Whisper channel — `true` routes speech to the nearest listener
+    /// only, at reduced range. Default `false` (normal speak range).
+    pub voice_whisper: bool,
 }
 
 impl Default for AudioSettings {
@@ -1142,6 +1157,13 @@ impl Default for AudioSettings {
             directional_audio: false,
             max_volume_cap: 100,
             max_concurrent_same_sound: 4,
+            // Pure vanilla by default: no microphone capture, no voice
+            // HUD, no extra Audio rows. Turning `Proximity Voice` on is
+            // the only way to reach the two companion toggles.
+            proximity_voice_enabled: false,
+            voice_push_to_talk: true,
+            voice_mic_muted: false,
+            voice_whisper: false,
         }
     }
 }
@@ -1653,6 +1675,24 @@ pub const KEYBIND_MEGU_CLAIMS: &str = "key.megu.claims";
 /// is free in vanilla 1.21.1 (it only advances the debug-chart keys).
 pub const KEYBIND_MEGU_CLAIMS_DEFAULT: &str = "KeyM";
 
+/// Canonical translation key of the opt-in proximity-voice push-to-talk
+/// hold — live only while `Proximity Voice` is on, and categorized under
+/// `key.categories.megu` beside [`KEYBIND_MEGU_CLAIMS`] so it never
+/// masquerades as a vanilla action.
+pub const KEYBIND_VOICE_PTT: &str = "key.megu.voice_ptt";
+
+/// Default binding of [`KEYBIND_VOICE_PTT`] — `V` is free in vanilla
+/// 1.21.1 (nothing binds `KeyV` out of the box).
+pub const KEYBIND_VOICE_PTT_DEFAULT: &str = "KeyV";
+
+/// Canonical translation key of the proximity-voice microphone mute
+/// toggle.
+pub const KEYBIND_VOICE_MUTE: &str = "key.megu.voice_mute";
+
+/// Default binding of [`KEYBIND_VOICE_MUTE`] — `N` is free in vanilla
+/// 1.21.1 as well (no shipped `KeyMapping` binds it).
+pub const KEYBIND_VOICE_MUTE_DEFAULT: &str = "KeyN";
+
 /// UI mirror of the persisted physical gameplay bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyBindings {
@@ -1918,11 +1958,26 @@ impl UiSettings {
     /// Megu's own actions that ship with a real default key, so
     /// [`KEYBIND_MEGU_CLAIMS`] is live out of the box and `Reset All`
     /// restores it instead of leaving the action bound to nothing.
+    ///
+    /// [`KEYBIND_VOICE_PTT`] and [`KEYBIND_VOICE_MUTE`] are registered the
+    /// same way but stay inert while `Proximity Voice` is off — the
+    /// default binding exists so a player who opts in needs no trip
+    /// through the Key Binds list first.
     pub fn builtin_extra_keybinds() -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::from([(
-            KEYBIND_MEGU_CLAIMS.to_owned(),
-            KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned(),
-        )])
+        std::collections::BTreeMap::from([
+            (
+                KEYBIND_MEGU_CLAIMS.to_owned(),
+                KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned(),
+            ),
+            (
+                KEYBIND_VOICE_PTT.to_owned(),
+                KEYBIND_VOICE_PTT_DEFAULT.to_owned(),
+            ),
+            (
+                KEYBIND_VOICE_MUTE.to_owned(),
+                KEYBIND_VOICE_MUTE_DEFAULT.to_owned(),
+            ),
+        ])
     }
 }
 
@@ -2014,13 +2069,29 @@ impl UiSettings {
                 _ => {}
             }
         }
+        // The opt-in Proximity Voice block's three Megu extension keys;
+        // absent from a vanilla file, which leaves the shipped
+        // `false` / `true` / `false` defaults in place.
+        for line in text.lines() {
+            let Some((key, value)) = line.trim().split_once(':') else {
+                continue;
+            };
+            if crate::vanilla_options::apply_megu_voice_pair(
+                &mut self.audio,
+                key.trim(),
+                value.trim(),
+            ) {
+                applied = true;
+            }
+        }
         self.vanilla.apply_options_txt(text) || applied
     }
 
     /// `options.txt` export for the five vanilla options sub-screens:
     /// [`VanillaOptions::merge_options_txt`] plus the aliased keys
-    /// (`showSubtitles`, `menuBackgroundBlurriness`, `lang`),
-    /// replacing owned keys in place and preserving everything else.
+    /// (`showSubtitles`, `menuBackgroundBlurriness`, `lang`) and the three
+    /// proximity-voice extension keys, replacing owned keys in place and
+    /// preserving everything else.
     pub fn merge_options_txt(&self, existing: &str) -> String {
         let mut body = self.vanilla.merge_options_txt(existing);
         body = options_txt_upsert(
@@ -2037,6 +2108,9 @@ impl UiSettings {
             "menuBackgroundBlurriness",
             &self.video.menu_background_blurriness.to_string(),
         );
+        for (key, value) in crate::vanilla_options::megu_voice_options_txt_lines(&self.audio) {
+            body = options_txt_upsert(&body, &key, &value);
+        }
         options_txt_upsert(&body, "lang", self.locale.code())
     }
 
@@ -2207,6 +2281,12 @@ pub enum SettingKey {
     AudioMaxVolumeCap,
     AudioMaxConcurrentSameSound,
     AudioSpatial3d,
+    /// `Proximity Voice` (`VCR1`) master switch.
+    AudioProximityVoice,
+    /// `Voice Mode` — PTT vs Voice Activity.
+    AudioVoicePushToTalk,
+    /// `Microphone` — Active vs Muted.
+    AudioVoiceMicMute,
     ShadersEnabled,
     VisualStylePreset,
     ExternalShaderPack,
@@ -2379,6 +2459,15 @@ impl SettingsTransaction {
                 current.audio.max_concurrent_same_sound == opened.audio.max_concurrent_same_sound
             }
             K::AudioSpatial3d => current.visual.spatial_audio_3d == opened.visual.spatial_audio_3d,
+            K::AudioProximityVoice => {
+                current.audio.proximity_voice_enabled == opened.audio.proximity_voice_enabled
+            }
+            K::AudioVoicePushToTalk => {
+                current.audio.voice_push_to_talk == opened.audio.voice_push_to_talk
+            }
+            K::AudioVoiceMicMute => {
+                current.audio.voice_mic_muted == opened.audio.voice_mic_muted
+            }
             K::ShadersEnabled => {
                 current.shader_quick.shaders_enabled == opened.shader_quick.shaders_enabled
             }
@@ -2583,6 +2672,13 @@ impl SettingsTransaction {
                 current.audio.max_concurrent_same_sound = opened.audio.max_concurrent_same_sound
             }
             K::AudioSpatial3d => current.visual.spatial_audio_3d = opened.visual.spatial_audio_3d,
+            K::AudioProximityVoice => {
+                current.audio.proximity_voice_enabled = opened.audio.proximity_voice_enabled
+            }
+            K::AudioVoicePushToTalk => {
+                current.audio.voice_push_to_talk = opened.audio.voice_push_to_talk
+            }
+            K::AudioVoiceMicMute => current.audio.voice_mic_muted = opened.audio.voice_mic_muted,
             K::ShadersEnabled => {
                 current.shader_quick.shaders_enabled = opened.shader_quick.shaders_enabled
             }
@@ -4128,6 +4224,15 @@ pub enum WidgetId {
     AudioMaxVolumeCap,
     AudioMaxConcurrent,
     AudioSpatial3d,
+    /// `Proximity Voice` — the opt-in (`VCR1`) native voice chat master
+    /// switch at the bottom of the Audio page.
+    AudioProximityVoice,
+    /// `Voice Mode` — PTT vs Voice Activity. Painted only while
+    /// [`AudioSettings::proximity_voice_enabled`] is on.
+    AudioVoicePushToTalk,
+    /// `Microphone` — Active vs Muted. Painted only while
+    /// [`AudioSettings::proximity_voice_enabled`] is on.
+    AudioVoiceMicMute,
     /// Vanilla `Options.operatorItemsTab` cycle on the Controls tab.
     ControlOperatorItemsTab,
     /// Vanilla `Options.rawMouseInput` cycle on the Controls tab.
@@ -4313,6 +4418,9 @@ impl WidgetId {
                 | Self::AudioMaxVolumeCap
                 | Self::AudioMaxConcurrent
                 | Self::AudioSpatial3d
+                | Self::AudioProximityVoice
+                | Self::AudioVoicePushToTalk
+                | Self::AudioVoiceMicMute
                 | Self::ControlOperatorItemsTab
                 | Self::ControlRawMouseInput
                 | Self::ControlMouseWheel
@@ -5656,15 +5764,33 @@ pub struct UiState {
 ///
 /// [`KEYBIND_MEGU_CLAIMS`] lives in `key.categories.megu`, which
 /// [`crate::layout`] labels `Megu`, so the entry never masquerades as a
-/// vanilla action.
+/// vanilla action. The two proximity-voice holds ship in the same
+/// category and register unconditionally — the opt-in gate is the
+/// `Proximity Voice` switch, not the presence of the action.
 pub fn megu_keybind_descriptors() -> Vec<crate::qol_helpers::ModKeybindDescriptor> {
-    vec![crate::qol_helpers::ModKeybindDescriptor {
-        mod_id: "megu".to_owned(),
-        translation_key: KEYBIND_MEGU_CLAIMS.to_owned(),
-        category_key: "key.categories.megu".to_owned(),
-        default_key: KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned(),
-        context: crate::qol_helpers::KeybindContext::InGame,
-    }]
+    vec![
+        crate::qol_helpers::ModKeybindDescriptor {
+            mod_id: "megu".to_owned(),
+            translation_key: KEYBIND_MEGU_CLAIMS.to_owned(),
+            category_key: "key.categories.megu".to_owned(),
+            default_key: KEYBIND_MEGU_CLAIMS_DEFAULT.to_owned(),
+            context: crate::qol_helpers::KeybindContext::InGame,
+        },
+        crate::qol_helpers::ModKeybindDescriptor {
+            mod_id: "megu".to_owned(),
+            translation_key: KEYBIND_VOICE_PTT.to_owned(),
+            category_key: "key.categories.megu".to_owned(),
+            default_key: KEYBIND_VOICE_PTT_DEFAULT.to_owned(),
+            context: crate::qol_helpers::KeybindContext::InGame,
+        },
+        crate::qol_helpers::ModKeybindDescriptor {
+            mod_id: "megu".to_owned(),
+            translation_key: KEYBIND_VOICE_MUTE.to_owned(),
+            category_key: "key.categories.megu".to_owned(),
+            default_key: KEYBIND_VOICE_MUTE_DEFAULT.to_owned(),
+            context: crate::qol_helpers::KeybindContext::InGame,
+        },
+    ]
 }
 
 impl Default for UiState {
@@ -5798,6 +5924,16 @@ const OPT_SUB_FIRST_ROW_Y: i32 = OPT_HEADER_H + OPT_ROW_INSET;
 fn opt_sub_row_bottom(index: i32, h: i32) -> i32 {
     OPT_SUB_FIRST_ROW_Y + index * OPT_ROW_PITCH + h
 }
+
+/// Options row of the opt-in `Proximity Voice` master switch on the Audio
+/// page — below vanilla's ten sliders, the two Megu mixer rows and their
+/// hint line, so the vanilla rows keep their familiar layout.
+/// `crate::layout::audio_megu_rows` paints it, so both files move together.
+pub const AUDIO_VOICE_SWITCH_ROW: i32 = 10;
+/// Options row of the `Voice Mode` / `Microphone` companion pair, painted
+/// beside the switch only while [`AudioSettings::proximity_voice_enabled`]
+/// is on.
+pub const AUDIO_VOICE_PAIR_ROW: i32 = 11;
 
 impl UiState {
     pub fn set_translations(&mut self, map: HashMap<String, String>) {
@@ -6569,8 +6705,19 @@ impl UiState {
             // 12 vanilla rows, one blank, then the Megu block; the last
             // row is the custom-FPS scope/error line.
             SettingsTab::Video => opt_row_bottom(19, line_row),
-            // 7 vanilla rows, one blank, two Megu sliders, then the hint.
-            SettingsTab::Audio => opt_row_bottom(9, line_row),
+            // 7 vanilla rows, one blank, two Megu sliders, then the hint,
+            // then the opt-in Proximity Voice block: one row for its
+            // master switch, plus one more row for the PTT/Mute pair only
+            // while it is on — so a vanilla-default client measures the
+            // page without those two rows.
+            SettingsTab::Audio => {
+                let voice_last_row = if self.settings.audio.proximity_voice_enabled {
+                    AUDIO_VOICE_PAIR_ROW
+                } else {
+                    AUDIO_VOICE_SWITCH_ROW
+                };
+                opt_row_bottom(voice_last_row, OPT_ROW_H).max(opt_row_bottom(9, line_row))
+            }
             // Current pack, optional profile line, Shaders + Open Options,
             // optional selection line, visual style, then the eight visual
             // toggles (all wide buttons).
@@ -9126,6 +9273,11 @@ impl UiState {
                 );
                 true
             }
+            WidgetId::AudioProximityVoice => {
+                flip(&mut self.settings.audio.proximity_voice_enabled)
+            }
+            WidgetId::AudioVoicePushToTalk => flip(&mut self.settings.audio.voice_push_to_talk),
+            WidgetId::AudioVoiceMicMute => flip(&mut self.settings.audio.voice_mic_muted),
             _ => false,
         }
     }

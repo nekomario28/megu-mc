@@ -11,6 +11,15 @@
 [chunk-parallelism](chunk-parallelism/README.md)、実測値は `evidence/` を正本とし、
 ここに数値や歴史記録を複製しない。
 
+## Current Status（2026-12-23、`main`）
+
+この台帳の**現在値**は次のとおり。以下の各 Wave 節と「現行の棚卸し（2026-11-13）」は当時の実行記録（履歴）であり、`M2 全 worldgen parity は未達`・`静的 S2C Play 83/124`・`107/124 (86.3%)` は現在値ではない。
+
+- **M2 全範囲ワールド生成 = PASS（0 差）**: 85,065,728 / 85,065,728 セル・970 チャンク・ブロック差 0・ブロックエンティティ差 0（6 つの全範囲符号付きシード × 3 次元 × 到達可能 63 バイオーム × 34 構造物）。receipt は `/data/m2/unified-full-proof/receipt-unified-pass.json`。限界は「一般シードの populate 順が記録／明示入力で、vanilla の非同期スレッドスケジューラの再現ではない」こと。
+- **Protocol 767 / strict 監査 = gap 0**: Play C2S 58/58・S2C 124/124、Configuration S2C 17/17 & C2S 8/8、Login S2C 6/6 & C2S 5/5、registry（block 1060 / item 1333 / entity_type 130 / menu 25 / data_component_type 57 / custom_stat 75）全 100%、strict 監査 11/11 PASS、`client-1211-parity-manifest.json` 266/266 `WIRED_LIVE`。
+- **Beta 18 以降に `main` へ入ったもの**: GPU 遠景 LOD、バイオーム／洞窟／水中／雨オーディオと 23 `NoteBlockInstrument`、`Graphics: Fast / Fancy / Fabulous!`、`megu-modules.toml` の `ModulesConfig`（boot/再読込で読み込み・全 OFF 既定・fail-closed）、`VCR1` 近接ボイス（埋め込み UDP リレー＋`VCFG` セッション鍵・`Vcr1VoiceClient`・`KeyV`/`KeyN`。ライブ window pump の接続が残作業）。
+- **未了**: 実機 Windows/macOS デスクトップ QA と第三者 Modpack 長期ソーク、M3 equal-work live スループット／50 ms tick 予算、`0.1.0` stable の同一 SHA `P4-1` サインオフ（[TODO](../TODO.md)・[ROADMAP](ROADMAP.md)）。
+
 ## 判断と運用
 
 - 対象は **Minecraft Java 1.21.1 / protocol 767**、固定公式jar `59353fb40c36d304f2035d51e7d6e6baa98dc05c`。
@@ -91,7 +100,9 @@
 | 外部 shaderpack / native WGSL | `469a15f5` OptiFine/Iris 1.7–1.11+ loader、`11e82fb8` native WGSL・旧 GPU safe fallback、`001de852` CLI/TOML/RenderGraph、`a079e1d6` GLSL 120–460 reflector・`client-ui` 設定画面。DistantHorizons `dh_shadow`/`dh_terrain`/`dh_water`、`megu-shader.toml`、作者ガイド `008a42c9` | 第三者 shader 同梱なし。解析・pipeline planning の対応範囲であり任意 shader の画面一致や実 `winit` + `wgpu` ウィンドウは未証明 |
 | Roadmap closure | V3 `2c765dcb`（`tests/protocol767.py` `0x03` compression/live wire）、H16 `248d47e4`（128-section multi-word light）、H17 `13500e4a`（standalone `megu-init`） | G1、N2b、M2 whole-world、M3 equal-work live、S2C、Wave 3 modpack E2E、`P4-1` は未完了 |
 
-## 現行の棚卸し（2026-11-13、上位項目の一括完了ではない）
+## 現行の棚卸し（2026-11-13・履歴、上位項目の一括完了ではない）
+
+> 履歴節。現在の結論は冒頭の **Current Status（2026-12-23、`main`）**。下表の「M2 全 worldgen parity は未達」等は当時の記録。
 
 | 項目 | 現在ある限定契約 | 残す出口 |
 |---|---|---|

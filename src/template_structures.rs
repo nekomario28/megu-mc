@@ -456,7 +456,7 @@ pub(crate) fn block_entity_id(name: &str) -> Option<&'static str> {
 /// one. A checkout without the artifact answers `false`, spending no draw for a block the data
 /// cannot name.
 fn is_randomizable_container(name: &str) -> bool {
-    crate::block_behaviour_facts().is_some_and(|facts| facts.is_randomizable_container(name))
+    crate::block_registry::block_behaviour_facts().is_some_and(|facts| facts.is_randomizable_container(name))
 }
 
 /// `LiquidBlockContainer`: a block that can be waterlogged in place.
@@ -2489,7 +2489,7 @@ pub(crate) fn postprocess_shape_marks_with_states<W: TemplateWorld>(
 /// to be the expensive one.
 #[inline]
 fn is_static_shape_block(bare: &str) -> bool {
-    crate::block_behaviour_facts()
+    crate::block_registry::block_behaviour_facts()
         .and_then(|facts| facts.overrides_update_shape_of(bare))
         .is_some_and(|overrides| !overrides)
 }

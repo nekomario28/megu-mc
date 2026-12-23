@@ -1370,6 +1370,25 @@ pub struct ClientSettings {
     pub volume_voice: u8,
     /// Vanilla `Options.directionalAudio`, default `false`.
     pub directional_audio: bool,
+    /// Opt-in proximity voice chat (`VCR1`), default `false`: vanilla 1.21.1
+    /// has no voice chat at all, so no microphone is opened and no UDP socket
+    /// is bound until the player turns this on. With it off the client is
+    /// byte-for-byte vanilla on the audio path.
+    pub proximity_voice_enabled: bool,
+    /// Transmit mode while proximity voice is on, default `true`
+    /// (push-to-talk). A session must never open a hot microphone just because
+    /// voice was enabled, so the mode that requires an explicit key press is
+    /// the default.
+    pub voice_push_to_talk: bool,
+    /// Silence the microphone while staying connected and hearing others.
+    pub voice_mic_muted: bool,
+    /// Whisper mode: the relay shrinks the audible radius and the mix drops the
+    /// level, so a whisper reads as a whisper inside that radius.
+    pub voice_whisper: bool,
+    /// `host:port` of the `VCR1` relay to join. Empty — the default — means
+    /// "use the `megu:voice_v1` notice the server sends over the game
+    /// connection", which is the only endpoint a vanilla server can advertise.
+    pub voice_relay_addr: String,
     pub vsync: bool,
     /// `None` = unlimited; `Some(10..=2000)` otherwise.
     pub max_fps: Option<u32>,
@@ -1649,6 +1668,10 @@ define_setting_key_handlers! {
         ("fullscreen", fullscreen),
         ("mouse_invert_y", mouse_invert_y),
         ("directional_audio", directional_audio),
+        ("proximity_voice_enabled", proximity_voice_enabled),
+        ("voice_push_to_talk", voice_push_to_talk),
+        ("voice_mic_muted", voice_mic_muted),
+        ("voice_whisper", voice_whisper),
         ("shaders_enabled", shaders_enabled),
         ("builtin_looking_at_hud", builtin_looking_at_hud),
         ("builtin_inventory_sort", builtin_inventory_sort),
@@ -1752,6 +1775,13 @@ impl ClientSettings {
             volume_ambient: 100,
             volume_voice: 100,
             directional_audio: false,
+            // Proximity voice is entirely Megu's: off until asked for, and then
+            // in the mode that needs an explicit key press.
+            proximity_voice_enabled: false,
+            voice_push_to_talk: true,
+            voice_mic_muted: false,
+            voice_whisper: false,
+            voice_relay_addr: String::new(),
             vsync: true,
             max_fps: None,
             background_fps_limit: DEFAULT_BACKGROUND_FPS_LIMIT,
@@ -1899,6 +1929,26 @@ impl ClientSettings {
                 report_line.push_str(&format!("report_endpoint = \"{endpoint}\"\n"));
             }
         }
+        // Proximity voice: the four opt-in switches are always written so the
+        // off defaults are visible, while the relay address is omitted entirely
+        // while empty (the default file then configures no voice endpoint at
+        // all) and only ever written when the line cannot be corrupted.
+        let mut voice_lines = format!(
+            "proximity_voice_enabled = {}\n\
+             voice_push_to_talk = {}\n\
+             voice_mic_muted = {}\n\
+             voice_whisper = {}\n",
+            self.proximity_voice_enabled,
+            self.voice_push_to_talk,
+            self.voice_mic_muted,
+            self.voice_whisper,
+        );
+        if is_valid_voice_relay_addr(&self.voice_relay_addr) {
+            voice_lines.push_str(&format!(
+                "voice_relay_addr = \"{}\"\n",
+                self.voice_relay_addr
+            ));
+        }
         format!(
             "# megu client settings\n\
              preset = \"{}\"\n\
@@ -1940,6 +1990,7 @@ impl ClientSettings {
              crash_report_mode = \"{}\"\n\
              {shader_lines}\
              {report_line}\
+             {voice_lines}\
              \n\
              [host_map_fair_play]\n\
              minimap_fair_play = {}\n\
@@ -2168,6 +2219,7 @@ impl ClientSettings {
                 "locale" => self.locale = document.locale.clone(),
                 "custom_skin_path" => self.custom_skin_path = document.custom_skin_path.clone(),
                 "skin_model" => self.skin_model = document.skin_model.clone(),
+                "voice_relay_addr" => self.voice_relay_addr = document.voice_relay_addr.clone(),
                 _ => {}
             }
         }
@@ -2392,6 +2444,19 @@ impl ClientSettings {
                     }
                     None => invalid_toml_value(key, value, &mut warnings),
                 },
+                "voice_relay_addr" => {
+                    if value.is_empty() {
+                        // An explicit empty value clears a configured relay,
+                        // restoring "use the server's voice config notice".
+                        settings.voice_relay_addr = String::new();
+                        seen.push("voice_relay_addr");
+                    } else if is_valid_voice_relay_addr(value) {
+                        settings.voice_relay_addr = value.to_owned();
+                        seen.push("voice_relay_addr");
+                    } else {
+                        invalid_toml_value(key, value, &mut warnings);
+                    }
+                }
                 other => warnings.push(format!("unknown key '{other}' ignored")),
             }
         }
@@ -2865,6 +2930,25 @@ pub fn is_valid_shader_selector(value: &str) -> bool {
 pub fn sanitize_shader_selector(value: &str) -> Option<String> {
     let trimmed = value.trim();
     is_valid_shader_selector(trimmed).then(|| trimmed.to_owned())
+}
+
+/// Longest `voice_relay_addr` the settings file carries. A relay address is a
+/// `host:port` (or `[v6]:port`) and never approaches this; the bound keeps a
+/// hand-edited line from smuggling an arbitrary document into the field.
+const MAX_VOICE_RELAY_ADDR_BYTES: usize = 96;
+
+/// Whether `addr` survives a `megu-client.toml` round trip as one
+/// `voice_relay_addr = "..."` value.
+///
+/// `parse_toml` strips each line from the first `#` (comment), so an address
+/// carrying one would come back truncated; a quote or control character would
+/// corrupt the quoted token itself. The writer and the parser share this one
+/// predicate — including [`MAX_VOICE_RELAY_ADDR_BYTES`] — so nothing is ever
+/// written that parsing would drop.
+fn is_valid_voice_relay_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && addr.len() <= MAX_VOICE_RELAY_ADDR_BYTES
+        && !addr.chars().any(|c| c == '"' || c == '#' || c.is_control())
 }
 
 fn invalid_toml_value(key: &str, value: &str, warnings: &mut Vec<String>) {
@@ -3806,5 +3890,143 @@ mod tests {
         assert!(!legacy.smooth_zoom);
         assert_eq!(legacy.custom_skin_path, None);
         assert_eq!(legacy.skin_model, "auto");
+    }
+
+    /// Proximity voice is opt-in: every switch defaults to "off" (except the
+    /// push-to-talk mode, which is the safe transmit default), the written file
+    /// advertises no relay endpoint while unset, and an opt-in round-trips
+    /// losslessly — including clearing a configured address.
+    #[test]
+    fn proximity_voice_settings_are_opt_in_and_round_trip() {
+        let defaults = ClientSettings::default();
+        assert!(
+            !defaults.proximity_voice_enabled,
+            "vanilla has no voice chat: proximity voice stays opt-in"
+        );
+        assert!(
+            defaults.voice_push_to_talk,
+            "the safe transmit mode is push-to-talk"
+        );
+        assert!(!defaults.voice_mic_muted);
+        assert!(!defaults.voice_whisper);
+        assert!(
+            defaults.voice_relay_addr.is_empty(),
+            "the default file configures no voice relay"
+        );
+
+        let text = defaults.to_toml();
+        for line in [
+            "proximity_voice_enabled = false",
+            "voice_push_to_talk = true",
+            "voice_mic_muted = false",
+            "voice_whisper = false",
+        ] {
+            assert!(text.contains(line), "`{line}` must be written: {text}");
+        }
+        assert!(
+            !text.contains("voice_relay_addr"),
+            "an unset relay address writes no endpoint: {text}"
+        );
+        let (back, warnings) = ClientSettings::from_toml(&text);
+        assert_eq!(back, defaults, "the default file round-trips losslessly");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // Opting in persists every field, and the address survives the trip.
+        let opt_in = ClientSettings {
+            proximity_voice_enabled: true,
+            voice_push_to_talk: false,
+            voice_mic_muted: true,
+            voice_whisper: true,
+            voice_relay_addr: "voice.example.org:25566".to_owned(),
+            ..ClientSettings::default()
+        };
+        let text = opt_in.to_toml();
+        assert!(text.contains("voice_relay_addr = \"voice.example.org:25566\""));
+        let (back, warnings) = ClientSettings::from_toml(&text);
+        assert_eq!(back, opt_in, "the opt-in file round-trips losslessly");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // An explicit empty value clears a configured relay back to the
+        // server-advertised endpoint; a malformed one warns and is ignored.
+        let top_level_cleared = text.replace(
+            "voice_relay_addr = \"voice.example.org:25566\"\n",
+            "voice_relay_addr = \"voice.example.org:25566\"\nvoice_relay_addr = \"\"\n",
+        );
+        let (cleared, warnings) = ClientSettings::from_toml(&top_level_cleared);
+        assert!(
+            cleared.voice_relay_addr.is_empty(),
+            "an empty address clears the configured relay"
+        );
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let (bad, warnings) =
+            ClientSettings::from_toml("voice_relay_addr = \"has \\\"quote\\\" and\\ncontrol\"\n");
+        assert!(
+            bad.voice_relay_addr.is_empty(),
+            "a malformed address never reaches the field"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("voice_relay_addr")),
+            "a malformed address must warn: {warnings:?}"
+        );
+
+        // A file written before these keys existed keeps every default.
+        let (legacy, warnings) = ClientSettings::from_toml("view_distance = 10\n");
+        assert!(warnings.is_empty());
+        assert!(!legacy.proximity_voice_enabled);
+        assert!(legacy.voice_push_to_talk);
+        assert!(legacy.voice_relay_addr.is_empty());
+
+        // `apply_toml` overlays only the voice keys the document defines.
+        let mut overlaid = ClientSettings {
+            voice_relay_addr: "keep.example.org:1".to_owned(),
+            ..ClientSettings::default()
+        };
+        let warnings = overlaid.apply_toml("proximity_voice_enabled = true\nvoice_whisper = true\n");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(overlaid.proximity_voice_enabled);
+        assert!(overlaid.voice_whisper);
+        assert!(overlaid.voice_push_to_talk, "an undefined key keeps its value");
+        assert_eq!(
+            overlaid.voice_relay_addr, "keep.example.org:1",
+            "an undefined address is not cleared"
+        );
+
+        // The writer and the parser share one predicate: a value the line format
+        // cannot carry is neither written back out nor adopted from a file, so a
+        // hand-edited document can never smuggle in an unrepresentable address.
+        let long_addr = "a".repeat(MAX_VOICE_RELAY_ADDR_BYTES + 1);
+        for hostile in [
+            "relay.example.org#1:25566",
+            "relay.example.org\t:25566",
+            long_addr.as_str(),
+        ] {
+            let mut attempted = ClientSettings {
+                voice_relay_addr: hostile.to_owned(),
+                ..ClientSettings::default()
+            };
+            assert!(
+                !attempted.to_toml().contains("voice_relay_addr"),
+                "`{hostile}` must never be written"
+            );
+            let line = format!("voice_relay_addr = \"{hostile}\"\n");
+            let (parsed, warnings) = ClientSettings::from_toml(&line);
+            assert!(
+                parsed.voice_relay_addr.is_empty(),
+                "`{hostile}` must never be adopted"
+            );
+            assert!(
+                warnings.iter().any(|w| w.contains("voice_relay_addr")),
+                "`{hostile}` must warn: {warnings:?}"
+            );
+            let warnings = attempted.apply_toml(&line);
+            assert!(warnings.iter().any(|w| w.contains("voice_relay_addr")));
+            assert_eq!(
+                attempted.voice_relay_addr, hostile,
+                "an invalid overlay leaves the configured address alone"
+            );
+        }
+        // A real `host:port` fits, so the guard never blocks a legitimate relay.
+        assert!(is_valid_voice_relay_addr("voice.example.org:25566"));
+        assert!(is_valid_voice_relay_addr("[::1]:25566"));
     }
 }

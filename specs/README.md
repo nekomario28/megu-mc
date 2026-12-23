@@ -2,6 +2,15 @@
 
 このページは、現在の作業状態と次の判断の入口です。ブランチ名・HEAD・コミット数のように短期間で変わる値は記録しません。測定値と再現条件の詳細は各証拠ページを正本とし、ここでは結論と限界だけを要約します。
 
+## Current Status（2026-12-23、`main`）
+
+外部読者向けの現在値。**この下の「## 状態」節は 2026-11 時点のスナップショット（履歴）**であり、`M2未達`・`S2C 83/124`・`107/124 (86.3%)`・`2026-10-27` checkpoint などの記述は現在値ではありません。
+
+- **M2 全範囲ワールド生成 = PASS（0 差）**: 85,065,728 / 85,065,728 セル・970 チャンク・ブロック差 0・ブロックエンティティ差 0（6 つの全範囲符号付きシード × 3 次元 × 到達可能 63 バイオーム × 34 構造物）。receipt は `/data/m2/unified-full-proof/receipt-unified-pass.json`。限界は「一般シードの populate 順が記録／明示入力であり、vanilla の非同期スレッドスケジューラの再現ではない」こと。
+- **Protocol 767 / strict 監査 = gap 0**: strict 11/11 PASS、Play C2S 58/58・S2C 124/124、Configuration 17/17 & 8/8、Login 6/6 & 5/5、registry 全 100%、`client-1211-parity-manifest.json` 266/266 `WIRED_LIVE`。
+- **Beta 18 以降に `main` へ入ったもの**: GPU 遠景 LOD、バイオーム／洞窟／水中／雨オーディオと 23 `NoteBlockInstrument`、`Graphics: Fast / Fancy / Fabulous!`、`megu-modules.toml` の `ModulesConfig`（boot/再読込で読み込み・全 OFF 既定・fail-closed）、`VCR1` 近接ボイス（埋め込み UDP リレー＋`VCFG` セッション鍵・`Vcr1VoiceClient`・`KeyV`/`KeyN`。ライブ window pump の接続が残作業）。
+- **未了**: 実機 Windows/macOS デスクトップ QA と第三者 Modpack 長期ソーク、M3 equal-work live スループット／50 ms tick 予算、`0.1.0` stable の同一 SHA サインオフ（[TODO](../TODO.md)）。
+
 ## このページの読み方
 
 | 文書の種類 | 置き場所 | 現在の扱い |
@@ -33,6 +42,8 @@ READMEや他の計画文書に状態表を複製しません。更新時はこ�
 
 ## 状態
 
+**歴史的スナップショット（2026-11-22 時点）。** 現在の状態は冒頭の **Current Status（2026-12-23、`main`）** 節を正本とし、この節は当時の判断根拠として残す。以下の「M2 は未達」「S2C 83/124」「107/124」は当時の記録で、現在値ではない。
+
 直近の実行順は [ROADMAP](ROADMAP.md)、限定実装と残る出口は
 [実行台帳](implementation-checklist.md)、効率的な検証方法は
 [因果差分の調査手順](worldgen-parity/investigation-workflow.md)を参照する。
@@ -48,7 +59,7 @@ READMEや他の計画文書に状態表を複製しません。更新時はこ�
 - **構造物は34定義・16アルゴリズム型の生成パイプライン接続済み、実チャンク受入を拡大中。** jigsaw、template pool、NBT経由の構造物配置は `src/structure_pipeline.rs` に接続され、Batch B1〜B6 で**合計23 fixtureが 23/23 MATCH**（[structure-batch-b3-20261120.md](../evidence/gameplay/feature-parity/structure-batch-b3-20261120.md)）。HOLD だった `buried_treasure`, `swamp_hut`, `jungle_pyramid` も `1de42a3` で default／記録済み population order の両方が 0-diff 昇格（[調査記録](../evidence/gameplay/feature-parity/structure-batch-b4-hold-fix-20261121.md)）。未検証構造物の受け入れは継続中です。
 - **3ディメンション通常経路（Overworld / Nether / End）と M2 実 wire 往復は接続済み。** `DimId` による9ストア分離、16セクション（`min_y=0, height=256, skyLightMask=0`）の Nether/End チャンク配信、ポータル移動・リスポーン・再起動復元の実通信検査（`tests/dimension_wire.py`）、および戦闘/死亡/リスポーン・クラフト/かまど・天候/昼夜の実通信検査（`tests/m2_gameplay_wire.py`）を通過しています。
 - **M3 超軽量化（P1〜P5 + Layer A1〜A4 + PGO）は実装済み、最終統合 SHA での代表負荷 back-to-back 判定待ち。** `PalettedSection` 常駐ストア、AVX2/AVX-512 `DfProg`/noise、依存 DAG 並列 `populate_parallel`、空間グリッド・パケットキャッシュ・PGO レシピ（`tools/pgo_build.sh`）を統合済みです。地形が一致しない旧測定は性能根拠に使わず、最新の計測と限界は[生成器の費用](../evidence/gameplay/worldgen-cost/README.md)を参照してください。
-- **Strict Vanilla 1.21.1 監査は指定範囲で全項目対応。** C2S Play 58/58、GameRules 51/51、command roots 89/89、behavioral matrix 30/30（`ceaf3849`）。限定 live Vanilla 差分 12/12 MATCH（`eddeea93`）。S2C Play の静的送信監査は 83/124 emitted、41 unemitted、未解決 send site 16 件。全 worldgen の M2 は未達です。
+- **Strict Vanilla 1.21.1 監査は指定範囲で全項目対応。** C2S Play 58/58、GameRules 51/51、command roots 89/89、behavioral matrix 30/30（`ceaf3849`）。限定 live Vanilla 差分 12/12 MATCH（`eddeea93`）。S2C Play の静的送信監査は 83/124 emitted、41 unemitted、未解決 send site 16 件（現在は 124/124 送信 — 冒頭の Current Status）。当時の全 worldgen の M2 は未達でしたが、2026-12-23 に 85,065,728 セルの 0 差で PASS しました。
 - **NeoForge 1.21.1 / Fabric 1.21.1 の repository self-audit は 53/53（100.0%）。** 各 loader 50/50（`ceaf3849`）。S0 shimcheck・NF-1 dual Event Bus を含む互換基盤と [mod/shader 作者ガイド](../docs/mod-author-guide.md)があります。Wave 3 の第三者 modpack 実 E2E と任意 Mod の動作互換は未検証です。
 - **外部 shaderpack と native WGSL の解析・実行基盤および実 GPU クライアント基盤を追加。** Classic OptiFine、Iris 1.7–1.11+、DistantHorizons `dh_shadow`/`dh_terrain`/`dh_water`、`megu-shader.toml`、GLSL 120–460 reflector、`client-ui` 設定画面、CLI/TOML/RenderGraph と旧 GPU の安全 fallback（`469a15f5`, `11e82fb8`, `001de852`, `a079e1d6`）。`client-gpu` には実 `winit` + `wgpu` ウィンドウ／オフスクリーン描画とバニラ 1.21.1 ビジュアルパス群（一人称ビューモデル・破壊クラック・360°パノラマ・公式テクスチャ空/天候/オーバーレイ・実ベイクモデル・エンティティ外見アトラス・3Dアイコン）を統合済み。第三者シェーダーの同梱・画面一致証明はありません。
 - **Alpha 5 統合・独立監査収束（進行中）。** サーバー/ワールド生成/永続化（Audit 1）、1.21.1 アセット/セキュリティ/商標（Audit 2）、Create/Sable/Aeronautics・汎用 Mod 依存（Audit 3）の3方向独立監査を実施済みで、検出した P0/P1 修正（襲撃セーブ再起動不能・原子的世代スナップショット・`SW6D`/`SHLM` & `MRS1` v2 整合・汎用 Mod 依存ソルバ・Mod ルートチェスト/GLM ライブ接続・Provenance Diff・ウィンドウ維持インプロセス再起動・不足依存 Modrinth 自動取得・PLaMo 3 オンデマンド翻訳リソースパック・商標中立化＆自動スキャンゲート）を順次統合・検証中です。未統合ブランチの修正は現行ベースの合格結果として扱いません。

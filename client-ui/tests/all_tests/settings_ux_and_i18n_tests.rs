@@ -3,12 +3,15 @@
 //! four clean OFF/ON toggles, the mistake-proof `SettingsTransaction`
 //! (dirty dots, per-item revert, multi-step undo/redo, discard, and the
 //! confirmation-gated undo-recoverable reset), the 16-locale
-//! `megu_core::i18n` language tab, and the adaptive startup
-//! timeline (`Boot: N ms` badge + 250 ms live-overlay threshold).
+//! `megu_core::i18n` language tab, the adaptive startup
+//! timeline (`Boot: N ms` badge + 250 ms live-overlay threshold), and the
+//! opt-in native Proximity Voice (`VCR1`) rows with their `KeyV` / `KeyN`
+//! holds.
 
 use megu_client_ui::draw::UiCommand;
 use megu_client_ui::state::{
-    AudioSettings, LanguageSetting, Screen, SettingKey, SoundBus, StartupStageTiming,
+    AudioSettings, KEYBIND_VOICE_MUTE, KEYBIND_VOICE_MUTE_DEFAULT, KEYBIND_VOICE_PTT,
+    KEYBIND_VOICE_PTT_DEFAULT, LanguageSetting, Screen, SettingKey, SoundBus, StartupStageTiming,
     StartupTimeline, UiAction, UiInputEvent, UiLang, UiModal, UiState, VisualStylePreset, WidgetId,
     LIVE_LOADING_OVERLAY_MIN_MS, SETTINGS_SESSION_UNDO_CAP,
 };
@@ -688,4 +691,182 @@ fn audio_defaults_match_vanilla_unity_gain_with_limiter_off() {
         ..AudioSettings::default()
     };
     assert_ne!(tightened.max_volume_cap_label(UiLang::En), "OFF (No Limit)");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Opt-in native Proximity Voice (VCR1)
+// ---------------------------------------------------------------------------
+
+/// Open Megu's Audio page at `scale` so the voice rows at the bottom of the
+/// page can be reached and clicked.
+fn open_audio_tab(ui: &mut UiState, scale: u8, w: u32, h: u32) {
+    open_settings(ui);
+    ui.ui_scale = scale;
+    click(ui, WidgetId::TabAudio, w, h);
+    ui.render(w, h);
+}
+
+/// Pure-vanilla default: proximity voice is OFF, and its two companion
+/// rows do not exist on the page at all — no voice HUD, no microphone
+/// capture, no clutter. PTT is the mode a player gets when they opt in,
+/// and the microphone starts unmuted.
+#[test]
+fn proximity_voice_ships_off_with_no_companion_rows() {
+    let a = AudioSettings::default();
+    assert!(!a.proximity_voice_enabled, "proximity voice ships OFF");
+    assert!(a.voice_push_to_talk, "the opt-in default mode is PTT");
+    assert!(!a.voice_mic_muted, "the microphone ships unmuted");
+    assert!(!a.voice_whisper);
+
+    // Scale 1 at 720p gives the whole Audio page without scrolling, so a
+    // missing companion row proves the opt-in gate, not viewport clipping.
+    let mut ui = UiState::new();
+    open_audio_tab(&mut ui, 1, 1280, 720);
+    assert!(
+        has_region(&ui, WidgetId::AudioProximityVoice),
+        "the Proximity Voice switch must always be reachable"
+    );
+    for id in [
+        WidgetId::AudioVoicePushToTalk,
+        WidgetId::AudioVoiceMicMute,
+    ] {
+        assert!(
+            !has_region(&ui, id),
+            "{id:?} cluttered the Audio page with proximity voice off"
+        );
+    }
+    let texts = ui.render(1280, 720);
+    let texts: Vec<&str> = texts
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("Proximity Voice: OFF")));
+    assert!(texts.iter().all(|t| !t.contains("Microphone")));
+    assert!(texts.iter().all(|t| !t.contains("Voice Mode")));
+}
+
+/// Turning the switch on reveals the two companion rows on the very next
+/// row, both dirty-tracked and revertable like any other options row.
+#[test]
+fn proximity_voice_switch_reveals_mode_and_mic_rows() {
+    let mut ui = UiState::new();
+    // Pin scale 2 at 720p: the page then scrolls, exactly as it does for
+    // the rest of the Megu mixer rows.
+    open_audio_tab(&mut ui, 2, 1280, 720);
+    ui.scroll_menu(10_000);
+    let acts = click(&mut ui, WidgetId::AudioProximityVoice, 1280, 720);
+    assert!(acts.contains(&UiAction::SettingsChanged));
+    assert!(ui.settings.audio.proximity_voice_enabled);
+    assert!(ui.is_setting_dirty(SettingKey::AudioProximityVoice));
+
+    ui.scroll_menu(10_000);
+    ui.render(1280, 720);
+    for id in [
+        WidgetId::AudioVoicePushToTalk,
+        WidgetId::AudioVoiceMicMute,
+    ] {
+        assert!(has_region(&ui, id), "{id:?} missing once voice is on");
+    }
+
+    // Push-to-Talk -> Voice Activity, and Active -> Muted, both through
+    // the same click path the other toggles use.
+    click(&mut ui, WidgetId::AudioVoicePushToTalk, 1280, 720);
+    assert!(!ui.settings.audio.voice_push_to_talk);
+    assert!(ui.is_setting_dirty(SettingKey::AudioVoicePushToTalk));
+    ui.scroll_menu(10_000);
+    click(&mut ui, WidgetId::AudioVoiceMicMute, 1280, 720);
+    assert!(ui.settings.audio.voice_mic_muted);
+    assert!(ui.is_setting_dirty(SettingKey::AudioVoiceMicMute));
+
+    // Both directions, and each row reverts to the session-open value on
+    // its own.
+    ui.scroll_menu(10_000);
+    click(&mut ui, WidgetId::AudioVoiceMicMute, 1280, 720);
+    assert!(!ui.settings.audio.voice_mic_muted);
+    ui.revert_single_setting(SettingKey::AudioProximityVoice);
+    assert!(!ui.settings.audio.proximity_voice_enabled);
+    ui.render(1280, 720);
+    assert!(!has_region(&ui, WidgetId::AudioVoicePushToTalk));
+}
+
+/// `Options.txt` carries the three Megu extension keys; a vanilla file
+/// without them leaves the shipped defaults, and the written body reads
+/// back to the same state.
+#[test]
+fn proximity_voice_options_txt_roundtrips_and_vanilla_files_keep_defaults() {
+    let mut ui = UiState::new();
+    // A stock `options.txt` knows none of the Megu keys.
+    let vanilla = "version:3955\nsoundDevice:\"\"\n";
+    assert!(!ui.settings.apply_options_txt(vanilla));
+    assert!(!ui.settings.audio.proximity_voice_enabled);
+    assert!(ui.settings.audio.voice_push_to_talk);
+    assert!(!ui.settings.audio.voice_mic_muted);
+    // Nothing is written until the player opts in, and the vanilla body
+    // survives untouched either way.
+    let merged = ui.settings.merge_options_txt(vanilla);
+    assert!(merged.contains("version:3955\n"));
+    assert!(merged.contains("meguProximityVoice:false\n"));
+    assert!(merged.contains("meguVoicePtt:true\n"));
+    assert!(merged.contains("meguVoiceMuted:false\n"));
+
+    let mut on = UiState::new();
+    on.settings.audio.proximity_voice_enabled = true;
+    on.settings.audio.voice_push_to_talk = false;
+    on.settings.audio.voice_mic_muted = true;
+    let body = on.settings.merge_options_txt(vanilla);
+    assert!(body.contains("meguProximityVoice:true\n"));
+    assert!(body.contains("meguVoicePtt:false\n"));
+    assert!(body.contains("meguVoiceMuted:true\n"));
+
+    let mut back = UiState::new();
+    assert!(back.settings.apply_options_txt(&body));
+    assert!(back.settings.audio.proximity_voice_enabled);
+    assert!(!back.settings.audio.voice_push_to_talk);
+    assert!(back.settings.audio.voice_mic_muted);
+}
+
+/// The two voice holds register with the client's own actions, in the
+/// `Megu` category, and survive an `options.txt` roundtrip through the
+/// extra-bind map so a rebind is never silently dropped.
+#[test]
+fn voice_keybinds_ship_bound_and_round_trip() {
+    let mut ui = UiState::new();
+    assert_eq!(ui.keybind_binding(KEYBIND_VOICE_PTT), "KeyV");
+    assert_eq!(ui.keybind_binding(KEYBIND_VOICE_MUTE), "KeyN");
+    for (id, default) in [
+        (KEYBIND_VOICE_PTT, KEYBIND_VOICE_PTT_DEFAULT),
+        (KEYBIND_VOICE_MUTE, KEYBIND_VOICE_MUTE_DEFAULT),
+    ] {
+        assert_eq!(
+            ui.settings.extra_keybinds.get(id).map(String::as_str),
+            Some(default),
+            "{id} must ship with its default binding"
+        );
+        let row = ui
+            .keybinds
+            .index_of_id(id)
+            .map(|index| &ui.keybinds.entries[index])
+            .unwrap_or_else(|| panic!("{id} missing from the Key Binds list"));
+        assert_eq!(row.category, "key.categories.megu");
+    }
+
+    // A rebind survives a save/load cycle through the settings map the
+    // host persists alongside `options.txt`.
+    assert!(ui.rebind_key(KEYBIND_VOICE_PTT, "KeyB"));
+    assert!(ui.rebind_key(KEYBIND_VOICE_MUTE, "KeyJ"));
+    let saved = ui.settings.extra_keybinds.clone();
+    let mut reloaded = UiState::new();
+    reloaded.settings.extra_keybinds = saved;
+    assert_eq!(reloaded.keybind_binding(KEYBIND_VOICE_PTT), "KeyB");
+    assert_eq!(reloaded.keybind_binding(KEYBIND_VOICE_MUTE), "KeyJ");
+
+    // `Reset` restores the shipped holds; `Reset All` does too.
+    assert!(ui.reset_keybind(KEYBIND_VOICE_PTT));
+    assert_eq!(ui.keybind_binding(KEYBIND_VOICE_PTT), "KeyV");
+    ui.reset_all_keybinds();
+    assert_eq!(ui.keybind_binding(KEYBIND_VOICE_MUTE), "KeyN");
 }

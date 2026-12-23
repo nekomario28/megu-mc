@@ -562,6 +562,7 @@ echo "javac %s" >&2
 
 
 @unittest.skipUnless(shutil.which("bash"), "the workflow step is a bash script")
+@unittest.skipIf(os.name == "nt", "POSIX bash stub harness runs on Unix runners")
 class LauncherQaJarStagingStep(unittest.TestCase):
     """Execute the extracted step against fake JDKs.
 

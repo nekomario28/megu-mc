@@ -9,9 +9,19 @@ chunk状態の整合性・操作から保存再開までの完成・統合を主
 
 現行の `perf/worldgen-parallel` で進める **ID付きの実装順・未完了チェック・検証ゲート**は[実装・検証チェックリスト](implementation-checklist.md)に一覧化する。チェックリストは実行台帳であり、この文書・各spec・`evidence/` の正本を置き換えない。
 
-## いまの判断 — 限定fixtureのruntime一致から全worldgenへ
+## Current Status（2026-12-23、`main`）
 
-**M2未達**は変わりません。forest `(-64,32)` の3×3・seed 0・structures=falseで、明示した25 source chunk順に通常バイナリを実行し、paused nativeの884,736セルすべてが0差になりました。leaf distanceも流体も除外していません。
+外部読者向けの現在値。**この節より下の「いまの判断」以降は各時点の履歴・checkpoint**であり、現在の合格判定には使わない（`M2未達`、`S2C 83/124`、`107/124 (86.3%)`、`2026-10-27`/`2026-11-22` の checkpoint は当時の記録）。
+
+- **M2 全範囲ワールド生成 = PASS（0 差）**: **85,065,728 / 85,065,728 セル・970 チャンク・ブロック差 0・ブロックエンティティ差 0**。6 つの全範囲符号付きシード（`i64::MIN`・`-4291758`・`-1`・`0`・`4242`・`i64::MAX`）× 3 次元（Overworld 656 / Nether 162 / End 152 チャンク）× 到達可能 **63** バイオーム × **34** 構造物。receipt は `/data/m2/unified-full-proof/receipt-unified-pass.json`（`tools/m2_worldgen_parity_proof.py --compare` と `--verify-receipt`）。採取側は Tick 0 の `#minecraft:load` での `tick freeze` ＋ `gamerule spawnChunkRadius 0`、順次 forceload、`DECO` populate order の記録。
+- **M2 の限界**: 一般シードの populate 順は記録／明示入力であり、vanilla の非同期スレッドスケジューラの再現ではない。同じ仕事量での M3 live スループットと 50 ms tick 予算の証明は M2 とは別建て。
+- **Protocol 767 / strict 監査 = gap 0**: `strict_vanilla_parity_audit.py --strict` は **11/11 PASS**、`v767_total_parity_audit.py` は Play C2S **58/58**・S2C **124/124**、Configuration S2C 17/17 / C2S 8/8、Login S2C 6/6 / C2S 5/5、registry は `block` 1060・`item` 1333・`entity_type` 130・`menu` 25・`data_component_type` 57・`custom_stat` 75 が全 100%、`client-1211-parity-manifest.json` は **266/266 `WIRED_LIVE`**、`block_behaviour_facts` は v8（vanilla ハードコード表 0）、`block_sound_facts` は v2（23 楽器）。
+- **Beta 18 以降に `main` へ入ったもの**: GPU 遠景 LOD、バイオーム／洞窟／水中／雨オーディオと全 23 `NoteBlockInstrument`、`Graphics: Fast / Fancy / Fabulous!` と純 Vanilla オーディオ既定、`megu-modules.toml` の `ModulesConfig`（7 モジュール全 OFF 既定、boot/再読込で読み込み・パース失敗は全 OFF に fail-closed）、`VCR1` 近接ボイス（埋め込み UDP リレー＋`VCFG` セッション鍵、クライアントは `Vcr1VoiceClient` と `KeyV`/`KeyN`。ライブ window pump の接続が残作業）。
+- **現在の「次」**: 実機 Windows/macOS デスクトップ QA（[docs/DESKTOP_QA_CHECKLIST.md](../docs/DESKTOP_QA_CHECKLIST.md)）と第三者 Modpack の長期ソーク、M3 equal-work live スループット／50 ms tick 予算、`0.1.0` stable の同一 SHA サインオフ。任意の Java Mixin 実行は残作業（[TODO.md](../TODO.md)）。
+
+## いまの判断（2026-11 時点・履歴） — 限定fixtureのruntime一致から全worldgenへ
+
+**当時の M2 は未達**（現在は全範囲 0 差で PASS — 冒頭の Current Status）。forest `(-64,32)` の3×3・seed 0・structures=falseで、明示した25 source chunk順に通常バイナリを実行し、paused nativeの884,736セルすべてが0差になりました。leaf distanceも流体も除外していません。
 
 `5b0e4a2` のcheckpointでは、portの通常game_tickで生成時との差1,803セルも再現し、700 tick後に全セル0差となりました。5 tickで保存し別プロセスで695 tick実行する経路も0差です。正本は[feature contracts](../evidence/gameplay/forest-r1/feature-contracts.md)です。現在の拡張変更は別途回帰を要求します。
 
@@ -306,7 +316,19 @@ Alpha 6 の構造共通化・Delta 基盤・S1/S2 着地後に拡張するエコ
     - **Claims 双方向 & Seamless Portals**: `megu_proto::claims_wire`（Tag 1/2/3）、既定ビルド対応 C2S `0x12` ネイティブ処理＆Configuration `minecraft:register`、参加／次元切替スナップショット＆6権限永続化、`KeyM` (`key.megu.claims`) 開閉＆ライブ同期、Seamless Portals サーバー側 `PortalProximityTracker`（`RegisterGate`＋`PrefetchHint`/`PrefetchCancel`）。
   - **全 CI / 5 OS リリース緑化**: Windows `\\?\` パス正規化（`native_launcher_qa.py`）、クリーンルーム `scoreboard_criteria` テスト、クリーンルーム `vanilla_mechanics_coverage_audit.py` データ駆動エンチャント判定。
 
-次段の `0.1.0` stable に向けた残作業（実機 Windows/macOS 最終スモーク、ネイティブ近接ボイス入力、GPU 遠景 LOD）は [TODO.md](../TODO.md) で追跡する。
+## Post-Beta 18（`main` — `v0.1.0-beta.18` 以降の追加分）
+
+`v0.1.0-beta.18` タグ後に `main` へ入った差分。タグ時点の Beta 18 項目は上の節が持つ。
+
+- **M2 全範囲ワールド生成 0 差 PASS（2026-12-23）**: `tools/m2_worldgen_parity_proof.py --compare` ＋ `--verify-receipt` で **85,065,728 / 85,065,728 セル・970 チャンク・ブロック差 0・ブロックエンティティ差 0**（6 シード × 3 次元 × 到達可能 63 バイオーム × 34 構造物）。receipt は `/data/m2/unified-full-proof/receipt-unified-pass.json`。**限界**: 一般シードの populate 順は記録／明示入力（`DECO`）で、vanilla の非同期スレッドスケジューラの再現ではない。M3 equal-work live 証明は別建て。
+- **GPU 遠景 LOD**: `LodVertex` ＋ `build_lod_column_mesh`（[client-port/src/lod.rs](../client-port/src/lod.rs)）が柱ごとの top quad と隣接スカートを生成し、`client-gpu` の遅延構築・霧ブレンド `LodTerrainPass` が描画する。色は状態ごとの Vanilla `BlockState.getMapColor` RGB（`assets/map_colors_1211.json` 由来）。`LodManager` は live session の epoch で同期し、`LodMode::Off` では計算ゼロ。
+- **バイオーム／洞窟／水中／雨オーディオ ＋ NoteBlock v2**: データパック／JAR の biome `music`・`mood_sound`・`ambient_sound`・`has_precipitation` と `#minecraft:plays_underwater_music` を `LiveSession` が読み、洞窟 mood・水中ループ／追加音・雨の環境音を実 `SoundSource` バスで tick する。`block_sound_facts` v2 は全 23 `NoteBlockInstrument`（モブヘッドの `imitate.*` を含む）を抽出。
+- **Graphics: Fast / Fancy / Fabulous!**: Video 行 (0, 0) のライブ切替、`options.txt` `graphicsMode:` 永続化、レンダラへの `set_graphics_mode` 伝播、`Settings → Shaders` の整理（残る項目はすべてライブかつ既定 OFF）。
+- **`VCR1` 近接ボイス（オプトイン、既定 OFF）**: サーバー側は [src/voice_bridge.rs](../src/voice_bridge.rs) の埋め込み UDP リレー。`MEGU_VOICE_PORT`（未設定／`0` でソケットを開かない）、`MEGU_VOICE_BIND`（既定 `127.0.0.1`、公開は `MEGU_ALLOW_PUBLIC_BIND`）、`MEGU_VOICE_MAX_DISTANCE`（既定 48、4〜256 clamp）、`MEGU_VOICE_WHISPER_DISTANCE`（既定 16、2 以上かつ max 以下）を boot 時に解決し、参加時に `megu:voice_v1` の `VCFG`（実バインド UDP ポート＋CSPRNG 16 バイト秘密鍵＋距離）を送る。不正設定は voice を無効化して理由をログする fail-closed。クライアント側は [client-app/src/voice_client.rs](../client-app/src/voice_client.rs) の `Vcr1VoiceClient`（IMA-ADPCM 20 ms / 48 kHz、`pw-cat`/`parec`/`arecord` 取り込み＋null フォールバック、`Voice` バス 9 へ PCM 送出）、Settings → Audio の近接ボイス／送信方式／ミュート（`KeyV`/`KeyN`、既定 OFF）、および [client-gpu/src/live_session.rs](../client-gpu/src/live_session.rs)＋[client-gpu/src/window.rs](../client-gpu/src/window.rs) の毎フレームライブ pump・3D 位置パンニングまで結線完了。
+- **`megu-modules.toml`**: `server-files` の `ModulesConfig` が厳格 TOML サブセットで 7 モジュール（全 OFF 既定＝純バニラ起動）を読み書きし、サーバーは boot と再読込でこれを読み込みます。ファイル不在は既定 OFF、パース失敗は理由をログして全 OFF に倒す fail-closed で、有効名は 1 モジュール以上 ON のときだけ起動ログに出ます。
+- **`layers_check` 側の構造整理**: `BlockBehaviourFacts` の読み込み経路を `src/block_registry.rs` に一本化（事実の正本は `assets/block_behaviour_facts_1211.json` v8）。
+
+次段の `0.1.0` stable に向けた残作業（実機 Windows/macOS 最終スモーク、M3 equal-work live 証明、`VCR1` クライアント音声経路）は [TODO.md](../TODO.md) で追跡する。
 
 ## 横断規律
 

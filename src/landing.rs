@@ -346,7 +346,7 @@ const DEFAULT_FALL_ON: FallOn = FallOn {
 /// family is read from `assets/block_behaviour_facts_1211.json` instead of a colour list
 /// here.
 fn is_bed_block(name: &str) -> bool {
-    crate::block_behaviour_facts()
+    crate::block_registry::block_behaviour_facts()
         .and_then(|facts| facts.block(name))
         .is_some_and(|fact| fact.block_entity_type == Some("minecraft:bed"))
 }

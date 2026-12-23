@@ -32,6 +32,10 @@ struct PlaySession {
     /// so caster attributes, pending spells and status effects cannot be
     /// inherited by the next session under this UUID.
     magic_lease: MagicPlayerLease,
+    /// Drops this connection's proximity voice registration on those same two
+    /// exits, so a departed session cannot keep a routing entry or keep taking
+    /// audio from the `VCR1` relay.
+    voice_lease: VoicePlayerLease,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,11 +301,20 @@ const CONFIG_MEGU_REGISTER_CHANNELS: &[&str] = &[
 /// `MultiPlayerGameMode` treat a registration naming channels they do not know
 /// as a no-op, so this frame costs a vanilla peer nothing and is the only way a
 /// Megu client can tell a capable server from a plain one.
+///
+/// `megu:voice_v1` joins the list only when this server actually armed the
+/// proximity voice relay (`MEGU_VOICE_PORT`): a default session therefore
+/// advertises exactly the channels it did before voice existed, and a client
+/// never learns a port the server is not listening on.
 fn send_config_megu_channel_register(
     s: &mut TcpStream,
     compression: Option<usize>,
 ) -> std::io::Result<()> {
-    let body = megu_proto::channel_router::encode_register_payload(CONFIG_MEGU_REGISTER_CHANNELS)
+    let mut channels = CONFIG_MEGU_REGISTER_CHANNELS.to_vec();
+    if voice_bridge_is_enabled() {
+        channels.push(megu_proto::voice_relay::VOICE_CONFIG_CHANNEL);
+    }
+    let body = megu_proto::channel_router::encode_register_payload(&channels)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}")))?;
     send_config_custom_payload(s, compression, "minecraft:register", &body)
 }
@@ -792,6 +805,24 @@ impl MagicPlayerLease {
 impl std::ops::Drop for MagicPlayerLease {
     fn drop(&mut self) {
         live_mod_magic_forget_player(self.0);
+    }
+}
+
+/// Removes this player from the proximity voice relay when the play session
+/// ends, whether the loop broke cleanly or unwound through a panic. It rides the
+/// session struct like [`MagicPlayerLease`], so a reconnect under the same UUID
+/// can never inherit the previous session's voice registration.
+struct VoicePlayerLease([u8; 16]);
+
+impl VoicePlayerLease {
+    fn new(uuid: [u8; 16]) -> Self {
+        Self(uuid)
+    }
+}
+
+impl std::ops::Drop for VoicePlayerLease {
+    fn drop(&mut self) {
+        voice_bridge_on_player_leave(self.0);
     }
 }
 
@@ -1855,6 +1886,10 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // a clean `'conn` break and a panic unwind take the same path. `handle`'s
     // `forget_live_client` then sweeps anything a mid-unwind teardown missed.
     let magic_lease = MagicPlayerLease::new(player_uuid);
+    // Bound next to the magic lease for the same reason: the voice relay's
+    // registration is removed on every exit, before the disconnect teardown
+    // below rewrites the online list.
+    let voice_lease = VoicePlayerLease::new(player_uuid);
     let disconnect_guard = ConnectionCleanupGuard::new(me.clone(), &peer, login);
     // An operator change can happen during the initial chunk stream, before
     // the client is present in the online list used by /op and /reload.
@@ -1949,6 +1984,22 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // client ignores the unknown plugin channel; nothing else in the join burst
     // depends on this frame.
     send_claims_snapshot_to_client(&me, saved_dim);
+    // `megu:voice_v1` (`VCR1`): opt-in proximity voice. The join mints the
+    // per-session secret and answers the `VCFG` notice, or `None` when
+    // `MEGU_VOICE_PORT` never armed the relay — in which case this join burst
+    // is byte-for-byte the vanilla one. A vanilla client ignores the unknown
+    // plugin channel exactly as it ignores the claims frames.
+    if let Some(vcfg) = voice_bridge_on_player_join(player_uuid, saved_dim, (sx, sy, sz)) {
+        let mut body =
+            Vec::with_capacity(megu_proto::voice_relay::VOICE_CONFIG_CHANNEL.len() + vcfg.len());
+        write_str(&mut body, megu_proto::voice_relay::VOICE_CONFIG_CHANNEL);
+        body.extend_from_slice(&vcfg);
+        let _ = send_packet(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x19,
+            body,
+        );
+    }
     Some(PlaySession {
         s,
         client_information_lease,
@@ -1958,6 +2009,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         retry_chunks,
         view,
         initial_held,
+        voice_lease,
         disconnect_guard,
         cipher_guard,
         compression_registration,
@@ -1976,8 +2028,10 @@ fn run_play_session(session: PlaySession) {
         initial_held,
         // Bound before the disconnect guard so the guard's teardown runs first:
         // drop order is the reverse of this pattern, and the magic state is
-        // removed once the player is off the online list.
+        // removed once the player is off the online list. The voice lease rides
+        // the same ordering, so the relay never lists a departed player.
         magic_lease: _magic_lease,
+        voice_lease: _voice_lease,
         disconnect_guard: _disconnect_guard,
         cipher_guard: _cipher_guard,
         compression_registration: _compression_registration,

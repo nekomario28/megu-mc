@@ -59,6 +59,99 @@ pub const MAX_VOICE_DATAGRAM_BYTES: usize = 1400;
 /// port fails closed on this check.
 pub const VOICE_MAGIC: [u8; 4] = *b"VCR1";
 
+/// Play-phase plugin channel carrying [`VoiceConfigNotice`] from an opt-in
+/// server to a Megu client so the client learns the server's `VCR1` UDP port
+/// and its per-session 16-byte authentication secret over the existing game
+/// connection.
+pub const VOICE_CONFIG_CHANNEL: &str = "megu:voice_v1";
+
+/// Magic bytes for [`VoiceConfigNotice`] plugin-channel frames.
+pub const VOICE_CONFIG_MAGIC: [u8; 4] = *b"VCFG";
+
+/// Schema version of [`VoiceConfigNotice`].
+pub const VOICE_CONFIG_SCHEMA_VERSION: u16 = 1;
+
+/// Exact byte length of an encoded [`VoiceConfigNotice`]:
+/// `magic(4) + version(2) + udp_port(2) + secret(16) + max_distance(4) + whisper_distance(4)`.
+pub const VOICE_CONFIG_WIRE_BYTES: usize = 4 + 2 + 2 + 16 + 4 + 4;
+
+/// Server → client advertisement over [`VOICE_CONFIG_CHANNEL`] telling an
+/// opted-in client where the `VCR1` UDP relay is listening and what 16-byte
+/// session secret to present in [`VoicePacket::Auth`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoiceConfigNotice {
+    /// UDP port of the server's `VCR1` voice relay (on the same host as the
+    /// game TCP connection). Must be non-zero.
+    pub udp_port: u16,
+    /// Per-session 16-byte secret issued by the server for this player.
+    pub secret: [u8; 16],
+    /// Maximum audible proximity distance in blocks (`> 0.0`, finite).
+    pub max_distance: f32,
+    /// Maximum audible whisper distance in blocks (`> 0.0`, finite,
+    /// `<= max_distance`).
+    pub whisper_distance: f32,
+}
+
+/// Encode a [`VoiceConfigNotice`] for [`VOICE_CONFIG_CHANNEL`]. Fails closed
+/// on port 0 or invalid/non-finite distances.
+pub fn encode_voice_config(cfg: &VoiceConfigNotice) -> Result<Vec<u8>, ProtoError> {
+    if cfg.udp_port == 0 {
+        return Err(ProtoError::Malformed("voice config udp_port must be non-zero"));
+    }
+    if !cfg.max_distance.is_finite()
+        || !cfg.whisper_distance.is_finite()
+        || cfg.max_distance <= 0.0
+        || cfg.whisper_distance <= 0.0
+        || cfg.whisper_distance > cfg.max_distance
+    {
+        return Err(ProtoError::Malformed("voice config distances must be positive and ordered"));
+    }
+    let mut w = WireWriter::new();
+    w.raw(&VOICE_CONFIG_MAGIC);
+    w.write_u16(VOICE_CONFIG_SCHEMA_VERSION);
+    w.write_u16(cfg.udp_port);
+    w.raw(&cfg.secret);
+    w.write_f32(cfg.max_distance);
+    w.write_f32(cfg.whisper_distance);
+    Ok(w.into_vec())
+}
+
+/// Decode a [`VoiceConfigNotice`] from [`VOICE_CONFIG_CHANNEL`]. Rejects wrong
+/// magic, unknown schema version, trailing/short bytes, port 0, or invalid
+/// distances.
+pub fn decode_voice_config(bytes: &[u8]) -> Result<VoiceConfigNotice, ProtoError> {
+    if bytes.len() != VOICE_CONFIG_WIRE_BYTES {
+        return Err(ProtoError::Malformed("voice config length mismatch"));
+    }
+    let mut r = WireReader::new(bytes);
+    if r.read_array::<4>()? != VOICE_CONFIG_MAGIC {
+        return Err(ProtoError::Malformed("not a VCFG voice config frame"));
+    }
+    let version = r.read_u16()?;
+    if version != VOICE_CONFIG_SCHEMA_VERSION {
+        return Err(ProtoError::Malformed("unsupported VCFG voice config schema version"));
+    }
+    let udp_port = r.read_u16()?;
+    let secret = r.read_array::<16>()?;
+    let max_distance = r.read_f32()?;
+    let whisper_distance = r.read_f32()?;
+    if udp_port == 0
+        || !max_distance.is_finite()
+        || !whisper_distance.is_finite()
+        || max_distance <= 0.0
+        || whisper_distance <= 0.0
+        || whisper_distance > max_distance
+    {
+        return Err(ProtoError::Malformed("invalid VCFG voice config fields"));
+    }
+    Ok(VoiceConfigNotice {
+        udp_port,
+        secret,
+        max_distance,
+        whisper_distance,
+    })
+}
+
 /// Sliding window length for the per-sender MicFrame rate cap. Driven by the
 /// caller-supplied [`Instant`], so tests advance it by stepping a fake or by
 /// simply calling close together in real time.
@@ -1164,5 +1257,38 @@ mod tests {
         assert!(!st.authenticate(&alice, &[0x00; 16], addr(9)));
         assert!(st.authenticate(&alice, &SECRET, addr(9)));
         assert_eq!(st.player(&alice).unwrap().peer_addr, Some(addr(9)));
+    }
+
+    #[test]
+    fn voice_config_notice_roundtrip_and_fail_closed() {
+        let cfg = VoiceConfigNotice {
+            udp_port: 24454,
+            secret: SECRET,
+            max_distance: 48.0,
+            whisper_distance: 16.0,
+        };
+        let wire = encode_voice_config(&cfg).expect("valid config encodes");
+        assert_eq!(wire.len(), VOICE_CONFIG_WIRE_BYTES);
+        assert_eq!(decode_voice_config(&wire).expect("decodes"), cfg);
+
+        let mut bad_port = cfg;
+        bad_port.udp_port = 0;
+        assert!(encode_voice_config(&bad_port).is_err());
+
+        let mut bad_dist = cfg;
+        bad_dist.whisper_distance = 64.0;
+        assert!(encode_voice_config(&bad_dist).is_err());
+
+        let mut bad_magic = wire.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_voice_config(&bad_magic).is_err());
+
+        let mut bad_ver = wire.clone();
+        bad_ver[5] = 2;
+        assert!(decode_voice_config(&bad_ver).is_err());
+
+        let mut trailing = wire;
+        trailing.push(0);
+        assert!(decode_voice_config(&trailing).is_err());
     }
 }

@@ -93,6 +93,10 @@ include!("play_protocol.rs");
 include!("entity_synched_data.rs");
 include!("entity_sounds.rs");
 include!("lod_protocol.rs");
+// Opt-in `megu:voice_v1` (`VCR1`) proximity voice: spliced in like the other
+// composition-root files, so a `mod` does not add a node to the module-layer
+// graph for a feature that is off unless `MEGU_VOICE_PORT` arms it.
+include!("voice_bridge.rs");
 include!("anvil_io.rs");
 include!("recipes_and_stats.rs");
 include!("startup_bench.rs");
@@ -109,6 +113,10 @@ include!("mod_runtime_select.rs");
 // module-layer graph (a `mod` would be a new node) while the probe sites
 // below call its items unqualified like every other include.
 include!("../server-files/src/directional_shadow.rs");
+
+// `megu-modules.toml`: the seven official opt-in server modules, every switch
+// defaulting to `false` (`megu_server_files::modules_config` owns the parser).
+use megu_server_files::modules_config::{ModulesConfig, MODULES_CONFIG_FILE};
 
 // `megu:portal_seamless_v1` (`MSP1`) wire codec from the shared `megu-proto` crate.
 use megu_proto::seamless_portal::{
@@ -35559,6 +35567,10 @@ fn shutdown_world_save() {
     // survive a restart. Idempotent, and a no-op when nothing was loaded.
     #[cfg(feature = "mod-suite")]
     wasm_host_bridge::shutdown();
+    // The proximity voice relay owns a UDP socket and no world state: drop it
+    // here so a stopped server leaves no port behind. A no-op when voice was
+    // never armed.
+    voice_bridge_shutdown();
     // systemd `Type=notify`: STOPPING=1 before the final world flush so the
     // service manager grants the full save window. No-op off systemd.
     megu_server_files::sd_notify::notify_stopping();
@@ -38295,6 +38307,11 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         // tick whose claims did not change, so an unclaimed world pays one lock.
         run("claims_sync", stage_claims_sync);
         run("portal_proximity", stage_portal_proximity);
+        // `megu:voice_v1` (`VCR1`): transport every live player's position and
+        // dimension into the voice router, then drain the UDP relay once. One
+        // relaxed atomic load per tick when voice was never armed, so a
+        // pure-vanilla server opens no socket and pays a single branch.
+        run("voice_bridge", voice_bridge_tick);
         #[cfg(feature = "create-offload")]
         run("mod_offload", mod_offload_tick);
         run("live_mods", live_mod_tick);
@@ -39311,6 +39328,155 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
             .map_or(0, std::collections::HashMap::len)
     );
     true
+}
+
+// ------------------------------------------------------- megu-modules.toml
+/// The seven official opt-in server modules. Every switch defaults to `false`,
+/// which is what makes a checkout with no `megu-modules.toml` — and a file that
+/// fails to parse — run the vanilla server: this table can only ever *enable* a
+/// module whose owning subsystem then acts on it.
+static ACTIVE_MODULES_CONFIG: OnceLock<RwLock<ModulesConfig>> = OnceLock::new();
+
+fn modules_config_cell() -> &'static RwLock<ModulesConfig> {
+    ACTIVE_MODULES_CONFIG.get_or_init(|| RwLock::new(ModulesConfig::default()))
+}
+
+/// Read `megu-modules.toml` from `dir`. A missing file is the default-OFF
+/// config rather than an error, and malformed TOML fails closed to that same
+/// default with the reason logged, so a typo can never half-enable a module.
+fn load_modules_config_from_dir(dir: &std::path::Path) -> ModulesConfig {
+    let path = dir.join(MODULES_CONFIG_FILE);
+    if !path.is_file() {
+        return ModulesConfig::default();
+    }
+    match ModulesConfig::load(&path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!(
+                "[megu] {} refused, running with every module OFF: {error}",
+                path.display()
+            );
+            ModulesConfig::default()
+        }
+    }
+}
+
+/// The switches every module gate reads. Cloned rather than borrowed so no
+/// caller holds the table's lock across the work a gate guards.
+///
+/// The gates themselves live in the subsystems that own each module
+/// (`container_protection` in the container path, `live_web_map` in the web
+/// exporter, ...); this accessor is the one seam they read, so it is the only
+/// consumer-less item here.
+#[allow(dead_code)]
+fn active_modules_config() -> ModulesConfig {
+    modules_config_cell()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// The names `config` has switched on, derived from the table's own canonical
+/// TOML rather than a second hand-written list of the seven field names.
+fn enabled_module_names(config: &ModulesConfig) -> Vec<String> {
+    config
+        .to_toml_string()
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(_, value)| value.trim() == "true")
+        .map(|(key, _)| key.trim().to_owned())
+        .collect()
+}
+
+/// Re-read `megu-modules.toml` from `dir` and install it. Nothing is logged on
+/// the default-OFF path, so a vanilla server's boot log stays unchanged; the
+/// enabled names appear only once at least one module is armed.
+fn install_modules_config(dir: &std::path::Path) -> ModulesConfig {
+    let config = load_modules_config_from_dir(dir);
+    let enabled = enabled_module_names(&config);
+    if !enabled.is_empty() {
+        eprintln!("[megu] opt-in modules enabled: {}", enabled.join(", "));
+    }
+    *modules_config_cell()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = config.clone();
+    config
+}
+
+/// Boot/reload entry: read `megu-modules.toml` from the process working
+/// directory — the same directory `server.toml` and the world directory resolve
+/// from — and install it.
+fn reload_modules_config_in_cwd() -> ModulesConfig {
+    install_modules_config(std::path::Path::new("."))
+}
+
+#[cfg(test)]
+mod modules_config_wire_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "megu-modules-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn absent_file_is_the_all_off_default() {
+        let dir = scratch_dir("absent");
+        let config = load_modules_config_from_dir(&dir);
+        assert_eq!(config, ModulesConfig::default());
+        assert!(
+            enabled_module_names(&config).is_empty(),
+            "the default enables no module, so boot logs nothing extra"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_file_parses_into_the_enabled_switches() {
+        let dir = scratch_dir("present");
+        let path = dir.join(MODULES_CONFIG_FILE);
+        let mut file = std::fs::File::create(&path).expect("write megu-modules.toml");
+        file.write_all(
+            b"schema_version = 1\ncontainer_protection = true\ntown_claims = false\n\
+              delta_audit_rollback = false\nrole_permissions = true\nhomes_warps_economy = false\n\
+              live_web_map = false\nregion_builder = false\n",
+        )
+        .expect("write megu-modules.toml");
+        drop(file);
+        let config = load_modules_config_from_dir(&dir);
+        assert!(config.container_protection);
+        assert!(config.role_permissions);
+        assert!(!config.town_claims);
+        assert!(!config.region_builder);
+        assert_eq!(
+            enabled_module_names(&config),
+            ["container_protection", "role_permissions"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_file_fails_closed_to_every_module_off() {
+        let dir = scratch_dir("malformed");
+        let path = dir.join(MODULES_CONFIG_FILE);
+        let mut file = std::fs::File::create(&path).expect("write megu-modules.toml");
+        file.write_all(b"container_protection = true\nnot a key value line\n")
+            .expect("write megu-modules.toml");
+        drop(file);
+        let config = load_modules_config_from_dir(&dir);
+        assert_eq!(
+            config,
+            ModulesConfig::default(),
+            "a parse error must never leave a half-enabled table"
+        );
+        assert!(enabled_module_names(&config).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The overworld `ChunkGenerator` this boot installs, resolved like vanilla's
@@ -40770,6 +40936,15 @@ fn main() {
         ),
     );
     boot_prof.mark("listening");
+    // `megu-modules.toml`: every official opt-in module reads its switch from
+    // here. Absent file (or a parse error, logged) leaves all seven OFF and
+    // prints nothing, so a vanilla boot log is unchanged.
+    reload_modules_config_in_cwd();
+    boot_prof.mark("modules-config");
+    // Opt-in proximity voice (`megu:voice_v1`, `VCR1`): one UDP socket, armed
+    // only by `MEGU_VOICE_PORT`. Unarmed it opens nothing and logs nothing.
+    voice_bridge_boot();
+    boot_prof.mark("voice-bridge");
     // systemd `Type=notify`: READY=1 once the game listener owns its port —
     // a 0-cost no-op when `$NOTIFY_SOCKET` is absent (non-systemd hosts).
     megu_server_files::sd_notify::notify_ready();

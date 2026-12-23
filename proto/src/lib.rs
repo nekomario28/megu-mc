@@ -223,9 +223,11 @@ pub use version::{
     VersionCapabilities,
 };
 pub use voice_relay::{
-    RouteReject, UdpVoiceRelay, VoiceDelivery, VoiceGroupKind, VoicePacket, VoicePlayerState,
-    VoiceRelayConfig, VoiceRelayMetrics, VoiceRelayState, MAX_OPUS_PAYLOAD_BYTES,
-    MAX_VOICE_DATAGRAM_BYTES, VOICE_MAGIC, VOICE_RATE_WINDOW,
+    decode_voice_config, encode_voice_config, RouteReject, UdpVoiceRelay, VoiceConfigNotice,
+    VoiceDelivery, VoiceGroupKind, VoicePacket, VoicePlayerState, VoiceRelayConfig,
+    VoiceRelayMetrics, VoiceRelayState, MAX_OPUS_PAYLOAD_BYTES, MAX_VOICE_DATAGRAM_BYTES,
+    VOICE_CONFIG_CHANNEL, VOICE_CONFIG_MAGIC, VOICE_CONFIG_SCHEMA_VERSION, VOICE_CONFIG_WIRE_BYTES,
+    VOICE_MAGIC, VOICE_RATE_WINDOW,
 };
 pub use wire::{
     BitSet, BlockPos, ProtoError, WireReader, WireWriter, MAX_FRAME_LENGTH,

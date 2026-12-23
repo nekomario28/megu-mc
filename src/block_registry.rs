@@ -900,9 +900,7 @@ impl<'a> SynthBlock<'a> {
         // Only a block the artifact does not carry (a modded block, or a checkout with no
         // artifact either) falls back to the shape guess, and that guess is `!boxes.is_empty()`:
         // the conservative direction, which stops an entity in a cell the data cannot describe.
-        let motion = match crate::block_behaviour_facts()
-            .and_then(|facts| facts.blocks_motion_of(name))
-        {
+        let motion = match block_behaviour_facts().and_then(|facts| facts.blocks_motion_of(name)) {
             Some(fact) => fact,
             None => !boxes.is_empty(),
         };
@@ -912,12 +910,11 @@ impl<'a> SynthBlock<'a> {
         // which render solid without a full collision cube). A block whose states disagree — a
         // slab's `type`, snow's `layers` — keeps the shape formula, which is what the fact's own
         // default-state provenance warns about.
-        let solid_render = match crate::block_behaviour_facts()
-            .and_then(|facts| facts.solid_render_of(name))
-        {
-            Some(fact) if props.is_empty() => fact,
-            _ => occlude && full,
-        };
+        let solid_render =
+            match block_behaviour_facts().and_then(|facts| facts.solid_render_of(name)) {
+                Some(fact) if props.is_empty() => fact,
+                _ => occlude && full,
+            };
         // `DoublePlantBlock` (sunflower/lilac/rose_bush/peony/tall_grass/
         // large_fern/tall_seagrass/pitcher_plant): derived directly from the
         // loaded state schema — the exact vanilla blocks whose sole property
@@ -931,8 +928,7 @@ impl<'a> SynthBlock<'a> {
         // overwrite anything but an empty or fluid cell instead of claiming every cell is free.
         let replaceable = air
             || liquid
-            || crate::block_behaviour_facts()
-                .is_some_and(|facts| facts.can_be_replaced(name));
+            || block_behaviour_facts().is_some_and(|facts| facts.can_be_replaced(name));
         let flag = |set, mask| if set { mask } else { 0u8 };
         let mut opacity = self.opacity;
         if solid_render && name.ends_with("_slab") {
@@ -1526,9 +1522,7 @@ impl BReg {
             reg.behaviour.push(match name.as_str() {
                 "minecraft:sugar_cane" => B_SUGAR_CANE,
                 n => {
-                    if crate::block_behaviour_facts()
-                        .is_some_and(|facts| facts.is_falling_block(n))
-                    {
+                    if block_behaviour_facts().is_some_and(|facts| facts.is_falling_block(n)) {
                         B_FALLING
                     } else {
                         B_NONE
@@ -2456,7 +2450,7 @@ impl BReg {
     /// default for every fact-driven behaviour in this crate — friction, redstone components, the
     /// replaceable set, the falling set — so it is the same degraded mode, not a second one.
     fn redstone_conductor_override(&self, st: u32) -> Option<bool> {
-        let facts = crate::block_behaviour_facts()?;
+        let facts = block_behaviour_facts()?;
         let bi = *self.st_blk.get(st as usize)? as usize;
         let name = self.bname.get(bi)?.as_str();
         let fact = facts.redstone_conductor_of(name)?;
@@ -3022,7 +3016,7 @@ impl BReg {
     /// checkout without the artifact answers `false`, the direction that skips a post-process
     /// mark rather than marking every placement.
     pub(crate) fn needs_postprocess_shape(&self, st: u32) -> bool {
-        crate::block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))
+        block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))
     }
 
     /// The side a torch/lantern family member reads as its support and the
@@ -4957,7 +4951,7 @@ mod synthesized_block_registry_tests {
         // `suspicious_sand`/`suspicious_gravel` are `BrushableBlock`s, so the class membership
         // says they never fall; the same artifact names the block entity that owns them, which is
         // the fact the hand-written table had wrong.
-        let facts = crate::block_behaviour_facts().expect("artifact loaded");
+        let facts = block_behaviour_facts().expect("artifact loaded");
         for name in ["suspicious_sand", "suspicious_gravel"] {
             assert_eq!(behaviour(name), B_NONE, "{name} is not a FallingBlock");
             assert_eq!(
@@ -5647,5 +5641,1735 @@ mod registry_generation_tests {
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned block/item behaviour facts (`assets/block_behaviour_facts_1211.json`).
+//
+// The per-block facts a block state answers, which is the owner this module
+// already is for the block-entity facts, and the pack layout they are read from
+// (`VersionAssetPaths`) is this module's own. The datapack loader re-exports
+// them for the flat crate-root callers.
+//
+// Vanilla owns these facts in code, not in a datapack: `BlockBehaviour.Properties
+// .pushReaction(...)`/`.instrument(...)`/`.friction(...)`, `BlockStateBase.isSignalSource()`
+// and the redstone device classes, the `BlockEntityType`
+// valid-block sets, the `Container` a block entity type creates, the `FoodProperties`
+// an item's `food` component default carries, `ComposterBlock.COMPOSTABLES` and
+// `AbstractFurnaceBlockEntity.getFuel()`. The server used to spell each of them as a
+// hand-written Rust table, which is the defect class the data-driven rule targets: a
+// partial copy cannot fail, it just answers wrongly for the blocks it forgot.
+//
+// `tools/block_behaviour_facts.py` reads them from the pinned jar's live registries
+// and writes `assets/block_behaviour_facts_1211.json`; this loader is the only reader.
+// Rows are keyed by bare registry name (`oak_planks`, not `minecraft:oak_planks`), the
+// spelling every consumer here already has.
+static BLOCK_BEHAVIOUR_FACTS: std::sync::OnceLock<Option<BlockBehaviourFacts>> =
+    std::sync::OnceLock::new();
+
+/// The generator, pinned in the artifact header so a hand-written or stale file is
+/// rejected instead of being read as data.
+const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
+/// Format and extractor versions the loader understands. The `friction`,
+/// `openSound`/`closeSound`, `redstoneComponent`, `suspiciousStewEffects`, `walkPathLand` and
+/// `placementFacing` columns are additive — a row without them still loads and answers the
+/// builder default, "no sound", "not a redstone device", "no suspicious stew effect", "no
+/// pathfinding answer" and "no placement facing" — so `format` stays 1; `extractor_version`
+/// moves with each column so an artifact written before one existed cannot pass as one whose
+/// every block carries it. The four `v8` top-level sections (`basalt_columns_cannot_place_on`,
+/// `blackstone_replacements`, `boss_bar_colors`, `chat_formattings`) are not additive: they are
+/// the whole table a consumer asks for, so a document without them is rejected rather than
+/// answering an empty list that would silently change a feature, a processor or a command.
+const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 8;
+/// The 1.21.1 server jar every fact was read from, the same digest
+/// `tools/vanilla_java.py` pins.
+const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const BEHAVIOUR_FACTS_MINECRAFT: &str = "1.21.1";
+/// Artifact stem; the pack's version tag is appended, so `MEGU_VERSION_DIR` selects a
+/// matching file the same way `block_registry`'s pack files do (`blocks_1211.json` /
+/// `blocks.json` -> `block_behaviour_facts_1211.json` / `block_behaviour_facts.json`).
+const BEHAVIOUR_FACTS_STEM: &str = "block_behaviour_facts";
+
+/// `BlockBehaviour.Properties`' own friction default, the answer for a block the artifact
+/// carries no value for (a row written before the column, or a block outside the vanilla
+/// registry). The physics crate already owns that number, so this names it instead of
+/// repeating the literal.
+const BEHAVIOUR_FACTS_DEFAULT_FRICTION: f32 =
+    megu_core::vanilla_physics::VANILLA_GROUND_FRICTION_DEFAULT;
+
+/// The per-block behaviour facts a consumer needs, in the artifact's own vocabulary.
+pub(crate) struct BlockBehaviourFact {
+    /// `BlockStateBase.getPistonPushReaction()`, lower-case (`normal`, `destroy`,
+    /// `block`, `push_only`, `ignore`).
+    pub(crate) push_reaction: &'static str,
+    /// `BlockStateBase.instrument()`, the vanilla `NoteBlockInstrument` serialized name.
+    pub(crate) instrument: &'static str,
+    /// The `BlockEntityType` registry id that lists this block, if any.
+    pub(crate) block_entity_type: Option<&'static str>,
+    /// `Container.getContainerSize()` of that block entity, or 0 when it is not a
+    /// `Container` (a beacon or a campfire has a block entity and slots but is not a
+    /// `Container`, which is the question the container paths ask).
+    pub(crate) container_slots: u16,
+    /// `BlockBehaviour.getFriction()`: the ground friction `Entity.move` multiplies the
+    /// horizontal delta by. `None` only when the row predates the column, which
+    /// [`BlockBehaviourFacts::friction_of`] answers with the builder default.
+    pub(crate) friction: Option<f32>,
+    /// The `BlockSetType`/`WoodType` sound `DoorBlock`/`TrapDoorBlock`/
+    /// `FenceGateBlock.neighborChanged` plays when `OPEN` flips on — bare
+    /// sound-event id, `None` for every other block.
+    pub(crate) open_sound: Option<&'static str>,
+    /// The matching `OPEN -> false` sound.
+    pub(crate) close_sound: Option<&'static str>,
+    /// The block participates in redstone: `BlockStateBase.isSignalSource()` answered true,
+    /// or the block is a member of one of the jar's redstone device classes (door, trapdoor,
+    /// fence gate, piston, rail, bulb, hopper, dispenser/dropper, crafter, note block, TNT,
+    /// lamp, bell, tripwire, structure block, command blocks, big dripleaf). A container a
+    /// comparator can read but nothing else reacts to (`chest`, `barrel`, `furnace`, ...) is
+    /// not a device, so its placement does not wake a redstone pass.
+    pub(crate) redstone_component: bool,
+    /// `SuspiciousEffectHolder.getSuspiciousEffects()`: what the suspicious-stew recipe copies
+    /// into the bowl. `None` for a block that is not an effect holder (and for a row written
+    /// before the column existed), which is the answer the recipe's own input test asks.
+    pub(crate) suspicious_stew_effects: Option<&'static [StewEffect]>,
+    /// The rule that reproduces `BlockStateBase.isPathfindable(PathComputationType.LAND)` for
+    /// every state of the block — the predicate `WalkNodeEvaluator.getPathTypeFromState` asks
+    /// last. `None` only when the row predates the column.
+    pub(crate) walk_path_land: Option<WalkPathLand>,
+    /// How `Block.getStateForPlacement(BlockPlaceContext)` derives `FACING`, or `None` when the
+    /// block's default state carries no `facing` property (and for a row written before the
+    /// column existed).
+    pub(crate) placement_facing: Option<PlacementFacing>,
+    /// `BlockStateBase.canBeReplaced()`: whether a placement may overwrite this cell (air, the
+    /// three air kinds, the fluids, the grasses, ferns and seagrasses, fire, snow, vines, glow
+    /// lichen, the light block, `structure_void` and the roots). `false` for a row written
+    /// before the column, which is the answer "this cell is occupied" that a placement may act
+    /// on rather than a signal to overwrite an occupied vanilla cell.
+    pub(crate) can_be_replaced: bool,
+    /// Membership of vanilla's falling-block class (`FallingBlock`): sand, red sand, gravel,
+    /// the three anvils, the 16 concrete powders and the dragon egg. `suspicious_sand` and
+    /// `suspicious_gravel` are `BrushableBlock`s and do not fall, so a consumer that spelled
+    /// them as falling blocks was reading a class fact wrong rather than missing one.
+    pub(crate) is_falling_block: bool,
+    /// `BlockStateBase.isRedstoneConductor(EmptyBlockGetter.INSTANCE, origin)` on the block's
+    /// default state: the full cube a signal crosses, which glass, tinted glass, glowstone, a
+    /// sea lantern, ice, TNT, a piston, a beacon and an observer are not.
+    ///
+    /// `None` only for a row written before the column. A consumer keeps the builder default
+    /// (`blocksMotion && isCollisionShapeFullBlock`) in that case, which is why absence must not
+    /// collapse into `false`: a stale artifact would then claim stone conducts nothing.
+    pub(crate) is_redstone_conductor: Option<bool>,
+    /// `BlockStateBase.isSolidRender(EmptyBlockGetter.INSTANCE, origin)` on the block's default
+    /// state: the solid full-cube renderer, which glass, chain, a lantern, a ladder, a hopper, a
+    /// cauldron, an anvil, a conduit, a lily pad, bamboo, a sea pickle and scaffolding are not.
+    /// `None` for a row written before the column, for the same reason as the conductor.
+    pub(crate) is_solid_render: Option<bool>,
+    /// `BlockStateBase.isSuffocating(EmptyBlockGetter.INSTANCE, origin)` on the block's default
+    /// state: the block an entity suffocates inside. `false` for a row written before the
+    /// column, which is the answer a suffocation gate must not act on for a cell it cannot
+    /// prove.
+    pub(crate) is_suffocating: bool,
+    /// `FireBlock.getIgniteOdds`/`getBurnOdds` for the default state: the `(ignite, burn)`
+    /// chances `FireBlock.setFlammable` installed (TNT `(15, 100)`, planks `(5, 20)`, wool
+    /// `(30, 60)`), or `None` when the block neither ignites nor burns.
+    pub(crate) fire_odds: Option<(u16, u16)>,
+    /// `BlockBehaviour.blocksMotion()` on the block's default state: whether the block stops a
+    /// moving entity. Vanilla's builder default is `true`, and the shape formula
+    /// (`!collisionShape.isEmpty()`) is what a synthesizer can only approximate, because a
+    /// ladder, a lily pad, snow, a sign, bamboo, a sea pickle, scaffolding, an azalea and a
+    /// carpet have a collision box and answer `false`.
+    pub(crate) blocks_motion: bool,
+    /// `StructurePiece.SHAPE_CHECK_BLOCKS.contains(state.getBlock())`: the blocks whose
+    /// `StructurePiece.placeBlock` marks the cell for post-processing, so the owning chunk
+    /// recomputes the connection shape when it is promoted. Exactly eleven `Blocks` identities,
+    /// so a consumer that read a tag (`#minecraft:fences` holds the newer woods this set
+    /// deliberately omits) would broaden the predicate.
+    pub(crate) shape_check_block: bool,
+    /// `BlockBehaviour.updateShape` is **not** the identity for this block: something in the
+    /// block's class graph specializes the neighbour update, or overrides `canSurvive` in a way
+    /// that makes the update observable. The negation is the sound fast-skip for a shape pass —
+    /// a block whose `updateShape` is the identity cannot answer differently.
+    pub(crate) overrides_update_shape: bool,
+    /// Membership of `RandomizableContainer`: the block entity `setBlockEntityLootTable`
+    /// fills by spending a `nextLong` for its `LootTableSeed`. A furnace and a brewing stand are
+    /// containers that spend no draw; `decorated_pot` and `hopper` are not containers in the
+    /// `Container` sense but do spend one.
+    pub(crate) randomizable_container: bool,
+    /// Membership of `SpawnUtil`'s legacy iron-golem floor blacklist: the blocks
+    /// `!state.is(COBWEB|...)` and the `instanceof StainedGlassPaneBlock|StainedGlassBlock|
+    /// LeavesBlock` exclusions fold into one per-block answer, which is a class fact no block
+    /// tag spans.
+    pub(crate) legacy_iron_golem_floor_blocked: bool,
+}
+
+/// One `SuspiciousStewEffects.Entry`: a `MobEffect` registry id (bare, no namespace) and the
+/// effect's duration in game ticks.
+pub(crate) struct StewEffect {
+    pub(crate) effect: &'static str,
+    pub(crate) duration: i32,
+}
+
+/// The `walkPathLand` column's rule vocabulary. Each variant reproduces
+/// `BlockStateBase.isPathfindable(PathComputationType.LAND)` for every state of one block, so a
+/// caller answers the predicate from one rule instead of a per-state copy of a boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkPathLand {
+    /// Every state of the block answers the same.
+    Constant(bool),
+    /// The answer is this boolean property's value: doors, trapdoors and fence gates answer
+    /// their `open` state.
+    Property(&'static str),
+    /// The answer is `value < below` on this integer property: snow answers `layers < 5`.
+    Below { property: &'static str, below: u8 },
+}
+
+/// The `placementFacing` column's vocabulary: how the block's own
+/// `getStateForPlacement` derives `FACING` from the placement context, measured by probing
+/// three horizontal directions against all six clicked faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementFacing {
+    /// The opposite of the player's horizontal direction (a furnace, a lectern, glazed
+    /// terracotta).
+    OppositeHorizontal,
+    /// The player's horizontal direction itself (stairs, doors, fence gates, a decorated pot).
+    Horizontal,
+    /// That direction rotated clockwise (an anvil).
+    RightHorizontal,
+    /// That direction rotated counter-clockwise.
+    LeftHorizontal,
+    /// The clicked face (a shulker box).
+    ClickedFace,
+    /// The nearest looking direction, flipped (a dispenser, a piston, a barrel).
+    VerticalUp,
+    /// The nearest looking direction, unflipped (an observer).
+    VerticalDown,
+    /// One absolute direction whatever the context, and a block no player places (a piston
+    /// head).
+    Fixed(&'static str),
+    /// A formula the vocabulary does not name (a hopper flips the clicked face except on the
+    /// top face, which is the horizontal direction).
+    ProbeDependent,
+    /// The block answered no placement state.
+    NoState,
+}
+
+impl PlacementFacing {
+    /// The artifact token for this answer, or `None` for a token outside the vocabulary (which
+    /// a reader treats as "no fact" rather than as one of the answers).
+    fn from_token(token: &str) -> Option<PlacementFacing> {
+        Some(match token {
+            "opposite_horizontal" => PlacementFacing::OppositeHorizontal,
+            "horizontal" => PlacementFacing::Horizontal,
+            "right_horizontal" => PlacementFacing::RightHorizontal,
+            "left_horizontal" => PlacementFacing::LeftHorizontal,
+            "clicked_face" => PlacementFacing::ClickedFace,
+            "vertical_up" => PlacementFacing::VerticalUp,
+            "vertical_down" => PlacementFacing::VerticalDown,
+            "fixed_north" => PlacementFacing::Fixed("north"),
+            "fixed_south" => PlacementFacing::Fixed("south"),
+            "fixed_east" => PlacementFacing::Fixed("east"),
+            "fixed_west" => PlacementFacing::Fixed("west"),
+            "fixed_up" => PlacementFacing::Fixed("up"),
+            "fixed_down" => PlacementFacing::Fixed("down"),
+            "probe_dependent" => PlacementFacing::ProbeDependent,
+            "none" => PlacementFacing::NoState,
+            _ => return None,
+        })
+    }
+}
+
+/// The per-item behaviour facts a consumer needs.
+pub(crate) struct ItemBehaviourFact {
+    /// `FoodProperties.nutrition()`; 0 for a non-food item.
+    pub(crate) nutrition: u8,
+    /// `FoodProperties.saturation()`, already `nutrition * modifier * 2`.
+    pub(crate) saturation: f32,
+    /// `ComposterBlock.COMPOSTABLES`' chance for the item.
+    pub(crate) composter_chance: Option<f32>,
+    /// `AbstractFurnaceBlockEntity.getFuel()`'s single-item value. Tag-driven fuel is
+    /// resolved by the caller from the loaded item tags, exactly like vanilla.
+    pub(crate) burn_ticks: i32,
+}
+
+/// The loaded artifact: bare-name lookups for both sections, plus the four document-level
+/// tables vanilla keeps in a class initializer rather than in a datapack.
+pub(crate) struct BlockBehaviourFacts {
+    blocks: std::collections::HashMap<&'static str, BlockBehaviourFact>,
+    items: std::collections::HashMap<&'static str, ItemBehaviourFact>,
+    /// `BasaltColumnsFeature.CANNOT_PLACE_ON`, as `minecraft:`-prefixed block ids.
+    basalt_columns_cannot_place_on: std::collections::HashSet<&'static str>,
+    /// `BlackstoneReplaceProcessor`'s `ImmutableMap<Block, Block>`, input id -> replacement id,
+    /// both `minecraft:`-prefixed.
+    blackstone_replacements: std::collections::HashMap<&'static str, &'static str>,
+    /// `BossBarColor.values()` in ordinal order: the wire id is the index, the name is the
+    /// enum's `StringRepresentable` spelling.
+    boss_bar_colors: Vec<&'static str>,
+    /// `ChatFormatting.values()` in ordinal order: the id is the index and the name is the
+    /// serialized spelling (lower case, non-letters stripped).
+    chat_formattings: Vec<&'static str>,
+}
+
+impl BlockBehaviourFacts {
+    /// The facts for a block id, bare or `minecraft:`-prefixed. A name outside the
+    /// `minecraft` namespace is a modded block and has no vanilla fact.
+    pub(crate) fn block(&self, name: &str) -> Option<&BlockBehaviourFact> {
+        self.blocks.get(behaviour_fact_key(name)?)
+    }
+
+    /// The facts for an item id, bare or `minecraft:`-prefixed.
+    pub(crate) fn item(&self, name: &str) -> Option<&ItemBehaviourFact> {
+        self.items.get(behaviour_fact_key(name)?)
+    }
+
+    /// `BlockBehaviour.getFriction()` for a block id, bare or `minecraft:`-prefixed,
+    /// answering only what the artifact extracted.
+    ///
+    /// `None` means the artifact has no value for this block: a row written before the
+    /// `friction` column existed, or an id outside the vanilla registry. Callers that need
+    /// a number use [`Self::friction_of`]; callers that must not silently substitute the
+    /// default (for example one that logs a missing fact) ask here.
+    pub(crate) fn explicit_friction_of(&self, name: &str) -> Option<f32> {
+        self.block(name).and_then(|fact| fact.friction)
+    }
+
+    /// `BlockBehaviour.getFriction()` for a block id, with `BlockBehaviour.Properties`'
+    /// own default for a block the artifact carries no value for.
+    ///
+    /// Vanilla reads this from the block the entity stands on (`Entity.move`), so every
+    /// caller already has the block; the default covers a modded block and a stale
+    /// artifact, never a vanilla block that loaded successfully.
+    pub(crate) fn friction_of(&self, name: &str) -> f32 {
+        self.explicit_friction_of(name)
+            .unwrap_or(BEHAVIOUR_FACTS_DEFAULT_FRICTION)
+    }
+
+    /// Whether the block participates in redstone, for a block id that is bare or
+    /// `minecraft:`-prefixed.
+    ///
+    /// `false` means the artifact has no device fact for the id: a modded block (the
+    /// artifact only carries vanilla blocks), or a block that is not a redstone source,
+    /// conductor, diode or reactive device. Callers use this to decide whether a block
+    /// write can move a redstone network, so a block the artifact does not carry — and a
+    /// missing artifact — must answer `false` rather than waking a pass for every edit.
+    pub(crate) fn is_redstone_component(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.redstone_component)
+    }
+
+    /// `SuspiciousEffectHolder.getSuspiciousEffects()` for a block id that is bare or
+    /// `minecraft:`-prefixed: the effect list the suspicious-stew recipe copies into the bowl.
+    ///
+    /// `None` means the block is not an effect holder (or the artifact predates the column), and
+    /// that is exactly the answer the recipe's input test asks — a mushroom, a bowl or a modded
+    /// block is not a flower.
+    pub(crate) fn suspicious_stew_effects(&self, name: &str) -> Option<&'static [StewEffect]> {
+        self.block(name).and_then(|fact| fact.suspicious_stew_effects)
+    }
+
+    /// The rule that reproduces `BlockStateBase.isPathfindable(PathComputationType.LAND)` for
+    /// every state of the block, or `None` for an id outside the artifact.
+    ///
+    /// A caller needs the rule rather than a value because three vanilla families answer their
+    /// states differently: doors, trapdoors and fence gates answer their `open` property and snow
+    /// answers `layers < 5`. Both come out of the artifact, so the caller carries no formula.
+    pub(crate) fn walk_path_land(&self, name: &str) -> Option<WalkPathLand> {
+        self.block(name).and_then(|fact| fact.walk_path_land)
+    }
+
+    /// How the block's `getStateForPlacement` derives `FACING`, or `None` when the block has no
+    /// `facing` property or the artifact predates the column.
+    pub(crate) fn placement_facing(&self, name: &str) -> Option<PlacementFacing> {
+        self.block(name).and_then(|fact| fact.placement_facing)
+    }
+
+    /// `BlockStateBase.canBeReplaced()` for a block id that is bare or `minecraft:`-prefixed:
+    /// whether a placement may overwrite the cell.
+    ///
+    /// `false` means the artifact carries no replaceable fact for the id — a modded block (the
+    /// artifact only carries vanilla blocks), a block outside the vanilla registry, or a missing
+    /// artifact — and "occupied" is the answer a placement may act on: an unproven cell is never
+    /// overwritten.
+    pub(crate) fn can_be_replaced(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.can_be_replaced)
+    }
+
+    /// Membership of vanilla's falling-block class, for a block id that is bare or
+    /// `minecraft:`-prefixed. `false` for a block the artifact does not carry (a modded block)
+    /// and for a vanilla block outside the class, exactly like the registry's own default.
+    pub(crate) fn is_falling_block(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.is_falling_block)
+    }
+
+    /// `BlockStateBase.isRedstoneConductor(...)` on the block's default state, or `None` when the
+    /// block is not in the artifact (a modded block, or a missing artifact).
+    ///
+    /// A caller needs the distinction because vanilla overrides the builder default
+    /// (`blocksMotion && isCollisionShapeFullBlock`) *per block* to always (mud, soul sand) or
+    /// never (glass, ice, a beacon, ...), and the answer for a shape-varying block — a slab's
+    /// `type=double` half, a piston's `extended` head — is still the state formula. `Some` that
+    /// differs from the default state's formula is that override; `Some` that agrees means the
+    /// formula answers every state.
+    pub(crate) fn redstone_conductor_of(&self, name: &str) -> Option<bool> {
+        self.block(name).and_then(|fact| fact.is_redstone_conductor)
+    }
+
+    /// `BlockStateBase.isSolidRender(...)` on the block's default state, or `None` when the block
+    /// is not in the artifact. Same `Some`/`None` contract as [`Self::redstone_conductor_of`]:
+    /// the caller compares the answer against the shape formula so snow's `layers` and a slab's
+    /// `type` keep answering their own state.
+    pub(crate) fn solid_render_of(&self, name: &str) -> Option<bool> {
+        self.block(name).and_then(|fact| fact.is_solid_render)
+    }
+
+    /// `BlockStateBase.isSuffocating(...)` on the block's default state; `false` for a block the
+    /// artifact does not carry, the answer that never suffocates a cell it cannot prove.
+    pub(crate) fn is_suffocating(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.is_suffocating)
+    }
+
+    /// `FireBlock.getIgniteOdds`/`getBurnOdds` for the block's default state, or `None` when the
+    /// block neither ignites nor burns (and for an id outside the artifact).
+    pub(crate) fn fire_odds(&self, name: &str) -> Option<(u16, u16)> {
+        self.block(name).and_then(|fact| fact.fire_odds)
+    }
+
+    /// `BlockBehaviour.blocksMotion()` for a block id, bare or `minecraft:`-prefixed, or `None`
+    /// when the id is outside the artifact.
+    ///
+    /// The distinction the caller needs is `None` versus `Some(false)`: a modded block (and a
+    /// missing artifact) has no vanilla answer, so a synthesizer that must produce *some* motion
+    /// flag keeps its collision-shape guess, while a vanilla block answers the class fact that no
+    /// shape formula reproduces.
+    pub(crate) fn blocks_motion_of(&self, name: &str) -> Option<bool> {
+        self.block(name).map(|fact| fact.blocks_motion)
+    }
+
+    /// `StructurePiece.SHAPE_CHECK_BLOCKS.contains(state.getBlock())`; `false` for an id outside
+    /// the artifact, which is the answer "this block's placement marks nothing".
+    pub(crate) fn shape_check_block(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.shape_check_block)
+    }
+
+    /// Whether `BlockBehaviour.updateShape` is something other than the identity for this block,
+    /// or `None` for an id outside the artifact. A shape fast-skip reads this as
+    /// `!overrides_update_shape_of(name)`, so absence must stay distinguishable from `false`.
+    pub(crate) fn overrides_update_shape_of(&self, name: &str) -> Option<bool> {
+        self.block(name).map(|fact| fact.overrides_update_shape)
+    }
+
+    /// Membership of `RandomizableContainer`; `false` for an id outside the artifact, the answer
+    /// that spends no `LootTableSeed` draw for a block the data cannot name.
+    pub(crate) fn is_randomizable_container(&self, name: &str) -> bool {
+        self.block(name).is_some_and(|fact| fact.randomizable_container)
+    }
+
+    /// Whether `SpawnUtil`'s legacy iron-golem floor test rejects this block, or `None` for an id
+    /// outside the artifact. A caller folds `None` into `false` — the direction that keeps a spawn
+    /// attempt alive rather than dropping it for a block the data does not carry.
+    pub(crate) fn legacy_iron_golem_floor_blocked(&self, name: &str) -> Option<bool> {
+        self.block(name).map(|fact| fact.legacy_iron_golem_floor_blocked)
+    }
+
+    /// `BasaltColumnsFeature.CANNOT_PLACE_ON.contains(block)`, for a block id bare or
+    /// `minecraft:`-prefixed.
+    pub(crate) fn basalt_columns_cannot_place_on(&self, name: &str) -> bool {
+        match document_table_key(name) {
+            Some(key) => self.basalt_columns_cannot_place_on.contains(key),
+            None => false,
+        }
+    }
+
+    /// `BlackstoneReplaceProcessor`'s replacement for a block id, bare or
+    /// `minecraft:`-prefixed, as the canonical `minecraft:` id the map stores.
+    pub(crate) fn blackstone_replacement(&self, name: &str) -> Option<&str> {
+        self.blackstone_replacements
+            .get(document_table_key(name)?)
+            .copied()
+    }
+
+    /// The `BossBarColor` ordinal for a serialized name, i.e. the id the `boss_event` packet
+    /// carries.
+    pub(crate) fn boss_bar_color_id(&self, name: &str) -> Option<u8> {
+        let index = self.boss_bar_colors.iter().position(|color| *color == name)?;
+        u8::try_from(index).ok()
+    }
+
+    /// The `ChatFormatting` id for a serialized name — the bare spelling a
+    /// `/team modify <team> color <value>` argument and a `TeamColor` NBT string both use.
+    pub(crate) fn chat_formatting_id(&self, name: &str) -> Option<i32> {
+        let index = self.chat_formattings.iter().position(|format| *format == name)?;
+        i32::try_from(index).ok()
+    }
+
+    /// The serialized `ChatFormatting` name for an id, or `None` for an id past the end.
+    pub(crate) fn chat_formatting_name(&self, id: usize) -> Option<&str> {
+        self.chat_formattings.get(id).copied()
+    }
+
+    /// Parse one artifact document. Header fields are checked here, not at the call
+    /// site, so every consumer gets the same fail-closed answer.
+    fn parse(bytes: &[u8]) -> Result<BlockBehaviourFacts, String> {
+        let doc = jparse(bytes).ok_or("not a JSON document")?;
+        if crate::json::jnum(&doc, "format") != Some(BEHAVIOUR_FACTS_FORMAT as f64) {
+            return Err(format!("format {:?} != {BEHAVIOUR_FACTS_FORMAT}",
+                               crate::json::jnum(&doc, "format")));
+        }
+        if crate::json::jnum(&doc, "extractor_version") != Some(BEHAVIOUR_FACTS_EXTRACTOR_VERSION as f64) {
+            return Err(format!("extractor_version {:?} != {BEHAVIOUR_FACTS_EXTRACTOR_VERSION}",
+                               crate::json::jnum(&doc, "extractor_version")));
+        }
+        if crate::json::jstr(&doc, "generated_by").as_deref() != Some(BEHAVIOUR_FACTS_GENERATOR) {
+            return Err(format!("generated_by {:?} != {BEHAVIOUR_FACTS_GENERATOR}",
+                               crate::json::jstr(&doc, "generated_by")));
+        }
+        if crate::json::jstr(&doc, "minecraft").as_deref() != Some(BEHAVIOUR_FACTS_MINECRAFT) {
+            return Err(format!("minecraft {:?} != {BEHAVIOUR_FACTS_MINECRAFT}",
+                               crate::json::jstr(&doc, "minecraft")));
+        }
+        if crate::json::jstr(&doc, "jar_sha1").as_deref() != Some(BEHAVIOUR_FACTS_JAR_SHA1) {
+            return Err("jar_sha1 is not the pinned 1.21.1 server jar".to_string());
+        }
+        let mut blocks = std::collections::HashMap::new();
+        for row in crate::json::jarr(&doc, "blocks").ok_or("no blocks array")? {
+            let name = behaviour_text(row, "name").ok_or("block row without a name")?;
+            let push_reaction =
+                behaviour_text(row, "pushReaction").ok_or("block row without pushReaction")?;
+            let instrument =
+                behaviour_text(row, "instrument").ok_or("block row without instrument")?;
+            let slots = behaviour_number(row, "containerSlots")
+                .ok_or("block row without containerSlots")?;
+            if !(0.0..=64.0).contains(&slots) || slots.fract() != 0.0 {
+                return Err(format!("{name}: containerSlots {slots} out of range"));
+            }
+            // `friction` is additive: a row written before the column existed answers
+            // `None` and the accessor supplies the builder default. A present value is
+            // held to the vanilla range instead of being clamped.
+            let friction = match behaviour_number(row, "friction") {
+                Some(value) if (0.0..=1.0).contains(&value) => Some(value as f32),
+                Some(value) => return Err(format!("{name}: friction {value} out of range")),
+                None => None,
+            };
+            let fact = BlockBehaviourFact {
+                push_reaction: leak_str(push_reaction),
+                instrument: leak_str(instrument),
+                block_entity_type: behaviour_text(row, "blockEntityType").map(leak_str),
+                container_slots: slots as u16,
+                friction,
+                open_sound: behaviour_text(row, "openSound").map(leak_str),
+                close_sound: behaviour_text(row, "closeSound").map(leak_str),
+                // Additive like `friction`: a row written before the column existed answers
+                // `false`, which is the answer for "not a vanilla redstone device" that a
+                // consumer may act on, never a signal to wake a pass.
+                redstone_component: crate::json::jbool(row, "redstoneComponent", false),
+                suspicious_stew_effects: behaviour_stew_effects(row, "suspiciousStewEffects")
+                    .map_err(|error| format!("{name}: {error}"))?,
+                walk_path_land: behaviour_walk_path_land(row, "walkPathLand")
+                    .map_err(|error| format!("{name}: {error}"))?,
+                placement_facing: behaviour_placement_facing(row, "placementFacing")
+                    .map_err(|error| format!("{name}: {error}"))?,
+                // Additive like `friction`: a row written before the column existed answers
+                // `false` (or `None` for the two predicates whose absence must keep the shape
+                // formula authoritative). Neither answer can invert a vanilla block.
+                can_be_replaced: crate::json::jbool(row, "canBeReplaced", false),
+                is_falling_block: crate::json::jbool(row, "isFallingBlock", false),
+                is_redstone_conductor: behaviour_flag(row, "isRedstoneConductor", &name)?,
+                is_solid_render: behaviour_flag(row, "isSolidRender", &name)?,
+                is_suffocating: crate::json::jbool(row, "isSuffocating", false),
+                fire_odds: behaviour_fire_odds(row, "fireOdds")
+                    .map_err(|error| format!("{name}: {error}"))?,
+                // The `v8` class predicates. Additive like `friction`: a row written before the
+                // columns existed answers `false`, which for `blocksMotion` is the conservative
+                // "does not stop an entity" and for the other four is the answer "the class fact
+                // is not true of this block".
+                blocks_motion: crate::json::jbool(row, "blocksMotion", false),
+                shape_check_block: crate::json::jbool(row, "shapeCheckBlock", false),
+                overrides_update_shape: crate::json::jbool(row, "overridesUpdateShape", false),
+                randomizable_container: crate::json::jbool(row, "randomizableContainer", false),
+                legacy_iron_golem_floor_blocked: crate::json::jbool(
+                    row,
+                    "legacyIronGolemFloorBlocked",
+                    false,
+                ),
+            };
+            if blocks.insert(leak_str(name), fact).is_some() {
+                return Err("artifact repeats a block name".to_string());
+            }
+        }
+        let mut items = std::collections::HashMap::new();
+        for row in crate::json::jarr(&doc, "items").ok_or("no items array")? {
+            let name = behaviour_text(row, "name").ok_or("item row without a name")?;
+            let nutrition = behaviour_number(row, "nutrition")
+                .ok_or("item row without nutrition")?;
+            let saturation = behaviour_number(row, "saturation")
+                .ok_or("item row without saturation")?;
+            let burn = behaviour_number(row, "burnTicks").ok_or("item row without burnTicks")?;
+            if !(0.0..=255.0).contains(&nutrition) || nutrition.fract() != 0.0 {
+                return Err(format!("{name}: nutrition {nutrition} out of range"));
+            }
+            if !(0.0..=100_000.0).contains(&burn) || burn.fract() != 0.0 {
+                return Err(format!("{name}: burnTicks {burn} out of range"));
+            }
+            let fact = ItemBehaviourFact {
+                nutrition: nutrition as u8,
+                saturation: saturation as f32,
+                composter_chance: behaviour_number(row, "composterChance")
+                    .map(|chance| chance as f32),
+                burn_ticks: burn as i32,
+            };
+            if items.insert(leak_str(name), fact).is_some() {
+                return Err("artifact repeats an item name".to_string());
+            }
+        }
+        if blocks.is_empty() || items.is_empty() {
+            return Err("artifact section is empty".to_string());
+        }
+        // The four `v8` document tables are not additive: each one *is* the table a consumer
+        // asks for, so an absent or empty section is a broken document, not "no entries". A
+        // consumer that treated absence as an empty answer would silently stop a feature
+        // (`CANNOT_PLACE_ON`), skip a processor (the blackstone map) or reject every colour
+        // (`bossbar`/`team`), which is the fail-open shape this loader exists to prevent.
+        let basalt_columns_cannot_place_on =
+            behaviour_text_set(&doc, "basalt_columns_cannot_place_on")?;
+        let blackstone_replacements = behaviour_text_map(&doc, "blackstone_replacements")?;
+        let boss_bar_colors = behaviour_text_list(&doc, "boss_bar_colors")?;
+        let chat_formattings = behaviour_text_list(&doc, "chat_formattings")?;
+        Ok(BlockBehaviourFacts {
+            blocks,
+            items,
+            basalt_columns_cannot_place_on,
+            blackstone_replacements,
+            boss_bar_colors,
+            chat_formattings,
+        })
+    }
+}
+
+/// A required, non-empty list of registry ids, in the document's own order.
+///
+/// A missing key, a non-list, an entry that is not a string, an empty string and a repeated
+/// entry are all broken documents: the order *is* the ordinal (`BossBarColor.values()`,
+/// `ChatFormatting.values()`), so a duplicate would make two names answer one id.
+fn behaviour_text_list(doc: &J, key: &str) -> Result<Vec<&'static str>, String> {
+    let entries = match crate::json::js(doc, key) {
+        None => return Err(format!("no {key} section")),
+        Some(J::Arr(entries)) => entries,
+        Some(_) => return Err(format!("{key} is not a list")),
+    };
+    if entries.is_empty() {
+        return Err(format!("{key} is an empty list"));
+    }
+    let mut values: Vec<&'static str> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let J::Str(text) = entry else {
+            return Err(format!("{key} entry is not a string"));
+        };
+        if text.is_empty() {
+            return Err(format!("{key} entry is empty"));
+        }
+        let text = leak_str(text.clone());
+        if values.contains(&text) {
+            return Err(format!("{key} repeats {text}"));
+        }
+        values.push(text);
+    }
+    Ok(values)
+}
+
+/// A required, non-empty set of registry ids. Membership is the whole fact, so an empty set is a
+/// broken document rather than "nothing is excluded".
+///
+/// Each id is stored under both spellings (`minecraft:lava` and `lava`), so a caller that carries
+/// a bare name — the spelling most of `src/` uses — asks the table directly instead of building a
+/// `minecraft:` copy per lookup in a per-cell loop.
+fn behaviour_text_set(
+    doc: &J,
+    key: &str,
+) -> Result<std::collections::HashSet<&'static str>, String> {
+    let ids = behaviour_text_list(doc, key)?;
+    let mut set = std::collections::HashSet::with_capacity(ids.len() * 2);
+    for id in ids {
+        if let Some(bare) = bare_block_id(id) {
+            set.insert(leak_str(bare.to_string()));
+        }
+        set.insert(id);
+    }
+    Ok(set)
+}
+
+/// A required, non-empty `id -> id` map, keys and values both strings. `null` is not "no
+/// replacement": the map's membership is the processor's whole behaviour.
+///
+/// As in [`behaviour_text_set`], every input id is stored under both its `minecraft:` and bare
+/// spellings; the value is always the canonical id the processor places.
+fn behaviour_text_map(
+    doc: &J,
+    key: &str,
+) -> Result<std::collections::HashMap<&'static str, &'static str>, String> {
+    let entries = match crate::json::js(doc, key) {
+        None => return Err(format!("no {key} section")),
+        Some(J::Obj(entries)) => entries,
+        Some(_) => return Err(format!("{key} is not an object")),
+    };
+    if entries.is_empty() {
+        return Err(format!("{key} is an empty object"));
+    }
+    let mut map = std::collections::HashMap::with_capacity(entries.len() * 2);
+    for (input, output) in entries {
+        let J::Str(output) = output else {
+            return Err(format!("{key} {input} is not a string"));
+        };
+        if input.is_empty() || output.is_empty() {
+            return Err(format!("{key} entry is empty"));
+        }
+        let output = leak_str(output.clone());
+        if let Some(bare) = bare_block_id(input) {
+            map.insert(leak_str(bare.to_string()), output);
+        }
+        if map.insert(leak_str(input.clone()), output).is_some() {
+            return Err(format!("{key} repeats {input}"));
+        }
+    }
+    Ok(map)
+}
+
+/// A required string field. Unlike [`jstr`], a JSON `null` is not "" here: a missing
+/// value in this artifact is a broken row, not an empty string.
+pub(crate) fn behaviour_text(row: &J, key: &str) -> Option<String> {
+    match crate::json::js(row, key) {
+        Some(J::Str(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// An optional-or-required number field; `null` and a non-number both answer `None`.
+pub(crate) fn behaviour_number(row: &J, key: &str) -> Option<f64> {
+    match crate::json::js(row, key) {
+        Some(J::Num(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The `suspiciousStewEffects` column: `null` for a block that is not a
+/// `SuspiciousEffectHolder`, else the `SuspiciousStewEffects` entries in the jar's own order.
+///
+/// An empty list, a missing effect id and a duration outside the tick range are broken rows
+/// rather than "no effect": the column either names the effects vanilla copies into the stew or
+/// says the block has none.
+fn behaviour_stew_effects(row: &J, key: &str) -> Result<Option<&'static [StewEffect]>, String> {
+    let entries = match crate::json::js(row, key) {
+        None | Some(J::Null) => return Ok(None),
+        Some(J::Arr(entries)) => entries,
+        Some(_) => return Err(format!("{key} is not a list")),
+    };
+    if entries.is_empty() {
+        return Err(format!("{key} is an empty list"));
+    }
+    let mut effects = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let effect = behaviour_text(entry, "effect").ok_or("stew effect without an id")?;
+        let duration = behaviour_number(entry, "duration")
+            .ok_or("stew effect without a duration")?;
+        if !(1.0..=100_000.0).contains(&duration) || duration.fract() != 0.0 {
+            return Err(format!("stew effect duration {duration} out of range"));
+        }
+        effects.push(StewEffect { effect: leak_str(effect), duration: duration as i32 });
+    }
+    for (index, entry) in effects.iter().enumerate() {
+        if effects[..index].iter().any(|earlier| earlier.effect == entry.effect) {
+            return Err(format!("{key} repeats an effect"));
+        }
+    }
+    Ok(Some(Box::leak(effects.into_boxed_slice())))
+}
+
+/// The `walkPathLand` column: the folded `isPathfindable(LAND)` rule for the block.
+///
+/// The three rules the extractor can write are the three shapes vanilla answers in —
+/// a constant, a boolean property, or an integer threshold — so an unknown rule is a broken row,
+/// not a value to guess at.
+fn behaviour_walk_path_land(row: &J, key: &str) -> Result<Option<WalkPathLand>, String> {
+    let rule = match crate::json::js(row, key) {
+        None | Some(J::Null) => return Ok(None),
+        Some(value) => behaviour_text(value, "rule").ok_or(format!("{key} without a rule"))?,
+    };
+    let value = crate::json::js(row, key).ok_or(format!("{key} disappeared"))?;
+    let property = || {
+        behaviour_text(value, "property")
+            .ok_or(format!("{key} {rule} rule without a property"))
+    };
+    match rule.as_str() {
+        "constant" => {
+            let flag = match crate::json::js(value, "value") {
+                Some(J::Num(number)) => *number != 0.0,
+                Some(J::Str(text)) => text == "true",
+                _ => return Err(format!("{key} constant without a boolean value")),
+            };
+            Ok(Some(WalkPathLand::Constant(flag)))
+        }
+        "property" => Ok(Some(WalkPathLand::Property(leak_str(property()?)))),
+        "below" => {
+            let below = behaviour_number(value, "below")
+                .ok_or(format!("{key} below rule without a bound"))?;
+            if !(0.0..=255.0).contains(&below) || below.fract() != 0.0 {
+                return Err(format!("{key} bound {below} out of range"));
+            }
+            Ok(Some(WalkPathLand::Below { property: leak_str(property()?), below: below as u8 }))
+        }
+        other => Err(format!("{key} rule {other} is not one of constant/property/below")),
+    }
+}
+
+/// The `placementFacing` column: how the block's own `getStateForPlacement` derives `FACING`.
+///
+/// `null` is "this block has no `facing` property"; a token outside the vocabulary is a broken
+/// row, because a consumer must never mistake an unknown answer for one it acts on.
+fn behaviour_placement_facing(row: &J, key: &str) -> Result<Option<PlacementFacing>, String> {
+    let Some(token) = behaviour_text(row, key) else {
+        return Ok(None);
+    };
+    PlacementFacing::from_token(&token)
+        .map(Some)
+        .ok_or(format!("{key} {token} is not in the vocabulary"))
+}
+
+/// An optional predicate column whose absence must keep the caller's shape formula authoritative.
+///
+/// `None` is "the row predates the column", which is why the two predicates a caller compares
+/// against a formula are read here instead of through `jbool`: a `false` that means "the artifact
+/// never said" would claim every block fails the predicate. A present value that is not a JSON
+/// boolean is a broken row, not an answer.
+fn behaviour_flag(row: &J, key: &str, name: &str) -> Result<Option<bool>, String> {
+    match crate::json::js(row, key) {
+        None | Some(J::Null) => Ok(None),
+        Some(J::Num(value)) if *value == 0.0 || *value == 1.0 => Ok(Some(*value != 0.0)),
+        Some(_) => Err(format!("{name}: {key} is not a boolean")),
+    }
+}
+
+/// The `fireOdds` column: `[ignite, burn]`, `null` when the block neither ignites nor burns.
+///
+/// An unpaired, fractional or out-of-range chance is a broken row rather than a block that does
+/// not burn: the column either names the pair `FireBlock.setFlammable` installed or says the
+/// block has none. The `(0, 0)` pair is the extractor's `null`, so it cannot appear as a value.
+fn behaviour_fire_odds(row: &J, key: &str) -> Result<Option<(u16, u16)>, String> {
+    let Some(value) = crate::json::js(row, key) else {
+        return Ok(None);
+    };
+    let pair = match value {
+        J::Null => return Ok(None),
+        J::Arr(pair) => pair,
+        _ => return Err(format!("{key} is not a list")),
+    };
+    if pair.len() != 2 {
+        return Err(format!("{key} is not an (ignite, burn) pair"));
+    }
+    let chance = |index: usize| match &pair[index] {
+        J::Num(value) if (0.0..=1000.0).contains(value) && value.fract() == 0.0 => {
+            Ok(*value as u16)
+        }
+        _ => Err(format!("{key} entry {index} is not a chance out of 1000")),
+    };
+    let odds = (chance(0)?, chance(1)?);
+    if odds == (0, 0) {
+        return Err(format!("{key} 0,0 is written as null"));
+    }
+    Ok(Some(odds))
+}
+
+/// The bare-name key for a registry id: `minecraft:oak_planks` -> `oak_planks`, a
+/// modded id -> `None` (the artifact only carries vanilla facts).
+pub(crate) fn behaviour_fact_key(name: &str) -> Option<&str> {
+    match name.split_once(':') {
+        Some(("minecraft", path)) => Some(path),
+        Some(_) => None,
+        None => Some(name),
+    }
+}
+
+/// The key a document-level block table is asked with: a bare id or a `minecraft:`-prefixed one,
+/// both of which the loader stores; a modded id has no vanilla answer, so it asks nothing.
+///
+/// `None` rather than a re-namespaced `minecraft:` copy, because a modded block that happens to
+/// share a path with a vanilla block must not inherit the vanilla block's answer.
+fn document_table_key(name: &str) -> Option<&str> {
+    match name.split_once(':') {
+        Some(("minecraft", _)) => Some(name),
+        Some(_) => None,
+        None if name.is_empty() => None,
+        None => Some(name),
+    }
+}
+
+/// The bare spelling of a `minecraft:` registry id, or `None` for any other id.
+fn bare_block_id(id: &str) -> Option<&str> {
+    match id.split_once(':') {
+        Some(("minecraft", path)) => Some(path),
+        Some(_) => None,
+        None => Some(id),
+    }
+}
+
+/// Intern a row's text so the facts can carry the `&'static str` their consumers borrow. Shared
+/// with the datapack loader's sound-facts rows, which are read the same way.
+pub(crate) fn leak_str(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+/// The pack file a `*_facts` artifact lives at, derived from the block pack's own
+/// name so the version tag is the pack's and not a literal here.
+pub(crate) fn versioned_facts_path(stem: &str) -> Option<std::path::PathBuf> {
+    let blocks = VersionAssetPaths::resolve().blocks;
+    let dir = blocks.parent()?;
+    let stem_name = blocks.file_stem()?.to_str()?;
+    let tag = stem_name.strip_prefix("blocks")?;
+    Some(dir.join(format!("{stem}{tag}.json")))
+}
+
+fn behaviour_facts_path() -> Option<std::path::PathBuf> {
+    versioned_facts_path(BEHAVIOUR_FACTS_STEM)
+}
+
+fn install_block_behaviour_facts() -> &'static Option<BlockBehaviourFacts> {
+    BLOCK_BEHAVIOUR_FACTS.get_or_init(|| {
+        let Some(path) = behaviour_facts_path() else {
+            eprintln!("megu-server: block behaviour facts: no block pack directory");
+            return None;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // The generated artifact is a local input, so an absent file is a
+                // checkout/regeneration problem: say which file and which tool.
+                eprintln!(
+                    "megu-server: block behaviour facts: {}: {error} (run \
+                     `python3 {BEHAVIOUR_FACTS_GENERATOR} --write`); vanilla block and item \
+                     behaviour falls back to the registry defaults",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        match BlockBehaviourFacts::parse(&bytes) {
+            Ok(facts) => Some(facts),
+            Err(error) => {
+                eprintln!(
+                    "megu-server: block behaviour facts: {}: {error}; vanilla block and item \
+                     behaviour falls back to the registry defaults",
+                    path.display()
+                );
+                None
+            }
+        }
+    })
+}
+
+/// The pinned behaviour facts, or `None` when the artifact is absent or fails its
+/// header (already logged). Callers answer with the registry default in that case.
+pub(crate) fn block_behaviour_facts() -> Option<&'static BlockBehaviourFacts> {
+    install_block_behaviour_facts().as_ref()
+}
+
+#[cfg(test)]
+mod block_behaviour_facts_tests {
+    use super::*;
+
+    /// A minimal provenance-valid document with three blocks and two items, used to prove
+    /// the loader's header and key handling without the generated artifact. Only `stone` carries
+    /// `friction`, only `oak_door` carries `redstoneComponent`, only `stone` carries
+    /// `suspiciousStewEffects` (an empty list would be a broken row), only `oak_door` carries a
+    /// non-constant `walkPathLand` rule and only `oak_door` carries `placementFacing`. That pins
+    /// each column's shape and the answer for a row written before the column existed; which
+    /// block carries which answer here is not a claim about vanilla.
+    ///
+    /// The `v7` predicate columns follow the same split: `stone` carries all five predicates and
+    /// no fire odds, `oak_door` carries the predicates and a fire pair, and `chest` carries none
+    /// of them, so one document pins the present answer and the absent one. The `v8` class
+    /// columns and the four document tables split the same way: `oak_door` carries all five class
+    /// flags, `chest` carries none, and every table names a block this fixture already loads.
+    fn fixture() -> String {
+        r#"{"format":1,"extractor_version":8,
+            "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
+            "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+            "blocks":[
+              {"name":"stone","pushReaction":"normal","instrument":"basedrum",
+               "blockEntityType":null,"containerSlots":0,"friction":0.98,
+               "suspiciousStewEffects":[{"effect":"regeneration","duration":160}],
+               "walkPathLand":{"rule":"constant","value":false},
+               "canBeReplaced":false,"isFallingBlock":false,"isRedstoneConductor":true,
+               "isSolidRender":true,"isSuffocating":true,"fireOdds":null,
+               "blocksMotion":true,"shapeCheckBlock":false,"overridesUpdateShape":false,
+               "randomizableContainer":false,"legacyIronGolemFloorBlocked":false},
+              {"name":"chest","pushReaction":"normal","instrument":"bass",
+               "blockEntityType":"minecraft:chest","containerSlots":27},
+              {"name":"oak_door","pushReaction":"normal","instrument":"bass",
+               "blockEntityType":null,"containerSlots":0,
+               "openSound":"block.wooden_door.open","closeSound":"block.wooden_door.close",
+               "redstoneComponent":true,
+               "walkPathLand":{"rule":"property","property":"open"},
+               "placementFacing":"horizontal",
+               "canBeReplaced":false,"isFallingBlock":true,"isRedstoneConductor":false,
+               "isSolidRender":false,"isSuffocating":false,"fireOdds":[5,20],
+               "blocksMotion":true,"shapeCheckBlock":true,"overridesUpdateShape":true,
+               "randomizableContainer":true,"legacyIronGolemFloorBlocked":true}],
+            "items":[
+              {"name":"apple","nutrition":4,"saturation":2.4,"composterChance":0.65,
+               "burnTicks":0},
+              {"name":"coal","nutrition":0,"saturation":0.0,"composterChance":null,
+               "burnTicks":1600}],
+            "basalt_columns_cannot_place_on":["minecraft:chest"],
+            "blackstone_replacements":{"minecraft:stone":"minecraft:oak_door"},
+            "boss_bar_colors":["pink","blue"],
+            "chat_formattings":["black","white","reset"]}"#
+            .to_string()
+    }
+
+    #[test]
+    fn facts_loader_reads_both_sections_and_rejects_a_foreign_document() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        let chest = facts.block("chest").expect("chest row");
+        assert_eq!(chest.container_slots, 27);
+        assert_eq!(chest.block_entity_type, Some("minecraft:chest"));
+        assert_eq!(chest.instrument, "bass");
+        assert_eq!(facts.block("minecraft:chest").map(|f| f.container_slots), Some(27));
+        assert!(facts.block("create:chest").is_none(), "modded ids have no vanilla fact");
+        let door = facts.block("oak_door").expect("oak_door row");
+        assert_eq!(door.open_sound, Some("block.wooden_door.open"));
+        assert_eq!(door.close_sound, Some("block.wooden_door.close"));
+        assert!(facts.block("chest").and_then(|f| f.open_sound).is_none());
+        let coal = facts.item("coal").expect("coal row");
+        assert_eq!(coal.burn_ticks, 1600);
+        assert_eq!(facts.item("apple").map(|f| f.nutrition), Some(4));
+        let apple_saturation = facts.item("apple").map(|f| f.saturation).unwrap_or_default();
+        assert!((apple_saturation - 2.4).abs() < 1e-6);
+
+        let edited = fixture().replace(
+            "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+            "0000000000000000000000000000000000000000",
+        );
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "a document from another jar is not read as data");
+        let edited = fixture().replace("tools/block_behaviour_facts.py", "hand-written");
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "a hand-written table is not read as data");
+    }
+
+    #[test]
+    fn facts_loader_reads_friction_and_defaults_only_where_the_column_is_absent() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        // The row's own value, not the builder default.
+        assert_eq!(facts.explicit_friction_of("stone"), Some(0.98));
+        assert_eq!(facts.friction_of("stone"), 0.98);
+        assert_eq!(facts.friction_of("minecraft:stone"), 0.98);
+        // A row written before the column answers no value, and the accessor supplies
+        // `BlockBehaviour.Properties`' default instead of inventing a slippery block.
+        assert_eq!(facts.explicit_friction_of("chest"), None);
+        assert_eq!(facts.friction_of("chest"), 0.6);
+        assert_eq!(facts.explicit_friction_of("create:stone"), None);
+        assert_eq!(facts.friction_of("create:stone"), 0.6);
+
+        // A present value outside the vanilla range is a broken row, not a clamp.
+        let edited = fixture().replace("\"friction\":0.98", "\"friction\":1.5");
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "friction above 1 is not a BlockBehaviour property");
+    }
+
+    #[test]
+    fn facts_loader_reads_the_redstone_component_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        assert!(facts.is_redstone_component("oak_door"));
+        assert!(facts.is_redstone_component("minecraft:oak_door"));
+        // A row written before the column existed, and a container a comparator can read,
+        // both answer "not a device" — the answer the redstone gate must not wake a pass on.
+        assert!(!facts.is_redstone_component("stone"));
+        assert!(!facts.is_redstone_component("chest"));
+        // A modded id has no vanilla fact at all.
+        assert!(!facts.is_redstone_component("create:oak_door"));
+    }
+
+    #[test]
+    fn facts_loader_reads_the_suspicious_stew_effect_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        let effects = facts.suspicious_stew_effects("stone").expect("stone carries effects");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect, "regeneration");
+        assert_eq!(effects[0].duration, 160);
+        assert_eq!(facts.suspicious_stew_effects("minecraft:stone").map(|effects| effects.len()),
+                   Some(1));
+        // A block that is not a `SuspiciousEffectHolder` and a row written before the column
+        // both answer "no effect", which is exactly the recipe's own input test.
+        assert!(facts.suspicious_stew_effects("chest").is_none());
+        assert!(facts.suspicious_stew_effects("create:stone").is_none());
+
+        // A broken row is not "no effect": an empty list, a missing id and a duration outside
+        // the tick range all fail the whole document.
+        for (from, to) in [
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]", "[]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]", "[{\"duration\":160}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]", "[{\"effect\":\"regeneration\"}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]",
+             "[{\"effect\":\"regeneration\",\"duration\":0}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]",
+             "[{\"effect\":\"regeneration\",\"duration\":-5}]"),
+            ("[{\"effect\":\"regeneration\",\"duration\":160}]",
+             "[{\"effect\":\"regeneration\",\"duration\":160},{\"effect\":\"regeneration\",\"duration\":80}]"),
+        ] {
+            let edited = fixture().replacen(from, to, 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                    "{to} is not a SuspiciousStewEffects list");
+        }
+    }
+
+    #[test]
+    fn facts_loader_reads_the_walk_path_land_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        assert_eq!(facts.walk_path_land("stone"), Some(WalkPathLand::Constant(false)));
+        assert_eq!(facts.walk_path_land("minecraft:stone"), Some(WalkPathLand::Constant(false)));
+        assert_eq!(facts.walk_path_land("oak_door"), Some(WalkPathLand::Property("open")));
+        // A row written before the column and a modded id answer no rule at all.
+        assert_eq!(facts.walk_path_land("chest"), None);
+        assert_eq!(facts.walk_path_land("create:stone"), None);
+
+        // The threshold rule and the vocabulary are read from the artifact's own words.
+        let threshold = fixture().replacen("{\"rule\":\"property\",\"property\":\"open\"}",
+                                           "{\"rule\":\"below\",\"property\":\"layers\",\"below\":5}", 1);
+        let facts = BlockBehaviourFacts::parse(threshold.as_bytes()).expect("threshold parses");
+        assert_eq!(facts.walk_path_land("oak_door"),
+                   Some(WalkPathLand::Below { property: "layers", below: 5 }));
+
+        for (from, to) in [
+            ("{\"rule\":\"constant\",\"value\":false}", "{\"rule\":\"guessed\",\"value\":false}"),
+            ("{\"rule\":\"constant\",\"value\":false}", "{\"rule\":\"constant\"}"),
+            ("{\"rule\":\"property\",\"property\":\"open\"}", "{\"rule\":\"property\"}"),
+            ("{\"rule\":\"property\",\"property\":\"open\"}", "{\"rule\":\"below\",\"property\":\"open\"}"),
+            ("{\"rule\":\"property\",\"property\":\"open\"}",
+             "{\"rule\":\"below\",\"property\":\"layers\",\"below\":-1}"),
+        ] {
+            let edited = fixture().replacen(from, to, 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                    "{to} is not a walkPathLand rule");
+        }
+    }
+
+    #[test]
+    fn facts_loader_reads_the_placement_facing_column() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        assert_eq!(facts.placement_facing("oak_door"), Some(PlacementFacing::Horizontal));
+        assert_eq!(facts.placement_facing("minecraft:oak_door"),
+                   Some(PlacementFacing::Horizontal));
+        // A block without a `facing` property and a row written before the column answer no
+        // facing at all, so a consumer never acts on a default.
+        assert_eq!(facts.placement_facing("stone"), None);
+        assert_eq!(facts.placement_facing("create:oak_door"), None);
+
+        // Every token the extractor can write resolves; one it cannot is a broken row.
+        for (token, expected) in [
+            ("opposite_horizontal", PlacementFacing::OppositeHorizontal),
+            ("right_horizontal", PlacementFacing::RightHorizontal),
+            ("left_horizontal", PlacementFacing::LeftHorizontal),
+            ("clicked_face", PlacementFacing::ClickedFace),
+            ("vertical_up", PlacementFacing::VerticalUp),
+            ("vertical_down", PlacementFacing::VerticalDown),
+            ("fixed_north", PlacementFacing::Fixed("north")),
+            ("probe_dependent", PlacementFacing::ProbeDependent),
+            ("none", PlacementFacing::NoState),
+        ] {
+            let edited = fixture().replacen("\"placementFacing\":\"horizontal\"",
+                                            &format!("\"placementFacing\":\"{token}\""), 1);
+            let facts = BlockBehaviourFacts::parse(edited.as_bytes()).expect("token parses");
+            assert_eq!(facts.placement_facing("oak_door"), Some(expected), "{token}");
+        }
+        let edited = fixture().replacen("\"placementFacing\":\"horizontal\"",
+                                        "\"placementFacing\":\"sideways\"", 1);
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "a token outside the vocabulary is not a fact");
+    }
+
+    #[test]
+    fn facts_loader_reads_the_v7_predicate_columns() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        // A present answer reads back, and the id's own spelling does not matter.
+        assert!(!facts.can_be_replaced("stone"));
+        assert!(!facts.can_be_replaced("minecraft:stone"));
+        assert_eq!(facts.redstone_conductor_of("stone"), Some(true));
+        assert_eq!(facts.redstone_conductor_of("minecraft:stone"), Some(true));
+        assert_eq!(facts.solid_render_of("stone"), Some(true));
+        assert!(facts.is_suffocating("stone"));
+        assert!(!facts.is_falling_block("stone"));
+        assert_eq!(facts.fire_odds("stone"), None);
+        assert_eq!(facts.redstone_conductor_of("oak_door"), Some(false));
+        assert_eq!(facts.solid_render_of("oak_door"), Some(false));
+        assert!(!facts.is_suffocating("oak_door"));
+        assert!(facts.is_falling_block("oak_door"));
+        assert_eq!(facts.fire_odds("oak_door"), Some((5, 20)));
+        assert_eq!(facts.fire_odds("minecraft:oak_door"), Some((5, 20)));
+
+        // A row written before the columns answers "no fact" for the two predicates a caller
+        // compares against a shape formula, and the answer a gate may act on for the rest. A
+        // `false` here would claim every block fails the predicate, so absence is `None`.
+        assert_eq!(facts.redstone_conductor_of("chest"), None);
+        assert_eq!(facts.solid_render_of("chest"), None);
+        assert!(!facts.is_suffocating("chest"));
+        assert!(!facts.can_be_replaced("chest"));
+        assert!(!facts.is_falling_block("chest"));
+        assert_eq!(facts.fire_odds("chest"), None);
+
+        // A modded id has no vanilla fact at all.
+        for id in ["create:stone", "create:oak_door"] {
+            assert_eq!(facts.redstone_conductor_of(id), None);
+            assert_eq!(facts.solid_render_of(id), None);
+            assert!(!facts.is_suffocating(id));
+            assert!(!facts.can_be_replaced(id));
+            assert!(!facts.is_falling_block(id));
+            assert_eq!(facts.fire_odds(id), None);
+        }
+    }
+
+    #[test]
+    fn facts_loader_rejects_a_broken_v7_predicate_row() {
+        // A predicate column that is neither a boolean nor `null` is a broken row: an answer
+        // the loader cannot read is never an answer it defaults.
+        for (from, to) in [
+            ("\"isRedstoneConductor\":true", "\"isRedstoneConductor\":2"),
+            ("\"isRedstoneConductor\":true", "\"isRedstoneConductor\":\"yes\""),
+            ("\"isSolidRender\":true", "\"isSolidRender\":\"no\""),
+        ] {
+            let edited = fixture().replacen(from, to, 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                    "{to} is not a boolean predicate");
+        }
+        // The fire pair is two chances out of 1000, or `null`; every other shape is broken.
+        for odds in ["[5]", "[5,20,30]", "5", "[5,-1]", "[5,1001]", "[5,20.5]", "[0,0]", "[\"a\",20]"] {
+            let edited = fixture().replacen("\"fireOdds\":[5,20]", &format!("\"fireOdds\":{odds}"), 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                    "{odds} is not a FireBlock (ignite, burn) pair");
+        }
+        // `null` stays the "never ignites and never burns" answer, not a broken row.
+        let edited = fixture().replacen("\"fireOdds\":[5,20]", "\"fireOdds\":null", 1);
+        let facts = BlockBehaviourFacts::parse(edited.as_bytes()).expect("null parses");
+        assert_eq!(facts.fire_odds("oak_door"), None);
+    }
+
+    /// The `v8` class columns: five per-block booleans, each read through the accessor a
+    /// consumer calls, with the present/absent/modded split the earlier columns use.
+    #[test]
+    fn facts_loader_reads_the_v8_class_columns() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        // A present answer, under both spellings.
+        assert_eq!(facts.blocks_motion_of("oak_door"), Some(true));
+        assert_eq!(facts.blocks_motion_of("minecraft:oak_door"), Some(true));
+        assert!(facts.shape_check_block("oak_door"));
+        assert!(facts.shape_check_block("minecraft:oak_door"));
+        assert_eq!(facts.overrides_update_shape_of("oak_door"), Some(true));
+        assert!(facts.is_randomizable_container("oak_door"));
+        assert_eq!(facts.legacy_iron_golem_floor_blocked("oak_door"), Some(true));
+        // A row written before the columns answers "the class fact is not true of this block",
+        // and `None` for the two accessors whose absence a caller must tell from `false`.
+        assert_eq!(facts.blocks_motion_of("chest"), Some(false));
+        assert!(!facts.shape_check_block("chest"));
+        assert_eq!(facts.overrides_update_shape_of("chest"), Some(false));
+        assert!(!facts.is_randomizable_container("chest"));
+        assert_eq!(facts.legacy_iron_golem_floor_blocked("chest"), Some(false));
+        // A modded id has no vanilla fact at all: the two `Option` accessors answer `None` and
+        // the three plain predicates answer the "not true of this block" direction.
+        for id in ["create:oak_door", "create:chest"] {
+            assert_eq!(facts.blocks_motion_of(id), None);
+            assert!(!facts.shape_check_block(id));
+            assert_eq!(facts.overrides_update_shape_of(id), None);
+            assert!(!facts.is_randomizable_container(id));
+            assert_eq!(facts.legacy_iron_golem_floor_blocked(id), None);
+        }
+    }
+
+    /// The four `v8` document tables: both spellings of a block id resolve, and the map answers
+    /// the canonical replacement id the processor places.
+    #[test]
+    fn facts_loader_reads_the_v8_document_tables() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        // `CANNOT_PLACE_ON` membership, asked bare and prefixed.
+        assert!(facts.basalt_columns_cannot_place_on("chest"));
+        assert!(facts.basalt_columns_cannot_place_on("minecraft:chest"));
+        assert!(!facts.basalt_columns_cannot_place_on("stone"));
+        assert!(!facts.basalt_columns_cannot_place_on("create:chest"));
+        // The blackstone map: input in either spelling, output always canonical.
+        assert_eq!(facts.blackstone_replacement("stone"), Some("minecraft:oak_door"));
+        assert_eq!(facts.blackstone_replacement("minecraft:stone"), Some("minecraft:oak_door"));
+        assert_eq!(facts.blackstone_replacement("chest"), None);
+        assert_eq!(facts.blackstone_replacement("create:stone"), None);
+        // `BossBarColor.values()` order is the wire id.
+        assert_eq!(facts.boss_bar_color_id("pink"), Some(0));
+        assert_eq!(facts.boss_bar_color_id("blue"), Some(1));
+        assert_eq!(facts.boss_bar_color_id("cyan"), None);
+        // `ChatFormatting.values()` order, in both directions.
+        assert_eq!(facts.chat_formatting_id("black"), Some(0));
+        assert_eq!(facts.chat_formatting_id("reset"), Some(2));
+        assert_eq!(facts.chat_formatting_id("purple"), None);
+        assert_eq!(facts.chat_formatting_name(0), Some("black"));
+        assert_eq!(facts.chat_formatting_name(2), Some("reset"));
+        assert_eq!(facts.chat_formatting_name(3), None);
+    }
+
+    /// The four document tables are not additive: a document without one is rejected instead of
+    /// answering an empty table, which is what would silently disable a feature, a processor or
+    /// every colour.
+    #[test]
+    fn facts_loader_rejects_a_missing_or_broken_v8_document_table() {
+        let table = |key: &str, body: &str| format!("\"{key}\":{body}");
+        for (key, body) in [
+            ("basalt_columns_cannot_place_on", "[\"minecraft:chest\"]"),
+            ("blackstone_replacements", "{\"minecraft:stone\":\"minecraft:oak_door\"}"),
+            ("boss_bar_colors", "[\"pink\",\"blue\"]"),
+            ("chat_formattings", "[\"black\",\"white\",\"reset\"]"),
+        ] {
+            let present = table(key, body);
+            assert!(fixture().contains(present.as_str()), "fixture carries {present}");
+            // Rename the key rather than cutting it out, so the rest of the document stays valid
+            // JSON and only the missing section can be what the loader rejects.
+            let renamed = fixture()
+                .replace(format!("\"{key}\":").as_str(), format!("\"{key}_absent\":").as_str());
+            assert!(!renamed.contains(present.as_str()), "{key} was removed");
+            assert!(
+                BlockBehaviourFacts::parse(renamed.as_bytes()).is_err(),
+                "a document without {key} is not data"
+            );
+        }
+        // An empty table, a repeated name (the order *is* the ordinal) and a malformed row are
+        // broken documents, not "no entries".
+        for (from, to) in [
+            (
+                "\"basalt_columns_cannot_place_on\":[\"minecraft:chest\"]",
+                "\"basalt_columns_cannot_place_on\":[]",
+            ),
+            (
+                "\"basalt_columns_cannot_place_on\":[\"minecraft:chest\"]",
+                "\"basalt_columns_cannot_place_on\":\"minecraft:chest\"",
+            ),
+            (
+                "\"blackstone_replacements\":{\"minecraft:stone\":\"minecraft:oak_door\"}",
+                "\"blackstone_replacements\":{}",
+            ),
+            (
+                "\"blackstone_replacements\":{\"minecraft:stone\":\"minecraft:oak_door\"}",
+                "\"blackstone_replacements\":{\"minecraft:stone\":null}",
+            ),
+            ("\"boss_bar_colors\":[\"pink\",\"blue\"]", "\"boss_bar_colors\":[\"pink\",\"pink\"]"),
+            ("\"boss_bar_colors\":[\"pink\",\"blue\"]", "\"boss_bar_colors\":[0]"),
+            ("\"boss_bar_colors\":[\"pink\",\"blue\"]", "\"boss_bar_colors\":[]"),
+            ("\"chat_formattings\":[\"black\",\"white\",\"reset\"]", "\"chat_formattings\":[]"),
+            (
+                "\"chat_formattings\":[\"black\",\"white\",\"reset\"]",
+                "\"chat_formattings\":[\"black\",\"\"]",
+            ),
+        ] {
+            let edited = fixture().replacen(from, to, 1);
+            assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(), "{to} is not data");
+        }
+    }
+
+    /// The pinned artifact's `v8` answers, read through the accessors the consumers call.
+    #[test]
+    fn pinned_v8_artifact_carries_the_jar_answers() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `blocksMotion`: the families whose collision shape is not empty while the class
+        // answers `false` are exactly what the hand-written synthesizer table got wrong — and
+        // `bamboo` is the reverse, a block that table excluded and the class answers `true` for.
+        for block in ["ladder", "lily_pad", "snow", "sea_pickle", "scaffolding", "azalea",
+                      "flowering_azalea", "white_carpet"] {
+            assert_eq!(facts.blocks_motion_of(block), Some(false), "{block} does not block motion");
+        }
+        for block in ["stone", "oak_planks", "oak_leaves", "oak_sign", "oak_slab", "bamboo"] {
+            assert_eq!(facts.blocks_motion_of(block), Some(true), "{block} blocks motion");
+        }
+        // `SHAPE_CHECK_BLOCKS` is a code identity set, not a tag: the newer woods a fence tag
+        // carries are deliberately absent.
+        for block in ["nether_brick_fence", "oak_fence", "spruce_fence", "birch_fence",
+                      "jungle_fence", "acacia_fence", "dark_oak_fence", "torch", "wall_torch",
+                      "ladder", "iron_bars"] {
+            assert!(facts.shape_check_block(block), "{block} is in SHAPE_CHECK_BLOCKS");
+        }
+        for block in ["stone", "crimson_fence", "warped_fence", "glass_pane", "soul_torch",
+                      "redstone_torch", "oak_planks"] {
+            assert!(!facts.shape_check_block(block), "{block} is not in SHAPE_CHECK_BLOCKS");
+        }
+        // `updateShape` is the identity for inert terrain and is specialized for anything that
+        // watches a neighbour or a substrate.
+        for block in ["stone", "dirt", "oak_planks", "iron_ore", "oak_log", "glass", "bedrock"] {
+            assert_eq!(facts.overrides_update_shape_of(block), Some(false), "{block}");
+        }
+        for block in ["oak_leaves", "oak_slab", "oak_fence", "sand", "farmland", "dirt_path",
+                      "magma_block", "oak_sapling"] {
+            assert_eq!(facts.overrides_update_shape_of(block), Some(true), "{block}");
+        }
+        // `RandomizableContainer`: the block entities that spend a `LootTableSeed` draw. A
+        // furnace and a brewing stand are containers that do not; a decorated pot is not a
+        // container and does.
+        for block in ["chest", "trapped_chest", "barrel", "shulker_box", "white_shulker_box",
+                      "hopper", "dispenser", "dropper", "crafter", "decorated_pot"] {
+            assert!(facts.is_randomizable_container(block), "{block} is randomizable");
+        }
+        for block in ["furnace", "blast_furnace", "brewing_stand", "ender_chest", "stone"] {
+            assert!(!facts.is_randomizable_container(block), "{block} is not randomizable");
+        }
+        // `SpawnUtil`'s legacy floor blacklist: the class facts no block tag spans.
+        for block in ["cobweb", "cactus", "glass_pane", "white_stained_glass_pane", "conduit",
+                      "ice", "tnt", "glowstone", "beacon", "sea_lantern", "frosted_ice",
+                      "tinted_glass", "glass", "red_stained_glass", "oak_leaves"] {
+            assert_eq!(facts.legacy_iron_golem_floor_blocked(block), Some(true), "{block}");
+        }
+        for block in ["stone", "dirt_path", "hopper", "powder_snow", "moss_block"] {
+            assert_eq!(facts.legacy_iron_golem_floor_blocked(block), Some(false), "{block}");
+        }
+        // `BasaltColumnsFeature.CANNOT_PLACE_ON`, asked bare and prefixed.
+        for block in ["lava", "bedrock", "magma_block", "soul_sand", "nether_bricks",
+                      "nether_brick_fence", "nether_brick_stairs", "nether_wart", "chest",
+                      "spawner"] {
+            assert!(facts.basalt_columns_cannot_place_on(block), "{block}");
+            assert!(
+                facts.basalt_columns_cannot_place_on(&format!("minecraft:{block}")),
+                "minecraft:{block}"
+            );
+        }
+        for block in ["stone", "netherrack", "basalt", "blackstone"] {
+            assert!(!facts.basalt_columns_cannot_place_on(block), "{block}");
+        }
+        // `BlackstoneReplaceProcessor`'s map.
+        for (input, output) in [
+            ("cobblestone", "minecraft:blackstone"),
+            ("mossy_cobblestone", "minecraft:blackstone"),
+            ("stone", "minecraft:polished_blackstone"),
+            ("stone_bricks", "minecraft:polished_blackstone_bricks"),
+            ("mossy_stone_bricks", "minecraft:polished_blackstone_bricks"),
+            ("cobblestone_stairs", "minecraft:blackstone_stairs"),
+            ("cobblestone_slab", "minecraft:blackstone_slab"),
+            ("cobblestone_wall", "minecraft:blackstone_wall"),
+            ("chiseled_stone_bricks", "minecraft:chiseled_polished_blackstone"),
+            ("cracked_stone_bricks", "minecraft:cracked_polished_blackstone_bricks"),
+            ("iron_bars", "minecraft:chain"),
+        ] {
+            assert_eq!(facts.blackstone_replacement(input), Some(output), "{input}");
+            assert_eq!(
+                facts.blackstone_replacement(&format!("minecraft:{input}")),
+                Some(output),
+                "minecraft:{input}"
+            );
+        }
+        for block in ["gold_block", "iron_bars_not_a_block"] {
+            assert_eq!(facts.blackstone_replacement(block), None, "{block}");
+        }
+        // `BossBarColor.values()`: the ordinal is the `boss_event` colour id.
+        for (color, id) in [("pink", 0u8), ("blue", 1), ("red", 2), ("green", 3), ("yellow", 4),
+                            ("purple", 5), ("white", 6)] {
+            assert_eq!(facts.boss_bar_color_id(color), Some(id), "{color}");
+        }
+        for color in ["cyan", "black", "reset", ""] {
+            assert_eq!(facts.boss_bar_color_id(color), None, "{color}");
+        }
+        // `ChatFormatting.values()`: ids 0..=15 are the colours, 16..=20 are the format codes
+        // and 21 is `reset`.
+        for (name, id) in [("black", 0i32), ("dark_blue", 1), ("dark_purple", 5), ("gold", 6),
+                           ("gray", 7), ("red", 12), ("white", 15), ("obfuscated", 16),
+                           ("bold", 17), ("italic", 20), ("reset", 21)] {
+            assert_eq!(facts.chat_formatting_id(name), Some(id), "{name}");
+            assert_eq!(facts.chat_formatting_name(id as usize), Some(name), "{id}");
+        }
+        for name in ["purple", "light_blue", "dark_grey", "reset_", ""] {
+            assert_eq!(facts.chat_formatting_id(name), None, "{name}");
+        }
+        assert_eq!(facts.chat_formatting_name(22), None);
+    }
+
+    #[test]
+    fn pinned_v7_artifact_carries_the_jar_answers() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `canBeReplaced`: the exact set a placement may overwrite, and the blocks it may not.
+        for block in ["air", "cave_air", "void_air", "water", "lava", "short_grass", "fern",
+                      "tall_grass", "seagrass", "fire", "snow", "vine", "glow_lichen", "light",
+                      "structure_void", "crimson_roots"] {
+            assert!(facts.can_be_replaced(block), "{block} is replaceable in vanilla");
+        }
+        for block in ["stone", "oak_planks", "glass", "oak_slab", "bedrock", "cactus"] {
+            assert!(!facts.can_be_replaced(block), "{block} is not replaceable in vanilla");
+        }
+        // The FallingBlock class: the three anvils, the concrete powders and the dragon egg
+        // fall; suspicious sand and gravel are `BrushableBlock`s and never do.
+        for block in ["sand", "red_sand", "gravel", "anvil", "chipped_anvil", "damaged_anvil",
+                      "dragon_egg", "white_concrete_powder", "black_concrete_powder"] {
+            assert!(facts.is_falling_block(block), "{block} is a FallingBlock");
+        }
+        for block in ["suspicious_sand", "suspicious_gravel", "stone", "sandstone", "dirt"] {
+            assert!(!facts.is_falling_block(block), "{block} does not fall");
+        }
+        // `isRedstoneConductor` overrides the builder default to never for these and stays the
+        // default (a full cube) for stone; mud and soul sand are the two `always` overrides.
+        for block in ["glass", "tinted_glass", "glass_pane", "ice", "frosted_ice", "beacon",
+                      "glowstone", "sea_lantern", "redstone_block", "tnt", "observer", "piston",
+                      "sticky_piston", "oak_leaves", "white_stained_glass", "copper_grate"] {
+            assert_eq!(facts.redstone_conductor_of(block), Some(false), "{block}");
+        }
+        for block in ["stone", "dirt", "oak_planks", "mud", "soul_sand"] {
+            assert_eq!(facts.redstone_conductor_of(block), Some(true), "{block}");
+        }
+        // `isSolidRender`: the solid full-cube renderer, which these thin shapes are not.
+        for block in ["glass", "chain", "lantern", "ladder", "hopper", "cauldron", "anvil",
+                      "conduit", "lily_pad", "bamboo", "sea_pickle", "scaffolding"] {
+            assert_eq!(facts.solid_render_of(block), Some(false), "{block}");
+        }
+        for block in ["stone", "dirt", "soul_sand", "glowstone", "tnt"] {
+            assert_eq!(facts.solid_render_of(block), Some(true), "{block}");
+        }
+        // `isSuffocating`: a full cube suffocates, glass and thin shapes do not.
+        for block in ["stone", "dirt", "ice", "beacon", "soul_sand"] {
+            assert!(facts.is_suffocating(block), "{block}");
+        }
+        for block in ["glass", "oak_leaves", "cobweb", "torch", "ladder", "oak_slab"] {
+            assert!(!facts.is_suffocating(block), "{block}");
+        }
+        // `FireBlock`'s pair, as `FireBlock.setFlammable` installed it.
+        assert_eq!(facts.fire_odds("tnt"), Some((15, 100)));
+        assert_eq!(facts.fire_odds("oak_planks"), Some((5, 20)));
+        assert_eq!(facts.fire_odds("white_wool"), Some((30, 60)));
+        assert_eq!(facts.fire_odds("short_grass"), Some((60, 100)));
+        assert_eq!(facts.fire_odds("coal_block"), Some((5, 5)));
+        assert_eq!(facts.fire_odds("stone"), None);
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_jar_answers() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `Container.getContainerSize()` on the block entity each type creates.
+        for (block, slots) in [("chest", 27u16), ("barrel", 27), ("hopper", 5),
+                               ("furnace", 3), ("dispenser", 9), ("shulker_box", 27),
+                               ("chiseled_bookshelf", 6), ("brewing_stand", 5)] {
+            let fact = facts.block(block).unwrap_or_else(|| panic!("{block} row"));
+            assert_eq!(fact.container_slots, slots, "{block}");
+        }
+        // A block entity that is not a `Container` answers 0 even though it has slots.
+        for block in ["beacon", "campfire", "lectern", "stone"] {
+            let fact = facts.block(block).unwrap_or_else(|| panic!("{block} row"));
+            assert_eq!(fact.container_slots, 0, "{block}");
+        }
+        // `BlockEntityType` registry ids, including the shared families.
+        assert_eq!(facts.block("chest").and_then(|f| f.block_entity_type),
+                   Some("minecraft:chest"));
+        assert_eq!(facts.block("soul_campfire").and_then(|f| f.block_entity_type),
+                   Some("minecraft:campfire"));
+        assert_eq!(facts.block("white_banner").and_then(|f| f.block_entity_type),
+                   Some("minecraft:banner"));
+        assert_eq!(facts.block("stone").and_then(|f| f.block_entity_type), None);
+        // `PushReaction` and `NoteBlockInstrument` columns.
+        assert_eq!(facts.block("torch").map(|f| f.push_reaction), Some("destroy"));
+        assert_eq!(facts.block("white_glazed_terracotta").map(|f| f.push_reaction),
+                   Some("push_only"));
+        assert_eq!(facts.block("oak_planks").map(|f| f.instrument), Some("bass"));
+        assert_eq!(facts.block("air").map(|f| f.instrument), Some("harp"));
+        // `FoodProperties`, `COMPOSTABLES` and `getFuel`.
+        assert_eq!(facts.item("cooked_beef").map(|f| f.nutrition), Some(8));
+        assert_eq!(facts.item("wheat_seeds").and_then(|f| f.composter_chance), Some(0.3));
+        assert_eq!(facts.item("coal").map(|f| f.burn_ticks), Some(1600));
+        assert_eq!(facts.item("diamond").map(|f| f.burn_ticks), Some(0));
+        // `BlockSetType` button & pressure-plate sounds and container open/close
+        // sounds (extractor_version 4).
+        for (block, open, close) in [
+            ("oak_button", "block.wooden_button.click_on", "block.wooden_button.click_off"),
+            ("bamboo_button", "block.bamboo_wood_button.click_on", "block.bamboo_wood_button.click_off"),
+            ("stone_button", "block.stone_button.click_on", "block.stone_button.click_off"),
+            ("stone_pressure_plate", "block.stone_pressure_plate.click_on", "block.stone_pressure_plate.click_off"),
+            ("heavy_weighted_pressure_plate", "block.metal_pressure_plate.click_on", "block.metal_pressure_plate.click_off"),
+            ("chest", "block.chest.open", "block.chest.close"),
+            ("ender_chest", "block.ender_chest.open", "block.ender_chest.close"),
+            ("barrel", "block.barrel.open", "block.barrel.close"),
+            ("shulker_box", "block.shulker_box.open", "block.shulker_box.close"),
+        ] {
+            let fact = facts.block(block).unwrap_or_else(|| panic!("{block} row"));
+            assert_eq!(fact.open_sound, Some(open), "{block} open_sound");
+            assert_eq!(fact.close_sound, Some(close), "{block} close_sound");
+        }
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_block_friction() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `BlockBehaviour.Properties.friction(...)`: the five blocks that leave the
+        // builder's `0.6F` default, read through the accessor a consumer calls.
+        for (block, friction) in [("ice", 0.98f32), ("packed_ice", 0.98),
+                                  ("frosted_ice", 0.98), ("blue_ice", 0.989),
+                                  ("slime_block", 0.8)] {
+            assert_eq!(facts.block(block).and_then(|f| f.friction), Some(friction), "{block}");
+            assert_eq!(facts.friction_of(block), friction, "{block}");
+        }
+        // `getSpeedFactor` and `getJumpFactor` are different builder floats: soul sand and
+        // honey answer their defaults there and the plain friction default here.
+        for block in ["stone", "soul_sand", "honey_block", "oak_planks"] {
+            assert_eq!(facts.explicit_friction_of(block), Some(0.6), "{block}");
+            assert_eq!(facts.friction_of(block), 0.6, "{block}");
+        }
+        // The default is not a substitute for a block the artifact does carry.
+        assert_eq!(facts.explicit_friction_of("not_a_block"), None);
+        assert_eq!(facts.friction_of("not_a_block"), BEHAVIOUR_FACTS_DEFAULT_FRICTION);
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_redstone_components() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `BlockStateBase.isSignalSource()`: every block whose state emits a signal.
+        for block in ["redstone_wire", "redstone_block", "redstone_torch", "redstone_wall_torch",
+                      "lever", "repeater", "comparator", "observer", "daylight_detector",
+                      "target", "sculk_sensor", "calibrated_sculk_sensor", "tripwire_hook",
+                      "lightning_rod", "jukebox", "lectern", "trapped_chest", "detector_rail",
+                      "oak_button", "stone_button", "polished_blackstone_button",
+                      "oak_pressure_plate", "stone_pressure_plate",
+                      "light_weighted_pressure_plate", "heavy_weighted_pressure_plate"] {
+            assert!(facts.is_redstone_component(block), "{block} emits a signal");
+        }
+        // The redstone device classes: every door, trapdoor, gate, piston, rail, bulb, hopper,
+        // dispenser/dropper, crafter, note block, TNT, lamp, bell, tripwire, structure and
+        // command block, and big dripleaf.
+        for block in ["redstone_lamp", "piston", "sticky_piston", "powered_rail",
+                      "activator_rail", "hopper", "dispenser", "dropper", "crafter",
+                      "note_block", "tnt", "bell", "tripwire", "structure_block",
+                      "command_block", "repeating_command_block", "chain_command_block",
+                      "copper_bulb", "exposed_copper_bulb", "oxidized_copper_bulb",
+                      "waxed_weathered_copper_bulb", "oak_door", "iron_door",
+                      "waxed_oxidized_copper_door", "crimson_door", "oak_trapdoor",
+                      "iron_trapdoor", "oak_fence_gate", "bamboo_fence_gate", "big_dripleaf"] {
+            assert!(facts.is_redstone_component(block), "{block} is a redstone device");
+        }
+        // Plain blocks and comparator-readable containers are not devices: their placement
+        // must not wake a redstone pass.
+        for block in ["stone", "dirt", "oak_planks", "air", "water", "glass", "oak_log", "sand",
+                      "chest", "ender_chest", "barrel", "furnace", "brewing_stand", "cake",
+                      "composter", "cauldron", "beehive", "bee_nest", "shulker_box",
+                      "decorated_pot", "chiseled_bookshelf", "respawn_anchor",
+                      "end_portal_frame", "ice", "frosted_ice", "sponge", "cactus", "rail",
+                      "piston_head", "moving_piston"] {
+            assert!(!facts.is_redstone_component(block), "{block} is not a redstone device");
+        }
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_suspicious_stew_effects() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `SuspiciousEffectHolder.getSuspiciousEffects()`: every flower's one entry, with the
+        // jar's effect and the jar's duration.
+        for (block, effect, duration) in [
+            ("oxeye_daisy", "regeneration", 160),
+            ("cornflower", "jump_boost", 120),
+            ("lily_of_the_valley", "poison", 240),
+            ("wither_rose", "wither", 160),
+            ("poppy", "night_vision", 100),
+            ("torchflower", "night_vision", 100),
+            ("dandelion", "saturation", 7),
+            ("blue_orchid", "saturation", 7),
+            ("allium", "fire_resistance", 80),
+            ("azure_bluet", "blindness", 160),
+            ("red_tulip", "weakness", 180),
+            ("pink_tulip", "weakness", 180),
+            ("orange_tulip", "weakness", 180),
+            ("white_tulip", "weakness", 180),
+        ] {
+            let effects = facts.suspicious_stew_effects(block)
+                .unwrap_or_else(|| panic!("{block} carries a stew effect"));
+            assert_eq!(effects.len(), 1, "{block}");
+            assert_eq!(effects[0].effect, effect, "{block}");
+            assert_eq!(effects[0].duration, duration, "{block}");
+        }
+        // The recipe's own out-of-list answer: a mushroom, a sapling or a plain block is not a
+        // holder, so the special crafting recipe must reject it.
+        for block in ["red_mushroom", "brown_mushroom", "stone", "oak_sapling", "sunflower"] {
+            assert!(facts.suspicious_stew_effects(block).is_none(), "{block}");
+        }
+        assert_eq!(facts.suspicious_stew_effects("minecraft:poppy").map(|e| e.len()), Some(1));
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_land_path_rules() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `BlockStateBase.isPathfindable(LAND)`: the passable partial shapes and the fluids.
+        for block in ["air", "amethyst_cluster", "azalea", "comparator", "daylight_detector",
+                      "large_amethyst_bud", "medium_amethyst_bud", "small_amethyst_bud",
+                      "moss_carpet", "white_carpet", "pitcher_crop", "sculk_shrieker",
+                      "turtle_egg", "ladder", "water", "lava", "flowering_azalea"] {
+            assert_eq!(facts.walk_path_land(block), Some(WalkPathLand::Constant(true)), "{block}");
+        }
+        // The solid shapes that block a path, including the moving piston the retired Rust
+        // approximation had to special-case by name.
+        for block in ["stone", "oak_planks", "oak_slab", "oak_stairs", "moving_piston",
+                      "piston_head", "oak_fence"] {
+            assert_eq!(facts.walk_path_land(block), Some(WalkPathLand::Constant(false)), "{block}");
+        }
+        // The two shapes that are not a constant: a gate's `open` state and snow's layers.
+        for block in ["oak_door", "iron_door", "oak_trapdoor", "oak_fence_gate",
+                      "crimson_fence_gate", "waxed_copper_trapdoor"] {
+            assert_eq!(facts.walk_path_land(block), Some(WalkPathLand::Property("open")), "{block}");
+        }
+        assert_eq!(facts.walk_path_land("snow"),
+                   Some(WalkPathLand::Below { property: "layers", below: 5 }));
+        assert_eq!(facts.walk_path_land("create:stone"), None);
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_placement_facings() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `getStateForPlacement` faces the player for a furnace-class block, and the retired
+        // hand-written Rust list's whole membership answers the same.
+        for block in ["furnace", "smoker", "blast_furnace", "stonecutter", "loom", "lectern",
+                      "carved_pumpkin", "jack_o_lantern", "end_portal_frame", "bee_nest",
+                      "beehive", "chiseled_bookshelf", "big_dripleaf", "small_dripleaf",
+                      "white_glazed_terracotta", "black_glazed_terracotta", "vault"] {
+            assert_eq!(facts.placement_facing(block),
+                       Some(PlacementFacing::OppositeHorizontal), "{block}");
+        }
+        // The neighbouring formulas that must not be folded into it.
+        assert_eq!(facts.placement_facing("anvil"), Some(PlacementFacing::RightHorizontal));
+        assert_eq!(facts.placement_facing("oak_stairs"), Some(PlacementFacing::Horizontal));
+        assert_eq!(facts.placement_facing("decorated_pot"), Some(PlacementFacing::Horizontal));
+        assert_eq!(facts.placement_facing("dispenser"), Some(PlacementFacing::VerticalUp));
+        assert_eq!(facts.placement_facing("piston"), Some(PlacementFacing::VerticalUp));
+        assert_eq!(facts.placement_facing("observer"), Some(PlacementFacing::VerticalDown));
+        assert_eq!(facts.placement_facing("shulker_box"), Some(PlacementFacing::ClickedFace));
+        assert_eq!(facts.placement_facing("hopper"), Some(PlacementFacing::ProbeDependent));
+        assert_eq!(facts.placement_facing("piston_head"),
+                   Some(PlacementFacing::Fixed("north")));
+        // A block whose default state carries no `facing` property has no placement facing.
+        for block in ["stone", "oak_planks", "water", "jukebox"] {
+            assert_eq!(facts.placement_facing(block), None, "{block}");
+        }
+        assert_eq!(facts.placement_facing("create:furnace"), None);
+    }
+
+    #[test]
+    fn facts_path_follows_the_pack_tag() {
+        let path = behaviour_facts_path().expect("pack path");
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        assert!(name.starts_with(BEHAVIOUR_FACTS_STEM), "{name}");
+        assert!(name.ends_with(".json"), "{name}");
+        assert_eq!(
+            path.parent(),
+            VersionAssetPaths::resolve().blocks.parent(),
+            "the artifact lives beside the block pack it is ordered like"
+        );
     }
 }

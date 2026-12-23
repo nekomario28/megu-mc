@@ -201,8 +201,10 @@ fn sorted_dir_entries(dir: &Path, kind: &str) -> Vec<PathBuf> {
     out
 }
 
-/// `true` when `path` names an executable file (no spawn — pure stat).
-fn path_has_executable(prog: &str) -> bool {
+/// `true` when `path` names an executable file (no spawn — pure stat). Shared
+/// with [`crate::voice_client`]'s microphone probe, which selects a capture tool
+/// the same way this module selects a playback tool.
+pub(crate) fn path_has_executable(prog: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
@@ -3234,6 +3236,43 @@ impl AudioRuntime {
         let _ = self.submit_cmd_nonblocking(AudioCmd::SetDirectionalAudio { enabled });
     }
 
+    /// Feed one decoded proximity-voice frame to the real-time mix thread.
+    ///
+    /// This is the seam between [`crate::voice_client::Vcr1VoiceClient::pump`]
+    /// and the mixer: `samples` is the frame's
+    /// [`crate::voice_client::VOICE_FRAME_SAMPLES`] at
+    /// [`crate::voice_client::VOICE_SAMPLE_RATE`] (the same 48 kHz the mix runs
+    /// at, so playback is a straight copy), `distance_sq` the exact squared
+    /// speaker distance the relay measured, and `pos` the speaker's position for
+    /// the stereo pan (`None` for a group-channel delivery, which has no place in
+    /// the world). Voice renders on `SoundSource::Voice` (bus 9) through the live
+    /// `Master`/`Voice` sliders, so the player's volume settings and the vanilla
+    /// linear distance fade apply on every block, retroactively.
+    ///
+    /// `false` when no dedicated mix thread is enabled or its ring is full — the
+    /// frame is then dropped, exactly like every other fail-closed command.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_voice_pcm(
+        &mut self,
+        sender_hash: u64,
+        samples: Arc<[f32]>,
+        pos: Option<[f32; 3]>,
+        distance_sq: f32,
+        max_distance: f32,
+        whispering: bool,
+        gain: f32,
+    ) -> bool {
+        self.submit_cmd_nonblocking(AudioCmd::PushVoicePcm {
+            sender_hash,
+            samples,
+            pos,
+            distance_sq,
+            max_distance,
+            whispering,
+            gain,
+        })
+    }
+
     /// `true` while the music channel is still sounding a voice.
     ///
     /// The dedicated mix thread owns the sink and every voice, so the parked
@@ -3384,6 +3423,25 @@ pub const AUDIO_MIX_BLOCK_SAMPLES: usize = AUDIO_MIX_BLOCK_FRAMES * 2;
 /// Fixed voice slots owned by the mix thread; admission replaces the oldest
 /// slot when all 64 are busy.
 pub const AUDIO_MIX_VOICE_SLOTS: usize = 64;
+/// Concurrent proximity-voice speaker streams the mix core keeps live
+/// ([`AudioCmd::PushVoicePcm`]). A voice frame arrives 50 times a second, so a
+/// slot per frame would churn admission, the same-sound limiter and a
+/// [`MixVoiceSlot`] for every 20 ms; a bounded stream per speaker keeps the
+/// state flat and the latency at one block.
+pub const AUDIO_MIX_VOICE_STREAMS: usize = 8;
+/// Mono PCM buffered per voice stream: two
+/// [`crate::voice_client::VOICE_FRAME_SAMPLES`] frames (≈40 ms) of jitter
+/// headroom, so a late [`AudioCmd::PushVoicePcm`] never starves the block that
+/// needed it.
+const VOICE_STREAM_SAMPLES: usize = 2 * crate::voice_client::VOICE_FRAME_SAMPLES;
+/// Blocks a drained voice stream may render silence before its slot is freed
+/// (375 × 2.67 ms ≈ 1 s) — long enough that a thinking pause keeps the stream,
+/// short enough that a speaker who left stops owning a slot.
+const VOICE_STREAM_IDLE_BLOCKS: u32 = 375;
+/// Perceived gain of a whispered voice frame. The relay already shrinks a
+/// whisper's audible radius; the volume drop is what makes a whisper read as a
+/// whisper when the listener is inside the radius.
+const VOICE_WHISPER_GAIN: f32 = 0.6;
 /// Linear de-click release ramp applied when a sounding voice is stopped
 /// (`StopVoice`/`StopCategory`): 5 ms at the mix rate, i.e. 240 frames at
 /// 48 kHz. Vanilla drops a stopped `SoundInstance` at the OpenAL source
@@ -3649,6 +3707,37 @@ pub enum AudioCmd {
         /// Event-name filter, `minecraft:`-normalized like the sync path
         /// (`None` = any).
         name: Option<String>,
+    },
+    /// One decoded proximity-voice frame from
+    /// [`crate::voice_client::Vcr1VoiceClient::pump`], mixed on the vanilla
+    /// `Voice` source (bus 9) for its speaker's stream.
+    ///
+    /// A voice frame is *live* audio, not a clip to admit: it carries its own
+    /// distance every 20 ms, it is heard while the speaker keeps talking, and it
+    /// must never be coalesced against the same-sound limiter (50 identical
+    /// frames a second from one speaker are one continuous voice, not 50 stacked
+    /// sounds). Streams are therefore keyed per `sender_hash` and bounded at
+    /// [`AUDIO_MIX_VOICE_STREAMS`].
+    PushVoicePcm {
+        /// Stable per-speaker key (`[u8; 16]` uuid folded to a hash upstream):
+        /// frames with the same key append to one stream.
+        sender_hash: u64,
+        /// Exactly [`crate::voice_client::VOICE_FRAME_SAMPLES`] mono samples at
+        /// [`MIX_SAMPLE_RATE`], shared over `Arc` — no copy on the render path.
+        samples: Arc<[f32]>,
+        /// Speaker position in block coordinates for the stereo pan; `None`
+        /// keeps the frame centered (a group-channel delivery has no place).
+        pos: Option<[f32; 3]>,
+        /// Exact squared speaker→listener distance the relay measured (`0.0`
+        /// for a group-channel delivery).
+        distance_sq: f32,
+        /// Audible range in blocks for the vanilla linear fade (non-finite or
+        /// `<= 0` = unbounded).
+        max_distance: f32,
+        /// `true` when the frame was whispered (smaller radius, quieter).
+        whispering: bool,
+        /// Per-speaker level `0..=1` from the caller (volume slider, mute).
+        gain: f32,
     },
     /// Ask the mix thread to exit its loop cleanly.
     Shutdown,
@@ -4064,6 +4153,177 @@ impl MixVoiceSlot {
     }
 }
 
+/// One live proximity-voice speaker stream: the bounded mono ring that
+/// [`AudioCmd::PushVoicePcm`] fills and the mix loop drains straight onto the
+/// stereo bus for `SoundSource::Voice` (bus 9).
+///
+/// Voice deliberately does not ride a [`MixVoiceSlot`]. A speaker emits 50
+/// frames a second, so admission would build, meter and retire one voice per
+/// 20 ms; the same-sound limiter would see 50 identical `(sound, cell)` pairs a
+/// second and suppress the stream; and the distance fade has to follow the live
+/// listener on every block, not the pose captured at admission. A stream owns its
+/// ring, its own distance and its own level, and is retired by silence alone.
+struct MixVoiceStream {
+    /// `sender_hash` of the frames currently buffered — the stream's identity.
+    sender: u64,
+    active: bool,
+    /// Monotonic push order: the eviction key when every stream is live.
+    epoch: u64,
+    /// Pre-allocated ring of [`VOICE_STREAM_SAMPLES`] mono frames.
+    samples: Box<[f32]>,
+    /// Read cursor into `samples`.
+    head: usize,
+    /// Frames currently buffered.
+    len: usize,
+    /// Speaker position for the stereo pan; `None` keeps the frame centered.
+    pos: Option<[f32; 3]>,
+    /// Exact squared speaker→listener distance from the relay packet.
+    distance_sq: f32,
+    /// Audible range in blocks for the vanilla linear fade.
+    max_distance: f32,
+    /// Whispered frames are quieter as well as nearer.
+    whispering: bool,
+    /// Per-speaker level from the caller (`0..=1`).
+    gain: f32,
+    /// Consecutive blocks that rendered nothing, for retirement.
+    idle_blocks: u32,
+    /// Mono history carrying the vanilla `directionalAudio` interaural lag, so a
+    /// panned voice matches the same positional law as every other vanilla-mode
+    /// 3D voice.
+    interaural: InterauralDelay,
+}
+
+impl MixVoiceStream {
+    fn empty() -> Self {
+        Self {
+            sender: 0,
+            active: false,
+            epoch: 0,
+            samples: vec![0.0; VOICE_STREAM_SAMPLES].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            pos: None,
+            distance_sq: 0.0,
+            max_distance: 0.0,
+            whispering: false,
+            gain: 1.0,
+            idle_blocks: 0,
+            interaural: InterauralDelay::new(),
+        }
+    }
+
+    /// Attach this stream to `sender`, dropping any previous speaker's buffered
+    /// audio and its interaural history so two speakers never splice together.
+    fn begin(&mut self, sender: u64, epoch: u64) {
+        if !self.active || self.sender != sender {
+            self.head = 0;
+            self.len = 0;
+            self.interaural.reset();
+        }
+        self.sender = sender;
+        self.epoch = epoch;
+        self.active = true;
+        self.idle_blocks = 0;
+    }
+
+    /// Latest packet facts: the pan origin, the exact distance, the range, the
+    /// whisper flag and the caller's level. Refreshed per push, so a moving
+    /// speaker's fade tracks its own packets.
+    fn retune(
+        &mut self,
+        pos: Option<[f32; 3]>,
+        distance_sq: f32,
+        max_distance: f32,
+        whispering: bool,
+        gain: f32,
+    ) {
+        self.pos = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        self.distance_sq = if distance_sq.is_finite() {
+            distance_sq.max(0.0)
+        } else {
+            0.0
+        };
+        self.max_distance = max_distance;
+        self.whispering = whispering;
+        self.gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Append one decoded frame, dropping the oldest buffered samples when the
+    /// ring is full: real-time playback beats backpressure, exactly like the
+    /// capture queue that produced the frame.
+    fn write(&mut self, frame: &[f32]) {
+        let capacity = self.samples.len();
+        for sample in frame {
+            if self.len == capacity {
+                self.head = (self.head + 1) % capacity;
+                self.len -= 1;
+            }
+            let at = (self.head + self.len) % capacity;
+            self.samples[at] = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            self.len += 1;
+        }
+    }
+
+    /// Next buffered sample, or `None` once the stream underruns.
+    fn next_sample(&mut self) -> Option<f32> {
+        if self.len == 0 {
+            return None;
+        }
+        let sample = self.samples[self.head];
+        self.head = (self.head + 1) % self.samples.len();
+        self.len -= 1;
+        Some(sample)
+    }
+
+    /// Discard one block's worth of buffered audio — what a voice the listener
+    /// cannot currently hear does, so re-opening the bus never replays stale
+    /// speech.
+    fn drain_block(&mut self) {
+        for _ in 0..AUDIO_MIX_BLOCK_FRAMES {
+            if self.next_sample().is_none() {
+                return;
+            }
+        }
+    }
+
+    /// End-of-block bookkeeping: a stream that rendered nothing for
+    /// [`VOICE_STREAM_IDLE_BLOCKS`] blocks frees its slot.
+    fn settle(&mut self) {
+        if self.len > 0 {
+            self.idle_blocks = 0;
+            return;
+        }
+        self.idle_blocks = self.idle_blocks.saturating_add(1);
+        if self.idle_blocks > VOICE_STREAM_IDLE_BLOCKS {
+            self.active = false;
+            self.sender = 0;
+        }
+    }
+}
+
+/// Slot for a new voice stream: a free one, else the least recently fed speaker —
+/// the voice analogue of [`AudioMixCore::slot_for_admission`], deterministic for a
+/// given stream table.
+fn free_voice_stream_slot(streams: &[MixVoiceStream]) -> usize {
+    if let Some(index) = streams.iter().position(|s| !s.active) {
+        return index;
+    }
+    streams
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, s)| s.epoch)
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
 /// Voice-steal protection rank: pure 2D bypass voices (music/UI/global)
 /// outrank category-protected world sounds, which outrank everything else.
 /// The vanilla channel ids are stable wire facts: `1` = music, `7` =
@@ -4112,6 +4372,13 @@ pub struct AudioMixCore {
     sink: Box<dyn AudioSink>,
     sink_failed: bool,
     slots: [MixVoiceSlot; AUDIO_MIX_VOICE_SLOTS],
+    /// Live proximity-voice speaker streams (`AudioCmd::PushVoicePcm`), fixed and
+    /// pre-allocated like the voice slots so the steady-state mix allocates
+    /// nothing.
+    voice_streams: [MixVoiceStream; AUDIO_MIX_VOICE_STREAMS],
+    /// Monotonic push counter stamped onto each stream — the eviction key when
+    /// every stream is live.
+    voice_stream_epoch: u64,
     reverb_bus: SharedListenerFdnBus,
     /// Current shared FDN decay times `[low, mid, high]` in seconds.
     bus_rt60: [f32; 3],
@@ -4175,6 +4442,8 @@ impl AudioMixCore {
             sink,
             sink_failed: false,
             slots: std::array::from_fn(|_| MixVoiceSlot::empty()),
+            voice_streams: std::array::from_fn(|_| MixVoiceStream::empty()),
+            voice_stream_epoch: 0,
             reverb_bus: SharedListenerFdnBus::new(opts.sample_rate),
             bus_rt60: [0.0; 3],
             listener: ListenerPose::default(),
@@ -4366,6 +4635,23 @@ impl AudioMixCore {
                     slot.pcm = None;
                 }
             }
+            AudioCmd::PushVoicePcm {
+                sender_hash,
+                samples,
+                pos,
+                distance_sq,
+                max_distance,
+                whispering,
+                gain,
+            } => self.push_voice_pcm(
+                sender_hash,
+                &samples,
+                pos,
+                distance_sq,
+                max_distance,
+                whispering,
+                gain,
+            ),
             AudioCmd::Shutdown => self.wants_shutdown = true,
         }
     }
@@ -4884,6 +5170,116 @@ impl AudioMixCore {
         telemetry.voices_started.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// `PushVoicePcm`: append one decoded frame to its speaker's stream, admitting
+    /// (or replacing) a stream when the speaker is new.
+    ///
+    /// The frame is deliberately never routed through `self.limiter`: 50
+    /// identical frames a second from one speaker are one continuous voice, and
+    /// the same-sound rule exists to stop *stacked* copies of one event, not to
+    /// throttle a live microphone. Bounding happens per speaker instead — one
+    /// ring of [`VOICE_STREAM_SAMPLES`] behind at most
+    /// [`AUDIO_MIX_VOICE_STREAMS`] streams.
+    #[allow(clippy::too_many_arguments)]
+    fn push_voice_pcm(
+        &mut self,
+        sender_hash: u64,
+        samples: &[f32],
+        pos: Option<[f32; 3]>,
+        distance_sq: f32,
+        max_distance: f32,
+        whispering: bool,
+        gain: f32,
+    ) {
+        let index = self
+            .voice_streams
+            .iter()
+            .position(|s| s.active && s.sender == sender_hash)
+            .unwrap_or_else(|| free_voice_stream_slot(&self.voice_streams));
+        self.voice_stream_epoch = self.voice_stream_epoch.saturating_add(1);
+        let epoch = self.voice_stream_epoch;
+        let stream = &mut self.voice_streams[index];
+        stream.begin(sender_hash, epoch);
+        stream.retune(pos, distance_sq, max_distance, whispering, gain);
+        stream.write(samples);
+    }
+
+    /// Mix every live voice stream into `mix_f32` for one block: the vanilla
+    /// linear distance fade on the relay's exact squared distance, an equal-power
+    /// pan against the live listener, the whisper drop, and the current
+    /// `Voice`/`Master` bus gains — all re-derived per block, so the player's
+    /// sliders retune voice that is already sounding.
+    fn mix_voice_streams(&mut self) {
+        let voice_bus = bus_gain(self.master_gain, &self.category_gain, SOUND_CATEGORY_VOICE);
+        let listener = self.listener;
+        let directional = self.directional_audio;
+        let sample_rate = self.sample_rate;
+        let Self {
+            voice_streams,
+            mix_f32,
+            ..
+        } = self;
+        for stream in voice_streams.iter_mut() {
+            if !stream.active {
+                continue;
+            }
+            // Level: the caller's per-speaker gain through the Voice bus, plus
+            // the whisper drop.
+            let level = (stream.gain
+                * voice_bus
+                * if stream.whispering {
+                    VOICE_WHISPER_GAIN
+                } else {
+                    1.0
+                })
+            .clamp(0.0, 1.0);
+            // Vanilla range law `1 - dist / max`, on the exact squared distance
+            // the relay measured for this packet.
+            let fade = if stream.max_distance.is_finite() && stream.max_distance > 0.0 {
+                (1.0 - stream.distance_sq.sqrt() / stream.max_distance).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let gain = level * fade;
+            if gain <= 0.0 {
+                // A voice the player cannot hear still drains its ring, so a
+                // stale second of speech never replays when the slider comes
+                // back up.
+                stream.drain_block();
+                stream.settle();
+                continue;
+            }
+            let image = stream.pos.map(|pos| {
+                // Range `INFINITY` keeps the fade above authoritative and asks
+                // `vanilla_spatial_image` for the pan alone.
+                vanilla_spatial_image(
+                    &listener,
+                    pos,
+                    f32::INFINITY,
+                    gain,
+                    directional,
+                    sample_rate,
+                )
+            });
+            let delayed = image.as_ref().is_some_and(|image| image.is_delayed());
+            for frame in 0..AUDIO_MIX_BLOCK_FRAMES {
+                let Some(sample) = stream.next_sample() else {
+                    break;
+                };
+                let (left, right) = match &image {
+                    Some(image) if delayed => {
+                        let (l, r) = stream.interaural.frame(sample, image);
+                        (l * image.gain_l, r * image.gain_r)
+                    }
+                    Some(image) => (sample * image.gain_l, sample * image.gain_r),
+                    None => (sample * gain, sample * gain),
+                };
+                mix_f32[2 * frame] += left;
+                mix_f32[2 * frame + 1] += right;
+            }
+            stream.settle();
+        }
+    }
+
     /// One 128-frame block: per-voice render → spatialization → shared FDN
     /// tail → bus limiter → s16 conversion → sink write. Zero allocation.
     fn mix_block(&mut self, telemetry: &AudioMixTelemetry) {
@@ -4964,6 +5360,11 @@ impl AudioMixCore {
                 telemetry.voices_finished.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // Proximity voice rides its own bounded streams on the `Voice` bus (9),
+        // after the slot voices so a voice frame is never starved by game audio
+        // and before the shared FDN tail so a voice is never sent to the reverb
+        // bus (a voice is dry: it has no room to speak into).
+        self.mix_voice_streams();
         // Music-channel liveness, kept exact by counting the sounding
         // `category == 1` voices at the end of every block — admission,
         // natural finish, `StopVoice`, `StopCategory` and `StopAll` all funnel
@@ -7085,6 +7486,227 @@ mod tests {
             );
             assert!((cue.cue.distance_m - 4.0).abs() < 0.01);
         }
+    }
+
+    /// One decoded proximity-voice frame for `sender_hash`.
+    fn voice_pcm_cmd(
+        sender_hash: u64,
+        amplitude: f32,
+        pos: Option<[f32; 3]>,
+        distance_sq: f32,
+        max_distance: f32,
+        whispering: bool,
+        gain: f32,
+    ) -> AudioCmd {
+        AudioCmd::PushVoicePcm {
+            sender_hash,
+            samples: Arc::from(vec![amplitude; crate::voice_client::VOICE_FRAME_SAMPLES]),
+            pos,
+            distance_sq,
+            max_distance,
+            whispering,
+            gain,
+        }
+    }
+
+    /// Render exactly one block of `cmd` on a fresh mix core and return the
+    /// per-ear RMS of the captured stereo block — one independent measurement per
+    /// voice scenario, with no leftover buffered samples from the previous one.
+    fn voice_block_rms(cmd: AudioCmd) -> (f64, f64) {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        core.set_listener_pose([0.0, 64.0, 0.0], [0.0; 3], 0.0, 0.0, false);
+        assert!(ring.try_push(cmd));
+        core.step_one_block(&ring, &telemetry);
+        let pcm = captured_pcm(&captured);
+        assert_eq!(pcm.len(), AUDIO_MIX_BLOCK_SAMPLES, "one block rendered");
+        (rms_channel(&pcm, 0), rms_channel(&pcm, 1))
+    }
+
+    /// Voice frames land on the `Voice` bus (9) and follow the live sliders, so
+    /// dragging Voice to zero silences a speaker mid-sentence and dragging it back
+    /// restores the stream that is still arriving — the whole point of mixing
+    /// voice through the real-time bus instead of an admission gain.
+    #[test]
+    fn voice_pcm_renders_through_the_live_voice_bus() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        core.set_listener_pose([0.0, 64.0, 0.0], [0.0; 3], 0.0, 0.0, false);
+
+        // Centered speaker (no position): the same level in both ears.
+        assert!(ring.try_push(voice_pcm_cmd(0x5EED, 0.25, None, 0.0, 48.0, false, 1.0)));
+        core.step_one_block(&ring, &telemetry);
+        let pcm = captured_pcm(&captured);
+        let left = rms_channel(&pcm, 0);
+        let right = rms_channel(&pcm, 1);
+        assert!(left > 6_000.0, "voice must reach the sink, RMS {left}");
+        assert!((left - right).abs() < 1.0, "a centered voice is symmetric");
+
+        // Voice slider to zero: the same stream is silent on the next block.
+        let mut categories = [1.0f32; 10];
+        categories[SOUND_CATEGORY_VOICE as usize] = 0.0;
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 1.0,
+            categories,
+            max_volume_cap: 1.0,
+        }));
+        core.step_one_block(&ring, &telemetry);
+        let pcm = captured_pcm(&captured);
+        let muted = &pcm[pcm.len() - AUDIO_MIX_BLOCK_SAMPLES..];
+        assert!(
+            muted.iter().all(|s| *s == 0),
+            "Voice 0 must silence a live voice stream"
+        );
+
+        // Master to zero silences it too.
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 0.0,
+            categories: [1.0; 10],
+            max_volume_cap: 1.0,
+        }));
+        core.step_one_block(&ring, &telemetry);
+        let pcm = captured_pcm(&captured);
+        let muted = &pcm[pcm.len() - AUDIO_MIX_BLOCK_SAMPLES..];
+        assert!(muted.iter().all(|s| *s == 0), "Master 0 silences voice");
+
+        // Back to unity: the still-buffered stream resumes without a re-send.
+        assert!(ring.try_push(AudioCmd::SetVolumes {
+            master: 1.0,
+            categories: [1.0; 10],
+            max_volume_cap: 1.0,
+        }));
+        core.step_one_block(&ring, &telemetry);
+        let pcm = captured_pcm(&captured);
+        let resumed = &pcm[pcm.len() - AUDIO_MIX_BLOCK_SAMPLES..];
+        assert!(
+            rms_channel(resumed, 0) > 6_000.0,
+            "voice resumes when the slider returns, RMS {}",
+            rms_channel(resumed, 0)
+        );
+    }
+
+    /// The vanilla positional law applies to voice: `1 - dist / max` on the
+    /// relay's exact squared distance, an equal-power pan when the speaker has a
+    /// position, and the whisper drop on top.
+    #[test]
+    fn voice_pcm_pans_by_position_and_fades_with_distance() {
+        // Four blocks to +X: `listener_basis` at yaw 0 puts that in the left ear,
+        // and its mirror in the right.
+        let (left, right) = voice_block_rms(voice_pcm_cmd(
+            7,
+            0.25,
+            Some([4.0, 64.0, 0.0]),
+            16.0,
+            48.0,
+            false,
+            1.0,
+        ));
+        assert!(left > 6_000.0, "the near speaker is audible, RMS {left}");
+        assert!(
+            right < left * 0.05,
+            "pan must place the speaker in one ear: L {left} R {right}"
+        );
+        let (mirror_left, mirror_right) = voice_block_rms(voice_pcm_cmd(
+            7,
+            0.25,
+            Some([-4.0, 64.0, 0.0]),
+            16.0,
+            48.0,
+            false,
+            1.0,
+        ));
+        assert!(mirror_right > 6_000.0);
+        assert!(
+            mirror_left < mirror_right * 0.05,
+            "mirror pan swaps the ears: L {mirror_left} R {mirror_right}"
+        );
+
+        // Half the earshot is half the level, the edge is silence.
+        let (center, _) = voice_block_rms(voice_pcm_cmd(8, 0.5, None, 0.0, 48.0, false, 1.0));
+        let (half, _) = voice_block_rms(voice_pcm_cmd(
+            8,
+            0.5,
+            None,
+            24.0 * 24.0,
+            48.0,
+            false,
+            1.0,
+        ));
+        assert!(
+            (half / center - 0.5).abs() < 0.02,
+            "half earshot must halve the level: {half} vs {center}"
+        );
+        let (edge, _) = voice_block_rms(voice_pcm_cmd(
+            8,
+            0.5,
+            None,
+            48.0 * 48.0,
+            48.0,
+            false,
+            1.0,
+        ));
+        assert_eq!(edge, 0.0, "the earshot edge is silence");
+
+        // Whisper drops the level on top of the relay's smaller radius; a caller
+        // mute (gain 0) is silence even at zero distance.
+        let (whisper, _) = voice_block_rms(voice_pcm_cmd(9, 0.5, None, 0.0, 48.0, true, 1.0));
+        assert!(
+            (whisper / center - f64::from(VOICE_WHISPER_GAIN)).abs() < 0.02,
+            "whisper gain applies: {whisper} vs {center}"
+        );
+        let (muted, _) = voice_block_rms(voice_pcm_cmd(9, 0.5, None, 0.0, 48.0, false, 0.0));
+        assert_eq!(muted, 0.0, "a muted speaker is silent");
+    }
+
+    /// A speaking player emits 50 frames a second: the stream must stay audible
+    /// frame after frame (the default same-sound budget is 2, so anything routed
+    /// through the limiter would go silent on frame 3) and mix state must stay
+    /// bounded per speaker.
+    #[test]
+    fn voice_streams_bound_per_speaker_and_skip_same_sound_throttling() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        core.set_listener_pose([0.0, 64.0, 0.0], [0.0; 3], 0.0, 0.0, false);
+
+        for frame in 0..10 {
+            assert!(ring.try_push(voice_pcm_cmd(
+                0xA11CE, 0.2, None, 0.0, 48.0, false, 1.0
+            )));
+            core.step_one_block(&ring, &telemetry);
+            let pcm = captured_pcm(&captured);
+            let tail = &pcm[pcm.len() - AUDIO_MIX_BLOCK_SAMPLES..];
+            assert!(
+                rms_channel(tail, 0) > 1_000.0,
+                "voice frame {frame} must sound, RMS {}",
+                rms_channel(tail, 0)
+            );
+        }
+        assert_eq!(
+            telemetry.events_suppressed.load(Ordering::Relaxed),
+            0,
+            "voice must never be suppressed by same-sound coalescing"
+        );
+        assert_eq!(core.voice_streams.iter().filter(|s| s.active).count(), 1);
+        assert!(
+            core.voice_streams
+                .iter()
+                .all(|s| s.len <= VOICE_STREAM_SAMPLES),
+            "a stream never buffers more than two 20 ms frames"
+        );
+
+        // More distinct speakers than streams: the least recently fed stream is
+        // evicted, so forged sender keys cannot grow mix state.
+        for speaker in 1..=AUDIO_MIX_VOICE_STREAMS as u64 + 4 {
+            assert!(ring.try_push(voice_pcm_cmd(
+                speaker, 0.05, None, 0.0, 48.0, false, 1.0
+            )));
+        }
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(
+            core.voice_streams.iter().filter(|s| s.active).count(),
+            AUDIO_MIX_VOICE_STREAMS
+        );
+        assert!(core
+            .voice_streams
+            .iter()
+            .all(|s| s.samples.len() == VOICE_STREAM_SAMPLES));
     }
 }
 

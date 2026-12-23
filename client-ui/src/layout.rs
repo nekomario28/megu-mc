@@ -5277,6 +5277,12 @@ fn control_key_label<'a>(lang: UiLang, id: &str, fallback: &'a str) -> &'a str {
     if id == crate::state::KEYBIND_MEGU_CLAIMS {
         return tr(lang, "Chunk Claims", "クレーム管理");
     }
+    if id == crate::state::KEYBIND_VOICE_PTT {
+        return tr(lang, "Voice Push-to-Talk", "ボイス プッシュトゥトーク");
+    }
+    if id == crate::state::KEYBIND_VOICE_MUTE {
+        return tr(lang, "Voice Mic Mute", "ボイス マイクミュート");
+    }
     fallback
 }
 
@@ -5687,7 +5693,8 @@ fn audio_bus_caption(bus: SoundBus) -> (&'static str, &'static str) {
 }
 
 /// Megu's audio extras: the opt-in 3D-audio engine preset, the spike
-/// limiter, the same-sound coalescing cap and the line that explains them.
+/// limiter, the same-sound coalescing cap, the line that explains them and
+/// the opt-in Proximity Voice block below it.
 ///
 /// Vanilla's `directionalAudio` switch is a *vanilla* row on
 /// `audio_vanilla_rows`; this row is the stronger Megu extra (a full
@@ -5751,6 +5758,80 @@ fn audio_megu_rows(ctx: &mut Ctx, y0: i32) {
             lang,
             "Limiter caps spike loudness; coalescing thins stacked sounds",
             "リミッターは音量スパイクを抑制し、重複音を間引きます",
+        ),
+    );
+
+    audio_voice_rows(ctx, y0);
+}
+
+/// Megu's opt-in native Proximity Voice (`VCR1`) block, parked below the
+/// hint line so vanilla's own `SoundOptionsScreen` rows keep their exact
+/// shipped layout and position.
+///
+/// The master switch is always the last row of the page; the `Voice Mode`
+/// and `Microphone` companions paint on the next row only while it is ON,
+/// so a pure-vanilla client sees one extra row at most and captures no
+/// microphone at all. Every row goes through `opt_live_button`, so the
+/// session dirty marker, per-item revert and `Reset All` treat them like
+/// any other options row.
+fn audio_voice_rows(ctx: &mut Ctx, y0: i32) {
+    let lang = ctx.lang;
+    let a = &ctx.state.settings.audio;
+    let w = ctx.w;
+    let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
+
+    // `Proximity Voice: OFF / ON` — the gate for everything below it.
+    opt_live_button(
+        ctx,
+        row(crate::state::AUDIO_VOICE_SWITCH_ROW, 0),
+        WidgetId::AudioProximityVoice,
+        SettingKey::AudioProximityVoice,
+        &toggle_label(
+            lang,
+            "Proximity Voice",
+            "近接ボイス",
+            a.proximity_voice_enabled,
+        ),
+    );
+    if !a.proximity_voice_enabled {
+        return;
+    }
+
+    // `Voice Mode: Push-to-Talk / Voice Activity`. Both values are named
+    // in full rather than abbreviated so neither language reads as
+    // jargon: PTT is what a hold-to-talk player looks for, and the open
+    // mic stop says what it actually does.
+    opt_live_button(
+        ctx,
+        row(crate::state::AUDIO_VOICE_PAIR_ROW, 0),
+        WidgetId::AudioVoicePushToTalk,
+        SettingKey::AudioVoicePushToTalk,
+        &value_label(
+            lang,
+            "Voice Mode",
+            "送信方式",
+            if a.voice_push_to_talk {
+                tr(lang, "Push-to-Talk", "PTT")
+            } else {
+                tr(lang, "Voice Activity", "自動検出")
+            },
+        ),
+    );
+    // `Microphone: Active / Muted`.
+    opt_live_button(
+        ctx,
+        row(crate::state::AUDIO_VOICE_PAIR_ROW, 1),
+        WidgetId::AudioVoiceMicMute,
+        SettingKey::AudioVoiceMicMute,
+        &value_label(
+            lang,
+            "Microphone",
+            "マイク",
+            if a.voice_mic_muted {
+                tr(lang, "Muted", "ミュート")
+            } else {
+                tr(lang, "Active", "有効")
+            },
         ),
     );
 }

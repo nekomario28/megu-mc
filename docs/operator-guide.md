@@ -46,9 +46,12 @@ launcher profile; it is **not** required before opening
 
 ## Verified v0.1.0-beta.18 feature scope
 
-- **Server:** Vanilla 1.21.1, default TCP port **25565**, 58/58 C2S Play packets, 51/51 GameRules, 92/92 Brigadier command roots, 42/42 Enchantments, 39/39 Effects, Vanilla fuels and death messages, backed by 4 automated 1.21.1 bytecode specification gates (redstone/fluid/portal, entity physics, combat/survival, spawning/village). The built-in pure-Rust console auto-detects a TTY for its TUI; `--cli` selects plain CLI. `systemd` `sd_notify`, Hub `/server`/`/hub`/`/world`, Survival Moderator `/megu mod`, hardened auth/DDoS/zero-unwrap ingress, NeoForge/Fabric configuration negotiation, and `.mmod` / `.jar` recognition are wired. Public binding still requires the security steps below.
-- **Native client:** Pure `wgpu` with a strictly vanilla default render path, first-launch hardware auto-tune, unified keyboard/mouse/container/mod keybinding, per-part lit entities/mobs/block entities, mob cascade/contact shadows, data-driven dynamic lights for Vanilla, redstone and modded sources, and 3D enchantment glint (2D item icons await the icon foil pass). First-launch audio defaults to pure Vanilla unity gain (100% master / 100% music) with `Loud Sound Limiter` OFF (`100%`) by default and displaying dB attenuation when lowered. The Installed / `[+ Browse]` Mod Menu supports in-process Soft Reload; Tier-2 `megu:gui_v1` overlays, E2EE Friends and isolated `127.0.0.1:0` LAN hosting are wired. OS locale, clipboard, Japanese IME and four-line sign editing are supported. No JVM or OpenGL is needed; Settings → Video offers an optional RAM budget with memory-pressure cache eviction instead of Java `-Xmx` tuning.
-- **Opt-in extensions (off by default for strict Vanilla parity):** Seamless Portals (Mods → Built-in Modules: recursive portal views up to depth 3, End arrival comfort curve, one-way closing rift); Seamless QoL toggles (Settings → QoL: auto-reconnect, chat scroll lock, status toasts, hunger/saturation preview, shulker tooltip peek, auto-replenish, quick-stack nearby); eye-comfort optics (`comfort_exposure`, `indirect_light_bounce`, Snell water refraction, dawn/dusk air-mass optics, three-layer translucent clouds); 3D directional shadow-light gameplay via `directional_shadow_light`, `/megu shadowlight on|off`, or the local client Settings toggle; chunk-loader-free O(1) unloaded catch-up via `lazy_catchup`, `/megu lazycatchup on|off`, or the local client Settings toggle; custom-shaped Nether portals via `MEGU_CUSTOM_PORTAL_SHAPES=1`.
+Numbers below are what the gates print on `main` (2026-12-23); re-run them on your own release commit rather than trusting this page.
+
+- **Server:** Vanilla 1.21.1, default TCP port **25565**, 58/58 C2S Play packets and **124/124 S2C Play packets**, 51/51 GameRules, 92/92 Brigadier command roots, 42/42 Enchantments, 39/39 Effects, Vanilla fuels and death messages, backed by 4 automated 1.21.1 bytecode specification gates (redstone/fluid/portal, entity physics, combat/survival, spawning/village) plus the 11/11 strict survival scorecard. Registries are complete (`minecraft:block` 1060, `item` 1333, `entity_type` 130, `menu` 25, `data_component_type` 57, `custom_stat` 75). **Full-range worldgen parity passes**: 85,065,728 / 85,065,728 cells over 970 chunks with 0 block and 0 block-entity mismatches across 6 signed seeds x 3 dimensions x 63 reachable biomes x 34 structures (`tools/m2_worldgen_parity_proof.py --compare` / `--verify-receipt`); general-seed populate order is recorded/explicit `DECO` order, not Vanilla's asynchronous thread scheduler, and equal-work live throughput is tracked separately. The built-in pure-Rust console auto-detects a TTY for its TUI; `--cli` selects plain CLI. `systemd` `sd_notify`, Hub `/server`/`/hub`/`/world`, Survival Moderator `/megu mod`, hardened auth/DDoS/zero-unwrap ingress, NeoForge/Fabric configuration negotiation, and `.mmod` / `.jar` recognition are wired. Public binding still requires the security steps below.
+- **Native client:** Pure `wgpu` with a strictly vanilla default render path, live Vanilla **`Graphics: Fast / Fancy / Fabulous!`** on the Video screen with `options.txt` `graphicsMode:` persistence, **GPU Distant LOD** terrain (`LodMode` opt-in; per-state Vanilla `BlockState.getMapColor` colours, fog-blended far ring, zero work while `Off`), first-launch hardware auto-tune, unified keyboard/mouse/container/mod keybinding, per-part lit entities/mobs/block entities, mob cascade/contact shadows, data-driven dynamic lights for Vanilla, redstone and modded sources, and 3D enchantment glint (2D item icons await the icon foil pass). Audio is data-driven: datapack/JAR biome BGM with `#minecraft:plays_underwater_music`, cave mood ambience, underwater loop/additions, rain ambient beds and all 23 Vanilla `NoteBlockInstrument` sounds, played on real `SoundSource` buses with a per-bus mixer. First-launch audio defaults to pure Vanilla unity gain (100% master / 100% music) with `Loud Sound Limiter` OFF (`100%`) by default and displaying dB attenuation when lowered. The Installed / `[+ Browse]` Mod Menu supports in-process Soft Reload; Tier-2 `megu:gui_v1` overlays, E2EE Friends and isolated `127.0.0.1:0` LAN hosting are wired. OS locale, clipboard, Japanese IME and four-line sign editing are supported. No JVM or OpenGL is needed; Settings → Video offers an optional RAM budget with memory-pressure cache eviction instead of Java `-Xmx` tuning.
+- **Opt-in extensions (off by default for strict Vanilla parity):** Seamless Portals (Mods → Built-in Modules: recursive portal views up to depth 3, End arrival comfort curve, one-way closing rift); Seamless QoL toggles (Settings → QoL: auto-reconnect, chat scroll lock, status toasts, hunger/saturation preview, shulker tooltip peek, auto-replenish, quick-stack nearby); eye-comfort optics (`comfort_exposure`, `indirect_light_bounce`, Snell water refraction, dawn/dusk air-mass optics, three-layer translucent clouds); 3D directional shadow-light gameplay via `directional_shadow_light`, `/megu shadowlight on|off`, or the local client Settings toggle; chunk-loader-free O(1) unloaded catch-up via `lazy_catchup`, `/megu lazycatchup on|off`, or the local client Settings toggle; custom-shaped Nether portals via `MEGU_CUSTOM_PORTAL_SHAPES=1`; and `VCR1` proximity voice (§6).
+- **Built-in modules (`megu-modules.toml`):** `server-files` ships the `ModulesConfig` reader/writer for the official opt-in module set, and the server loads it at boot and on reload — all 7 modules default **OFF**, so a bare launch stays pure Vanilla. The file lives in the server directory next to `megu-mods.lock.json`, which `ModLockfile` verifies against `mods/`. A missing file is the default-OFF config and a malformed one logs the parse error and falls back to every module OFF, so a typo can never half-enable a module; enabled names appear in the boot log only once at least one is on.
 - **Mod development:** See the [Mod SDK guide](mod-sdk-guide.md) and [SDK agent guide](../sdk/AGENTS.md) for native `.mmod` and `--compat-jar` for Modrinth/CurseForge. Arbitrary Java Mixin execution is not native; see the compatibility limits below.
 
 ## Quick start: dedicated server (3 steps)
@@ -802,6 +805,64 @@ table spread across three dimensions and prints
 p50/p99/mean/max latency and packets-per-second (text, or JSON with
 `--json`). Exit codes: `0` success, `1` a bind error or failed
 self-test, `2` a bad command line or a refused public bind.
+
+Relay defaults come from `VoiceRelayConfig`: 48-block normal earshot,
+16-block whisper, 64 frames per rate window per sender, group routing on.
+Raise them explicitly (`--max-distance`, `--whisper-distance`, `--max-pps`)
+rather than assuming the example values above are the defaults.
+
+**Embedded relay instead of the sidecar (`MEGU_VOICE_*`).** The `megu`
+server can host the same relay in-process, off by default. With
+`MEGU_VOICE_PORT` unset (or `0`) no socket is opened, no tick work runs and
+no frame is sent, so a default server stays byte-for-byte the vanilla one:
+
+```sh
+MEGU_VOICE_PORT=24454 ./megu                 # relay on 127.0.0.1:24454
+MEGU_VOICE_PORT=24454 MEGU_VOICE_MAX_DISTANCE=64 \
+  MEGU_VOICE_WHISPER_DISTANCE=24 ./megu
+MEGU_ALLOW_PUBLIC_BIND=1 MEGU_VOICE_PORT=24454 \
+  MEGU_VOICE_BIND=0.0.0.0 ./megu             # public, explicit opt-in
+```
+
+`MEGU_VOICE_BIND` defaults to `127.0.0.1` and a non-loopback address is
+refused unless `MEGU_ALLOW_PUBLIC_BIND` is set, the same fail-closed posture
+as the TCP listener. `MEGU_VOICE_MAX_DISTANCE` defaults to `48` and is
+clamped to `4..=256`; `MEGU_VOICE_WHISPER_DISTANCE` defaults to `16` and is
+clamped to `[2, max_distance]`. A refused configuration (malformed port, bad
+bind, entropy failure) logs `proximity voice (VCR1) disabled: <reason>` and
+boots with voice off rather than guessing. When it arms, the boot log prints
+the bound address and both distances.
+
+**How a client is told where the relay is (`VCFG`).** A server that armed the
+bridge advertises its `VCR1` UDP endpoint on the Play-phase plugin channel
+`megu:voice_v1` in a fixed 32-byte `VCFG` frame: `magic(4) "VCFG" + schema
+version(2) + udp_port(2) + secret(16) + max_distance(4) +
+whisper_distance(4)` ([../proto/src/voice_relay.rs](../proto/src/voice_relay.rs)).
+The 16-byte secret is minted from OS entropy per session and is exactly what
+`VoicePacket::Auth` must present, so the UDP side authenticates against the
+game session instead of a shared server-wide password. A server with voice
+off advertises nothing.
+
+**Client side.** [../client-app/src/voice_client.rs](../client-app/src/voice_client.rs)
+is the matching client half: `Vcr1VoiceClient` frames the session (`Auth`
+retries, `KeepAlive`, `MicFrame` gating), `AdpcmVoiceCodec` packs one
+20 ms / 960-sample mono frame into IMA-ADPCM so no Opus encoder or C library
+is needed, and `SubprocessMicCapture` streams from the platform's own capture
+tool (`pw-cat`, `parec`, `arecord`) with a `NullCapture` fallback that logs
+one diagnostic line instead of failing silently. Decoded frames are mixed on
+the vanilla `Voice` source (bus 9), so the `Voice`/`Master` sliders and the
+vanilla distance law apply. Settings → Audio carries the proximity-voice
+toggles (default OFF) with `KeyV` push-to-talk and `KeyN` mic mute.
+
+**Live GPU client wiring.** [../client-gpu/src/live_session.rs](../client-gpu/src/live_session.rs)
+decodes `megu:voice_v1` `VCFG` notices and tracks the connected peer address
+plus remote player positions; [../client-gpu/src/window.rs](../client-gpu/src/window.rs)
+pumps `Vcr1VoiceClient` per frame and mixes decoded frames into the `Voice`
+bus only while Settings → Audio `Proximity Voice` is ON (off by default: zero
+sockets, zero capture subprocesses). Hardware mic capture currently probes
+Linux `pw-cat`/`parec`/`arecord` with a logged `NullCapture` fallback on
+headless or non-Linux hosts; Windows/macOS native mic capture awaits hardware
+QA.
 
 **Friend invite relay (`FRL2`).** A host can connect outward to a
 `FRL2` relay and share its issued invite code. Guests connect without

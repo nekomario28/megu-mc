@@ -132,10 +132,10 @@ installed result against the installer's own contracts. See
 python3 tools/release_bundle.py build \
     --binary target/release/megu \
     --out-dir dist \
-    --version 0.1.0-beta.3 \
+    --version 0.1.0-beta.18 \
     --target x86_64-unknown-linux-gnu
 python3 tools/release_bundle.py verify \
-    --bundle dist/megu-0.1.0-beta.3-x86_64-unknown-linux-gnu.tar.gz \
+    --bundle dist/megu-0.1.0-beta.18-x86_64-unknown-linux-gnu.tar.gz \
     --manifest dist/release-manifest.json \
     --sums dist/SHA256SUMS
 ```
@@ -156,7 +156,7 @@ Build from a checkout that carries the compile-time tables - the dev tree,
 or the export after step 3:
 
 ```sh
-docker build -f docker/Dockerfile -t megu:0.1.0-beta.3 .
+docker build -f docker/Dockerfile -t megu:0.1.0-beta.18 .
 ```
 
 [docker/Dockerfile](../docker/Dockerfile) is multi-stage: the Rust 1.98.0
@@ -170,15 +170,15 @@ Gate the EULA behaviour before publishing - both must exit non-zero and
 never start the server:
 
 ```sh
-docker run --rm megu:0.1.0-beta.3; test $? -ne 0
-docker run --rm -e EULA=FALSE megu:0.1.0-beta.3; test $? -ne 0
+docker run --rm megu:0.1.0-beta.18; test $? -ne 0
+docker run --rm -e EULA=FALSE megu:0.1.0-beta.18; test $? -ne 0
 ```
 
 Run:
 
 ```sh
 docker run --name megu -e EULA=TRUE -p 25565:25565 \
-    -v megu-data:/data megu:0.1.0-beta.3
+    -v megu-data:/data megu:0.1.0-beta.18
 ```
 
 [docker/entrypoint.sh](../docker/entrypoint.sh) refuses to start without
@@ -234,12 +234,23 @@ protocol: verify `megu-init --mc-version 26.3`, `megu-world-migrate`, and
 - Point operators at [SECURITY_NOTES.md](../SECURITY_NOTES.md) for the
   bind/allowlist posture; in the image the published port, not the bind
   address, decides exposure.
-- State the bounded strict Vanilla parity audit results explicitly:
-  58/58 C2S Play, 51/51 GameRules, 89/89 command roots, 30/30 behavioral
-  matrix, and 12/12 MATCH against live Vanilla 1.21.1 cases.
-  The live S2C Play emissions audit reports **107/124 (86.3%)** and
-  **0 dead mechanisms**. The remaining S2C surface and full general-seed
-  worldgen parity remain open.
+- State the bounded strict Vanilla parity audit results explicitly, using the
+  numbers the gates print on the release commit (2026-12-23 `main`):
+  11/11 strict gates PASS, 58/58 C2S Play, 51/51 GameRules, 92/92 command
+  roots, 30/30 behavioral matrix, Play C2S **58/58**, Play S2C **124/124**,
+  Configuration S2C 17/17 / C2S 8/8, Login S2C 6/6 / C2S 5/5, and 12/12
+  MATCH against live Vanilla 1.21.1 cases. Registries are complete:
+  `minecraft:block` 1060, `item` 1333, `entity_type` 130, `menu` 25,
+  `data_component_type` 57, `custom_stat` 75. The live S2C Play emissions
+  audit reports **124/124** and **0 dead mechanisms**.
+  Full-range worldgen parity is a **PASS**: 85,065,728 / 85,065,728 cells
+  over 970 chunks with 0 block and 0 block-entity mismatches (6 signed
+  seeds x 3 dimensions x 63 reachable biomes x 34 structures,
+  `tools/m2_worldgen_parity_proof.py --compare` / `--verify-receipt`).
+  State the caveat honestly: general-seed populate order is recorded/explicit
+  `DECO` order rather than Vanilla's asynchronous thread scheduler, and the
+  equal-work M3 live throughput / 50 ms tick-budget proof is tracked
+  separately.
 - State that the strict NeoForge 1.21.1 / Fabric 1.21.1 repository self-audit
   is 53/53 overall (50/50 per loader), while real third-party modpack E2E
   remains unverified. The debt ratchet is at its lock/rwlock unwrap ceiling of
@@ -296,8 +307,10 @@ a live interoperability gate.
 
 - [ ] Complete the [Roadmap](../specs/ROADMAP.md) release-candidate gates on
   the same SHA, including live/representative performance evidence, export
-  verification, and release gates. Existing unit and offline results do not
-  establish full worldgen parity or equal-work live performance.
+  verification, and release gates. Full-range worldgen parity is already
+  proven (85,065,728-cell 0-diff M2 receipt); existing unit and offline
+  results still do not establish equal-work live performance or the 50 ms
+  tick budget.
 - [ ] Verify the clean public export, playable data regeneration, bundle
   manifest/checksums, container EULA check, and live client smoke in §§2–6.
 - [ ] For an enabled crash relay, provision the Cloudflare free-tier Pages
