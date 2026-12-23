@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_windows.ps1"
-FALLBACK_VERSION = "v0.1.0-beta.19"
+FALLBACK_VERSION = "v0.1.0-beta.20"
 
 
 def _code_lines(text):

@@ -31,7 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repository = 'nekomario28/megu-mc'
-$FallbackVersion = 'v0.1.0-beta.19'
+$FallbackVersion = 'v0.1.0-beta.20'
 $JarName = 'megu-bootstrapper.jar'
 # Older script versions unpacked binaries here and prepended this directory to
 # the User PATH; Remove-LegacyInstall removes both so nothing stale survives.

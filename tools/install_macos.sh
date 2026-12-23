@@ -30,7 +30,7 @@
 set -eu
 
 REPO="${MEGU_GITHUB_REPO:-nekomario28/megu-mc}"
-FALLBACK_VERSION="v0.1.0-beta.19"
+FALLBACK_VERSION="v0.1.0-beta.20"
 RELEASES_API_URL="${MEGU_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases?per_page=20}"
 TARGET="macos-universal"
 ARCHIVE="megu-${TARGET}.tar.gz"
