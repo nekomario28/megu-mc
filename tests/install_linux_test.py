@@ -18,7 +18,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_linux.sh"
-VERSION = "v0.1.0-beta.17"
+VERSION = "v0.1.0-beta.19"
 
 # The four universal bundles publish under versionless asset names; every
 # opt-in extra lane keeps the versioned per-target name.
@@ -57,6 +57,9 @@ while [ "$#" -gt 0 ]; do
             shift
             out="$1"
             ;;
+        -H|--connect-timeout|--max-time)
+            shift
+            ;;
         http://*|https://*)
             url="$1"
             ;;
@@ -64,6 +67,14 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 printf '%s\\n' "$url" >> "$CURL_LOG"
+case "$url" in
+    */releases\\?*)
+        if [ -n "${RELEASES_JSON_FILE:-}" ] && [ -f "$RELEASES_JSON_FILE" ]; then
+            cp "$RELEASES_JSON_FILE" "$out" && exit 0
+        fi
+        exit 1
+        ;;
+esac
 if [ -n "${FIXTURE_DIR:-}" ] && [ -f "${FIXTURE_DIR}/${url##*/}" ]; then
     cp "${FIXTURE_DIR}/${url##*/}" "$out" && exit 0
 fi
@@ -96,6 +107,14 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 printf '%s\\n' "$url" >> "$WGET_LOG"
+case "$url" in
+    */releases\\?*)
+        if [ -n "${RELEASES_JSON_FILE:-}" ] && [ -f "$RELEASES_JSON_FILE" ]; then
+            cp "$RELEASES_JSON_FILE" "$out" && exit 0
+        fi
+        exit 1
+        ;;
+esac
 if [ -n "${FIXTURE_DIR:-}" ] && [ -f "${FIXTURE_DIR}/${url##*/}" ]; then
     cp "${FIXTURE_DIR}/${url##*/}" "$out" && exit 0
 fi
@@ -141,20 +160,20 @@ def _link_real_tools(bin_dir):
                 break
 
 
-def _asset_name(target):
+def _asset_name(target, version=VERSION):
     if target in UNIFIED_TARGETS:
         return f"megu-{target}.tar.gz"
-    return f"megu-{VERSION}-{target}.tar.gz"
+    return f"megu-{version}-{target}.tar.gz"
 
 
-def _release_url(target):
+def _release_url(target, version=VERSION):
     return (
         "https://github.com/nekomario28/megu-mc/releases/download/"
-        f"{VERSION}/{_asset_name(target)}"
+        f"{version}/{_asset_name(target, version)}"
     )
 
 
-def _write_release_fixture(fixture_dir, target, binaries):
+def _write_release_fixture(fixture_dir, target, binaries, version=VERSION):
     """Write a fake release under `fixture_dir`: the target's bundle
     tarball containing `binaries` (name/body/mode triples), a fake
     bootstrapper JAR, and SHA256SUMS.txt with *real* digests so the
@@ -163,14 +182,14 @@ def _write_release_fixture(fixture_dir, target, binaries):
     The tarball always extracts to `megu-<version>-<target>/` even though
     the unified bundles publish under versionless asset names.
     """
-    bundle = f"megu-{VERSION}-{target}"
+    bundle = f"megu-{version}-{target}"
     staging = fixture_dir / "_staging" / bundle
     staging.mkdir(parents=True)
     for name, body, mode in binaries:
         path = staging / name
         path.write_text(body, encoding="utf-8")
         path.chmod(mode)
-    archive = fixture_dir / _asset_name(target)
+    archive = fixture_dir / _asset_name(target, version)
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(staging, arcname=bundle)
     jar = fixture_dir / "megu-bootstrapper.jar"
@@ -649,6 +668,81 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             self.assertTrue(os.access(gpu_client, os.X_OK))
             self.assertTrue((mc_bin / "megu").is_file())
 
+    def test_resolves_latest_published_release_from_github_api(self):
+        """Without MEGU_VERSION, the script queries GitHub Releases, skips
+        drafts and incomplete tags, and installs the highest SemVer tag."""
+        newer = "v0.1.0-beta.99"
+        with tempfile.TemporaryDirectory(prefix="megu-install-latest-") as tmp:
+            work = Path(tmp)
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            _write_release_fixture(
+                fixtures,
+                "linux-x64",
+                [
+                    ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
+                ],
+                version=newer,
+            )
+            releases_json = work / "releases.json"
+            releases_json.write_text(
+                "["
+                '{"tag_name":"v0.1.0-beta.120","draft":true,"assets":['
+                '{"name":"megu-linux-x64.tar.gz"},{"name":"megu-bootstrapper.jar"}]},'
+                '{"tag_name":"v0.1.0-beta.110","draft":false,"assets":['
+                '{"name":"megu-linux-x64.tar.gz"}]},'
+                f'{{"tag_name":"{newer}","draft":false,"assets":['
+                '{"name":"megu-linux-x64.tar.gz"},{"name":"megu-bootstrapper.jar"}]},'
+                '{"tag_name":"v0.1.0-beta.9","draft":false,"assets":['
+                '{"name":"megu-linux-x64.tar.gz"},{"name":"megu-bootstrapper.jar"}]}'
+                "]",
+                encoding="utf-8",
+            )
+            result, curl_requests, _ = self.probe(
+                "x86_64",
+                libc="gnu",
+                installer_args=("client",),
+                fixtures=fixtures,
+                work=work,
+                env_extra={"RELEASES_JSON_FILE": str(releases_json)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn(f"Downloading Megu {newer} (linux-x64)", result.stdout)
+            self.assertIn(_release_url("linux-x64", version=newer), curl_requests)
+
+    def test_explicit_megu_version_skips_github_api_lookup(self):
+        pinned = "v0.1.0-beta.42"
+        with tempfile.TemporaryDirectory(prefix="megu-install-pin-") as tmp:
+            work = Path(tmp)
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            _write_release_fixture(
+                fixtures,
+                "linux-x64",
+                [
+                    ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
+                ],
+                version=pinned,
+            )
+            result, curl_requests, _ = self.probe(
+                "x86_64",
+                libc="gnu",
+                installer_args=("client",),
+                fixtures=fixtures,
+                work=work,
+                env_extra={"MEGU_VERSION": pinned},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertFalse(
+                any("/releases?" in url for url in curl_requests),
+                curl_requests,
+            )
+            self.assertIn(_release_url("linux-x64", version=pinned), curl_requests)
+
 
 class InstallLinuxLauncherArgsTest(unittest.TestCase):
     """What the wrapper forwards to megu-installer.
@@ -709,7 +803,7 @@ class InstallLinuxLauncherArgsTest(unittest.TestCase):
         self.assertIn("Complete!", result.stdout)
         self.assertEqual(argv[0], "client", argv)
         self.assertIn("--no-runtime-data", argv)
-        self.assertIn("megu-v0.1.0-beta.17-linux-x64", " ".join(argv))
+        self.assertIn(f"megu-{VERSION}-linux-x64", " ".join(argv))
         self.assert_flag_value(argv, "--bootstrap-jar", "/megu-bootstrapper.jar")
         self.assert_flag_value(argv, "--client-bin", "/megu-client-gpu")
 

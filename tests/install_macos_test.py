@@ -20,10 +20,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_macos.sh"
-VERSION = "v0.1.0-beta.17"
+VERSION = "v0.1.0-beta.19"
 TARGET = "macos-universal"
 ARCHIVE = f"megu-{TARGET}.tar.gz"
 JAR = "megu-bootstrapper.jar"
+API_URL = "https://api.github.com/repos/nekomario28/megu-mc/releases?per_page=20"
 BASE_URL = (
     "https://github.com/nekomario28/megu-mc/releases/download/" f"{VERSION}"
 )
@@ -54,6 +55,9 @@ while [ "$#" -gt 0 ]; do
             shift
             out="$1"
             ;;
+        -H|--connect-timeout|--max-time)
+            shift
+            ;;
         http://*|https://*)
             url="$1"
             ;;
@@ -61,6 +65,14 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 printf '%s\\n' "$url" >> "$CURL_LOG"
+case "$url" in
+    */releases\\?*)
+        if [ -n "${RELEASES_JSON_FILE:-}" ] && [ -f "$RELEASES_JSON_FILE" ]; then
+            cp "$RELEASES_JSON_FILE" "$out" && exit 0
+        fi
+        exit 1
+        ;;
+esac
 if [ -n "${FIXTURE_DIR:-}" ] && [ -f "${FIXTURE_DIR}/${url##*/}" ]; then
     cp "${FIXTURE_DIR}/${url##*/}" "$out" && exit 0
 fi
@@ -85,6 +97,14 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 printf '%s\\n' "$url" >> "$WGET_LOG"
+case "$url" in
+    */releases\\?*)
+        if [ -n "${RELEASES_JSON_FILE:-}" ] && [ -f "$RELEASES_JSON_FILE" ]; then
+            cp "$RELEASES_JSON_FILE" "$out" && exit 0
+        fi
+        exit 1
+        ;;
+esac
 if [ -n "${FIXTURE_DIR:-}" ] && [ -f "${FIXTURE_DIR}/${url##*/}" ]; then
     cp "${FIXTURE_DIR}/${url##*/}" "$out" && exit 0
 fi
@@ -132,7 +152,7 @@ def _sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _write_release_fixture(fixture_dir, binaries, jar=b"fake-jar"):
+def _write_release_fixture(fixture_dir, binaries, jar=b"fake-jar", version=VERSION):
     """Write a fake macOS release under `fixture_dir`.
 
     `binaries` is a sequence of (name, body, mode) triples packed into
@@ -140,7 +160,7 @@ def _write_release_fixture(fixture_dir, binaries, jar=b"fake-jar"):
     next to a fake bootstrapper jar and SHA256SUMS files carrying the real
     digests, so the installer's verification stage passes offline.
     """
-    bundle = f"megu-{VERSION}-{TARGET}"
+    bundle = f"megu-{version}-{TARGET}"
     staging = fixture_dir / "_staging" / bundle
     staging.mkdir(parents=True)
     for name, body, mode in binaries:
@@ -177,6 +197,7 @@ class MacProbe:
         fixtures=None,
         installer_args=(),
         xattr=True,
+        env_extra=None,
     ):
         bin_dir = work / "bin"
         bin_dir.mkdir()
@@ -216,6 +237,8 @@ class MacProbe:
         }
         if fixtures is not None:
             env["FIXTURE_DIR"] = str(fixtures)
+        if env_extra:
+            env.update(env_extra)
         result = subprocess.run(
             ["sh", str(INSTALLER), *installer_args],
             env=env,
@@ -271,6 +294,7 @@ class InstallMacosTest(unittest.TestCase, MacProbe):
         self.assertEqual(
             run["requests"],
             [
+                API_URL,
                 f"{BASE_URL}/SHA256SUMS.txt",
                 f"{BASE_URL}/{ARCHIVE}",
                 f"{BASE_URL}/{JAR}",
@@ -292,6 +316,46 @@ class InstallMacosTest(unittest.TestCase, MacProbe):
                 f"/megu-{VERSION}-{TARGET}/megu-client-gpu"
             ),
             argv,
+        )
+
+    def test_resolves_latest_published_release_from_github_api(self):
+        newer = "v0.1.0-beta.99"
+        with tempfile.TemporaryDirectory(prefix="megu-install-macos-latest-") as tmp:
+            work = Path(tmp)
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            _write_release_fixture(
+                fixtures,
+                [
+                    ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-installer", _installer_body(), 0o755),
+                ],
+                version=newer,
+            )
+            releases_json = work / "releases.json"
+            releases_json.write_text(
+                "["
+                '{"tag_name":"v0.1.0-beta.120","draft":true,"assets":['
+                '{"name":"megu-macos-universal.tar.gz"},{"name":"megu-bootstrapper.jar"}]},'
+                f'{{"tag_name":"{newer}","draft":false,"assets":['
+                '{"name":"megu-macos-universal.tar.gz"},{"name":"megu-bootstrapper.jar"}]}'
+                "]",
+                encoding="utf-8",
+            )
+            run = self.probe(
+                work,
+                fixtures=fixtures,
+                env_extra={"RELEASES_JSON_FILE": str(releases_json)},
+            )
+        self.assertEqual(
+            run["result"].returncode, 0,
+            run["result"].stderr + run["result"].stdout,
+        )
+        self.assertIn(f"Downloading Megu {newer} ({TARGET})", run["result"].stdout)
+        self.assertIn(
+            f"https://github.com/nekomario28/megu-mc/releases/download/{newer}/{ARCHIVE}",
+            run["requests"],
         )
 
     def test_quarantine_attribute_is_cleared(self):

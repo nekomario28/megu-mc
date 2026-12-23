@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_windows.ps1"
-VERSION = "v0.1.0-beta.17"
+FALLBACK_VERSION = "v0.1.0-beta.19"
 
 
 def _code_lines(text):
@@ -63,12 +63,20 @@ class InstallWindowsScriptTest(unittest.TestCase):
             f"{first!r} must run before {second!r}",
         )
 
-    def test_declares_license_and_pins_release_version(self):
+    def test_declares_license_and_resolves_latest_release_by_default(self):
         self.assertEqual(
             self.text.splitlines()[0],
             "# SPDX-License-Identifier: LGPL-3.0-or-later",
         )
-        self.assertIn(f"[string]$Version = '{VERSION}'", self.code)
+        # Default -Version is empty so bare installs resolve the newest
+        # published GitHub release instead of pinning a stale beta tag.
+        self.assertIn("[string]$Version = ''", self.code)
+        self.assertIn(f"$FallbackVersion = '{FALLBACK_VERSION}'", self.code)
+        self.assertIn("Resolve-LatestVersion", self.code)
+        resolve_fn = _function_body(self.code, "Resolve-LatestVersion")
+        self.assertIn("/releases?per_page=20", resolve_fn)
+        self.assertIn("if ($rel.draft)", resolve_fn)
+        self.assertIn("Compare-SemVer", resolve_fn)
 
     def test_declares_the_documented_switches(self):
         for parameter in (
@@ -83,7 +91,8 @@ class InstallWindowsScriptTest(unittest.TestCase):
         # tarball), and ARM64 keeps its versioned extra-lane name.
         self.assertIn("'megu-windows-x64.zip'", self.code)
         self.assertIn("'windows-x64'", self.code)
-        self.assertIn('"megu-$Version-windows-arm64.tar.gz"', self.code)
+        self.assertIn("'megu-%TAG%-windows-arm64.tar.gz'", self.code)
+        self.assertIn("$archiveTemplate.Replace('%TAG%', $Version)", self.code)
         self.assertIn("'windows-arm64'", self.code)
         for stale in ("windows-x86_64", "megu-windows-x86_64"):
             self.assertNotIn(stale, self.code)
@@ -256,6 +265,8 @@ class InstallWindowsScriptTest(unittest.TestCase):
             sorted(names),
             sorted([
                 "Write-Status",
+                "Compare-SemVer",
+                "Resolve-LatestVersion",
                 "Get-ReleaseAsset",
                 "Assert-Checksum",
                 "Expand-ReleaseArchive",

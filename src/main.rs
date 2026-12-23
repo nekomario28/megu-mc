@@ -38388,53 +38388,62 @@ fn live_anvil_save_tick_if_enabled() {
 
 /// The line `--version` prints: the engine name, the build tag and the vanilla
 /// release/protocol pair it speaks.
-const MEGU_VERSION_LINE: &str = "Megu (megu) 0.1.0-beta.17 (Minecraft 1.21.1 / 26.3, Protocol 767)";
+const MEGU_VERSION_LINE: &str = concat!(
+    "Megu (megu) ",
+    env!("CARGO_PKG_VERSION"),
+    " (Minecraft 1.21.1 / 26.3, Protocol 767)"
+);
 
 /// `--help` output: every flag a first boot can take, and what each one does.
 /// Printed and exited before the world, the config or a socket exists.
-const MEGU_CLI_USAGE: &str = "\
-Megu v0.1.0-beta.17 - clean-room Rust Minecraft engine (Minecraft 1.21.1 / 26.3, protocol 767)
-
-USAGE:
-    megu [options]
-
-OPTIONS:
-    --dir <path>     Server directory: its eula.txt, server.toml and world/ are
-                     used (default: the current directory). Also --dir=<path>.
-    --port <u16>     Listen port (default: 25565; [server] port in server.toml
-                     or MEGU_PORT can also set it).
-    --bind <addr>    Bind address (default: 127.0.0.1; MEGU_BIND_ADDR).
-    --cli, --plain, --no-tui, --nogui
-                     Keep plain stdio logs; never start the dashboard.
-    --tui             Request the dashboard on a capable interactive terminal.
-    --no-banner       Suppress the startup banner.
-    --ascii           Use ASCII dashboard glyphs.
-    --log-filter <events|alerts|all>
-                     Choose the dashboard log filter (default: events).
-    --dst-check [ticks] [seed]
-                     Run the deterministic simulation/Merkle restart oracle,
-                     print one JSON report, and exit nonzero on violation.
-    -V, --version    Print the version and exit.
-    -h, --help       Print this help and exit.
-
-The server runs with no arguments at all. A present-but-unaccepted eula.txt
-refuses the boot (exit 2); a missing one stays a dev/first-boot run.
-";
+const MEGU_CLI_USAGE: &str = concat!(
+    "Megu v",
+    env!("CARGO_PKG_VERSION"),
+    " - clean-room Rust Minecraft engine (Minecraft 1.21.1 / 26.3, protocol 767)\n\
+\n\
+USAGE:\n\
+    megu [options]\n\
+\n\
+OPTIONS:\n\
+    --dir <path>     Server directory: its eula.txt, server.toml and world/ are\n\
+                     used (default: the current directory). Also --dir=<path>.\n\
+    --port <u16>     Listen port (default: 25565; [server] port in server.toml\n\
+                     or MEGU_PORT can also set it).\n\
+    --bind <addr>    Bind address (default: 127.0.0.1; MEGU_BIND_ADDR).\n\
+    --cli, --plain, --no-tui, --nogui\n\
+                     Keep plain stdio logs; never start the dashboard.\n\
+    --tui             Request the dashboard on a capable interactive terminal.\n\
+    --no-banner       Suppress the startup banner.\n\
+    --ascii           Use ASCII dashboard glyphs.\n\
+    --log-filter <events|alerts|all>\n\
+                     Choose the dashboard log filter (default: events).\n\
+    --dst-check [ticks] [seed]\n\
+                     Run the deterministic simulation/Merkle restart oracle,\n\
+                     print one JSON report, and exit nonzero on violation.\n\
+    -V, --version    Print the version and exit.\n\
+    -h, --help       Print this help and exit.\n\
+\n\
+The server runs with no arguments at all. A present-but-unaccepted eula.txt\n\
+refuses the boot (exit 2); a missing one stays a dev/first-boot run.\n"
+);
 
 /// The interactive greeting: a big-letter MEGU in pure ASCII, so cmd.exe on
 /// Windows, Terminal.app and every Linux console draw it without tofu glyphs.
 /// It is only ever written when stdout is a TTY — pipes, CI, tests and JSON log
 /// consumers see zero extra lines.
-const MEGU_BANNER: &str = r#"
- __  __  _____   ____   _   _
-|  \/  || ____| / ___| | | | |
-| |\/| ||  _|  | |  _  | | | |
-| |  | || |___ | |_| | | |_| |
-|_|  |_||_____| \____|  \___/
-
-Megu v0.1.0-beta.17 - clean-room Rust Minecraft engine (1.21.1 / 26.3)
-Let's blow past 20 TPS!
-"#;
+const MEGU_BANNER: &str = concat!(
+    "\n\
+ __  __  _____   ____   _   _\n\
+|  \\/  || ____| / ___| | | | |\n\
+| |\\/| ||  _|  | |  _  | | | |\n\
+| |  | || |___ | |_| | | |_| |\n\
+|_|  |_||_____| \\____|  \\___/\n\
+\n\
+Megu v",
+    env!("CARGO_PKG_VERSION"),
+    " - clean-room Rust Minecraft engine (1.21.1 / 26.3)\n\
+Let's blow past 20 TPS!\n"
+);
 
 fn dst_check_report_json(report: &megu_core::dst_oracle::DstCampaignReport) -> String {
     format!(

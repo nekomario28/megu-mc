@@ -7,7 +7,7 @@
 #   irm https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_windows.ps1 | iex
 #
 # Options:
-#   -Version <tag>       Release tag to install (default: v0.1.0-beta.17)
+#   -Version <tag>       Release tag to install (default: latest published GitHub release)
 #   -Prism               Register the version in Prism Launcher instead
 #   -MinecraftDir <dir>  Custom .minecraft directory (Official Launcher)
 #   -Uninstall           Remove `Megu (1.21.1)` from the Official Launcher and
@@ -23,7 +23,7 @@
 # second installation behind.
 [CmdletBinding()]
 param(
-    [string]$Version = 'v0.1.0-beta.17',
+    [string]$Version = '',
     [switch]$Prism,
     [switch]$Uninstall,
     [string]$MinecraftDir = ''
@@ -31,6 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repository = 'nekomario28/megu-mc'
+$FallbackVersion = 'v0.1.0-beta.19'
 $JarName = 'megu-bootstrapper.jar'
 # Older script versions unpacked binaries here and prepended this directory to
 # the User PATH; Remove-LegacyInstall removes both so nothing stale survives.
@@ -44,6 +45,72 @@ $LegacyInstallFiles = @('megu.exe', 'megu-client-gpu.exe', 'megu-installer.exe')
 
 function Write-Status([string]$Message) {
     Write-Host "[megu-install] $Message"
+}
+
+function Compare-SemVer([string]$Left, [string]$Right) {
+    $a = $Left.TrimStart('v')
+    $b = $Right.TrimStart('v')
+    $aParts = $a -split '-', 2
+    $bParts = $b -split '-', 2
+    $aCore = @($aParts[0] -split '\.')
+    $bCore = @($bParts[0] -split '\.')
+    for ($i = 0; $i -lt 3; $i++) {
+        $av = [int64]$aCore[$i]
+        $bv = [int64]$bCore[$i]
+        if ($av -ne $bv) { return [Math]::Sign($av - $bv) }
+    }
+    $aPre = if ($aParts.Count -gt 1) { $aParts[1] } else { '' }
+    $bPre = if ($bParts.Count -gt 1) { $bParts[1] } else { '' }
+    if ($aPre -eq '' -and $bPre -eq '') { return 0 }
+    if ($aPre -eq '') { return 1 }
+    if ($bPre -eq '') { return -1 }
+    $aIds = @($aPre -split '\.')
+    $bIds = @($bPre -split '\.')
+    $max = [Math]::Max($aIds.Count, $bIds.Count)
+    for ($i = 0; $i -lt $max; $i++) {
+        if ($i -ge $aIds.Count) { return -1 }
+        if ($i -ge $bIds.Count) { return 1 }
+        $ai = $aIds[$i]; $bi = $bIds[$i]
+        if ($ai -ceq $bi) { continue }
+        $aNum = $ai -match '^[0-9]+$'
+        $bNum = $bi -match '^[0-9]+$'
+        if ($aNum -and $bNum) { return [Math]::Sign([int64]$ai - [int64]$bi) }
+        if ($aNum -and -not $bNum) { return -1 }
+        if (-not $aNum -and $bNum) { return 1 }
+        return [string]::CompareOrdinal($ai, $bi)
+    }
+    return 0
+}
+
+function Resolve-LatestVersion([string]$Repo, [string]$ArchiveTemplate, [string]$RequiredJar) {
+    $apiUrl = "https://api.github.com/repos/$Repo/releases?per_page=20"
+    $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'megu-install' }
+    try {
+        $releases = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 15 -UseBasicParsing
+    } catch {
+        Write-Status "note: could not query latest release; falling back to $FallbackVersion"
+        return $FallbackVersion
+    }
+    $best = ''
+    foreach ($rel in @($releases)) {
+        if ($rel.draft) { continue }
+        $tag = [string]$rel.tag_name
+        if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' -or $tag.Contains('..')) {
+            continue
+        }
+        $wantArchive = $ArchiveTemplate.Replace('%TAG%', $tag)
+        $assetNames = @($rel.assets | ForEach-Object { [string]$_.name })
+        if (($assetNames -contains $wantArchive) -and ($assetNames -contains $RequiredJar)) {
+            if ($best -eq '' -or (Compare-SemVer $tag $best) -gt 0) {
+                $best = $tag
+            }
+        }
+    }
+    if ($best -ne '') {
+        return $best
+    }
+    Write-Status "note: no published release matched this host's bundle; falling back to $FallbackVersion"
+    return $FallbackVersion
 }
 
 function Get-ReleaseAsset([string]$Name, [switch]$Optional) {
@@ -150,28 +217,35 @@ function Remove-LegacyInstall {
     }
 }
 
-if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' -or $Version.Contains('..')) {
-    throw "Invalid release version: $Version"
-}
-
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 switch ($architecture) {
     'X64' {
         $target = 'windows-x64'
         # The x64 bundle is repacked as a real zip under a versionless name.
-        $archiveName = 'megu-windows-x64.zip'
+        $archiveTemplate = 'megu-windows-x64.zip'
         $archiveKind = 'zip'
     }
     'Arm64' {
         $target = 'windows-arm64'
         # ARM64 is an opt-in extra lane and keeps its versioned tarball name.
-        $archiveName = "megu-$Version-windows-arm64.tar.gz"
+        $archiveTemplate = 'megu-%TAG%-windows-arm64.tar.gz'
         $archiveKind = 'tar.gz'
     }
     default {
         throw "Unsupported Windows architecture '$architecture' (supported: x64, ARM64)."
     }
 }
+
+if (-not $Version) {
+    Write-Status 'Checking latest Megu release ...'
+    $Version = Resolve-LatestVersion $Repository $archiveTemplate $JarName
+}
+
+if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' -or $Version.Contains('..')) {
+    throw "Invalid release version: $Version"
+}
+
+$archiveName = $archiveTemplate.Replace('%TAG%', $Version)
 
 $releaseUrl = "https://github.com/$Repository/releases/download/$Version"
 $work = Join-Path ([IO.Path]::GetTempPath()) ("megu-install-" + [Guid]::NewGuid().ToString('N'))

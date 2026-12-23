@@ -41,12 +41,12 @@ COMMANDS:\n\
     uninstall   Remove the Megu 1.21.1 profile from the Official Launcher\n\
 \n\
 INTERACTIVE & RUNTIME DATA:\n\
-    Running with no arguments opens the one-click GUI (or the terminal selector\n\
-    on headless terminals). The default choice installs the Minecraft 1.21.1\n\
-    version plus native client and bootstrapper only: no Python 3 and no Java 21\n\
-    are needed. Local integrated-singleplayer runtime data is opt-in and needs\n\
-    --accept-eula with --download-vanilla-server (or --vanilla-server-jar\n\
-    <path>); --no-runtime-data declares a multiplayer-only install.\n\
+    Running with no arguments opens the graphical installer (or the terminal\n\
+    selector on headless terminals) with a live progress bar. Local\n\
+    integrated-singleplayer 1.21.1 runtime data is required for client, Prism\n\
+    and server installs and needs --accept-eula with --download-vanilla-server\n\
+    (or --vanilla-server-jar <path>); pass --no-runtime-data explicitly on the\n\
+    CLI only for a deliberate headless multiplayer-only install.\n\
 \n\
 OPTIONS:\n\
     --minecraft-dir <dir>        Minecraft directory (default: OS standard)\n\
@@ -67,6 +67,7 @@ OPTIONS:\n\
     --no-profile                 Skip launcher_profiles.json edits\n\
     --non-interactive            Never prompt; require explicit mode/dir\n\
     --interactive                Force the terminal selector\n\
+    --progress-events            Emit structured progress lines for GUI frontends\n\
     --json                       Print install report as JSON\n";
 
 const VERSION: &str = concat!("megu-installer ", env!("CARGO_PKG_VERSION"));
@@ -139,6 +140,59 @@ struct Cli {
     json: bool,
     non_interactive: bool,
     interactive: bool,
+    progress_events: bool,
+}
+
+const PROGRESS_EVENT_PREFIX: &str = "@@MEGU_PROGRESS|";
+const PROGRESS_LOG_PREFIX: &str = "@@MEGU_LOG|";
+
+/// Structured single-line progress reporter consumed by the GUI frontends
+/// (Tkinter, Windows Forms, Linux zenity) when `--progress-events` is set.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProgressReporter {
+    emit_events: bool,
+}
+
+impl ProgressReporter {
+    fn new(emit_events: bool) -> Self {
+        Self { emit_events }
+    }
+
+    fn is_active(self) -> bool {
+        self.emit_events
+    }
+
+    fn stage(self, percent: u8, message: &str) {
+        if !self.emit_events {
+            return;
+        }
+        let clean = sanitize_progress_line(message);
+        println!("{PROGRESS_EVENT_PREFIX}{}|{}", percent.min(100), clean);
+        let _ = io::Write::flush(&mut io::stdout());
+    }
+
+    fn log(self, message: &str) {
+        if !self.emit_events {
+            return;
+        }
+        let clean = sanitize_progress_line(message);
+        if !clean.is_empty() {
+            println!("{PROGRESS_LOG_PREFIX}{clean}");
+            let _ = io::Write::flush(&mut io::stdout());
+        }
+    }
+}
+
+fn sanitize_progress_line(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    for c in message.chars() {
+        if c == '\r' || c == '\n' || c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_owned()
 }
 
 fn parse_installer_mc_version(value: &str) -> Result<TargetVersion, String> {
@@ -187,6 +241,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         json: false,
         non_interactive: false,
         interactive: false,
+        progress_events: false,
     };
     let mut mode_override: Option<InstallMode> = None;
     let mut seen = std::collections::HashSet::new();
@@ -216,7 +271,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             | "--no-runtime-data" => {
                 matches!(command, Command::Client | Command::Prism | Command::Server)
             }
-            "--mc-version" | "--json" => true,
+            "--mc-version" | "--json" | "--progress-events" => true,
             "--no-profile" => matches!(command, Command::Client | Command::Uninstall),
             _ => false,
         };
@@ -283,6 +338,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-runtime-data" => cli.no_runtime_data = true,
             "--no-profile" => cli.no_profile = true,
             "--json" => cli.json = true,
+            "--progress-events" => cli.progress_events = true,
             _ => unreachable!(),
         }
         index += 1;
@@ -332,6 +388,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     }
     if cli.non_interactive && cli.interactive {
         return Err("--non-interactive conflicts with --interactive".into());
+    }
+    if cli.progress_events && cli.json {
+        return Err("--progress-events conflicts with --json".into());
     }
     if cli.no_runtime_data
         && (cli.accept_eula
@@ -430,7 +489,7 @@ fn auto_discover_sibling(explicit: &Option<PathBuf>, stem: &str) -> Option<PathB
     auto_discover_sibling_in(explicit, stem, &dirs)
 }
 
-const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.17";
+const DEFAULT_RELEASE_TAG: &str = "v0.1.0-beta.19";
 const DEFAULT_GITHUB_REPO: &str = "nekomario28/megu-mc";
 /// The bootstrapper JAR asset every release publishes alongside its bundles;
 /// the install stages it under `libraries/`, so a release without it cannot
@@ -628,6 +687,8 @@ fn download_api_json(url: &str, dest: &std::path::Path) -> Option<()> {
                 "10",
                 "-H",
                 "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: megu-installer",
                 url,
                 "-o",
             ])
@@ -647,9 +708,33 @@ fn download_api_json(url: &str, dest: &std::path::Path) -> Option<()> {
                 return Some(());
             }
         }
+        let script = format!(
+            "Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 \
+             -Headers @{{Accept='application/vnd.github+json';'User-Agent'='megu-installer'}} \
+             -Uri '{}' -OutFile '{}'",
+            url.replace('\'', "''"),
+            dest.display().to_string().replace('\'', "''")
+        );
+        for shell in ["powershell", "pwsh"] {
+            let ok = std::process::Command::new(shell)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if ok && dest.is_file() {
+                return Some(());
+            }
+        }
     }
     let wget_ok = std::process::Command::new("wget")
-        .args(["-q", "--timeout=5", "--tries=1", "-O"])
+        .args([
+            "-q",
+            "--timeout=5",
+            "--tries=1",
+            "--header=Accept: application/vnd.github+json",
+            "--header=User-Agent: megu-installer",
+            "-O",
+        ])
         .arg(dest)
         .arg(url)
         .status()
@@ -715,7 +800,7 @@ fn resolve_release_tag(repo: &str, bundle: ReleaseBundle, scratch_dir: &Path) ->
         return tag;
     }
     let api_path = scratch_dir.join("releases.json");
-    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     if download_api_json(&api_url, &api_path).is_none() {
         eprintln!(
             "[megu-installer] Release lookup failed: installing {DEFAULT_RELEASE_TAG} \
@@ -841,7 +926,11 @@ fn fetch_scratch_dir() -> Option<PathBuf> {
 /// The caller decides whether to try via [`should_auto_fetch_release_bundle`];
 /// the network is skipped outright when `allow_network` is `false` or when
 /// `MEGU_NO_AUTO_FETCH` / `MEGU_OFFLINE` is set.
-fn auto_fetch_release_bundle(base_dir: &Path, allow_network: bool) -> Option<FetchedBundle> {
+fn auto_fetch_release_bundle_with_progress(
+    base_dir: &Path,
+    allow_network: bool,
+    progress: ProgressReporter,
+) -> Option<FetchedBundle> {
     if !allow_network
         || std::env::var_os("MEGU_NO_AUTO_FETCH").is_some()
         || std::env::var_os("MEGU_OFFLINE").is_some()
@@ -873,7 +962,8 @@ fn auto_fetch_release_bundle(base_dir: &Path, allow_network: bool) -> Option<Fet
         scratch_dir,
         bundle_dir: PathBuf::new(),
     };
-    let bundle_dir = fetch_release_bundle_into(&fetched.scratch_dir, bundle, &repo)?;
+    let bundle_dir =
+        fetch_release_bundle_into(&fetched.scratch_dir, bundle, &repo, progress)?;
     fetched.bundle_dir = bundle_dir;
     Some(fetched)
 }
@@ -889,8 +979,10 @@ fn fetch_release_bundle_into(
     scratch_dir: &Path,
     bundle: ReleaseBundle,
     repo: &str,
+    progress: ProgressReporter,
 ) -> Option<PathBuf> {
     let target = bundle.target();
+    progress.stage(84, "Checking latest Megu release on GitHub...");
     let tag = resolve_release_tag(repo, bundle, scratch_dir);
     let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
     let archive_name = bundle.archive_name(&tag);
@@ -906,7 +998,9 @@ fn fetch_release_bundle_into(
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
     let client_name = format!("megu-client-gpu{exe_suffix}");
 
-    eprintln!("[megu-installer] Downloading Megu {tag} ({target}) from GitHub Releases...");
+    let dl_msg = format!("Downloading Megu {tag} ({target}) from GitHub Releases...");
+    eprintln!("[megu-installer] {dl_msg}");
+    progress.stage(87, &dl_msg);
     let sums_remote = if download_release_file(&format!("{base_url}/SHA256SUMS.txt"), &sums_path)
         .is_some()
     {
@@ -936,6 +1030,7 @@ fn fetch_release_bundle_into(
         (BOOTSTRAPPER_JAR_ASSET, &dl_jar_path),
     ] {
         let url = format!("{base_url}/{remote}");
+        progress.log(&format!("Downloading {remote}..."));
         if download_release_file(&url, local).is_none() {
             eprintln!(
                 "[megu-installer] Auto-download skipped: failed to download {url} \
@@ -945,6 +1040,7 @@ fn fetch_release_bundle_into(
             return None;
         }
     }
+    progress.stage(92, "Verifying SHA-256 checksums and extracting bundle...");
     let sums_text = match std::fs::read_to_string(&sums_path) {
         Ok(text) => text,
         Err(err) => {
@@ -1417,6 +1513,13 @@ const GAME_EVENT_FREQUENCY_COUNT: usize = 55;
 /// The only producer whose artifact is read as data (`src/datapack.rs` rejects
 /// any other `generated_by`), recorded in the header.
 const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
+/// Pinned extractor versions checked by the installer's runtime validators.
+/// Unit tests parse `EXTRACTOR_VERSION = N` from the embedded Python sources
+/// and assert exact equality so an extractor bump can never ship an installer
+/// that rejects its own generated output.
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 8;
+const GRAPHICS_FACTS_EXTRACTOR_VERSION: u64 = 4;
+const WORLD_FACTS_EXTRACTOR_VERSION: u64 = 4;
 /// The `BLOCK_ENTITY_TYPE` registry size and the number of protocol states that
 /// carry a block-entity row in the pinned 1.21.1 build. `src/block_registry.rs`
 /// reads the same table, and a short one installs and silently drops block
@@ -1781,7 +1884,8 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         return false;
     };
     if asset.get("format").and_then(Json::as_f64) != Some(1.0)
-        || asset.get("extractor_version").and_then(Json::as_f64) != Some(7.0)
+        || asset.get("extractor_version").and_then(Json::as_f64)
+            != Some(BEHAVIOUR_FACTS_EXTRACTOR_VERSION as f64)
         || asset.get("generated_by").and_then(Json::as_str) != Some(BEHAVIOUR_FACTS_GENERATOR)
         || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
         || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
@@ -1818,6 +1922,18 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         {
             return false;
         }
+        // The `v8` class columns: five required per-block booleans.
+        for key in [
+            "blocksMotion",
+            "shapeCheckBlock",
+            "overridesUpdateShape",
+            "randomizableContainer",
+            "legacyIronGolemFloorBlocked",
+        ] {
+            if block.get(key).and_then(Json::as_bool).is_none() {
+                return false;
+            }
+        }
         match block.get("blockEntityType") {
             Some(megu_core::json::JsonValue::Null) | None => {}
             Some(value) if value.as_str().is_some_and(valid_namespaced_name) => {}
@@ -1841,6 +1957,68 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         };
         if open_sound.is_some() != close_sound.is_some() {
             return false;
+        }
+    }
+    fn bare_block_id(value: &Json) -> Option<&str> {
+        let text = value.as_str()?;
+        let bare = text.strip_prefix("minecraft:").unwrap_or(text);
+        valid_minecraft_name(bare).then_some(bare)
+    }
+    // The four `v8` document tables must each be present, non-empty and free of duplicates.
+    let Some(basalt) = asset
+        .get("basalt_columns_cannot_place_on")
+        .and_then(Json::as_array)
+    else {
+        return false;
+    };
+    if basalt.is_empty() {
+        return false;
+    }
+    let mut seen_basalt = std::collections::HashSet::new();
+    for entry in basalt {
+        let Some(bare) = bare_block_id(entry) else {
+            return false;
+        };
+        if !block_names.contains(bare) || !seen_basalt.insert(bare) {
+            return false;
+        }
+    }
+    let Some(blackstone) = asset
+        .get("blackstone_replacements")
+        .and_then(Json::as_object)
+    else {
+        return false;
+    };
+    if blackstone.is_empty() {
+        return false;
+    }
+    let mut replaced = std::collections::HashSet::new();
+    for (source, target) in blackstone {
+        if !replaced.insert(source.as_str()) {
+            return false;
+        }
+        let Some(bare_target) = bare_block_id(target) else {
+            return false;
+        };
+        if !block_names.contains(bare_target) {
+            return false;
+        }
+    }
+    for key in ["boss_bar_colors", "chat_formattings"] {
+        let Some(names) = asset.get(key).and_then(Json::as_array) else {
+            return false;
+        };
+        if names.is_empty() {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            let Some(text) = name.as_str() else {
+                return false;
+            };
+            if text.is_empty() || !seen.insert(text) {
+                return false;
+            }
         }
     }
     let Some(items) = asset.get("items").and_then(Json::as_array) else {
@@ -2590,7 +2768,11 @@ fn graphics_facts_asset_valid(path: &Path) -> bool {
     let Some(asset) = runtime_json_asset(path, 500_000) else {
         return false;
     };
-    if !graphics_facts_header_valid(&asset, "tools/vanilla_graphics_facts.py", 4.0) {
+    if !graphics_facts_header_valid(
+        &asset,
+        "tools/vanilla_graphics_facts.py",
+        GRAPHICS_FACTS_EXTRACTOR_VERSION as f64,
+    ) {
         return false;
     }
 
@@ -3116,7 +3298,11 @@ fn world_facts_asset_valid(path: &Path) -> bool {
     let Some(asset) = runtime_json_asset(path, 500_000) else {
         return false;
     };
-    if !graphics_facts_header_valid(&asset, "tools/vanilla_world_facts.py", 4.0) {
+    if !graphics_facts_header_valid(
+        &asset,
+        "tools/vanilla_world_facts.py",
+        WORLD_FACTS_EXTRACTOR_VERSION as f64,
+    ) {
         return false;
     }
 
@@ -4427,6 +4613,18 @@ fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
     Ok(dir.join("gen_vanilla_data.py"))
 }
 
+fn truncate_lossy_log(mut text: String, max_bytes: usize) -> String {
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("...");
+    }
+    text
+}
+
 fn command_output_lossy(output: &std::process::Output) -> String {
     let mut text = String::new();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4440,14 +4638,19 @@ fn command_output_lossy(output: &std::process::Output) -> String {
         }
         text.push_str(stderr.trim());
     }
-    if text.len() > 1200 {
-        text.truncate(1200);
-        text.push_str("...");
-    }
-    text
+    truncate_lossy_log(text, 1200)
 }
 
 fn run_python_script(script: &Path, args: &[&str]) -> io::Result<()> {
+    run_python_script_with_progress(script, args, ProgressReporter::default())
+}
+
+fn run_python_script_with_progress(
+    script: &Path,
+    args: &[&str],
+    progress: ProgressReporter,
+) -> io::Result<()> {
+    use std::io::BufRead;
     let candidates: Vec<(&str, Vec<&str>)> = if cfg!(windows) {
         vec![("py", vec!["-3"]), ("python", vec![]), ("python3", vec![])]
     } else {
@@ -4457,20 +4660,86 @@ fn run_python_script(script: &Path, args: &[&str]) -> io::Result<()> {
     for (program, prefix) in candidates {
         let mut command = std::process::Command::new(program);
         command.args(prefix).arg(script).args(args);
-        match command.output() {
-            Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => {
-                return Err(invalid_runtime(format!(
-                    "{} failed while generating runtime data: {}",
-                    script.display(),
-                    command_output_lossy(&output)
-                )));
+        if !progress.is_active() {
+            match command.output() {
+                Ok(output) if output.status.success() => return Ok(()),
+                Ok(output) => {
+                    return Err(invalid_runtime(format!(
+                        "{} failed while generating runtime data: {}",
+                        script.display(),
+                        command_output_lossy(&output)
+                    )));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    not_found.push(program.to_owned());
+                }
+                Err(err) => return Err(err),
             }
+            continue;
+        }
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 not_found.push(program.to_owned());
+                continue;
             }
             Err(err) => return Err(err),
+        };
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        progress.log(trimmed);
+                        if buf.len() < 4096 {
+                            if !buf.is_empty() {
+                                buf.push('\n');
+                            }
+                            buf.push_str(trimmed);
+                        }
+                    }
+                }
+                buf
+            })
+        });
+        let mut out_buf = String::new();
+        if let Some(stdout) = child.stdout.take() {
+            for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    progress.log(trimmed);
+                    if out_buf.len() < 4096 {
+                        if !out_buf.is_empty() {
+                            out_buf.push('\n');
+                        }
+                        out_buf.push_str(trimmed);
+                    }
+                }
+            }
         }
+        let status = child.wait()?;
+        let err_buf = stderr_handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        let mut combined = out_buf;
+        if !err_buf.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&err_buf);
+        }
+        return Err(invalid_runtime(format!(
+            "{} failed while generating runtime data: {}",
+            script.display(),
+            truncate_lossy_log(combined, 1200)
+        )));
     }
     Err(invalid_runtime(format!(
         "Python 3 is required for first-run vanilla-data generation but none of [{}] was found",
@@ -4870,7 +5139,26 @@ fn move_runtime_output(stage: &Path, root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
+fn prune_abandoned_data_stages(runtime_cache: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        if file_type.is_dir() && name.to_string_lossy().starts_with("data-stage-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn generate_runtime_data(
+    cli: &Cli,
+    root: &Path,
+    progress: ProgressReporter,
+) -> io::Result<()> {
     prepare_runtime_root(root)?;
     let runtime_cache = root.join("megu-runtime");
     ensure_real_directory(&runtime_cache)?;
@@ -4885,6 +5173,7 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
     }
     std::fs::create_dir_all(&stage)?;
 
+    progress.stage(12, "Preparing official Minecraft 1.21.1 server jar...");
     let jar = acquire_vanilla_server_jar(cli, &runtime_cache)?;
     let generator = write_embedded_python_tools(&tools_dir)?;
     let stage_string = stage.to_string_lossy().into_owned();
@@ -4912,14 +5201,20 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    run_python_script(&generator, &generator_arg_refs)?;
+    progress.stage(
+        22,
+        "Extracting vanilla 1.21.1 registries and datapack (Java)...",
+    );
+    run_python_script_with_progress(&generator, &generator_arg_refs, progress)?;
 
+    progress.stage(45, "Preparing block registry metadata (blocks.json)...");
     let blocks_json = acquire_blocks_json(cli, &runtime_cache)?;
     let block_exporter = tools_dir.join("export_block_registry_assets.py");
     let stage_assets = stage.join("assets");
     let stage_assets_string = stage_assets.to_string_lossy().into_owned();
     let blocks_string = blocks_json.to_string_lossy().into_owned();
-    run_python_script(
+    progress.stage(50, "Exporting block, item, and behaviour facts...");
+    run_python_script_with_progress(
         &block_exporter,
         &[
             "--jar",
@@ -4929,6 +5224,7 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
             "--out-dir",
             &stage_assets_string,
         ],
+        progress,
     )?;
     let missing_before_capture = missing_runtime_data(&stage)
         .into_iter()
@@ -4944,7 +5240,12 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
     let capture = tools_dir.join("capture_config_packets.py");
     let config_out = stage.join("config_packets.bin");
     let config_string = config_out.to_string_lossy().into_owned();
-    run_python_script(&capture, &[&jar_string, &config_string, "--accept-eula"])?;
+    progress.stage(66, "Capturing Minecraft 1.21.1 protocol config packets...");
+    run_python_script_with_progress(
+        &capture,
+        &[&jar_string, &config_string, "--accept-eula"],
+        progress,
+    )?;
 
     let missing = missing_runtime_data(&stage);
     if !missing.is_empty() {
@@ -4953,11 +5254,13 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
             missing.join(", ")
         )));
     }
+    progress.stage(75, "Installing validated 1.21.1 runtime data...");
     move_runtime_output(&stage, root)?;
     // Client graphics/world facts are best-effort: move_runtime_output has
     // already relocated blocks_1211.json and datapacks/vanilla, so restage
     // the extractor inputs and let the world extractor cross-check biomes
     // against the freshly installed pack.
+    progress.stage(79, "Generating client graphics and world facts...");
     let (minecraft_dirs, prism_instances_dirs) = client_facts_probe_dirs(cli, root);
     let facts_result = prepare_client_facts_stage(&stage, root).and_then(|()| {
         generate_client_facts_in_stage(
@@ -4974,19 +5277,28 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
     }
     install_client_facts_artifacts(&stage, root);
     // The stage is installer-owned scratch space. Keep it on failure for
-    // diagnostics, but do not leave duplicate reports/test vectors behind after
-    // the validated outputs have been moved into the runtime root.
+    // diagnostics, but remove it (and any abandoned stages from earlier
+    // failed runs) once the validated outputs have moved into place.
     let _ = std::fs::remove_dir_all(&stage);
+    prune_abandoned_data_stages(&runtime_cache);
     Ok(())
 }
 
-fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
+fn ensure_runtime_data_with_progress(
+    cli: &Cli,
+    root: &Path,
+    progress: ProgressReporter,
+) -> io::Result<bool> {
+    progress.stage(5, "Checking existing Minecraft 1.21.1 runtime data...");
     let missing = missing_runtime_data(root);
     if missing.is_empty() {
+        progress.stage(55, "Minecraft 1.21.1 runtime data is already up to date.");
+        progress.stage(78, "Checking client graphics and world facts...");
         ensure_client_facts(cli, root);
         return Ok(false);
     }
     if cli.no_runtime_data {
+        progress.stage(55, "Skipping runtime data (--no-runtime-data).");
         return Ok(false);
     }
     if !cli.accept_eula {
@@ -5002,7 +5314,7 @@ fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
             missing.join(", ")
         )));
     }
-    generate_runtime_data(cli, root)?;
+    generate_runtime_data(cli, root, progress)?;
     let remaining = missing_runtime_data(root);
     if remaining.is_empty() {
         Ok(true)
@@ -5359,13 +5671,6 @@ fn prompt_yes_no_default_yes(prompt: &str) -> io::Result<bool> {
     prompt_yes_no_default(prompt, true)
 }
 
-/// Opt-in prompt for the optional local singleplayer runtime data: pressing
-/// Enter keeps the install to the Minecraft 1.21.1 version + native client, so
-/// nothing needs Python 3 or Java 21.
-fn prompt_yes_no_default_no(prompt: &str) -> io::Result<bool> {
-    prompt_yes_no_default(prompt, false)
-}
-
 /// Interactive directory prompt: the native OS folder picker runs first;
 /// when it is unavailable or cancelled the user types a path (empty input
 /// keeps `default`). The result is validated like any `--dir` value.
@@ -5425,6 +5730,7 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
         json: false,
         non_interactive: false,
         interactive: false,
+        progress_events: false,
     };
     loop {
         println!("Megu Installer (Minecraft 1.21.1)");
@@ -5444,49 +5750,67 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
                     .unwrap_or_else(|_| PathBuf::from(".minecraft"));
                 let dir = prompt_directory("Minecraft folder", &detected)
                     .map_err(|err| format!("cannot pick folder: {err}"))?;
-                let accept = prompt_yes_no_default_no(
-                    "Also generate local singleplayer data (requires Python 3 + Java 21, accepts Minecraft EULA)",
+                let accept = prompt_yes_no_default_yes(
+                    "Accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download & generate required local 1.21.1 data (requires Python 3 + Java 21)?",
                 )
                 .map_err(|err| format!("cannot read EULA answer: {err}"))?;
+                if !accept {
+                    println!(
+                        "Install cancelled: local 1.21.1 runtime data is required for singleplayer \
+                         (use `megu-installer client --no-runtime-data` explicitly for multiplayer-only)."
+                    );
+                    return Ok(None);
+                }
                 // Accepting the detected default keeps auto-discovery and
                 // the release-bundle auto-fetch enabled.
                 if dir != detected {
                     cli.minecraft_dir = Some(dir);
                 }
                 cli.command = Command::Client;
-                cli.accept_eula = accept;
-                cli.download_vanilla_server = accept;
-                cli.no_runtime_data = !accept;
+                cli.accept_eula = true;
+                cli.download_vanilla_server = true;
+                cli.no_runtime_data = false;
             }
             "2" | "prism" => {
                 let detected = installer::detect_prism_instances_dir()
                     .unwrap_or_else(|_| PathBuf::from("instances"));
                 let dir = prompt_directory("Prism instances folder", &detected)
                     .map_err(|err| format!("cannot pick folder: {err}"))?;
-                let accept = prompt_yes_no_default_no(
-                    "Also generate local singleplayer data (requires Python 3 + Java 21, accepts Minecraft EULA)",
+                let accept = prompt_yes_no_default_yes(
+                    "Accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download & generate required local 1.21.1 data (requires Python 3 + Java 21)?",
                 )
                 .map_err(|err| format!("cannot read EULA answer: {err}"))?;
+                if !accept {
+                    println!(
+                        "Install cancelled: local 1.21.1 runtime data is required for singleplayer \
+                         (use `megu-installer prism --no-runtime-data` explicitly for multiplayer-only)."
+                    );
+                    return Ok(None);
+                }
                 if dir != detected {
                     cli.instances_dir = Some(dir);
                 }
                 cli.command = Command::Prism;
-                cli.accept_eula = accept;
-                cli.download_vanilla_server = accept;
-                cli.no_runtime_data = !accept;
+                cli.accept_eula = true;
+                cli.download_vanilla_server = true;
+                cli.no_runtime_data = false;
             }
             "3" | "server" => {
                 let dir = prompt_directory("Server folder", &default_server_dir())
                     .map_err(|err| format!("cannot pick folder: {err}"))?;
                 let accept = prompt_yes_no_default_yes(
-                    "Accept Minecraft EULA and download official 1.21.1 server data?",
+                    "Accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download & generate required 1.21.1 server data (requires Python 3 + Java 21)?",
                 )
                 .map_err(|err| format!("cannot read EULA answer: {err}"))?;
+                if !accept {
+                    println!("Install cancelled: Minecraft 1.21.1 runtime data is required.");
+                    return Ok(None);
+                }
                 cli.command = Command::Server;
                 cli.dir = Some(dir);
-                cli.accept_eula = accept;
-                cli.download_vanilla_server = accept;
-                cli.no_runtime_data = !accept;
+                cli.accept_eula = true;
+                cli.download_vanilla_server = true;
+                cli.no_runtime_data = false;
             }
             "4" | "portable" => {
                 let dir = prompt_directory("Portable folder", &default_portable_dir())
@@ -5504,33 +5828,165 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
     }
 }
 
+enum GuiOutcome {
+    /// The GUI already ran the install inline with its live progress bar.
+    Handled(ExitCode),
+    /// A fallback dialog (zenity/kdialog/osascript) returned a selection for Rust to run.
+    RunCli(Cli),
+    /// The user cancelled the dialog.
+    Cancelled,
+}
+
+fn gui_completion_message(cli: &Cli) -> String {
+    match cli.command {
+        Command::Uninstall => format!(
+            "Uninstalled Megu for Minecraft {}.",
+            cli.mc_version.id()
+        ),
+        Command::Client => format!(
+            "Installed Megu for Minecraft {}.\n\nOpen the Minecraft Launcher, pick the \
+             version \"Megu ({})\" and press Play.",
+            cli.mc_version.id(),
+            cli.mc_version.id()
+        ),
+        Command::Prism => format!(
+            "Installed Megu for Minecraft {}.\n\nOpen Prism Launcher, pick the instance \
+             \"{}\" and press Launch.",
+            cli.mc_version.id(),
+            installer::prism_instance_name(cli.mc_version)
+        ),
+        _ => format!(
+            "Installed Megu ({}) for Minecraft {}.",
+            cli.command.name(),
+            cli.mc_version.id()
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_with_zenity_progress(cli: &Cli) -> Option<Result<(), String>> {
+    use std::io::{BufRead, Write};
+    let exe = std::env::current_exe().ok()?;
+    let mut args = vec![cli.command.name().to_owned()];
+    match cli.command {
+        Command::Client | Command::Uninstall => {
+            if let Some(dir) = &cli.minecraft_dir {
+                args.push("--minecraft-dir".to_owned());
+                args.push(dir.display().to_string());
+            }
+        }
+        Command::Prism => {
+            if let Some(dir) = &cli.instances_dir {
+                args.push("--instances-dir".to_owned());
+                args.push(dir.display().to_string());
+            }
+        }
+        Command::Server | Command::Portable => {
+            if let Some(dir) = &cli.dir {
+                args.push("--dir".to_owned());
+                args.push(dir.display().to_string());
+            }
+        }
+    }
+    if cli.accept_eula {
+        args.push("--accept-eula".to_owned());
+    }
+    if cli.download_vanilla_server {
+        args.push("--download-vanilla-server".to_owned());
+    }
+    if cli.no_runtime_data {
+        args.push("--no-runtime-data".to_owned());
+    }
+    args.push("--progress-events".to_owned());
+
+    let mut zenity = std::process::Command::new("zenity")
+        .args([
+            "--progress",
+            "--title=Megu Installer — Minecraft 1.21.1",
+            "--text=Starting Megu 1.21.1 installation...",
+            "--percentage=0",
+            "--auto-close",
+            "--width=480",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut z_in = zenity.stdin.take();
+    let mut child = match std::process::Command::new(&exe)
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            drop(z_in);
+            let _ = zenity.kill();
+            let _ = zenity.wait();
+            return Some(Err(err.to_string()));
+        }
+    };
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut last = String::new();
+            for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    last = trimmed.to_owned();
+                }
+            }
+            last
+        })
+    });
+    if let Some(stdout) = child.stdout.take() {
+        for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix(PROGRESS_EVENT_PREFIX) {
+                if let Some((pct, msg)) = rest.split_once('|') {
+                    if let Some(stdin) = z_in.as_mut() {
+                        if writeln!(stdin, "{pct}\n# {msg}").is_err() || stdin.flush().is_err() {
+                            // User cancelled the zenity progress dialog.
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let status = child.wait();
+    if let Some(mut stdin) = z_in {
+        let _ = writeln!(stdin, "100");
+        let _ = stdin.flush();
+    }
+    let _ = zenity.wait();
+    let last_err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    match status {
+        Ok(st) if st.success() => Some(Ok(())),
+        Ok(st) => Some(Err(if last_err.is_empty() {
+            format!("installer exited with status {st}")
+        } else {
+            last_err
+        })),
+        Err(err) => Some(Err(err.to_string())),
+    }
+}
+
 fn finish_gui_run(cli: &Cli) -> ExitCode {
-    match run(cli) {
+    #[cfg(target_os = "linux")]
+    let run_result: Result<(), String> = match run_with_zenity_progress(cli) {
+        Some(res) => res,
+        None => run(cli).map_err(|err| err.to_string()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let run_result: Result<(), String> = run(cli).map_err(|err| err.to_string());
+
+    match run_result {
         Ok(()) => {
-            let msg = match cli.command {
-                Command::Uninstall => format!(
-                    "Uninstalled Megu for Minecraft {}.",
-                    cli.mc_version.id()
-                ),
-                Command::Client => format!(
-                    "Installed Megu for Minecraft {}.\n\nOpen the Minecraft Launcher, pick the \
-                     version \"Megu ({})\" and press Play.",
-                    cli.mc_version.id(),
-                    cli.mc_version.id()
-                ),
-                Command::Prism => format!(
-                    "Installed Megu for Minecraft {}.\n\nOpen Prism Launcher, pick the instance \
-                     \"{}\" and press Launch.",
-                    cli.mc_version.id(),
-                    installer::prism_instance_name(cli.mc_version)
-                ),
-                _ => format!(
-                    "Installed Megu ({}) for Minecraft {}.",
-                    cli.command.name(),
-                    cli.mc_version.id()
-                ),
-            };
-            show_gui_message("Megu Installer", &msg, false);
+            show_gui_message("Megu Installer", &gui_completion_message(cli), false);
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -5547,8 +6003,9 @@ fn finish_gui_run(cli: &Cli) -> ExitCode {
 fn run_empty_args() -> ExitCode {
     if should_autolaunch_gui() {
         match launch_gui_dialog() {
-            Ok(Some(cli)) => return finish_gui_run(&cli),
-            Ok(None) => return ExitCode::SUCCESS,
+            Ok(GuiOutcome::Handled(code)) => return code,
+            Ok(GuiOutcome::RunCli(cli)) => return finish_gui_run(&cli),
+            Ok(GuiOutcome::Cancelled) => return ExitCode::SUCCESS,
             Err(_) => {
                 // No GUI toolkit: fall through to the terminal selector.
             }
@@ -5593,19 +6050,27 @@ fn run_empty_args() -> ExitCode {
     }
 }
 
+fn auto_fetch_network_enabled(allow_auto_fetch: bool) -> bool {
+    allow_auto_fetch
+        && std::env::var_os("MEGU_NO_AUTO_FETCH").is_none()
+        && std::env::var_os("MEGU_OFFLINE").is_none()
+}
+
 fn run(cli: &Cli) -> std::io::Result<()> {
     run_with_auto_fetch(cli, true)
 }
 
 fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()> {
     debug_assert!(!(cli.interactive && cli.non_interactive));
+    let progress = ProgressReporter::new(cli.progress_events);
+    progress.stage(0, "Starting Megu 1.21.1 installation...");
     match cli.command {
         Command::Client => {
             let mc_dir = match &cli.minecraft_dir {
                 Some(dir) => dir.clone(),
                 None => installer::detect_minecraft_dir()?,
             };
-            ensure_runtime_data(cli, &mc_dir)?;
+            ensure_runtime_data_with_progress(cli, &mc_dir, progress)?;
             let mut bootstrap_jar =
                 auto_discover_sibling(&cli.bootstrap_jar, "megu-bootstrapper.jar");
             let mut client_bin = auto_discover_sibling(&cli.client_bin, "megu-client-gpu");
@@ -5613,12 +6078,14 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
             // install below so the staged JAR and client binary are copied out
             // of it before its `Drop` deletes it.
             let mut fetched = None;
-            if should_auto_fetch_release_bundle(
+            let needs_fetch = should_auto_fetch_release_bundle(
                 cli.no_profile,
                 bootstrap_jar.is_some(),
                 client_bin.is_some(),
-            ) {
-                fetched = auto_fetch_release_bundle(&mc_dir, allow_auto_fetch);
+            );
+            if needs_fetch {
+                fetched =
+                    auto_fetch_release_bundle_with_progress(&mc_dir, allow_auto_fetch, progress);
                 if let Some(bundle) = &fetched {
                     let dirs = vec![bundle.bundle_dir.clone()];
                     if bootstrap_jar.is_none() {
@@ -5632,9 +6099,17 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
                         client_bin =
                             auto_discover_sibling_in(&cli.client_bin, "megu-client-gpu", &dirs);
                     }
+                } else if auto_fetch_network_enabled(allow_auto_fetch)
+                    && (cli.progress_events || cli.download_vanilla_server)
+                {
+                    return Err(io::Error::other(
+                        "failed to download and verify the Megu release bundle from GitHub Releases; \
+                         check network access (curl/wget) or pass --client-bin and --bootstrap-jar explicitly",
+                    ));
                 }
             }
             if !cli.no_profile {
+                progress.stage(95, "Staging native client and server binaries...");
                 if let Some(ref src_client) = client_bin {
                     client_bin = Some(stage_into_mc_bin_dir(&mc_dir, src_client)?);
                 }
@@ -5645,6 +6120,7 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
                 client_bin,
                 client_sha256: cli.client_sha256.clone(),
             };
+            progress.stage(98, "Registering Minecraft Launcher profile...");
             let report = installer::install_client(
                 &mc_dir,
                 &options,
@@ -5653,6 +6129,7 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
             )?;
             drop(fetched);
             prune_legacy_bundle_caches(&mc_dir);
+            progress.stage(100, "Installation complete!");
             emit(cli, &mc_dir.display().to_string(), &report);
             Ok(())
         }
@@ -5664,7 +6141,7 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
             let runtime_root = instances
                 .join(installer::prism_instance_name(cli.mc_version))
                 .join(".minecraft");
-            ensure_runtime_data(cli, &runtime_root)?;
+            ensure_runtime_data_with_progress(cli, &runtime_root, progress)?;
             let mut bootstrap_jar =
                 auto_discover_sibling(&cli.bootstrap_jar, "megu-bootstrapper.jar");
             let mut client_bin = auto_discover_sibling(&cli.client_bin, "megu-client-gpu");
@@ -5672,12 +6149,17 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
             // instance copies the JAR and the native client before the scratch
             // directory disappears.
             let mut fetched = None;
-            if should_auto_fetch_release_bundle(
+            let needs_fetch = should_auto_fetch_release_bundle(
                 cli.no_profile,
                 bootstrap_jar.is_some(),
                 client_bin.is_some(),
-            ) {
-                fetched = auto_fetch_release_bundle(&instances, allow_auto_fetch);
+            );
+            if needs_fetch {
+                fetched = auto_fetch_release_bundle_with_progress(
+                    &instances,
+                    allow_auto_fetch,
+                    progress,
+                );
                 if let Some(bundle) = &fetched {
                     let dirs = vec![bundle.bundle_dir.clone()];
                     if bootstrap_jar.is_none() {
@@ -5691,11 +6173,19 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
                         client_bin =
                             auto_discover_sibling_in(&cli.client_bin, "megu-client-gpu", &dirs);
                     }
+                } else if auto_fetch_network_enabled(allow_auto_fetch)
+                    && (cli.progress_events || cli.download_vanilla_server)
+                {
+                    return Err(io::Error::other(
+                        "failed to download and verify the Megu release bundle from GitHub Releases; \
+                         check network access (curl/wget) or pass --client-bin and --bootstrap-jar explicitly",
+                    ));
                 }
             }
             // Mirror the client lane: pin the native client to a copy inside the
             // instance, so cleaning `Downloads` never breaks the Prism instance.
             if !cli.no_profile {
+                progress.stage(95, "Staging native client and server binaries...");
                 if let Some(ref src_client) = client_bin {
                     client_bin = Some(stage_into_mc_bin_dir(&runtime_root, src_client)?);
                 }
@@ -5706,15 +6196,18 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
                 client_bin,
                 client_sha256: cli.client_sha256.clone(),
             };
+            progress.stage(98, "Creating Prism Launcher instance...");
             let report = installer::install_prism(&instances, &options)?;
             drop(fetched);
             prune_legacy_bundle_caches(&instances);
+            progress.stage(100, "Installation complete!");
             emit(cli, &instances.display().to_string(), &report);
             Ok(())
         }
         Command::Server => {
             let dir = cli.dir.clone().unwrap_or_default();
-            ensure_runtime_data(cli, &dir)?;
+            ensure_runtime_data_with_progress(cli, &dir, progress)?;
+            progress.stage(88, "Creating dedicated server files and launch scripts...");
             let options = ServerInstallOptions {
                 mc_version: cli.mc_version,
                 server_bin: auto_discover_sibling(&cli.server_bin, "megu"),
@@ -5723,6 +6216,7 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
             report
                 .actions
                 .extend(stage_server_extras(&dir)?);
+            progress.stage(100, "Installation complete!");
             emit(cli, &dir.display().to_string(), &report);
             if !cli.json {
                 println!("Next steps:");
@@ -5734,7 +6228,9 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
         }
         Command::Portable => {
             let dir = cli.dir.clone().unwrap_or_default();
+            progress.stage(40, "Staging portable Megu binaries...");
             let report = install_portable(&dir, cli)?;
+            progress.stage(100, "Portable bundle ready!");
             emit(cli, &dir.display().to_string(), &report);
             if !cli.json {
                 println!("Portable install ready in {}", dir.display());
@@ -5747,12 +6243,14 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
                 Some(dir) => dir.clone(),
                 None => installer::detect_minecraft_dir()?,
             };
+            progress.stage(50, "Removing Megu 1.21.1 launcher profile...");
             let report = installer::uninstall_client(
                 &mc_dir,
                 cli.mc_version,
                 !cli.no_profile,
                 &installer::iso_utc_now(),
             )?;
+            progress.stage(100, "Uninstall complete!");
             emit(cli, &mc_dir.display().to_string(), &report);
             Ok(())
         }
@@ -5800,6 +6298,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             json: false,
             non_interactive: false,
             interactive: false,
+            progress_events: false,
         },
         "prism" => Cli {
             command: Command::Prism,
@@ -5820,6 +6319,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             json: false,
             non_interactive: false,
             interactive: false,
+            progress_events: false,
         },
         "server" => Cli {
             command: Command::Server,
@@ -5840,6 +6340,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             json: false,
             non_interactive: false,
             interactive: false,
+            progress_events: false,
         },
         "portable" => Cli {
             command: Command::Portable,
@@ -5860,6 +6361,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             json: false,
             non_interactive: false,
             interactive: false,
+            progress_events: false,
         },
         "uninstall" => Cli {
             command: Command::Uninstall,
@@ -5880,31 +6382,53 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             json: false,
             non_interactive: false,
             interactive: false,
+            progress_events: false,
         },
         other => return Err(format!("unknown GUI mode: {other}")),
     };
     Ok(Some(cli))
 }
 
-const TKINTER_GUI_SCRIPT: &str = r#"
-import sys, tkinter as tk
-from tkinter import ttk, filedialog
+fn parse_gui_outcome(raw: &str) -> Result<GuiOutcome, String> {
+    let last_line = raw
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    if last_line == "GUI_HANDLED|0" {
+        return Ok(GuiOutcome::Handled(ExitCode::SUCCESS));
+    }
+    if last_line.starts_with("GUI_HANDLED|") {
+        return Ok(GuiOutcome::Handled(ExitCode::FAILURE));
+    }
+    match parse_gui_selection(last_line)? {
+        Some(cli) => Ok(GuiOutcome::RunCli(cli)),
+        None => Ok(GuiOutcome::Cancelled),
+    }
+}
 
-mc_dir, prism_dir, srv_dir, portable_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+const TKINTER_GUI_SCRIPT: &str = r#"
+import queue, subprocess, sys, threading, tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+mc_dir, prism_dir, srv_dir, portable_dir, installer_exe = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+)
 root = tk.Tk()
 root.title("Megu Installer — Minecraft 1.21.1")
-root.geometry("500x430")
+root.geometry("560x560")
 root.resizable(False, False)
 
-pad = {"padx": 14, "pady": 6}
-ttk.Label(root, text="Megu Installer", font=("Sans", 13, "bold")).pack(anchor="w", padx=14, pady=(14, 0))
-ttk.Label(root, text="Minecraft 1.21.1").pack(anchor="w", padx=14, pady=(0, 6))
+pad = {"padx": 14, "pady": 5}
+ttk.Label(root, text="Megu Installer", font=("Sans", 13, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
+ttk.Label(root, text="Minecraft 1.21.1").pack(anchor="w", padx=14, pady=(0, 4))
 
 mode_var = tk.StringVar(value="client")
 dir_var = tk.StringVar(value=mc_dir)
-# Unchecked by default: the plain version install needs neither Python 3 nor
-# Java 21, so it works on any machine with one click.
-local_data_var = tk.BooleanVar(value=False)
+# Required for client/prism/server: singleplayer runtime data is mandatory and
+# needs explicit Minecraft EULA acceptance before the Install button unlocks.
+eula_var = tk.BooleanVar(value=False)
 
 modes = [
     ("Install Megu 1.21.1 — Official Launcher", "client"),
@@ -5923,21 +6447,81 @@ for label, val in modes:
 
 frame_d = ttk.LabelFrame(root, text="Install Folder", padding=(10, 6))
 frame_d.pack(fill="x", **pad)
-ttk.Entry(frame_d, textvariable=dir_var, width=44).pack(side="left", fill="x", expand=True)
+entry_dir = ttk.Entry(frame_d, textvariable=dir_var, width=48)
+entry_dir.pack(side="left", fill="x", expand=True)
 def browse():
     p = filedialog.askdirectory(initialdir=dir_var.get() or ".")
     if p:
         dir_var.set(p)
-ttk.Button(frame_d, text="Browse...", command=browse).pack(side="left", padx=(6, 0))
+btn_browse = ttk.Button(frame_d, text="Browse...", command=browse)
+btn_browse.pack(side="left", padx=(6, 0))
 
-frame_o = ttk.LabelFrame(root, text="Optional", padding=(10, 6))
-frame_o.pack(fill="x", **pad)
-chk_local = ttk.Checkbutton(
-    frame_o,
-    text="Also generate local singleplayer data\n(requires Python 3 + Java 21, accepts Minecraft EULA)",
-    variable=local_data_var,
+frame_req = ttk.LabelFrame(root, text="Required — Minecraft 1.21.1 Runtime Data", padding=(10, 6))
+frame_req.pack(fill="x", **pad)
+chk_eula = ttk.Checkbutton(
+    frame_req,
+    text="I accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download &\n"
+         "generate required local 1.21.1 game data (requires Python 3 + Java 21)",
+    variable=eula_var,
 )
-chk_local.pack(anchor="w", pady=1)
+chk_eula.pack(anchor="w", pady=1)
+
+frame_p = ttk.LabelFrame(root, text="Progress", padding=(10, 6))
+frame_p.pack(fill="both", expand=True, **pad)
+row_status = ttk.Frame(frame_p)
+row_status.pack(fill="x")
+status_var = tk.StringVar(value="Accept the Minecraft EULA above to install.")
+pct_var = tk.StringVar(value="0%")
+ttk.Label(row_status, textvariable=status_var).pack(side="left", anchor="w")
+ttk.Label(row_status, textvariable=pct_var, width=5, anchor="e").pack(side="right")
+
+progress_var = tk.DoubleVar(value=0.0)
+progress_bar = ttk.Progressbar(
+    frame_p, orient="horizontal", mode="determinate", maximum=100.0, variable=progress_var
+)
+progress_bar.pack(fill="x", pady=(4, 6))
+
+log_wrap = ttk.Frame(frame_p)
+log_wrap.pack(fill="both", expand=True)
+log_text = tk.Text(log_wrap, height=5, state="disabled", wrap="word", font=("TkFixedFont", 8))
+log_scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=log_text.yview)
+log_text.configure(yscrollcommand=log_scroll.set)
+log_text.pack(side="left", fill="both", expand=True)
+log_scroll.pack(side="right", fill="y")
+
+def append_log(line):
+    log_text.configure(state="normal")
+    log_text.insert("end", line + "\n")
+    log_text.see("end")
+    log_text.configure(state="disabled")
+
+result = ["CANCEL"]
+state = {"proc": None, "running": False, "q": queue.Queue(), "last_err": ""}
+
+def needs_eula():
+    return mode_var.get() in ("client", "prism", "server")
+
+def update_controls():
+    if state["running"]:
+        for rb in mode_buttons:
+            rb.configure(state="disabled")
+        entry_dir.configure(state="disabled")
+        btn_browse.configure(state="disabled")
+        chk_eula.configure(state="disabled")
+        btn_install.configure(state="disabled")
+        return
+    for rb in mode_buttons:
+        rb.configure(state="normal")
+    entry_dir.configure(state="normal")
+    btn_browse.configure(state="normal")
+    req = needs_eula()
+    chk_eula.configure(state="normal" if req else "disabled")
+    ready = (not req) or eula_var.get()
+    btn_install.configure(state="normal" if ready else "disabled")
+    if progress_var.get() == 0.0:
+        status_var.set(
+            "Ready to install." if ready else "Accept the Minecraft EULA above to install."
+        )
 
 def on_mode_change():
     m = mode_var.get()
@@ -5949,25 +6533,160 @@ def on_mode_change():
         dir_var.set(srv_dir)
     elif m == "portable":
         dir_var.set(portable_dir)
-    chk_local.configure(state="normal" if m in ("client", "prism", "server") else "disabled")
+    update_controls()
 
 for rb in mode_buttons:
     rb.configure(command=on_mode_change)
+chk_eula.configure(command=update_controls)
 
-result = ["CANCEL"]
-def do_ok():
+def completion_text(m):
+    if m == "uninstall":
+        return "Uninstalled Megu for Minecraft 1.21.1."
+    if m == "client":
+        return (
+            "Installed Megu for Minecraft 1.21.1.\n\n"
+            'Open the Minecraft Launcher, pick the version "Megu (1.21.1)" and press Play.'
+        )
+    if m == "prism":
+        return (
+            "Installed Megu for Minecraft 1.21.1.\n\n"
+            'Open Prism Launcher, pick the instance "Megu-1.21.1" and press Launch.'
+        )
+    return f"Installed Megu ({m}) for Minecraft 1.21.1."
+
+def poll_install():
+    q = state["q"]
+    done_code = None
+    while True:
+        try:
+            kind, payload = q.get_nowait()
+        except queue.Empty:
+            break
+        if kind == "line":
+            line = payload
+            if line.startswith("@@MEGU_PROGRESS|"):
+                parts = line.split("|", 2)
+                if len(parts) == 3:
+                    try:
+                        pct = max(0, min(100, int(parts[1])))
+                    except ValueError:
+                        pct = int(progress_var.get())
+                    progress_var.set(float(pct))
+                    pct_var.set(f"{pct}%")
+                    status_var.set(parts[2])
+                    append_log(f"[{pct}%] {parts[2]}")
+            elif line.startswith("@@MEGU_LOG|"):
+                append_log(line[len("@@MEGU_LOG|"):])
+            else:
+                append_log(line)
+                if line.startswith("megu-installer:"):
+                    state["last_err"] = line[len("megu-installer:"):].strip()
+                elif line.strip():
+                    state["last_err"] = line.strip()
+        elif kind == "done":
+            done_code = payload
+    if done_code is not None:
+        state["running"] = False
+        state["proc"] = None
+        m = mode_var.get()
+        if done_code == 0:
+            progress_var.set(100.0)
+            pct_var.set("100%")
+            status_var.set("Installation complete!")
+            result[0] = "GUI_HANDLED|0"
+            btn_cancel.configure(text="Close")
+            btn_install.configure(text="Installed", state="disabled")
+            messagebox.showinfo("Megu Installer", completion_text(m))
+            root.destroy()
+            return
+        else:
+            status_var.set("Install failed.")
+            result[0] = "GUI_HANDLED|1"
+            btn_install.configure(text="Retry")
+            update_controls()
+            err_msg = state["last_err"] or f"Installer exited with code {done_code}."
+            messagebox.showerror("Megu Installer — Error", f"Install failed:\n\n{err_msg}")
+            return
+    if state["running"]:
+        root.after(50, poll_install)
+
+def do_install():
+    if state["running"]:
+        return
     m = mode_var.get()
-    wants_local = m in ("client", "prism", "server") and local_data_var.get()
-    rt = "1" if wants_local else "mp"
-    result[0] = f"{m}|1.21.1|{dir_var.get()}|{rt}"
-    root.destroy()
+    if needs_eula() and not eula_var.get():
+        messagebox.showerror(
+            "Megu Installer",
+            "Local 1.21.1 runtime data is required. Accept the Minecraft EULA to continue.",
+        )
+        return
+    target = dir_var.get().strip()
+    cmd = [installer_exe, m]
+    if target:
+        if m in ("client", "uninstall"):
+            cmd += ["--minecraft-dir", target]
+        elif m == "prism":
+            cmd += ["--instances-dir", target]
+        else:
+            cmd += ["--dir", target]
+    if m in ("client", "prism", "server"):
+        cmd += ["--accept-eula", "--download-vanilla-server"]
+    cmd += ["--progress-events"]
+
+    log_text.configure(state="normal")
+    log_text.delete("1.0", "end")
+    log_text.configure(state="disabled")
+    progress_var.set(2.0)
+    pct_var.set("2%")
+    status_var.set("Starting Megu 1.21.1 installation...")
+    state["last_err"] = ""
+    state["running"] = True
+    btn_install.configure(text="Installing...")
+    update_controls()
+
+    def worker():
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            state["proc"] = proc
+            if proc.stdout is not None:
+                for raw in proc.stdout:
+                    state["q"].put(("line", raw.rstrip("\r\n")))
+            rc = proc.wait()
+            state["q"].put(("done", rc))
+        except Exception as exc:
+            state["q"].put(("line", f"megu-installer: {exc}"))
+            state["q"].put(("done", 1))
+
+    threading.Thread(target=worker, daemon=True).start()
+    root.after(50, poll_install)
+
 def do_cancel():
+    proc = state["proc"]
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
     root.destroy()
+
+root.protocol("WM_DELETE_WINDOW", do_cancel)
 
 frame_b = ttk.Frame(root)
 frame_b.pack(fill="x", padx=14, pady=10)
-ttk.Button(frame_b, text="Cancel", command=do_cancel).pack(side="right", padx=(6, 0))
-ttk.Button(frame_b, text="Install", command=do_ok).pack(side="right")
+btn_cancel = ttk.Button(frame_b, text="Cancel", command=do_cancel)
+btn_cancel.pack(side="right", padx=(6, 0))
+btn_install = ttk.Button(frame_b, text="Install", command=do_install)
+btn_install.pack(side="right")
+
+update_controls()
 root.mainloop()
 print(result[0])
 "#;
@@ -5975,10 +6694,19 @@ print(result[0])
 const POWERSHELL_GUI_SCRIPT: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$mcDir = $args[0]; $prismDir = $args[1]; $srvDir = $args[2]; $portableDir = $args[3]
+$mcDir = $args[0]; $prismDir = $args[1]; $srvDir = $args[2]; $portableDir = $args[3]; $installerExe = $args[4]
+
+function Quote-WinArg([string]$Arg) {
+    if ($Arg -eq "") { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = $Arg -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Megu Installer — Minecraft 1.21.1"
-$form.Size = New-Object System.Drawing.Size(510, 425)
+$form.Size = New-Object System.Drawing.Size(560, 560)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -5986,20 +6714,20 @@ $form.MaximizeBox = $false
 $lbl = New-Object System.Windows.Forms.Label
 $lbl.Text = "Megu Installer"
 $lbl.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
-$lbl.Location = New-Object System.Drawing.Point(16, 12)
+$lbl.Location = New-Object System.Drawing.Point(16, 10)
 $lbl.AutoSize = $true
 $form.Controls.Add($lbl)
 
 $lblSub = New-Object System.Windows.Forms.Label
 $lblSub.Text = "Minecraft 1.21.1"
-$lblSub.Location = New-Object System.Drawing.Point(18, 36)
+$lblSub.Location = New-Object System.Drawing.Point(18, 34)
 $lblSub.AutoSize = $true
 $form.Controls.Add($lblSub)
 
 $grpMode = New-Object System.Windows.Forms.GroupBox
 $grpMode.Text = "Install Mode"
-$grpMode.Location = New-Object System.Drawing.Point(16, 58)
-$grpMode.Size = New-Object System.Drawing.Size(462, 146)
+$grpMode.Location = New-Object System.Drawing.Point(16, 56)
+$grpMode.Size = New-Object System.Drawing.Size(512, 144)
 $form.Controls.Add($grpMode)
 
 $rbClient = New-Object System.Windows.Forms.RadioButton
@@ -6034,19 +6762,19 @@ $grpMode.Controls.Add($rbUninstall)
 
 $grpDir = New-Object System.Windows.Forms.GroupBox
 $grpDir.Text = "Install Folder"
-$grpDir.Location = New-Object System.Drawing.Point(16, 210)
-$grpDir.Size = New-Object System.Drawing.Size(462, 54)
+$grpDir.Location = New-Object System.Drawing.Point(16, 206)
+$grpDir.Size = New-Object System.Drawing.Size(512, 52)
 $form.Controls.Add($grpDir)
 
 $txtDir = New-Object System.Windows.Forms.TextBox
-$txtDir.Location = New-Object System.Drawing.Point(12, 22)
-$txtDir.Width = 352
+$txtDir.Location = New-Object System.Drawing.Point(12, 20)
+$txtDir.Width = 402
 $txtDir.Text = $mcDir
 $grpDir.Controls.Add($txtDir)
 
 $btnBrowse = New-Object System.Windows.Forms.Button
 $btnBrowse.Text = "Browse..."
-$btnBrowse.Location = New-Object System.Drawing.Point(370, 20)
+$btnBrowse.Location = New-Object System.Drawing.Point(420, 18)
 $btnBrowse.Width = 80
 $btnBrowse.Add_Click({
     $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -6055,42 +6783,251 @@ $btnBrowse.Add_Click({
 })
 $grpDir.Controls.Add($btnBrowse)
 
-# Unchecked by default: the plain version install needs neither Python 3 nor
-# Java 21, so it works on any machine with one click.
-$chkLocal = New-Object System.Windows.Forms.CheckBox
-$chkLocal.Text = "Also generate local singleplayer data (requires Python 3 + Java 21, accepts Minecraft EULA)"
-$chkLocal.Location = New-Object System.Drawing.Point(16, 274)
-$chkLocal.Size = New-Object System.Drawing.Size(462, 40)
-$chkLocal.AutoSize = $false
-$form.Controls.Add($chkLocal)
+# Required for client/prism/server: singleplayer runtime data is mandatory and
+# needs explicit Minecraft EULA acceptance before Install unlocks.
+$grpReq = New-Object System.Windows.Forms.GroupBox
+$grpReq.Text = "Required — Minecraft 1.21.1 Runtime Data"
+$grpReq.Location = New-Object System.Drawing.Point(16, 264)
+$grpReq.Size = New-Object System.Drawing.Size(512, 62)
+$form.Controls.Add($grpReq)
 
-$rbClient.Add_CheckedChanged({ if ($rbClient.Checked) { $txtDir.Text = $mcDir; $chkLocal.Enabled = $true } })
-$rbUninstall.Add_CheckedChanged({ if ($rbUninstall.Checked) { $txtDir.Text = $mcDir; $chkLocal.Enabled = $false } })
-$rbPrism.Add_CheckedChanged({ if ($rbPrism.Checked) { $txtDir.Text = $prismDir; $chkLocal.Enabled = $true } })
-$rbServer.Add_CheckedChanged({ if ($rbServer.Checked) { $txtDir.Text = $srvDir; $chkLocal.Enabled = $true } })
-$rbPortable.Add_CheckedChanged({ if ($rbPortable.Checked) { $txtDir.Text = $portableDir; $chkLocal.Enabled = $false } })
+$chkEula = New-Object System.Windows.Forms.CheckBox
+$chkEula.Text = "I accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download & generate required local 1.21.1 game data (requires Python 3 + Java 21)"
+$chkEula.Location = New-Object System.Drawing.Point(12, 18)
+$chkEula.Size = New-Object System.Drawing.Size(488, 38)
+$chkEula.AutoSize = $false
+$grpReq.Controls.Add($chkEula)
+
+$grpProg = New-Object System.Windows.Forms.GroupBox
+$grpProg.Text = "Progress"
+$grpProg.Location = New-Object System.Drawing.Point(16, 332)
+$grpProg.Size = New-Object System.Drawing.Size(512, 140)
+$form.Controls.Add($grpProg)
+
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Text = "Accept the Minecraft EULA above to install."
+$lblStatus.Location = New-Object System.Drawing.Point(12, 20)
+$lblStatus.Size = New-Object System.Drawing.Size(430, 18)
+$grpProg.Controls.Add($lblStatus)
+
+$lblPct = New-Object System.Windows.Forms.Label
+$lblPct.Text = "0%"
+$lblPct.TextAlign = [System.Drawing.ContentAlignment]::TopRight
+$lblPct.Location = New-Object System.Drawing.Point(446, 20)
+$lblPct.Size = New-Object System.Drawing.Size(52, 18)
+$grpProg.Controls.Add($lblPct)
+
+$progressBar = New-Object System.Windows.Forms.ProgressBar
+$progressBar.Location = New-Object System.Drawing.Point(12, 42)
+$progressBar.Size = New-Object System.Drawing.Size(486, 18)
+$progressBar.Minimum = 0
+$progressBar.Maximum = 100
+$progressBar.Value = 0
+$progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+$grpProg.Controls.Add($progressBar)
+
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Location = New-Object System.Drawing.Point(12, 66)
+$txtLog.Size = New-Object System.Drawing.Size(486, 64)
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.ScrollBars = "Vertical"
+$txtLog.Font = New-Object System.Drawing.Font("Consolas", 8)
+$grpProg.Controls.Add($txtLog)
 
 $btnOk = New-Object System.Windows.Forms.Button
 $btnOk.Text = "Install"
-$btnOk.Location = New-Object System.Drawing.Point(306, 352)
-$btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
-$form.AcceptButton = $btnOk
+$btnOk.Location = New-Object System.Drawing.Point(362, 482)
+$btnOk.Width = 80
 $form.Controls.Add($btnOk)
 
 $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = "Cancel"
-$btnCancel.Location = New-Object System.Drawing.Point(398, 352)
-$btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-$form.CancelButton = $btnCancel
+$btnCancel.Location = New-Object System.Drawing.Point(448, 482)
+$btnCancel.Width = 80
 $form.Controls.Add($btnCancel)
 
-if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    $m = if ($rbPrism.Checked) { "prism" } elseif ($rbServer.Checked) { "server" } elseif ($rbPortable.Checked) { "portable" } elseif ($rbUninstall.Checked) { "uninstall" } else { "client" }
-    $rt = if (($m -eq "portable" -or $m -eq "uninstall") -or -not $chkLocal.Checked) { "mp" } else { "1" }
-    Write-Output "$m|1.21.1|$($txtDir.Text)|$rt"
-} else {
-    Write-Output "CANCEL"
+$script:guiExit = "CANCEL"
+$script:running = $false
+$script:proc = $null
+$script:lastErr = ""
+$script:lineQueue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+
+$getMode = {
+    if ($rbPrism.Checked) { "prism" }
+    elseif ($rbServer.Checked) { "server" }
+    elseif ($rbPortable.Checked) { "portable" }
+    elseif ($rbUninstall.Checked) { "uninstall" }
+    else { "client" }
 }
+
+$updateState = {
+    if ($script:running) {
+        $grpMode.Enabled = $false
+        $grpDir.Enabled = $false
+        $chkEula.Enabled = $false
+        $btnOk.Enabled = $false
+        return
+    }
+    $grpMode.Enabled = $true
+    $grpDir.Enabled = $true
+    $m = & $getMode
+    $req = ($m -eq "client" -or $m -eq "prism" -or $m -eq "server")
+    $chkEula.Enabled = $req
+    $ready = (-not $req) -or $chkEula.Checked
+    $btnOk.Enabled = $ready
+    if ($progressBar.Value -eq 0) {
+        $lblStatus.Text = if ($ready) { "Ready to install." } else { "Accept the Minecraft EULA above to install." }
+    }
+}
+
+$rbClient.Add_CheckedChanged({ if ($rbClient.Checked) { $txtDir.Text = $mcDir; & $updateState } })
+$rbUninstall.Add_CheckedChanged({ if ($rbUninstall.Checked) { $txtDir.Text = $mcDir; & $updateState } })
+$rbPrism.Add_CheckedChanged({ if ($rbPrism.Checked) { $txtDir.Text = $prismDir; & $updateState } })
+$rbServer.Add_CheckedChanged({ if ($rbServer.Checked) { $txtDir.Text = $srvDir; & $updateState } })
+$rbPortable.Add_CheckedChanged({ if ($rbPortable.Checked) { $txtDir.Text = $portableDir; & $updateState } })
+$chkEula.Add_CheckedChanged({ & $updateState })
+
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 50
+$timer.Add_Tick({
+    $line = $null
+    while ($script:lineQueue.TryDequeue([ref]$line)) {
+        if ($line.StartsWith("@@MEGU_PROGRESS|")) {
+            $parts = $line.Split("|", 3)
+            if ($parts.Length -eq 3) {
+                $pct = 0
+                if ([int]::TryParse($parts[1], [ref]$pct)) {
+                    $pct = [Math]::Max(0, [Math]::Min(100, $pct))
+                    $progressBar.Value = $pct
+                    $lblPct.Text = "$pct%"
+                }
+                $lblStatus.Text = $parts[2]
+                $txtLog.AppendText("[$($progressBar.Value)%] $($parts[2])`r`n")
+            }
+        } elseif ($line.StartsWith("@@MEGU_LOG|")) {
+            $txtLog.AppendText($line.Substring(11) + "`r`n")
+        } elseif ($line -ne "") {
+            $txtLog.AppendText($line + "`r`n")
+            if ($line.StartsWith("megu-installer:")) {
+                $script:lastErr = $line.Substring(15).Trim()
+            } else {
+                $script:lastErr = $line.Trim()
+            }
+        }
+    }
+    if ($script:running -and $script:proc -ne $null -and $script:proc.HasExited) {
+        $script:proc.WaitForExit()
+        while ($script:lineQueue.TryDequeue([ref]$line)) {
+            if ($line -ne "" -and -not $line.StartsWith("@@MEGU_")) {
+                $txtLog.AppendText($line + "`r`n")
+                if ($line.StartsWith("megu-installer:")) {
+                    $script:lastErr = $line.Substring(15).Trim()
+                } else {
+                    $script:lastErr = $line.Trim()
+                }
+            }
+        }
+        $code = $script:proc.ExitCode
+        $script:proc.Dispose()
+        $script:proc = $null
+        $script:running = $false
+        $timer.Stop()
+        $m = & $getMode
+        if ($code -eq 0) {
+            $progressBar.Value = 100
+            $lblPct.Text = "100%"
+            $lblStatus.Text = "Installation complete!"
+            $script:guiExit = "GUI_HANDLED|0"
+            $msg = if ($m -eq "uninstall") {
+                "Uninstalled Megu for Minecraft 1.21.1."
+            } elseif ($m -eq "client") {
+                "Installed Megu for Minecraft 1.21.1.`n`nOpen the Minecraft Launcher, pick the version `"Megu (1.21.1)`" and press Play."
+            } elseif ($m -eq "prism") {
+                "Installed Megu for Minecraft 1.21.1.`n`nOpen Prism Launcher, pick the instance `"Megu-1.21.1`" and press Launch."
+            } else {
+                "Installed Megu ($m) for Minecraft 1.21.1."
+            }
+            [System.Windows.Forms.MessageBox]::Show($msg, "Megu Installer", "OK", "Information") | Out-Null
+            $form.Close()
+        } else {
+            $lblStatus.Text = "Install failed."
+            $script:guiExit = "GUI_HANDLED|1"
+            $btnOk.Text = "Retry"
+            & $updateState
+            $errText = if ($script:lastErr) { $script:lastErr } else { "Installer exited with code $code." }
+            [System.Windows.Forms.MessageBox]::Show("Install failed:`n`n$errText", "Megu Installer — Error", "OK", "Error") | Out-Null
+        }
+    }
+})
+
+$btnOk.Add_Click({
+    if ($script:running) { return }
+    $m = & $getMode
+    $req = ($m -eq "client" -or $m -eq "prism" -or $m -eq "server")
+    if ($req -and -not $chkEula.Checked) {
+        [System.Windows.Forms.MessageBox]::Show("Local 1.21.1 runtime data is required. Accept the Minecraft EULA to continue.", "Megu Installer", "OK", "Error") | Out-Null
+        return
+    }
+    $argList = @($m)
+    $target = $txtDir.Text.Trim()
+    if ($target) {
+        if ($m -eq "client" -or $m -eq "uninstall") { $argList += @("--minecraft-dir", $target) }
+        elseif ($m -eq "prism") { $argList += @("--instances-dir", $target) }
+        else { $argList += @("--dir", $target) }
+    }
+    if ($req) { $argList += @("--accept-eula", "--download-vanilla-server") }
+    $argList += "--progress-events"
+
+    $txtLog.Clear()
+    $progressBar.Value = 2
+    $lblPct.Text = "2%"
+    $lblStatus.Text = "Starting Megu 1.21.1 installation..."
+    $script:lastErr = ""
+    $script:running = $true
+    $btnOk.Text = "Installing..."
+    & $updateState
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $installerExe
+    $psi.Arguments = (($argList | ForEach-Object { Quote-WinArg $_ }) -join " ")
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $queueRef = $script:lineQueue
+    $handler = {
+        param($sender, $eventArgs)
+        if ($eventArgs.Data -ne $null) { $queueRef.Enqueue($eventArgs.Data) }
+    }
+    $proc.add_OutputDataReceived($handler)
+    $proc.add_ErrorDataReceived($handler)
+    $null = $proc.Start()
+    $proc.BeginOutputReadLine()
+    $proc.BeginErrorReadLine()
+    $script:proc = $proc
+    $timer.Start()
+})
+
+$btnCancel.Add_Click({
+    if ($script:proc -ne $null -and -not $script:proc.HasExited) {
+        try { $script:proc.Kill() } catch {}
+    }
+    $form.Close()
+})
+$form.Add_FormClosing({
+    $timer.Stop()
+    if ($script:proc -ne $null -and -not $script:proc.HasExited) {
+        try { $script:proc.Kill() } catch {}
+    }
+})
+
+& $updateState
+[void]$form.ShowDialog()
+Write-Output $script:guiExit
 "#;
 
 #[cfg(target_os = "linux")]
@@ -6099,7 +7036,7 @@ fn launch_linux_native_gui(
     prism_dir: &str,
     srv_dir: &str,
     portable_dir: &str,
-) -> Option<Result<Option<Cli>, String>> {
+) -> Option<Result<GuiOutcome, String>> {
     // 1. zenity (GTK / GNOME / Wayland)
     if let Ok(mode_out) = std::process::Command::new("zenity")
         .args([
@@ -6132,11 +7069,11 @@ fn launch_linux_native_gui(
         .output()
     {
         if !mode_out.status.success() {
-            return Some(Ok(None));
+            return Some(Ok(GuiOutcome::Cancelled));
         }
         let mode = String::from_utf8_lossy(&mode_out.stdout).trim().to_string();
         if mode.is_empty() {
-            return Some(Ok(None));
+            return Some(Ok(GuiOutcome::Cancelled));
         }
         let default_dir = match mode.as_str() {
             "prism" => prism_dir,
@@ -6147,19 +7084,16 @@ fn launch_linux_native_gui(
         let picked_dir = native_pick_directory("Select install folder", Path::new(default_dir))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| default_dir.to_string());
-        // The plain version install needs neither Python 3 nor Java 21: this
-        // optional question only opts *into* local singleplayer data, and
-        // "Skip" (or a dismissed dialog) never blocks the install.
         let rt = if mode == "portable" || mode == "uninstall" {
             "mp"
         } else if std::process::Command::new("zenity")
             .args([
                 "--question",
-                "--title=Megu Installer — Optional singleplayer data",
-                "--text=Also generate local singleplayer data?\n(requires Python 3 + Java 21, accepts Minecraft EULA)",
-                "--ok-label=Generate",
-                "--cancel-label=Skip",
-                "--width=480",
+                "--title=Megu Installer — Required Minecraft 1.21.1 Data",
+                "--text=Megu requires local Minecraft 1.21.1 runtime data (Python 3 + Java 21).\nAccept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download and generate it?",
+                "--ok-label=Accept & Install",
+                "--cancel-label=Cancel",
+                "--width=500",
             ])
             .status()
             .map(|status| status.success())
@@ -6167,9 +7101,9 @@ fn launch_linux_native_gui(
         {
             "1"
         } else {
-            "mp"
+            return Some(Ok(GuiOutcome::Cancelled));
         };
-        return Some(parse_gui_selection(&format!("{mode}|1.21.1|{picked_dir}|{rt}")));
+        return Some(parse_gui_outcome(&format!("{mode}|1.21.1|{picked_dir}|{rt}")));
     }
 
     // 2. kdialog (KDE Plasma / Qt)
@@ -6198,11 +7132,11 @@ fn launch_linux_native_gui(
         .output()
     {
         if !mode_out.status.success() {
-            return Some(Ok(None));
+            return Some(Ok(GuiOutcome::Cancelled));
         }
         let mode = String::from_utf8_lossy(&mode_out.stdout).trim().to_string();
         if mode.is_empty() {
-            return Some(Ok(None));
+            return Some(Ok(GuiOutcome::Cancelled));
         }
         let default_dir = match mode.as_str() {
             "prism" => prism_dir,
@@ -6213,20 +7147,18 @@ fn launch_linux_native_gui(
         let picked_dir = native_pick_directory("Select install folder", Path::new(default_dir))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| default_dir.to_string());
-        // Optional local singleplayer data only; "No" keeps the clean version
-        // install that needs no Python 3 / Java 21.
         let rt = if mode == "portable" || mode == "uninstall" {
             "mp"
         } else if std::process::Command::new("kdialog")
             .args([
                 "--title",
-                "Megu Installer — Optional singleplayer data",
+                "Megu Installer — Required Minecraft 1.21.1 Data",
                 "--yesno",
-                "Also generate local singleplayer data? (requires Python 3 + Java 21, accepts Minecraft EULA)",
+                "Megu requires local Minecraft 1.21.1 runtime data (Python 3 + Java 21).\nAccept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download and generate it?",
                 "--yes-label",
-                "Generate",
+                "Accept & Install",
                 "--no-label",
-                "Skip",
+                "Cancel",
             ])
             .status()
             .map(|status| status.success())
@@ -6234,9 +7166,9 @@ fn launch_linux_native_gui(
         {
             "1"
         } else {
-            "mp"
+            return Some(Ok(GuiOutcome::Cancelled));
         };
-        return Some(parse_gui_selection(&format!("{mode}|1.21.1|{picked_dir}|{rt}")));
+        return Some(parse_gui_outcome(&format!("{mode}|1.21.1|{picked_dir}|{rt}")));
     }
     None
 }
@@ -6247,18 +7179,18 @@ fn launch_macos_native_gui(
     prism_dir: &str,
     srv_dir: &str,
     portable_dir: &str,
-) -> Option<Result<Option<Cli>, String>> {
+) -> Option<Result<GuiOutcome, String>> {
     let mode_script = r#"choose from list {"client — Install Megu 1.21.1 (Official Launcher)", "prism — Install Megu 1.21.1 (Prism Launcher)", "server — Install Megu 1.21.1 (Dedicated Server)", "portable — Portable bundle", "uninstall — Uninstall"} with title "Megu Installer — Minecraft 1.21.1" with prompt "Select install mode:" default items {"client — Install Megu 1.21.1 (Official Launcher)"}"#;
     let out = std::process::Command::new("osascript")
         .args(["-e", mode_script])
         .output()
         .ok()?;
     if !out.status.success() {
-        return Some(Ok(None));
+        return Some(Ok(GuiOutcome::Cancelled));
     }
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if raw.is_empty() || raw == "false" {
-        return Some(Ok(None));
+        return Some(Ok(GuiOutcome::Cancelled));
     }
     let mode = raw.split_whitespace().next().unwrap_or("client");
     let default_dir = match mode {
@@ -6270,30 +7202,28 @@ fn launch_macos_native_gui(
     let picked_dir = native_pick_directory("Select install folder", Path::new(default_dir))
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| default_dir.to_string());
-    // Optional local singleplayer data only: cancelling (or "Skip") keeps the
-    // clean version install that needs no Python 3 / Java 21.
     let rt = if mode == "portable" || mode == "uninstall" {
         "mp"
     } else {
-        let rt_script = r#"display dialog "Also generate local singleplayer data? (requires Python 3 + Java 21, accepts Minecraft EULA)" with title "Megu Installer — Optional" buttons {"Skip", "Generate"} default button "Skip" cancel button "Skip""#;
+        let rt_script = r#"display dialog "Megu requires local Minecraft 1.21.1 runtime data (Python 3 + Java 21). Accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to download and generate it?" with title "Megu Installer — Required" buttons {"Cancel", "Accept & Install"} default button "Accept & Install" cancel button "Cancel""#;
         match std::process::Command::new("osascript")
             .args(["-e", rt_script])
             .output()
         {
             Ok(rt_out) if rt_out.status.success() => {
-                if String::from_utf8_lossy(&rt_out.stdout).contains("Generate") {
+                if String::from_utf8_lossy(&rt_out.stdout).contains("Accept & Install") {
                     "1"
                 } else {
-                    "mp"
+                    return Some(Ok(GuiOutcome::Cancelled));
                 }
             }
-            _ => "mp",
+            _ => return Some(Ok(GuiOutcome::Cancelled)),
         }
     };
-    Some(parse_gui_selection(&format!("{mode}|1.21.1|{picked_dir}|{rt}")))
+    Some(parse_gui_outcome(&format!("{mode}|1.21.1|{picked_dir}|{rt}")))
 }
 
-fn launch_gui_dialog() -> Result<Option<Cli>, String> {
+fn launch_gui_dialog() -> Result<GuiOutcome, String> {
     let mc_dir = installer::detect_minecraft_dir()
         .unwrap_or_else(|_| PathBuf::from(".minecraft"))
         .display()
@@ -6305,6 +7235,10 @@ fn launch_gui_dialog() -> Result<Option<Cli>, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let srv_dir = cwd.join("megu-server").display().to_string();
     let portable_dir = cwd.join("megu-portable").display().to_string();
+    let installer_exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("megu-installer"))
+        .display()
+        .to_string();
 
     if cfg!(windows) {
         if let Ok(out) = std::process::Command::new("powershell")
@@ -6317,11 +7251,12 @@ fn launch_gui_dialog() -> Result<Option<Cli>, String> {
                 &prism_dir,
                 &srv_dir,
                 &portable_dir,
+                &installer_exe,
             ])
             .output()
         {
             if out.status.success() {
-                return parse_gui_selection(&String::from_utf8_lossy(&out.stdout));
+                return parse_gui_outcome(&String::from_utf8_lossy(&out.stdout));
             }
         }
     }
@@ -6335,11 +7270,12 @@ fn launch_gui_dialog() -> Result<Option<Cli>, String> {
                 &prism_dir,
                 &srv_dir,
                 &portable_dir,
+                &installer_exe,
             ])
             .output()
         {
             if out.status.success() {
-                return parse_gui_selection(&String::from_utf8_lossy(&out.stdout));
+                return parse_gui_outcome(&String::from_utf8_lossy(&out.stdout));
             }
         }
     }
@@ -6440,8 +7376,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [flag] if flag == "gui" || flag == "--gui") {
         return match launch_gui_dialog() {
-            Ok(Some(cli)) => finish_gui_run(&cli),
-            Ok(None) => ExitCode::SUCCESS,
+            Ok(GuiOutcome::Handled(code)) => code,
+            Ok(GuiOutcome::RunCli(cli)) => finish_gui_run(&cli),
+            Ok(GuiOutcome::Cancelled) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("megu-installer: {err}");
                 ExitCode::FAILURE
@@ -6486,6 +7423,18 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn auto_fetch_release_bundle(base_dir: &Path, allow_network: bool) -> Option<FetchedBundle> {
+        auto_fetch_release_bundle_with_progress(
+            base_dir,
+            allow_network,
+            ProgressReporter::default(),
+        )
+    }
+
+    fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
+        ensure_runtime_data_with_progress(cli, root, ProgressReporter::default())
+    }
 
     /// `release.yml` publishes exactly four unversioned universal bundles and
     /// keeps the versioned `megu-<tag>-<target>.tar.gz` name for the opt-in
@@ -6865,10 +7814,10 @@ mod tests {
     }
 
     /// A structurally valid behaviour-facts artifact: the header pins the
-    /// generator and jar, and both sections carry the registry row counts.
+    /// generator and jar, and every v8 column and top-level table is present.
     fn behaviour_facts_json() -> String {
         let mut out = String::from(
-            "{\"format\":1,\"extractor_version\":7,\"generated_by\":\
+            "{\"format\":1,\"extractor_version\":8,\"generated_by\":\
              \"tools/block_behaviour_facts.py\",\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_SERVER_SHA1);
@@ -6881,10 +7830,17 @@ mod tests {
                 "{{\"name\":\"block{index}\",\"pushReaction\":\"normal\",\
                  \"instrument\":\"harp\",\"blockEntityType\":null,\"containerSlots\":0,\
                  \"friction\":0.6,\"openSound\":null,\"closeSound\":null,\
-                 \"redstoneComponent\":false}}"
+                 \"redstoneComponent\":false,\"blocksMotion\":true,\
+                 \"shapeCheckBlock\":false,\"overridesUpdateShape\":false,\
+                 \"randomizableContainer\":false,\"legacyIronGolemFloorBlocked\":false}}"
             ));
         }
-        out.push_str("],\"items\":[");
+        out.push_str(
+            "],\"basalt_columns_cannot_place_on\":[\"minecraft:block0\"],\
+             \"blackstone_replacements\":{\"minecraft:block0\":\"minecraft:block1\"},\
+             \"boss_bar_colors\":[\"pink\",\"white\"],\
+             \"chat_formattings\":[\"black\",\"white\",\"reset\"],\"items\":[",
+        );
         for index in 0..ITEM_COUNT {
             if index != 0 {
                 out.push(',');
@@ -7549,10 +8505,54 @@ mod tests {
         );
 
         for (name, broken) in [
-            ("stale extractor", behaviour_facts_json().replacen("\"extractor_version\":7", "\"extractor_version\":6", 1)),
-            ("out-of-range friction", behaviour_facts_json().replacen("\"friction\":0.6", "\"friction\":1.5", 1)),
-            ("unpaired openSound", behaviour_facts_json().replacen("\"openSound\":null", "\"openSound\":\"block.wooden_door.open\"", 1)),
-            ("non-boolean redstoneComponent", behaviour_facts_json().replacen("\"redstoneComponent\":false", "\"redstoneComponent\":\"no\"", 1)),
+            (
+                "stale extractor",
+                behaviour_facts_json().replacen(
+                    "\"extractor_version\":8",
+                    "\"extractor_version\":7",
+                    1,
+                ),
+            ),
+            (
+                "missing v8 blocksMotion",
+                behaviour_facts_json().replacen(",\"blocksMotion\":true", "", 1),
+            ),
+            (
+                "missing v8 basalt table",
+                behaviour_facts_json().replacen(
+                    "\"basalt_columns_cannot_place_on\":[\"minecraft:block0\"],",
+                    "",
+                    1,
+                ),
+            ),
+            (
+                "empty v8 boss_bar_colors",
+                behaviour_facts_json().replacen(
+                    "\"boss_bar_colors\":[\"pink\",\"white\"]",
+                    "\"boss_bar_colors\":[]",
+                    1,
+                ),
+            ),
+            (
+                "out-of-range friction",
+                behaviour_facts_json().replacen("\"friction\":0.6", "\"friction\":1.5", 1),
+            ),
+            (
+                "unpaired openSound",
+                behaviour_facts_json().replacen(
+                    "\"openSound\":null",
+                    "\"openSound\":\"block.wooden_door.open\"",
+                    1,
+                ),
+            ),
+            (
+                "non-boolean redstoneComponent",
+                behaviour_facts_json().replacen(
+                    "\"redstoneComponent\":false",
+                    "\"redstoneComponent\":\"no\"",
+                    1,
+                ),
+            ),
         ] {
             std::fs::write(&path, broken).unwrap();
             assert_eq!(
@@ -7561,6 +8561,37 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_extractor_versions_match_installer_validators() {
+        let parse_py_version = |source: &str, name: &str| -> u64 {
+            for line in source.lines() {
+                if let Some(rest) = line.trim().strip_prefix("EXTRACTOR_VERSION") {
+                    if let Some(rhs) = rest.trim().strip_prefix('=') {
+                        if let Ok(value) = rhs.trim().parse::<u64>() {
+                            return value;
+                        }
+                    }
+                }
+            }
+            panic!("{name} must declare EXTRACTOR_VERSION = <int>");
+        };
+        assert_eq!(
+            BEHAVIOUR_FACTS_EXTRACTOR_VERSION,
+            parse_py_version(BLOCK_BEHAVIOUR_FACTS_PY, "tools/block_behaviour_facts.py"),
+            "megu_installer behaviour_facts validator drifted from embedded block_behaviour_facts.py"
+        );
+        assert_eq!(
+            GRAPHICS_FACTS_EXTRACTOR_VERSION,
+            parse_py_version(VANILLA_GRAPHICS_FACTS_PY, "tools/vanilla_graphics_facts.py"),
+            "megu_installer graphics_facts validator drifted from embedded vanilla_graphics_facts.py"
+        );
+        assert_eq!(
+            WORLD_FACTS_EXTRACTOR_VERSION,
+            parse_py_version(VANILLA_WORLD_FACTS_PY, "tools/vanilla_world_facts.py"),
+            "megu_installer world_facts validator drifted from embedded vanilla_world_facts.py"
+        );
     }
 
     #[test]
@@ -7865,7 +8896,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_scripts_target_1211_only_and_default_to_zero_dependency_client_install() {
+    fn gui_scripts_require_runtime_data_and_include_progress_bar() {
         for (name, script) in [
             ("tkinter", TKINTER_GUI_SCRIPT),
             ("powershell", POWERSHELL_GUI_SCRIPT),
@@ -7892,22 +8923,62 @@ mod tests {
                 !script.contains("Start Menu"),
                 "{name} GUI script must not offer Start Menu entries"
             );
-            // The singleplayer runtime data is opt-in: the label states the
-            // Python 3 + Java 21 + EULA requirement the default install skips.
+            // Local singleplayer data is REQUIRED (never an "Optional" checkbox
+            // that silently skips runtime data).
             assert!(
-                script.contains("requires Python 3 + Java 21, accepts Minecraft EULA"),
-                "{name} GUI script must label the optional local-data opt-in"
+                !script.contains("text=\"Optional\"") && !script.contains("Text = \"Optional\""),
+                "{name} GUI script must not mark runtime data Optional"
+            );
+            assert!(
+                script.contains("Required — Minecraft 1.21.1 Runtime Data"),
+                "{name} GUI script must label runtime data as Required"
+            );
+            assert!(
+                script.contains("--accept-eula") && script.contains("--download-vanilla-server"),
+                "{name} GUI script must always request runtime data for client/prism/server"
+            );
+            assert!(
+                !script.contains("--no-runtime-data"),
+                "{name} GUI script must never emit --no-runtime-data"
+            );
+            // NeoForge-style progress bar wired to structured progress events.
+            assert!(
+                script.contains("--progress-events")
+                    && script.contains(PROGRESS_EVENT_PREFIX)
+                    && script.contains(PROGRESS_LOG_PREFIX),
+                "{name} GUI script must stream structured progress events"
             );
         }
-        // Tkinter: client preselected, opt-in checkbox clear by default.
+        // Tkinter: client preselected, EULA unchecked until user explicitly
+        // accepts, Install button disabled until accepted, ttk.Progressbar present.
         assert!(TKINTER_GUI_SCRIPT.contains("mode_var = tk.StringVar(value=\"client\")"));
-        assert!(TKINTER_GUI_SCRIPT.contains("local_data_var = tk.BooleanVar(value=False)"));
-        assert!(!TKINTER_GUI_SCRIPT.contains("local_data_var = tk.BooleanVar(value=True)"));
-        assert!(TKINTER_GUI_SCRIPT.contains("rt = \"1\" if wants_local else \"mp\""));
-        // PowerShell: same defaults, and the checkbox starts unchecked.
+        assert!(TKINTER_GUI_SCRIPT.contains("eula_var = tk.BooleanVar(value=False)"));
+        assert!(TKINTER_GUI_SCRIPT.contains("ttk.Progressbar"));
+        // PowerShell: same required EULA gate + WinForms ProgressBar.
         assert!(POWERSHELL_GUI_SCRIPT.contains("$rbClient.Checked = $true"));
-        assert!(!POWERSHELL_GUI_SCRIPT.contains("$chkLocal.Checked = $true"));
-        assert!(POWERSHELL_GUI_SCRIPT.contains("-not $chkLocal.Checked) { \"mp\" } else { \"1\" }"));
+        assert!(!POWERSHELL_GUI_SCRIPT.contains("$chkEula.Checked = $true"));
+        assert!(POWERSHELL_GUI_SCRIPT.contains("System.Windows.Forms.ProgressBar"));
+    }
+
+    #[test]
+    fn progress_events_flag_outcome_and_sanitizer_work() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cli = parse(&args(&["client", "--progress-events", "--no-runtime-data"])).unwrap();
+        assert!(cli.progress_events);
+        assert!(parse(&args(&["client", "--progress-events", "--json"])).is_err());
+        assert_eq!(sanitize_progress_line("line1\nline2\r\t"), "line1 line2");
+        assert!(matches!(
+            parse_gui_outcome("noise\nGUI_HANDLED|0\n").unwrap(),
+            GuiOutcome::Handled(code) if code == ExitCode::SUCCESS
+        ));
+        assert!(matches!(
+            parse_gui_outcome("GUI_HANDLED|1\n").unwrap(),
+            GuiOutcome::Handled(code) if code == ExitCode::FAILURE
+        ));
+        assert!(matches!(
+            parse_gui_outcome("CANCEL\n").unwrap(),
+            GuiOutcome::Cancelled
+        ));
     }
 
     #[cfg(unix)]
@@ -8065,7 +9136,7 @@ mod tests {
     fn default_release_tag_matches_the_published_release() {
         // A stale tag makes a standalone installer download 404 archives for
         // the version it claims to install.
-        assert_eq!(DEFAULT_RELEASE_TAG, "v0.1.0-beta.17");
+        assert_eq!(DEFAULT_RELEASE_TAG, "v0.1.0-beta.19");
     }
 
     #[test]
@@ -8156,50 +9227,52 @@ mod tests {
     #[test]
     fn pick_latest_release_tag_selects_newest_compatible_release_and_never_downgrades() {
         let bundle = release_bundle_for("linux", "x86_64", "gnu").expect("host lane");
-        let archive = bundle.archive_name("v0.1.0-beta.17");
+        let archive = bundle.archive_name("v0.1.0-beta.19");
         let complete = [archive.as_str(), BOOTSTRAPPER_JAR_ASSET];
         let listing = format!(
-            "[{},{},{},{},{}]",
+            "[{},{},{},{},{},{}]",
             // A draft is invisible even when it is the highest tag.
-            release_json("v0.1.0-beta.17", true, &complete),
+            release_json("v0.1.0-beta.25", true, &complete),
             // Missing the bootstrapper JAR the install stages.
-            release_json("v0.1.0-beta.17", false, &[archive.as_str()]),
+            release_json("v0.1.0-beta.24", false, &[archive.as_str()]),
             // Missing this host's archive.
-            release_json("v0.1.0-beta.17", false, &[BOOTSTRAPPER_JAR_ASSET]),
+            release_json("v0.1.0-beta.23", false, &[BOOTSTRAPPER_JAR_ASSET]),
             // Older than the fallback: never a downgrade target.
             release_json("v0.1.0-beta.11", false, &complete),
-            release_json("v0.1.0-beta.17", false, &complete),
+            // Newer complete release beats the fallback.
+            release_json("v0.1.0-beta.20", false, &complete),
+            release_json("v0.1.0-beta.19", false, &complete),
         );
         assert_eq!(
-            pick_latest_release_tag(&listing, bundle, "v0.1.0-beta.17").as_deref(),
-            Some("v0.1.0-beta.17")
+            pick_latest_release_tag(&listing, bundle, "v0.1.0-beta.19").as_deref(),
+            Some("v0.1.0-beta.20")
         );
         // The fallback itself is an acceptable answer, and an older-only
         // listing yields none at all rather than a downgrade.
-        let only_newer = format!("[{}]", release_json("v0.1.0-beta.17", false, &complete));
+        let only_fallback = format!("[{}]", release_json("v0.1.0-beta.19", false, &complete));
         assert_eq!(
-            pick_latest_release_tag(&only_newer, bundle, "v0.1.0-beta.17").as_deref(),
-            Some("v0.1.0-beta.17")
+            pick_latest_release_tag(&only_fallback, bundle, "v0.1.0-beta.19").as_deref(),
+            Some("v0.1.0-beta.19")
         );
         let only_older = format!("[{}]", release_json("v0.1.0-beta.11", false, &complete));
         assert_eq!(
-            pick_latest_release_tag(&only_older, bundle, "v0.1.0-beta.17"),
+            pick_latest_release_tag(&only_older, bundle, "v0.1.0-beta.19"),
             None
         );
         // A release that only publishes another lane's archive cannot serve
         // this host: the opt-in lanes fetch a versioned asset name.
         let freebsd = release_bundle_for("freebsd", "x86_64", "").expect("freebsd lane");
         assert_eq!(
-            pick_latest_release_tag(&only_newer, freebsd, "v0.1.0-beta.17"),
+            pick_latest_release_tag(&only_fallback, freebsd, "v0.1.0-beta.19"),
             None
         );
         // Malformed payloads fail closed instead of guessing a tag.
         assert_eq!(
-            pick_latest_release_tag("not json", bundle, "v0.1.0-beta.17"),
+            pick_latest_release_tag("not json", bundle, "v0.1.0-beta.19"),
             None
         );
         assert_eq!(
-            pick_latest_release_tag("{}", bundle, "v0.1.0-beta.17"),
+            pick_latest_release_tag("{}", bundle, "v0.1.0-beta.19"),
             None
         );
     }

@@ -27,14 +27,16 @@
 #   MEGU_TARGET         Override the detected release target: linux-x64 or
 #                       linux-arm64 for the universal bundles, or an opt-in
 #                       extra lane such as linux-x86_64-musl
-#   MEGU_VERSION        Release tag to install (default: v0.1.0-beta.17)
+#   MEGU_VERSION        Release tag to install (default: latest published GitHub release)
 #   MEGU_GITHUB_REPO    owner/repo override (default: nekomario28/megu-mc)
 #   MEGU_RELEASE_BASE_URL  Full base URL override for mirrors
+#   MEGU_RELEASES_API_URL  GitHub Releases API URL override
 
 set -eu
 
 REPO="${MEGU_GITHUB_REPO:-nekomario28/megu-mc}"
-VERSION="${MEGU_VERSION:-v0.1.0-beta.17}"
+FALLBACK_VERSION="v0.1.0-beta.19"
+RELEASES_API_URL="${MEGU_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases?per_page=20}"
 INSTALL_ROOT="${MEGU_INSTALL_DIR:-$HOME/.local/share/megu}"
 BIN_DIR="${MEGU_BIN_DIR:-$HOME/.local/bin}"
 
@@ -98,6 +100,113 @@ http_get() {
     return 1
 }
 
+# http_get_api <url> <output>: fetch GitHub Releases JSON with a short timeout.
+http_get_api() {
+    _url="$1"
+    _out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 5 --max-time 15 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: megu-install" \
+            "$_url" -o "$_out" && return 0
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -q -O "$_out" "$_url" && return 0
+    fi
+    return 1
+}
+
+# resolve_latest_version <archive_template> <client_archive_template> <jar_name>:
+# query GitHub Releases (including prereleases) and select the highest SemVer
+# non-draft tag that ships this host's bundle and bootstrapper JAR.
+resolve_latest_version() {
+    _arch_tmpl="$1"
+    _client_tmpl="$2"
+    _jar="$3"
+    _api_file="${WORK}/releases.json"
+    if ! http_get_api "$RELEASES_API_URL" "$_api_file"; then
+        return 1
+    fi
+    tr '{},[]' '\n' < "$_api_file" | awk \
+        -v arch_tmpl="$_arch_tmpl" \
+        -v client_tmpl="$_client_tmpl" \
+        -v jar="$_jar" '
+function extract_str(s, key,   pat, pos, rest) {
+    pat = "\"" key "\""
+    pos = index(s, pat)
+    if (pos == 0) return ""
+    rest = substr(s, pos + length(pat))
+    sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+    sub(/".*$/, "", rest)
+    return rest
+}
+function ver_gt(a, b,   ac, bc, ap, bp, am, bm, an, bn, i, maxn, ai, bi, anum, bnum) {
+    if (b == "") return 1
+    sub(/^v/, "", a); sub(/^v/, "", b)
+    ap = ""; bp = ""
+    if (index(a, "-") > 0) { ap = substr(a, index(a, "-") + 1); a = substr(a, 1, index(a, "-") - 1) }
+    if (index(b, "-") > 0) { bp = substr(b, index(b, "-") + 1); b = substr(b, 1, index(b, "-") - 1) }
+    split(a, am, "."); split(b, bm, ".")
+    for (i = 1; i <= 3; i++) {
+        if ((am[i] + 0) != (bm[i] + 0)) return (am[i] + 0) > (bm[i] + 0)
+    }
+    if (ap == "" && bp == "") return 0
+    if (ap == "") return 1
+    if (bp == "") return 0
+    an = split(ap, ac, "."); bn = split(bp, bc, ".")
+    maxn = (an > bn) ? an : bn
+    for (i = 1; i <= maxn; i++) {
+        if (i > an) return 0
+        if (i > bn) return 1
+        ai = ac[i]; bi = bc[i]
+        if (ai == bi) continue
+        anum = (ai ~ /^[0-9]+$/); bnum = (bi ~ /^[0-9]+$/)
+        if (anum && bnum) return (ai + 0) > (bi + 0)
+        if (anum && !bnum) return 0
+        if (!anum && bnum) return 1
+        return ai > bi
+    }
+    return 0
+}
+function flush_rel() {
+    if (tag != "" && draft == 0 && has_arch && has_jar && (want_client == "" || has_client)) {
+        if (ver_gt(tag, best)) best = tag
+    }
+}
+/"tag_name"[[:space:]]*:/ {
+    flush_rel()
+    t = extract_str($0, "tag_name")
+    if (t ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/ && index(t, "..") == 0) {
+        tag = t
+        draft = 1
+        in_assets = 0
+        has_arch = 0
+        has_jar = 0
+        has_client = 0
+        want_arch = arch_tmpl; gsub(/%TAG%/, tag, want_arch)
+        want_client = client_tmpl; gsub(/%TAG%/, tag, want_client)
+    } else {
+        tag = ""
+    }
+    next
+}
+tag != "" && !in_assets && /"draft"[[:space:]]*:[[:space:]]*false/ { draft = 0; next }
+tag != "" && !in_assets && /"draft"[[:space:]]*:[[:space:]]*true/  { draft = 1; next }
+tag != "" && /"assets"[[:space:]]*:/ { in_assets = 1; next }
+tag != "" && (/"tarball_url"[[:space:]]*:/ || /"body"[[:space:]]*:/) { in_assets = 0; next }
+tag != "" && in_assets && /"name"[[:space:]]*:/ {
+    n = extract_str($0, "name")
+    if (n == want_arch) has_arch = 1
+    if (n == jar) has_jar = 1
+    if (want_client != "" && n == want_client) has_client = 1
+}
+END {
+    flush_rel()
+    if (best != "") print best
+}
+'
+}
+
 is_musl() {
     if command -v ldd >/dev/null 2>&1; then
         if ldd --version 2>&1 | grep -qi musl; then
@@ -133,7 +242,8 @@ else
 fi
 
 CLIENT_TARGET=""
-CLIENT_ARCHIVE=""
+ARCHIVE_TMPL=""
+CLIENT_ARCHIVE_TMPL=""
 case "$TARGET" in
     *-musl-client)
         die "MEGU_TARGET must be the server target (linux-*-musl), not the client-only target ($TARGET); the installer downloads both halves itself"
@@ -141,16 +251,16 @@ case "$TARGET" in
     linux-x64|linux-arm64)
         # The four public bundles use versionless asset names, but the
         # tarball still extracts to megu-<version>-<target>/.
-        ARCHIVE="megu-${TARGET}.tar.gz"
+        ARCHIVE_TMPL="megu-${TARGET}.tar.gz"
         ;;
     *-musl)
         CLIENT_TARGET="${TARGET}-client"
-        CLIENT_ARCHIVE="megu-${VERSION}-${CLIENT_TARGET}.tar.gz"
-        ARCHIVE="megu-${VERSION}-${TARGET}.tar.gz"
+        CLIENT_ARCHIVE_TMPL="megu-%TAG%-${CLIENT_TARGET}.tar.gz"
+        ARCHIVE_TMPL="megu-%TAG%-${TARGET}.tar.gz"
         ;;
     *)
         # Opt-in extra lanes keep the versioned per-target asset names.
-        ARCHIVE="megu-${VERSION}-${TARGET}.tar.gz"
+        ARCHIVE_TMPL="megu-%TAG%-${TARGET}.tar.gz"
         ;;
 esac
 
@@ -159,12 +269,12 @@ if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
 fi
 need_cmd tar
 need_cmd awk
+need_cmd tr
 need_cmd sha256sum
 need_cmd mktemp
 
 JAR="megu-bootstrapper.jar"
 SUMS="SHA256SUMS.txt"
-BASE_URL="${MEGU_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
 # Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. The download
 # staging area holds the archive, the bootstrapper and the checksum files.
@@ -174,6 +284,35 @@ cleanup() {
     rm -rf "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
+
+if [ -n "${MEGU_VERSION:-}" ]; then
+    VERSION="$MEGU_VERSION"
+elif [ -n "${MEGU_RELEASE_BASE_URL:-}" ]; then
+    VERSION="$FALLBACK_VERSION"
+else
+    say "Checking latest Megu release ..."
+    _resolved="$(resolve_latest_version "$ARCHIVE_TMPL" "$CLIENT_ARCHIVE_TMPL" "$JAR" || true)"
+    if [ -n "$_resolved" ]; then
+        VERSION="$_resolved"
+    else
+        say "note: could not query latest release; falling back to ${FALLBACK_VERSION}"
+        VERSION="$FALLBACK_VERSION"
+    fi
+fi
+
+case "$VERSION" in
+    *..*) die "invalid release version: $VERSION" ;;
+    v[0-9]*.[0-9]*.[0-9]*) ;;
+    *) die "invalid release version: $VERSION" ;;
+esac
+
+ARCHIVE="$(printf '%s' "$ARCHIVE_TMPL" | sed "s/%TAG%/${VERSION}/g")"
+CLIENT_ARCHIVE=""
+if [ -n "$CLIENT_ARCHIVE_TMPL" ]; then
+    CLIENT_ARCHIVE="$(printf '%s' "$CLIENT_ARCHIVE_TMPL" | sed "s/%TAG%/${VERSION}/g")"
+fi
+
+BASE_URL="${MEGU_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
 say "Downloading Megu ${VERSION} (${TARGET}) ..."
 if ! http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}"; then
