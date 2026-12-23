@@ -68,7 +68,7 @@ jobs:
         run: |
           curl --fail --location --retry 3 --silent --show-error             "https://piston-data.mojang.com/v1/objects/${PINNED_SHA1}/server.jar"             --output "${RUNNER_TEMP}/server.jar"
           printf '%s  %s\n' "${PINNED_SHA1}" "${RUNNER_TEMP}/server.jar" | sha1sum --check -
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned
         with:
           toolchain: 1.98.0
       - name: Install clang and lld linker
@@ -116,7 +116,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned
         with:
           toolchain: 1.98.0
       - name: Install clang and lld linker
@@ -147,7 +147,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned
         with:
           toolchain: 1.98.0
       - name: Install clang and lld linker
