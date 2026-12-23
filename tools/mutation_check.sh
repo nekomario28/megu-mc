@@ -2684,9 +2684,9 @@ check "basalt columns' origin must have a buildable block below" \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns keeps bedrock out of its start cells" \
-  src/feature.rs '    crate::block_behaviour_facts()
+  src/feature.rs '    crate::block_registry::block_behaviour_facts()
         .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)))' \
-  '    crate::block_behaviour_facts()
+  '    crate::block_registry::block_behaviour_facts()
         .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)) && false)' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
@@ -3190,8 +3190,8 @@ check "a multiface face is cleared only when its own support is gone" \
   structure_template::template_structures_tests::postprocess_clears_a_multiface_face_whose_support_is_gone
 
 check "the postprocess mark set keeps iron bars and drops glass panes" \
-  src/block_registry.rs '        crate::block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))' \
-  '        crate::block_behaviour_facts().is_some_and(|_| true)' \
+  src/block_registry.rs '        block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))' \
+  '        block_behaviour_facts().is_some_and(|_| true)' \
   structure_template::template_structures_tests::the_postprocess_shape_set_is_exactly_the_native_eleven
 
 check "a mineshaft fence is marked for the owning chunk's promotion" \

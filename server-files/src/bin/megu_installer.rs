@@ -5832,7 +5832,7 @@ enum GuiOutcome {
     /// The GUI already ran the install inline with its live progress bar.
     Handled(ExitCode),
     /// A fallback dialog (zenity/kdialog/osascript) returned a selection for Rust to run.
-    RunCli(Cli),
+    RunCli(Box<Cli>),
     /// The user cancelled the dialog.
     Cancelled,
 }
@@ -6403,7 +6403,7 @@ fn parse_gui_outcome(raw: &str) -> Result<GuiOutcome, String> {
         return Ok(GuiOutcome::Handled(ExitCode::FAILURE));
     }
     match parse_gui_selection(last_line)? {
-        Some(cli) => Ok(GuiOutcome::RunCli(cli)),
+        Some(cli) => Ok(GuiOutcome::RunCli(Box::new(cli))),
         None => Ok(GuiOutcome::Cancelled),
     }
 }
