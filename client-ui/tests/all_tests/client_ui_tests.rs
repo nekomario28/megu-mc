@@ -426,8 +426,9 @@ fn title_matches_vanilla_1211_button_grid() {
         assert_eq!(mods.x, sp.x, "{w}x{h}");
         assert_eq!(friends.x - mods.right(), 4 * s, "{w}x{h}");
         assert_eq!(friends.right(), sp.right(), "{w}x{h}");
-        // The 8px breathing gap above the bottom row.
-        assert_eq!(opts.y - mods.bottom(), 8 * s, "{w}x{h}");
+        // Vanilla `TitleScreen.init` bottom row sits at `l + 84` (`y3 + 36`,
+        // i.e. 16px below row 2 at standard 24px step).
+        assert_eq!(opts.y - mods.bottom(), 16 * s, "{w}x{h}");
         // Bottom row: 20px lang chip | Options 98px | Quit 98px | 20px `?` chip.
         assert_eq!(opts.w, 98 * s as u32, "{w}x{h}");
         assert_eq!(quit.w, 98 * s as u32, "{w}x{h}");
@@ -494,19 +495,23 @@ fn title_panorama_flag_swaps_opaque_gradient_for_vignette() {
             .count()
     };
 
-    // Fallback: the painted gradient covers the frame with opaque bands.
+    // Fallback without live panorama: draws the translucent Vanilla 1.21.1
+    // `menu_background` scrim (`rgba(0, 0, 0, 64)`), never an opaque wall.
     let list = ui.render(w, h);
-    assert!(opaque_full_width(&list) >= 16);
-
-    // Live panorama: zero opaque fills — the GPU backdrop shows through —
-    // but a translucent scrim still edges the frame for readability.
-    ui.title_panorama_active = true;
-    let list = ui.render(w, h);
-    assert_eq!(opaque_full_width(&list), 0);
     assert!(list.commands.iter().any(|cmd| matches!(
         cmd,
         UiCommand::FillRect { rect, color }
             if rect.x == 0 && rect.w == w && color.a > 0 && color.a < 255
+    )));
+
+    // Live panorama: Vanilla `TitleScreen.renderBackground` is empty — zero
+    // full-width opaque fills and zero artificial edge vignette bands.
+    ui.title_panorama_active = true;
+    let list = ui.render(w, h);
+    assert_eq!(opaque_full_width(&list), 0);
+    assert!(!list.commands.iter().any(|cmd| matches!(
+        cmd,
+        UiCommand::FillRect { rect, .. } if rect.x == 0 && rect.w == w
     )));
     assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
     assert!(
@@ -602,9 +607,9 @@ fn pause_report_bug_is_optional_and_never_advertises_support() {
 #[test]
 fn seven_settings_tabs_fit_with_modern_extension_controls() {
     let mut ui = UiState::new();
-    assert_eq!(SettingsTab::ALL.len(), 7);
-    // The tab strip only exists on Megu's extras screen; the vanilla
-    // options grid and its sub-screens never show one.
+    // Megu Settings owns ONLY the 5 Megu-exclusive tabs; pure-Vanilla
+    // Language and Controls live exclusively under the Vanilla Options grid.
+    assert_eq!(SettingsTab::ALL.len(), 5);
     ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     for &(w, h) in &HIT_SIZES {
         for tab in SettingsTab::ALL {
@@ -616,27 +621,19 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
                     .iter()
                     .any(|r| r.id == WidgetId::SettingsDone)
             );
-            let extension = matches!(
-                tab,
-                SettingsTab::Shaders
-                    | SettingsTab::Qol
-                    | SettingsTab::FairPlay
-                    | SettingsTab::Controls
-            );
-            // Each extension tab owns a signature widget the vanilla
-            // tabs never emit; the signature sits in the first rows, so
-            // it is reachable without scrolling at every hit size.
+            // Every Megu tab owns a Megu-exclusive signature widget in its
+            // top rows, reachable without scrolling at every hit size.
             let signature = match tab {
-                SettingsTab::Shaders => Some(WidgetId::ShadersEnabled),
-                SettingsTab::Qol => Some(WidgetId::QolToolWarn),
-                SettingsTab::FairPlay => Some(WidgetId::FpMinimapMode),
-                SettingsTab::Controls => Some(WidgetId::ControlSensitivity),
-                _ => None,
+                SettingsTab::Video => WidgetId::VideoPreset,
+                SettingsTab::Audio => WidgetId::AudioSpatial3d,
+                SettingsTab::Shaders => WidgetId::ShadersEnabled,
+                SettingsTab::Qol => WidgetId::QolToolWarn,
+                SettingsTab::FairPlay => WidgetId::FpMinimapMode,
+                _ => unreachable!("non-Megu tab in SettingsTab::ALL"),
             };
-            assert_eq!(
-                signature.is_some_and(|id| ui.hit_regions.iter().any(|r| r.id == id)),
-                extension,
-                "{tab:?} @{w}x{h}"
+            assert!(
+                ui.hit_regions.iter().any(|r| r.id == signature),
+                "{tab:?} missing {signature:?} @{w}x{h}"
             );
             for id in [
                 WidgetId::TabVideo,
@@ -644,10 +641,14 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
                 WidgetId::TabShaders,
                 WidgetId::TabQol,
                 WidgetId::TabFairPlay,
-                WidgetId::TabLanguage,
-                WidgetId::TabControls,
             ] {
                 assert!(ui.hit_regions.iter().any(|r| r.id == id));
+            }
+            for vanilla_only_tab in [WidgetId::TabLanguage, WidgetId::TabControls] {
+                assert!(
+                    !ui.hit_regions.iter().any(|r| r.id == vanilla_only_tab),
+                    "Vanilla-only {vanilla_only_tab:?} must not appear in Megu Settings"
+                );
             }
         }
     }
@@ -915,11 +916,20 @@ fn vanilla_sub_screens_are_clean_vanilla_two_column_pages() {
         for id in [
             WidgetId::AudioMaster,
             WidgetId::AudioMusic,
-            WidgetId::QolSubtitles,
             WidgetId::SettingsDone,
         ] {
             assert!(has_region(&ui, id), "{id:?} missing from Music & Sounds");
         }
+        // Vanilla `SoundOptionsScreen` puts `Show Subtitles` / `Directional
+        // Audio` on the last row below the volume sliders and `Device`.
+        ui.scroll_menu(10_000);
+        ui.render(w, h);
+        assert!(
+            has_region(&ui, WidgetId::QolSubtitles),
+            "Show Subtitles unreachable on Music & Sounds at {w}x{h}"
+        );
+        ui.scroll_menu(-10_000);
+        ui.render(w, h);
         for id in [
             WidgetId::AudioSpatial3d,
             WidgetId::AudioMaxVolumeCap,
@@ -1049,20 +1059,32 @@ fn megu_settings_screen_holds_every_megu_extra() {
         .commands
         .iter()
         .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "Megu Settings")));
-    // The seven-tab strip and Megu's session toolbar live here only.
+    // The five-tab Megu-only strip and Megu's session toolbar live here only
+    // (zero Vanilla Language/Controls tabs, zero Vanilla video/audio rows).
     for id in [
         WidgetId::TabVideo,
         WidgetId::TabAudio,
         WidgetId::TabShaders,
         WidgetId::TabQol,
         WidgetId::TabFairPlay,
-        WidgetId::TabLanguage,
-        WidgetId::TabControls,
         WidgetId::SettingsAboutMegu,
         WidgetId::SettingsLayoutToggle,
         WidgetId::SettingsDone,
     ] {
         assert!(has_region(&ui, id), "{id:?} missing from Megu Settings");
+    }
+    for vanilla_id in [
+        WidgetId::TabLanguage,
+        WidgetId::TabControls,
+        WidgetId::VideoVsync,
+        WidgetId::VideoViewDistance,
+        WidgetId::AudioMaster,
+        WidgetId::QolSubtitles,
+    ] {
+        assert!(
+            !has_region(&ui, vanilla_id),
+            "Vanilla {vanilla_id:?} must not mix into Megu Settings"
+        );
     }
     // MeguNatural visual style, shaderpacks, spatial audio, QoL and
     // fair-play each stay reachable behind their tab.
@@ -1077,17 +1099,18 @@ fn megu_settings_screen_holds_every_megu_extra() {
     click(&mut ui, settings_tab_widget(SettingsTab::FairPlay), w, h);
     ui.render(w, h);
     assert!(has_region(&ui, WidgetId::FpMinimapMode));
-    // Megu's two mixer extras sit below vanilla's sound rows at a
-    // 240-logical-px viewport, so the Audio page scrolls to them.
+    // Megu's Audio tab starts immediately at row 0 with Megu-only extras.
     click(&mut ui, settings_tab_widget(SettingsTab::Audio), w, h);
-    ui.scroll_menu(10_000);
     ui.render(w, h);
     for id in [WidgetId::AudioSpatial3d, WidgetId::AudioMaxVolumeCap] {
         assert!(has_region(&ui, id), "{id:?} missing from tab Audio");
     }
-    // The custom framerate field lives at the bottom of Megu's Video page.
+    assert!(
+        !has_region(&ui, WidgetId::AudioMaster),
+        "Vanilla Master Volume must not appear on Megu Audio tab"
+    );
+    // The custom framerate field lives directly on Megu's Video page (row 2).
     click(&mut ui, WidgetId::TabVideo, w, h);
-    ui.scroll_menu(10_000);
     ui.render(w, h);
     assert!(has_region(&ui, WidgetId::VideoFpsField));
     assert!(has_region(&ui, WidgetId::VideoRamBudget));
@@ -1389,19 +1412,17 @@ fn fairplay_tab_defaults_and_config() {
 fn language_tab_cycles() {
     let mut ui = UiState::new();
     let (w, h) = (1280u32, 720u32);
+    // Language is a pure-Vanilla Options sub-screen (not duplicated in Megu Settings).
     click(&mut ui, WidgetId::TitleSettings, w, h);
-    click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
-    click(&mut ui, WidgetId::TabLanguage, w, h);
-    // The locale cycler and OS-detect button sit below the 16-row
-    // `LanguageSelectScreen` list — scroll the options viewport to them.
-    ui.scroll_menu(10_000);
-    click(&mut ui, WidgetId::LanguageChoice, w, h);
+    click(&mut ui, WidgetId::OptionsGridTab(SettingsTab::Language), w, h);
+    click(&mut ui, WidgetId::LanguageLocale(0), w, h);
     assert_eq!(ui.settings.language, LanguageSetting::English);
-    click(&mut ui, WidgetId::LanguageChoice, w, h);
+    assert_eq!(ui.lang(), UiLang::En);
+    click(&mut ui, WidgetId::LanguageLocale(1), w, h);
     assert_eq!(ui.settings.language, LanguageSetting::Japanese);
     assert_eq!(ui.lang(), UiLang::Ja);
-    click(&mut ui, WidgetId::LanguageChoice, w, h);
-    assert_eq!(ui.settings.language, LanguageSetting::Auto);
+    click(&mut ui, WidgetId::LanguageLocale(0), w, h);
+    assert_eq!(ui.settings.language, LanguageSetting::English);
     assert_eq!(ui.lang(), UiLang::En);
 }
 
@@ -1706,27 +1727,30 @@ fn compact_debug_hud_and_subtitles_default_off_and_emit_zero_commands() {
 fn qol_tab_wires_compact_debug_hud_preset_and_subtitles_without_overlap() {
     let mut ui = UiState::new();
     // QoL is a Megu page: it renders on the extras screen, not on a
-    // vanilla options sub-screen.
+    // vanilla options sub-screen. Vanilla `Show Subtitles` lives on Vanilla
+    // `Music & Sounds`, never duplicated in Megu QoL.
     ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     for &(w, h) in &HIT_SIZES {
         ui.screen = Screen::Settings(SettingsTab::Qol);
         let list = ui.render(w, h);
         assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
         assert_draws_within_viewport(&list, w, h);
-        for id in [WidgetId::QolCompactDebugHud, WidgetId::QolSubtitles] {
-            assert!(
-                ui.hit_regions.iter().any(|r| r.id == id),
-                "{id:?} missing at {w}x{h}"
-            );
-        }
-        for label in ["Compact Debug HUD: OFF", "Subtitles: OFF"] {
-            assert!(
-                list.commands
-                    .iter()
-                    .any(|c| matches!(c, UiCommand::Text { text, .. } if text == label)),
-                "missing {label} at {w}x{h}"
-            );
-        }
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|r| r.id == WidgetId::QolCompactDebugHud),
+            "QolCompactDebugHud missing at {w}x{h}"
+        );
+        assert!(
+            !ui.hit_regions.iter().any(|r| r.id == WidgetId::QolSubtitles),
+            "Vanilla Show Subtitles must not be duplicated on Megu QoL at {w}x{h}"
+        );
+        assert!(
+            list.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "Compact Debug HUD: OFF")),
+            "missing Compact Debug HUD: OFF at {w}x{h}"
+        );
     }
 
     // Cycle the Compact Debug HUD preset OFF → Basic → Advanced → OFF.
@@ -1771,7 +1795,11 @@ fn qol_tab_wires_compact_debug_hud_preset_and_subtitles_without_overlap() {
     assert_eq!(ui.settings.qol.compact_debug_hud_preset(), CompactDebugHudPreset::Off);
     assert!(!ui.settings.qol.compact_debug_hud.enabled);
 
-    // Subtitles toggle flips through the real input router.
+    // Subtitles toggle flips through the real input router on Vanilla Music & Sounds.
+    ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+    ui.screen = Screen::Settings(SettingsTab::Audio);
+    ui.render(640, 360);
+    ui.scroll_menu(10_000);
     assert!(!ui.settings.qol.show_subtitles);
     assert_eq!(
         click(&mut ui, WidgetId::QolSubtitles, 640, 360),

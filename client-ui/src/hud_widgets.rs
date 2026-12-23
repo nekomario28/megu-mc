@@ -98,6 +98,18 @@ const EFFECT_CELL_H: i32 = ROW_H;
 const TAB_COL_EXTRA: i32 = 30;
 const DEBUG_COL_GAP: i32 = 12;
 
+/// Vanilla `DebugScreenOverlay`'s F3 edge margin: the left column starts at
+/// `x = 2` and the right column's last glyph ends at `guiWidth - 2`.
+pub const DEBUG_EDGE: i32 = 2;
+/// Vanilla `DebugScreenOverlay`'s F3 line pitch: line `i` sits at `y = 2 + 9*i`.
+pub const DEBUG_ROW_H: i32 = 9;
+/// Vanilla `DebugScreenOverlay`'s per-line plate — `guiGraphics.fill(x - 1,
+/// y - 1, x + width + 1, y + 9, 0x90505050)`: gray 80 at alpha 144.
+pub const DEBUG_BACK: UiColor = UiColor::rgba(80, 80, 80, 144);
+/// Vanilla `DebugScreenOverlay`'s F3 text colour `0xE0E0E0` — printed through
+/// `drawString(..., false)`, so the lines carry no drop shadow.
+pub const DEBUG_TEXT: UiColor = UiColor::rgb(224, 224, 224);
+
 /// Longest cell budget for single-row labels (debug lines) — keeps the
 /// two debug columns inside the free width.
 const MAX_LABEL_CELLS: usize = 96;
@@ -106,15 +118,20 @@ const MAX_LABEL_CELLS: usize = 96;
 // Shared sanitization helpers
 // ---------------------------------------------------------------------------
 
+/// Flatten control characters: a `\n` inside a hostile packet string must
+/// never wrap a HUD row.
+fn flatten_control(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 /// Flatten control characters (a `\n` inside a hostile packet string must
 /// never wrap the HUD) and truncate to `max_cells` glyph cells, adding an
 /// ellipsis when truncated — the same rule `magic_hud::clipped_label`
 /// applies.
 fn clip_cells(text: &str, max_cells: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
+    let flat = flatten_control(text);
     let visible = crate::draw::first_cells(&flat, max_cells);
     if visible.len() < flat.len() && max_cells >= 3 {
         let mut clipped = crate::draw::first_cells(&flat, max_cells - 3).to_owned();
@@ -123,6 +140,19 @@ fn clip_cells(text: &str, max_cells: usize) -> String {
     } else {
         visible.to_owned()
     }
+}
+
+/// Flatten control characters and clip to `budget_px` of *measured* text
+/// advance.
+///
+/// This is the F3 overlay's line budget: it spends the real pixel width of the
+/// proportional font instead of a fixed 8 px cell, so a Vanilla line keeps its
+/// glyphs, and it never appends an ellipsis — Vanilla's
+/// `DebugScreenOverlay` shortens nothing, so the only reason to end a line
+/// early is a collision this clip prevents.
+fn clip_px(text: &str, budget_px: i32) -> String {
+    let flat = flatten_control(text);
+    crate::draw::first_px(&flat, budget_px.max(0) as usize).to_owned()
 }
 
 /// `value` when finite, else `fallback` — NaN/inf can never reach layout.
@@ -1368,40 +1398,6 @@ impl HudWidgetsRenderer {
         Self { gui_scale }
     }
 
-    /// The F3 overlay's right-hand column lines exactly as `render`
-    /// would clip them for a `right_y` start — shared by the claim-aware
-    /// draw and the layout-time bottom query below.
-    fn debug_right_column_lines(
-        dbg: &F3DebugOverlay,
-        logical_w: i32,
-        logical_h: i32,
-        right_y: i32,
-    ) -> Vec<String> {
-        Self::debug_right_column_from(&debug_right_lines(dbg), logical_w, logical_h, right_y)
-    }
-
-    /// [`debug_right_column_lines`](Self::debug_right_column_lines) against the
-    /// frame's already-built right-column lines, so a render pass formats them
-    /// once instead of per query.
-    fn debug_right_column_from(
-        right: &[String],
-        logical_w: i32,
-        logical_h: i32,
-        right_y: i32,
-    ) -> Vec<String> {
-        if right.is_empty() {
-            return Vec::new();
-        }
-        let cap = ((logical_w - 2 * EDGE - DEBUG_COL_GAP) / 2 / 8).max(1) as usize;
-        let right_budget =
-            ((logical_h - ACTIONBAR_LIFT - EDGE - right_y) / ROW_H).max(0) as usize;
-        right
-            .iter()
-            .take(MAX_DEBUG_LINES.min(right_budget))
-            .map(|l| clip_cells(l, cap))
-            .collect()
-    }
-
     /// Bottom edge (logical px) of the F3 overlay's right-hand column
     /// when it renders standalone — i.e. with no status-effect claim
     /// above it — in a `logical_w`×`logical_h` viewport. Other surfaces
@@ -1416,11 +1412,15 @@ impl HudWidgetsRenderer {
         if !dbg.enabled {
             return 0;
         }
-        let lines = Self::debug_right_column_lines(dbg, logical_w, logical_h, EDGE);
-        if lines.is_empty() {
+        let right = debug_right_lines(dbg);
+        if right.is_empty() {
             return 0;
         }
-        EDGE + lines.len() as i32 * ROW_H + 1
+        let columns = DebugColumns::build(&[], &right, logical_w, logical_h, DEBUG_EDGE);
+        if columns.right.is_empty() {
+            return 0;
+        }
+        DEBUG_EDGE + DebugColumns::stack_h(columns.right.len())
     }
 
     /// Render mount hearts, mount jump charge, and the attack cooldown
@@ -2126,56 +2126,58 @@ impl Ctx<'_> {
         // present (they share the top-right corner).
         let right_y = self
             .claim_bottom("status_effects")
-            .map(|b| (b + 2).max(EDGE))
-            .unwrap_or(EDGE);
-        // Columns never grow into the actionbar band at the bottom edge;
-        // on short viewports the tail lines are simply dropped.
-        let left_budget =
-            ((self.h - ACTIONBAR_LIFT - EDGE) / ROW_H).max(0) as usize;
-        // Each column is width-capped so both fit with a gap; when the right
-        // column is absent the left column can use the full viewport width.
-        let left_px = if self.debug_right.is_empty() {
-            self.w - 2 * EDGE
-        } else {
-            (self.w - 2 * EDGE - DEBUG_COL_GAP) / 2
-        };
-        let cap = (left_px / 8).max(1) as usize;
-        let left_lines: Vec<String> = self
+            .map(|b| (b + 2).max(DEBUG_EDGE))
+            .unwrap_or(DEBUG_EDGE);
+        let left: Vec<&str> = self
             .debug_left
             .iter()
-            .filter(|l| !reduced || !is_reduced_debug_hidden_line(l.as_str()))
-            .take(MAX_DEBUG_LINES.min(left_budget))
-            .map(|l| clip_cells(l, cap))
+            .filter(|line| !reduced || !is_reduced_debug_hidden_line(line))
+            .map(String::as_str)
             .collect();
-        if left_lines.is_empty() && self.debug_right.is_empty() {
+        // Both columns are clipped by measured pixel width — never by a fixed
+        // 8 px cell — so a full Vanilla line survives and the two columns can
+        // never reach each other (see `DebugColumns`).
+        let columns = DebugColumns::build(&left, self.debug_right, self.w, self.h, right_y);
+        if columns.left.is_empty() && columns.right.is_empty() {
             return;
         }
-        let right_lines =
-            HudWidgetsRenderer::debug_right_column_from(self.debug_right, self.w, self.h, right_y);
-        let left_w = left_lines
-            .iter()
-            .map(|l| crate::draw::text_width(l, 1) as i32)
-            .max()
-            .unwrap_or(0);
-        let right_w = right_lines
-            .iter()
-            .map(|l| crate::draw::text_width(l, 1) as i32)
-            .max()
-            .unwrap_or(0);
-        let left_h = left_lines.len() as i32 * ROW_H;
-        let right_h = right_lines.len() as i32 * ROW_H;
-        for (i, line) in left_lines.iter().enumerate() {
-            self.shadow(EDGE, EDGE + i as i32 * ROW_H, 1, palette::TEXT, line);
+        // Vanilla paints a line's plate immediately before the line's own text,
+        // so the plate always sits behind the glyphs it backs.
+        for (i, line) in columns.left.iter().enumerate() {
+            let y = DEBUG_EDGE + i as i32 * DEBUG_ROW_H;
+            let w = crate::draw::text_width(line, 1) as i32;
+            self.fill(DEBUG_EDGE - 1, y - 1, w + 2, DEBUG_ROW_H, DEBUG_BACK);
+            self.emit(DEBUG_EDGE, y, 1, DEBUG_TEXT, line);
         }
+        let left_w = columns.left_width();
         if left_w > 0 {
-            self.claim("debug.left", EDGE, EDGE, left_w + 2, left_h + 1);
+            self.claim(
+                "debug.left",
+                DEBUG_EDGE - 1,
+                DEBUG_EDGE - 1,
+                left_w + 2,
+                DebugColumns::stack_h(columns.left.len()),
+            );
         }
-        let rx = self.w - EDGE - right_w;
-        for (i, line) in right_lines.iter().enumerate() {
-            self.shadow(rx, right_y + i as i32 * ROW_H, 1, palette::TEXT, line);
+        // Vanilla right-aligns *each* line to `guiWidth - 2`, not the column to
+        // its widest line, so the plates form a ragged left edge exactly as the
+        // game's do.
+        for (i, line) in columns.right.iter().enumerate() {
+            let y = columns.right_y + i as i32 * DEBUG_ROW_H;
+            let w = crate::draw::text_width(line, 1) as i32;
+            let x = (self.w - DEBUG_EDGE - w).max(0);
+            self.fill(x - 1, y - 1, w + 2, DEBUG_ROW_H, DEBUG_BACK);
+            self.emit(x, y, 1, DEBUG_TEXT, line);
         }
+        let right_w = columns.right_width();
         if right_w > 0 {
-            self.claim("debug.right", rx, right_y, right_w + 2, right_h + 1);
+            self.claim(
+                "debug.right",
+                self.w - DEBUG_EDGE - 1 - right_w,
+                columns.right_y - 1,
+                right_w + 2,
+                DebugColumns::stack_h(columns.right.len()),
+            );
         }
     }
 }
@@ -2397,32 +2399,165 @@ fn debug_right_lines(d: &F3DebugOverlay) -> Vec<String> {
     lines
 }
 
-/// Logical px reserved at the top-left edge for the debug column's
-/// claim (shadow pad + inter-column gap), or 0 when the column will
-/// not render. Computed before any claims exist so the status-effect
-/// grid can keep clear; it mirrors `Ctx::debug_with_options`'s width math
-/// from the frame's already-built columns, so it may overestimate
-/// (height-truncated tail lines) but never underestimate the drawn claim.
+// ---------------------------------------------------------------------------
+// F3 debug column geometry (Vanilla `DebugScreenOverlay`, `fiu`)
+// ---------------------------------------------------------------------------
+//
+// Vanilla 1.21.1 lays the debug screen out as two independent columns, each
+// line backed by its own plate:
+//
+// ```text
+// int y = 2;
+// for (String line : leftText) {
+//     int w = font.width(line);
+//     guiGraphics.fill(1, y - 1, 1 + w + 2, y + 9, 0x90505050);
+//     guiGraphics.drawString(font, line, 2, y, 0xE0E0E0, false);
+//     y += 9;
+// }
+// for (String line : rightText) {
+//     int w = font.width(line);
+//     int x = guiWidth - 2 - w;
+//     guiGraphics.fill(x - 1, y - 1, x + w + 1, y + 9, 0x90505050);
+//     guiGraphics.drawString(font, line, x, y, 0xE0E0E0, false);
+//     y += 9;
+// }
+// ```
+//
+// Vanilla never shortens a line; the only thing Megu has to add is a guarantee
+// that the two columns — and the widgets anchored around them — stay disjoint.
+// That guarantee is the pixel budgets below, and they are why the columns clip
+// by measured advance instead of by a fixed 8 px cell.
+
+/// Pixel budget of the F3 right column. Vanilla clips nothing, so a column may
+/// spend half the free width (less the inter-column gap) before this client
+/// shortens it — roughly 38 proportional characters at 426 logical px, where
+/// the old fixed 8 px cell budget allowed 25 and then appended `...`.
+fn debug_right_budget(w: i32) -> i32 {
+    ((w - 2 * DEBUG_EDGE - DEBUG_COL_GAP) / 2).max(1)
+}
+
+/// Pixel budget of the F3 left column: whatever the right column leaves inside
+/// `w - 2 * DEBUG_EDGE`, less the inter-column gap. With no right column that
+/// is the whole free width.
+fn debug_left_budget(w: i32, right_w: i32) -> i32 {
+    (w - 2 * DEBUG_EDGE - DEBUG_COL_GAP - right_w).max(1)
+}
+
+/// Lines one F3 column can hold from `top` before the actionbar band, capped at
+/// [`MAX_DEBUG_LINES`].
+fn debug_row_budget(h: i32, top: i32) -> usize {
+    let rows = (h - ACTIONBAR_LIFT - DEBUG_EDGE - top) / DEBUG_ROW_H;
+    (rows.max(0) as usize).min(MAX_DEBUG_LINES)
+}
+
+/// Widest already-clipped column line, in scale-1 px.
+fn widest_line(lines: &[String]) -> i32 {
+    lines
+        .iter()
+        .map(|line| crate::draw::text_width(line, 1) as i32)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Measured width of `text` clipped to `budget_px` — the exact advance the
+/// overlay will paint, so a column's claim covers the pixels it draws.
+fn clip_width(text: &str, budget_px: i32) -> i32 {
+    crate::draw::text_width(&clip_px(text, budget_px), 1) as i32
+}
+
+/// Clipped width of the F3 right column for a `w`-wide viewport.
+///
+/// Deliberately independent of the viewport height: the top-left reserve is
+/// computed before any claim exists and cannot know how many right-hand rows
+/// will fit, so the width it derives has to be the same one the draw pass uses
+/// or the status-effect grid could be reserved too narrow and collide.
+fn debug_right_width(right: &[String], w: i32) -> i32 {
+    let budget = debug_right_budget(w);
+    right
+        .iter()
+        .take(MAX_DEBUG_LINES)
+        .map(|line| clip_width(line, budget))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The F3 overlay's two clipped columns for one frame, plus the y the right
+/// column starts at.
+///
+/// This is the single owner of the debug screen's horizontal budget: the draw
+/// pass, the top-left reserve the status-effect grid keeps clear of, and
+/// [`HudWidgetsRenderer::debug_right_column_bottom`] all read it, so they cannot
+/// disagree about where a column ends.
+struct DebugColumns {
+    left: Vec<String>,
+    right: Vec<String>,
+    right_y: i32,
+}
+
+impl DebugColumns {
+    /// Clip both columns for a `w`×`h` logical viewport whose right column
+    /// starts at `right_y`. `left` is already reduced-info filtered.
+    fn build(left: &[&str], right: &[String], w: i32, h: i32, right_y: i32) -> Self {
+        let right_w = debug_right_width(right, w);
+        let left_budget = debug_left_budget(w, right_w);
+        let right_budget = debug_right_budget(w);
+        // A line clipped to nothing paints neither plate nor glyph, exactly as
+        // Vanilla's empty line does, so it is dropped before the plate pass.
+        let right: Vec<String> = right
+            .iter()
+            .take(debug_row_budget(h, right_y))
+            .map(|line| clip_px(line, right_budget))
+            .filter(|line| !line.is_empty())
+            .collect();
+        let left: Vec<String> = left
+            .iter()
+            .take(debug_row_budget(h, DEBUG_EDGE))
+            .map(|line| clip_px(line, left_budget))
+            .filter(|line| !line.is_empty())
+            .collect();
+        Self {
+            left,
+            right,
+            right_y,
+        }
+    }
+
+    fn left_width(&self) -> i32 {
+        widest_line(&self.left)
+    }
+
+    fn right_width(&self) -> i32 {
+        widest_line(&self.right)
+    }
+
+    /// Vertical span of `rows` plates stacked from a column's top — Vanilla's
+    /// `9 * rows`, starting one pixel above the first line.
+    fn stack_h(rows: usize) -> i32 {
+        rows as i32 * DEBUG_ROW_H
+    }
+}
+
+/// Logical px reserved at the top-left edge for the debug column's claim (plate
+/// pad + inter-column gap), or 0 when the column will not render. Computed
+/// before any claims exist so the status-effect grid can keep clear; it derives
+/// its width from the same [`DebugColumns`] budget the draw pass uses, so it may
+/// overestimate (height-truncated tail lines) but never underestimate the drawn
+/// claim.
 fn debug_left_reserve(left: &[String], right: &[String], w: i32) -> i32 {
     if left.is_empty() {
         return 0;
     }
-    let left_px = if right.is_empty() {
-        w - 2 * EDGE
-    } else {
-        (w - 2 * EDGE - DEBUG_COL_GAP) / 2
-    };
-    let cap = (left_px / 8).max(1) as usize;
-    let cells = left
+    let left_budget = debug_left_budget(w, debug_right_width(right, w));
+    let left_w = left
         .iter()
         .take(MAX_DEBUG_LINES)
-        .map(|l| crate::draw::text_cells(&clip_cells(l, cap)))
+        .map(|line| clip_width(line, left_budget))
         .max()
         .unwrap_or(0);
-    if cells == 0 {
+    if left_w == 0 {
         0
     } else {
-        cells as i32 * 8 + 2 + DEBUG_COL_GAP
+        left_w + 2 + DEBUG_COL_GAP
     }
 }
 
@@ -3260,6 +3395,158 @@ mod tests {
         assert!(long.ends_with(" (Megu)"), "{long}");
         // `Minecraft ` (10 cells) + a 16-cell clipped version + ` (Megu)`.
         assert!(crate::draw::text_cells(&long) <= 10 + 16 + 7);
+    }
+
+    /// Vanilla `DebugScreenOverlay` (1.21.1, `fiu`): every non-empty line is
+    /// backed by `0x90505050` at `(x - 1, y - 1, width + 2, 9)` and painted in
+    /// `0xE0E0E0` through `drawString(..., false)` — the plate first, then
+    /// unshadowed text.
+    #[test]
+    fn f3_lines_paint_the_vanilla_plate_before_unshadowed_text() {
+        let snapshot = HudSnapshot {
+            debug: F3DebugOverlay {
+                enabled: true,
+                client_version: Some("1.21.1".into()),
+                fps: Some(144.0),
+                position: Some([-36.277, 75.027_84, -12.345]),
+                display: Some((1280, 720)),
+                backend: Some("vulkan".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = UiDrawList::new();
+        HudWidgetsRenderer::with_gui_scale(1).render(&snapshot, 854, 480, &mut out);
+        let mut plates = 0usize;
+        for (index, command) in out.commands.iter().enumerate() {
+            let crate::draw::UiCommand::FillRect { rect, color } = command else {
+                continue;
+            };
+            if *color != DEBUG_BACK {
+                continue;
+            }
+            plates += 1;
+            let Some(crate::draw::UiCommand::Text {
+                x,
+                y,
+                color,
+                text,
+                shadow,
+                ..
+            }) = out.commands.get(index + 1)
+            else {
+                panic!("the plate at {rect:?} is not followed by its line");
+            };
+            assert_eq!(*color, DEBUG_TEXT, "F3 text is Vanilla 0xE0E0E0");
+            assert!(!*shadow, "Vanilla draws F3 text without a drop shadow");
+            assert_eq!(rect.x, *x - 1, "the plate starts one px left of the glyphs");
+            assert_eq!(rect.y, *y - 1, "the plate starts one px above the glyphs");
+            assert_eq!(rect.h, DEBUG_ROW_H as u32, "the plate is one line pitch");
+            assert_eq!(
+                rect.w as i32,
+                crate::draw::text_width(text, 1) as i32 + 2,
+                "the plate is the line's measured width plus two px"
+            );
+        }
+        let drawn = out
+            .commands
+            .iter()
+            .filter(|command| matches!(command, crate::draw::UiCommand::Text { .. }))
+            .count();
+        assert!(plates > 1, "no F3 plates in the frame");
+        assert_eq!(plates, drawn, "every F3 line carries exactly one plate");
+        // Left lines start on Vanilla's `x = 2`, the header among them.
+        assert!(out.commands.iter().any(|command| matches!(
+            command,
+            crate::draw::UiCommand::Text { x, text, .. }
+                if *x == DEBUG_EDGE && text.starts_with("Minecraft ")
+        )));
+    }
+
+    /// Vanilla right-aligns each right-column line on its own width
+    /// (`x = guiWidth - 2 - lineWidth`): the plates share a right edge, not a
+    /// left one.
+    #[test]
+    fn f3_right_column_right_aligns_each_line_to_the_vanilla_edge() {
+        let snapshot = HudSnapshot {
+            debug: F3DebugOverlay {
+                enabled: true,
+                display: Some((1280, 720)),
+                backend: Some("vulkan".into()),
+                gpu: Some("AMD Radeon RX 7800 XT".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = UiDrawList::new();
+        HudWidgetsRenderer::with_gui_scale(1).render(&snapshot, 854, 480, &mut out);
+        let mut starts: Vec<i32> = Vec::new();
+        for command in &out.commands {
+            let crate::draw::UiCommand::Text { x, text, .. } = command else {
+                continue;
+            };
+            if !(text.starts_with("GPU:") || text.starts_with("Display:")) {
+                continue;
+            }
+            assert_eq!(
+                *x + crate::draw::text_width(text, 1) as i32,
+                854 - DEBUG_EDGE,
+                "each right line ends on guiWidth - 2: {text}"
+            );
+            starts.push(*x);
+        }
+        assert_eq!(starts.len(), 2, "both right-column lines render");
+        assert_ne!(starts[0], starts[1], "the right plates form a ragged left edge");
+    }
+
+    /// The overlay budgets lines in measured pixels, not in 8 px cells: an
+    /// over-long line is cut at a glyph boundary with no `...` ellipsis, and
+    /// the two columns still never touch.
+    #[test]
+    fn f3_lines_clip_by_pixel_width_without_an_ellipsis() {
+        // The dispatcher stats ride the C line verbatim, so this is the one
+        // input that reaches the overlay without an upstream cell clip.
+        let stats = format!("pC: {}", "0".repeat(80));
+        let snapshot = HudSnapshot {
+            debug: F3DebugOverlay {
+                enabled: true,
+                client_version: Some("1.21.1".into()),
+                visible_sections: Some(40),
+                total_sections: Some(50),
+                section_smart_cull: Some(true),
+                section_dispatch_stats: Some(stats.clone()),
+                render_distance: Some(12),
+                gpu: Some("AMD Radeon RX 7800 XT".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = UiDrawList::new();
+        let report = HudWidgetsRenderer::with_gui_scale(1).render(&snapshot, 320, 240, &mut out);
+        assert!(
+            report.is_disjoint(),
+            "the F3 columns overlap: {:?}",
+            report.overlaps()
+        );
+        let full_c_line = "C: 40/50 (s)D: 12, ".len() + stats.len();
+        let mut clipped = false;
+        for command in &out.commands {
+            let crate::draw::UiCommand::Text { text, .. } = command else {
+                continue;
+            };
+            assert!(
+                !text.contains("..."),
+                "F3 clipping must not fabricate an ellipsis: {text}"
+            );
+            if text.starts_with("C:") {
+                assert!(
+                    text.len() < full_c_line,
+                    "a 100-character C line fit a 320 px viewport: {text}"
+                );
+                clipped = true;
+            }
+        }
+        assert!(clipped, "no C line rendered");
     }
 
     /// Every `1 x height` text fill in `list` (the chat caret is the only one

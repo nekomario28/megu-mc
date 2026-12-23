@@ -138,6 +138,18 @@ pub enum SpriteId {
     HeaderSeparator,
     /// `footer_separator` — 2px rule above a screen's footer.
     FooterSeparator,
+    /// `menu_background` — 16×16 tiled 25% black menu backdrop.
+    MenuBackground,
+    /// `menu_list_background` — 16×16 tiled 44% black scrollable list backdrop.
+    MenuListBackground,
+    /// `widget/slider` — vanilla slider track.
+    Slider,
+    /// `widget/slider_highlighted` — hovered/focused vanilla slider track.
+    SliderHighlighted,
+    /// `widget/slider_handle` — 8×20 vanilla slider thumb.
+    SliderHandle,
+    /// `widget/slider_handle_highlighted` — hovered/focused 8×20 vanilla slider thumb.
+    SliderHandleHighlighted,
 }
 
 impl SpriteId {
@@ -158,10 +170,16 @@ impl SpriteId {
         Self::TabUnselected,
         Self::HeaderSeparator,
         Self::FooterSeparator,
+        Self::MenuBackground,
+        Self::MenuListBackground,
+        Self::Slider,
+        Self::SliderHighlighted,
+        Self::SliderHandle,
+        Self::SliderHandleHighlighted,
     ];
 
     /// Number of canonical sprite keys.
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 21;
 
     /// Stable snake_case key — the spelling manifests and the sprite
     /// atlas use.
@@ -184,6 +202,12 @@ impl SpriteId {
             Self::TabUnselected => "tab_unselected",
             Self::HeaderSeparator => "header_separator",
             Self::FooterSeparator => "footer_separator",
+            Self::MenuBackground => "menu_background",
+            Self::MenuListBackground => "menu_list_background",
+            Self::Slider => "slider",
+            Self::SliderHighlighted => "slider_highlighted",
+            Self::SliderHandle => "slider_handle",
+            Self::SliderHandleHighlighted => "slider_handle_highlighted",
         }
     }
 }

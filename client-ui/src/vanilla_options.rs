@@ -1190,7 +1190,7 @@ impl VanillaOpt {
             VanillaOpt::NotificationDisplayTime => generic(
                 "Notification Time",
                 "通知時間",
-                format!("{}x", v.notifications_display_time),
+                format!("{:.1}x", v.notifications_display_time),
             ),
             VanillaOpt::ViewBobbing => {
                 generic("View Bobbing", "視点の揺れ", onoff(lang, v.view_bobbing))

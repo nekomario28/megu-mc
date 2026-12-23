@@ -298,32 +298,31 @@ fn session_snapshot_dirty_tracking_and_single_item_revert() {
     let mut ui = UiState::new();
     open_settings(&mut ui);
     assert!(!ui.is_session_dirty());
-    assert!(!ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(!ui.is_setting_dirty(SettingKey::VideoDynamicLights));
 
-    // Two independent edits inside the same session. LOD lives in the
-    // Megu block at the bottom of the vanilla options list — scroll to it.
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
-    ui.scroll_menu(10_000);
+    // Two independent Megu-only edits inside the same session (zero vanilla
+    // settings mixed into Megu Video).
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
     click(&mut ui, WidgetId::VideoLod, 1280, 720);
     assert!(ui.is_session_dirty());
-    assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(ui.is_setting_dirty(SettingKey::VideoDynamicLights));
     assert!(ui.is_setting_dirty(SettingKey::VideoLod));
-    // Vsync also flips the preset to Custom; an untouched key stays clean.
+    // An untouched key stays clean.
     assert!(!ui.is_setting_dirty(SettingKey::AudioMaster));
 
     let lod_after = ui.settings.video.lod;
     let undo_len = ui.settings_tx.undo_stack.len();
 
-    // Revert only Vsync: the Lod change and undo history survive.
-    ui.revert_single_setting(SettingKey::VideoVsync);
-    assert!(!ui.is_setting_dirty(SettingKey::VideoVsync));
+    // Revert only Dynamic Lights: the Lod change and undo history survive.
+    ui.revert_single_setting(SettingKey::VideoDynamicLights);
+    assert!(!ui.is_setting_dirty(SettingKey::VideoDynamicLights));
     assert!(ui.is_setting_dirty(SettingKey::VideoLod));
     assert_eq!(ui.settings.video.lod, lod_after);
     assert_eq!(ui.settings_tx.undo_stack.len(), undo_len + 1);
 
     // The revert itself is undoable.
     ui.undo_settings();
-    assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(ui.is_setting_dirty(SettingKey::VideoDynamicLights));
 }
 
 #[test]
@@ -332,23 +331,20 @@ fn multi_step_undo_redo_and_redo_clear_on_new_edit() {
     open_settings(&mut ui);
     let opened = ui.settings_tx.opened_snapshot.clone();
 
-    // Vsync and Smooth Lighting are vanilla rows near the top; the GPU
-    // backend row sits in the Megu block at the bottom of the list.
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
-    click(&mut ui, WidgetId::VideoSmoothLighting, 1280, 720);
-    ui.scroll_menu(10_000);
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
+    click(&mut ui, WidgetId::VideoComfortExposure, 1280, 720);
     click(&mut ui, WidgetId::VideoGpuBackend, 1280, 720);
     assert_eq!(ui.settings_tx.undo_stack.len(), 3);
 
     ui.undo_settings();
     ui.undo_settings();
-    assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
-    assert!(!ui.is_setting_dirty(SettingKey::VideoSmoothLighting));
+    assert!(ui.is_setting_dirty(SettingKey::VideoDynamicLights));
+    assert!(!ui.is_setting_dirty(SettingKey::VideoComfortExposure));
     assert_eq!(ui.settings_tx.redo_stack.len(), 2);
 
     ui.redo_settings();
     ui.redo_settings();
-    assert!(ui.is_setting_dirty(SettingKey::VideoSmoothLighting));
+    assert!(ui.is_setting_dirty(SettingKey::VideoComfortExposure));
     assert!(ui.settings_tx.redo_stack.is_empty());
 
     // Multi-step undo walks all the way back to the opened snapshot.
@@ -360,13 +356,10 @@ fn multi_step_undo_redo_and_redo_clear_on_new_edit() {
     ui.undo_settings(); // empty stack: no-op, no panic.
     assert_eq!(ui.settings, opened);
 
-    // A fresh edit after undo clears the redo stack. The list is still
-    // scrolled to the bottom from the GPU-backend click — return to the
-    // top rows first.
+    // A fresh edit after undo clears the redo stack.
     ui.undo_settings();
     assert!(!ui.settings_tx.redo_stack.is_empty());
-    ui.scroll_menu(-10_000);
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
     assert!(ui.settings_tx.redo_stack.is_empty());
 }
 
@@ -374,13 +367,13 @@ fn multi_step_undo_redo_and_redo_clear_on_new_edit() {
 fn ctrl_z_ctrl_y_drive_undo_redo_on_settings_screen() {
     let mut ui = UiState::new();
     open_settings(&mut ui);
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
-    assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
+    assert!(ui.is_setting_dirty(SettingKey::VideoDynamicLights));
 
     ui.handle_input(UiInputEvent::CharTyped('\u{1a}')); // Ctrl+Z
-    assert!(!ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(!ui.is_setting_dirty(SettingKey::VideoDynamicLights));
     ui.handle_input(UiInputEvent::CharTyped('\u{19}')); // Ctrl+Y
-    assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(ui.is_setting_dirty(SettingKey::VideoDynamicLights));
 }
 
 #[test]
@@ -389,8 +382,8 @@ fn undo_stack_is_bounded() {
     open_settings(&mut ui);
     // Alternating two edits pushes a bounded history, never unbounded.
     for _ in 0..(SETTINGS_SESSION_UNDO_CAP + 8) {
-        click(&mut ui, WidgetId::VideoVsync, 1280, 720);
-        click(&mut ui, WidgetId::VideoVsync, 1280, 720);
+        click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
+        click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
     }
     assert!(ui.settings_tx.undo_stack.len() <= SETTINGS_SESSION_UNDO_CAP);
 }
@@ -401,8 +394,7 @@ fn discard_session_restores_snapshot_and_is_undoable() {
     open_settings(&mut ui);
     let opened = ui.settings_tx.opened_snapshot.clone();
 
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
-    ui.scroll_menu(10_000);
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
     click(&mut ui, WidgetId::VideoLod, 1280, 720);
     assert!(ui.is_session_dirty());
 
@@ -414,7 +406,7 @@ fn discard_session_restores_snapshot_and_is_undoable() {
     // Discard pushes the pre-discard state: Undo brings the edits back.
     ui.undo_settings();
     assert!(ui.is_session_dirty());
-    assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(ui.is_setting_dirty(SettingKey::VideoDynamicLights));
     assert!(ui.is_setting_dirty(SettingKey::VideoLod));
 }
 
@@ -424,9 +416,9 @@ fn reset_to_defaults_requires_confirmation_and_is_undoable() {
     open_settings(&mut ui);
     let baseline = ui.settings.clone();
 
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
     let edited = ui.settings.clone();
-    assert_ne!(edited.video.vsync, baseline.video.vsync);
+    assert_ne!(edited.video.dynamic_lights, baseline.video.dynamic_lights);
 
     // The Reset button never resets directly — it opens the modal.
     ui.request_reset_defaults();
@@ -444,7 +436,7 @@ fn reset_to_defaults_requires_confirmation_and_is_undoable() {
     click(&mut ui, WidgetId::ModalOk, 1280, 720);
     assert!(ui.modal.is_none());
     assert_eq!(ui.settings, UiState::new().settings);
-    assert!(!ui.is_setting_dirty(SettingKey::VideoVsync));
+    assert!(!ui.is_setting_dirty(SettingKey::VideoDynamicLights));
 
     // ...and the confirmed reset stays 1-click Undo-recoverable.
     ui.undo_settings();
@@ -455,7 +447,7 @@ fn reset_to_defaults_requires_confirmation_and_is_undoable() {
 fn session_toolbar_buttons_wire_through_the_input_router() {
     let mut ui = UiState::new();
     open_settings(&mut ui);
-    click(&mut ui, WidgetId::VideoVsync, 1280, 720);
+    click(&mut ui, WidgetId::VideoDynamicLights, 1280, 720);
     assert!(ui.is_session_dirty());
 
     // The toolbar buttons are disabled inert regions when unavailable:
@@ -498,8 +490,10 @@ fn sixteen_builtin_locales_are_defined_with_native_autonyms() {
 fn language_cycler_steps_all_16_locales_with_autonyms() {
     let mut ui = UiState::new();
     open_settings(&mut ui);
-    click(&mut ui, WidgetId::TabLanguage, 1280, 720);
-    // The cycler and OS-detect button live below the 16-row locale list.
+    // Programmatically enter the Language page in MeguTabbed to verify the
+    // 16-locale cycler & OS-detect helpers directly (Language lives under
+    // Vanilla Options -> Language... in the tab strip).
+    ui.screen = Screen::Settings(megu_client_ui::state::SettingsTab::Language);
     ui.scroll_menu(10_000);
     ui.render(1280, 720); // hit_regions update on render, not on click
     assert!(has_region(&ui, WidgetId::LanguageDetectOs));

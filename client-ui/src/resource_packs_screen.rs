@@ -27,7 +27,7 @@ use std::cmp::Ordering;
 
 use megu_core::ui_contract::compute_gui_scale;
 
-use crate::draw::{glyph_advance, palette, text_width, UiDrawList, UiRect};
+use crate::draw::{glyph_advance, palette, text_width, UiColor, UiDrawList, UiRect};
 use crate::state::{tr, UiInputEvent, UiKey, UiLang};
 
 // ---------------------------------------------------------------------------
@@ -42,31 +42,56 @@ pub const VANILLA_RESOURCE_PACK_FORMAT: u32 = megu_core::version::TargetVersion:
     .resource_pack_format()
     .0;
 
-/// `TransferableSelectionList` row height (`ObjectSelectionList` item height):
-/// a 32×32 pack icon box plus its title and wrapped description.
+/// `TransferableSelectionList` row height (`AbstractSelectionList` item
+/// height): a 32×32 pack icon box plus its title and wrapped description.
 const ROW_HEIGHT: f32 = 36.0;
-/// `PackSelectionScreen.init` list top — below the title and the
-/// drag-and-drop hint.
-const LIST_TOP: f32 = 32.0;
-/// `PackSelectionScreen.init` list bottom = `height - 55`: the footer button
-/// row (`height - 48`, 20 high) plus its bottom margin.
-const LIST_BOTTOM_GAP: f32 = 55.0;
+/// `PackSelectionScreen.init` column width — both lists are 200 logical px.
+const COLUMN_WIDTH: f32 = 200.0;
+/// Gap between the two 200px columns: vanilla centres them at `w/2 - 215`
+/// and `w/2 + 15`, i.e. 15px either side of the centre line.
+const COLUMN_GAP: f32 = 30.0;
+/// `PackSelectionScreen.init` list top — below the 33px header band that
+/// carries the title and the drag-and-drop hint.
+const LIST_TOP: f32 = 33.0;
+/// The 33px footer band under the lists: `[Open Pack Folder][Done]` sits in
+/// it, so `list_bottom == height - 33`.
+const LIST_BOTTOM_GAP: f32 = 33.0;
+/// `AbstractSelectionList` list-title strip at the top of each column.
+const COLUMN_HEADER_HEIGHT: f32 = 13.0;
+/// Vanilla `header_separator` / `footer_separator` rule height.
+const SEPARATOR_HEIGHT: f32 = 2.0;
 /// The 32×32 pack icon box the screen draws `pack.png` into.
 const ICON_BOX: f32 = 32.0;
-/// Outer screen margin, and the gap between the two column lists.
-const OUTER_MARGIN: f32 = 12.0;
-const COLUMN_GAP: f32 = 8.0;
-/// Footer button metrics (`Button` 150×20 at `height - 48`).
+/// `AbstractSelectionList` entry text metrics: the title starts past the
+/// 32px icon (`34`), the description lines begin under it (`+12`) and step
+/// by `10`.
+const TITLE_DX: f32 = 34.0;
+const TITLE_DY: f32 = 1.0;
+const DESCRIPTION_DY: f32 = 12.0;
+const DESCRIPTION_PITCH: f32 = 10.0;
+/// Description lines under a row title (vanilla wraps to two).
+const DESCRIPTION_LINES: usize = 2;
+/// The narrowest column the screen still lays out; a narrower viewport
+/// paints nothing rather than squeezing the two lists into each other.
+const MIN_COLUMN_WIDTH: f32 = 40.0;
+/// Footer button metrics: `Button` 150×20, 8px apart, at `height - 27`
+/// (centred, i.e. `w/2 - 154` and `w/2 + 4`).
 const FOOTER_BUTTON_W: f32 = 150.0;
 const FOOTER_BUTTON_H: f32 = 20.0;
 const FOOTER_GAP: f32 = 8.0;
-const FOOTER_BOTTOM_GAP: f32 = 28.0;
+const FOOTER_BOTTOM_GAP: f32 = 27.0;
 /// Width of the hover-arrow gutter at a row's right edge.
 const ARROW_BOX: f32 = 12.0;
-/// Description lines under a row title (vanilla wraps to two) and their pitch.
-const DESCRIPTION_LINES: usize = 2;
-const DESCRIPTION_TOP: f32 = 13.0;
-const DESCRIPTION_PITCH: f32 = 8.0;
+
+/// `Screen.renderMenuBackground` — the `menu_background` sprite tile,
+/// `rgba(0, 0, 0, 64)` as its vector fallback.
+const MENU_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 64);
+/// `AbstractSelectionList`'s `menu_list_background` behind each column
+/// list, `rgba(0, 0, 0, 112)`.
+const LIST_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 112);
+/// `PackSelectionScreen` prints a pack's description — and the
+/// `pack.dropInfo` hint — with style `0x808080`.
+const DESCRIPTION_TEXT: UiColor = UiColor::rgb(128, 128, 128);
 
 // ---------------------------------------------------------------------------
 // Pack rows
@@ -555,40 +580,61 @@ impl ResourcePacksState {
 
     /// Paint the screen into `out`; `width`/`height` are **physical** pixels.
     pub fn render(&self, width: f32, height: f32, lang: UiLang, out: &mut UiDrawList) {
+        self.render_with_atlas(width, height, lang, None, out);
+    }
+
+    /// Paint the screen into `out`, using Vanilla 1.21.1 GUI sprites from
+    /// `atlas` when packed and falling back cleanly to exact vector tokens.
+    pub fn render_with_atlas(
+        &self,
+        width: f32,
+        height: f32,
+        lang: UiLang,
+        atlas: Option<&crate::draw::GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let frame = self.frame(width, height);
         if !frame.paints() {
             return;
         }
-        out.fill_rect(frame.whole(), palette::BACKGROUND_TOP);
+        // `renderMenuBackground`: the tiled `menu_background` scrim, never the
+        // opaque stone panel the older layout painted here.
+        let bg = megu_core::ui_contract::SpriteId::MenuBackground;
+        if atlas.is_some_and(|a| a.has(bg)) {
+            out.sprite(frame.whole(), bg);
+        } else {
+            out.fill_rect(frame.whole(), MENU_BACKDROP);
+        }
         self.paint_header(frame, lang, out);
         let (scroll_available, scroll_selected) = self.scrolls(frame);
-        self.paint_column(frame, lang, out, true, scroll_available);
-        self.paint_column(frame, lang, out, false, scroll_selected);
-        self.paint_footer(frame, lang, out);
+        self.paint_column(frame, lang, atlas, out, true, scroll_available);
+        self.paint_column(frame, lang, atlas, out, false, scroll_selected);
+        self.paint_footer(frame, lang, atlas, out);
     }
 
     fn paint_header(&self, frame: PackFrame, lang: UiLang, out: &mut UiDrawList) {
-        let title = tr(lang, "Resource Packs", "リソースパック");
-        let title_scale = 2 * frame.scale;
-        let title_w = text_width(title, title_scale);
-        out.text(
-            frame.px((frame.w - title_w as f32 / frame.scale as f32) / 2.0),
+        let title = tr(lang, "Select Resource Packs", "リソースパックの選択");
+        // Vanilla centres the title at scale 1 with a drop shadow.
+        out.text_shadowed(
+            frame.centered_x(title, frame.scale),
             frame.px(8.0),
-            title_scale,
+            frame.scale,
             palette::TEXT,
             title,
         );
         let hint = tr(
             lang,
-            "Drag and drop packs here to add them",
-            "ここにパックをドロップして追加",
+            "Drag and drop files into this window to add packs",
+            "パックを追加するにはファイルをここにドラッグ＆ドロップ",
         );
-        let hint_w = text_width(hint, frame.scale);
+        // `pack.dropInfo` stays inside the header band: clipped to the frame
+        // width, centred, one line above the list separators.
+        let hint = clip_to_width(hint, frame.px(frame.w - 8.0).max(0) as u32, frame.scale);
         out.text(
-            frame.px((frame.w - hint_w as f32 / frame.scale as f32) / 2.0),
-            frame.px(24.0),
+            frame.centered_x(&hint, frame.scale),
+            frame.px(20.0),
             frame.scale,
-            palette::TEXT_DIM,
+            DESCRIPTION_TEXT,
             hint,
         );
     }
@@ -597,6 +643,7 @@ impl ResourcePacksState {
         &self,
         frame: PackFrame,
         lang: UiLang,
+        atlas: Option<&crate::draw::GuiSpriteAtlas>,
         out: &mut UiDrawList,
         available: bool,
         scroll: usize,
@@ -606,9 +653,44 @@ impl ResourcePacksState {
         } else {
             frame.right_x()
         };
-        let panel = frame.column_rect(column_x);
-        out.fill_rect(panel, palette::PANEL);
-        out.border_rect(panel, palette::PANEL_BORDER, frame.scale);
+        // `menu_list_background` behind the entries, framed by the 2px
+        // header rule above the list and the footer rule at its bottom.
+        let list_bg = megu_core::ui_contract::SpriteId::MenuListBackground;
+        if atlas.is_some_and(|a| a.has(list_bg)) {
+            out.sprite(frame.column_rect(column_x), list_bg);
+        } else {
+            out.fill_rect(frame.column_rect(column_x), LIST_BACKDROP);
+        }
+        let hdr_sep = megu_core::ui_contract::SpriteId::HeaderSeparator;
+        if atlas.is_some_and(|a| a.has(hdr_sep)) {
+            out.sprite(frame.header_separator(column_x), hdr_sep);
+        } else {
+            out.fill_rect(frame.header_separator(column_x), palette::SEPARATOR);
+        }
+        let ftr_sep = megu_core::ui_contract::SpriteId::FooterSeparator;
+        if atlas.is_some_and(|a| a.has(ftr_sep)) {
+            out.sprite(frame.footer_separator(column_x), ftr_sep);
+        } else {
+            out.fill_rect(frame.footer_separator(column_x), palette::SEPARATOR);
+        }
+        let title = if available {
+            tr(lang, "Available", "利用可能")
+        } else {
+            tr(lang, "Selected", "選択中")
+        };
+        let title = clip_to_width(
+            title,
+            frame.px(frame.col_width()).max(0) as u32,
+            frame.scale,
+        );
+        let title_w = text_width(&title, frame.scale);
+        out.text(
+            frame.px(column_x) + (frame.px(frame.col_width()) - title_w as i32) / 2,
+            frame.px(frame.list_top() + 2.0),
+            frame.scale,
+            palette::TEXT,
+            title,
+        );
         let packs = if available {
             &self.available
         } else {
@@ -621,10 +703,10 @@ impl ResourcePacksState {
                 tr(lang, "No packs selected", "選択されたパックはありません")
             };
             out.text(
-                panel.x + frame.px(6.0),
-                panel.y + frame.px(6.0),
+                frame.px(column_x) + frame.px(4.0),
+                frame.px(frame.list_top() + COLUMN_HEADER_HEIGHT + 4.0),
                 frame.scale,
-                palette::TEXT_DIM,
+                DESCRIPTION_TEXT,
                 empty,
             );
             return;
@@ -653,18 +735,13 @@ impl ResourcePacksState {
     ) {
         let hovered =
             self.hovered.and_then(PackHit::row) == Some((list_row.available, list_row.index));
-        out.fill_rect(
-            row,
-            if hovered {
-                palette::BUTTON_HOVER
-            } else {
-                palette::SLOT
-            },
-        );
-        let pad = frame.px(2.0);
+        if hovered {
+            // A translucent wash over the list backdrop, never an opaque row.
+            out.fill_rect(row, palette::SLOT_HOVER);
+        }
         let icon = UiRect::new(
-            row.x + pad,
-            row.y + pad,
+            row.x,
+            row.y,
             frame.px(ICON_BOX).max(1) as u32,
             frame.px(ICON_BOX).max(1) as u32,
         );
@@ -673,11 +750,11 @@ impl ResourcePacksState {
         // is missing, never a stand-in for a loaded texture.
         out.fill_rect(icon, palette::PANEL);
         out.border_rect(icon, palette::SLOT_INNER_DARK, frame.scale);
-        let text_x = icon.right() + frame.px(6.0);
-        let text_w = (row.right() - frame.px(ARROW_BOX + 2.0) - text_x).max(frame.px(8.0)) as u32;
+        let text_x = row.x + frame.px(TITLE_DX);
+        let text_w = (row.right() - frame.px(ARROW_BOX) - text_x).max(frame.px(8.0)) as u32;
         out.text(
             text_x,
-            row.y + pad,
+            row.y + frame.px(TITLE_DY),
             frame.scale,
             palette::TEXT,
             clip_to_width(&pack.title, text_w, frame.scale),
@@ -687,19 +764,19 @@ impl ResourcePacksState {
             // description, so the description keeps one line and the badge
             // takes the second.
             let lines = wrap_lines(&pack.description, text_w, frame.scale, 1);
-            let next_line = if lines.is_empty() { 0 } else { lines.len() };
+            let next_line = lines.len();
             for (line, text) in lines.into_iter().enumerate() {
                 out.text(
                     text_x,
-                    row.y + frame.px(DESCRIPTION_TOP + DESCRIPTION_PITCH * line as f32),
+                    row.y + frame.px(DESCRIPTION_DY + DESCRIPTION_PITCH * line as f32),
                     frame.scale,
-                    palette::TEXT_DIM,
+                    DESCRIPTION_TEXT,
                     text,
                 );
             }
             out.text(
                 text_x,
-                row.y + frame.px(DESCRIPTION_TOP + DESCRIPTION_PITCH * next_line as f32),
+                row.y + frame.px(DESCRIPTION_DY + DESCRIPTION_PITCH * next_line as f32),
                 frame.scale,
                 palette::DANGER,
                 badge,
@@ -712,9 +789,9 @@ impl ResourcePacksState {
             {
                 out.text(
                     text_x,
-                    row.y + frame.px(DESCRIPTION_TOP + DESCRIPTION_PITCH * line as f32),
+                    row.y + frame.px(DESCRIPTION_DY + DESCRIPTION_PITCH * line as f32),
                     frame.scale,
-                    palette::TEXT_DIM,
+                    DESCRIPTION_TEXT,
                     text,
                 );
             }
@@ -735,7 +812,13 @@ impl ResourcePacksState {
         }
     }
 
-    fn paint_footer(&self, frame: PackFrame, lang: UiLang, out: &mut UiDrawList) {
+    fn paint_footer(
+        &self,
+        frame: PackFrame,
+        lang: UiLang,
+        atlas: Option<&crate::draw::GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let (open_folder, done) = frame.footer();
         let buttons = [
             (
@@ -746,23 +829,33 @@ impl ResourcePacksState {
             (done, PackHit::Done, tr(lang, "Done", "完了")),
         ];
         for (rect, hit, label) in buttons {
-            out.fill_rect(
-                rect,
-                if self.hovered == Some(hit) {
-                    palette::BUTTON_HOVER
-                } else {
-                    palette::BUTTON
-                },
-            );
-            out.border_rect(rect, palette::BUTTON_BORDER, frame.scale);
+            let hovered = self.hovered == Some(hit);
+            let sprite = if hovered {
+                megu_core::ui_contract::SpriteId::ButtonHighlighted
+            } else {
+                megu_core::ui_contract::SpriteId::Button
+            };
+            if atlas.is_some_and(|a| a.has(sprite)) {
+                out.sprite(rect, sprite);
+            } else {
+                out.fill_rect(
+                    rect,
+                    if hovered {
+                        palette::BUTTON_HOVER
+                    } else {
+                        palette::BUTTON
+                    },
+                );
+                out.border_rect(rect, palette::BUTTON_BORDER, frame.scale);
+            }
             let label = clip_to_width(
                 label,
-                rect.w.saturating_sub(frame.px(8.0).max(0) as u32),
+                rect.w.saturating_sub(frame.px(4.0).max(0) as u32),
                 frame.scale,
             );
             let label_w = text_width(&label, frame.scale);
             let line_h = 8 * frame.scale;
-            out.text(
+            out.text_shadowed(
                 rect.x + (rect.w.saturating_sub(label_w) / 2) as i32,
                 rect.y + (rect.h.saturating_sub(line_h) / 2) as i32,
                 frame.scale,
@@ -797,10 +890,12 @@ impl PackFrame {
         }
     }
 
-    /// `false` when the framebuffer cannot hold the two lists plus the footer:
-    /// the screen then paints nothing instead of squeezing rows into overlap.
+    /// `false` when the framebuffer cannot hold the header band, one row per
+    /// column and the footer band: the screen then paints nothing instead of
+    /// squeezing the two lists into overlap.
     fn paints(&self) -> bool {
-        self.w >= 2.0 * OUTER_MARGIN + COLUMN_GAP + 2.0 && self.h >= LIST_TOP + ROW_HEIGHT
+        self.col_width() >= MIN_COLUMN_WIDTH
+            && self.h >= LIST_TOP + COLUMN_HEADER_HEIGHT + ROW_HEIGHT + LIST_BOTTOM_GAP
     }
 
     /// A logical coordinate converted to physical pixels.
@@ -817,16 +912,21 @@ impl PackFrame {
         )
     }
 
+    /// Vanilla column width: 200 logical px, narrowed only when the viewport
+    /// is too narrow to hold two of them plus their gutter.
     fn col_width(&self) -> f32 {
-        ((self.w - 2.0 * OUTER_MARGIN - COLUMN_GAP) / 2.0).max(1.0)
+        COLUMN_WIDTH.min(((self.w - COLUMN_GAP) / 2.0).max(0.0))
     }
 
+    /// Left column origin — `w/2 - 215` on a wide viewport, i.e. the centred
+    /// pair of 200px columns with a 30px gutter between them.
     fn left_x(&self) -> f32 {
-        OUTER_MARGIN
+        (self.w - 2.0 * self.col_width() - COLUMN_GAP) / 2.0
     }
 
+    /// Right column origin — `w/2 + 15` on a wide viewport.
     fn right_x(&self) -> f32 {
-        OUTER_MARGIN + self.col_width() + COLUMN_GAP
+        self.left_x() + self.col_width() + COLUMN_GAP
     }
 
     fn list_top(&self) -> f32 {
@@ -834,16 +934,24 @@ impl PackFrame {
     }
 
     fn list_bottom(&self) -> f32 {
-        (self.h - LIST_BOTTOM_GAP).max(self.list_top() + ROW_HEIGHT)
+        (self.h - LIST_BOTTOM_GAP).max(self.list_top() + COLUMN_HEADER_HEIGHT + ROW_HEIGHT)
     }
 
-    /// Rows one column holds.
+    /// Rows one column holds below its 13px title strip.
     fn rows(&self) -> usize {
-        (((self.list_bottom() - self.list_top()) / ROW_HEIGHT)
+        (((self.list_bottom() - self.list_top() - COLUMN_HEADER_HEIGHT) / ROW_HEIGHT)
             .floor()
             .max(1.0)) as usize
     }
 
+    /// Device-px x that centres `text` at `scale` across the frame width.
+    fn centered_x(&self, text: &str, scale: u32) -> i32 {
+        let width = text_width(text, scale) as f32 / scale as f32;
+        self.px((self.w - width) / 2.0)
+    }
+
+    /// The whole list band of one column, title strip included: the
+    /// `menu_list_background` extent.
     fn column_rect(&self, column_x: f32) -> UiRect {
         let top = self.list_top();
         let height = (self.list_bottom() - top).max(ROW_HEIGHT);
@@ -855,8 +963,28 @@ impl PackFrame {
         )
     }
 
+    /// `header_separator`: the 2px rule directly above the list.
+    fn header_separator(&self, column_x: f32) -> UiRect {
+        UiRect::new(
+            self.px(column_x),
+            self.px(self.list_top() - SEPARATOR_HEIGHT),
+            self.px(self.col_width()).max(1) as u32,
+            self.px(SEPARATOR_HEIGHT).max(1) as u32,
+        )
+    }
+
+    /// `footer_separator`: the 2px rule at the list bottom.
+    fn footer_separator(&self, column_x: f32) -> UiRect {
+        UiRect::new(
+            self.px(column_x),
+            self.px(self.list_bottom()),
+            self.px(self.col_width()).max(1) as u32,
+            self.px(SEPARATOR_HEIGHT).max(1) as u32,
+        )
+    }
+
     fn row_rect(&self, column_x: f32, page: usize) -> UiRect {
-        let y = self.list_top() + ROW_HEIGHT * page as f32;
+        let y = self.list_top() + COLUMN_HEADER_HEIGHT + ROW_HEIGHT * page as f32;
         UiRect::new(
             self.px(column_x),
             self.px(y),
@@ -903,11 +1031,15 @@ impl PackFrame {
         )
     }
 
+    /// `[Open Pack Folder 150][Done 150]`, 8px apart, centred at
+    /// `height - 27` inside the 33px footer band.
     fn footer(&self) -> (UiRect, UiRect) {
-        let button_w = FOOTER_BUTTON_W.min(self.col_width()).max(1.0);
+        let button_w = FOOTER_BUTTON_W
+            .min(((self.w - FOOTER_GAP) / 2.0).max(1.0))
+            .max(1.0);
         let total = 2.0 * button_w + FOOTER_GAP;
         let x0 = ((self.w - total) / 2.0).max(0.0);
-        let y = (self.h - FOOTER_BOTTOM_GAP - FOOTER_BUTTON_H).max(self.list_bottom());
+        let y = (self.h - FOOTER_BOTTOM_GAP).max(self.list_bottom());
         let button = |offset: f32| {
             UiRect::new(
                 self.px(x0 + offset),
@@ -1010,6 +1142,7 @@ fn wrap_lines(text: &str, max_width: u32, scale: u32, max_lines: usize) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::UiCommand;
 
     fn state() -> ResourcePacksState {
         let available = vec![
@@ -1370,7 +1503,8 @@ mod tests {
             ));
         }
         let (width, height) = (854.0, 480.0);
-        let row = state.frame(width, height).row_rect(OUTER_MARGIN, 0);
+        let frame = state.frame(width, height);
+        let row = frame.row_rect(frame.left_x(), 0);
         state.hover_at((row.x + 2) as f32, (row.y + 2) as f32, width, height);
         assert!(state
             .handle_input(UiInputEvent::KeyPressed(UiKey::Down), 854, 480)
@@ -1395,7 +1529,8 @@ mod tests {
             ));
         }
         let (width, height) = (854.0, 480.0);
-        let row = state.frame(width, height).row_rect(OUTER_MARGIN, 0);
+        let start = state.frame(width, height);
+        let row = start.row_rect(start.left_x(), 0);
         state.hover_at((row.x + 2) as f32, (row.y + 2) as f32, width, height);
         state.scroll(3);
         assert_eq!(state.scroll_available, 3);
@@ -1455,6 +1590,226 @@ mod tests {
         state.render(40.0, 40.0, UiLang::En, &mut list);
         assert!(list.is_empty());
         assert!(state.hit_regions(40.0, 40.0).is_empty());
+    }
+
+    #[test]
+    fn geometry_matches_the_vanilla_pack_selection_screen() {
+        // 1920×1080 resolves GUI scale 4 → a 480×270 viewport, wide enough
+        // for the native 200px columns.
+        let (width, height) = (1920.0, 1080.0);
+        let state = state();
+        let frame = state.frame(width, height);
+        assert_eq!(frame.scale, 4);
+        assert_eq!(frame.col_width(), COLUMN_WIDTH);
+        assert_eq!(frame.left_x(), frame.w / 2.0 - 215.0);
+        assert_eq!(frame.right_x(), frame.w / 2.0 + 15.0);
+        assert_eq!(frame.list_top(), 33.0);
+        assert_eq!(frame.list_bottom(), frame.h - 33.0);
+        // The 13px title strip sits inside the list, above the first row.
+        assert_eq!(
+            frame.row_rect(frame.left_x(), 0).y,
+            frame.px(LIST_TOP + COLUMN_HEADER_HEIGHT)
+        );
+        // Footer: `[Open Pack Folder 150][Done 150]`, 8px apart, at
+        // `height - 27` and centred on the screen.
+        let (open_folder, done) = frame.footer();
+        assert_eq!(open_folder.x, frame.px(frame.w / 2.0 - 154.0));
+        assert_eq!(open_folder.y, frame.px(frame.h - 27.0));
+        assert_eq!(open_folder.w, frame.px(FOOTER_BUTTON_W) as u32);
+        assert_eq!(open_folder.h, frame.px(FOOTER_BUTTON_H) as u32);
+        assert_eq!(done.x - open_folder.right(), frame.px(FOOTER_GAP));
+        assert_eq!(done.w, open_folder.w);
+        // The rules land exactly on the list edges.
+        let header = frame.header_separator(frame.left_x());
+        assert_eq!(header.bottom(), frame.px(frame.list_top()));
+        assert_eq!(header.h, frame.px(SEPARATOR_HEIGHT) as u32);
+        let footer_rule = frame.footer_separator(frame.left_x());
+        assert_eq!(footer_rule.y, frame.px(frame.list_bottom()));
+        assert_eq!(footer_rule.h, frame.px(SEPARATOR_HEIGHT) as u32);
+    }
+
+    #[test]
+    fn narrow_viewports_shrink_the_columns_instead_of_overlapping_them() {
+        for (width, height) in [(854.0, 480.0), (320.0, 240.0), (2560.0, 1080.0)] {
+            let state = state();
+            let frame = state.frame(width, height);
+            let left = frame.column_rect(frame.left_x());
+            let right = frame.column_rect(frame.right_x());
+            assert!(
+                frame.col_width() <= COLUMN_WIDTH,
+                "{width}x{height}: {}",
+                frame.col_width()
+            );
+            assert!(left.x >= 0, "{width}x{height}: {left:?}");
+            assert!(left.right() <= right.x, "{width}x{height}");
+            assert!(
+                right.right() <= frame.px(frame.w),
+                "{width}x{height}: {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backdrop_is_the_vanilla_translucent_menu_scrim() {
+        let (width, height) = (1920.0, 1080.0);
+        let state = state();
+        let frame = state.frame(width, height);
+        let mut list = UiDrawList::new();
+        state.render(width, height, UiLang::En, &mut list);
+        // `renderMenuBackground`'s 25% black scrim across the whole screen —
+        // never the opaque stone fill the older layout painted.
+        assert_eq!(
+            list.commands.first(),
+            Some(&UiCommand::FillRect {
+                rect: frame.whole(),
+                color: MENU_BACKDROP,
+            })
+        );
+        let scrims: Vec<&UiCommand> = list
+            .commands
+            .iter()
+            .filter(|c| matches!(c, UiCommand::FillRect { color, .. } if *color == LIST_BACKDROP))
+            .collect();
+        assert_eq!(scrims.len(), 2, "one menu_list_background per column");
+        for column_x in [frame.left_x(), frame.right_x()] {
+            let band = frame.column_rect(column_x);
+            assert!(
+                scrims
+                    .iter()
+                    .any(|c| matches!(c, UiCommand::FillRect { rect, .. } if *rect == band)),
+                "missing list backdrop for column {column_x}: {band:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_header_is_a_scale_one_title_over_the_drop_hint() {
+        let (width, height) = (1920.0, 1080.0);
+        let state = state();
+        let frame = state.frame(width, height);
+        let texts = |lang: UiLang| {
+            let mut list = UiDrawList::new();
+            state.render(width, height, lang, &mut list);
+            list.commands
+                .into_iter()
+                .filter_map(|command| match command {
+                    UiCommand::Text {
+                        x,
+                        y,
+                        scale,
+                        color,
+                        text,
+                        shadow,
+                    } => Some((x, y, scale, color, text, shadow)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let english = texts(UiLang::En);
+        let title = english
+            .iter()
+            .find(|(_, _, _, _, text, _)| text == "Select Resource Packs")
+            .expect("title");
+        assert_eq!(title.2, frame.scale, "vanilla draws the title at scale 1");
+        assert_eq!(title.1, frame.px(8.0));
+        assert!(title.5, "vanilla draws the title with a drop shadow");
+        assert_eq!(title.3, palette::TEXT);
+        assert_eq!(
+            title.0,
+            frame.centered_x("Select Resource Packs", frame.scale)
+        );
+        let hint = english
+            .iter()
+            .find(|(_, _, _, _, text, _)| {
+                text == "Drag and drop files into this window to add packs"
+            })
+            .expect("drop hint");
+        assert_eq!(hint.2, frame.scale);
+        assert_eq!(hint.3, DESCRIPTION_TEXT);
+        assert!(
+            hint.1 >= frame.px(8.0) && hint.1 + frame.px(8.0) < frame.px(LIST_TOP),
+            "hint outside the header band: {}",
+            hint.1
+        );
+        // Column titles are centred in their 13px strips.
+        for (label, column_x) in [("Available", frame.left_x()), ("Selected", frame.right_x())] {
+            let entry = english
+                .iter()
+                .find(|(_, _, _, _, text, _)| text == label)
+                .unwrap_or_else(|| panic!("column title {label}"));
+            assert_eq!(entry.1, frame.px(LIST_TOP + 2.0));
+            let expected = frame.px(column_x)
+                + (frame.px(frame.col_width()) - text_width(label, frame.scale) as i32) / 2;
+            assert_eq!(entry.0, expected, "{label}");
+        }
+        let japanese = texts(UiLang::Ja);
+        assert!(japanese
+            .iter()
+            .any(|(_, _, _, _, text, _)| text == "リソースパックの選択"));
+        assert!(japanese
+            .iter()
+            .any(|(_, _, _, _, text, _)| text == "利用可能"));
+        assert!(japanese
+            .iter()
+            .any(|(_, _, _, _, text, _)| text == "選択中"));
+    }
+
+    #[test]
+    fn rows_match_the_vanilla_entry_metrics() {
+        let (width, height) = (1920.0, 1080.0);
+        let mut state = state();
+        let frame = state.frame(width, height);
+        let row = frame.row_rect(frame.left_x(), 0);
+        let mut list = UiDrawList::new();
+        state.render(width, height, UiLang::En, &mut list);
+        // 32×32 icon cell flush with the row origin, no inset.
+        let icon = UiRect::new(
+            row.x,
+            row.y,
+            frame.px(ICON_BOX) as u32,
+            frame.px(ICON_BOX) as u32,
+        );
+        assert!(
+            list.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::FillRect { rect, .. } if *rect == icon)),
+            "no icon cell at {icon:?}"
+        );
+        // Title one logical px down, past the icon; description `#808080`
+        // two lines below it at the 10px pitch.
+        assert!(list.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::Text { x, y, scale, color, text, .. }
+                if *x == row.x + frame.px(TITLE_DX)
+                    && *y == row.y + frame.px(TITLE_DY)
+                    && *scale == frame.scale
+                    && *color == palette::TEXT
+                    && text == "Alpha"
+        )));
+        assert!(list.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::Text { y, color, text, .. }
+                if *y == row.y + frame.px(DESCRIPTION_DY)
+                    && *color == DESCRIPTION_TEXT
+                    && text == "Bright cartoon look"
+        )));
+        // A hovered row is a translucent wash, never an opaque slot.
+        state.hovered = Some(PackHit::Available(0));
+        let mut hovered = UiDrawList::new();
+        state.render(width, height, UiLang::En, &mut hovered);
+        assert!(hovered.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::FillRect { rect, color }
+                if *rect == row && *color == palette::SLOT_HOVER
+        )));
+        let opaque_rows: Vec<&UiCommand> = hovered
+            .commands
+            .iter()
+            .filter(|c| {
+                matches!(c, UiCommand::FillRect { rect, color } if *rect == row && *color != palette::SLOT_HOVER)
+            })
+            .collect();
+        assert!(opaque_rows.is_empty(), "opaque row fill: {opaque_rows:?}");
     }
 
     #[test]

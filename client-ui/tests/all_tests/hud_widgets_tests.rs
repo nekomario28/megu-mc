@@ -9,9 +9,9 @@ use megu_client_ui::hud_widgets::{
     effect_icon_visible, BossBarColor, BossBarEntry, ChatInputOverlay, F3DebugOverlay,
     HeartStyle, HudRegionReport, HudSnapshot, HudWidgetsRenderer, ScoreboardEntry,
     ScoreboardSidebar, StatusEffectEntry, StatusEffectHud, TabPlayerEntry, TabPlayerList,
-    TimedText, VitalsState, EFFECT_BLINK_TICKS, MAX_BOSSBARS,
-    MAX_CHAT_COMPLETION_ROWS, MAX_CHAT_SCROLLBACK_LINES, MAX_SCOREBOARD_ROWS,
-    MAX_STATUS_EFFECTS, NO_COMPLETION,
+    TimedText, VitalsState, DEBUG_BACK, DEBUG_EDGE, DEBUG_ROW_H, DEBUG_TEXT,
+    EFFECT_BLINK_TICKS, MAX_BOSSBARS, MAX_CHAT_COMPLETION_ROWS, MAX_CHAT_SCROLLBACK_LINES,
+    MAX_SCOREBOARD_ROWS, MAX_STATUS_EFFECTS, NO_COMPLETION,
 };
 
 /// The five resolutions from the widget-pack contract.
@@ -887,4 +887,168 @@ fn f3_c_line_omits_smart_cull_marker_when_off() {
         .join("\n");
     assert!(all_text.contains("C: 7/9 D: 8, pC: 000, pU: 00, aB: 02"));
     assert!(!all_text.contains("(s)"));
+}
+
+// ---------------------------------------------------------------------------
+// F3 debug overlay geometry (Vanilla `DebugScreenOverlay`)
+// ---------------------------------------------------------------------------
+
+/// Vanilla `DebugScreenOverlay` backs each F3 line with a `0x90505050` plate at
+/// `(x - 1, y - 1, lineWidth + 2, 9)` drawn *before* the line, and prints the
+/// line in `0xE0E0E0` through `guiGraphics.drawString(font, line, x, y,
+/// 0xE0E0E0, false)` — no drop shadow.
+#[test]
+fn f3_lines_carry_the_vanilla_plate_and_unshadowed_text() {
+    let snapshot = HudSnapshot {
+        debug: F3DebugOverlay {
+            enabled: true,
+            client_version: Some("1.21.1".into()),
+            fps: Some(144.0),
+            display: Some((1280, 720)),
+            backend: Some("vulkan".into()),
+            gpu: Some("AMD Radeon RX 7800 XT".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (w, h) in [(1280u32, 720u32), (1920, 1080)] {
+        let s = megu_core::ui_contract::compute_gui_scale(w, h, 0) as i32;
+        let (list, report) = render(&snapshot, w, h);
+        assert!(
+            report.is_disjoint(),
+            "overlapping regions at {w}x{h}: {:?}",
+            report.overlaps()
+        );
+        assert_commands_in_viewport(&list, w, h);
+        let mut plates = 0usize;
+        for (index, command) in list.commands.iter().enumerate() {
+            let UiCommand::FillRect { rect, color } = command else {
+                continue;
+            };
+            if *color != DEBUG_BACK {
+                continue;
+            }
+            plates += 1;
+            let Some(UiCommand::Text {
+                x,
+                y,
+                scale,
+                color,
+                text,
+                shadow,
+            }) = list.commands.get(index + 1)
+            else {
+                panic!("the F3 plate at {rect:?} is not followed by its own line");
+            };
+            assert_eq!(
+                *color, DEBUG_TEXT,
+                "F3 text is Vanilla 0xE0E0E0, not the shadowed HUD white"
+            );
+            assert!(
+                !*shadow,
+                "Vanilla prints F3 lines with `drawString(..., false)`"
+            );
+            // F3 lines carry no `§l` span, so the measured advance scales
+            // linearly with the GUI scale.
+            assert_eq!(rect.x, *x - s, "the plate starts one px left of its line");
+            assert_eq!(rect.y, *y - s, "the plate starts one px above its line");
+            assert_eq!(
+                rect.w as i32,
+                text_width(text, *scale) as i32 + 2 * s,
+                "the plate is the line's measured width plus two px"
+            );
+            assert_eq!(
+                rect.h as i32,
+                DEBUG_ROW_H * s,
+                "the plate is exactly one Vanilla line pitch tall"
+            );
+        }
+        let drawn = list
+            .commands
+            .iter()
+            .filter(|command| matches!(command, UiCommand::Text { .. }))
+            .count();
+        assert!(plates > 1, "no F3 plates at {w}x{h}");
+        assert_eq!(
+            plates, drawn,
+            "every F3 line carries exactly one plate at {w}x{h}"
+        );
+        // The header sits on Vanilla's `x = 2`.
+        assert!(
+            list.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::Text { x, text, .. }
+                    if *x == DEBUG_EDGE * s && text.starts_with("Minecraft ")
+            )),
+            "the F3 header is not anchored at Vanilla's x = 2 at {w}x{h}"
+        );
+    }
+}
+
+/// Vanilla `DebugScreenOverlay` at a real 1280×720 window — GUI scale 3, so a
+/// 426×240 logical screen, exactly the case the old fixed-8px-cell budget cut
+/// to 25 characters and terminated with `...`. Every headline line must now
+/// render whole, each right-column line must end on `guiWidth - 2`, and the two
+/// columns must stay disjoint.
+#[test]
+fn f3_full_vanilla_lines_survive_at_1280x720() {
+    let snapshot = HudSnapshot {
+        debug: F3DebugOverlay {
+            enabled: true,
+            client_version: Some("1.21.1".into()),
+            fps: Some(144.0),
+            position: Some([-36.277, 75.027_84, -12.345]),
+            block_pos: Some([-37, 75, -13]),
+            display: Some((1280, 720)),
+            backend: Some("vulkan".into()),
+            gpu: Some("AMD Radeon RX 7800 XT".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (list, report) = render(&snapshot, 1280, 720);
+    assert!(
+        report.is_disjoint(),
+        "overlapping regions: {:?}",
+        report.overlaps()
+    );
+    assert!(region(&report, "debug.left").is_some());
+    assert!(region(&report, "debug.right").is_some());
+    assert_commands_in_viewport(&list, 1280, 720);
+    let all_text = text_of(&list);
+    for line in [
+        "XYZ: -36.277 / 75.02784 / -12.345",
+        "Block: -37 75 -13 [11 11 3]",
+        "Display: 1280x720 (vulkan)",
+        "GPU: AMD Radeon RX 7800 XT",
+    ] {
+        assert!(
+            all_text.contains(line),
+            "Vanilla line was shortened ({line}): {all_text}"
+        );
+    }
+    assert!(
+        !all_text.contains("..."),
+        "no F3 line may carry an ellipsis: {all_text}"
+    );
+    // Vanilla's right column: `x = guiWidth - 2 - lineWidth`, per line.
+    let s = megu_core::ui_contract::compute_gui_scale(1280, 720, 0) as i32;
+    assert_eq!(s, 3, "1280x720 auto GUI scale is Vanilla's 3");
+    let right_edge = ((1280 / s as u32) as i32 - DEBUG_EDGE) * s;
+    for line in ["Display: 1280x720 (vulkan)", "GPU: AMD Radeon RX 7800 XT"] {
+        let (x, scale) = list
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                UiCommand::Text { x, scale, text, .. } if text == line => Some((*x, *scale)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing right-column line {line} in {all_text}"));
+        assert_eq!(scale as i32, s, "{line} is not at the logical text scale");
+        assert_eq!(
+            x + text_width(line, scale) as i32,
+            right_edge,
+            "{line} is not right-aligned to guiWidth - 2"
+        );
+    }
 }

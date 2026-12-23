@@ -358,7 +358,9 @@ fn vanilla_metrics_pin_the_1211_constants() {
     assert_eq!(vm::TITLE_ROW_STEP, 24);
     assert_eq!(vm::BUTTON_H, 20);
     assert_eq!(vm::PAUSE_ALIGN_Y, 0.25);
-    assert_eq!(vm::DEATH_TITLE_Y, 30);
+    assert_eq!(vm::PAUSE_TITLE_Y, 40);
+    assert_eq!(vm::PAUSE_GRID_PADDING_TOP, 50);
+    assert_eq!(vm::DEATH_TITLE_Y, 60);
     assert_eq!(vm::DEATH_CAUSE_Y, 85);
     assert_eq!(vm::DEATH_SCORE_Y, 100);
     assert_eq!(vm::DEATH_BTN_W, 200);
@@ -651,38 +653,40 @@ fn pause_grid_uses_the_vanilla_quarter_vertical_alignment() {
     let mut ui = UiState::new();
     ui.ui_scale = 1;
     ui.screen = Screen::Pause;
-    ui.render(LW, LH);
+    let list = ui.render(LW, LH);
 
-    // Vanilla `PauseScreen` stacks five rows of 20 px with 4 px gaps = 116;
-    // (360 - 116) * 0.25 = 61.
+    // Vanilla `PauseScreen` (`fny`) places the shadowed white `"Game Menu"`
+    // title at y = 40 and gives row 0 `paddingTop(50)` over the 4 contiguous
+    // rows (buttons_h = 4*20 + 3*4 = 92, total = 50 + 92 = 142):
+    // floor((360 - 142) * 0.25) = 54, so row 0 lands at 54 + 50 = 104.
+    assert!(
+        texts_at(&list, 40)
+            .iter()
+            .any(|(text, ..)| text == "Game Menu"),
+        "pause screen missing Vanilla Game Menu title at y=40"
+    );
     let back = ui
         .hit_regions
         .iter()
         .find(|r| r.id == WidgetId::PauseBackToGame)
         .expect("pause back")
         .rect;
-    assert_eq!(back.y, 61);
-    assert_eq!(back, UiRect::new(218, 61, 204, 20));
-    let quit = ui
-        .hit_regions
-        .iter()
-        .find(|r| r.id == WidgetId::PauseSaveQuit)
-        .expect("pause quit")
-        .rect;
-    assert_eq!(quit.y, 61 + 4 * 24, "bottom row is vanilla row four");
-    // `menu.options` / `shareToLan` stay on vanilla row two; row three is the
-    // feedback row, which the UI state cannot address yet (see `pause`).
+    assert_eq!(back.y, 104);
+    assert_eq!(back, UiRect::new(218, 104, 204, 20));
     let options = ui
         .hit_regions
         .iter()
         .find(|r| r.id == WidgetId::PauseSettings)
         .expect("pause options")
         .rect;
-    assert_eq!(options.y, 61 + 2 * 24);
-    assert!(
-        !ui.hit_regions.iter().any(|r| r.rect.y == 61 + 3 * 24),
-        "the feedback row must stay unclaimed until its targets exist"
-    );
+    assert_eq!(options.y, 104 + 2 * 24);
+    let quit = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::PauseSaveQuit)
+        .expect("pause quit")
+        .rect;
+    assert_eq!(quit.y, 104 + 3 * 24, "contiguous bottom row with no empty hole");
 }
 
 #[test]
@@ -698,8 +702,8 @@ fn death_screen_matches_the_vanilla_rows_and_locks_for_20_ticks() {
     });
     let list = ui.render(LW, LH);
 
-    // Title at y = 30 (2× white), cause at 85, score at 100.
-    let title = texts_at(&list, 30);
+    // Title at y = 60 (`pose.scale(2)` × 30, 2× white), cause at 85, score at 100.
+    let title = texts_at(&list, 60);
     let title = title
         .iter()
         .find(|(text, ..)| text == "You died!")
@@ -767,7 +771,7 @@ fn death_screen_hardcore_offers_spectate_world_in_the_primary_slot() {
         "hardcore primary button must read Spectate World"
     );
     assert!(
-        texts_at(&list, 30)
+        texts_at(&list, 60)
             .iter()
             .any(|(text, ..)| text == "Game over!"),
         "hardcore title must be Game over!"

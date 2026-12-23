@@ -66,8 +66,16 @@ pub enum VanillaGuiSpriteId {
     SliderHandle,
     /// `widget/slider_handle_highlighted.png` — hovered grab handle skin.
     SliderHandleHighlighted,
+    /// `widget/text_field.png` — edit-box skin.
+    TextField,
+    /// `widget/text_field_highlighted.png` — focused edit-box skin.
+    TextFieldHighlighted,
+    /// `container/slot.png` — recessed inventory slot frame.
+    Slot,
     /// `menu_background.png` — tiled menu backdrop texture.
     MenuBackground,
+    /// `menu_list_background.png` — tiled scrollable-list backdrop texture.
+    MenuListBackground,
     /// `header_separator.png` — list header divider strip.
     HeaderSeparator,
     /// `footer_separator.png` — list footer divider strip.
@@ -108,7 +116,9 @@ pub enum VanillaGuiSpriteId {
     Panorama4,
     /// `title/background/panorama_5.png` — panorama cube face 5.
     Panorama5,
+    /// `widget/scroller.png` — scrollbar thumb.
     Scroller,
+    /// `widget/scroller_background.png` — scrollbar track.
     ScrollerBackground,
 }
 
@@ -247,7 +257,7 @@ pub const VANILLA_WORKSTATION_SPRITES: &[&str] = &[
 
 /// Every sprite id in deterministic catalog order — the same order
 /// [`VanillaGuiAtlas`] packs shelves, so atlas output is stable.
-pub const ALL_GUI_SPRITES: [VanillaGuiSpriteId; 30] = [
+pub const ALL_GUI_SPRITES: [VanillaGuiSpriteId; 34] = [
     VanillaGuiSpriteId::Button,
     VanillaGuiSpriteId::ButtonHighlighted,
     VanillaGuiSpriteId::ButtonDisabled,
@@ -255,7 +265,11 @@ pub const ALL_GUI_SPRITES: [VanillaGuiSpriteId; 30] = [
     VanillaGuiSpriteId::SliderHighlighted,
     VanillaGuiSpriteId::SliderHandle,
     VanillaGuiSpriteId::SliderHandleHighlighted,
+    VanillaGuiSpriteId::TextField,
+    VanillaGuiSpriteId::TextFieldHighlighted,
+    VanillaGuiSpriteId::Slot,
     VanillaGuiSpriteId::MenuBackground,
+    VanillaGuiSpriteId::MenuListBackground,
     VanillaGuiSpriteId::HeaderSeparator,
     VanillaGuiSpriteId::FooterSeparator,
     VanillaGuiSpriteId::Hotbar,
@@ -303,7 +317,13 @@ impl VanillaGuiSpriteId {
             Self::SliderHandleHighlighted => {
                 "assets/minecraft/textures/gui/sprites/widget/slider_handle_highlighted.png"
             }
+            Self::TextField => "assets/minecraft/textures/gui/sprites/widget/text_field.png",
+            Self::TextFieldHighlighted => {
+                "assets/minecraft/textures/gui/sprites/widget/text_field_highlighted.png"
+            }
+            Self::Slot => "assets/minecraft/textures/gui/sprites/container/slot.png",
             Self::MenuBackground => "assets/minecraft/textures/gui/menu_background.png",
+            Self::MenuListBackground => "assets/minecraft/textures/gui/menu_list_background.png",
             Self::HeaderSeparator => "assets/minecraft/textures/gui/header_separator.png",
             Self::FooterSeparator => "assets/minecraft/textures/gui/footer_separator.png",
             Self::Hotbar => "assets/minecraft/textures/gui/sprites/hud/hotbar.png",
@@ -376,30 +396,44 @@ impl VanillaGuiSpriteId {
     /// `.mcmeta` `gui.scaling` block: widgets are stretched nine-slice
     /// skins in vanilla, while HUD icons and separators draw at native
     /// size (`None` = plain stretch).
+    ///
+    /// Every border here mirrors the unchanged default pack's own
+    /// `.mcmeta` (`textures/gui/sprites/widget/*.png.mcmeta`), so a pack
+    /// that replaces only the PNG is cut exactly like vanilla cuts it.
     pub const fn default_nine_slice_border(self) -> Option<NineSliceBorder> {
         match self {
-            Self::Button
-            | Self::ButtonHighlighted
-            | Self::ButtonDisabled
-            | Self::Slider
-            | Self::SliderHighlighted => {
-                // Vanilla 200x20 skins keep the outer 3 px unstretched.
+            // `widget/button*.png.mcmeta`: 3 px border over a 200×20 skin.
+            Self::Button | Self::ButtonHighlighted | Self::ButtonDisabled => {
                 Some(NineSliceBorder::uniform(3))
             }
-            Self::SliderHandle | Self::SliderHandleHighlighted => {
-                // Vanilla 8x20 handle skin keeps the outer 2 px unstretched.
-                Some(NineSliceBorder::uniform(2))
-            }
+            // `widget/slider*.png.mcmeta` and `widget/text_field*.png.mcmeta`:
+            // 1 px border over a 200×20 skin.
+            Self::Slider
+            | Self::SliderHighlighted
+            | Self::TextField
+            | Self::TextFieldHighlighted => Some(NineSliceBorder::uniform(1)),
+            // `widget/slider_handle*.png.mcmeta`: left/top/right 2 px, bottom
+            // 3 px over an 8×20 handle (the handle's shadow row).
+            Self::SliderHandle | Self::SliderHandleHighlighted => Some(NineSliceBorder {
+                left: 2,
+                top: 2,
+                right: 2,
+                bottom: 3,
+                logical_width: 0,
+                logical_height: 0,
+            }),
+            // `widget/scroller*.png.mcmeta`: 1 px border over a 6×32 bar.
+            Self::Scroller | Self::ScrollerBackground => Some(NineSliceBorder::uniform(1)),
             Self::Hotbar => Some(NineSliceBorder::uniform(3)),
             _ => None,
         }
     }
 
     /// The canonical `megu_core::ui_contract::SpriteId` this sprite
-    /// skins, when one exists. Only the widget chrome the contract
-    /// enumerates maps — HUD sprites, slider hover twins and panorama
-    /// faces stay `None` (the tessellator falls back to vector chrome
-    /// for unmapped `SpriteId`s).
+    /// skins, when one exists. Every widget-chrome sprite the contract
+    /// enumerates maps; HUD icons, panorama faces and the clean-room
+    /// `Panel`/tab/tooltip keys have no 1.21.1 sprite of their own and stay
+    /// `None` (the tessellator falls back to vector chrome for them).
     #[must_use]
     pub const fn to_ui_contract(self) -> Option<megu_core::ui_contract::SpriteId> {
         use megu_core::ui_contract::SpriteId as S;
@@ -407,11 +441,34 @@ impl VanillaGuiSpriteId {
             Self::Button => Some(S::Button),
             Self::ButtonHighlighted => Some(S::ButtonHighlighted),
             Self::ButtonDisabled => Some(S::ButtonDisabled),
+            Self::Slider => Some(S::Slider),
+            Self::SliderHighlighted => Some(S::SliderHighlighted),
+            Self::SliderHandle => Some(S::SliderHandle),
+            Self::SliderHandleHighlighted => Some(S::SliderHandleHighlighted),
+            Self::TextField => Some(S::TextField),
+            Self::TextFieldHighlighted => Some(S::TextFieldHighlighted),
+            Self::Slot => Some(S::Slot),
+            Self::MenuBackground => Some(S::MenuBackground),
+            Self::MenuListBackground => Some(S::MenuListBackground),
             Self::ScrollerBackground => Some(S::ScrollerBackground),
             Self::Scroller => Some(S::Scroller),
-            Self::MenuBackground => Some(S::Panel),
             Self::HeaderSeparator => Some(S::HeaderSeparator),
             Self::FooterSeparator => Some(S::FooterSeparator),
+            _ => None,
+        }
+    }
+
+    /// Additional `SpriteId` key the same packed sprite skins.
+    ///
+    /// `SpriteId::Panel` is the clean-room beveled-panel key: vanilla has no
+    /// single panel sprite, and `client-ui`'s panel painter resolves `Panel`,
+    /// so `menu_background` — the 16×16 backdrop overlay that already skinned
+    /// it before `SpriteId::MenuBackground` existed — keeps answering that
+    /// key. Nothing else needs an alias.
+    #[must_use]
+    pub const fn ui_contract_alias(self) -> Option<megu_core::ui_contract::SpriteId> {
+        match self {
+            Self::MenuBackground => Some(megu_core::ui_contract::SpriteId::Panel),
             _ => None,
         }
     }
@@ -616,7 +673,10 @@ fn procedural_core_sprites() -> BTreeMap<VanillaGuiSpriteId, RgbaImage> {
                 | VanillaGuiSpriteId::ButtonHighlighted
                 | VanillaGuiSpriteId::ButtonDisabled
                 | VanillaGuiSpriteId::Slider
-                | VanillaGuiSpriteId::SliderHighlighted => (32, 16),
+                | VanillaGuiSpriteId::SliderHighlighted
+                | VanillaGuiSpriteId::TextField
+                | VanillaGuiSpriteId::TextFieldHighlighted => (32, 16),
+                VanillaGuiSpriteId::Slot => (18, 18),
                 _ => (16, 16),
             };
             let base = match id {
@@ -816,8 +876,11 @@ impl VanillaGuiAssets {
     /// [`Self::has_panorama`] is `true`.
     pub fn panorama_cube(&self) -> Option<PanoramaCube> {
         let size = self.panorama_face_size()?;
-        let faces: [Option<RgbaImage>; 6] = std::array::from_fn(|i| {
-            let id = ALL_GUI_SPRITES[22 + i];
+        let faces: [Option<RgbaImage>; 6] = std::array::from_fn(|face| {
+            let id = ALL_GUI_SPRITES
+                .iter()
+                .copied()
+                .find(|id| id.panorama_face() == Some(face))?;
             self.sprites.get(&id).cloned()
         });
         let faces = faces.into_iter().collect::<Option<Vec<_>>>()?;
@@ -1144,6 +1207,29 @@ pub struct SpriteAtlasEntry {
     pub nine_slice_border: Option<NineSliceBorder>,
 }
 
+impl SpriteAtlasEntry {
+    /// Effective 9-slice border as `[left, top, right, bottom]`, zeroed when
+    /// the sprite draws as a plain stretch quad.
+    #[must_use]
+    pub fn border_sides(self) -> [u32; 4] {
+        let border = self.nine_slice_border.unwrap_or_default();
+        [border.left, border.top, border.right, border.bottom]
+    }
+
+    /// The `megu_ui::draw` placement this entry bridges into — the shape
+    /// `UiCommand::Sprite` tessellation resolves against.
+    #[must_use]
+    pub fn to_gui_entry(self) -> megu_ui::draw::GuiSpriteEntry {
+        megu_ui::draw::GuiSpriteEntry {
+            uv_min: self.uv_min,
+            uv_max: self.uv_max,
+            width: self.width,
+            height: self.height,
+            nine_slice_border: self.border_sides(),
+        }
+    }
+}
+
 /// Compatibility name for the complete GUI atlas used by the window.
 pub type VanillaGuiAtlas = VanillaGuiTextureAtlas;
 
@@ -1172,30 +1258,21 @@ impl VanillaGuiTextureAtlas {
     /// unavailable textures remain absent and keep the caller's fallback.
     #[must_use]
     pub fn to_gui_sprite_atlas(&self) -> megu_ui::draw::GuiSpriteAtlas {
-        let entries = self
+        let mut entries = self
             .entries
             .iter()
             .filter_map(|(id, entry)| {
-                id.to_ui_contract().map(|sprite| {
-                    let border = entry.nine_slice_border.unwrap_or_default();
-                    (
-                        sprite,
-                        megu_ui::draw::GuiSpriteEntry {
-                            uv_min: entry.uv_min,
-                            uv_max: entry.uv_max,
-                            width: entry.width,
-                            height: entry.height,
-                            nine_slice_border: [
-                                border.left,
-                                border.top,
-                                border.right,
-                                border.bottom,
-                            ],
-                        },
-                    )
-                })
+                id.to_ui_contract()
+                    .map(|sprite| (sprite, entry.to_gui_entry()))
             })
             .collect::<Vec<_>>();
+        // Every packed sprite's secondary contract key ([`ui_contract_alias`])
+        // carries the same placement, so a painter that resolves the alias
+        // (today `Panel` → `menu_background`) draws the real 1.21.1 pixels.
+        entries.extend(self.entries.iter().filter_map(|(id, entry)| {
+            id.ui_contract_alias()
+                .map(|sprite| (sprite, entry.to_gui_entry()))
+        }));
         let container_panels = (0..=24)
             .chain(std::iter::once(u32::MAX))
             .filter_map(|menu_id| {
@@ -1232,16 +1309,6 @@ impl VanillaGuiTextureAtlas {
     #[must_use]
     pub fn to_gui_sprite_atlas_with_hud(&self) -> megu_ui::draw::GuiSpriteAtlas {
         use megu_ui::draw::hud_sprite_ids as hud;
-        let to_entry = |entry: SpriteAtlasEntry| {
-            let border = entry.nine_slice_border.unwrap_or_default();
-            megu_ui::draw::GuiSpriteEntry {
-                uv_min: entry.uv_min,
-                uv_max: entry.uv_max,
-                width: entry.width,
-                height: entry.height,
-                nine_slice_border: [border.left, border.top, border.right, border.bottom],
-            }
-        };
         let mut atlas = self.to_gui_sprite_atlas();
         const TYPED_HUD: &[(&str, VanillaGuiSpriteId)] = &[
             (hud::HOTBAR, VanillaGuiSpriteId::Hotbar),
@@ -1259,7 +1326,7 @@ impl VanillaGuiTextureAtlas {
         ];
         for (key, id) in TYPED_HUD {
             if let Some(entry) = self.entry(*id) {
-                atlas.insert_named_sprite(*key, to_entry(*entry));
+                atlas.insert_named_sprite(*key, entry.to_gui_entry());
             }
         }
         for (name, entry) in &self.named_entries {
@@ -1268,7 +1335,7 @@ impl VanillaGuiTextureAtlas {
             if key.is_empty() {
                 continue;
             }
-            atlas.insert_named_sprite(key, to_entry(*entry));
+            atlas.insert_named_sprite(key, entry.to_gui_entry());
         }
         atlas
     }

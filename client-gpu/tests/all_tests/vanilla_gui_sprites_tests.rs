@@ -132,9 +132,11 @@ fn mcmeta_stretch() -> Vec<u8> {
 fn sprite_spec(id: VanillaGuiSpriteId) -> (u32, u32, [u8; 4]) {
     use VanillaGuiSpriteId::*;
     let (w, h) = match id {
-        Button | ButtonHighlighted | ButtonDisabled | Slider | SliderHighlighted => (200, 20),
+        Button | ButtonHighlighted | ButtonDisabled | Slider | SliderHighlighted | TextField
+        | TextFieldHighlighted => (200, 20),
         SliderHandle | SliderHandleHighlighted => (8, 20),
-        MenuBackground => (16, 16),
+        MenuBackground | MenuListBackground => (16, 16),
+        Slot => (18, 18),
         HeaderSeparator | FooterSeparator => (32, 2),
         Hotbar => (182, 22),
         HotbarSelection => (24, 24),
@@ -240,7 +242,12 @@ fn full_in_memory_jar_loads_every_sprite_and_panorama() {
     assert_eq!(cube.size, 64);
     for (i, face) in cube.faces.iter().enumerate() {
         assert_eq!((face.width, face.height), (64, 64));
-        let expected = sprite_spec(ALL_GUI_SPRITES[22 + i]).2;
+        let id = ALL_GUI_SPRITES
+            .iter()
+            .copied()
+            .find(|id| id.panorama_face() == Some(i))
+            .expect("every face index has a catalog sprite");
+        let expected = sprite_spec(id).2;
         assert_eq!(first_pixel(face), expected, "face {i} pixels");
     }
 }
@@ -644,4 +651,114 @@ fn panorama_yaw_pitch_stays_finite_and_bounded() {
     let (_, p_a) = panorama_yaw_pitch(std::f32::consts::PI); // sin(π/2·…)
     let (_, p_b) = panorama_yaw_pitch(3.0 * std::f32::consts::PI);
     assert!(p_a.abs() + p_b.abs() > 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// UI-contract skinning
+// ---------------------------------------------------------------------------
+
+/// Every widget the `megu_core::ui_contract::SpriteId` key set enumerates must
+/// resolve to a real 1.21.1 sprite, or `client-ui` silently falls back to
+/// vector chrome instead of the player's own JAR. HUD icons and panorama faces
+/// deliberately do not map: they are named-sprite bindings, not contract keys.
+#[test]
+fn every_widget_sprite_maps_onto_the_ui_contract() {
+    use megu_core::ui_contract::SpriteId;
+
+    let expected = [
+        (VanillaGuiSpriteId::Button, SpriteId::Button),
+        (VanillaGuiSpriteId::ButtonHighlighted, SpriteId::ButtonHighlighted),
+        (VanillaGuiSpriteId::ButtonDisabled, SpriteId::ButtonDisabled),
+        (VanillaGuiSpriteId::Slider, SpriteId::Slider),
+        (VanillaGuiSpriteId::SliderHighlighted, SpriteId::SliderHighlighted),
+        (VanillaGuiSpriteId::SliderHandle, SpriteId::SliderHandle),
+        (
+            VanillaGuiSpriteId::SliderHandleHighlighted,
+            SpriteId::SliderHandleHighlighted,
+        ),
+        (VanillaGuiSpriteId::TextField, SpriteId::TextField),
+        (
+            VanillaGuiSpriteId::TextFieldHighlighted,
+            SpriteId::TextFieldHighlighted,
+        ),
+        (VanillaGuiSpriteId::Slot, SpriteId::Slot),
+        (VanillaGuiSpriteId::MenuBackground, SpriteId::MenuBackground),
+        (
+            VanillaGuiSpriteId::MenuListBackground,
+            SpriteId::MenuListBackground,
+        ),
+        (VanillaGuiSpriteId::Scroller, SpriteId::Scroller),
+        (
+            VanillaGuiSpriteId::ScrollerBackground,
+            SpriteId::ScrollerBackground,
+        ),
+        (VanillaGuiSpriteId::HeaderSeparator, SpriteId::HeaderSeparator),
+        (VanillaGuiSpriteId::FooterSeparator, SpriteId::FooterSeparator),
+    ];
+    for (gui, sprite) in expected {
+        assert_eq!(gui.to_ui_contract(), Some(sprite), "{gui:?} mapping");
+    }
+    // The clean-room `Panel` key has no 1.21.1 sprite of its own, so the
+    // generic panel painter keeps resolving `menu_background` through the
+    // alias instead of losing its skin.
+    assert_eq!(
+        VanillaGuiSpriteId::MenuBackground.ui_contract_alias(),
+        Some(SpriteId::Panel)
+    );
+    // HUD icons and panorama faces are named-sprite bindings, never contract
+    // keys, and only `menu_background` carries a secondary key.
+    for id in ALL_GUI_SPRITES {
+        if expected.iter().any(|(gui, _)| *gui == id) {
+            continue;
+        }
+        assert_eq!(id.to_ui_contract(), None, "{id:?} must stay a HUD key");
+        assert_eq!(id.ui_contract_alias(), None, "{id:?} has no secondary key");
+    }
+}
+
+/// The JAR's own `.mcmeta` borders are the source of truth; the built-in
+/// defaults (used when a pack replaces only the PNG) restate the unchanged
+/// default pack, so a pack swap cannot re-cut a slider or a text field.
+#[test]
+fn widget_default_borders_match_the_jar_mcmeta_borders() {
+    assert_eq!(
+        VanillaGuiSpriteId::Button.default_nine_slice_border(),
+        Some(NineSliceBorder::uniform(3))
+    );
+    for id in [
+        VanillaGuiSpriteId::Slider,
+        VanillaGuiSpriteId::SliderHighlighted,
+        VanillaGuiSpriteId::TextField,
+        VanillaGuiSpriteId::TextFieldHighlighted,
+        VanillaGuiSpriteId::Scroller,
+        VanillaGuiSpriteId::ScrollerBackground,
+    ] {
+        assert_eq!(
+            id.default_nine_slice_border(),
+            Some(NineSliceBorder::uniform(1)),
+            "{id:?} border"
+        );
+    }
+    let handle = NineSliceBorder {
+        left: 2,
+        top: 2,
+        right: 2,
+        bottom: 3,
+        logical_width: 0,
+        logical_height: 0,
+    };
+    for id in [
+        VanillaGuiSpriteId::SliderHandle,
+        VanillaGuiSpriteId::SliderHandleHighlighted,
+    ] {
+        assert_eq!(id.default_nine_slice_border(), Some(handle), "{id:?} border");
+    }
+    // A slot and the tiled menu backdrops draw as plain stretch quads.
+    for id in [
+        VanillaGuiSpriteId::Slot,
+        VanillaGuiSpriteId::MenuBackground,
+        VanillaGuiSpriteId::MenuListBackground,
+    ] {
+        assert_eq!(id.default_nine_slice_border(), None, "{id:?} border");
+    }
 }

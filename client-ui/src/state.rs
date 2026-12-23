@@ -146,15 +146,17 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// All tabs, left to right.
-    pub const ALL: [Self; 7] = [
+    /// Megu-exclusive settings tabs, left to right (`Megu Settings...`).
+    /// Pure-Vanilla pages (`Language`, `Controls`, `SkinCustomization`,
+    /// `Online`, `ChatSettings`, `AccessibilitySettings`, `Telemetry`) live
+    /// exclusively under the Vanilla `OptionsScreen` grid and never mix into
+    /// Megu Settings.
+    pub const ALL: [Self; 5] = [
         Self::Video,
         Self::Audio,
         Self::Shaders,
         Self::Qol,
         Self::FairPlay,
-        Self::Language,
-        Self::Controls,
     ];
 
     pub fn label(self, lang: UiLang) -> &'static str {
@@ -262,9 +264,9 @@ pub enum SettingsLayoutMode {
     /// and a bottom `Done` back to the grid. No Megu tab strip and no
     /// Megu-only rows — those live behind the grid's `Megu Settings...`.
     VanillaSubScreen,
-    /// Megu's seven-tab extras screen — MeguNatural visual style,
-    /// shaderpack controls, spatial audio, QoL, fair-play and the custom
-    /// framerate field. Reached only from the grid's
+    /// Megu's five-tab extras screen — Megu-only video extras, Megu audio
+    /// extras, shaders/visual style, QoL, and fair-play. Zero vanilla
+    /// Minecraft settings are mixed in; reached only from the grid's
     /// `Megu Settings...` button.
     MeguTabbed,
 }
@@ -5891,6 +5893,9 @@ const OPT_HEADER_H: i32 = 33;
 /// `HeaderAndFooterLayout` footer band holding the `Done` button; the
 /// scrolled options viewport ends on its top edge.
 const OPT_FOOTER_H: i32 = 33;
+/// `LanguageSelectScreen` (`frd`) uses a 53px footer band carrying the
+/// translation-accuracy warning above `Done`.
+const OPT_LANG_FOOTER_H: i32 = 53;
 /// The `150×20` cell every options row uses; also the tab strip's height.
 const OPT_ROW_H: i32 = 20;
 /// `OptionsList` item pitch: a 25px row slot, 5px of it inter-row gutter.
@@ -5925,15 +5930,16 @@ fn opt_sub_row_bottom(index: i32, h: i32) -> i32 {
     OPT_SUB_FIRST_ROW_Y + index * OPT_ROW_PITCH + h
 }
 
-/// Options row of the opt-in `Proximity Voice` master switch on the Audio
-/// page — below vanilla's ten sliders, the two Megu mixer rows and their
-/// hint line, so the vanilla rows keep their familiar layout.
+/// Options row of the opt-in `Proximity Voice` master switch on the Megu
+/// Audio tab — below the Megu 3D-audio toggle, the two Megu mixer sliders
+/// and their hint line (`video_megu_rows`/`audio_megu_rows` start at row 0
+/// with zero vanilla rows mixed in).
 /// `crate::layout::audio_megu_rows` paints it, so both files move together.
-pub const AUDIO_VOICE_SWITCH_ROW: i32 = 10;
+pub const AUDIO_VOICE_SWITCH_ROW: i32 = 3;
 /// Options row of the `Voice Mode` / `Microphone` companion pair, painted
 /// beside the switch only while [`AudioSettings::proximity_voice_enabled`]
 /// is on.
-pub const AUDIO_VOICE_PAIR_ROW: i32 = 11;
+pub const AUDIO_VOICE_PAIR_ROW: i32 = 4;
 
 impl UiState {
     pub fn set_translations(&mut self, map: HashMap<String, String>) {
@@ -6658,7 +6664,14 @@ impl UiState {
             return 0;
         }
         if let Screen::Settings(tab) = self.screen {
-            let footer_top = logical_h - OPT_FOOTER_H;
+            let footer_h = if self.settings_layout == SettingsLayoutMode::VanillaSubScreen
+                && tab == SettingsTab::Language
+            {
+                OPT_LANG_FOOTER_H
+            } else {
+                OPT_FOOTER_H
+            };
+            let footer_top = logical_h - footer_h;
             return (self.settings_list_bottom(tab, logical_h) - footer_top).max(0) as usize;
         }
         match self.screen {
@@ -6702,34 +6715,31 @@ impl UiState {
         }
         let line_row = OPT_ROW_LINE_DY + OPT_LINE_H;
         match tab {
-            // 12 vanilla rows, one blank, then the Megu block; the last
-            // row is the custom-FPS scope/error line.
-            SettingsTab::Video => opt_row_bottom(19, line_row),
-            // 7 vanilla rows, one blank, two Megu sliders, then the hint,
-            // then the opt-in Proximity Voice block: one row for its
-            // master switch, plus one more row for the PTT/Mute pair only
-            // while it is on — so a vanilla-default client measures the
-            // page without those two rows.
+            // Megu-only Video tab: rows 0..=6 controls, row 7 scope/error hint
+            // (zero vanilla Minecraft video rows mixed in).
+            SettingsTab::Video => opt_row_bottom(7, line_row),
+            // Megu-only Audio tab: row 0 3D Audio, row 1 Limiter/Same-Sound,
+            // row 2 hint, row 3 Proximity Voice, optional row 4 PTT/Mute pair.
             SettingsTab::Audio => {
                 let voice_last_row = if self.settings.audio.proximity_voice_enabled {
                     AUDIO_VOICE_PAIR_ROW
                 } else {
                     AUDIO_VOICE_SWITCH_ROW
                 };
-                opt_row_bottom(voice_last_row, OPT_ROW_H).max(opt_row_bottom(9, line_row))
+                opt_row_bottom(voice_last_row, OPT_ROW_H).max(opt_row_bottom(2, line_row))
             }
             // Current pack, optional profile line, Shaders + Open Options,
-            // optional selection line, visual style, then the eight visual
+            // optional selection line, visual style, then the four live visual
             // toggles (all wide buttons).
             SettingsTab::Shaders => {
                 let status = i32::from(!self.active_shaderpack_profile.is_empty())
                     + i32::from(self.shader_packs.selected().is_some());
-                opt_row_bottom(11 + status, OPT_ROW_H)
+                opt_row_bottom(7 + status, OPT_ROW_H)
             }
             // Below 400 logical px the tab tightens to an 18px/16px rhythm
             // so every toggle plus the Compact Debug HUD chip grid clears
-            // the footer. The Accessibility rows are no longer duplicated
-            // here — that screen is the live `VanillaOpt` sub-screen.
+            // the footer. Vanilla Subtitles & Accessibility rows live on their
+            // own Vanilla sub-screens, never duplicated here.
             SettingsTab::Qol => {
                 let compact = logical_h < 400;
                 let (step, row_h) = if compact {
@@ -6747,15 +6757,13 @@ impl UiState {
             }
             // Eight opt-in rows, then the scope note under the last one.
             SettingsTab::FairPlay => opt_row_bottom(4, line_row),
-            // `LanguageSelectScreen`'s 18px locale rows, then the Megu
-            // locale cycle and the detected-locale note one row below it.
+            // Vanilla-only pages never appear in MeguTabbed; fallback bounds
+            // remain safe for any programmatic state transition.
             SettingsTab::Language => {
                 let locales = ALL_BUILTIN_LOCALES.len() as i32;
                 let list_bottom = OPT_FIRST_ROW_Y + locales * OPT_LANG_ROW_H + OPT_ROW_INSET;
                 list_bottom + OPT_ROW_INSET + OPT_ROW_PITCH + line_row
             }
-            // 17 key binds on two 9-row columns fill rows 5..=13; the
-            // capture prompt claims row 14 while a bind is pending.
             SettingsTab::SkinCustomization
             | SettingsTab::Online
             | SettingsTab::ChatSettings
@@ -6777,16 +6785,20 @@ impl UiState {
     /// sub-screen paints.
     ///
     /// Mirrors `crate::layout`'s vanilla halves: `VideoSettingsScreen`
-    /// ends on the menu-background-blur slider (row 11), the sound screen
-    /// on `Show Subtitles` (row 6, first cell), `ControlsScreen` keeps the
-    /// inline key-bind grid, and `LanguageSelectScreen` is only the locale
-    /// list — every Megu row lives behind the grid's `Megu Settings...`.
+    /// starts with 310px `Biome Blend` (row 0) and ends on
+    /// `Menu Background Blur` (row 12), `SoundOptionsScreen` starts with
+    /// 310px `Master Volume` (row 0), 9 category sliders (rows 1..=5),
+    /// 310px `Device` (row 6), and `Show Subtitles` / `Directional Audio`
+    /// (row 7), `ControlsScreen` keeps the inline key-bind grid, and
+    /// `LanguageSelectScreen` carries the locale list plus its two font
+    /// toggles above its 53px footer.
     fn vanilla_sub_list_bottom(&self, page: VanillaPage) -> i32 {
         match page {
-            // `OptionsList` rows 0..=11, two per row.
-            VanillaPage::Video => opt_sub_row_bottom(11, OPT_ROW_H),
-            // `soundCategory.*` sliders on rows 0..=5, subtitles row 6.
-            VanillaPage::Audio => opt_sub_row_bottom(6, OPT_ROW_H),
+            // `VideoSettingsScreen`: row 0 wide Biome Blend + rows 1..=12 pairs.
+            VanillaPage::Video => opt_sub_row_bottom(12, OPT_ROW_H),
+            // `SoundOptionsScreen`: row 0 wide Master, rows 1..=5 pairs,
+            // row 6 wide Device, row 7 Subtitles + Directional Audio.
+            VanillaPage::Audio => opt_sub_row_bottom(7, OPT_ROW_H),
             // Same row model as the tabbed page minus the Megu block.
             VanillaPage::Controls => {
                 if self.keybinds_view == KeyBindsView::Binds {
@@ -6797,11 +6809,13 @@ impl UiState {
                     opt_sub_row_bottom(13, OPT_ROW_H)
                 }
             }
-            // `LanguageSelectScreen`'s 18px locale rows, nothing below. The
-            // limit is the last row's 18px *slot* (the painter's own clip
-            // test), not the painted 16px row, so max scroll reaches it.
+            // `LanguageSelectScreen`'s 18px locale rows followed by the two
+            // vanilla font toggles (`forceUnicodeFont`, `japaneseGlyphVariants`).
             VanillaPage::Language => {
-                OPT_SUB_FIRST_ROW_Y + ALL_BUILTIN_LOCALES.len() as i32 * OPT_LANG_ROW_H
+                OPT_SUB_FIRST_ROW_Y
+                    + ALL_BUILTIN_LOCALES.len() as i32 * OPT_LANG_ROW_H
+                    + OPT_ROW_INSET
+                    + OPT_ROW_H
             }
             // `fri` rows 0..=3 (7 parts + main hand, two per row) plus Megu's
             // Skin Model / Custom Skin row (row 4) and hint line (row 5).
@@ -8555,15 +8569,28 @@ impl UiState {
                 self.select_tab(tab)
             }
             // The grid's single Megu entry: every non-vanilla setting
-            // lives on the tabbed extras screen behind it.
+            // lives on the five-tab extras screen behind it. If the active
+            // tab was a pure-Vanilla page (Language/Controls/Chat/etc.),
+            // snap to `SettingsTab::Video` so Megu Settings always opens on
+            // a real Megu tab.
             WidgetId::SettingsMeguSettings => {
                 self.settings_layout = SettingsLayoutMode::MeguTabbed;
+                if let Screen::Settings(tab) = self.screen {
+                    if !SettingsTab::ALL.contains(&tab) {
+                        self.screen = Screen::Settings(SettingsTab::Video);
+                    }
+                }
                 self.focus_index = None;
                 Vec::new()
             }
             WidgetId::SettingsLayoutToggle => {
                 self.settings_layout = match self.settings_layout {
                     SettingsLayoutMode::VanillaOptionsGrid => {
+                        if let Screen::Settings(tab) = self.screen {
+                            if !SettingsTab::ALL.contains(&tab) {
+                                self.screen = Screen::Settings(SettingsTab::Video);
+                            }
+                        }
                         SettingsLayoutMode::MeguTabbed
                     }
                     SettingsLayoutMode::VanillaSubScreen | SettingsLayoutMode::MeguTabbed => {
@@ -8572,6 +8599,21 @@ impl UiState {
                 };
                 self.focus_index = None;
                 Vec::new()
+            }
+            WidgetId::VideoEntityDistanceScaling => {
+                // Vanilla `entityDistanceScaling` (`doubleRange(0.5, 5.0)` in
+                // 0.25 stops = 50%..=500% in 25% steps).
+                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                let stops = (frac * 18.0).round() as i32;
+                let next = (0.5 + f64::from(stops) * 0.25).clamp(0.5, 5.0);
+                let prior = self.settings.clone();
+                self.settings.vanilla.entity_distance_scaling = next;
+                if self.settings == prior {
+                    Vec::new()
+                } else {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                }
             }
             WidgetId::OptionsFov => {
                 // Slider click: map x onto the 30..=110 degree track.

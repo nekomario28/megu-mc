@@ -350,6 +350,11 @@ pub const BUTTON_W: i32 = 200;
 /// Vertical anchor vanilla gives the pause-menu button grid, expressed as
 /// the fraction of the leftover space above the grid (`0.25`).
 pub const PAUSE_ALIGN_Y: f32 = 0.25;
+/// Vanilla `PauseScreen.init` (`fny`): title `StringWidget(0, 40, width, 9)`.
+pub const PAUSE_TITLE_Y: i32 = 40;
+/// Vanilla `PauseScreen.init` (`fny`): `paddingTop(50)` on row 0 of the
+/// pause grid so the grid clears the `y = 40` `"Game Menu"` title.
+pub const PAUSE_GRID_PADDING_TOP: i32 = 50;
 /// Vanilla draws the version line at the very bottom-left corner.
 pub const FOOTER_X: i32 = 2;
 /// Distance from the viewport bottom to the version line.
@@ -359,8 +364,10 @@ pub const FOOTER_Y_OFFSET: i32 = 10;
 // Death screen (`DeathScreen`)
 // ---------------------------------------------------------------------------
 
-/// Top edge of the "You died!" title.
-pub const DEATH_TITLE_Y: i32 = 30;
+/// Top edge of the "You died!" title in logical pixels (`DeathScreen.render`:
+/// `pose.scale(2.0f, 2.0f, 2.0f)` followed by `drawCenteredString(..., 30)`
+/// paints at screen `y = 60`).
+pub const DEATH_TITLE_Y: i32 = 60;
 /// Top edge of the cause-of-death line.
 pub const DEATH_CAUSE_Y: i32 = 85;
 /// Top edge of the score line.

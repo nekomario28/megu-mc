@@ -556,9 +556,9 @@ pub fn draw_vanilla_text_field(
     }
 }
 
-/// Vanilla options slider: recessed track plus the stone knob at
-/// `fraction` (`0.0..=1.0`, clamped). Label paints centered when
-/// non-empty.
+/// Vanilla options slider: `widget/slider` track plus the 8×20
+/// `widget/slider_handle` knob at `fraction` (`0.0..=1.0`, clamped). Label
+/// paints centered when non-empty.
 pub fn draw_vanilla_slider(
     list: &mut UiDrawList,
     kit: &VanillaWidgets,
@@ -570,7 +570,9 @@ pub fn draw_vanilla_slider(
 ) {
     let h = VanillaThemeTokens::BUTTON_HEIGHT;
     let rect = kit.rect(x, y, w, h);
-    if kit.has(SpriteId::ScrollerBackground) {
+    if kit.has(SpriteId::Slider) {
+        list.sprite(rect, SpriteId::Slider);
+    } else if kit.has(SpriteId::ScrollerBackground) {
         list.sprite(rect, SpriteId::ScrollerBackground);
     } else {
         // Recessed track.
@@ -583,7 +585,9 @@ pub fn draw_vanilla_slider(
     let travel = (rect.w as i32 - knob_w).max(0);
     let kx = rect.x + (travel as f32 * fraction.clamp(0.0, 1.0)) as i32;
     let knob = UiRect::new(kx, rect.y, knob_w as u32, rect.h);
-    if kit.has(SpriteId::Scroller) {
+    if kit.has(SpriteId::SliderHandle) {
+        list.sprite(knob, SpriteId::SliderHandle);
+    } else if kit.has(SpriteId::Scroller) {
         list.sprite(knob, SpriteId::Scroller);
     } else {
         let t = kit.px(1);
@@ -702,10 +706,11 @@ pub fn draw_vanilla_scrollbar(
     }
 }
 
-/// Header/footer separator rule — `rgba(255,255,255,48)` when the
-/// atlas lacks the separator sprites.
+/// Header/footer 2px separator rule (`header_separator.png` /
+/// `footer_separator.png`: 32×2 — row 0 white α0.20, row 1 black α0.75,
+/// flipped on the footer).
 pub fn draw_vanilla_separator(list: &mut UiDrawList, kit: &VanillaWidgets, x: i32, y: i32, w: u32, footer: bool) {
-    let rect = kit.rect(x, y, w, 1);
+    let rect = kit.rect(x, y, w, 2);
     let sprite = if footer {
         SpriteId::FooterSeparator
     } else {
@@ -714,7 +719,19 @@ pub fn draw_vanilla_separator(list: &mut UiDrawList, kit: &VanillaWidgets, x: i3
     if kit.has(sprite) {
         list.sprite(rect, sprite);
     } else {
-        list.fill_rect(rect, palette::SEPARATOR);
+        let t = kit.px(1).max(1) as u32;
+        let top_c = if footer {
+            UiColor::rgba(0, 0, 0, 191)
+        } else {
+            UiColor::rgba(255, 255, 255, 51)
+        };
+        let bot_c = if footer {
+            UiColor::rgba(255, 255, 255, 51)
+        } else {
+            UiColor::rgba(0, 0, 0, 191)
+        };
+        list.fill_rect(UiRect::new(rect.x, rect.y, rect.w, t), top_c);
+        list.fill_rect(UiRect::new(rect.x, rect.y + t as i32, rect.w, t), bot_c);
     }
 }
 

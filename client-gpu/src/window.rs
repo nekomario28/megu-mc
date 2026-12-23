@@ -3,7 +3,7 @@
 //! controls, pause/settings via `megu_ui`, background-FPS throttling,
 //! and `FrameBudgetGovernor` pacing — all driving the real `wgpu` renderer.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,7 +115,7 @@ use megu_client_mesh::vanilla_plus_nature::{
     SunbeamCell, VfxBudgetTier, WeatherKind,
 };
 use megu_client_mesh::vfx_engine::{ParticleDraw, ParticleOrientation, VfxFrameOutput};
-use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
+use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget, SectionCoord};
 use megu_core::hash::{Fnv1a64, FNV1A64_OFFSET_BASIS, FNV1A64_PRIME};
 use megu_core::math::Mth;
 use megu_core::math_opt_foundation::exp_decay_exact;
@@ -232,17 +232,6 @@ use crate::vanilla_i18n_data::VanillaLanguageTable;
 /// Window title.
 pub const WINDOW_TITLE: &str = "Megu 1.21.1";
 
-fn gui_entry(entry: crate::vanilla_gui_sprites::SpriteAtlasEntry) -> megu_ui::draw::GuiSpriteEntry {
-    let border = entry.nine_slice_border.unwrap_or_default();
-    megu_ui::draw::GuiSpriteEntry {
-        uv_min: entry.uv_min,
-        uv_max: entry.uv_max,
-        width: entry.width,
-        height: entry.height,
-        nine_slice_border: [border.left, border.top, border.right, border.bottom],
-    }
-}
-
 /// Re-key the loaded Vanilla GUI rectangles onto Megu's stable logical ids.
 ///
 /// `VanillaGuiTextureAtlas::to_gui_sprite_atlas` intentionally keeps only
@@ -280,7 +269,7 @@ fn install_logical_gui_sprite_bindings(
     ];
     for (key, id) in TYPED {
         if let Some(entry) = textures.entry(*id) {
-            atlas.insert_named_sprite(*key, gui_entry(*entry));
+            atlas.insert_named_sprite(*key, entry.to_gui_entry());
         }
     }
     for (name, entry) in &textures.named_entries {
@@ -289,7 +278,7 @@ fn install_logical_gui_sprite_bindings(
         if key.is_empty() {
             continue;
         }
-        atlas.insert_named_sprite(key, gui_entry(*entry));
+        atlas.insert_named_sprite(key, entry.to_gui_entry());
     }
 }
 
@@ -458,6 +447,24 @@ const F3_REFRESH: Duration = Duration::from_millis(100);
 /// Live entity/BER mesh rebuild cadence — the server mutates tracked
 /// entity state at 20 Hz, so faster rebuilds re-mesh identical poses.
 const LIVE_ENTITY_REFRESH: Duration = Duration::from_millis(50);
+/// Dirty terrain sections staged into the renderer per frame. A flight at
+/// 64 chunks/tick or one `SectionBlocksUpdate` wave can mark thousands of
+/// sections; staging them all in one frame stalls it, so the remainder
+/// stays in `LiveSession::dirty_terrain_coords` for the next frame.
+const MAX_DIRTY_SECTIONS_PER_FRAME: usize = 64;
+/// Chunk-column radius around the player whose dirty sections always bypass
+/// the per-frame budget, so breaking and placing blocks reacts immediately
+/// no matter how large the backlog is.
+const IMMEDIATE_DIRTY_CHUNK_RADIUS: i32 = 2;
+/// Distant-LOD columns re-meshed per frame from the ring geometry cache. The
+/// old rebuild decoded and emitted every stored column synchronously, so one
+/// chunk border cost milliseconds; a bounded batch spreads a crossing (and a
+/// dimension-scale column arrival) across frames without dropping columns.
+const LOD_COLUMN_MESH_BUDGET: usize = 24;
+/// Camera movement, in chunk columns, that refreshes the LOD ring even when no
+/// column arrived — the distance tiers only reclassify once the camera has
+/// moved far enough to matter.
+const LOD_REFRESH_CAMERA_CHUNKS: i32 = 2;
 /// Vertex budget for the enhanced stained-glass shadow-caster list: the colour
 /// transmission pass is a Megu opt-in, so its per-frame upload stays bounded
 /// (1024 cube faces) instead of growing with the loaded scene.
@@ -726,6 +733,19 @@ pub fn should_send_sign_update(_done: bool) -> bool {
 /// Whether the title UI should reveal the active panorama behind its overlay.
 pub fn title_panorama_is_visible(screen: Screen, panorama_active: bool) -> bool {
     screen == Screen::Title && panorama_active
+}
+
+/// Vanilla 1.21.1 `Screen.renderBackground` renders the rotating panorama
+/// behind every out-of-world menu screen (`Title`, `Singleplayer`,
+/// `Multiplayer`, `Options`, `ResourcePacks`, `Disconnected`, …), which
+/// `MenuBlur` then blurs on every non-Title menu before `menu_background`
+/// tints it by 25 % black.
+pub fn menu_panorama_is_visible(screen: Screen, panorama_active: bool) -> bool {
+    panorama_active
+        && !matches!(
+            screen,
+            Screen::InGameHud | Screen::Pause | Screen::Death
+        )
 }
 
 /// FNV-1a content fingerprint for arm-skin dedup — cheap enough to run
@@ -4251,6 +4271,22 @@ enum TextSurface {
     JigsawBlockField,
 }
 
+/// One cached distant-LOD column geometry: the triangles
+/// [`megu_client_mesh::lod::build_lod_column_mesh`] emitted for that column's
+/// summary at `tier`, plus the summary revision they were derived from.
+///
+/// A ring rebuild used to decode (LZ4) and re-mesh every stored column in one
+/// synchronous pass, so every chunk border crossing cost milliseconds. With
+/// the geometry cached, only columns whose summary revision or distance tier
+/// moved are re-meshed — at most [`LOD_COLUMN_MESH_BUDGET`] per frame — and
+/// the ring is restaged from the cache.
+struct CachedLodColumn {
+    revision: u64,
+    tier: megu_client::lod::LodTier,
+    vertices: Vec<megu_client_mesh::lod::LodVertex>,
+    indices: Vec<u32>,
+}
+
 /// The `ApplicationHandler` `EventLoop::run_app` drives.
 pub struct GpuApp {
     config: GpuCliConfig,
@@ -4724,6 +4760,10 @@ pub struct GpuApp {
     render_config: RenderConfig,
     policy: DisplayPresentationPolicy,
     governor: FrameBudgetGovernor,
+    /// Throttle stage the last `apply_governor_stage` call applied — the log
+    /// transition gate, so a stage change prints one line instead of one per
+    /// frame. `None` before the first observation.
+    governor_stage: Option<ThrottleStage>,
     /// User-requested shadow quality / render scale, restored when the
     /// governor steps back to `ThrottleStage::Full`.
     user_shadow_quality: BuiltinShadowQuality,
@@ -4790,6 +4830,13 @@ pub struct GpuApp {
     /// Reusable distant-LOD vertex/index scratch buffers (empty when `LodMode::Off`).
     lod_vertices_scratch: Vec<megu_client_mesh::lod::LodVertex>,
     lod_indices_scratch: Vec<u32>,
+    /// Distant-LOD ring geometry per chunk column. Rebuilding the ring only
+    /// re-meshes the columns whose summary revision or tier moved, so a chunk
+    /// crossing never decodes and re-emits the whole ring in one frame.
+    lod_column_meshes: BTreeMap<(i32, i32), CachedLodColumn>,
+    /// `true` while columns still await a (re)mesh after the per-frame budget
+    /// ran out — the next frame continues the batch.
+    lod_mesh_pending: bool,
     /// Per-frame live-particle staging scratch (tactile + ambience + VFX1
     /// billboards) — cleared and refilled only while particles exist.
     particle_scratch: Vec<VanillaParticleQuad>,
@@ -6133,6 +6180,7 @@ impl GpuApp {
             render_config,
             policy,
             governor,
+            governor_stage: None,
             user_shadow_quality: BuiltinShadowQuality::Off,
             user_render_scale: RenderScalePreset::Native100,
             baseline_upload_budget: None,
@@ -6180,6 +6228,8 @@ impl GpuApp {
             lod_last_camera_chunk: None,
             lod_vertices_scratch: Vec::new(),
             lod_indices_scratch: Vec::new(),
+            lod_column_meshes: BTreeMap::new(),
+            lod_mesh_pending: false,
         };
         for message in startup_status {
             app.status_line(message);
@@ -7038,24 +7088,29 @@ impl GpuApp {
             stats.pending_uploads.min(99),
             stats.mesh_workers.min(99),
         ));
-        overlay.megu_debug_lines = vec![
-            format!(
-                "Megu cull: {} (hiz {}, subpixel {})",
-                stats.culled, stats.hiz_culled, stats.subpixel_culled
-            ),
-            format!(
-                "Megu mesh: {} pending, {} uploads, {} deferred",
-                stats.mesh_jobs_pending, stats.pending_uploads, stats.deferred_uploads
-            ),
-            // Frame WORK vs swapchain-acquire backpressure: the split the
-            // adaptive budgets price. A large acquire share under vsync is
-            // pacing, not work — it must never reach the budget feeds.
-            format!(
-                "Megu frame: {:.2} ms work, {:.2} ms acquire",
-                frame_work.as_secs_f64() * 1_000.0,
-                acquire_wait.as_secs_f64() * 1_000.0,
-            ),
-        ];
+        // Megu-only renderer diagnostics are opt-in (`MEGU_F3_DIAGNOSTICS=1`)
+        // so the default F3 overlay stays faithful to Vanilla 1.21.1.
+        let show_megu_f3 = std::env::var("MEGU_F3_DIAGNOSTICS").is_ok_and(|v| v == "1");
+        if show_megu_f3 {
+            overlay.megu_debug_lines = vec![
+                format!(
+                    "Megu cull: {} (hiz {}, subpixel {})",
+                    stats.culled, stats.hiz_culled, stats.subpixel_culled
+                ),
+                format!(
+                    "Megu mesh: {} pending, {} uploads, {} deferred",
+                    stats.mesh_jobs_pending, stats.pending_uploads, stats.deferred_uploads
+                ),
+                // Frame WORK vs swapchain-acquire backpressure: the split the
+                // adaptive budgets price. A large acquire share under vsync is
+                // pacing, not work — it must never reach the budget feeds.
+                format!(
+                    "Megu frame: {:.2} ms work, {:.2} ms acquire",
+                    frame_work.as_secs_f64() * 1_000.0,
+                    acquire_wait.as_secs_f64() * 1_000.0,
+                ),
+            ];
+        }
         let host = sample_host_metrics(metrics_probe);
         overlay.memory_used_mb = host.process_rss_mib.or(host.mem_used_mib);
         overlay.memory_total_mb = host.mem_total_mib;
@@ -7068,19 +7123,15 @@ impl GpuApp {
         overlay.entity_count = Some(live.world.entities.len() as u32);
         overlay.loaded_chunks = Some(live.world.loaded_chunks() as u32);
         overlay.render_distance = Some(live.client_view_distance.max(0) as u32);
-        // Lazy cave meshing counters: `deferred` is the dirty coords the
-        // wanted set currently holds back (0 with the toggle off),
-        // `rebuilt` the lifetime inline+ordered mesh count, packed MiB
-        // the resident 16-byte-vertex footprint, and build ms the last
-        // poll's drain wall time — the measurement surface for the
-        // central RX 7800 XT A/B.
-        overlay.megu_debug_lines.push(format!(
-            "Megu lazy mesh: {} deferred, {} rebuilt, {:.1} MiB packed, {:.2} ms build",
-            live.lazy_deferred_sections,
-            live.world.metrics.sections_rebuilt,
-            live.world.metrics.packed_vertices as f64 * 16.0 / (1024.0 * 1024.0),
-            live.mesh_build_ms_last_poll,
-        ));
+        if show_megu_f3 {
+            overlay.megu_debug_lines.push(format!(
+                "Megu lazy mesh: {} deferred, {} rebuilt, {:.1} MiB packed, {:.2} ms build",
+                live.lazy_deferred_sections,
+                live.world.metrics.sections_rebuilt,
+                live.world.metrics.packed_vertices as f64 * 16.0 / (1024.0 * 1024.0),
+                live.mesh_build_ms_last_poll,
+            ));
+        }
         // `F3DebugOverlay` is owned by client-ui and has no survival-state
         // extension point yet, so these server facts ride the dimension line
         // in a compact truthful suffix instead of inventing renderer-only data.
@@ -10481,6 +10532,8 @@ impl GpuApp {
                 self.lod_last_camera_chunk = None;
                 self.lod_vertices_scratch.clear();
                 self.lod_indices_scratch.clear();
+                self.lod_column_meshes.clear();
+                self.lod_mesh_pending = false;
                 if let Some(active) = &mut self.active {
                     if active.renderer.lod_index_count() > 0 {
                         active.renderer.stage_lod_mesh(&[], &[]);
@@ -10496,6 +10549,10 @@ impl GpuApp {
                 {
                     self.lod_manager = Some(megu_client::lod::LodManager::new(cfg));
                     self.lod_last_camera_chunk = None;
+                    // A re-configured manager stores different columns, so no
+                    // cached ring geometry can outlive it.
+                    self.lod_column_meshes.clear();
+                    self.lod_mesh_pending = false;
                 }
             }
         }
@@ -17600,8 +17657,11 @@ impl GpuApp {
             elapsed_secs,
             self.ui.settings.vanilla.panorama_scroll_speed as f32,
         );
-        let panorama_active =
-            title_panorama_is_visible(self.ui.screen, active.renderer.has_title_panorama());
+        let panorama_active = if self.live.is_none() {
+            menu_panorama_is_visible(self.ui.screen, active.renderer.has_title_panorama())
+        } else {
+            title_panorama_is_visible(self.ui.screen, active.renderer.has_title_panorama())
+        };
         active.renderer.set_title_panorama_state(
             panorama_active,
             panorama_yaw,
@@ -17609,6 +17669,12 @@ impl GpuApp {
             1.0,
         );
         self.ui.title_panorama_active = panorama_active;
+        // SCR-BG-1 (`GameRenderer.processBlurEffect`): sync every frame so
+        // entering Pause/Options enables menu blur immediately and returning to
+        // `Screen::InGameHud` clears it on the exact same frame instead of
+        // staying stuck blurred until the next `apply_settings()`.
+        let (blur_active, blur_radius) = self.ui.menu_blur_state();
+        active.renderer.set_menu_blur(blur_active, blur_radius);
     }
 
     fn sync_live_scene(&mut self, rain_level: f32, elapsed_secs: f32) {
@@ -17627,6 +17693,8 @@ impl GpuApp {
                 }
             }
             self.lod_last_camera_chunk = None;
+            self.lod_column_meshes.clear();
+            self.lod_mesh_pending = false;
             return;
         };
         let active = self
@@ -17840,76 +17908,197 @@ impl GpuApp {
             // per play event plus, when the camera re-sorted the
             // translucent stream, a resident-order sweep. No
             // full-world mesh scan.
-            let dirty = std::mem::take(&mut live.dirty_terrain_coords);
+            //
+            // The tracked set is *not* drained wholesale: a flight at
+            // 64 chunks/tick, one `SectionBlocksUpdate` wave or a
+            // dimension-scale light pass marks thousands of sections,
+            // and staging every one of them synchronously was a
+            // multi-hundred-millisecond frame. Each frame takes a
+            // bounded nearest-first batch and leaves the remainder in
+            // the session set for the next frame, while anything inside
+            // the player's immediate neighbourhood always goes through
+            // so breaking/placing blocks stays instant.
             let order_sweep = std::mem::take(&mut live.terrain_order_sweep);
+            let mut deferred = std::mem::take(&mut live.dirty_terrain_coords);
+            let player_chunk_x = (camera_position[0].floor() as i32).div_euclid(16);
+            let player_chunk_z = (camera_position[2].floor() as i32).div_euclid(16);
+            let mut batch: Vec<SectionCoord> = Vec::new();
+            let urgent: Vec<SectionCoord> = deferred
+                .iter()
+                .copied()
+                .filter(|coord| {
+                    (coord.0 - player_chunk_x).abs() <= IMMEDIATE_DIRTY_CHUNK_RADIUS
+                        && (coord.2 - player_chunk_z).abs() <= IMMEDIATE_DIRTY_CHUNK_RADIUS
+                })
+                .collect();
+            for coord in urgent {
+                deferred.remove(&coord);
+                batch.push(coord);
+            }
+            let budget = MAX_DIRTY_SECTIONS_PER_FRAME.saturating_sub(batch.len());
+            if deferred.len() > budget {
+                let mut rest: Vec<SectionCoord> = deferred.iter().copied().collect();
+                rest.sort_by_key(|coord| {
+                    (
+                        (coord.0 - player_chunk_x)
+                            .abs()
+                            .max((coord.2 - player_chunk_z).abs()),
+                        *coord,
+                    )
+                });
+                for coord in rest.into_iter().take(budget) {
+                    deferred.remove(&coord);
+                    batch.push(coord);
+                }
+            } else {
+                batch.extend(deferred.iter().copied());
+                deferred.clear();
+            }
+            let dirty: BTreeSet<SectionCoord> = batch.into_iter().collect();
             active
                 .renderer
                 .update_live_terrain_tracked(&live.world, &dirty, order_sweep);
-            live.terrain_dirty = false;
+            live.dirty_terrain_coords = deferred;
+            // Hold the flag while a backlog remains so the next frame
+            // takes the next batch instead of waiting for a new event.
+            live.terrain_dirty = !live.dirty_terrain_coords.is_empty();
         }
         // Opt-in distant LOD mesh staging: `LodMode::Off` leaves `lod_manager`
-        // as `None` (zero CPU/GPU work). When enabled, rebuilds only when new
-        // columns arrive, the camera crosses a chunk boundary, or the world
-        // resets — steady frames compare one chunk tuple and one epoch.
+        // as `None` (zero CPU/GPU work). When enabled the ring refreshes only
+        // when the world resets, a column summary moved, the camera moved
+        // `LOD_REFRESH_CAMERA_CHUNKS` columns, or a previous frame's re-mesh
+        // batch is still draining — and even then it re-meshes at most
+        // `LOD_COLUMN_MESH_BUDGET` columns, restaging the rest from the
+        // per-column cache. A single chunk border therefore costs one
+        // per-column decode instead of the whole ring.
         if let Some(lod) = self.lod_manager.as_mut() {
             let columns_changed = live.sync_lod_columns(lod);
             let cam_chunk = (
                 (camera_position[0].floor() as i32).div_euclid(16),
                 (camera_position[2].floor() as i32).div_euclid(16),
             );
-            if lod_force_rebuild
-                || columns_changed
-                || self.lod_last_camera_chunk != Some(cam_chunk)
-            {
+            let camera_moved = self.lod_last_camera_chunk.is_none_or(|last| {
+                (last.0 - cam_chunk.0).abs() >= LOD_REFRESH_CAMERA_CHUNKS
+                    || (last.1 - cam_chunk.1).abs() >= LOD_REFRESH_CAMERA_CHUNKS
+            });
+            if lod_force_rebuild || columns_changed || camera_moved || self.lod_mesh_pending {
+                if lod_force_rebuild {
+                    // A world/dimension reset invalidates every cached
+                    // column: the section index behind them is gone.
+                    self.lod_column_meshes.clear();
+                }
                 let loaded_full = live.active_full_detail_columns();
                 let draw_cols = lod.active_lod_columns(cam_chunk, &loaded_full);
-                self.lod_vertices_scratch.clear();
-                self.lod_indices_scratch.clear();
+                // Columns the ring no longer draws (tier change, unload) give
+                // their geometry back, so the cache tracks the live ring.
+                let drawn: BTreeSet<(i32, i32)> =
+                    draw_cols.iter().map(|col| (col.cx, col.cz)).collect();
+                let cached_before = self.lod_column_meshes.len();
+                self.lod_column_meshes
+                    .retain(|coord, _| drawn.contains(coord));
+                let dropped = cached_before.saturating_sub(self.lod_column_meshes.len());
+                // Stale = no cached geometry, a moved summary revision, or a
+                // moved distance tier. Both arrive as cheap map lookups.
+                let mut stale: Vec<((i32, i32), megu_client::lod::LodTier, u64)> = draw_cols
+                    .iter()
+                    .filter_map(|col| {
+                        let revision = live.lod_column_content_revision(col.cx, col.cz);
+                        let fresh = self
+                            .lod_column_meshes
+                            .get(&(col.cx, col.cz))
+                            .is_some_and(|entry| {
+                                entry.revision == revision && entry.tier == col.tier
+                            });
+                        if fresh {
+                            return None;
+                        }
+                        Some(((col.cx, col.cz), col.tier, revision))
+                    })
+                    .collect();
+                // Nearest first: a border crossing adds columns at the far
+                // edge, while fill-in near the camera reads first.
+                stale.sort_by_key(|(coord, _, _)| {
+                    (
+                        (coord.0 - cam_chunk.0).abs().max((coord.1 - cam_chunk.1).abs()),
+                        *coord,
+                    )
+                });
+                let mesh_batch = stale.len().min(LOD_COLUMN_MESH_BUDGET);
                 let min_y = live.world.dimension.min_y;
-                for col in draw_cols {
-                    match col.tier {
+                for (coord, tier, revision) in stale.drain(..mesh_batch) {
+                    let mut vertices = Vec::new();
+                    let mut indices = Vec::new();
+                    match tier {
                         megu_client::lod::LodTier::Fine => {
-                            if let Some(cells) = lod.fine_cells(col.cx, col.cz) {
+                            if let Some(cells) = lod.fine_cells(coord.0, coord.1) {
                                 megu_client_mesh::lod::build_lod_column_mesh(
-                                    [col.cx, col.cz],
+                                    [coord.0, coord.1],
                                     min_y,
                                     megu_client_mesh::LOD_FINE,
                                     &cells,
                                     |sid, tint| live.lod_block_color(sid, tint),
-                                    &mut self.lod_vertices_scratch,
-                                    &mut self.lod_indices_scratch,
+                                    &mut vertices,
+                                    &mut indices,
                                 );
                             }
                         }
                         megu_client::lod::LodTier::Coarse => {
                             if let Some(cells) = lod.coarse_cells_with_mode(
-                                col.cx,
-                                col.cz,
+                                coord.0,
+                                coord.1,
                                 megu_client::lod::LodDownsampleMode::Faithful,
                             ) {
                                 megu_client_mesh::lod::build_lod_column_mesh(
-                                    [col.cx, col.cz],
+                                    [coord.0, coord.1],
                                     min_y,
                                     megu_client_mesh::LOD_COARSE,
                                     &cells,
                                     |sid, tint| live.lod_block_color(sid, tint),
-                                    &mut self.lod_vertices_scratch,
-                                    &mut self.lod_indices_scratch,
+                                    &mut vertices,
+                                    &mut indices,
                                 );
                             }
                         }
                         megu_client::lod::LodTier::FullDetail
                         | megu_client::lod::LodTier::Culled => {}
                     }
+                    self.lod_column_meshes.insert(
+                        coord,
+                        CachedLodColumn {
+                            revision,
+                            tier,
+                            vertices,
+                            indices,
+                        },
+                    );
                 }
-                active
-                    .renderer
-                    .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
+                self.lod_mesh_pending = !stale.is_empty();
+                // Only restage when the ring's geometry actually moved: a
+                // column summary that no drawn column uses costs nothing.
+                let geometry_changed = mesh_batch > 0 || dropped > 0 || lod_force_rebuild;
+                if geometry_changed {
+                    self.lod_vertices_scratch.clear();
+                    self.lod_indices_scratch.clear();
+                    for col in &draw_cols {
+                        let Some(entry) = self.lod_column_meshes.get(&(col.cx, col.cz)) else {
+                            continue;
+                        };
+                        let base = self.lod_vertices_scratch.len() as u32;
+                        self.lod_vertices_scratch.extend_from_slice(&entry.vertices);
+                        self.lod_indices_scratch
+                            .extend(entry.indices.iter().map(|index| index + base));
+                    }
+                    active
+                        .renderer
+                        .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
+                }
                 self.lod_last_camera_chunk = Some(cam_chunk);
             }
         } else if active.renderer.lod_index_count() > 0 {
             active.renderer.stage_lod_mesh(&[], &[]);
             self.lod_last_camera_chunk = None;
+            self.lod_column_meshes.clear();
+            self.lod_mesh_pending = false;
         }
     }
 
@@ -18233,27 +18422,20 @@ impl GpuApp {
             &mut self.live_strategy_pending,
             &mut active.renderer,
         );
-        // Live entities + block-entity meshes ride the dynamic ring;
-        // re-staged at most at the 20 Hz cadence the server actually
-        // mutates tracked state, skipped outright while nothing is
-        // renderable.
+        let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
+        let planes =
+            crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
+        // `HumanoidArmorLayer.renderTrim`: trim palette permutations only
+        // change when worn equipment changes, so keep atlas repacking on the
+        // 20 Hz refresh cadence while entity pose/limb interpolation runs
+        // every frame below (otherwise mobs stutter at 20 Hz and pop in late
+        // on fast camera turns).
         if self
             .entity_render_cache
             .next_refresh
             .is_none_or(|t| frame_begin >= t)
         {
             self.entity_render_cache.next_refresh = Some(frame_begin + LIVE_ENTITY_REFRESH);
-            let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
-            let planes =
-                crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
-            // `HumanoidArmorLayer.renderTrim`: the sprite a trimmed piece binds
-            // only exists once somebody wears that pattern × material × model,
-            // so the atlas runs the `armor_trims` palette permutation for this
-            // refresh's worn set *before* anything resolves against it — one
-            // re-pack per refresh, not per sprite. The re-pack moves every
-            // composite placement, so the re-upload has to happen here too:
-            // resolving against the new UVs while the old texture is still
-            // bound would mis-sample every entity for one frame.
             if let Some(appearance) = self.entity_appearance.as_mut() {
                 stage_refresh_armor_trims(
                     live,
@@ -18269,35 +18451,35 @@ impl GpuApp {
                         .upload_entity_texture_atlas(appearance.atlas());
                 }
             }
-            Self::refresh_live_entity_and_ber(
-                live,
-                &mut self.entity_render_cache,
-                &mut active.renderer,
-                // The invented contact-shadow quads follow the `Megu
-                // Natural` style, read live.
-                &self.ui.settings.visual,
-                self.entity_appearance.as_ref(),
-                self.player_skin_cache.as_ref(),
-                // The foil pass rides the same opt-out the first-person
-                // glint does.
-                self.ui.settings.video.enchantment_glint,
-                // Vanilla's `Options.entityShadows` — the `renderShadow`
-                // block scan's own gate.
-                self.ui.settings.video.entity_shadows,
-                // Vanilla's `Options.entityDistanceScaling` (`0.5..=5.0`).
-                self.ui.settings.vanilla.entity_distance_scaling,
-                camera.position.map(f64::from),
-                &planes,
-                // `EntityRenderDispatcher.cameraOrientation()`: the basis every
-                // camera-facing billboard (the XP orb quad) is oriented in.
-                [camera.right_vector(), camera.up_vector()],
-                // `Camera.isDetached()` = `!cameraType.isFirstPerson()` —
-                // the `gex.a` camera-entity/`LocalPlayer` render rules key
-                // off it.
-                self.camera_controller.mode() != CameraMode::FirstPerson,
-                dt,
-            );
         }
+        Self::refresh_live_entity_and_ber(
+            live,
+            &mut self.entity_render_cache,
+            &mut active.renderer,
+            // The invented contact-shadow quads follow the `Megu
+            // Natural` style, read live.
+            &self.ui.settings.visual,
+            self.entity_appearance.as_ref(),
+            self.player_skin_cache.as_ref(),
+            // The foil pass rides the same opt-out the first-person
+            // glint does.
+            self.ui.settings.video.enchantment_glint,
+            // Vanilla's `Options.entityShadows` — the `renderShadow`
+            // block scan's own gate.
+            self.ui.settings.video.entity_shadows,
+            // Vanilla's `Options.entityDistanceScaling` (`0.5..=5.0`).
+            self.ui.settings.vanilla.entity_distance_scaling,
+            camera.position.map(f64::from),
+            &planes,
+            // `EntityRenderDispatcher.cameraOrientation()`: the basis every
+            // camera-facing billboard (the XP orb quad) is oriented in.
+            [camera.right_vector(), camera.up_vector()],
+            // `Camera.isDetached()` = `!cameraType.isFirstPerson()` —
+            // the `gex.a` camera-entity/`LocalPlayer` render rules key
+            // off it.
+            self.camera_controller.mode() != CameraMode::FirstPerson,
+            dt,
+        );
         // Vanilla glowing outline (`Entity.isCurrentlyGlowing()`): the
         // `entity_outline` post chain is armed only while a glowing entity is
         // in the staged draw set, and the mask is this frame's projected
@@ -19585,7 +19767,7 @@ impl GpuApp {
         // `Immediate`/`Mailbox` swap must not wait on a frame
         // callback the compositor only schedules for vsync clients.
         if self.policy.call_pre_present_notify
-            && crate::should_call_pre_present_notify(self.config.vsync)
+            && crate::should_call_pre_present_notify(self.render_config.vsync)
         {
             active.window.pre_present_notify();
         }
@@ -19850,8 +20032,20 @@ impl GpuApp {
     /// scale; `TrimRebuilds` caps uploads at one section / 32 KiB per
     /// frame and clamps the dirty rebuild allowance; `TrimLod` adds
     /// shadow shutdown; `MinBudget` drops the 3D viewport to the 50%
-    /// rung of the render-scale ladder (UI still renders at native).
+    /// rung of the render-scale ladder (UI still renders at native) unless
+    /// the Vanilla style or vsync makes that rung pure blur.
     fn apply_governor_stage(&mut self, stage: ThrottleStage) {
+        // Quality throttling is never silent: one line per stage transition
+        // (never per frame), so a sustained `TrimLod`/`MinBudget` hold is
+        // visible in the log instead of only being felt as stutter.
+        if self.governor_stage != Some(stage) {
+            eprintln!(
+                "megu: frame budget governor stage {} (0 full, 1 trim rebuilds, 2 trim lod, 3 min budget, frame work {} ms)",
+                stage.stage(),
+                self.last_frame_work.as_secs_f64() * 1_000.0,
+            );
+            self.governor_stage = Some(stage);
+        }
         if stage == ThrottleStage::Full {
             if let Some(active) = &mut self.active {
                 if let Some(budget) = self.baseline_upload_budget.clone() {
@@ -19881,6 +20075,17 @@ impl GpuApp {
             .renderer
             .set_shadow_quality(BuiltinShadowQuality::Off);
         if stage == ThrottleStage::TrimLod {
+            return;
+        }
+        // The 50 % rung halves the 3D viewport, i.e. the whole world renders
+        // blurred and then upscales. Under the Vanilla style the frame cost
+        // this rung would buy back is not Megu's to trim, and with vsync the
+        // budget is the display's refresh interval rather than the frame's
+        // work — so in both cases it costs sharpness and returns nothing.
+        // Keep (and restore) the player's own scale instead of halving
+        // resolution behind their back.
+        if self.ui.settings.visual.preset == VisualStylePreset::Vanilla || self.render_config.vsync {
+            active.renderer.set_render_scale(self.user_render_scale);
             return;
         }
         active

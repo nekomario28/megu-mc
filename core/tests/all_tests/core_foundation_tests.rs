@@ -554,8 +554,8 @@ fn vanilla_tokens_are_the_measured_1_21_1_hex_values() {
 
 #[test]
 fn sprite_ids_cover_the_canonical_nine_slice_table() {
-    assert_eq!(SpriteId::COUNT, 15);
-    assert_eq!(SpriteId::ALL.len(), 15);
+    assert_eq!(SpriteId::COUNT, 21);
+    assert_eq!(SpriteId::ALL.len(), 21);
     let mut keys: Vec<&'static str> = SpriteId::ALL.iter().map(|s| s.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();

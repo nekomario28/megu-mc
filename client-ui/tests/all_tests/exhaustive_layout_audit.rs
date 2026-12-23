@@ -88,17 +88,15 @@ const ALL_TABS: [SettingsTab; 6] = [
 ];
 
 /// Settings children one level below the vanilla 1.21.1 options grid:
-/// Megu's seven-tab extras screen and the four vanilla sub-screens.
+/// Megu's five-tab extras screen and the four vanilla sub-screens.
 /// `all_screens` renders the grid root itself (the default surface), so
 /// these keep the tab strip and the vanilla pages under the same audits.
-const SETTINGS_CHILDREN: [(SettingsLayoutMode, SettingsTab); 11] = [
+const SETTINGS_CHILDREN: [(SettingsLayoutMode, SettingsTab); 9] = [
     (SettingsLayoutMode::MeguTabbed, SettingsTab::Video),
     (SettingsLayoutMode::MeguTabbed, SettingsTab::Audio),
     (SettingsLayoutMode::MeguTabbed, SettingsTab::Shaders),
     (SettingsLayoutMode::MeguTabbed, SettingsTab::Qol),
     (SettingsLayoutMode::MeguTabbed, SettingsTab::FairPlay),
-    (SettingsLayoutMode::MeguTabbed, SettingsTab::Language),
-    (SettingsLayoutMode::MeguTabbed, SettingsTab::Controls),
     (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Video),
     (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Audio),
     (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Controls),
@@ -948,7 +946,6 @@ fn every_settings_tab_reachable_via_click() {
         (SettingsTab::Shaders, WidgetId::TabShaders),
         (SettingsTab::Qol, WidgetId::TabQol),
         (SettingsTab::FairPlay, WidgetId::TabFairPlay),
-        (SettingsTab::Language, WidgetId::TabLanguage),
     ] {
         ui.render(1920, 1080);
         let r = ui

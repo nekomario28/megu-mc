@@ -487,7 +487,8 @@ fn title_screen_is_vanilla_1211_at_every_resolution_and_gui_scale() {
                 let quit = find_region(&ui, WidgetId::TitleQuit);
                 let chip_l = find_region(&ui, WidgetId::TitleLanguage);
                 let chip_r = find_region(&ui, WidgetId::TitleAbout);
-                assert_eq!(set.rect.y, mods.rect.y + mods.rect.h as i32 + 8 * s);
+                let bottom_gap = (16 * row_step / 24).max(4);
+                assert_eq!(set.rect.y, mods.rect.y + mods.rect.h as i32 + bottom_gap * s);
                 assert_eq!(set.rect.h, quit.rect.h, "{context}: bottom row");
                 assert_eq!(set.rect.w, quit.rect.w, "{context}: bottom row");
                 assert_eq!(set.rect.x, sp.rect.x, "{context}: column x");
@@ -1085,7 +1086,7 @@ fn title_to_subscreens_and_back_restores_state_and_focus() {
         ui.settings_layout_mode(),
         megu_client_ui::state::SettingsLayoutMode::VanillaOptionsGrid
     );
-    assert_eq!(ui.screen, Screen::Settings(SettingsTab::Controls));
+    assert_eq!(ui.screen, Screen::Settings(SettingsTab::FairPlay));
     ui.render(1920, 1080);
     assert_eq!(
         click_region(&mut ui, WidgetId::SettingsDone),
@@ -1932,7 +1933,8 @@ fn title_layout_sweep_keeps_the_vanilla_grid_centered_and_link_free() {
             assert_eq!(mods.x, singleplayer.x, "{context}");
             assert_eq!(friends.x - mods.right(), 4 * scale, "{context}");
             assert_eq!(friends.right(), singleplayer.right(), "{context}");
-            assert_eq!(settings.y - mods.bottom(), 8 * scale, "{context}");
+            let bottom_gap = (16 * row_step / 24).max(4);
+            assert_eq!(settings.y - mods.bottom(), bottom_gap * scale, "{context}");
             assert_eq!(settings.w, (half_width * scale) as u32, "{context}");
             assert_eq!(quit.w, (half_width * scale) as u32, "{context}");
             assert_eq!(quit.x - settings.right(), 4 * scale, "{context}");

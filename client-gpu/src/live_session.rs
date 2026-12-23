@@ -5422,6 +5422,18 @@ pub struct LiveSession {
     /// Per-column revision the LOD summary was last built from, so a steady
     /// frame summarizes nothing.
     lod_column_revisions: HashMap<(i32, i32), u64>,
+    /// Chunk columns whose summary input moved since the last LOD pass —
+    /// block edits mark the edited column (and its face-adjacent neighbours
+    /// across a chunk border) here. `lod_world_epoch` deliberately ignores
+    /// block edits, because folding one grass/water update into it forced a
+    /// full loaded-column sweep (~26k section lookups) on the next frame.
+    lod_dirty_columns: BTreeSet<(i32, i32)>,
+    /// Content revision of the `megu:lod_v1` frame backing a column that has
+    /// no full-detail world data: the frame ledger's accepted count when that
+    /// column's latest frame was stored. Renderers key cached column geometry
+    /// on [`Self::lod_column_content_revision`] so a stored frame that did not
+    /// change never re-meshes.
+    lod_frame_column_revisions: HashMap<(i32, i32), u64>,
     /// World mutation epoch the last LOD pass ran at — the gate that makes a
     /// steady frame zero work instead of a per-column revision sweep.
     lod_sync_epoch: Option<u64>,
@@ -5455,6 +5467,12 @@ pub struct AmbientSoundTelemetry {
 
 /// Bound on decoded `megu:lod_v1` columns retained for the LOD ingest seam.
 pub const MAX_LOD_SERVER_COLUMNS: usize = 512;
+
+/// Block-edit-touched LOD columns one [`LiveSession::sync_lod_columns`] pass
+/// re-summarizes; the rest stay queued in the session's dirty set so a burst
+/// of edits (or a whole-column rewrite) spreads across frames instead of
+/// stalling one.
+pub const MAX_LOD_DIRTY_COLUMNS_PER_SYNC: usize = 256;
 
 /// `client_information` view distance announced when a connect site has
 /// no settings screen to ask — offline fixtures and the bare
@@ -6547,6 +6565,8 @@ impl LiveSession {
             ambient_telemetry: AmbientSoundTelemetry::default(),
             lod_server_columns: HashMap::new(),
             lod_column_revisions: HashMap::new(),
+            lod_dirty_columns: BTreeSet::new(),
+            lod_frame_column_revisions: HashMap::new(),
             lod_sync_epoch: None,
             lod_frames_accepted: 0,
             lod_frames_rejected: 0,
@@ -15178,8 +15198,15 @@ impl LiveSession {
     /// Record a terrain-dirty mark for `coord` in the reconcile set, the
     /// off-thread lane's content epoch (invalidating any in-flight
     /// `SectionMesh` snapshot) and the submission candidate set.
+    ///
+    /// The section's chunk column also joins the LOD dirty set: every path
+    /// that moves a section's mesh (block edit, chunk data, light update,
+    /// ack reconciliation) funnels through here, so a column summary can
+    /// never go stale behind a block edit.
     fn mark_offthread_coord(&mut self, coord: SectionCoord) {
         self.dirty_terrain_coords.insert(coord);
+        self.lod_dirty_columns
+            .insert((coord.0.div_euclid(16), coord.2.div_euclid(16)));
         self.section_mesh_lane.mark_dirty(coord);
         self.offthread_candidates.insert(coord);
     }
@@ -17964,9 +17991,10 @@ impl LiveSession {
     ///
     /// Returns whether any LOD input changed, so a caller can skip the whole
     /// distant-LOD draw pass on a steady frame. Steady state is *zero* work:
-    /// the world mutation epoch (`lod_world_epoch`) gates the column sweep, and
-    /// inside a sweep a column is only re-summarized when its own mesh
-    /// revision moved (tracked per column in `lod_column_revisions`).
+    /// a structural world epoch (`lod_world_epoch`) and the dirty-column set
+    /// (`lod_dirty_columns`) gate the sweep, and inside a sweep a column is
+    /// only re-summarized when its own mesh revision moved (tracked per
+    /// column in `lod_column_revisions`).
     ///
     /// `megu:lod_v1` frames the server sent are already decoded into
     /// [`Self::lod_server_columns`] by the receive arm;
@@ -17989,20 +18017,47 @@ impl LiveSession {
                 if let Some(frame) = self.lod_server_columns.get(&coord) {
                     if lod.insert_frame(frame) {
                         changed = true;
+                        // The frame is this column's content now: a world
+                        // revision left over from a previous load would make a
+                        // renderer mistake new frame pixels for cached ones.
+                        self.lod_column_revisions.remove(&coord);
+                        self.lod_frame_column_revisions.insert(coord, accepted);
                     }
                 }
             }
         }
         let epoch = self.lod_world_epoch();
-        if self.lod_sync_epoch == Some(epoch) {
+        let structural = self.lod_sync_epoch != Some(epoch);
+        if !structural && self.lod_dirty_columns.is_empty() {
             return changed;
         }
         self.lod_sync_epoch = Some(epoch);
         let min_section = self.world.dimension.min_section_y();
-        let mut coords: Vec<(i32, i32)> = self.world.columns.keys().copied().collect();
-        // Deterministic budget order: the manager evicts farthest-then-oldest,
-        // so a stable insert order keeps two identical sessions identical.
-        coords.sort_unstable();
+        // Column arrivals/unloads move the epoch, so that pass sweeps every
+        // loaded column; a block edit only marks the columns it touched, so
+        // its pass sweeps exactly those. Either way the batch is bounded, so
+        // one busy tick can never stall a frame on the whole column set.
+        let coords: Vec<(i32, i32)> = if structural {
+            self.lod_dirty_columns.clear();
+            let mut coords: Vec<(i32, i32)> = self.world.columns.keys().copied().collect();
+            // Deterministic budget order: the manager evicts
+            // farthest-then-oldest, so a stable insert order keeps two
+            // identical sessions identical.
+            coords.sort_unstable();
+            coords
+        } else {
+            let dirty = std::mem::take(&mut self.lod_dirty_columns);
+            let mut coords: Vec<(i32, i32)> = dirty.into_iter().collect();
+            if coords.len() > MAX_LOD_DIRTY_COLUMNS_PER_SYNC {
+                // Keep the remainder queued for the next frame instead of
+                // dropping it; a dropped mark would strand a stale summary.
+                for coord in coords.split_off(MAX_LOD_DIRTY_COLUMNS_PER_SYNC) {
+                    self.lod_dirty_columns.insert(coord);
+                }
+            }
+            coords.retain(|coord| self.world.columns.contains_key(coord));
+            coords
+        };
         for (cx, cz) in coords {
             let revision = self.column_mesh_revision(cx, cz, min_section);
             if self.lod_column_revisions.get(&(cx, cz)) == Some(&revision) {
@@ -18015,15 +18070,39 @@ impl LiveSession {
                 sections.iter().map(|section| section.view()).collect();
             if lod.insert_column(cx, cz, &views) {
                 self.lod_column_revisions.insert((cx, cz), revision);
+                // Full-detail data now backs this column, so the frame
+                // revision no longer describes its content.
+                self.lod_frame_column_revisions.remove(&(cx, cz));
                 changed = true;
             }
         }
         changed
     }
 
+    /// Content identity of one summarized LOD column — two map lookups, no
+    /// section access — so a renderer can re-use cached column geometry until
+    /// the summary behind it actually moves. `0` means the store holds no
+    /// column there.
+    pub fn lod_column_content_revision(&self, cx: i32, cz: i32) -> u64 {
+        match self.lod_column_revisions.get(&(cx, cz)) {
+            Some(revision) => *revision,
+            None => self
+                .lod_frame_column_revisions
+                .get(&(cx, cz))
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+
     /// The world mutation epoch LOD summaries are keyed against: chunk
-    /// decodes, unloads and block edits are the only things that move a
-    /// column's summary, so an unchanged epoch means an unchanged store.
+    /// decodes, unloads and the loaded-column count are the only structural
+    /// movers.
+    ///
+    /// `block_updates` is deliberately *not* folded in — a single grass or
+    /// water update used to invalidate the epoch, so the next frame swept
+    /// every loaded column (~26k section lookups). Block edits instead mark
+    /// the columns they touched ([`Self::lod_dirty_columns`]), which the sync
+    /// drains on its own.
     fn lod_world_epoch(&self) -> u64 {
         self.world
             .chunks_decoded
@@ -18032,7 +18111,6 @@ impl LiveSession {
                 .world
                 .chunks_unloaded
                 .wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-            ^ self.world.block_updates.wrapping_mul(0x1656_67B1_9E37_79F9)
             ^ u64::try_from(self.world.columns.len()).unwrap_or(u64::MAX)
     }
 
@@ -18978,6 +19056,11 @@ impl LiveSession {
         // only honest answer before dirty tracking resumes.
         self.terrain_full_sync = true;
         self.dirty_terrain_coords.clear();
+        // LOD column marks are dimension-scoped too: the fresh dimension's
+        // columns share bare coordinates with the old ones, so a mark (or a
+        // frame revision) carried over would summarize the wrong terrain.
+        self.lod_dirty_columns.clear();
+        self.lod_frame_column_revisions.clear();
         // The off-thread lane's epochs, candidates and published payloads
         // all reference the old dimension's sections — drop them wholesale
         // (in-flight jobs finish and drain as stale/unloaded).
