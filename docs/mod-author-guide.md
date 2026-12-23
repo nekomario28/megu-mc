@@ -2,7 +2,11 @@
 
 対象は Minecraft 1.21.1 の NeoForge / Fabric Mod 作者、および Megu クライアント用シェーダー作者です。現行の CLI・アダプター・Bundle API の使い方を示します。事前解析で互換候補と判定されても、実ワールドでの動作保証にはなりません。
 
+**対象バージョン / Version scope:** Megu `v0.1.0-beta.19`（2026-12-23）、Minecraft `1.21.1`（Protocol 767）、ライセンス `LGPL-3.0-or-later`。このページのパス・コマンド・スキーマはそのツリーの実装に対応します。
+
 ネイティブ Mod を JSON だけで作りたい場合は [Mod SDK ガイド](mod-sdk-guide.md) と [tools/megu_mod_dev.py](../tools/megu_mod_dev.py)（`init` / `validate` / `pack` / `watch` / `doctor`）を先に読んでください。AI エージェント向けの契約は [sdk/AGENTS.md](../sdk/AGENTS.md) にあります。
+
+既存の JAR を読み取ってネイティブ Megu プロジェクトの雛形へ変換したい場合は [port-your-mod-to-rust.md](port-your-mod-to-rust.md)（`tools/megu_port_mod.py` の `analyze` / `port`）を使ってください。本物の Rust ロジックを WASM で走らせたい場合は [rust-native-mods.md](rust-native-mods.md) です。
 
 ## 1. 既存 Mod（NeoForge 1.21.1 / Fabric 1.21.1）をそのまま動かす仕組み（自動アダプト）
 
@@ -20,6 +24,8 @@
 | Tier 3 — Fallback | 未対応の Mixin / API / AT。ポリシーに従い起動拒否、隔離、上流 NeoForge への委譲を判断 | 委譲時は使用 |
 
 この区分とは別に、組み込み済み最適化 Mod は `BuiltInSuperseded` としてスキップします。**Tier 3 の Mod がネイティブの小型 JRE で必ず動くわけではありません。**
+
+どのエンジンで動くかは `MEGU_MOD_RUNTIME`（`auto` | `jvm` | `wasm`、既定 `auto`）1 つで決まり、`src/mod_runtime_select.rs` が判断します。`jvm` はローダーの classpath（`MEGU_NEOFORGE_CLASSPATH` / `MEGU_FABRIC_CLASSPATH`）を必要とし、`wasm` は `mod-suite` ビルドと mods ディレクトリ内のアーカイブを必要とします。`auto` は classpath があれば `jvm`、無ければ `wasm`、どちらも無ければ Mod ランタイムを起動しません。どちらの場合も `MEGU_MODS_DIR` のデータ走査は同じなので、割り当てられるブロック state id はエンジンに依存しません。詳しい優先順位と拒否条件は [mod-compatibility.md](mod-compatibility.md) の "Runtime selection" を参照してください。
 
 事前検査 CLI は `mod-adapter-core/src/bin/mod_check.rs` の `megu-mod-check` です。現在実装されている呼び出しは次のとおりです。
 
@@ -222,6 +228,10 @@ data/starling/worldgen/biome/moon_plains.json  # 別途、実際のバイオー�
 
 カスタムアイテム `starling:moon_berry` をこのタグに追加する場合、そのアイテムの登録も必要です。上記の ID は **宣言形の説明用**です。現行スキーマが自由なブロック・アイテム・イベントを JSON からすべて登録できるとは主張しません。現行の `--scaffold-native` は Bundle の初期 JSON を生成しますが、標準データパックのレシピ・タグやカスタム登録定義は自動生成しません。
 
+### WASM ロジックレーン（任意 / opt-in）
+
+Bundle の宣言だけでは足りないロジックを「本物の Rust」で書きたい場合は、`.mmod`（または Modrinth にそのまま提出できる `.jar`）に `META-INF/megu/mod.wasm` を同梱します。`wasm-mod-runtime` が燃料計量・メモリ隔離・ケイパビリティゲート付きで実行するため、`.so` / `.dll` のネイティブ Mod と違ってゲストがホストを落とすことはありません。`megu-mod.toml` の `[capabilities]` が権限の全体で、未宣言のホスト呼び出しは fail-closed で拒否されます。ABI v1 の契約（ランタイム側は contract rev 3 の `megu_on_event` と `host_event_*` / `host_entity_*` まで対応）とパッケージ手順の全体は [rust-native-mods.md](rust-native-mods.md) を参照してください。ゲスト SDK（`native_abi.rs`）がまだ rev 1 の面のみを包んでいる点も同ページに明記しています。なお `tools/megu_mod_dev.py pack` は `META-INF/megu/mod.wasm` をまだ生成しないため、wasm を含むアーカイブは手動もしくは CI で zip してください。
+
 ## 4. 外部シェーダーパック対応とネイティブ WGSL パック（`megu-shader.toml`）
 
 Megu の `client-port/src/shaderpack.rs` はユーザーが配置した `shaderpacks/<name>/` と `shaderpacks/<name>.zip` を読み、`client-app/src/shaderpack_runtime.rs` が GPU 機能と照合して描画パイプラインを選びます。
@@ -234,6 +244,8 @@ Megu の `client-port/src/shaderpack.rs` はユーザーが配置した `shaderp
 | Megu ネイティブ | `megu-shader.toml` + `.wgsl`、GLSL 変換を経由しないパス宣言 |
 
 `shaders.properties` の設定・プロファイルや `lang/*.lang`（例: `lang/ja_JP.lang`、未翻訳キーは `en_US` にフォールバック）も解析対象です。Compute / SSBO / custom images や描画ターゲット数など、GPU が必要機能を満たさないパックは **内蔵バニラ描画へ安全にフォールバック**します。対応表はパーサー・パイプライン計画機能の範囲であり、すべての市販シェーダーの画面一致を保証するものではありません。
+
+**フォールバックは無言ではありません。** `client-gpu/src/renderer.rs` の `GpuRenderer::take_notice` が唯一の通知経路で、シェーダーパックのフックだけでなく HDR / アウトライン / ブラーといったポストチェーンも「なぜその段が自前の経路で描かれていないか」をここに記録します。ウィンドウは毎フレームと設定適用のたびに 1 回だけ drain してタイトル行に出すため、フォールバックが飲み込まれることはありません（`take_notice_drains_exactly_once` が固定）。パック作者は自分のパックが内蔵経路に落ちた場合、その理由をこの通知から読めます。診断用に消費しない読み出しは `last_notice` です。
 
 ### WGSL パックの作例
 
@@ -311,6 +323,9 @@ Fabric / NeoForge 互換レイヤ経由で動的ロードする **独立した�
 - Eligible pure-data bundles can be classified as hot-reloadable.
 - External shaders support OptiFine, Iris, DistantHorizons LOD and native WGSL planning.
 - Native WGSL uses `megu-shader.toml` with `[pack]` and `[pass.<name>]` sections.
+- A shaderpack fallback is never silent: `GpuRenderer::take_notice` drains one reason per frame into the title line (`last_notice` reads it without consuming).
+- Real Rust logic ships as a fuel-metered, capability-gated WASM guest at `META-INF/megu/mod.wasm` inside a `.mmod` or `.jar`; see [rust-native-mods.md](rust-native-mods.md).
+- One `MEGU_MOD_RUNTIME` switch (`auto` / `jvm` / `wasm`) arms exactly one engine per boot, and the data scan (hence the block-state ids) is identical either way.
 - Unsupported GPU features trigger a safe built-in-renderer fallback.
 - Independent external JARs and user-installed shaders retain their own licenses.
 - The auto-adapter and native Bundle scaffold commands are available now, with compatibility still determined per mod.

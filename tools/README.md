@@ -13,6 +13,12 @@
 | このチェックアウトで何が動くか（ビルドもDLもせず数秒） | `python3 tools/dev_check.py` — `OK`/`MISSING`/`NOT_CHECKED`/`ERROR` と、次に打つコマンドを出す。何を実行し何をしなかったかも各行に書く |
 | Python だけで走る検査（jar/JDK/Cargo 不要。`layers_gate_test.py` だけ depsgx 必須） | 正規の一覧は `grep -E '^python3 tests/' tests/verify.sh`。段と前提クラスは [tests/README.md](../tests/README.md) |
 | Rust を絞って回す／全体を回す | `cargo test --offline --locked -j 2 -- --test-threads=1`（絞るときは filter、並列は `--test-threads=8`）。ビルド成果物から実行ファイルを取るのは `cargo_executable.py`（CI と同じ経路）。CI 専用の native×Rust の対を**実行されたことまで**確かめるのは `native_cargo_gate.py`（filter が0件でも cargo は exit 0 を返すため）|
+| 並列 cargo でメモリを食い潰さない | `bash tools/cargo_memsafe.sh <cargo-args>` — `flock` のスロット（既定1、`MEGU_CARGO_SLOTS`）で cargo を直列化し、`CARGO_BUILD_JOBS`（既定4）で rustc の並列度を制限する。複数 worktree を同時に回す機械向け |
+| ビルド不要のゲートを一括で回す | `python3 tools/run_fast_gates.py` — 111 本を並列実行し、1本ごとに `PASS/FAIL` と経過ミリ秒、最後に `111/111 passed` を出す。1本でも落ちれば exit 1（2026-12-23 の `main` で 111/111 PASS）|
+| 全範囲 worldgen の 0 差を測る | `python3 tools/m2_worldgen_parity_proof.py --compare <native-root> <megu-root> --jar <server.jar> --megu-binary <megu> --out <receipt.json>` と `--verify-receipt` — 期待集合（biome・structure・dimension・y 窓）は毎回導入済み datapack から導出する。2026-12-23 の receipt は **85,065,728 / 85,065,728 セル・970 chunk・ブロック差 0・ブロックエンティティ差 0**（採取側は Tick 0 の `#minecraft:load` での `tick freeze` ＋ `gamerule spawnChunkRadius 0`、順次 forceload、`DECO` populate order の記録）|
+| 実体物理が bytecode に合っているか | `python3 tools/entity_physics_oracle.py --audit` — jar 不要の hermetic ゲートで、`31 pinned facts, 0 tracked gaps` を要求する（2026-12-23 の実測）。jar を読むのは `--extract --jar <server.jar> [--check-pinned]` だけで、pinned 値と食い違えば fail |
+| 見た目の captured corpus を判定する | `python3 tools/visual_parity_ci_gate.py` — `client-gpu` が書いた 6 シーンの PNG と `.meta.json` を `pixel_parity.py` 経由で読み、provenance の無い画素・白飛び・夜昼同一・atlas 未参照の HUD フレームを赤にする。adapter 不在は `skip.json` の明示 opt-in のときだけ許す |
+| ネイティブ installer の install／upgrade | `python3 tools/native_launcher_qa.py` — prebuilt installer と platform の prebuilt ペイロードだけで client／prism の新規 install・その場 upgrade・実行ビット／PE ヘッダを4段で回す（cargo・rustc・java・ネットワークは使わない）|
 | 層・依存・負債のゲート | `python3 tests/layers_gate_test.py` と `bash tools/layers_check.sh`（**depsgx 必須**、CI が固定 revision を入れる）、`bash tools/debt_ratchet.sh` |
 | スクラッチ先が tmpfs を埋めていないか | `bash tools/tmp_hygiene.sh --check` — `tools/` 配下の script が `TMPDIR` を無視した `/tmp/...` を直書きしていれば落ちる（`/data/tmp` があればそちらを優先する `TMP_ROOT` の形を要求）。`/tmp` の使用率が `--max-pct`（既定 75%）を超えた場合も落ちる。溜まった自分のスクラッチは `--clean [--dry-run] [--min-age-hours N]`（許可リストの prefix だけ、24時間より新しいものとは socket/fifo/symlink は触らない）|
 | ゲートが本当に落ちられるか | `bash tools/mutation_check.sh` — 実装を壊して赤を要求し、ツリーを元に戻したことまで検査する |
@@ -34,13 +40,18 @@
 
 ## 前提データと生成段階（clone 直後）
 
-このブランチは data を**追跡している**。`assets/`・`tests/data/`・`datapacks/vanilla/`・
-`config_packets.bin` は `.gitignore` の対象ではなく、tracked-only の checkout でもそのまま
-Python の fixture 段が走る（測った範囲は [tests/README.md](../tests/README.md)）。
-`vanilla_data/gen_vanilla_data.sh` は**自分の jar から作り直す**経路で、その出力の一部
-（例: `assets/block_states_1211.json`）は追跡されていない。いま何が追跡されているかは
-`git ls-files assets tests/data datapacks/vanilla config_packets.bin` が唯一の正で、
-この README はその一覧を持たない。
+**生成データは追跡していない。** `assets/**`・`datapacks/vanilla/`・`config_packets.bin` は
+`.gitignore` の対象で、public な `main` の tracked-only checkout には存在しない。
+追跡されているのは `datapacks/` の小さな testpack（`testpack`・`rectest`・`modtest` など）と
+`tests/data/` の数ファイルだけで、いま何が追跡されているかは
+`git ls-files assets tests/data datapacks config_packets.bin` が唯一の正で、
+この README はその一覧を持たない。生成 artifact を読む検査は、artifact が無い機械で
+「何が無効か」を `NOTICE` として出して緑になる（`vanilla_graphics_facts_gate.py`）か、
+理由を印字して skip する（`tests/*_facts_test.py`）。測った範囲は
+[tests/README.md](../tests/README.md)。
+
+`vanilla_data/gen_vanilla_data.sh` は**自分の jar から作り直す**経路で、その出力
+（`assets/block_states_1211.json` など）は追跡されない。
 
 **2つの段を混ぜない。** 比較の相手は「保存済み参照」（tracked な fixture・保存 world）で、
 これはリポジトリが持つ。それを作り直すのが「生成段」で、固定 jar（sha1）・JDK・
@@ -100,7 +111,8 @@ Python の fixture 段が走る（測った範囲は [tests/README.md](../tests/
 | `fossil_chunk_gate.py [--binary PATH] [--repeat N] [--json-out PATH]` | **実チャンク Fossil 受入（P1-4）**。`tests/data/nether_fossil_4242_*`（pinned 1.21.1 server が `structures` stage で飾った Nether chunk (-22,20) の固定具＋記録済み population order）に対し、port の本番 `MEGU_WG_DUMP`/`MEGU_POP_ORDER` 経路で再生成して全 65,536 cell の正規化 state・256 列の `OCEAN_FLOOR`・9 chunk 分の pending fluid tick（79 本）を照合する。scripted oracle（`fossil_oracle.py`）とは別根拠。[状態と根拠](../evidence/m39-fossil-status.md)。exit 0 MATCH / 1 DIFF / 2 INVALID |
 | `vanilla_region_blocks.py` | region の location entry と対象 payload だけを読む共通層。region 全体の保持・永続キャッシュはせず、割当sector／ファイル境界を検査する。[I/O量と互換検証](../evidence/foundation/region-reader/README.md) |
 | `vanilla_data/gen_vanilla_data.sh --jar <1.21.1 server jar> [--mappings DIR \| --fetch-fabric-mappings] [--accept-eula]` / `--verify` | 1.21.1 jar から `assets/block_states_1211.json`・`datapacks/vanilla/**` (worldgen と tags/block)・`datapacks/vanilla/biome_climate_tree.json`・`tests/data/biome_probe_1211.tsv`・`biome_probe_ties_1211.tsv`・`random_next_int_1211.tsv`、`--accept-eula` 付きで `config_packets.bin` (`capture_config_packets.py` 経由) を生成する。`--verify` は追跡パック（2,350 ファイル）の決定論的ダイジェストを照合する（Java 不要）。どの出力が追跡されているかは `git ls-files` と `tools/provenance_check.py` で確認する |
-| `block_behaviour_facts.py --write\|--verify [--jar <server jar>]` | 固定 1.21.1 **server** jar の live registry から、サーバー側が必要とする per-block/per-item の behaviour fact を `assets/block_behaviour_facts_1211.json` に生成する（`pushReaction`、`instrument`、`blockEntityType`、`containerSlots`、`nutrition`、`saturation`、`composterChance`、`burnTicks`）。oracle（`tools/block-behaviour-facts-oracle/`）は `BlockStateBase`/`BlockEntityType`/`Item` の実体を読み、列ごとの anchor で解決先を固定する。block 順は `assets/blocks_1211.json`、item 順は `proto/src/data_v767.rs` の `V767_ITEMS`（protocol item order）と照合し、食い違えば表を書かずに fail する。追跡するのは digest だけの `tools/block_behaviour_facts.pin.json`。`tools/prepare_vanilla_1211.py` では server jar tier の `behaviour_facts` として `--mappings` 無しで走る |
+| `block_behaviour_facts.py --write\|--verify [--jar <server jar>]` | 固定 1.21.1 **server** jar の live registry から、サーバー側が必要とする per-block/per-item の behaviour fact を `assets/block_behaviour_facts_1211.json` に生成する（`pushReaction`、`instrument`、`blockEntityType`、`containerSlots`、`nutrition`、`saturation`、`composterChance`、`burnTicks`）。oracle（`tools/block-behaviour-facts-oracle/`）は `BlockStateBase`/`BlockEntityType`/`Item` の実体を読み、列ごとの anchor で解決先を固定する。block 順は `assets/blocks_1211.json`、item 順は `proto/src/data_v767.rs` の `V767_ITEMS`（protocol item order）と照合し、食い違えば表を書かずに fail する。追跡するのは digest だけの `tools/block_behaviour_facts.pin.json`。`tools/prepare_vanilla_1211.py` では server jar tier の `behaviour_facts` として `--mappings` 無しで走る。artifact は **v8** で、production の唯一の reader は `src/block_registry.rs` |
+| `block_sound_facts.py --write\|--verify [--jar <server jar>]` | 固定 1.21.1 **server** jar の live registry から、per-block の `SoundType`（break/place/step/hit/fall と volume/pitch を group 署名で重複排除）と、`note_block` の `INSTRUMENT` プロパティが指す **23** 個の `NoteBlockInstrument`（serialized 名と鳴る `SoundEvent`）を `assets/block_sound_facts_1211.json` に生成する。oracle（`tools/block-sound-facts-oracle/`）は group を全署名で束ね、instrument 数が 23 でなければ fail する。追跡するのは digest だけの `tools/block_sound_facts.pin.json`。`tools/prepare_vanilla_1211.py` では server jar tier の `block_sound_facts` として走る。artifact は **v2** で、production の reader は `src/datapack.rs` と `client-gpu/src/block_sound_facts.rs`（v1 は読めるが instrument 節は無い）|
 | `block_entity_facts_from_jar.py --write [--jar <server jar>]`（引数無しは artifact と pin の照合） | 固定 1.21.1 **server** jar の live registry から、block entity を持つ各 protocol state について `BlockEntityType` registry 順、`getUpdateTag` の実 wire bytes（base64・重複排除）、`(type index, tag index)` 行を `assets/block_entity_facts_1211.json` に生成する。oracle（`tools/block-entity-facts-oracle/`）は全 `BlockEntityType` factory を実際に生成して `NbtIo.writeTag` を直列化するため、data component の merge・`saveAdditional` の出力・state ごとの差がそのまま入る。state id は `assets/blocks_1211.json` の采番と照合し、`EntityBlock` でない block（`moving_piston`）は `refused` に記録して行を持たない。追跡するのは digest だけの `tools/vanilla_block_entity_facts.pin.json`。`tools/prepare_vanilla_1211.py` では server jar tier の `block_entity_facts` として `--mappings` 無しで走り、installer が受け入れる artifact は同じ header（extractor・extractor_version・jar_sha1）と 44 type / 3455 state 行を要求する |
 | `villager_type_facts.py --write\|--verify [--jar <server jar>]` | 固定 1.21.1 **server** jar の live object から、`VillagerData` が運ぶ2つの registry id と spawn 位置の biome から villager type を引く表を `assets/villager_type_facts_1211.json` に生成する（`villager_type_order` 7件、`villager_profession_order` 15件、`biome_to_villager_type` 29件、`default_villager_type`）。oracle（`tools/villager-type-facts-oracle/`）は `VillagerType` の static `BY_BIOME` map と `BuiltInRegistries.VILLAGER_TYPE`/`VILLAGER_PROFESSION` の登録順を読み、`lt.w`/`lt.x` が本当にその2つの registry であること・`cmp.c` が plains であること・biome ごとの spot check を anchor にする。biome 行は (villager type id, biome id) 順に並べるので artifact は jar だけで決まる。追跡するのは digest だけの `tools/villager_type_facts.pin.json`。`tools/prepare_vanilla_1211.py` では server jar tier の `villager_type_facts` として `--mappings` 無しで走り、installer が受け入れる artifact は同じ header（extractor・extractor_version・jar_sha1）と 7/15/29 行、biome 行の type が registry 内であることを要求する |
 | `vanilla_graphics_facts.py --write\|--verify [--jar <client jar>] [--mappings <client.txt>]` | 固定 1.21.1 **client** jar から、描画側が必要とする visual fact を `assets/vanilla_graphics_facts_1211.json` に生成する（atlas source と sprite id、sprite animation、fluid sprite、mob effect icon/カテゴリ/順序、dye 順序、dyed entity texture、redstone wire power tint、`BlockColors` registration、block ごとの tintindex、item ごとの `getUseDuration`/`getUseAnimation`、crossbow の charge time を書き換える enchantment effect）。jar の JSON/PNG/mcmeta だけを読む `resource` 層と、jar の class を `javap` で読み固定 mappings で名前解決する `bytecode` 層に分かれ、節ごとの導出方法を `derivation` に書く。生成物は他の `*_1211` と同じく追跡せず、追跡するのは digest だけの `vanilla_graphics_facts.pin.json`。`--verify` は pin と 生成物の両方を照合し、mappings 無しでは bytecode 層を未検証として fail する |
@@ -223,6 +235,8 @@ python3 tools/structure_capture.py --structure minecraft:monument --seed 4242 \
 |---|---|
 | `mutation_check.sh [--offline]` | 実装を1箇所だけ壊し、対になるテストが赤くなることを要求する。登録数はこの README に書かない（entry を足すたびに古くなる）。登録の正本は script 自身の `check` 行で、`grep -c '^check "' tools/mutation_check.sh` が返す数が登録数、`MUTATION_FILTER` 無しの `--offline` 実行が証明数と `0 not a gate / 0 parked / 0 skipped` を報告する。1 entry は `check "<名前>" <file> '<from>' '<to>' <test filter または tests/*.py> ['<wire の完全一致行>']`。壊れたまま緑の entry は「テストが gate になっていない」として失敗する |
 | `cargo_executable.py` | cargo の JSON manifest から、いまビルドされた binary を1つに定める |
+| `clippy_ratchet.sh` | ルートと全トップレベルクレートを `--all-targets --locked` で lint し、`tools/clippy-warning-baseline.txt` の上限と比べる。現在は15行（ルート＋14クレート）すべて 0 警告で、クレートが増減して baseline が追随していなければ fail する（`2026-11-27` 以前はルートしか見ておらず、path 依存クレートの警告は誰も見ていなかった）|
+| `docs_link_audit.py` / `docs_sync_audit.py --strict` | doc 側の gate。前者は `docs/**/*.md` と README の相対リンク・アンカー・`releases/latest` URL を、後者は「`strict_vanilla_parity_audit.py` の gate 名が checklist にあるか」「`L0`–`L5` の梯子が定義されているか」「root の `[features]` が doc にあるか」を見る。入力欠落はどちらも exit 2 で、空を緑にしない |
 
 **隔離の契約.** キャンペーンは測定対象のツリーを書き換えない。`Cargo.toml`/`Cargo.lock`/
 `rust-toolchain.toml`/`src`/`tests`/`tools`/`assets`/`datapacks`/`evidence`（build が

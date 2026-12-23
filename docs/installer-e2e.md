@@ -94,6 +94,15 @@ MEGU_E2E_RUNTIME_DIR=/path/to/runtime-tree \
 MEGU_E2E_INSTALLER=... MEGU_E2E_RUNTIME_DIR=... \
     python3 tools/installer_e2e.py --keep --sandbox /tmp/megu-e2e-sandbox
 
+# Same live run against the published `v0.1.0-beta.19` assets. Fetch the
+# bundle yourself (the harness never downloads): `megu-windows-x64.zip`,
+# `megu-linux-x64.tar.gz`, `megu-linux-arm64.tar.gz` or
+# `megu-macos-universal.tar.gz`, each verified against `SHA256SUMS.txt`.
+MEGU_E2E_INSTALLER=./megu-installer \
+MEGU_E2E_CLIENT_BIN=./megu-client-gpu \
+MEGU_E2E_RUNTIME_DIR=/path/to/runtime-tree \
+    python3 tools/installer_e2e.py
+
 # Run a subset.
 python3 tools/installer_e2e.py --only client,server
 ```
@@ -182,9 +191,42 @@ MEGU_ZERO_SETUP_BLOCKS_JSON=... \
 ```
 
 Exit status: `0` when every executed check passes or the run skips with a
-printed reason; `1` on any FAIL; `2` on usage errors. It is the 106th entry
-in [tools/run_fast_gates.py](../tools/run_fast_gates.py) (the conditional
-one appended when the file is present).
+printed reason; `1` on any FAIL; `2` on usage errors. It is the 84th entry
+in [tools/run_fast_gates.py](../tools/run_fast_gates.py) (110 unconditional
+gates plus the conditional `live_playability_e2e_test.py`, so a full run reports
+`111/111 passed`).
+
+## Windows path and JDK handling
+
+[tools/native_launcher_qa.py](../tools/native_launcher_qa.py) is the sibling
+harness that runs the *shipped* installer on each native CI host — fresh
+`client` install, in-place atomic upgrade, `prism` install+upgrade, and a
+cross-OS executable/PE-header sanity pass over the staged `bin/*` payload —
+still with prebuilt inputs only. Two Windows-only traps are why it and the
+release workflow pin behaviour explicitly instead of trusting a happy path:
+
+- **Canonical-path comparison.** The `-Dmegu.clientBin` pin recorded in the
+  version JSON is compared against the staged copy with `os.path.samefile`, so
+  a `\\?\C:\...` long-path spelling and the plain `C:\...` spelling of the same
+  file compare equal. Where `samefile` raises (a path that no longer exists, a
+  filesystem without stable identity) it falls back to comparing
+  `os.path.realpath` on both sides. A plain string compare would report a
+  false `clientBin ... is not the staged copy` whenever the two spellings
+  differ, which is exactly the Windows shape.
+- **JDK 21 for the bootstrapper jar.** The release workflow's
+  "Stage bootstrapper jar for launcher QA" step reads `javac -version`,
+  converts the candidate `JAVA_HOME` directory through `cygpath -u` **before**
+  prepending it to `PATH` (a verbatim `C:\...` prepend splits `PATH` at the
+  drive-letter colon and silently resolves the runner's default JDK 17), and
+  then re-checks `javac` on `PATH` rather than the directory it just picked.
+  Only a `javac` that really reports 21+ builds the published bytecode shape;
+  otherwise `--write-synthetic-jar` stages synthetic bootstrapper bytes with a
+  warning, so a 17-only runner degrades observably instead of failing
+  `--release 21` and killing the release build. Both halves are pinned twice:
+  [tests/release_workflow_test.py](../tests/release_workflow_test.py) asserts
+  the `cygpath -u` ordering in the shell text, and executes the extracted step
+  against fake JDKs (17-only → synthetic jar, reachable 21 → real jar, a 21
+  directory the `PATH` conversion loses → synthetic jar plus warning).
 
 ## Zero-bloat OS install scripts
 

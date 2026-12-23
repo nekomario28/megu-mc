@@ -13,6 +13,14 @@ Run this on the release candidate commit's own bundles, and record the tag and
 each binary's SHA-256 in the verdict table (§6).
 リリース候補コミットのバンドルで実施し、タグと各バイナリの SHA-256 を §6 の表に残す。
 
+This revision is written against **`v0.1.0-beta.19`** (2026-12-23). Its new
+client surfaces — Vanilla `Graphics: Fast / Fancy / Fabulous!`, GPU Distant LOD,
+biome/cave/underwater/rain audio at pure-Vanilla unity defaults, and opt-in
+`VCR1` proximity voice — appear as §3.10–3.12 and §4.8–4.9, so the manual pass
+never rubber-stamps a feature that shipped after the last checklist revision.
+本書は `v0.1.0-beta.19` を基準に更新しており、beta.19 で入った新機能の実機確認は
+§3.10–3.12 と §4.8–4.9 に割り当ててある。
+
 ## 0. Platforms under test / 対象プラットフォーム
 
 Every column is a mandatory lane. `visual_parity_ci_gate.py` scenes are rendered
@@ -108,6 +116,9 @@ decal, armor shells + glowing outline, CJK HUD + 9-slice chrome).
 | 3.7 | Mob Spawner BER / スポナー BER | The spawner's rotating mini-mob renders inside the cage, animates, and matches the entity the spawner holds | Empty cage, wrong entity, or the mini-mob escaping the cage bounds |
 | 3.8 | Structure Block BER / ストラクチャーブロック BER | The bounding-box outline renders for save/load/corner modes with the correct size and colour | No outline, wrong extents, or an outline that outlives the block |
 | 3.9 | Six-scene gate / 6 シーンゲート | `python3 tools/visual_parity_ci_gate.py --require-gpu` reports 6/6 on this lane | Any scene missing, renamed or visually off against the baseline |
+| 3.10 | Graphics mode / グラフィックス | Settings → Video row (0,0) cycles Vanilla `Graphics: Fast / Fancy / Fabulous!` (ids 0/1/2), each applies **live** (`Fabulous!` composites the second transparent layer), and the choice survives a relaunch through `graphicsMode:<0\|1\|2>` in `options.txt`. An out-of-range id in `options.txt` is clamped, never persisted raw | Only two states, a mode that needs a restart, or a saved `options.txt` with no `graphicsMode` line |
+| 3.11 | GPU Distant LOD / 遠景 LOD | Settings → Distant Horizon `Off / Medium / Far` (`LodMode::Off/Medium/Far`): `Medium` and `Far` fill the ring beyond the Vanilla render distance with fog-blended LOD terrain, and `Off` does **zero** LOD work (no manager, no scratch buffers, no draw), so a default-profile frame still renders the 6-scene baseline | LOD drawn while `Off`, holes or hard pop-in at the ring border, or a frame-time regression on a lane that previously held its budget |
+| 3.12 | CJK zero-tofu, every screen / 全画面 CJK | Every screen carrying a Megu-added row — Settings → Video / Shaders / Audio, Friends, Claims, mod manager, chat and the IME fields — renders Japanese with **zero tofu boxes**: no blank box or `?` in place of a kana/kanji, no English string appearing mid-screen, no clipped CJK glyph | A single tofu box, a label that falls back to English, or a CJK glyph clipped by its 9-slice frame |
 
 ## 4. Gameplay parity smoke / ゲームプレイ・パリティ
 
@@ -124,6 +135,8 @@ plus the live run against a prebuilt server.
 | 4.5 | Advancements / 進捗 | Completing a trigger shows the toast with the right icon/title/frame and the advancement appears in the list | No toast, a wrong icon, or an advancement that reports complete while its trigger never fired |
 | 4.6 | Statistics / 統計 | The Statistics screen shows the walked/crafted/mined counters of the session and they keep incrementing | Zeroed counters, counters that reset on re-open, or a screen that cannot be closed |
 | 4.7 | Sound sliders / サウンドスライダー | Each `SoundSource` category (master, music, blocks, hostile, …) has its own slider and each one audibly affects only its own bus | Missing slider, a slider that mutes everything, or a category that ignores its value |
+| 4.8 | Ambience & music beds / 環境音 | Biome music, cave mood ambience, the underwater loop/additions and the rain bed each play on their own Vanilla `SoundSource` bus at the right distance and level, and a **fresh profile is pure-Vanilla unity**: master 100%, music 100%, Loud Sound Limiter OFF | Silent biome music, ambience bleeding onto the wrong bus, a rain bed that ignores `getRainLevel`, or a first-launch default below 100% |
+| 4.9 | Proximity voice, opt-in `VCR1` / 近接ボイス | Against a server started with `MEGU_VOICE_PORT=24454`: Settings → Audio → Proximity Voice ON, then hold `V` to transmit and press `N` to toggle mic mute; nearby players hear each other with distance falloff, `meguProximityVoice` / `meguVoicePtt` / `meguVoiceMuted` persist in `options.txt`, and the relay stays on `127.0.0.1` unless `MEGU_ALLOW_PUBLIC_BIND=1` | Voice audible while the toggle is OFF (the default must open no socket and send no frame), a join that fails because no mic backend exists (it must degrade to receive-only with one `voice: no microphone capture backend` line), or a relay reachable off-loopback without the explicit override |
 
 ## 5. Real community modpack smoke / 実コミュニティ Modpack
 

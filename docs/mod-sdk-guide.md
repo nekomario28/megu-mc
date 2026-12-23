@@ -8,6 +8,10 @@ Audience: human and AI authors of **native Megu mods** for Minecraft 1.21.1 / 26
 No Gradle, no JDK, no Mixin: a package manifest, one declarative bundle, standard
 datapack and resource-pack trees, packed into a deterministic `.mmod`.
 
+**Version scope / 対象バージョン:** Megu `v0.1.0-beta.19`（2026-12-23）、
+`megu-mod-sdk` `0.1.0`、ライセンス `LGPL-3.0-or-later`。以下のパス・CLI・API は
+このツリーの実装に対応します。
+
 - 実装の正 / runtime authority: [mod-adapter-core/src/unified_bundle.rs](../mod-adapter-core/src/unified_bundle.rs)
 - スキーマ / annotated schema: [sdk/schemas/megu-mod-bundle-v1.schema.json](../sdk/schemas/megu-mod-bundle-v1.schema.json)
 - AI エージェント契約 / agent contract: [sdk/AGENTS.md](../sdk/AGENTS.md)
@@ -38,15 +42,15 @@ python3 tools/megu_mod_dev.py watch ruby-starter --mods-dir ./mods --once
 `init` generates the native tree above. Java-loader manifests are emitted only
 with an explicit `--compat-jar`, so the default project stays pure data.
 
-> **バージョン非依存（Versionless `.mmod`）＆構造ベース互換検査方針:** ネイティブ `.mmod` / `.mplugin` は特定の Minecraft バージョン番号の固定を必須にしません。作者は `_v1` 等のノイズを省いた clean なケイパビリティ名（例: `requires = ["block_registry", "recipe", "fluid_bus"]`）のみを宣言でき、後方互換な拡張はエンジン内部の `contract_rev` で管理されます（未宣言の参照もバイトコード／WASM import／JSON／参照 ID の内部構造から自動検出されます）。ID・コンポーネント形式差は `VersionPack` / `IdRemapper` / `DataFixer` が吸収し、独立した任意機能（他版専用レシピ等）のみ非対応な場合はその機能だけ安全に除外・明示、ワールド生成（`worldgen_epoch`）やコア保存構造に関わる非互換は起動前に fail-closed で停止します（`--mc-version` は `--compat-jar` 出力や明示制限が必要な場合のみ指定）。
+> **バージョン非依存（Versionless `.mmod`）＆構造ベース互換検査方針:** ネイティブ `.mmod`（宣言データのみでも、`META-INF/megu/mod.wasm` を同梱しても同じアーカイブ形式）は特定の Minecraft バージョン番号の固定を必須にしません。作者は `_v1` 等のノイズを省いた clean なケイパビリティ名（例: `requires = ["block_registry", "recipe", "fluid_bus"]`）のみを宣言でき、後方互換な拡張はエンジン内部の `contract_rev`（WASM ABI では現在 rev `3`）で管理されます（未宣言の参照もバイトコード／WASM import／JSON／参照 ID の内部構造から自動検出されます）。ID・コンポーネント形式差は `VersionPack` / `IdRemapper` / `DataFixer` が吸収し、独立した任意機能（他版専用レシピ等）のみ非対応な場合はその機能だけ安全に除外・明示、ワールド生成（`worldgen_epoch`）やコア保存構造に関わる非互換は起動前に fail-closed で停止します（`--mc-version` は `--compat-jar` 出力や明示制限が必要な場合のみ指定）。
 
 | コマンド / command | 用途 / purpose |
 | --- | --- |
-| `init <mod_id> --out <dir> [--template ...] [--mc-version 1.21.1] [--compat-jar]` | 雛形生成。不正 ID・`..` は exit 2 で拒否 / fail-closed scaffold |
+| `init <mod_id> --out <dir> [--template starter\|machine\|creature\|shader] [--mc-version 1.21.1] [--requires <cap>] [--optional-feature <cap>] [--compat-jar] [--force] [--json]` | 雛形生成。不正 ID・`..` は exit 2 で拒否 / fail-closed scaffold。`--requires` / `--optional-feature` は versionless なケイパビリティ名を `megu-mod.toml` に書く（繰り返し可） |
 | `validate <dir> [--json]` | bundle・manifest・data/assets を検証。0=OK, 1=errors, 2=usage |
-| `pack <dir> [--out ...] [--deterministic] [--compat-jar]` | 検証後に `.mmod`（`--compat-jar` は `.jar`）を生成 |
-| `watch <dir> --mods-dir <mods> [--interval 0.5] [--once]` | `<mod_id>-dev.mmod` を `.part` + rename で原子的に配置 |
-| `doctor [--json]` | Python・`megu`・`megu-mod-check`・スキーマの有無を点検 |
+| `pack <dir> [--out ...] [--deterministic] [--compat-jar] [--json]` | 検証後に `.mmod`（`--compat-jar` は `.jar`）を生成 |
+| `watch <dir> --mods-dir <mods> [--interval 0.5] [--once] [--compat-jar] [--json]` | `<mod_id>-dev.mmod` を `.part` + rename で原子的に配置 |
+| `doctor [--json]` | Python・`tomllib`・`megu`・`megu-mod-check`・スキーマの有無を点検 |
 
 `validate --json` の出力は
 `{"ok": bool, "mod_id": str|null, "diagnostics": [{"code", "path", "message", "fix_hint", "severity"}]}`
@@ -112,11 +116,58 @@ Mappings*、Zed は `settings.json` の `lsp.json-language-server.settings.schem
 
 ## 4. Rust SDK / 型付きビルダーとテストハーネス
 
-Rust 側の型付き API は `mod-adapter-core` が提供します。`DeclarativeModBundle`
-（`portals` / `progression_barriers` / `biome_regions` / `creatures` /
-`custom_channels` / `spells` / `custom_statuses` / `rituals`）を構築し、
-`to_json()` で決定的な JSON を出力、`validate()` で同じ fail-closed 検証を
-再実行できます。
+独立ファサードクレート [`sdk/megu-mod-sdk`](../sdk/megu-mod-sdk/Cargo.toml)
+（`megu-mod-sdk` `0.1.0`、`LGPL-3.0-or-later`）がこのツリーにあります。crates.io
+依存は **ゼロ**（唯一の依存はパスローカルの `megu-core`）で、`cargo-deny` を汚さず
+`std` が動く場所ならどこでも組み込めます。
+
+The standalone [`sdk/megu-mod-sdk`](../sdk/megu-mod-sdk/Cargo.toml) facade crate
+(`megu-mod-sdk` `0.1.0`, `LGPL-3.0-or-later`) ships in this tree with **zero
+crates.io dependencies** — its only edge is the path-local `megu-core`.
+
+| モジュール / module | 提供するもの / provides |
+| --- | --- |
+| `builders` | `ModProjectBuilder` → `ModProject`、`BlockBuilder` / `ItemBuilder` / `RecipeBuilder` / `TagBuilder` / `CreatureBuilder` / `DimensionBuilder` / `LocaleBuilder` |
+| `jar_packer` | `export_mmod_bytes` / `export_compat_jar_bytes` / `archive_manifest` と `verify_stored_zip`（`VerifiedEntry`、`MMOD_MANIFEST` = `megu-mod.toml`、`BUNDLE_ENTRY` = `megu-mod-bundle.json`、`REGISTRY_ENTRY_SUFFIX` = `megu/registry.json`） |
+| `test_harness` | `ModTestHarness`（`from_project` / `assert_bundle_valid` / `assert_recipe_matches` / `assert_tag_contains` / `assert_jar_roundtrip`）、`validate_project` / `validate_bundle_text`、`SdkDiagnostic` と `diagnostics_to_json` |
+| `native_abi` | WASM ゲスト用の `MeguMod` / `megu_native_mod!` と `get_block` / `set_block` / `emit_chat` / `section_rev` / `bump_block` / `ui_mark_dirty` ホスト呼び出し（[rust-native-mods.md](rust-native-mods.md)） |
+
+ブロック・アイテム・レシピ・タグ・ディメンションは **アーカイブ内の
+datapack / `data/<mod>/megu/registry.json`** として出力されます。`$schema` を
+含む未知キーを bundle に足せない制約はそのままなので、`CreatureBuilder` の宣言
+だけが bundle の `creatures` セクションへ直接対応します。
+
+```rust
+use megu_mod_sdk::{
+    BlockBuilder, ItemBuilder, ModProjectBuilder, ModTestHarness, RecipeBuilder,
+};
+
+let project = ModProjectBuilder::new("ruby_starter", "0.1.0")
+    .mc_version_range("[1.21.1,1.22)")
+    .block(BlockBuilder::new("ruby_block").hardness(3.0))
+    .item(ItemBuilder::new("ruby").max_stack(64))
+    .recipe(RecipeBuilder::shapeless(
+        "ruby_block_from_gems",
+        &["ruby_starter:ruby"; 9],
+        "ruby_starter:ruby_block",
+    ))
+    .build()?;                                   // Err = Vec<SdkDiagnostic>
+ModTestHarness::from_project(&project)?       // Err = Vec<SdkDiagnostic>
+    .assert_bundle_valid()?;
+let wire = project.export_megu_bundle_json()?; // Err = SdkError
+let mmod = project.export_mmod_bytes()?;       // Err = SdkError, 決定的な .mmod
+```
+
+エラーの型は 2 系統です。ビルダーと `ModTestHarness` は見つかった問題を
+**全部まとめた** `Vec<SdkDiagnostic>` を返し、パッケージ出力は同じ診断に
+アーカイブ失敗を加えた `SdkError`（`SdkError::diagnostics()` で取り出せる）を
+返します。作者（と AI エージェント）は 1 パスで全部直せます。
+
+ランタイム側の型付き API は従来どおり `mod-adapter-core` が提供します。
+`DeclarativeModBundle`（`portals` / `progression_barriers` / `biome_regions` /
+`creatures` / `custom_channels` / `spells` / `custom_statuses` / `rituals`）を
+構築し、`to_json()` で決定的な JSON を出力、`validate()` で同じ fail-closed
+検証を再実行できます。
 
 ```rust
 use mod_adapter_core::unified_bundle::DeclarativeModBundle;
@@ -131,9 +182,14 @@ use mod_adapter_core::unified_bundle::UnifiedModRuntime;
 use mod_adapter_core::version_compat::McVersion;
 
 let mut runtime = UnifiedModRuntime::default();
-let receipt = runtime.register_bundle(&bundle, McVersion::new(1, 21, 1))?;
+let receipt = runtime.register_bundle(&bundle, McVersion::V1_21_1)?;
 assert_eq!(receipt.mod_id, "ruby_starter");
+assert_eq!(receipt.target, McVersion::V1_21_1);
 ```
+
+`register_bundle` は `BundleInstallSummary`（`mod_id` / `target` / セクション別の
+`*_installed` 件数 / `custom_channels_newly_registered`）を返し、検証か
+`mc_version_range` の判定に失敗した場合は **何も登録せずに** fail-closed します。
 
 テストハーネスの実例は
 [mod-adapter-core/tests/all_tests/cross_mod_interop_tests.rs](../mod-adapter-core/tests/all_tests/cross_mod_interop_tests.rs)
@@ -141,14 +197,6 @@ assert_eq!(receipt.mod_id, "ruby_starter");
 `unified_bundle.rs` 内の `magic_bundle_tests` です。どちらも
 「bundle を作る → `to_json()` → `from_json()` で往復 → runtime に登録」
 という同じ形で、ラウンドトリップと登録結果を同時に固定します。
-
-> **状態 / status:** 独立ファサードクレート [`sdk/megu-mod-sdk`](../sdk/megu-mod-sdk) が
-> ツリーに含まれています。基盤となる型付きビルダーと検証器は引き続き `mod-adapter-core`
-> の公開型として提供されます。
->
-> The standalone [`sdk/megu-mod-sdk`](../sdk/megu-mod-sdk) facade crate is
-> available in this tree, built on top of `mod-adapter-core`'s public typed
-> builders and validator.
 
 ## 5. クロス Mod 相互運用 / Cross-mod interop
 
@@ -256,7 +304,7 @@ file = "final.wgsl"
 ## 9. 検証コマンド / Verification
 
 ```sh
-python3 tests/megu_mod_dev_test.py                                  # 30 tests
+python3 tests/megu_mod_dev_test.py                                  # 32 tests
 python3 tools/megu_mod_dev.py validate sdk/examples/ruby-starter    # 0 errors
 python3 tools/docs_link_audit.py                                    # 0 broken links
 python3 -m py_compile tools/megu_mod_dev.py tests/megu_mod_dev_test.py
@@ -275,9 +323,10 @@ python3 -m py_compile tools/megu_mod_dev.py tests/megu_mod_dev_test.py
   kinds, and no unknown keys (including `$schema`).
 - Autocomplete comes from `sdk/schemas/megu-mod-bundle-v1.schema.json`, mapped
   in editor settings rather than embedded in the bundle.
-- Rust typed builders live in `mod-adapter-core` (`DeclarativeModBundle`,
-  `UnifiedModRuntime`); the standalone `sdk/megu-mod-sdk` facade crate is not in
-  this tree yet.
+- Rust typed builders ship twice over: the standalone `sdk/megu-mod-sdk` crate
+  (`ModProjectBuilder` + `ModTestHarness` + `.mmod` packer, zero crates.io
+  dependencies) and `mod-adapter-core`'s `DeclarativeModBundle` /
+  `UnifiedModRuntime` runtime types.
 - Interop primitives: `UnifiedTagIndex` (`#c:` ↔ `#forge:` ↔ `#neoforge:`),
   `BlockCapabilityBus` (item/fluid/energy), `CulinaryRegistry`, `CreateFactory`,
   and `BossEncounterState` for multi-part bosses.

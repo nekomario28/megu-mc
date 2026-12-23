@@ -16,6 +16,10 @@ validate` accepts. Python standard library only.
 - Mod SDK ガイド / SDK guide: [mod-sdk-guide.md](mod-sdk-guide.md)
 - SDK クレート / Rust crate: [sdk/megu-mod-sdk](../sdk/megu-mod-sdk/Cargo.toml)
 
+**Version scope:** Megu `v0.1.0-beta.19` (2026-12-23), Minecraft `1.21.1` /
+`26.3`, `LGPL-3.0-or-later`; `megu-mod-sdk` `0.1.0`. The generated project targets
+the same strict `megu-mod-bundle/1` schema the runtime validates.
+
 ## 1. クイックスタート / Quickstart
 
 ```sh
@@ -39,6 +43,9 @@ python3 tools/megu_port_mod.py port mods/example.jar --out ported/example --rust
 `port` runs the generated project through `validate` itself; a failure prints
 the diagnostics and exits `1`. `analyze` performs the same inspection while
 writing nothing.
+
+`port` は既存ディレクトリへ書き込む場合だけ `--force` を要求し、`--json` で
+機械可読レポートを出します。`analyze` は `--json` のみを受け付けます。
 
 ## 2. 自動で移植されるもの / What is auto-ported
 

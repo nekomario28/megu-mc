@@ -5,6 +5,44 @@
 Status: architectural evaluation and implementation plan; no production physics
 backend is enabled by this document alone.
 
+## 0. Current implementation status (`v0.1.0-beta.19`)
+
+Two separate facts, kept apart on purpose so neither reads as the other:
+
+**What ships today.** The sub-level system runs entirely on Megu's own
+deterministic pure-Rust solver. No `rapier3d` or `rapier3d-f64` dependency
+exists in any `Cargo.toml` in this tree at `v0.1.0-beta.19`, and nothing in
+sections 3–13 below is compiled in.
+
+| piece | state | owner |
+|---|---|---|
+| `SubLevelPhysicsBackend` trait (`resolve_substep`, `backend_name`) | **shipped** — the pluggable boundary this document argues for already exists | [`create-adapter/src/aeronautics.rs`](../create-adapter/src/aeronautics.rs) |
+| `BuiltinContactSolver` — impulse-based normal reaction with restitution, Coulomb friction, positional depenetration, resting-sleep dormancy; OBB-style voxel tests against terrain and ship-vs-ship | **shipped and default** | same file |
+| `RigidBodySubWorld` gameplay half (propulsion, buoyancy, helm authority, assembly/disassembly, passenger transforms) | **shipped** | same file |
+| sub-world physics payload data | **shipped** | [`create-adapter/src/subworld_physics_data.rs`](../create-adapter/src/subworld_physics_data.rs) |
+| `SW6D` v2 / `SHLM` v2 shared wire codecs (baseline + spawn/pose/despawn deltas, versioned helm command, hard bounds `MAX_SW6D_RECORDS` 4096 / `MAX_SW6D_VOXELS` 65536) | **shipped, one owner for both sides** | [`proto/src/subworld_wire.rs`](../proto/src/subworld_wire.rs) |
+| channels `megu:subworld_sync_v1` / `megu:subworld_helm_v1` | **shipped** | [`client-gpu/src/subworld_sync.rs`](../client-gpu/src/subworld_sync.rs) |
+| client sub-world render + configurable 6-DOF helm | **shipped** | [`client-gpu/src/subworld_render.rs`](../client-gpu/src/subworld_render.rs), [`client-gpu/src/window.rs`](../client-gpu/src/window.rs) |
+| contract pins | **shipped** | [`proto/tests/all_tests/subworld_wire_tests.rs`](../proto/tests/all_tests/subworld_wire_tests.rs), [`create-adapter/tests/all_tests/subworld_wire_contract_tests.rs`](../create-adapter/tests/all_tests/subworld_wire_contract_tests.rs), [`client-gpu/tests/all_tests/subworld_and_atmosphere_tests.rs`](../client-gpu/tests/all_tests/subworld_and_atmosphere_tests.rs) |
+
+`BuiltinContactSolver` is deliberately narrow — stable resting, landing and basic
+ship-ship collision — and its own doc comment says so: it exists so
+`rapier3d-f64` can replace it later behind `SubLevelPhysicsBackend` without
+touching gameplay code. Swapping a solver is therefore a one-trait change, not
+a refactor of the sub-world design.
+
+**What is future work.** Everything in sections 5–12: the Rapier dependency,
+collider construction and incremental static tiles, chunk-unload body
+persistence, the differential oracle, and the eleven enablement gates. None of
+it is present, and none of it is promised by a release tag.
+
+**Pure-Vanilla isolation.** Sub-levels are opt-in twice over: the
+`create-offload` / `mod-suite` cargo feature gates the aeronautics bridge
+(`src/aeronautics_and_dim_bridge.rs`), and a default build links no adapter
+code at all. A vanilla server therefore runs this entire document as dead
+documentation — the intended state, per the repository's
+"default path is pure Vanilla" rule.
+
 ## 1. Executive evaluation
 
 `rapier3d-f64` is the primary candidate for an optional Megu SubLevel rigid-body

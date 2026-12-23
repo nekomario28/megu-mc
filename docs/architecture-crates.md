@@ -1,36 +1,46 @@
 # Crate architecture
 
-The tree has 18 `Cargo.toml` manifests: 14 standalone crates (including
-`sdk/megu-mod-sdk` and `wasm-mod-runtime`), the root `megu` server, and three
-tools: `tools/offload_ffi_probe`, `tools/palette_bench` and
-`tools/storage_bench`. The map below shows the in-tree dependencies of the
-server and the 14 crates; each package's manifest is the source of truth.
+Scope: Megu `v0.1.0-beta.19` (2026-12-23), Minecraft `1.21.1`.
+
+The tree has 20 `Cargo.toml` manifests: the root `megu` server package, 15
+standalone crates (the 14 top-level crate directories plus
+`sdk/megu-mod-sdk`), one SDK example crate
+(`sdk/examples/wasm-counter-mod`), and three tool crates
+(`tools/offload_ffi_probe`, `tools/palette_bench`, `tools/storage_bench`).
+[`tools/layers.json`](../tools/layers.json) classifies every manifest into the
+`engine` / `platform` / `extras` tiers and `bash tools/layers_check.sh` fails on
+one it does not know, so an uncatalogued crate is a red build, not a doc gap.
+The map below shows the in-tree dependencies of the server and the 15 crates;
+each package's manifest is the source of truth.
 
 ## Packages
 
 | path | package | what it owns |
 |---|---|---|
-| [../core](../core/Cargo.toml) | `megu-core` | canonical `1.21.1`/`26.3` version constants, validated `ResourceLocation`, Java-exact `LegacyRandom`/`Xoroshiro128++` RNG, vanilla `Mth` math |
-| [../proto](../proto/Cargo.toml) | `megu-proto` | canonical protocol IR, versioned packet tables (767 and 777), the protocol-767 codec, the `VCR1` UDP proximity voice relay ([src/voice_relay.rs](../proto/src/voice_relay.rs)) |
+| [../core](../core/Cargo.toml) | `megu-core` | canonical `1.21.1`/`26.3` version constants, validated `ResourceLocation`, Java-exact `LegacyRandom`/`Xoroshiro128++` RNG, vanilla `Mth` math, and the shared primitives both binaries bind to: the delta algebra and Merkle CAS ([src/block_delta.rs](../core/src/block_delta.rs), [src/merkle_cas.rs](../core/src/merkle_cas.rs)), typed coordinates and slots ([src/dim_pos.rs](../core/src/dim_pos.rs), [src/slot_coords.rs](../core/src/slot_coords.rs)), shared simulation math ([src/pose_ray.rs](../core/src/pose_ray.rs), [src/xp_curve.rs](../core/src/xp_curve.rs), [src/break_progress.rs](../core/src/break_progress.rs), [src/entity_sweep.rs](../core/src/entity_sweep.rs), [src/dye_and_items.rs](../core/src/dye_and_items.rs)) and the single wire frame envelope ([src/wire_envelope.rs](../core/src/wire_envelope.rs)) |
+| [../command](../command/Cargo.toml) | `megu-command` | standalone Brigadier 1.3.10 command tree, parser/dispatcher, selector/`execute` IR and the protocol-767 command wire codec ([src/brigadier.rs](../command/src/brigadier.rs), [src/brigadier_wire.rs](../command/src/brigadier_wire.rs)); zero crates.io dependencies |
+| [../proto](../proto/Cargo.toml) | `megu-proto` | canonical protocol IR, versioned packet tables (767 and 777), the protocol-767 codec, the `VCR1` UDP proximity voice relay with its `VCFG` `megu:voice_v1` config advertisement ([src/voice_relay.rs](../proto/src/voice_relay.rs)), the bidirectional `megu:claims_v1` claim-sync codec ([src/claims_wire.rs](../proto/src/claims_wire.rs)) and the `CKH1` chunk-hash differential sync ([src/chunk_hash_sync.rs](../proto/src/chunk_hash_sync.rs)) |
 | [../state-store](../state-store/Cargo.toml) | `megu-state-store` | 64-shard `DimensionState`/`ServerContext` runtime store, the `STV1` snapshot codec, the declarative `1.21.1 ↔ 26.3` DataFixer pipeline, the pure-`std` vanilla `level.dat`/`.mca` inspector with its own gzip + binary-NBT codecs ([src/anvil_inspect.rs](../state-store/src/anvil_inspect.rs)) |
-| [../server-files](../server-files/Cargo.toml) | `megu-server-files` | Vanilla server files (`server.properties`, `eula.txt`, ops/whitelist/bans, `usercache.json`) with atomic persistence; `megu-installer` standalone setup, `megu-init` directory bootstrap and `megu-admin` offline commands; OpenPAC/FTB-Chunks-style claims + parties + forceload engine ([src/claims.rs](../server-files/src/claims.rs)) and `CustomPacketPayload` sync codec ([src/claims_wire.rs](../server-files/src/claims_wire.rs)) |
+| [../server-files](../server-files/Cargo.toml) | `megu-server-files` | Vanilla server files (`server.properties`, `eula.txt`, ops/whitelist/bans, `usercache.json`) with atomic persistence; `megu-installer` standalone setup, `megu-init` directory bootstrap and `megu-admin` offline commands; OpenPAC/FTB-Chunks-style claims + parties + forceload engine ([src/claims.rs](../server-files/src/claims.rs)) and `CustomPacketPayload` sync codec ([src/claims_wire.rs](../server-files/src/claims_wire.rs)); the strict `megu-modules.toml` module profile ([src/modules_config.rs](../server-files/src/modules_config.rs)) |
 | [../mod-offload](../mod-offload/Cargo.toml) | `mod-offload` | factory simulation kernels and server-authoritative combat/cast timelines, combo windows, four hitbox types, invulnerability frames and `MOT1` wire ([src/combat_motion.rs](../mod-offload/src/combat_motion.rs)); `rlib` + `cdylib` |
 | [../mod-adapter-core](../mod-adapter-core/Cargo.toml) | `mod-adapter-core` | zero-JVM mod classification, declarative offload profiles, 4-tier fallback planner, Mixin-to-Event lifter ([src/mixin_lifter.rs](../mod-adapter-core/src/mixin_lifter.rs)), mana/spell casts/statuses/rituals and `MAG1` wire ([src/magic_primitives.rs](../mod-adapter-core/src/magic_primitives.rs)), declarative magic bundles ([src/unified_bundle.rs](../mod-adapter-core/src/unified_bundle.rs)), and automatic bundle/report generation ([src/auto_adapter.rs](../mod-adapter-core/src/auto_adapter.rs)) via `megu-mod-check --adapt-jar`, `--adapt-mods-dir`, `--scaffold-native` |
 | [../create-adapter](../create-adapter/Cargo.toml) | `create-adapter` | flagship zero-JVM Create-mod special-case optimizer, 6-DOF `aeronautics` rigid-body sub-worlds and altitude-trigger (`Y >= 560`) space/planet dimension transitions with variable gravity ([src/orbital.rs](../create-adapter/src/orbital.rs)) |
-| [../wasm-mod-runtime](../wasm-mod-runtime/Cargo.toml) | `megu-wasm-mod-runtime` | pure-`std`, zero-dependency (`#![forbid(unsafe_code)]`) fuel-metered Tier-2 WebAssembly mod runtime with per-plugin fault quarantine and transactional rollback ([src/supervisor.rs](../wasm-mod-runtime/src/supervisor.rs)) |
+| [../wasm-mod-runtime](../wasm-mod-runtime/Cargo.toml) | `megu-wasm-mod-runtime` | pure-`std`, zero-crates.io-dependency (`#![forbid(unsafe_code)]`, only edge is the path-local `megu-core`) fuel-metered Tier-2 WebAssembly mod runtime with per-plugin fault quarantine and transactional rollback ([src/supervisor.rs](../wasm-mod-runtime/src/supervisor.rs)) |
 | [../client-kernel](../client-kernel/Cargo.toml) | `megu-kernel` | protocol-767 kernel, versioned C ABI, 128-payload-section multi-word light masks ([src/light.rs](../client-kernel/src/light.rs)), and FK skeletal animation with Step/Linear/CatmullRom interpolation, Bedrock/GeckoLib JSON loading, crossfade layers and `ANM1` wire ([src/skeletal_anim.rs](../client-kernel/src/skeletal_anim.rs)) |
-| [../client-port](../client-port/Cargo.toml) | `megu-client-mesh` | protocol-767 voxel mesher (`rlib` + `cdylib`), shaderpack processing ([src/shaderpack.rs](../client-port/src/shaderpack.rs)), shader binding reflection ([src/shaderpack_reflect.rs](../client-port/src/shaderpack_reflect.rs)), RGBA/scalar VFX curves, particles, beams/ribbons, auras, dynamic colored lights, GPU budget tiers and `VFX1` wire ([src/vfx_engine.rs](../client-port/src/vfx_engine.rs)), and `cull_region_bench` benchmark binary |
+| [../client-port](../client-port/Cargo.toml) | `megu-client-mesh` | protocol-767 voxel mesher (`rlib` + `cdylib`), shaderpack processing ([src/shaderpack.rs](../client-port/src/shaderpack.rs)), shader binding reflection ([src/shaderpack_reflect.rs](../client-port/src/shaderpack_reflect.rs)), RGBA/scalar VFX curves, particles, beams/ribbons, auras, dynamic colored lights, GPU budget tiers and `VFX1` wire ([src/vfx_engine.rs](../client-port/src/vfx_engine.rs)), compact vertex packing ([src/compact_vertex.rs](../client-port/src/compact_vertex.rs)), the shared six-direction/24-rotation bases ([src/dir_basis.rs](../client-port/src/dir_basis.rs)) and far-terrain column LOD summaries plus `LodVertex`/`build_lod_column_mesh` geometry ([src/lod.rs](../client-port/src/lod.rs)) |
 | [../client-ui](../client-ui/Cargo.toml) | `megu-client-ui` | independent pure-Rust client UI drawing/screens, including shaderpack selection ([src/shader_screen.rs](../client-ui/src/shader_screen.rs)) and mana/cast/cooldown/status HUD overlay ([src/magic_hud.rs](../client-ui/src/magic_hud.rs)) |
-| [../client-app](../client-app/Cargo.toml) | `megu-client` | native client executable; `--shader-pack`/`--shader-profile` CLI ([src/cli.rs](../client-app/src/cli.rs)), shaderpack activation and GPU fallback ([src/shaderpack_runtime.rs](../client-app/src/shaderpack_runtime.rs)), RenderGraph integration, `ClientVfxHost` ([src/render.rs](../client-app/src/render.rs)), `WorldAnimationHost` ([src/world.rs](../client-app/src/world.rs)) and `recv_play_with_custom_channels` for `MAG1`/`VFX1`/`ANM1`/`MOT1` ([src/protocol.rs](../client-app/src/protocol.rs)) |
+| [../client-app](../client-app/Cargo.toml) | `megu-client` | native client executable; `--shader-pack`/`--shader-profile` CLI ([src/cli.rs](../client-app/src/cli.rs)), shaderpack activation and GPU fallback ([src/shaderpack_runtime.rs](../client-app/src/shaderpack_runtime.rs)), RenderGraph integration, `ClientVfxHost` ([src/render.rs](../client-app/src/render.rs)), `WorldAnimationHost` ([src/world.rs](../client-app/src/world.rs)) and `recv_play_with_custom_channels` for `MAG1`/`VFX1`/`ANM1`/`MOT1` ([src/protocol.rs](../client-app/src/protocol.rs)), and the `VCR1` proximity-voice client core with 48 kHz IMA-ADPCM framing and subprocess mic capture ([src/voice_client.rs](../client-app/src/voice_client.rs)) |
 | [../client-gpu](../client-gpu/Cargo.toml) | `megu-client-gpu` | isolated windowed `winit` 0.30.13 + `wgpu` 30.0.1 GPU client, `pollster` and `bytemuck`; `--headless-probe`, real GPU window/surface and offscreen rendering ([src/main.rs](../client-gpu/src/main.rs), [src/renderer.rs](../client-gpu/src/renderer.rs)) |
 | [../sdk/megu-mod-sdk](../sdk/megu-mod-sdk/Cargo.toml) | `megu-mod-sdk` | typed builders, `.mmod` packaging and an in-memory mod test harness |
 | [../Cargo.toml](../Cargo.toml) | `megu` | the root server package ([../src/main.rs](../src/main.rs)) |
 
-Six primary operator-facing binaries come out of the tree: `megu` (root),
-`megu-init` (server-files), `megu-mod-check` (mod-adapter-core),
-`megu-world-migrate` (state-store), `megu-client` (client-app)
-and `megu-voice-relay` (proto). Additional executables include
-`megu-admin` (server-files) and `cull_region_bench` (client-port).
+Ten binaries come out of the tree: `megu` (root package), `megu-client`
+(client-app), `megu-client-gpu` (client-gpu), `megu-mod-check`
+(mod-adapter-core), `megu-world-migrate` (state-store), `megu-voice-relay` and
+`megu-friend-relay` (proto), and `megu-installer`, `megu-init` and
+`megu-admin` (server-files). The primary operator-facing set is `megu`,
+`megu-init`, `megu-mod-check`, `megu-world-migrate`, `megu-client` and
+`megu-voice-relay`.
 Operator-facing usage is in
 [docs/operator-guide.md](operator-guide.md).
 
@@ -46,38 +56,46 @@ Edges point at what a crate depends on; the graph is acyclic.
 
 ```
 megu-core            (no in-tree deps)
-megu-proto           → megu-core                  [bin: megu-voice-relay]
+megu-proto           → megu-core                  [bins: megu-voice-relay, megu-friend-relay]
+megu-command         → megu-core
 megu-state-store     → megu-core                  [bin: megu-world-migrate]
 megu-server-files    → megu-core                  [bins: megu-installer, megu-init, megu-admin]
 mod-offload              (no in-tree deps)
-mod-adapter-core         → megu-core, mod-offload     [bin: megu-mod-check]
+mod-adapter-core         → megu-core, mod-offload, megu-wasm-mod-runtime
+                                                      [bin: megu-mod-check]
 create-adapter           → megu-core, mod-adapter-core, mod-offload
-megu-wasm-mod-runtime    (no in-tree deps)
+megu-wasm-mod-runtime    → megu-core
 megu-mod-sdk             → megu-core
-megu-kernel          → megu-core
-megu-client-mesh     → megu-core                      [bin: cull_region_bench]
+megu-kernel          → megu-core, megu-command
+megu-client-mesh     → megu-core
 megu-client-ui       → megu-core
 megu-client          → megu-core, megu-kernel, megu-client-mesh, megu-proto
 megu-client-gpu      → megu-client, megu-client-mesh, megu-core, megu-proto,
-                           megu-kernel, megu-client-ui   [bin: megu-client-gpu]
-megu (root)          → megu-core, megu-server-files, megu-proto, megu-state-store,
-                       mod-adapter-core?, create-adapter?, mod-offload?, megu-wasm-mod-runtime?
+                       megu-kernel, megu-client-ui, mod-adapter-core, mod-offload
+                                                      [bin: megu-client-gpu]
+megu (root)          → megu-core, megu-command, megu-proto, megu-server-files,
+                       megu-state-store,
+                       mod-adapter-core?, create-adapter?, mod-offload?,
+                       megu-wasm-mod-runtime?          [dev-dep: megu-client]
 ```
 
 `?` denotes an optional dependency. `create-offload` enables the two adapter
-crates; `mod-suite` enables all four optional in-tree dependencies.
+crates; `mod-suite` enables all four optional in-tree dependencies. The root's
+only use of `client-app` is a `[dev-dependencies]` edge for the wire
+round-trip guards, and `megu-client` does not depend on `megu`, so that edge
+stays acyclic.
 
 ## Root-crate modularization & state-ownership roadmap (A09/A10)
 
 The root `megu` package's two largest files — `src/main.rs`
-(1,141,882 bytes, 28,334 lines) and `src/play_protocol.rs` (1,098,607
-bytes, 25,750 lines), measured at `origin/main` 1e820ca9 — each exceed
-1 MB and hold startup, ticking, packet dispatch, simulation and gameplay
+(2,224,774 bytes, 54,201 lines) and `src/play_protocol.rs` (1,855,211
+bytes, 45,209 lines), measured at `v0.1.0-beta.19` (2026-12-23) — each
+hold startup, ticking, packet dispatch, simulation and gameplay
 together. The plan is a **staged boundary decomposition, never a
 big-bang rewrite**: behaviour stays byte-for-byte identical at every
 stage, and a stage ships only when every gate
 (`bash tests/verify.sh`, `bash tools/layers_check.sh`,
-`bash tools/debt_ratchet.sh`) is green.
+`bash tools/debt_ratchet.sh`, `bash tools/clippy_ratchet.sh`) is green.
 
 ### Target domains
 
@@ -159,8 +177,8 @@ The toolchain is pinned — `channel = "1.98.0"` in
 | package | license |
 |---|---|
 | `megu` (root) | `LGPL-3.0-or-later` |
-| all 13 standalone crates, including `megu-mod-sdk` | `LGPL-3.0-or-later` |
-| all three tool crates | `LGPL-3.0-or-later` |
+| all 15 standalone crates, including `megu-mod-sdk` | `LGPL-3.0-or-later` |
+| the three tool crates and `sdk/examples/wasm-counter-mod` | `LGPL-3.0-or-later` |
 
 Every manifest declares `LGPL-3.0-or-later` in its `[package]` table, and
 source files carry an `SPDX-License-Identifier` header (LGPL-only, or the
@@ -193,7 +211,9 @@ python3 tools/parity_cache.py map --paths src/worldgen.rs core/src/lib.rs
 ```
 
 The full gates are `bash tests/verify.sh`, `bash tools/layers_check.sh`,
-`bash tools/debt_ratchet.sh` and `python3 tools/provenance_check.py` —
+`bash tools/debt_ratchet.sh`, `bash tools/clippy_ratchet.sh` and
+`python3 tools/provenance_check.py`; the zero-build subset that needs neither
+cargo nor a jar is the 111 gates in `python3 tools/run_fast_gates.py` —
 [tools/README.md](../tools/README.md) indexes the rest of the tooling,
 and [docs/development.md](development.md) walks contributor setup and the
 test tiers. Release packaging (`tools/release_bundle.py build|verify`,

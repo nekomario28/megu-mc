@@ -11,6 +11,12 @@ promise that any given mod runs. The tier model (`Native` / `Data+Bundle` /
 [mod-author-guide.md](mod-author-guide.md); this page covers the mechanics
 underneath them.
 
+**Version scope.** This page describes Megu `v0.1.0-beta.19` (2026-12-23) on
+Vanilla Minecraft `1.21.1` (Protocol 767), licensed
+`LGPL-3.0-or-later`. Every claim below is about that tree: the paths, cargo
+features, channel names and audit numbers are what the repository contains at
+that tag, not a roadmap promise.
+
 ## Compatibility tier taxonomy (L0–L5)
 
 The six rungs below are the **capability ladder** this project classifies,
@@ -161,7 +167,10 @@ and wired into the live server by
 [`src/aeronautics_and_dim_bridge.rs`](../src/aeronautics_and_dim_bridge.rs):
 each attached passenger receives its exact carried-motion delta (no rubber
 banding, no NoFall false positives), and multi-airship state round-trips through
-a deterministic Save v2 blob.
+a deterministic Save v2 blob. The rigid-body solver those sub-worlds run on, the
+`SubLevelPhysicsBackend` boundary it sits behind, and the `SW6D`/`SHLM` wire
+contracts are documented in
+[rapier3d-sublevel-architecture.md](rapier3d-sublevel-architecture.md).
 
 ## 2. Cross-mod tag interoperability
 
@@ -264,6 +273,31 @@ handles the "server requires mods you do not have" case end to end:
    a server downloads nothing from it. The job runs on a worker with progress
    and cancellation.
 
+### Native `megu:` channels (C2S `0x12`)
+
+Mod interop does not only flow through `megu:mod_sync_v1`. A client and server
+also exchange native Megu play channels on the ordinary **custom-payload**
+packets — **C2S `0x12`** for client→server frames and **S2C `0x19`** for
+server→client frames — and the important guarantee is *which build handles
+them*: [`src/lod_protocol.rs`](../src/lod_protocol.rs)'s `custom_payload_c2s`
+dispatches every native `megu:*` channel **unconditionally**, so a default
+(vanilla-only) build and a `mod-suite` build answer them identically. A
+`megu:*` channel nothing consumes is counted and reported instead of vanishing,
+and every other namespace keeps flowing to the mod runtime when
+`neoforge-events` is built.
+
+| channel | direction | codec | shipped in | purpose |
+|---|---|---|---|---|
+| `megu:claims_v1` | **bidirectional** | claims wire ([`claims_wire`](../proto/src/claims_wire.rs)) | default builds | Claim snapshot S2C (`0x19`, tag-1 chunk records for one dimension) and claim-GUI actions C2S (`0x12`): the claims store is the one owner of claim state, and drained revision deltas reach the roster each tick — real two-way sync, not a stub |
+| `megu:portal_seamless_v1` | **bidirectional** | `MSP1` ([`proto/src/seamless_portal.rs`](../proto/src/seamless_portal.rs)) | default builds | `RegisterGate` / `RemoveGate` / `PortalChunkSlice` / `PrefetchHint` / `PrefetchCancel` / `CommitTransfer` S2C, and the corresponding C2S frames — see [portal-mod-coupling-architecture.md](portal-mod-coupling-architecture.md) |
+| `megu:chunk_hash_sync_v1` | bidirectional | `CKH1` ([`proto/src/chunk_hash_sync.rs`](../proto/src/chunk_hash_sync.rs)) | default builds | Section/chunk revision hashes so a client re-requests only divergent sections; a malformed C2S frame is a *counted rejection*, not a silent drop |
+| `megu:lod_v1` | bidirectional | `LOD_V1` ([`src/lod_protocol.rs`](../src/lod_protocol.rs)) | default builds (opt-in per connection) | GPU Distant LOD request/echo contract |
+| `megu:voice_v1` | UDP datagrams, not a plugin channel | `VCR1` ([`src/voice_bridge.rs`](../src/voice_bridge.rs)) | **opt-in only** | Proximity voice positions; armed solely by `MEGU_VOICE_PORT`, so an unarmed server opens no socket and logs nothing |
+
+`megu:voice_v1` is the one entry that is *not* a default-build plugin channel:
+it is spliced into the composition root but stays inert unless the operator sets
+`MEGU_VOICE_PORT`. Treating it as always-on would misdescribe a default server.
+
 ## 5. Modded saves: preservation instead of silent deletion
 
 Vanilla deletes registry entries it no longer knows on load, so removing a mod
@@ -309,6 +343,15 @@ is normally one-way data loss. Megu keeps the bytes:
 
 ## 6. Known limits
 
+- **Real-world third-party modpack QA is a boundary, not a claim.** The live
+  harnesses prove that *synthetic* NeoForge/Fabric Tier-0/1/2 fixtures classify,
+  adapt and boot, and that a 12-mod kitchen-sink roster survives a 4-client
+  soak. They do **not** prove that a specific published modpack (ATM, Create:
+  Above and Beyond, vault-hunted packs, …) plays to completion: no public
+  long-run playthrough of an arbitrary third-party pack is part of this release.
+  Each mod in such a pack still has to satisfy its own tier, and behaviour that
+  lives purely in Java bytecode hooks remains a Tier 3 boundary. Treat a green
+  pre-flight as "the JARs were understood", not "the pack is finished".
 - Pre-flight exit code `0` means the JARs were classified, **not** that the
   modpack runs. Bounded S1-Mixin `@Inject` hooks (`HEAD`/`RETURN`/`TAIL` on
   supported facade targets) and bounded `META-INF/accesstransformer.cfg`
@@ -410,8 +453,10 @@ is normally one-way data loss. Megu keeps the bytes:
 
 Rather than scaling by writing one bespoke adapter per popular mod, Megu's
 generic compatibility architecture lowers **every loader** (NeoForge,
-Fabric, Quilt, native `.mmod`, and WASM `.mplugin`) and **every supported game
-version** (`1.21.1`, `26.3`, …) onto **one canonical Rust runtime boundary**
+Fabric, Quilt, and the native `.mmod` archive — which may carry declarative
+data only, or a fuel-metered `META-INF/megu/mod.wasm` guest) and **every
+supported game version** (`1.21.1`, `26.3`, …) onto **one canonical Rust
+runtime boundary**
 (`WorldTxn` + `CapabilityBus` + `Minimal Facade ABI` + `RenderCommandBridge`):
 
 1. **Layer 1 — Generic Bytecode Static Property Extraction (Zero-JVM):**
@@ -426,7 +471,7 @@ version** (`1.21.1`, `26.3`, …) onto **one canonical Rust runtime boundary**
    `Fluid`, `Energy`, `Mana` / custom extensible keys) through one Rust
    transactional boundary so industrial, magic, and farming mods interoperate
    automatically regardless of whether they were authored for NeoForge, Fabric,
-   or `.mmod`/`.mplugin`.
+   or `.mmod` (data or WASM).
 3. **Layer 3 — Minimal Facade ABI over `bytecode_subset_vm` (Zero-JVM Logic Execution):**
    Expose a small, Go-style minimal facade (`Level`, `Player`, `ItemStack`,
    `BlockPos`, `CapabilityView`) to `mod-adapter-core::bytecode_subset_vm` so
@@ -464,7 +509,7 @@ version** (`1.21.1`, `26.3`, …) onto **one canonical Rust runtime boundary**
      scheduled transit (trains, rail addons, overhaul minecarts).
    - `TimelineActionKernel` — deterministic cast/combo/ritual/hitbox timelines
      driving `MAG1`/`MOT1`/`VFX1`/`ANM1` (magic, combat, animated bosses).
-7. **Versionless Native `.mmod` / `.mplugin` Contract & Structural Capability Inspection (Write Once, Fail Safely Across Versions):**
+7. **Versionless Native `.mmod` Contract & Structural Capability Inspection (Write Once, Fail Safely Across Versions):**
    - **Clean capability names + internal `contract_rev`:** Authors declare
      versionless capability names such as `requires = ["block_registry", "recipe", "fluid_bus"]`
      (no `_v1` suffix noise). Backwards-compatible additions bump an internal
@@ -496,6 +541,56 @@ version** (`1.21.1`, `26.3`, …) onto **one canonical Rust runtime boundary**
        (`@Redirect`/`@Overwrite`) are **never** partially loaded; activation
        stops before world mutation with the exact offending class/ID/feature.
 
+## Opt-in official server modules (`megu-modules.toml`)
+
+Megu's own gameplay extensions follow the same all-off-by-default rule as the
+mod interop features. [`server-files/src/modules_config.rs`](../server-files/src/modules_config.rs)
+owns a deliberately small, strict TOML subset for `megu-modules.toml`
+(`MODULES_CONFIG_FILE`, schema version `1`, unknown keys and duplicate
+assignments are errors, writes are atomic) with **seven switches, every one of
+them `false` in `ModulesConfig::default()`**:
+
+| switch | area |
+|---|---|
+| `container_protection` | container access rules |
+| `town_claims` | claim store + `megu:claims_v1` |
+| `delta_audit_rollback` | world delta audit and rollback |
+| `role_permissions` | operator/player role permissions |
+| `homes_warps_economy` | homes, warps, economy |
+| `live_web_map` | the live web map |
+| `region_builder` | region building tools |
+
+A default server therefore carries none of them, and enabling one is an
+explicit operator write to `megu-modules.toml` — not a build feature. Keep the
+distinction in mind when reading a compatibility report: `mod-suite` changes
+what the binary *can* host, `megu-modules.toml` decides what this server
+*does* serve.
+
+## Verification harnesses & audits
+
+The compatibility claims above are pinned by runnable gates, not prose. Numbers
+in this section are what the tree printed at `v0.1.0-beta.19`; re-run them on
+your own commit rather than trusting this page.
+
+| gate | what it proves | cost |
+|---|---|---|
+| `python3 tests/mod_compat_live_e2e.py --self-test` | 17 hermetic checks: every synthetic Tier-0 (NeoForge content-data, Fabric tag+recipe), Tier-2 liftable-`@Inject` and Tier-3 unliftable-`@Overwrite` fixture is proven structurally (ZIP members, JVMS class layout, Mixin targets), then driven through `tools/mod_launcher.py --modpack` over clean and blocked Modrinth/CurseForge packs, plus the skip/fail-closed entry contract | seconds, no binaries |
+| `MEGU_MOD_CHECK_BIN=... python3 tests/mod_compat_live_e2e.py` | 19 live check rows: the *shipped* `megu-mod-check` agrees with the Python reference classifier, its adapted bundles are deterministic across two runs, superseded perf mods never become blockers, and the adapted output boots the *shipped* server (status ping, clean SIGTERM, no panic) | needs prebuilt binaries; never builds anything |
+| `python3 tests/modpack_soak_e2e.py --self-test` | 30 hermetic checks over the soak analyser: wire codec, status/metrics parsing, leak/tick-stall/overrun detection, world-clock rate, client plan mixing, report rows and argument validation | seconds, no binaries |
+| `python3 tests/modpack_soak_e2e.py --megu-bin ... --mod-check-bin ...` | the 12-mod kitchen-sink roster admitted on one server soaked by 4 clients (`DEFAULT_CLIENTS = 4`) with RSS/tick-stall/overrun analysis | needs prebuilt binaries |
+| `python3 tools/live_runtime_seam_audit.py` | no live-runtime seam regressions: **PASS (110 Rust files, 0 new findings, 17 allow-listed)** | seconds |
+| `python3 tools/modloader_parity_audit.py` | loader parity evidence is still present in live source: **Mode A static source presence 53/53 (100.0%)** across 223 files (NeoForge 50/50, Fabric 50/50, six families A1–A6) | seconds |
+
+Both E2E harnesses are **consumers, never builders**: with no binaries they
+print `SKIP` and exit `0` rather than compiling anything, so a Python-only
+checkout can run the self-test legs while CI supplies the binaries. Read the
+live mode's exit code, not the skip, when judging compatibility.
+
+`modloader_parity_audit.py` is deliberately named *static source presence*: it
+counts literal evidence needles in live source and states in its own output
+that runtime behaviour and modpack compatibility are not measured by it. Cite
+it as a regression guard on evidence, never as a compatibility score.
+
 ## Build features (root `Cargo.toml`)
 
 The root `megu` package gates mod interop behind opt-in Cargo features; the
@@ -510,8 +605,8 @@ never goes stale: each `[features]` entry in the root
 | `java-compat` | JNI bridge to one pinned JVM owner ([`src/java_compat.rs`](../src/java_compat.rs)) for the guarded Fabric/NeoForge probes (`src/landing.rs`). | optional `jni` dependency |
 | `fabric-probe` | Fabric-flavoured Java-side probe set used by compat validation (`cargo check --locked --features fabric-probe` in CI). | `java-compat` |
 | `neoforge-events` | NeoForge event-surface batches (S3/S4 payload codecs in [`src/play_protocol.rs`](../src/play_protocol.rs) and [`src/java_compat.rs`](../src/java_compat.rs)) that back the Tier-2 lift validation. | `java-compat` |
-| `create-offload` | Production bridge to the mod adapters ([`src/mod_offload_bridge.rs`](../src/mod_offload_bridge.rs), `include!`d behind this cfg). | optional path deps `mod-adapter-core`, `create-adapter` |
-| `mod-suite` | Full live root integration ([`src/live_mod_bridge.rs`](../src/live_mod_bridge.rs), every symbol inside `#[cfg]`-gated). | all four optional path deps: `mod-adapter-core`, `create-adapter`, `mod-offload`, `megu-state-store` |
+| `create-offload` | Production bridge to the mod adapters ([`src/mod_offload_bridge.rs`](../src/mod_offload_bridge.rs), `include!`d behind this cfg), plus the Aeronautics/dimension bridge. | optional path deps `mod-adapter-core`, `create-adapter` |
+| `mod-suite` | Full live root integration ([`src/live_mod_bridge.rs`](../src/live_mod_bridge.rs), every symbol inside `#[cfg]`-gated) plus the zero-JVM Tier-2 runtime ([`src/wasm_host_bridge.rs`](../src/wasm_host_bridge.rs)). | all four optional path deps: `mod-adapter-core`, `create-adapter`, `mod-offload`, `megu-wasm-mod-runtime` |
 
 `java-compat`, `fabric-probe`, `neoforge-events` and `native-oracle` are
 opt-in Java-side paths; production servers ship without a JVM unless the

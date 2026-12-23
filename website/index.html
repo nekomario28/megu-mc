@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Megu — Native Rust + wgpu Minecraft 1.21.1 Engine | マイクラ Rust クライアント＆サーバー</title>
   <meta name="description"
-        content="Megu: open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 engine in Rust + wgpu — native client &amp; server. LGPL-3.0のRust製Minecraft 1.21.1クライアント＆サーバー。">
+        content="Megu: open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 engine in Rust + wgpu — native client &amp; server with complete Vanilla Survival &amp; Creative parity and 85M-cell worldgen 0-diff. LGPL-3.0のRust製Minecraft 1.21.1クライアント＆サーバー。">
   <meta name="theme-color" content="#050914">
   <link rel="canonical" href="https://megu.megumin.tech/">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
@@ -15,7 +15,7 @@
   <meta property="og:title"
         content="Megu — Native Rust + wgpu Minecraft 1.21.1 Engine">
   <meta property="og:description"
-        content="Open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 engine in Rust + wgpu — native client &amp; server. LGPL-3.0のRust製Minecraftエンジン。">
+        content="Open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 engine in Rust + wgpu — native client &amp; server with complete Vanilla Survival &amp; Creative parity and 85M-cell worldgen 0-diff. LGPL-3.0のRust製Minecraftエンジン。">
   <meta property="og:url" content="https://megu.megumin.tech/">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="ja_JP">
@@ -29,7 +29,7 @@
   <meta name="twitter:title"
         content="Megu — Native Rust + wgpu Minecraft 1.21.1 Engine">
   <meta name="twitter:description"
-        content="Open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 server &amp; native wgpu client — 70% less measured server RAM, zero JVM, zero OpenGL.">
+        content="Open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 server &amp; native wgpu client — complete Vanilla Survival &amp; Creative parity, 85M-cell worldgen 0-diff, 70% less measured server RAM, zero JVM, zero OpenGL.">
   <meta name="twitter:image" content="https://megu.megumin.tech/og-card.png">
   <script type="application/ld+json">
   {
@@ -63,6 +63,7 @@
       <nav class="nav" aria-label="Primary">
         <a href="#downloads" data-i18n="nav_dl">Download</a>
         <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
+        <a href="#parity" data-i18n="nav_parity">Parity</a>
         <a href="#checker" data-i18n="nav_check">Modpack Check</a>
         <a href="https://github.com/nekomario28/megu-mc/tree/main/docs"
            data-cfg-href="docsBaseUrl" target="_blank" rel="noopener noreferrer"
@@ -98,7 +99,7 @@
       </div>
       <p class="hero-sub" data-i18n="hero_sub">Minecraft: Java Edition 1.21.1 client &amp; server in Rust</p>
       <p class="hero-lead" data-i18n="hero_lead">
-        Java-free, OpenGL-free 1.21.1 server &amp; native Vulkan / DX12 / Metal client. Pure Vanilla by default, with opt-in Rich visuals, Immersive Portals, and zero-JVM mod support.
+        Java-free, OpenGL-free 1.21.1 server &amp; native Vulkan / DX12 / Metal client with complete Vanilla Survival &amp; Creative gameplay, 85M-cell worldgen parity, GPU Distant LOD, and zero-JVM mod support. Pure Vanilla by default — MeguNatural visuals and VCR1 voice are opt-in.
       </p>
 
       <div class="hero-actions">
@@ -115,7 +116,7 @@
         </div>
         <div>
           <dt data-i18n="fact_gpu_k">Graphics</dt>
-          <dd>Vulkan · DX12 · Metal</dd>
+          <dd>Vulkan · DX12 · Metal · GPU LOD</dd>
         </div>
         <div>
           <dt data-i18n="fact_lic_k">License</dt>
@@ -130,19 +131,48 @@
         <div class="pillar">
           <h2 data-i18n="p1_title">Native wgpu client</h2>
           <p data-i18n="p1_body">
-            Pure Rust + wgpu (Vulkan / DX12 / Metal) — zero OpenGL, zero JVM. Pure Vanilla by default with zero post-processing overhead, plus opt-in Rich visuals/audio and Immersive Portals. Reuses existing 1.21.1 installs or verifies assets from Mojang CDN.
+            Pure Rust + wgpu (Vulkan / DX12 / Metal) — zero OpenGL, zero JVM. The default path is Pure Vanilla with no post-processing, with live Graphics: Fast / Fancy / Fabulous! and real GPU Distant LOD terrain. Opt-in MeguNatural adds stylised water and optics without reshaping a single vanilla model. Reuses existing 1.21.1 installs or verifies assets from Mojang's CDN.
           </p>
         </div>
         <div class="pillar">
           <h2 data-i18n="p2_title">Lightweight server</h2>
           <p data-i18n="p2_body">
-            Protocol 767 dedicated server with async chunk delivery, Aeronautics-friendly Anti-Cheat defaults, online-mode auth, Velocity Modern Forwarding, reversible Anvil world import/export, TTY TUI / --cli, and systemd / Docker support.
+            Protocol 767 dedicated server whose worldgen matches Vanilla cell for cell (85,065,728 / 85,065,728 cells, 0 diffs), with async chunk delivery, Aeronautics-friendly anti-cheat defaults, online-mode auth, Velocity Modern Forwarding, reversible Anvil world import/export, TTY TUI / --cli, and systemd / Docker support.
           </p>
         </div>
         <div class="pillar">
           <h2 data-i18n="p3_title">Zero-JVM mods &amp; SDK</h2>
           <p data-i18n="p3_body">
             Drop data-driven mods into mods/ with no Java, run tiered Fabric / NeoForge packs (Create offload, 54 auto-skipped perf mods, JVM-free JAR check), or build native .mmod / sandboxed WASM mods and WGSL shaders.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verified Vanilla parity -->
+    <section id="parity" class="band">
+      <div class="sec-head">
+        <h2 data-i18n="parity_title">Verified Vanilla parity</h2>
+        <span class="mono-note">v0.1.0-beta.19</span>
+      </div>
+
+      <div class="pillars">
+        <div class="pillar">
+          <h2 data-i18n="parity_play_title">Survival &amp; Creative, complete</h2>
+          <p data-i18n="parity_play_body">
+            All 13 Creative tabs from the jar's own split, the Recipe Book, 122 Advancements in the five vanilla trees (recipe unlocks excluded), 9 Statistics categories, a live 3D inventory paper doll, and the Anvil, Enchanting, Beacon, Stonecutter, and Loom workstations.
+          </p>
+        </div>
+        <div class="pillar">
+          <h2 data-i18n="parity_world_title">Worldgen: 0 diffs</h2>
+          <p data-i18n="parity_world_body">
+            85,065,728 / 85,065,728 cells with 0 block and 0 block-entity mismatches over 970 chunks — 6 signed seeds × 3 dimensions × 63 reachable biomes × 34 structures. The honest caveat: populate order is the recorded explicit DECO order, not Vanilla's asynchronous thread scheduler.
+          </p>
+        </div>
+        <div class="pillar">
+          <h2 data-i18n="parity_audio_title">Data-driven audio &amp; opt-in voice</h2>
+          <p data-i18n="parity_audio_body">
+            Biome and underwater BGM, cave / underwater / rain ambience, all 23 NoteBlock instruments, and localized directional subtitles. Proximity voice (VCR1) needs no extra dependency, ships OFF by default, and stays isolated from the Vanilla path.
           </p>
         </div>
       </div>
@@ -588,10 +618,11 @@ tar -xzf "${ARCHIVE}"
     var JA = {
       nav_dl: "ダウンロード",
       nav_bench: "メモリ比較",
+      nav_parity: "パリティ",
       nav_check: "Modpack 検査",
       nav_docs: "ドキュメント",
       hero_sub: "Rust 製の Minecraft: Java Edition 1.21.1 クライアント & サーバー",
-      hero_lead: "Java・OpenGL 不要の 1.21.1 専用サーバー＆ネイティブ Vulkan / DX12 / Metal クライアント。Pure Vanilla 既定＋オプトインの Rich 描画・Immersive Portals・JVM なし Mod 互換。",
+      hero_lead: "Java・OpenGL 不要の 1.21.1 専用サーバー＆ネイティブ Vulkan / DX12 / Metal クライアント。Vanilla のサバイバル＆クリエイティブを完全収録し、8,500 万セルのワールド生成パリティ、GPU 遠景 LOD、JVM 不要の Mod 互換を備えます。既定は Pure Vanilla で、MeguNatural 描画と VCR1 ボイスはオプトインです。",
       hero_cta_dl: "ダウンロード",
       hero_cta_gh: "GitHub で見る ↗",
       hero_cta_check: "Modpack を検査する →",
@@ -600,11 +631,18 @@ tar -xzf "${ARCHIVE}"
       fact_gpu_k: "描画 API",
       fact_lic_k: "ライセンス",
       p1_title: "ネイティブ wgpu クライアント",
-      p1_body: "純 Rust + wgpu（Vulkan / DX12 / Metal、OpenGL・JVM 不要）。ポストプロセス負荷ゼロの Pure Vanilla 既定パスに加え、オプトインの Rich 描画・音声切替や Immersive Portals に対応。既存 1.21.1 環境の再利用または Mojang CDN からの検証取得を行います。",
+      p1_body: "純 Rust + wgpu（Vulkan / DX12 / Metal、OpenGL・JVM 不要）。既定はポストプロセス負荷ゼロの Pure Vanilla パスで、Vanilla 準拠の Graphics: Fast / Fancy / Fabulous! と実 GPU 遠景 LOD をそのまま利用できます。オプトインの MeguNatural は、既存バニラのモデルを変えずに水面と光学表現だけを拡張します。既存 1.21.1 環境の再利用、または Mojang CDN からの検証取得に対応。",
       p2_title: "軽量専用サーバー",
-      p2_body: "Protocol 767 対応。非同期チャンク配信、Aeronautics 等の物理 Mod に配慮したアンチチート既定値、online-mode 認証、Velocity 転送、可逆 Anvil インポート／エクスポート、TTY TUI / --cli、systemd / Docker に対応。",
+      p2_body: "Protocol 767 対応の専用サーバー。ワールド生成は Vanilla とセル単位で一致（85,065,728 / 85,065,728 セル・差 0）。非同期チャンク配信、Aeronautics 等の物理 Mod に配慮したアンチチート既定値、online-mode 認証、Velocity 転送、可逆 Anvil インポート／エクスポート、TTY TUI / --cli、systemd / Docker に対応。",
       p3_title: "JVM 不要 Mod & SDK",
       p3_body: "データ駆動 Mod は mods/ に置くだけ。段階的 Fabric / NeoForge 互換（Create オフロード、54 種の軽量化 Mod 自動スキップ、JVM 不要 JAR 検査）、ネイティブ .mmod / サンドボックス WASM Mod・WGSL シェーダーに対応。",
+      parity_title: "検証済みバニラ・パリティ",
+      parity_play_title: "サバイバル＆クリエイティブ完全対応",
+      parity_play_body: "jar 由来の区分そのままのクリエイティブ全 13 タブ、レシピブック、Vanilla 5 系統の進捗 122 件（レシピ解放は別扱い）、9 分類の統計、ライブ 3D インベントリ・ペーパードール、金床・エンチャント・ビーコン・石切台・織機の作業台 UI。",
+      parity_world_title: "ワールド生成の差は 0",
+      parity_world_body: "970 チャンクで 85,065,728 / 85,065,728 セル、ブロック差 0・ブロックエンティティ差 0（6 つの符号付きシード × 3 次元 × 到達可能 63 バイオーム × 34 構造物）。ただし populate 順は記録された明示的な DECO 順であり、Vanilla の非同期スレッドスケジューラの再現ではありません。",
+      parity_audio_title: "データ駆動オーディオ＆任意のボイス",
+      parity_audio_body: "バイオーム／水中 BGM、洞窟・水中・雨の環境音、NoteBlock 全 23 楽器、ローカライズされた方向性字幕に対応。近接ボイス（VCR1）は追加依存なしのオプトインで、既定はオフのまま Vanilla 経路から隔離されます。",
       bench_title: "実測フットプリント",
       bench_instances: "台数",
       bench_cond: "WARM=1 bash tools/load_compare.sh 20 0 · 20 秒移動負荷（CPU 3.42 秒 vs 5.39 秒、スレッド 16 vs 66、アイドル約 122 MiB）· v0.1.0-beta.4。未実装サブシステムが残る Beta 版のため、差の一部は処理対象が少ないことにも由来します。",

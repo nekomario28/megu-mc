@@ -16,11 +16,26 @@ The game listener defaults to `127.0.0.1:25565`. Leave it on loopback for local 
 | Timeouts | `MEGU_LOGIN_TIMEOUT_SECS` defaults to 15 seconds for handshake, login and configuration together. In play, `MEGU_IDLE_TIMEOUT_SECS` defaults to 60 seconds without a complete packet. |
 | Gameplay packet rate | A per-connection budget refills at 500 packets/s. Short bursts are tolerated; excess packets are dropped and sustained flooding causes a disconnect. |
 | Framing and parsing | The play frame length is checked **before allocation** (wire maximum: 2 MiB minus one byte). Compressed packets must declare an allowed size; `inflate_exact` bounds the output and rejects length mismatches. NBT compound/list nesting is capped at 512. Ingress validation rejects malformed fields rather than relying on a panic; handler isolation is a backstop. |
+| Custom `megu:*` payloads | `megu:claims_v1` and `megu:chunk_hash_sync_v1` (`CKH1`) are decoded fail-closed and bounded before allocation: 4096 claim entries per batch, 512 roster entries, 256 B strings; 1 MiB per `CKH1` frame, 4096 chunks per frame, 65 536 delta edits per chunk, 128 B epochs. A truncated, oversized, wrong-version or unknown-tag frame is rejected, never partially applied. `megu:voice_v1`'s `VCFG` frame is a fixed 32 B. |
 | Installed content | ZIP/JAR inspection bounds archive and member sizes and expansion. Pack checks reject unsafe paths. These checks are not a sandbox for arbitrary mod code or shaders; install only content you trust. |
 
 ## Keep administration private
 
 RCON is disabled unless both `MEGU_RCON_PORT` and a nonempty `MEGU_RCON_PASS` are configured. It binds to loopback by default. Password comparison is constant-time; failed authentication is counted per IP (`MEGU_RCON_MAX_FAILURES`, default 5), with a lockout starting at `MEGU_RCON_LOCKOUT_SECS` (default 30 seconds). **RCON is plaintext**, regardless of game encryption. Keep it on loopback or use an authenticated private tunnel; lockout cannot protect a password in transit.
+
+## Opt-in official modules (`megu-modules.toml`)
+
+`megu-modules.toml` in the server directory switches the seven official modules (`container_protection`, `town_claims`, `delta_audit_rollback`, `role_permissions`, `homes_warps_economy`, `live_web_map`, `region_builder`). Every switch defaults to `false`, so a bare launch is pure Vanilla. The reader owns a deliberately small, strict TOML subset: unknown keys, wrong types, missing fields and an unsupported `schema_version` are hard errors. A missing file is the default-OFF config and a malformed one logs the reason and falls back to **all seven OFF**, so a typo can never half-enable a module; the enabled names appear in the boot log only once at least one is on. The file is re-read on reload, and writing it is an operator action — a typo gate, not an authorization boundary, since anyone who can write the server directory can enable any module.
+
+## Opt-in proximity voice (`VCR1`)
+
+The `VCR1` proximity voice relay is off by default and inert when off: with `MEGU_VOICE_PORT` unset (or `0`) no socket is opened, no tick work runs and no frame is sent. The same relay can run in-process (`MEGU_VOICE_PORT`) or as the `megu-voice-relay` sidecar.
+
+- **Bind:** `MEGU_VOICE_BIND` defaults to `127.0.0.1`. A non-loopback bind is refused unless `MEGU_ALLOW_PUBLIC_BIND=1` is set — the same switch that permits it for the game, RCON and resource-pack listeners, and like those it authenticates nobody and opens no firewall. `MEGU_VOICE_MAX_DISTANCE` defaults to `48` (clamped `4..=256`) and `MEGU_VOICE_WHISPER_DISTANCE` to `16` (clamped to `[2, max_distance]`).
+- **Admission:** each joined player gets a 16-byte secret drawn from the OS CSPRNG, published only over the authenticated game connection in the fixed 32-byte `VCFG` frame on `megu:voice_v1`. `VoicePacket::Auth` compares it in constant time, so the UDP side authenticates against the game session instead of a shared server-wide password. Any failure (missing entropy, malformed port, refused bind) logs `proximity voice (VCR1) disabled: <reason>` and boots with voice off.
+- **Abuse limits:** every datagram is capped at 1400 B before decode, a per-sender sliding window (1 s, 64 admitted `MicFrame`s) drops floods, and malformed / unauthenticated / rate-limited drops are counted and logged when the relay closes.
+- **No confidentiality:** audio is not encrypted past the session secret. `VCR1` binds a UDP peer to a game session; it does not hide voice from someone who reads the `VCFG` frame or observes the socket. Use a tunnel if the path itself must be private.
+- **Client side:** voice is opt-in per client (Settings → Audio → Proximity Voice, plus the `V` push-to-talk hold and `N` mic-mute toggle). A machine with no capture backend — macOS and Windows in this release, or a Linux host whose `pw-cat`/`parec`/`arecord` probe fails — degrades to receive-only with one diagnostic line instead of breaking the session.
 
 ## Plan for recovery
 

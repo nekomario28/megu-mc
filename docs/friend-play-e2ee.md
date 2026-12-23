@@ -18,16 +18,28 @@ by the relay, the host and the guest.
 | host / guest sessions | [`client-app/src/friend_client.rs`](../client-app/src/friend_client.rs) | `FriendHostSession::register_e2ee_friends`, `FRL3` guest sessions, allowlist refresh |
 | integrated world host | [`client-app/src/integrated.rs`](../client-app/src/integrated.rs) | loopback-only `megu` child for `--quickPlaySingleplayer <world>` |
 
-Player-facing entry point that exists today:
+Player-facing entry points that exist today:
 
 ```sh
+# Shipped GPU client: `--relay` supplies the relay, and the invite code is
+# entered on the in-game Friends screen. Join-with-code dispatches a
+# `FriendGuestBridge` and connects to its loopback endpoint, so nothing on the
+# guest side listens publicly either.
+megu-client-gpu --relay relay.example.org:24455
+
+# Internal `megu-client` CLI (source-buildable, not published): FRL2 guest join
+# by invite code, and FRL3-FRIEND hosting with an explicit share mode.
 megu-client --join-code MEGU-XXXX-XXXX --relay relay.example.org:24455
+megu-client --quickPlaySingleplayer "World" --relay relay.example.org:24455 \
+    --friend-share friends_only --friend-allow megu-id:... [--friend-verify-sas 123456]
 ```
 
-The relay address comes from `--relay` or `MEGU_RELAY`. The host dials
+The relay address comes from `--relay` or `MEGU_RELAY`, falling back to
+`relay_addr` in `megu-friends.toml`. The host dials
 **outward**; the relay multiplexes every guest's bytes over that one host
 tunnel as `stream_id`-tagged frames, so nothing on the host side listens on the
-LAN or WAN.
+LAN or WAN. The in-game Friends screen drives the same two paths (invite code,
+join-with-code, allowlist editing, SAS verification) without the CLI.
 
 ## 2. Identity: `megu-id:`
 
@@ -175,13 +187,22 @@ to remote guests.
 | `FRL3` handshakes, record layer, `megu-id:`, identity persistence, friends store | implemented (`proto/src/frl_e2ee.rs`, `client-app/src/friends_store.rs`) |
 | host/guest `FRL3` sessions, allowlist refresh, verified guest id | implemented (`client-app/src/friend_client.rs`) |
 | loopback-only integrated host, dedicated-port guard, world-path validation | implemented (`client-app/src/integrated.rs`) |
+| CLI pairing / share-mode flags | **wired** on the internal `megu-client` CLI: `--join-code`, `--relay` / `MEGU_RELAY`, `--friend-share off\|friends_only\|selected_friends`, repeatable `--friend-allow megu-id:...`, `--friend-verify-sas NNNNNN`. `CliConfig::start_e2ee_friend_host` loads `<gameDir>/megu-identity.key`, overlays the CLI flags onto `megu-friends.toml`, and calls `FriendHostSession::register_e2ee_friends`. The shipped `megu-client-gpu` parses only `--relay` from that set — it takes the code and the allowlist from the Friends screen |
+| in-game Friends screen | **wired** in the GPU client: `FriendsScreenState` mirrors the store and commits through an atomic `.part` + rename save, invite generation runs `FriendHostSession::register` / `register_e2ee_friends`, join-with-code runs `FriendGuestBridge::start` / `start_e2ee_friend(_with_token)`, and `verify_friend_sas` persists `verified_sas` per friend |
+| per-world friend entry (`FriendLiveWorldEntry`) | **not wired**: defined in `friends_store.rs`, but no world list or menu surfaces it yet |
 | tests | `proto/tests/all_tests/friend_relay_e2ee.rs`, `client-app/tests/all_tests/friend_and_sync.rs` |
-| CLI flags for pairing / share modes (`--join-code` is still the FRL2 path) | **not wired yet** |
-| in-game friend list UI (`FriendLiveWorldEntry` is defined but unused) | **not wired yet** |
 
-So: the cryptography and persistence are in the tree and covered by tests, but
-today's player-facing command line still drives `FRL2` admission alone. Do not
-promise players an E2EE toggle that the CLI does not expose.
+Two limits are worth stating plainly rather than implying a capability:
+
+- **The relay is still required.** One-click publishing goes through
+  `friend_session::plan_publish`, which orders every transport the consent
+  policy allows; only `OpenRelayTunnel` is implemented today, so
+  `ProbeStunAndPunch` is planned but not shipped and a direct
+  without-a-relay path does not exist yet.
+- **Share mode defaults to off.** `--friend-share` absent and
+  `share_mode = "off"` in `megu-friends.toml` both mean an empty allowlist and
+  no hosted session; enabling it is an explicit player action, in the CLI or on
+  the Friends screen.
 
 ## See also
 

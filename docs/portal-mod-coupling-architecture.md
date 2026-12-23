@@ -9,6 +9,49 @@ The reusable code is [mod-offload/src/portal_link.rs](../mod-offload/src/portal_
 That file's module doc is the reference for the transform math; this page owns
 the *boundary* — which tier each piece belongs to, and why.
 
+## Current implementation status (`v0.1.0-beta.19`)
+
+The boundary below is designed, and part of it is already wired. Reading the
+tiers without knowing which half ships is how documentation turns into a
+roadmap, so:
+
+| piece | state in `v0.1.0-beta.19` | owner |
+|---|---|---|
+| independent `portal_link` kernels (`PortalLinkTable`, `evaluate_body_crossing`, `PassengerEyeCrossing`, `aperture_fit`, `PLK1` persistence) | **shipped**, no dependencies, unit-pinned as math | `mod-offload` (platform tier) |
+| `MSP1` wire codec (`RegisterGate` / `RemoveGate` / `PortalChunkSlice` / `PrefetchHint` / `PrefetchCancel` / `CommitTransfer`) | **shipped**, shared by server and client | [`proto/src/seamless_portal.rs`](../proto/src/seamless_portal.rs) (engine tier) |
+| `megu:portal_seamless_v1` C2S `0x12` / S2C `0x19` dispatch | **shipped in default builds** — `custom_payload_c2s` answers the channel unconditionally, in a vanilla build and a `mod-suite` build alike | [`src/lod_protocol.rs`](../src/lod_protocol.rs) |
+| `PortalProximityTracker` server-side proximity producer | **shipped** | [`src/play_protocol.rs`](../src/play_protocol.rs) |
+| client gate cache + prefetch handling | **shipped** | [`client-gpu/src/window.rs`](../client-gpu/src/window.rs) |
+| a mod adapter contributing gate links to a non-vanilla block network | **not shipped as a generic API** — the shipped producer consumes resolved portal frames, and adapters still own their own content half | `create-adapter` / future per-mod crates |
+
+The shipped producer is exactly the `RegisterGate` + prefetch pair this page
+argues for, with the vanilla-isolation property stated as a fact rather than a
+goal:
+
+- Each capable player gets one `PortalProximitySession` holding a
+  `PortalProximityTracker`; the table is bounded by `PORTAL_PROXIMITY_MAX`
+  (4096) and swept on disconnect.
+- **Only clients that advertised `megu:portal_seamless_v1` are scanned**, and
+  only every `PORTAL_PROXIMITY_SCAN_TICKS` (10) ticks. A vanilla client reaches
+  one capability read and nothing else, so the vanilla path is byte-identical —
+  the same "default OFF / opt-in isolation" rule the rest of the tree follows.
+- `ProximityAction::StartPrefetch` emits **`RegisterGate` + `PrefetchHint`**;
+  `ProximityAction::CancelPrefetch` emits **`PrefetchCancel` + `RemoveGate`**.
+  A gate spec that fails `validate()` is refused with a named log line rather
+  than sent.
+- The `PrefetchHint` carries the authoritative functional half — target
+  dimension, landing chunk, radius, spawn, yaw/pitch — and sends neutral
+  `target_sky_rgb` / `target_fog_rgb`, because the client already owns the
+  `dimension_type` atmosphere; the server does not invent a colour table.
+- The gate rectangle comes from the resolved portal frame (`right × up ==
+  normal`, half extents from the frame size), with the destination side
+  mirrored because its true orientation is only known after a traversal.
+
+What is *not* wired yet is the generalisation: a Create shaft, airship hull or
+third-party gate registering its own link into that table through an adapter,
+plus a client-side render path for a mod-owned body straddling two dimensions.
+Those are the two "separating further" items at the end of this page.
+
 ## The three tiers
 
 | tier | crate | owns | may depend on |

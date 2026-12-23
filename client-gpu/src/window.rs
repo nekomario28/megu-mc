@@ -27999,6 +27999,11 @@ mod tests {
     #[test]
     fn renderer_notices_reach_the_status_channel() {
         let mut app = GpuApp::new(GpuCliConfig::default());
+        // `GpuApp::new` publishes its own startup notice when the host assets
+        // are absent (a clean-room checkout has no `1.21.1.jar`), so the seam
+        // is tested from a cleared banner rather than from the boot value: the
+        // drain-once wire below is what this test owns.
+        app.ui.title_status = None;
         // No active window: nothing to drain, and no panic.
         app.surface_renderer_notice();
         assert!(app.ui.title_status.is_none());
@@ -28128,7 +28133,25 @@ mod tests {
         GpuApp::sync_live_hud_effects(&mut ui, &mut cache, &live, None, false);
         assert_eq!(ui.hud.status_effects.len(), 1);
         assert_eq!(ui.hud.active_effects.len(), 1);
-        assert_eq!(ui.hud.status_effects[0].name, "haste");
+        // The id -> name column is the pinned graphics-facts artifact
+        // (`assets/vanilla_graphics_facts_1211.json`). A clean-room checkout
+        // has only the gitignored local generator output missing, so every id
+        // resolves to the documented "unknown" fallback there; the name is
+        // therefore pinned when the artifact loaded and the memoization
+        // contract below holds in both environments.
+        match visual_facts::active().and_then(|facts| facts.effect_name(2)) {
+            Some(name) => {
+                assert_eq!(name, "haste", "effect id 2 is `MobEffects.HASTE`");
+                assert_eq!(ui.hud.status_effects[0].name, name);
+            }
+            None => {
+                eprintln!(
+                    "skipped effect-name pin: assets/vanilla_graphics_facts_1211.json is a \
+                     local generator output (run tools/vanilla_graphics_facts.py --write)"
+                );
+                assert_eq!(ui.hud.status_effects[0].name, "unknown");
+            }
+        }
         assert!(
             !ui.hud.status_effects[0].display_name.is_empty(),
             "the row carries a resolved display name"
@@ -37496,14 +37519,13 @@ mod creative_host_tests {
         let blocks = registry("minecraft:block");
         let items = registry("minecraft:item");
         assert!(items.len() > 1000, "the item registry is the id source");
-        let dirs = vec![std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets"
-        ))];
+        let assets = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets"));
+        let artifact = assets.join("vanilla_world_facts_1211.json");
+        let dirs = vec![assets];
         let catalog = creative_catalog(&dirs, &blocks, &items);
-        // The 1.21.1 section lists 1505 rows across 14 registrations; the
-        // registry classifier alone produces a different (per-item) split.
-        assert!(catalog.len() > 1400, "{} rows", catalog.len());
+        // Whichever split produced the rows, the ids come from the wire item
+        // registry (the artifact has no id column) and eight rows have no item
+        // counterpart at all.
         let resolved = catalog.items().filter(|item| item.item_id > 0).count();
         assert!(
             resolved + 8 >= catalog.len(),
@@ -37511,6 +37533,35 @@ mod creative_host_tests {
             resolved,
             catalog.len()
         );
+        if !artifact.is_file() {
+            // `assets/vanilla_world_facts_1211.json` is a local generator
+            // output, so a clean-room checkout takes the documented fallback:
+            // one structurally classified row per item registry entry, minus
+            // `minecraft:air`, which no tab lists.
+            eprintln!(
+                "skipped artifact-split pins: {} is a local generator output \
+                 (run tools/vanilla_world_facts.py --write)",
+                artifact.display()
+            );
+            assert_eq!(
+                catalog.len(),
+                items.len() - 1,
+                "the registry fallback classifies every item but air"
+            );
+            let apple = catalog
+                .items()
+                .find(|item| item.name == "minecraft:apple")
+                .expect("apple is a catalog row");
+            assert_eq!(apple.item_id, item_id("minecraft:apple"));
+            assert_eq!(
+                catalog.tab_of("minecraft:apple"),
+                Some(CreativeTab::FoodDrinks)
+            );
+            return;
+        }
+        // The 1.21.1 section lists 1505 rows across 14 registrations; the
+        // registry classifier alone produces a different (per-item) split.
+        assert!(catalog.len() > 1400, "{} rows", catalog.len());
         // An apple is `Food & Drinks` in the jar's split, with the registry id.
         let apple = catalog
             .tab_items(CreativeTab::FoodDrinks)

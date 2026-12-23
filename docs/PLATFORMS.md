@@ -3,9 +3,21 @@
 # Platform support matrix
 
 Everything on this page is enforced: the release workflow
-(`.github/workflows/release.yml`) builds every listed target on each tagged
-release, `tests/release_workflow_test.py` and `tests/xplat_packaging_test.py`
-fail if the matrix and this document drift apart.
+(`.github/workflows/release.yml`) builds every listed target, and
+`tests/release_workflow_test.py` and `tests/xplat_packaging_test.py` fail if the
+matrix and this document drift apart. Which targets a *tagged* release builds is
+narrower than the full matrix — the release status note below says exactly
+which.
+
+Current release: **`v0.1.0-beta.19`** (2026-12-23). The matrix below is what that
+tag actually shipped. The cross-OS CI matrix
+(`.github/workflows/cross-platform.yml`: `ubuntu-latest`, `macos-latest`,
+`windows-latest` on the pinned 1.98.0 toolchain) is green, and the release
+workflow's five base build lanes — `linux-x64`, `linux-arm64`, `windows-x64`,
+`macos-arm64`, `macos-x86_64` — produced the four universal bundles plus the
+per-target `megu-installer-*` binaries. The FreeBSD / RISC-V / musl /
+Windows-ARM64 lanes in Tier 1.5 only run on a `workflow_dispatch` with
+`include_extra_targets`, so a tag release publishes no archive for them.
 
 ## Tier 1 — shipped and exercised
 
@@ -85,6 +97,36 @@ buffer (`Backend::None`), which is correct but loses desktop integration.
 `lib.rs` and `window.rs` already gate on `unix, not(macos)` and pick up the
 BSDs for free. Verified: `cargo check --target x86_64-unknown-freebsd` for
 `client-gpu` completes on the pinned 1.98.0 toolchain.
+
+## Audio and voice backends
+
+Audio is platform code, not a bundled library, so every shipped lane plays
+through whatever the OS already provides (`client-app/src/audio_out.rs`):
+
+| OS | Playback probe order | Forced selection |
+| --- | --- | --- |
+| Linux | `pw-cat` → `paplay` → `aplay` (PipeWire first, then the PulseAudio-compat layer, then raw ALSA) | `--audio-sink pipewire\|alsa` (`paplay` is auto-probe only) |
+| macOS | CoreAudio `AudioQueue` (`coreaudio` sink) | `--audio-sink coreaudio` |
+| Windows | `winmm.dll` `waveOut*` (`winmm` sink) | `--audio-sink winmm` |
+| anything else | none — only the null sink exists | `--audio-sink null` |
+
+When no native backend opens (headless runner, no device, missing
+`pw-cat`/`paplay`/`aplay`) the probe ends on the null sink and prints one
+warning; it never reports a working sink it does not have. `--audio-wav <path>`
+streams the same mix to a WAV file instead, which is what the hermetic gates
+use.
+
+Opt-in `VCR1` proximity voice (default OFF, see
+[operator-guide.md](operator-guide.md) for the server side) reuses the same
+two stacks:
+
+- **Receive** is the playback sink above, so every lane can hear voice.
+- **Transmit** needs a Linux capture backend: `pw-cat --record`, `parec`, then
+  `arecord`, each writing raw `s16le` mono 48 kHz. No capture backend ships for
+  macOS or Windows in this release, and a Linux host whose probe fails lands on
+  `NullCapture` with one `voice: no microphone capture backend (...)` line. The
+  session stays connected and receive-only rather than failing to join, so a
+  mic problem is never a voice-session failure.
 
 ## End-user installer bundles
 

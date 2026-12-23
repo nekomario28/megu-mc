@@ -29,7 +29,8 @@
     // One-sentence value proposition in the hero.
     valueProp:
       "A Java-free, OpenGL-free Minecraft 1.21.1 server and native wgpu client " +
-      "with Pure Vanilla defaults, opt-in Rich visuals, and zero-JVM mod support.",
+      "with complete Vanilla Survival & Creative parity, 85M-cell worldgen " +
+      "0-diff, GPU Distant LOD, and zero-JVM mod support.",
 
     // Minecraft versions this runtime targets. Currently focused on 1.21.1.
     mcTargets: ["1.21.1"],

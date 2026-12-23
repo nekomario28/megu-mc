@@ -4,6 +4,8 @@
 [`verify.sh`](verify.sh) が持つ（コミット前に通す唯一の手順で、段の順序もそこにある）。
 ここは段と前提クラスを説明し、一覧を写さない。
 
+対象範囲は Megu `v0.1.0-beta.19`（2026-12-23）、Minecraft `1.21.1`（Protocol 767）です。
+
 まず何が動くかを知りたいときは `python3 tools/dev_check.py`
 （ビルドもDLもせず、`OK`/`MISSING`/`NOT_CHECKED`/`ERROR` と次に打つコマンドを出す）。
 道具の案内は [tools/README.md](../tools/README.md)。
@@ -38,6 +40,22 @@ gate の配線と exit contract であって、実ツールの正しさではな
 `tools/cargo_test_contract.py`（実行件数の下限・`#[ignore]` の上限・`FAILED` 要約＋exit 0 を赤にする）
 で、`verify.sh` の graphics 段と adapter の絞り込み段がこれを通る。
 
+## live E2E（ビルド済みバイナリが要る段）
+
+T0/T1 の緑が「ゲームが遊べる」を意味しないので、出荷物のバイナリを実際に起動する段を別に持つ。
+4本とも `--self-test` は hermetic（jar もバイナリも要らず、fixture を temp に組んで配線と exit contract を固定する）で、
+live 側だけが出荷物を要求する。
+
+| harness | live 側で確かめること | 前提 | 2026-12-23 の実測 |
+|---|---|---|---|
+| `survival_creative_100_e2e.py` | protocol 767 の login → configuration → play を実サーバーに対して走らせ、クリエイティブ slot 変更・破壊 START・プレイヤーメニューの craft と統計/レシピ解放・`handleClientCommand`・SP 一時停止・保存再読込までを通す | `--bin <megu>`、レシピ/進捗の `datapacks/`、別 checkout のバイナリなら `--assets-dir` | **57/57** |
+| `zero_setup_singleplayer_test.py` | `config_packets.bin` も生成 assets も無い状態で、サーバーが datapack から configuration stream と物理事実を合成して起動できること | `MEGU_ZERO_SETUP_BIN`・`MEGU_ZERO_SETUP_JAR`・`MEGU_ZERO_SETUP_BLOCKS_JSON` | **20/20** |
+| `mod_compat_live_e2e.py` | 出荷物の `megu-mod-check` が Python 参照分類器と field 単位で一致し、その適応結果で出荷物の `megu` が起動すること | `megu`、`megu-mod-check` | **27/27** |
+| `modpack_soak_e2e.py` | 12 JAR の kitchen-sink pack を分類・搭載し、複数クライアントで同時 soak（tick 率と RSS の傾きが閾値を割らないこと）| `--megu-bin`、`--mod-check-bin`、既定 `--clients 4 --duration-sec 8` | **12 Mod / 4 クライアント soak** |
+
+数字は実測の記録で、このページの約束ではない。手元で回すときは同じバイナリと同じ
+datapack を使ってください（違う入力で出た差は harness の欠陥とは限らない）。
+
 ## native 段を新人の smoke にしない理由
 
 - 固定 jar は各自が用意する入力で、再配布しない。EULA 同意も自動では取らない。
@@ -46,7 +64,7 @@ gate の配線と exit contract であって、実ツールの正しさではな
   **参照を作り直す**ときだけ。この2つ（保存済み参照の段／生成段）を混ぜると、
   「jar が無いから何も確かめられない」という誤解になる。
 
-## 測った現在地（この候補の、追跡ファイルのみの export）
+## 測った現在地（2026-11-16 の tracked-only export）
 
 `git archive HEAD` を temp に展開した tracked-only の checkout で、`verify.sh` の Python 段
 （`grep -E '^python3 tests/'` の一覧）を上から順に走らせた結果:
@@ -65,8 +83,7 @@ gate の配線と exit contract であって、実ツールの正しさではな
 [contributor-readiness-2026-11-16](../evidence/review/contributor-readiness-2026-11-16.md) にあり、
 このページには写しません。
 
-`tests/data/biome_probe_1211.tsv` や `tests/data/vanilla_vectors_1211.tsv` のように、生成器の出力でも追跡されていないものがある
-（`git ls-files` と `tools/provenance_check.py --strict-public` が正）。`assets/block_states_1211.json` は `762f312` で jar 生成出力に切替済みで、ビルドと T0 は tracked のままで動く。
+`tests/data/biome_probe_1211.tsv` や `tests/data/vanilla_vectors_1211.tsv` のように、生成器の出力で追跡していないものがある。`assets/**`・`datapacks/vanilla/`・`config_packets.bin` も追跡外で、どのファイルが追跡されているかは `git ls-files` と `tools/provenance_check.py --strict-public` が正。`assets/block_states_1211.json` は `762f312` で jar 生成出力に切り替えたうえで追跡から外しており、追跡ツリーだけでもビルドと T0 段は動く（production は実行時に読む。`tools/provenance_check.py` Gate G2）。
 
 ## 走らせるときの前提
 

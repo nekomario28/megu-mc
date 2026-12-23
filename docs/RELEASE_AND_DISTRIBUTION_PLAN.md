@@ -13,6 +13,21 @@
 
 ---
 
+## 0. 現況 — `v0.1.0-beta.19`（2026-12-23 公開）
+
+| 項目 | 状態 |
+|---|---|
+| GitHub Releases | **公開済み・15 asset**。4 universal bundle（`megu-windows-x64.zip` / `megu-linux-x64.tar.gz` / `megu-linux-arm64.tar.gz` / `megu-macos-universal.tar.gz`）、per-target `megu-installer-*` 4 本（linux-x64 / linux-arm64 / macos-universal / windows-x64.exe）、`megu-bootstrapper.jar`、`megu-integrated.jar`、`megu-prism-1.21.1.zip`、集約 `megu-v0.1.0-beta.19-release-manifest.json`、`megu-v0.1.0-beta.19-sbom.cdx.json`、`SHA256SUMS.txt` と `SHA256SUMS-all.txt` |
+| 公式サイト | `website/site-config.js` は `customDomain: "megu.megumin.tech"` / `releaseTag: "v0.1.0-beta.19"` / `reportApiUrl: "/api/report"` を指す。配信経路は Cloudflare Pages 設定（`website/wrangler.toml` + `website/functions/api/`）と、手動実行のみの GitHub Pages workflow（`.github/workflows/pages.yml`）の 2 本。静的 href が `v0.1.0-beta.19` を直接指すのは `/releases/latest` が prerelease で 404 になるため |
+| Sponsors | `.github/FUNDING.yml` の `github: [nekomario28]` を有効化済み（repo に Sponsor ボタンが出る） |
+| README.ja.md | 追加済み |
+| fast gates | `python3 tools/run_fast_gates.py` — **111/111 PASS**（`GATES` の 110 本 + `tests/live_playability_e2e_test.py` が存在するときの条件付き 1 本） |
+| wiring | `python3 tools/wiring_audit.py --strict --tolerated-unwired tools/wiring_audit_unwired.json` — **17/17 wired, 0 pending** |
+| debt ratchet | `bash tools/debt_ratchet.sh` — 0 超過。lock/rwlock unwrap **0**、workspace `allow(dead_code)` **10** |
+| voice relay | `VCR1` 近接ボイスは **既定 OFF**。`megu-voice-relay` sidecar（`proto/src/bin/voice_relay.rs`、source-buildable・release tarball 非同梱）と、`megu` サーバー内蔵の `MEGU_VOICE_PORT` の 2 経路 |
+
+---
+
 ## 1. License Recommendation — `LGPL-3.0-or-later`
 
 ### 現状（2026-11-22 統一済み）
@@ -117,8 +132,8 @@ for V in 1.21.1 26.3; do
   python3 tools/client_launcher/export_launcher_bundle.py \
     --format prism --mc-version $V \
     --bootstrap-jar dist/boot-$V/megu-bootstrapper.jar \
-    --client-bin target/release/megu-client \
-    --client-sha256 "$(sha256sum target/release/megu-client | cut -d' ' -f1)" \
+    --client-bin target/release/megu-client-gpu \
+    --client-sha256 "$(sha256sum target/release/megu-client-gpu | cut -d' ' -f1)" \
     --out-dir dist/prism-$V
 done
 # → Prism のインスタンスフォルダにコピーして起動（patches/ が mainClass を差し替え）
@@ -148,8 +163,11 @@ Windows `.exe` 名（`megu-client-gpu.exe` 等）も `--gameDir` /
 ### 2.2 GitHub Releases（一次配布）
 
 [.github/workflows/release.yml](../.github/workflows/release.yml) は
-12 target のクロスプラットフォームビルドと、アーカイブごとの
-`tools/release_bundle.py verify` を持つ。公開物の一次形は **4 つの
+5 本の base レーン（`linux-x64` / `linux-arm64` / `windows-x64` /
+`macos-arm64` / `macos-x86_64`）を毎回ビルドし、`include_extra_targets` を
+付けた `workflow_dispatch` でのみ 7 本の追加レーン（musl ×2、musl-client ×2、
+FreeBSD、RISC-V、Windows ARM64 — 合計 12 target）を足す。アーカイブごとに
+`tools/release_bundle.py verify` を通す。公開物の一次形は **4 つの
 universal bundle** で、ターゲット別 tarball は opt-in の追加レーンにだけ付く:
 
 | Platform | 公開 asset | 同梱 binary |
@@ -176,16 +194,20 @@ AppImage / `.msi` / `.dmg` は現行 workflow の成果物ではない（macOS �
 universal `.tar.gz` のみ）。後追いで追加する場合も、まずこの target-dependent
 matrix と矛盾しないことを [tests/release_workflow_test.py](../tests/release_workflow_test.py) で固定する。
 
-- 各リリースに `SHA256SUMS` と `release-manifest.json` を必ず添付
-  （`release_bundle.py verify` が bytes レベルで再検証する）。
+- 各リリースに `SHA256SUMS.txt` と集約 `release-manifest.json` を必ず添付
+  （`release_bundle.py verify` が bytes レベルで再検証する）。`v0.1.0-beta.19`
+  は同じ bytes の `SHA256SUMS-all.txt` も併せて添付している。
 - **SBOM**: `cargo-sbom` / `cargo-cyclonedx` で CycloneDX SBOM を生成し
-  `megu-<ver>.cdx.json` として添付する（サプライチェーン透明性、
-  `deny.toml` の advisory 情報と整合）。
+  `megu-<version>-sbom.cdx.json` として添付する（サプライチェーン透明性、
+  `deny.toml` の advisory 情報と整合）。`v0.1.0-beta.19` は
+  `megu-v0.1.0-beta.19-sbom.cdx.json` を公開済み。
 - 内部 tool binary（`megu-client`, `megu-mod-check`,
-  `megu-world-migrate`, `megu-init`, `megu-admin`）は source-buildable
-  だが現行 release tarball には同梱しない。end-user artifact は上表の
+  `megu-world-migrate`, `megu-init`, `megu-admin`, `megu-voice-relay`）は
+  source-buildable だが現行 release tarball には同梱しない。end-user artifact は上表の
   target-dependent 3/2/1 binary 形だけであり、[tests/release_bundle_test.py](../tests/release_bundle_test.py)
-  と release workflow の両方で検証する。
+  と release workflow の両方で検証する。`megu-voice-relay` を使わない運用者向けに、
+  同じ `VCR1` リレーを `megu` サーバー内蔵で動かす `MEGU_VOICE_PORT`（既定 OFF）も
+  同じバイナリに入っている。
 - コンテナイメージ `megu:<ver>` は GHCR (`ghcr.io/<owner>/megu`)
   へ push。Docker Hub は学生アカウントでも可だが GHCR が無料・連携が楽。
 
@@ -343,6 +365,11 @@ Donation is optional and does not affect features or roadmap.
 - [ ] `bash tests/verify.sh` — 全ゲート PASS
       （`--without-mutations` は mutation campaign のみ skip、
       他は全て実行される）
+- [ ] `python3 tools/run_fast_gates.py` — 111/111 PASS（レポート最終行の
+      `N/N passed`）。条件付きの `tests/live_playability_e2e_test.py` を
+      含めた全件が対象
+- [ ] `bash tools/debt_ratchet.sh` — `debt ratchet: 0 over limit`。
+      lock/rwlock unwrap 0、workspace `allow(dead_code)` 10 が現行の天井
 - [ ] `python3 tools/wiring_audit.py --strict --tolerated-unwired
       tools/wiring_audit_unwired.json` — **17/17 wiring contracts wired,
       0 pending** は達成済み。残る条件は unwired モジュールが全て
@@ -397,8 +424,10 @@ Donation is optional and does not affect features or roadmap.
 
 ### 5.4 Website & community
 
-- [ ] `wrangler pages deploy website`（Cloudflare Pages）で本番デプロイ
-- [ ] GitHub Sponsors 開設 + `.github/FUNDING.yml` の `github:` コメント解除
+- [ ] `wrangler pages deploy website`（Cloudflare Pages）で本番デプロイ。
+      `website/site-config.js` の `customDomain` は `megu.megumin.tech` で確定済みで、
+      ドメインの DNS と Pages/GitHub Pages 側の custom domain 設定だけが手動
+- [x] GitHub Sponsors 開設済み — `.github/FUNDING.yml` は `github: [nekomario28]`
 - [ ] Ko-fi 開設 + `ko_fi:` コメント解除
 - [ ] BOOTH 開設（BOOST 用）
 - [ ] Discussions カテゴリ整備（Help / Mod compat / Ideas）

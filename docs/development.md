@@ -4,6 +4,9 @@
 [specs/README.md](../specs/README.md)、次に進む順序は [specs/ROADMAP.md](../specs/ROADMAP.md)、
 提出条件は [CONTRIBUTING.md](../CONTRIBUTING.md) が正本です。このページは「どう作業するか」だけを持ちます。
 
+対象範囲は Megu `v0.1.0-beta.19`（2026-12-23）、Minecraft `1.21.1`（Protocol 767）です。
+ページ内の件数・コマンドはそのツリーの `main` で測ったものです。
+
 ## 1. 環境
 
 - コマンドはすべてリポジトリ直下から実行します。`cd` を前提にした絶対パスは書きません。
@@ -12,6 +15,7 @@
 - python3 は `tools/` と `tests/` のスクリプトに必要です。
 - Java 21 は**データ生成とnative照合のときだけ**必要です。`cargo build` / `cargo test` 自体は Java を要求しません。
 - 依存crateは `cargo fetch --locked` で取得できます。取得後は `--offline` を付けてネットワークなしでビルドできます（`cargo fetch --offline --locked` が成功することを確認済み）。
+- 並列の `cargo` / `rustc` がメモリを食い潰す機械（複数 worktree・小さめの RAM）では `bash tools/cargo_memsafe.sh <cargo-args>` 経由で実行してください。`flock` のスロット（既定1、`MEGU_CARGO_SLOTS` で変更）で cargo を直列化し、`CARGO_BUILD_JOBS`（既定4）で rustc の並列度を制限します。
 
 ## 2. データと前提
 
@@ -52,10 +56,11 @@ python3 tools/vanilla_data/export_block_registry_assets.py \
 
 `export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table・per-block/item の behaviour fact（`assets/block_behaviour_facts_1211.json`）・per-state の block-entity wire fact（`assets/block_entity_facts_1211.json`）・villager の type/profession registry id と biome→type 表（`assets/villager_type_facts_1211.json`）を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
 
-同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py` が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。block-entity wire fact も同様に `tools/block_entity_facts_from_jar.py` が単体で生成し、prepare の server jar tier（`block_entity_facts`）が `tools/vanilla_block_entity_facts.pin.json` と照合します。villager fact も同様に `tools/villager_type_facts.py` が単体で生成し、prepare の server jar tier（`villager_type_facts`）が `tools/villager_type_facts.pin.json` と照合します。data component の wire bytes も同様に `tools/component_wire_oracle.py` が単体で生成し、prepare の server jar tier（`component_wire_vectors`）が `tools/component_wire_vectors.pin.json` と照合します。
+同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py`（**v8**、artifact の唯一の reader は `src/block_registry.rs`）が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。block-entity wire fact も同様に `tools/block_entity_facts_from_jar.py` が単体で生成し、prepare の server jar tier（`block_entity_facts`）が `tools/vanilla_block_entity_facts.pin.json` と照合します。block の sound group と 23 個の `NoteBlockInstrument` も `tools/block_sound_facts.py`（**v2**、reader は `src/datapack.rs` と `client-gpu/src/block_sound_facts.rs`）が単体で生成し、prepare の server jar tier（`block_sound_facts`）が `tools/block_sound_facts.pin.json` と照合します。villager fact も同様に `tools/villager_type_facts.py` が単体で生成し、prepare の server jar tier（`villager_type_facts`）が `tools/villager_type_facts.pin.json` と照合します。data component の wire bytes も同様に `tools/component_wire_oracle.py` が単体で生成し、prepare の server jar tier（`component_wire_vectors`）が `tools/component_wire_vectors.pin.json` と照合します。
 
 ```sh
 python3 tools/block_behaviour_facts.py --write --jar /path/to/server.jar
+python3 tools/block_sound_facts.py --write --jar /path/to/server.jar
 python3 tools/block_entity_facts_from_jar.py --write --jar /path/to/server.jar
 python3 tools/villager_type_facts.py --write --jar /path/to/server.jar
 python3 tools/component_wire_oracle.py --write --jar /path/to/server.jar
@@ -161,7 +166,7 @@ grep -E '^python3 tests/' tests/verify.sh
   exit 0 でした。`java`/`javac`/`cargo`/`rustc` を 127 で落とした PATH でも同じ結果でした。
   測定した件数・所要時間・生ログは
   [contributor-readiness-2026-11-16](../evidence/review/contributor-readiness-2026-11-16.md)。
-- 現行 CI のデータ生成不要の高速ゲートは `python3 tools/run_fast_gates.py` でまとめて実行できます。
+- 現行 CI のデータ生成不要の高速ゲートは `python3 tools/run_fast_gates.py` でまとめて実行できます（111 本。2026-12-23 の `main` で 111/111 PASS）。
 
 ### T1: Rustのunit／回帰
 
@@ -223,7 +228,8 @@ Java adapterの `cargo check`、mutation（ゲートが赤くなれることの�
 | 地形worldgen（density function・noise・carver） | `src/worldgen.rs`、`src/generation_math.rs`、`src/generation_providers.rs`、`src/generation_leaf_queue.rs`、`src/world_rng.rs` | 生成stageと入力順が契約。数値が動かない変更を「棄却」と読まない（[DESIGN.md](../DESIGN.md#比較の約束)） |
 | 生成コンテキストとfeature | `src/generation_context.rs`、`src/feature.rs`、`src/tree.rs`、`src/flowing_fluid.rs`、`src/generation_payload.rs`、`src/generated_content.rs` | `Gen` の可変borrowと上書きの境界。featureの順序・RNG消費を変えない |
 | 構造物 | `src/structure_pipeline.rs`、`src/structure_placement.rs`、`src/structure_template.rs`、`src/structure_transform.rs`、`src/jigsaw_structures.rs`、`src/template_structures.rs`、`src/single_piece_structures.rs`、`src/stronghold_structures.rs`、`src/end_city_mansion.rs`、`src/fortress_monument.rs`、`src/mineshaft*.rs` | 一部は `include!` で別ファイルから合成されます（例: `structure_pipeline.rs` は `feature.rs` から）。構造物の変更はシンボルで検索してください。 |
-| レジストリ・データ読み込み | `src/block_registry.rs` | `assets/*.json` と `assets/*_1211.bin` の両方に依存 |
+| レジストリ・データ読み込み | `src/block_registry.rs`（`assets/block_behaviour_facts_1211.json` v8 の唯一の reader）、`src/datapack.rs`（`assets/block_sound_facts_1211.json` v2 の唯一の reader） | `assets/*.json` と `assets/*_1211.bin` の両方に依存。どちらの事実表も手で書かず、生成器と digest pin を更新する |
+| 任意機能（音声・claims・modules） | `src/voice_bridge.rs`（`VCR1` リレーの起動時配線）、`server-files/src/claims.rs` と `server-files/src/claims_wire.rs`（claims engine と wire）、`server-files/src/modules_config.rs`（`megu-modules.toml`） | 既定OFFを壊さない。`MEGU_VOICE_PORT` 未設定ならソケットもtick仕事もゼロのまま |
 | 実行時状態・永続化 | `src/tick_queue.rs`、`src/scheduled_ticks.rs`、`src/tick_persistence.rs`、`src/nbt.rs`、`src/chest_loot.rs`、`src/minecart.rs`、`src/spawner.rs`、`src/effects.rs` | 保存・再読込とtick順序を対で確認する |
 | Java／Mod境界 | `src/java_compat.rs`、`src/landing.rs`、`compat/` | jarは取得のみ。同梱しない |
 
@@ -270,5 +276,6 @@ git commit -s -- <path>... # DCO。共有indexの他人の変更を巻き込ま�
 ```
 
 - 生成物、`*.jar`、`*.class`、マッピング、`world_overlay.bin`、`.env` をコミットしない。
-- 変更したdocの相対リンクとアンカーを確認する。
+- `bash tools/debt_ratchet.sh`（凍結した上限）と `bash tools/clippy_ratchet.sh`（ルート＋14クレート0警告）を回す。数が増えていたら自分の変更が原因かを先に確かめる。
+- 変更した doc の相対リンクとアンカーは `python3 tools/docs_link_audit.py`（`docs/**/*.md` と README が対象）、doc と実装の食い違いは `python3 tools/docs_sync_audit.py --strict` で確認する。
 - 検証していないことを「確認済み」と書かない。実行しなかったコマンドは、依存（jar、EULA、depsgx、時間）とともに残す。

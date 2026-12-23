@@ -43,7 +43,7 @@ APIの名前だけで互換とせず、引数、オブジェクト同一性、�
 
 ## 実装済みの核と今後の目標
 
-現在の核は、[固定判定の単一エントリキャッシュ](src/cached_lookup.rs)、かまどへの適用、および[着地操作](src/landing.rs)と[単一JVM所有処理](src/java_compat.rs)である。指定Seed ProtectのFabric／NeoForge版は、通常のプレイヤー・成牛着地経路に接続している。`src/` の実際のモジュール境界とownerは[開発ガイド](docs/development.md#5-ソースの歩き方)に列挙する。
+この原則を最初に適用した核は、[固定判定の単一エントリキャッシュ](src/cached_lookup.rs)、かまどへの適用、および[着地操作](src/landing.rs)と[単一JVM所有処理](src/java_compat.rs)である。指定Seed ProtectのFabric／NeoForge版は、通常のプレイヤー・成牛着地経路に接続している。`v0.1.0-beta.19` では同じ原則が `megu_core`・`megu_proto`・`state_store`・`client_port` の共有 primitive として広がっている（[着地状況](#着地状況-v010-beta19-2026-12-23)）。`src/` の実際のモジュール境界とownerは[開発ガイド](docs/development.md#5-ソースの歩き方)に列挙する。
 
 全操作への共通化、一般的な休止・起床、region actor、任意Modに必要なJava状態モデルは今後の目標。現行の粗いゲーム更新周期と生成の不足を修復しながら、この原則を個別の操作で検証する。[Mod互換の段階設計](specs/mod-compatibility/README.md)が対応範囲を定める。
 
@@ -104,7 +104,7 @@ world生成の一致を測るときは、次の三つを先に確かめる。ど
 
 ## 追加の設計原則と芋づる式ケイパビリティ
 
-既存の 4 原則（省略の契約、Rust 状態所有、Mod 介入境界、同条件比較）の土台として、以下の 7 原則を段階的に導入する。これらは個別の最適化ではなく、**1 つの土台を整えることで複数の機能・性能・安全性が連鎖的に解放される**構造を狙う。なお、以下には Alpha 5 で着手済みの部分と Alpha 6 以降の構造計画を含む。
+既存の 4 原則（省略の契約、Rust 状態所有、Mod 介入境界、同条件比較）の土台として、以下の 7 原則を段階的に導入する。これらは個別の最適化ではなく、**1 つの土台を整えることで複数の機能・性能・安全性が連鎖的に解放される**構造を狙う。なお、以下には `v0.1.0-beta.19`（2026-12-23）で着地済みの部分と `0.1.0` 後に残る構造計画を含む。どの primitive が着地済みかは[脱ハードコード設計図](#脱ハードコード数式化データ駆動の設計図)の status 表が持つ。
 
 | # | 設計原則 | 具体化する構造 | 芋づる式に解放される機能・利点 |
 |---|---|---|---|
@@ -131,7 +131,7 @@ world生成の一致を測るときは、次の三つを先に確かめる。ど
   4. **3 段階の安全ロード（Full / 独立機能のみ除外する Partial / 破壊領域は Fail-Closed Block）**: 独立した任意機能（未導入 Mod 連携・他版アイテム参照レシピ・任意演出など、ワールド保存やコア挙動を壊さない単位）だけが非対応な場合は**未対応機能だけを除外してロードし、除外一覧を Diff／インスペクタへ透明表示**する。一方、`worldgen_epoch` 不一致・コアブロック／保存形式欠損・コア挙動改変は絶対に部分ロードせず、原因参照（クラス／ID／機能）を特定して起動前に止める。
 - **単一バイナリとモード別プロファイル自動切替**: JVM ゼロ＋インプロセスソフトリロードを前提とするため独立した重いランチャーアプリは持たず、本体内プロファイル切替（将来必要時は極薄ブートストラッパ）で完結させる。通常サバイバル以外のマルチ／アーケード入室時は、不変世代プロファイル（`mod_profile_tx`）でゲームプレイ改変系 Mod のみを非破壊で一時隔離し（日本語化・音・キー設定は維持）、退出時に元環境へ自動復帰する。
 
-### 構造的に間違いが起きない型・所有権・共通抽象の規約（Alpha 6 以降）
+### 構造的に間違いが起きない型・所有権・共通抽象の規約（`0.1.0` 以降の規約）
 
 「気をつけて書く」運用を廃し、**内側 Rust（不正状態を型で表現不能にする）× 外側 Go（最小契約・単一所有者・明示予算・黙殺ゼロ）**を具体的な型と共通抽象へ落とし込む：
 
@@ -150,15 +150,29 @@ world生成の一致を測るときは、次の三つを先に確かめる。ど
 4. **6 大汎用高速カーネルへの自動ルーティング（専用 Mod 実装の汎用化）**:
    - Create・料理・魔法・戦闘・飛行船などの既存高速実装を「個別 Mod 専用の別世界」に閉じ込めず、ホットパスの性能（密配列・整数 ID・定常 0 CPU スリープ）を 100% 維持したまま **6 大汎用カーネル**（① `GraphNetworkKernel`：連結成分＆定常スリープ網、② `DueProcessKernel`：`DueMachineQueue` イベント駆動加工・輸送、③ `Subworld6DofKernel`：移動ボクセル格子＆乗客追従、④ `ConservationPort<K>`：保存則付き Item/Fluid/Energy/Gas/Mana 転送、⑤ `TrackGraphKernel`：曲線軌道＆閉塞信号、⑥ `TimelineActionKernel`：詠唱・コンボ・儀式・VFX/ANM タイムライン）へ昇格する。
    - **Mod Kernel Router**: Mod 名のハードコード分岐ではなく、`StructuralInspector`＋Layer 1 バイトコード抽出が生成した統一 Mod IR の構造特徴（グラフ属性・加工レシピ・移動体・Capability ポート・軌道・タイムライン）から該当カーネルへ自動ルーティングする。Create 等の既存アダプタも同じ汎用カーネルへ薄い宣言プロファイルとしてルーティングし、性能劣化なしで他 Mod 群を同じ高速経路へ合流させる。
-   - あわせて **階層空間 Merkle Diff（32×32 Region Merkle 集約→`CKH1`）**、**0 バイト暗黙 Index Buffer 前提の 16〜24B GPU Vertex Pulling（S1）**、**WASI 0.2/WIT＋Fuel×Epoch デュアル予算サンドボックス**、**公開鍵基準のブラインド E2EE リレー＋QUIC 接続移行**を Alpha 6〜8 の共通土台として採用する。
+   - あわせて **階層空間 Merkle Diff（32×32 Region Merkle 集約→`CKH1`）**、**0 バイト暗黙 Index Buffer 前提の 16〜24B GPU Vertex Pulling（S1）**、**WASI 0.2/WIT＋Fuel×Epoch デュアル予算サンドボックス**、**公開鍵基準のブラインド E2EE リレー＋QUIC 接続移行**を `0.1.0` 以降の共通土台として採用する。
 
 ---
 
 ## 脱ハードコード・数式化・データ駆動の設計図
 
-`alpha5/integration`（446 Rust ファイル・833,146 行）を対象とした脱ハードコード監査（`ALPHA5-AUDIT-SOL62-DEHARDCODE-FORMULA-DESIGN`）に基づき、手書き分岐・重複テーブル・固定スパン仮定を「即時修正すべき Tier A」と「Alpha 6 の構造移行である Tier B」に分けて管理する。
+脱ハードコード監査（`ALPHA5-AUDIT-SOL62-DEHARDCODE-FORMULA-DESIGN`）は `alpha5/integration` 時点のツリーに対して起票され、手書き分岐・重複テーブル・固定スパン仮定を「即時修正すべき Tier A」と「`0.1.0` 後の構造移行である Tier B」に分けて管理している。現在の `v0.1.0-beta.19`（2026-12-23）では、下の Tier A／Tier B が名指ししていた重複の多くが**単一の共有 primitive** として着地済みで、残るのは mod 実行・休止／起床・live 性能の側である。
 
-### Tier A · 高 ROI・局所リファクタ（Alpha 5 後半〜先行着手）
+### 着地状況（`v0.1.0-beta.19`, 2026-12-23）
+
+| 領域 | 着地済み primitive | 何を一本化したか |
+|---|---|---|
+| 共有代数 | `megu_core::block_delta` + `megu_core::merkle_cas` | Delta 保存・差分同期・ゴースト Diff・監査ログ・ロールバックが同じ合成・逆元・Merkle 検証を使う（`merkle_cas` はドメイン分離した葉／内部ノードと `O(k log N)` の差分、LZ4 CAS blob） |
+| ドメイン型 | `megu_core::{dim_pos, slot_coords}` | ディメンション付き座標とスロット空間の型分離。`36 + slot` の生算術はパケット・保存・UI の境界だけに残る |
+| 純粋核 | `megu_core::{pose_ray, xp_curve, dye_and_items, break_progress, entity_sweep}` | 姿勢寸法と視線レイ、XP 累積の閉形式、染料ファミリー導出と色合成、`MiningInputs -> BreakProfile`、衝突 sweep をクライアントとサーバーで共有 |
+| ワイヤ | `megu_core::wire_envelope` + `proto::{chunk_hash_sync, claims_wire, voice_relay}` | マジック・長さ・CRC の検証を単一プリミティブへ集約し、`megu:claims_v1`（双方向・3 タグ）と `megu:voice_v1` の `VCFG` 広告も同じ枠に載る |
+| 世代・監査 | `state_store::{delta_world, audit_log}` | 内容アドレス世代の delta ワールド（`MDW1`、差分ゼロ chunk は 0 バイト）と `AUD1` 監査 WAL |
+| GPU 基底 | `client_port::{compact_vertex, dir_basis, lod}` | 圧縮 vertex packing、6 方向ストライド＋24 回転の方向基底、mesh distance 外の列 LOD（`LodVertex` と `build_lod_column_mesh`） |
+| バニラ事実 | `block_behaviour_facts` **v8**（`src/block_registry.rs`）と `block_sound_facts` **v2**（`src/datapack.rs` / `client-gpu/src/block_sound_facts.rs`） | 手書きの per-block／per-state 表を artifact + digest pin + oracle に置換。v2 は 23 個の `NoteBlockInstrument` と group 署名を持つ |
+
+残る（`0.1.0` 後）: 任意 Java Mixin の実行、汎用の休止・起床契約、region actor、任意 Mod が必要とする Java 状態モデル、第三者実 Modpack の長時間 QA、M3 の equal-work live スループットと 50 ms tick 予算の証明。`src/` の実際のモジュール境界と owner は[開発ガイド](docs/development.md#5-ソースの歩き方)が持つ。
+
+### Tier A · 高 ROI・局所リファクタ（`v0.1.0-beta.19` で着地済み）
 
 1. **A1 · 疎モッドレジストリの全件反復インストール（最優先の不具合修正）**
    - 現状: サーバーが Create 状態（`26,684`〜）と汎用 Mod 状態（`1,000,000`〜）を混載した `MRS1` フレームで先頭 ID を `base` に記録するのに対し、クライアント（`client-gpu/src/live_session.rs`）は `base + 0..131_072` しか探索せず、`base < 868_929` の混載フレームで汎用 Mod ブロックが 1 件も導入されない。
@@ -185,7 +199,7 @@ world生成の一致を測るときは、次の三つを先に確かめる。ど
    - 現状: 3 区間線形の XP 累積をループ加算。
    - 方針: 各区間の `(a, b, n)` から `n*a + b*n*(n-1)/2` の定数時間閉形式で導出し、既存の `f32`／Java 整数挙動と月相 `% 4` / `/ 4` 規約を保持する。
 
-### Tier B · Alpha 6 の構造リファクタ
+### Tier B · `0.1.0` 後の構造リファクタ（一部は着地済み）
 
 1. **B1 · 採掘入力の一元解決と共有物理モジュールの昇格**: `MiningInputs -> break_profile(inputs)` をサーバー・クライアント間で共有し、ツール倍率の食い違い（例: ダイヤ 7 vs 8、ネザライト 8 vs 9）を解消。衝突 sweep は `megu_core::entity_sweep` へ昇格済みで、残る source-share（lighting/brigadier/json）も通常の共有クレートへ移し、衝突・選択・描画形状を型分離する。
 2. **B2 · バージョン別ゲームプレイ事実パックの抽出**: 食料（24/41 行の差異）、燃料、Entity 130 種＋流体例外・耐火リスト、Mob ルート、クリエイティブタブ順をバージョン別 JAR／レポートから密数値列として生成し、1.21.1 と 26.3 のコンポーネント仕様差も吸収する。
@@ -194,7 +208,9 @@ world生成の一致を測るときは、次の三つを先に確かめる。ど
 5. **B5 · Worldgen 気候フォールバックのデータ化と実証済み命令融合**: `worldgen.rs` の 15 アンカー気候フォールバックをバージョンパック／宣言アセットへ移し、5 系統（Scalar / AVX2 / AVX-512）の密度評価器を共通意味定義から生成する（融合はプロファイル実証済み・ビット一致・I-Cache 予算内のみ）。
 6. **B6 · Create Aeronautics 材質ルールのレジストリ revision 単位キャッシュ**: 66 段の文字列部分一致を「完全 ID → タグ／材質 → 互換フォールバック」の検証済み記述子へ移行し、`(canonical_block_id, override_revision)` で O(1) 参照化する。
 
-### 優先度トップ 10（着手順の目安）
+### 優先度トップ 10（起票時の着手順）
+
+以下は起票時の影響／工数と受入条件で、`v0.1.0-beta.19` で着地済みの項目は上の status 表の primitive が、残件は各 gate が固定する。数字は当時の見積りであり、現在の進捗の主張ではない。
 
 | 順位 | 項目 | 影響 / 工数 | 最初の受入条件 |
 |---:|---|---:|---|
