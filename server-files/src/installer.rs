@@ -246,20 +246,87 @@ pub fn detect_prism_instances_dir_for_os(
     }
 }
 
-/// [`detect_minecraft_dir_for_os`] plus the Linux Flatpak fallback: a
-/// `~/.var/app/com.mojang.Minecraft/.minecraft` install wins only when the
-/// standard `~/.minecraft` does not exist. `dir_exists` is injected so
-/// tests decide the filesystem state.
+/// Official Minecraft Launcher runtime files written exclusively by the
+/// launcher itself (never by `megu-installer`). When both `~/.minecraft` and
+/// Flatpak `~/.var/app/com.mojang.Minecraft/.minecraft` exist on Linux, their
+/// newest mtime breaks the tie toward the launcher the player actually uses.
+const OFFICIAL_LAUNCHER_ACTIVITY_FILES: &[&str] = &[
+    "launcher_log.txt",
+    "launcher_cef_log.txt",
+    "launcher_accounts.json",
+    "launcher_product_state.json",
+    "bootstrap_log.txt",
+    "launcher_ui_state.json",
+];
+
+/// Prism Launcher runtime files inside the Prism data directory (parent of
+/// `instances/`) used to break ties between standard XDG and Flatpak installs.
+const PRISM_LAUNCHER_ACTIVITY_FILES: &[&str] = &[
+    "PrismLauncher-0.log",
+    "prismlauncher.cfg",
+    "accounts.json",
+];
+
+fn latest_activity_mtime(dir: &Path, markers: &[&str]) -> Option<std::time::SystemTime> {
+    markers
+        .iter()
+        .filter_map(|name| std::fs::metadata(dir.join(name)).ok())
+        .filter_map(|meta| meta.modified().ok())
+        .max()
+}
+
+/// [`detect_minecraft_dir_for_os`] plus Linux Flatpak detection with an
+/// activity tie-breaker: if `~/.minecraft` is absent and the Flatpak directory
+/// exists, Flatpak wins; if both exist, Flatpak wins when its injected
+/// activity timestamp is strictly newer (including `Some` vs `None`).
+pub fn resolve_minecraft_dir_with_activity<T: Ord>(
+    os: OsKind,
+    home: &Path,
+    appdata: Option<&Path>,
+    dir_exists: impl Fn(&Path) -> bool,
+    activity: impl Fn(&Path) -> Option<T>,
+) -> PathBuf {
+    let standard = detect_minecraft_dir_for_os(os, home, appdata);
+    if os == OsKind::Linux {
+        let flatpak = home.join(FLATPAK_MINECRAFT_DIR);
+        if dir_exists(&flatpak)
+            && (!dir_exists(&standard) || activity(&flatpak) > activity(&standard))
+        {
+            return flatpak;
+        }
+    }
+    standard
+}
+
+/// [`detect_minecraft_dir_for_os`] plus the Linux Flatpak fallback when the
+/// standard `~/.minecraft` does not exist. `dir_exists` is injected so tests
+/// decide the filesystem state.
 pub fn resolve_minecraft_dir(
     os: OsKind,
     home: &Path,
     appdata: Option<&Path>,
     dir_exists: impl Fn(&Path) -> bool,
 ) -> PathBuf {
-    let standard = detect_minecraft_dir_for_os(os, home, appdata);
-    if os == OsKind::Linux && !dir_exists(&standard) {
-        let flatpak = home.join(FLATPAK_MINECRAFT_DIR);
-        if dir_exists(&flatpak) {
+    resolve_minecraft_dir_with_activity(os, home, appdata, dir_exists, |_| Option::<u64>::None)
+}
+
+/// [`detect_prism_instances_dir_for_os`] plus Linux Flatpak detection for
+/// `org.prismlauncher.PrismLauncher` with an activity tie-breaker when both
+/// native and Flatpak installs exist.
+pub fn resolve_prism_instances_dir_with_activity<T: Ord>(
+    os: OsKind,
+    home: &Path,
+    appdata: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    dir_exists: impl Fn(&Path) -> bool,
+    activity: impl Fn(&Path) -> Option<T>,
+) -> PathBuf {
+    let standard = detect_prism_instances_dir_for_os(os, home, appdata, xdg_data_home);
+    if os == OsKind::Linux {
+        let flatpak = home.join(FLATPAK_PRISM_INSTANCES_DIR);
+        if dir_exists(&flatpak)
+            && (!dir_exists(&standard) || activity(&flatpak) > activity(&standard))
+        {
             return flatpak;
         }
     }
@@ -275,17 +342,12 @@ pub fn resolve_prism_instances_dir(
     xdg_data_home: Option<&Path>,
     dir_exists: impl Fn(&Path) -> bool,
 ) -> PathBuf {
-    let standard = detect_prism_instances_dir_for_os(os, home, appdata, xdg_data_home);
-    if os == OsKind::Linux && !dir_exists(&standard) {
-        let flatpak = home.join(FLATPAK_PRISM_INSTANCES_DIR);
-        if dir_exists(&flatpak) {
-            return flatpak;
-        }
-    }
-    standard
+    resolve_prism_instances_dir_with_activity(os, home, appdata, xdg_data_home, dir_exists, |_| {
+        Option::<u64>::None
+    })
 }
 
-/// [`resolve_minecraft_dir`] over the live process environment.
+/// [`resolve_minecraft_dir_with_activity`] over the live process environment.
 pub fn detect_minecraft_dir() -> io::Result<PathBuf> {
     let home = home_dir().ok_or_else(|| {
         io::Error::new(
@@ -293,15 +355,17 @@ pub fn detect_minecraft_dir() -> io::Result<PathBuf> {
             "cannot locate the user home directory (set HOME/USERPROFILE)",
         )
     })?;
-    Ok(resolve_minecraft_dir(
+    Ok(resolve_minecraft_dir_with_activity(
         host_os_kind(),
         &home,
         env_dir("APPDATA").as_deref(),
         |dir| dir.is_dir(),
+        |dir| latest_activity_mtime(dir, OFFICIAL_LAUNCHER_ACTIVITY_FILES),
     ))
 }
 
-/// [`resolve_prism_instances_dir`] over the live process environment.
+/// [`resolve_prism_instances_dir_with_activity`] over the live process
+/// environment.
 pub fn detect_prism_instances_dir() -> io::Result<PathBuf> {
     let home = home_dir().ok_or_else(|| {
         io::Error::new(
@@ -309,12 +373,16 @@ pub fn detect_prism_instances_dir() -> io::Result<PathBuf> {
             "cannot locate the user home directory (set HOME/USERPROFILE)",
         )
     })?;
-    Ok(resolve_prism_instances_dir(
+    Ok(resolve_prism_instances_dir_with_activity(
         host_os_kind(),
         &home,
         env_dir("APPDATA").as_deref(),
         env_dir("XDG_DATA_HOME").as_deref(),
         |dir| dir.is_dir(),
+        |dir| {
+            dir.parent()
+                .and_then(|root| latest_activity_mtime(root, PRISM_LAUNCHER_ACTIVITY_FILES))
+        },
     ))
 }
 
@@ -1355,6 +1423,42 @@ mod tests {
         assert_eq!(
             resolve_minecraft_dir(OsKind::Linux, home, None, |_| true),
             home.join(".minecraft")
+        );
+        // When both exist, newer launcher activity wins (e.g. an active
+        // Flatpak Official Launcher alongside a stale ~/.minecraft).
+        let flatpak_mc = home.join(".var/app/com.mojang.Minecraft/.minecraft");
+        assert_eq!(
+            resolve_minecraft_dir_with_activity(
+                OsKind::Linux,
+                home,
+                None,
+                |_| true,
+                |p| if p == flatpak_mc { Some(200u64) } else { Some(100u64) }
+            ),
+            flatpak_mc
+        );
+        assert_eq!(
+            resolve_minecraft_dir_with_activity(
+                OsKind::Linux,
+                home,
+                None,
+                |_| true,
+                |p| if p == flatpak_mc { Some(100u64) } else { Some(200u64) }
+            ),
+            home.join(".minecraft")
+        );
+        let flatpak_prism =
+            home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances");
+        assert_eq!(
+            resolve_prism_instances_dir_with_activity(
+                OsKind::Linux,
+                home,
+                None,
+                None,
+                |_| true,
+                |p| if p == flatpak_prism { Some(200u64) } else { None }
+            ),
+            flatpak_prism
         );
         let xdg = Path::new("/xdg");
         assert_eq!(

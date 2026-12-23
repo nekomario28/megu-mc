@@ -1038,10 +1038,33 @@ with socket.socket() as listener:
         if sys.platform == "win32":
             expected = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / ".minecraft"
         flatpak = Path.home() / ".var/app/com.mojang.Minecraft/.minecraft"
-        if (sys.platform not in ("win32", "darwin")
-                and not (Path.home() / ".minecraft").is_dir() and flatpak.is_dir()):
-            expected = flatpak
+        if sys.platform not in ("win32", "darwin") and flatpak.is_dir():
+            std = Path.home() / ".minecraft"
+            markers = (
+                "launcher_log.txt", "launcher_cef_log.txt", "launcher_accounts.json",
+                "launcher_product_state.json", "bootstrap_log.txt", "launcher_ui_state.json",
+            )
+            def _act(d):
+                mtimes = [(d / n).stat().st_mtime_ns for n in markers if (d / n).is_file()]
+                return max(mtimes) if mtimes else None
+            if not std.is_dir() or (_act(flatpak) is not None and (_act(std) is None or _act(flatpak) > _act(std))):
+                expected = flatpak
         self.assertEqual(Path(detected.stdout.strip()), expected)
+        if sys.platform not in ("win32", "darwin"):
+            fake_home = self.root / "fake-home-flatpak-active"
+            fake_std = fake_home / ".minecraft"
+            fake_fp = fake_home / ".var/app/com.mojang.Minecraft/.minecraft"
+            fake_std.mkdir(parents=True)
+            fake_fp.mkdir(parents=True)
+            (fake_std / "launcher_log.txt").write_text("old\n", encoding="utf-8")
+            os.utime(fake_std / "launcher_log.txt", (1_700_000_000, 1_700_000_000))
+            (fake_fp / "launcher_log.txt").write_text("new\n", encoding="utf-8")
+            os.utime(fake_fp / "launcher_log.txt", (1_750_000_000, 1_750_000_000))
+            env = dict(os.environ, HOME=str(fake_home))
+            res = subprocess.run(
+                [sys.executable, str(TOOLS / "gen_launcher_profile.py"), "--detect-minecraft-dir"],
+                capture_output=True, text=True, check=True, env=env)
+            self.assertEqual(Path(res.stdout.strip()), fake_fp)
         self.assertFalse((self.root / "versions").exists())
 
 

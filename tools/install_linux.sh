@@ -388,10 +388,43 @@ if [ "$#" -eq 0 ]; then
     set -- client
 fi
 
-# Detect standard ~/.minecraft or Flatpak ~/.var/app/com.mojang.Minecraft/.minecraft
+# Return the most recently modified Official Launcher runtime file inside $1
+# (written exclusively by the launcher itself, never by megu-installer).
+newest_launcher_marker() {
+    _dir="$1"
+    _best=""
+    for _f in \
+        launcher_log.txt \
+        launcher_cef_log.txt \
+        launcher_accounts.json \
+        launcher_product_state.json \
+        bootstrap_log.txt \
+        launcher_ui_state.json; do
+        _p="${_dir}/${_f}"
+        if [ -f "$_p" ]; then
+            if [ -z "$_best" ] || [ -n "$(find "$_p" -prune -newer "$_best" 2>/dev/null)" ]; then
+                _best="$_p"
+            fi
+        fi
+    done
+    printf '%s' "$_best"
+}
+
+# Detect standard ~/.minecraft or active Flatpak ~/.var/app/com.mojang.Minecraft/.minecraft
 MC_DIR="${HOME}/.minecraft"
-if [ ! -d "$MC_DIR" ] && [ -d "${HOME}/.var/app/com.mojang.Minecraft/.minecraft" ]; then
-    MC_DIR="${HOME}/.var/app/com.mojang.Minecraft/.minecraft"
+FLATPAK_MC_DIR="${HOME}/.var/app/com.mojang.Minecraft/.minecraft"
+if [ -d "$FLATPAK_MC_DIR" ]; then
+    if [ ! -d "$MC_DIR" ]; then
+        MC_DIR="$FLATPAK_MC_DIR"
+    else
+        _std_marker="$(newest_launcher_marker "$MC_DIR")"
+        _fp_marker="$(newest_launcher_marker "$FLATPAK_MC_DIR")"
+        if [ -n "$_fp_marker" ]; then
+            if [ -z "$_std_marker" ] || [ -n "$(find "$_fp_marker" -prune -newer "$_std_marker" 2>/dev/null)" ]; then
+                MC_DIR="$FLATPAK_MC_DIR"
+            fi
+        fi
+    fi
 fi
 
 if [ "$1" = "client" ]; then

@@ -5844,8 +5844,8 @@ fn gui_completion_message(cli: &Cli) -> String {
             cli.mc_version.id()
         ),
         Command::Client => format!(
-            "Installed Megu for Minecraft {}.\n\nOpen the Minecraft Launcher, pick the \
-             version \"Megu ({})\" and press Play.",
+            "Installed Megu for Minecraft {}.\n\nOpen the Minecraft Launcher (close and reopen it \
+             if already open), pick the version \"Megu ({})\" and press Play.",
             cli.mc_version.id(),
             cli.mc_version.id()
         ),
@@ -6070,6 +6070,7 @@ fn run_with_auto_fetch(cli: &Cli, allow_auto_fetch: bool) -> std::io::Result<()>
                 Some(dir) => dir.clone(),
                 None => installer::detect_minecraft_dir()?,
             };
+            progress.log(&format!("Target launcher folder: {}", mc_dir.display()));
             ensure_runtime_data_with_progress(cli, &mc_dir, progress)?;
             let mut bootstrap_jar =
                 auto_discover_sibling(&cli.bootstrap_jar, "megu-bootstrapper.jar");
@@ -6545,20 +6546,22 @@ for rb in mode_buttons:
     rb.configure(command=on_mode_change)
 chk_eula.configure(command=update_controls)
 
-def completion_text(m):
+def completion_text(m, target):
+    folder = f"\n\nInstall folder: {target}" if target else ""
     if m == "uninstall":
-        return "Uninstalled Megu for Minecraft 1.21.1."
+        return f"Uninstalled Megu for Minecraft 1.21.1.{folder}"
     if m == "client":
         return (
-            "Installed Megu for Minecraft 1.21.1.\n\n"
-            'Open the Minecraft Launcher, pick the version "Megu (1.21.1)" and press Play.'
+            f"Installed Megu for Minecraft 1.21.1.{folder}\n\n"
+            "Open the Minecraft Launcher (close and reopen it if it is already open), "
+            'pick the version "Megu (1.21.1)" and press Play.'
         )
     if m == "prism":
         return (
-            "Installed Megu for Minecraft 1.21.1.\n\n"
+            f"Installed Megu for Minecraft 1.21.1.{folder}\n\n"
             'Open Prism Launcher, pick the instance "Megu-1.21.1" and press Launch.'
         )
-    return f"Installed Megu ({m}) for Minecraft 1.21.1."
+    return f"Installed Megu ({m}) for Minecraft 1.21.1.{folder}"
 
 def poll_install():
     q = state["q"]
@@ -6602,7 +6605,7 @@ def poll_install():
             result[0] = "GUI_HANDLED|0"
             btn_cancel.configure(text="Close")
             btn_install.configure(text="Installed", state="disabled")
-            messagebox.showinfo("Megu Installer", completion_text(m))
+            messagebox.showinfo("Megu Installer", completion_text(m, dir_var.get().strip()))
             root.destroy()
             return
         else:
@@ -6945,14 +6948,16 @@ $timer.Add_Tick({
             $lblPct.Text = "100%"
             $lblStatus.Text = "Installation complete!"
             $script:guiExit = "GUI_HANDLED|0"
+            $targetDir = $txtDir.Text.Trim()
+            $folderNote = if ($targetDir) { "`n`nInstall folder: $targetDir" } else { "" }
             $msg = if ($m -eq "uninstall") {
-                "Uninstalled Megu for Minecraft 1.21.1."
+                "Uninstalled Megu for Minecraft 1.21.1.$folderNote"
             } elseif ($m -eq "client") {
-                "Installed Megu for Minecraft 1.21.1.`n`nOpen the Minecraft Launcher, pick the version `"Megu (1.21.1)`" and press Play."
+                "Installed Megu for Minecraft 1.21.1.$folderNote`n`nOpen the Minecraft Launcher (close and reopen it if it is already open), pick the version `"Megu (1.21.1)`" and press Play."
             } elseif ($m -eq "prism") {
-                "Installed Megu for Minecraft 1.21.1.`n`nOpen Prism Launcher, pick the instance `"Megu-1.21.1`" and press Launch."
+                "Installed Megu for Minecraft 1.21.1.$folderNote`n`nOpen Prism Launcher, pick the instance `"Megu-1.21.1`" and press Launch."
             } else {
-                "Installed Megu ($m) for Minecraft 1.21.1."
+                "Installed Megu ($m) for Minecraft 1.21.1.$folderNote"
             }
             [System.Windows.Forms.MessageBox]::Show($msg, "Megu Installer", "OK", "Information") | Out-Null
             $form.Close()

@@ -55,8 +55,32 @@ def build_jar(out_dir):
         return jar
 
 
+_OFFICIAL_LAUNCHER_ACTIVITY_FILES = (
+    "launcher_log.txt",
+    "launcher_cef_log.txt",
+    "launcher_accounts.json",
+    "launcher_product_state.json",
+    "bootstrap_log.txt",
+    "launcher_ui_state.json",
+)
+
+
+def _launcher_activity_mtime(directory: Path):
+    newest = None
+    for name in _OFFICIAL_LAUNCHER_ACTIVITY_FILES:
+        marker = directory / name
+        try:
+            if marker.is_file():
+                mtime = marker.stat().st_mtime_ns
+                if newest is None or mtime > newest:
+                    newest = mtime
+        except OSError:
+            continue
+    return newest
+
+
 def detect_minecraft_dir():
-    """Return the OS-standard .minecraft directory without touching the real home."""
+    """Return the active OS-standard .minecraft directory without touching the real home."""
     if sys.platform == "win32" or os.name == "nt":
         appdata = os.environ.get("APPDATA")
         if appdata:
@@ -65,9 +89,13 @@ def detect_minecraft_dir():
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "minecraft"
     standard = Path.home() / ".minecraft"
-    if not standard.is_dir():
-        flatpak = Path.home() / ".var/app/com.mojang.Minecraft/.minecraft"
-        if flatpak.is_dir():
+    flatpak = Path.home() / ".var/app/com.mojang.Minecraft/.minecraft"
+    if flatpak.is_dir():
+        if not standard.is_dir():
+            return flatpak
+        fp_mtime = _launcher_activity_mtime(flatpak)
+        std_mtime = _launcher_activity_mtime(standard)
+        if fp_mtime is not None and (std_mtime is None or fp_mtime > std_mtime):
             return flatpak
     return standard
 

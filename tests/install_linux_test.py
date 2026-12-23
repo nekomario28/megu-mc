@@ -31,7 +31,7 @@ UNIFIED_TARGETS = ("linux-x64", "linux-arm64")
 REAL_TOOLS = (
     "sh", "env", "grep", "mktemp", "tar", "gzip", "awk", "sha256sum",
     "mkdir", "cp", "mv", "ln", "chmod", "rm", "rmdir", "cat", "tr", "sed",
-    "dirname", "sleep", "test", "date", "readlink", "ls",
+    "dirname", "sleep", "test", "date", "readlink", "ls", "find",
 )
 TOOL_DIRS = ("/usr/bin", "/bin", "/usr/local/bin", "/sbin", "/usr/sbin")
 
@@ -957,6 +957,42 @@ class InstallLinuxLauncherArgsTest(unittest.TestCase):
             self.assertEqual(
                 os.readlink(user_bin / "megu"), "/usr/local/bin/custom-megu"
             )
+
+    def test_prefers_more_recently_active_flatpak_launcher_dir(self):
+        """When both ~/.minecraft and Flatpak ~/.var/app/com.mojang.Minecraft/.minecraft
+        exist, install_linux.sh targets Flatpak if its launcher logs are newer."""
+        with tempfile.TemporaryDirectory(prefix="megu-install-flatpak-") as tmp:
+            work = Path(tmp)
+            home = work / "home"
+            std_mc = home / ".minecraft"
+            fp_mc = home / ".var" / "app" / "com.mojang.Minecraft" / ".minecraft"
+            std_mc.mkdir(parents=True)
+            fp_mc.mkdir(parents=True)
+            old_log = std_mc / "launcher_log.txt"
+            old_log.write_text("old native launcher\n", encoding="utf-8")
+            os.utime(old_log, (1_700_000_000, 1_700_000_000))
+            new_log = fp_mc / "launcher_log.txt"
+            new_log.write_text("active flatpak launcher\n", encoding="utf-8")
+            os.utime(new_log, (1_750_000_000, 1_750_000_000))
+
+            fixtures = work / "fixtures"
+            fixtures.mkdir()
+            _write_release_fixture(
+                fixtures,
+                "linux-x64",
+                [
+                    ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
+                    ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
+                ],
+            )
+            result, _, _ = run_installer(
+                work, "x86_64", "Linux", "gnu", "curl", None, (), fixtures,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertTrue((fp_mc / "bin" / "megu").is_file())
+            self.assertTrue((fp_mc / "bin" / "megu-client-gpu").is_file())
+            self.assertFalse((std_mc / "bin" / "megu").exists())
 
 
 if __name__ == "__main__":

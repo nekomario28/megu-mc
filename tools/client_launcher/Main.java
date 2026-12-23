@@ -563,13 +563,39 @@ public final class Main {
             return home.resolve("Library").resolve("Application Support").resolve("minecraft");
         }
         Path standard = home.resolve(".minecraft");
-        if (!Files.isDirectory(standard)) {
-            Path flatpak = home.resolve(".var/app/com.mojang.Minecraft/.minecraft");
-            if (Files.isDirectory(flatpak)) {
+        Path flatpak = home.resolve(".var/app/com.mojang.Minecraft/.minecraft");
+        if (Files.isDirectory(flatpak)) {
+            if (!Files.isDirectory(standard)
+                    || launcherActivityMillis(flatpak) > launcherActivityMillis(standard)) {
                 return flatpak;
             }
         }
         return standard;
+    }
+
+    private static long launcherActivityMillis(Path dir) {
+        String[] markers = {
+            "launcher_log.txt",
+            "launcher_cef_log.txt",
+            "launcher_accounts.json",
+            "launcher_product_state.json",
+            "bootstrap_log.txt",
+            "launcher_ui_state.json",
+        };
+        long newest = Long.MIN_VALUE;
+        for (String name : markers) {
+            Path p = dir.resolve(name);
+            if (Files.isRegularFile(p)) {
+                try {
+                    long mtime = Files.getLastModifiedTime(p).toMillis();
+                    if (mtime > newest) {
+                        newest = mtime;
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return newest;
     }
 
     private static void refuseSymlink(Path file) throws IOException {

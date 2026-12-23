@@ -204,11 +204,24 @@ class InstallerCrossOsTest(unittest.TestCase):
         self.assert_version_json(flatpak, "megu-1.21.1")
         self.assertFalse((home / ".minecraft").exists())
 
-        # A present ~/.minecraft always wins over the Flatpak location.
-        (home / ".minecraft").mkdir()
+        # When neither directory has Official Launcher activity files, ~/.minecraft wins.
+        std = home / ".minecraft"
+        std.mkdir()
         self.java("--install", "--mc-version", "26.3",
                   os_name="Linux", user_home=str(home), check=True)
-        self.assert_version_json(home / ".minecraft", "megu-26.3", inherits="26.3")
+        self.assert_version_json(std, "megu-26.3", inherits="26.3")
+
+        # When both exist and Flatpak has newer Official Launcher runtime files
+        # (e.g. an active Flathub install alongside an older ~/.minecraft), Flatpak wins.
+        old_log = std / "launcher_log.txt"
+        old_log.write_text("old native launcher\n", encoding="utf-8")
+        os.utime(old_log, (1_700_000_000, 1_700_000_000))
+        new_log = flatpak / "launcher_log.txt"
+        new_log.write_text("active flatpak launcher\n", encoding="utf-8")
+        os.utime(new_log, (1_750_000_000, 1_750_000_000))
+        self.java("--install", "--mc-version", "26.3",
+                  os_name="Linux", user_home=str(home), check=True)
+        self.assert_version_json(flatpak, "megu-26.3", inherits="26.3")
 
     def test_install_server_scripts_and_eula_never_forced(self):
         server_dir = self.root / "server dir with spaces"
