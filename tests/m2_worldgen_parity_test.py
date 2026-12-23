@@ -1089,6 +1089,20 @@ class ParityProofContracts(unittest.TestCase):
         self.assertFalse((self.tmp / "t.json").exists(),
                          "a rejected run writes no plan")
 
+    def test_tick_zero_freeze_datapack_and_server_properties_prevent_spawn_tick_drift(self):
+        props = m2.server_properties(-4291758)
+        self.assertIn("level-seed=-4291758\n", props)
+        self.assertIn("function-permission-level=3\n", props)
+        seed_dir = self.tmp / "seed-4291758"
+        pack = m2.install_tick_zero_freeze_datapack(seed_dir)
+        meta = json.loads((pack / "pack.mcmeta").read_text())
+        self.assertEqual(meta["pack"]["pack_format"], 48)
+        load_tag = json.loads((pack / "data/minecraft/tags/function/load.json").read_text())
+        self.assertEqual(load_tag["values"], ["m2_tick_zero_freeze:init"])
+        fn_body = (pack / "data/m2_tick_zero_freeze/function/init.mcfunction").read_text()
+        self.assertIn("tick freeze", fn_body)
+        self.assertIn("gamerule spawnChunkRadius 0", fn_body)
+
     def write(self, document, name):
         path = self.tmp / name
         path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")

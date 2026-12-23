@@ -995,8 +995,11 @@ class ConsoleProcess:
 def server_properties(seed, *, level_name="world"):
     """The properties a discovery server runs with: no listener, no players, no tickets.
 
-    The world still generates its own spawn chunks; `prune_world_chunks` narrows the
-    capture to the planned windows afterwards, so both sides produce the same chunk set.
+    `function-permission-level=3` enables the Tick-0 `minecraft:load` freeze
+    datapack installed by `install_tick_zero_freeze_datapack`, so spawn chunks
+    cannot run live leaf-decay or fluid-flow ticks before `Done (` + stdin
+    `tick freeze`. `prune_world_chunks` narrows the capture to the planned
+    windows afterwards, so both sides produce the same chunk set.
     """
     return "".join(f"{line}\n" for line in (
         f"level-name={level_name}",
@@ -1011,7 +1014,43 @@ def server_properties(seed, *, level_name="world"):
         "simulation-distance=2",
         "sync-chunk-writes=true",
         "max-tick-time=-1",
+        "function-permission-level=3",
     ))
+
+
+def install_tick_zero_freeze_datapack(seed_dir, *, level_name="world"):
+    """Install a world datapack that executes `tick freeze` and `gamerule
+    spawnChunkRadius 0` via `#minecraft:load` before tick 1 runs.
+
+    Without this, vanilla 1.21.1 ticks spawn chunks around `(0, 0)` for 1-4
+    server ticks between `Done (` and the stdin `tick freeze` command, causing
+    post-generation fluid flow (`water[level=1]`, `lava[level=2]`) and
+    scheduled `LeavesBlock.tick` distance mutations to pollute the reference
+    worldgen snapshot. The pack touches zero worldgen data.
+    """
+    pack_root = Path(seed_dir) / level_name / "datapacks" / "m2_tick_zero_freeze"
+    tag_dir = pack_root / "data" / "minecraft" / "tags" / "function"
+    fn_dir = pack_root / "data" / "m2_tick_zero_freeze" / "function"
+    tag_dir.mkdir(parents=True, exist_ok=True)
+    fn_dir.mkdir(parents=True, exist_ok=True)
+    (pack_root / "pack.mcmeta").write_text(
+        json.dumps(
+            {
+                "pack": {
+                    "pack_format": 48,
+                    "description": "Freeze ticks at tick 0 for deterministic M2 worldgen capture",
+                }
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    (tag_dir / "load.json").write_text(
+        json.dumps({"values": ["m2_tick_zero_freeze:init"]}, indent=2, sort_keys=True) + "\n"
+    )
+    (fn_dir / "init.mcfunction").write_text("tick freeze\ngamerule spawnChunkRadius 0\n")
+    return pack_root
 
 
 def _locate_answer_count(count):
@@ -1335,6 +1374,7 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
             target.symlink_to(source, target_is_directory=True)
     (seed_dir / "eula.txt").write_text("eula=true\n")
     (seed_dir / "server.properties").write_text(server_properties(seed))
+    install_tick_zero_freeze_datapack(seed_dir)
 
     agent_args = []
     if native_root is not None:
@@ -1375,7 +1415,15 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
                 for win_index, window in enumerate(windows):
                     dim = window["dimension"]
                     dim_id = normalize_id(dim)
-                    win_mark = session.mark()
+                    # Startup spawn-area generation emits overworld DECO lines
+                    # before `Done (`; capture from index 0 on the first
+                    # overworld window so spawn-adjacent windows record their
+                    # complete causal populate order.
+                    win_mark = (
+                        0
+                        if (dim_id == "minecraft:overworld" and dim_id not in dim_decos)
+                        else session.mark()
+                    )
                     for chunk_index, (cx, cz) in enumerate(window_chunks(window)):
                         since = session.mark()
                         session.send(forceload_chunk_command(dim, cx, cz))
