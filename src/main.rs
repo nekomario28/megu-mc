@@ -39363,12 +39363,6 @@ fn load_modules_config_from_dir(dir: &std::path::Path) -> ModulesConfig {
 
 /// The switches every module gate reads. Cloned rather than borrowed so no
 /// caller holds the table's lock across the work a gate guards.
-///
-/// The gates themselves live in the subsystems that own each module
-/// (`container_protection` in the container path, `live_web_map` in the web
-/// exporter, ...); this accessor is the one seam they read, so it is the only
-/// consumer-less item here.
-#[allow(dead_code)]
 fn active_modules_config() -> ModulesConfig {
     modules_config_cell()
         .read()
@@ -39399,8 +39393,8 @@ fn install_modules_config(dir: &std::path::Path) -> ModulesConfig {
     }
     *modules_config_cell()
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = config.clone();
-    config
+        .unwrap_or_else(|e| e.into_inner()) = config;
+    active_modules_config()
 }
 
 /// Boot/reload entry: read `megu-modules.toml` from the process working

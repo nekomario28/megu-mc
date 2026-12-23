@@ -44,7 +44,7 @@ launcher profile; it is **not** required before opening
 `megu-client-gpu`, because the GPU client bootstraps its own Vanilla
 1.21.1 assets (see below).
 
-## Verified v0.1.0-beta.18 feature scope
+## Verified v0.1.0-beta.19 feature scope
 
 Numbers below are what the gates print on `main` (2026-12-23); re-run them on your own release commit rather than trusting this page.
 

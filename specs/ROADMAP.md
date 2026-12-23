@@ -316,9 +316,9 @@ Alpha 6 の構造共通化・Delta 基盤・S1/S2 着地後に拡張するエコ
     - **Claims 双方向 & Seamless Portals**: `megu_proto::claims_wire`（Tag 1/2/3）、既定ビルド対応 C2S `0x12` ネイティブ処理＆Configuration `minecraft:register`、参加／次元切替スナップショット＆6権限永続化、`KeyM` (`key.megu.claims`) 開閉＆ライブ同期、Seamless Portals サーバー側 `PortalProximityTracker`（`RegisterGate`＋`PrefetchHint`/`PrefetchCancel`）。
   - **全 CI / 5 OS リリース緑化**: Windows `\\?\` パス正規化（`native_launcher_qa.py`）、クリーンルーム `scoreboard_criteria` テスト、クリーンルーム `vanilla_mechanics_coverage_audit.py` データ駆動エンチャント判定。
 
-## Post-Beta 18（`main` — `v0.1.0-beta.18` 以降の追加分）
+## Beta 19（`v0.1.0-beta.19` — M2 85M セル 0 差 PASS ＋ GPU 遠景 LOD ＋ バイオーム/洞窟/水中/雨オーディオ ＋ ネイティブ `VCR1` 近接ボイス）
 
-`v0.1.0-beta.18` タグ後に `main` へ入った差分。タグ時点の Beta 18 項目は上の節が持つ。
+`v0.1.0-beta.18` から `v0.1.0-beta.19` にかけて統合・検証完了した項目。タグ時点の Beta 18 項目は上の節が持つ。
 
 - **M2 全範囲ワールド生成 0 差 PASS（2026-12-23）**: `tools/m2_worldgen_parity_proof.py --compare` ＋ `--verify-receipt` で **85,065,728 / 85,065,728 セル・970 チャンク・ブロック差 0・ブロックエンティティ差 0**（6 シード × 3 次元 × 到達可能 63 バイオーム × 34 構造物）。receipt は `/data/m2/unified-full-proof/receipt-unified-pass.json`。**限界**: 一般シードの populate 順は記録／明示入力（`DECO`）で、vanilla の非同期スレッドスケジューラの再現ではない。M3 equal-work live 証明は別建て。
 - **GPU 遠景 LOD**: `LodVertex` ＋ `build_lod_column_mesh`（[client-port/src/lod.rs](../client-port/src/lod.rs)）が柱ごとの top quad と隣接スカートを生成し、`client-gpu` の遅延構築・霧ブレンド `LodTerrainPass` が描画する。色は状態ごとの Vanilla `BlockState.getMapColor` RGB（`assets/map_colors_1211.json` 由来）。`LodManager` は live session の epoch で同期し、`LodMode::Off` では計算ゼロ。

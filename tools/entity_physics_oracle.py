@@ -67,6 +67,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -996,14 +997,14 @@ def disassemble(work: Path, nested: dict[str, bytes], obf_names: list[str]) -> d
 
 
 def require_javap() -> None:
-    if not any((Path(p) / "javap").exists() for p in os.environ.get("PATH", "").split(os.pathsep)):
+    if shutil.which("javap") is None:
         raise SystemExit("entity physics oracle: --extract needs javap (a JDK, not just a JRE)")
 
 
 def extract(jar: Path, mappings_path: Path) -> dict[str, object]:
     """Disassemble the pinned jar and return the deterministic oracle document."""
-    require_javap()
     payload, nested = read_jar(jar)
+    require_javap()
     mappings = load_mappings(mappings_path)
 
     mob = mappings.obf_class("net.minecraft.world.entity.Mob")

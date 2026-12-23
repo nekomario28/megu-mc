@@ -132,10 +132,10 @@ installed result against the installer's own contracts. See
 python3 tools/release_bundle.py build \
     --binary target/release/megu \
     --out-dir dist \
-    --version 0.1.0-beta.18 \
+    --version 0.1.0-beta.19 \
     --target x86_64-unknown-linux-gnu
 python3 tools/release_bundle.py verify \
-    --bundle dist/megu-0.1.0-beta.18-x86_64-unknown-linux-gnu.tar.gz \
+    --bundle dist/megu-0.1.0-beta.19-x86_64-unknown-linux-gnu.tar.gz \
     --manifest dist/release-manifest.json \
     --sums dist/SHA256SUMS
 ```
@@ -156,7 +156,7 @@ Build from a checkout that carries the compile-time tables - the dev tree,
 or the export after step 3:
 
 ```sh
-docker build -f docker/Dockerfile -t megu:0.1.0-beta.18 .
+docker build -f docker/Dockerfile -t megu:0.1.0-beta.19 .
 ```
 
 [docker/Dockerfile](../docker/Dockerfile) is multi-stage: the Rust 1.98.0
@@ -170,15 +170,15 @@ Gate the EULA behaviour before publishing - both must exit non-zero and
 never start the server:
 
 ```sh
-docker run --rm megu:0.1.0-beta.18; test $? -ne 0
-docker run --rm -e EULA=FALSE megu:0.1.0-beta.18; test $? -ne 0
+docker run --rm megu:0.1.0-beta.19; test $? -ne 0
+docker run --rm -e EULA=FALSE megu:0.1.0-beta.19; test $? -ne 0
 ```
 
 Run:
 
 ```sh
 docker run --name megu -e EULA=TRUE -p 25565:25565 \
-    -v megu-data:/data megu:0.1.0-beta.18
+    -v megu-data:/data megu:0.1.0-beta.19
 ```
 
 [docker/entrypoint.sh](../docker/entrypoint.sh) refuses to start without
