@@ -6417,8 +6417,7 @@ mc_dir, prism_dir, srv_dir, portable_dir, installer_exe = (
 )
 root = tk.Tk()
 root.title("Megu Installer — Minecraft 1.21.1")
-root.geometry("560x560")
-root.resizable(False, False)
+root.resizable(True, True)
 
 pad = {"padx": 14, "pady": 5}
 ttk.Label(root, text="Megu Installer", font=("Sans", 13, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
@@ -6466,6 +6465,13 @@ chk_eula = ttk.Checkbutton(
 )
 chk_eula.pack(anchor="w", pady=1)
 
+frame_b = ttk.Frame(root)
+frame_b.pack(side="bottom", fill="x", padx=14, pady=(6, 12))
+btn_cancel = ttk.Button(frame_b, text="Cancel")
+btn_cancel.pack(side="right", padx=(6, 0))
+btn_install = ttk.Button(frame_b, text="Install")
+btn_install.pack(side="right")
+
 frame_p = ttk.LabelFrame(root, text="Progress", padding=(10, 6))
 frame_p.pack(fill="both", expand=True, **pad)
 row_status = ttk.Frame(frame_p)
@@ -6483,7 +6489,7 @@ progress_bar.pack(fill="x", pady=(4, 6))
 
 log_wrap = ttk.Frame(frame_p)
 log_wrap.pack(fill="both", expand=True)
-log_text = tk.Text(log_wrap, height=5, state="disabled", wrap="word", font=("TkFixedFont", 8))
+log_text = tk.Text(log_wrap, height=4, state="disabled", wrap="word", font=("TkFixedFont", 8))
 log_scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=log_text.yview)
 log_text.configure(yscrollcommand=log_scroll.set)
 log_text.pack(side="left", fill="both", expand=True)
@@ -6678,15 +6684,15 @@ def do_cancel():
     root.destroy()
 
 root.protocol("WM_DELETE_WINDOW", do_cancel)
-
-frame_b = ttk.Frame(root)
-frame_b.pack(fill="x", padx=14, pady=10)
-btn_cancel = ttk.Button(frame_b, text="Cancel", command=do_cancel)
-btn_cancel.pack(side="right", padx=(6, 0))
-btn_install = ttk.Button(frame_b, text="Install", command=do_install)
-btn_install.pack(side="right")
+btn_cancel.configure(command=do_cancel)
+btn_install.configure(command=do_install)
 
 update_controls()
+root.update_idletasks()
+req_w = max(580, root.winfo_reqwidth() + 24)
+req_h = max(620, root.winfo_reqheight() + 16)
+root.minsize(req_w, req_h)
+root.geometry(f"{req_w}x{req_h}")
 root.mainloop()
 print(result[0])
 "#;
@@ -6706,7 +6712,7 @@ function Quote-WinArg([string]$Arg) {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Megu Installer — Minecraft 1.21.1"
-$form.Size = New-Object System.Drawing.Size(560, 560)
+$form.ClientSize = New-Object System.Drawing.Size(544, 530)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -6837,14 +6843,14 @@ $grpProg.Controls.Add($txtLog)
 
 $btnOk = New-Object System.Windows.Forms.Button
 $btnOk.Text = "Install"
-$btnOk.Location = New-Object System.Drawing.Point(362, 482)
-$btnOk.Width = 80
+$btnOk.Location = New-Object System.Drawing.Point(362, 484)
+$btnOk.Size = New-Object System.Drawing.Size(80, 28)
 $form.Controls.Add($btnOk)
 
 $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = "Cancel"
-$btnCancel.Location = New-Object System.Drawing.Point(448, 482)
-$btnCancel.Width = 80
+$btnCancel.Location = New-Object System.Drawing.Point(448, 484)
+$btnCancel.Size = New-Object System.Drawing.Size(80, 28)
 $form.Controls.Add($btnCancel)
 
 $script:guiExit = "CANCEL"
@@ -8950,14 +8956,30 @@ mod tests {
             );
         }
         // Tkinter: client preselected, EULA unchecked until user explicitly
-        // accepts, Install button disabled until accepted, ttk.Progressbar present.
+        // accepts, Install button disabled until accepted, ttk.Progressbar present,
+        // and the bottom button bar is packed before the expanding progress pane
+        // with dynamic sizing so Install/Cancel can never be clipped off-screen.
         assert!(TKINTER_GUI_SCRIPT.contains("mode_var = tk.StringVar(value=\"client\")"));
         assert!(TKINTER_GUI_SCRIPT.contains("eula_var = tk.BooleanVar(value=False)"));
         assert!(TKINTER_GUI_SCRIPT.contains("ttk.Progressbar"));
-        // PowerShell: same required EULA gate + WinForms ProgressBar.
+        let btn_pack = TKINTER_GUI_SCRIPT
+            .find("frame_b.pack(side=\"bottom\"")
+            .expect("Tkinter button bar must be packed on bottom");
+        let prog_pack = TKINTER_GUI_SCRIPT
+            .find("frame_p.pack(fill=\"both\", expand=True")
+            .expect("Tkinter progress pane must expand");
+        assert!(
+            btn_pack < prog_pack,
+            "Tkinter button bar must be packed before the expanding progress pane so Install/Cancel never clip"
+        );
+        assert!(TKINTER_GUI_SCRIPT.contains("root.update_idletasks()"));
+        assert!(TKINTER_GUI_SCRIPT.contains("root.winfo_reqheight()"));
+        // PowerShell: same required EULA gate + WinForms ProgressBar + ClientSize
+        // so window titlebar/borders cannot clip Install/Cancel.
         assert!(POWERSHELL_GUI_SCRIPT.contains("$rbClient.Checked = $true"));
         assert!(!POWERSHELL_GUI_SCRIPT.contains("$chkEula.Checked = $true"));
         assert!(POWERSHELL_GUI_SCRIPT.contains("System.Windows.Forms.ProgressBar"));
+        assert!(POWERSHELL_GUI_SCRIPT.contains("$form.ClientSize = New-Object System.Drawing.Size(544, 530)"));
     }
 
     #[test]
