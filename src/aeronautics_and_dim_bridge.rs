@@ -4756,14 +4756,35 @@ mod aeronautics_and_dim_bridge_tests {
             .expect("a two-cell hull assembles");
     }
 
+    /// Resets the process-global aeronautics bridge on entry and on drop so
+    /// portal gates registered by these tests never leak into later serialized
+    /// protocol tests (which call `enter_play_wire` and emit `PLK1` if any
+    /// gate remains live).
+    #[cfg(feature = "mod-suite")]
+    struct ResetAdbGuard;
+
+    #[cfg(feature = "mod-suite")]
+    impl ResetAdbGuard {
+        fn new() -> Self {
+            *adb_lock() = AeronauticsRuntimeBridge::new();
+            Self
+        }
+    }
+
+    #[cfg(feature = "mod-suite")]
+    impl std::ops::Drop for ResetAdbGuard {
+        fn drop(&mut self) {
+            *adb_lock() = AeronauticsRuntimeBridge::new();
+        }
+    }
+
     /// `Clear -> Straddling -> Crossed -> Clear` across a Nether aperture, with
     /// both halves' clips recorded and no back-crossing afterwards.
     #[test]
     #[cfg(feature = "mod-suite")]
     fn airship_crossing_a_nether_portal_records_both_halves_then_settles() {
         let _guard = crate::world_guard();
-
-        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let _reset_adb = ResetAdbGuard::new();
         let source = [100.0, 70.0, 0.0];
         let target = [500.0, 70.0, 0.0];
         let mut bridge = adb_lock();
@@ -4883,8 +4904,7 @@ mod aeronautics_and_dim_bridge_tests {
     #[cfg(feature = "mod-suite")]
     fn portal_crossing_commit_emits_source_despawn_and_destination_spawn() {
         let _guard = crate::world_guard();
-
-        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let _reset_adb = ResetAdbGuard::new();
         let source = [100.0, 70.0, 0.0];
         let target = [500.0, 70.0, 0.0];
         let mut bridge = adb_lock();
@@ -4965,8 +4985,7 @@ mod aeronautics_and_dim_bridge_tests {
     #[cfg(feature = "mod-suite")]
     fn oversized_airship_bounces_off_the_portal_frame() {
         let _guard = crate::world_guard();
-
-        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let _reset_adb = ResetAdbGuard::new();
         let source = [100.0, 70.0, 0.0];
         {
             let mut bridge = adb_lock();
@@ -5051,8 +5070,7 @@ mod aeronautics_and_dim_bridge_tests {
     #[cfg(feature = "mod-suite")]
     fn mounted_rider_eye_crossing_transfers_without_unmounting() {
         let _guard = crate::world_guard();
-
-        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let _reset_adb = ResetAdbGuard::new();
         let rider = 771_003;
         let mut bridge = adb_lock();
         portal_test_ship(&mut bridge, 1, DimId::Overworld);
@@ -5148,8 +5166,7 @@ mod aeronautics_and_dim_bridge_tests {
     #[cfg(feature = "mod-suite")]
     fn one_way_end_gate_allows_entry_and_blocks_the_return_crossing() {
         let _guard = crate::world_guard();
-
-        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let _reset_adb = ResetAdbGuard::new();
         let source = [0.0, 70.0, 0.0];
         let target = [300.0, 70.0, 0.0];
         let mut bridge = adb_lock();
@@ -5215,8 +5232,7 @@ mod aeronautics_and_dim_bridge_tests {
     #[cfg(feature = "mod-suite")]
     fn portal_pass_runs_inside_the_production_tick() {
         let _guard = crate::world_guard();
-
-        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let _reset_adb = ResetAdbGuard::new();
         // A custom slot: the production tick reads terrain, and an
         // unregistered dimension is cheap all-air terrain.
         let dim = DimId::from_raw(9);
