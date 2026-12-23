@@ -35,7 +35,7 @@
 set -eu
 
 REPO="${MEGU_GITHUB_REPO:-nekomario28/megu-mc}"
-FALLBACK_VERSION="v0.1.0-beta.20"
+FALLBACK_VERSION="v0.1.0-beta.21"
 RELEASES_API_URL="${MEGU_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases?per_page=20}"
 INSTALL_ROOT="${MEGU_INSTALL_DIR:-$HOME/.local/share/megu}"
 BIN_DIR="${MEGU_BIN_DIR:-$HOME/.local/bin}"

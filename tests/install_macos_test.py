@@ -20,7 +20,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_macos.sh"
-VERSION = "v0.1.0-beta.20"
+VERSION = "v0.1.0-beta.21"
 TARGET = "macos-universal"
 ARCHIVE = f"megu-{TARGET}.tar.gz"
 JAR = "megu-bootstrapper.jar"
