@@ -951,6 +951,7 @@ pub(in crate::window) fn spectator_camera_follows_tracked_eye_without_changing_l
         entity_id: 1,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     window_test_add_entity(&mut live, 2, 23, [1.0, 64.0, 3.0]); // creeper
@@ -1530,6 +1531,7 @@ pub(in crate::window) fn right_click_carries_the_resolved_offhand_through_every_
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     live.pose = Some(PlayerPose {
@@ -1752,6 +1754,7 @@ pub(in crate::window) fn hurt_animation_forwards_a_bob_hurt_tilt_into_the_view_c
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     live.pose = Some(PlayerPose {
@@ -1827,6 +1830,7 @@ pub(in crate::window) fn holding_right_click_repeats_the_block_use_every_four_ti
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     live.pose = Some(PlayerPose {

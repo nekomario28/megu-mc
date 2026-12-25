@@ -2190,6 +2190,7 @@ fn death_loop_state_tracks_kill_health_and_recovery() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     });
     assert!(!death.hardcore());
 
@@ -2236,6 +2237,7 @@ fn death_loop_state_tracks_kill_health_and_recovery() {
     // Recovery via respawn clears everything.
     death.apply(&PlayEvent::Respawn {
         dimension: DimensionMeta::default(),
+        game_mode: 0,
     });
     assert!(!death.is_dead());
     assert!(!death.respawn_pending());
@@ -2260,6 +2262,7 @@ fn death_loop_state_tracks_kill_health_and_recovery() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: true,
+        game_mode: 0,
     });
     death.apply(&PlayEvent::SetHealth {
         health: 0.0,
@@ -2615,4 +2618,30 @@ fn configuration_client_information_carries_ui_options() {
     assert!(report.login_ok && report.config_ok);
     drop(cli);
     server.join().unwrap();
+}
+
+#[test]
+fn max_fps_monitor_mode_round_trips_and_drives_present_vsync() {
+    use megu_client::render::RenderConfig;
+    use megu_client::settings::{ClientSettings, MAX_FPS_MATCH_MONITOR};
+
+    let mut settings = ClientSettings::default();
+    settings.vsync = false;
+    settings.max_fps = Some(MAX_FPS_MATCH_MONITOR);
+    let toml = settings.to_toml();
+    assert!(toml.contains("max_fps = \"monitor\""), "got:\n{toml}");
+    let (parsed, warnings) = ClientSettings::from_toml(&toml);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(parsed.max_fps, Some(MAX_FPS_MATCH_MONITOR));
+
+    let cfg = RenderConfig::from_settings(&parsed);
+    assert!(cfg.effective_present_vsync(), "Match Monitor engages display sync");
+    assert_eq!(cfg.effective_fps_cap(true), 0, "Match Monitor relies on display sync, not manual WaitUntil");
+
+    let mut uncapped = parsed;
+    uncapped.vsync = false;
+    uncapped.max_fps = None;
+    let uncapped_cfg = RenderConfig::from_settings(&uncapped);
+    assert!(!uncapped_cfg.effective_present_vsync(), "Unlimited + VSync OFF runs uncapped");
+    assert_eq!(uncapped_cfg.effective_fps_cap(true), 0);
 }

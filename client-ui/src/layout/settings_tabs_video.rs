@@ -307,15 +307,17 @@ pub(crate) fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
         ("Smooth Lighting", "スムーズ照明"),
         &smooth_val,
     );
-    let fps = if v.fps_cap == 0 {
-        if ctx.state.translations.is_empty() {
-            v.fps_cap_label(lang)
-        } else {
-            ctx.vtr("options.framerateLimit.max", "Unlimited", "無制限")
-                .to_owned()
+    let fps = match v.fps_cap {
+        crate::state::FPS_CAP_UNLIMITED => {
+            if ctx.state.translations.is_empty() {
+                v.fps_cap_label(lang)
+            } else {
+                ctx.vtr("options.framerateLimit.max", "Unlimited", "無制限")
+                    .to_owned()
+            }
         }
-    } else {
-        format!("{} fps", v.fps_cap)
+        crate::state::FPS_CAP_MATCH_MONITOR => v.fps_cap_label(lang),
+        cap => format!("{cap} fps"),
     };
     let fps_cap = ctx.vopt_value("options.framerateLimit", "Max Framerate", "最大FPS", &fps);
     opt_slider_row(

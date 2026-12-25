@@ -401,14 +401,22 @@ impl HudStackGeom {
             {
                 continue;
             }
-            // Newest row of the newest message first: rows stack upward.
+            // Newest row of the newest message first: rows stack upward from
+            // Vanilla's `ChatComponent.render` baseline (`guiHeight - 40`, above
+            // the survival hearts/hunger/XP band so bottom lines never collide
+            // with vitals or clip mid-word against the hearts row).
+            let chat_base = if show_vitals {
+                vtop_l.min(hy - 18)
+            } else {
+                hy - 18
+            };
             let styled_line = styled_lines.and_then(|lines| lines.get(msg_index));
             for wrapped in chat_wrapped_rows(styled_line, line, window_px).into_iter().rev() {
                 if row >= visible_rows {
                     break 'messages;
                 }
                 let i = row + usize::from(scroll_locked);
-                let y = hy - 12 - i as i32 * pitch;
+                let y = chat_base - pitch - i as i32 * pitch;
                 let (band_top, band_bot) = (y - 1, y + pitch - 1);
                 let mut budget = window_px as i32;
                 if band_top < vitals_bottom && band_bot > vtop_l {
@@ -445,15 +453,20 @@ impl HudStackGeom {
         }
         // Scroll-lock badge in the freed bottom slot.
         let mut chat_badge = None;
-        if scroll_locked && hy - 12 >= 0 {
+        let chat_badge_y = if show_vitals {
+            vtop_l.min(hy - 18) - pitch
+        } else {
+            hy - 18 - pitch
+        };
+        if scroll_locked && chat_badge_y >= 0 {
             let badge = state
                 .chat_scroll
                 .unread_label(lang)
                 .unwrap_or_else(|| scrolled_fallback.to_string());
             let bw = text_width(&badge, 1) as i32 + 6;
-            chat_top = chat_top.min(hy - 13);
+            chat_top = chat_top.min(chat_badge_y - 1);
             chat_right = chat_right.max(8 + bw);
-            chat_badge = Some((badge, hy - 12, bw));
+            chat_badge = Some((badge, chat_badge_y, bw));
         }
 
         Self {

@@ -844,12 +844,12 @@ pub(in crate::live_session) fn run_connection(
             }
             Some(ClientPlayEvent::Play(event @ PlayEvent::Respawn { .. })) => {
                 let data_kept = match &event {
-                    PlayEvent::Respawn { dimension } => {
+                    PlayEvent::Respawn { dimension, .. } => {
                         respawn_data_kept(last_dimension.as_ref(), dimension)
                     }
                     _ => RESPAWN_KEEP_ALL,
                 };
-                if let PlayEvent::Respawn { dimension } = &event {
+                if let PlayEvent::Respawn { dimension, .. } = &event {
                     last_dimension = Some(dimension.clone());
                 }
                 enqueue(

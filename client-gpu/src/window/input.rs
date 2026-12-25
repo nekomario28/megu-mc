@@ -378,6 +378,32 @@ impl WindowInputRouter {
         target: Option<DebugTarget<'_>>,
         has_permission_level_2: bool,
     ) -> Vec<WindowInputEvent> {
+        self.route_bound_inputs_localized(
+            physical,
+            bound,
+            state,
+            ctrl,
+            player,
+            target,
+            has_permission_level_2,
+            None,
+        )
+    }
+
+    /// [`Self::route_bound_inputs`] with an optional Vanilla lang-key
+    /// translator so F3 debug chord chat messages use the active locale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_bound_inputs_localized(
+        &mut self,
+        physical: Option<KeyCode>,
+        bound: &BoundInputs,
+        state: ElementState,
+        ctrl: bool,
+        player: Option<PlayerDebugInfo<'_>>,
+        target: Option<DebugTarget<'_>>,
+        has_permission_level_2: bool,
+        localize_key: Option<&dyn Fn(&str, &str) -> String>,
+    ) -> Vec<WindowInputEvent> {
         let pressed = state == ElementState::Pressed;
         let Some(key) = physical else {
             return self.route_bound_event(bound, state, ctrl);
@@ -419,6 +445,7 @@ impl WindowInputRouter {
                 context.player = player;
                 context.target = target;
                 context.has_permission_level_2 = has_permission_level_2;
+                context.localize_key = localize_key;
                 let action = handle_f3_chord(chord, &mut context);
                 return vec![WindowInputEvent::DebugChord(action)];
             }
@@ -1611,7 +1638,14 @@ impl GpuApp {
         // `hasControlDown()`, not `keys.sprint`: sprint is a rebindable action
         // and `key.drop` must not change meaning when the player moves it.
         let ctrl_held = control_held(self.gui_modifiers, self.modifiers);
-        for event in self.input_router.route_bound_inputs(
+        let ui_translations = &self.ui.translations;
+        let localize_debug = |key: &str, fallback: &str| -> String {
+            ui_translations
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        for event in self.input_router.route_bound_inputs_localized(
             Some(code),
             &bound,
             state,
@@ -1619,6 +1653,7 @@ impl GpuApp {
             player,
             target,
             permitted,
+            Some(&localize_debug),
         ) {
             if !self.paused
                 || matches!(

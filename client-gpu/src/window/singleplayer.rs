@@ -263,6 +263,16 @@ impl GpuApp {
     ) -> Result<integrated::SingleplayerServer, String> {
         let mut cli = megu_client::cli::CliConfig::default();
         cli.quick_play_singleplayer = Some(world.to_owned());
+        // Preserve the player's actual identity (from Official Launcher
+        // `--username`/`--uuid` or CLI flags) so `ops.json` grants operator
+        // permissions to the real host instead of the default `"SpinePlayer"`.
+        cli.username = config.username.clone();
+        cli.uuid = config.uuid.clone();
+        // Forward the configured render distance so the integrated server's
+        // `MEGU_VIEW_DISTANCE` matches the client's Video Settings instead of
+        // silently clamping every singleplayer world to the server default (8).
+        cli.view_distance = settings.view_distance as i8;
+        cli.view_distance_explicit = true;
         cli.server_bin = config.server_bin.clone();
         cli.game_dir = config.game_dir.clone();
         cli.seed = config.seed;

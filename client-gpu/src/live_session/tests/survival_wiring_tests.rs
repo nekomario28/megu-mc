@@ -75,6 +75,7 @@ fn powder_snow_ticks_drive_the_frost_overlay_and_frozen_hearts() {
     // A respawn builds a fresh player entity, so the frost clears.
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: live.world.dimension.clone(),
+        game_mode: 0,
     }))
     .expect("respawn applies");
     live.tick_gameplay_frame(0.05);
@@ -209,6 +210,7 @@ fn same_dimension_respawn_keeps_terrain_and_resets_the_local_player() {
     );
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: flat_dimension(),
+        game_mode: 0,
     }))
     .unwrap();
 
@@ -243,6 +245,7 @@ fn respawn_data_kept_gates_tracked_data_and_clears_pending_acks() {
     live.apply_event_with_respawn_data(
         ClientPlayEvent::Play(PlayEvent::Respawn {
             dimension: flat_dimension(),
+            game_mode: 0,
         }),
         Some(RESPAWN_KEEP_ATTRIBUTES),
     )
@@ -272,6 +275,7 @@ fn respawn_data_kept_gates_tracked_data_and_clears_pending_acks() {
     live.apply_event_with_respawn_data(
         ClientPlayEvent::Play(PlayEvent::Respawn {
             dimension: flat_dimension(),
+            game_mode: 0,
         }),
         Some(RESPAWN_KEEP_ALL),
     )
@@ -344,6 +348,7 @@ fn cross_dimension_respawn_drops_terrain_and_visual_residuals() {
     };
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: nether,
+        game_mode: 0,
     }))
     .unwrap();
 

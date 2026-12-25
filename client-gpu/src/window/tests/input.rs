@@ -304,6 +304,7 @@ pub(in crate::window) fn grabbed_world_clicks_dispatch_attack_and_interact() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     live.pose = Some(PlayerPose {
@@ -489,6 +490,7 @@ pub(in crate::window) fn local_player_camera_gate_follows_vanilla_detach_rules()
         entity_id: 7,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     live.pose = Some(PlayerPose {
@@ -1207,6 +1209,7 @@ pub(in crate::window) fn view_bobbing_reaches_the_render_camera_only_while_enabl
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     live.status = SessionStatus::Playing;

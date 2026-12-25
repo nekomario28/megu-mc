@@ -41,26 +41,19 @@ pub const MIN_FOV: u8 = 30;
 pub const MAX_FOV: u8 = 110;
 /// Default field of view (degrees).
 pub const DEFAULT_FOV: u8 = 70;
-/// Minimum FPS cap when one is set (frames/second).
 pub const MIN_MAX_FPS: u32 = 10;
-/// Maximum FPS cap when one is set (frames/second).
 pub const MAX_MAX_FPS: u32 = 2000;
-/// Vanilla `options.txt` `maxFps` value the official UI labels Unlimited.
+/// Sentinel stored in `max_fps` when pacing is matched to the OS monitor refresh rate.
+pub const MAX_FPS_MATCH_MONITOR: u32 = u32::MAX;
 pub const VANILLA_OPTIONS_UNLIMITED_FPS: i64 = 260;
-/// Canonical free-FPS slider stops, ending in `None` for Unlimited.
+/// Canonical Vanilla 1.21.1 manual stops (`10..=250`, step 10), Match Monitor, and Unlimited.
 pub const FPS_SLIDER_PRESETS: &[Option<u32>] = &[
-    Some(30),
-    Some(60),
-    Some(120),
-    Some(144),
-    Some(165),
-    Some(240),
-    Some(280),
-    Some(320),
-    Some(360),
-    Some(480),
-    Some(600),
-    None,
+    Some(10), Some(20), Some(30), Some(40), Some(50),
+    Some(60), Some(70), Some(80), Some(90), Some(100),
+    Some(110), Some(120), Some(130), Some(140), Some(150),
+    Some(160), Some(170), Some(180), Some(190), Some(200),
+    Some(210), Some(220), Some(230), Some(240), Some(250),
+    Some(MAX_FPS_MATCH_MONITOR), None,
 ];
 /// Default frame-rate cap while the window is unfocused (frames/second).
 pub const DEFAULT_BACKGROUND_FPS_LIMIT: u16 = 15;
@@ -1871,9 +1864,11 @@ impl ClientSettings {
 
     /// Serialize to the human-readable `megu-client.toml` format.
     pub fn to_toml(&self) -> String {
-        let max_fps = self
-            .max_fps
-            .map_or_else(|| "\"unlimited\"".to_string(), |v| v.to_string());
+        let max_fps = match self.max_fps {
+            None => "\"unlimited\"".to_string(),
+            Some(MAX_FPS_MATCH_MONITOR) => "\"monitor\"".to_string(),
+            Some(v) => v.to_string(),
+        };
         // Shader selectors are omitted entirely when unset so a default
         // file carries no shaderpack noise; [`is_valid_shader_selector`]
         // keeps programmatically-set unwritable values from producing
@@ -2318,6 +2313,11 @@ impl ClientSettings {
                     if value.eq_ignore_ascii_case("unlimited") || value.eq_ignore_ascii_case("none")
                     {
                         settings.max_fps = None;
+                        seen.push("max_fps");
+                    } else if value.eq_ignore_ascii_case("monitor")
+                        || value.eq_ignore_ascii_case("match_monitor")
+                    {
+                        settings.max_fps = Some(MAX_FPS_MATCH_MONITOR);
                         seen.push("max_fps");
                     } else {
                         match value.parse::<i64>() {

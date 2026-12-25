@@ -765,6 +765,7 @@ pub(crate) fn live_flat_session() -> LiveSession {
             entity_id: 11,
             dimension: flat_dimension(),
             hardcore: false,
+            game_mode: 0,
         },
         None,
     )

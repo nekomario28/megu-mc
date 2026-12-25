@@ -216,6 +216,7 @@ fn respawn_clears_stale_season_tint_and_ambience() {
             height: 256,
             has_skylight: false,
         },
+        game_mode: 0,
     }))
     .unwrap();
     assert!(live.latest_season.is_none());

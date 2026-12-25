@@ -1268,11 +1268,11 @@ fn fps_cap_slider_cycles_and_custom_input_works() {
     ui.focus_index = Some(idx);
 
     let mut seen = Vec::new();
-    for _ in 0..24 {
+    for _ in 0..32 {
         key(&mut ui, UiKey::Right);
         seen.push(ui.settings.video.fps_cap);
     }
-    for expected in [280, 320, 600, 0] {
+    for expected in [10, 60, 120, 250, megu_client_ui::state::FPS_CAP_MATCH_MONITOR, 0] {
         assert!(
             seen.contains(&expected),
             "cycling never hit {expected}: {seen:?}"

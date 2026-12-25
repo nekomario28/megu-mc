@@ -351,6 +351,7 @@ fn play_events_feed_hud_chat_players_bossbars_and_inventory() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     let mut meta = vec![0x00, 0x00, 0x02]; // index 0 byte: sneaking flag
@@ -697,6 +698,7 @@ fn death_loop_drives_screen_snapshot_and_respawn_command() {
     // Server recovery: respawn + positive health clear the loop.
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: DimensionMeta::default(),
+        game_mode: 0,
     }))
     .unwrap();
     live.apply_event(ClientPlayEvent::Play(PlayEvent::SetHealth {
@@ -734,6 +736,7 @@ fn hardcore_death_refuses_respawn_request() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: true,
+        game_mode: 0,
     }))
     .unwrap();
     live.apply_event(ClientPlayEvent::Play(PlayEvent::SetHealth {

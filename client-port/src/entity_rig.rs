@@ -3524,24 +3524,9 @@ fn cape_transform(pose: EntityRigPose) -> PartTransform {
     )
 }
 
-/// `CapeLayer`'s cloak box (`gnv` renders the player model's `cloak` part):
-/// `10x16x1` model px hanging from the shoulder line, `1` px behind the torso
-/// back inside a `PartPose.offset(0, 0, 2)` frame, plus Vanilla's
-/// `CapeLayer.doRender` `translate(0, 0, 0.125)` — two more model pixels at
-/// `16` px per block. Emitted only for player rigs with `cape_visible`;
-/// Vanilla suppresses the cape while an elytra is equipped, mirrored by
-/// `elytra_equipped`.
-///
-/// The box is authored in Vanilla model pixels ([`add_player_px`]), so its
-/// UV net lands on `textures/cape/cape.png`'s `texOffs(0, 0)` region and its
-/// silhouette matches the box the skin's `cloak` layer would have covered.
-/// The quads carry [`CAPE_SHELL_TINT_INDEX`], which is what lets the cape
-/// shell lane paint the cape sheet on the cloak alone.
+/// `CapeLayer` cloak box: `10x16x1` model px (`PartPose.offset(0,0,0)` + `CapeLayer` `z=2` px).
 fn add_cape(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, _dims: &HumanoidDims) {
     use EntityRigPart::*;
-    // `LivingEntityRenderer`'s cape gate (`gnv`/`LivingEntityRenderer` 276):
-    // `isModelPartShown(PlayerModelPart.CAPE)` is part of the same
-    // `setModelProperties` mask the second-layer boxes read.
     if !spec.is_player
         || !pose.cape_visible
         || pose.elytra_equipped
@@ -3549,12 +3534,8 @@ fn add_cape(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, _
     {
         return;
     }
-    // Rig space is vanilla model space with `scale(-1, -1, 1)` folded in and the
-    // feet at `y = 0`: vanilla `y = 0` (the shoulder line) is `y = 24` here, so
-    // the box's authored `y = 0..16` spans `8..24`.
     const CAPE_LAYER_Z_TRANSLATE_PX: f32 = 0.125 * MODEL_PX_PER_BLOCK;
-    const CLOAK_Z_PX: f32 = 2.0;
-    let z = CLOAK_Z_PX + CAPE_LAYER_Z_TRANSLATE_PX;
+    let z = CAPE_LAYER_Z_TRANSLATE_PX;
     add_player_px_tinted(
         mesh,
         spec,
@@ -3675,6 +3656,19 @@ fn rotate(point: [f32; 3], angles: [f32; 3]) -> [f32; 3] {
     [x2 * cz - y * sz, x2 * sz + y * cz, z2]
 }
 
+/// Right-handed rotations around Y then Z then X (`CapeLayer.render` `XP * ZP * YP`).
+fn rotate_yzx(point: [f32; 3], angles: [f32; 3]) -> [f32; 3] {
+    let (sx, cx) = angles[0].sin_cos();
+    let (sy, cy) = angles[1].sin_cos();
+    let (sz, cz) = angles[2].sin_cos();
+    let x1 = point[0] * cy + point[2] * sy;
+    let y1 = point[1];
+    let z1 = -point[0] * sy + point[2] * cy;
+    let x2 = x1 * cz - y1 * sz;
+    let y2 = x1 * sz + y1 * cz;
+    [x2, y2 * cx - z1 * sx, y2 * sx + z1 * cx]
+}
+
 fn baby_scale(part: EntityRigPart, point: [f32; 3], height: f32, baby: bool) -> [f32; 3] {
     if !baby {
         return point;
@@ -3753,7 +3747,11 @@ fn emit_transformed_quads(
                 original[2] - shape.pivot[2],
             ];
             let model_rotated = rotate(relative, shape.rotation);
-            let animated = rotate(model_rotated, animation);
+            let animated = if shape.part == EntityRigPart::Cape {
+                rotate_yzx(model_rotated, animation)
+            } else {
+                rotate(model_rotated, animation)
+            };
             let p = [
                 shape.pivot[0] + animated[0] + shift[0],
                 shape.pivot[1] + animated[1] + shift[1],

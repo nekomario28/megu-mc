@@ -173,24 +173,24 @@ impl RenderConfig {
         }
     }
 
-    /// Frame pacing cap for the current window focus state, in frames per
-    /// second (`0` = uncapped, matching the `max_fps`/`background_fps_limit`
-    /// convention). While unfocused, an enabled `background_fps_limit`
-    /// replaces the foreground cap; `0` or a focused window keeps the
-    /// normal `max_fps` pacing.
+    /// Effective presentation VSync (`vsync` or `MAX_FPS_MATCH_MONITOR`).
+    pub fn effective_present_vsync(&self) -> bool {
+        self.vsync || self.max_fps == Some(crate::settings::MAX_FPS_MATCH_MONITOR)
+    }
+
+    /// Frame pacing cap for the current focus state (`0` = uncapped or monitor-synced).
     pub fn effective_fps_cap(&self, window_focused: bool) -> u32 {
         if !window_focused && self.background_fps_limit > 0 {
             u32::from(self.background_fps_limit)
         } else {
-            self.max_fps.unwrap_or(0)
+            match self.max_fps {
+                None | Some(crate::settings::MAX_FPS_MATCH_MONITOR) => 0,
+                Some(v) => v,
+            }
         }
     }
 
-    /// Dirty-section rebuild allowance for the current window focus
-    /// state. While unfocused with background throttling enabled, at most
-    /// one section rebuilds per frame so a hidden window never burns
-    /// meshing work; focused (or throttling disabled) leaves the budget
-    /// to the [`FrameBudgetGovernor`], expressed as `usize::MAX`.
+    /// Dirty-section rebuild allowance for focus state (`1` when background-throttled, else `usize::MAX`).
     pub fn effective_rebuilds_per_frame(&self, window_focused: bool) -> usize {
         if !window_focused && self.background_fps_limit > 0 {
             1
@@ -515,15 +515,15 @@ pub struct FrameBudgetGovernor {
 }
 
 impl FrameBudgetGovernor {
-    /// Governor for a `max_fps` cap (`None` = uncapped ~60 fps budget).
     pub fn new(max_fps: Option<u32>) -> Self {
+        let cap = max_fps.filter(|&v| v != crate::settings::MAX_FPS_MATCH_MONITOR);
         Self {
             ewma_ms: 0.0,
             primed: false,
             stage: 0,
             over_frames: 0,
             under_frames: 0,
-            budget_ms: max_fps
+            budget_ms: cap
                 .map(|fps| 1000.0 / fps.max(1) as f64)
                 .unwrap_or(DEFAULT_FRAME_BUDGET_MS),
         }

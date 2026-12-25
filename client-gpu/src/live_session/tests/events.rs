@@ -301,6 +301,7 @@ fn gameplay_producers_enqueue_worker_commands() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .unwrap();
     // JoinGame -> reset_dimension clears the pose; re-set after join.
@@ -768,6 +769,7 @@ fn game_event_feeds_game_mode_respawn_flag_and_demo_hints() {
     // `reset_dimension` (respawn/login) clears the credits request.
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: DimensionMeta::default(),
+        game_mode: 0,
     }))
     .unwrap();
     assert!(!live.pending_end_credits);
@@ -862,6 +864,28 @@ fn permission_events_only_apply_to_local_player() {
     live.apply_play(PlayEvent::EntityEvent { eid: 7, status: 2 }, None)
         .unwrap();
     assert_eq!(live.permission_level, 2);
+}
+
+#[test]
+fn join_game_and_respawn_propagate_creative_game_mode_to_hud() {
+    let mut live = LiveSession::offline_with_null_audio();
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::JoinGame {
+        entity_id: 7,
+        dimension: DimensionMeta::default(),
+        hardcore: false,
+        game_mode: 1,
+    }))
+    .unwrap();
+    assert_eq!(live.game_mode, 1, "JoinGame must carry Creative mode");
+    assert_eq!(live.hud.game_mode, 1, "HUD must hide survival vitals in Creative");
+
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
+        dimension: DimensionMeta::default(),
+        game_mode: 2,
+    }))
+    .unwrap();
+    assert_eq!(live.game_mode, 2, "Respawn must carry Adventure mode");
+    assert_eq!(live.hud.game_mode, 2);
 }
 
 #[test]

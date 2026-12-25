@@ -925,18 +925,46 @@ impl GpuApp {
     /// source is absent so the overlay stays honest on title screens and
     /// headless CI. An associated fn over disjoint fields so the `active`
     /// window borrow can stay mutable.
+    #[allow(clippy::too_many_arguments)]
     fn build_f3_overlay(
         live: Option<&LiveSession>,
         governor: &FrameBudgetGovernor,
+        render_config: &RenderConfig,
+        vanilla_opts: &megu_ui::vanilla_options::VanillaOptions,
+        is_singleplayer: bool,
         user_shadow_quality: BuiltinShadowQuality,
         host: &HostMetricsSnapshot,
         active: &ActiveWindow,
         frame_work: Duration,
         acquire_wait: Duration,
     ) -> F3DebugOverlay {
+        let present_vsync = render_config.effective_present_vsync();
+        let fps_cap_text = match render_config.max_fps {
+            None => "inf".to_string(),
+            Some(megu_client::settings::MAX_FPS_MATCH_MONITOR) => "monitor".to_string(),
+            Some(v) => v.to_string(),
+        };
+        let mut t_parts = format!("T: {fps_cap_text}");
+        if present_vsync {
+            t_parts.push_str(" vsync");
+        }
+        match render_config.clouds {
+            CloudMode::Off => {}
+            CloudMode::Fast => t_parts.push_str(" fast-clouds"),
+            CloudMode::Fancy => t_parts.push_str(" fancy-clouds"),
+        }
+        t_parts.push_str(&format!(" B: {}", vanilla_opts.biome_blend_radius));
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let cpu_info = match host.cpu_percent {
+            Some(pct) if pct.is_finite() => format!("{cpu_cores}x CPU ({pct:.0}%)"),
+            _ => format!("{cpu_cores}x CPU"),
+        };
         let mut overlay = F3DebugOverlay {
             enabled: true,
             client_version: Some("1.21.1".to_owned()),
+            fps_limit_label: Some(t_parts),
             display: Some((active.size.width, active.size.height)),
             backend: Some(
                 active
@@ -950,6 +978,7 @@ impl GpuApp {
             ),
             gpu: Some(active.renderer.gpu().report.name.clone()),
             os: Some(std::env::consts::OS.to_owned()),
+            cpu_info: Some(cpu_info),
             render_scale: Some(active.renderer.render_scale.percent() as f32 / 100.0),
             shadows: Some(user_shadow_quality != BuiltinShadowQuality::Off),
             ..Default::default()
@@ -1001,8 +1030,26 @@ impl GpuApp {
         overlay.fps = Some(live.frame_timings.fps_avg() as f32);
         overlay.frame_ms = Some(live.frame_timings.frame_ms_avg() as f32);
         overlay.entity_count = Some(live.world.entities.len() as u32);
+        overlay.particle_count = Some(live.vanilla_particles.len() as u32);
         overlay.loaded_chunks = Some(live.world.loaded_chunks() as u32);
         overlay.render_distance = Some(live.client_view_distance.max(0) as u32);
+        overlay.simulation_distance = Some(u32::from(vanilla_opts.simulation_distance));
+        // Vanilla line 3: Integrated server tick rate / remote server RTT summary.
+        let mut server_line = if is_singleplayer {
+            format!(
+                "Integrated server @ {:.1} TPS",
+                live.world.server_tick_rate
+            )
+        } else {
+            format!("Server @ {:.1} TPS", live.world.server_tick_rate)
+        };
+        if live.world.server_ticks_frozen {
+            server_line.push_str(" (frozen)");
+        }
+        if let Some(rtt) = live.pong_rtt_ms {
+            server_line.push_str(&format!(", {rtt} ms"));
+        }
+        overlay.server_info = Some(server_line);
         if show_megu_f3 {
             overlay.megu_debug_lines.push(format!(
                 "Megu lazy mesh: {} deferred, {} rebuilt, {:.1} MiB packed, {:.2} ms build",
@@ -1012,33 +1059,17 @@ impl GpuApp {
                 live.mesh_build_ms_last_poll,
             ));
         }
-        // `F3DebugOverlay` is owned by client-ui and has no survival-state
-        // extension point yet, so these server facts ride the dimension line
-        // in a compact truthful suffix instead of inventing renderer-only data.
-        let mut dimension_line = live.world.dimension.name.clone();
-        if let Some((difficulty, locked)) = live.world.difficulty {
-            dimension_line.push_str(match difficulty {
-                0 => " peaceful",
-                1 => " easy",
-                2 => " normal",
-                3 => " hard",
-                _ => " difficulty?",
-            });
-            if locked {
-                dimension_line.push_str(" locked");
-            }
-        }
-        dimension_line.push_str(&format!(" {:.1}t", live.world.server_tick_rate));
-        if live.world.server_ticks_frozen {
-            dimension_line.push_str(" frozen");
-        }
-        if let Some(rtt) = live.pong_rtt_ms {
-            dimension_line.push_str(&format!(" {rtt}ms"));
-        }
-        if live.world.chunk_batch_active {
-            dimension_line.push_str(" batch");
-        }
-        overlay.dimension = Some(dimension_line);
+        overlay.dimension = Some(live.world.dimension.name.clone());
+        let day = live.world.world_age.max(0) / 24_000;
+        let diff_label = match live.world.difficulty {
+            Some((0, locked)) => if locked { "Peaceful (locked)" } else { "Peaceful" },
+            Some((1, locked)) => if locked { "Easy (locked)" } else { "Easy" },
+            Some((2, locked)) => if locked { "Normal (locked)" } else { "Normal" },
+            Some((3, locked)) => if locked { "Hard (locked)" } else { "Hard" },
+            _ => "Normal",
+        };
+        overlay.local_difficulty = Some(format!("{diff_label} (Day {day})"));
+        overlay.sounds_info = Some(format!("{}/247", live.active_audio_voices()));
         if let Some(pose) = live.pose {
             overlay.position = Some([
                 pose.feet[0] as f32,
@@ -1057,6 +1088,16 @@ impl GpuApp {
             overlay.facing = Some(cardinal.to_owned());
             overlay.facing_axis = Some(axis.to_owned());
             overlay.look_deg = Some([pose.yaw, pose.pitch]);
+            let (block_light, sky_light) = live.sample_block_and_sky_light(
+                block[0] as f32 + 0.5,
+                block[1] as f32 + 0.5,
+                block[2] as f32 + 0.5,
+            );
+            overlay.sky_light = Some(sky_light);
+            overlay.block_light = Some(block_light);
+            if let Some(biome) = live.biome_name_at(pose.feet[0], pose.feet[1], pose.feet[2]) {
+                overlay.biome = Some(biome.to_owned());
+            }
         }
         if let Some(([x, y, z], block_id)) = &live.looking_at_block {
             overlay.target_block = Some((*x, *y, *z, block_id.clone()));
@@ -1548,6 +1589,9 @@ impl GpuApp {
             let mut overlay = Self::build_f3_overlay(
                 self.live.as_ref(),
                 &self.governor,
+                &self.render_config,
+                &self.ui.settings.vanilla,
+                self.singleplayer_server.is_some(),
                 self.user_shadow_quality,
                 &host,
                 self.active

@@ -563,12 +563,16 @@ impl CameraController {
     ) -> f32 {
         self.zoom.tick(dt);
         self.fov_inputs.sprinting = sprinting;
-        if ticks_advanced > 0 {
-            for _ in 0..ticks_advanced {
-                self.advance_fov_tick();
-            }
-            self.fov_tick_phase = finite_clamp(tick_phase, 0.0, 0.0, 1.0) * GAME_TICK_SECS;
+        for _ in 0..ticks_advanced {
+            self.advance_fov_tick();
         }
+        // Latch the session's `partialTick` on *every* frame, not only on
+        // tick boundaries: between 20 Hz ticks (`ticks_advanced == 0`) the
+        // session's `physics_accumulator` still advances smoothly from 0..1
+        // while unpaused (so sprint/speed FOV lerps cleanly at full display
+        // FPS) and stays frozen when paused or dead (so there is zero idle
+        // shimmer).
+        self.fov_tick_phase = finite_clamp(tick_phase, 0.0, 0.0, 1.0) * GAME_TICK_SECS;
         self.effective_fov_deg()
     }
 
@@ -1154,5 +1158,32 @@ impl GpuApp {
                 DEFAULT_DAMAGE_TILT_STRENGTH,
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod sprint_fov_tests {
+    use super::*;
+
+    #[test]
+    fn tick_on_session_clock_interpolates_sprint_fov_smoothly_between_ticks() {
+        let mut ctrl = CameraController::new(70.0, 1.0, 4.0);
+        // Step one 20 Hz tick with sprint engaged so `old_fov_modifier` (1.0)
+        // and `fov_modifier` (> 1.0) diverge.
+        let at_tick = ctrl.tick_on_session_clock(0.016, 0.0, 1, true);
+        // Subsequent high-FPS frames within the same 50 ms tick advance
+        // `tick_phase` with `ticks_advanced == 0`: FOV must interpolate smoothly
+        // every frame instead of freezing until the next 20 Hz tick.
+        let p25 = ctrl.tick_on_session_clock(0.0125, 0.25, 0, true);
+        let p50 = ctrl.tick_on_session_clock(0.0125, 0.50, 0, true);
+        let p75 = ctrl.tick_on_session_clock(0.0125, 0.75, 0, true);
+        assert!(
+            at_tick < p25 && p25 < p50 && p50 < p75,
+            "sprint FOV must interpolate strictly monotonically between 20 Hz ticks: \
+             {at_tick} -> {p25} -> {p50} -> {p75}"
+        );
+        // While paused, `tick_phase` stays constant and FOV stays frozen.
+        let paused = ctrl.tick_on_session_clock(0.016, 0.75, 0, true);
+        assert!((paused - p75).abs() < 1e-6, "paused FOV must stay frozen");
     }
 }

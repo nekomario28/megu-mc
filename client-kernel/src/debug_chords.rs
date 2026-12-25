@@ -215,6 +215,7 @@ pub enum DebugTarget<'a> {
 /// All inputs required to turn a key combination into a deterministic action.
 /// Callers may provide a localized help formatter for each of the 15 lines.
 pub type HelpFormatter<'a> = dyn Fn(F3Chord, &str) -> String + 'a;
+pub type KeyTranslator<'a> = dyn Fn(&str, &str) -> String + 'a;
 
 pub struct DebugChordContext<'a> {
     pub state: &'a mut DebugChordState,
@@ -222,6 +223,7 @@ pub struct DebugChordContext<'a> {
     pub target: Option<DebugTarget<'a>>,
     pub has_permission_level_2: bool,
     pub reduced_debug_info: bool,
+    pub localize_key: Option<&'a KeyTranslator<'a>>,
     pub localized_help: Option<&'a HelpFormatter<'a>>,
 }
 
@@ -233,8 +235,16 @@ impl<'a> DebugChordContext<'a> {
             target: None,
             has_permission_level_2: false,
             reduced_debug_info: false,
+            localize_key: None,
             localized_help: None,
         }
+    }
+}
+
+fn tr_debug(ctx: &DebugChordContext<'_>, key: &str, fallback: &str) -> String {
+    match ctx.localize_key {
+        Some(localize) => localize(key, fallback),
+        None => fallback.to_string(),
     }
 }
 
@@ -245,6 +255,22 @@ fn toggle_feedback(name: &str, enabled: bool) -> DebugChordAction {
     ))
 }
 
+fn toggle_feedback_key(
+    ctx: &DebugChordContext<'_>,
+    enabled: bool,
+    on_key: &str,
+    on_fallback: &str,
+    off_key: &str,
+    off_fallback: &str,
+) -> DebugChordAction {
+    let (key, fallback) = if enabled {
+        (on_key, on_fallback)
+    } else {
+        (off_key, off_fallback)
+    };
+    DebugChordAction::ChatFeedback(tr_debug(ctx, key, fallback))
+}
+
 /// Run a single debug chord. Returned commands are interpreted by the client,
 /// which is responsible for clipboard, networking, chat, and resource reloads.
 pub fn handle_f3_chord(chord: F3Chord, ctx: &mut DebugChordContext<'_>) -> DebugChordAction {
@@ -252,7 +278,14 @@ pub fn handle_f3_chord(chord: F3Chord, ctx: &mut DebugChordContext<'_>) -> Debug
         F3Chord::A => DebugChordAction::ReloadChunks,
         F3Chord::B => {
             ctx.state.show_hitboxes = !ctx.state.show_hitboxes;
-            toggle_feedback("Hitboxes", ctx.state.show_hitboxes)
+            toggle_feedback_key(
+                ctx,
+                ctx.state.show_hitboxes,
+                "debug.show_hitboxes.on",
+                "Hitboxes: shown",
+                "debug.show_hitboxes.off",
+                "Hitboxes: hidden",
+            )
         }
         F3Chord::C => match ctx.player {
             Some(player)
@@ -276,9 +309,11 @@ pub fn handle_f3_chord(chord: F3Chord, ctx: &mut DebugChordContext<'_>) -> Debug
         F3Chord::D => DebugChordAction::ClearChat,
         F3Chord::F4 => {
             if !ctx.has_permission_level_2 {
-                return DebugChordAction::ChatFeedback(
-                    "Game mode switcher requires operator permission".into(),
-                );
+                return DebugChordAction::ChatFeedback(tr_debug(
+                    ctx,
+                    "debug.gamemodes.error",
+                    "Unable to open game mode switcher; no permission",
+                ));
             }
             let selected = match ctx.state.gamemode_switcher {
                 Some(mode) => mode.next(),
@@ -290,15 +325,31 @@ pub fn handle_f3_chord(chord: F3Chord, ctx: &mut DebugChordContext<'_>) -> Debug
                 }),
             };
             ctx.state.gamemode_switcher = Some(selected);
-            DebugChordAction::ChatFeedback(format!("Game mode: {}", selected.command_name()))
+            let mode_key = format!("gameMode.{}", selected.command_name());
+            let mode_name = tr_debug(ctx, &mode_key, selected.command_name());
+            DebugChordAction::ChatFeedback(mode_name)
         }
         F3Chord::G => {
             ctx.state.show_chunk_borders = !ctx.state.show_chunk_borders;
-            toggle_feedback("Chunk borders", ctx.state.show_chunk_borders)
+            toggle_feedback_key(
+                ctx,
+                ctx.state.show_chunk_borders,
+                "debug.chunk_boundaries.on",
+                "Chunk borders: shown",
+                "debug.chunk_boundaries.off",
+                "Chunk borders: hidden",
+            )
         }
         F3Chord::H => {
             ctx.state.advanced_tooltips = !ctx.state.advanced_tooltips;
-            toggle_feedback("Advanced tooltips", ctx.state.advanced_tooltips)
+            toggle_feedback_key(
+                ctx,
+                ctx.state.advanced_tooltips,
+                "debug.advanced_tooltips.on",
+                "Advanced tooltips: shown",
+                "debug.advanced_tooltips.off",
+                "Advanced tooltips: hidden",
+            )
         }
         F3Chord::I => {
             if ctx.reduced_debug_info {
@@ -333,9 +384,11 @@ pub fn handle_f3_chord(chord: F3Chord, ctx: &mut DebugChordContext<'_>) -> Debug
         }
         F3Chord::N => {
             if !ctx.has_permission_level_2 {
-                return DebugChordAction::ChatFeedback(
-                    "Spectator toggle requires operator permission".into(),
-                );
+                return DebugChordAction::ChatFeedback(tr_debug(
+                    ctx,
+                    "debug.creative_spectator.error",
+                    "Unable to switch game mode; no permission",
+                ));
             }
             match ctx.player.map(|player| player.gamemode) {
                 Some(GameMode::Spectator) => DebugChordAction::SendGameModeCommand(
@@ -345,12 +398,23 @@ pub fn handle_f3_chord(chord: F3Chord, ctx: &mut DebugChordContext<'_>) -> Debug
                     ctx.state.previous_gamemode = Some(mode);
                     DebugChordAction::SendGameModeCommand(GameMode::Spectator)
                 }
-                None => DebugChordAction::ChatFeedback("Game mode unavailable".into()),
+                None => DebugChordAction::ChatFeedback(tr_debug(
+                    ctx,
+                    "debug.creative_spectator.error",
+                    "Unable to switch game mode; no permission",
+                )),
             }
         }
         F3Chord::P => {
             ctx.state.pause_on_lost_focus = !ctx.state.pause_on_lost_focus;
-            toggle_feedback("Pause on lost focus", ctx.state.pause_on_lost_focus)
+            toggle_feedback_key(
+                ctx,
+                ctx.state.pause_on_lost_focus,
+                "debug.pause_focus.on",
+                "Pause on lost focus: enabled",
+                "debug.pause_focus.off",
+                "Pause on lost focus: disabled",
+            )
         }
         F3Chord::Q => DebugChordAction::HelpLines(
             ALL_F3_CHORDS

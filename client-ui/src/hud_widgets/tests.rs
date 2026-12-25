@@ -189,6 +189,44 @@ fn f3_lines_clip_by_pixel_width_without_an_ellipsis() {
     assert!(clipped, "no C line rendered");
 }
 
+#[test]
+fn expanded_vanilla_f3_lines_include_server_light_biome_and_right_target_properties() {
+    let overlay = F3DebugOverlay {
+        enabled: true,
+        client_version: Some("1.21.1".into()),
+        fps: Some(320.0),
+        frame_ms: Some(3.1),
+        fps_limit_label: Some("T: inf fancy-clouds B: 2".into()),
+        server_info: Some("Integrated server @ 20.0 TPS".into()),
+        particle_count: Some(14),
+        entity_count: Some(9),
+        simulation_distance: Some(12),
+        sky_light: Some(15),
+        block_light: Some(4),
+        biome: Some("minecraft:plains".into()),
+        local_difficulty: Some("Normal (Day 3)".into()),
+        sounds_info: Some("2/247".into()),
+        cpu_info: Some("16x CPU (22%)".into()),
+        memory_used_mb: Some(512),
+        memory_total_mb: Some(8192),
+        target_block: Some((10, 64, -5, "minecraft:grass_block[snowy=false]".into())),
+        ..Default::default()
+    };
+    let left = debug_left_lines(&overlay);
+    let right = debug_right_lines(&overlay);
+    assert!(left.iter().any(|l| l.contains("T: inf")));
+    assert!(left.iter().any(|l| l.starts_with("Integrated server @")));
+    assert!(left.iter().any(|l| l == "P: 14"));
+    assert!(left.iter().any(|l| l.starts_with("Client Light: 15 (15 sky, 4 block)")));
+    assert!(left.iter().any(|l| l == "Biome: minecraft:plains"));
+    assert!(left.iter().any(|l| l == "Local Difficulty: Normal (Day 3)"));
+    assert!(left.iter().any(|l| l == "Sounds: 2/247"));
+    assert!(right.iter().any(|l| l.starts_with("CPU: 16x CPU")));
+    assert!(right.iter().any(|l| l == "Targeted Block: 10, 64, -5"));
+    assert!(right.iter().any(|l| l == "minecraft:grass_block"));
+    assert!(right.iter().any(|l| l == "snowy: false"));
+}
+
 /// Every `1 x height` text fill in `list` (the chat caret is the only one
 /// the widget pack emits at `height = 6`).
 fn caret_rect(list: &UiDrawList) -> Option<UiRect> {

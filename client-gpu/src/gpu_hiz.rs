@@ -214,35 +214,42 @@ fn hiz_occluded(lo: vec3<f32>, hi: vec3<f32>) -> bool {
         return false;
     }
     // NDC (+y up) -> texel uv (+y down) of the projected AABB.
-    let uv_min = clamp(ndc_min.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5),
-                       vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let uv_max = clamp(ndc_max.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5),
-                       vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    // Because Y flips sign (`uv.y = -0.5 * ndc.y + 0.5`), `ndc_max.y` maps to
+    // the top (`uv_lo.y`) and `ndc_min.y` maps to the bottom (`uv_hi.y`).
+    // Keeping `uv_lo <= uv_hi` on both axes ensures `span` covers the full
+    // vertical extent of tall/overhead sections instead of dropping to `1.0`.
+    let uv_lo = clamp(vec2<f32>(ndc_min.x * 0.5 + 0.5, -ndc_max.y * 0.5 + 0.5),
+                      vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    let uv_hi = clamp(vec2<f32>(ndc_max.x * 0.5 + 0.5, -ndc_min.y * 0.5 + 0.5),
+                      vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
     let hiz_w = u.params.x;
     let hiz_h = u.params.y;
     let mip_count = u32(u.params.z);
-    let px_min = uv_min * vec2<f32>(hiz_w, hiz_h);
-    let px_max = uv_max * vec2<f32>(hiz_w, hiz_h);
-    let span = max(max(px_max.x - px_min.x, 1.0), max(px_max.y - px_min.y, 1.0));
-    // Pick the mip where the rect fits inside ~2x2 texels, clamped to the
-    // built pyramid — coarser texels are max-depth, so this stays
-    // conservative at every size.
-    let mip = min(u32(max(ceil(log2(span)) - 1.0, 0.0)), mip_count - 1u);
+    let px_lo = uv_lo * vec2<f32>(hiz_w, hiz_h);
+    let px_hi = uv_hi * vec2<f32>(hiz_w, hiz_h);
+    let span = max(max(px_hi.x - px_lo.x, px_hi.y - px_lo.y), 1.0);
+    // Pick the coarsest conservative mip where `2^mip >= span` so
+    // `floor(px_hi / scale) - floor(px_lo / scale) <= 1` on both axes. The
+    // 2x2 corner taps `(x0,y0)..(x1,y1)` then cover 100% of the projected
+    // footprint with zero skipped interior texels (using `ceil(log2(span)) - 1`
+    // can span 3 texels across a mip boundary and miss an unoccluded center).
+    let mip = min(u32(max(ceil(log2(span)), 0.0)), mip_count - 1u);
     let scale = exp2(f32(mip));
     let level_dims = vec2<i32>(textureDimensions(hiz, i32(mip)));
-    let x0 = clamp(i32(px_min.x / scale), 0, level_dims.x - 1);
-    let y0 = clamp(i32(px_min.y / scale), 0, level_dims.y - 1);
-    let x1 = clamp(i32(px_max.x / scale), 0, level_dims.x - 1);
-    let y1 = clamp(i32(px_max.y / scale), 0, level_dims.y - 1);
+    let x0 = clamp(i32(floor(px_lo.x / scale)), 0, level_dims.x - 1);
+    let y0 = clamp(i32(floor(px_lo.y / scale)), 0, level_dims.y - 1);
+    let x1 = clamp(i32(floor(max(px_hi.x - 0.0001, px_lo.x) / scale)), 0, level_dims.x - 1);
+    let y1 = clamp(i32(floor(max(px_hi.y - 0.0001, px_lo.y) / scale)), 0, level_dims.y - 1);
     var occluder = textureLoad(hiz, vec2<i32>(x0, y0), i32(mip)).x;
     occluder = max(occluder, textureLoad(hiz, vec2<i32>(x1, y0), i32(mip)).x);
     occluder = max(occluder, textureLoad(hiz, vec2<i32>(x0, y1), i32(mip)).x);
     occluder = max(occluder, textureLoad(hiz, vec2<i32>(x1, y1), i32(mip)).x);
     // Depth convention is forward-z [0, 1] (far = 1.0): a section is
     // occluded only when its nearest corner sits strictly behind the
-    // farthest depth recorded by the pyramid. `>` (not `>=`) keeps
-    // coplanar geometry — zero false negatives.
-    return ndc_min.z > occluder;
+    // farthest depth recorded by the pyramid, with a small depth epsilon
+    // matching CPU `HiZPyramid::OCCLUSION_TEST_EPSILON` so coplanar faces
+    // never false-cull.
+    return ndc_min.z > occluder + 0.0001;
 }
 
 @compute @workgroup_size(64)
@@ -944,5 +951,23 @@ impl GpuHizCuller {
         count: u32,
     ) {
         self.encode_cull(device, encoder, uniforms, sections, args, stats, masks, count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SECTION_CULL_WGSL;
+
+    #[test]
+    fn hiz_shader_uses_ordered_y_uv_and_conservative_mip_span() {
+        assert!(
+            SECTION_CULL_WGSL.contains("-ndc_max.y * 0.5 + 0.5")
+                && SECTION_CULL_WGSL.contains("-ndc_min.y * 0.5 + 0.5"),
+            "NDC Y flip must map ndc_max.y -> uv_lo.y and ndc_min.y -> uv_hi.y"
+        );
+        assert!(
+            !SECTION_CULL_WGSL.contains("ceil(log2(span)) - 1.0"),
+            "conservative 2x2 mip selection must use ceil(log2(span)) so interior texels are never skipped"
+        );
     }
 }

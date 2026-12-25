@@ -1222,6 +1222,7 @@ fn dimension_change_clears_level_particles() {
             has_skylight: false,
             ..megu_client::protocol::DimensionMeta::default()
         },
+        game_mode: 0,
     }))
     .unwrap();
     assert!(live.vanilla_particles.is_empty());

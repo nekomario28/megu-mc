@@ -1090,13 +1090,15 @@ impl GpuRenderer {
             return;
         };
         let count = indirect.cached_count;
-        // Arm temporal Hi-Z occlusion whenever a built pyramid and its
-        // matching `hiz_view_proj` exist (including moving frames: the cull
-        // shader projects AABBs with `hiz_view_proj` conservatively while
-        // keeping frustum culling on the current `view_proj`).
+        // Single-pass Hi-Z occlusion is only conservative when the pyramid was
+        // built from this exact `view_proj` (matching the CPU Hi-Z rule in
+        // `cull_live_sections`). Reprojecting into the previous frame's
+        // `hiz_view_proj` while moving/flying tests occlusion from the *old*
+        // camera position and false-culls sections that just disoccluded
+        // behind terrain ridges or tree canopies.
         let hiz_vp = self.gpu_hiz_frame_vp;
         let occlusion_armed = self.gpu_hiz.as_ref().is_some_and(|hiz| hiz.pyramid_ready())
-            && hiz_vp.is_some();
+            && hiz_vp.is_some_and(|vp| vp == *view_proj);
         let (depth_w, depth_h) = self.depth_size;
         let (hiz_w, hiz_h, mip_count) = {
             let culler = self.gpu_hiz_culler(depth_w, depth_h);

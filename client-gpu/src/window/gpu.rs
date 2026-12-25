@@ -372,7 +372,7 @@ impl GpuApp {
             active.window.set_window_icon(Some(icon));
         }
         let config = surface_config_for(
-            self.render_config.vsync,
+            self.render_config.effective_present_vsync(),
             self.render_config.effective_fps_cap(self.focused),
             &self.policy,
             active.surface_format,
@@ -620,7 +620,7 @@ impl GpuApp {
                     .surface
                     .get_capabilities(&active.renderer.gpu().adapter);
                 let cfg = surface_config_for(
-                    self.render_config.vsync,
+                    self.render_config.effective_present_vsync(),
                     self.render_config.effective_fps_cap(self.focused),
                     &self.policy,
                     active.surface_format,
@@ -814,7 +814,7 @@ impl GpuApp {
         // `Immediate`/`Mailbox` swap must not wait on a frame
         // callback the compositor only schedules for vsync clients.
         if self.policy.call_pre_present_notify
-            && crate::should_call_pre_present_notify(self.render_config.vsync)
+            && crate::should_call_pre_present_notify(self.render_config.effective_present_vsync())
         {
             active.window.pre_present_notify();
         }
@@ -1135,7 +1135,9 @@ impl GpuApp {
         // work — so in both cases it costs sharpness and returns nothing.
         // Keep (and restore) the player's own scale instead of halving
         // resolution behind their back.
-        if self.ui.settings.visual.preset == VisualStylePreset::Vanilla || self.render_config.vsync {
+        if self.ui.settings.visual.preset == VisualStylePreset::Vanilla
+            || self.render_config.effective_present_vsync()
+        {
             active.renderer.set_render_scale(self.user_render_scale);
             return;
         }
@@ -1161,7 +1163,7 @@ impl GpuApp {
             .surface
             .get_capabilities(&active.renderer.gpu().adapter);
         let cfg = surface_config_for(
-            self.render_config.vsync,
+            self.render_config.effective_present_vsync(),
             self.render_config.effective_fps_cap(self.focused),
             &self.policy,
             active.surface_format,

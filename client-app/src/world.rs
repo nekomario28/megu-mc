@@ -6417,9 +6417,7 @@ impl WorldState {
     /// always is, mirroring the renderer's unconditional seed.
     ///
     /// `None` means the world carries no visibility graphs at all — the
-    /// renderer then runs no portal BFS and every meshed section is a
-    /// draw candidate, so the caller must admit everything (`None` wanted
-    /// filter) rather than fence the world down to the camera ring.
+    /// Lazy-cave-meshing wanted sections; `None` when visibility graphs are absent or camera is outside them.
     pub fn mesh_wanted_sections(
         &self,
         camera_position: [f32; 3],
@@ -6427,16 +6425,16 @@ impl WorldState {
         if self.visibility.is_empty() {
             return None;
         }
-        /// Protrusion scan reach for the wanted-set flood — the same
-        /// one-section radius `GpuRenderer`'s cull BFS uses
-        /// (`BFS_PROTRUSION_SCAN_BLOCKS`), so both floods reveal the same
-        /// overhanging-model neighbours.
         const WANTED_PROTRUSION_SCAN_BLOCKS: u8 = 16;
         let camera_section = SectionCoord(
             (camera_position[0] / 16.0).floor() as i32,
             (camera_position[1] / 16.0).floor() as i32,
             (camera_position[2] / 16.0).floor() as i32,
         );
+        // Camera outside loaded visibility grid has no occlusion evidence; admit all sections.
+        if !self.visibility.contains_key(&camera_section) {
+            return None;
+        }
         let camera_key = SectionKey {
             dim: DimIndex::OVERWORLD,
             cx: camera_section.0,
@@ -7074,8 +7072,9 @@ impl WorldState {
         event: &PlayEvent,
         respawn_data_kept: u8,
     ) -> Result<(), String> {
-        if let PlayEvent::Respawn { dimension } = event {
+        if let PlayEvent::Respawn { dimension, game_mode } = event {
             self.respawn_with_data_kept(dimension.clone(), respawn_data_kept);
+            self.game_mode = Some(*game_mode);
             return Ok(());
         }
         self.apply_play_event(event)
@@ -7339,13 +7338,10 @@ impl WorldState {
     /// block-entity data, block events/destruction and level effects.
     fn apply_world_play_event(&mut self, event: &PlayEvent) -> Result<bool, String> {
         match event {
-            PlayEvent::JoinGame {
-                dimension,
-                entity_id,
-                ..
-            } => {
+            PlayEvent::JoinGame { dimension, entity_id, game_mode, .. } => {
                 self.reset_dimension(dimension.clone());
                 self.local_player_entity_id = Some(*entity_id);
+                self.game_mode = Some(*game_mode);
                 self.tab_header.clear();
                 self.tab_footer.clear();
                 self.maps.clear();
@@ -7353,7 +7349,10 @@ impl WorldState {
                 self.teams.clear();
                 self.member_teams.clear();
             }
-            PlayEvent::Respawn { dimension } => self.respawn(dimension.clone()),
+            PlayEvent::Respawn { dimension, game_mode } => {
+                self.respawn(dimension.clone());
+                self.game_mode = Some(*game_mode);
+            }
             PlayEvent::SetTime {
                 world_age,
                 time_of_day,
@@ -10187,7 +10186,7 @@ mod tests {
         let (mut world, coord) = world_with_one_loaded_section();
         let dimension = world.dimension.clone();
         world
-            .apply_play_event(&PlayEvent::Respawn { dimension })
+            .apply_play_event(&PlayEvent::Respawn { dimension, game_mode: 0 })
             .unwrap();
         assert!(
             !world.take_respawn_changed_dimension(),
@@ -10216,6 +10215,7 @@ mod tests {
         world
             .apply_play_event(&PlayEvent::Respawn {
                 dimension: nether.clone(),
+                game_mode: 0,
             })
             .unwrap();
         assert!(world.take_respawn_changed_dimension());
@@ -10326,7 +10326,7 @@ mod tests {
         let dimension = world.dimension.clone();
 
         world
-            .apply_play_event_with_respawn_data(&PlayEvent::Respawn { dimension }, 0)
+            .apply_play_event_with_respawn_data(&PlayEvent::Respawn { dimension, game_mode: 0 }, 0)
             .unwrap();
         let attributes = world.entity_attributes.get(&7).unwrap();
         assert_eq!(attributes[0].base, 2.0, "base values survive");
@@ -10348,9 +10348,7 @@ mod tests {
             });
         world
             .apply_play_event_with_respawn_data(
-                &PlayEvent::Respawn {
-                    dimension: world.dimension.clone(),
-                },
+                &PlayEvent::Respawn { dimension: world.dimension.clone(), game_mode: 0 },
                 RESPAWN_KEEP_ALL,
             )
             .unwrap();
@@ -12132,6 +12130,8 @@ mod survival_wiring_tests {
             .expect("a populated graph yields a wanted set");
         assert!(wanted_inside.contains(&SectionCoord(6, 0, 0)));
         assert!(wanted_inside.contains(&SectionCoord(5, 0, 0)));
+        // Flying above/outside loaded visibility has no occlusion evidence -> admit all.
+        assert_eq!(world.mesh_wanted_sections([8.0, 24.0 * 16.0 + 8.0, 8.0]), None);
     }
 
     /// A world with no visibility graphs at all must admit everything —

@@ -227,9 +227,15 @@ impl GpuBackend {
     }
 }
 
-/// FPS-cap slider stops, in order. `0` renders as "Unlimited".
-pub const FPS_CAP_STEPS: [u32; 14] = [
-    30, 60, 90, 120, 144, 165, 240, 280, 320, 360, 480, 540, 600, 0,
+/// Sentinel `fps_cap` for matching the OS/monitor refresh rate.
+pub const FPS_CAP_MATCH_MONITOR: u32 = u32::MAX;
+/// Sentinel `fps_cap` for uncapped rendering.
+pub const FPS_CAP_UNLIMITED: u32 = 0;
+/// Vanilla 1.21.1 `Options.framerateLimit` manual stops (`10..=250`, step 10),
+/// followed by `Match Monitor` ([`FPS_CAP_MATCH_MONITOR`]) and `Unlimited` (`0`).
+pub const FPS_CAP_STEPS: [u32; 27] = [
+    10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200,
+    210, 220, 230, 240, 250, FPS_CAP_MATCH_MONITOR, FPS_CAP_UNLIMITED,
 ];
 /// Smallest accepted custom FPS cap (`0` also means unlimited).
 pub const CUSTOM_FPS_MIN: u32 = 10;
@@ -519,30 +525,33 @@ impl VideoSettings {
 
     /// Slider step index closest to the current `fps_cap`.
     pub fn fps_step_index(&self) -> usize {
-        if self.fps_cap == 0 {
+        if self.fps_cap == FPS_CAP_UNLIMITED {
             return FPS_CAP_STEPS.len() - 1;
+        }
+        if self.fps_cap == FPS_CAP_MATCH_MONITOR {
+            return FPS_CAP_STEPS.len() - 2;
         }
         FPS_CAP_STEPS
             .iter()
             .position(|&s| s == self.fps_cap)
             .unwrap_or_else(|| {
-                // Custom value: nearest named step for the slider thumb.
+                // Custom value: nearest numeric stop for the slider thumb.
                 FPS_CAP_STEPS
                     .iter()
                     .enumerate()
-                    .filter(|(_, &s)| s != 0)
+                    .filter(|(_, &s)| s != FPS_CAP_UNLIMITED && s != FPS_CAP_MATCH_MONITOR)
                     .min_by_key(|(_, &s)| s.abs_diff(self.fps_cap))
                     .map(|(i, _)| i)
                     .unwrap_or(FPS_CAP_STEPS.len() - 1)
             })
     }
 
-    /// Display string for the current cap (`"Unlimited"`/`"無制限"` for `0`).
+    /// Display string for the current cap (`"Match Monitor"` / `"Unlimited"` / numeric).
     pub fn fps_cap_label(&self, lang: UiLang) -> String {
-        if self.fps_cap == 0 {
-            tr(lang, "Unlimited", "無制限").to_string()
-        } else {
-            self.fps_cap.to_string()
+        match self.fps_cap {
+            FPS_CAP_UNLIMITED => tr(lang, "Unlimited", "無制限").to_string(),
+            FPS_CAP_MATCH_MONITOR => tr(lang, "Match Monitor", "モニターに合わせる").to_string(),
+            v => v.to_string(),
         }
     }
 

@@ -311,6 +311,7 @@ pub(in crate::window) fn hud_effect_rows_memoize_until_the_effect_or_locale_move
         entity_id: 7,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .expect("join game");
     live.apply_event(ClientPlayEvent::Play(PlayEvent::UpdateMobEffect {

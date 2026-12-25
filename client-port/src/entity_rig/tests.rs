@@ -196,6 +196,52 @@ fn move_cloak_fall_lifts_the_cape_flap() {
 }
 
 #[test]
+fn cape_rotation_order_swings_backward_behind_torso_not_into_chest() {
+    let spec = classify_entity_rig(128).expect("minecraft:player must classify");
+    let px = 0.9375 / 16.0;
+    let torso_back_z = 2.0 * px;
+
+    let mut rest_pose = EntityRigPose::from(EntityPose::default());
+    rest_pose.cape_visible = true;
+    let [rp, rr, ry] = vanilla_cape_angles([0.0; 3], 0.0, false, 0.0);
+    rest_pose.cape_pitch_deg = rp;
+    rest_pose.cape_roll_deg = rr;
+    rest_pose.cape_yaw_deg = ry;
+    let rest_cape = cape_shell_mesh(&build_entity_rig_mesh_with_pose(spec, rest_pose));
+    let (_, rest_hi) = mesh_bounds(&rest_cape);
+    let (rest_lo, _) = mesh_bounds(&rest_cape);
+    assert!(
+        rest_lo[2] >= torso_back_z - 1e-3,
+        "at rest (6 deg, 180 yaw) cape must sit behind torso back z={torso_back_z}, got min z={}",
+        rest_lo[2]
+    );
+    assert!(
+        rest_hi[2] > torso_back_z + px,
+        "at rest cape bottom must lean slightly backward (+Z), got max z={}",
+        rest_hi[2]
+    );
+
+    // Running forward: pitch increases to ~60 deg -> bottom edge must swing
+    // further BACKWARD (+Z), never forward (-Z) into the player's chest.
+    let mut run_pose = rest_pose;
+    run_pose.cape_pitch_deg = 60.0;
+    let run_cape = cape_shell_mesh(&build_entity_rig_mesh_with_pose(spec, run_pose));
+    let (run_lo, run_hi) = mesh_bounds(&run_cape);
+    assert!(
+        run_lo[2] >= torso_back_z - 1e-3,
+        "running cape must never stab forward into torso (min z={}, torso back={})",
+        run_lo[2],
+        torso_back_z
+    );
+    assert!(
+        run_hi[2] > rest_hi[2] + 6.0 * px,
+        "running cape must billow backward (+Z): rest_max_z={}, run_max_z={}",
+        rest_hi[2],
+        run_hi[2]
+    );
+}
+
+#[test]
 fn fox_snow_golem_and_projectiles_classify_and_build_valid_meshes() {
     for (id, name) in [
         (42_u16, "minecraft:fox"),

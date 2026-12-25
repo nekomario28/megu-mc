@@ -518,11 +518,27 @@ impl ApplicationHandler for GpuApp {
         // (the RenderConfig rule); WaitUntil holds the loop to it. Calling
         // `request_redraw` before the deadline would let a 1000 Hz input
         // event stream bypass the cap and storm redundant redraws.
+        let present_vsync = self.render_config.effective_present_vsync();
+        // On Wayland, `winit::Window::request_redraw()` waits for a compositor
+        // `wl_surface.frame` callback (monitor refresh cadence) even when the
+        // swapchain uses `Immediate`/`Mailbox`. When the user explicitly turns
+        // VSync off (Unlimited or manual cap above monitor Hz) and the window
+        // is focused & visible, driving `render_frame()` directly here honors
+        // the true uncapped/high-Hz target instead of clamping to OS refresh.
+        let wayland_direct_uncapped = !present_vsync
+            && self.focused
+            && self.policy.display == crate::DisplayServerKind::Wayland;
         let cap = self.render_config.effective_fps_cap(self.focused);
         if cap > 0 {
             let deadline = self.frame_start + Duration::from_secs_f64(1.0 / f64::from(cap));
             if Instant::now() < deadline {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                return;
+            }
+            if wayland_direct_uncapped {
+                self.render_frame();
+                let next = self.frame_start + Duration::from_secs_f64(1.0 / f64::from(cap));
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
                 return;
             }
             // Deadline reached: request one redraw and sleep until it
@@ -531,6 +547,11 @@ impl ApplicationHandler for GpuApp {
                 active.window.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if wayland_direct_uncapped {
+            self.render_frame();
+            event_loop.set_control_flow(ControlFlow::Poll);
             return;
         }
         if let Some(active) = &self.active {

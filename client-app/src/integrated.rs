@@ -1102,6 +1102,54 @@ pub fn world_generation_env_pairs(cfg: &CliConfig) -> Vec<(&'static str, String)
     pairs
 }
 
+fn format_host_operator_uuid(cfg: &CliConfig) -> String {
+    if let Some(raw) = cfg.uuid.as_deref() {
+        let hex: String = raw
+            .chars()
+            .filter(|c| *c != '-')
+            .collect();
+        if hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let lower = hex.to_ascii_lowercase();
+            return format!(
+                "{}-{}-{}-{}-{}",
+                &lower[0..8],
+                &lower[8..12],
+                &lower[12..16],
+                &lower[16..20],
+                &lower[20..32],
+            );
+        }
+    }
+    let id = megu_core::crypto::offline_player_uuid(&cfg.username);
+    let uuid = u128::from_be_bytes(id);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        uuid >> 96,
+        (uuid >> 80) & 0xffff,
+        (uuid >> 64) & 0xffff,
+        (uuid >> 48) & 0xffff,
+        uuid & 0xffff_ffff_ffff,
+    )
+}
+
+fn ops_file_is_legacy_default_placeholder(path: &Path) -> bool {
+    let default_name = CliConfig::default().username;
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(parsed) = megu_core::json::parse_json(&text) else {
+        return false;
+    };
+    let Some(entries) = parsed.as_array() else {
+        return false;
+    };
+    entries.len() == 1
+        && entries[0]
+            .get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|name| name == default_name)
+}
+
 fn seed_host_operator(cfg: &CliConfig, world_dir: &Path) -> io::Result<()> {
     let allowed = cfg.allow_commands
         .unwrap_or(!cfg.hardcore && cfg.game_mode.as_deref() == Some("creative"));
@@ -1109,24 +1157,34 @@ fn seed_host_operator(cfg: &CliConfig, world_dir: &Path) -> io::Result<()> {
         return Ok(());
     }
 
-    let mut ops = match fs::OpenOptions::new().write(true).create_new(true)
-        .open(world_dir.join("ops.json"))
+    let ops_path = world_dir.join("ops.json");
+    let mut ops = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ops_path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // Heal worlds created by older builds that left `CliConfig::default()`'s
+            // placeholder `"SpinePlayer"` in `ops.json` instead of the launcher user.
+            if cfg.username != CliConfig::default().username
+                && ops_file_is_legacy_default_placeholder(&ops_path)
+            {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&ops_path)?
+            } else {
+                return Ok(());
+            }
+        }
         Err(error) => return Err(error),
     };
-    let id = megu_core::crypto::offline_player_uuid(&cfg.username);
-    let uuid = u128::from_be_bytes(id);
+    let uuid_str = format_host_operator_uuid(cfg);
     let name = megu_core::json::quote_json_string(&cfg.username);
     writeln!(
         ops,
-        r#"[{{"uuid":"{:08x}-{:04x}-{:04x}-{:04x}-{:012x}","name":{name},"level":4,"bypassesPlayerLimit":false}}]"#,
-        uuid >> 96,
-        (uuid >> 80) & 0xffff,
-        (uuid >> 64) & 0xffff,
-        (uuid >> 48) & 0xffff,
-        uuid & 0xffff_ffff_ffff,
+        r#"[{{"uuid":"{uuid_str}","name":{name},"level":4,"bypassesPlayerLimit":false}}]"#,
     )
 }
 
@@ -1360,6 +1418,29 @@ mod tests {
         fs::remove_file(&path).unwrap();
         seed_host_operator(&cfg, &root).unwrap();
         assert!(path.is_file());
+
+        // A world left with legacy `"SpinePlayer"` placeholder ops.json heals
+        // when the real Official Launcher username/uuid launches it.
+        fs::write(
+            &path,
+            r#"[{"uuid":"b02d81a7-4582-38d3-b8b0-f3255211cb62","name":"SpinePlayer","level":4,"bypassesPlayerLimit":false}]"#,
+        )
+        .unwrap();
+        cfg.username = "RealLauncherUser".into();
+        cfg.uuid = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.allow_commands = Some(true);
+        seed_host_operator(&cfg, &root).unwrap();
+        let healed = megu_core::json::parse_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        let healed_entries = healed.as_array().unwrap();
+        assert_eq!(healed_entries.len(), 1);
+        assert_eq!(
+            healed_entries[0].get("name").and_then(|j| j.as_str()),
+            Some("RealLauncherUser")
+        );
+        assert_eq!(
+            healed_entries[0].get("uuid").and_then(|j| j.as_str()),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -2466,12 +2466,12 @@ pub enum PlayEvent {
     JoinGame {
         entity_id: i32,
         dimension: DimensionMeta,
-        /// `login.is_hardcore` — the death screen switches to the
-        /// hardcore "Game over!" / spectate-only variant on this.
         hardcore: bool,
+        game_mode: u8,
     },
     Respawn {
         dimension: DimensionMeta,
+        game_mode: u8,
     },
     KeepAlive(i64),
     Teleport(TeleportSync),
@@ -9462,11 +9462,7 @@ impl ProtocolClient {
                 self.dimension = dimension.clone();
                 self.game_mode = Some(game_mode);
                 self.show_death_screen = show_death_screen;
-                Ok(PlayEvent::JoinGame {
-                    entity_id,
-                    dimension,
-                    hardcore: is_hardcore,
-                })
+                Ok(PlayEvent::JoinGame { entity_id, dimension, hardcore: is_hardcore, game_mode })
             }
             Some("respawn") => {
                 let mut r = WireReader::new(body);
@@ -9476,7 +9472,7 @@ impl ProtocolClient {
                 let dimension = self.resolve_dimension(dim_type_id, dim_name);
                 self.dimension = dimension.clone();
                 self.game_mode = Some(game_mode);
-                Ok(PlayEvent::Respawn { dimension })
+                Ok(PlayEvent::Respawn { dimension, game_mode })
             }
             Some("keep_alive") => {
                 let id = WireReader::new(body).read_i64()?;

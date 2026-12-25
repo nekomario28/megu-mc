@@ -163,6 +163,7 @@ pub(in crate::window) fn death_to_respawn_drives_screen_death_then_hud() {
         .unwrap()
         .apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
             dimension: DimensionMeta::default(),
+            game_mode: 0,
         }))
         .unwrap();
     app.live

@@ -324,6 +324,7 @@ fn hud_snapshot_preserves_stack_boss_status_and_container_metadata() {
         entity_id: 77,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     }))
     .expect("join game");
 

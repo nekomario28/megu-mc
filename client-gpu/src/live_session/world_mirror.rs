@@ -163,6 +163,7 @@ pub(in crate::live_session) fn compact_replay_event(
             entity_id,
             dimension,
             hardcore,
+            game_mode,
         } => {
             out.i32(*entity_id);
             out.text(&dimension.name);
@@ -170,13 +171,18 @@ pub(in crate::live_session) fn compact_replay_event(
             out.i32(dimension.height);
             out.flag(dimension.has_skylight);
             out.flag(*hardcore);
+            out.put(&[*game_mode]);
             1
         }
-        E::Respawn { dimension } => {
+        E::Respawn {
+            dimension,
+            game_mode,
+        } => {
             out.text(&dimension.name);
             out.i32(dimension.min_y);
             out.i32(dimension.height);
             out.flag(dimension.has_skylight);
+            out.put(&[*game_mode]);
             2
         }
         E::KeepAlive(id) => {

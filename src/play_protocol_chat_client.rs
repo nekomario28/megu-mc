@@ -372,6 +372,15 @@ fn play_c2s_client_information(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
         return PlayPacketControl::Break;
     };
     let requested = i32::from(announced.view_distance as i8);
+    // Vanilla `IntegratedServer.tickServer`: a singleplayer host changing
+    // Render Distance in Video Settings resizes the integrated server's own
+    // view distance live instead of staying capped at the boot-time value.
+    if singleplayer_integrated() && !lan_open_to_players() {
+        let clamped = requested.clamp(2, 32);
+        if clamped != live_view_distance() {
+            LIVE_VIEW_DISTANCE.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let effective = requested.clamp(2, live_view_distance());
     if effective != *cx.view {
         *cx.view = effective;

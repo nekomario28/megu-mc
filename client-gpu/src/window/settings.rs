@@ -843,7 +843,7 @@ impl GpuApp {
             settings.mouse_sensitivity_f32(),
             settings.zoom_divisor_f32(),
         );
-        let vsync_changed = self.render_config.vsync != video.vsync;
+        let prev_present_vsync = self.render_config.effective_present_vsync();
         let fps_cap = (video.fps_cap > 0).then_some(video.fps_cap);
         if self.render_config.max_fps != fps_cap {
             self.governor = FrameBudgetGovernor::new(fps_cap);
@@ -851,6 +851,7 @@ impl GpuApp {
         self.render_config.max_fps = fps_cap;
         self.render_config.background_fps_limit = video.background_fps;
         self.render_config.vsync = video.vsync;
+        let vsync_changed = prev_present_vsync != self.render_config.effective_present_vsync();
         self.render_config.smooth_lighting = video.smooth_lighting;
         self.render_config.view_distance = Some(i32::from(video.view_distance));
         // `options.particles` lives on the vanilla options bag, and the render

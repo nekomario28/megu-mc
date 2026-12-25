@@ -593,6 +593,7 @@ fn live_tab_team_and_combat_packets_update_the_hud_and_death_fallback() {
         entity_id: 11,
         dimension: DimensionMeta::default(),
         hardcore: false,
+        game_mode: 0,
     });
     apply(PlayEvent::TabList {
         header_nbt: death_message_nbt("Lobby"),
@@ -663,6 +664,7 @@ fn live_tab_team_and_combat_packets_update_the_hud_and_death_fallback() {
     );
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: DimensionMeta::default(),
+        game_mode: 0,
     }))
     .unwrap();
     assert_eq!(live.hud.combat, HudCombat::default());

@@ -98,7 +98,7 @@ fn every_toggle_and_effect_matches_its_f3_binding() {
     assert!(ctx.state.pause_on_lost_focus);
     assert_eq!(
         handle_f3_chord(F3Chord::P, &mut ctx),
-        DebugChordAction::ChatFeedback("Pause on lost focus: hidden".into())
+        DebugChordAction::ChatFeedback("Pause on lost focus: disabled".into())
     );
     assert!(!ctx.state.pause_on_lost_focus);
     handle_f3_chord(F3Chord::P, &mut ctx);
@@ -204,8 +204,21 @@ fn f4_cycles_all_four_modes_and_applies_only_on_release() {
     ctx.player = Some(player(GameMode::Survival));
     assert!(matches!(
         handle_f3_chord(F3Chord::F4, &mut ctx),
-        DebugChordAction::ChatFeedback(_)
+        DebugChordAction::ChatFeedback(ref msg)
+            if msg == "Unable to open game mode switcher; no permission"
     ));
+    let ja_localize = |key: &str, fallback: &str| match key {
+        "debug.gamemodes.error" => "ゲームモード切り替え画面を開くための権限がありません".to_owned(),
+        _ => fallback.to_owned(),
+    };
+    ctx.localize_key = Some(&ja_localize);
+    assert_eq!(
+        handle_f3_chord(F3Chord::F4, &mut ctx),
+        DebugChordAction::ChatFeedback(
+            "ゲームモード切り替え画面を開くための権限がありません".into()
+        )
+    );
+    ctx.localize_key = None;
     assert_eq!(ctx.state.gamemode_switcher, None);
 
     ctx.has_permission_level_2 = true;

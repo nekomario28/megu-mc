@@ -74,7 +74,7 @@ pub const MAX_CHAT_SCROLLBACK_LINES: usize = 10;
 /// Maximum characters kept in the chat input buffer.
 pub const MAX_CHAT_INPUT_CELLS: usize = 256;
 /// Maximum lines per debug column.
-pub const MAX_DEBUG_LINES: usize = 16;
+pub const MAX_DEBUG_LINES: usize = 32;
 /// Sentinel for "no completion candidate applied yet".
 pub const NO_COMPLETION: usize = usize::MAX;
 
@@ -1126,52 +1126,42 @@ impl ChatInputOverlay {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct F3DebugOverlay {
     pub enabled: bool,
-    /// e.g. `"1.21.1"` → renders `Minecraft 1.21.1` (vanilla F3); the
-    /// `(Megu)` edition slot is opt-in via `MEGU_CUSTOM_BRANDING=1`.
     pub client_version: Option<String>,
     pub fps: Option<f32>,
     pub frame_ms: Option<f32>,
-    /// `C:` line: rendered sections / tracked sections.
+    /// Vanilla line-2 pacing tail (`"T: inf"`, `"T: inf vsync"`, `"T: 120"`, `"T: monitor vsync"`).
+    pub fps_limit_label: Option<String>,
+    /// Vanilla line-3 server summary (`"Integrated server @ 20.0 TPS"` / `"\"megu\" server, 12 ms"`).
+    pub server_info: Option<String>,
     pub visible_sections: Option<u32>,
     pub total_sections: Option<u32>,
-    /// Vanilla `fgo.D` smart-cull flag: renders the `(s)` marker inside
-    /// the `C:` line.
     pub section_smart_cull: Option<bool>,
-    /// Vanilla `gia.a()` dispatcher stats (`pC: %03d, pU: %02d, aB: %02d`).
     pub section_dispatch_stats: Option<String>,
-    /// Megu-only renderer counters appended below the vanilla lines —
-    /// culled/Hi-Z/sub-pixel sections, pending mesh jobs, deferred
-    /// uploads. Empty keeps the overlay purely vanilla.
     pub megu_debug_lines: Vec<String>,
-    /// `L:` loaded chunk count, when known.
     pub loaded_chunks: Option<u32>,
-    /// `D:` render distance in chunks.
     pub render_distance: Option<u32>,
-    /// Dimension id (`minecraft:overworld`).
+    pub simulation_distance: Option<u32>,
+    pub particle_count: Option<u32>,
     pub dimension: Option<String>,
     pub position: Option<[f32; 3]>,
-    /// Integer block coordinate under the crosshair's feet.
     pub block_pos: Option<[i32; 3]>,
     pub chunk: Option<(i32, i32)>,
     pub section_y: Option<i32>,
-    /// Cardinal name (`south`).
     pub facing: Option<String>,
-    /// Axis description (`Towards positive Z`).
     pub facing_axis: Option<String>,
-    /// `(yaw, pitch)` degrees.
     pub look_deg: Option<[f32; 2]>,
     pub biome: Option<String>,
     pub sky_light: Option<u8>,
     pub block_light: Option<u8>,
+    pub local_difficulty: Option<String>,
+    pub sounds_info: Option<String>,
     pub entity_count: Option<u32>,
-    /// `(x, y, z, block_id)` under the crosshair, when a block is hit.
     pub target_block: Option<(i32, i32, i32, String)>,
+    pub target_fluid: Option<(i32, i32, i32, String)>,
     pub target_entity: Option<String>,
-    /// Right column: platform/renderer/memory.
     pub os: Option<String>,
-    /// `(width, height)` in physical px.
+    pub cpu_info: Option<String>,
     pub display: Option<(u32, u32)>,
-    /// GPU backend name (`Vulkan`, `wgpu`, …).
     pub backend: Option<String>,
     pub gpu: Option<String>,
     pub memory_used_mb: Option<u64>,
@@ -2203,7 +2193,9 @@ pub fn is_reduced_debug_hidden_line(line: &str) -> bool {
         || trimmed.starts_with("Biome:")
         || trimmed.starts_with("Light:")
         || trimmed.starts_with("Client Light:")
+        || trimmed.starts_with("Local Difficulty:")
         || trimmed.starts_with("Looking at")
+        || trimmed.starts_with("Targeted ")
 }
 
 fn custom_branding_enabled() -> bool {
@@ -2239,7 +2231,13 @@ fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
         if let Some(ms) = d.frame_ms.filter(|v| v.is_finite() && *v >= 0.0) {
             line.push_str(&format!(" ({ms:.1} ms)"));
         }
+        if let Some(limit) = &d.fps_limit_label {
+            line.push_str(&format!(" {}", clip_cells(limit, 32)));
+        }
         lines.push(line);
+    }
+    if let Some(server) = &d.server_info {
+        lines.push(clip_cells(server, 52));
     }
     if let (Some(rendered), Some(total)) = (d.visible_sections, d.total_sections) {
         // Vanilla `LevelRenderer.getSectionStatistics` (`gex.g`):
@@ -2275,7 +2273,14 @@ fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
         lines.push(format!("D: {dist}"));
     }
     if let Some(n) = d.entity_count {
-        lines.push(format!("E: {n}"));
+        if let Some(sd) = d.simulation_distance {
+            lines.push(format!("E: {n}, SD: {sd}"));
+        } else {
+            lines.push(format!("E: {n}"));
+        }
+    }
+    if let Some(p) = d.particle_count {
+        lines.push(format!("P: {p}"));
     }
     if let Some(dim) = &d.dimension {
         lines.push(clip_cells(dim, 40));
@@ -2347,27 +2352,19 @@ fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
     if let Some(biome) = &d.biome {
         lines.push(format!("Biome: {}", clip_cells(biome, 40)));
     }
-    if let Some((x, y, z, id)) = &d.target_block {
-        lines.push(format!(
-            "Targeted Block: {x}, {y}, {z} ({})",
-            clip_cells(id, 40)
-        ));
+    if let Some(diff) = &d.local_difficulty {
+        lines.push(format!("Local Difficulty: {}", clip_cells(diff, 40)));
     }
-    if let Some(target) = &d.target_entity {
-        lines.push(format!(
-            "Targeted Entity: {}",
-            clip_cells(target, 32)
-        ));
+    if let Some(sounds) = &d.sounds_info {
+        lines.push(format!("Sounds: {}", clip_cells(sounds, 32)));
     }
-    // Megu-only renderer diagnostics — only populated by embedders that
-    // opt in, so the vanilla preset stays byte-identical.
     for line in &d.megu_debug_lines {
         lines.push(clip_cells(line, 48));
     }
     lines
 }
 
-/// Right debug column lines: platform / GPU / memory / render settings.
+/// Right debug column lines: OS / Mem / CPU / Display / GPU / Vanilla Targeted Block, Fluid, Entity.
 fn debug_right_lines(d: &F3DebugOverlay) -> Vec<String> {
     let mut lines = Vec::new();
     if custom_branding_enabled() {
@@ -2376,15 +2373,21 @@ fn debug_right_lines(d: &F3DebugOverlay) -> Vec<String> {
             None => lines.push("Megu Native Rust".to_string()),
         }
     } else if let Some(os) = &d.os {
-        // Vanilla `DebugScreenOverlay` prints the operating-system line here.
         lines.push(clip_cells(os, 24));
     }
     if d.memory_used_mb.is_some() || d.memory_total_mb.is_some() {
+        let pct = match (d.memory_used_mb, d.memory_total_mb) {
+            (Some(u), Some(t)) if t > 0 => format!("{}% ", (u.saturating_mul(100) / t).min(100)),
+            _ => String::new(),
+        };
         lines.push(format!(
-            "Mem: {} / {} MB",
+            "Mem: {pct}{} / {} MB",
             d.memory_used_mb.map_or("?".to_string(), |v| v.to_string()),
             d.memory_total_mb.map_or("?".to_string(), |v| v.to_string())
         ));
+    }
+    if let Some(cpu) = &d.cpu_info {
+        lines.push(format!("CPU: {}", clip_cells(cpu, 40)));
     }
     if let Some((w, h)) = d.display {
         let mut line = format!("Display: {w}x{h}");
@@ -2402,55 +2405,41 @@ fn debug_right_lines(d: &F3DebugOverlay) -> Vec<String> {
     if let Some(shadows) = d.shadows {
         lines.push(format!("Shadows: {}", if shadows { "on" } else { "off" }));
     }
+    if let Some((x, y, z, id)) = &d.target_block {
+        lines.push(format!("Targeted Block: {x}, {y}, {z}"));
+        let (base, props) = match id.split_once('[') {
+            Some((b, rest)) => (b, rest.strip_suffix(']').unwrap_or(rest)),
+            None => (id.as_str(), ""),
+        };
+        lines.push(clip_cells(base, 44));
+        if !props.is_empty() {
+            for prop in props.split(',').take(8) {
+                if let Some((k, v)) = prop.split_once('=') {
+                    lines.push(clip_cells(&format!("{k}: {v}"), 44));
+                }
+            }
+        }
+    }
+    if let Some((x, y, z, fluid)) = &d.target_fluid {
+        lines.push(format!("Targeted Fluid: {x}, {y}, {z}"));
+        lines.push(clip_cells(fluid, 44));
+    }
+    if let Some(target) = &d.target_entity {
+        lines.push("Targeted Entity".to_string());
+        lines.push(clip_cells(target, 44));
+    }
     lines
 }
 
-// ---------------------------------------------------------------------------
-// F3 debug column geometry (Vanilla `DebugScreenOverlay`, `fiu`)
-// ---------------------------------------------------------------------------
-//
-// Vanilla 1.21.1 lays the debug screen out as two independent columns, each
-// line backed by its own plate:
-//
-// ```text
-// int y = 2;
-// for (String line : leftText) {
-//     int w = font.width(line);
-//     guiGraphics.fill(1, y - 1, 1 + w + 2, y + 9, 0x90505050);
-//     guiGraphics.drawString(font, line, 2, y, 0xE0E0E0, false);
-//     y += 9;
-// }
-// for (String line : rightText) {
-//     int w = font.width(line);
-//     int x = guiWidth - 2 - w;
-//     guiGraphics.fill(x - 1, y - 1, x + w + 1, y + 9, 0x90505050);
-//     guiGraphics.drawString(font, line, x, y, 0xE0E0E0, false);
-//     y += 9;
-// }
-// ```
-//
-// Vanilla never shortens a line; the only thing Megu has to add is a guarantee
-// that the two columns — and the widgets anchored around them — stay disjoint.
-// That guarantee is the pixel budgets below, and they are why the columns clip
-// by measured advance instead of by a fixed 8 px cell.
-
-/// Pixel budget of the F3 right column. Vanilla clips nothing, so a column may
-/// spend half the free width (less the inter-column gap) before this client
-/// shortens it — roughly 38 proportional characters at 426 logical px, where
-/// the old fixed 8 px cell budget allowed 25 and then appended `...`.
+// F3 debug column geometry (Vanilla `DebugScreenOverlay`, `fiu`).
 fn debug_right_budget(w: i32) -> i32 {
     ((w - 2 * DEBUG_EDGE - DEBUG_COL_GAP) / 2).max(1)
 }
 
-/// Pixel budget of the F3 left column: whatever the right column leaves inside
-/// `w - 2 * DEBUG_EDGE`, less the inter-column gap. With no right column that
-/// is the whole free width.
 fn debug_left_budget(w: i32, right_w: i32) -> i32 {
     (w - 2 * DEBUG_EDGE - DEBUG_COL_GAP - right_w).max(1)
 }
 
-/// Lines one F3 column can hold from `top` before the actionbar band, capped at
-/// [`MAX_DEBUG_LINES`].
 fn debug_row_budget(h: i32, top: i32) -> usize {
     let rows = (h - ACTIONBAR_LIFT - DEBUG_EDGE - top) / DEBUG_ROW_H;
     (rows.max(0) as usize).min(MAX_DEBUG_LINES)

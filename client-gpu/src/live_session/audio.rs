@@ -963,7 +963,7 @@ impl LiveSession {
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return None;
         }
-        let (bx, by, bz) = (x as i32, y as i32, z as i32);
+        let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         let column = self
             .world
             .columns
@@ -975,6 +975,19 @@ impl LiveSession {
             + (bz.rem_euclid(16) as usize / 4) * 4
             + (bx.rem_euclid(16) as usize / 4);
         Some(section.biomes[cell])
+    }
+
+    /// Registry name of the biome at world position `(x, y, z)`, or `None`
+    /// while the chunk or world facts are not loaded.
+    pub fn biome_name_at(&self, x: f64, y: f64, z: f64) -> Option<&'static str> {
+        Self::biome_name(self.biome_id_at(x, y, z)?)
+    }
+
+    /// Number of currently playing audio voices on the session's mix thread.
+    pub fn active_audio_voices(&self) -> usize {
+        self.audio
+            .mix_thread()
+            .map_or(0, |mix| mix.active_voice_count())
     }
 
     /// Registry name of one biome palette id, from the pinned

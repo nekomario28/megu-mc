@@ -866,7 +866,7 @@ impl SessionRunner {
                 self.world.game_mode = self.client.game_mode;
                 self.acoustics.reset_dimension(&self.world);
             }
-            PlayEvent::Respawn { dimension } => {
+            PlayEvent::Respawn { dimension, .. } => {
                 apply_respawn(&mut self.world, &self.acoustics, dimension);
                 self.world.game_mode = self.client.game_mode;
                 self.initial_spawn_done = false;
