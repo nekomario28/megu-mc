@@ -89,6 +89,7 @@ impl PendingSingleplayerLaunch<integrated::SingleplayerServer> {
         settings: ClientSettings,
         options: WorldLaunchOptions,
         blocks_json: Option<std::path::PathBuf>,
+        previous_teardown: Option<std::thread::JoinHandle<()>>,
     ) -> Self {
         let stage = Arc::new(Mutex::new(SingleplayerLaunchProgress::Launching(format!(
             "Starting world '{world}' — launching the integrated server"
@@ -101,6 +102,11 @@ impl PendingSingleplayerLaunch<integrated::SingleplayerServer> {
         let spawned = thread::Builder::new()
             .name("megu-sp-launch".to_owned())
             .spawn(move || {
+                // Wait for any previous singleplayer world save/exit off the UI
+                // thread so two servers can never overlap the same world dir.
+                if let Some(prev) = previous_teardown {
+                    let _ = prev.join();
+                }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     GpuApp::launch_singleplayer_with_blocks(
                         &config,
@@ -394,12 +400,14 @@ impl GpuApp {
         config.seed = seed.or(config.seed);
         let options = create_options.unwrap_or_else(|| self.ui.singleplayer.launch_options());
         self.status_line(format!("Starting world '{world}'..."));
+        let previous_teardown = self.pending_world_teardown.take();
         self.pending_singleplayer_launch = Some(PendingSingleplayerLaunch::begin(
             world.to_owned(),
             config,
             self.persisted_settings.clone(),
             options,
             self.bootstrapped_blocks_json.clone(),
+            previous_teardown,
         ));
         Ok(())
     }

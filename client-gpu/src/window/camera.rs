@@ -623,8 +623,12 @@ impl CameraController {
                 self.fov_inputs.submerged,
                 self.fov_inputs.fov_effect_scale,
             );
-        let fov = self.base_fov_deg / self.zoom.zoom_factor() * modifier
-            / vanilla_death_fov_divisor(self.fov_inputs.death_ticks + partial);
+        let death_divisor = if self.fov_inputs.death_ticks > 0.0 {
+            vanilla_death_fov_divisor(self.fov_inputs.death_ticks + partial)
+        } else {
+            1.0
+        };
+        let fov = self.base_fov_deg / self.zoom.zoom_factor() * modifier / death_divisor;
         if fov.is_finite() {
             fov
         } else {
@@ -638,7 +642,11 @@ impl CameraController {
     /// `LocalPlayer.isSprinting()` on the game clock — so that flag is
     /// refreshed before the next smoothing step.
     pub fn set_fov_environment(&mut self, inputs: FovModifierInputs) {
-        self.fov_inputs = inputs;
+        let sprinting = self.fov_inputs.sprinting;
+        self.fov_inputs = FovModifierInputs {
+            sprinting,
+            ..inputs
+        };
     }
 
     /// Zoom-scaled slider percent (`0.10..=2.00`) — the Megu hold-zoom's
@@ -1185,5 +1193,61 @@ mod sprint_fov_tests {
         // While paused, `tick_phase` stays constant and FOV stays frozen.
         let paused = ctrl.tick_on_session_clock(0.016, 0.75, 0, true);
         assert!((paused - p75).abs() < 1e-6, "paused FOV must stay frozen");
+    }
+
+    #[test]
+    fn alive_stationary_camera_has_zero_fov_jitter_across_120_frames() {
+        for flying in [false, true] {
+            let mut ctrl = CameraController::new(70.0, 1.0, 4.0);
+            let env = FovModifierInputs {
+                flying,
+                death_ticks: 0.0,
+                ..FovModifierInputs::default()
+            };
+            ctrl.set_fov_environment(env);
+            // Settle modifier after entering flight.
+            for _ in 0..40 {
+                ctrl.tick_on_session_clock(0.05, 0.0, 1, false);
+            }
+            let baseline = ctrl.effective_fov_deg();
+            // Simulate 120 frames at 60 FPS (40 game ticks) with partial tick
+            // sweeping smoothly across [0, 1) every 50 ms while alive.
+            let mut acc = 0.0f32;
+            for frame in 0..120 {
+                acc += 1.0 / 60.0;
+                let mut ticks = 0u32;
+                while acc >= GAME_TICK_SECS {
+                    acc -= GAME_TICK_SECS;
+                    ticks += 1;
+                }
+                ctrl.set_fov_environment(env);
+                let fov = ctrl.tick_on_session_clock(
+                    1.0 / 60.0,
+                    acc / GAME_TICK_SECS,
+                    ticks,
+                    false,
+                );
+                assert!(
+                    (fov - baseline).abs() <= 1e-6,
+                    "stationary alive camera FOV jittered on frame {frame} (flying={flying}): \
+                     baseline={baseline}, got={fov}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_fov_environment_preserves_sprinting_flag() {
+        let mut ctrl = CameraController::new(70.0, 1.0, 4.0);
+        ctrl.tick_on_session_clock(0.05, 0.0, 1, true);
+        assert!(ctrl.fov_inputs.sprinting);
+        ctrl.set_fov_environment(FovModifierInputs {
+            flying: true,
+            ..FovModifierInputs::default()
+        });
+        assert!(
+            ctrl.fov_inputs.sprinting,
+            "refreshing FOV environment must not clear sprinting between ticks"
+        );
     }
 }

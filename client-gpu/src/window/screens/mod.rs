@@ -244,13 +244,14 @@ impl GpuApp {
         }
         self.spectator_view = None;
         self.release_world_terrain();
-        self.live = None;
+        let live = self.live.take();
         // The one-way End arrival and its closing rift belong to the session
         // that armed them.
         self.clear_seamless_one_way_effects();
         // The Tier-2 mod GUI batch belongs to the session that produced it.
         self.set_gui_bridge_batch(GuiBridgeBatch::default());
-        self.singleplayer_server = None;
+        let server = self.singleplayer_server.take();
+        self.retire_world_in_background(live, server);
         // `live` is already gone, so the container/credits paths send nothing;
         // the teardown is still the exclusivity owner's, not a second copy.
         self.close_all_gameplay_modals();

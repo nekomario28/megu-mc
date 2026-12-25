@@ -294,6 +294,7 @@ impl GpuApp {
             bootstrapped_blocks_json: None,
             server_blocks_error: None,
             pending_singleplayer_launch: None,
+            pending_world_teardown: None,
             bootstrap_attempted: false,
             bootstrap_version: String::new(),
             bootstrap_banner: None,
@@ -667,6 +668,7 @@ impl GpuApp {
                 // the OS process/window/renderer remain fully alive.
                 self.live = None;
                 self.singleplayer_server = None;
+                self.join_pending_world_teardown();
                 let game_mode = match self.ui.singleplayer.game_mode {
                     megu_ui::state::SingleplayerGameMode::Survival => "survival",
                     megu_ui::state::SingleplayerGameMode::Creative => "creative",
@@ -798,6 +800,55 @@ impl GpuApp {
         active.renderer.update_live_terrain(&live.world);
     }
 
+    /// Retire the dropped session and integrated server child on a background
+    /// thread so Save & Quit / disconnect never freezes the UI thread behind
+    /// mesh/audio joins or server save+SIGTERM shutdown. Any earlier teardown
+    /// is chained inside the worker so teardowns remain strictly serialized.
+    pub(in crate::window) fn retire_world_in_background(
+        &mut self,
+        mut live: Option<LiveSession>,
+        server: Option<integrated::SingleplayerServer>,
+    ) {
+        if let Some(handle) = self.pending_world_teardown.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                self.pending_world_teardown = Some(handle);
+            }
+        }
+        let mesh_workers = live
+            .as_mut()
+            .and_then(LiveSession::take_section_mesh_workers);
+        // Drop the non-Send client state immediately (TCP close + fast audio
+        // stop); mesh worker joins and the integrated server SIGTERM/save wait
+        // run off the UI thread below.
+        drop(live);
+        if mesh_workers.is_none() && server.is_none() {
+            return;
+        }
+        let previous = self.pending_world_teardown.take();
+        let spawned = std::thread::Builder::new()
+            .name("megu-world-teardown".to_owned())
+            .spawn(move || {
+                if let Some(prev) = previous {
+                    let _ = prev.join();
+                }
+                drop(mesh_workers);
+                drop(server);
+            });
+        if let Ok(handle) = spawned {
+            self.pending_world_teardown = Some(handle);
+        }
+    }
+
+    /// Block until any in-flight background world teardown has finished saving
+    /// and reaped its integrated server child.
+    pub(in crate::window) fn join_pending_world_teardown(&mut self) {
+        if let Some(handle) = self.pending_world_teardown.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Death-screen `Title Screen` button (also the only escape on
     /// hardcore deaths): drop the live session — and the integrated
     /// `megu` child when it hosted the world — plus every in-game
@@ -808,7 +859,7 @@ impl GpuApp {
         // share mode re-arms on the next hosted world.
         self.stop_friend_share();
         self.release_world_terrain();
-        self.live = None;
+        let live = self.live.take();
         // The one-way End arrival and its closing rift belong to the world
         // that armed them.
         self.clear_seamless_one_way_effects();
@@ -817,8 +868,9 @@ impl GpuApp {
         self.set_gui_bridge_batch(GuiBridgeBatch::default());
         self.depleted_hotbar_item = None;
         self.last_hotbar_item = None;
-        self.singleplayer_server = None;
+        let server = self.singleplayer_server.take();
         self.active_singleplayer_world = None;
+        self.retire_world_in_background(live, server);
         // `live` is already gone, so the container and credits paths send
         // nothing; the teardown still runs through the one exclusivity owner
         // instead of a second hand-maintained list of host fields.
@@ -869,5 +921,13 @@ impl GpuApp {
     /// `LivingEntity.deathTime` for the FOV environment (`0.0` while alive).
     pub(in crate::window) fn death_ticks(&self) -> f32 {
         self.death_clock_secs / GAME_TICK_SECS
+    }
+}
+
+impl Drop for GpuApp {
+    fn drop(&mut self) {
+        // Ensure any in-flight background world save/shutdown completes cleanly
+        // before process exit so singleplayer saves can never be truncated.
+        self.join_pending_world_teardown();
     }
 }

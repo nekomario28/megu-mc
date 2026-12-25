@@ -662,6 +662,11 @@ pub struct GpuApp {
     /// In-flight `start_singleplayer_world` launch worker, polled from
     /// `about_to_wait` — the UI thread never waits on the server spawn.
     pending_singleplayer_launch: Option<PendingSingleplayerLaunch>,
+    /// In-flight background world teardown (`LiveSession` + integrated
+    /// `SingleplayerServer` graceful save/exit) so Save & Quit returns to the
+    /// title screen immediately without stalling the UI thread. Joined before
+    /// launching a new singleplayer world or exiting the process.
+    pending_world_teardown: Option<std::thread::JoinHandle<()>>,
     /// `true` once the bootstrap was spawned (or deliberately skipped) so
     /// a `Failed` download is not retried on every surface re-creation.
     bootstrap_attempted: bool,
@@ -935,7 +940,7 @@ pub fn run(config: GpuCliConfig) -> Result<(), String> {
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("run_app: {e}"))?;
-    match app.fatal {
+    match app.fatal.take() {
         Some(fatal) => Err(fatal),
         None => Ok(()),
     }

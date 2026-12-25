@@ -185,8 +185,14 @@ pub enum MeshJob {
 
 /// A completed off-thread result.
 pub enum MeshResult {
-    /// The packed mesh one `SectionMesh` job produced.
-    SectionMesh { built: BuiltSectionMesh },
+    /// The packed mesh one `SectionMesh` job produced, paired atomically with
+    /// its optional baked-model / unpacked-quad sidecar so shaped/multi-variant
+    /// blocks (stone, dirt, grass, flowers, stairs) can never desync or drop
+    /// across a second channel.
+    SectionMesh {
+        built: BuiltSectionMesh,
+        baked: Option<BakedSectionMeshResult>,
+    },
     /// `section_geometry` + bucket ranges for one queued section.
     SectionGeometry {
         coord: SectionCoord,
@@ -216,7 +222,6 @@ pub enum MeshResult {
 pub struct MeshJobPool {
     job_tx: Option<SyncSender<MeshJob>>,
     result_rx: Option<Receiver<MeshResult>>,
-    baked_result_rx: Option<Receiver<BakedSectionMeshResult>>,
     workers: Vec<JoinHandle<()>>,
     threads: usize,
     /// Workers poll this after each `recv`; [`Drop`] and
@@ -252,8 +257,6 @@ impl MeshJobPool {
         let threads = (threads.max(1) as usize).min(MAX_WORKERS);
         let (job_tx, job_rx) = sync_channel::<MeshJob>(JOB_QUEUE_BOUND);
         let (result_tx, result_rx) = sync_channel::<MeshResult>(JOB_QUEUE_BOUND * 2);
-        let (baked_tx, baked_result_rx) =
-            sync_channel::<BakedSectionMeshResult>(JOB_QUEUE_BOUND * 2);
         let job_rx = Arc::new(Mutex::new(job_rx));
         let shutdown = Arc::new(AtomicBool::new(false));
         let baked_config = Arc::new(RwLock::new(None));
@@ -261,22 +264,18 @@ impl MeshJobPool {
             .filter_map(|index| {
                 let rx = Arc::clone(&job_rx);
                 let tx = result_tx.clone();
-                let baked_tx = baked_tx.clone();
                 let shutdown = Arc::clone(&shutdown);
                 let baked_config = Arc::clone(&baked_config);
                 let mesh_dedupe = Arc::clone(&mesh_dedupe);
                 std::thread::Builder::new()
                     .name(format!("mesh-job-{index}"))
-                    .spawn(move || {
-                        worker_loop(rx, tx, baked_tx, shutdown, baked_config, mesh_dedupe)
-                    })
+                    .spawn(move || worker_loop(rx, tx, shutdown, baked_config, mesh_dedupe))
                     .ok()
             })
             .collect();
         Self {
             job_tx: Some(job_tx),
             result_rx: Some(result_rx),
-            baked_result_rx: Some(baked_result_rx),
             workers,
             threads,
             shutdown,
@@ -343,19 +342,6 @@ impl MeshJobPool {
         }
     }
 
-    /// Invoke `f` on every baked-model sidecar without blocking. Entries are
-    /// emitted only for worker jobs built while a catalog is active and at
-    /// least one baked face survived culling. Drain this alongside
-    /// [`Self::drain`]; an undrained full sidecar buffer drops newest entries
-    /// so shaped geometry cannot back-pressure the primary mesh stream.
-    pub fn drain_baked(&self, mut f: impl FnMut(BakedSectionMeshResult)) {
-        if let Some(result_rx) = &self.baked_result_rx {
-            while let Ok(result) = result_rx.try_recv() {
-                f(result);
-            }
-        }
-    }
-
     /// Rebuild the pool when the worker count changes (compute-strategy
     /// updates). In-flight jobs complete; queued jobs are dropped and their
     /// sections install through the inline fallback instead.
@@ -387,7 +373,6 @@ impl MeshJobPool {
         self.shutdown.store(true, Ordering::Release);
         drop(self.job_tx.take());
         drop(self.result_rx.take());
-        drop(self.baked_result_rx.take());
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -403,7 +388,6 @@ impl Drop for MeshJobPool {
 fn worker_loop(
     job_rx: Arc<Mutex<Receiver<MeshJob>>>,
     result_tx: SyncSender<MeshResult>,
-    baked_tx: SyncSender<BakedSectionMeshResult>,
     shutdown: Arc<AtomicBool>,
     baked_config: Arc<RwLock<Option<SharedBakedModelConfig>>>,
     mesh_dedupe: WorkerMeshDedupe,
@@ -433,20 +417,13 @@ fn worker_loop(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let (result, baked) = execute(
+        let result = execute(
             job,
             &mut hiz_scratch,
             &mut baked_scratch,
             &baked_config,
             &mesh_dedupe,
         );
-        if let Some(baked) = baked {
-            // The sidecar must never become a second source of backpressure
-            // for the primary mesh stream: consumers drain it alongside
-            // `drain`, and an undrained full buffer drops the newest sidecar
-            // rather than parking every worker before `result_tx`.
-            let _ = baked_tx.try_send(baked);
-        }
         if result_tx.send(result).is_err() {
             return;
         }
@@ -459,7 +436,7 @@ fn execute(
     baked_scratch: &mut BakedWorkerScratch,
     baked_config: &Arc<RwLock<Option<SharedBakedModelConfig>>>,
     mesh_dedupe: &WorkerMeshDedupe,
-) -> (MeshResult, Option<BakedSectionMeshResult>) {
+) -> MeshResult {
     match job {
         MeshJob::SectionMesh { input } => {
             let config = baked_config
@@ -484,14 +461,14 @@ fn execute(
                                 faces: entry.baked_faces.clone(),
                                 unpacked: entry.unpacked.clone(),
                             });
-                        return (MeshResult::SectionMesh { built }, baked);
+                        return MeshResult::SectionMesh { built, baked };
                     }
                 }
                 Some(fp)
             } else {
                 None
             };
-            let (result, baked) = if let Some(config) = config {
+            let result = if let Some(config) = config {
                 if baked_scratch.epoch != config.epoch || baked_scratch.cache.is_none() {
                     baked_scratch.cache = Some(new_worker_baked_cache(&config));
                     baked_scratch.epoch = config.epoch;
@@ -507,29 +484,25 @@ fn execute(
                             unpacked,
                         },
                     );
-                    (MeshResult::SectionMesh { built }, baked)
+                    MeshResult::SectionMesh { built, baked }
                 } else {
-                    (
-                        MeshResult::SectionMesh {
-                            built: build_and_pack_section_mesh(&input),
-                        },
-                        None,
-                    )
-                }
-            } else {
-                (
                     MeshResult::SectionMesh {
                         built: build_and_pack_section_mesh(&input),
-                    },
-                    None,
-                )
+                        baked: None,
+                    }
+                }
+            } else {
+                MeshResult::SectionMesh {
+                    built: build_and_pack_section_mesh(&input),
+                    baked: None,
+                }
             };
             // Publish the freshly built non-baked payload for later identical
             // inputs. A concurrent duplicate build simply overwrites — the
             // mesher is a pure function of the fingerprinted inputs, so
             // either entry is correct.
             if let Some(fp) = fp {
-                if let MeshResult::SectionMesh { built } = &result {
+                if let MeshResult::SectionMesh { built, .. } = &result {
                     if let Ok(mut dedupe) = mesh_dedupe.lock() {
                         dedupe.insert(
                             fp,
@@ -542,7 +515,7 @@ fn execute(
                     }
                 }
             }
-            (result, baked)
+            result
         }
         MeshJob::SectionGeometry {
             coord,
@@ -558,30 +531,24 @@ fn execute(
             ];
             let geometry = section_geometry(&packed, &order, origin, fluid_surface);
             let opaque_bucket_ranges = buckets.map(|b| compute_opaque_bucket_ranges(&packed, b));
-            (
-                MeshResult::SectionGeometry {
-                    coord,
-                    packed,
-                    geometry,
-                    opaque_bucket_ranges,
-                    fluid_surface,
-                },
-                None,
-            )
+            MeshResult::SectionGeometry {
+                coord,
+                packed,
+                geometry,
+                opaque_bucket_ranges,
+                fluid_surface,
+            }
         }
         MeshJob::HiZDepth {
             view_proj,
             mut sections,
-        } => (
-            MeshResult::HiZDepth {
-                view_proj,
-                pyramid: build_hiz_pyramid(&view_proj, &mut sections, hiz_scratch),
-                // `extract_splat_quads` drained the list — the emptied buffer
-                // rides back so the render thread reuses its capacity.
-                sections,
-            },
-            None,
-        ),
+        } => MeshResult::HiZDepth {
+            view_proj,
+            pyramid: build_hiz_pyramid(&view_proj, &mut sections, hiz_scratch),
+            // `extract_splat_quads` drained the list — the emptied buffer
+            // rides back so the render thread reuses its capacity.
+            sections,
+        },
     }
 }
 
@@ -1896,7 +1863,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while results.len() < 2 {
             pool.drain(|result| {
-                if let MeshResult::SectionMesh { built } = result {
+                if let MeshResult::SectionMesh { built, .. } = result {
                     results.push(built);
                 }
             });
@@ -1993,5 +1960,58 @@ mod tests {
             "a pre-clear completion is stale even at the same coordinates"
         );
         assert!(lane.accept(&lane_result(coord, fresh)));
+    }
+
+    #[test]
+    fn section_mesh_delivers_baked_faces_atomically_under_burst() {
+        use megu_client_mesh::{Block, Light, MeshCache, MissingNeighbor, Section};
+
+        let entries = vec![
+            (
+                "assets/minecraft/blockstates/stone.json".to_owned(),
+                r#"{"variants":{"":[{"model":"minecraft:block/stone"},{"model":"minecraft:block/stone","y":90}]}}"#.to_owned(),
+            ),
+            (
+                "assets/minecraft/models/block/stone.json".to_owned(),
+                r##"{"textures":{"all":"minecraft:block/stone"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"down":{"texture":"#all","cullface":"down"},"up":{"texture":"#all","cullface":"up"},"north":{"texture":"#all","cullface":"north"},"south":{"texture":"#all","cullface":"south"},"west":{"texture":"#all","cullface":"west"},"east":{"texture":"#all","cullface":"east"}}}]}"##.to_owned(),
+            ),
+        ];
+        let catalog = Arc::new(VanillaBlockModelCatalog::new(vec![entries]));
+        let mut pool = MeshJobPool::new(2);
+        pool.set_block_model_catalog(
+            Some(catalog),
+            Arc::from(vec!["minecraft:air".to_string(), "minecraft:stone".to_string()]),
+        );
+        let mut world = MeshCache::new(MissingNeighbor::Air);
+        let mut submitted = 0usize;
+        for cx in 0..32i32 {
+            let coord = SectionCoord(cx, 0, 0);
+            world.insert(
+                coord,
+                Section::filled(Block::opaque_cube(1), Light::new(0, 15)),
+            );
+            let input = world.snapshot_section_input(coord, 1).expect("loaded");
+            assert!(pool.try_submit(MeshJob::SectionMesh { input }));
+            submitted += 1;
+        }
+        let mut got = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while got < submitted {
+            pool.drain(|result| {
+                if let MeshResult::SectionMesh { built, baked } = result {
+                    let sidecar = baked.expect("multi-variant stone must arrive atomically with built mesh");
+                    assert_eq!(sidecar.coord, built.coord);
+                    assert_eq!(sidecar.revision, built.revision);
+                    assert!(
+                        !sidecar.faces.is_empty(),
+                        "baked stone faces must never drop across a split channel"
+                    );
+                    got += 1;
+                }
+            });
+            assert!(std::time::Instant::now() < deadline, "burst mesh timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(got, submitted);
     }
 }

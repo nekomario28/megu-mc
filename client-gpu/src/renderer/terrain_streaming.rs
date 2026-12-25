@@ -152,7 +152,13 @@ impl GpuRenderer {
             })
         };
         let Some(revision) = revision else {
-            self.remove_shaped_terrain_section(coord);
+            // Double-buffered residency: keep the resident shaped geometry
+            // visible while a loaded section is pending re-mesh on a worker;
+            // only remove when the section itself left `mesh_cache` (unloaded
+            // or turned uniform air).
+            if world.mesh_cache.section(coord).is_none() {
+                self.remove_shaped_terrain_section(coord);
+            }
             return;
         };
         let key = (
@@ -437,7 +443,8 @@ impl GpuRenderer {
         self.live_sections.retain(|coord, section| {
             let keep = world.packed_mesh(*coord).is_some()
                 || world.released_mesh_meta(*coord).is_some()
-                || self.external_sections.contains_key(coord);
+                || self.external_sections.contains_key(coord)
+                || world.mesh_cache.section(*coord).is_some();
             if !keep {
                 water_dropped += usize::from(section.terrain.water_index_count > 0);
                 opaque_fallback_dropped += usize::from(section.terrain.opaque_index_count > 0);
@@ -665,6 +672,12 @@ impl GpuRenderer {
                     let order = world.translucent_order(coord).unwrap_or(&[]);
                     self.refresh_resident_translucent_order(coord, order);
                 }
+                None if world.mesh_cache.section(coord).is_some() => {
+                    // Loaded section awaiting its replacement mesh (off-thread
+                    // rebuild or neighbor border invalidation): keep the
+                    // resident GPU buffers and visibility graph intact so the
+                    // player never sees X-ray holes while workers finish.
+                }
                 None => {
                     self.external_sections.remove(&coord);
                     self.pending_uploads.remove(&coord);
@@ -733,11 +746,12 @@ impl GpuRenderer {
                 // The retained tail could not rebuild the streams — fall
                 // back to a full re-upload while the world publishes one.
                 let Some(packed) = world.packed_mesh(coord) else {
-                    if self.external_sections.contains_key(&coord)
-                        && external_section_valid(world, coord)
+                    if (self.external_sections.contains_key(&coord)
+                        && external_section_valid(world, coord))
+                        || world.mesh_cache.section(coord).is_some()
                     {
-                        // No world-side order exists for external payloads;
-                        // the lane's order is already the freshest.
+                        // External or loaded section awaiting re-mesh: never
+                        // evict resident GPU geometry during an order sweep.
                         continue;
                     }
                     self.external_sections.remove(&coord);

@@ -920,7 +920,13 @@ impl LiveSession {
         removed
     }
 
-    /// Drop every external section payload and mark the delta stream
+    /// Detach the background section-mesh worker pool so teardown can join it
+    /// off the UI thread.
+    pub fn take_section_mesh_workers(&mut self) -> Option<MeshJobPool> {
+        self.section_mesh_workers.take()
+    }
+
+    /// Clear every external section payload and mark the delta stream
     /// cleared — dimension resets route here so the renderer mirror
     /// wipes in the same order the map did.
     pub fn clear_external_sections(&mut self) {
@@ -990,15 +996,11 @@ impl LiveSession {
     pub(in crate::live_session) fn drain_offthread_sections(&mut self, camera_position: [f32; 3]) {
         self.prune_external_sections();
         let mut results = Vec::new();
-        let mut baked_results: HashMap<SectionCoord, BakedSectionMeshResult> = HashMap::new();
         if let Some(workers) = &self.section_mesh_workers {
             workers.drain(|result| results.push(result));
-            workers.drain_baked(|result| {
-                baked_results.insert(result.coord, result);
-            });
         }
         for result in results {
-            let MeshResult::SectionMesh { built } = result else {
+            let MeshResult::SectionMesh { built, baked } = result else {
                 continue;
             };
             if !self.section_mesh_lane.accept(&built) {
@@ -1016,15 +1018,13 @@ impl LiveSession {
                 continue;
             }
             self.offthread_mesh_completed += 1;
-            let shaped = baked_results
-                .remove(&built.coord)
-                .filter(|result| result.revision == built.revision)
-                .map(|result| (result.faces, result.unpacked));
-            let (baked, unpacked) = match shaped {
-                Some((faces, unpacked)) => (Some(faces), Some(unpacked)),
+            let (baked_faces, unpacked) = match baked.filter(|sidecar| {
+                sidecar.coord == built.coord && sidecar.revision == built.revision
+            }) {
+                Some(sidecar) => (Some(sidecar.faces), Some(sidecar.unpacked)),
                 None => (None, None),
             };
-            self.install_built_external(built, camera_position, baked, unpacked);
+            self.install_built_external(built, camera_position, baked_faces, unpacked);
         }
     }
 

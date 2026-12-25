@@ -35349,38 +35349,36 @@ fn autosave_world() {
 /// No-op for tests and tool modes, which never queue one.
 fn flush_live_saves() {
     if let Some(worker) = live_save_worker() {
-        if let Err(error) = worker.flush_all() {
-            eprintln!("[spine] WORLD SAVE FAILED: {error}");
+        let submitted = LAST_SUBMITTED_EPOCH.load(Ordering::Acquire);
+        match worker.flush_all() {
+            Ok(()) => note_world_saved_through(submitted),
+            Err(error) => {
+                eprintln!("[spine] WORLD SAVE FAILED: {error}");
+                LAST_SUBMITTED_EPOCH.store(0, Ordering::Relaxed);
+            }
         }
     }
 }
 
-/// The graceful-stop save: synchronously and complete. Any queued snapshot is
-/// written first (the worker may be mid-write), backups rotate, then the final
-/// overlay files land before the process is allowed to exit.
+/// Graceful-stop save: flush queued writes first; if already current, skip duplicate pass.
 fn shutdown_world_save() {
-    // Zero-JVM Tier-2 plugins hold no world state of their own, but their final
-    // census and quarantines belong in the shutdown log, and the fleet must not
-    // survive a restart. Idempotent, and a no-op when nothing was loaded.
     #[cfg(feature = "mod-suite")]
     wasm_host_bridge::shutdown();
-    // The proximity voice relay owns a UDP socket and no world state: drop it
-    // here so a stopped server leaves no port behind. A no-op when voice was
-    // never armed.
     voice_bridge_shutdown();
-    // systemd `Type=notify`: STOPPING=1 before the final world flush so the
-    // service manager grants the full save window. No-op off systemd.
     megu_server_files::sd_notify::notify_stopping();
     if dwal_enabled() {
         dwal_shutdown_save_checkpointed();
         return;
     }
     flush_live_saves();
-    // The epoch is read before the write: an edit that lands while the
-    // snapshot serializes still counts as unsaved, so the gate can only ever
-    // under-skip, never lose a change.
     let epoch_at_start = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let dir = world_save_dir();
+    if LAST_SAVED_EPOCH.load(Ordering::Acquire) >= epoch_at_start
+        && dim_overlay_path(&dir, DimId::Overworld).is_file()
+    {
+        live_anvil_save_if_armed();
+        return;
+    }
     match save_world_guarded(|snapshot| {
         rotate_save_backups(&dir, &snapshot, true);
         snapshot.write(&dir)

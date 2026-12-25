@@ -148,7 +148,7 @@ impl GpuRenderer {
         self.mesh_pool.drain(|result| results.push(result));
         for result in results.drain(..) {
             match result {
-                MeshResult::SectionMesh { built } => {
+                MeshResult::SectionMesh { built, .. } => {
                     // The session's own pool drains `SectionMesh` through
                     // its revision-checked lane; this pool only receives
                     // SectionGeometry/HiZDepth work, so a stray result can

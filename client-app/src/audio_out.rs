@@ -47,8 +47,8 @@ pub const SINK_BYTES_PER_SEC: usize = MIX_SAMPLE_RATE as usize * 2 * 2;
 /// child stalls longer than this, the oldest queued chunks are dropped so
 /// latency and memory stay bounded.
 const SINK_QUEUE_BYTES: usize = SINK_BYTES_PER_SEC * 2;
-/// How long `finish` lets the writer drain before the child is killed.
-const SINK_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// How long `finish` lets the writer drain before the child is killed (150 ms).
+const SINK_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
 /// Max backlog `pump` renders in one call — a quarter second. Longer stalls
 /// are skipped, not caught up, so the mix stays near real time.
 const MAX_PUMP_FRAMES: usize = MIX_SAMPLE_RATE as usize / 4;

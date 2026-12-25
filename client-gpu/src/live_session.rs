@@ -164,7 +164,7 @@ use sys_metrics::{sample_host_metrics, CpuSampler, FrameTimingStats};
 use crate::crack_overlay_pass::{
     crack_fallback_cube, crack_quads, CrackQuad, CrackTarget, CRACK_STAGE_MAX,
 };
-use crate::mesh_pool::{BakedSectionMeshResult, MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
+use crate::mesh_pool::{MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
 use crate::renderer::{
     external_packed_digest, portal_half_space_clip_plane, translucent_order_digest,
     EntityNameplate, ExternalSectionMesh, FirstPersonUseKind, FirstPersonViewmodel,
