@@ -752,13 +752,15 @@ class ConsumerWiring(unittest.TestCase):
         world = (ROOT / "client-app/src/world.rs").read_text()
         self.assertNotIn("fn foliage_tint_kind", world)
         self.assertNotIn("fn redstone_wire_power_tint", world)
+        from rust_module_files import read_rust_module_text
+
         self.assertNotIn('"white" => 0,', world, "the DyeColor match arm table")
-        live = (ROOT / "client-gpu/src/live_session.rs").read_text()
+        live = read_rust_module_text(ROOT / "client-gpu/src/live_session.rs", include_tests=False)
         self.assertNotIn('0 => "speed",', live, "the mob-effect id match table")
         appearance = (ROOT / "client-gpu/src/entity_appearance.rs").read_text()
         self.assertNotIn("const COLORS: [&str; 16]", appearance,
                          "the dye-order table")
-        window = (ROOT / "client-gpu/src/window.rs").read_text()
+        window = read_rust_module_text(ROOT / "client-gpu/src/window.rs", include_tests=False)
         self.assertNotIn('"light_gray",\n        "cyan",', window,
                          "the dye-name array")
 
@@ -771,12 +773,14 @@ class ConsumerWiring(unittest.TestCase):
         `test_no_second_production_reader` sees any reader that names the file;
         this check keeps the removed module from returning as a thin alias.
         """
+        from rust_module_files import read_rust_module_text
+
         self.assertFalse(
             (ROOT / "client-gpu/src/vanilla_use_facts.rs").exists(),
             "the item_use section is parsed in client-app/src/visual_facts.rs")
         self.assertNotIn("vanilla_use_facts",
                          (ROOT / "client-gpu/src/lib.rs").read_text())
-        live = (ROOT / "client-gpu/src/live_session.rs").read_text()
+        live = read_rust_module_text(ROOT / "client-gpu/src/live_session.rs", include_tests=False)
         self.assertIn("adopt_installed_item_use_facts", live,
                       "live_session adopts the installed facts")
         self.assertIn("visual_facts::active()", live,

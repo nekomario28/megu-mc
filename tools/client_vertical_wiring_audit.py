@@ -585,7 +585,12 @@ def check_hud_widget_overlays(sources, gpu_sources, ui_sources):
     # draws it, and the GPU driver that populates it — never the widget
     # definitions themselves.
     consumers = "\n".join(
-        [sources.get(UI_STATE_RS, ""), ui_sources.get(UI_LAYOUT_RS, "")]
+        [sources.get(UI_STATE_RS, "")]
+        + [
+            text
+            for path, text in ui_sources.items()
+            if path == UI_LAYOUT_RS or path.startswith("client-ui/src/layout/")
+        ]
         + list(gpu_sources.values()))
     results = {}
     for match in re.finditer(
@@ -607,7 +612,11 @@ def check_latest_getters_consumed(sources, gpu_sources):
     if live is None:
         raise FileNotFoundError(LIVE_SESSION_RS)
     consumers = "\n".join(
-        gpu_sources.get(path, "") for path in (WINDOW_RS, RENDERER_RS))
+        text
+        for path, text in gpu_sources.items()
+        if path in (WINDOW_RS, RENDERER_RS)
+        or path.startswith(("client-gpu/src/window/", "client-gpu/src/renderer/"))
+    )
     results = {}
     for match in re.finditer(r"\bpub\s+fn\s+(latest_[A-Za-z0-9_]*)\b", live):
         name = match.group(1)
@@ -623,10 +632,12 @@ def check_latest_getters_consumed(sources, gpu_sources):
 
 
 def check_no_f3_hijack_and_font_loader(root, sources, gpu_sources):
+    from rust_module_files import read_rust_module_text
+
     window_path = root / WINDOW_RS
     if not window_path.is_file():
         raise FileNotFoundError(WINDOW_RS)
-    raw_window = window_path.read_text(encoding="utf-8")
+    raw_window = read_rust_module_text(window_path)
     # The hijack writes a "F3"-prefixed literal into the actionbar inside
     # one statement; literals are masked for caller checks, so scan the
     # RAW text but only flag `"F3`/`"F3 |"`-style leading literals that
@@ -724,15 +735,19 @@ def check_live_client_modules(gpu_sources, ui_sources):
 
 
 def _masked_sources(root, paths):
+    from rust_module_files import read_rust_module_segments
+
     sources = {}
     for rel in paths:
-        path = root / rel
-        if path.is_file():
-            sources[rel] = production_code(path.read_text(encoding="utf-8"))
+        segments = read_rust_module_segments(root / rel)
+        if segments:
+            sources[rel] = "\n".join(production_code(text) for _, text in segments)
     return sources
 
 
 def run_audit(root):
+    from rust_module_files import read_rust_module_segments
+
     core = _masked_sources(
         root,
         (PROTOCOL_RS, WORLD_RS, LIVE_SESSION_RS, UI_STATE_RS,
@@ -742,8 +757,10 @@ def run_audit(root):
         rel = path.relative_to(root).as_posix()
         gpu_sources[rel] = strip_use_declarations(
             production_code(path.read_text(encoding="utf-8")))
-    live = strip_use_declarations(
-        production_code((root / LIVE_SESSION_RS).read_text(encoding="utf-8")))
+    live = "\n".join(
+        strip_use_declarations(production_code(text))
+        for _, text in read_rust_module_segments(root / LIVE_SESSION_RS)
+    )
     gpu_sources[LIVE_SESSION_RS] = live
     ui_sources = {}
     for path in _rust_sources(root, CLIENT_UI_SRC):

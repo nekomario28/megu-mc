@@ -970,12 +970,10 @@ def _referenced_files():
 
 
 def run_audit(root):
+    from rust_module_files import rust_module_sources
+
     files = sorted(_referenced_files())
-    raw = {}
-    for rel in files:
-        path = root / rel
-        if path.is_file():
-            raw[rel] = path.read_text(encoding="utf-8")
+    raw = rust_module_sources(root, files)
     return audit_sources(raw)
 
 

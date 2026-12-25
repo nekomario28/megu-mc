@@ -261,16 +261,21 @@ def resolves_to_high(walk, admission):
 
 
 def audit(root):
+    from rust_module_files import module_hub_relative
+
     files = list(rust_files(root))
     if not files:
         raise ValueError('no Rust sources under root; run with --root pointing '
                          'at the repository')
     texts = {}
+    hub_texts = {}
     found = {}
     for path in files:
         relative = path.relative_to(root).as_posix()
+        hub = module_hub_relative(relative)
         text = path.read_text(encoding='utf-8')
         texts[relative] = text
+        hub_texts.setdefault(hub, []).append(text)
         for name, offset, body in functions(code_only(text)):
             shape = merge_shape(body)
             if shape is not None:
@@ -279,7 +284,8 @@ def audit(root):
     findings = []
     warnings = []
     for key, (_shape, line) in sorted(found.items()):
-        if key in SITES or key in EXTRAS:
+        hub_key = (module_hub_relative(key[0]), key[1])
+        if key in SITES or key in EXTRAS or hub_key in SITES or hub_key in EXTRAS:
             continue
         findings.append(dict(rule='layer_merge_undeclared', file=key[0],
                              function=key[1], line=line, hint=HINT_UNDECLARED))
@@ -287,13 +293,19 @@ def audit(root):
     for declaration, inferred in ((SITES, True), (EXTRAS, False)):
         for key, (walk, admission, resolution, _note) in sorted(declaration.items()):
             relative, name = key
-            text = texts.get(relative)
-            if text is None or not re.search(rf'\bfn\s+{re.escape(name)}\b', text):
+            mod_texts = hub_texts.get(relative) or ([texts[relative]] if relative in texts else [])
+            if not mod_texts or not any(re.search(rf'\bfn\s+{re.escape(name)}\b', t) for t in mod_texts):
                 findings.append(dict(rule='layer_merge_missing', file=relative,
                                      function=name, line=0, hint=HINT_MISSING))
                 continue
             if inferred:
-                if key not in found:
+                match_entry = found.get(key)
+                if match_entry is None:
+                    for fkey, fval in found.items():
+                        if module_hub_relative(fkey[0]) == relative and fkey[1] == name:
+                            match_entry = fval
+                            break
+                if match_entry is None:
                     findings.append(dict(
                         rule='layer_merge_shape_drift', file=relative,
                         function=name, line=0,
@@ -301,7 +313,7 @@ def audit(root):
                         observed='not-inferred',
                         hint=HINT_DRIFT))
                     continue
-                observed, line = found[key]
+                observed, line = match_entry
                 if admission != 'delegated' and observed != (walk, admission):
                     findings.append(dict(
                         rule='layer_merge_shape_drift', file=relative,

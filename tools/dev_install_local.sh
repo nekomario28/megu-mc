@@ -91,13 +91,15 @@ done
 
 case "$PROFILE" in
     dev) TARGET_DIR="debug" ;;
+    dev-fast) TARGET_DIR="dev-fast" ;;
     fast) TARGET_DIR="fast" ;;
     release) TARGET_DIR="release" ;;
-    *) die "unknown --profile '$PROFILE' (expected fast, release or dev)" ;;
+    *) die "unknown --profile '$PROFILE' (expected fast, release, dev or dev-fast)" ;;
 esac
 
-CLIENT_BIN="$REPO_ROOT/target/$TARGET_DIR/megu-client-gpu"
-SERVER_BIN="$REPO_ROOT/target/$TARGET_DIR/megu"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+CLIENT_BIN="$TARGET_ROOT/$TARGET_DIR/megu-client-gpu"
+SERVER_BIN="$TARGET_ROOT/$TARGET_DIR/megu"
 
 # Megu's launcher profile pins the client digest; the bootstrapper refuses to
 # launch a binary whose SHA-256 does not match, so every install re-pins it.

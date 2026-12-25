@@ -1419,30 +1419,33 @@ def guard_remove_zero_and_codecs(root, files):
 
 
 def guard_hot_render_loop_allocations(root, files):
-    """8. Hot render-loop collection allocation ratchet."""
+    """8. Hot render-loop collection allocation ratchet (module-tree aware)."""
+    from rust_module_files import module_hub_relative
+
     findings = []
     wanted = set(HOT_LOOP_ALLOC_BASELINE)
+    per_hub = {}
     for path in files:
         rel = rel_path(root, path)
-        if rel not in wanted:
+        hub = rel if rel in wanted else module_hub_relative(rel)
+        if hub not in wanted:
             continue
         text = read_text(path)
         if text is None:
             continue
         code = strip_cfg_test_items(text)
         spans = loop_spans(code)
-        occurrences = [
-            match
-            for match in ALLOC_RE.finditer(code)
-            if in_any_span(match.start(), spans)
-        ]
-        baseline = HOT_LOOP_ALLOC_BASELINE[rel]
+        for match in ALLOC_RE.finditer(code):
+            if in_any_span(match.start(), spans):
+                per_hub.setdefault(hub, []).append((rel, line_number(text, match.start())))
+    for hub, occurrences in sorted(per_hub.items()):
+        baseline = HOT_LOOP_ALLOC_BASELINE[hub]
         if len(occurrences) > baseline:
-            match = occurrences[baseline]
+            rel, line = occurrences[baseline]
             findings.append(finding(
                 "render-loop-allocation-ratchet",
                 rel,
-                line_number(text, match.start()),
+                line,
                 f"collection allocation in loop exceeds pinned baseline {baseline}",
             ))
     return findings
@@ -1548,24 +1551,35 @@ def guard_production_panic_paths(root, files):
 
     Network decoders, save parsers and hot loops must return `Result`/`Option`
     instead of panicking; a bare `.unwrap()` on untrusted input is a remote
-    crash. The per-file ceilings freeze today's count so the class cannot grow
-    silently, and any file not in PANIC_PATH_BASELINE starts at zero.
+    crash. The per-module ceilings freeze today's count so the class cannot grow
+    silently when a hub is split into `foo/*.rs`, and any new module starts at
+    zero.
     """
+    from rust_module_files import module_hub_relative
+
     findings = []
+    per_hub = {}
     for rel, path in production_rust_files(root, files):
         text = read_text(path)
         if text is None or not PANIC_PATH_INTEREST_RE.search(text):
             continue
         code = strip_cfg_test_items(text)
         matches = list(PANIC_PATH_RE.finditer(code))
-        limit = PANIC_PATH_BASELINE.get(rel, 0)
-        if len(matches) > limit:
-            match = matches[limit]
+        if not matches:
+            continue
+        hub = rel if rel in PANIC_PATH_BASELINE else module_hub_relative(rel)
+        bucket = per_hub.setdefault(hub, [])
+        for match in matches:
+            bucket.append((rel, line_number(text, match.start())))
+    for hub, occurrences in sorted(per_hub.items()):
+        limit = PANIC_PATH_BASELINE.get(hub, 0)
+        if len(occurrences) > limit:
+            rel, line = occurrences[limit]
             findings.append(finding(
                 "production-panic-path-ratchet",
                 rel,
-                line_number(text, match.start()),
-                f"panic-capable call count {len(matches)} exceeds pinned baseline {limit}",
+                line,
+                f"panic-capable call count {len(occurrences)} exceeds pinned baseline {limit}",
             ))
     return findings
 
@@ -1611,7 +1625,20 @@ def guard_unwired_public_modules(root, files):
         + r"|\b(?:pub\s+)?use\s+(?:crate|self|super)::(?:" + alternation + r")\s*;"
     )
     grep = subprocess.run(
-        ["git", "-C", str(root), "grep", "-P", "-n", "--column", "-e", pattern, "--", "*.rs"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "grep",
+            "--untracked",
+            "-P",
+            "-n",
+            "--column",
+            "-e",
+            pattern,
+            "--",
+            "*.rs",
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",

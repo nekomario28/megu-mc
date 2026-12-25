@@ -2,10 +2,8 @@
   "counts": {
     "client-app/src/audio_out.rs": 1,
     "client-gpu/src/clipboard.rs": 3,
-    "client-gpu/src/live_session.rs": 1,
-    "client-gpu/src/renderer.rs": 1,
     "client-gpu/src/vanilla_bootstrap.rs": 4,
-    "client-gpu/src/window.rs": 2,
+    "client-gpu/src/window.rs": 1,
     "client-kernel/src/registry.rs": 2,
     "client-port/src/cache.rs": 1,
     "client-port/src/column.rs": 1,

@@ -1104,46 +1104,65 @@ def bridge_links(corpus):
     `ui_to_client_settings` moves `ui.<ui>` → `out.<cs>`. Any statement
     touching both a source and a destination path links them.
     """
-    entry = corpus.get(BRIDGE_FILE)
+    from rust_module_files import is_in_rust_module
+
     cs_ui, ui_cs = {}, {}
-    if entry is None:
-        return cs_ui, ui_cs
-    code = entry["code"]
-    for name, _s, bstart, end in fn_ranges(code):
-        if name not in BRIDGE_FNS:
+    for rel, entry in corpus.items():
+        if not is_in_rust_module(rel, BRIDGE_FILE):
             continue
-        for stmt in code[bstart:end].split(";"):
-            uis = re.findall(r"\bui\.([a-z_][\w.]*)", stmt)
-            srcs = re.findall(r"\bsrc\.([a-z_][\w.]*)", stmt)
-            outs = re.findall(r"\bout\.([a-z_][\w.]*)", stmt)
-            for u in uis:
-                up = tuple(u.split("."))
-                for s in srcs:
-                    cs_ui.setdefault(tuple(s.split(".")), set()).add(up)
-                for o in outs:
-                    ui_cs.setdefault(up, set()).add(tuple(o.split(".")))
+        code = entry["code"]
+        for name, _s, bstart, end in fn_ranges(code):
+            if name not in BRIDGE_FNS:
+                continue
+            for stmt in code[bstart:end].split(";"):
+                uis = re.findall(r"\bui\.([a-z_][\w.]*)", stmt)
+                srcs = re.findall(r"\bsrc\.([a-z_][\w.]*)", stmt)
+                outs = re.findall(r"\bout\.([a-z_][\w.]*)", stmt)
+                for u in uis:
+                    up = tuple(u.split("."))
+                    for s in srcs:
+                        cs_ui.setdefault(tuple(s.split(".")), set()).add(up)
+                    for o in outs:
+                        ui_cs.setdefault(up, set()).add(tuple(o.split(".")))
     return cs_ui, ui_cs
+
+
+def _merged_module_entry(corpus, hub_rel):
+    """Combine `hub.rs` + `hub/**/*.rs` corpus entries so split definitions stay visible."""
+    from rust_module_files import is_in_rust_module
+
+    members = sorted(rel for rel in corpus if is_in_rust_module(rel, hub_rel))
+    if not members:
+        return None, set()
+    if len(members) == 1 and members[0] == hub_rel:
+        return corpus[hub_rel], {hub_rel}
+    return {
+        "raw": "\n".join(corpus[m]["raw"] for m in members),
+        "code": "\n".join(corpus[m]["code"] for m in members),
+    }, set(members)
 
 
 def check_client_config(corpus, gated):
     """Check 5b: dead `ClientSettings` / `UiSettings` fields."""
-    cs_entry = corpus.get(CLIENT_SETTINGS_FILE)
-    ui_entry = corpus.get(UI_STATE_FILE)
+    from rust_module_files import is_in_rust_module
+
+    cs_entry, cs_members = _merged_module_entry(corpus, CLIENT_SETTINGS_FILE)
+    ui_entry, ui_members = _merged_module_entry(corpus, UI_STATE_FILE)
     # Plumbing spans: bridge copy bodies + the UI settings screens.
     skip_spans = {}
-    for _name, span in _fn_span_map(
-            corpus, BRIDGE_FILE, wanted=BRIDGE_FNS).items():
-        skip_spans.setdefault(BRIDGE_FILE, []).append(span)
-    tab_pat = re.compile(r"^(?:settings|\w+_tab)$")
-    for _name, span in _fn_span_map(
-            corpus, UI_LAYOUT_FILE, name_pat=tab_pat).items():
-        skip_spans.setdefault(UI_LAYOUT_FILE, []).append(span)
+    for rel in corpus:
+        if is_in_rust_module(rel, BRIDGE_FILE):
+            for _name, span in _fn_span_map(corpus, rel, wanted=BRIDGE_FNS).items():
+                skip_spans.setdefault(rel, []).append(span)
+        if is_in_rust_module(rel, UI_LAYOUT_FILE):
+            tab_pat = re.compile(r"^(?:settings|\w+_tab)$")
+            for _name, span in _fn_span_map(corpus, rel, name_pat=tab_pat).items():
+                skip_spans.setdefault(rel, []).append(span)
 
     sides = []
-    for entry, root, scope, skip_file in (
-            (cs_entry, "ClientSettings", CS_SCOPE_DIRS,
-             CLIENT_SETTINGS_FILE),
-            (ui_entry, "UiSettings", UI_SCOPE_DIRS, UI_STATE_FILE)):
+    for entry, root, scope, skip_files in (
+            (cs_entry, "ClientSettings", CS_SCOPE_DIRS, cs_members),
+            (ui_entry, "UiSettings", UI_SCOPE_DIRS, ui_members)):
         if entry is None:
             continue
         structs = struct_fields(entry["code"])
@@ -1151,7 +1170,7 @@ def check_client_config(corpus, gated):
             "entry": entry,
             "root": root,
             "scope": scope,
-            "skip": {skip_file} | gated,
+            "skip": skip_files | gated,
             "paths": struct_paths(structs, root),
             "methods": impl_method_fields(entry["code"], set(structs)),
             "candidates": [

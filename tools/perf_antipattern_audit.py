@@ -610,6 +610,8 @@ def non_decl_uses(arr, symbol, literal=None):
 
 
 def audit(root, baseline):
+    from rust_module_files import expand_rust_module
+
     masked = {}
     findings = []
     improvements = []
@@ -629,49 +631,63 @@ def audit(root, baseline):
             raise ValueError(f'baseline table {rule!r} missing or has wrong file set')
         counts[rule] = {}
         for path in files:
-            count, hits = rule_counts(ctx_of(path), rule, path)
-            counts[rule][path] = count
-            limit = count if bootstrap else table[path]
-            if count > limit:
-                for line, excerpt in hits[limit:]:
+            # Scan the hub plus any `foo/**/*.rs` submodules under the hub's
+            # baseline ceiling so splitting never hides regressions.
+            members = [p.relative_to(root).as_posix() for p in expand_rust_module(root / path)]
+            if not members:
+                members = [path]
+            total_count = 0
+            all_hits = []
+            for member in members:
+                c, hits = rule_counts(ctx_of(member), rule, member)
+                total_count += c
+                all_hits.extend((member, line, excerpt) for line, excerpt in hits)
+            counts[rule][path] = total_count
+            limit = total_count if bootstrap else table[path]
+            if total_count > limit:
+                for member, line, excerpt in all_hits[limit:]:
                     findings.append(dict(
-                        rule=rule, file=path, line=line, excerpt=excerpt, hint=message))
-            elif count < limit:
-                improvements.append(dict(rule=rule, file=path, current=count, baseline=limit))
+                        rule=rule, file=member, line=line, excerpt=excerpt, hint=message))
+            elif total_count < limit:
+                improvements.append(dict(rule=rule, file=path, current=total_count, baseline=limit))
+
+    def expand_candidate(pattern):
+        if '*' in pattern:
+            base = Path(pattern.split('*', 1)[0])
+            base_dir = root / base
+            if base_dir.is_dir():
+                return [p.relative_to(root).as_posix() for p in sorted(base_dir.rglob('*.rs'))]
+            return []
+        return [p.relative_to(root).as_posix() for p in expand_rust_module(root / pattern)]
 
     for label, symbol, candidates, mode in WIRED:
-        resolved = sorted({
-            p.relative_to(root).as_posix()
-            for pattern in candidates
-            for p in (sorted(root.glob(pattern)) if '*' in pattern
-                      else [root / pattern])
-            if p.is_file()})
         literal = re.fullmatch(rb'\\b([A-Za-z_]\w*)\\b', symbol)
         literal = literal.group(1) if literal else None
-        uses = {}
-        for path in resolved:
-            if path in masked:
-                uses[path] = non_decl_uses(masked[path]['arr'], symbol, literal)
-                continue
-            raw = (root / path).read_bytes()
+
+        def uses_in(file_rel):
+            if file_rel in masked:
+                return non_decl_uses(masked[file_rel]['arr'], symbol, literal)
+            raw = (root / file_rel).read_bytes()
             present = (literal in raw) if literal is not None else (
                 re.search(symbol, raw) is not None)
             if not present:
-                uses[path] = 0
-                continue
-            uses[path] = non_decl_uses(ctx_of(path)['arr'], symbol, literal)
+                return 0
+            return non_decl_uses(ctx_of(file_rel)['arr'], symbol, literal)
+
         if mode == 'any':
-            if not any(uses.values()):
+            resolved = sorted({p for pat in candidates for p in expand_candidate(pat)})
+            if not any(uses_in(p) for p in resolved):
                 findings.append(dict(
                     rule='unwired_optimizer', file=' | '.join(candidates), line=0,
                     excerpt=label,
                     hint=f'{label} has no non-test production call site — optimizer is dead code'))
         else:
-            for path in resolved:
-                if not uses.get(path):
+            for pat in candidates:
+                members = expand_candidate(pat)
+                if not any(uses_in(p) for p in members):
                     findings.append(dict(
-                        rule='unwired_optimizer', file=path, line=0, excerpt=label,
-                        hint=f'{label} lost its non-test production call site in {path}'))
+                        rule='unwired_optimizer', file=pat, line=0, excerpt=label,
+                        hint=f'{label} lost its non-test production call site in {pat}'))
     findings.sort(key=lambda f: (f['file'], f['line'], f['rule']))
     return dict(ok=not findings, files_scanned=len(masked), findings=findings,
                 improvements=improvements, counts=counts)

@@ -8,6 +8,7 @@ import re
 import sys
 
 from hardcode_guard_audit import production, blank
+from rust_module_files import read_rust_module_segments
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = 'audit/playblocker_guard_baseline.json'
@@ -52,8 +53,14 @@ def audit(root, baseline):
     for _channel, _magic, owner, peer in WIRES:
         needed.update((owner, peer))
     for path in sorted(needed):
-        source[path] = (root / path).read_text(encoding='utf-8')
-        parsed[path] = syntax_only(source[path])
+        segments = read_rust_module_segments(root / path, include_tests=False)
+        source[path] = '\n'.join(text for _, text in segments)
+        syn_parts, vis_parts = [], []
+        for _, text in segments:
+            s_part, v_part = syntax_only(text)
+            syn_parts.append(s_part)
+            vis_parts.append(v_part)
+        parsed[path] = ('\n'.join(syn_parts), '\n'.join(vis_parts))
     for path in HOTPATHS:
         text = source[path]
         syntax, _ = parsed[path]

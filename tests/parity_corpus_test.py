@@ -156,7 +156,12 @@ def biome_jar(path, sky_color=None):
 
 
 def read_source(relative):
-    return (ROOT / relative).read_text(encoding="utf-8")
+    path = ROOT / relative
+    if path.suffix == ".rs":
+        from rust_module_files import read_rust_module_text
+
+        return read_rust_module_text(path)
+    return path.read_text(encoding="utf-8")
 
 
 def plant_root(test, files):

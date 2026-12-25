@@ -43,10 +43,15 @@ def _read(path):
 
 
 def source(relative, root=None):
-    """One source file's text, cached by path."""
+    """One source file (or Rust module tree `foo.rs` + `foo/**/*.rs`), cached."""
     path = _resolve(root, relative)
     if not path.is_file():
         raise ContractError(f"Megu source absent: {path}")
+    if path.suffix == ".rs" and path.with_suffix("").is_dir():
+        parts = [_read(str(path))]
+        for sub in sorted(path.with_suffix("").rglob("*.rs")):
+            parts.append(_read(str(sub)))
+        return "\n".join(parts)
     return _read(str(path))
 
 

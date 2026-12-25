@@ -324,13 +324,13 @@ fn the_emissive_and_lit_streams_partition_the_transported_layers() {
 /// contract.
 #[test]
 fn the_lit_entity_stream_stages_the_partition_not_the_raw_overlay_stack() {
-    let source = include_str!("../../src/window.rs");
+    let source = include_str!("../../src/window/frame.rs");
     let start = source
         .find("fn refresh_live_entity_and_ber(")
         .expect("the live entity staging entry point must exist");
     let tail = &source[start..];
     let end = tail
-        .find("/// Expand every live particle system")
+        .find("fn stage_live_particles(")
         .expect("the staging function end must be locatable");
     let body = &tail[..end];
     assert!(

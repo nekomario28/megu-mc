@@ -171,7 +171,9 @@ class InputBasisAudit(unittest.TestCase):
         self.assertIn("no Rust sources", err.getvalue())
 
     def test_the_real_window_file_is_clean_and_the_mount_regression_is_not(self):
-        source = (ROOT / "client-gpu/src/window.rs").read_text()
+        from rust_module_files import read_rust_module_text
+
+        source = read_rust_module_text(ROOT / "client-gpu/src/window.rs", include_tests=False)
         self.write("client-gpu/src/window.rs", source)
         code, report, stderr = self.run_audit("--json")
         self.assertEqual(code, 0, (stderr, report))

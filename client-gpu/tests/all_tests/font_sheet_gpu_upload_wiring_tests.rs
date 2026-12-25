@@ -25,16 +25,23 @@
 /// included harmlessly — they carry no call-site tokens).
 fn method_body(source: &str, start: usize) -> &str {
     let tail = &source[start..];
-    let end = tail
-        .find("\n    fn ")
-        .map(|offset| start + offset)
-        .unwrap_or(source.len());
+    let end = [
+        "\n    fn ",
+        "\n    pub fn ",
+        "\n    pub(crate) fn ",
+        "\n    pub(super) fn ",
+        "\n    pub(in crate::window) fn ",
+    ]
+    .iter()
+    .filter_map(|pat| tail[1..].find(pat).map(|offset| start + 1 + offset))
+    .min()
+    .unwrap_or(source.len());
     &source[start..end]
 }
 
 #[test]
 fn font_probe_defers_until_a_renderer_can_receive_the_sheet() {
-    let source = include_str!("../../src/window.rs");
+    let source = include_str!("../../src/window/assets.rs");
     let start = source
         .find("fn maybe_load_vanilla_fonts(")
         .expect("the vanilla font probe must exist");
@@ -78,7 +85,7 @@ fn font_probe_defers_until_a_renderer_can_receive_the_sheet() {
 
 #[test]
 fn init_gpu_probes_fonts_only_after_publishing_the_renderer() {
-    let source = include_str!("../../src/window.rs");
+    let source = include_str!("../../src/window/gpu.rs");
     let start = source.find("fn init_gpu(").expect("init_gpu must exist");
     let body = method_body(source, start);
 
@@ -105,7 +112,7 @@ fn init_gpu_probes_fonts_only_after_publishing_the_renderer() {
 
 #[test]
 fn dropping_font_latches_is_paired_with_a_reprobe() {
-    let source = include_str!("../../src/window.rs");
+    let source = include_str!("../../src/window/assets.rs");
     // `apply_settings` clears both readiness latches when Force Unicode
     // Font / Japanese glyph variants change — Vanilla's `flb` re-resolves
     // the provider chain on that exact change. A latch drop with no probe

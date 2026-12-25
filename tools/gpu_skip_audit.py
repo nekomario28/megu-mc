@@ -59,6 +59,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hardcode_guard_audit import blank, lex  # noqa: E402  (shared Rust lexer)
+from rust_module_files import is_in_rust_module  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCANNED = ('client-gpu/src', 'client-gpu/tests')
@@ -206,7 +207,7 @@ def audit(root):
         relative = show(path.relative_to(root).as_posix())
         text = path.read_text(encoding='utf-8')
         masked, literals = lex(text)
-        span = owner_span(masked) if relative == OWNER_FILE else None
+        span = owner_span(masked) if is_in_rust_module(relative, OWNER_FILE) else None
         for start, _, literal in literals:
             if span is not None and span[0] <= start < span[1]:
                 continue

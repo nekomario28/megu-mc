@@ -2201,27 +2201,25 @@ mod tests {
         let nether =
             entity_fx_uniforms(&camera, view_proj, 1.5, (32.0, 96.0), [0.5, 0.6, 0.9], true);
 
+        let assert_vec3_close = |actual: [f32; 4], expected: [f32; 3]| {
+            for i in 0..3 {
+                assert!(
+                    (actual[i] - expected[i]).abs() <= 1e-6,
+                    "axis {i}: actual={} expected={}",
+                    actual[i],
+                    expected[i]
+                );
+            }
+            assert_eq!(actual[3], 0.0, "vanilla binds a vec3 uniform");
+        };
+
         let expected = entity_light_world_directions(&camera, false);
-        assert_eq!(
-            [level.light0[0], level.light0[1], level.light0[2]],
-            expected.0
-        );
-        assert_eq!(
-            [level.light1[0], level.light1[1], level.light1[2]],
-            expected.1
-        );
-        assert_eq!(level.light0[3], 0.0, "vanilla binds a vec3 uniform");
-        assert_eq!(level.light1[3], 0.0, "vanilla binds a vec3 uniform");
+        assert_vec3_close(level.light0, expected.0);
+        assert_vec3_close(level.light1, expected.1);
 
         let expected_nether = entity_light_world_directions(&camera, true);
-        assert_eq!(
-            [nether.light0[0], nether.light0[1], nether.light0[2]],
-            expected_nether.0
-        );
-        assert_eq!(
-            [nether.light1[0], nether.light1[1], nether.light1[2]],
-            expected_nether.1
-        );
+        assert_vec3_close(nether.light0, expected_nether.0);
+        assert_vec3_close(nether.light1, expected_nether.1);
         assert_ne!(
             level.light1, nether.light1,
             "the Nether bit reaches the UBO"

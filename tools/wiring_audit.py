@@ -25,19 +25,19 @@ CRATES = (
 # a reference for the contract to pass (GPU explicitly requires both files).
 WIRING_CONTRACTS = {
     "client-ui": {
-        "mod_manager": (("client-ui/src/state.rs", "client-ui/src/layout.rs"),),
-        "recipe_browser": (("client-ui/src/state.rs", "client-ui/src/layout.rs"),),
-        "magic_hud": (("client-ui/src/state.rs", "client-ui/src/layout.rs"),),
+        "mod_manager": (("client-ui/src/state*", "client-ui/src/layout*"),),
+        "recipe_browser": (("client-ui/src/state*", "client-ui/src/layout*"),),
+        "magic_hud": (("client-ui/src/state*", "client-ui/src/layout*"),),
     },
     "client-port": {
         "vanilla_plus_3d": (("client-kernel/src/mesher.rs", "client-gpu/src/*"),),
         "classic_ores": ((
             "client-kernel/src/mesher.rs", "client-port/src/mesher.rs",
-            "client-gpu/src/live_session.rs",
+            "client-gpu/src/live_session*",
         ),),
         "vanilla_plus_visuals": ((
             "client-kernel/src/mesher.rs", "client-port/src/mesher.rs",
-            "client-gpu/src/live_session.rs",
+            "client-gpu/src/live_session*",
         ),),
         "vanilla_plus_nature": (("client-kernel/src/mesher.rs", "client-gpu/src/*"),),
         "space_sky_bridge": (("client-gpu/src/*",),),
@@ -45,12 +45,12 @@ WIRING_CONTRACTS = {
     },
     "client-app": {
         "crash_reporter": (("client-app/src/main.rs",),),
-        "spatial_audio": (("client-app/src/session.rs", "client-gpu/src/live_session.rs"),),
-        "recovery": (("client-app/src/session.rs", "client-gpu/src/live_session.rs"),),
+        "spatial_audio": (("client-app/src/session.rs", "client-gpu/src/live_session*"),),
+        "recovery": (("client-app/src/session.rs", "client-gpu/src/live_session*"),),
     },
     "client-gpu": {
-        "atmosphere": (("client-gpu/src/renderer.rs",), ("client-gpu/src/live_session.rs",)),
-        "subworld_render": (("client-gpu/src/renderer.rs",), ("client-gpu/src/live_session.rs",)),
+        "atmosphere": (("client-gpu/src/renderer*",), ("client-gpu/src/live_session*",)),
+        "subworld_render": (("client-gpu/src/renderer*",), ("client-gpu/src/live_session*",)),
     },
     "core": {
         "sys_metrics": (("client-ui/src/*", "client-gpu/src/*", "src/*"),),

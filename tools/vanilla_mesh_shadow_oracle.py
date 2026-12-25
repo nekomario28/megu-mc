@@ -2177,9 +2177,11 @@ def verify(facts, strict):
     failures.extend(check_occlusion_rust(occlusion_source, facts))
     failures.extend(check_shape_weight_table(occlusion_source, facts))
     failures.extend(check_blocked_upstream(mesh_source, occlusion_source))
+    from rust_module_files import read_rust_module_text
+
     for path in (RENDERER_RS, SUBWORLD_RS):
         if path.is_file():
-            failures.extend(check_ao_shade(path.read_text(), facts,
+            failures.extend(check_ao_shade(read_rust_module_text(path), facts,
                                            str(path.relative_to(ROOT))))
     if MESH_RS.is_file():
         for entry in check_mesh_rust(mesh_source, facts):

@@ -65,6 +65,7 @@ CLIENT_SETTINGS_ALIASES: dict[str, tuple[str, ...]] = {
     "compact_debug_hud": ("compact_debug_hud_enabled", "compact_debug_hud"),
     "preset": ("visual_style_preset", "visual_preset", "preset"),
     "zoom_divisor_tenths": ("zoom_divisor", "zoom_divisor_tenths"),
+    "locale_code": ("locale", "locale_code"),
 }
 
 
@@ -276,8 +277,10 @@ def check_settings_persistence_symmetry(root: Path) -> dict:
     if violations:
         return {"name": "settings_persistence_symmetry", "ok": False, "violations": violations}
 
-    state_src = state_path.read_text(encoding="utf-8")
-    window_src = window_path.read_text(encoding="utf-8")
+    from rust_module_files import read_rust_module_text
+
+    state_src = read_rust_module_text(state_path)
+    window_src = read_rust_module_text(window_path)
     settings_src = settings_path.read_text(encoding="utf-8")
 
     apply_line, apply_body = extract_function(window_src, "apply_client_settings_to_ui")
@@ -423,7 +426,9 @@ def check_vanilla_options_live_wiring_ratchet(root: Path, ratchet: int) -> dict:
             "violations": violations,
         }
 
-    layout_clean = clean_non_test(layout_path.read_text(encoding="utf-8"))
+    from rust_module_files import is_in_rust_module, read_rust_module_text
+
+    layout_clean = clean_non_test(read_rust_module_text(layout_path))
     exposed = [
         (fname, fline)
         for fname, fline in vo_fields
@@ -442,7 +447,7 @@ def check_vanilla_options_live_wiring_ratchet(root: Path, ratchet: int) -> dict:
             continue
         for rs_file in sorted(crate_dir.rglob("*.rs")):
             rel = rs_file.relative_to(root).as_posix()
-            if rel in excluded_rels:
+            if any(is_in_rust_module(rel, ex) for ex in excluded_rels):
                 continue
             runtime_sources.append((rel, clean_non_test(rs_file.read_text(encoding="utf-8"))))
 
@@ -512,9 +517,11 @@ def check_player_skin_and_model_propagation(root: Path) -> dict:
         )
 
     # 3b. `entity_rig_pose` must not overwrite `slim_arms` solely from `default_skin_for_uuid`.
+    from rust_module_files import read_rust_module_text
+
     window_path = root / window_rel
     if window_path.is_file():
-        window_src = window_path.read_text(encoding="utf-8")
+        window_src = read_rust_module_text(window_path)
         rig_line, rig_body = extract_function(window_src, "entity_rig_pose_with_skins")
         if not rig_body:
             rig_line, rig_body = extract_function(window_src, "entity_rig_pose")
@@ -554,7 +561,7 @@ def check_player_skin_and_model_propagation(root: Path) -> dict:
     # 3c. `sync_local_player_render` must not hardcode `last_animation: None`.
     live_path = root / live_rel
     if live_path.is_file():
-        live_src = live_path.read_text(encoding="utf-8")
+        live_src = read_rust_module_text(live_path)
         sync_line, sync_body = extract_function(live_src, "sync_local_player_render")
         if not sync_body:
             violations.append(

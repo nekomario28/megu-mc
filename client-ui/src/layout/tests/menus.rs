@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Title, singleplayer and multiplayer screen regressions.
+
+use crate::state::{
+    CREATE_BLOCK_H, CREATE_FOOTER_GAP, Screen, UiLang, UiState, WidgetId,
+};
+use crate::draw::{UiRect, palette as pal, UiCommand};
+use super::*;
+use crate::layout::menu_worlds::WorldListLayout;
+
+#[test]
+fn world_rows_match_vanilla_1211_list_geometry() {
+    // WorldSelectionList: 270-px rows on a 36-px pitch, centered with
+    // the 2-px getRowLeft offset, 4 px below the list top.
+    let list = WorldListLayout::new(640, 48, 208);
+    assert_eq!(list.visible(), 4);
+    assert_eq!(list.row_rect(0), UiRect::new(187, 52, 270, 36));
+    assert_eq!(list.row_rect(3), UiRect::new(187, 160, 270, 36));
+    // Narrow viewports keep an 8-px gutter instead of overflowing.
+    let narrow = WorldListLayout::new(200, 48, 208);
+    assert_eq!(narrow.row_w, 184);
+    assert_eq!(narrow.row_rect(0), UiRect::new(10, 52, 184, 36));
+}
+
+#[test]
+fn singleplayer_renders_vanilla_1211_world_select() {
+    let mut ui = UiState::default();
+    // Pin scale 2 so 1280×720 is a 640×360 logical viewport.
+    ui.ui_scale = 2;
+    ui.screen = Screen::Singleplayer;
+    ui.singleplayer.worlds = vec!["Alpha".into(), "Beta".into()];
+    let (draw, regions) = layout_screen(&ui, 1280, 720);
+    let rect = |id: WidgetId| {
+        regions
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("missing {id:?}"))
+            .rect
+    };
+    // Vanilla title row: centered at y = 8 in the regular font.
+    assert!(draw.commands.iter().any(|c| matches!(
+        c,
+        UiCommand::Text { text, y, .. } if text == "Select World" && *y == 16
+    )));
+    // Vanilla Cancel: the 72-px chip at w/2 + 82 on the h - 28 row;
+    // the 150-px create action sits on the same row's left slot.
+    assert_eq!(
+        rect(WidgetId::SingleplayerCreate),
+        UiRect::new(332, 664, 300, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerBack),
+        UiRect::new(804, 664, 144, 40)
+    );
+    // Vanilla list rows: 270×36, first top at 48 + 4.
+    assert_eq!(
+        rect(WidgetId::SingleplayerWorld(0)),
+        UiRect::new(374, 104, 540, 72)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerWorld(1)),
+        UiRect::new(374, 176, 540, 72)
+    );
+    // The custom caption is gone; the vanilla labels are back.
+    let texts: Vec<&str> = draw
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!texts.iter().any(|t| t.contains("Create & Play")));
+    assert!(texts.contains(&"Create New World"));
+    assert!(texts.contains(&"Cancel"));
+    assert!(texts.contains(&"World Name"));
+    assert!(texts.contains(&"Game Mode"));
+}
+
+#[test]
+fn singleplayer_create_form_matches_create_world_screen() {
+    let mut ui = UiState::default();
+    ui.ui_scale = 2;
+    ui.screen = Screen::Singleplayer;
+    let (_draw, regions) = layout_screen(&ui, 1280, 720);
+    let rect = |id: WidgetId| {
+        regions
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("missing {id:?}"))
+            .rect
+    };
+    // CreateWorldScreen's Game tab: one 210-px column of 20-px rows,
+    // split into 101-px cells with an 8-px gutter, anchored above the
+    // footer at 360 - 44 - 4 - 168 = 144 logical px.
+    assert_eq!(
+        rect(WidgetId::SingleplayerNameField),
+        UiRect::new(430, 308, 202, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerGameMode),
+        UiRect::new(648, 308, 202, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerSeedField),
+        UiRect::new(430, 376, 202, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerDifficulty),
+        UiRect::new(648, 376, 202, 40)
+    );
+    // The World tab's four rows span the whole 210-px column, and the
+    // Allow Commands toggle is still locked off (no hit region) in
+    // Hardcore.
+    assert_eq!(
+        rect(WidgetId::SingleplayerWorldType),
+        UiRect::new(430, 424, 420, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerGenerateStructures),
+        UiRect::new(430, 472, 420, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerBonusChest),
+        UiRect::new(430, 520, 420, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerAllowCommands),
+        UiRect::new(430, 568, 420, 40)
+    );
+    // Every create control stays inside the create block the scroll
+    // limit measures, so no row can be painted below the anchored box.
+    let block_top = 360 - 44 - CREATE_FOOTER_GAP - CREATE_BLOCK_H;
+    for id in [
+        WidgetId::SingleplayerNameField,
+        WidgetId::SingleplayerGameMode,
+        WidgetId::SingleplayerSeedField,
+        WidgetId::SingleplayerDifficulty,
+        WidgetId::SingleplayerWorldType,
+        WidgetId::SingleplayerGenerateStructures,
+        WidgetId::SingleplayerBonusChest,
+        WidgetId::SingleplayerAllowCommands,
+    ] {
+        let r = rect(id);
+        let (top, bottom) = (r.y / 2, (r.y + r.h as i32) / 2);
+        assert!(
+            top >= block_top && bottom <= block_top + CREATE_BLOCK_H,
+            "{id:?} ({top}..{bottom}) escapes the {CREATE_BLOCK_H}px create block at {block_top}"
+        );
+    }
+    ui.singleplayer.game_mode = crate::state::SingleplayerGameMode::Hardcore;
+    let (_draw, hardcore) = layout_screen(&ui, 1280, 720);
+    assert!(
+        !hardcore
+            .iter()
+            .any(|r| r.id == WidgetId::SingleplayerAllowCommands),
+        "Hardcore must lock the Allow Commands row"
+    );
+}
+
+#[test]
+fn player_facing_screens_carry_no_dev_jargon() {
+    // Internal codenames, license spdx, and dev-notes phrasing that
+    // must never reach a player-facing string.
+    const JARGON: &[&str] = &[
+        "Protocol 767",
+        "zero-dep",
+        "client-ui",
+        "Zsh command",
+        "GPL-3.0-or-later",
+        "AGPL-3.0-or-later",
+        "clean-room",
+        "(opt-in)",
+    ];
+    // Token check: jargon must not appear as a standalone token, but
+    // LGPL-3.0-or-later (the real license) contains no bare GPL/AGPL.
+    fn has_token(text: &str, needle: &str) -> bool {
+        text.match_indices(needle).any(|(i, _)| {
+            text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
+        })
+    }
+    for lang in [UiLang::En, UiLang::Ja] {
+        for (name, screen) in menu_screens() {
+            for (w, h) in [(1280u32, 720u32), (640u32, 360u32)] {
+                let ui = menu_state(lang, screen);
+                for text in rendered_texts(&ui, w, h) {
+                    for jargon in JARGON {
+                        assert!(
+                            !has_token(&text, jargon),
+                            "{name} ({lang:?} {w}x{h}) renders dev jargon \
+                             {jargon:?} in {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn advancements_screen_renders_five_tabs_connectors_frames_and_tooltip() {
+    use crate::state::{AdvancementFrame, AdvancementNode, AdvancementTab};
+
+    let mut ui = menu_state(UiLang::En, Screen::Advancements);
+    ui.advancements.sync(
+        vec![
+            AdvancementNode {
+                key: "minecraft:story/root".into(),
+                parent_id: None,
+                tab: AdvancementTab::Story,
+                title: "Minecraft".into(),
+                description: "The heart and story of the game".into(),
+                frame: AdvancementFrame::Task,
+                hidden: false,
+                x: 0.0,
+                y: 0.0,
+                done: 1,
+                criteria_total: 1,
+            },
+            AdvancementNode {
+                key: "minecraft:story/mine_stone".into(),
+                parent_id: Some("minecraft:story/root".into()),
+                tab: AdvancementTab::Story,
+                title: "Stone Age".into(),
+                description: "Mine stone with your new pickaxe".into(),
+                frame: AdvancementFrame::Goal,
+                hidden: false,
+                x: 1.0,
+                y: 0.0,
+                done: 0,
+                criteria_total: 1,
+            },
+            AdvancementNode {
+                key: "minecraft:story/cure_zombie_villager".into(),
+                parent_id: Some("minecraft:story/mine_stone".into()),
+                tab: AdvancementTab::Story,
+                title: "Zombie Doctor".into(),
+                description: "Weaken and then cure a Zombie Villager".into(),
+                frame: AdvancementFrame::Challenge,
+                hidden: false,
+                x: 2.0,
+                y: 1.0,
+                done: 0,
+                criteria_total: 1,
+            },
+        ],
+        Some(AdvancementTab::Story),
+    );
+    ui.advancements.selected_node = Some(1);
+
+    let (draw, regions) = layout_screen(&ui, 1280, 720);
+    for tab in AdvancementTab::ALL {
+        assert!(
+            regions.iter().any(|r| r.id == WidgetId::AdvancementTab(tab)),
+            "missing tab selector for {tab:?}"
+        );
+    }
+    assert!(regions.iter().any(|r| r.id == WidgetId::AdvancementsDone));
+    assert_eq!(
+        regions
+            .iter()
+            .filter(|r| matches!(r.id, WidgetId::AdvancementNode(_)))
+            .count(),
+        3
+    );
+    // Connector outline + completed fill + tooltip text must be emitted.
+    assert!(draw.commands.iter().any(|c| matches!(
+        c,
+        UiCommand::FillRect { color, .. } if *color == pal::EFFECT_BENEFICIAL
+    )));
+    assert!(draw.commands.iter().any(|c| matches!(
+        c,
+        UiCommand::Text { text, .. } if text.contains("Stone Age") && text.contains("Goal")
+    )));
+}
