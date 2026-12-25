@@ -80,6 +80,15 @@ pub enum VanillaGuiSpriteId {
     HeaderSeparator,
     /// `footer_separator.png` — list footer divider strip.
     FooterSeparator,
+    /// `inworld_menu_background.png` — tiled menu backdrop drawn instead of
+    /// the title screen's `menu_background` while a world is loaded.
+    InworldMenuBackground,
+    /// `inworld_menu_list_background.png` — in-world scrollable-list backdrop.
+    InworldMenuListBackground,
+    /// `inworld_header_separator.png` — in-world list header divider strip.
+    InworldHeaderSeparator,
+    /// `inworld_footer_separator.png` — in-world list footer divider strip.
+    InworldFooterSeparator,
     /// `hud/hotbar.png` — hotbar frame.
     Hotbar,
     /// `hud/hotbar_selection.png` — selected-slot highlight frame.
@@ -173,6 +182,107 @@ fn gui_texture_full_path(key: &str) -> String {
     }
 }
 
+/// `PackSelectionScreen`'s placeholder icon, painted for a pack that ships no
+/// `pack.png` (`PackSelectionScreen` blits `misc/unknown_pack` where the real
+/// icon would go — never a blank cell).
+pub const UNKNOWN_PACK_SPRITE_KEY: &str = "misc/unknown_pack";
+
+/// Archive-root icon of the client JAR: vanilla's own `pack.png`, the icon of
+/// the built-in `vanilla` pack.
+pub const JAR_PACK_ICON_ENTRY: &str = "pack.png";
+
+/// Sprite id the client JAR's own `pack.png` is bound under.
+pub const PACK_ICON_VANILLA_KEY: &str = "pack_icon/vanilla";
+
+/// Prefix of the per-pack icon ids the host binds (`pack_icon/<pack_id>`).
+pub const PACK_ICON_KEY_PREFIX: &str = "pack_icon/";
+
+/// Edge of the square pack icon cell `TransferableSelectionList` paints, in px.
+pub const PACK_ICON_PX: u32 = 32;
+
+/// Prefix shared by vanilla's empty-slot placeholder icons under
+/// `textures/item/` (`InventoryMenu.EMPTY_ARMOR_SLOT_*`), which
+/// `AbstractContainerScreen` blits into an armor slot that holds no item.
+pub const EMPTY_ARMOR_SLOT_PREFIX: &str = "item/empty_armor_slot_";
+
+/// Every empty-armor-slot placeholder id, in `InventoryMenu` slot order
+/// (helmet, chestplate, leggings, boots) followed by the offhand
+/// `EMPTY_ARMOR_SLOT_SHIELD`. These are the ids
+/// `AbstractContainerScreen.renderSlot` resolves through
+/// `Slot::getNoItemIcon`.
+pub const EMPTY_ARMOR_SLOT_SPRITES: [&str; 5] = [
+    "item/empty_armor_slot_helmet",
+    "item/empty_armor_slot_chestplate",
+    "item/empty_armor_slot_leggings",
+    "item/empty_armor_slot_boots",
+    "item/empty_armor_slot_shield",
+];
+
+/// Sprite id one archive entry outside `textures/gui/` is painted under, or
+/// `None` for an entry no GUI painter asks for.
+///
+/// Vanilla's GUI painters take texture *paths*, and three of them live outside
+/// the `textures/gui/` tree the rest of this module indexes:
+///
+/// * `textures/misc/unknown_pack.png` — [`UNKNOWN_PACK_SPRITE_KEY`].
+/// * `textures/item/empty_armor_slot_<part>.png` — the
+///   [`EMPTY_ARMOR_SLOT_PREFIX`] family, keyed `item/empty_armor_slot_<part>`.
+/// * the archive-root `pack.png` — the client JAR *is* the default pack, so its
+///   own icon is the `vanilla` pack's icon ([`PACK_ICON_VANILLA_KEY`]).
+///
+/// Only the `minecraft` namespace is accepted: these ids are vanilla constants,
+/// and a pack cannot add a new `Screen.INWORLD_*` or slot-placeholder target.
+/// The returned key is the sprite id painters ask for, not a path, so it never
+/// round-trips through [`gui_texture_full_path`].
+fn aux_sprite_key(name: &str) -> Option<String> {
+    if name == JAR_PACK_ICON_ENTRY {
+        return Some(PACK_ICON_VANILLA_KEY.to_owned());
+    }
+    let relative = name.strip_prefix("assets/minecraft/textures/")?;
+    if relative == "misc/unknown_pack.png" {
+        return Some(UNKNOWN_PACK_SPRITE_KEY.to_owned());
+    }
+    let slot = relative.strip_suffix(".png")?;
+    let part = slot.strip_prefix(EMPTY_ARMOR_SLOT_PREFIX)?;
+    if part.is_empty() || part.contains("..") || !part.is_ascii() {
+        return None;
+    }
+    Some(slot.to_owned())
+}
+
+/// One rectangular region of a legacy `textures/gui/*.png` sheet that vanilla
+/// paints as its own GUI sprite.
+///
+/// Vanilla crops these in code rather than through `.mcmeta`: `RecipeBookComponent`
+/// blits its `(0, 0, 147, 166)` panel out of `recipe_book.png`, and
+/// `AdvancementTab` blits the `(0, 0, 252, 140)` window out of
+/// `advancements/window.png`, while the rest of each sheet is addressed by
+/// `blitSprite` ids. The crop therefore belongs next to the sheet it cuts, the
+/// same way [`VanillaContainerTextureId::panel_size`] carries vanilla's
+/// container crop sizes.
+struct SheetCrop {
+    /// Sprite id painters ask for.
+    key: &'static str,
+    /// Source sheet, relative to `textures/gui/`.
+    sheet: &'static str,
+    /// `(x, y, width, height)` at vanilla 1x scale.
+    rect: (u32, u32, u32, u32),
+}
+
+/// Legacy sheets vanilla paints through a code-defined crop.
+const GUI_SHEET_CROPS: [SheetCrop; 2] = [
+    SheetCrop {
+        key: "recipe_book/panel",
+        sheet: "recipe_book.png",
+        rect: (0, 0, 147, 166),
+    },
+    SheetCrop {
+        key: "advancements/window",
+        sheet: "advancements/window.png",
+        rect: (0, 0, 252, 140),
+    },
+];
+
 /// Every supported Vanilla 1.21.1 container background, kept separate
 /// from `ALL_GUI_SPRITES` so its legacy public shape stays unchanged.
 pub const ALL_CONTAINER_TEXTURES: [VanillaContainerTextureId; 22] = [
@@ -257,7 +367,7 @@ pub const VANILLA_WORKSTATION_SPRITES: &[&str] = &[
 
 /// Every sprite id in deterministic catalog order — the same order
 /// [`VanillaGuiAtlas`] packs shelves, so atlas output is stable.
-pub const ALL_GUI_SPRITES: [VanillaGuiSpriteId; 34] = [
+pub const ALL_GUI_SPRITES: [VanillaGuiSpriteId; 38] = [
     VanillaGuiSpriteId::Button,
     VanillaGuiSpriteId::ButtonHighlighted,
     VanillaGuiSpriteId::ButtonDisabled,
@@ -272,6 +382,10 @@ pub const ALL_GUI_SPRITES: [VanillaGuiSpriteId; 34] = [
     VanillaGuiSpriteId::MenuListBackground,
     VanillaGuiSpriteId::HeaderSeparator,
     VanillaGuiSpriteId::FooterSeparator,
+    VanillaGuiSpriteId::InworldMenuBackground,
+    VanillaGuiSpriteId::InworldMenuListBackground,
+    VanillaGuiSpriteId::InworldHeaderSeparator,
+    VanillaGuiSpriteId::InworldFooterSeparator,
     VanillaGuiSpriteId::Hotbar,
     VanillaGuiSpriteId::HotbarSelection,
     VanillaGuiSpriteId::Crosshair,
@@ -326,6 +440,18 @@ impl VanillaGuiSpriteId {
             Self::MenuListBackground => "assets/minecraft/textures/gui/menu_list_background.png",
             Self::HeaderSeparator => "assets/minecraft/textures/gui/header_separator.png",
             Self::FooterSeparator => "assets/minecraft/textures/gui/footer_separator.png",
+            Self::InworldMenuBackground => {
+                "assets/minecraft/textures/gui/inworld_menu_background.png"
+            }
+            Self::InworldMenuListBackground => {
+                "assets/minecraft/textures/gui/inworld_menu_list_background.png"
+            }
+            Self::InworldHeaderSeparator => {
+                "assets/minecraft/textures/gui/inworld_header_separator.png"
+            }
+            Self::InworldFooterSeparator => {
+                "assets/minecraft/textures/gui/inworld_footer_separator.png"
+            }
             Self::Hotbar => "assets/minecraft/textures/gui/sprites/hud/hotbar.png",
             Self::HotbarSelection => {
                 "assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png"
@@ -388,6 +514,42 @@ impl VanillaGuiSpriteId {
             Self::Panorama3 => Some(3),
             Self::Panorama4 => Some(4),
             Self::Panorama5 => Some(5),
+            _ => None,
+        }
+    }
+
+    /// `true` for the four in-world backdrop tiles.
+    ///
+    /// `Screen.INWORLD_MENU_BACKGROUND` and friends only exist as `blit`
+    /// targets: vanilla's fallback for a missing one is the flat
+    /// `renderTransparentBackground` scrim the screens already fill, so these
+    /// carry no clean-room pixel art of their own — a brown placeholder tile
+    /// over a live world would be a visible lie rather than a fallback.
+    pub const fn is_backdrop_tile(self) -> bool {
+        matches!(
+            self,
+            Self::InworldMenuBackground
+                | Self::InworldMenuListBackground
+                | Self::InworldHeaderSeparator
+                | Self::InworldFooterSeparator
+        )
+    }
+
+    /// Vanilla sprite id this entry is painted under, for the entries vanilla
+    /// addresses by id instead of through a `megu_core::ui_contract::SpriteId`.
+    ///
+    /// `Screen.renderMenuBackground` / `AbstractSelectionList
+    /// .renderListBackground` select the `INWORLD_*` `ResourceLocation`s by
+    /// `Minecraft.level != null`, and `GuiGraphics.blit` takes a texture path
+    /// rather than a sprite id — so the in-world family is bound by name (its
+    /// bare stem under `textures/gui/`) instead of a contract key that the
+    /// shared `SpriteId` enum has no variant for.
+    pub const fn named_sprite_key(self) -> Option<&'static str> {
+        match self {
+            Self::InworldMenuBackground => Some("inworld_menu_background"),
+            Self::InworldMenuListBackground => Some("inworld_menu_list_background"),
+            Self::InworldHeaderSeparator => Some("inworld_header_separator"),
+            Self::InworldFooterSeparator => Some("inworld_footer_separator"),
             _ => None,
         }
     }
@@ -478,6 +640,7 @@ impl VanillaGuiSpriteId {
     /// namespace, `minecraft` included), or the vanilla 2D item foil sheet.
     fn is_catalog_entry(name: &str) -> bool {
         name == ENCHANTED_GLINT_ITEM_JAR_ENTRY
+            || (!name.contains("..") && aux_sprite_key(name).is_some())
             || (gui_texture_entry(name).is_some()
                 && !name.contains("..")
                 && (name.ends_with(".png") || name.ends_with(".png.mcmeta")))
@@ -666,7 +829,7 @@ const MAX_MCMETA_BYTES: usize = 64 * 1024;
 fn procedural_core_sprites() -> BTreeMap<VanillaGuiSpriteId, RgbaImage> {
     ALL_GUI_SPRITES
         .into_iter()
-        .filter(|id| !id.is_panorama_face())
+        .filter(|id| !id.is_panorama_face() && !id.is_backdrop_tile())
         .map(|id| {
             let (width, height) = match id {
                 VanillaGuiSpriteId::Button
@@ -746,6 +909,13 @@ pub struct VanillaGuiAssets {
     /// and the full HUD/container sprite set, including assets added by
     /// later Vanilla versions without requiring a source edit.
     pub named_textures: BTreeMap<String, RgbaImage>,
+    /// Decoded GUI sprites whose archive root is **not** `textures/gui/`,
+    /// keyed by the sprite id painters ask for rather than by a path:
+    /// `misc/unknown_pack`, the `item/empty_armor_slot_*` placeholders and the
+    /// client JAR's own `pack.png` as `pack_icon/vanilla` (see
+    /// [`aux_sprite_key`]). Vanilla reaches these by `GuiGraphics.blit` with a
+    /// path constant, so they have no `textures/gui/`-relative key.
+    pub aux_sprites: BTreeMap<String, RgbaImage>,
     /// Clean-room pixel-art images for the typed core sprites. These remain
     /// separate from `sprites`, preserving the meaning of "loaded from JAR".
     pub procedural_fallbacks: BTreeMap<VanillaGuiSpriteId, RgbaImage>,
@@ -840,13 +1010,15 @@ impl VanillaGuiAssets {
 
     /// Catalog sprites still served by `procedural_fallbacks` — the count of
     /// the no-JAR placeholder path. `0` means every typed widget/HUD sprite
-    /// decoded from the client JAR or a pack. Panorama faces carry no
-    /// procedural image; their absence is reported through
-    /// [`Self::has_panorama`] instead.
+    /// decoded from the client JAR or a pack. Panorama faces and the in-world
+    /// backdrop tiles carry no procedural image; their absence is reported
+    /// through [`Self::has_panorama`] and [`Self::named_texture`] instead.
     pub fn procedural_sprite_count(&self) -> usize {
         ALL_GUI_SPRITES
             .iter()
-            .filter(|id| !id.is_panorama_face() && !self.sprites.contains_key(*id))
+            .filter(|id| {
+                !id.is_panorama_face() && !id.is_backdrop_tile() && !self.sprites.contains_key(*id)
+            })
             .count()
     }
 
@@ -998,6 +1170,67 @@ fn crop_container_panel(id: VanillaContainerTextureId, image: &RgbaImage) -> Opt
     })
 }
 
+/// Canvas edge vanilla draws every code-cropped GUI sheet on
+/// (`recipe_book.png`, `advancements/window.png`), in source px.
+const SHEET_CANVAS: u32 = 256;
+
+/// Crop `rect` (vanilla 1x px) out of a legacy GUI sheet, scaling the crop for
+/// high-DPI resource packs that replace the sheet at an integral multiple of
+/// [`SHEET_CANVAS`]. Only integral, uniform scale factors are accepted; a
+/// malformed or truncated sheet fails closed.
+fn crop_sheet_region(image: &RgbaImage, rect: (u32, u32, u32, u32)) -> Option<RgbaImage> {
+    let (x, y, width, height) = rect;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (image.width as usize)
+        .checked_mul(image.height as usize)?
+        .checked_mul(4)?;
+    if image.rgba.len() != expected {
+        return None;
+    }
+    let scale = if image.width.is_multiple_of(SHEET_CANVAS)
+        && image.height.is_multiple_of(SHEET_CANVAS)
+        && image.width / SHEET_CANVAS == image.height / SHEET_CANVAS
+    {
+        image.width / SHEET_CANVAS
+    } else if image.width >= width && image.height >= height {
+        1
+    } else {
+        return None;
+    };
+    if scale == 0 {
+        return None;
+    }
+    let x = x.checked_mul(scale)?;
+    let y = y.checked_mul(scale)?;
+    let width = width.checked_mul(scale)?;
+    let height = height.checked_mul(scale)?;
+    if x.checked_add(width)? > image.width || y.checked_add(height)? > image.height {
+        return None;
+    }
+    let mut rgba = vec![
+        0;
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+    ];
+    for row in 0..height as usize {
+        let src = (row + y as usize)
+            .checked_mul(image.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let dst = row.checked_mul(width as usize)?.checked_mul(4)?;
+        let bytes = width as usize * 4;
+        rgba[dst..dst + bytes].copy_from_slice(image.rgba.get(src..src + bytes)?);
+    }
+    Some(RgbaImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 fn fold_layer(
     layer: Result<AssetLayer<'_>, JarError>,
     label: &str,
@@ -1030,6 +1263,25 @@ fn fold_layer(
                     out.notes
                         .push(format!("{label}:{name}: item glint texture rejected: {error}"));
                 }
+            }
+            continue;
+        }
+        if let Some(key) = aux_sprite_key(name) {
+            if out.aux_sprites.contains_key(&key) {
+                continue;
+            }
+            let image = layer
+                .read(name, MAX_GUI_SPRITE_BYTES)
+                .map_err(|err| err.to_string())
+                .and_then(|bytes| decode_sprite_png(&bytes, *remaining));
+            match image {
+                Ok(image) => {
+                    *remaining -= image.rgba.len();
+                    out.aux_sprites.insert(key, image);
+                }
+                Err(error) => out
+                    .notes
+                    .push(format!("{label}:{name}: GUI sprite rejected: {error}")),
             }
             continue;
         }
@@ -1294,13 +1546,23 @@ impl VanillaGuiTextureAtlas {
                 ))
             })
             .collect();
-        megu_ui::draw::GuiSpriteAtlas::from_packed_with_container_panels(
+        let mut atlas = megu_ui::draw::GuiSpriteAtlas::from_packed_with_container_panels(
             self.width,
             self.height,
             self.rgba.clone(),
             entries,
             container_panels,
-        )
+        );
+        // Backdrop tiles vanilla addresses by texture id instead of through a
+        // contract `SpriteId` (`Screen.INWORLD_*`): their named entry is
+        // skipped by the packer as `already_typed`, so the typed placement is
+        // what re-binds the name every painter asks for.
+        for (id, entry) in &self.entries {
+            if let Some(key) = id.named_sprite_key() {
+                atlas.insert_named_sprite(key, entry.to_gui_entry());
+            }
+        }
+        atlas
     }
 
     /// Build the UI sprite atlas with widget chrome, container panels, AND
@@ -1362,6 +1624,15 @@ fn pack_gui_atlas(assets: &VanillaGuiAssets, include_fallbacks: bool) -> Vanilla
             Some((id.path().to_owned(), crop_container_panel(*id, source)?))
         })
         .collect();
+    // Code-defined sheet crops sit alongside the container crops so their
+    // images outlive the borrowed sprite list below.
+    let sheet_crops: Vec<(&str, RgbaImage)> = GUI_SHEET_CROPS
+        .iter()
+        .filter_map(|crop| {
+            let source = assets.named_textures.get(crop.sheet)?;
+            Some((crop.key, crop_sheet_region(source, crop.rect)?))
+        })
+        .collect();
     let mut sprites: Vec<(Option<VanillaGuiSpriteId>, Option<String>, &RgbaImage)> =
         ALL_GUI_SPRITES
             .iter()
@@ -1387,6 +1658,23 @@ fn pack_gui_atlas(assets: &VanillaGuiAssets, include_fallbacks: bool) -> Vanilla
         let packed_image = container_crops.get(name).unwrap_or(image);
         Some((None, Some(name.clone()), packed_image))
     }));
+    // Sprites vanilla addresses outside `textures/gui/` keep the id painters
+    // ask for (`misc/unknown_pack`, `item/empty_armor_slot_*`, …) rather than a
+    // path-shaped key.
+    sprites.extend(
+        assets
+            .aux_sprites
+            .iter()
+            .map(|(key, image)| (None, Some(key.clone()), image)),
+    );
+    // Code-defined sheet crops come last: their ids overlap the sheet's own
+    // path key (`advancements/window`), and the last binding wins — the crop is
+    // what vanilla paints as the window panel.
+    sprites.extend(
+        sheet_crops
+            .iter()
+            .map(|(key, image)| (None, Some((*key).to_owned()), image)),
+    );
     if sprites.is_empty() {
         return VanillaGuiTextureAtlas {
             width: EMPTY_ATLAS_DIM,
@@ -1690,8 +1978,121 @@ pub fn panorama_yaw_pitch(elapsed_secs: f32) -> (f32, f32) {
     (yaw, pitch)
 }
 
+// ---------------------------------------------------------------------------
+// Synthetic JAR fixtures (crate-wide)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use super::*;
+
+    /// Minimal stored-mode ZIP writer for synthetic JAR fixtures: local headers,
+    /// central directory, EOCD — the layout `AssetLayer` indexes, with no
+    /// compression so the fixture needs no deflate.
+    pub(crate) fn fixture_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let local_offset = out.len() as u32;
+        let crc = megu_core::hash::crc32_ieee(data);
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A synthetic 1.21.1 client JAR carrying every GUI sprite family the atlas has
+/// to supply — every container panel, both code-cropped sheets, the pack/armor
+/// placeholders — plus the four in-world backdrop tiles, built from the same
+/// tables the loader reads.
+///
+/// One solid 256×256 PNG stands in for every sheet: vanilla draws each legacy
+/// sheet (`container/*`, `recipe_book.png`, `advancements/window.png`) on that
+/// canvas, and every crop the atlas takes is scaled from it.
+pub(crate) fn fixture_gui_jar() -> Vec<u8> {
+    let canvas = megu_ui::draw::encode_png_rgba(256, 256, &[90u8, 120, 150, 255].repeat(256 * 256));
+    let wide = megu_ui::draw::encode_png_rgba(512, 256, &[90u8, 120, 150, 255].repeat(512 * 256));
+    let mut names: Vec<(String, bool)> = Vec::new();
+    for id in ALL_CONTAINER_TEXTURES {
+        let path = id.path();
+        names.push((format!("{GUI_TEX_PREFIX}{path}"), path.contains("villager")));
+    }
+    for crop in GUI_SHEET_CROPS {
+        names.push((format!("{GUI_TEX_PREFIX}{}", crop.sheet), false));
+    }
+    for sprite in ALL_GUI_SPRITES {
+        if sprite.is_backdrop_tile()
+            || matches!(
+                sprite,
+                VanillaGuiSpriteId::MenuBackground | VanillaGuiSpriteId::MenuListBackground
+            )
+        {
+            names.push((sprite.jar_entry().to_owned(), false));
+        }
+    }
+    names.push((
+        format!("assets/minecraft/textures/{UNKNOWN_PACK_SPRITE_KEY}.png"),
+        false,
+    ));
+    for sprite in EMPTY_ARMOR_SLOT_SPRITES {
+        names.push((format!("assets/minecraft/textures/{sprite}.png"), false));
+    }
+    let entries: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|(name, is_wide)| {
+            (
+                name.as_str(),
+                if *is_wide { wide.as_slice() } else { canvas.as_slice() },
+            )
+        })
+        .collect();
+    fixture_stored_zip(&entries)
+}
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_fixtures::{fixture_gui_jar, fixture_stored_zip as stored_zip};
     use super::{
         GUI_TEX_PREFIX, VANILLA_WORKSTATION_SPRITES, VanillaGuiSpriteId, gui_texture_entry,
         gui_texture_full_path, gui_texture_key, load_vanilla_gui_from_jar_bytes,
@@ -1824,61 +2225,6 @@ mod tests {
             let quads = super::tessellate_nine_slice(dest, &entry);
             assert_monotone_and_exact(dest, &quads);
         }
-    }
-
-    /// Minimal stored-mode ZIP writer for synthetic JAR fixtures: local
-    /// headers, central directory, EOCD — the layout `AssetLayer` indexes,
-    /// with no compression so the fixture needs no deflate.
-    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-        for (name, data) in entries {
-            let local_offset = out.len() as u32;
-            let crc = megu_core::hash::crc32_ieee(data);
-            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(data);
-
-            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&crc.to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u32.to_le_bytes());
-            central.extend_from_slice(&local_offset.to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
-        }
-        let central_offset = out.len() as u32;
-        out.extend_from_slice(&central);
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
-        out.extend_from_slice(&central_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
     }
 
     /// Solid 2x2 RGBA PNG so loaded pixels are checkable byte for byte.
@@ -2109,5 +2455,32 @@ mod tests {
         // U scrolls negatively and V scrolls positively with elapsed_millis.
         assert!(q1.uv_corners[0][0] < q0.uv_corners[0][0]);
         assert!(q1.uv_corners[0][1] > q0.uv_corners[0][1]);
+    }
+
+    /// The in-world backdrop family is bound by the vanilla ids the screens ask
+    /// for (`Screen.INWORLD_*`), not through a contract `SpriteId` it has no
+    /// variant for.
+    #[test]
+    fn inworld_backdrops_bind_under_their_vanilla_ids() {
+        let assets = load_vanilla_gui_from_jar_bytes(&fixture_gui_jar(), &[]);
+        let atlas = assets.build_full_atlas().to_gui_sprite_atlas();
+        for key in [
+            "inworld_menu_background",
+            "inworld_menu_list_background",
+            "inworld_header_separator",
+            "inworld_footer_separator",
+        ] {
+            let entry = atlas
+                .named_sprite(key)
+                .unwrap_or_else(|| panic!("{key} must be bound"));
+            assert!(entry.width > 0 && entry.height > 0, "{key}: {entry:?}");
+            assert!(
+                atlas.has_named_sprite(key),
+                "{key} must be reachable by name"
+            );
+        }
+        // The title-screen family keeps its contract-sprite bindings.
+        assert!(atlas.has(megu_core::ui_contract::SpriteId::MenuBackground));
+        assert!(atlas.has(megu_core::ui_contract::SpriteId::MenuListBackground));
     }
 }

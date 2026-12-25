@@ -135,9 +135,15 @@ fn sprite_spec(id: VanillaGuiSpriteId) -> (u32, u32, [u8; 4]) {
         Button | ButtonHighlighted | ButtonDisabled | Slider | SliderHighlighted | TextField
         | TextFieldHighlighted => (200, 20),
         SliderHandle | SliderHandleHighlighted => (8, 20),
-        MenuBackground | MenuListBackground => (16, 16),
+        MenuBackground
+        | MenuListBackground
+        | InworldMenuBackground
+        | InworldMenuListBackground => (16, 16),
         Slot => (18, 18),
-        HeaderSeparator | FooterSeparator => (32, 2),
+        HeaderSeparator
+        | FooterSeparator
+        | InworldHeaderSeparator
+        | InworldFooterSeparator => (32, 2),
         Hotbar => (182, 22),
         HotbarSelection => (24, 24),
         Crosshair => (15, 15),

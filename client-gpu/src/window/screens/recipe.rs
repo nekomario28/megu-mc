@@ -2,6 +2,7 @@
 //! Recipe browser screen: book pages, craftability matching and side-state sync.
 
 use super::*;
+use megu_ui::recipe_browser::BookCategory;
 
 /// Which `RecipeBookComponent` a recipe's serializer family feeds —
 /// `Recipe.getRecipeBookCategory()`'s owning book.
@@ -236,18 +237,39 @@ impl GpuApp {
             }
             book.entries.push(recipe_book_entry(index, counts, recipe));
         }
-        // Tabs: the book's `All` plus one per distinct category the entries
-        // declare. Membership comes from the recipe data — `recipe_ingest`
-        // does not carry the recipe JSON `"category"` field yet, so today every
-        // entry reports `All` and the row is the `All` tab alone; when the
-        // extractor lands, a new category joins the row with no change here.
+        // Tabs: vanilla curates the row, so the ids come from the book's own
+        // `RecipeBookCategories.getCategories(type)` list rather than from
+        // whatever category names the loaded recipes carry — a cooking category
+        // (`food`, `blocks`) or a modded one never joins a crafting book, and no
+        // row grows past the five vanilla entries.
+        //
+        // `CRAFTING_CATEGORIES` is `SEARCH` plus the four `CraftingBookCategory`
+        // constants in declaration order, which `BookCategory`
+        // `::from_crafting_ordinal` already encodes. `SEARCH` is the
+        // unconditionally visible `All` tab; every other tab is visible only
+        // while it holds a recipe, exactly `RecipeBookTabButton.updateVisibility`.
+        let ids: Vec<String> = match kind {
+            RecipeBookKind::Crafting => (0..=3u32)
+                .filter_map(BookCategory::from_crafting_ordinal)
+                .map(|category| category.as_name().to_owned())
+                .collect(),
+            _ => book
+                .entries
+                .iter()
+                .map(|entry| entry.tab.as_str())
+                .filter(|tab| *tab != RECIPE_BOOK_ALL_TAB)
+                .fold(Vec::new(), |mut ids: Vec<String>, tab| {
+                    if !ids.iter().any(|id| id == tab) {
+                        ids.push(tab.to_owned());
+                    }
+                    ids
+                }),
+        };
         let mut tabs = vec![RecipeBookTab::all(lang)];
-        for entry in &book.entries {
-            if entry.tab != RECIPE_BOOK_ALL_TAB && !tabs.iter().any(|tab| tab.id == entry.tab) {
-                tabs.push(RecipeBookTab {
-                    id: entry.tab.clone(),
-                    label: crate::recipe_ingest::humanize_id(&entry.tab),
-                });
+        for id in ids {
+            if book.entries.iter().any(|entry| entry.tab == id) {
+                let label = crate::recipe_ingest::humanize_id(&id);
+                tabs.push(RecipeBookTab { id, label });
             }
         }
         book.tabs = tabs;

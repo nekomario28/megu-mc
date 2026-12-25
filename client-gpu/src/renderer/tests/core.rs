@@ -1528,3 +1528,45 @@ fn recursive_portal_views_schedule_deepest_first() {
     // Nothing staged schedules nothing, so the default path is free.
     assert!(portal_depth_bounds(&[]).is_none());
 }
+
+
+#[test]
+fn packed_grass_tint_is_top_only_and_atlas_magnification_is_nearest() {
+    let sampler = block_atlas_sampler();
+    assert_eq!(sampler.mag_filter, wgpu::FilterMode::Nearest);
+    assert_eq!(sampler.min_filter, wgpu::FilterMode::Nearest);
+    assert_eq!(sampler.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+    // Audit TF-2: no sampled LOD past vanilla's `Options.mipmapLevels` default.
+    assert_eq!(sampler.lod_max_clamp, 4.0);
+    for face in Direction::ALL {
+        let mask = face_tint_mask(FACE_TINT_GRASS_TOP, face);
+        assert_eq!(mask == 0, face == Direction::Up, "{face:?}");
+        assert_eq!(face_tint_mask(0, face), 0);
+    }
+}
+
+/// Audit TF-1: the face table spends bit 30 on vanilla `RenderType.cutoutMipped`
+/// (`LeavesBlock` only) next to bit 31's tint suppression, so the sprite index
+/// keeps the low 30 bits and the "no sprite" sentinel cannot collide with the
+/// flag.
+#[test]
+fn cutout_mipped_material_bit_stays_outside_the_sprite_index() {
+    assert_eq!(FACE_CUTOUT_MIPPED, 0x02);
+    assert_eq!(CUTOUT_MIPPED_FACE, 0x4000_0000);
+    assert_eq!(SPRITE_INDEX_MASK, 0x3fff_ffff);
+    assert_eq!(NO_FACE_SPRITE, SPRITE_INDEX_MASK);
+    assert_eq!(
+        face_cutout_mipped_mask(FACE_CUTOUT_MIPPED),
+        CUTOUT_MIPPED_FACE
+    );
+    assert_eq!(face_cutout_mipped_mask(0), 0);
+    // Grass-tinted and mipped flags compose without dropping either bit, and a
+    // real sprite id survives the mask.
+    let word = 42
+        | face_tint_mask(FACE_TINT_GRASS_TOP, Direction::North)
+        | face_cutout_mipped_mask(FACE_CUTOUT_MIPPED);
+    assert_eq!(word & SPRITE_INDEX_MASK, 42);
+    assert_ne!(word & section_geometry::UNTINTED_FACE, 0);
+    assert_ne!(word & CUTOUT_MIPPED_FACE, 0);
+    assert_ne!(word & SPRITE_INDEX_MASK, NO_FACE_SPRITE);
+}

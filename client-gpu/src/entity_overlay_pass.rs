@@ -2,9 +2,9 @@
 
 //! The additive, lightmap-free entity overlay lane.
 //!
-//! Two vanilla render types paint entity layers *over* the lit entity stream
-//! without ever sampling the light map, and both write with an additive blend,
-//! so neither can ride the lit alpha-blended entity/BER stream:
+//! Three vanilla render types paint entity layers in the world without ever
+//! sampling the light map. Two of them write additively, so neither can ride
+//! the lit alpha-blended entity/BER stream:
 //!
 //! * `RenderType.armorEntityGlint()` — `HumanoidArmorLayer`'s foil pass over
 //!   the worn armor shells. `rendertype_armor_entity_glint.vsh` transforms the
@@ -19,6 +19,18 @@
 //!   warden). `rendertype_eyes.fsh` is `texture(Sampler0, texCoord0) *
 //!   vertexColor`, the composite state binds no light map and no overlay
 //!   coordinate, and `ADDITIVE_TRANSPARENCY` is `blendFunc(ONE, ONE)`.
+//! * `RenderType.ENTITY_SHADOW` — `EntityRenderDispatcher.renderShadow`
+//!   (`gkh`), the black radial decal vanilla drops on the solid face under an
+//!   entity. `gfh.<clinit>`'s `entity_shadow` shard set is
+//!   `rendertype_entity_shadow_shader` + `TextureStateShard(SHADOW_LOCATION,
+//!   false, false)` + `TRANSLUCENT_TRANSPARENCY` (`SRC_ALPHA,
+//!   ONE_MINUS_SRC_ALPHA`) + `LEQUAL_DEPTH_TEST`, and its fragment stage is
+//!   `texture(Sampler0, clamp(texCoord0, 0, 1)) * vertexColor * ColorModulator`
+//!   with **no** `a < 0.1` discard — the sheet's own alpha *is* the falloff.
+//!   So this lane is the one alpha-composited member: it darkens the already
+//!   resolved ground instead of adding to it, and it binds `misc/shadow.png`
+//!   standalone (the sheet carries `{"texture": {"clamp": true}}` and is never
+//!   atlased).
 //!
 //! Colour space: vanilla has no sRGB pipeline, so both the sampled texel and
 //! the addition are *display* values. The glint lane uploads its sheet as raw
@@ -33,10 +45,10 @@
 //! [`EntityOverlayPass::set_glint_options`] for `Options.glintSpeed` /
 //! `Options.glintStrength`.
 //!
-//! This module is the single owner of both render types: it decides what the
-//! transported [`EntityVisualLayers`] facts paint, builds the overlay vertex
-//! streams (bounded per lane by [`MAX_OVERLAY_QUADS`]), and records the two
-//! pipelines. The glint matrix cadence is *not* re-derived here —
+//! This module is the single owner of all three render types: it decides what
+//! the transported [`EntityVisualLayers`] facts paint, builds the overlay vertex
+//! streams (bounded per lane by [`MAX_OVERLAY_QUADS`]), and records the four
+//! lane pipelines. The glint matrix cadence is *not* re-derived here —
 //! [`overlay_uniforms`] calls [`megu_client_mesh::glint`], the same owner the
 //! first-person pass uses.
 //!
@@ -111,7 +123,25 @@ pub const EMISSIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-/// Which additive lane one overlay draw belongs to.
+/// `RenderType.ENTITY_SHADOW`'s blend: `TRANSLUCENT_TRANSPARENCY`, i.e.
+/// `blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)`
+/// — the one alpha composite in this module. `misc/shadow.png`'s rgb is exactly
+/// `#000000`, so `src · a + dst · (1 - a)` is the ground multiplied by
+/// `1 - a`: the sheet's alpha is the whole shadow.
+pub const ENTITY_SHADOW_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Which overlay lane one overlay draw belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityOverlayLane {
     /// `RenderType.armorEntityGlint()` — worn armor foil.
@@ -123,17 +153,31 @@ pub enum EntityOverlayLane {
     /// lane but *does* write depth (the composite state's default
     /// `write_mask_state` is `aA` = colour+depth) and discards `a < 0.1`.
     EnergySwirl,
+    /// `RenderType.ENTITY_SHADOW` (`gfh.H(loc)`) — `renderShadow`'s
+    /// `misc/shadow.png` decal. The only alpha-composited lane: vanilla binds
+    /// `TRANSLUCENT_TRANSPARENCY`, `LEQUAL_DEPTH_TEST` and no write-mask shard.
+    EntityShadow,
 }
 
 impl EntityOverlayLane {
-    /// Every lane, in draw order.
-    pub const ALL: [Self; 3] = [Self::ArmorGlint, Self::Emissive, Self::EnergySwirl];
+    /// Every lane, in draw order. The shadow comes last so it composites over
+    /// the additive lanes' result rather than under them — vanilla draws
+    /// `renderShadow` before the model, but every Megu overlay here is
+    /// depth-read-only against already-resolved geometry, so only the blend
+    /// order is observable.
+    pub const ALL: [Self; 4] = [
+        Self::ArmorGlint,
+        Self::Emissive,
+        Self::EnergySwirl,
+        Self::EntityShadow,
+    ];
 
     /// The blend state the vanilla render type binds.
     pub const fn blend(self) -> wgpu::BlendState {
         match self {
             Self::ArmorGlint => ARMOR_GLINT_BLEND,
             Self::Emissive | Self::EnergySwirl => EMISSIVE_BLEND,
+            Self::EntityShadow => ENTITY_SHADOW_BLEND,
         }
     }
 
@@ -143,6 +187,7 @@ impl EntityOverlayLane {
             Self::ArmorGlint => "glint_fs",
             Self::Emissive => "emissive_fs",
             Self::EnergySwirl => "energy_swirl_fs",
+            Self::EntityShadow => "shadow_fs",
         }
     }
 
@@ -152,6 +197,7 @@ impl EntityOverlayLane {
             Self::ArmorGlint => "entity-overlay-armor-glint",
             Self::Emissive => "entity-overlay-emissive",
             Self::EnergySwirl => "entity-overlay-energy-swirl",
+            Self::EntityShadow => "entity-overlay-entity-shadow",
         }
     }
 
@@ -160,6 +206,7 @@ impl EntityOverlayLane {
             Self::ArmorGlint => 0,
             Self::Emissive => 1,
             Self::EnergySwirl => 2,
+            Self::EntityShadow => 3,
         }
     }
 
@@ -178,10 +225,14 @@ impl EntityOverlayLane {
         //
         // `eyes` (`gfh.a(akr, gfg$p)` offsets 11-55) and `energy_swirl`
         // (`gfh.b(akr, F, F)` offsets 0-79) bind **no** depth-test shard at
-        // all, so the `CompositeRenderType` default `LEQUAL` applies.
+        // all, so the `CompositeRenderType` default `LEQUAL` applies — and so
+        // does `entity_shadow` (`gfh.H(loc)`), which binds `LEQUAL_DEPTH_TEST`
+        // explicitly (depth-test shard `ay`, `""`/515).
         match self {
             Self::ArmorGlint => wgpu::CompareFunction::Equal,
-            Self::Emissive | Self::EnergySwirl => wgpu::CompareFunction::LessEqual,
+            Self::Emissive | Self::EnergySwirl | Self::EntityShadow => {
+                wgpu::CompareFunction::LessEqual
+            }
         }
     }
 
@@ -193,6 +244,15 @@ impl EntityOverlayLane {
             // `energy_swirl` carries no write-mask shard, so the composite
             // default `aA` (`write_color + write_depth`) applies — the swirl
             // writes depth exactly like vanilla.
+            //
+            // `entity_shadow` also carries no write-mask shard (its shard set
+            // is shader, texture, `h` = `TRANSLUCENT_TRANSPARENCY`, light map,
+            // overlay, `NO_CULL`, `ay` = `LEQUAL_DEPTH_TEST`, texturing state),
+            // but this lane deliberately keeps the depth *read*-only: it draws
+            // after the resolved opaque ground it darkens, where the write is a
+            // no-op against the terrain already at that depth, and it keeps a
+            // semi-transparent decal from occluding the translucent terrain
+            // drawn after the entity phase.
             depth_write: matches!(self, Self::EnergySwirl),
             depth_compare: self.depth_compare(),
             // The lit entity stream is double-sided, so the overlay is too.
@@ -229,6 +289,11 @@ pub struct EntityAdditiveOverlay<'a> {
     /// (vanilla never reads `vertexColor` there); the eyes and energy-swirl
     /// stages multiply by it — for the swirl that carries vanilla's
     /// `-8355712` (`0xFF808080`) charge tint.
+    ///
+    /// [`EntityOverlayLane::EntityShadow`] reads only the strength in
+    /// [`Self::tint`]`[0]` (and writes it to every channel): its colour is
+    /// `misc/shadow.png`'s black, and the per-cell `renderShadowPart` alpha
+    /// rides each quad's packed-RGB `tint_index` word instead.
     pub tint: [f32; 3],
     /// `TextureMat` translation for `energy_swirl` — vanilla binds
     /// `gfg.j(u, v)` with `u = v = (age * 0.01) % 1`. Applied to the model UV
@@ -509,6 +574,72 @@ pub fn entity_glint_overlay<'a>(
     }
 }
 
+/// `renderShadowPart`'s per-cell shadow strength, decoded from a staged quad's
+/// `tint_index` word.
+///
+/// Vanilla owner: `EntityRenderDispatcher.renderShadow` (`gkh`) walks the block
+/// under an entity, computes one alpha per accepted cell
+/// (`h = opacity - (entityY - scanY) * 0.5`, `g = h * 0.5 * brightness`, clamped
+/// to `1.0`) and leaves the rest of the shape to `misc/shadow.png`'s texel
+/// alpha. Megu's staged quad carries that alpha in the lit stream's packed-RGB
+/// `tint_index` lane — `entity_aux_visuals::shadow_tint_index` writes
+/// `linear_to_srgb(1 - darkness)` into all three channels, because the lit
+/// stream has no alpha lane of its own. So the shadow lane's strength is exactly
+/// `1 - srgb_to_linear(byte)`; getting that inversion wrong is how a shadow ends
+/// up inverted (white on black) or invisible.
+///
+/// Returns `None` for a quad with no packed-RGB word (`tint_index < 0`, or a
+/// word missing the flag pair): such a quad carries no per-cell darkness, and
+/// the overlay's own mesh-level strength applies instead.
+pub fn entity_shadow_quad_strength(tint_index: i32) -> Option<f32> {
+    // The packed-RGB flag pair `entity_quad_tint` (`renderer::entity_meshes`)
+    // and `shadow_tint_index` (`entity_aux_visuals`) agree on.
+    const PACKED_RGB_FLAGS: u32 = 0x0100_0000 | (1 << 30);
+    let packed = tint_index as u32;
+    if tint_index < 0 || packed & PACKED_RGB_FLAGS != PACKED_RGB_FLAGS {
+        return None;
+    }
+    // All three channels hold the same byte, so the red one is the value.
+    let lightness = megu_client_mesh::color::SrgbRgb8::from_packed_rgb(packed & 0x00ff_ffff)
+        .to_linear()
+        .0[0];
+    Some((1.0 - lightness).clamp(0.0, 1.0))
+}
+
+/// One `RenderType.ENTITY_SHADOW` draw.
+///
+/// Vanilla owner: `EntityRenderDispatcher.renderShadow` (`gkh`) plus
+/// `RenderType.ENTITY_SHADOW` (`gfh.H`). Megu owner: this constructor and
+/// [`EntityOverlayLane::EntityShadow`]'s pipeline. `mesh` must already carry the
+/// shadow-space UVs `renderShadowPart` writes
+/// (`u = 0.5 - relX / (2 * radius)`, `radius = shadowRadius`), which is what lets
+/// the lane resolve the sheet's radial alpha per texel instead of approximating
+/// the disc with one per-quad tint. Positions are world-space, so the staging
+/// origin stays zero.
+///
+/// `tint[3]` is the mesh-level strength used by quads that carry no packed-RGB
+/// word. `EntityAdditiveOverlay` has a three-channel tint, so the strength is
+/// written to all three: the lane's colour is `misc/shadow.png`'s black by
+/// construction, and each cell's own value still arrives on its `tint_index`.
+pub fn entity_shadow_overlay<'a>(
+    mesh: &'a ExtrudedMesh,
+    tint: [f32; 4],
+) -> EntityAdditiveOverlay<'a> {
+    let strength = if tint[3].is_finite() {
+        tint[3].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    EntityAdditiveOverlay {
+        mesh,
+        origin: [0.0, 0.0, 0.0],
+        uv: None,
+        tint: [strength; 3],
+        scroll: [0.0, 0.0],
+        lane: EntityOverlayLane::EntityShadow,
+    }
+}
+
 /// The emissive overlays of a resolved layer stack, in draw order.
 ///
 /// Only facts that transported the flag are painted: a layer is emissive
@@ -578,7 +709,7 @@ pub const ENTITY_OVERLAY_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
         ],
     };
 
-/// Three vertex streams, one per lane.
+/// Four vertex streams, one per lane.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EntityOverlayGeometry {
     pub glint_vertices: Vec<EntityOverlayVertex>,
@@ -587,10 +718,18 @@ pub struct EntityOverlayGeometry {
     pub emissive_indices: Vec<u32>,
     pub energy_swirl_vertices: Vec<EntityOverlayVertex>,
     pub energy_swirl_indices: Vec<u32>,
+    pub shadow_vertices: Vec<EntityOverlayVertex>,
+    pub shadow_indices: Vec<u32>,
 }
 
 impl EntityOverlayGeometry {
-    /// Quad counts `(armor glint, emissive, energy swirl)`.
+    /// Quad counts of the three additive lanes,
+    /// `(armor glint, emissive, energy swirl)`.
+    ///
+    /// The alpha-composited [`EntityOverlayLane::EntityShadow`] stream is
+    /// reported by [`Self::shadow_quad_count`]: it is a different render type
+    /// with a different blend, and folding it into this tuple would make the
+    /// additive-lane diagnostics lie.
     pub fn quad_counts(&self) -> (usize, usize, usize) {
         (
             self.glint_vertices.len() / 4,
@@ -599,11 +738,17 @@ impl EntityOverlayGeometry {
         )
     }
 
+    /// Quads staged on [`EntityOverlayLane::EntityShadow`].
+    pub fn shadow_quad_count(&self) -> usize {
+        self.shadow_vertices.len() / 4
+    }
+
     /// `true` when no lane staged a single quad.
     pub fn is_empty(&self) -> bool {
         self.glint_indices.is_empty()
             && self.emissive_indices.is_empty()
             && self.energy_swirl_indices.is_empty()
+            && self.shadow_indices.is_empty()
     }
 
     /// The mutable stream pair of one lane.
@@ -620,10 +765,13 @@ impl EntityOverlayGeometry {
                 &mut self.energy_swirl_vertices,
                 &mut self.energy_swirl_indices,
             ),
+            EntityOverlayLane::EntityShadow => {
+                (&mut self.shadow_vertices, &mut self.shadow_indices)
+            }
         }
     }
 
-    /// Pack every overlay fact into the two lane streams. Pure CPU work, so
+    /// Pack every overlay fact into its lane's stream. Pure CPU work, so
     /// the staging contract is testable without a device.
     pub fn build(overlays: &[EntityAdditiveOverlay<'_>]) -> Self {
         let mut geometry = Self::default();
@@ -671,11 +819,24 @@ impl EntityOverlayGeometry {
                 // energy-swirl stages multiply by it. Baking white into the
                 // glint stream states that difference instead of handing the
                 // shader a colour it is expected to ignore.
+                //
+                // The shadow stage reads only `vertexColor.a` — the sheet
+                // supplies the colour (black) and the radial shape, so the
+                // per-cell `renderShadowPart` strength is the whole of the
+                // vertex value, and vanilla's `tint_index` word carries it.
                 let tint = match overlay.lane {
                     EntityOverlayLane::ArmorGlint => [1.0, 1.0, 1.0, 1.0],
                     EntityOverlayLane::Emissive | EntityOverlayLane::EnergySwirl => {
                         [overlay.tint[0], overlay.tint[1], overlay.tint[2], 1.0]
                     }
+                    EntityOverlayLane::EntityShadow => [
+                        0.0,
+                        0.0,
+                        0.0,
+                        entity_shadow_quad_strength(quad.tint_index)
+                            .unwrap_or(overlay.tint[0])
+                            .clamp(0.0, 1.0),
+                    ],
                 };
                 let base = vertices.len() as u32;
                 for (position, uv) in positions.into_iter().zip(uv) {
@@ -902,6 +1063,22 @@ fn energy_swirl_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
     let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y);
     return color * fade;
 }
+
+@fragment
+fn shadow_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
+    // `rendertype_entity_shadow.fsh`: `texture(Sampler0, clamp(texCoord0, 0,
+    // 1)) * vertexColor * ColorModulator`. There is deliberately **no**
+    // `a < 0.1` discard: `misc/shadow.png` is a black sheet whose entire
+    // content is a smooth radial alpha ramp (`PLTE` all `#000000`, `tRNS`
+    // stepping `0..=255`), so a threshold would cut the disc's rim into a hard
+    // edge. `ColorModulator` is `RenderSystem.getShaderColor()`, white for the
+    // world pass, so it drops out.
+    //
+    // The sheet's rgb is exactly zero, so under `TRANSLUCENT_TRANSPARENCY`
+    // this composites as `dst * (1 - a)`: the ground darkened by the disc.
+    let texel = textureSample(lane_tex, lane_sampler, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    return vec4<f32>(texel.rgb, texel.a * in.tint.a);
+}
 "#
 );
 
@@ -947,23 +1124,32 @@ impl OverlayRing {
     }
 }
 
-/// The additive entity overlay pass: both pipelines, the standalone glint
-/// texture, the entity atlas view the emissive lane samples, and the two
-/// geometry rings.
+/// The additive entity overlay pass: one pipeline per lane, the standalone
+/// glint and shadow sheets, the entity atlas view the emissive lane samples, and
+/// the four geometry rings.
 pub struct EntityOverlayPass {
     layout: wgpu::BindGroupLayout,
-    pipelines: [wgpu::RenderPipeline; 3],
+    pipelines: [wgpu::RenderPipeline; 4],
     uniform_buffer: wgpu::Buffer,
     uniforms: EntityOverlayUniforms,
     glint_sampler: wgpu::Sampler,
     atlas_sampler: wgpu::Sampler,
+    shadow_sampler: wgpu::Sampler,
     /// Set once the real texture of that lane has been uploaded.
     glint_resident: bool,
     atlas_resident: bool,
+    /// `true` once `misc/shadow.png` itself was uploaded. The shadow lane draws
+    /// either way — its pre-upload binding is
+    /// [`crate::vanilla_world_assets::procedural_entity_shadow_texture`], the
+    /// same radial disc — so this flag is what keeps a jar-less frame
+    /// observable instead of silently approximate.
+    shadow_resident: bool,
     glint_bind_group: wgpu::BindGroup,
     atlas_bind_group: wgpu::BindGroup,
-    rings: [Option<OverlayRing>; 3],
-    quad_counts: (usize, usize, usize),
+    shadow_bind_group: wgpu::BindGroup,
+    rings: [Option<OverlayRing>; 4],
+    /// Quads staged per lane, indexed by [`EntityOverlayLane::slot`].
+    lane_quads: [usize; 4],
     /// `Options.glintSpeed` — the `setupGlintTexturing` clock scale.
     glint_speed: f32,
     /// `Options.glintStrength` — `GlintAlpha`, the fragment fade.
@@ -971,8 +1157,8 @@ pub struct EntityOverlayPass {
 }
 
 impl EntityOverlayPass {
-    /// Build both pipelines against `target_format` with the composed pass's
-    /// depth contract (tested, never written).
+    /// Build one pipeline per lane against `target_format` with the composed
+    /// pass's depth contract.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1114,6 +1300,34 @@ impl EntityOverlayPass {
             bind_group(&fallback_view, &glint_sampler, "entity-overlay-glint-bg");
         let atlas_bind_group =
             bind_group(&fallback_view, &atlas_sampler, "entity-overlay-atlas-bg");
+        // `misc/shadow.png` carries `{"texture": {"clamp": true}}`: GL clamps
+        // to edge and filters linearly (`TextureStateShard(loc, blur = false,
+        // mipmap = false)`). The lane's pre-upload binding is the procedural
+        // disc, not the 1x1 texel the other lanes retire: a shadow is a
+        // *shape*, and a white texel would paint the whole cell opaque black.
+        let shadow_sampler =
+            device.create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge));
+        let shadow_disc = crate::vanilla_world_assets::procedural_entity_shadow_texture();
+        let shadow_texture = create_linear_data_texture(
+            device,
+            "entity-overlay-shadow-fallback",
+            shadow_disc.width,
+            shadow_disc.height,
+            1,
+        );
+        write_rgba8_subresource(
+            queue,
+            shadow_texture.as_image_copy(),
+            shadow_texture.size(),
+            &shadow_disc.rgba,
+        );
+        let shadow_fallback_view =
+            shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_bind_group = bind_group(
+            &shadow_fallback_view,
+            &shadow_sampler,
+            "entity-overlay-shadow-bg",
+        );
         Self {
             layout,
             pipelines,
@@ -1121,12 +1335,15 @@ impl EntityOverlayPass {
             uniforms,
             glint_sampler,
             atlas_sampler,
+            shadow_sampler,
             glint_resident: false,
             atlas_resident: false,
+            shadow_resident: false,
             glint_bind_group,
             atlas_bind_group,
-            rings: [None, None, None],
-            quad_counts: (0, 0, 0),
+            shadow_bind_group,
+            rings: [None, None, None, None],
+            lane_quads: [0; 4],
             glint_speed: DEFAULT_GLINT_SPEED,
             glint_strength: DEFAULT_GLINT_STRENGTH,
         }
@@ -1192,6 +1409,36 @@ impl EntityOverlayPass {
         true
     }
 
+    /// Upload `misc/shadow.png`. Returns `false` for a malformed image, in
+    /// which case the lane keeps its procedural-disc binding.
+    ///
+    /// The sheet is bound as **raw gamma bytes** (`Rgba8Unorm`) like the glint:
+    /// its rgb is `#000000` and its alpha is the whole shadow, so nothing may
+    /// cross an sRGB decode on the way to the blend.
+    pub fn set_entity_shadow_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
+            return false;
+        }
+        let texture = create_linear_data_texture(device, "entity-overlay-shadow", width, height, 1);
+        write_rgba8_subresource(queue, texture.as_image_copy(), texture.size(), rgba);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.shadow_bind_group = self.bind_group(
+            device,
+            &view,
+            &self.shadow_sampler,
+            "entity-overlay-shadow-bg",
+        );
+        self.shadow_resident = true;
+        true
+    }
+
     /// Bind the entity atlas the emissive layers resolve their windows in.
     pub fn set_entity_atlas(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1214,14 +1461,31 @@ impl EntityOverlayPass {
         self.atlas_resident
     }
 
+    /// `true` once `misc/shadow.png` itself is resident. A `false` here means
+    /// the lane is painting the procedural radial disc, so a degraded install
+    /// is visible in diagnostics rather than passing as a clean load.
+    pub fn shadow_texture_resident(&self) -> bool {
+        self.shadow_resident
+    }
+
     /// The uniform `write_frame_uniforms` last uploaded.
     pub fn uniforms(&self) -> EntityOverlayUniforms {
         self.uniforms
     }
 
-    /// Quad counts currently staged, `(armor glint, emissive, energy swirl)`.
+    /// Quad counts of the three additive lanes currently staged,
+    /// `(armor glint, emissive, energy swirl)`.
+    ///
+    /// [`EntityOverlayLane::EntityShadow`] is reported by
+    /// [`Self::shadow_quad_count`]: it is an alpha composite, not an additive
+    /// lane, and the tuple is what the additive-lane diagnostics read.
     pub fn quad_counts(&self) -> (usize, usize, usize) {
-        self.quad_counts
+        (self.lane_quads[0], self.lane_quads[1], self.lane_quads[2])
+    }
+
+    /// Quads staged on [`EntityOverlayLane::EntityShadow`].
+    pub fn shadow_quad_count(&self) -> usize {
+        self.lane_quads[EntityOverlayLane::EntityShadow.slot()]
     }
 
     /// Index counts currently staged, `(armor glint, emissive, energy swirl)`.
@@ -1233,8 +1497,8 @@ impl EntityOverlayPass {
         )
     }
 
-    /// Stage one frame of overlay facts into the two rings. An empty list
-    /// clears both lanes exactly once — no overlay geometry is ever invented
+    /// Stage one frame of overlay facts into the four rings. An empty list
+    /// clears every lane exactly once — no overlay geometry is ever invented
     /// for an entity whose facts carry none.
     pub fn stage(
         &mut self,
@@ -1243,7 +1507,11 @@ impl EntityOverlayPass {
         overlays: &[EntityAdditiveOverlay<'_>],
     ) {
         let geometry = EntityOverlayGeometry::build(overlays);
-        self.quad_counts = geometry.quad_counts();
+        self.lane_quads = [0, 0, 0, 0];
+        self.lane_quads[EntityOverlayLane::ArmorGlint.slot()] = geometry.quad_counts().0;
+        self.lane_quads[EntityOverlayLane::Emissive.slot()] = geometry.quad_counts().1;
+        self.lane_quads[EntityOverlayLane::EnergySwirl.slot()] = geometry.quad_counts().2;
+        self.lane_quads[EntityOverlayLane::EntityShadow.slot()] = geometry.shadow_quad_count();
         for lane in EntityOverlayLane::ALL {
             let (vertices, indices) = match lane {
                 EntityOverlayLane::ArmorGlint => {
@@ -1256,6 +1524,9 @@ impl EntityOverlayPass {
                     &geometry.energy_swirl_vertices,
                     &geometry.energy_swirl_indices,
                 ),
+                EntityOverlayLane::EntityShadow => {
+                    (&geometry.shadow_vertices, &geometry.shadow_indices)
+                }
             };
             if indices.is_empty() {
                 if let Some(ring) = self.rings[lane.slot()].as_mut() {
@@ -1337,6 +1608,10 @@ impl EntityOverlayPass {
             }
             // A lane whose real texture never loaded paints nothing: the
             // fallback texel is not a substitute for a missing vanilla asset.
+            // The shadow lane is the exception by design — its pre-upload
+            // binding is the procedural `shadow.png` disc, so a frame without
+            // the jar sheet paints vanilla's shape and reports the degradation
+            // through `shadow_texture_resident`.
             let bind_group = match lane {
                 EntityOverlayLane::ArmorGlint if self.glint_resident => &self.glint_bind_group,
                 EntityOverlayLane::Emissive | EntityOverlayLane::EnergySwirl
@@ -1344,6 +1619,7 @@ impl EntityOverlayPass {
                 {
                     &self.atlas_bind_group
                 }
+                EntityOverlayLane::EntityShadow => &self.shadow_bind_group,
                 _ => continue,
             };
             pass.set_pipeline(&self.pipelines[lane.slot()]);

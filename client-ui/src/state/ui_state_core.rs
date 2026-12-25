@@ -6,7 +6,8 @@ use super::input::UiAction;
 use super::language::{tr, LanguageSetting, UiLang};
 use super::screens::{
     format_vanilla_translation, normalize_locale_code, AvailableLocale, CommandBlockState,
-    DisconnectedScreenState, JigsawBlockState, JigsawField, StructureBlockState,
+    DisconnectedScreenState, JigsawBlockState, JigsawField, StructureBlockState, STATS_FOOTER_H,
+    STATS_HEADER_H, STATS_ROW_H,
 };
 use super::settings_session::{
     SettingKey, SettingsSnapshot, UiSettings, SETTINGS_SESSION_UNDO_CAP,
@@ -617,6 +618,14 @@ impl UiState {
         self.navigate(Screen::Advancements);
     }
 
+    /// Open [`Screen::Statistics`] (`StatsScreen`). The host fills
+    /// [`UiState::statistics`] from the session's `award_stats` counters first;
+    /// the screen keeps the previously active tab when it still has rows.
+    pub fn open_statistics(&mut self) {
+        self.unfocus_fields();
+        self.navigate(Screen::Statistics);
+    }
+
     /// Open the explicit mod mismatch recovery screen and discard stale navigation.
     pub fn open_mod_sync_prompt(&mut self, state: ModSyncPromptState) {
         self.mod_sync_prompt = state;
@@ -760,8 +769,50 @@ impl UiState {
             (self.render_h / scale) as i32
         };
         let limit = self.active_menu_scroll_limit(logical_w, logical_h) as i32;
+        if self.screen == Screen::Statistics {
+            // The statistics list scrolls by whole rows and keeps its offset
+            // in `StatisticsState`, not in the shared menu scroll table.
+            let rows = if delta == 0 {
+                0
+            } else {
+                delta.signum() * (delta.abs() + STATS_ROW_H - 1) / STATS_ROW_H
+            };
+            self.statistics.scroll_by(rows, limit);
+            return;
+        }
         if let Some(slot) = self.active_menu_scroll_mut() {
             *slot = (*slot as i32 + delta).clamp(0, limit) as usize;
+        }
+    }
+
+    /// Rows of the active statistics tab below the last fully visible row —
+    /// the wheel clamp and the painter read the same viewport height.
+    pub fn statistics_scroll_limit(&self, logical_h: i32) -> usize {
+        let viewport = (logical_h - STATS_HEADER_H - STATS_FOOTER_H).max(STATS_ROW_H);
+        let visible = (viewport / STATS_ROW_H).max(1) as usize;
+        self.statistics
+            .tab_rows(self.statistics.tab)
+            .len()
+            .saturating_sub(visible)
+    }
+
+    /// `(first row, one-past-last row)` of the active statistics tab that the
+    /// list shows at `logical_h`, after [`statistics_scroll_limit`] clamping.
+    pub fn statistics_visible_rows(&self, logical_h: i32) -> (usize, usize) {
+        let viewport = (logical_h - STATS_HEADER_H - STATS_FOOTER_H).max(STATS_ROW_H);
+        let visible = (viewport / STATS_ROW_H).max(1) as usize;
+        let rows = self.statistics.tab_rows(self.statistics.tab).len();
+        let first = (self.statistics.scroll.max(0) as usize).min(rows);
+        (first, (first + visible).min(rows))
+    }
+
+    /// Logical viewport height the statistics list is painted at, so the pager
+    /// keys and the painter clip the same rows.
+    pub(super) fn statistics_logical_h(&self) -> i32 {
+        if self.render_h == 0 {
+            240
+        } else {
+            (self.render_h / self.effective_scale(self.render_h.max(1))) as i32
         }
     }
 
@@ -843,6 +894,7 @@ impl UiState {
                 let bottom = if logical_w < 360 { 438 } else { 292 };
                 (bottom - (logical_h - 32)).max(0) as usize
             }
+            Screen::Statistics => self.statistics_scroll_limit(logical_h),
             _ => 0,
         }
     }

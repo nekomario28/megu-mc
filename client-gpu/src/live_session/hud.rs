@@ -104,6 +104,14 @@ pub struct LiveAdvancement {
     pub y: f32,
     /// Criteria required to complete (flattened OR-of-ANDs count).
     pub criteria_total: usize,
+    /// Icon item resource id decoded from the display `icon` slot
+    /// (`minecraft:grass_block`). `None` for an empty slot or an entropy-only
+    /// advancement with no display block.
+    pub icon_item_id: Option<String>,
+    /// Background texture from the display flags' `0x01` bit
+    /// (`minecraft:textures/gui/advancements/backgrounds/stone.png`). Only
+    /// the five tab roots carry one.
+    pub background: Option<String>,
 }
 
 /// Per-advancement progress mirror keyed by advancement id.
@@ -870,6 +878,17 @@ impl LiveSession {
         } else {
             false
         }
+    }
+
+    /// `StatsScreen` open: queue `client_command(1)` — `REQUEST_STATS` on the
+    /// wire — so the server replies with its full `award_stats` counters.
+    /// Returns `true` only when the worker queue accepted it; the screen paints
+    /// the counters that already synced either way.
+    pub fn request_statistics(&mut self) -> bool {
+        if !matches!(self.status, SessionStatus::Playing) {
+            return false;
+        }
+        self.send_cmd(WorkerCommand::ClientCommand { action: 1 })
     }
 
     /// Entity under the crosshair ray (vanilla 3.0-block survival / 5.0-block

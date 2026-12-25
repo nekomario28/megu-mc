@@ -1041,6 +1041,8 @@ impl GpuRenderer {
             entity_overlay_pass,
             entity_fx_pass,
             entity_overlay_clock: 0.0,
+            water_fluid_state_id: None,
+            lava_fluid_state_id: None,
             inventory_paper_doll,
             inventory_paper_doll_frames: 0,
             particle_atlas_texture: particle_fallback,

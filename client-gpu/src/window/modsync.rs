@@ -435,9 +435,68 @@ pub(in crate::window) fn read_pack_mcmeta_summary(path: &std::path::Path) -> (Op
     (pack_format, description)
 }
 
+/// Byte cap for one pack's `pack.png`: vanilla ships it at 128×128, so 16 MiB
+/// is far above any real icon and still bounded.
+const MAX_PACK_ICON_BYTES: usize = 16 * 1024 * 1024;
+
+/// Raw `pack.png` bytes of a directory or `.zip` resource pack, `None` when the
+/// pack ships no icon. An icon that exists but cannot be read is reported
+/// rather than silently treated as absent. Disk lane only.
+fn pack_icon_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    if path.is_dir() {
+        return match std::fs::read(path.join("pack.png")) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                // A pack with no `pack.png` is vanilla-legal (`unknown_pack`
+                // icon); an unreadable one is not silent.
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "[client-gpu] resource pack {}: pack.png unreadable: {err}",
+                        path.display()
+                    );
+                }
+                None
+            }
+        };
+    }
+    let index = megu_core::zip_archive::LazyZipIndex::open_filtered(path, |name| name == "pack.png")
+        .ok()?;
+    if !index.entries().iter().any(|entry| entry.name == "pack.png") {
+        return None;
+    }
+    match index.read_entry("pack.png", MAX_PACK_ICON_BYTES) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            eprintln!(
+                "[client-gpu] resource pack {}: pack.png unreadable: {err}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Decode one pack's `pack.png` icon as `(width, height, RGBA8)`. Disk lane
+/// only; the host packs it into the GUI sprite atlas as `pack_icon/<pack id>`.
+pub(in crate::window) fn read_pack_icon(
+    path: &std::path::Path,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = pack_icon_bytes(path)?;
+    match crate::vanilla_jar::decode_asset_png(&bytes) {
+        Ok((width, height, rgba)) => Some((width, height, rgba)),
+        Err(err) => {
+            eprintln!(
+                "[client-gpu] resource pack {}: pack.png rejected: {err}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Entries the Resource Packs screen lists under `<gameDir>/resourcepacks/`:
-/// every directory plus `.zip` archives with their `pack.mcmeta` summary. Disk
-/// lane only.
+/// every directory plus `.zip` archives with their `pack.mcmeta` summary and
+/// their own `pack.png` icon. Disk lane only.
 pub(in crate::window) fn scan_resource_packs(
     root: &std::path::Path,
 ) -> Vec<megu_ui::resource_packs_screen::ResourcePackEntry> {
@@ -468,6 +527,8 @@ pub(in crate::window) fn scan_resource_packs(
             compatible,
             required: false,
             fixed_position: false,
+            icon_sprite_key: None,
+            icon_image: read_pack_icon(&path),
         });
     }
     packs
@@ -1264,30 +1325,48 @@ impl GpuApp {
         use megu_ui::resource_packs_screen::{ResourcePackEntry, VANILLA_RESOURCE_PACK_FORMAT};
         let mut by_id: std::collections::BTreeMap<String, ResourcePackEntry> =
             std::collections::BTreeMap::new();
+        // Built-in packs are localized from the loaded jar's own language table
+        // (`resourcePack.vanilla.name`, …) instead of Megu's English literals;
+        // their descriptions come from the pack's own `pack.mcmeta`, which is
+        // what `Pack.getDescription()` reads.
         by_id.insert(
             "vanilla".to_owned(),
             ResourcePackEntry {
                 id: "vanilla".to_owned(),
-                title: "Default".to_owned(),
-                description: "The default look and feel of Minecraft".to_owned(),
+                title: self.localized_vanilla_key("resourcePack.vanilla.name", "Default"),
+                description: self.localized_vanilla_key(
+                    "resourcePack.vanilla.description",
+                    "The default look and feel of Minecraft",
+                ),
                 pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
                 compatible: true,
                 required: true,
                 fixed_position: true,
+                icon_sprite_key: None,
+                icon_image: None,
             },
         );
-        for (id, display_name, _path) in self.official_builtin_resource_packs() {
+        for (id, display_name, path) in self.official_builtin_resource_packs() {
             let key = format!("minecraft:{id}");
+            let bare = id.strip_prefix("minecraft:").unwrap_or(&id).to_owned();
+            // The declared format of a built-in pack is this version's by
+            // construction, so only its own description is taken from the pack
+            // (`Pack.getDescription()` reads `pack.mcmeta`).
+            let (_, description) = read_pack_mcmeta_summary(&path);
             by_id.insert(
                 key.clone(),
                 ResourcePackEntry {
                     id: key,
-                    title: display_name,
-                    description: "Built-in Minecraft resource pack".to_owned(),
+                    title: self
+                        .localized_vanilla_key(&format!("resourcePack.{bare}.name"), &display_name),
+                    description: description
+                        .unwrap_or_else(|| "Built-in Minecraft resource pack".to_owned()),
                     pack_format: Some(VANILLA_RESOURCE_PACK_FORMAT),
                     compatible: true,
                     required: false,
                     fixed_position: false,
+                    icon_sprite_key: None,
+                    icon_image: read_pack_icon(&path),
                 },
             );
         }
@@ -1324,6 +1403,115 @@ impl GpuApp {
         self.ui.resource_packs.scroll_available = 0;
         self.ui.resource_packs.scroll_selected = 0;
         self.ui.resource_packs.mark_clean();
+        self.pack_resource_pack_icons();
+    }
+
+    /// Vanilla language-table lookup with an explicit fallback, for the strings
+    /// a screen prints from jar locale keys.
+    fn localized_vanilla_key(&self, key: &str, fallback: &str) -> String {
+        self.vanilla_runtime_assets
+            .as_ref()
+            .and_then(|assets| assets.i18n.language.translate(key))
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Pack every listed pack's own `pack.png` into the GUI sprite atlas as
+    /// `pack_icon/<pack id>`, and bind
+    /// [`icon_sprite_key`](megu_ui::resource_packs_screen::ResourcePackEntry::icon_sprite_key)
+    /// where that succeeded.
+    ///
+    /// `TransferableSelectionList` paints the pack's real icon, so the cell can
+    /// never be a blank grey square: a pack whose icon did not decode keeps
+    /// `misc/unknown_pack` (the `None` key the screen falls back on). The atlas
+    /// grows by one 32 px strip per batch of newly seen icons — a scan that
+    /// adds nothing leaves the atlas, the GPU upload and the bindings alone.
+    fn pack_resource_pack_icons(&mut self) {
+        let Some(base) = self
+            .vanilla_runtime_assets
+            .as_ref()
+            .map(|assets| assets.gui_textures.clone())
+        else {
+            return;
+        };
+        let bound = installed_named_bindings(&base);
+        let mut icons: Vec<(String, crate::title_branding::RgbaImage)> = Vec::new();
+        for entry in self
+            .ui
+            .resource_packs
+            .available
+            .iter()
+            .chain(self.ui.resource_packs.selected.iter())
+        {
+            if bound.contains_key(&pack_icon_key(&entry.id)) {
+                continue;
+            }
+            if icons.iter().any(|(id, _)| *id == entry.id) {
+                continue;
+            }
+            let Some((width, height, rgba)) = entry.icon_image.as_ref() else {
+                continue;
+            };
+            icons.push((
+                entry.id.clone(),
+                crate::title_branding::RgbaImage {
+                    width: *width,
+                    height: *height,
+                    rgba: rgba.clone(),
+                },
+            ));
+        }
+        let mut packed = base;
+        let mut grew = false;
+        if !icons.is_empty() {
+            let Some(grown) = pack_pack_icons(&packed, &icons) else {
+                return;
+            };
+            packed = grown;
+            grew = true;
+            let mut atlas = packed.to_gui_sprite_atlas();
+            super::assets::install_logical_gui_sprite_bindings(&mut atlas, &packed);
+            if let Some(active) = self.active.as_mut() {
+                active.renderer.upload_gui_sprite_atlas(&atlas);
+            }
+            self.gui_sprite_atlas = atlas;
+            // The face strip and the cached draw list were built against the
+            // previous bindings; both repack on the next frame.
+            self.tab_faces_key = None;
+            self.screen_ui_dirty_key = None;
+        }
+        // Bind the icon key of every listed pack, then report the required
+        // sprite families the loaded jar could not supply — the boot
+        // "zero silent grey fallback" gate.
+        let bindings = installed_named_bindings(&packed);
+        let report = boot_sprite_self_check(&packed);
+        if grew {
+            if let Some(runtime) = self.vanilla_runtime_assets.as_mut() {
+                runtime.gui_textures = packed;
+            }
+        }
+        for entry in self
+            .ui
+            .resource_packs
+            .available
+            .iter_mut()
+            .chain(self.ui.resource_packs.selected.iter_mut())
+        {
+            let key = pack_icon_key(&entry.id);
+            entry.icon_sprite_key = bindings.contains_key(&key).then_some(key);
+        }
+        if !report.is_ok() {
+            // Report once per distinct gap set: `status_line` also mirrors the
+            // message into the title status and the debug log, so a repeated
+            // scan must not spam either.
+            let message = format!(
+                "Vanilla GUI sprites missing from the client jar: {}",
+                report.missing.join(", ")
+            );
+            if self.ui.title_status.as_deref() != Some(message.as_str()) {
+                self.status_line(message);
+            }
+        }
     }
 
     pub(in crate::window) fn apply_resource_pack_selection(&mut self, screen_order_ids: &[String]) {
@@ -1583,5 +1771,400 @@ impl GpuApp {
                 "megu-client-gpu: runtime menu {menu_id} opened (window {window_id})"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resource pack icons in the GUI sprite atlas
+// ---------------------------------------------------------------------------
+
+/// Named sprite id one listed pack's icon binds under (`pack_icon/<pack id>`).
+fn pack_icon_key(pack_id: &str) -> String {
+    format!(
+        "{}{pack_id}",
+        crate::vanilla_gui_sprites::PACK_ICON_KEY_PREFIX
+    )
+}
+
+/// Bind one 32×32 pack icon per `(pack_id, image)` pair as `pack_icon/<pack_id>`.
+///
+/// `PackSelectionScreen` paints every listed pack's own `pack.png` in its 32 px
+/// icon cell, so the icons have to live in the same GUI sprite atlas the rows
+/// sample. The atlas grows downwards — exactly like
+/// [`pack_player_faces`](super::assets::pack_player_faces)'s face strip — and
+/// every existing placement keeps its *pixel* rectangle: its normalized UVs are
+/// rescaled to the new height instead of being reinterpreted against a taller
+/// image, which would shift every widget sprite.
+///
+/// `None` when nothing could be packed, so the caller keeps the atlas it already
+/// had rather than shipping a half-written one. A pack whose icon does not
+/// decode keeps [`UNKNOWN_PACK_SPRITE_KEY`] instead.
+fn pack_pack_icons(
+    base: &crate::vanilla_gui_sprites::VanillaGuiTextureAtlas,
+    icons: &[(String, crate::title_branding::RgbaImage)],
+) -> Option<crate::vanilla_gui_sprites::VanillaGuiTextureAtlas> {
+    use crate::vanilla_gui_sprites::{SpriteAtlasEntry, PACK_ICON_PX};
+    if icons.is_empty() || base.width == 0 || base.height == 0 {
+        return None;
+    }
+    if base.rgba.len() != base.width as usize * base.height as usize * 4 {
+        return None;
+    }
+    let per_row = (base.width / PACK_ICON_PX) as usize;
+    if per_row == 0 {
+        return None;
+    }
+    let strip_rows = icons.len().div_ceil(per_row) as u32;
+    let new_h = base
+        .height
+        .checked_add(strip_rows.checked_mul(PACK_ICON_PX)?)?;
+    if new_h > crate::vanilla_jar::MAX_VISUAL_ATLAS_DIM {
+        return None;
+    }
+    let mut rgba = vec![0u8; base.width as usize * new_h as usize * 4];
+    rgba[..base.rgba.len()].copy_from_slice(&base.rgba);
+
+    let scale_v = base.height as f32 / new_h as f32;
+    let rescale = |entry: &SpriteAtlasEntry| SpriteAtlasEntry {
+        uv_min: [entry.uv_min[0], entry.uv_min[1] * scale_v],
+        uv_max: [entry.uv_max[0], entry.uv_max[1] * scale_v],
+        ..*entry
+    };
+    let mut grown = base.clone();
+    grown.height = new_h;
+    grown.entries = base
+        .entries
+        .iter()
+        .map(|(id, entry)| (*id, rescale(entry)))
+        .collect();
+    grown.named_entries = base
+        .named_entries
+        .iter()
+        .map(|(name, entry)| (name.clone(), rescale(entry)))
+        .collect();
+
+    let uv = |x: u32, y: u32| [x as f32 / base.width as f32, y as f32 / new_h as f32];
+    let mut packed = 0usize;
+    for (index, (pack_id, icon)) in icons.iter().enumerate() {
+        // An icon that cannot be resampled keeps the unknown-pack fallback
+        // rather than aborting the whole strip.
+        let Some(cell) = downscale_rgba_box(icon, PACK_ICON_PX) else {
+            continue;
+        };
+        let col = (index % per_row) as u32;
+        let row = (index / per_row) as u32;
+        let x = col * PACK_ICON_PX;
+        let y = base.height + row * PACK_ICON_PX;
+        let row_bytes = PACK_ICON_PX as usize * 4;
+        for (cell_row, source_row) in cell.chunks_exact(row_bytes).enumerate() {
+            let start = (((y + cell_row as u32) * base.width + x) * 4) as usize;
+            rgba.get_mut(start..start + row_bytes)?
+                .copy_from_slice(source_row);
+        }
+        grown.named_entries.push((
+            pack_icon_key(pack_id),
+            SpriteAtlasEntry {
+                uv_min: uv(x, y),
+                uv_max: uv(x + PACK_ICON_PX, y + PACK_ICON_PX),
+                width: PACK_ICON_PX,
+                height: PACK_ICON_PX,
+                nine_slice_border: None,
+            },
+        ));
+        packed += 1;
+    }
+    if packed == 0 {
+        return None;
+    }
+    grown.rgba = rgba;
+    Some(grown)
+}
+
+/// Box-filter `image` down to a `size`×`size` RGBA8 square.
+///
+/// Pack icons are authored at 64/128/256 px and painted at 32, so a nearest
+/// neighbour sample would alias the title lettering vanilla packs draw; every
+/// destination texel averages the source block it covers instead. An image at or
+/// below `size` collapses to a source block of one texel — the exact pixel copy
+/// vanilla's own `blit(..., 32, 32)` produces before the GPU magnifies.
+fn downscale_rgba_box(image: &crate::title_branding::RgbaImage, size: u32) -> Option<Vec<u8>> {
+    if size == 0 || image.width == 0 || image.height == 0 {
+        return None;
+    }
+    if image.rgba.len() != image.width as usize * image.height as usize * 4 {
+        return None;
+    }
+    let mut out = vec![0u8; size as usize * size as usize * 4];
+    for cell_y in 0..size {
+        let y0 = cell_y * image.height / size;
+        let y1 = ((cell_y + 1) * image.height)
+            .div_ceil(size)
+            .min(image.height)
+            .max(y0 + 1);
+        for cell_x in 0..size {
+            let x0 = cell_x * image.width / size;
+            let x1 = ((cell_x + 1) * image.width)
+                .div_ceil(size)
+                .min(image.width)
+                .max(x0 + 1);
+            let mut acc = [0u32; 4];
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = ((sy * image.width + sx) * 4) as usize;
+                    for (channel, sum) in acc.iter_mut().enumerate() {
+                        *sum += u32::from(image.rgba[at + channel]);
+                    }
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let dst = ((cell_y * size + cell_x) * 4) as usize;
+            for (channel, sum) in acc.iter().enumerate() {
+                out[dst + channel] = (sum / count) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla GUI sprite boot self-check
+// ---------------------------------------------------------------------------
+
+/// Required-sprite gaps found by [`boot_sprite_self_check`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::window) struct GuiSpriteBootReport {
+    /// Sprite ids painters ask for that the atlas cannot supply, in vanilla
+    /// catalog order. Empty means every required family resolved from real
+    /// pixels.
+    pub(in crate::window) missing: Vec<String>,
+}
+
+impl GuiSpriteBootReport {
+    /// `true` when the atlas supplies every required sprite.
+    pub(in crate::window) fn is_ok(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+/// `container/inventory.png` → `container/inventory`: the id a packed GUI
+/// texture is installed under (the path below `textures/gui/` without `.png`,
+/// and without the `sprites/` prefix the `blitSprite` tree carries).
+fn installed_sprite_id(path: &str) -> String {
+    let relative = path.strip_suffix(".png").unwrap_or(path);
+    relative
+        .strip_prefix("sprites/")
+        .unwrap_or(relative)
+        .to_owned()
+}
+
+/// Every sprite id the atlas must supply before the window paints vanilla GUI
+/// chrome, as the ids painters ask for.
+///
+/// `GuiGraphics.blitSprite` paints nothing for an unresolvable id and `blit`
+/// falls back to the missing-texture checkerboard, so a client that quietly
+/// substitutes its own chrome looks "fine" while diverging from vanilla. The
+/// families below are the ones no screen can render without:
+///
+/// * every container menu background — [`VanillaContainerTextureId::for_menu_id`]
+///   deliberately maps no texture to the lectern's menu (17), a
+///   `BookViewScreen`;
+/// * `misc/unknown_pack`, the `PackSelectionScreen` placeholder;
+/// * the `item/empty_armor_slot_*` `AbstractContainerScreen` placeholders;
+/// * the code-cropped recipe-book panel and advancements window, the frame those
+///   two screens paint themselves into.
+pub(in crate::window) fn required_gui_sprites() -> Vec<String> {
+    let mut required = Vec::new();
+    for menu_id in (0..=24).chain(std::iter::once(u32::MAX)) {
+        if let Some(id) = megu_ui::draw::VanillaContainerTextureId::for_menu_id(menu_id) {
+            let sprite = installed_sprite_id(id.path());
+            if !required.contains(&sprite) {
+                required.push(sprite);
+            }
+        }
+    }
+    required.push(megu_ui::resource_packs_screen::UNKNOWN_PACK_SPRITE_KEY.to_owned());
+    required.extend(
+        crate::vanilla_gui_sprites::EMPTY_ARMOR_SLOT_SPRITES
+            .iter()
+            .map(|sprite| (*sprite).to_owned()),
+    );
+    // The two code-cropped panels are the only sheet crops vanilla cuts by hand.
+    required.push("recipe_book/panel".to_owned());
+    required.push("advancements/window".to_owned());
+    required
+}
+
+/// The `id → placement` bindings `atlas` installs, resolved exactly the way the
+/// window installs them: every packed named entry under its installed id with
+/// the last binding winning (`GuiSpriteAtlas::insert_named_sprite`).
+fn installed_named_bindings(
+    atlas: &crate::vanilla_gui_sprites::VanillaGuiTextureAtlas,
+) -> std::collections::BTreeMap<String, crate::vanilla_gui_sprites::SpriteAtlasEntry> {
+    let mut bindings = std::collections::BTreeMap::new();
+    for (name, entry) in &atlas.named_entries {
+        bindings.insert(installed_sprite_id(name), *entry);
+    }
+    for (id, entry) in &atlas.entries {
+        if let Some(key) = id.named_sprite_key() {
+            bindings.insert(key.to_owned(), *entry);
+        }
+    }
+    bindings
+}
+
+/// Boot self-check: report every required sprite `atlas` cannot supply as real
+/// pixels.
+///
+/// This is the "zero silent grey fallback" gate — an empty report means the
+/// loaded 1.21.1 client jar covered every family in [`required_gui_sprites`],
+/// while a non-empty one names the exact chrome a screen would otherwise paint
+/// with substitute vector/placeholder art.
+pub(in crate::window) fn boot_sprite_self_check(
+    atlas: &crate::vanilla_gui_sprites::VanillaGuiTextureAtlas,
+) -> GuiSpriteBootReport {
+    let bindings = installed_named_bindings(atlas);
+    let missing = required_gui_sprites()
+        .into_iter()
+        .filter(|id| {
+            !bindings
+                .get(id)
+                .is_some_and(|entry| entry.width > 0 && entry.height > 0)
+        })
+        .collect();
+    GuiSpriteBootReport { missing }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{boot_sprite_self_check, pack_icon_key, pack_pack_icons, required_gui_sprites};
+    use crate::title_branding::RgbaImage;
+    use crate::vanilla_gui_sprites::test_fixtures::fixture_gui_jar;
+    use crate::vanilla_gui_sprites::{
+        EMPTY_ARMOR_SLOT_SPRITES, PACK_ICON_KEY_PREFIX, PACK_ICON_PX, UNKNOWN_PACK_SPRITE_KEY,
+        load_vanilla_gui_from_jar_bytes,
+    };
+
+    /// Pillar 2: the boot check must fail closed. A client without the JAR has no
+    /// required sprite at all, so every family is named instead of letting the
+    /// procedural/vector chrome pass as loaded assets.
+    #[test]
+    fn boot_self_check_names_every_family_a_jar_has_to_supply() {
+        let empty = load_vanilla_gui_from_jar_bytes(&b""[..], &[]);
+        let report = boot_sprite_self_check(&empty.build_full_atlas());
+        assert!(!report.is_ok());
+        let required = required_gui_sprites();
+        assert_eq!(
+            report.missing.len(),
+            required.len(),
+            "the no-JAR report must name every required sprite: {:?}",
+            report.missing
+        );
+        for sprite in [
+            "container/inventory",
+            "container/generic_54",
+            UNKNOWN_PACK_SPRITE_KEY,
+            "recipe_book/panel",
+            "advancements/window",
+        ]
+        .into_iter()
+        .chain(EMPTY_ARMOR_SLOT_SPRITES)
+        {
+            assert!(
+                report.missing.iter().any(|missing| missing == sprite),
+                "{sprite} must be reported missing: {:?}",
+                report.missing
+            );
+        }
+        // Menu 17 is the lectern (`BookViewScreen`): vanilla maps no container
+        // panel to it, so the check must not demand one.
+        assert!(!report
+            .missing
+            .iter()
+            .any(|missing| missing == "container/lectern"));
+
+        // The same check passes on a jar that carries every family.
+        let assets = load_vanilla_gui_from_jar_bytes(&fixture_gui_jar(), &[]);
+        let report = boot_sprite_self_check(&assets.build_full_atlas());
+        assert!(
+            report.is_ok(),
+            "the fixture jar must satisfy the boot check: {:?} (notes: {:?})",
+            report.missing,
+            assets.notes
+        );
+    }
+
+    /// A real local 1.21.1 client JAR must supply every required family. Point
+    /// `MEGU_VANILLA_JAR` at one to run this; without it the check is skipped
+    /// rather than passing vacuously.
+    #[test]
+    fn real_1211_jar_supplies_every_required_gui_sprite() {
+        let Ok(path) = std::env::var("MEGU_VANILLA_JAR") else {
+            eprintln!("MEGU_VANILLA_JAR unset: the real-JAR boot self-check was skipped");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read MEGU_VANILLA_JAR");
+        let assets = load_vanilla_gui_from_jar_bytes(&bytes, &[]);
+        let report = boot_sprite_self_check(&assets.build_full_atlas());
+        assert!(
+            report.is_ok(),
+            "{path} is missing vanilla GUI sprites: {:?}",
+            report.missing
+        );
+        assert!(
+            assets.aux_sprites.contains_key(&pack_icon_key("vanilla")),
+            "the client JAR's own pack.png must load as the vanilla pack icon"
+        );
+    }
+
+    /// Pack icons bind as `pack_icon/<pack id>` and grow the atlas without
+    /// moving any existing placement's pixels.
+    #[test]
+    fn pack_icons_bind_under_their_pack_id_without_moving_existing_uvs() {
+        let assets = load_vanilla_gui_from_jar_bytes(&fixture_gui_jar(), &[]);
+        let base = assets.build_full_atlas();
+        let before = base.height;
+        let icon = RgbaImage {
+            width: 128,
+            height: 128,
+            rgba: [200u8, 30, 60, 255].repeat(128 * 128),
+        };
+        let grown = pack_pack_icons(&base, &[("file/test.zip".to_owned(), icon)])
+            .expect("the icon must pack");
+        assert_eq!(grown.height, before + PACK_ICON_PX);
+        assert_eq!(pack_icon_key("file/test.zip"), "pack_icon/file/test.zip");
+        assert_eq!(PACK_ICON_KEY_PREFIX, "pack_icon/");
+        let cell = grown
+            .named_entries
+            .iter()
+            .find(|(name, _)| *name == pack_icon_key("file/test.zip"))
+            .expect("the icon must be bound")
+            .1;
+        assert_eq!((cell.width, cell.height), (PACK_ICON_PX, PACK_ICON_PX));
+        // Existing placements keep their pixel rect: only the V scale changes.
+        let old = base
+            .named_entries
+            .iter()
+            .find(|(name, _)| name == "container/inventory.png")
+            .expect("panel")
+            .1;
+        let new = grown
+            .named_entries
+            .iter()
+            .find(|(name, _)| name == "container/inventory.png")
+            .expect("panel")
+            .1;
+        let scale = before as f32 / grown.height as f32;
+        assert!((new.uv_min[1] - old.uv_min[1] * scale).abs() < 1.0e-6);
+        assert!((new.uv_max[1] - old.uv_max[1] * scale).abs() < 1.0e-6);
+        assert!((new.uv_max[0] - old.uv_max[0]).abs() < 1.0e-6);
+        // The cell holds the box-averaged icon pixels, not atlas leftovers.
+        let cx = ((cell.uv_min[0] + cell.uv_max[0]) * 0.5 * grown.width as f32) as usize;
+        let cy = ((cell.uv_min[1] + cell.uv_max[1]) * 0.5 * grown.height as f32) as usize;
+        let at = (cy * grown.width as usize + cx) * 4;
+        assert_eq!(&grown.rgba[at..at + 4], &[200, 30, 60, 255]);
     }
 }

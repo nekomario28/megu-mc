@@ -282,4 +282,7 @@ pub enum Screen {
     /// Vanilla 1.21.1 `AdvancementsScreen` — 5-tab node-graph tree driven by
     /// [`UiState::advancements`].
     Advancements,
+    /// Vanilla 1.21.1 `StatsScreen` — `General` / `Items` / `Mobs` tabs over the
+    /// server's `award_stats` counters, driven by [`UiState::statistics`].
+    Statistics,
 }

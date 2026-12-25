@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Widget ids, hit regions, modals, and the layout constants they share.
 
-use super::screens::AdvancementTab;
+use super::screens::{AdvancementTab, StatisticsTab};
 use super::tabs::SettingsTab;
 use crate::draw::UiRect;
 use crate::vanilla_options::VanillaOpt;
@@ -120,6 +120,16 @@ pub enum WidgetId {
     AdvancementTab(AdvancementTab),
     AdvancementNode(usize),
     AdvancementsDone,
+    // Statistics screen (`StatsScreen`)
+    /// One footer tab button of `StatsScreen` (`stat.generalButton`,
+    /// `stat.itemsButton`, `stat.mobsButton`).
+    StatisticsTab(StatisticsTab),
+    /// `StatsScreen`'s footer `Done` button.
+    StatisticsDone,
+    /// Row pager of the statistics list; the wheel and `StatisticsListUp` /
+    /// `StatisticsListDown` both move `StatisticsState::scroll`.
+    StatisticsListUp,
+    StatisticsListDown,
     // Disconnected screen
     DisconnectedBack,
     // Settings chrome

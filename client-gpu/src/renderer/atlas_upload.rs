@@ -276,6 +276,10 @@ impl GpuRenderer {
         let bind_group = gpu_atlas.bind_group(device, &self.composite);
         self.composite.atlas = gpu_atlas;
         self.composite.env_bg = bind_group;
+        // The replacement atlas came with the `u32::MAX` state sentinel above,
+        // so the fluid rows the previous table appended are gone with it.
+        self.water_fluid_state_id = None;
+        self.lava_fluid_state_id = None;
         // Terrain-sheet particles read this atlas, so the block-debris bind
         // group follows every atlas upload.
         self.particle_terrain_env_bg = visual_env_bind_group(
@@ -300,18 +304,26 @@ impl GpuRenderer {
     /// Missing sprites retain the palette fallback. `flags` carries the
     /// per-block state vanilla derives from the block class rather than the
     /// texture ([`FACE_TINT_GRASS_TOP`], [`FACE_CUTOUT_MIPPED`]).
+    ///
+    /// Two rows are appended past the last block state when the atlas carries
+    /// vanilla's fluid sheets — one for water, one for lava — and their ids are
+    /// kept in [`Self::water_fluid_state_id`] / [`Self::lava_fluid_state_id`].
+    /// Vanilla resolves a fluid face's sprite from the *fluid*
+    /// (`LiquidBlockRenderer.getBlockSprite(FluidState)`), never from the block
+    /// occupying the cell, so `Layer::Fluid` quads carry a fluid row instead of
+    /// the host block's state: a waterlogged seagrass cell otherwise samples
+    /// `seagrass` out of this table and paints a block texture on the water
+    /// surface. The sprites come from the uploaded atlas by name, so a resource
+    /// pack that replaces `block/water_still` moves the row with it, and an
+    /// atlas without the fluid sprites leaves both ids `None`.
     pub(crate) fn set_block_state_face_sprites(
         &mut self,
         assignments: &[(u32, [Option<&str>; 6], u8)],
     ) -> Result<(), String> {
         let sprite_indices = &self.composite.atlas.sprite_indices;
         let max_id = assignments.iter().map(|(id, _, _)| *id).max().unwrap_or(0);
-        let words = (u64::from(max_id) + 1) * Direction::ALL.len() as u64;
-        let bytes = words * size_of::<u32>() as u64;
-        if bytes > self.ctx.device.limits().max_storage_buffer_binding_size {
-            return Err("block state texture table exceeds GPU storage buffer limit".into());
-        }
-        let mut states = vec![NO_FACE_SPRITE; words as usize];
+        let block_states = (u64::from(max_id) + 1) * Direction::ALL.len() as u64;
+        let mut states = vec![NO_FACE_SPRITE; block_states as usize];
         let mut cutout_mipped = vec![false; max_id as usize + 1];
         for &(id, sprites, flags) in assignments {
             cutout_mipped[id as usize] = flags & FACE_CUTOUT_MIPPED != 0;
@@ -326,6 +338,46 @@ impl GpuRenderer {
                     sprite | face_tint_mask(flags, direction) | face_cutout_mipped_mask(flags);
             }
         }
+        // Vanilla's fluid sprites per face: `water_still`/`lava_still` on the
+        // horizontal faces and the `*_flow` sheet on the sides
+        // (`LiquidBlockRenderer.setupSprites`: `sprites[0]` is Up/Down,
+        // `sprites[1]` every side). No tint and no alpha test: a fluid face is
+        // `RenderType.translucent()` or `solid`, never `cutout_mipped`.
+        //
+        // The two name pairs are `Fluids.WATER`/`Fluids.LAVA`'s sheet names —
+        // the same pair `live_session::render_data::fluid_face_sprites` spells
+        // out for the per-state assignment path, and the same pair the packaged
+        // `fluid_sprites` facts carry. They are asset *paths*, not a content
+        // table: the sprite ids themselves still come from the uploaded atlas.
+        //
+        // The block scopes both closures so their borrows of `sprite_indices`,
+        // `states` and `cutout_mipped` end before the table is installed.
+        let (water_fluid_state_id, lava_fluid_state_id) = {
+            let fluid_row = |still: &str, flow: &str| -> Option<[u32; 6]> {
+                let still = sprite_index_of(sprite_indices, still)?;
+                let flow = sprite_index_of(sprite_indices, flow)?;
+                Some(Direction::ALL.map(|direction| match direction {
+                    Direction::Up | Direction::Down => still,
+                    _ => flow,
+                }))
+            };
+            let mut next_state_id = max_id + 1;
+            let mut append_fluid_row = |row: Option<[u32; 6]>| -> Option<u32> {
+                let row = row?;
+                let id = next_state_id;
+                next_state_id += 1;
+                states.extend_from_slice(&row);
+                cutout_mipped.push(false);
+                Some(id)
+            };
+            let water = append_fluid_row(fluid_row("block/water_still", "block/water_flow"));
+            let lava = append_fluid_row(fluid_row("block/lava_still", "block/lava_flow"));
+            (water, lava)
+        };
+        let bytes = (states.len() as u64) * size_of::<u32>() as u64;
+        if bytes > self.ctx.device.limits().max_storage_buffer_binding_size {
+            return Err("block state texture table exceeds GPU storage buffer limit".into());
+        }
         let state_sprites = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("block-state-atlas-lookup"),
             size: bytes,
@@ -338,6 +390,8 @@ impl GpuRenderer {
         self.composite.atlas.state_sprite_indices = states;
         self.composite.atlas.state_cutout_mipped = cutout_mipped;
         self.composite.atlas.state_sprites = state_sprites;
+        self.water_fluid_state_id = water_fluid_state_id;
+        self.lava_fluid_state_id = lava_fluid_state_id;
         self.composite.env_bg = self
             .composite
             .atlas
@@ -676,6 +730,30 @@ impl GpuRenderer {
             );
         }
         self.upload_destroy_stage_textures(assets);
+    }
+
+    /// Upload `misc/shadow.png` for `RenderType.ENTITY_SHADOW`.
+    ///
+    /// The lane binds the sheet standalone (it carries
+    /// `{"texture": {"clamp": true}}` and is never atlased), so this is the one
+    /// upload that arms it. Until it lands the lane paints
+    /// [`crate::vanilla_world_assets::procedural_entity_shadow_texture`]'s
+    /// radial disc, and
+    /// [`crate::entity_overlay_pass::EntityOverlayPass::shadow_texture_resident`]
+    /// reports which of the two is on screen. A catalogue entry the jar or pack
+    /// never supplied leaves the fallback in place rather than emptying the
+    /// lane.
+    pub fn set_entity_shadow_texture(&mut self, assets: &VanillaWorldAssets) {
+        let Some(shadow) = assets.misc_overlays.get(&VanillaMiscOverlay::EntityShadow) else {
+            return;
+        };
+        self.entity_overlay_pass.set_entity_shadow_texture(
+            &self.ctx.device,
+            &self.ctx.queue,
+            shadow.width,
+            shadow.height,
+            &shadow.rgba,
+        );
     }
 
     /// Number of resident visual asset textures, useful for F3 diagnostics.

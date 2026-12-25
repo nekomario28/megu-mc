@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //!
-//! The additive, lightmap-free entity overlay lane (`armorEntityGlint` foil
-//! and `eyes` layers).
+//! The lightmap-free entity overlay lane (`armorEntityGlint` foil, `eyes`
+//! layers and the `ENTITY_SHADOW` decal).
 //!
 //! Oracles, read from the pinned 1.21.1 client jar:
 //! `assets/minecraft/shaders/core/rendertype_armor_entity_glint.{vsh,fsh}`
 //! (`texCoord0 = (TextureMat * vec4(UV0, 0, 1)).xy`, `a < 0.1` discard,
 //! `rgb * (linear_fog_fade · GlintAlpha)`), `rendertype_eyes.{vsh,fsh}`
 //! (`texture(Sampler0, texCoord0) * vertexColor`, no light map),
+//! `rendertype_entity_shadow.{vsh,fsh}` (`texture(Sampler0, clamp(texCoord0,
+//! 0, 1)) * vertexColor * ColorModulator`, no alpha discard) with
+//! `textures/misc/shadow.png`'s black-plus-`tRNS`-ramp palette,
 //! `RenderStateShard`'s `glint_transparency` `blendFuncSeparate(SRC_COLOR, ONE,
-//! ZERO, ONE)` and `additive_transparency` `blendFunc(ONE, ONE)`, and
-//! `fog.glsl`'s `linear_fog_fade`/`fog_distance`.
+//! ZERO, ONE)`, `additive_transparency` `blendFunc(ONE, ONE)` and
+//! `translucent_transparency` `blendFuncSeparate(SRC_ALPHA,
+//! ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)`, and `fog.glsl`'s
+//! `linear_fog_fade`/`fog_distance`.
 //!
 //! The device probes at the bottom read a real attachment back, so the blend
 //! state and the "no light map" claim are observations, not restated constants.
@@ -21,13 +26,14 @@ use megu_client_gpu::entity_appearance::{
     EntityOverlayKind as AppearanceLayerKind, EntityOverlayLayer, EntityVisualLayers,
 };
 use megu_client_gpu::entity_overlay_pass::{
-    armor_glint_requested, emissive_overlays, lit_overlays, overlay_uniforms,
-    EntityAdditiveOverlay, EntityOverlayGeometry, EntityOverlayLane, EntityOverlayPass,
-    ARMOR_GLINT_BLEND, EMISSIVE_BLEND, ENTITY_OVERLAY_DEPTH_FORMAT, ENTITY_OVERLAY_WGSL,
-    MAX_OVERLAY_QUADS,
+    armor_glint_requested, emissive_overlays, entity_shadow_overlay, entity_shadow_quad_strength,
+    lit_overlays, overlay_uniforms, EntityAdditiveOverlay, EntityOverlayGeometry,
+    EntityOverlayLane, EntityOverlayPass, ARMOR_GLINT_BLEND, EMISSIVE_BLEND,
+    ENTITY_OVERLAY_DEPTH_FORMAT, ENTITY_OVERLAY_WGSL, ENTITY_SHADOW_BLEND, MAX_OVERLAY_QUADS,
 };
 use megu_client_gpu::gpu_texture::create_srgb_color_texture;
 use megu_client_gpu::renderer::{build_entity_ber_geometry, gpu_device_for_test};
+use megu_client_gpu::vanilla_world_assets::procedural_entity_shadow_texture;
 use megu_client_mesh::entity_rig::{
     armor_shell_mesh, build_entity_rig_mesh_with_pose, classify_entity_rig, EntityRigPose,
     ARMOR_SHELL_TINT_INDEX,
@@ -121,7 +127,13 @@ fn the_lane_binds_no_lightmap_light_or_overlay_coordinate() {
         "light_color",
         "brightness",
         "overlay_tex",
-        "shadow",
+        // `ENTITY_SHADOW` samples `misc/shadow.png`, but no lane may sample a
+        // shadow *map*: the world shadow pass owns that, and this module never
+        // sees its matrix.
+        "shadow_map",
+        "shadowmap",
+        "shadow_matrix",
+        "shadow_sample",
         "normal",
     ] {
         assert!(
@@ -172,8 +184,14 @@ fn the_two_lanes_use_vanilla_additive_blend_states() {
     assert_eq!(EntityOverlayLane::Emissive.blend(), EMISSIVE_BLEND);
     assert_eq!(EntityOverlayLane::ArmorGlint.fragment_entry(), "glint_fs");
     assert_eq!(EntityOverlayLane::Emissive.fragment_entry(), "emissive_fs");
-    // Neither lane is an alpha-composite: both add, never `SrcAlpha`.
-    for lane in EntityOverlayLane::ALL {
+    // No *additive* lane is an alpha-composite: they all add, never
+    // `SrcAlpha`. (`RenderType.ENTITY_SHADOW` is the one lane that must
+    // alpha-composite — see `entity_shadow_lane_alpha_composites_the_ground`.)
+    for lane in [
+        EntityOverlayLane::ArmorGlint,
+        EntityOverlayLane::Emissive,
+        EntityOverlayLane::EnergySwirl,
+    ] {
         assert_ne!(
             lane.pipeline_state().blend.color.src_factor,
             wgpu::BlendFactor::SrcAlpha,
@@ -1231,4 +1249,216 @@ fn an_empty_overlay_set_draws_nothing() {
     assert_eq!(probe.pass.quad_counts(), (0, 0, 0));
     assert_eq!(probe.pass.index_counts(), (0, 0, 0));
     assert_eq!(probe.render(0.0), [0, 0, 0, 255]);
+}
+
+// ---------------------------------------------------------------------------
+// `RenderType.ENTITY_SHADOW`
+// ---------------------------------------------------------------------------
+
+/// `gfh.H(loc)` builds `entity_shadow` with `h` =
+/// `TRANSLUCENT_TRANSPARENCY` — `blendFuncSeparate(SRC_ALPHA,
+/// ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)` — `LEQUAL_DEPTH_TEST`, and
+/// no write-mask shard. The lane is read out of `pipeline_state()`, the struct
+/// `EntityOverlayPass::new` builds the pipeline from, so this pins the
+/// production descriptor.
+#[test]
+fn entity_shadow_lane_alpha_composites_the_ground() {
+    assert_eq!(
+        ENTITY_SHADOW_BLEND.color.src_factor,
+        wgpu::BlendFactor::SrcAlpha
+    );
+    assert_eq!(
+        ENTITY_SHADOW_BLEND.color.dst_factor,
+        wgpu::BlendFactor::OneMinusSrcAlpha
+    );
+    assert_eq!(
+        ENTITY_SHADOW_BLEND.color.operation,
+        wgpu::BlendOperation::Add
+    );
+    // `TRANSLUCENT_TRANSPARENCY`'s alpha half: `ONE, ONE_MINUS_SRC_ALPHA`.
+    assert_eq!(ENTITY_SHADOW_BLEND.alpha.src_factor, wgpu::BlendFactor::One);
+    assert_eq!(
+        ENTITY_SHADOW_BLEND.alpha.dst_factor,
+        wgpu::BlendFactor::OneMinusSrcAlpha
+    );
+
+    let state = EntityOverlayLane::EntityShadow.pipeline_state();
+    assert_eq!(state.blend, ENTITY_SHADOW_BLEND);
+    assert_eq!(state.depth_compare, wgpu::CompareFunction::LessEqual);
+    assert!(!state.depth_write, "the shadow decal never writes depth");
+    assert_eq!(state.cull, None, "`entity_shadow` binds NO_CULL");
+    assert_eq!(
+        EntityOverlayLane::EntityShadow.fragment_entry(),
+        "shadow_fs"
+    );
+    assert_eq!(
+        EntityOverlayLane::EntityShadow.label(),
+        "entity-overlay-entity-shadow"
+    );
+    // The shadow is the only alpha-composited lane, and every other lane stays
+    // additive.
+    for lane in EntityOverlayLane::ALL {
+        assert_eq!(
+            lane.blend().color.src_factor == wgpu::BlendFactor::SrcAlpha,
+            lane == EntityOverlayLane::EntityShadow,
+            "{} must {} alpha-composite",
+            lane.label(),
+            if lane == EntityOverlayLane::EntityShadow {
+                ""
+            } else {
+                "not"
+            }
+        );
+    }
+    assert_eq!(EntityOverlayLane::ALL.len(), 4);
+}
+
+/// `rendertype_entity_shadow.fsh` samples `clamp(texCoord0, 0, 1)` and returns
+/// `texel * vertexColor * ColorModulator` with **no** `a < 0.1` discard: the
+/// disc's smooth `tRNS` ramp *is* the falloff, and a threshold would cut it into
+/// a hard-edged coin. The glint and swirl stages keep their own discard, so this
+/// pins the shadow stage specifically.
+#[test]
+fn shadow_fs_keeps_the_sheets_smooth_alpha_ramp() {
+    let source = ENTITY_OVERLAY_WGSL;
+    let stage = source
+        .split("@fragment")
+        .find(|block| block.contains("fn shadow_fs("))
+        .expect("`shadow_fs` must exist");
+    let stage_code: String = stage
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !stage_code.contains("discard"),
+        "the shadow stage must not hard-discard alpha:\n{stage}"
+    );
+    assert!(
+        stage.contains("texel.a * in.tint.a"),
+        "the shadow's strength is `shadow.png`'s alpha times `renderShadowPart`'s:\n{stage}"
+    );
+    assert!(
+        stage.contains("clamp("),
+        "`texCoord0` is clamped to the sheet, like vanilla's `clamp(texCoord0, 0, 1)`:\n{stage}"
+    );
+    // The stage is a real entry point under the naga validator too.
+    let module = compile_and_validate("ENTITY_OVERLAY_WGSL", source);
+    assert!(has_entry_point(&module, ShaderStage::Fragment, "shadow_fs"));
+    // `a < 0.1` discards survive on the lanes vanilla gives them to.
+    for entry in ["glint_fs", "energy_swirl_fs"] {
+        let block = source
+            .split("@fragment")
+            .find(|block| block.contains(&format!("fn {entry}(")))
+            .expect("stage present");
+        assert!(block.contains("discard"), "{entry} keeps its discard");
+    }
+}
+
+/// `misc/shadow.png` is bound standalone (it carries `{"texture": {"clamp":
+/// true}}`), so the pass ships the procedural disc before the sheet lands. The
+/// fallback must be the *shape* — black rgb, a radial alpha ramp — not the 1x1
+/// white texel the other lanes retire, which would paint a solid black cell.
+#[test]
+fn the_procedural_shadow_disc_is_black_with_a_radial_ramp() {
+    let disc = procedural_entity_shadow_texture();
+    assert_eq!((disc.width, disc.height), (64, 64));
+    assert!(!disc.from_jar);
+    assert_eq!(disc.rgba.len(), 64 * 64 * 4);
+    let at = |x: usize, y: usize| {
+        let base = (y * 64 + x) * 4;
+        [
+            disc.rgba[base],
+            disc.rgba[base + 1],
+            disc.rgba[base + 2],
+            disc.rgba[base + 3],
+        ]
+    };
+    assert_eq!(at(32, 32)[3], 255, "the disc's centre is opaque");
+    assert_eq!(at(0, 0)[3], 0, "its corners are empty");
+    assert_eq!(at(63, 63)[3], 0);
+    for y in 0..64 {
+        for x in 0..64 {
+            assert_eq!(
+                &at(x, y)[..3],
+                &[0, 0, 0],
+                "every texel is black ({x}, {y})"
+            );
+        }
+    }
+    // The ramp is monotone from the centre out along one axis, and never
+    // saturates past the sheet's own opaque radius.
+    let row: Vec<u8> = (32..64).map(|x| at(x, 32)[3]).collect();
+    assert!(row.windows(2).all(|pair| pair[0] >= pair[1]), "{row:?}");
+    assert_eq!(row[0], 255);
+    assert_eq!(*row.last().unwrap(), 0);
+}
+
+/// `renderShadowPart`'s per-cell alpha rides the lit stream's packed-RGB
+/// `tint_index` word as `linear_to_srgb(1 - darkness)`; the shadow lane needs the
+/// alpha itself. A wrong inversion makes shadows inverted or invisible, so this
+/// pins both the decode and the staged vertex value.
+#[test]
+fn the_shadow_lane_decodes_the_cells_darkness_instead_of_inverting_it() {
+    // `entity_aux_visuals::shadow_tint_index`'s word, term for term.
+    let word = |darkness: f32| -> i32 {
+        let byte = (linear_to_srgb(1.0 - darkness).clamp(0.0, 1.0) * 255.0).round() as u32;
+        ((0x0100_0000u32 | (1 << 30)) | (byte << 16) | (byte << 8) | byte) as i32
+    };
+    for darkness in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let decoded = entity_shadow_quad_strength(word(darkness)).expect("packed word");
+        assert!(
+            (decoded - darkness).abs() < 0.01,
+            "darkness {darkness} must decode to itself, got {decoded}"
+        );
+    }
+    // A quad with no packed word (a Megu contact shadow, `tint_index == -1`)
+    // carries no per-cell value; a word missing the flag pair is rejected too.
+    assert_eq!(entity_shadow_quad_strength(-1), None);
+    assert_eq!(entity_shadow_quad_strength(0x0000_8080), None);
+
+    // Staged geometry: the sheet supplies the disc and the quad's own darkness
+    // is the vertex alpha.
+    let mesh = ExtrudedMesh {
+        quads: vec![rig_quad(
+            [0.0, 64.0, 0.0],
+            [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            word(0.4),
+        )],
+    };
+    let overlay = entity_shadow_overlay(&mesh, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(overlay.lane, EntityOverlayLane::EntityShadow);
+    assert_eq!(overlay.uv, None, "the sheet is bound standalone");
+    let geometry = EntityOverlayGeometry::build(&[overlay]);
+    assert_eq!(geometry.shadow_quad_count(), 1);
+    // The alpha composite is a separate stream, so the additive diagnostics
+    // keep reporting the three additive lanes.
+    assert_eq!(geometry.quad_counts(), (0, 0, 0));
+    let staged = geometry.shadow_vertices[0].tint;
+    assert_eq!([staged[0], staged[1], staged[2]], [0.0, 0.0, 0.0]);
+    assert!(
+        (staged[3] - 0.4).abs() < 0.01,
+        "the quad's own darkness stages as the vertex alpha, got {}",
+        staged[3]
+    );
+    // World-space positions reach the stage untouched.
+    assert_eq!(geometry.shadow_vertices[0].position, [0.0, 64.0, 0.0]);
+}
+
+/// A shadow quad without a packed word uses the overlay's mesh-level strength —
+/// the Megu contact-shadow lane, whose alpha the staging seam folds into an
+/// achromatic tint. Zero strength stages zero geometry weight, never an opaque
+/// disc.
+#[test]
+fn a_quad_without_a_packed_word_uses_the_mesh_level_strength() {
+    let mesh = one_quad_mesh([[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]);
+    let geometry =
+        EntityOverlayGeometry::build(&[entity_shadow_overlay(&mesh, [0.0, 0.0, 0.0, 0.3])]);
+    assert_eq!(geometry.shadow_quad_count(), 1);
+    assert!((geometry.shadow_vertices[3].tint[3] - 0.3).abs() < 1e-6);
+
+    // A non-finite strength is a zero, not a NaN vertex attribute.
+    let degenerate =
+        EntityOverlayGeometry::build(&[entity_shadow_overlay(&mesh, [0.0, 0.0, 0.0, f32::NAN])]);
+    assert_eq!(degenerate.shadow_vertices[0].tint[3], 0.0);
 }

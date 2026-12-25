@@ -21,6 +21,12 @@
 //! the contract [`crate::mod_manager`] and [`crate::recipe_browser`] already
 //! honour, so the frame builder embeds this screen with one dispatch call.
 //!
+//! Two host-supplied facts drive the chrome, and both are optional so a
+//! clean-room host still paints: the GUI sprite atlas (real `pack.png` icons,
+//! `misc/unknown_pack`, and the `INWORLD_*` backdrop family) and
+//! [`ResourcePacksState::in_world`] (`Minecraft.level != null`, which switches
+//! `renderMenuBackground` for `renderTransparentBackground`'s scrim).
+//!
 //! Pure `std` + [`crate::draw`]: no I/O, no GPU resources, no external crates.
 
 use std::cmp::Ordering;
@@ -94,6 +100,29 @@ const LIST_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 112);
 const DESCRIPTION_TEXT: UiColor = UiColor::rgb(128, 128, 128);
 
 // ---------------------------------------------------------------------------
+// Vanilla sprite ids
+// ---------------------------------------------------------------------------
+
+/// `PackSelectionScreen`'s placeholder icon for a pack with no `pack.png`
+/// (`GuiGraphics.blit` of `textures/misc/unknown_pack.png`). The same id is the
+/// key the host binds that texture under.
+pub const UNKNOWN_PACK_SPRITE_KEY: &str = "misc/unknown_pack";
+/// `AbstractSelectionList.INWORLD_MENU_LIST_BACKGROUND` — the list backdrop
+/// drawn instead of `menu_list_background` while a world is loaded.
+pub const INWORLD_MENU_LIST_BACKGROUND_SPRITE: &str = "inworld_menu_list_background";
+/// `Screen.INWORLD_HEADER_SEPARATOR` — the in-world list header rule.
+pub const INWORLD_HEADER_SEPARATOR_SPRITE: &str = "inworld_header_separator";
+/// `Screen.INWORLD_FOOTER_SEPARATOR` — the in-world list footer rule.
+pub const INWORLD_FOOTER_SEPARATOR_SPRITE: &str = "inworld_footer_separator";
+
+/// `Screen.renderTransparentBackground`'s two-stop scrim
+/// (`fillGradient(0, 0, w, h, 0xC0101010, 0xD0101010)`): `#101010` from
+/// `0xC0` alpha at the top to `0xD0` at the bottom, so menu text stays legible
+/// over a bright daytime sky.
+const INWORLD_SCRIM_TOP: (u8, u8, u8, u8) = (16, 16, 16, 0xC0);
+const INWORLD_SCRIM_BOTTOM: (u8, u8, u8, u8) = (16, 16, 16, 0xD0);
+
+// ---------------------------------------------------------------------------
 // Pack rows
 // ---------------------------------------------------------------------------
 
@@ -119,6 +148,14 @@ pub struct ResourcePackEntry {
     /// `Pack.isFixedPosition()` — pinned row: no transfer arrows and no
     /// priority reorder.
     pub fixed_position: bool,
+    /// GUI sprite atlas key of this pack's own `pack.png`, when the host packed
+    /// one (`pack_icon/<pack id>`). `None` keeps vanilla's
+    /// [`UNKNOWN_PACK_SPRITE_KEY`] placeholder.
+    pub icon_sprite_key: Option<String>,
+    /// Decoded `pack.png` pixels the host's disk scan recovered, as
+    /// `(width, height, RGBA8)`. The host consumes these when it packs
+    /// [`Self::icon_sprite_key`]; the screen itself only samples the atlas.
+    pub icon_image: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl ResourcePackEntry {
@@ -133,6 +170,8 @@ impl ResourcePackEntry {
             compatible: true,
             required: false,
             fixed_position: false,
+            icon_sprite_key: None,
+            icon_image: None,
         }
     }
 
@@ -147,6 +186,8 @@ impl ResourcePackEntry {
             compatible: true,
             required: true,
             fixed_position: true,
+            icon_sprite_key: None,
+            icon_image: None,
         }
     }
 
@@ -274,6 +315,15 @@ pub struct ResourcePacksState {
     /// The host's `guiScale` option (`0` = auto), so this screen resolves the
     /// same GUI scale as the rest of the frame.
     pub ui_scale: u8,
+    /// `Minecraft.level != null`: the screen opened over a live world, so
+    /// vanilla paints `renderTransparentBackground`'s scrim plus the
+    /// `INWORLD_*` list chrome instead of the title screen's menu backdrop.
+    pub in_world: bool,
+    /// Last pointer position the host reported, in **physical** pixels. Row and
+    /// button highlights are derived from this at render time, so a reopened
+    /// screen can never keep a latched `Done` highlight from the previous frame
+    /// the pointer was over it.
+    pub pointer: Option<(f32, f32)>,
 }
 
 impl ResourcePacksState {
@@ -289,6 +339,28 @@ impl ResourcePacksState {
             hovered: None,
             dirty: false,
             ui_scale: 0,
+            in_world: false,
+            pointer: None,
+        }
+    }
+
+    /// Set the `Minecraft.level != null` backdrop family this screen paints.
+    pub fn set_in_world(&mut self, in_world: bool) {
+        self.in_world = in_world;
+    }
+
+    /// The hit under the live pointer, resolved against the current frame
+    /// instead of a latched [`Self::hovered`].
+    ///
+    /// A host that feeds [`Self::hover_at`] every frame always wins: a reopened
+    /// screen can then never keep the hover skin the pointer left behind. With
+    /// no pointer reported at all (a keyboard/gamepad-driven selection, or a
+    /// clean-room host), the recorded [`Self::hovered`] is what the input path
+    /// last set, so it is used unchanged.
+    fn hit_at_pointer(&self, width: f32, height: f32) -> Option<PackHit> {
+        match self.pointer {
+            Some((x, y)) => self.hit_test(x, y, width, height),
+            None => self.hovered,
         }
     }
 
@@ -462,6 +534,7 @@ impl ResourcePacksState {
 
     /// Update [`Self::hovered`] for a pointer position in **physical** pixels.
     pub fn hover_at(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.pointer = Some((x, y));
         self.hovered = self.hit_test(x, y, width, height);
     }
 
@@ -488,6 +561,7 @@ impl ResourcePacksState {
         height: f32,
     ) -> Option<ResourcePacksAction> {
         let hit = self.hit_test(x, y, width, height);
+        self.pointer = Some((x, y));
         self.hovered = hit;
         match hit {
             Some(hit) => self.apply_hit(hit),
@@ -597,19 +671,31 @@ impl ResourcePacksState {
         if !frame.paints() {
             return;
         }
-        // `renderMenuBackground`: the tiled `menu_background` scrim, never the
-        // opaque stone panel the older layout painted here.
-        let bg = megu_core::ui_contract::SpriteId::MenuBackground;
-        if atlas.is_some_and(|a| a.has(bg)) {
-            out.sprite_scaled(frame.whole(), bg, frame.scale);
+        // Every highlight is re-derived from the live pointer here rather than
+        // read from the latched `hovered` field: a screen reopened with the
+        // pointer parked over `Done` otherwise keeps the white hover skin until
+        // the mouse moves again.
+        let hovered = self.hit_at_pointer(width, height);
+        // `Screen.renderBackground`: over a live world vanilla paints the
+        // `renderTransparentBackground` scrim and the `INWORLD_*` list chrome;
+        // on the title screen it tiles `menu_background`.
+        if self.in_world {
+            fill_vertical_gradient(out, frame.whole(), INWORLD_SCRIM_TOP, INWORLD_SCRIM_BOTTOM);
         } else {
-            out.fill_rect(frame.whole(), MENU_BACKDROP);
+            // `renderMenuBackground`: the tiled `menu_background` scrim, never
+            // the opaque stone panel the older layout painted here.
+            let bg = megu_core::ui_contract::SpriteId::MenuBackground;
+            if atlas.is_some_and(|a| a.has(bg)) {
+                out.sprite_scaled(frame.whole(), bg, frame.scale);
+            } else {
+                out.fill_rect(frame.whole(), MENU_BACKDROP);
+            }
         }
         self.paint_header(frame, lang, out);
         let (scroll_available, scroll_selected) = self.scrolls(frame);
-        self.paint_column(frame, lang, atlas, out, true, scroll_available);
-        self.paint_column(frame, lang, atlas, out, false, scroll_selected);
-        self.paint_footer(frame, lang, atlas, out);
+        self.paint_column(frame, lang, atlas, out, true, scroll_available, hovered);
+        self.paint_column(frame, lang, atlas, out, false, scroll_selected, hovered);
+        self.paint_footer(frame, lang, atlas, out, hovered);
     }
 
     fn paint_header(&self, frame: PackFrame, lang: UiLang, out: &mut UiDrawList) {
@@ -647,6 +733,7 @@ impl ResourcePacksState {
         out: &mut UiDrawList,
         available: bool,
         scroll: usize,
+        hovered: Option<PackHit>,
     ) {
         let column_x = if available {
             frame.left_x()
@@ -654,21 +741,37 @@ impl ResourcePacksState {
             frame.right_x()
         };
         // `menu_list_background` behind the entries, framed by the 2px
-        // header rule above the list and the footer rule at its bottom.
+        // header rule above the list and the footer rule at its bottom. Over a
+        // live world the `INWORLD_*` selection replaces the title-screen one.
         let list_bg = megu_core::ui_contract::SpriteId::MenuListBackground;
-        if atlas.is_some_and(|a| a.has(list_bg)) {
+        let inworld_bg = atlas
+            .filter(|_| self.in_world)
+            .and_then(|a| a.named_sprite(INWORLD_MENU_LIST_BACKGROUND_SPRITE));
+        if let Some(uv) = inworld_bg {
+            out.texture_uv(frame.column_rect(column_x), uv);
+        } else if atlas.is_some_and(|a| a.has(list_bg)) {
             out.sprite_scaled(frame.column_rect(column_x), list_bg, frame.scale);
         } else {
             out.fill_rect(frame.column_rect(column_x), LIST_BACKDROP);
         }
         let hdr_sep = megu_core::ui_contract::SpriteId::HeaderSeparator;
-        if atlas.is_some_and(|a| a.has(hdr_sep)) {
+        let inworld_hdr = atlas
+            .filter(|_| self.in_world)
+            .and_then(|a| a.named_sprite(INWORLD_HEADER_SEPARATOR_SPRITE));
+        if let Some(uv) = inworld_hdr {
+            out.texture_uv(frame.header_separator(column_x), uv);
+        } else if atlas.is_some_and(|a| a.has(hdr_sep)) {
             out.sprite_scaled(frame.header_separator(column_x), hdr_sep, frame.scale);
         } else {
             out.fill_rect(frame.header_separator(column_x), palette::SEPARATOR);
         }
         let ftr_sep = megu_core::ui_contract::SpriteId::FooterSeparator;
-        if atlas.is_some_and(|a| a.has(ftr_sep)) {
+        let inworld_ftr = atlas
+            .filter(|_| self.in_world)
+            .and_then(|a| a.named_sprite(INWORLD_FOOTER_SEPARATOR_SPRITE));
+        if let Some(uv) = inworld_ftr {
+            out.texture_uv(frame.footer_separator(column_x), uv);
+        } else if atlas.is_some_and(|a| a.has(ftr_sep)) {
             out.sprite_scaled(frame.footer_separator(column_x), ftr_sep, frame.scale);
         } else {
             out.fill_rect(frame.footer_separator(column_x), palette::SEPARATOR);
@@ -716,10 +819,12 @@ impl ResourcePacksState {
             self.paint_row(
                 frame,
                 out,
+                atlas,
                 frame.row_rect(column_x, page),
                 &packs[index],
                 badge,
                 ListRow { available, index },
+                hovered,
             );
         }
     }
@@ -728,13 +833,14 @@ impl ResourcePacksState {
         &self,
         frame: PackFrame,
         out: &mut UiDrawList,
+        atlas: Option<&crate::draw::GuiSpriteAtlas>,
         row: UiRect,
         pack: &ResourcePackEntry,
         badge: &str,
         list_row: ListRow,
+        hovered: Option<PackHit>,
     ) {
-        let hovered =
-            self.hovered.and_then(PackHit::row) == Some((list_row.available, list_row.index));
+        let hovered = hovered.and_then(PackHit::row) == Some((list_row.available, list_row.index));
         if hovered {
             // A translucent wash over the list backdrop, never an opaque row.
             out.fill_rect(row, palette::SLOT_HOVER);
@@ -745,11 +851,22 @@ impl ResourcePacksState {
             frame.px(ICON_BOX).max(1) as u32,
             frame.px(ICON_BOX).max(1) as u32,
         );
-        // The host paints `pack.png` through the GUI sprite atlas over this
-        // frame; the recessed slot is what vanilla draws for a pack whose icon
-        // is missing, never a stand-in for a loaded texture.
-        out.fill_rect(icon, palette::PANEL);
-        out.border_rect(icon, palette::SLOT_INNER_DARK, frame.scale);
+        // `TransferableSelectionList` paints the pack's own `pack.png`; the
+        // placeholder is vanilla's `misc/unknown_pack`, never a blank cell.
+        let icon_uv = pack
+            .icon_sprite_key
+            .as_deref()
+            .and_then(|key| atlas.and_then(|atlas| atlas.named_sprite(key)))
+            .or_else(|| atlas.and_then(|atlas| atlas.named_sprite(UNKNOWN_PACK_SPRITE_KEY)));
+        match icon_uv {
+            Some(uv) => out.texture_uv(icon, uv),
+            // No atlas at all (clean-room host): the recessed slot frame is
+            // the vector stand-in for the icon cell.
+            None => {
+                out.fill_rect(icon, palette::PANEL);
+                out.border_rect(icon, palette::SLOT_INNER_DARK, frame.scale);
+            }
+        }
         let text_x = row.x + frame.px(TITLE_DX);
         let text_w = (row.right() - frame.px(ARROW_BOX) - text_x).max(frame.px(8.0)) as u32;
         out.text(
@@ -818,6 +935,7 @@ impl ResourcePacksState {
         lang: UiLang,
         atlas: Option<&crate::draw::GuiSpriteAtlas>,
         out: &mut UiDrawList,
+        hovered: Option<PackHit>,
     ) {
         let (open_folder, done) = frame.footer();
         let buttons = [
@@ -829,7 +947,7 @@ impl ResourcePacksState {
             (done, PackHit::Done, tr(lang, "Done", "完了")),
         ];
         for (rect, hit, label) in buttons {
-            let hovered = self.hovered == Some(hit);
+            let hovered = hovered == Some(hit);
             let sprite = if hovered {
                 megu_core::ui_contract::SpriteId::ButtonHighlighted
             } else {
@@ -1062,6 +1180,68 @@ fn page_rows(scroll: usize, len: usize, rows: usize) -> impl Iterator<Item = (us
 fn clamp_scroll(scroll: i32, len: usize, rows: usize) -> usize {
     let max = len.saturating_sub(rows);
     (scroll.max(0) as usize).min(max)
+}
+
+// ---------------------------------------------------------------------------
+// Gradient fills
+// ---------------------------------------------------------------------------
+
+/// Linear interpolate one 8-bit channel, rounded.
+fn lerp_channel(top: u8, bottom: u8, t: f32) -> u8 {
+    let value = f32::from(top) + (f32::from(bottom) - f32::from(top)) * t.clamp(0.0, 1.0);
+    value.round().clamp(0.0, 255.0) as u8
+}
+
+/// `fillGradient(rect, top, bottom)` as exact 8-bit bands.
+///
+/// Vanilla's `Screen.renderTransparentBackground` is one
+/// `fillGradient(0, 0, width, height, 0xC0101010, 0xD0101010)` quad that the GPU
+/// interpolates per fragment, and `UiCommand` has no gradient fill. The same
+/// ramp is emitted as `|a₁ - a₀| + 1` bands instead — the finest split an 8-bit
+/// alpha ramp can express, so no band sits more than half a colour step away
+/// from the interpolated quad and the boundaries are invisible. Bands tile
+/// `rect` exactly; a rect shorter than the band count collapses to the solid
+/// top colour plus the clamped last band.
+fn fill_vertical_gradient(
+    out: &mut UiDrawList,
+    rect: UiRect,
+    top: (u8, u8, u8, u8),
+    bottom: (u8, u8, u8, u8),
+) {
+    if rect.h == 0 || rect.w == 0 {
+        return;
+    }
+    let steps = u32::from(top.3.abs_diff(bottom.3)) + 1;
+    let bottom_edge = rect.bottom();
+    for index in 0..steps {
+        let y = if index == 0 {
+            rect.y
+        } else {
+            (rect.y + (index * rect.h / steps) as i32).min(bottom_edge)
+        };
+        let next = if index + 1 == steps {
+            bottom_edge
+        } else {
+            (rect.y + ((index + 1) * rect.h / steps) as i32).min(bottom_edge)
+        };
+        let height = next - y;
+        if height <= 0 {
+            continue;
+        }
+        // Sample at the band's midpoint, so the first and last bands round to
+        // exactly `top` and `bottom` and every band is within half a level of
+        // the interpolated quad it replaces.
+        let t = (y - rect.y) as f32 / rect.h as f32 + height as f32 * 0.5 / rect.h as f32;
+        out.fill_rect(
+            UiRect::new(rect.x, y, rect.w, height as u32),
+            UiColor::rgba(
+                lerp_channel(top.0, bottom.0, t),
+                lerp_channel(top.1, bottom.1, t),
+                lerp_channel(top.2, bottom.2, t),
+                lerp_channel(top.3, bottom.3, t),
+            ),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,5 +2002,199 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|line| text_width(line, 1) <= 40));
         assert!(wrap_lines("", 40, 1, 2).is_empty());
+    }
+
+    /// A packed atlas with one named binding per `key`, all distinct so a wrong
+    /// lookup samples the wrong UV rectangle instead of passing silently.
+    fn named_atlas(keys: &[&str]) -> crate::draw::GuiSpriteAtlas {
+        let mut atlas =
+            crate::draw::GuiSpriteAtlas::from_packed(16, 16, vec![0; 16 * 16 * 4], Vec::new());
+        for (index, key) in keys.iter().enumerate() {
+            let top = (index % 16) as f32 / 16.0;
+            atlas.insert_named_sprite(
+                *key,
+                crate::draw::GuiSpriteEntry {
+                    uv_min: [0.0, top],
+                    uv_max: [0.5, top + 0.0625],
+                    width: 16,
+                    height: 16,
+                    nine_slice_border: [0; 4],
+                },
+            );
+        }
+        atlas
+    }
+
+    /// The packed `@gui_uv` command a named sprite paints as.
+    fn uv_rects(list: &UiDrawList) -> Vec<(UiRect, String)> {
+        list.commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::ItemIcon { rect, item_id } if item_id.starts_with("@gui_uv:") => {
+                    Some((*rect, item_id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_in_world_backdrop_is_the_transparent_gradient_scrim() {
+        let (width, height) = (1920.0, 1080.0);
+        let mut state = state();
+        state.set_in_world(true);
+        let frame = state.frame(width, height);
+        let atlas = named_atlas(&[
+            INWORLD_MENU_LIST_BACKGROUND_SPRITE,
+            INWORLD_HEADER_SEPARATOR_SPRITE,
+            INWORLD_FOOTER_SEPARATOR_SPRITE,
+        ]);
+        let mut list = UiDrawList::new();
+        state.render_with_atlas(width, height, UiLang::En, Some(&atlas), &mut list);
+        // `renderMenuBackground` never runs in world: no title-screen sprite.
+        assert!(
+            !list.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::Sprite { sprite, .. }
+                    if *sprite == megu_core::ui_contract::SpriteId::MenuBackground
+            )),
+            "the title-screen menu backdrop must not paint in world"
+        );
+        // `renderTransparentBackground` scrim: `#101010`, alpha 0xC0 → 0xD0,
+        // tiling the whole frame with no gap and no overlap.
+        let bands: Vec<(UiRect, UiColor)> = list
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::FillRect { rect, color }
+                    if color.r == 16 && color.g == 16 && color.b == 16 =>
+                {
+                    Some((*rect, *color))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(bands.len() >= 2, "one band per alpha step: {:?}", bands);
+        let mut y = frame.whole().y;
+        for (rect, _) in &bands {
+            assert_eq!(rect.y, y, "bands must tile the frame");
+            y = rect.bottom();
+        }
+        assert_eq!(y, frame.whole().bottom());
+        assert!(
+            bands.iter().all(|(rect, _)| rect.w == frame.whole().w),
+            "the scrim spans the full width"
+        );
+        assert_eq!(bands.first().expect("first band").1.a, INWORLD_SCRIM_TOP.3);
+        assert_eq!(bands.last().expect("last band").1.a, INWORLD_SCRIM_BOTTOM.3);
+        // The two list columns and their rules use the in-world sprites.
+        let painted = uv_rects(&list);
+        for column_x in [frame.left_x(), frame.right_x()] {
+            for expected in [
+                frame.column_rect(column_x),
+                frame.header_separator(column_x),
+                frame.footer_separator(column_x),
+            ] {
+                assert!(
+                    painted.iter().any(|(rect, _)| *rect == expected),
+                    "missing in-world chrome at {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_screen_backdrop_stays_the_menu_family() {
+        let (width, height) = (1920.0, 1080.0);
+        let state = state();
+        let frame = state.frame(width, height);
+        let atlas = named_atlas(&[
+            INWORLD_MENU_LIST_BACKGROUND_SPRITE,
+            INWORLD_HEADER_SEPARATOR_SPRITE,
+            INWORLD_FOOTER_SEPARATOR_SPRITE,
+        ]);
+        let mut list = UiDrawList::new();
+        state.render_with_atlas(width, height, UiLang::En, Some(&atlas), &mut list);
+        assert_eq!(
+            list.commands.first(),
+            Some(&UiCommand::FillRect {
+                rect: frame.whole(),
+                color: MENU_BACKDROP,
+            }),
+            "the title screen keeps renderMenuBackground's scrim"
+        );
+        assert!(
+            uv_rects(&list).is_empty(),
+            "no in-world sprite may paint on the title screen"
+        );
+    }
+
+    #[test]
+    fn pack_icons_paint_the_unknown_pack_placeholder_instead_of_a_blank_cell() {
+        let (width, height) = (1920.0, 1080.0);
+        let mut state = state();
+        // "Alpha" carries its own packed icon; the other two wrap the slot.
+        state.available[0].icon_sprite_key = Some("pack_icon/file/alpha.zip".to_owned());
+        let atlas = named_atlas(&["pack_icon/file/alpha.zip", UNKNOWN_PACK_SPRITE_KEY]);
+        let frame = state.frame(width, height);
+        let mut list = UiDrawList::new();
+        state.render_with_atlas(width, height, UiLang::En, Some(&atlas), &mut list);
+        let icons: Vec<UiRect> = uv_rects(&list).into_iter().map(|(rect, _)| rect).collect();
+        let icon_cell = |page: usize| {
+            let row = frame.row_rect(frame.left_x(), page);
+            UiRect::new(
+                row.x,
+                row.y,
+                frame.px(ICON_BOX).max(1) as u32,
+                frame.px(ICON_BOX).max(1) as u32,
+            )
+        };
+        for page in 0..state.available.len() {
+            let cell = icon_cell(page);
+            assert!(
+                icons.contains(&cell),
+                "row {page} must paint a real atlas icon at {cell:?}"
+            );
+            assert!(
+                !list.commands.iter().any(|command| matches!(
+                    command,
+                    UiCommand::FillRect { rect, color } if *rect == cell && *color == palette::PANEL
+                )),
+                "row {page} must not fall back to the blank grey cell"
+            );
+        }
+    }
+
+    /// `Done` follows the live pointer: a screen reopened with the pointer
+    /// elsewhere must not keep the latched hover skin.
+    #[test]
+    fn footer_highlight_follows_the_pointer_not_a_latched_hover() {
+        let (width, height) = (1920.0, 1080.0);
+        let mut state = state();
+        let (open_folder, done) = state.frame(width, height).footer();
+        // The stale latch the bug report describes: `hovered == Done` while the
+        // pointer is nowhere near it.
+        state.hovered = Some(PackHit::Done);
+        state.pointer = Some((2.0, 2.0));
+        let mut list = UiDrawList::new();
+        state.render(width, height, UiLang::En, &mut list);
+        let button_color = |rect: UiRect, list: &UiDrawList| {
+            list.commands.iter().find_map(|command| match command {
+                UiCommand::FillRect {
+                    rect: painted,
+                    color,
+                } if *painted == rect => Some(*color),
+                _ => None,
+            })
+        };
+        assert_eq!(button_color(done, &list), Some(palette::BUTTON));
+        assert_eq!(button_color(open_folder, &list), Some(palette::BUTTON));
+
+        // With the pointer over `Done` it highlights, and only it.
+        state.hover_at((done.x + 3) as f32, (done.y + 3) as f32, width, height);
+        let mut hovered = UiDrawList::new();
+        state.render(width, height, UiLang::En, &mut hovered);
+        assert_eq!(button_color(done, &hovered), Some(palette::BUTTON_HOVER));
+        assert_eq!(button_color(open_folder, &hovered), Some(palette::BUTTON));
     }
 }

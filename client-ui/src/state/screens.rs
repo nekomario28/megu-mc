@@ -654,14 +654,30 @@ impl AdvancementTab {
         }
     }
 
-    /// Bilingual tab label (every JA glyph covered by `font_cjk`).
-    pub fn label(self, lang: UiLang) -> &'static str {
+    /// Vanilla `advancements.<category>.root.title` key the window header
+    /// reads. The shipped language table turns it into
+    /// `Minecraft`/`Nether`/`The End`/`Adventure`/`Husbandry` in `en_us` and
+    /// `Minecraft`/`ネザー`/`ジ・エンド`/`冒険`/`農業` in `ja_jp`, so no tab
+    /// name is transcribed here.
+    pub const fn title_key(self) -> &'static str {
         match self {
-            Self::Story => tr(lang, "Story", "ストーリー"),
-            Self::Nether => tr(lang, "Nether", "ネザー"),
-            Self::TheEnd => tr(lang, "The End", "ジ・エンド"),
-            Self::Adventure => tr(lang, "Adventure", "アドベンチャー"),
-            Self::Husbandry => tr(lang, "Husbandry", "のうぎょう"),
+            Self::Story => "advancements.story.root.title",
+            Self::Nether => "advancements.nether.root.title",
+            Self::TheEnd => "advancements.end.root.title",
+            Self::Adventure => "advancements.adventure.root.title",
+            Self::Husbandry => "advancements.husbandry.root.title",
+        }
+    }
+
+    /// `en_us` value of [`title_key`](Self::title_key), used only when no
+    /// language table is loaded (headless layout, pre-asset boot).
+    pub const fn default_title(self) -> &'static str {
+        match self {
+            Self::Story => "Minecraft",
+            Self::Nether => "Nether",
+            Self::TheEnd => "The End",
+            Self::Adventure => "Adventure",
+            Self::Husbandry => "Husbandry",
         }
     }
 }
@@ -725,6 +741,15 @@ pub struct AdvancementNode {
     pub done: usize,
     /// Total required criteria count.
     pub criteria_total: usize,
+    /// Icon item resource id from the display's `icon` slot
+    /// (`minecraft:grass_block`); painted through `UiCommand::ItemIcon` the
+    /// way vanilla's `AdvancementWidget.draw` blits `DisplayInfo.getIcon()`.
+    /// `None` when the wire slot is empty.
+    pub icon_item_id: Option<String>,
+    /// Background texture resource location from the display flags' `0x01`
+    /// bit (`minecraft:textures/gui/advancements/backgrounds/stone.png`).
+    /// Only the five tab roots carry one.
+    pub background: Option<String>,
 }
 
 impl AdvancementNode {
@@ -790,6 +815,143 @@ impl AdvancementsState {
             }
         }
         (completed, total)
+    }
+}
+
+/// Vanilla 1.21.1 `StatsScreen` tabs — `stat.generalButton`,
+/// `stat.itemsButton`, `stat.mobsButton`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StatisticsTab {
+    /// `Stats.CUSTOM` counters (`stat.minecraft.<path>`).
+    #[default]
+    General,
+    /// Block and item counters (`mined`, `crafted`, `used`, `broken`,
+    /// `picked_up`, `dropped`).
+    Items,
+    /// Entity counters (`killed`, `killed_by`).
+    Mobs,
+}
+
+impl StatisticsTab {
+    /// All three tabs in vanilla button order.
+    pub const ALL: [Self; 3] = [Self::General, Self::Items, Self::Mobs];
+
+    /// Vanilla footer-button translation key.
+    pub const fn button_key(self) -> &'static str {
+        match self {
+            Self::General => "stat.generalButton",
+            Self::Items => "stat.itemsButton",
+            Self::Mobs => "stat.mobsButton",
+        }
+    }
+
+    /// `en_us` caption of [`button_key`](Self::button_key), used only when no
+    /// language table is loaded.
+    pub const fn default_label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Items => "Items",
+            Self::Mobs => "Mobs",
+        }
+    }
+
+    /// Tab that lists `stat_type` rows, from the `minecraft:stat_type`
+    /// registry name the wire category id resolves to. `None` for an unknown
+    /// (modded) stat type, which the caller reports instead of filing the row
+    /// under an invented tab.
+    pub fn from_stat_type(stat_type: &str) -> Option<Self> {
+        let path = stat_type.strip_prefix("minecraft:").unwrap_or(stat_type);
+        match path {
+            "custom" => Some(Self::General),
+            "mined" | "crafted" | "used" | "broken" | "picked_up" | "dropped" => Some(Self::Items),
+            "killed" | "killed_by" => Some(Self::Mobs),
+            _ => None,
+        }
+    }
+}
+
+/// One row of the [`Screen::Statistics`] list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatisticRow {
+    /// Vanilla `stat_type.minecraft.<path>` key describing the counter
+    /// (`Times Mined`); empty for `custom` rows, whose label is the subject.
+    pub stat_type_key: String,
+    /// Translation key of the row label — `stat.minecraft.deaths` for a
+    /// custom stat, `block.minecraft.dirt` / `item.minecraft.diamond` for an
+    /// item counter, `entity.minecraft.zombie` for a mob counter.
+    pub label_key: String,
+    /// Registry-derived `en_us` label, used when the active language table has
+    /// no entry for `label_key`.
+    pub label: String,
+    /// Vanilla tab that lists the row.
+    pub tab: StatisticsTab,
+    /// Counter value.
+    pub value: i64,
+}
+
+/// Vanilla 1.21.1 `StatsScreen` geometry. The screen is vanilla
+/// `HeaderAndFooterLayout(33, 58)` over a full-width 14-px-row list, with the
+/// tab buttons and the `Done` button in the footer.
+pub const STATS_HEADER_H: i32 = 33;
+pub const STATS_FOOTER_H: i32 = 58;
+pub const STATS_ROW_H: i32 = 14;
+pub const STATS_TAB_W: i32 = 120;
+pub const STATS_DONE_W: i32 = 200;
+/// Scrollbar gutter `AbstractSelectionList` reserves on the right edge.
+pub const STATS_SCROLLBAR_W: i32 = 6;
+
+/// State backing [`Screen::Statistics`] (`StatsScreen`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatisticsState {
+    /// Active vanilla tab.
+    pub tab: StatisticsTab,
+    /// Every synced row across the three tabs, sorted by label.
+    pub entries: Vec<StatisticRow>,
+    /// First visible row of the active tab.
+    pub scroll: i32,
+}
+
+impl StatisticsState {
+    /// Replace the synced rows. The active tab is kept while it still has
+    /// rows, so a stats refresh does not yank the player to another tab.
+    pub fn sync(&mut self, mut entries: Vec<StatisticRow>) {
+        entries.sort_by(|a, b| {
+            (a.tab as u8, a.label.to_lowercase(), a.stat_type_key.as_str()).cmp(&(
+                b.tab as u8,
+                b.label.to_lowercase(),
+                b.stat_type_key.as_str(),
+            ))
+        });
+        if self.entries == entries {
+            // A refresh that changed nothing keeps the player's tab and scroll.
+            return;
+        }
+        self.entries = entries;
+        self.scroll = 0;
+        if self.tab_rows(self.tab).is_empty() {
+            self.tab = StatisticsTab::ALL
+                .into_iter()
+                .find(|tab| !self.tab_rows(*tab).is_empty())
+                .unwrap_or_default();
+        }
+    }
+
+    /// Rows of `tab`, in list order.
+    pub fn tab_rows(&self, tab: StatisticsTab) -> Vec<&StatisticRow> {
+        self.entries.iter().filter(|row| row.tab == tab).collect()
+    }
+
+    /// Switch tabs, resetting the scroll like vanilla's `setActiveList`.
+    pub fn set_tab(&mut self, tab: StatisticsTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll = 0;
+        }
+    }
+
+    /// Scroll the active tab's list by `delta` rows, clamped to `limit`.
+    pub fn scroll_by(&mut self, delta: i32, limit: i32) {
+        self.scroll = (self.scroll + delta).clamp(0, limit.max(0));
     }
 }
 

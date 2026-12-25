@@ -316,17 +316,19 @@ impl GpuApp {
                 materials,
             ));
         }
-        let mut meshes: Vec<crate::renderer::TexturedEntityBerMesh<'_>> = Vec::with_capacity(
-            entity_refs.len()
-                + ber_refs.len()
-                + animated_ber_refs.len()
-                + cache.contact_shadow_quads.len()
-                + cache.vanilla_shadow_quads.len(),
-        );
+        let mut meshes: Vec<crate::renderer::TexturedEntityBerMesh<'_>> =
+            Vec::with_capacity(entity_refs.len() + ber_refs.len() + animated_ber_refs.len());
         // Additive, lightmap-free entity overlays: `armorEntityGlint` foil on
         // the armor shells and the `eyes` layers the appearance facts flagged.
         // Neither may ride the lit stream above — the glint sheet is opaque
         // and both render types write additively without a light map.
+        //
+        // `RenderType.ENTITY_SHADOW` rides the same draw list on its own lane:
+        // it is alpha-composited rather than additive, but it is equally
+        // lightmap-free (vanilla feeds `getBrightness` into the vertex colour
+        // itself) and equally untexturable by the lit stream, which has no
+        // alpha lane — a shadow quad there was a solid dark square under every
+        // mob instead of `misc/shadow.png`'s disc.
         let mut additive_overlays: Vec<crate::entity_overlay_pass::EntityAdditiveOverlay<'_>> =
             Vec::new();
         // `SlimeOuterLayer` (`gpa`) facts for the `entity_translucent` lit
@@ -425,16 +427,25 @@ impl GpuApp {
         }
         cache.translucent_shell_refs = translucent_shell_refs;
         for (shadow_mesh, tint) in &cache.contact_shadow_quads {
-            // Positions are already world-space (`floor_top + 0.015`), so
-            // the staging origin stays at zero. A shadow has no entity to
-            // sample for, so it keeps the per-quad centroid light.
-            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None, None));
+            // `contact_shadow_quad_mesh` folded the shadow's alpha into an
+            // achromatic albedo tint (`1 - a` on all three channels, since the
+            // lit stream has no alpha lane). `RenderType.ENTITY_SHADOW` wants
+            // the alpha itself: the quad's unit UVs span `misc/shadow.png`, so
+            // the sheet supplies the radial shape and the strength scales it.
+            let strength = 1.0 - (tint[0] + tint[1] + tint[2]) / 3.0;
+            additive_overlays.push(crate::entity_overlay_pass::entity_shadow_overlay(
+                shadow_mesh,
+                [0.0, 0.0, 0.0, strength],
+            ));
         }
-        for (shadow_mesh, tint) in &cache.vanilla_shadow_quads {
-            // Same world-space/zero-origin staging as the contact shadows;
-            // the darkness rides `tint_index`'s packed-RGB lane, so the
-            // mesh-level tint stays white.
-            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None, None));
+        for (shadow_mesh, _) in &cache.vanilla_shadow_quads {
+            // `renderShadowPart`'s cell darkness rides each quad's packed-RGB
+            // `tint_index` word, which the shadow lane decodes per quad; the
+            // mesh-level strength stays at full and the sheet shapes the rest.
+            additive_overlays.push(crate::entity_overlay_pass::entity_shadow_overlay(
+                shadow_mesh,
+                [0.0, 0.0, 0.0, 1.0],
+            ));
         }
         for (held_mesh, tint, light) in &cache.held_item_meshes {
             // World-space quads — the entity yaw and hand offset are baked
@@ -782,6 +793,10 @@ impl GpuApp {
         live.poll(camera.position, planes.as_ref().map_or(&[][..], |p| &p[..]));
         if matches!(live.status, SessionStatus::Failed(_)) {
             return Vec::new();
+        }
+        if self.ui.screen == Screen::Statistics {
+            let (rows, _) = super::ui_action::statistic_rows(live);
+            self.ui.statistics.sync(rows);
         }
         // Vanilla `Screen.getBackgroundMusic`: the win/credits screen asks
         // `MusicManager` for `MUSIC_CREDITS`. The session owns the manager, so

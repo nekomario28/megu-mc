@@ -450,6 +450,8 @@ fn advancements_screen_switches_tabs_and_selects_nodes() {
                 y: 0.0,
                 done: 1,
                 criteria_total: 1,
+                icon_item_id: None,
+                background: None,
             },
             AdvancementNode {
                 key: "minecraft:nether/root".into(),
@@ -463,6 +465,8 @@ fn advancements_screen_switches_tabs_and_selects_nodes() {
                 y: 0.0,
                 done: 0,
                 criteria_total: 1,
+                icon_item_id: None,
+                background: None,
             },
         ],
         Some(AdvancementTab::Story),
@@ -483,4 +487,55 @@ fn advancements_screen_switches_tabs_and_selects_nodes() {
     assert_eq!(ui.advancements.active_tab, AdvancementTab::Nether);
     assert_eq!(ui.advancements.tab_progress(AdvancementTab::Story), (1, 1));
     assert_eq!(ui.advancements.tab_progress(AdvancementTab::Nether), (0, 1));
+}
+
+/// `StatsScreen` opens from the pause menu, its footer tabs switch the list and
+/// `Escape` closes back to the screen that opened it — vanilla
+/// `Screen.onClose` returning to the pause menu.
+#[test]
+fn statistics_screen_switches_tabs_and_closes_back_to_pause() {
+    let mut ui = UiState::default();
+    ui.statistics.sync(vec![
+        StatisticRow {
+            stat_type_key: String::new(),
+            label_key: "stat.minecraft.deaths".into(),
+            label: "Number of Deaths".into(),
+            tab: StatisticsTab::General,
+            value: 3,
+        },
+        StatisticRow {
+            stat_type_key: "stat_type.minecraft.killed".into(),
+            label_key: "entity.minecraft.zombie".into(),
+            label: "Zombie".into(),
+            tab: StatisticsTab::Mobs,
+            value: 7,
+        },
+    ]);
+    ui.screen = Screen::Pause;
+    ui.open_statistics();
+    assert_eq!(ui.screen, Screen::Statistics);
+    // The first non-empty tab is the default when the active one has no rows.
+    assert_eq!(ui.statistics.tab, StatisticsTab::General);
+
+    ui.render(1280, 720);
+    let mobs_tab = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::StatisticsTab(StatisticsTab::Mobs))
+        .expect("Mobs tab is painted")
+        .rect;
+    let _ = ui.handle_input(UiInputEvent::Click {
+        x: mobs_tab.x + 2,
+        y: mobs_tab.y + 2,
+    });
+    assert_eq!(ui.statistics.tab, StatisticsTab::Mobs);
+    assert_eq!(ui.statistics.tab_rows(StatisticsTab::Mobs).len(), 1);
+
+    // A short list has nothing to scroll.
+    assert_eq!(ui.statistics_scroll_limit(240), 0);
+    ui.scroll_menu(40);
+    assert_eq!(ui.statistics.scroll, 0);
+
+    let _ = ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape));
+    assert_eq!(ui.screen, Screen::Pause);
 }

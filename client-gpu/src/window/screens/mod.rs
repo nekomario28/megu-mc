@@ -400,6 +400,18 @@ impl GpuApp {
         // nothing (text payloads recycle inside the list). The command
         // stream is identical to `self.ui.render(w, h)` — the
         // fingerprint below feeds the same dirty-check either way.
+        // `PackSelectionScreen` paints its backdrop from `Minecraft.level !=
+        // null` and derives every row/button highlight from the live pointer, so
+        // both travel into the screen state here. Without the pointer sync a
+        // reopened screen kept the white `Done` hover skin the last time the
+        // cursor was over it, until the mouse moved again.
+        if self.ui.screen == Screen::ResourcePacks {
+            let (mouse_x, mouse_y) = self.mouse_pos;
+            self.ui
+                .resource_packs
+                .hover_at(mouse_x as f32, mouse_y as f32, w as f32, h as f32);
+            self.ui.resource_packs.set_in_world(self.live.is_some());
+        }
         self.ui.render_into_with_gui_atlas(
             w,
             h,

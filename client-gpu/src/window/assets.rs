@@ -1051,6 +1051,10 @@ impl GpuApp {
     ) {
         renderer.upload_gui_sprite_atlas(&assets.gui_atlas);
         renderer.upload_world_env_assets(&assets.world_assets);
+        // `RenderType.ENTITY_SHADOW` binds `misc/shadow.png` standalone, so the
+        // entity overlay lane needs its own upload even though the sheet is
+        // catalogued among the `misc` overlays above.
+        renderer.set_entity_shadow_texture(&assets.world_assets);
         renderer.upload_destroy_stage_textures(&assets.world_assets);
         renderer.upload_entity_texture_atlas(&assets.entity_atlas);
         renderer.upload_particle_texture_atlas(&assets.particle_atlas);

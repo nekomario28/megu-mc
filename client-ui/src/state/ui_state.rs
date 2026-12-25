@@ -6,7 +6,7 @@ use super::hud::{HudState, ModSyncEntry, ModSyncPromptState, StartupTimeline};
 use super::screens::{
     AdvancementsState, AvailableLocale, CommandBlockState, DisconnectedScreenState,
     FriendsScreenState, JigsawBlockState, MenuScrollState, MultiplayerScreenState,
-    SingleplayerState, StructureBlockState,
+    SingleplayerState, StatisticsState, StructureBlockState,
 };
 use super::settings_session::{SettingsTransaction, UiSettings};
 use super::settings_visual::{
@@ -143,6 +143,8 @@ pub struct UiState {
     pub jigsaw_block: JigsawBlockState,
     /// The [`Screen::Advancements`] 5-tab node-graph tree state.
     pub advancements: AdvancementsState,
+    /// The [`Screen::Statistics`] `StatsScreen` rows and active tab.
+    pub statistics: StatisticsState,
 
     /// The crash being shown on [`Screen::CrashRecovery`].
     pub crash: Option<CrashContext>,
@@ -327,6 +329,7 @@ impl Default for UiState {
             structure_block: StructureBlockState::default(),
             jigsaw_block: JigsawBlockState::default(),
             advancements: AdvancementsState::default(),
+            statistics: StatisticsState::default(),
             crash: None,
             crash_sent: false,
             support_url: String::new(),

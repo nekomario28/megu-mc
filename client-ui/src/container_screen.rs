@@ -43,12 +43,28 @@ pub const INVENTORY_PAPER_DOLL_H: i32 = 70;
 /// `AbstractContainerScreen.titleLabelX` — where `renderLabels` puts the menu
 /// title, in panel-local GUI pixels.
 pub const VANILLA_TITLE_X: i32 = 8;
+/// `InventoryScreen.<init>` overrides `titleLabelX` to `97`; `titleLabelY`
+/// stays `VANILLA_TITLE_Y` and `renderLabels` draws this title alone.
+pub const INVENTORY_TITLE_X: i32 = 97;
 /// `AbstractContainerScreen.titleLabelY` (`topPos + 6`).
 pub const VANILLA_TITLE_Y: i32 = 6;
 /// `AbstractContainerScreen.inventoryLabelY` is `imageHeight - 94`, so the
 /// `container.inventory` caption keeps that distance from the panel's bottom
 /// edge on every panel height (furnace 72, hopper 39, beacon 125).
 pub const VANILLA_INVENTORY_LABEL_INSET: i32 = 94;
+/// `InventoryMenu`'s empty armour-well silhouettes in `SLOT_IDS` order (`HEAD`,
+/// `CHEST`, `LEGS`, `FEET`) — the `Slot.getNoItemIcon()` keys
+/// `AbstractContainerScreen.renderSlot` blits as 16×16. No extractor emits a
+/// per-slot `no_item_icon` fact yet, so the keys are pinned here in the enum's
+/// own order and picked through the slot's transported [`SlotKind`].
+const EMPTY_ARMOR_SLOT_ICONS: [&str; 4] = [
+    "item/empty_armor_slot_helmet",
+    "item/empty_armor_slot_chestplate",
+    "item/empty_armor_slot_leggings",
+    "item/empty_armor_slot_boots",
+];
+/// `InventoryMenu.EMPTY_ARMOR_SLOT_SHIELD` — the offhand well's silhouette.
+const EMPTY_OFFHAND_SLOT_ICON: &str = "item/empty_armor_slot_shield";
 const EMPTY_SLOT_INDEX: i16 = -999;
 const PLAYER_INVENTORY_COLS: i16 = 9;
 
@@ -114,15 +130,11 @@ const PLAYER_HOTBAR_OFFSET: i32 = PLAYER_INVENTORY_ROWS as i32 * SLOT_SIZE + PLA
 /// (`leftPos = (guiScaledWidth - imageWidth) / 2`) and every rectangle then
 /// rides the `guiScale` projection. Megu's UI pipeline is device-pixel —
 /// [`UiRect`] tessellates 1:1 (`tessellate_draw_list_full_into` ignores its
-/// viewport arguments) — so exactly one seam converts, and this type is it.
-///
-/// The painter asks for [`Self::logical_w`]/[`Self::logical_h`] and maps its
-/// finished list back with [`Self::to_device_rect`]; the pointer is mapped in
-/// with [`Self::to_logical_point`] before any hit test. Both directions are
-/// methods of the same value, so the panel a player sees and the slot a click
-/// lands on cannot drift apart. The pre-fix code handed the raw framebuffer to
-/// the painter *as if* it were gui-scaled, which shrinks the whole panel to
-/// `1/guiScale` of vanilla's size and leaves the text at 9 physical pixels.
+/// viewport arguments) — so exactly one seam converts, and this type is it:
+/// the painter asks for [`Self::logical_w`]/[`Self::logical_h`] and maps its
+/// list back with [`Self::to_device_rect`], the pointer comes in through
+/// [`Self::to_logical_point`], so the panel a player sees and the slot a click
+/// lands on cannot drift apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuiSpace {
     logical_w: i32,
@@ -1926,18 +1938,21 @@ pub fn is_recipe_book_widget(id: i32) -> bool {
 /// Book-panel-local widget geometry.
 ///
 /// The panel *origin* is Vanilla's (`RecipeBookComponent` panel, shifted per
-/// `updateScreenPosition`); the widget offsets inside it are this module's
-/// fixed layout of the Vanilla widget set — tabs down the left edge, search
-/// field plus craftable filter across the top right, the 4×5 recipe grid in
-/// the middle and the two page buttons on the bottom row. They are layout
-/// geometry only: no recipe, category or item membership lives here.
+/// `updateScreenPosition`); the widget offsets inside it are this module's fixed
+/// layout of the Vanilla widget set — tabs down the left edge, search field plus
+/// craftable filter across the top right, the 4×5 recipe grid in the middle and
+/// the two page buttons on the bottom row. They are layout geometry only: no
+/// recipe, category or item membership lives here.
 mod book_layout {
-    /// Category tab column: `x`, first `y`, `(w, h)` and the row pitch.
-    pub const TAB_X: i32 = 0;
-    pub const TAB_Y0: i32 = 6;
-    pub const TAB_W: i32 = 22;
-    pub const TAB_H: i32 = 25;
-    pub const TAB_STEP: i32 = 26;
+    /// `RecipeBookComponent.updateTabs`: the tab column sits 30 px left of the
+    /// book panel, first row 3 px below its top, every tab a 35×27
+    /// `RecipeBookTabButton` on a 27-px pitch, the selected one 2 px further left.
+    pub const TAB_X: i32 = -30;
+    pub const TAB_X_SELECTED: i32 = -32;
+    pub const TAB_Y0: i32 = 3;
+    pub const TAB_W: i32 = 35;
+    pub const TAB_H: i32 = 27;
+    pub const TAB_STEP: i32 = 27;
     /// Search field, right of the tab column.
     pub const SEARCH_X: i32 = 24;
     pub const SEARCH_Y: i32 = 6;
@@ -2489,9 +2504,19 @@ impl ContainerScreenState {
     }
 
     fn recipe_book_tab_rect(&self, book: UiRect, index: usize) -> UiRect {
+        // `RecipeBookTabButton` paints the selected tab 2 px further left.
+        let selected = self
+            .recipe_book
+            .as_ref()
+            .is_some_and(|state| state.selected_tab == index);
+        let x = if selected {
+            book_layout::TAB_X_SELECTED
+        } else {
+            book_layout::TAB_X
+        };
         content_rect(
             book,
-            book_layout::TAB_X,
+            x,
             book_layout::TAB_Y0 + index as i32 * book_layout::TAB_STEP,
             book_layout::TAB_W,
             book_layout::TAB_H,
@@ -2637,9 +2662,6 @@ impl ContainerScreenState {
             });
         }
         let panel = self.recipe_book_panel_rect(viewport_w, viewport_h)?;
-        if !panel.contains(x, y) {
-            return None;
-        }
         // Every hit test resolves through `&self` rect helpers first, so the
         // mutable borrow of the book below is the only one live.
         let search = self.recipe_book_search_rect(panel);
@@ -2648,6 +2670,10 @@ impl ContainerScreenState {
             let tabs = self.recipe_book.as_ref()?.tabs.len();
             (0..tabs).find(|index| self.recipe_book_tab_rect(panel, *index).contains(x, y))
         };
+        // The tab column is docked *left* of the panel, so it hits the book too.
+        if tab_hit.is_none() && !panel.contains(x, y) {
+            return None;
+        }
         let page_hit = {
             if self.recipe_book.as_ref()?.page_count() > 1 {
                 [false, true]
@@ -3408,9 +3434,8 @@ impl ContainerScreenState {
     /// Panel rectangle in GUI units, centered in a GUI-unit viewport.
     ///
     /// `fot.aT_`: `leftPos = (guiScaledWidth - imageWidth) / 2` with integer
-    /// division, so an odd remainder truncates exactly as vanilla does. The
-    /// viewport clamp is the pre-existing small-window guard (filed as
-    /// `SCR-CONT-EMPTY-1`), not part of the gui-scale contract.
+    /// division, so an odd remainder truncates exactly as vanilla does; the
+    /// viewport clamp is the small-window guard `SCR-CONT-EMPTY-1`.
     ///
     /// A `BookViewScreen` never centers vertically: `BookViewScreen.render`
     /// blits its page frame at `y = 2` whatever the viewport height, so the
@@ -3836,10 +3861,7 @@ impl ContainerScreenState {
     /// The anchor is the cursor, not the hovered slot: `GuiGraphics`
     /// `renderTooltip` passes the frame's `mouseX`/`mouseY` straight into the
     /// static positioner, which offsets by `+12/-12` and only corrects the
-    /// right and bottom edges. The retired search — slot-relative candidates
-    /// filtered against the slot grid, then a 16 px scan — never produced
-    /// vanilla's rectangle, and owning the position separately from the
-    /// pointer is what let painting and hit-testing use different spaces.
+    /// right and bottom edges.
     pub fn tooltip_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<UiRect> {
         let item = self.tooltip_item()?;
         let (mx, my) = self.pointer?;
@@ -3949,21 +3971,20 @@ impl ContainerScreenState {
             );
             return;
         }
-        // `true` while the jar panel sprite paints: every vector overlay then
-        // yields to the artwork the texture already carries (slot wells, the
-        // station arrow/flame/pipes outlines and Vanilla's baked lettering),
-        // and only data-bearing overlays and Vanilla's own pixel fills are
-        // emitted on top.
+        // `true` while the jar panel sprite paints: every vector overlay yields
+        // to the artwork the texture already carries (slot wells, the station
+        // arrow/flame/pipes outlines and Vanilla's baked lettering), and only
+        // data-bearing overlays and Vanilla's own pixel fills are emitted on top.
         let skinned = panel_uv.is_some();
         self.draw_panel_backdrop(panel, panel_uv, vw, vh, out);
-        // `RecipeBookComponent` renders after the container background and
-        // before the slot contents of the same frame.
+        // `RecipeBookComponent` renders after the container background and before
+        // the slot contents of the same frame.
         self.draw_recipe_book(viewport_w, viewport_h, atlas, out);
         if viewport_w < self.panel_size().0 || viewport_h < self.panel_size().1 {
             return;
         }
         let layout = self.layout(viewport_w, viewport_h);
-        self.draw_slots(&layout, panel_uv, out);
+        self.draw_slots(&layout, panel_uv, atlas, out);
         self.draw_property_bars(&layout, skinned, out);
         self.draw_menu_buttons(&layout, out);
         self.draw_station_chrome(panel, skinned, atlas, out);
@@ -3993,14 +4014,11 @@ impl ContainerScreenState {
     /// Vector paper-doll fallback for the vanilla `InventoryScreen` black
     /// preview well (`26..75, 8..78`).
     ///
-    /// Vanilla draws no flat portrait here: `InventoryScreen.renderBg` renders
-    /// the live entity model through
-    /// `renderEntityInInventoryFollowsMouse`, which the host repeats inside
-    /// [`Self::inventory_paper_doll_rect_device`]. The jar panel already
-    /// carries the well's black backdrop, so the skinned path paints nothing
-    /// at all — the same split `creative_screen` uses for its preview well —
-    /// and this mannequin is strictly the no-skin fallback that keeps the
-    /// standalone 2D UI legible.
+    /// Vanilla draws no flat portrait: `InventoryScreen.renderBg` renders the
+    /// live entity model through `renderEntityInInventoryFollowsMouse`, which
+    /// the host repeats inside [`Self::inventory_paper_doll_rect_device`], so
+    /// the skinned path paints nothing at all and this mannequin is strictly
+    /// the no-skin fallback that keeps the standalone 2D UI legible.
     fn draw_inventory_paper_doll(&self, panel: UiRect, skinned: bool, out: &mut UiDrawList) {
         if skinned {
             return;
@@ -4119,19 +4137,22 @@ impl ContainerScreenState {
         }
         if panel.w >= 20 && panel.h >= 12 {
             let clipped = clip_text(&self.title, (panel.w as i32 - 12).max(0));
-            // `AbstractContainerScreen.renderLabels`: the title at
-            // `(titleLabelX, titleLabelY)` = `(8, 6)` in `0x404040`.
+            // `renderLabels` puts the title at `(titleLabelX, titleLabelY)`.
+            let inventory_screen = self.screen_kind() == MenuScreenKind::Inventory;
+            let title_x = [VANILLA_TITLE_X, INVENTORY_TITLE_X][usize::from(inventory_screen)];
             out.text(
-                panel.x + VANILLA_TITLE_X,
+                panel.x + title_x,
                 panel.y + VANILLA_TITLE_Y,
                 1,
                 palette::TEXT_DARK,
                 clipped,
             );
-            // …and `container.inventory` on every screen with a player
-            // inventory, at `inventoryLabelY = imageHeight - 94`.
+            // …and `container.inventory` at `inventoryLabelY = imageHeight - 94`,
+            // but never on `InventoryScreen`, whose `renderLabels` draws the
+            // crafting title alone.
             let label_y = panel.h as i32 - VANILLA_INVENTORY_LABEL_INSET;
-            if self.schema.has_player_inventory && label_y > VANILLA_TITLE_Y + 10 {
+            let labelled = !inventory_screen && self.schema.has_player_inventory;
+            if labelled && label_y > VANILLA_TITLE_Y + 10 {
                 out.text(
                     panel.x + VANILLA_TITLE_X,
                     panel.y + label_y,
@@ -4148,15 +4169,15 @@ impl ContainerScreenState {
         &self,
         layout: &ContainerLayout,
         panel_uv: Option<GuiSpriteUv>,
+        atlas: Option<&GuiSpriteAtlas>,
         out: &mut UiDrawList,
     ) {
         let ghost_cells = self.ghost_recipe_cells();
         for slot in &layout.slots {
             let item = self.slots.get(slot.index as usize).cloned();
             let hovered = self.hovered_slot == Some(slot.index as usize);
-            // The authentic container texture already carries Vanilla's slot
-            // artwork. Opaque procedural wells are strictly a no-skin
-            // fallback; overpainting them would obscure the texture.
+            // The authentic texture carries Vanilla's slot artwork already;
+            // opaque procedural wells are strictly the no-skin fallback.
             if panel_uv.is_none() {
                 out.fill_rect(slot.rect, palette::SLOT);
             }
@@ -4170,11 +4191,9 @@ impl ContainerScreenState {
             }
             match item {
                 Some(item) if !item.is_empty() => self.draw_stack(slot.rect, &item, out),
-                // An empty slot stays empty: Vanilla's container textures carry
-                // only the recessed well (and, for the armour/offhand slots,
-                // a grey silhouette baked into `container/inventory.png`), so
-                // nothing here may invent a demo stack.
-                _ => self.draw_empty_slot(slot, out),
+                // An empty slot carries Vanilla's own `getNoItemIcon` silhouette
+                // when the menu has one, and never an invented demo stack.
+                _ => self.draw_empty_slot(slot, atlas, out),
             }
             self.draw_drag_ghost(slot, out);
             if let Some(ingredient) = ghost_cells.get(&slot.index) {
@@ -4229,12 +4248,38 @@ impl ContainerScreenState {
         }
     }
 
-    /// Crafter disable cross of a slot with no stack.
+    /// An empty slot's own marks: Vanilla's `getNoItemIcon` silhouette on the
+    /// `InventoryMenu` armour/offhand wells, then `CrafterScreen`'s disabled
+    /// cross, which no panel texture carries.
     ///
-    /// Vanilla paints no empty-slot placeholder of its own beyond the well
-    /// artwork, so the only mark left here is `CrafterScreen`'s disabled
-    /// cross, which the panel texture does not carry.
-    fn draw_empty_slot(&self, slot: &UiSlotRect, out: &mut UiDrawList) {
+    /// Only [`MenuScreenKind::Inventory`] carries silhouettes — they belong to
+    /// `InventoryMenu`'s own slot instances, and the armour piece is the slot's
+    /// position in the schema's `SLOT_IDS`-ordered armour column, never a
+    /// hardcoded menu index. `renderSlot` blits the sprite at the slot origin as
+    /// 16×16; no vector stand-in exists, so a missing one leaves the well bare.
+    fn draw_empty_slot(
+        &self,
+        slot: &UiSlotRect,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
+        if self.screen_kind() == MenuScreenKind::Inventory {
+            let icon = match slot.kind {
+                SlotKind::Offhand => Some(EMPTY_OFFHAND_SLOT_ICON),
+                SlotKind::Armor => self
+                    .schema
+                    .container_slots
+                    .iter()
+                    .filter(|def| def.kind == SlotKind::Armor)
+                    .position(|def| def.index == slot.index)
+                    .and_then(|ordinal| EMPTY_ARMOR_SLOT_ICONS.get(ordinal))
+                    .copied(),
+                _ => None,
+            };
+            if let Some(key) = icon {
+                draw_named_sprite(out, atlas, key, UiRect::new(slot.rect.x, slot.rect.y, 16, 16));
+            }
+        }
         let disabled = self.schema.menu_id == 7 && self.is_crafter_slot_disabled(slot.index as usize);
         if !disabled {
             return;
@@ -4252,10 +4297,9 @@ impl ContainerScreenState {
     /// `(56, 36, 14, k+1)` and the cook arrow into `(79, 34, l+1, 16)`, and
     /// `BrewingStandScreen.renderBg` blits the bubble column into
     /// `(97, 16, 9, p)` and the fuel bar into `(60, 44, n, 4)`. A bordered
-    /// `ProgressBar` there would paint over the panel's own outline, so the
-    /// skinned path emits the fill span alone; the empty background and border
-    /// remain the no-skin fallback (and the only path for modded gauges, which
-    /// have no texture to carry them).
+    /// `ProgressBar` would paint over the panel's outline, so the skinned path
+    /// emits the fill span alone; the background and border stay the no-skin
+    /// fallback and the only path for modded gauges.
     fn draw_property_bars(&self, layout: &ContainerLayout, skinned: bool, out: &mut UiDrawList) {
         for bar in &layout.bars {
             if skinned {
@@ -4275,13 +4319,10 @@ impl ContainerScreenState {
     /// bar, cooldown curtain) of one slot stack.
     ///
     /// `fot.a(fhz, cuq, int x, int y, ..)` hands the *slot origin* straight to
-    /// `renderItem`, which paints the 16×16 icon there; the 18×18 well art is
-    /// baked at `(x-1, y-1)` into the container texture. The old `+2` inset put
-    /// the icon two pixels past that (six with the retired content pad).
-    ///
-    /// `AbstractContainerScreen.renderSlot` (`fot.a(fhz, crq)`, 461–473) then
-    /// feeds that same origin to `GuiGraphics.renderItemDecorations`, so no
-    /// decoration offset is re-derived here.
+    /// `renderItem` (its 18×18 well art is baked at `(x-1, y-1)` into the
+    /// container texture), and `AbstractContainerScreen.renderSlot`
+    /// (`fot.a(fhz, crq)`, 461–473) feeds that same origin to
+    /// `GuiGraphics.renderItemDecorations`, so no offset is re-derived here.
     fn draw_stack(&self, rect: UiRect, item: &UiItemStack, out: &mut UiDrawList) {
         let icon = UiRect::new(rect.x, rect.y, 16, 16);
         if item.namespaced_id.is_empty() {
@@ -4357,16 +4398,12 @@ impl ContainerScreenState {
         render_item_decorations(out, icon, 1, &decorations);
     }
 
-    /// Tooltip frame with pixel-clipped, row-budgeted lines. Every row carries
-    /// Vanilla's drop shadow: `ClientTextTooltip.renderText` (`fqm`) calls
-    /// `Font.drawInBatch(component, x, y, -1, true, …)`.
     /// Paint the vanilla recipe book: the 20×18 toggle on the container panel
     /// and, while open, the 147×166 book panel docked one pixel left of it.
     ///
-    /// The widgets come from the packed `textures/gui/recipe_book.png` sheet and
-    /// the `gui/sprites/recipe_book/*` sprites when the host atlas carries them;
-    /// the vector fallbacks below are the observable degraded path, never the
-    /// normal one for a loaded vanilla asset set.
+    /// The widgets come from the `gui/sprites/recipe_book/*` sprites when the
+    /// host atlas carries them; the vector fallback below is the observable
+    /// degraded path, never the normal one for a loaded vanilla asset set.
     fn draw_recipe_book(
         &self,
         viewport_w: f32,
@@ -4402,7 +4439,8 @@ impl ContainerScreenState {
         let Some(panel) = self.recipe_book_panel_rect(viewport_w, viewport_h) else {
             return;
         };
-        if !draw_named_sprite(out, atlas, "recipe_book", panel) {
+        // `RECIPE_BOOK_LOCATION` cropped to its 147×166 panel, never the sheet.
+        if !draw_named_sprite(out, atlas, "recipe_book/panel", panel) {
             draw_frame(out, panel, palette::PANEL, palette::PANEL_BORDER);
         }
         let lang = self.ui_language;
@@ -4426,9 +4464,11 @@ impl ContainerScreenState {
                     },
                     selected,
                 );
+                // The sprite path carries `RecipeBookTabButton`'s category icon,
+                // which needs the `RecipeBookCategories.itemIcons` extractor.
+                let label = clip_text(&tab.label, rect.w as i32 - 4);
+                out.text(rect.x + 2, rect.y + 8, 1, palette::TEXT_DARK, label);
             }
-            let label = clip_text(&tab.label, rect.w as i32 - 4);
-            out.text(rect.x + 2, rect.y + 8, 1, palette::TEXT_DARK, label);
         }
         // Search field and the craftable-only toggle.
         let search = self.recipe_book_search_rect(panel);
@@ -4944,13 +4984,10 @@ pub fn vanilla_item_cooldown_curtain(icon: UiRect, gui_px: u32, fraction: f32) -
 /// `icon` is the 16×16 `renderItem` origin (`Slot.x`/`Slot.y`,
 /// `HotbarLayout`'s icon rect) — never a slot well or a hotbar cell. `gui_px`
 /// is how many draw-list units one GUI pixel spans: `1` for
-/// [`ContainerScreenState`], whose rects are gui-scaled logical pixels until
-/// [`GuiSpace::to_device_rect`], and the GUI scale for a caller that already
-/// works in device pixels.
-///
-/// Paint order is the bytecode's own: count (59–90), durability bar
-/// (91–168), cooldown curtain (171–272) — the curtain therefore lies *on top
-/// of* the durability bar, not under it.
+/// [`ContainerScreenState`], whose rects are logical until
+/// [`GuiSpace::to_device_rect`], and the GUI scale for a caller already in
+/// device pixels. Paint order is the bytecode's own: count (59–90), durability
+/// bar (91–168), cooldown curtain (171–272).
 pub fn render_item_decorations(
     out: &mut UiDrawList,
     icon: UiRect,
@@ -6485,15 +6522,13 @@ impl ContainerScreenState {
         self.drag_click(slot, button)
     }
 
-    /// Finish a drag. Fewer than two collected slots falls back to the
-    /// vanilla normal click (pickup with the drag kind as click type);
-    /// two or more distribute `floor(carried / slots)` (kind 0), `1`
-    /// (kind 1) or `getMaxStackSize()` (kind 2) into each collected slot,
-    /// leaving the indivisible remainder on the cursor.
-    ///
-    /// A one-slot clone drag is vanilla's no-op: `cpu.java`'s END branch
-    /// re-runs `doClick(slot, quickcraftType, PICKUP)` and the `PICKUP` arm
-    /// rejects button 2, so nothing is placed.
+    /// Finish a drag. Fewer than two collected slots falls back to the vanilla
+    /// normal click (pickup with the drag kind as click type); two or more
+    /// distribute `floor(carried / slots)` (kind 0), `1` (kind 1) or
+    /// `getMaxStackSize()` (kind 2) into each collected slot, leaving the
+    /// indivisible remainder on the cursor. A one-slot clone drag is vanilla's
+    /// no-op: `cpu.java`'s END branch re-runs `doClick(slot, quickcraftType,
+    /// PICKUP)` and the `PICKUP` arm rejects button 2, so nothing is placed.
     pub fn drag_end(&mut self) -> Option<ClickWindowAction> {
         let drag = self.drag_mode.take()?;
         match drag.slots.len() {
@@ -6978,6 +7013,24 @@ impl InventorySortState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `E`-key inventory schema the inventory render tests open.
+    static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
+        menu_id: 255,
+        name: "minecraft:inventory",
+        screen: MenuScreenKind::Inventory,
+        panel_w: 176.0,
+        panel_h: 166.0,
+        container_slots: &[],
+        has_player_inventory: true,
+        inventory_start: 9,
+        slot_count: 46,
+        inventory_origin_x: 8,
+        inventory_origin_y: 84,
+        buttons: &[],
+        property_bars: &[],
+        recipe_book: Some(RecipeBookKind::Crafting),
+    };
 
     #[test]
     fn slot_grid_geometry_uses_vanilla_row_major_pitch() {
@@ -7990,12 +8043,9 @@ mod tests {
 
     #[test]
     fn empty_workstation_slots_paint_no_demo_items() {
-        // Vanilla renders no placeholder stack in an empty workstation slot —
-        // only the well artwork (and, on the armour/offhand wells, the grey
-        // silhouette baked into `container/inventory.png`). The retired
-        // `ghost_item` table used to put an iron sword in the anvil, iron ore
-        // and coal in the furnace and a netherite template trio in the
-        // smithing table.
+        // Vanilla renders no placeholder stack in an empty workstation slot:
+        // only the well artwork, and an `InventoryMenu` well additionally
+        // carries `getNoItemIcon`'s silhouette.
         for menu_id in [8u32, 9, 10, 11, 12, 13, 14, 21, 22, 24] {
             let screen = ContainerScreenState::new(menu_schema(menu_id).unwrap(), 1, 0, "Station");
             let mut list = UiDrawList::new();
@@ -8097,25 +8147,10 @@ mod tests {
 
     #[test]
     fn skinned_inventory_leaves_the_preview_well_to_the_panel_and_the_3d_rig() {
-        static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
-            menu_id: 255,
-            name: "minecraft:inventory",
-            screen: MenuScreenKind::Inventory,
-            panel_w: 176.0,
-            panel_h: 166.0,
-            container_slots: &[],
-            has_player_inventory: true,
-            inventory_start: 9,
-            slot_count: 46,
-            inventory_origin_x: 8,
-            inventory_origin_y: 84,
-            buttons: &[],
-            property_bars: &[],
-            recipe_book: Some(RecipeBookKind::Crafting),
-        };
         let screen = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
+        let panel = screen.panel_rect(320.0, 240.0);
         let well = content_rect(
-            screen.panel_rect(320.0, 240.0),
+            panel,
             INVENTORY_PAPER_DOLL_X,
             INVENTORY_PAPER_DOLL_Y,
             INVENTORY_PAPER_DOLL_W,
@@ -8133,6 +8168,12 @@ mod tests {
         let mut skinned = UiDrawList::new();
         screen.render_with_atlas(320.0, 240.0, None, &vanilla_panel_atlas(255), &mut skinned);
         assert!(!paints_well(&skinned), "the panel already blits the well");
+
+        // `InventoryScreen.renderLabels`: the crafting title at `titleLabelX = 97`
+        // is the only label — no `container.inventory` caption under it.
+        let labels = text_commands(&skinned);
+        assert_eq!(labels.len(), 1, "the crafting title is the only label");
+        assert_eq!(labels[0].0, panel.x + INVENTORY_TITLE_X);
 
         // No atlas: the vector fallback keeps the well and a legible portrait.
         let mut fallback = UiDrawList::new();
@@ -8215,22 +8256,6 @@ mod tests {
 
     #[test]
     fn inventory_paper_doll_rect_only_present_on_inventory_screen() {
-        static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
-            menu_id: 255,
-            name: "minecraft:inventory",
-            screen: MenuScreenKind::Inventory,
-            panel_w: 176.0,
-            panel_h: 166.0,
-            container_slots: &[],
-            has_player_inventory: true,
-            inventory_start: 9,
-            slot_count: 46,
-            inventory_origin_x: 8,
-            inventory_origin_y: 84,
-            buttons: &[],
-            property_bars: &[],
-            recipe_book: Some(RecipeBookKind::Crafting),
-        };
         let inv = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
         let panel = inv.panel_rect(320.0, 240.0);
         let rect = inv
@@ -8323,36 +8348,11 @@ mod tests {
     #[test]
     fn player_inventory_shift_click_swaps_main_and_hotbar_not_crafting_grid() {
         static INV_SLOTS: &[SlotDef] = &[
-            SlotDef {
-                index: 0,
-                x: 154,
-                y: 28,
-                kind: SlotKind::Output,
-            },
-            SlotDef {
-                index: 1,
-                x: 98,
-                y: 18,
-                kind: SlotKind::Input,
-            },
-            SlotDef {
-                index: 2,
-                x: 116,
-                y: 18,
-                kind: SlotKind::Input,
-            },
-            SlotDef {
-                index: 3,
-                x: 98,
-                y: 36,
-                kind: SlotKind::Input,
-            },
-            SlotDef {
-                index: 4,
-                x: 116,
-                y: 36,
-                kind: SlotKind::Input,
-            },
+            SlotDef::new(0, 154, 28, SlotKind::Output),
+            SlotDef::new(1, 98, 18, SlotKind::Input),
+            SlotDef::new(2, 116, 18, SlotKind::Input),
+            SlotDef::new(3, 98, 36, SlotKind::Input),
+            SlotDef::new(4, 116, 36, SlotKind::Input),
         ];
         static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
             menu_id: 255,

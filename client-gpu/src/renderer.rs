@@ -1637,6 +1637,27 @@ pub struct GpuRenderer {
     entity_atlas_texture: wgpu::Texture,
     /// Additive, lightmap-free entity overlay lane (`armorEntityGlint` + `eyes`).
     entity_overlay_pass: crate::entity_overlay_pass::EntityOverlayPass,
+    /// `state_sprites` rows [`Self::set_block_state_face_sprites`] appends past
+    /// the last block state, carrying vanilla's fluid sheets: `block/water_still`
+    /// on Up/Down and `block/water_flow` on the sides, and the lava pair.
+    ///
+    /// Vanilla resolves a `Layer::Fluid` quad's sprite from the *fluid*, not
+    /// from the block whose cell the fluid sits in
+    /// (`LiquidBlockRenderer.getBlockSprite(FluidState)`; the block's own sprite
+    /// is never consulted for a fluid face). A submerged seagrass or kelp cell
+    /// still packs the host block's `state_id`, so its water surface used to
+    /// resolve `seagrass` out of `state_sprites` and paint a solid block
+    /// texture across the water. These two rows are the fix's authoritative
+    /// target: `terrain_streaming` rewrites every `Layer::Fluid` vertex's
+    /// `state_id` to the row of its own fluid before upload. The sprite *ids*
+    /// come from the uploaded atlas, so a resource pack that replaces
+    /// `block/water_still` moves the row with it.
+    ///
+    /// `None` when the loaded atlas has no such sprites (a jar-less or
+    /// degraded install); the vertex keeps the host block's sprite then, exactly
+    /// as before.
+    water_fluid_state_id: Option<u32>,
+    lava_fluid_state_id: Option<u32>,
     /// `RenderType.lightning()` lane — untextured additive bolt quads.
     entity_fx_pass: crate::entity_fx_pass::EntityFxPass,
     /// Wall clock (seconds) the glint texture matrix scrolls on. Staged by
@@ -1682,47 +1703,6 @@ pub struct GpuRenderer {
 /// Byte stride of one sprite's `SpriteFrame` slot in the `atlas_rects`
 /// table (a `rect` vec4 plus the `anim` aux vec4).
 const ATLAS_SPRITE_FRAME_BYTES: u64 = 32;
-
-#[test]
-fn packed_grass_tint_is_top_only_and_atlas_magnification_is_nearest() {
-    let sampler = block_atlas_sampler();
-    assert_eq!(sampler.mag_filter, wgpu::FilterMode::Nearest);
-    assert_eq!(sampler.min_filter, wgpu::FilterMode::Nearest);
-    assert_eq!(sampler.mipmap_filter, wgpu::MipmapFilterMode::Linear);
-    // Audit TF-2: no sampled LOD past vanilla's `Options.mipmapLevels` default.
-    assert_eq!(sampler.lod_max_clamp, 4.0);
-    for face in Direction::ALL {
-        let mask = face_tint_mask(FACE_TINT_GRASS_TOP, face);
-        assert_eq!(mask == 0, face == Direction::Up, "{face:?}");
-        assert_eq!(face_tint_mask(0, face), 0);
-    }
-}
-
-/// Audit TF-1: the face table spends bit 30 on vanilla `RenderType.cutoutMipped`
-/// (`LeavesBlock` only) next to bit 31's tint suppression, so the sprite index
-/// keeps the low 30 bits and the "no sprite" sentinel cannot collide with the
-/// flag.
-#[test]
-fn cutout_mipped_material_bit_stays_outside_the_sprite_index() {
-    assert_eq!(FACE_CUTOUT_MIPPED, 0x02);
-    assert_eq!(CUTOUT_MIPPED_FACE, 0x4000_0000);
-    assert_eq!(SPRITE_INDEX_MASK, 0x3fff_ffff);
-    assert_eq!(NO_FACE_SPRITE, SPRITE_INDEX_MASK);
-    assert_eq!(
-        face_cutout_mipped_mask(FACE_CUTOUT_MIPPED),
-        CUTOUT_MIPPED_FACE
-    );
-    assert_eq!(face_cutout_mipped_mask(0), 0);
-    // Grass-tinted and mipped flags compose without dropping either bit, and a
-    // real sprite id survives the mask.
-    let word = 42
-        | face_tint_mask(FACE_TINT_GRASS_TOP, Direction::North)
-        | face_cutout_mipped_mask(FACE_CUTOUT_MIPPED);
-    assert_eq!(word & SPRITE_INDEX_MASK, 42);
-    assert_ne!(word & section_geometry::UNTINTED_FACE, 0);
-    assert_ne!(word & CUTOUT_MIPPED_FACE, 0);
-    assert_ne!(word & SPRITE_INDEX_MASK, NO_FACE_SPRITE);
-}
 
 // ---------------------------------------------------------------------------
 // SHADER_F16 half-precision fragment variants (capability-gated)

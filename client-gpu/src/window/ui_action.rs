@@ -232,6 +232,8 @@ impl GpuApp {
                                 y: adv.y,
                                 done,
                                 criteria_total: adv.criteria_total,
+                                icon_item_id: adv.icon_item_id.clone(),
+                                background: adv.background.clone(),
                             }
                         })
                         .collect();
@@ -248,11 +250,26 @@ impl GpuApp {
                 self.set_cursor_grab(false);
             }
             UiAction::ShowStatistics => {
-                let stats = self.live.as_ref().map_or_else(
-                    || "Statistics: no live session".to_owned(),
-                    LiveSession::statistics_summary,
-                );
-                self.status_line(stats);
+                // Vanilla `StatsScreen`: lower the session's `award_stats`
+                // counters into rows the screen paints, and ask the server for
+                // its full counter book (`client_command` REQUEST_STATS) when a
+                // session is up — the screen shows whatever already synced.
+                let (rows, unresolved) = self
+                    .live
+                    .as_ref()
+                    .map(statistic_rows)
+                    .unwrap_or_default();
+                self.ui.statistics.sync(rows);
+                if unresolved > 0 {
+                    self.status_line(format!(
+                        "Statistics: {unresolved} counters use a stat type this build cannot name"
+                    ));
+                }
+                if let Some(live) = self.live.as_mut() {
+                    live.request_statistics();
+                }
+                self.ui.open_statistics();
+                self.set_cursor_grab(false);
             }
             UiAction::OpenShaderOptions => {
                 self.open_shader_options();
@@ -812,4 +829,100 @@ impl GpuApp {
         };
         live.dispatch_workstation_action(&action);
     }
+}
+
+/// Protocol-767 registries the statistics screen resolves row labels from.
+///
+/// `ProtocolTable::v767_builtin` is rebuilt per call, so the screen keeps one
+/// table for the process: `minecraft:stat_type` gives a counter its tab,
+/// `minecraft:custom_stat` / `minecraft:block` / `minecraft:item` /
+/// `minecraft:entity_type` give it its label key.
+fn statistics_registry() -> &'static megu_proto::table::ProtocolTable {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<megu_proto::table::ProtocolTable> = OnceLock::new();
+    TABLE.get_or_init(megu_proto::table::ProtocolTable::v767_builtin)
+}
+
+/// Display fallback for a registry name when the language table has no entry:
+/// the resource path in title case (`interact_with_lectern` →
+/// `Interact With Lectern`). Vanilla would localize the row through
+/// `StatisticRow::label_key`; this only keeps the list readable before assets
+/// load.
+fn registry_fallback_label(id: &str) -> String {
+    let path = id.rsplit_once(':').map_or(id, |(_, path)| path);
+    let mut out = String::with_capacity(path.len());
+    for word in path.split(['_', '/', '.']).filter(|word| !word.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+/// Lower the session's `award_stats` counters into `StatsScreen` rows.
+///
+/// The wire category is a `minecraft:stat_type` registry id and the statistic
+/// is an id in that type's own registry, so every tab and label comes from
+/// registry data. Counters whose ids this build cannot name are counted and
+/// reported instead of being filed under an invented tab.
+pub(in crate::window) fn statistic_rows(live: &LiveSession) -> (Vec<megu_ui::state::StatisticRow>, usize) {
+    use megu_ui::state::{StatisticRow, StatisticsTab};
+
+    let table = statistics_registry();
+    let mut rows = Vec::with_capacity(live.world.statistics.len());
+    let mut unresolved = 0usize;
+    for (&(category, statistic), &value) in &live.world.statistics {
+        let Some(stat_type) = u32::try_from(category)
+            .ok()
+            .and_then(|id| table.registry_name("minecraft:stat_type", id))
+        else {
+            unresolved += 1;
+            continue;
+        };
+        let Some(tab) = StatisticsTab::from_stat_type(stat_type) else {
+            unresolved += 1;
+            continue;
+        };
+        let Ok(stat_id) = u32::try_from(statistic) else {
+            unresolved += 1;
+            continue;
+        };
+        let type_path = stat_type.strip_prefix("minecraft:").unwrap_or(stat_type);
+        // `custom` counters live in `minecraft:custom_stat`; every other stat
+        // type counts a block/item or an entity registry entry.
+        let registry = match (type_path, tab) {
+            ("custom", _) => "minecraft:custom_stat",
+            (_, StatisticsTab::Mobs) => "minecraft:entity_type",
+            _ => "minecraft:item",
+        };
+        let Some(subject) = table.registry_name(registry, stat_id) else {
+            unresolved += 1;
+            continue;
+        };
+        let (label_key, stat_type_key) = if type_path == "custom" {
+            (format!("stat.{subject}"), String::new())
+        } else if tab == StatisticsTab::Mobs {
+            (format!("entity.{subject}"), format!("stat_type.{stat_type}"))
+        } else if table.registry_id("minecraft:block", subject).is_some() {
+            (
+                format!("block.{subject}"),
+                format!("stat_type.{stat_type}"),
+            )
+        } else {
+            (format!("item.{subject}"), format!("stat_type.{stat_type}"))
+        };
+        rows.push(StatisticRow {
+            stat_type_key,
+            label_key,
+            label: registry_fallback_label(subject),
+            tab,
+            value: i64::from(value),
+        });
+    }
+    (rows, unresolved)
 }

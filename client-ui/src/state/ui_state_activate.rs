@@ -379,6 +379,9 @@ impl UiState {
         if let Some(actions) = self.activate_technical_blocks(id) {
             return actions;
         }
+        if let Some(actions) = self.activate_statistics(id) {
+            return actions;
+        }
         if let Some(actions) = self.activate_overlays(id) {
             return actions;
         }
@@ -801,6 +804,33 @@ impl UiState {
                 Vec::new()
             }
             WidgetId::AdvancementsDone => self.back_action(),
+            _ => return None,
+        })
+    }
+
+    /// `StatsScreen` interactions: the three footer tabs, the row pager and the
+    /// footer `Done` (vanilla `onClose` → the screen that opened it).
+    pub(super) fn activate_statistics(&mut self, id: WidgetId) -> Option<Vec<UiAction>> {
+        Some(match id {
+            WidgetId::StatisticsTab(tab) => {
+                self.statistics.set_tab(tab);
+                Vec::new()
+            }
+            WidgetId::StatisticsDone => self.back_action(),
+            WidgetId::StatisticsListUp | WidgetId::StatisticsListDown => {
+                let logical_h = self.statistics_logical_h();
+                let limit = self.statistics_scroll_limit(logical_h) as i32;
+                let page = (self.statistics_visible_rows(logical_h).1
+                    - self.statistics_visible_rows(logical_h).0)
+                    .max(1) as i32;
+                let dir = if id == WidgetId::StatisticsListUp {
+                    -page
+                } else {
+                    page
+                };
+                self.statistics.scroll_by(dir, limit);
+                Vec::new()
+            }
             _ => return None,
         })
     }

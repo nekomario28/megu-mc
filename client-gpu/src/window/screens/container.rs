@@ -273,8 +273,17 @@ impl GpuApp {
             22 => "container.smoker",
             23 => "container.cartography_table",
             24 => "container.stonecutter",
-            u32::MAX => "container.inventory",
+            // `InventoryScreen.<init>` builds its title component from
+            // `container.crafting` and `renderLabels` draws that title alone, so
+            // window 0 is never titled `container.inventory` — that key is the
+            // lower caption on the *other* screens.
+            PLAYER_INVENTORY_MENU_ID => "container.crafting",
             _ => return fallback.to_owned(),
+        };
+        // The `E`-key inventory carries no `container.inventory` fallback either.
+        let fallback = match menu_id {
+            PLAYER_INVENTORY_MENU_ID => "Crafting",
+            _ => fallback,
         };
         self.vanilla_runtime_assets
             .as_ref()
@@ -1202,11 +1211,17 @@ impl GpuApp {
         let Some(space) = space else {
             return;
         };
+        // The active locale is a frame input like the pointer: every container
+        // label (`container.inventory`, the book's search hint, tooltips) and
+        // the recipe-book tab row read it, so it lands on the screen before the
+        // painter runs instead of staying frozen on `UiLang::En`.
+        let lang = self.ui.lang();
         if let Some(screen) = self
             .container_screen
             .as_mut()
             .filter(|_| !self.container_suspended_for_recipe)
         {
+            screen.set_ui_language(lang);
             // The tooltip anchor and the cooldown wipe are frame inputs from
             // the same owners the HUD reads: the physical pointer mapped in by
             // `GuiSpace`, and the live session's cooldown fractions.

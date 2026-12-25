@@ -4,7 +4,7 @@
 use crate::state::{
     CREATE_BLOCK_H, CREATE_FOOTER_GAP, Screen, UiLang, UiState, WidgetId,
 };
-use crate::draw::{UiRect, palette as pal, UiCommand};
+use crate::draw::{UiColor, UiRect, palette as pal, UiCommand};
 use super::*;
 use crate::layout::menu_worlds::WorldListLayout;
 
@@ -219,6 +219,10 @@ fn advancements_screen_renders_five_tabs_connectors_frames_and_tooltip() {
                 y: 0.0,
                 done: 1,
                 criteria_total: 1,
+                icon_item_id: Some("minecraft:grass_block".into()),
+                background: Some(
+                    "minecraft:textures/gui/advancements/backgrounds/stone.png".into(),
+                ),
             },
             AdvancementNode {
                 key: "minecraft:story/mine_stone".into(),
@@ -232,6 +236,8 @@ fn advancements_screen_renders_five_tabs_connectors_frames_and_tooltip() {
                 y: 0.0,
                 done: 0,
                 criteria_total: 1,
+                icon_item_id: Some("minecraft:wooden_pickaxe".into()),
+                background: None,
             },
             AdvancementNode {
                 key: "minecraft:story/cure_zombie_villager".into(),
@@ -245,6 +251,8 @@ fn advancements_screen_renders_five_tabs_connectors_frames_and_tooltip() {
                 y: 1.0,
                 done: 0,
                 criteria_total: 1,
+                icon_item_id: Some("minecraft:wooden_pickaxe".into()),
+                background: None,
             },
         ],
         Some(AdvancementTab::Story),
@@ -266,13 +274,91 @@ fn advancements_screen_renders_five_tabs_connectors_frames_and_tooltip() {
             .count(),
         3
     );
-    // Connector outline + completed fill + tooltip text must be emitted.
+    // Vanilla chrome: the 252x140 window panel, scaled by the GUI scale this
+    // frame paints at (the sprite-less fallback at this resolution).
+    let scale = ui.effective_scale(720).max(1);
+    assert!(
+        draw.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::FillRect { rect, color }
+                if *color == pal::PANEL && rect.w == 252 * scale && rect.h == 140 * scale
+        )),
+        "missing the 252x140 AdvancementsScreen window at scale {scale}"
+    );
+    // The tree's parent link draws vanilla's 3px black outline pass.
     assert!(draw.commands.iter().any(|c| matches!(
         c,
-        UiCommand::FillRect { color, .. } if *color == pal::EFFECT_BENEFICIAL
+        UiCommand::FillRect { rect, color }
+            if *color == pal::PANEL_BORDER && rect.h == 3 * scale && rect.w > 2 * scale
     )));
     assert!(draw.commands.iter().any(|c| matches!(
         c,
         UiCommand::Text { text, .. } if text.contains("Stone Age") && text.contains("Goal")
     )));
+}
+
+#[test]
+fn statistics_screen_paints_vanilla_tabs_rows_and_done() {
+    use crate::state::{StatisticRow, StatisticsTab};
+
+    let mut ui = menu_state(UiLang::En, Screen::Statistics);
+    ui.statistics.sync(vec![
+        StatisticRow {
+            stat_type_key: String::new(),
+            label_key: "stat.minecraft.deaths".into(),
+            label: "Number of Deaths".into(),
+            tab: StatisticsTab::General,
+            value: 12_345,
+        },
+        StatisticRow {
+            stat_type_key: "stat_type.minecraft.mined".into(),
+            label_key: "block.minecraft.stone".into(),
+            label: "Stone".into(),
+            tab: StatisticsTab::Items,
+            value: 3,
+        },
+        StatisticRow {
+            stat_type_key: "stat_type.minecraft.killed".into(),
+            label_key: "entity.minecraft.zombie".into(),
+            label: "Zombie".into(),
+            tab: StatisticsTab::Mobs,
+            value: 4,
+        },
+    ]);
+
+    let (draw, regions) = layout_screen(&ui, 1280, 720);
+    for tab in StatisticsTab::ALL {
+        assert!(
+            regions.iter().any(|r| r.id == WidgetId::StatisticsTab(tab)),
+            "missing {tab:?} footer tab"
+        );
+    }
+    assert!(regions.iter().any(|r| r.id == WidgetId::StatisticsDone));
+    // The list background is vanilla's `rgba(0,0,0,112)` box.
+    assert!(draw.commands.iter().any(|c| matches!(
+        c,
+        UiCommand::FillRect { color, .. } if *color == UiColor::rgba(0, 0, 0, 112)
+    )));
+    // General is the default tab: its label paints left and its value right
+    // with vanilla's grouped-thousands format.
+    assert!(draw
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiCommand::Text { text, .. } if text.contains("Number of Deaths"))));
+    assert!(draw
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiCommand::Text { text, .. } if text.contains("12,345"))));
+
+    // Switching tabs swaps the list contents.
+    ui.statistics.set_tab(StatisticsTab::Mobs);
+    let (draw, _) = layout_screen(&ui, 1280, 720);
+    assert!(draw
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiCommand::Text { text, .. } if text.contains("Zombie"))));
+    assert!(!draw
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiCommand::Text { text, .. } if text.contains("Number of Deaths"))));
 }

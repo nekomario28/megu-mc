@@ -1681,6 +1681,16 @@ impl GpuApp {
                     self.toggle_advancements();
                     return;
                 }
+                if self.ui.screen == Screen::Statistics {
+                    for action in self
+                        .ui
+                        .handle_input(UiInputEvent::KeyPressed(UiKey::Escape))
+                    {
+                        self.apply_ui_action(&action, event_loop);
+                    }
+                    self.maybe_regrab();
+                    return;
+                }
                 if self.ui.screen == Screen::InGameHud || self.paused {
                     self.paused = !self.paused;
                     if self.paused {

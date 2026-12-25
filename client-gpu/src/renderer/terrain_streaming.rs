@@ -4,7 +4,82 @@
 
 use super::*;
 
+use megu_client_mesh::{LAVA, WATER};
+
+/// `PackedVertex.attributes` bit lanes `client-port::packed::pack_quad` writes:
+/// bits 13..15 hold the quad's `Layer`, bits 15..17 its `fluid_kind`.
+const ATTR_LAYER_SHIFT: u32 = 13;
+const ATTR_FLUID_SHIFT: u32 = 15;
+const ATTR_LANE_MASK: u32 = 0x3;
+
+/// The `state_sprites` row a fluid face must resolve its sprite from, given the
+/// vertex's `Layer`/`fluid_kind` pair.
+///
+/// `rows` is `(water, lava)` — [`GpuRenderer::water_fluid_state_id`] and
+/// [`GpuRenderer::lava_fluid_state_id`], the rows
+/// [`GpuRenderer::set_block_state_face_sprites`] appended past the last block
+/// state. `None` means "leave the host block's id alone": either the vertex is
+/// not a fluid face, or the loaded atlas never supplied that fluid's sheets, in
+/// which case the previous behaviour (the cell's block sprite) is all that is
+/// available.
+fn fluid_state_row(layer: u32, fluid_kind: u32, rows: [Option<u32>; 2]) -> Option<u32> {
+    if layer != Layer::Fluid as u32 {
+        return None;
+    }
+    if fluid_kind == u32::from(WATER) {
+        rows[0]
+    } else if fluid_kind == u32::from(LAVA) {
+        rows[1]
+    } else {
+        None
+    }
+}
+
+/// [`fluid_state_row`] for an unpacked `Quad` on the shaped-terrain path.
+fn quad_fluid_state_row(quad: &Quad, rows: [Option<u32>; 2]) -> Option<u32> {
+    fluid_state_row(quad.layer as u32, u32::from(quad.fluid_kind), rows)
+}
+
+/// Load every `Layer::Fluid` vertex's `state_id` with its own fluid's row.
+///
+/// Vanilla `LiquidBlockRenderer` resolves a fluid face's sprite from the
+/// `FluidState` (`getBlockSprite(FluidState)`), never from the block the cell
+/// holds, so a waterlogged seagrass, kelp, sugar cane or bubble column paints
+/// `block/water_still` / `block/water_flow` on its water surface. Megu's mesher
+/// packs the cell's *block* `state_id` on those quads, which made the terrain
+/// shader look `seagrass` up in `state_sprites` and paint a solid block texture
+/// across the water. The rows themselves live with the table's owner
+/// ([`GpuRenderer::set_block_state_face_sprites`] appends one per fluid from the
+/// uploaded atlas sprites); this is the single seam that applies them.
+///
+/// `geometry.water` needs nothing: those are the dedicated water-surface pass's
+/// own vertices, which carry world positions and no sprite lookup. A vertex
+/// whose fluid the atlas never supplied keeps the host block's id, which is
+/// exactly what the build has always done.
+fn apply_fluid_state_rows(rows: [Option<u32>; 2], geometry: &mut LiveSectionGeometry) {
+    if rows == [None, None] {
+        return;
+    }
+    for stream in [&mut geometry.opaque, &mut geometry.translucent] {
+        for vertex in stream.iter_mut() {
+            let layer = (vertex.attributes >> ATTR_LAYER_SHIFT) & ATTR_LANE_MASK;
+            let fluid_kind = (vertex.attributes >> ATTR_FLUID_SHIFT) & ATTR_LANE_MASK;
+            if let Some(row) = fluid_state_row(layer, fluid_kind, rows) {
+                vertex.state_id = row;
+            }
+        }
+    }
+}
+
 impl GpuRenderer {
+    /// [`apply_fluid_state_rows`] against this renderer's atlas rows.
+    fn resolve_fluid_layer_state_ids(&self, geometry: &mut LiveSectionGeometry) {
+        apply_fluid_state_rows(
+            [self.water_fluid_state_id, self.lava_fluid_state_id],
+            geometry,
+        );
+    }
+
     /// Upload a meshed scene: quads -> real `megu_client_mesh` packed
     /// vertices -> GPU vertex/index buffers.
     pub fn upload_scene(&mut self, scene: &DemoScene) -> Result<(), RendererError> {
@@ -91,6 +166,9 @@ impl GpuRenderer {
 
         let constant_ambient_light = key.2;
         let mut geometry = ShapedTerrainGeometry::default();
+        // Copied out before the atlas is mutably borrowed below: the fluid rows
+        // are what a `Layer::Fluid` quad's face lookup must use.
+        let fluid_state_rows = [self.water_fluid_state_id, self.lava_fluid_state_id];
         // Split borrows: the sprite table is read while its own dense
         // interned-id memo is written, so no other table can be paired with
         // this cache.
@@ -120,9 +198,16 @@ impl GpuRenderer {
             }
             if let Some(quads) = self.external_unpacked_sections.get(&coord).cloned() {
                 for quad in quads.iter() {
+                    // The unpacked path bakes sprite UVs at conversion time, so
+                    // the fluid row has to be in `state_id` before the face
+                    // lookup — same rule as the packed stream above.
+                    let mut quad = *quad;
+                    if let Some(row) = quad_fluid_state_row(&quad, fluid_state_rows) {
+                        quad.state_id = row;
+                    }
                     append_unpacked_quad(
                         &mut geometry,
-                        quad,
+                        &quad,
                         |state, direction| {
                             state_sprites
                                 .get(state as usize * Direction::ALL.len() + direction as usize)
@@ -148,9 +233,13 @@ impl GpuRenderer {
             }
             if let Some(quads) = world.unpacked_terrain_quads(coord) {
                 for quad in quads {
+                    let mut quad = *quad;
+                    if let Some(row) = quad_fluid_state_row(&quad, fluid_state_rows) {
+                        quad.state_id = row;
+                    }
                     append_unpacked_quad(
                         &mut geometry,
-                        quad,
+                        &quad,
                         |state, direction| {
                             state_sprites
                                 .get(state as usize * Direction::ALL.len() + direction as usize)
@@ -767,6 +856,10 @@ impl GpuRenderer {
         opaque_bucket_ranges: Option<[(u32, u32); DIRECTION_BUCKETS]>,
         mut geometry: LiveSectionGeometry,
     ) {
+        // `Layer::Fluid` faces resolve their sprite from the fluid, not from the
+        // block the cell holds — before anything reads `state_id`, point each
+        // one at its own fluid's row.
+        self.resolve_fluid_layer_state_ids(&mut geometry);
         // Retire the previous residency first: a re-upload may switch a
         // section between the arena and per-section storage.
         if let Some(origin) = self
@@ -1775,5 +1868,109 @@ impl GpuRenderer {
             });
         }
         self.water.as_ref().expect("water ensured")
+    }
+}
+
+#[cfg(test)]
+mod fluid_layer_state_tests {
+    use super::*;
+
+    use megu_client_mesh::NO_FLUID;
+
+    /// One packed vertex in the layout `client-port::packed::pack_quad` writes,
+    /// with the layer and fluid kind in their real bit lanes.
+    fn packed(state_id: u32, layer: Layer, fluid_kind: u8) -> PackedVertex {
+        PackedVertex {
+            position: 0,
+            state_id,
+            attributes: ((layer as u32) << ATTR_LAYER_SHIFT)
+                | (u32::from(fluid_kind) << ATTR_FLUID_SHIFT),
+            tint: 0,
+        }
+    }
+
+    /// A waterlogged cell's water surface packs the **host block's** state id
+    /// (`seagrass`) on a `Layer::Fluid` + `WATER` vertex. Resolving that id
+    /// against `state_sprites` looked the seagrass sprite up and painted it
+    /// across the water; the rewrite has to land the water row instead, and it
+    /// has to leave every non-water vertex alone.
+    #[test]
+    fn waterlogged_water_resolves_the_water_row_not_the_host_block() {
+        // `max_id + 1` of a table whose last block state is 899.
+        let water_row = 900;
+        let host_block_state = 42;
+        let rows = [Some(water_row), None];
+        let mut geometry = LiveSectionGeometry::default();
+        geometry
+            .translucent
+            .push(packed(host_block_state, Layer::Fluid, WATER));
+        // Lava has no row in this atlas: the vertex keeps the host block's id.
+        geometry
+            .opaque
+            .push(packed(host_block_state, Layer::Fluid, LAVA));
+        // A dry cutout plant, and a fluid-layer vertex with no fluid kind, are
+        // both untouched.
+        geometry
+            .opaque
+            .push(packed(host_block_state, Layer::Cutout, NO_FLUID));
+        geometry
+            .opaque
+            .push(packed(host_block_state, Layer::Fluid, NO_FLUID));
+
+        apply_fluid_state_rows(rows, &mut geometry);
+
+        assert_eq!(
+            geometry.translucent[0].state_id, water_row,
+            "a waterlogged cell's water face must sample block/water_still, \
+             never the seagrass sprite its host block names"
+        );
+        assert_eq!(geometry.opaque[0].state_id, host_block_state);
+        assert_eq!(geometry.opaque[1].state_id, host_block_state);
+        assert_eq!(geometry.opaque[2].state_id, host_block_state);
+    }
+
+    /// Both fluids get their own row, and an atlas that supplied neither leaves
+    /// the whole stream byte-identical (`set_block_state_face_sprites` reports
+    /// `None`/`None` for a jar-less or pack-only install).
+    #[test]
+    fn each_fluid_takes_its_own_row_and_a_missing_row_is_a_no_op() {
+        let (water_row, lava_row) = (900, 901);
+        let mut geometry = LiveSectionGeometry::default();
+        geometry.translucent.push(packed(7, Layer::Fluid, WATER));
+        geometry.opaque.push(packed(7, Layer::Fluid, LAVA));
+
+        apply_fluid_state_rows([Some(water_row), Some(lava_row)], &mut geometry);
+        assert_eq!(geometry.translucent[0].state_id, water_row);
+        assert_eq!(geometry.opaque[0].state_id, lava_row);
+
+        let mut untouched = LiveSectionGeometry::default();
+        untouched.translucent.push(packed(7, Layer::Fluid, WATER));
+        apply_fluid_state_rows([None, None], &mut untouched);
+        assert_eq!(untouched.translucent[0].state_id, 7);
+    }
+
+    /// The attribute lanes the rewrite decodes are the ones the packer writes:
+    /// `Layer` at bits 13..15 and `fluid_kind` at bits 15..17.
+    #[test]
+    fn the_attribute_lanes_match_the_packed_vertex_layout() {
+        for layer in [
+            Layer::Opaque,
+            Layer::Cutout,
+            Layer::Translucent,
+            Layer::Fluid,
+        ] {
+            for fluid_kind in [NO_FLUID, WATER, LAVA] {
+                let vertex = packed(0, layer, fluid_kind);
+                assert_eq!(
+                    (vertex.attributes >> ATTR_LAYER_SHIFT) & ATTR_LANE_MASK,
+                    layer as u32
+                );
+                assert_eq!(
+                    (vertex.attributes >> ATTR_FLUID_SHIFT) & ATTR_LANE_MASK,
+                    u32::from(fluid_kind)
+                );
+            }
+        }
+        assert_eq!(Layer::Fluid as u32, 3, "`pack_quad` shifts `as u32`");
     }
 }

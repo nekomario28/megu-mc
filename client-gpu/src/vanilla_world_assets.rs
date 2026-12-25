@@ -81,7 +81,7 @@ impl VanillaColormap {
     }
 }
 
-/// Vanilla full-screen and enchantment overlay categories.
+/// Vanilla full-screen, enchantment and world-decal overlay categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VanillaMiscOverlay {
     EnchantedGlintItem,
@@ -93,10 +93,18 @@ pub enum VanillaMiscOverlay {
     Nausea,
     Underwater,
     Forcefield,
+    /// `textures/misc/shadow.png` — `RenderType.ENTITY_SHADOW`'s decal sheet.
+    ///
+    /// Not a screen overlay like its neighbours: it is the world-space radial
+    /// shadow disc `EntityRenderDispatcher.renderShadow` samples. It lives in
+    /// this catalog because it is a `textures/misc/*` sheet the same
+    /// jar/pack layer decodes, and because the entity overlay lane binds it
+    /// standalone (it never joins the block or entity atlas).
+    EntityShadow,
 }
 
 impl VanillaMiscOverlay {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::EnchantedGlintItem,
         Self::EnchantedGlintEntity,
         Self::Vignette,
@@ -106,6 +114,7 @@ impl VanillaMiscOverlay {
         Self::Nausea,
         Self::Underwater,
         Self::Forcefield,
+        Self::EntityShadow,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -121,6 +130,7 @@ impl VanillaMiscOverlay {
             Self::Nausea => "assets/minecraft/textures/misc/nausea.png",
             Self::Underwater => "assets/minecraft/textures/misc/underwater.png",
             Self::Forcefield => "assets/minecraft/textures/misc/forcefield.png",
+            Self::EntityShadow => "assets/minecraft/textures/misc/shadow.png",
         }
     }
 }
@@ -165,7 +175,7 @@ fn destroy_stage_path(stage: u8) -> &'static str {
     paths[usize::from(stage).min(DESTROY_STAGE_COUNT - 1)]
 }
 
-const ALL_ASSETS: [AssetKey; 27] = [
+const ALL_ASSETS: [AssetKey; 28] = [
     AssetKey::Environment(VanillaEnvTexture::Sun),
     AssetKey::Environment(VanillaEnvTexture::MoonPhases),
     AssetKey::Environment(VanillaEnvTexture::Clouds),
@@ -183,6 +193,7 @@ const ALL_ASSETS: [AssetKey; 27] = [
     AssetKey::Overlay(VanillaMiscOverlay::Nausea),
     AssetKey::Overlay(VanillaMiscOverlay::Underwater),
     AssetKey::Overlay(VanillaMiscOverlay::Forcefield),
+    AssetKey::Overlay(VanillaMiscOverlay::EntityShadow),
     AssetKey::DestroyStage(0),
     AssetKey::DestroyStage(1),
     AssetKey::DestroyStage(2),
@@ -416,6 +427,10 @@ fn procedural_texture(key: AssetKey) -> DecodedRgbaTexture {
                     VanillaMiscOverlay::EnchantedGlintItem
                     | VanillaMiscOverlay::EnchantedGlintEntity,
                 ) => ([155, 80, 210], if checker { 100 } else { 0 }),
+                AssetKey::Overlay(VanillaMiscOverlay::EntityShadow) => (
+                    [0, 0, 0],
+                    entity_shadow_disc_alpha(x, y, width / 2, height / 2),
+                ),
                 AssetKey::Overlay(_) => ([110, 145, 170], if checker { 110 } else { 30 }),
                 AssetKey::DestroyStage(stage) => (
                     [180, 180, 180],
@@ -436,6 +451,44 @@ fn procedural_texture(key: AssetKey) -> DecodedRgbaTexture {
         rgba,
         from_jar: false,
     }
+}
+
+/// Radius, as a fraction of the sheet's half-extent, where `misc/shadow.png`
+/// is still fully opaque — and where its alpha reaches zero.
+///
+/// Measured from the pinned 1.21.1 sheet: 64x64, indexed PNG whose `PLTE` is
+/// entirely `#000000` and whose `tRNS` steps `0..=255` in 32 entries. Binning
+/// the texels by radius puts the last `255` at `0.925` and the first `0` at
+/// `0.975`, so the disc's rim is one 64th of the shadow window wide. These two
+/// numbers are the whole shape of the fallback below — every other channel of
+/// the sheet is constant black.
+const ENTITY_SHADOW_DISC_INNER: f32 = 0.925;
+const ENTITY_SHADOW_DISC_OUTER: f32 = 0.975;
+
+/// Procedural `misc/shadow.png` alpha for one texel: the black radial disc
+/// `EntityRenderDispatcher.renderShadow` samples, reproduced from the measured
+/// rim above. `half_width`/`half_height` are the sheet's center in texels.
+fn entity_shadow_disc_alpha(x: u32, y: u32, half_width: u32, half_height: u32) -> u8 {
+    let half_width = half_width.max(1) as f32;
+    let half_height = half_height.max(1) as f32;
+    let dx = (x as f32 + 0.5 - half_width) / half_width;
+    let dy = (y as f32 + 0.5 - half_height) / half_height;
+    let radius = (dx * dx + dy * dy).sqrt();
+    let coverage = ((ENTITY_SHADOW_DISC_OUTER - radius)
+        / (ENTITY_SHADOW_DISC_OUTER - ENTITY_SHADOW_DISC_INNER))
+        .clamp(0.0, 1.0);
+    (coverage * 255.0).round() as u8
+}
+
+/// The deterministic stand-in for `misc/shadow.png`.
+///
+/// The entity overlay lane binds this before — or, on a jar-less or headless
+/// install, instead of — the client JAR's sheet, so the shadow lane paints
+/// vanilla's radial disc shape rather than a hard square. Whether the real
+/// sheet arrived stays observable through
+/// [`crate::entity_overlay_pass::EntityOverlayPass::shadow_texture_resident`].
+pub fn procedural_entity_shadow_texture() -> DecodedRgbaTexture {
+    procedural_texture(AssetKey::Overlay(VanillaMiscOverlay::EntityShadow))
 }
 
 fn decode_texture(

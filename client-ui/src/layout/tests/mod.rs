@@ -43,6 +43,7 @@ fn menu_screens() -> Vec<(String, Screen)> {
         Screen::StructureBlock,
         Screen::JigsawBlock,
         Screen::Advancements,
+        Screen::Statistics,
     ]
     .into_iter()
     .map(|s| (format!("{s:?}"), s))

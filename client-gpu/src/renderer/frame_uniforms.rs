@@ -63,10 +63,10 @@ impl GpuRenderer {
         // does (`linear_fog_fade`, a multiplier rather than a colour mix) and
         // scrolls its glint on the wall clock rather than on the 20 Hz entity
         // staging cadence, so its matrix is rewritten on every frame that
-        // draws a lane. A frame with no glint, emissive or energy-swirl quad
-        // records no draw at all (`EntityOverlayPass::encode` skips every
-        // empty ring), so its uniform is never sampled and the upload is
-        // skipped instead of paid for.
+        // draws a lane. A frame with no glint, emissive, energy-swirl or
+        // `ENTITY_SHADOW` quad records no draw at all
+        // (`EntityOverlayPass::encode` skips every empty ring), so its uniform
+        // is never sampled and the upload is skipped instead of paid for.
         if self.entity_overlay_frame_uniforms_needed() {
             self.entity_overlay_pass.write_frame_uniforms(
                 &self.ctx.queue,
@@ -94,12 +94,14 @@ impl GpuRenderer {
         }
     }
 
-    /// `true` while any additive overlay lane (armor glint, emissive, energy
-    /// swirl) has quads staged — the only case in which
+    /// `true` while any overlay lane — the three additive ones (armor glint,
+    /// emissive, energy swirl) or the alpha-composited `ENTITY_SHADOW` lane —
+    /// has quads staged, the only case in which
     /// [`crate::entity_overlay_pass::EntityOverlayPass::write_frame_uniforms`]
     /// uploads a uniform something samples.
     pub(in crate::renderer) fn entity_overlay_frame_uniforms_needed(&self) -> bool {
         self.entity_overlay_pass.quad_counts() != (0, 0, 0)
+            || self.entity_overlay_pass.shadow_quad_count() > 0
     }
 
     /// `true` while the lightning lane or either lit beam/shell lane

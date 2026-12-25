@@ -24,7 +24,7 @@ use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue as Json};
 
 use crate::data_v767::{
     V767_BLOCKS, V767_COMPONENTS, V767_CUSTOM_STATS, V767_ENTITY_TYPES, V767_ITEMS, V767_MENUS,
-    V767_PACKETS,
+    V767_PACKETS, V767_STAT_TYPES,
 };
 use crate::data_v777::{V777_COMPONENTS, V777_MENUS, V777_PACKETS};
 use crate::wire::ProtoError;
@@ -203,6 +203,8 @@ impl ProtocolTable {
     /// `blocks_1211.json` asset order. `minecraft:custom_stat` is the server
     /// jar's own `DataGenerator --reports` registry, so the award path resolves
     /// every statistic id from here rather than from a literal.
+    /// `minecraft:stat_type` carries the nine `Stats` stat-type names in
+    /// registry order, so `award_stats`' category id resolves to a name too.
     pub fn v767_builtin() -> Self {
         let mut table = Self::new();
         table.protocol_version = Some(767);
@@ -225,6 +227,10 @@ impl ProtocolTable {
         table.insert_registry(
             "minecraft:custom_stat",
             Registry::from_dense_names(&V767_CUSTOM_STATS),
+        );
+        table.insert_registry(
+            "minecraft:stat_type",
+            Registry::from_dense_names(&V767_STAT_TYPES),
         );
         table
     }

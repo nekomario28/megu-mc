@@ -15,7 +15,7 @@
     "client-gpu/src/item_visuals_3d.rs": 2884,
     "client-gpu/src/post_chain.rs": 2685,
     "client-gpu/src/recipe_ingest.rs": 2894,
-    "client-gpu/src/renderer.rs": 3775,
+    "client-gpu/src/renderer.rs": 3755,
     "client-gpu/src/subworld_render.rs": 7012,
     "client-gpu/src/vanilla_bootstrap.rs": 3226,
     "client-gpu/src/vanilla_font.rs": 2792,

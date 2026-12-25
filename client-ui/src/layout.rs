@@ -62,7 +62,9 @@ pub(crate) use self::menu_multiplayer::{
     embedded_mod_manager, embedded_recipe_browser, embedded_resource_packs, friends, mod_sync,
     mod_sync_prompt, multiplayer,
 };
-pub(crate) use self::menu_technical::{advancements, command_block, jigsaw_block, structure_block};
+pub(crate) use self::menu_technical::{
+    advancements, command_block, jigsaw_block, statistics, structure_block,
+};
 pub(crate) use self::settings_frame::settings;
 pub(crate) use self::settings_rows::{
     graphics_mode_label, onoff,
@@ -223,6 +225,7 @@ pub(crate) fn build_ctx<'a>(
         Screen::StructureBlock => structure_block(&mut ctx),
         Screen::JigsawBlock => jigsaw_block(&mut ctx),
         Screen::Advancements => advancements(&mut ctx),
+        Screen::Statistics => statistics(&mut ctx),
     }
     if state.modal.is_some() {
         ctx.regions.clear();

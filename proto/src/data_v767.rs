@@ -618,6 +618,27 @@ pub const V767_CUSTOM_STATS: [&str; 75] = [
     "minecraft:interact_with_grindstone", "minecraft:target_hit", "minecraft:interact_with_smithing_table",
 ];
 
+/// minecraft:stat_type names, index = protocol id (1.21.1).
+///
+/// `BuiltInRegistries.STAT_TYPE` is filled by `Stats`' own static initializer
+/// (verified against the 1.21.1 client jar: `Stats.<clinit>` registers
+/// `mined`, `crafted`, `used`, `broken`, `picked_up`, `dropped`, `killed`,
+/// `killed_by`, then `custom`), so the dense order below is the registry id
+/// order. `award_stats`' first varint is this id: resolving it here keeps the
+/// Statistics screen's General/Items/Mobs split and its row labels on registry
+/// data instead of a transcribed literal.
+pub const V767_STAT_TYPES: [&str; 9] = [
+    "minecraft:mined",
+    "minecraft:crafted",
+    "minecraft:used",
+    "minecraft:broken",
+    "minecraft:picked_up",
+    "minecraft:dropped",
+    "minecraft:killed",
+    "minecraft:killed_by",
+    "minecraft:custom",
+];
+
 /// Protocol-767 item name by dense registry id.
 pub fn item_name_by_id(id: u32) -> Option<&'static str> {
     V767_ITEMS.get(usize::try_from(id).ok()?).copied()

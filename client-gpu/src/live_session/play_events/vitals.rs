@@ -329,6 +329,21 @@ impl LiveSession {
                 ),
                 None => (String::new(), String::new(), 0, false, 0.0, 0.0),
             };
+            // The display `icon` is a full `Slot`; its registry id resolves
+            // through the pinned item table so the tab/node item icon paints
+            // from the same names the HUD stacks use.
+            let (icon_item_id, background) = match &wire.display {
+                Some(display) => (
+                    decode_item_stack_components(&display.icon_slot_wire)
+                        .ok()
+                        .filter(|(stack, _)| stack.count > 0 && stack.item_id != 0)
+                        .map(|(stack, _)| {
+                            crate::recipe_ingest::item_name_for_id(stack.item_id as u32)
+                        }),
+                    display.background.clone(),
+                ),
+                None => (None, None),
+            };
             self.advancements.insert(
                 wire.key.clone(),
                 LiveAdvancement {
@@ -345,6 +360,8 @@ impl LiveSession {
                         .iter()
                         .map(|group| group.len().max(1))
                         .sum(),
+                    icon_item_id,
+                    background,
                 },
             );
         }
