@@ -10,7 +10,107 @@ pub(in crate::window) mod recipe;
 
 use self::container::*;
 
+/// Which gameplay screen owns the frame.
+///
+/// Vanilla has exactly one screen at a time: a container, the creative
+/// catalog, the book editor, the credits roll, the shader options and every
+/// `UiState` screen are all `Minecraft.screen`. Megu keeps those states in
+/// separate host fields, so this enum is the single answer to "what is
+/// painting right now" and [`GpuApp::transition_to_ui_screen`] is the single
+/// door into a non-HUD [`Screen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum ActiveGameplayScreen {
+    Hud,
+    UiScreen(Screen),
+    Container,
+    Creative,
+    BookEditor,
+    Credits,
+    ShaderOptions,
+}
+
 impl GpuApp {
+    /// The gameplay screen that owns the frame.
+    ///
+    /// Precedence follows vanilla's owner chain: a non-HUD [`Screen`] is the
+    /// top of the stack (and [`Self::transition_to_ui_screen`] keeps any
+    /// gameplay modal from surviving underneath it), then the overlays in the
+    /// order `build_gameplay_overlay` composites them.
+    pub(in crate::window) fn active_gameplay_screen(&self) -> ActiveGameplayScreen {
+        // The retired host-side advancements overlay flag may only ever agree
+        // with the screen: `Screen::Advancements` is the one advancements
+        // state, so a `true` flag without that screen is the double-state
+        // defect this owner exists to make impossible.
+        debug_assert!(
+            !self.advancements_open || self.ui.screen == Screen::Advancements,
+            "`advancements_open` may not outlive `Screen::Advancements`"
+        );
+        if self.ui.screen != Screen::InGameHud {
+            return ActiveGameplayScreen::UiScreen(self.ui.screen);
+        }
+        if self.shader_options_open {
+            return ActiveGameplayScreen::ShaderOptions;
+        }
+        if self.credits_screen.is_some() {
+            return ActiveGameplayScreen::Credits;
+        }
+        if self.book_editor.is_some() {
+            return ActiveGameplayScreen::BookEditor;
+        }
+        if self.creative_inventory.is_some() {
+            return ActiveGameplayScreen::Creative;
+        }
+        if self.container_screen.is_some() {
+            return ActiveGameplayScreen::Container;
+        }
+        ActiveGameplayScreen::Hud
+    }
+
+    /// Close every gameplay modal that is not a [`Screen`].
+    ///
+    /// The single owner for the teardown half of the exclusivity rule. Each
+    /// state closes through its own path rather than being dropped here:
+    /// the container surface through [`Self::close_container_surface`] (it owns
+    /// the `container_close` packet, window `0` for the client-side inventory
+    /// and the server's window id otherwise) and the credits roll through
+    /// [`Self::finish_end_credits_screen`] (it owns the end-of-credits
+    /// acknowledgement). The runtime-menu descriptor goes with the container
+    /// that borrowed it, so a stale `DataSlot` table can never drive a later
+    /// screen on the same id.
+    pub(in crate::window) fn close_all_gameplay_modals(&mut self) {
+        if self.container_screen.is_some() || self.own_inventory_open {
+            self.close_container_surface();
+        }
+        self.close_runtime_menu();
+        self.container_suspended_for_recipe = false;
+        self.close_creative_inventory();
+        self.book_editor = None;
+        if self.credits_screen.is_some() {
+            self.finish_end_credits_screen();
+        }
+        self.shader_options_open = false;
+        self.advancements_open = false;
+        self.maybe_regrab();
+    }
+
+    /// The only door into a non-`InGameHud` [`Screen`].
+    ///
+    /// Vanilla's `Minecraft.setScreen` replaces the one screen; Megu's modals
+    /// live in host fields *beside* `ui.screen`, so a menu that navigated
+    /// without retiring them painted on top of a live container — two screens
+    /// at once. [`Self::close_all_gameplay_modals`] runs before the navigation,
+    /// so no frame can observe the overlap.
+    pub(in crate::window) fn transition_to_ui_screen(&mut self, screen: Screen) {
+        debug_assert_ne!(
+            screen,
+            Screen::InGameHud,
+            "returning to the HUD is not a UI-screen transition"
+        );
+        self.close_all_gameplay_modals();
+        self.ui.navigate(screen);
+        self.maybe_regrab();
+    }
+
     /// `E` opens the window-0 player inventory: a 46-slot
     /// [`ContainerScreenState`] fed by `live.player_inventory`, the mirror
     /// the server's window-0 `container_set_content`/`set_slot` packets
@@ -41,6 +141,12 @@ impl GpuApp {
 
     /// `L` toggles the advancements screen; vanilla announces the screen
     /// through `seen_advancements` on open (`Some(tab)`) and close (`None`).
+    ///
+    /// Opening is a screen transition like any other, so it goes through
+    /// [`Self::transition_to_ui_screen`]: a container, the creative catalog,
+    /// the book editor or the shader options can never stay alive underneath
+    /// the tree. The retired host-side overlay flag is not a second open state
+    /// — `Screen::Advancements` alone decides.
     pub(in crate::window) fn toggle_advancements(&mut self) {
         if self.ui.screen == Screen::Advancements {
             self.ui.navigate(Screen::InGameHud);
@@ -48,13 +154,8 @@ impl GpuApp {
                 live.seen_advancements(None);
             }
             self.maybe_regrab();
-        } else if self.advancements_open {
-            self.advancements_open = false;
-            if let Some(live) = &mut self.live {
-                live.seen_advancements(None);
-            }
-            self.maybe_regrab();
         } else {
+            self.transition_to_ui_screen(Screen::Advancements);
             self.dispatch_ui_action(&UiAction::ShowAdvancements);
         }
     }
@@ -75,13 +176,15 @@ impl GpuApp {
                 if self.ui.screen == Screen::Death {
                     self.ui.update_death(state);
                 } else {
+                    // The death screen is a screen like any other: the
+                    // exclusivity owner retires every gameplay modal first
+                    // (`UiState::show_death` then owns the death state and the
+                    // nav-stack drop).
+                    self.transition_to_ui_screen(Screen::Death);
                     self.ui.show_death(state);
                     self.paused = false;
-                    self.container_screen = None;
-                    self.close_runtime_menu();
                     self.chat_bar = None;
                     self.ui.sign_editor = None;
-                    self.advancements_open = false;
                     self.keys = Keys::default();
                     self.update_ime();
                     self.maybe_regrab();
@@ -148,12 +251,11 @@ impl GpuApp {
         // The Tier-2 mod GUI batch belongs to the session that produced it.
         self.set_gui_bridge_batch(GuiBridgeBatch::default());
         self.singleplayer_server = None;
-        self.container_screen = None;
-        self.close_runtime_menu();
-        self.own_inventory_open = false;
+        // `live` is already gone, so the container/credits paths send nothing;
+        // the teardown is still the exclusivity owner's, not a second copy.
+        self.close_all_gameplay_modals();
         self.chat_bar = None;
         self.ui.sign_editor = None;
-        self.advancements_open = false;
         self.paused = false;
         self.keys = Keys::default();
         self.update_ime();

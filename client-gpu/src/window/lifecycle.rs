@@ -463,9 +463,14 @@ impl GpuApp {
         self.live.as_ref()
     }
 
-    /// `true` while the `L`-key advancements screen or overlay is up.
+    /// `true` while the `L`-key advancements screen is up.
+    ///
+    /// `Screen::Advancements` is the one advancements state. The retired
+    /// host-side overlay flag is deliberately not OR-ed in here: a flag that
+    /// could report the tree open while the HUD owns the frame is exactly the
+    /// second state this owner removes.
     pub fn advancements_open(&self) -> bool {
-        self.advancements_open || self.ui.screen == Screen::Advancements
+        self.ui.screen == Screen::Advancements
     }
 
     /// Status lines surfaced by dispatched actions (join failures, invite
@@ -813,14 +818,13 @@ impl GpuApp {
         self.last_hotbar_item = None;
         self.singleplayer_server = None;
         self.active_singleplayer_world = None;
-        self.container_screen = None;
-        self.close_runtime_menu();
-        self.own_inventory_open = false;
+        // `live` is already gone, so the container and credits paths send
+        // nothing; the teardown still runs through the one exclusivity owner
+        // instead of a second hand-maintained list of host fields.
+        self.close_all_gameplay_modals();
         self.spectator_view = None;
-        self.credits_screen = None;
         self.chat_bar = None;
         self.ui.sign_editor = None;
-        self.advancements_open = false;
         self.paused = false;
         self.keys = Keys::default();
         self.update_ime();

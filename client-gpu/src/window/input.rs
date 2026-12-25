@@ -623,25 +623,18 @@ impl GpuApp {
     }
 
     /// Central ownership check for overlays that suspend world input.
+    ///
+    /// The screen half is [`Self::active_gameplay_screen`] — the single owner of
+    /// "which screen is up" — and the remaining arms are the surfaces that are
+    /// not [`Screen`]s but still own the keyboard: the chat bar, the sign
+    /// editor, the claims map and the bed-sleep overlay.
     pub(in crate::window) fn has_gameplay_modal(&self) -> bool {
-        self.ui.screen != Screen::InGameHud
+        self.active_gameplay_screen() != crate::window::screens::ActiveGameplayScreen::Hud
             || self.paused
-            || self.shader_options_open
             || self.chat_bar.is_some()
-            || self.container_screen.is_some()
-            || self.creative_inventory.is_some()
-            || self.book_editor.is_some()
-            || self.credits_screen.is_some()
             || self.ui.sign_editor.is_some()
-            || self.advancements_open
             || self.ui.claims_ui.is_some()
             || self.live_is_sleeping()
-            || matches!(
-                self.ui.screen,
-                Screen::Settings(SettingsTab::Shaders)
-                    | Screen::ModSyncConsent
-                    | Screen::ModSyncPrompt
-            )
     }
 
     pub(in crate::window) fn clear_gameplay_controls(&mut self) {
@@ -1677,7 +1670,7 @@ impl GpuApp {
                 if self.close_container_surface() {
                     return;
                 }
-                if self.advancements_open || self.ui.screen == Screen::Advancements {
+                if self.advancements_open() {
                     self.toggle_advancements();
                     return;
                 }
@@ -1698,7 +1691,10 @@ impl GpuApp {
                         if let Some(event) = self.input_router.release_held_keys() {
                             self.apply_window_input(event);
                         }
-                        self.ui.navigate(Screen::Pause);
+                        // The pause menu opens through the one transition
+                        // owner, so no container/creative/book/shader surface
+                        // can stay alive underneath it.
+                        self.transition_to_ui_screen(Screen::Pause);
                     } else {
                         for action in self
                             .ui

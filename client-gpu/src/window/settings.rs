@@ -1309,6 +1309,8 @@ impl GpuApp {
     /// claims map, chat bar) *is* that screen, so losing focus with one open
     /// must leave it alone instead of stacking a pause menu behind it — the
     /// two-painters-at-once defect class this invariant exists to kill.
+    /// [`Self::has_gameplay_modal`] is that check and
+    /// [`Self::active_gameplay_screen`] decides its screen half.
     pub(in crate::window) fn pause_for_lost_focus(&mut self) {
         if !self.input_router.debug_chords.pause_on_lost_focus
             || self.paused
@@ -1317,11 +1319,19 @@ impl GpuApp {
         {
             return;
         }
+        // Nothing reaches the pause transition with a screen already up: a
+        // viewport that stopped honouring the guard above would trip here
+        // instead of silently stacking two screens.
+        debug_assert_eq!(
+            self.active_gameplay_screen(),
+            crate::window::screens::ActiveGameplayScreen::Hud,
+            "focus loss must not stack a pause menu behind a gameplay screen"
+        );
         self.paused = true;
         self.camera_controller.set_zoomed(false);
         if let Some(event) = self.input_router.release_held_keys() {
             self.apply_window_input(event);
         }
-        self.ui.navigate(Screen::Pause);
+        self.transition_to_ui_screen(Screen::Pause);
     }
 }

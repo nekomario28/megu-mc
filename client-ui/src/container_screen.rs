@@ -1932,7 +1932,7 @@ pub const BOOK_BUTTON_ID_CELL_BASE: i32 = -300;
 /// over the book never falls through to a slot, but the book painter owns their
 /// faces — the generic menu-button pass must not draw them.
 pub fn is_recipe_book_widget(id: i32) -> bool {
-    (-104..=-100).contains(&id) || id <= BOOK_BUTTON_ID_TAB_BASE
+    id <= BOOK_BUTTON_ID_TOGGLE
 }
 
 /// Book-panel-local widget geometry.

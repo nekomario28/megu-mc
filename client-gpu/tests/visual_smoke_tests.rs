@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! FAST-VISUAL-SMOKE lane: five standalone, high-signal visual smoke tests
-//! that run in milliseconds because four of the five never touch a GPU.
+//! FAST-VISUAL-SMOKE lane: ten standalone, high-signal visual smoke tests
+//! that run in milliseconds each because eight of the ten never touch a GPU.
 //!
 //! Each scene drives the *production* seam a windowed frame uses and asserts a
 //! structural invariant a regression cannot fake:
@@ -29,11 +29,38 @@
 //!   button grid, plus the Vanilla two-column F3 overlay: every line backed by
 //!   an exact `0x90505050` plate, the right column right-aligned on one shared
 //!   edge, and `XYZ:` / `GPU:` painted whole (no clipped tail).
-//! * `smoke_05_gpu_first_person_right_hand_and_terrain` — the only GPU scene:
-//!   one `GpuRenderer` frame over the demo chunk scene with an empty
-//!   right-handed main hand. The arm-on/arm-off pixel diff centroid must land
-//!   strictly in the right half and the bottom-left quadrant must differ on
-//!   zero pixels — the inverted-hand defect, measured in rendered GPU pixels.
+//! * `smoke_05_gpu_first_person_right_hand_and_terrain` — one `GpuRenderer`
+//!   frame over the demo chunk scene with an empty right-handed main hand. The
+//!   arm-on/arm-off pixel diff centroid must land strictly in the right half
+//!   and the bottom-left quadrant must differ on zero pixels — the
+//!   inverted-hand defect, measured in rendered GPU pixels.
+//! * `smoke_06_gpu_title_and_options_vanilla_parity` — the real GPU title
+//!   screen (EN and JA) plus the Options grid over a blurred panorama.
+//! * `smoke_07_survival_inventory_and_recipe_book` — the window-0 player
+//!   inventory through [`ContainerScreenState::render_device`] at GUI scale 3:
+//!   the `container.crafting` title on `InventoryScreen`'s own `(97, 6)` label
+//!   origin and *no* `container.inventory` caption, every empty armour/offhand
+//!   well blitting its `item/empty_armor_slot_*` silhouette, then the same
+//!   screen with the crafting book open — the legacy 147×166
+//!   `recipe_book/panel` crop and five 35×27 category tabs parked at
+//!   `book.x - 30` / `- 32`, never over a container slot.
+//! * `smoke_08_advancements_and_statistics_ja` — `AdvancementsScreen` in
+//!   `ja_jp`: the `advancements/window` crop, the tiled
+//!   `advancements/backgrounds/stone` viewport, real item-icon ids (never a
+//!   fallback letter box) and tab titles straight out of `ja_jp.json`; then
+//!   `StatsScreen` with the `gui.stats` header, the `#,##0` counter list, three
+//!   footer tabs and the centred Done button, none of them overlapping.
+//! * `smoke_09_resource_packs_inworld_icons` — `PackSelectionScreen` over a
+//!   live world: 32×32 icon cells carrying real `pack_icon/vanilla` /
+//!   `misc/unknown_pack` texels (never a blank grey cell), the
+//!   `0xC0101010`→`0xD0101010` scrim, the `inworld_menu_list_background`
+//!   columns, and a Done button that stays un-highlighted with the pointer at
+//!   `(0, 0)`.
+//! * `smoke_10_gpu_f5_player_cape_and_shadow` — a real GPU third-person player
+//!   rig with its cape shell on a grass floor, rendered with and without
+//!   `EntityOverlayLane::EntityShadow`'s `misc/shadow.png` decal under his
+//!   feet: the decal must change ≥50 pixels and the changed pixels' mean luma
+//!   must be *strictly darker*, so the opaque white-square bug cannot return.
 //!
 //! Clean-room contract: the Mojang client JAR and `assets/` store are
 //! *optional local inputs*, discovered through the production resolver
@@ -55,9 +82,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
+use megu_client_gpu::entity_overlay_pass::{entity_shadow_overlay, EntityOverlayLane};
 use megu_client_gpu::live_session::SessionPaths;
 use megu_client_gpu::renderer::{
-    gpu_device_for_test, write_rgba_png, FirstPersonViewmodel, GpuRenderer, OFFSCREEN_FORMAT,
+    gpu_device_for_test, write_rgba_png, FirstPersonViewmodel, GpuRenderer, TexturedEntityBerMesh,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::title_branding::{
     load_title_branding_from_jar, load_title_panorama_assets, splash_transform, title_brand_layout,
@@ -71,18 +100,35 @@ use megu_client_gpu::vanilla_gui_sprites::load_gui_stack;
 use megu_client_gpu::vanilla_i18n_data::{
     discover_session_vanilla_locales, load_session_ui_translations,
 };
-use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
+use megu_client_gpu::vanilla_world_assets::{VanillaMiscOverlay, VanillaWorldAssets};
+use megu_client_gpu::window::PLAYER_INVENTORY_SCHEMA;
 use megu_client_gpu::{build_demo_scene, Camera};
+use megu_client_mesh::entity_rig::{
+    build_entity_rig_mesh_with_pose, cape_shell_mesh, classify_entity_rig, EntityRigPose,
+    PLAYER_ENTITY_TYPE_ID,
+};
+use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
 use megu_client_mesh::RenderBackendPreference;
 use megu_core::ui_contract::SpriteId;
+use megu_ui::container_screen::{
+    ContainerScreenState, GuiSpace, MenuScreenKind, RecipeBookEntry, RecipeBookKind, RecipeBookTab,
+    RecipeBookUiState, SlotKind, INVENTORY_TITLE_X, RECIPE_BOOK_PANEL_H, RECIPE_BOOK_PANEL_W,
+    VANILLA_INVENTORY_LABEL_INSET, VANILLA_TITLE_X, VANILLA_TITLE_Y,
+};
 use megu_ui::draw::{
     build_font_atlas, font_atlas, install_font_atlas, rasterize_draw_list_with_atlas,
     tessellate_draw_list, tessellate_draw_list_full, text_width, GuiSpriteAtlas, GuiSpriteEntry,
-    ItemIconAtlas, UiColor, UiCommand, UiDrawList, UiRect,
+    GuiSpriteUv, ItemIconAtlas, UiColor, UiCommand, UiDrawList, UiRect,
 };
 use megu_ui::hud_widgets::{F3DebugOverlay, DEBUG_BACK, DEBUG_EDGE, DEBUG_TEXT};
+use megu_ui::resource_packs_screen::{
+    PackHit, ResourcePackEntry, ResourcePacksState, INWORLD_MENU_LIST_BACKGROUND_SPRITE,
+    UNKNOWN_PACK_SPRITE_KEY,
+};
 use megu_ui::state::{
-    AvailableLocale, Screen, SettingsLayoutMode, SettingsTab, UiState, VisualStylePreset, WidgetId,
+    AdvancementFrame, AdvancementNode, AdvancementTab, AvailableLocale, Screen, SettingsLayoutMode,
+    SettingsTab, StatisticRow, StatisticsTab, UiLang, UiState, VisualStylePreset, WidgetId,
+    STATS_FOOTER_H, STATS_HEADER_H,
 };
 
 // ---------------------------------------------------------------------------
@@ -1429,4 +1475,1198 @@ fn smoke_06_gpu_title_and_options_vanilla_parity() {
              panorama blur bypass regression"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 shared helpers — Japanese tables and the `TextureUv` command census
+// ---------------------------------------------------------------------------
+
+/// Vanilla GUI scale every `1280×720` scene resolves (`computeMaxGuiScale`).
+const SMOKE_SCALE: u32 = 3;
+
+/// Bind the session's real `minecraft/lang/ja_jp.json` (JAR, `17.json` asset
+/// store, or pack layer) to `ui`. Returns whether a table was found; without
+/// one every scene keeps rendering the built-in Japanese fallbacks and skips
+/// only the assertions that *require* Mojang strings.
+fn bind_session_ja(ui: &mut UiState) -> bool {
+    let Some(table) = load_session_ui_translations(&session_paths(), "ja_jp") else {
+        eprintln!(
+            "visual smoke: no local ja_jp.json (JAR or {VANILLA_ASSET_INDEX}.json asset \
+             store); rendering the built-in Japanese fallbacks"
+        );
+        return false;
+    };
+    assert!(
+        table.len() > 1_000,
+        "the session ja_jp table carries only {} keys — the layered JAR/assets/pack read \
+         returned a stub",
+        table.len()
+    );
+    ui.set_translations(table);
+    true
+}
+
+/// One decoded `TextureUv` command (`UiDrawList::texture_uv` writes it as an
+/// `ItemIcon` whose id is the compact `@gui_uv:` payload): the device rect it
+/// paints and the normalized GUI-atlas window it samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GuiUvQuad {
+    rect: UiRect,
+    uv: [f32; 4],
+}
+
+/// Decode `@gui_uv:<u0>:<v0>:<u1>:<v1>[:<tint>]`; `None` for a real item id.
+fn decode_texture_uv(item_id: &str) -> Option<[f32; 4]> {
+    let mut parts = item_id.strip_prefix("@gui_uv:")?.split(':');
+    let mut uv = [0.0f32; 4];
+    for slot in &mut uv {
+        *slot = f32::from_bits(u32::from_str_radix(parts.next()?, 16).ok()?);
+    }
+    Some(uv)
+}
+
+/// Every `TextureUv` command of `list`, in draw order.
+fn texture_uv_quads(list: &UiDrawList) -> Vec<GuiUvQuad> {
+    list.commands
+        .iter()
+        .filter_map(|command| match command {
+            UiCommand::ItemIcon { rect, item_id } => {
+                decode_texture_uv(item_id).map(|uv| GuiUvQuad { rect: *rect, uv })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `true` when `uv` is exactly `entry`'s whole window.
+///
+/// The encoder writes `f32::to_bits` into the command payload, so the
+/// round-trip is lossless and this compare is exact — a false positive would
+/// need a real bug in the encoder.
+fn uv_is_whole_sprite(uv: [f32; 4], entry: GuiSpriteUv) -> bool {
+    uv[0] == entry.uv_min[0]
+        && uv[1] == entry.uv_min[1]
+        && uv[2] == entry.uv_max[0]
+        && uv[3] == entry.uv_max[1]
+}
+
+/// `true` when `uv` lies inside `entry` — a cropped blit of that sprite
+/// (Vanilla's `blit` with a source sub-rect, e.g. the tiled advancement
+/// background or the rips of a 16×16 tile clipped at a viewport edge).
+fn uv_is_inside_sprite(uv: [f32; 4], entry: GuiSpriteUv) -> bool {
+    const EPS: f32 = 1e-6;
+    uv[0] < uv[2]
+        && uv[1] < uv[3]
+        && uv[0] >= entry.uv_min[0] - EPS
+        && uv[1] >= entry.uv_min[1] - EPS
+        && uv[2] <= entry.uv_max[0] + EPS
+        && uv[3] <= entry.uv_max[1] + EPS
+}
+
+/// Non-blank floor for the *panel* scenes — a container, advancements and
+/// statistics frame is greys on grey by design, so
+/// [`assert_screen_ink`]'s bright-ink floor does not apply: the backdrop has to
+/// cover the frame and the glyph/border pass has to leave crisp edges.
+fn assert_frame_ink(rgba: &[u8], name: &str) {
+    assert_eq!(rgba.len(), (W * H * 4) as usize, "{name}: extent mismatch");
+    let covered = count_matching(rgba, |px| px[3] > 0);
+    assert!(
+        covered > (W * H) as usize * 3 / 4,
+        "{name}: only {covered} of {} pixels carry chrome — the frame is blank",
+        W * H
+    );
+    let edges = count_crisp_edges(rgba, W, H, 40.0);
+    assert!(
+        edges > 500,
+        "{name}: only {edges} crisp edges — no panel outline or glyph contrast"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// smoke_07 — survival inventory + recipe book under real `ja_jp` labels
+// ---------------------------------------------------------------------------
+
+/// `InventoryMenu`'s empty-well silhouettes in `SLOT_IDS` order (head, chest,
+/// legs, feet) then the offhand shield — the `Slot.getNoItemIcon()` keys
+/// `AbstractContainerScreen.renderSlot` blits as 16×16. Pinned here as test
+/// oracles; the production painter reads them from `client-ui`.
+const EMPTY_SLOT_ICON_KEYS: [&str; 5] = [
+    "item/empty_armor_slot_helmet",
+    "item/empty_armor_slot_chestplate",
+    "item/empty_armor_slot_leggings",
+    "item/empty_armor_slot_boots",
+    "item/empty_armor_slot_shield",
+];
+
+#[test]
+fn smoke_07_survival_inventory_and_recipe_book() {
+    let mut ui = UiState::new();
+    ui.set_locale_code("ja_jp");
+    let ja_table = bind_session_ja(&mut ui);
+    let lang = ui.lang();
+    let title = ui.translate("container.crafting", "Crafting").to_owned();
+    assert!(
+        !title.is_empty(),
+        "`container.crafting` must resolve to a label"
+    );
+
+    let jar = client_jar();
+    let (atlas, jar_gui) = sprite_atlas(jar.as_deref());
+
+    let space = GuiSpace::from_physical(W as f32, H as f32, SMOKE_SCALE)
+        .expect("1280x720 must resolve a GUI space");
+    assert_eq!(
+        space.logical_size(),
+        (W.div_ceil(SMOKE_SCALE), H.div_ceil(SMOKE_SCALE)),
+        "`Window.calculateScale` rounds the GUI grid up (ceil(1280/3), ceil(720/3))"
+    );
+    assert_eq!(
+        PLAYER_INVENTORY_SCHEMA.screen,
+        MenuScreenKind::Inventory,
+        "window 0 must open as `InventoryScreen`"
+    );
+
+    let mut screen = ContainerScreenState::new(&PLAYER_INVENTORY_SCHEMA, 0, 1, title.clone());
+    screen.set_ui_language(lang);
+    let mut list = UiDrawList::new();
+    screen.render_device(space, None, &atlas, &mut list);
+
+    let (vw, vh) = (space.logical_w(), space.logical_h());
+    let panel = screen.panel_rect(vw, vh);
+    let dev = |gui: UiRect| space.to_device_rect(gui);
+
+    // --- 1. The crafting title, on `InventoryScreen`'s own label origin.
+    assert_eq!(
+        (INVENTORY_TITLE_X, VANILLA_TITLE_Y),
+        (97, 6),
+        "`InventoryScreen.titleLabelX` / `AbstractContainerScreen.titleLabelY`"
+    );
+    let texts = text_payloads(&list);
+    assert!(
+        texts.contains(&title.as_str()),
+        "the inventory never painted its `container.crafting` title `{title}`; \
+         painted: {texts:?}"
+    );
+    let painted_at = list
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            UiCommand::Text { x, y, text, .. } if text == &title => Some((*x, *y)),
+            _ => None,
+        })
+        .expect("the title must be exactly one Text command");
+    let want_at = (
+        (panel.x + INVENTORY_TITLE_X) * SMOKE_SCALE as i32,
+        (panel.y + VANILLA_TITLE_Y) * SMOKE_SCALE as i32,
+    );
+    assert_eq!(
+        painted_at, want_at,
+        "the title must sit at panel-local (97, 6) = {want_at:?}, painted at {painted_at:?}"
+    );
+    if ja_table {
+        assert!(
+            !title.is_ascii(),
+            "`container.crafting` painted `{title}`, which carries no Japanese script"
+        );
+    }
+    // `InventoryScreen.renderLabels` draws this title *alone*: the other
+    // screens' `container.inventory` caption never appears on window 0.
+    let caption_at = (
+        (panel.x + VANILLA_TITLE_X) * SMOKE_SCALE as i32,
+        (panel.y + panel.h as i32 - VANILLA_INVENTORY_LABEL_INSET) * SMOKE_SCALE as i32,
+    );
+    for forbidden in ["Inventory", "インベントリ"] {
+        assert!(
+            !texts.contains(&forbidden),
+            "the inventory painted the `container.inventory` caption `{forbidden}`"
+        );
+    }
+    assert!(
+        !list.commands.iter().any(
+            |command| matches!(command, UiCommand::Text { x, y, .. } if (*x, *y) == caption_at)
+        ),
+        "a caption was painted at the `container.inventory` origin {caption_at:?} — \
+         `InventoryScreen` draws the crafting title alone"
+    );
+
+    // --- 2. Every empty armour well and the offhand well carry Vanilla's own
+    //        `getNoItemIcon` silhouette, sampled from real atlas texels.
+    let layout = screen.layout(vw, vh);
+    let armor_ordinal = |index: i16| -> Option<usize> {
+        PLAYER_INVENTORY_SCHEMA
+            .container_slots
+            .iter()
+            .filter(|def| def.kind == SlotKind::Armor)
+            .position(|def| def.index == index)
+    };
+    let mut wells: Vec<(&'static str, UiRect)> = Vec::new();
+    for slot in &layout.slots {
+        let key = match slot.kind {
+            SlotKind::Armor => {
+                armor_ordinal(slot.index).map(|ordinal| EMPTY_SLOT_ICON_KEYS[ordinal])
+            }
+            SlotKind::Offhand => Some(EMPTY_SLOT_ICON_KEYS[4]),
+            _ => None,
+        };
+        if let Some(key) = key {
+            // `renderSlot` blits the silhouette at the slot origin as 16x16.
+            wells.push((key, UiRect::new(slot.rect.x, slot.rect.y, 16, 16)));
+        }
+    }
+    assert_eq!(
+        wells.len(),
+        5,
+        "the player inventory owns four armour wells plus the offhand well"
+    );
+    let quads = texture_uv_quads(&list);
+    if jar_gui {
+        for (key, gui_rect) in &wells {
+            let entry = atlas.named_sprite(key).unwrap_or_else(|| {
+                panic!("the client JAR packed no `{key}` — that empty well would paint bare")
+            });
+            let rect = dev(*gui_rect);
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.rect == rect && uv_is_whole_sprite(quad.uv, entry)),
+                "no `{key}` texels landed on the empty well {rect:?} — the silhouette is \
+                 missing or blitted into the wrong well"
+            );
+        }
+    } else {
+        eprintln!(
+            "visual smoke 07: no local client JAR; the `item/empty_armor_slot_*` silhouettes \
+             need Mojang art and were skipped (the wells' geometry was still asserted)"
+        );
+    }
+
+    let rgba = rasterize_draw_list_with_atlas(W, H, &list, &atlas);
+    assert_frame_ink(&rgba, "smoke_07 inventory");
+    dump_png("smoke_07_inventory_ja.png", W, H, &rgba);
+
+    // --- 3. The crafting book on the same screen: the legacy 147×166
+    //        `recipe_book.png` crop, five 35×27 category tabs down its left
+    //        edge, and the container shifted right so the pair never overlaps.
+    let mut book = RecipeBookUiState::new(RecipeBookKind::Crafting, lang);
+    book.open = true;
+    book.tabs = vec![RecipeBookTab::all(lang)];
+    for (id, label) in [
+        ("building", "Building Blocks"),
+        ("redstone", "Redstone"),
+        ("equipment", "Equipment"),
+        ("misc", "Miscellaneous"),
+    ] {
+        book.tabs.push(RecipeBookTab {
+            id: id.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+    assert_eq!(
+        book.tabs.len(),
+        5,
+        "`RecipeBookComponent` keeps the All tab plus at most four categories"
+    );
+    book.entries = vec![
+        RecipeBookEntry {
+            id: "minecraft:crafting_table".to_owned(),
+            output: "minecraft:crafting_table".to_owned(),
+            output_name: "Crafting Table".to_owned(),
+            output_count: 1,
+            tab: "all".to_owned(),
+            craftable: true,
+            grid: vec![Some("minecraft:oak_planks".to_owned())],
+        },
+        RecipeBookEntry {
+            id: "minecraft:stick".to_owned(),
+            output: "minecraft:stick".to_owned(),
+            output_name: "Stick".to_owned(),
+            output_count: 4,
+            tab: "all".to_owned(),
+            craftable: true,
+            grid: vec![
+                Some("minecraft:oak_planks".to_owned()),
+                Some("minecraft:oak_planks".to_owned()),
+            ],
+        },
+        RecipeBookEntry {
+            id: "minecraft:redstone_torch".to_owned(),
+            output: "minecraft:redstone_torch".to_owned(),
+            output_name: "Redstone Torch".to_owned(),
+            output_count: 1,
+            tab: "redstone".to_owned(),
+            craftable: false,
+            grid: vec![Some("minecraft:redstone".to_owned())],
+        },
+    ];
+    screen.set_recipe_book(book);
+    assert!(
+        screen.recipe_book_open(),
+        "an open snapshot must open the book"
+    );
+
+    let mut book_list = UiDrawList::new();
+    screen.render_device(space, None, &atlas, &mut book_list);
+    let book_panel = screen
+        .recipe_book_panel_rect(vw, vh)
+        .expect("an open crafting book docks a 147x166 panel");
+    assert_eq!(
+        (RECIPE_BOOK_PANEL_W, RECIPE_BOOK_PANEL_H),
+        (147, 166),
+        "Vanilla `RecipeBookComponent` panel crop"
+    );
+    assert_eq!(
+        (book_panel.w as i32, book_panel.h as i32),
+        (RECIPE_BOOK_PANEL_W, RECIPE_BOOK_PANEL_H)
+    );
+    let shifted = screen.panel_rect(vw, vh);
+    assert_eq!(
+        shifted.y, panel.y,
+        "`updateScreenPosition` only moves the container horizontally"
+    );
+    assert!(
+        shifted.x > panel.x,
+        "an open book must shift the container right, {0} -> {1}",
+        panel.x,
+        shifted.x
+    );
+    let book_dev = dev(book_panel);
+    assert!(
+        !book_dev.intersects(dev(shifted)),
+        "the book panel {book_dev:?} covers the container panel {:?}",
+        dev(shifted)
+    );
+    let book_layout = screen.layout(vw, vh);
+    for slot in &book_layout.slots {
+        let slot_dev = dev(slot.rect);
+        assert!(
+            !book_dev.intersects(slot_dev),
+            "the open book {book_dev:?} covers slot {} at {slot_dev:?}",
+            slot.index
+        );
+    }
+    let book_quads = texture_uv_quads(&book_list);
+    if jar_gui {
+        let panel_entry = atlas
+            .named_sprite("recipe_book/panel")
+            .expect("the client JAR crops `recipe_book/panel` out of recipe_book.png");
+        assert!(
+            book_quads
+                .iter()
+                .any(|quad| quad.rect == book_dev && uv_is_whole_sprite(quad.uv, panel_entry)),
+            "the book never blitted its 147x166 `recipe_book/panel` crop at {book_dev:?}"
+        );
+    }
+    let selected_tab = screen.recipe_book().map_or(0, |book| book.selected_tab);
+    for index in 0..5 {
+        // `RecipeBookTabButton` parks the selected tab 2 px further left.
+        let tab_x = if index == selected_tab { -32 } else { -30 };
+        let tab_gui = UiRect::new(
+            book_panel.x + tab_x,
+            book_panel.y + 3 + index as i32 * 27,
+            35,
+            27,
+        );
+        let tab_dev = dev(tab_gui);
+        assert_eq!(
+            (tab_dev.w, tab_dev.h),
+            (35 * SMOKE_SCALE, 27 * SMOKE_SCALE),
+            "a `RecipeBookTabButton` is 35x27 GUI px"
+        );
+        for slot in &book_layout.slots {
+            assert!(
+                !tab_dev.intersects(dev(slot.rect)),
+                "book tab {index} at {tab_dev:?} overlaps slot {} at {:?}",
+                slot.index,
+                dev(slot.rect)
+            );
+        }
+        if jar_gui {
+            let key = if index == selected_tab {
+                "recipe_book/tab_selected"
+            } else {
+                "recipe_book/tab"
+            };
+            let entry = atlas
+                .named_sprite(key)
+                .unwrap_or_else(|| panic!("the client JAR packed no `{key}` sprite"));
+            assert!(
+                book_quads
+                    .iter()
+                    .any(|quad| quad.rect == tab_dev && uv_is_whole_sprite(quad.uv, entry)),
+                "book tab {index} painted no `{key}` texels at {tab_dev:?}"
+            );
+        }
+    }
+
+    let book_rgba = rasterize_draw_list_with_atlas(W, H, &book_list, &atlas);
+    assert_frame_ink(&book_rgba, "smoke_07 recipe book");
+    dump_png("smoke_07_inventory_recipe_ja.png", W, H, &book_rgba);
+}
+
+// ---------------------------------------------------------------------------
+// smoke_08 — advancements tree + statistics list under real `ja_jp` labels
+// ---------------------------------------------------------------------------
+
+/// `AdvancementsScreen.WINDOW_WIDTH` / `WINDOW_HEIGHT`, in GUI px — the
+/// `advancements/window.png` crop vanilla blits before the tab background.
+const ADV_WINDOW_GUI: (u32, u32) = (252, 140);
+
+#[test]
+fn smoke_08_advancements_and_statistics_ja() {
+    let mut ui = UiState::new();
+    ui.set_locale_code("ja_jp");
+    let ja_table = bind_session_ja(&mut ui);
+    let lang = ui.lang();
+    let jar = client_jar();
+    let (atlas, jar_gui) = sprite_atlas(jar.as_deref());
+    let scale = ui.effective_scale(H);
+    assert_eq!(
+        scale, SMOKE_SCALE,
+        "1280x720 must resolve GUI scale 3, got {scale}"
+    );
+
+    // --- 1. `AdvancementsScreen`: the 252x140 window, its tab background and
+    //        the widget cells, with Mojang's own tab titles.
+    let story_title = ui
+        .translate(
+            AdvancementTab::Story.title_key(),
+            AdvancementTab::Story.default_title(),
+        )
+        .to_owned();
+    let husbandry_title = ui
+        .translate(
+            AdvancementTab::Husbandry.title_key(),
+            AdvancementTab::Husbandry.default_title(),
+        )
+        .to_owned();
+    assert_eq!(
+        AdvancementTab::ALL.len(),
+        5,
+        "Vanilla 1.21.1 ships five advancement root tabs"
+    );
+    let stone_background = "minecraft:textures/gui/advancements/backgrounds/stone.png";
+    let husbandry_background = "minecraft:textures/gui/advancements/backgrounds/husbandry.png";
+    let nodes = vec![
+        AdvancementNode {
+            key: "minecraft:story/root".to_owned(),
+            parent_id: None,
+            tab: AdvancementTab::Story,
+            title: "Minecraft".to_owned(),
+            description: "The heart and story of the game".to_owned(),
+            frame: AdvancementFrame::Task,
+            hidden: false,
+            x: 0.0,
+            y: 0.0,
+            done: 1,
+            criteria_total: 1,
+            icon_item_id: Some("minecraft:grass_block".to_owned()),
+            background: Some(stone_background.to_owned()),
+        },
+        AdvancementNode {
+            key: "minecraft:story/mine_stone".to_owned(),
+            parent_id: Some("minecraft:story/root".to_owned()),
+            tab: AdvancementTab::Story,
+            title: "Stone Age".to_owned(),
+            description: "Mine stone with your new pickaxe".to_owned(),
+            frame: AdvancementFrame::Goal,
+            hidden: false,
+            x: 1.0,
+            y: 0.0,
+            done: 0,
+            criteria_total: 1,
+            icon_item_id: Some("minecraft:stone_pickaxe".to_owned()),
+            background: None,
+        },
+        AdvancementNode {
+            key: "minecraft:husbandry/root".to_owned(),
+            parent_id: None,
+            tab: AdvancementTab::Husbandry,
+            title: "Husbandry".to_owned(),
+            description: "The world is full of friends and food".to_owned(),
+            frame: AdvancementFrame::Task,
+            hidden: false,
+            x: 0.0,
+            y: 0.0,
+            done: 0,
+            criteria_total: 1,
+            icon_item_id: Some("minecraft:wheat".to_owned()),
+            background: Some(husbandry_background.to_owned()),
+        },
+    ];
+    ui.screen = Screen::Advancements;
+    ui.advancements.sync(nodes, Some(AdvancementTab::Story));
+
+    let mut adv_list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut adv_list, Some(&atlas));
+    let adv_texts = text_payloads(&adv_list);
+    assert!(
+        adv_texts.contains(&story_title.as_str()),
+        "the advancements window lost its `advancements.story.root.title` header \
+         `{story_title}`; painted: {adv_texts:?}"
+    );
+
+    let adv_quads = texture_uv_quads(&adv_list);
+    if jar_gui {
+        let window_entry = atlas
+            .named_sprite("advancements/window")
+            .expect("the client JAR crops `advancements/window` out of advancements/window.png");
+        let window_quad = adv_quads
+            .iter()
+            .find(|quad| uv_is_whole_sprite(quad.uv, window_entry))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the advancements window never blitted `advancements/window`; \
+                     TextureUv quads: {:?}",
+                    adv_quads
+                )
+            });
+        assert_eq!(
+            (window_quad.rect.w, window_quad.rect.h),
+            (
+                ADV_WINDOW_GUI.0 * SMOKE_SCALE,
+                ADV_WINDOW_GUI.1 * SMOKE_SCALE
+            ),
+            "`AdvancementsScreen.WINDOW_WIDTH/HEIGHT` is {ADV_WINDOW_GUI:?} GUI px"
+        );
+        assert!(
+            window_quad.rect.x >= 0 && window_quad.rect.right() <= W as i32,
+            "the advancements window leaves the frame: {:?}",
+            window_quad.rect
+        );
+
+        // The tab background: `AdvancementTab.drawContents` tiles the root
+        // display's own 16x16 texture across the 234x113 inside viewport.
+        let bg_entry = atlas
+            .named_sprite("advancements/backgrounds/stone")
+            .expect("the client JAR ships advancements/backgrounds/stone.png");
+        let mut tiled = 0u64;
+        for quad in &adv_quads {
+            if uv_is_inside_sprite(quad.uv, bg_entry) {
+                tiled += u64::from(quad.rect.w) * u64::from(quad.rect.h);
+            }
+        }
+        let viewport = 234u64 * 113 * u64::from(SMOKE_SCALE) * u64::from(SMOKE_SCALE);
+        assert!(
+            tiled * 10 >= viewport * 9,
+            "the tab background tiled only {tiled} of {viewport} device px — the tree sits on \
+             a bare black viewport instead of the stone texture"
+        );
+    } else {
+        eprintln!(
+            "visual smoke 08: no local client JAR; the `advancements/window` and tab-background \
+             texel assertions need Mojang art and were skipped"
+        );
+    }
+
+    // Vanilla's `AdvancementWidget.draw` blits `DisplayInfo.getIcon()`: the
+    // widget carries the real item id, never a monogram or letter box.
+    let item_ids: Vec<&str> = adv_list
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            UiCommand::ItemIcon { item_id, .. } if !item_id.starts_with('@') => {
+                Some(item_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for want in ["minecraft:grass_block", "minecraft:stone_pickaxe"] {
+        assert!(
+            item_ids.contains(&want),
+            "no advancement widget blitted `{want}`; item icons: {item_ids:?}"
+        );
+    }
+
+    // No hardcoded transliteration, no truncated label and no letter box: a
+    // regression that re-spells a tab title in kana or paints a fallback
+    // glyph where the icon belongs dies here.
+    for forbidden in ["のうぎょう", "アドベンチ", "アドバンチ"] {
+        assert!(
+            !adv_texts.iter().any(|text| text.contains(forbidden)),
+            "the advancements screen painted the non-Vanilla label `{forbidden}`; \
+             painted: {adv_texts:?}"
+        );
+    }
+    assert!(
+        !adv_texts.iter().any(|text| text.trim() == "M"),
+        "the advancement widget painted a fallback `M` letter box instead of its icon"
+    );
+
+    let adv_rgba = rasterize_draw_list_with_atlas(W, H, &adv_list, &atlas);
+    assert_frame_ink(&adv_rgba, "smoke_08 advancements");
+    dump_png("smoke_08_advancements_ja.png", W, H, &adv_rgba);
+
+    // A tab switch must re-title the window from that tab's own key — ja_jp
+    // spells `advancements.husbandry.root.title` `農業`, so an ASCII header here
+    // means the table never reached the layout.
+    ui.advancements.set_tab(AdvancementTab::Husbandry);
+    let mut husbandry_list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut husbandry_list, Some(&atlas));
+    let husbandry_texts = text_payloads(&husbandry_list);
+    assert!(
+        husbandry_texts.contains(&husbandry_title.as_str()),
+        "after switching to Husbandry the window header is not `{husbandry_title}`; \
+         painted: {husbandry_texts:?}"
+    );
+    if ja_table {
+        assert!(
+            !husbandry_title.is_ascii(),
+            "`advancements.husbandry.root.title` painted `{husbandry_title}`, which carries \
+             no Japanese script"
+        );
+    }
+    assert_ne!(
+        husbandry_title, "のうぎょう",
+        "`advancements.husbandry.root.title` must come from the language table, not a \
+         transliteration"
+    );
+
+    // --- 2. `StatsScreen`: the `gui.stats` header, the counter list, the three
+    //        footer tabs and the centred Done button.
+    let rows = vec![
+        StatisticRow {
+            stat_type_key: String::new(),
+            label_key: "stat.minecraft.deaths".to_owned(),
+            label: "Number of Deaths".to_owned(),
+            tab: StatisticsTab::General,
+            value: 42,
+        },
+        StatisticRow {
+            stat_type_key: String::new(),
+            label_key: "stat.minecraft.play_time".to_owned(),
+            label: "Time Played".to_owned(),
+            tab: StatisticsTab::General,
+            value: 123_456,
+        },
+        StatisticRow {
+            stat_type_key: "stat_type.minecraft.mined".to_owned(),
+            label_key: "block.minecraft.dirt".to_owned(),
+            label: "Dirt".to_owned(),
+            tab: StatisticsTab::Items,
+            value: 9001,
+        },
+        StatisticRow {
+            stat_type_key: "stat_type.minecraft.killed".to_owned(),
+            label_key: "entity.minecraft.zombie".to_owned(),
+            label: "Zombie".to_owned(),
+            tab: StatisticsTab::Mobs,
+            value: 7,
+        },
+    ];
+    let first_label = ui
+        .translate("stat.minecraft.deaths", "Number of Deaths")
+        .to_owned();
+    // The `gui.stats` header's untranslated default is the language's own
+    // literal (`ctx.vtr("gui.stats", "Statistics", "統計")`), so a host with a
+    // `ja_jp` session but no table still paints `統計`.
+    let header_fallback = if lang == UiLang::Ja {
+        "統計"
+    } else {
+        "Statistics"
+    };
+    let header = ui.translate("gui.stats", header_fallback).to_owned();
+    let tab_captions: Vec<String> = StatisticsTab::ALL
+        .iter()
+        .map(|tab| {
+            ui.translate(tab.button_key(), tab.default_label())
+                .to_owned()
+        })
+        .collect();
+    ui.screen = Screen::Statistics;
+    ui.statistics.sync(rows);
+    ui.statistics.set_tab(StatisticsTab::General);
+
+    let mut stats_list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut stats_list, Some(&atlas));
+    let stats_texts = text_payloads(&stats_list);
+    assert!(
+        stats_texts.contains(&header.as_str()),
+        "the statistics screen lost its `gui.stats` header `{header}`; \
+         painted: {stats_texts:?}"
+    );
+    if ja_table {
+        assert!(
+            !header.is_ascii(),
+            "the Japanese statistics header painted `{header}`, which carries no Japanese \
+             script"
+        );
+    }
+
+    // The active tab's rows: label on the left, Vanilla `#,##0` counter right.
+    assert!(
+        stats_texts.contains(&first_label.as_str()),
+        "the General tab never painted `{first_label}`; painted: {stats_texts:?}"
+    );
+    assert!(
+        stats_texts.contains(&"42"),
+        "the General tab never painted the `Number of Deaths` counter; \
+         painted: {stats_texts:?}"
+    );
+    assert!(
+        stats_texts.contains(&"123,456"),
+        "a large counter must keep Vanilla's `#,##0` grouping; painted: {stats_texts:?}"
+    );
+
+    let mut tab_rects: Vec<UiRect> = Vec::new();
+    for (index, tab) in StatisticsTab::ALL.into_iter().enumerate() {
+        let rect = ui
+            .hit_regions
+            .iter()
+            .find(|region| region.id == WidgetId::StatisticsTab(tab))
+            .map(|region| region.rect)
+            .unwrap_or_else(|| panic!("the statistics footer emitted no {tab:?} tab"));
+        assert!(
+            rect.w > 0
+                && rect.h > 0
+                && rect.x >= 0
+                && rect.y >= 0
+                && rect.right() <= W as i32
+                && rect.bottom() <= H as i32,
+            "{tab:?} leaves the frame: {rect:?}"
+        );
+        assert!(
+            stats_texts.contains(&tab_captions[index].as_str()),
+            "the {tab:?} tab never painted `{}`; painted: {stats_texts:?}",
+            tab_captions[index]
+        );
+        tab_rects.push(rect);
+    }
+    assert_eq!(
+        tab_rects.len(),
+        3,
+        "`StatsScreen` offers `General` / `Items` / `Mobs`"
+    );
+    for pair in tab_rects.windows(2) {
+        assert!(
+            pair[1].x >= pair[0].right(),
+            "statistics tabs overlap: {:?} / {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let done = ui
+        .hit_regions
+        .iter()
+        .find(|region| region.id == WidgetId::StatisticsDone)
+        .map(|region| region.rect)
+        .unwrap_or_else(|| panic!("the statistics footer emitted no Done button"));
+    for tab in &tab_rects {
+        assert!(
+            !done.intersects(*tab),
+            "the Done button {done:?} overlaps the tab row {tab:?}"
+        );
+    }
+    assert!(
+        done.bottom() <= H as i32 && done.right() <= W as i32,
+        "the Done button leaves the frame: {done:?}"
+    );
+    let done_label = if lang == UiLang::Ja { "完了" } else { "Done" };
+    assert!(
+        stats_texts.contains(&done_label),
+        "the statistics footer painted no `{done_label}` label; painted: {stats_texts:?}"
+    );
+    // The list must live between the 33px header band and the 58px footer
+    // band, never on top of either.
+    let list_top = STATS_HEADER_H * SMOKE_SCALE as i32;
+    let list_bottom = H as i32 - STATS_FOOTER_H * SMOKE_SCALE as i32;
+    assert!(
+        done.y >= list_bottom,
+        "the Done button {done:?} intrudes into the counter list (list ends {list_bottom})"
+    );
+    let counter_y = stats_list
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            UiCommand::Text { y, text, .. } if text == "42" => Some(*y),
+            _ => None,
+        })
+        .expect("the `Number of Deaths` counter must be one Text command");
+    assert!(
+        counter_y >= list_top && counter_y < list_bottom,
+        "the counter row at y={counter_y} must sit inside the {list_top}..{list_bottom} list band"
+    );
+
+    let stats_rgba = rasterize_draw_list_with_atlas(W, H, &stats_list, &atlas);
+    assert_frame_ink(&stats_rgba, "smoke_08 statistics");
+    dump_png("smoke_08_statistics_ja.png", W, H, &stats_rgba);
+}
+
+// ---------------------------------------------------------------------------
+// smoke_09 — Resource Packs over a live world: real pack icons + the scrim
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smoke_09_resource_packs_inworld_icons() {
+    let jar = client_jar();
+    let (atlas, jar_gui) = sprite_atlas(jar.as_deref());
+
+    // The built-in `vanilla` pack paints the client JAR's own `pack.png`; a
+    // disk pack with no `pack.png` keeps Vanilla's `misc/unknown_pack`.
+    let mut vanilla = ResourcePackEntry::vanilla_builtin();
+    vanilla.icon_sprite_key = Some("pack_icon/vanilla".to_owned());
+    let disk = ResourcePackEntry::new(
+        "file/alpha.zip",
+        "Alpha Pack",
+        "A sample pack that ships no pack.png",
+    );
+
+    let mut packs = ResourcePacksState::new(vec![disk], vec![vanilla]);
+    packs.set_in_world(true);
+    // `(0, 0)` is the frame corner: over neither list row nor the footer, so
+    // no button may come back highlighted.
+    packs.pointer = Some((0.0, 0.0));
+
+    let mut ui = UiState::new();
+    ui.screen = Screen::ResourcePacks;
+    ui.resource_packs = packs;
+    let mut list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut list, Some(&atlas));
+
+    let packs = &ui.resource_packs;
+    assert!(packs.in_world, "the scene must paint the in-world form");
+    let scale = packs.effective_scale(W as f32, H as f32);
+    assert_eq!(
+        scale, SMOKE_SCALE,
+        "1280x720 must resolve GUI scale 3, got {scale}"
+    );
+    let hits = packs.hit_regions(W as f32, H as f32);
+    let rect_of = |hit: PackHit| -> UiRect {
+        hits.iter()
+            .find(|region| region.hit == hit)
+            .map(|region| region.rect)
+            .unwrap_or_else(|| panic!("the screen emitted no {hit:?} hit region"))
+    };
+    let done = rect_of(PackHit::Done);
+
+    let quads = texture_uv_quads(&list);
+    let icon_px = 32 * scale;
+
+    // --- 1. `TransferableSelectionList`'s 32x32 icon cell paints real texels:
+    //        the JAR `pack.png` for the built-in pack, `misc/unknown_pack` for
+    //        the disk pack that ships none.
+    let rgba = rasterize_draw_list_with_atlas(W, H, &list, &atlas);
+    for (hit, key) in [
+        (PackHit::Available(0), UNKNOWN_PACK_SPRITE_KEY),
+        (PackHit::Selected(0), "pack_icon/vanilla"),
+    ] {
+        let row = rect_of(hit);
+        let icon = UiRect::new(row.x, row.y, icon_px, icon_px);
+        assert!(
+            icon.right() <= W as i32 && icon.bottom() <= H as i32,
+            "the {hit:?} icon cell leaves the frame: {icon:?}"
+        );
+        if jar_gui {
+            let entry = atlas.named_sprite(key).unwrap_or_else(|| {
+                panic!("the client JAR packed no `{key}` — the pack icon cell would paint blank")
+            });
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.rect == icon && uv_is_whole_sprite(quad.uv, entry)),
+                "the {hit:?} icon cell at {icon:?} sampled no `{key}` texels"
+            );
+        }
+        // Non-uniform pixels: a blank grey rectangle carries one colour.
+        let tones = distinct_colors(&rgba, W, H, icon);
+        assert!(
+            tones >= 4,
+            "the {hit:?} pack icon cell painted only {tones} distinct colours inside \
+             {icon:?} — a blank placeholder instead of the pack artwork"
+        );
+        let mut rgb = BTreeSet::new();
+        for y in icon.y.max(0) as u32..(icon.bottom().max(0) as u32).min(H) {
+            for x in icon.x.max(0) as u32..(icon.right().max(0) as u32).min(W) {
+                let px = pixel_at(&rgba, W, x, y);
+                rgb.insert([px[0], px[1], px[2]]);
+            }
+        }
+        assert!(
+            rgb.len() >= 4,
+            "the {hit:?} pack icon cell carries only {} distinct RGB triples",
+            rgb.len()
+        );
+    }
+
+    // --- 2. `renderTransparentBackground`'s two-stop scrim, `0xC0101010` down
+    //        to `0xD0101010`, replaces the title screen's menu backdrop.
+    let scrim = list.commands.iter().any(|command| match command {
+        UiCommand::FillRect { rect, color } => {
+            rect.x == 0
+                && rect.y == 0
+                && rect.w == W
+                && color.r == 16
+                && color.g == 16
+                && color.b == 16
+                && (0xC0..=0xD0).contains(&color.a)
+        }
+        _ => false,
+    });
+    assert!(
+        scrim,
+        "an in-world Resource Packs frame painted no `0xC0101010`/`0xD0101010` scrim band"
+    );
+    let corner = pixel_at(&rgba, W, 0, 0);
+    assert!(
+        corner[3] >= 0xB0 && luma8(corner) < 40.0,
+        "the scrim corner is {corner:?} — the in-world backdrop never reached the rasterizer"
+    );
+
+    // --- 3. `AbstractSelectionList.INWORLD_MENU_LIST_BACKGROUND` behind both
+    //        columns, which is what makes the lists readable over the world.
+    if jar_gui {
+        let entry = atlas
+            .named_sprite(INWORLD_MENU_LIST_BACKGROUND_SPRITE)
+            .expect("the client JAR ships `inworld_menu_list_background`");
+        let columns = quads
+            .iter()
+            .filter(|quad| uv_is_whole_sprite(quad.uv, entry))
+            .count();
+        assert_eq!(
+            columns, 2,
+            "the in-world lists painted {columns} `inworld_menu_list_background` columns, \
+             expected one per list"
+        );
+    }
+
+    // --- 4. `Done` stays in its resting skin while the pointer is at (0, 0):
+    //        a latched hover highlight from a previous frame is the defect.
+    let done_face = |sprite: SpriteId| {
+        list.commands.iter().any(|command| match command {
+            UiCommand::Sprite {
+                rect,
+                sprite: painted,
+                ..
+            } => *rect == done && *painted == sprite,
+            _ => false,
+        })
+    };
+    if atlas.has(SpriteId::Button) {
+        assert!(
+            done_face(SpriteId::Button),
+            "the Done button at {done:?} painted no `widget/button` face"
+        );
+        assert!(
+            !done_face(SpriteId::ButtonHighlighted),
+            "the Done button at {done:?} is still highlighted while the pointer sits at (0, 0) \
+             — a latched hover skin"
+        );
+    } else {
+        eprintln!(
+            "visual smoke 09: the atlas carries no `widget/button`; the Done hover-skin \
+             assertion was skipped"
+        );
+    }
+    assert!(
+        !hits
+            .iter()
+            .any(|region| region.hit == PackHit::Done && region.rect.contains(0, 0)),
+        "the pointer at (0, 0) must not land inside the Done button"
+    );
+
+    assert_frame_ink(&rgba, "smoke_09 resource packs");
+    dump_png("smoke_09_resource_packs_inworld.png", W, H, &rgba);
+}
+
+// ---------------------------------------------------------------------------
+// smoke_10 — real GPU: 3rd-person player + cape shell + the entity shadow lane
+// ---------------------------------------------------------------------------
+
+/// Camera placed at `eye` and turned to look exactly at `target` — the angles
+/// are derived, never guessed, so a shadow that must be under the player is
+/// provably in frame.
+fn look_at_camera(eye: [f32; 3], target: [f32; 3]) -> Camera {
+    let d = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+    let horizontal = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    Camera {
+        position: eye,
+        yaw_deg: d[0].atan2(-d[2]).to_degrees(),
+        pitch_deg: d[1].atan2(horizontal).to_degrees(),
+        ..Camera::default()
+    }
+}
+
+/// One world-space shadow decal quad: `renderShadow`'s `misc/shadow.png` disc
+/// spans unit UVs, so the sheet itself supplies the radial falloff.
+fn shadow_quad_mesh(center: [f32; 3], radius: f32) -> ExtrudedMesh {
+    let (cx, y, cz) = (center[0], center[1], center[2]);
+    ExtrudedMesh {
+        quads: vec![ExtrudedQuad {
+            positions: [
+                [cx - radius, y, cz - radius],
+                [cx - radius, y, cz + radius],
+                [cx + radius, y, cz + radius],
+                [cx + radius, y, cz - radius],
+            ],
+            normal: [0.0, 1.0, 0.0],
+            uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            tint_index: -1,
+        }],
+    }
+}
+
+#[test]
+fn smoke_10_gpu_f5_player_cape_and_shadow() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+
+    // The protocol-767 player rig, with `CapeLayer`'s cloak shell enabled.
+    let spec =
+        classify_entity_rig(PLAYER_ENTITY_TYPE_ID).expect("entity_type_id 128 must classify");
+    assert!(spec.is_player, "entity_type_id 128 must be the player rig");
+    let rig = build_entity_rig_mesh_with_pose(
+        spec,
+        EntityRigPose {
+            cape_visible: true,
+            ..EntityRigPose::default()
+        },
+    );
+    assert!(
+        rig.quads.len() >= 24,
+        "the player rig must emit >=24 quads (head+body+limbs+overlays), got {}",
+        rig.quads.len()
+    );
+    let cape = cape_shell_mesh(&rig);
+    assert!(
+        !cape.quads.is_empty(),
+        "`CapeLayer` must contribute its own cloak shell to the staged rig"
+    );
+    assert!(
+        cape.quads.len() < rig.quads.len(),
+        "the cape shell is a subset of the rig, not a second copy of the body"
+    );
+
+    // `build_demo_scene`'s heightmap is `h = 6 + ((7x + 11z + xz) % 5)` and the
+    // `x = 4` column reduces to `6 + (28 + 15z) % 5 = 9` for every `z`, so the
+    // block at `(4, 8, 8)` is grass with its top face on the plane `y = 9`.
+    // Standing there puts the player on flat ground with nothing taller than
+    // his feet inside the shadow quad.
+    let (feet_x, feet_y, feet_z) = (4.5f32, 9.0f32, 8.5f32);
+    let eye = [feet_x, 13.5, 13.5];
+    let camera = look_at_camera(eye, [feet_x, feet_y + 0.9, feet_z]);
+    assert!(
+        camera.pitch_deg < -20.0 && camera.pitch_deg > -70.0,
+        "the camera must look down at the player and the grass, got pitch {}",
+        camera.pitch_deg
+    );
+
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer
+        .upload_scene(&build_demo_scene(camera.position))
+        .expect("demo scene upload");
+    let world = VanillaWorldAssets::load_from_jar_and_packs(client_jar().as_deref(), &[]);
+    renderer.upload_world_env_assets(&world);
+    renderer.set_world_is_flat(true);
+    renderer.set_visual_style(VisualStylePreset::Vanilla);
+    renderer.set_viewmodel_extras(None, false, [1.0, 1.0, 1.0], 0.0);
+    renderer.set_offhand_viewmodel_extras(None, false);
+    // `RenderType.ENTITY_SHADOW` binds `misc/shadow.png` standalone.
+    renderer.set_entity_shadow_texture(&world);
+    if world
+        .misc_overlays
+        .contains_key(&VanillaMiscOverlay::EntityShadow)
+    {
+        eprintln!("visual smoke 10: staging `misc/shadow.png` for the entity shadow lane");
+    }
+
+    let meshes: Vec<TexturedEntityBerMesh<'_>> = vec![(
+        &rig,
+        [feet_x, feet_y, feet_z],
+        [1.0, 1.0, 1.0],
+        None,
+        Some((15, 15)),
+        None,
+    )];
+    renderer.set_entity_and_ber_meshes_textured(meshes, |_, _, _| (15, 15));
+
+    let fades = ChunkFadeTracker::new();
+
+    // 1. The player alone.
+    renderer.set_entity_additive_overlays(&[]);
+    let without_shadow = capture(&mut renderer, &camera, &fades, GPU_W, GPU_H);
+
+    // 2. The same frame with `renderShadow`'s decal directly under his feet.
+    //    In vanilla `renderShadow` shrinks the quad to ~0.5-1 block; 0.6 keeps
+    //    the whole decal on the flat `y = 9` plane around him.
+    let shadow = shadow_quad_mesh([feet_x, feet_y + 0.02, feet_z], 0.6);
+    let overlay = entity_shadow_overlay(&shadow, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        overlay.lane,
+        EntityOverlayLane::EntityShadow,
+        "the staged overlay must ride the alpha-composited shadow lane"
+    );
+    assert_eq!(
+        overlay.uv, None,
+        "`misc/shadow.png` is bound standalone, never through an atlas window"
+    );
+    renderer.set_entity_additive_overlays(&[overlay]);
+    assert_eq!(
+        renderer.entity_overlay_quad_counts(),
+        (0, 0, 0),
+        "the shadow is an alpha composite: the three additive lanes must stay empty"
+    );
+    let with_shadow = capture(&mut renderer, &camera, &fades, GPU_W, GPU_H);
+
+    // The frame is a real one: terrain plus sky over an opaque target.
+    let opaque = count_matching(&with_shadow, |px| px[3] == 255);
+    assert!(
+        opaque >= (GPU_W * GPU_H) as usize * 99 / 100,
+        "only {opaque} of {} pixels are opaque — the world pass left the target uncovered",
+        GPU_W * GPU_H
+    );
+
+    // 3. A rig-less control, proving the camera really frames the player.
+    renderer.set_entity_additive_overlays(&[]);
+    renderer.set_entity_and_ber_meshes_textured(Vec::new(), |_, _, _| (15, 15));
+    let without_player = capture(&mut renderer, &camera, &fades, GPU_W, GPU_H);
+    let player_px = diff_in_rect(
+        &without_shadow,
+        &without_player,
+        GPU_W,
+        UiRect::new(0, 0, GPU_W, GPU_H),
+        12,
+    );
+    assert!(
+        player_px > 500,
+        "the staged player rig changed only {player_px} pixels — an invisible player passes \
+         every structural check but this one"
+    );
+
+    // --- The shadow invariant: it must darken pixels under the player. An
+    // opaque white or transparent decal (the "white square" defect) cannot.
+    let mut changed = 0usize;
+    let mut luma_with = 0.0f64;
+    let mut luma_without = 0.0f64;
+    for (a, b) in with_shadow
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(without_shadow.as_chunks::<4>().0)
+    {
+        if !pixels_differ(*a, *b, 12) {
+            continue;
+        }
+        changed += 1;
+        luma_with += f64::from(luma8(*a));
+        luma_without += f64::from(luma8(*b));
+    }
+    assert!(
+        changed >= 50,
+        "the entity shadow changed only {changed} pixels under the player — no decal reached \
+         the ground, or it paints an opaque white square nothing distinguishes"
+    );
+    let mean_with = luma_with / changed as f64;
+    let mean_without = luma_without / changed as f64;
+    assert!(
+        mean_with < mean_without,
+        "the shadow's changed pixels average luma {mean_with:.2} against {mean_without:.2} \
+         without it — the decal is *brightening* the ground instead of darkening it"
+    );
+    assert!(
+        mean_with + 1.0 < mean_without,
+        "the shadow only darkened its footprint by {:.2} luma — an almost-invisible decal",
+        mean_without - mean_with
+    );
+
+    dump_png("smoke_10_gpu_player_shadow.png", GPU_W, GPU_H, &with_shadow);
 }

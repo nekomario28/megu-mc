@@ -3,6 +3,8 @@
 
 use super::*;
 
+use crate::window::screens::ActiveGameplayScreen;
+
 /// `key.inventory` opens *and* closes the inventory on whichever key holds
 /// the action — `E` is just its default.
 #[test]
@@ -1450,4 +1452,127 @@ pub(in crate::window) fn stonecutter_input_slot_populates_the_menu_in_server_ord
         .expect("stonecutter stays open")
         .stonecutter_recipes
         .is_empty());
+}
+
+// -----------------------------------------------------------------
+// Wave 3B Pillar 1: one active gameplay screen
+// -----------------------------------------------------------------
+
+/// Vanilla `Minecraft.pauseGame` opens the pause menu only while
+/// `this.screen == null`, and an open gameplay screen *is* that screen: focus
+/// loss while the survival inventory is up must leave it alone instead of
+/// stacking a pause menu behind it.
+///
+/// The headless fixture has no integrated server, so the singleplayer gate
+/// suppresses the pause as well; what this pins is the invariant — focus loss
+/// never reaches the pause transition, never touches `ui.screen`/`paused`/the
+/// nav stack, and never steals ownership from the open container.
+#[test]
+pub(in crate::window) fn pause_for_lost_focus_does_not_stack_pause_behind_open_inventory() {
+    let mut app = surface_app(ClientSettings::default());
+    app.attach_live(LiveSession::offline_with_null_audio());
+    app.ui.navigate(Screen::InGameHud);
+    let nav_depth = app.ui.nav_stack.len();
+    app.apply_window_input(WindowInputEvent::OpenInventory);
+    assert!(app.own_inventory_open, "the survival inventory is up");
+    assert_eq!(
+        app.active_gameplay_screen(),
+        ActiveGameplayScreen::Container
+    );
+
+    app.pause_for_lost_focus();
+
+    assert_eq!(app.ui.screen, Screen::InGameHud, "no pause screen opened");
+    assert!(!app.paused, "focus loss must not pause behind a modal");
+    assert_eq!(
+        app.ui.nav_stack.len(),
+        nav_depth,
+        "no pause screen was pushed onto the back stack"
+    );
+    assert!(app.own_inventory_open, "the inventory keeps the frame");
+    assert_eq!(
+        app.active_gameplay_screen(),
+        ActiveGameplayScreen::Container
+    );
+}
+
+/// `key.inventory` toggles its own surface: `E` opens the survival inventory
+/// and the next `E` closes it, leaving exactly one screen — the HUD — active.
+#[test]
+pub(in crate::window) fn e_key_closes_open_survival_inventory() {
+    let mut app = surface_app(ClientSettings::default());
+    app.attach_live(LiveSession::offline_with_null_audio());
+    app.ui.navigate(Screen::InGameHud);
+    assert_eq!(app.active_gameplay_screen(), ActiveGameplayScreen::Hud);
+
+    // The bound `key.inventory` input, the same `OpenInventory` event both
+    // devices emit — `E` is just its default key.
+    press_surface(&mut app, "KeyE");
+    assert!(app.own_inventory_open, "`E` opened the survival inventory");
+    assert_eq!(
+        app.active_gameplay_screen(),
+        ActiveGameplayScreen::Container
+    );
+
+    press_surface(&mut app, "KeyE");
+    assert!(!app.own_inventory_open, "the second `E` closed it");
+    assert!(app.container_screen.is_none());
+    assert_eq!(app.active_gameplay_screen(), ActiveGameplayScreen::Hud);
+}
+
+/// Every path into a menu screen goes through
+/// [`GpuApp::transition_to_ui_screen`], which retires each gameplay modal
+/// first: a container, the creative catalog and the book editor opened
+/// *together* — the exact "two screens at once" shape — collapse to the one
+/// screen the transition names.
+#[test]
+pub(in crate::window) fn transition_to_ui_screen_clears_all_competing_modals() {
+    for target in [Screen::Pause, Screen::Advancements, Screen::Statistics] {
+        // The creative catalog opens through its production seam, so the
+        // fixture carries a creative-mode session like the real one.
+        let (mut app, _rx) = creative_app();
+        app.ui.navigate(Screen::InGameHud);
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            "Crafting".to_owned(),
+        ));
+        app.own_inventory_open = true;
+        app.open_book_editor(0, vec!["page one".to_owned()]);
+        assert!(app.container_screen.is_some());
+        assert!(app.creative_inventory.is_some());
+        assert!(app.book_editor.is_some());
+        assert_eq!(
+            app.active_gameplay_screen(),
+            ActiveGameplayScreen::BookEditor,
+            "the topmost overlay owns the frame before the transition"
+        );
+
+        app.transition_to_ui_screen(target);
+
+        assert!(
+            app.container_screen.is_none(),
+            "container closed for {target:?}"
+        );
+        assert!(!app.own_inventory_open, "window 0 released for {target:?}");
+        assert!(!app.container_suspended_for_recipe);
+        assert!(
+            app.creative_inventory.is_none(),
+            "creative closed for {target:?}"
+        );
+        assert!(
+            app.book_editor.is_none(),
+            "book editor closed for {target:?}"
+        );
+        assert!(app.credits_screen.is_none());
+        assert!(!app.shader_options_open);
+        assert!(!app.advancements_open);
+        assert_eq!(app.ui.screen, target);
+        assert_eq!(
+            app.active_gameplay_screen(),
+            ActiveGameplayScreen::UiScreen(target),
+            "exactly one screen stays active for {target:?}"
+        );
+    }
 }

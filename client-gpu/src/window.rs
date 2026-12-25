@@ -154,7 +154,7 @@ use megu_ui::state::{
     AdvancementFrame, AdvancementNode, AdvancementTab, CloudSetting,
     CrashReportMode as UiCrashReportMode, DisconnectedScreenState, FriendListEntry,
     FriendShareMode as UiShareMode, FriendsScreenState, GpuBackend, LodMode, MinimapMode,
-    MultiplayerScreenState, MultiplayerServerEntry, PlayerRadarScope, Screen, SettingsTab, UiAction,
+    MultiplayerScreenState, MultiplayerServerEntry, PlayerRadarScope, Screen, UiAction,
     UiInputEvent, UiKey, UiSettings, UiState, VideoPreset, VisualStylePreset, VisualStyleSettings,
     WorldLaunchOptions, KEYBIND_MEGU_CLAIMS, KEYBIND_VOICE_MUTE, KEYBIND_VOICE_MUTE_DEFAULT,
     KEYBIND_VOICE_PTT, KEYBIND_VOICE_PTT_DEFAULT,
