@@ -2621,9 +2621,27 @@ fn configuration_client_information_carries_ui_options() {
 }
 
 #[test]
-fn max_fps_monitor_mode_round_trips_and_drives_present_vsync() {
-    use megu_client::render::RenderConfig;
+fn max_fps_monitor_mode_round_trips_and_uses_safe_os_refresh_hz_without_forcing_vsync() {
+    use megu_client::render::{
+        millihertz_to_safe_hz, resolve_monitor_refresh_hz, RenderConfig,
+        DEFAULT_MONITOR_REFRESH_HZ,
+    };
     use megu_client::settings::{ClientSettings, MAX_FPS_MATCH_MONITOR};
+
+    assert_eq!(millihertz_to_safe_hz(0), None);
+    assert_eq!(millihertz_to_safe_hz(23_000), None);
+    assert_eq!(millihertz_to_safe_hz(1_001_000), None);
+    assert_eq!(millihertz_to_safe_hz(59_940), Some(60));
+    assert_eq!(millihertz_to_safe_hz(143_998), Some(144));
+    assert_eq!(millihertz_to_safe_hz(165_000), Some(165));
+    assert_eq!(millihertz_to_safe_hz(239_970), Some(240));
+    assert_eq!(millihertz_to_safe_hz(360_000), Some(360));
+    assert_eq!(resolve_monitor_refresh_hz(None), DEFAULT_MONITOR_REFRESH_HZ);
+    assert_eq!(
+        resolve_monitor_refresh_hz(Some(0)),
+        DEFAULT_MONITOR_REFRESH_HZ
+    );
+    assert_eq!(resolve_monitor_refresh_hz(Some(144)), 144);
 
     let mut settings = ClientSettings::default();
     settings.vsync = false;
@@ -2633,15 +2651,30 @@ fn max_fps_monitor_mode_round_trips_and_drives_present_vsync() {
     let (parsed, warnings) = ClientSettings::from_toml(&toml);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(parsed.max_fps, Some(MAX_FPS_MATCH_MONITOR));
+    assert!(
+        !parsed.vsync,
+        "Match Monitor must never silently force VSync ON"
+    );
 
     let cfg = RenderConfig::from_settings(&parsed);
-    assert!(cfg.effective_present_vsync(), "Match Monitor engages display sync");
-    assert_eq!(cfg.effective_fps_cap(true), 0, "Match Monitor relies on display sync, not manual WaitUntil");
+    assert!(!cfg.vsync);
+    assert_eq!(cfg.effective_fps_cap_for_monitor(true, Some(165)), 165);
+    assert_eq!(
+        cfg.effective_fps_cap_for_monitor(true, None),
+        DEFAULT_MONITOR_REFRESH_HZ
+    );
+    assert_eq!(
+        cfg.effective_fps_cap_for_monitor(false, Some(165)),
+        u32::from(cfg.background_fps_limit)
+    );
 
-    let mut uncapped = parsed;
-    uncapped.vsync = false;
-    uncapped.max_fps = None;
-    let uncapped_cfg = RenderConfig::from_settings(&uncapped);
-    assert!(!uncapped_cfg.effective_present_vsync(), "Unlimited + VSync OFF runs uncapped");
-    assert_eq!(uncapped_cfg.effective_fps_cap(true), 0);
+    let mut uncapped_vsync_on = parsed;
+    uncapped_vsync_on.vsync = true;
+    uncapped_vsync_on.max_fps = None;
+    let uncapped_cfg = RenderConfig::from_settings(&uncapped_vsync_on);
+    assert!(
+        uncapped_cfg.vsync,
+        "Unlimited must never silently force VSync OFF"
+    );
+    assert_eq!(uncapped_cfg.effective_fps_cap_for_monitor(true, Some(165)), 0);
 }

@@ -265,7 +265,44 @@ pub(in crate::window) fn ui_gpu_backend(backend: GpuBackend) -> megu_client_mesh
     }
 }
 
+/// Safely query the OS/display server for the active monitor's refresh rate
+/// (in whole Hz) via `winit`. Checks `current_monitor()`, then
+/// `primary_monitor()`, then the highest valid rate in `available_monitors()`,
+/// filtering every raw millihertz reading through
+/// [`megu_client::render::millihertz_to_safe_hz`].
+pub(in crate::window) fn detect_window_monitor_refresh_hz(window: &Window) -> Option<u32> {
+    let from_handle = |m: winit::monitor::MonitorHandle| {
+        m.refresh_rate_millihertz()
+            .and_then(megu_client::render::millihertz_to_safe_hz)
+    };
+    window
+        .current_monitor()
+        .and_then(from_handle)
+        .or_else(|| window.primary_monitor().and_then(from_handle))
+        .or_else(|| window.available_monitors().filter_map(from_handle).max())
+}
+
 impl GpuApp {
+    /// Refresh the cached OS monitor refresh rate from the active window and
+    /// mirror it to the UI label and frame governor (when `Match Monitor` is
+    /// selected). Never alters `render_config.vsync`.
+    pub(in crate::window) fn refresh_monitor_refresh_hz(&mut self) {
+        let detected = self
+            .active
+            .as_ref()
+            .and_then(|active| detect_window_monitor_refresh_hz(&active.window));
+        if self.monitor_refresh_hz == detected
+            && self.ui.settings.video.detected_monitor_hz == detected
+        {
+            return;
+        }
+        self.monitor_refresh_hz = detected;
+        self.ui.settings.video.detected_monitor_hz = detected;
+        if self.render_config.max_fps == Some(megu_client::settings::MAX_FPS_MATCH_MONITOR) {
+            let hz = megu_client::render::resolve_monitor_refresh_hz(detected);
+            self.governor = FrameBudgetGovernor::new(Some(hz));
+        }
+    }
     /// Feed the frame's Tier-2 mod GUI batch (`gui_bridge` ABI) into the
     /// HUD pass. An empty batch is free: the lowering hook skips it
     /// before touching the draw list.
@@ -371,9 +408,17 @@ impl GpuApp {
         {
             active.window.set_window_icon(Some(icon));
         }
+        let detected_hz = detect_window_monitor_refresh_hz(&active.window);
+        self.monitor_refresh_hz = detected_hz;
+        self.ui.settings.video.detected_monitor_hz = detected_hz;
+        if self.render_config.max_fps == Some(megu_client::settings::MAX_FPS_MATCH_MONITOR) {
+            let hz = megu_client::render::resolve_monitor_refresh_hz(detected_hz);
+            self.governor = FrameBudgetGovernor::new(Some(hz));
+        }
         let config = surface_config_for(
-            self.render_config.effective_present_vsync(),
-            self.render_config.effective_fps_cap(self.focused),
+            self.render_config.vsync,
+            self.render_config
+                .effective_fps_cap_for_monitor(self.focused, self.monitor_refresh_hz),
             &self.policy,
             active.surface_format,
             active.size,
@@ -620,8 +665,9 @@ impl GpuApp {
                     .surface
                     .get_capabilities(&active.renderer.gpu().adapter);
                 let cfg = surface_config_for(
-                    self.render_config.effective_present_vsync(),
-                    self.render_config.effective_fps_cap(self.focused),
+                    self.render_config.vsync,
+                    self.render_config
+                        .effective_fps_cap_for_monitor(self.focused, self.monitor_refresh_hz),
                     &self.policy,
                     active.surface_format,
                     active.size,
@@ -814,7 +860,7 @@ impl GpuApp {
         // `Immediate`/`Mailbox` swap must not wait on a frame
         // callback the compositor only schedules for vsync clients.
         if self.policy.call_pre_present_notify
-            && crate::should_call_pre_present_notify(self.render_config.effective_present_vsync())
+            && crate::should_call_pre_present_notify(self.render_config.vsync)
         {
             active.window.pre_present_notify();
         }
@@ -1042,6 +1088,9 @@ impl GpuApp {
             return;
         }
         self.host_ram_sample_accum_ms = 0.0;
+        // Track monitor switches (e.g. Wayland output enter without a `Moved`
+        // event) at the same 2 Hz cadence as the host RAM probe.
+        self.refresh_monitor_refresh_hz();
         let snap = sample_host_metrics(&mut self.host_ram_probe);
         // This sample is the frame's host truth for every reader: the F3
         // overlay's `Mem:` line reads it back through `host_metrics_snapshot`
@@ -1113,11 +1162,23 @@ impl GpuApp {
         let Some(active) = &mut self.active else {
             return;
         };
-        active.renderer.set_upload_budget(
-            ChunkUploadBudget::with_limits(1, 32 * 1024, 150).with_target_frame_us(1_000),
-        );
+        // Never choke streaming down to a 32 KiB / 150 µs budget (which
+        // starves dense surface/forest sections and causes missing-chunk holes).
+        // Scale down gracefully while preserving steady streaming liveness.
+        let (throttled_budget, rebuild_cap) = if stage == ThrottleStage::TrimRebuilds {
+            (
+                ChunkUploadBudget::with_limits(3, 512 * 1024, 1_500).with_target_frame_us(16_667),
+                4,
+            )
+        } else {
+            (
+                ChunkUploadBudget::with_limits(2, 256 * 1024, 1_000).with_target_frame_us(16_667),
+                2,
+            )
+        };
+        active.renderer.set_upload_budget(throttled_budget);
         if let Some(live) = &mut self.live {
-            live.governor_rebuild_cap = 1;
+            live.governor_rebuild_cap = rebuild_cap;
         }
         if stage == ThrottleStage::TrimRebuilds {
             return;
@@ -1136,7 +1197,7 @@ impl GpuApp {
         // Keep (and restore) the player's own scale instead of halving
         // resolution behind their back.
         if self.ui.settings.visual.preset == VisualStylePreset::Vanilla
-            || self.render_config.effective_present_vsync()
+            || self.render_config.vsync
         {
             active.renderer.set_render_scale(self.user_render_scale);
             return;
@@ -1163,8 +1224,9 @@ impl GpuApp {
             .surface
             .get_capabilities(&active.renderer.gpu().adapter);
         let cfg = surface_config_for(
-            self.render_config.effective_present_vsync(),
-            self.render_config.effective_fps_cap(self.focused),
+            self.render_config.vsync,
+            self.render_config
+                .effective_fps_cap_for_monitor(self.focused, self.monitor_refresh_hz),
             &self.policy,
             active.surface_format,
             active.size,

@@ -203,11 +203,17 @@ impl ChunkUploadBudget {
     /// microseconds. Atomic: the upload either fits all three allowances —
     /// count, bytes, work — or consumes nothing and can be retried on a
     /// later frame. Always admits nothing outside [`begin_frame`](Self::begin_frame).
+    ///
+    /// Zero-starvation guarantee: when the open frame has not admitted any
+    /// upload yet (`used_uploads == 0`) and `uploads_per_frame > 0`, a single
+    /// oversized section is still admitted (consuming the frame's allowance)
+    /// so a throttled byte/work cap can never livelock chunk streaming.
     pub fn try_schedule(&mut self, bytes: usize, cost_us: u64) -> bool {
-        if !self.frame_open
-            || self.used_uploads >= self.uploads_per_frame
-            || bytes > self.remaining_bytes()
-            || cost_us > self.remaining_work_us()
+        if !self.frame_open || self.used_uploads >= self.uploads_per_frame {
+            return false;
+        }
+        let first_in_frame = self.used_uploads == 0;
+        if !first_in_frame && (bytes > self.remaining_bytes() || cost_us > self.remaining_work_us())
         {
             return false;
         }

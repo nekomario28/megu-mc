@@ -87,14 +87,30 @@ impl LiveSession {
         self.refresh_prefetcher();
     }
 
+    fn note_acoustics_dirty(&mut self) {
+        if self.defer_poll_side_effects {
+            self.poll_acoustics_dirty = true;
+        } else {
+            self.audio.mixer.refresh_acoustics();
+        }
+    }
+
+    fn note_prefetcher_dirty(&mut self) {
+        if self.defer_poll_side_effects {
+            self.poll_prefetcher_dirty = true;
+        } else {
+            self.refresh_prefetcher();
+        }
+    }
+
     #[allow(clippy::boxed_local)]
     pub(in crate::live_session) fn on_play_chunk_data(&mut self, chunk: Box<DecodedChunk>) {
         let (cx, cz) = (chunk.cx, chunk.cz);
         self.reconcile_kinetic_telemetry_chunk(cx, cz);
         self.acoustic_world.sync_chunk(&self.world, cx, cz);
-        self.audio.mixer.refresh_acoustics();
+        self.note_acoustics_dirty();
         self.chunk_fades.note_chunk(cx, cz);
-        self.refresh_prefetcher();
+        self.note_prefetcher_dirty();
         self.mark_chunk_column_dirty(cx, cz);
         self.terrain_dirty = true;
     }
@@ -106,7 +122,7 @@ impl LiveSession {
             self.reconcile_kinetic_telemetry_at((pos[0], pos[1], pos[2]));
         }
         self.acoustic_world.sync_block(&self.world, pos);
-        self.audio.mixer.refresh_acoustics();
+        self.note_acoustics_dirty();
         self.mark_block_dirty(pos);
         self.terrain_dirty = true;
     }
@@ -122,7 +138,7 @@ impl LiveSession {
             self.acoustic_world.sync_block(&self.world, *pos);
             self.mark_block_dirty(*pos);
         }
-        self.audio.mixer.refresh_acoustics();
+        self.note_acoustics_dirty();
         if !changes.is_empty() {
             self.terrain_dirty = true;
         };
@@ -136,9 +152,9 @@ impl LiveSession {
     pub(in crate::live_session) fn on_play_unload_chunk(&mut self, cx: i32, cz: i32) {
         self.evict_kinetic_chunk(cx, cz);
         self.acoustic_world.unload_chunk(cx, cz);
-        self.audio.mixer.refresh_acoustics();
+        self.note_acoustics_dirty();
         self.chunk_fades.forget(cx, cz);
-        self.refresh_prefetcher();
+        self.note_prefetcher_dirty();
         // The unloaded column's own sections leave tracking
         // entirely — in-flight SectionMesh results drain as stale.
         let min_sy = self.world.dimension.min_section_y();
@@ -168,7 +184,7 @@ impl LiveSession {
     }
 
     pub(in crate::live_session) fn on_play_set_chunk_cache_radius(&mut self) {
-        self.refresh_prefetcher();
+        self.note_prefetcher_dirty();
     }
 
     /// Session-side `game_event` handling layered over the world's

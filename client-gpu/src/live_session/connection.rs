@@ -1461,6 +1461,9 @@ impl LiveSession {
             lod_frames_rejected: 0,
             lod_frames_dropped: 0,
             lod_frames_synced: 0,
+            defer_poll_side_effects: false,
+            poll_acoustics_dirty: false,
+            poll_prefetcher_dirty: false,
         }
     }
 
@@ -1480,7 +1483,27 @@ impl LiveSession {
         // challenger timing — not another sample of the incumbent.
         self.ducb_arm_selected = self.ducb.select_arm();
         let kernel_mode = self.dispatch_kernel_mode();
-        for _ in 0..32 {
+        // Time-budgeted packet drain: always apply at least one message, then
+        // yield before main-thread packet bursts (e.g. localhost singleplayer
+        // chunk waves) can stall a render frame. Coalesce per-chunk acoustics
+        // and prefetcher rebuilds to run at most once after the loop.
+        const POLL_PACKET_BUDGET: Duration = Duration::from_micros(3_000);
+        const POLL_CHUNK_SOFT_BUDGET: Duration = Duration::from_micros(1_500);
+        let packet_drain_start = Instant::now();
+        let mut chunk_packets_applied = 0usize;
+        self.defer_poll_side_effects = true;
+        self.poll_acoustics_dirty = false;
+        self.poll_prefetcher_dirty = false;
+        let mut failed = false;
+        for idx in 0..32 {
+            if idx > 0 {
+                let elapsed = packet_drain_start.elapsed();
+                if elapsed >= POLL_PACKET_BUDGET
+                    || (chunk_packets_applied >= 3 && elapsed >= POLL_CHUNK_SOFT_BUDGET)
+                {
+                    break;
+                }
+            }
             match self.incoming.try_recv() {
                 Ok(WorkerMessage::Connected) => {
                     self.status = SessionStatus::Playing;
@@ -1491,15 +1514,20 @@ impl LiveSession {
                     self.flush_channel_registration();
                 }
                 Ok(WorkerMessage::Play(event)) => {
+                    if matches!(event, ClientPlayEvent::Play(PlayEvent::ChunkData(_))) {
+                        chunk_packets_applied += 1;
+                    }
                     if let Err(error) = self.apply_event(event) {
                         self.status = SessionStatus::Failed(format!("play event: {error}"));
-                        return;
+                        failed = true;
+                        break;
                     }
                 }
                 Ok(WorkerMessage::Respawn { event, data_kept }) => {
                     if let Err(error) = self.apply_event_with_respawn_data(event, Some(data_kept)) {
                         self.status = SessionStatus::Failed(format!("play event: {error}"));
-                        return;
+                        failed = true;
+                        break;
                     }
                 }
                 Ok(WorkerMessage::Sound(event)) => self.ingest_sound_event(event),
@@ -1523,6 +1551,18 @@ impl LiveSession {
                     break;
                 }
             }
+        }
+        self.defer_poll_side_effects = false;
+        if failed {
+            return;
+        }
+        if self.poll_acoustics_dirty {
+            self.poll_acoustics_dirty = false;
+            self.audio.mixer.refresh_acoustics();
+        }
+        if self.poll_prefetcher_dirty {
+            self.poll_prefetcher_dirty = false;
+            self.refresh_prefetcher();
         }
         if let Some(received_at) = self.subworld_sync_received_at {
             let alpha = (received_at.elapsed().as_secs_f32() / 0.05).clamp(0.0, 1.0);
@@ -1589,8 +1629,16 @@ impl LiveSession {
         }
         let rebuild_start = Instant::now();
         let mut ordered_rebuilt = 0usize;
+        // Strict inline wall-clock guard: if P0 already spent >= 2 ms on the
+        // render thread, hand the streaming tail straight to background
+        // `MeshJobPool` workers instead of stalling this frame.
+        let inline_budget = if mesh_phase_start.elapsed() >= Duration::from_micros(2_000) {
+            0
+        } else {
+            self.mesh_rebuild_budget()
+        };
         match self.world.rebuild_dirty_bounded_ordered(
-            self.mesh_rebuild_budget(),
+            inline_budget,
             camera_position,
             frustum_planes,
         ) {

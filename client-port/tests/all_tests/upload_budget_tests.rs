@@ -172,3 +172,15 @@ fn low_spec_burst_stays_inside_tighter_caps() {
     }
     assert_eq!(frames, 25);
 }
+
+#[test]
+fn oversized_first_upload_in_empty_frame_never_starves() {
+    let mut budget = ChunkUploadBudget::with_limits(1, 32 * 1024, 150);
+    budget.begin_frame();
+    // A dense surface/forest section bigger than the throttled 32 KiB / 150 µs
+    // budget must still upload as the first (and only) item of the frame so
+    // chunk streaming can never livelock.
+    assert!(budget.try_schedule(96 * 1024, 420));
+    assert_eq!(budget.used_uploads(), 1);
+    assert!(!budget.try_schedule(1024, 10));
+}

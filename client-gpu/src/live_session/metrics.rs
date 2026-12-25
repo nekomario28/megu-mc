@@ -160,13 +160,11 @@ impl LiveSession {
         boosts
     }
 
-    /// Per-poll dirty-mesh rebuild budget: the base slice scaled by the
-    /// adaptive strategy's foreground worker count — the meshing critical
-    /// path — clamped so a many-core host cannot spike one poll. The live
-    /// frame-budget governor can further cap it via
-    /// [`Self::governor_rebuild_cap`].
+    /// Per-poll inline dirty-mesh rebuild budget: kept intentionally small so
+    /// the main render thread never stalls meshing chunks; the streaming tail
+    /// rides the off-thread [`MeshJobPool`] workers in parallel.
     pub fn mesh_rebuild_budget(&self) -> usize {
-        const BASE_POLL_MESH_BUDGET: usize = 24;
+        const BASE_POLL_MESH_BUDGET: usize = 4;
         const MAX_FOREGROUND_SCALE: u32 = 2;
         let base = BASE_POLL_MESH_BUDGET
             * self
@@ -178,16 +176,9 @@ impl LiveSession {
         // bootstraps, shrinking under sustained frame-time pressure)
         // throttles the foreground rebuild allowance.
         let scaled = (base as f64 * self.budget_scale).ceil() as usize;
-        // The dispatched kernel mode is a real scheduling knob, not just
-        // a label: `LutBatch` is the coalesced-batch profile — the full
-        // scaled budget rebuilds inline this poll — while
-        // `RecomputeSwar` is the low-latency streaming profile — a
-        // bounded inline slice with the tail handed to the off-thread
-        // lane, the same trade the recompute-vs-table choice makes in
-        // the kernel itself.
         let scaled = match self.executed_kernel_mode {
             ComputeKernelMode::LutBatch => scaled,
-            ComputeKernelMode::RecomputeSwar => (scaled / 4).max(1),
+            ComputeKernelMode::RecomputeSwar => (scaled / 2).max(1),
         };
         scaled.max(1).min(self.governor_rebuild_cap)
     }

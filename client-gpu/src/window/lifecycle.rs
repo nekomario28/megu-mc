@@ -326,6 +326,7 @@ impl GpuApp {
             gui_sprites_loaded: false,
             tab_faces_key: None,
             render_config,
+            monitor_refresh_hz: None,
             policy,
             governor,
             governor_stage: None,

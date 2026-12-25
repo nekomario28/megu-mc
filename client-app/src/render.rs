@@ -114,48 +114,43 @@ fn recycle_drawn_slabs(mut slabs: Vec<DrawnSlab>) {
     });
 }
 
-/// Everything [`render_frame_with_config`] honors from `ClientSettings`.
-/// FOV, smooth lighting and the draw-distance cap take effect in this
-/// renderer; the remaining fields are carried 1:1 so a windowed frontend
-/// can honor them without re-mapping (the headless rasterizer has no
-/// cloud, particle, entity, or present pass to apply them to).
+pub const MIN_MONITOR_REFRESH_HZ: u32 = 24;
+pub const MAX_MONITOR_REFRESH_HZ: u32 = 1000;
+pub const DEFAULT_MONITOR_REFRESH_HZ: u32 = 60;
+
+/// Safely convert an OS-reported millihertz refresh rate to whole Hz.
+pub fn millihertz_to_safe_hz(millihertz: u32) -> Option<u32> {
+    let hz = millihertz.saturating_add(500) / 1000;
+    (MIN_MONITOR_REFRESH_HZ..=MAX_MONITOR_REFRESH_HZ).contains(&hz).then_some(hz)
+}
+
+/// Resolve a safe Hz pacing target for `MAX_FPS_MATCH_MONITOR`.
+pub fn resolve_monitor_refresh_hz(detected_hz: Option<u32>) -> u32 {
+    detected_hz.filter(|hz| (MIN_MONITOR_REFRESH_HZ..=MAX_MONITOR_REFRESH_HZ).contains(hz)).unwrap_or(DEFAULT_MONITOR_REFRESH_HZ)
+}
+
+/// Everything [`render_frame_with_config`] honors from `ClientSettings`,
+/// carried 1:1 so windowed frontends honor cloud/particle/present settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderConfig {
-    /// Vertical field of view in degrees.
     pub fov_deg: f64,
-    /// Per-vertex ambient occlusion; off keeps flat per-face shading only.
     pub smooth_lighting: bool,
-    /// Chebyshev chunk-column draw cap around the camera; `None` draws
-    /// everything the visibility culler reaches.
     pub view_distance: Option<i32>,
-    /// Cloud drawing preference (no cloud pass in the headless rasterizer).
     pub clouds: CloudMode,
-    /// Particle emission preference (no particle pass in the headless rasterizer).
     pub particles: ParticleLevel,
-    /// Entity shadow preference (no entity pass in the headless rasterizer).
     pub entity_shadows: bool,
-    /// VSync preference for windowed presentation.
+    /// VSync preference for windowed presentation (independent of `max_fps`).
     pub vsync: bool,
-    /// Frame pacing cap for windowed presentation (`None` = uncapped).
+    /// Frame pacing cap (`None` = uncapped, `Some(MAX_FPS_MATCH_MONITOR)` = OS monitor Hz).
     pub max_fps: Option<u32>,
-    /// Frame pacing cap while the window is unfocused (`0` = no
-    /// background throttling).
+    /// Unfocused frame pacing cap (`0` = no background throttling).
     pub background_fps_limit: u16,
-    /// GPU pipeline selection forwarded to the hardware backend;
-    /// `classic-low-spec` pins the minimal-hardware path for legacy Intel
-    /// integrated GPUs (pure wgpu Vulkan 1.1 / DX12 / Metal core).
     pub gpu_backend: RenderBackendPreference,
-    /// Selected shaderpack path forwarded to the shaderpack runtime;
-    /// `None` keeps built-in rendering.
     pub shader_pack: Option<String>,
-    /// Optional `profile.<NAME>` inside the pack's `shaders.properties` to
-    /// activate on load.
     pub shader_profile: Option<String>,
 }
 
 impl RenderConfig {
-    /// Map a resolved `ClientSettings` onto the renderer: `view_distance`
-    /// becomes the full-detail draw cap and `fov` the projection angle.
     pub fn from_settings(settings: &ClientSettings) -> Self {
         Self {
             fov_deg: f64::from(settings.fov),
@@ -173,30 +168,24 @@ impl RenderConfig {
         }
     }
 
-    /// Effective presentation VSync (`vsync` or `MAX_FPS_MATCH_MONITOR`).
-    pub fn effective_present_vsync(&self) -> bool {
-        self.vsync || self.max_fps == Some(crate::settings::MAX_FPS_MATCH_MONITOR)
+    pub fn effective_fps_cap(&self, window_focused: bool) -> u32 {
+        self.effective_fps_cap_for_monitor(window_focused, None)
     }
 
-    /// Frame pacing cap for the current focus state (`0` = uncapped or monitor-synced).
-    pub fn effective_fps_cap(&self, window_focused: bool) -> u32 {
+    pub fn effective_fps_cap_for_monitor(&self, window_focused: bool, detected_monitor_hz: Option<u32>) -> u32 {
         if !window_focused && self.background_fps_limit > 0 {
             u32::from(self.background_fps_limit)
         } else {
             match self.max_fps {
-                None | Some(crate::settings::MAX_FPS_MATCH_MONITOR) => 0,
+                None => 0,
+                Some(crate::settings::MAX_FPS_MATCH_MONITOR) => resolve_monitor_refresh_hz(detected_monitor_hz),
                 Some(v) => v,
             }
         }
     }
 
-    /// Dirty-section rebuild allowance for focus state (`1` when background-throttled, else `usize::MAX`).
     pub fn effective_rebuilds_per_frame(&self, window_focused: bool) -> usize {
-        if !window_focused && self.background_fps_limit > 0 {
-            1
-        } else {
-            usize::MAX
-        }
+        if !window_focused && self.background_fps_limit > 0 { 1 } else { usize::MAX }
     }
 }
 
@@ -516,16 +505,14 @@ pub struct FrameBudgetGovernor {
 
 impl FrameBudgetGovernor {
     pub fn new(max_fps: Option<u32>) -> Self {
-        let cap = max_fps.filter(|&v| v != crate::settings::MAX_FPS_MATCH_MONITOR);
+        let cap = max_fps.map(|v| if v == crate::settings::MAX_FPS_MATCH_MONITOR { DEFAULT_MONITOR_REFRESH_HZ } else { v });
         Self {
             ewma_ms: 0.0,
             primed: false,
             stage: 0,
             over_frames: 0,
             under_frames: 0,
-            budget_ms: cap
-                .map(|fps| 1000.0 / fps.max(1) as f64)
-                .unwrap_or(DEFAULT_FRAME_BUDGET_MS),
+            budget_ms: cap.map(|fps| 1000.0 / fps.max(1) as f64).unwrap_or(DEFAULT_FRAME_BUDGET_MS),
         }
     }
 

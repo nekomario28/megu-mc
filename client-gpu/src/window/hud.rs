@@ -930,6 +930,7 @@ impl GpuApp {
         live: Option<&LiveSession>,
         governor: &FrameBudgetGovernor,
         render_config: &RenderConfig,
+        monitor_refresh_hz: Option<u32>,
         vanilla_opts: &megu_ui::vanilla_options::VanillaOptions,
         is_singleplayer: bool,
         user_shadow_quality: BuiltinShadowQuality,
@@ -938,14 +939,16 @@ impl GpuApp {
         frame_work: Duration,
         acquire_wait: Duration,
     ) -> F3DebugOverlay {
-        let present_vsync = render_config.effective_present_vsync();
         let fps_cap_text = match render_config.max_fps {
             None => "inf".to_string(),
-            Some(megu_client::settings::MAX_FPS_MATCH_MONITOR) => "monitor".to_string(),
+            Some(megu_client::settings::MAX_FPS_MATCH_MONITOR) => format!(
+                "{} (monitor)",
+                megu_client::render::resolve_monitor_refresh_hz(monitor_refresh_hz)
+            ),
             Some(v) => v.to_string(),
         };
         let mut t_parts = format!("T: {fps_cap_text}");
-        if present_vsync {
+        if render_config.vsync {
             t_parts.push_str(" vsync");
         }
         match render_config.clouds {
@@ -1590,6 +1593,7 @@ impl GpuApp {
                 self.live.as_ref(),
                 &self.governor,
                 &self.render_config,
+                self.monitor_refresh_hz,
                 &self.ui.settings.vanilla,
                 self.singleplayer_server.is_some(),
                 self.user_shadow_quality,

@@ -56,19 +56,22 @@ fn quad_fluid_state_row(quad: &Quad, rows: [Option<u32>; 2]) -> Option<u32> {
 /// own vertices, which carry world positions and no sprite lookup. A vertex
 /// whose fluid the atlas never supplied keeps the host block's id, which is
 /// exactly what the build has always done.
-fn apply_fluid_state_rows(rows: [Option<u32>; 2], geometry: &mut LiveSectionGeometry) {
+fn apply_fluid_state_rows_slice(rows: [Option<u32>; 2], verts: &mut [PackedVertex]) {
     if rows == [None, None] {
         return;
     }
-    for stream in [&mut geometry.opaque, &mut geometry.translucent] {
-        for vertex in stream.iter_mut() {
-            let layer = (vertex.attributes >> ATTR_LAYER_SHIFT) & ATTR_LANE_MASK;
-            let fluid_kind = (vertex.attributes >> ATTR_FLUID_SHIFT) & ATTR_LANE_MASK;
-            if let Some(row) = fluid_state_row(layer, fluid_kind, rows) {
-                vertex.state_id = row;
-            }
+    for vertex in verts.iter_mut() {
+        let layer = (vertex.attributes >> ATTR_LAYER_SHIFT) & ATTR_LANE_MASK;
+        let fluid_kind = (vertex.attributes >> ATTR_FLUID_SHIFT) & ATTR_LANE_MASK;
+        if let Some(row) = fluid_state_row(layer, fluid_kind, rows) {
+            vertex.state_id = row;
         }
     }
+}
+
+fn apply_fluid_state_rows(rows: [Option<u32>; 2], geometry: &mut LiveSectionGeometry) {
+    apply_fluid_state_rows_slice(rows, &mut geometry.opaque);
+    apply_fluid_state_rows_slice(rows, &mut geometry.translucent);
 }
 
 impl GpuRenderer {
@@ -1064,7 +1067,14 @@ impl GpuRenderer {
         // dedup/sweep, the positions-only occluder stream for Hi-Z, and
         // the translucent tail for order-only rebuilds.
         let (hiz_positions, hiz_ranges) = build_hiz_stream(packed, buckets);
-        let (tail, tail_indices) = build_translucent_tail(packed);
+        let (mut tail, tail_indices) = build_translucent_tail(packed);
+        // Keep fluid faces in the retained translucent tail resolved to their
+        // fluid sprite row too, so camera re-sorts never revert waterlogged
+        // seagrass/kelp/slabs back to the host block's sprite row.
+        apply_fluid_state_rows_slice(
+            [self.water_fluid_state_id, self.lava_fluid_state_id],
+            &mut tail,
+        );
         if let Some(old) = self.live_sections.insert(
             coord,
             LiveTerrainSection {
@@ -1128,7 +1138,7 @@ impl GpuRenderer {
             coord.1 as f32 * 16.0,
             coord.2 as f32 * 16.0,
         ];
-        let Some(streams) = reorder_tail_streams(
+        let Some(mut streams) = reorder_tail_streams(
             &section.tail,
             &section.tail_indices,
             order,
@@ -1137,6 +1147,10 @@ impl GpuRenderer {
         ) else {
             return false;
         };
+        apply_fluid_state_rows_slice(
+            [self.water_fluid_state_id, self.lava_fluid_state_id],
+            &mut streams.translucent,
+        );
         let translucent_count = streams.translucent_indices.len() as u32;
         let water_count = streams.water_indices.len() as u32;
         if translucent_count != section.terrain.translucent_index_count
@@ -1425,20 +1439,22 @@ impl GpuRenderer {
         self.player_position = position;
     }
 
-    /// The ring priority for one queued coord: a proximity score — the
-    /// nearer a section sits to the player the earlier its bytes stage.
-    /// Saturates at `u32::MAX` for the player's own cell and decays by
-    /// squared section distance, so equal-distance ties keep FIFO order.
+    /// The ring priority for one queued coord: concentric horizontal distance
+    /// rings first, then vertical distance from the player's section Y. That
+    /// fills complete columns smoothly outward around the player instead of
+    /// popping isolated underground/sky sections in random order.
     fn upload_priority(&self, coord: SectionCoord) -> u32 {
         let player_section = SectionCoord(
             (self.player_position[0] / 16.0).floor() as i32,
             (self.player_position[1] / 16.0).floor() as i32,
             (self.player_position[2] / 16.0).floor() as i32,
         );
-        let d2 = (i64::from(coord.0 - player_section.0)).pow(2)
-            + (i64::from(coord.1 - player_section.1)).pow(2)
-            + (i64::from(coord.2 - player_section.2)).pow(2);
-        u32::MAX.saturating_sub(u32::try_from(d2.min(i64::from(u32::MAX))).unwrap_or(u32::MAX))
+        let dx = i64::from(coord.0 - player_section.0);
+        let dy = i64::from(coord.1 - player_section.1);
+        let dz = i64::from(coord.2 - player_section.2);
+        let horiz_d2 = dx * dx + dz * dz;
+        let score = horiz_d2.saturating_mul(16).saturating_add(dy * dy);
+        u32::MAX.saturating_sub(u32::try_from(score.min(i64::from(u32::MAX))).unwrap_or(u32::MAX))
     }
 
     /// Mirror one freshly-queued `pending_uploads` entry into the
@@ -1479,16 +1495,23 @@ impl GpuRenderer {
                 && (coord.1 - player_section.1).abs() <= 1
                 && (coord.2 - player_section.2).abs() <= 1
         };
-        // Priority-0 is the *edit* guarantee: a section that is already
-        // resident and within 16 m of the player bypasses the budget so
-        // its slot swaps atomically this frame (no X-ray flicker). New
-        // installs — even near ones — still flow through the per-frame
-        // budget so a chunk burst cannot stall the render thread.
+        // Priority-0: every resident edit within ±1 section of the player
+        // bypasses the budget immediately (no X-ray flicker), AND up to 4
+        // newly-arriving sections right around the player install promptly so
+        // the player never stands over missing foreground holes.
+        const MAX_NEW_NEAR_P0_PER_FRAME: usize = 4;
         let mut coords = std::mem::take(&mut self.upload_drain_scratch);
         coords.clear();
+        let mut new_near_added = 0usize;
         for coord in self.pending_uploads.keys() {
-            if near(coord) && self.live_sections.contains_key(coord) {
+            if !near(coord) {
+                continue;
+            }
+            if self.live_sections.contains_key(coord) {
                 coords.push(*coord);
+            } else if new_near_added < MAX_NEW_NEAR_P0_PER_FRAME {
+                coords.push(*coord);
+                new_near_added += 1;
             }
         }
         for coord in coords.drain(..) {
@@ -1977,5 +2000,22 @@ mod fluid_layer_state_tests {
             }
         }
         assert_eq!(Layer::Fluid as u32, 3, "`pack_quad` shifts `as u32`");
+    }
+
+    #[test]
+    fn translucent_tail_keeps_water_row_across_resorts() {
+        let host_seagrass = 142u32;
+        let water_row = 1200u32;
+        let mut tail = vec![packed(host_seagrass, Layer::Fluid, WATER); 4];
+        apply_fluid_state_rows_slice([Some(water_row), None], &mut tail);
+        let streams = reorder_tail_streams(&tail, &[0], &[0], [0.0; 3], FluidSurface::Vanilla)
+            .expect("non-empty tail reorders");
+        assert!(
+            streams
+                .translucent
+                .iter()
+                .all(|v| v.state_id == water_row),
+            "re-sorted waterlogged seagrass fluid face must stay on water_still, never seagrass"
+        );
     }
 }

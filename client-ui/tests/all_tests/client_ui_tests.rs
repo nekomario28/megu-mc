@@ -1267,10 +1267,16 @@ fn fps_cap_slider_cycles_and_custom_input_works() {
         .unwrap();
     ui.focus_index = Some(idx);
 
+    // Cycling through Match Monitor and Unlimited must never mutate VSync.
+    let vsync_before = ui.settings.video.vsync;
     let mut seen = Vec::new();
     for _ in 0..32 {
         key(&mut ui, UiKey::Right);
         seen.push(ui.settings.video.fps_cap);
+        assert_eq!(
+            ui.settings.video.vsync, vsync_before,
+            "FPS cap slider must keep vanilla VSync independent"
+        );
     }
     for expected in [10, 60, 120, 250, megu_client_ui::state::FPS_CAP_MATCH_MONITOR, 0] {
         assert!(
@@ -1278,8 +1284,19 @@ fn fps_cap_slider_cycles_and_custom_input_works() {
             "cycling never hit {expected}: {seen:?}"
         );
     }
+    ui.settings.video.fps_cap = megu_client_ui::state::FPS_CAP_MATCH_MONITOR;
+    ui.settings.video.detected_monitor_hz = Some(144);
+    assert_eq!(
+        ui.settings.video.fps_cap_label(UiLang::En),
+        "Monitor (144Hz)"
+    );
+    assert_eq!(
+        ui.settings.video.fps_cap_label(UiLang::Ja),
+        "モニター (144Hz)"
+    );
 
-    // Click the slider's rightmost stop = Unlimited.
+    // Click the slider's rightmost stop = Unlimited (still leaves VSync untouched).
+    ui.settings.video.vsync = !vsync_before;
     ui.render(w, h);
     let r = ui
         .hit_regions
@@ -1292,6 +1309,8 @@ fn fps_cap_slider_cycles_and_custom_input_works() {
         y: r.y + r.h as i32 / 2,
     });
     assert_eq!(ui.settings.video.fps_cap, 0);
+    assert_eq!(ui.settings.video.vsync, !vsync_before);
+    ui.settings.video.vsync = vsync_before;
 
     // Direct numeric input lives on Megu's extras screen: back to the
     // grid with `Done`, then into `Megu Settings...`.

@@ -1215,10 +1215,9 @@ fn update_underground_lane(me: &Client) -> bool {
             worldgen::PeekCols::Ready(cols) => {
                 Some(cols.surface((x & 15) as usize, (z & 15) as usize))
             }
-            // The generator lock is free but the column was never built —
-            // `height_at_dim` builds it inline (the pre-defer behaviour).
-            worldgen::PeekCols::Absent => Some(height_at_dim(dim, x, z)),
-            worldgen::PeekCols::Contended => None,
+            // Unbuilt or contended columns never block the tick thread:
+            // `spine-lane` probes surface height asynchronously off-tick.
+            worldgen::PeekCols::Absent | worldgen::PeekCols::Contended => None,
         }
     } else {
         Some(height_at_dim(dim, x, z))

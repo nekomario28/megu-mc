@@ -21,7 +21,11 @@ impl ApplicationHandler for GpuApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => self.reconfigure(size),
+            WindowEvent::Moved(_) => self.refresh_monitor_refresh_hz(),
+            WindowEvent::Resized(size) => {
+                self.refresh_monitor_refresh_hz();
+                self.reconfigure(size);
+            }
             WindowEvent::Occluded(occluded) => self.occluded = occluded,
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 // Fractional HiDPI (e.g. Wayland 125%/150%): clamp into a
@@ -29,6 +33,7 @@ impl ApplicationHandler for GpuApp {
                 // platforms where the physical size actually moved, and a
                 // no-op reconfigure is cheap where it did not.
                 self.scale_factor = scale_factor.clamp(0.5, 4.0);
+                self.refresh_monitor_refresh_hz();
                 let size = self
                     .active
                     .as_ref()
@@ -73,6 +78,7 @@ impl ApplicationHandler for GpuApp {
                     // leaves the world exactly as it was.
                     self.pause_for_lost_focus();
                 } else {
+                    self.refresh_monitor_refresh_hz();
                     self.tiling_grab_policy.focus_gained();
                     // Re-arm only while the policy agrees the pointer is
                     // inside — tiling WMs can focus a window without
@@ -518,17 +524,22 @@ impl ApplicationHandler for GpuApp {
         // (the RenderConfig rule); WaitUntil holds the loop to it. Calling
         // `request_redraw` before the deadline would let a 1000 Hz input
         // event stream bypass the cap and storm redundant redraws.
-        let present_vsync = self.render_config.effective_present_vsync();
+        // VSync stays strictly controlled by the Vanilla `VSync` option;
+        // `Match Monitor` resolves the OS monitor Hz safely and paces via
+        // WaitUntil even when VSync is OFF.
+        let present_vsync = self.render_config.vsync;
         // On Wayland, `winit::Window::request_redraw()` waits for a compositor
-        // `wl_surface.frame` callback (monitor refresh cadence) even when the
-        // swapchain uses `Immediate`/`Mailbox`. When the user explicitly turns
-        // VSync off (Unlimited or manual cap above monitor Hz) and the window
-        // is focused & visible, driving `render_frame()` directly here honors
-        // the true uncapped/high-Hz target instead of clamping to OS refresh.
+        // `wl_surface.frame` callback (VSync cadence) even when the swapchain
+        // uses `Immediate`/`Mailbox`. When VSync is OFF and the window is
+        // focused & visible, drive `render_frame()` directly here so both
+        // Unlimited and low-latency WaitUntil caps (manual or Match Monitor)
+        // run without VSync blocking.
         let wayland_direct_uncapped = !present_vsync
             && self.focused
             && self.policy.display == crate::DisplayServerKind::Wayland;
-        let cap = self.render_config.effective_fps_cap(self.focused);
+        let cap = self
+            .render_config
+            .effective_fps_cap_for_monitor(self.focused, self.monitor_refresh_hz);
         if cap > 0 {
             let deadline = self.frame_start + Duration::from_secs_f64(1.0 / f64::from(cap));
             if Instant::now() < deadline {

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 /// Ticks a column may stay owed inside a player's negotiated window before the
-/// sender calls it stalled. Vanilla reaches `FULL` and streams a tracked chunk
-/// within a tick or two, so a second of no progress is already worth escalating.
-const CHUNK_STALL_TICKS: u64 = 20;
+/// sender calls it stalled. Set high enough (10 s) that initial singleplayer
+/// worldgen bursts stay on background workers instead of stalling the 20 Hz
+/// tick thread in an inline feedback spiral.
+const CHUNK_STALL_TICKS: u64 = 200;
 
-/// Stalled columns the sender forces an inline build for in one pass. The
-/// delivery pool is the normal path; a handful keeps a view-16 window draining
-/// without parking the connection thread on a long build chain.
-const CHUNK_STALL_FORCED_PER_PASS: usize = 4;
+/// Stalled columns the sender forces an inline build for in one pass. Kept at
+/// one so last-resort recovery never freezes the server tick thread.
+const CHUNK_STALL_FORCED_PER_PASS: usize = 1;
 
 /// Individual stall lines one episode may print before it collapses into a
 /// count, so a full-window stall cannot flood the log.

@@ -568,20 +568,12 @@ impl UiState {
     pub(super) fn set_fps_step(&mut self, idx: usize) -> Vec<UiAction> {
         let idx = idx.min(FPS_CAP_STEPS.len() - 1);
         let next = FPS_CAP_STEPS[idx];
-        let next_vsync = match next {
-            crate::state::FPS_CAP_UNLIMITED => false,
-            crate::state::FPS_CAP_MATCH_MONITOR => true,
-            _ => self.settings.video.vsync,
-        };
-        if self.settings.video.fps_cap == next
-            && self.settings.video.vsync == next_vsync
-            && self.settings.video.preset == VideoPreset::Custom
+        if self.settings.video.fps_cap == next && self.settings.video.preset == VideoPreset::Custom
         {
             return Vec::new();
         }
         let prior = self.settings.clone();
         self.settings.video.fps_cap = next;
-        self.settings.video.vsync = next_vsync;
         self.settings.video.preset = VideoPreset::Custom;
         self.push_settings_undo(prior);
         vec![UiAction::SettingsChanged]

@@ -92,11 +92,27 @@ pub fn summarize_column(views: &[SectionView<'_>], edge: usize, out: &mut [LodCe
                     if block.renderable() {
                         let x = col & (EDGE - 1);
                         let z = col >> 4;
+                        // Sample light from the air/open cell directly above
+                        // this surface block: in Minecraft lighting an opaque
+                        // cube's own interior cell holds light 0, so reading
+                        // `(x, y, z)` turns sunlit terrain pitch-black.
+                        let light = if y + 1 < EDGE {
+                            view.sample_local(x, y + 1, z).light.0
+                        } else if let Some(above) = views.get(si + 1) {
+                            above.sample_local(x, 0, z).light.0
+                        } else {
+                            0xf0
+                        };
+                        let light = if light == 0 {
+                            view.sample_local(x, y, z).light.0
+                        } else {
+                            light
+                        };
                         tops[col] = LodCell {
                             state_id: block.state_id,
                             tint: lod_tint(block),
                             top_y,
-                            light: view.sample_local(x, y, z).light.0,
+                            light,
                             reserved: [0; 5],
                         };
                         *word |= 1u64 << bit;
@@ -210,9 +226,9 @@ pub const LOD_SIDE_SHADE_EW: f32 = 0.6;
 pub const LOD_MIN_LIGHT: f32 = 0.15;
 
 /// How far a column-border skirt reaches down when there is no neighbour cell
-/// to stop it. Eight blocks covers one coarse tier's height quantum, so the
-/// outer wall of a column never exposes the sky beneath its own plateau.
-pub const LOD_SKIRT_DROP_BLOCKS: i32 = 8;
+/// to stop it. Twenty-four blocks closes steep mountain edges at column
+/// borders so distant terrain never floats as a thin curtain above the sky.
+pub const LOD_SKIRT_DROP_BLOCKS: i32 = 24;
 
 /// Packed `(block nibble | sky nibble << 4)` to a `LOD_MIN_LIGHT..=1.0`
 /// brightness: the brighter of the two nibbles, normalized by `15`, mapped
@@ -487,10 +503,13 @@ mod tests {
         );
 
         // The `-Z` border has no neighbour cell, so it drops the border skirt.
+        let expected_border_bottom = (-53 - LOD_SKIRT_DROP_BLOCKS).max(-64) as f32;
         let north: Vec<_> = coarse_quads
             .iter()
             .filter(|q| {
-                q.iter().all(|v| v.position[2] == 0.0) && q.iter().any(|v| v.position[1] == -61.0)
+                q.iter().all(|v| v.position[2] == 0.0)
+                    && q.iter().any(|v| v.position[1] == -53.0)
+                    && q.iter().any(|v| v.position[1] == expected_border_bottom)
             })
             .collect();
         assert_eq!(
@@ -635,6 +654,35 @@ mod tests {
             vertices.len(),
             staged * 2,
             "the builder appends and never clears a caller's buffers"
+        );
+    }
+
+    #[test]
+    fn summarize_column_samples_light_above_opaque_surface() {
+        use crate::section::{MissingNeighbor, LIGHT_BYTES, SECTION_CELLS};
+        let mut blocks = [Block::AIR; SECTION_CELLS];
+        let block_light = [0u8; LIGHT_BYTES];
+        let mut sky_light = [0xffu8; LIGHT_BYTES];
+        // Opaque grass surface at (0, 5, 0) has sky=0 inside the solid block
+        // (vanilla lighting invariant), while the air at (0, 6, 0) has sky=15.
+        let idx_surface = 5 * FACE_CELLS;
+        blocks[idx_surface] = Block::opaque_cube(9);
+        sky_light[idx_surface / 2] &= 0xf0;
+        let view = SectionView {
+            blocks: &blocks,
+            block_light: &block_light,
+            sky_light: &sky_light,
+            borders: [None; 6],
+            edges_and_corners: None,
+            missing: MissingNeighbor::Air,
+        };
+        let mut out = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
+        summarize_column(&[view], LOD_FINE, &mut out);
+        assert_eq!(out[0].state_id, 9);
+        assert_eq!(out[0].top_y, 5);
+        assert_eq!(
+            out[0].light, 0xf0,
+            "surface LOD must read light from the open cell above, not 0 inside the opaque block"
         );
     }
 }

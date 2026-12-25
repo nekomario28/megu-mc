@@ -753,6 +753,9 @@ pub struct GpuApp {
     /// atlas reload.
     tab_faces_key: Option<u64>,
     render_config: RenderConfig,
+    /// Safely detected OS monitor refresh rate (Hz) for `Match Monitor`
+    /// pacing without forcing VSync.
+    monitor_refresh_hz: Option<u32>,
     policy: DisplayPresentationPolicy,
     governor: FrameBudgetGovernor,
     /// Throttle stage the last `apply_governor_stage` call applied — the log

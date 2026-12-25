@@ -1321,4 +1321,10 @@ pub struct LiveSession {
     pub lod_frames_rejected: u64,
     pub lod_frames_dropped: u64,
     lod_frames_synced: u64,
+    /// When `true` (inside [`Self::poll`]'s packet drain loop), chunk/block
+    /// handlers coalesce expensive acoustic and prefetcher refreshes to run
+    /// at most once after the loop instead of once per packet.
+    defer_poll_side_effects: bool,
+    poll_acoustics_dirty: bool,
+    poll_prefetcher_dirty: bool,
 }

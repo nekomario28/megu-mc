@@ -446,6 +446,9 @@ pub struct VideoSettings {
     /// fallback). Bounds the [`Self::ram_budget_mib`] slider; not a
     /// persisted setting.
     pub host_total_ram_mib: u32,
+    /// Safely detected OS monitor refresh rate in Hz (populated by the
+    /// window host from `winit`'s active monitor handle); not persisted.
+    pub detected_monitor_hz: Option<u32>,
     /// Vanilla `Options.menuBackgroundBlurriness` — the `0..=10` int
     /// option `GameRenderer.processBlurEffect` feeds to the blur
     /// post-chain's `Radius` uniform. `0` disables the menu-background
@@ -475,6 +478,7 @@ impl Default for VideoSettings {
             lazy_cave_meshing: false,
             ram_budget_mib: 0,
             host_total_ram_mib: detect_host_total_ram_mib(),
+            detected_monitor_hz: None,
             menu_background_blurriness: MENU_BLUR_BLURRINESS_DEFAULT,
         }
     }
@@ -546,11 +550,14 @@ impl VideoSettings {
             })
     }
 
-    /// Display string for the current cap (`"Match Monitor"` / `"Unlimited"` / numeric).
+    /// Display string for the current cap (`"Monitor (144Hz)"` / `"Unlimited"` / numeric).
     pub fn fps_cap_label(&self, lang: UiLang) -> String {
         match self.fps_cap {
             FPS_CAP_UNLIMITED => tr(lang, "Unlimited", "無制限").to_string(),
-            FPS_CAP_MATCH_MONITOR => tr(lang, "Match Monitor", "モニターに合わせる").to_string(),
+            FPS_CAP_MATCH_MONITOR => match self.detected_monitor_hz {
+                Some(hz) => format!("{} ({hz}Hz)", tr(lang, "Monitor", "モニター")),
+                None => tr(lang, "Match Monitor", "モニターに合わせる").to_string(),
+            },
             v => v.to_string(),
         }
     }

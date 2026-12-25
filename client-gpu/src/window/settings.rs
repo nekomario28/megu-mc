@@ -843,15 +843,30 @@ impl GpuApp {
             settings.mouse_sensitivity_f32(),
             settings.zoom_divisor_f32(),
         );
-        let prev_present_vsync = self.render_config.effective_present_vsync();
+        let prev_vsync = self.render_config.vsync;
+        let prev_fps_capped = self
+            .render_config
+            .effective_fps_cap_for_monitor(self.focused, self.monitor_refresh_hz)
+            > 0;
         let fps_cap = (video.fps_cap > 0).then_some(video.fps_cap);
         if self.render_config.max_fps != fps_cap {
-            self.governor = FrameBudgetGovernor::new(fps_cap);
+            let governor_cap = match fps_cap {
+                Some(megu_client::settings::MAX_FPS_MATCH_MONITOR) => Some(
+                    megu_client::render::resolve_monitor_refresh_hz(self.monitor_refresh_hz),
+                ),
+                other => other,
+            };
+            self.governor = FrameBudgetGovernor::new(governor_cap);
         }
         self.render_config.max_fps = fps_cap;
         self.render_config.background_fps_limit = video.background_fps;
         self.render_config.vsync = video.vsync;
-        let vsync_changed = prev_present_vsync != self.render_config.effective_present_vsync();
+        let new_fps_capped = self
+            .render_config
+            .effective_fps_cap_for_monitor(self.focused, self.monitor_refresh_hz)
+            > 0;
+        let swapchain_mode_changed =
+            prev_vsync != self.render_config.vsync || prev_fps_capped != new_fps_capped;
         self.render_config.smooth_lighting = video.smooth_lighting;
         self.render_config.view_distance = Some(i32::from(video.view_distance));
         // `options.particles` lives on the vanilla options bag, and the render
@@ -1095,7 +1110,7 @@ impl GpuApp {
         if self.item_icon_atlas_3d_applied != settings.visual.blocks_and_skins_3d {
             self.item_icon_atlas_uploaded = false;
         }
-        if vsync_changed {
+        if swapchain_mode_changed {
             if let Some(size) = self.active.as_ref().map(|active| active.size) {
                 self.reconfigure(size);
             }
