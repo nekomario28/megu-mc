@@ -10,7 +10,10 @@ use super::screens::{
     StructureBlockAction, StructureBlockMode,
 };
 use super::settings_qol::CrashReportMode;
-use super::settings_video::{VideoPreset, FPS_CAP_STEPS};
+use super::settings_video::{
+    VideoPreset, FPS_CAP_STEPS, MAX_CHAT_HISTORY, MAX_VIEW_DISTANCE, MIN_CHAT_HISTORY,
+    MIN_VIEW_DISTANCE,
+};
 use super::tabs::{KeyBindsView, Screen, SettingsLayoutMode, SettingsTab};
 use super::ui_state::UiState;
 use super::widget::{UiModal, WidgetId};
@@ -103,6 +106,175 @@ impl UiState {
         self.activate(region.id, region.rect.x, region.rect.y, region.rect)
     }
 
+    /// `true` for the widgets painted as a continuous track — `Ctx::slider`
+    /// and the `OptSlot` slider rows. A press anchors the pointer
+    /// ([`UiState::pointer_capture`]) and every drag step goes through
+    /// [`set_slider_track`](Self::set_slider_track), so a click and a drag that
+    /// pass the same `x` can never produce different values.
+    pub(super) fn is_slider_track(id: WidgetId) -> bool {
+        match id {
+            WidgetId::OptionsFov
+            | WidgetId::VideoMenuBlur
+            | WidgetId::VideoEntityDistanceScaling
+            | WidgetId::VideoFpsSlider
+            | WidgetId::VideoRamBudget
+            | WidgetId::VideoBiomeBlendRadius
+            | WidgetId::VideoGamma
+            | WidgetId::VideoMipmapLevels
+            | WidgetId::VideoScreenEffectScale
+            | WidgetId::VideoSimulationDistance
+            | WidgetId::VideoViewDistance
+            | WidgetId::VideoFovEffectScale
+            | WidgetId::VideoGlintSpeed
+            | WidgetId::VideoGlintStrength
+            | WidgetId::ControlSensitivity
+            | WidgetId::QolToolWarn
+            | WidgetId::QolChatHistory
+            | WidgetId::JigsawLevels => true,
+            WidgetId::VanillaOpt(opt) => opt.is_slider(),
+            _ => false,
+        }
+    }
+
+    /// The single slider mapping: set the track's value from the pointer
+    /// position `x` inside `rect`.
+    ///
+    /// The click path ([`activate`](Self::activate)) and the drag path
+    /// (`UiInputEvent::MouseMove` while [`UiState::pointer_capture`] holds the
+    /// track) both land here, so the two agree by construction. `rect` is the
+    /// painted hit region, i.e. the same track the knob is drawn on.
+    pub(super) fn set_slider_track(&mut self, id: WidgetId, x: i32, rect: UiRect) -> Vec<UiAction> {
+        let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+        match id {
+            WidgetId::OptionsFov => {
+                // Vanilla `fov` slider: `Mth.lerp(frac, 30, 110)`.
+                let deg = (30.0 + frac * 80.0).round() as u16;
+                self.edit_settings(|s| s.set_fov_deg(deg))
+            }
+            WidgetId::VideoMenuBlur => self.edit_settings(|s| {
+                s.video.set_menu_blur_frac(frac);
+                s.video.preset = VideoPreset::Custom;
+            }),
+            WidgetId::VideoEntityDistanceScaling => {
+                // Vanilla `entityDistanceScaling` (`doubleRange(0.5, 5.0)` in
+                // 0.25 stops = 50%..=500% in 25% steps).
+                let stops = (frac * 18.0).round() as i32;
+                let next = (0.5 + f64::from(stops) * 0.25).clamp(0.5, 5.0);
+                self.edit_settings(|s| s.vanilla.entity_distance_scaling = next)
+            }
+            WidgetId::VideoFpsSlider => {
+                // Nearest slider stop on the painted track.
+                let idx = ((frac * (FPS_CAP_STEPS.len() - 1) as f32).round() as usize)
+                    .min(FPS_CAP_STEPS.len() - 1);
+                self.set_fps_step(idx)
+            }
+            WidgetId::VideoRamBudget => self.edit_settings(|s| {
+                // 512-MiB stop grid (0 = Auto).
+                s.video.set_ram_budget_frac(frac);
+                s.video.preset = VideoPreset::Custom;
+            }),
+            WidgetId::VideoBiomeBlendRadius => {
+                // Painted as `radius / 7`.
+                let (lo, hi) = crate::vanilla_options::BIOME_BLEND_RADIUS_RANGE;
+                let radius = (frac * f32::from(hi)).round() as u8;
+                self.edit_settings(|s| s.vanilla.biome_blend_radius = radius.clamp(lo, hi))
+            }
+            WidgetId::VideoViewDistance => {
+                // Painted as `(view_distance - 2) / 30`.
+                let distance = (2.0 + frac * 30.0).round() as u8;
+                self.edit_settings(|s| {
+                    s.video.view_distance = distance.clamp(MIN_VIEW_DISTANCE, MAX_VIEW_DISTANCE);
+                    s.video.preset = VideoPreset::Custom;
+                })
+            }
+            WidgetId::VideoSimulationDistance => {
+                // Painted across the declared simulation-distance range.
+                let (lo, hi) = crate::vanilla_options::SIMULATION_DISTANCE_RANGE;
+                let distance = (f32::from(lo) + frac * f32::from(hi - lo)).round() as u8;
+                self.edit_settings(|s| s.vanilla.simulation_distance = distance.clamp(lo, hi))
+            }
+            WidgetId::VideoMipmapLevels => {
+                // Painted as `mipmap_levels / 4`.
+                let (lo, hi) = crate::vanilla_options::MIPMAP_LEVELS_RANGE;
+                let levels = (frac * f32::from(hi)).round() as u8;
+                self.edit_settings(|s| s.vanilla.mipmap_levels = levels.clamp(lo, hi))
+            }
+            WidgetId::VideoGamma => {
+                // Painted as `gamma_pct / 100`, so the track denotes
+                // `0..=100`% and the knob always lands under the pointer. The
+                // 50% floor belongs to `adjust_video`'s arrow step, not to the
+                // track's domain.
+                let pct = (frac * 100.0).round() as u16;
+                self.edit_settings(|s| s.gamma_pct = pct)
+            }
+            WidgetId::VideoScreenEffectScale => {
+                // Painted as the value itself (`0.0..=1.0`).
+                self.edit_settings(|s| s.vanilla.screen_effect_scale = f64::from(frac))
+            }
+            WidgetId::VideoFovEffectScale => {
+                self.edit_settings(|s| s.vanilla.fov_effect_scale = f64::from(frac))
+            }
+            WidgetId::VideoGlintSpeed => {
+                self.edit_settings(|s| s.vanilla.glint_speed = f64::from(frac))
+            }
+            WidgetId::VideoGlintStrength => {
+                self.edit_settings(|s| s.vanilla.glint_strength = f64::from(frac))
+            }
+            WidgetId::ControlSensitivity => {
+                // The painted track spans the 10..=200 percent range; the
+                // integrated `pct / 200` option owns the rest.
+                let pct = (10.0 + frac * 190.0).round() as u16;
+                self.edit_settings(|s| s.set_mouse_sensitivity_pct(pct))
+            }
+            WidgetId::QolToolWarn => {
+                // Painted as `tool_warn_percent / 100`.
+                let pct = (frac * 100.0).round() as u8;
+                self.edit_settings(|s| s.qol.tool_warn_percent = pct)
+            }
+            WidgetId::QolChatHistory => {
+                // Painted as `(lines - MIN) / (MAX - MIN)`.
+                let span = (MAX_CHAT_HISTORY - MIN_CHAT_HISTORY) as f32;
+                let lines = MIN_CHAT_HISTORY + (frac * span).round().max(0.0) as usize;
+                self.edit_settings(|s| {
+                    s.qol.chat_history_lines = lines.clamp(MIN_CHAT_HISTORY, MAX_CHAT_HISTORY)
+                })
+            }
+            WidgetId::JigsawLevels => {
+                // Painted as `levels / 20`.
+                self.jigsaw_block.levels = (frac * 20.0).round().clamp(0.0, 20.0) as u8;
+                Vec::new()
+            }
+            WidgetId::VanillaOpt(opt) => {
+                let prior = self.settings.clone();
+                if opt.apply_activation(&mut self.settings, Some(frac)) {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Continue a captured drag: re-apply the slider mapping for `id` at `x`.
+    /// A capture whose track is no longer painted (the screen changed under
+    /// the pointer) is dropped instead of dragging a widget that is gone.
+    pub(super) fn drag_pointer(&mut self, id: WidgetId, x: i32) -> Vec<UiAction> {
+        let Some(rect) = self
+            .hit_regions
+            .iter()
+            .find(|region| region.id == id)
+            .map(|region| region.rect)
+        else {
+            if Self::is_slider_track(id) {
+                self.pointer_capture = None;
+            }
+            return Vec::new();
+        };
+        self.set_slider_track(id, x, rect)
+    }
+
     /// Navigate to `screen` and report the transition as an action —
     /// the dominant activate pattern.
     pub(super) fn open_screen(&mut self, screen: Screen) -> Vec<UiAction> {
@@ -181,6 +353,11 @@ impl UiState {
                 None => Vec::new(),
             };
         }
+        // Slider tracks resolve through the one mapping the drag path also
+        // uses, so a press and a drag that land on the same `x` agree.
+        if Self::is_slider_track(id) {
+            return self.set_slider_track(id, x, rect);
+        }
         if let Some(actions) = self.activate_title(id) {
             return actions;
         }
@@ -196,10 +373,10 @@ impl UiState {
         if let Some(actions) = self.activate_friends(id) {
             return actions;
         }
-        if let Some(actions) = self.activate_settings(id, x, rect) {
+        if let Some(actions) = self.activate_settings(id) {
             return actions;
         }
-        if let Some(actions) = self.activate_technical_blocks(id, x, rect) {
+        if let Some(actions) = self.activate_technical_blocks(id) {
             return actions;
         }
         if let Some(actions) = self.activate_overlays(id) {
@@ -515,12 +692,7 @@ impl UiState {
         })
     }
 
-    pub(super) fn activate_technical_blocks(
-        &mut self,
-        id: WidgetId,
-        x: i32,
-        rect: UiRect,
-    ) -> Option<Vec<UiAction>> {
+    pub(super) fn activate_technical_blocks(&mut self, id: WidgetId) -> Option<Vec<UiAction>> {
         Some(match id {
             WidgetId::CommandBlockInput => {
                 self.focus_field(|s| s.command_block.command_focused = true)
@@ -601,11 +773,6 @@ impl UiState {
             }
             WidgetId::JigsawJoint => {
                 self.jigsaw_block.joint = self.jigsaw_block.joint.next();
-                Vec::new()
-            }
-            WidgetId::JigsawLevels => {
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                self.jigsaw_block.levels = (frac * 20.0).round().clamp(0.0, 20.0) as u8;
                 Vec::new()
             }
             WidgetId::JigsawKeepJigsaws => {
@@ -720,12 +887,7 @@ impl UiState {
         }
     }
 
-    pub(super) fn activate_settings(
-        &mut self,
-        id: WidgetId,
-        x: i32,
-        rect: UiRect,
-    ) -> Option<Vec<UiAction>> {
+    pub(super) fn activate_settings(&mut self, id: WidgetId) -> Option<Vec<UiAction>> {
         Some(match id {
             // `Done` is the root grid's exit and the child surfaces'
             // way back: a vanilla sub-screen or Megu's extras screen
@@ -794,28 +956,7 @@ impl UiState {
                 self.focus_index = None;
                 Vec::new()
             }
-            WidgetId::VideoEntityDistanceScaling => {
-                // Vanilla `entityDistanceScaling` (`doubleRange(0.5, 5.0)` in
-                // 0.25 stops = 50%..=500% in 25% steps).
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                let stops = (frac * 18.0).round() as i32;
-                let next = (0.5 + f64::from(stops) * 0.25).clamp(0.5, 5.0);
-                self.edit_settings(|s| s.vanilla.entity_distance_scaling = next)
-            }
-            WidgetId::OptionsFov => {
-                // Slider click: map x onto the 30..=110 degree track.
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                let deg = (30.0 + frac * 80.0).round() as u16;
-                self.edit_settings(|s| s.set_fov_deg(deg))
-            }
-            WidgetId::VideoMenuBlur => {
-                // Slider click: map x onto the vanilla 0..=10 int stops.
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                self.edit_settings(|s| {
-                    s.video.set_menu_blur_frac(frac);
-                    s.video.preset = VideoPreset::Custom;
-                })
-            }
+            WidgetId::ShadersOpenOptions => vec![UiAction::OpenShaderOptions],
             WidgetId::ControlKey(index) => {
                 self.capturing_key_binding = (index < 17).then_some(index);
                 Vec::new()
@@ -856,15 +997,6 @@ impl UiState {
                 self.push_settings_undo(prior);
                 vec![UiAction::SettingsChanged]
             }
-            WidgetId::ControlSensitivity => {
-                // Slider click: map x onto the 10..=200 percent track the
-                // slider paints, then hand the percent to the integrated
-                // `pct / 200` option mapping.
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                let pct = (10.0 + frac * 190.0).round() as u16;
-                self.edit_settings(|s| s.set_mouse_sensitivity_pct(pct))
-            }
-            WidgetId::ShadersOpenOptions => vec![UiAction::OpenShaderOptions],
             WidgetId::SettingsUndo => self.undo_settings(),
             WidgetId::SettingsRedo => self.redo_settings(),
             WidgetId::SettingsDiscard => self.discard_settings_session(),
@@ -899,21 +1031,6 @@ impl UiState {
                 }
                 Vec::new()
             }
-            WidgetId::VideoFpsSlider => {
-                // Map click x to the nearest slider stop.
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                let idx = ((frac * (FPS_CAP_STEPS.len() - 1) as f32).round() as usize)
-                    .min(FPS_CAP_STEPS.len() - 1);
-                self.set_fps_step(idx)
-            }
-            WidgetId::VideoRamBudget => {
-                // Map click x onto the 512-MiB stop grid (0 = Auto).
-                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                self.edit_settings(|s| {
-                    s.video.set_ram_budget_frac(frac);
-                    s.video.preset = VideoPreset::Custom;
-                })
-            }
             WidgetId::VideoFpsField => {
                 self.fps_field_focused = true;
                 self.join_field_focused = false;
@@ -922,13 +1039,11 @@ impl UiState {
                 Vec::new()
             }
             WidgetId::VanillaOpt(opt) => {
-                // Slider rows take the click's x-fraction; cycle rows
-                // advance one step (`CycleButton` semantics).
-                let frac = opt
-                    .is_slider()
-                    .then(|| ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0));
+                // Slider rows are resolved by `set_slider_track` before this
+                // dispatch, so only the `CycleButton` rows reach here: one
+                // step forward, exactly like a click on `CycleButton`.
                 let prior = self.settings.clone();
-                if opt.apply_activation(&mut self.settings, frac) {
+                if opt.apply_activation(&mut self.settings, None) {
                     self.push_settings_undo(prior);
                     vec![UiAction::SettingsChanged]
                 } else {

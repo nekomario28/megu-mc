@@ -357,6 +357,17 @@ impl ApplicationHandler for GpuApp {
                         }
                     }
                 }
+                // `Screen.mouseReleased`: the left button coming up ends a
+                // slider drag — vanilla `AbstractSliderButton.mouseReleased`
+                // stops feeding the track and keeps the value the last drag
+                // step produced. Forwarded unconditionally so a captured track
+                // is released even if the release lands over another widget.
+                if state == ElementState::Released && button == MouseButton::Left {
+                    let (x, y) = self.mouse_pos;
+                    for action in self.ui.pointer_up(x, y) {
+                        self.apply_ui_action(&action, event_loop);
+                    }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let delta_y = match delta {

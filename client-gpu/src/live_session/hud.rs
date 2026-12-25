@@ -1238,8 +1238,30 @@ impl LiveSession {
     /// frames hit the revision gate and cost one counter increment
     /// (`hud_sync_skips`) instead of a full `HudState` clone.
     /// Returns `true` when the clone ran.
+    ///
+    /// `game_mode` is a level fact, not panel content: the window rebuilds
+    /// `ui.hud` from `HudState::default()` when it attaches a session or
+    /// changes dimension, and the survival layout's vitals gate reads the
+    /// copy. It is therefore re-asserted from the session — the authoritative
+    /// `LiveSession::game_mode` — on every call, including the frames the
+    /// revision gate skips, so a creative session can never keep painting
+    /// survival hearts, food, armour or the XP bar after such a reset.
     pub fn sync_hud_to(&mut self, hud: &mut HudState) -> bool {
+        if self.hud.game_mode != self.game_mode {
+            self.hud.game_mode = self.game_mode;
+            self.bump_hud_revision();
+        }
+        // The attack indicator is a *clock*, not panel content: it moves every
+        // frame while the charge fills, so it is copied outside the revision
+        // gate — the gate exists to skip the `HudState` clone, not to freeze an
+        // animation. Without this the bar only moved on frames some other
+        // packet happened to bump the revision, which is the "stuck cooldown"
+        // half of the report.
+        hud.attack_cooldown = self.hud.attack_cooldown;
         if self.hud_revision == self.last_synced_hud_revision {
+            if hud.game_mode != self.game_mode {
+                hud.game_mode = self.game_mode;
+            }
             self.hud_sync_skips += 1;
             return false;
         }

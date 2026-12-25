@@ -411,7 +411,20 @@ pub struct CameraController {
     /// can lerp across the current tick's partial time.
     old_fov_modifier: f32,
     /// Seconds elapsed inside the current 20 Hz smoothing tick.
+    ///
+    /// Only the session-less [`Self::tick`] advances it: every live frame goes
+    /// through [`Self::tick_on_session_clock`], which *latches* the session's
+    /// own partial tick here, so the FOV lerp and the world it describes share
+    /// one clock and cannot drift apart.
     fov_tick_phase: f32,
+    /// `true` when the frame's pose writer installed `GpuApp::camera_eye_f64`
+    /// as the exact `f64` eye pose. A `f32`-magnitude tolerance cannot answer
+    /// that question — at `x = 3e7` a block is below `f32`'s resolution, so any
+    /// epsilon either clips the pose or lets a stale eye through, and the
+    /// threshold crossing is the shimmer — so the writer states it here and
+    /// [`GpuApp::session_view_camera_precise`] pairs it with the exact
+    /// `camera.position == eye as f32` identity.
+    pose_eye_is_precise: bool,
     fov_inputs: FovModifierInputs,
 }
 
@@ -435,6 +448,7 @@ impl CameraController {
             fov_modifier: 1.0,
             old_fov_modifier: 1.0,
             fov_tick_phase: 0.0,
+            pose_eye_is_precise: false,
             fov_inputs: FovModifierInputs::default(),
         };
         controller.apply_settings(fov_deg, sensitivity, zoom_divisor);
@@ -504,8 +518,15 @@ impl CameraController {
         self.zoom.is_zoomed()
     }
 
-    /// Advance the smooth zoom and one step of vanilla's 20 Hz FOV
-    /// smoothing (`GameRenderer.tick`), then report this frame's FOV.
+    /// Advance the smooth zoom and one frame of vanilla's 20 Hz FOV smoothing
+    /// (`GameRenderer.tick`), then report this frame's FOV.
+    ///
+    /// Session-less path only (unit tests, a camera with no world): the live
+    /// window calls [`Self::tick_on_session_clock`], which steps the smoothing
+    /// on the session's own ticks instead of folding the frame delta into
+    /// ticks of its own. That folding is exactly the drift the session clock
+    /// removes — it keeps accumulating across paused and stalled frames, so an
+    /// idle or menu-open camera breathes while the world stands still.
     pub fn tick(&mut self, dt: f32, sprinting: bool) -> f32 {
         self.zoom.tick(dt);
         let dt = finite_clamp(dt, 0.0, 0.0, 0.25);
@@ -513,21 +534,69 @@ impl CameraController {
         self.fov_tick_phase += dt;
         while self.fov_tick_phase >= GAME_TICK_SECS {
             self.fov_tick_phase -= GAME_TICK_SECS;
-            // `GameRenderer.tick`: remember the old value, then move the
-            // modifier halfway toward this tick's `getFieldOfViewModifier`.
-            self.old_fov_modifier = self.fov_modifier;
-            let target = compute_vanilla_fov_modifier(&self.fov_inputs);
-            self.fov_modifier = (self.fov_modifier
-                + (target - self.fov_modifier) * FOV_MODIFIER_SMOOTHING_STEP)
-                .clamp(FOV_MODIFIER_MIN, FOV_MODIFIER_MAX);
+            self.advance_fov_tick();
         }
         self.effective_fov_deg()
     }
 
+    /// [`Self::tick`] on the session's 20 Hz clock.
+    ///
+    /// `tick_phase` is the session's partial tick (`LiveSession::tick_phase`)
+    /// and `ticks_advanced` the number of 20 Hz ticks it stepped since the
+    /// previous frame. The smoothing steps once per tick and the FOV lerp
+    /// latches that same partial tick, so the rendered FOV is a function of the
+    /// world's own clock. Zero ticks — a paused level, a dead or spectator
+    /// pose, a menu-only frame — freezes both, which is what stops the idle
+    /// and menu-open shimmer.
+    pub fn tick_on_session_clock(
+        &mut self,
+        dt: f32,
+        tick_phase: f32,
+        ticks_advanced: u32,
+        sprinting: bool,
+    ) -> f32 {
+        self.zoom.tick(dt);
+        self.fov_inputs.sprinting = sprinting;
+        if ticks_advanced > 0 {
+            for _ in 0..ticks_advanced {
+                self.advance_fov_tick();
+            }
+            self.fov_tick_phase = finite_clamp(tick_phase, 0.0, 0.0, 1.0) * GAME_TICK_SECS;
+        }
+        self.effective_fov_deg()
+    }
+
+    /// One `GameRenderer.tick` step: remember the old value, then move the
+    /// modifier halfway toward this tick's `getFieldOfViewModifier`.
+    fn advance_fov_tick(&mut self) {
+        self.old_fov_modifier = self.fov_modifier;
+        let target = compute_vanilla_fov_modifier(&self.fov_inputs);
+        self.fov_modifier = (self.fov_modifier
+            + (target - self.fov_modifier) * FOV_MODIFIER_SMOOTHING_STEP)
+            .clamp(FOV_MODIFIER_MIN, FOV_MODIFIER_MAX);
+    }
+
     /// Fraction of the current 20 Hz tick already simulated — the
-    /// `partialTick` `GameRenderer.getFov` lerps the modifier with.
+    /// `partialTick` `GameRenderer.getFov` lerps the modifier with. Set by
+    /// [`Self::tick_on_session_clock`] from the session's own clock, or
+    /// accumulated by the session-less [`Self::tick`].
     fn fov_partial_tick(&self) -> f32 {
         (self.fov_tick_phase / GAME_TICK_SECS).clamp(0.0, 1.0)
+    }
+
+    /// Declare whether `GpuApp::camera_eye_f64` holds the exact `f64` eye pose
+    /// this frame's pose writer installed. Every pose writer states it, and
+    /// the first-person render camera then starts from the `f64` eye instead of
+    /// its `f32` copy — the difference is what keeps a far-from-origin eye from
+    /// quantising the whole view.
+    pub fn set_pose_eye_precise(&mut self, precise: bool) {
+        self.pose_eye_is_precise = precise;
+    }
+
+    /// The pose writer's precision statement, see
+    /// [`Self::set_pose_eye_precise`].
+    pub fn pose_eye_is_precise(&self) -> bool {
+        self.pose_eye_is_precise
     }
 
     /// Effective vertical projection FOV: the Megu hold-zoom, vanilla's
@@ -862,20 +931,24 @@ impl GpuApp {
             let mut camera = self
                 .camera_controller
                 .clip_view_camera(&self.camera, |cell| self.camera_cell_is_solid(cell));
-            // Keep the full `f64` eye pose when in first-person (and when
-            // `self.camera.position` wasn't mutated directly outside the pose
-            // path, e.g. in unit tests); fall back to `camera.position` when
-            // third-person clipping displaced the camera.
-            let mut eye_f64 = {
-                let first_person_unclipped = (0..3)
-                    .all(|a| (camera.position[a] - self.camera.position[a]).abs() <= 1.0e-4);
-                let eye_in_sync = (0..3)
-                    .all(|a| (self.camera_eye_f64[a] - f64::from(self.camera.position[a])).abs() <= 0.01);
-                if first_person_unclipped && eye_in_sync {
-                    self.camera_eye_f64
-                } else {
-                    camera.position.map(f64::from)
-                }
+            // Keep the full `f64` eye pose in first person: the view mode is
+            // the owner of "the derived camera is still at the eye" (a clipped
+            // third-person camera moved it), and `pose_eye_is_precise` is the
+            // pose writer's statement that it installed an `f64` eye. The pair
+            // is closed by the *exact* `f32` rounding identity, so a writer
+            // that moved `camera.position` without updating the f64 copy (a
+            // fixture setting a position directly) cannot feed a stale eye in,
+            // and no magnitude-dependent tolerance can shimmer: at `x = 3e7` a
+            // block is finer than an `f32` step, which is why the retired
+            // `<= 0.01` / `<= 1e-4` epsilons flipped the source mid-stride.
+            let eye_is_the_pose = self.camera_controller.pose_eye_is_precise()
+                && self.camera_controller.mode() == CameraMode::FirstPerson
+                && (0..3)
+                    .all(|axis| self.camera.position[axis] == (self.camera_eye_f64[axis] as f32));
+            let mut eye_f64 = if eye_is_the_pose {
+                self.camera_eye_f64
+            } else {
+                camera.position.map(f64::from)
             };
             // `GameRenderer.bobView` applies `translate(+sway_x, +bounce_y, 0)`,
             // `ZP(+roll)`, `XP(+pitch)` to the MODEL-VIEW (world) pose stack.
@@ -967,7 +1040,16 @@ impl GpuApp {
     /// derives the render camera: the held-use clock that drives the
     /// bow-draw FOV row, the ordered `FovPipeline` environment, and the
     /// `GameRenderer.bobHurt` tilt.
+    ///
+    /// A paused level (`self.paused`, the singleplayer pause menu — vanilla's
+    /// `Minecraft.pauseGame`) has a *stopped* game clock: `GameRenderer.tick`
+    /// and `LivingEntity.tick` do not run, so the held-use and death clocks
+    /// are frozen here too instead of being driven by the frame delta. The FOV
+    /// environment itself is still refreshed every frame (it is a read of the
+    /// world, not a clock), and the bob/partial tick freeze because the
+    /// session's own accumulator stops advancing.
     pub(in crate::window) fn advance_camera_effects(&mut self, dt: f32, gameplay_modal_open: bool) {
+        let dt = if self.paused { 0.0 } else { dt };
         let use_held =
             self.right_mouse_held && self.ui.screen == Screen::InGameHud && !gameplay_modal_open;
         self.use_hold_secs = if use_held {

@@ -266,6 +266,44 @@ pub fn compute_target_exposure_from_histogram(bins: &[u32]) -> Option<f32> {
     Some(MIDDLE_GRAY.log2() - avg_log_lum)
 }
 
+/// Time constant of the low-pass on the histogram meter's target EV.
+///
+/// `compute_target_exposure_from_histogram` answers *this frame's* trimmed
+/// percentile luminance, and that quantity flutters: the trim window's edges
+/// move by whole bins whenever a few leaves, a cloud edge or a particle enter
+/// the frame, so the raw target steps by a large fraction of an EV between
+/// frames. Eye adaptation chasing that raw target is what made MeguNatural
+/// shimmer; a fifth of a second still lets a real scene change (a cave mouth,
+/// a sunset) arrive at full speed within a dozen frames.
+pub const TARGET_EV_SMOOTHING_SECS: f32 = 0.2;
+
+/// Advance the histogram meter's low-passed target EV one frame.
+///
+/// The step is the frame-rate independent exponential
+/// `1 - exp(-dt / TARGET_EV_SMOOTHING_SECS)`, so a frame that took twice as
+/// long moves twice as far and the meter reads the same at the same wall time
+/// whatever the present rate. Non-finite inputs keep the previous target.
+pub fn smooth_target_ev(previous: f32, measured: f32, dt_secs: f32) -> f32 {
+    if !measured.is_finite() {
+        return previous;
+    }
+    if !previous.is_finite() {
+        return measured;
+    }
+    let dt = if dt_secs.is_finite() {
+        dt_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let k = 1.0 - (-dt / TARGET_EV_SMOOTHING_SECS).exp();
+    let next = previous + (measured - previous) * k;
+    if next.is_finite() {
+        next
+    } else {
+        previous
+    }
+}
+
 /// Advance the adapted exposure EV one frame.
 ///
 /// `target_ev` below `current_ev` means the scene brightened (the eye leaves
@@ -851,6 +889,12 @@ pub struct HistogramReadbackCounters {
 pub struct HdrPostPipeline {
     config: HdrTonemapConfig,
     adapted_ev: f32,
+    /// The histogram meter's low-passed target EV — `None` until the first
+    /// readback lands, and cleared by [`Self::reset_adaptation`]. The meter
+    /// chases this instead of the raw per-frame percentile, so a histogram
+    /// trim-window flutter cannot reach the exposure. See
+    /// [`smooth_target_ev`].
+    target_ev: Option<f32>,
     sampler: wgpu::Sampler,
     kawase_layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::BindGroupLayout,
@@ -1093,6 +1137,7 @@ impl HdrPostPipeline {
         Self {
             config,
             adapted_ev: 0.0,
+            target_ev: None,
             sampler,
             kawase_layout,
             composite_layout,
@@ -1142,7 +1187,13 @@ impl HdrPostPipeline {
     /// re-converges on the new scene.
     pub fn reset_adaptation(&mut self) {
         self.adapted_ev = 0.0;
+        self.target_ev = None;
         self.hist_latest_bins = None;
+    }
+
+    /// The histogram meter's low-passed target EV, for diagnostics/tests.
+    pub fn smoothed_target_ev(&self) -> Option<f32> {
+        self.target_ev
     }
 
     /// Run histogram -> bloom -> composite over `input`, writing `output`.
@@ -1184,9 +1235,20 @@ impl HdrPostPipeline {
             // parks on the full-queue drain the old synchronous readback
             // forced every frame.
             if let Some(bins) = &self.hist_latest_bins {
-                if let Some(target_ev) = compute_target_exposure_from_histogram(bins) {
+                if let Some(measured) = compute_target_exposure_from_histogram(bins) {
+                    // Low-pass the *target*, not the adapted value: the raw
+                    // per-frame percentile flutters by whole histogram bins
+                    // (see [`smooth_target_ev`]), and adaptation chasing that
+                    // flutter is a per-frame brightness shimmer.
+                    let target = match self.target_ev {
+                        Some(previous) => smooth_target_ev(previous, measured, dt_secs),
+                        // First landed histogram: adopt it outright so a fresh
+                        // scene does not fade in from an invented 0 EV.
+                        None => measured,
+                    };
+                    self.target_ev = Some(target);
                     self.adapted_ev =
-                        step_adapted_exposure(self.adapted_ev, target_ev, dt_secs, &self.config);
+                        step_adapted_exposure(self.adapted_ev, target, dt_secs, &self.config);
                 }
             }
             self.submit_histogram(device, queue, &frame.histogram, input_size);
@@ -1704,6 +1766,50 @@ impl HdrPostPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_ev_low_pass_absorbs_histogram_flutter() {
+        // One frame of a single-bin target: the filter must not jump to it.
+        let first = smooth_target_ev(0.0, 1.0, 1.0 / 60.0);
+        assert!(first > 0.0 && first < 0.2, "one frame moved {first} EV");
+
+        // The same wall time in two frames of half the length lands on the same
+        // value: the step is exponential in `dt`, not per frame.
+        let at_60 = smooth_target_ev(0.0, 1.0, 1.0 / 60.0);
+        let at_120 = smooth_target_ev(smooth_target_ev(0.0, 1.0, 1.0 / 120.0), 1.0, 1.0 / 120.0);
+        assert!((at_60 - at_120).abs() < 1.0e-5, "{at_60} != {at_120}");
+
+        // A long frame converges on the measurement instead of oscillating.
+        let settled = smooth_target_ev(0.0, 1.0, TARGET_EV_SMOOTHING_SECS * 8.0);
+        assert!((settled - 1.0).abs() < 1.0e-3, "settled at {settled}");
+
+        // Alternating raw targets (the bin-edge flutter) stay inside a fraction
+        // of an EV once settled instead of following the raw series.
+        let mut value = 0.0f32;
+        let mut seen = Vec::new();
+        for frame in 0..120 {
+            let measured = if frame % 2 == 0 { 0.75 } else { 1.25 };
+            value = smooth_target_ev(value, measured, 1.0 / 60.0);
+            if frame >= 60 {
+                seen.push(value);
+            }
+        }
+        let spread = seen.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - seen.iter().cloned().fold(f32::INFINITY, f32::min);
+        assert!(
+            spread < 0.05,
+            "the flutter must be filtered, spread {spread} EV over {} frames",
+            seen.len()
+        );
+        assert!(
+            (value - 1.0).abs() < 0.05,
+            "the alternation has to settle on its mean, got {value}"
+        );
+
+        // Non-finite measurements keep the previous target.
+        assert_eq!(smooth_target_ev(0.5, f32::NAN, 1.0 / 60.0), 0.5);
+        assert_eq!(smooth_target_ev(f32::NAN, 0.5, 1.0 / 60.0), 0.5);
+    }
 
     #[test]
     fn default_bloom_threshold_keeps_sdr_white_blocks_halo_free() {

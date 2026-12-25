@@ -209,7 +209,7 @@ use crate::viewmodel_pass::{
     HandTransformChain, HandTransformOp,
 };
 use crate::{
-    build_demo_scene, detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode,
+    detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode,
     present_mode_for, select_display_presentation_policy, vanilla_mouse_deg_per_px, Camera,
     DisplayPresentationPolicy, GpuCliConfig, MoveInput,
 };

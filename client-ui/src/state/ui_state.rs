@@ -55,6 +55,15 @@ pub struct UiState {
     pub focus_index: Option<usize>,
     /// Widget under the mouse cursor.
     pub hover: Option<WidgetId>,
+    /// Widget that owns the pointer while a drag is in flight.
+    ///
+    /// Vanilla captures a slider on `mouseClicked` and keeps feeding it
+    /// `mouseDragged` until `mouseReleased`, so a drag that leaves the track
+    /// keeps adjusting (and stops the instant the button comes up). A press on
+    /// a `layout` slider track sets this; `UiInputEvent::MouseMove` re-applies
+    /// the same value mapping the click used, and
+    /// [`pointer_up`](Self::pointer_up) clears it.
+    pub pointer_capture: Option<WidgetId>,
 
     /// Seed the deterministic invite-code generator starts from. The app
     /// fills this from its own entropy source — this crate reads no clock.
@@ -292,6 +301,7 @@ impl Default for UiState {
             hit_regions: Vec::new(),
             focus_index: None,
             hover: None,
+            pointer_capture: None,
             invite_seed: 0,
             active_invite: None,
             join_code_text: String::new(),

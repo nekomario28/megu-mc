@@ -131,13 +131,13 @@ pub(crate) const SKIN_CUSTOMIZATION_OPTS: [VanillaOpt; 8] = [
     VanillaOpt::MainHand,
 ];
 
-/// `frf.m()` — realms notifications then server listing; the optional
-/// `options.difficulty.online` row needs a dedicated server and stays
-/// hidden (vanilla disables it the same way when the option is absent).
-pub(crate) const ONLINE_OPTS: [VanillaOpt; 2] = [
-    VanillaOpt::RealmsNotifications,
-    VanillaOpt::AllowServerListing,
-];
+/// `frf.m()` — the server-listing toggle the player can actually use.
+///
+/// Vanilla's `RealmsNotifications` row is gated on `RealmsAvailability` — the
+/// option only exists for a client that can reach Realms at all. Megu has no
+/// Realms client, so the row is not offered and `VanillaOptions::
+/// realms_notifications` survives only for the `options.txt` round trip.
+pub(crate) const ONLINE_OPTS: [VanillaOpt; 1] = [VanillaOpt::AllowServerListing];
 
 /// `frb.m()` — the 17 chat options in shipped order (`z()` focused
 /// height precedes `y()` unfocused).
@@ -357,18 +357,6 @@ pub(crate) fn vanilla_opt_page_rows(ctx: &mut Ctx, page: VanillaPage, y0: i32) {
         }
         VanillaPage::Online => {
             vanilla_opt_rows(ctx, y0, &ONLINE_OPTS);
-            let v = &ctx.state.settings.vanilla;
-            let note = opt_rect(ctx.w, y0, 1, 0);
-            if note.y >= ctx.clip_top && note.y + 8 <= ctx.band_top {
-                let summary = format!(
-                    "{}: {} · {}: {}",
-                    tr(ctx.lang, "Server Listings", "サーバーリスト"),
-                    onoff(v.allow_server_listing),
-                    tr(ctx.lang, "Realms News", "Realmのニュース"),
-                    onoff(v.realms_notifications),
-                );
-                ctx.ctext(ctx.w / 2, note.y + 6, 1, pal::TEXT_DIM, &summary);
-            }
         }
         VanillaPage::ChatSettings => {
             vanilla_opt_rows(ctx, y0, &CHAT_OPTS);

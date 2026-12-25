@@ -347,6 +347,16 @@ impl GpuApp {
         self.on_live_attached();
         self.ui.screen = Screen::InGameHud;
         self.ui.hud = megu_ui::state::HudState::default();
+        // `HudState::default()` is a *survival* panel, and the survival layout's
+        // vitals gate reads this copy. The session is the authority for
+        // `game_mode` (it mirrors `game_event` 3 and `respawn`), so a creative
+        // attach paints creative's empty vitals from the first frame instead of
+        // survival hearts/food/armour/XP until the next HUD revision — and a
+        // reconnect cannot resurrect them either, because
+        // `LiveSession::sync_hud_to` re-asserts the mode on every frame.
+        if let Some(live) = &self.live {
+            self.ui.hud.game_mode = live.game_mode;
+        }
         if !retained_chat.is_empty() {
             self.ui.hud.chat_lines = retained_chat;
             if let Some(live) = &mut self.live {

@@ -1169,6 +1169,12 @@ impl LiveSession {
             swing_time: 0,
             attack_anim: 0.0,
             o_attack_anim: 0.0,
+            // `Player.attackStrengthTicker` mirrored as the charge fraction a
+            // full attack has (`1.0` = ready) and the `ATTACK_SPEED` it is
+            // scaled by. Both are advanced only by the 20 Hz physics tick:
+            // `attack_speed` is re-resolved from the synced attribute there,
+            // so `4.0` is vanilla's bare-handed registry default until the
+            // first tick runs.
             attack_cooldown: 1.0,
             attack_speed: 4.0,
             hurt_flash_alpha: 0.0,

@@ -3,6 +3,36 @@
 
 use super::*;
 
+/// One 20 Hz physics tick in seconds — the clock every interpolation and the
+/// window's camera tick descend from.
+pub(in crate::live_session) const PHYSICS_TICK_SECS: f32 = 0.05;
+
+/// `Entity.walkDist`'s scale: `+0.6 × horizontal distance` per tick.
+const WALK_DIST_SCALE: f32 = 0.6;
+
+/// `LivingEntity.bob`'s chase rate toward its target speed, per tick.
+const STRIDE_CHASE_RATE: f32 = 0.4;
+
+/// `LivingEntity.aiStep`'s cap on the bob's target speed.
+const STRIDE_TARGET_MAX: f32 = 0.1;
+
+/// Offset below which a bob accumulator is a `f32` crumb of the chase rather
+/// than motion: snapping it to zero returns the camera and the hand to a
+/// bit-exact rest instead of leaving a residual sway that alternates with the
+/// partial tick.
+const BOB_REST_EPSILON: f32 = 1.0e-4;
+
+/// `Attributes.ATTACK_SPEED` as protocol 767 / the vanilla registry names it.
+const ATTACK_SPEED_ATTRIBUTE: &str = "minecraft:generic.attack_speed";
+
+/// `Player.createAttributes`' bare-handed `generic.attack_speed`: vanilla's
+/// registry default (attacks per second) when no synced instance arrived.
+const BARE_HAND_ATTACK_SPEED: f32 = 4.0;
+
+/// `Player.attackStrengthTicker`'s ceiling: `LivingEntity.tick` stops counting
+/// at 100 (`if (this.attackStrengthTicker < 100) ++`).
+const ATTACK_STRENGTH_MAX_TICKER: f32 = 100.0;
+
 /// Result of one local-player physics frame, including camera and locomotion animation inputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalPhysicsOutput {
@@ -11,6 +41,10 @@ pub struct LocalPhysicsOutput {
     pub walk_bob: (f32, f32),
     pub on_ground: bool,
     pub submerged: bool,
+    /// Ticks this call advanced the 20 Hz clock. `0` means the frame stepped
+    /// no tick — a paused level, a menu-only frame, a dead or spectator pose —
+    /// which is what freezes every tick-driven camera smoother.
+    pub ticks_advanced: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -202,11 +236,15 @@ pub fn bob_view_offsets(walk_distance: f32, stride_distance: f32) -> ViewBobOffs
     }
 }
 
-/// This frame's walk-bob facts: the hand-bob pair `ItemInHandRenderer.tick`
-/// applies and the `GameRenderer.bobView` camera offsets.
+/// This frame's walk-bob facts: the pair the first-person hand inherits from
+/// `GameRenderer.bobView` and the camera offsets that pose stack carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ViewBob {
-    /// `ItemInHandRenderer`'s two hand-bob axes (blocks).
+    /// `GameRenderer.bobView`'s pose-stack *translate* — `(sway_x,
+    /// bounce_y)` in blocks of view space. Vanilla draws the hand inside that
+    /// translated pose stack, so this is the hand's own bob pair; the first
+    /// person pass applies it in viewmodel space (the roll and pitch of the
+    /// same stack belong to the camera, which applies all four).
     pub hand: (f32, f32),
     /// `GameRenderer.bobView`'s camera offsets.
     pub camera: ViewBobOffsets,
@@ -415,7 +453,7 @@ impl LiveSession {
         }
         // Minecraft physics uses positive values for left.
         let minecraft_strafe = -strafe;
-        const STEP: f32 = 0.05;
+        const STEP: f32 = PHYSICS_TICK_SECS;
         // `Player.getFlyingSpeed()` is `Abilities.getFlyingSpeed` (0.05,
         // doubled while sprinting), and the kernel's creative-fly branch adds
         // exactly that as the horizontal acceleration while dragging by 0.91; it
@@ -439,11 +477,14 @@ impl LiveSession {
         // the passenger, so the walk kernel never runs for it. The seat below
         // is then the tick's only pose writer.
         if self.riding_vehicle.is_some() {
-            self.step_ridden_passenger(yaw, pitch, sneak);
-            return self.interpolated_physics_output(yaw, pitch);
+            let ticks = self.step_ridden_passenger(yaw, pitch, sneak);
+            return self.interpolated_physics_output(yaw, pitch, ticks);
         }
+        let mut ticks_advanced = 0u32;
         while self.physics_accumulator >= STEP {
             self.physics_accumulator -= STEP;
+            ticks_advanced += 1;
+            self.advance_attack_strength(1);
             self.snapshot_physics_pose();
             let was_ground = self.was_on_ground;
             let was_wet = self.was_submerged;
@@ -455,8 +496,6 @@ impl LiveSession {
                 let dx = pose.feet[0] - old.feet[0];
                 let dz = pose.feet[2] - old.feet[2];
                 let distance = (dx * dx + dz * dz).sqrt() as f32;
-                self.walk_dist += distance;
-                self.walk_bob_phase = self.walk_dist * 7.0;
                 self.advance_walk_bob_facts(distance);
                 self.fall_velocity_y = previous_fall_velocity_y;
                 let wet = self.physics_state.in_water || self.physics_state.in_lava;
@@ -526,7 +565,7 @@ impl LiveSession {
                 self.queue_movement(movement);
             }
         }
-        self.interpolated_physics_output(yaw, pitch)
+        self.interpolated_physics_output(yaw, pitch, ticks_advanced)
     }
 
     /// The frame's interpolated pose — vanilla's partial tick between the
@@ -537,45 +576,86 @@ impl LiveSession {
         &mut self,
         yaw: f32,
         pitch: f32,
+        ticks_advanced: u32,
     ) -> Option<LocalPhysicsOutput> {
-        const STEP: f32 = 0.05;
         let mut pose = self.pose?;
         pose.yaw = yaw;
         pose.pitch = pitch;
         // The authoritative pose keeps this frame's look; only the returned
         // copy is interpolated, so the next tick snapshots the real position.
         self.pose = Some(pose);
-        let alpha = (self.physics_accumulator / STEP).clamp(0.0, 1.0);
+        let alpha = self.tick_phase();
         let previous = self.prev_pose.unwrap_or(pose);
         for (feet, before) in pose.feet.iter_mut().zip(previous.feet) {
             *feet = before + (*feet - before) * f64::from(alpha);
         }
         let eye_height = self.prev_eye_height + (self.eye_height - self.prev_eye_height) * alpha;
-        let bob_phase =
-            self.prev_walk_bob_phase + (self.walk_bob_phase - self.prev_walk_bob_phase) * alpha;
-        let bob = self.hand_bob_at(bob_phase);
+        let bob = self.view_bob_at(alpha);
         Some(LocalPhysicsOutput {
             pose,
             eye_height,
-            walk_bob: bob,
+            walk_bob: bob.hand,
             on_ground: self.physics_state.on_ground,
             submerged: self.physics_state.in_water || self.physics_state.in_lava,
+            ticks_advanced,
         })
     }
 
-    /// `ItemInHandRenderer`'s two walk-bob axes at one walk phase. Vanilla
-    /// computes them only while the player stands on something, so an airborne
-    /// player's hand is un-bobbed.
-    pub(in crate::live_session) fn hand_bob_at(&self, bob_phase: f32) -> (f32, f32) {
-        if self.physics_state.on_ground {
-            (bob_phase.sin() * 0.035, (bob_phase * 2.0).cos() * 0.025)
+    /// Fraction of the current 20 Hz tick already simulated — vanilla's
+    /// `partialTick`, read from the one accumulator that owns the clock
+    /// ([`Self::physics_accumulator`]).
+    ///
+    /// Every interpolated fact the window derives — the pose, the pose eye
+    /// height, the walk-bob phase, the camera's FOV lerp — evaluates at this
+    /// value, so no consumer can invent a clock of its own and drift from the
+    /// simulation.
+    pub fn tick_phase(&self) -> f32 {
+        (self.physics_accumulator / PHYSICS_TICK_SECS).clamp(0.0, 1.0)
+    }
+
+    /// `ItemInHandRenderer`'s walk-bob pair, in blocks of view space.
+    ///
+    /// Vanilla applies `GameRenderer.bobView`'s `translate(sway, bounce)` to
+    /// the pose stack `renderHandsWithItems` inherits, so the hand's pair *is*
+    /// that translate — the same phase and the same `strideDistance`
+    /// amplitude the camera reads. The retired pair was a private
+    /// second-order sine (`sin(phase · 7) · 0.035, cos(phase · 14) · 0.025`)
+    /// running at 3.7× the walk frequency with amplitudes that ignored the
+    /// stride, which is why the held item swung while the camera barely moved.
+    fn hand_bob_at(&self, bob_phase: f32, stride_distance: f32) -> (f32, f32) {
+        let offsets = bob_view_offsets(bob_phase, stride_distance);
+        (offsets.sway_x, offsets.bounce_y)
+    }
+
+    /// This frame's walk-bob facts at one partial tick.
+    ///
+    /// `GameRenderer.bobView` reads `Entity.walkDist` as a *forward
+    /// extrapolation* off the current tick
+    /// (`walkDist + (walkDist - walkDistO) · partial`) while
+    /// `LivingEntity.bob` — the `strideDistance` amplitude — is the plain lerp
+    /// vanilla's `LivingEntity.aiStep` interpolates. The hand lane keeps its
+    /// own latch of that same phase (`walk_bob_phase`, written beside
+    /// `walk_distance` every tick), so the two consumers cannot end up a tick
+    /// apart.
+    fn view_bob_at(&self, alpha: f32) -> ViewBob {
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
         } else {
-            (0.0, 0.0)
+            0.0
+        };
+        let stride =
+            self.prev_stride_distance + (self.stride_distance - self.prev_stride_distance) * alpha;
+        let phase = self.walk_distance + (self.walk_distance - self.prev_walk_distance) * alpha;
+        let hand_phase =
+            self.walk_bob_phase + (self.walk_bob_phase - self.prev_walk_bob_phase) * alpha;
+        ViewBob {
+            hand: self.hand_bob_at(hand_phase, stride),
+            camera: bob_view_offsets(phase, stride),
         }
     }
 
-    /// This frame's walk-bob facts — the hand pair `ItemInHandRenderer.tick`
-    /// applies and the `GameRenderer.bobView` camera offsets — interpolated
+    /// This frame's walk-bob facts — the hand pair `ItemInHandRenderer`
+    /// inherits and the `GameRenderer.bobView` camera offsets — interpolated
     /// across the 20 Hz tick exactly once, from the same partial tick
     /// [`Self::interpolated_physics_output`] uses.
     ///
@@ -583,18 +663,7 @@ impl LiveSession {
     /// (`settings.vanilla.view_bobbing`); this accessor never applies the
     /// option itself, so the camera and the hand cannot disagree about it.
     pub fn view_bob(&self) -> ViewBob {
-        const STEP: f32 = 0.05;
-        let alpha = (self.physics_accumulator / STEP).clamp(0.0, 1.0);
-        let bob_phase =
-            self.prev_walk_bob_phase + (self.walk_bob_phase - self.prev_walk_bob_phase) * alpha;
-        let walk_distance =
-            self.prev_walk_distance + (self.walk_distance - self.prev_walk_distance) * alpha;
-        let stride =
-            self.prev_stride_distance + (self.stride_distance - self.prev_stride_distance) * alpha;
-        ViewBob {
-            hand: self.hand_bob_at(bob_phase),
-            camera: bob_view_offsets(walk_distance, stride),
-        }
+        self.view_bob_at(self.tick_phase())
     }
 
     /// `Entity.rideTick` + `Entity.positionRider` for the local player: the
@@ -614,14 +683,17 @@ impl LiveSession {
         yaw: f32,
         pitch: f32,
         sneak: bool,
-    ) {
-        const STEP: f32 = 0.05;
+    ) -> u32 {
+        const STEP: f32 = PHYSICS_TICK_SECS;
         self.physics_state.vel = [0.0; 3];
         self.physics_state.fall_distance = 0.0;
         self.fall_velocity_y = 0.0;
         let mut stepped = false;
+        let mut ticks_advanced = 0u32;
         while self.physics_accumulator >= STEP {
             self.physics_accumulator -= STEP;
+            ticks_advanced += 1;
+            self.advance_attack_strength(1);
             let Some(mount) = self.riding_vehicle_position() else {
                 // Untracked mount: no seat fact to write this tick. The pose
                 // keeps its last value instead of falling back to a walk.
@@ -642,8 +714,6 @@ impl LiveSession {
                 let dz = seat[2] - previous.feet[2];
                 self.last_motion_delta = [dx, dz];
                 let distance = (dx * dx + dz * dz).sqrt() as f32;
-                self.walk_dist += distance;
-                self.walk_bob_phase = self.walk_dist * 7.0;
                 self.advance_walk_bob_facts(distance);
             }
             self.pose = Some(PlayerPose {
@@ -663,6 +733,7 @@ impl LiveSession {
             self.update_audio_listener();
             self.refresh_prefetcher();
         }
+        ticks_advanced
     }
 
     pub(in crate::live_session) fn snapshot_physics_pose(&mut self) {
@@ -675,10 +746,9 @@ impl LiveSession {
 
     /// One tick of the two facts `GameRenderer.bobView` interpolates:
     /// `Entity.walkDist` (`+= 0.6 × horizontal distance`) and
-    /// `LivingEntity.strideDistance` (`+= (min(0.1, speed) - stride) × 0.4`).
-    /// The hand bob keeps its own phase; this pair is the camera's.
+    /// `LivingEntity.bob` (`+= (min(0.1, speed) - bob) × 0.4`).
     ///
-    /// `LivingEntity.aiStep` gates the stride's target speed:
+    /// `LivingEntity.aiStep` gates the bob's target speed:
     /// `f = (onGround && !isDeadOrDying && !isSwimming) ? min(0.1, speed) : 0`,
     /// so a jumping, swimming or creative-flying tick chases `0` and the
     /// camera bob decays out smoothly instead of swinging through the arc.
@@ -687,21 +757,54 @@ impl LiveSession {
     /// vanilla un-bobs. `walkDist` itself is the entity's distance
     /// accumulator: it feeds the limb swing, keeps advancing whatever the
     /// state, and therefore stays ungated.
+    ///
+    /// `speed` is `Entity.getDeltaMovement().horizontalDistance()` — the tick's
+    /// resolved velocity, which is what `aiStep` hands the chase — not the
+    /// displacement this tick happened to cover. Vanilla's `Entity.move`
+    /// collapses the delta onto the collision result, so the two agree on the
+    /// normal walking path; a kernel that reports no horizontal delta for a
+    /// tick whose distance still advanced (a fixture driving the accumulators
+    /// directly, or a passenger whose own delta `Entity.rideTick` zeroed) has
+    /// the travelled distance stand in rather than banking a phantom
+    /// slow-down.
     pub(in crate::live_session) fn advance_walk_bob_facts(&mut self, horizontal_distance: f32) {
         if !horizontal_distance.is_finite() || horizontal_distance < 0.0 {
             return;
         }
-        self.walk_distance += horizontal_distance * 0.6;
+        self.walk_dist += horizontal_distance;
+        // `walkDist` is one accumulator and the phase is derived from it, so
+        // the camera's copy and the hand lane's latch (`walk_bob_phase`)
+        // cannot drift apart between ticks.
+        self.walk_distance = self.walk_dist * WALK_DIST_SCALE;
+        self.walk_bob_phase = self.walk_distance;
         let striding = self.physics_state.on_ground
             && !self.physics_state.swimming
             && !self.physics_state.is_creative_flying
             && !self.physics_state.elytra_flying;
-        let speed = if striding {
-            horizontal_distance.min(0.1)
+        let velocity = {
+            let vel = self.physics_state.vel;
+            (vel[0] * vel[0] + vel[2] * vel[2]).sqrt() as f32
+        };
+        let speed = if velocity > 0.0 {
+            velocity
+        } else {
+            horizontal_distance
+        };
+        let target = if striding {
+            speed.min(STRIDE_TARGET_MAX)
         } else {
             0.0
         };
-        self.stride_distance += (speed - self.stride_distance) * 0.4;
+        self.stride_distance += (target - self.stride_distance) * STRIDE_CHASE_RATE;
+        if self.stride_distance.abs() < BOB_REST_EPSILON {
+            // A whole-tick rest is bit-exact: the chase's `f32` tail would
+            // otherwise keep `bob_view_offsets` a hair off zero and let the
+            // partial tick alternate the rendered sway and roll.
+            self.stride_distance = 0.0;
+            if self.prev_stride_distance.abs() < BOB_REST_EPSILON {
+                self.prev_stride_distance = 0.0;
+            }
+        }
     }
 
     /// This frame's eye height: the pose value [`Self::local_eye_height`]
@@ -712,8 +815,7 @@ impl LiveSession {
         if self.is_sleeping() {
             return PlayerPoseKind::Sleeping.dimensions().eye_height;
         }
-        const STEP: f32 = 0.05;
-        let alpha = (self.physics_accumulator / STEP).clamp(0.0, 1.0);
+        let alpha = self.tick_phase();
         self.prev_eye_height + (self.eye_height - self.prev_eye_height) * alpha
     }
 
@@ -896,6 +998,10 @@ impl LiveSession {
     /// 1); pairs with [`Self::swing`] exactly like vanilla's
     /// `attack()` dispatch.
     pub fn attack_entity(&mut self, entity_id: i32) {
+        // `MultiPlayerGameMode.attack` → `Player.attack`, whose tail is
+        // `this.resetAttackStrengthTicker()`: a landed hit is the one event
+        // that restarts the charge.
+        self.reset_attack_strength_ticker();
         let _ = self.send_cmd(WorkerCommand::Interact {
             target: entity_id,
             action: 1,
@@ -1248,6 +1354,92 @@ impl LiveSession {
         self.item_use.kind = FirstPersonUseKind::None;
     }
 
+    /// `Player.currentItemAttackStrengthDelay()` in ticks:
+    /// `1.0 / getAttributeValue(ATTACK_SPEED) * 20.0`, floored at one tick so
+    /// a pathological attribute can never divide the bar by zero.
+    pub fn attack_strength_delay_ticks(&self) -> f32 {
+        if !self.attack_speed.is_finite() || self.attack_speed <= 0.0 {
+            return 20.0 / BARE_HAND_ATTACK_SPEED;
+        }
+        (20.0 / self.attack_speed).max(1.0)
+    }
+
+    /// `Player.getAttackStrengthScale(partialTick)`: the fraction of a full
+    /// charge, `(attackStrengthTicker + partialTick) / delay` clamped to
+    /// `0..=1`. This is the number the HUD's attack indicator draws.
+    pub fn attack_strength_scale(&self, partial_tick: f32) -> f32 {
+        let phase = if partial_tick.is_finite() {
+            partial_tick.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (self.attack_cooldown + phase / self.attack_strength_delay_ticks()).clamp(0.0, 1.0)
+    }
+
+    /// `Player.getAttributeValue(Attributes.ATTACK_SPEED)` — the attacks per
+    /// second a full charge is scaled by.
+    ///
+    /// Vanilla resolves it from the player's own attribute instance: the
+    /// `Player.createAttributes` base plus every modifier the server applied,
+    /// including the held item's `minecraft:attribute_modifiers` delta (a
+    /// diamond sword's `-2.4` gives the vanilla `1.6`). The server owns that
+    /// instance and publishes it as `ClientboundUpdateAttributesPacket`, which
+    /// [`WorldState`] keeps per entity, so this reads the synced row instead
+    /// of restating per-item speeds on the client — the item rows live in
+    /// `assets/item_facts_1211.json` (`item_attack_speed`) on the server side
+    /// and have no client mirror.
+    ///
+    /// A session the server never sent a row for (offline fixtures, a
+    /// non-player entity id) answers the bare-handed registry default, and
+    /// says so once, so a missing data path is visible instead of a silently
+    /// mispaced charge.
+    fn synced_attack_speed(&self) -> f32 {
+        match self.world.local_player_attribute(ATTACK_SPEED_ATTRIBUTE) {
+            Some(speed) if speed.is_finite() && speed > 0.0 => speed as f32,
+            _ => {
+                note_attack_speed_fallback();
+                BARE_HAND_ATTACK_SPEED
+            }
+        }
+    }
+
+    /// One 20 Hz tick of `Player.attackStrengthTicker`: the counter that fills
+    /// the attack indicator and gates a full-strength hit.
+    ///
+    /// Vanilla keeps an integer ticker and answers
+    /// `(ticker + partialTick) / delay`; `attack_cooldown` mirrors that as the
+    /// already-quantized fraction. The integer is recovered from the fraction
+    /// before every step, so a charge is a whole number of ticks and cannot
+    /// drift the way an incrementally added `f32` step would — which is what
+    /// left the retired bar creeping between ticks and stuck below full.
+    ///
+    /// Only a real attack resets it (see
+    /// [`Self::reset_attack_strength_ticker`]); `LivingEntity.swing` — the arm
+    /// animation every click and every block use starts — never touches it.
+    pub(in crate::live_session) fn advance_attack_strength(&mut self, ticks: u32) {
+        if ticks == 0 {
+            return;
+        }
+        self.attack_speed = self.synced_attack_speed();
+        let delay = self.attack_strength_delay_ticks();
+        let ticker = (self.attack_cooldown * delay)
+            .round()
+            .clamp(0.0, ATTACK_STRENGTH_MAX_TICKER);
+        let advanced = (ticker + ticks as f32).min(ATTACK_STRENGTH_MAX_TICKER);
+        self.attack_cooldown = if advanced >= delay {
+            1.0
+        } else {
+            advanced / delay
+        };
+    }
+
+    /// `Player.attack`'s tail: `this.resetAttackStrengthTicker()` — the attack
+    /// landed (or the click was a missed swing), so the next one has to charge
+    /// again. This is the *only* reset.
+    pub fn reset_attack_strength_ticker(&mut self) {
+        self.attack_cooldown = 0.0;
+    }
+
     pub fn trigger_arm_swing(&mut self) {
         self.trigger_arm_swing_for(Self::MAIN_HAND);
     }
@@ -1268,7 +1460,10 @@ impl LiveSession {
             self.swing_time = -1;
             self.swinging = true;
         }
-        self.attack_cooldown = 0.0;
+        // `LivingEntity.swing` starts the *animation* and nothing else: the
+        // attack-strength ticker is reset by an actual attack
+        // (`Player.attack`), never by the arm animation, so a click that only
+        // swings must not restart the charge.
         self.swing(hand);
     }
 
@@ -2158,4 +2353,21 @@ impl LiveSession {
             && !is_solid(probe_x, foot_y + 2, probe_z)
             && !is_solid(cur_x, foot_y + 2, cur_z)
     }
+}
+
+/// One line per process when the local player's synced `generic.attack_speed`
+/// row is missing: the charge bar then runs on vanilla's bare-handed registry
+/// default, which is a missing data path and must not look like a real item
+/// speed.
+fn note_attack_speed_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "megu-client: the local player has no synced `{ATTACK_SPEED_ATTRIBUTE}` attribute, so the \
+         attack indicator charges at the bare-handed {BARE_HAND_ATTACK_SPEED} attacks/second \
+         until `update_attributes` arrives"
+    );
 }

@@ -54,7 +54,8 @@
 
 use megu_client_mesh::entity_rig::{
     armor_shell_mesh, armor_shell_mesh_for_slots, armor_trim_mesh_for_slots, armor_trim_slot,
-    ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+    cape_shell_mesh, cape_shell_slot, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD,
+    ARMOR_SLOT_LEGS,
 };
 use megu_client_mesh::glint::{
     glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default, GlintVariant,
@@ -328,6 +329,10 @@ pub struct EntityArmorShells {
     pub outer: ExtrudedMesh,
     /// Layer 2: the leggings slot.
     pub leggings: ExtrudedMesh,
+    /// `CapeLayer`'s cloak quads — the `PlayerModel` `10x16x1` px box, selected
+    /// by [`cape_shell_slot`] so the cape sheet paints the cloak and nothing
+    /// else. Empty for a rig with no cloak.
+    pub cape: ExtrudedMesh,
     /// `renderTrim`'s per-piece shells, in [`ARMOR_SLOT_HEAD`], [`ARMOR_SLOT_CHEST`],
     /// [`ARMOR_SLOT_LEGS`], [`ARMOR_SLOT_FEET`] order.
     ///
@@ -347,6 +352,7 @@ impl Default for EntityArmorShells {
             worn: ExtrudedMesh::new(),
             outer: ExtrudedMesh::new(),
             leggings: ExtrudedMesh::new(),
+            cape: ExtrudedMesh::new(),
             trim: std::array::from_fn(|_| ExtrudedMesh::new()),
         }
     }
@@ -361,6 +367,7 @@ impl EntityArmorShells {
             worn: armor_shell_mesh(rig),
             outer: armor_shell_mesh_for_slots(rig, ArmorShellLayer::Outer.slot_mask()),
             leggings: armor_shell_mesh_for_slots(rig, ArmorShellLayer::Leggings.slot_mask()),
+            cape: cape_shell_mesh(rig),
             trim: std::array::from_fn(|_| ExtrudedMesh::new()),
         };
         // One scan decides whether the four per-slot filters are worth running:
@@ -388,6 +395,14 @@ impl EntityArmorShells {
     /// The selection `layer` paints, or `None` when the layer re-renders the
     /// whole model.
     pub fn for_layer(&self, layer: &EntityOverlayLayer) -> Option<&ExtrudedMesh> {
+        // `CapeLayer` (`gnv`) re-renders the model's `cloak` part against the
+        // cape sheet. A `None` here made every caller fall back to the whole
+        // model, which painted the cape texture across the player's head,
+        // torso, arms and legs; the cloak shell is the only geometry that sheet
+        // covers.
+        if layer.kind == EntityOverlayKind::Cape {
+            return Some(&self.cape);
+        }
         if let Some(slot) = armor_trim_shell_layer(layer.kind) {
             return armor_trim_index(slot).map(|index| &self.trim[index]);
         }
@@ -412,20 +427,52 @@ impl EntityArmorShells {
 /// Takes the mesh by value: the caller already owns the freshly built rig, so
 /// the split is a filter in place rather than a clone.
 pub fn without_armor_trim_shells(mesh: ExtrudedMesh) -> ExtrudedMesh {
-    if !mesh
-        .quads
-        .iter()
-        .any(|quad| armor_trim_slot(quad.tint_index).is_some())
-    {
+    split_layer_shells(mesh, |quad| armor_trim_slot(quad.tint_index).is_some())
+}
+
+/// `mesh` without **any** layer shell the base row cannot texture: the
+/// `renderTrim` quads ([`without_armor_trim_shells`]) and `CapeLayer`'s cloak
+/// ([`cape_shell_slot`]).
+///
+/// The cape is the same defect class as the trim shell: its quads are selected
+/// by [`cape_shell_slot`], and the layer that binds the cape sheet paints
+/// exactly that selection. A base rig that kept the cloak would paint the
+/// *skin* sheet on the cape box — a skin-coloured slab hanging off the back —
+/// and a caller that bound the cape sheet to the whole model would paint the
+/// cape over the player. Vanilla draws neither: `PlayerModel.renderCloak`
+/// renders the cloak part only, and only from `CapeLayer`.
+///
+/// Takes the mesh by value: the caller already owns the freshly built rig.
+pub fn without_layer_shells(mesh: ExtrudedMesh) -> ExtrudedMesh {
+    split_layer_shells(mesh, |quad| {
+        armor_trim_slot(quad.tint_index).is_some() || cape_shell_slot(quad.tint_index)
+    })
+}
+
+/// `mesh` without `CapeLayer`'s cloak quads.
+///
+/// The narrow form of [`without_layer_shells`], for a caller that already
+/// stripped its `renderTrim` shells and now needs the cloak gone from the base
+/// row it draws with the skin sheet. Mirrors [`cape_shell_slot`]: a rig with no
+/// cloak is returned untouched.
+pub fn without_cape_shell(mesh: ExtrudedMesh) -> ExtrudedMesh {
+    split_layer_shells(mesh, |quad| cape_shell_slot(quad.tint_index))
+}
+
+/// Remove every quad `is_shell` selects, keeping the rest in build order.
+///
+/// One pass, and no allocation at all when the rig carries none of them — the
+/// common case for every non-player and every uncloaked rig.
+fn split_layer_shells(
+    mesh: ExtrudedMesh,
+    is_shell: impl Fn(&megu_client_mesh::vanilla_plus_3d::ExtrudedQuad) -> bool,
+) -> ExtrudedMesh {
+    if !mesh.quads.iter().any(|quad| is_shell(quad)) {
         return mesh;
     }
-    let mut out = ExtrudedMesh::new();
-    for quad in mesh.quads {
-        if armor_trim_slot(quad.tint_index).is_none() {
-            out.quads.push(quad);
-        }
+    ExtrudedMesh {
+        quads: mesh.quads.into_iter().filter(|quad| !is_shell(quad)).collect(),
     }
-    out
 }
 
 /// One `ItemStack.hasFoil()` **world item** — a dropped item, a held item or an
@@ -1594,11 +1641,15 @@ mod tests {
                 .expect("layer-2 sheet"),
             &shells.leggings
         ));
-        // A whole-model layer still answers `None`, so the caller falls back to
-        // the rig.
-        assert!(shells
-            .for_layer(&trim_layer(EntityOverlayKind::Cape))
-            .is_none());
+        // `CapeLayer` is a *part* layer, not a whole-model layer: it answers the
+        // cloak shell the rig marked. Answering `None` made every caller fall
+        // back to the rig, which painted the cape sheet over the whole player.
+        assert!(std::ptr::eq(
+            shells
+                .for_layer(&trim_layer(EntityOverlayKind::Cape))
+                .expect("the cloak shell"),
+            &shells.cape
+        ));
         assert_eq!(armor_trim_shell_layer(EntityOverlayKind::Cape), None);
     }
 

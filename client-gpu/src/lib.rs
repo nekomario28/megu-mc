@@ -168,9 +168,6 @@ pub struct GpuCliConfig {
     pub quick_play_singleplayer: Option<String>,
     /// `--quickPlayPath <path>` — accepted for compatibility; no consumer.
     pub quick_play_path: Option<String>,
-    /// `--quickPlayRealms <id>` — accepted; realms join is unimplemented
-    /// and surfaces a status message rather than failing silently.
-    pub quick_play_realms: Option<String>,
     /// `--server-bin <path>` — explicit `megu` binary for the
     /// integrated singleplayer server.
     pub server_bin: Option<PathBuf>,
@@ -240,7 +237,6 @@ impl Default for GpuCliConfig {
             resource_pack_dir: None,
             quick_play_singleplayer: None,
             quick_play_path: None,
-            quick_play_realms: None,
             server_bin: None,
             seed: None,
             relay: None,
@@ -330,7 +326,6 @@ pub fn parse_gpu_args<S: AsRef<str>>(args: &[S]) -> Result<GpuCliConfig, String>
                 cfg.quick_play_singleplayer = Some(take_value(&mut i)?);
             }
             "--quickPlayPath" => cfg.quick_play_path = Some(take_value(&mut i)?),
-            "--quickPlayRealms" => cfg.quick_play_realms = Some(take_value(&mut i)?),
             "--username" => {
                 let name = take_value(&mut i)?;
                 if !(1..=16).contains(&name.len())
@@ -452,7 +447,7 @@ pub fn gpu_help_text() -> String {
          \x20   --clientId, --userType, --versionType, --userProperties, --gameDir,\n\
          \x20   --assetsDir, --assetIndex, --resourcePackDir, --quickPlayMultiplayer\n\
          \x20   (same as --connect), --quickPlaySingleplayer <world>,\n\
-         \x20   --quickPlayPath, --quickPlayRealms, --width, --height, --fullscreen.\n\
+         \x20   --quickPlayPath, --width, --height, --fullscreen.\n\
          \x20   Textures auto-load from <gameDir>/versions/<id>/<id>.jar and\n\
          \x20   sounds from <assetsDir>/indexes/<assetIndex>.json when present.\n\
          \n\

@@ -2012,12 +2012,6 @@ fn crossbow_charge_ticks(use_duration_ticks: f32) -> f32 {
     }
 }
 
-/// Camera bob applied to the hand.
-///
-/// Vanilla bobs the whole pose stack in `GameRenderer.bobView`; this pass draws
-/// the hand on its own projection, so the same offset rides the chain instead.
-const HAND_BOB_SCALE: f32 = 0.58;
-
 /// The chain this pass draws: hand bob, the vanilla hand chain for the current
 /// [`ViewmodelGeometryKind`], then the held model's own placement.
 ///
@@ -2057,9 +2051,14 @@ pub fn viewmodel_transform_chain_with(
     model: Option<&HeldItemModel>,
 ) -> HandTransformChain {
     let mut chain = HandTransformChain::new();
+    // `GameRenderer.bobView`'s pose-stack translate, in view space: the hand is
+    // drawn on its own projection here, so vanilla's `translate(sway, bounce)`
+    // rides the chain instead — the same `(sway, bounce)` the world camera
+    // applies (`LiveSession::view_bob`), already in blocks of view space, so
+    // no scale factor stands between the two.
     chain.push(HandTransformOp::Translate([
-        finite_or(vm.walk_bob_x, 0.0).clamp(-0.12, 0.12) * HAND_BOB_SCALE,
-        finite_or(vm.walk_bob_y, 0.0).clamp(-0.12, 0.12) * HAND_BOB_SCALE,
+        finite_or(vm.walk_bob_x, 0.0).clamp(-0.12, 0.12),
+        finite_or(vm.walk_bob_y, 0.0).clamp(-0.12, 0.12),
         0.0,
     ]));
     let equip_progress = 1.0 - unit_interval(vm.equip_progress);

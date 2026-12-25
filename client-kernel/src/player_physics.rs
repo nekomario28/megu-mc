@@ -70,6 +70,9 @@ const LAVA_GRAVITY_DIVISOR: f64 = 4.0;
 // blocks of headroom snaps the vertical velocity to `0.3`.
 const FLUID_FREE_PROBE: f64 = 0.6000000238418579;
 const FLUID_FREE_LIFT: f64 = 0.30000001192092896;
+// `LivingEntity.goDownInWater`: `setDeltaMovement(getDeltaMovement().add(0.0,
+// -0.04F, 0.0))`, driven by `LocalPlayer.aiStep` while Shift is held in water.
+const WATER_SNEAK_DESCENT: f64 = -0.03999999910593033;
 
 // Minecraft 1.21.1's Mth.sin/cos index into a 65,536-entry float table.
 // Build the same table once so movement directions use the game's float angles.
@@ -732,6 +735,18 @@ pub fn step_player_physics(
         state.jump_cooldown = 0;
     }
 
+    // `LocalPlayer.aiStep`: `if (isInWater() && input.shiftKeyDown &&
+    // isAffectedByFluids()) goDownInWater();`. `LivingEntity.goDownInWater`
+    // only adds the impulse, so a held Shift sinks smoothly at -0.04 a tick
+    // instead of leaving the player neutrally buoyant. The kernel carries no
+    // spectator or passenger state, so `isAffectedByFluids()` is plain
+    // "not flying": a creative-flying player already descends through the
+    // flight impulse above and `Player.travel` rewrites the vertical velocity
+    // from it afterwards.
+    if state.in_water && input.sneak && !state.is_creative_flying {
+        state.vel[1] += WATER_SNEAK_DESCENT;
+    }
+
     let climbing = surface.climbable() && !state.elytra_flying;
     if climbing {
         state.vel[0] = state.vel[0].clamp(-0.15, 0.15);
@@ -1067,6 +1082,123 @@ pub fn step_player_physics(
         landed_fall_distance,
         knocked_back: false,
     })
+}
+
+#[cfg(test)]
+mod water_sneak_tests {
+    use super::*;
+
+    /// A still water column: every cell the submerged box reads holds water
+    /// with no flow, so `in_water` is true and no fluid push contaminates the
+    /// vertical comparison.
+    fn submerged(_: i32, y: i32, _: i32) -> Result<FluidCell, Error> {
+        Ok(if (58..=68).contains(&y) {
+            FluidCell {
+                kind: Some(FluidKind::Water),
+                amount: 8,
+                ..Default::default()
+            }
+        } else {
+            FluidCell::default()
+        })
+    }
+
+    fn tick(state: PlayerPhysicsState, sneak: bool) -> PhysicsStepOutcome {
+        step_player_physics(
+            state,
+            PlayerInputState {
+                sneak,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            submerged,
+        )
+        .expect("underwater tick")
+    }
+
+    /// Neutrally buoyant: no ground, no shapes, water around the full box.
+    fn floating() -> PlayerPhysicsState {
+        PlayerPhysicsState {
+            pos: [0.0, 63.0, 0.0],
+            ..Default::default()
+        }
+    }
+
+    /// `LocalPlayer.aiStep` runs `goDownInWater()` on Shift while in water, and
+    /// `LivingEntity.goDownInWater` only *adds* `-0.04F` to the velocity. The
+    /// tick therefore descends by `-0.04 * 0.8` more than the Shift-free tick,
+    /// exactly the extra the fluid branch's vertical drag leaves of it.
+    #[test]
+    fn held_sneak_in_water_adds_the_vanilla_go_down_in_water_impulse() {
+        let neutral = tick(floating(), false);
+        let sinking = tick(floating(), true);
+        assert!(neutral.state.in_water, "the fixture tick is submerged");
+        let gap = sinking.state.vel[1] - neutral.state.vel[1];
+        let expected = WATER_SNEAK_DESCENT * WATER_VERTICAL_DRAG;
+        assert!(
+            (gap - expected).abs() < 1e-9,
+            "expected the -0.04 impulse at the 0.8 water drag ({expected}), got {gap}"
+        );
+        assert!(
+            sinking.state.pos[1] < neutral.state.pos[1],
+            "Shift must sink below the buoyant tick: {} vs {}",
+            sinking.state.pos[1],
+            neutral.state.pos[1]
+        );
+    }
+
+    /// The impulse accumulates because it is added to the velocity the tick
+    /// starts with, so a held Shift keeps sinking while the Shift-free tick
+    /// settles at a slow drift: `v = 0.8 * (v - 0.04) - gravity / 16`.
+    #[test]
+    fn held_sneak_keeps_sinking_while_neutral_buoyancy_only_drifts() {
+        let mut sinking = floating();
+        let mut drifting = floating();
+        for _ in 0..10 {
+            sinking = tick(sinking, true).state;
+            drifting = tick(drifting, false).state;
+        }
+        assert!(
+            sinking.vel[1] < drifting.vel[1],
+            "held Shift must keep a more negative vertical velocity: {} vs {}",
+            sinking.vel[1],
+            drifting.vel[1]
+        );
+        assert!(
+            sinking.pos[1] < drifting.pos[1] - 0.3,
+            "ten ticks of Shift sink much further than buoyancy drift: {} vs {}",
+            sinking.pos[1],
+            drifting.pos[1]
+        );
+    }
+
+    /// `isAffectedByFluids()` excludes a flying player from the fluid path:
+    /// creative Shift descent is `Player.travel`'s retained flight impulse, so
+    /// the `-0.04` must not be added on top of it.
+    #[test]
+    fn creative_flight_shift_descent_skips_the_water_impulse() {
+        let flying = PlayerPhysicsState {
+            is_creative_flying: true,
+            ..floating()
+        };
+        let descend = tick(flying, true);
+        let level = tick(flying, false);
+        let impulse = f64::from(DEFAULT_FLYING_SPEED * FLY_VERTICAL_IMPULSE_SCALE);
+        // The Shift gap is exactly the retained flight impulse: a water impulse
+        // on top would widen it by another `-0.04 * 0.6`.
+        let gap = descend.state.vel[1] - level.state.vel[1];
+        assert!(
+            (gap - (-impulse * FLY_VERTICAL_RETENTION)).abs() < 1e-9,
+            "flying Shift descent keeps only the flight impulse ({gap} for {impulse})"
+        );
+        assert!(
+            descend.state.pos[1] < level.state.pos[1],
+            "flying Shift still descends: {} vs {}",
+            descend.state.pos[1],
+            level.state.pos[1]
+        );
+    }
 }
 
 #[cfg(test)]

@@ -821,6 +821,7 @@ impl GpuApp {
             let eye = [pose.feet[0], pose.feet[1] + eye_h, pose.feet[2]];
             self.camera_eye_f64 = eye;
             self.camera.position = eye.map(|axis| axis as f32);
+            self.camera_controller.set_pose_eye_precise(true);
             self.camera.yaw_deg = (pose.yaw + 180.0).rem_euclid(360.0);
             self.camera.pitch_deg =
                 (-pose.pitch).clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
@@ -873,13 +874,23 @@ impl GpuApp {
         if self.live.is_none() && !self.paused {
             self.camera.apply_move(self.keys.move_input(), dt.min(0.1));
             self.camera_eye_f64 = self.camera.position.map(f64::from);
+            self.camera_controller.set_pose_eye_precise(true);
         }
         // Vanilla `GameRenderer`'s FOV kick reads `LocalPlayer.isSprinting()`
-        // — the gated sprint state — not the raw sprint key.
-        let sprinting = self.live.as_ref().is_some_and(|live| live.sprinting);
-        self.camera_controller
-            .tick(dt, !self.paused && sprinting);
-
+        // — the gated sprint state — not the raw sprint key. A paused level
+        // reports it as stopped, because the state itself cannot advance.
+        let sprinting = !self.paused && self.live.as_ref().is_some_and(|live| live.sprinting);
+        // A paused level is a stopped clock: vanilla's `Minecraft.pauseGame`
+        // stops the integrated server, so `LivingEntity.tick`, the physics
+        // accumulator, `GameRenderer.tick` and the pose interpolation all stand
+        // still. Nothing below may advance while `self.paused`, which is what
+        // keeps the idle and menu-open camera from drifting or jittering.
+        //
+        // The FOV smoother is stepped *after* this frame's physics tick and on
+        // the session's own clock (`LiveSession::tick_phase`), so the rendered
+        // FOV and the world it describes share one partial tick.
+        let dt = if self.paused { 0.0 } else { dt };
+        let mut ticks_advanced = 0u32;
         if let Some(live) = &mut self.live {
             // Server `player_look_at` cinematics steer the actual camera
             // smoothly; the movement prediction below then inherits the new
@@ -910,6 +921,7 @@ impl GpuApp {
                     frame_yaw,
                     frame_pitch,
                 ) {
+                    ticks_advanced = movement.ticks_advanced;
                     // THE frame pose: interpolated feet + interpolated pose
                     // eye height + this frame's look basis.
                     let pose = RenderFramePose::new(
@@ -920,12 +932,14 @@ impl GpuApp {
                     );
                     self.camera_eye_f64 = pose.eye;
                     self.camera.position = pose.eye.map(|axis| axis as f32);
+                    self.camera_controller.set_pose_eye_precise(true);
                     live.set_render_pose(pose);
                 }
             } else {
                 if can_move {
                     self.camera.apply_move(input, dt.min(0.1));
                     self.camera_eye_f64 = self.camera.position.map(f64::from);
+                    self.camera_controller.set_pose_eye_precise(true);
                     live.send_movement(PlayerMovement {
                         pose: PlayerPose {
                             feet: [
@@ -992,6 +1006,27 @@ impl GpuApp {
                     !gameplay_modal_open && self.keys.left,
                     !gameplay_modal_open && self.keys.right,
                 );
+            }
+        }
+        // `GameRenderer.tick` on the session's own 20 Hz clock. `self.paused`
+        // already zeroed `dt`, so a paused level steps no tick here either and
+        // both the smoothing and the `getFov(partialTick)` lerp hold exactly
+        // where they were.
+        match self
+            .live
+            .as_ref()
+            .map(|live| (live.tick_phase(), ticks_advanced))
+        {
+            Some((tick_phase, ticks_advanced)) => {
+                self.camera_controller.tick_on_session_clock(
+                    dt,
+                    tick_phase,
+                    ticks_advanced,
+                    sprinting,
+                );
+            }
+            None => {
+                self.camera_controller.tick(dt, sprinting);
             }
         }
     }

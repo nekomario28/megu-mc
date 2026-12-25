@@ -143,6 +143,55 @@ pub(in crate::window) fn hdr_tonemap_config_for(preset: VideoPreset) -> HdrTonem
 /// ride the frame accumulator, fast enough to beat the OOM killer).
 pub(in crate::window) const HOST_RAM_GUARD_INTERVAL_MS: f32 = 500.0;
 
+/// The one host-metrics sample every consumer reads.
+///
+/// `sample_host_metrics` walks `/proc/self/status`, `/proc/meminfo`,
+/// `/proc/stat` and `/sys/class/drm/**` on every call. The live OOM guard
+/// (`poll_host_ram_guard`) and the F3 `Mem:` lines need the same numbers at
+/// very different cadences, and the overlay now refreshes every frame — a
+/// sampler of its own would walk sysfs at 60 Hz+. The guard owns the cadence
+/// (`HOST_RAM_GUARD_INTERVAL_MS`) and publishes here; every other reader only
+/// reads, so one walk per sample interval feeds all of them.
+struct HostMetricsCache {
+    /// CPU delta baseline; only the publishing sampler feeds it.
+    probe: CpuSampler,
+    snapshot: Option<HostMetricsSnapshot>,
+}
+
+fn host_metrics_cache() -> &'static std::sync::Mutex<HostMetricsCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HostMetricsCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(HostMetricsCache {
+            probe: CpuSampler::new(),
+            snapshot: None,
+        })
+    })
+}
+
+/// Publish one freshly sampled host-metrics snapshot for every reader
+/// ([`host_metrics_snapshot`]).
+pub(in crate::window) fn publish_host_metrics(snapshot: HostMetricsSnapshot) {
+    let mut cache = host_metrics_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.snapshot = Some(snapshot);
+}
+
+/// The last published host-metrics snapshot, or the shared sampler's own
+/// sample when nothing has published yet (the first frame, before
+/// `poll_host_ram_guard` has run a single interval). The published sample is
+/// reused as-is: the guard owns when host facts are re-read.
+pub(in crate::window) fn host_metrics_snapshot() -> Option<HostMetricsSnapshot> {
+    let mut cache = host_metrics_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.snapshot.is_none() {
+        cache.snapshot = Some(sample_host_metrics(&mut cache.probe));
+    }
+    cache.snapshot.clone()
+}
+
 /// Host-memory pressure verdict for one [`HostMetricsSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::window) enum HostRamPressure {
@@ -413,13 +462,10 @@ impl GpuApp {
             let b = &self.title_branding;
             active.renderer.set_title_branding_filtered(b.logo.as_ref(), b.logo_blur, b.edition.as_ref(), b.edition_blur);
         }
-        if self.live.is_none() {
-            let scene = build_demo_scene(self.camera.position);
-            active
-                .renderer
-                .upload_scene(&scene)
-                .map_err(|e| e.to_string())?;
-        }
+        // Title screen renders the Vanilla 1.21.1 panorama, never the synthetic
+        // 16x16 test cube (`build_demo_scene`). Uploading a demo scene here
+        // left it permanently resident at world origin (0, 0, 0) inside live
+        // singleplayer/multiplayer worlds.
         if self.persisted_settings.shaders_enabled {
             if let Some(pack) = self.persisted_settings.shader_pack.as_deref() {
                 let path = resolve_shaderpack_path(self.config.game_dir.as_deref(), pack);
@@ -997,6 +1043,10 @@ impl GpuApp {
         }
         self.host_ram_sample_accum_ms = 0.0;
         let snap = sample_host_metrics(&mut self.host_ram_probe);
+        // This sample is the frame's host truth for every reader: the F3
+        // overlay's `Mem:` line reads it back through `host_metrics_snapshot`
+        // instead of walking `/proc` and `/sys/class/drm` again.
+        publish_host_metrics(snap.clone());
         let budget_mib = self.ui.settings.video.ram_budget_mib;
         let host_total_mib = self.ui.settings.video.host_total_ram_mib;
         let pressure = host_ram_pressure(&snap, budget_mib, host_total_mib);

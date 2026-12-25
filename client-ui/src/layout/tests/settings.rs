@@ -2,7 +2,9 @@
 //! Settings frame, tabs, key binds and advancements regressions.
 
 use std::borrow::Cow;
-use crate::state::{KeyBindsView, Screen, SettingsLayoutMode, SettingsTab, UiLang, WidgetId};
+use crate::state::{
+    KeyBindsView, Screen, SettingsLayoutMode, SettingsTab, UiAction, UiInputEvent, UiLang, WidgetId,
+};
 use crate::draw::{UiRect, palette as pal, UiCommand};
 use crate::qol_helpers::KeyBindings;
 use super::*;
@@ -292,7 +294,9 @@ fn vanilla_options_grid_layout_is_clean_both_locales() {
 
 /// The five vanilla sub-screens' row tables must list their options
 /// in the shipped order — `fri.m()` (`cmy.values()` then main
-/// hand), `frf.m()` (`T`,`U` then the gated difficulty row),
+/// hand), `frf.m()` (the server-listing toggle; vanilla's
+/// `RealmsNotifications` row is `RealmsAvailability`-gated and Megu has no
+/// Realms client, so it is absent instead of dead),
 /// `frb.m()` and `fra.m()` getter sequences.
 #[test]
 fn vanilla_sub_screen_option_order_matches_jar() {
@@ -310,10 +314,7 @@ fn vanilla_sub_screen_option_order_matches_jar() {
             V::MainHand,
         ]
     );
-    assert_eq!(
-        ONLINE_OPTS.as_slice(),
-        &[V::RealmsNotifications, V::AllowServerListing]
-    );
+    assert_eq!(ONLINE_OPTS.as_slice(), &[V::AllowServerListing]);
     assert_eq!(
         CHAT_OPTS.as_slice(),
         &[
@@ -459,4 +460,71 @@ fn controls_overview_keeps_its_shipped_bind_grid() {
     assert!(!regions
         .iter()
         .any(|region| matches!(region.id, WidgetId::KeyBindRow(_))));
+}
+
+/// Vanilla `AbstractSliderButton` capture semantics: a press on a track sets
+/// the value from `x` *and* captures the pointer, `mouseDragged` keeps feeding
+/// the same mapping (even when the pointer leaves the track's vertical band),
+/// and `mouseReleased` ends the drag so the value stops moving.
+///
+/// The click and the drag go through one helper
+/// (`UiState::set_slider_track`), which is what this pins: two mappings would
+/// let the same pointer position resolve to two values.
+#[test]
+fn slider_click_and_drag_share_one_mapping_and_release_ends_the_drag() {
+    let mut ui = menu_state(UiLang::En, Screen::Settings(SettingsTab::Video));
+    // The vanilla options grid root carries the `[FOV | Online...]` header row.
+    ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
+    ui.ui_scale = 1;
+    let (w, h) = (1280u32, 720u32);
+    let _ = ui.render(w, h);
+    let fov = ui
+        .hit_regions
+        .iter()
+        .find(|region| region.id == WidgetId::OptionsFov)
+        .copied()
+        .expect("the options grid paints the FOV slider");
+
+    let track_x = |frac: f32| fov.rect.x + (fov.rect.w as f32 * frac) as i32;
+    let inside_y = fov.rect.y + fov.rect.h as i32 / 2;
+
+    // Press: value from the click x, pointer captured.
+    let pressed = ui.handle_input(UiInputEvent::Click {
+        x: track_x(0.25),
+        y: inside_y,
+    });
+    assert!(pressed.contains(&UiAction::SettingsChanged));
+    assert_eq!(ui.pointer_capture, Some(WidgetId::OptionsFov));
+    let at_quarter = ui.settings.fov_deg;
+    assert!(at_quarter > 30, "a quarter along the track is not the floor");
+
+    // Drag: continuous updates while captured, far above the track band.
+    let dragged = ui.handle_input(UiInputEvent::MouseMove {
+        x: track_x(0.75),
+        y: fov.rect.y - 300,
+    });
+    assert!(dragged.contains(&UiAction::SettingsChanged));
+    assert!(
+        ui.settings.fov_deg > at_quarter,
+        "drag must keep raising the value, got {}",
+        ui.settings.fov_deg
+    );
+
+    // Same position, same value: the drag and the click cannot diverge.
+    ui.handle_input(UiInputEvent::MouseMove {
+        x: track_x(0.25),
+        y: fov.rect.y - 300,
+    });
+    assert_eq!(ui.settings.fov_deg, at_quarter);
+
+    // Release: the capture is dropped and further motion is inert.
+    ui.pointer_up(track_x(0.75), inside_y);
+    assert_eq!(ui.pointer_capture, None);
+    let released = ui.settings.fov_deg;
+    let moved = ui.handle_input(UiInputEvent::MouseMove {
+        x: track_x(0.9),
+        y: inside_y,
+    });
+    assert!(moved.is_empty(), "a released track must not adjust");
+    assert_eq!(ui.settings.fov_deg, released);
 }

@@ -18,14 +18,20 @@ use crate::hud_widgets::{
 use crate::vanilla_metrics as vm;
 use super::*;
 
-/// Full-viewport screen tints (damage, fire, water, portal, freezing,
+/// Full-viewport screen tints (damage, fire, portal, freezing,
 /// vignette) and the pumpkin blur, drawn under everything else.
+///
+/// The water tint is deliberately absent: vanilla's underwater look is
+/// `ScreenEffectRenderer`'s biome fog + `underwater.png` composited by the
+/// 3-D renderer (`GameplayScreenOverlay::underwater_alpha` ->
+/// `world_env`), which knows the camera and the fluid. A flat 2-D
+/// `rgb(20, 70, 180)` HUD rectangle was Megu's invention, painted over the
+/// hotbar and chat and independent of the biome's own water colour.
 pub(crate) fn hud_screen_overlay(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
     let overlay = hud.screen_overlay;
     for (alpha, color) in [
         (overlay.hurt_alpha, UiColor::rgb(180, 0, 0)),
         (overlay.fire_alpha, UiColor::rgb(255, 90, 0)),
-        (overlay.underwater_alpha, UiColor::rgb(20, 70, 180)),
         (overlay.portal_alpha, UiColor::rgb(110, 20, 150)),
         (overlay.freezing_alpha, UiColor::rgb(120, 210, 255)),
     ] {

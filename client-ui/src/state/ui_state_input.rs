@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Input routing: keys, typed characters, and field commits.
 
-use super::input::{nav_button, GamepadButton, UiAction, UiInputEvent, UiKey};
+use super::input::{nav_button, GamepadButton, TextFieldId, UiAction, UiInputEvent, UiKey};
 use super::screens::{
     JigsawField, MultiplayerSubView, StructureBlockAction, SERVER_ADDRESS_FIELD_MAX_LEN,
 };
@@ -81,6 +81,12 @@ impl UiState {
                     .iter()
                     .find(|r| r.contains(x, y))
                     .map(|r| r.id);
+                // A captured slider keeps the pointer for the whole drag
+                // (`Screen.mouseDragged`), even once it leaves the track's
+                // vertical bounds: the value follows `x` only.
+                if let Some(id) = self.pointer_capture {
+                    return self.drag_pointer(id, x);
+                }
                 Vec::new()
             }
             UiInputEvent::Click { x, y } => self.handle_click(x, y),
@@ -115,6 +121,19 @@ impl UiState {
                 GamepadButton::East | GamepadButton::Start => self.handle_key(UiKey::Escape),
             },
         }
+    }
+
+    /// Pointer release — vanilla `Screen.mouseReleased`.
+    ///
+    /// Ends a slider drag captured by the press (`AbstractSliderButton.
+    /// mouseReleased`): the capture is dropped and the value the last drag
+    /// step produced stays. It is a separate entry point rather than a
+    /// [`UiInputEvent`] variant because a release is state-machine business —
+    /// every embedded sub-screen matches that enum exhaustively and none of
+    /// them owns a draggable track.
+    pub fn pointer_up(&mut self, _x: i32, _y: i32) -> Vec<UiAction> {
+        self.pointer_capture = None;
+        Vec::new()
     }
 
     /// Bridge from the [`crate::gamepad`] engine: feed one physical
@@ -333,7 +352,8 @@ impl UiState {
 
     pub(super) fn handle_click(&mut self, x: i32, y: i32) -> Vec<UiAction> {
         let Some(region) = self.hit_regions.iter().find(|r| r.contains(x, y)).copied() else {
-            // Click on empty space releases any text field.
+            // Click on empty space releases any text field and ends a drag.
+            self.pointer_capture = None;
             self.unfocus_fields();
             return Vec::new();
         };
@@ -341,26 +361,129 @@ impl UiState {
         if !region.id.is_text_field() {
             self.unfocus_fields();
         }
+        // Vanilla `AbstractSliderButton.onClick` captures the pointer: the
+        // press both sets the value and arms the drag, which is why a click and
+        // a drag on the same track position must produce the same value.
+        self.pointer_capture = Self::is_slider_track(region.id).then_some(region.id);
         self.activate(region.id, x, y, region.rect)
+    }
+
+    /// The editable field that owns typing, resolved from the focus flags.
+    ///
+    /// This is the single owner of "who has the caret": the IME gate, the
+    /// gameplay-input swallow and every `Ctrl`/`Cmd` editing chord read it, and
+    /// [`any_field_focused`](Self::any_field_focused) is exactly
+    /// `focused_text_field().is_some()` — so no second hand-maintained list can
+    /// drift away from the fields that actually exist.
+    pub fn focused_text_field(&self) -> Option<TextFieldId> {
+        use TextFieldId as F;
+        if self.fps_field_focused {
+            return Some(F::FpsCap);
+        }
+        if self.join_field_focused {
+            return Some(F::JoinCode);
+        }
+        if self.singleplayer.name_focused {
+            return Some(F::WorldName);
+        }
+        if self.singleplayer.seed_focused {
+            return Some(F::WorldSeed);
+        }
+        if self.singleplayer.edit_name_focused {
+            return Some(F::WorldEditName);
+        }
+        if self.multiplayer.address_focused {
+            return Some(F::ServerAddress);
+        }
+        if self.multiplayer.edit_name_focused {
+            return Some(F::ServerEditName);
+        }
+        if self.multiplayer.edit_address_focused {
+            return Some(F::ServerEditAddress);
+        }
+        if self.friends.name_focused {
+            return Some(F::FriendName);
+        }
+        if self.friends.id_focused {
+            return Some(F::FriendId);
+        }
+        if self.friends.relay_focused {
+            return Some(F::RelayAddress);
+        }
+        if self.screen == Screen::CommandBlock && self.command_block.command_focused {
+            return Some(F::CommandBlockCommand);
+        }
+        if self.screen == Screen::StructureBlock {
+            if self.structure_block.name_focused {
+                return Some(F::StructureBlockName);
+            }
+            if self.structure_block.seed_focused {
+                return Some(F::StructureBlockSeed);
+            }
+        }
+        if self.screen == Screen::JigsawBlock {
+            if let Some(field) = self.jigsaw_block.focused_field() {
+                return Some(F::Jigsaw(field));
+            }
+        }
+        None
     }
 
     /// `true` while any editable text field owns typing.
     pub(super) fn any_field_focused(&self) -> bool {
-        self.fps_field_focused
-            || self.join_field_focused
-            || self.singleplayer.name_focused
-            || self.singleplayer.seed_focused
-            || self.singleplayer.edit_name_focused
-            || self.multiplayer.address_focused
-            || self.multiplayer.edit_name_focused
-            || self.multiplayer.edit_address_focused
-            || self.friends.name_focused
-            || self.friends.id_focused
-            || self.friends.relay_focused
-            || (self.screen == Screen::CommandBlock && self.command_block.command_focused)
-            || (self.screen == Screen::StructureBlock
-                && (self.structure_block.name_focused || self.structure_block.seed_focused))
-            || (self.screen == Screen::JigsawBlock && self.jigsaw_block.focused_field.is_some())
+        self.focused_text_field().is_some()
+    }
+
+    /// The focused field's text — a caret-less `EditBox`'s whole-box selection,
+    /// which is what vanilla `Ctrl+C`/`Ctrl+X` copy. `None` when no field owns
+    /// typing or the field is empty (a chord never overwrites the clipboard
+    /// with nothing).
+    pub fn focused_text_field_text(&self) -> Option<String> {
+        self.focused_text_field()
+            .and_then(|field| self.text_field_text(field))
+    }
+
+    /// The text `field` holds. `None` while the field is empty, so a chord never
+    /// overwrites the clipboard with nothing.
+    pub fn text_field_text(&self, field: TextFieldId) -> Option<String> {
+        let text = match field {
+            TextFieldId::FpsCap => self.fps_field_text.clone(),
+            TextFieldId::JoinCode => self.join_code_text.clone(),
+            TextFieldId::WorldName => self.singleplayer.new_name.clone(),
+            TextFieldId::WorldSeed => self.singleplayer.seed_text.clone(),
+            TextFieldId::WorldEditName => self.singleplayer.edit_name_text.clone(),
+            TextFieldId::ServerAddress => self.multiplayer.address_text.clone(),
+            TextFieldId::ServerEditName => self.multiplayer.edit_name_text.clone(),
+            TextFieldId::ServerEditAddress => self.multiplayer.edit_address_text.clone(),
+            TextFieldId::FriendName => self.friends.add_name_text.clone(),
+            TextFieldId::FriendId => self.friends.add_id_text.clone(),
+            TextFieldId::RelayAddress => self.friends.relay_addr_text.clone(),
+            TextFieldId::CommandBlockCommand => self.command_block.command.clone(),
+            TextFieldId::StructureBlockName => self.structure_block.name.clone(),
+            TextFieldId::StructureBlockSeed => self.structure_block.seed.clone(),
+            TextFieldId::Jigsaw(field) => match field {
+                JigsawField::TargetPool => self.jigsaw_block.target_pool.clone(),
+                JigsawField::Name => self.jigsaw_block.name.clone(),
+                JigsawField::Target => self.jigsaw_block.target.clone(),
+                JigsawField::FinalState => self.jigsaw_block.final_state.clone(),
+            },
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Delete the focused field's whole content through the same `Backspace`
+    /// route its own key takes, so every field keeps its cap, its character
+    /// filter and its side effects (`add_error` clearing, status resets).
+    pub fn clear_focused_text_field(&mut self) {
+        let Some(len) = self
+            .focused_text_field_text()
+            .map(|text| text.chars().count())
+        else {
+            return;
+        };
+        for _ in 0..len {
+            self.handle_key_in_field(UiKey::Backspace);
+        }
     }
 
     /// Scroll a menu when keyboard focus reaches the edge of the visible
@@ -550,7 +673,11 @@ impl UiState {
             if (c.is_ascii_alphanumeric() || c == '-' || c == ':')
                 && self.join_code_text.len() < JOIN_FIELD_MAX_LEN
             {
-                self.join_code_text.push(c.to_ascii_uppercase());
+                // Verbatim: the field takes either a `MEGU-XXXX-XXXX` invite
+                // code (the parser folds case itself) or a pasted
+                // `megu-friend:` guest link, whose lowercase scheme the host
+                // matches exactly — upper-casing here broke every pasted link.
+                self.join_code_text.push(c);
                 self.join_error = false;
             }
         } else if self.friends.name_focused {
@@ -564,7 +691,11 @@ impl UiState {
             if (c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | ' '))
                 && self.friends.add_id_text.len() < FRIEND_ID_FIELD_MAX_LEN
             {
-                self.friends.add_id_text.push(c.to_ascii_uppercase());
+                // Verbatim, never upper-cased: the protocol prefix is the
+                // lowercase `megu-id:` (`Frl3Identity::friend_id`), so
+                // folding the case here corrupted every pasted id and every
+                // `Ctrl+V` into this field. The host re-validates fail-closed.
+                self.friends.add_id_text.push(c);
                 self.friends.add_error = None;
             }
         } else if self.friends.relay_focused {

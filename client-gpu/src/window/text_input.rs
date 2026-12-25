@@ -28,16 +28,21 @@ pub(in crate::window) const SEARCH_CLEAR_MAX_STEPS: usize = 512;
 /// `V` paste).
 ///
 /// Vanilla has one `EditBox` implementation behind every field, so all four
-/// chords work everywhere. Megu's surfaces are separate models with separate
-/// key routers, and before this enum two hand-maintained lists disagreed:
-/// `clipboard_chord` matched only `V`/`C` while `clipboard_copy`'s fallback
-/// knew only five of the fields `text_input_active` accepted, which left
-/// `Ctrl+C` dead in the sign editor, the anvil rename, the book editor, the
-/// creative search and both search browsers. One enum now names every surface
-/// once, and [`GpuApp::text_surface_selection`] / [`GpuApp::text_surface_clear`]
-/// give each of them the selection semantics the chords need.
+/// chords work everywhere. Megu has two kinds of field: the host's own
+/// surfaces (chat bar, sign editor, book editor, container rename/search,
+/// creative search, delegated screen searches) and the single-line fields that
+/// belong to `client-ui`. The second kind used to be re-listed here by hand and
+/// the list drifted — the Friends `megu-id:`/name/relay fields and both
+/// multiplayer edit fields were missing, so the chords were dead there.
+///
+/// [`Self::Ui`] now carries the one authoritative
+/// [`megu_ui::state::TextFieldId`] that `UiState::focused_text_field` resolves,
+/// so a `client-ui` field can never be half-known again: every chord, the IME
+/// gate and the input swallow read the same id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::window) enum TextSurface {
+    /// A `client-ui` single-line field, named by its own id.
+    Ui(megu_ui::state::TextFieldId),
     /// `ChatScreen` input — the only surface with a real caret + selection.
     ChatBar,
     /// Sign editor overlay (four lines, caret per line).
@@ -56,22 +61,6 @@ pub(in crate::window) enum TextSurface {
     RecipeSearch,
     /// Mod manager screen search.
     ModSearch,
-    /// Video screen custom-FPS field.
-    FpsField,
-    /// Friends "join code" field.
-    JoinField,
-    /// Singleplayer world-name field.
-    WorldNameField,
-    /// Singleplayer seed field.
-    WorldSeedField,
-    /// Multiplayer direct-connect field.
-    ServerAddressField,
-    /// Command block editor command input field.
-    CommandBlockField,
-    /// Structure block editor name or seed field.
-    StructureBlockField,
-    /// Jigsaw block editor active text field.
-    JigsawBlockField,
 }
 
 pub fn sign_face_lines(nbt: &NbtValue, is_front: bool) -> Option<[String; 4]> {
@@ -302,38 +291,15 @@ impl GpuApp {
         {
             return Some(S::RecipeOverlaySearch);
         }
-        if self.ui.fps_field_active() {
-            return Some(S::FpsField);
-        }
-        if self.ui.join_field_active() {
-            return Some(S::JoinField);
-        }
-        if self.ui.world_name_field_active() {
-            return Some(S::WorldNameField);
-        }
-        if self.ui.world_seed_field_active() {
-            return Some(S::WorldSeedField);
-        }
-        if self.ui.server_address_field_active() {
-            return Some(S::ServerAddressField);
+        // Every `client-ui` field, resolved by its single owner.
+        if let Some(field) = self.ui.focused_text_field() {
+            return Some(S::Ui(field));
         }
         if self.ui.screen == Screen::RecipeBrowser && self.ui.recipe_browser.search_focused() {
             return Some(S::RecipeSearch);
         }
         if self.ui.screen == Screen::ModManager && self.ui.mod_manager.search_focused() {
             return Some(S::ModSearch);
-        }
-        if self.ui.screen == Screen::CommandBlock && self.ui.command_block.command_field_active() {
-            return Some(S::CommandBlockField);
-        }
-        if self.ui.screen == Screen::StructureBlock
-            && (self.ui.structure_block.name_field_active()
-                || self.ui.structure_block.seed_field_active())
-        {
-            return Some(S::StructureBlockField);
-        }
-        if self.ui.screen == Screen::JigsawBlock && self.ui.jigsaw_block.focused_field().is_some() {
-            return Some(S::JigsawBlockField);
         }
         None
     }
@@ -727,6 +693,9 @@ impl GpuApp {
     fn text_surface_selection(&self, surface: TextSurface) -> Option<String> {
         use TextSurface as S;
         let text = match surface {
+            // A `client-ui` field reports its own whole-box text; the id in
+            // the surface is the one `UiState::focused_text_field` resolved.
+            S::Ui(field) => self.ui.text_field_text(field)?,
             S::ChatBar => {
                 let bar = self.chat_bar.as_ref()?;
                 bar.selected_text()
@@ -754,30 +723,6 @@ impl GpuApp {
             S::CreativeSearch => self.creative_inventory.as_ref()?.search.clone(),
             S::RecipeOverlaySearch | S::RecipeSearch => self.ui.recipe_browser.search.clone(),
             S::ModSearch => self.ui.mod_manager.search.clone(),
-            S::FpsField => self.ui.fps_field_text().to_owned(),
-            S::JoinField => self.ui.join_code_text.clone(),
-            S::WorldNameField => self.ui.singleplayer.new_name.clone(),
-            S::WorldSeedField => self.ui.singleplayer.seed_text.clone(),
-            S::ServerAddressField => self.ui.multiplayer.address_text.clone(),
-            S::CommandBlockField => self.ui.command_block.command.clone(),
-            S::StructureBlockField => {
-                if self.ui.structure_block.seed_field_active() {
-                    self.ui.structure_block.seed.clone()
-                } else {
-                    self.ui.structure_block.name.clone()
-                }
-            }
-            S::JigsawBlockField => match self.ui.jigsaw_block.focused_field() {
-                Some(megu_ui::state::JigsawField::TargetPool) => {
-                    self.ui.jigsaw_block.target_pool.clone()
-                }
-                Some(megu_ui::state::JigsawField::Name) => self.ui.jigsaw_block.name.clone(),
-                Some(megu_ui::state::JigsawField::Target) => self.ui.jigsaw_block.target.clone(),
-                Some(megu_ui::state::JigsawField::FinalState) => {
-                    self.ui.jigsaw_block.final_state.clone()
-                }
-                None => String::new(),
-            },
         };
         (!text.is_empty()).then_some(text)
     }
@@ -786,13 +731,14 @@ impl GpuApp {
     /// `Ctrl+X`, and what a latched `Ctrl+A` clears before the next insert.
     ///
     /// Every branch goes through the surface's own editing API where one exists,
-    /// so its wrapping, caps and validation still apply. The caret-less UI
-    /// fields delete through `UiInputEvent::KeyPressed(UiKey::Backspace)` — the
-    /// exact path their `Backspace` key uses — because their text is private to
-    /// `UiState`.
+    /// so its wrapping, caps and validation still apply. A `client-ui` field
+    /// deletes through its own `Backspace` route
+    /// ([`megu_ui::state::UiState::clear_focused_text_field`]) because its text
+    /// is private to `UiState`.
     fn text_surface_clear(&mut self, surface: TextSurface) {
         use TextSurface as S;
         match surface {
+            S::Ui(_) => self.ui.clear_focused_text_field(),
             S::ChatBar => {
                 if let Some(bar) = &mut self.chat_bar {
                     bar.set_text("");
@@ -837,53 +783,6 @@ impl GpuApp {
             }
             S::RecipeOverlaySearch | S::RecipeSearch | S::ModSearch => {
                 self.clear_delegated_search(surface);
-            }
-            S::FpsField
-            | S::JoinField
-            | S::WorldNameField
-            | S::WorldSeedField
-            | S::ServerAddressField
-            | S::CommandBlockField
-            | S::StructureBlockField
-            | S::JigsawBlockField => {
-                let len = match surface {
-                    S::FpsField => self.ui.fps_field_text().chars().count(),
-                    S::JoinField => self.ui.join_code_text.chars().count(),
-                    S::WorldNameField => self.ui.singleplayer.new_name.chars().count(),
-                    S::WorldSeedField => self.ui.singleplayer.seed_text.chars().count(),
-                    S::CommandBlockField => self.ui.command_block.command.chars().count(),
-                    S::StructureBlockField => {
-                        if self.ui.structure_block.seed_field_active() {
-                            self.ui.structure_block.seed.chars().count()
-                        } else {
-                            self.ui.structure_block.name.chars().count()
-                        }
-                    }
-                    S::JigsawBlockField => match self.ui.jigsaw_block.focused_field() {
-                        Some(megu_ui::state::JigsawField::TargetPool) => {
-                            self.ui.jigsaw_block.target_pool.chars().count()
-                        }
-                        Some(megu_ui::state::JigsawField::Name) => {
-                            self.ui.jigsaw_block.name.chars().count()
-                        }
-                        Some(megu_ui::state::JigsawField::Target) => {
-                            self.ui.jigsaw_block.target.chars().count()
-                        }
-                        Some(megu_ui::state::JigsawField::FinalState) => {
-                            self.ui.jigsaw_block.final_state.chars().count()
-                        }
-                        None => 0,
-                    },
-                    _ => self.ui.multiplayer.address_text.chars().count(),
-                };
-                for _ in 0..len {
-                    let actions = self
-                        .ui
-                        .handle_input(UiInputEvent::KeyPressed(UiKey::Backspace));
-                    for action in actions {
-                        self.dispatch_ui_action(&action);
-                    }
-                }
             }
         }
     }

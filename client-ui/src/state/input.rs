@@ -3,7 +3,8 @@
 
 use super::hud::ModSyncEntry;
 use super::screens::{
-    CommandBlockState, FriendShareMode, JigsawBlockState, StructureBlockAction, StructureBlockState,
+    CommandBlockState, FriendShareMode, JigsawBlockState, JigsawField, StructureBlockAction,
+    StructureBlockState,
 };
 use super::tabs::Screen;
 
@@ -59,10 +60,62 @@ pub fn nav_button(btn: crate::gamepad::GamepadButton) -> Option<GamepadButton> {
     })
 }
 
+/// Every editable single-line text field the UI state machine owns, named
+/// once.
+///
+/// Vanilla has one `EditBox` implementation behind every field, so
+/// `Ctrl`/`Cmd`+`A`/`C`/`X`/`V` work in all of them. Megu's fields are separate
+/// flags on [`UiState`](crate::state::UiState), and the host used to keep its
+/// own hand-maintained list of "which surface has the caret" — a list that
+/// drifted, leaving `Ctrl+C`/`Ctrl+V` dead in the Friends fields (including the
+/// `megu-id:` paste target) and in both multiplayer edit fields. This enum is
+/// the single owner: [`UiState::focused_text_field`](crate::state::UiState::focused_text_field)
+/// resolves the focused flags to one id, and every clipboard chord reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFieldId {
+    /// Custom FPS cap on the Video tab.
+    FpsCap,
+    /// Guest join-code / `megu-friend:` link field.
+    JoinCode,
+    /// Singleplayer new-world name.
+    WorldName,
+    /// Singleplayer new-world seed.
+    WorldSeed,
+    /// Singleplayer `Edit World` name.
+    WorldEditName,
+    /// Multiplayer direct-connect address.
+    ServerAddress,
+    /// Multiplayer `Edit Server` name.
+    ServerEditName,
+    /// Multiplayer `Edit Server` address.
+    ServerEditAddress,
+    /// Friends `Add Friend` display name.
+    FriendName,
+    /// Friends `Add Friend` `megu-id:` field.
+    FriendId,
+    /// Friends relay (`host:port`) field.
+    RelayAddress,
+    /// Command block editor command input.
+    CommandBlockCommand,
+    /// Structure block editor name.
+    StructureBlockName,
+    /// Structure block editor seed.
+    StructureBlockSeed,
+    /// Jigsaw block editor field.
+    Jigsaw(JigsawField),
+}
+
 /// One device-agnostic input event.
+///
+/// `Click` is the button *press*; its matching release is
+/// [`UiState::pointer_up`](crate::state::UiState::pointer_up) rather than a
+/// fifth variant, because every embedded sub-screen
+/// ([`crate::claims_ui`], [`crate::mod_manager`], ...) matches this enum
+/// exhaustively and none of them owns a draggable track — a release is a
+/// state-machine concern, not a per-screen one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiInputEvent {
-    /// Mouse moved (updates hover highlight only).
+    /// Mouse moved (updates hover highlight; drags a captured slider).
     MouseMove { x: i32, y: i32 },
     /// Primary button pressed at `(x, y)`.
     Click { x: i32, y: i32 },

@@ -1302,11 +1302,18 @@ impl GpuApp {
     /// `F3 + P` (`pauseOnLostFocus`): pause a singleplayer game when the
     /// window loses focus. Multiplayer stays unpaused — the server keeps
     /// ticking — and an already-paused game is left alone.
+    ///
+    /// Vanilla 1.21.1 `Minecraft.pauseGame` opens the pause menu only while
+    /// `this.screen == null`. Every Megu gameplay modal (container,
+    /// inventory, creative catalog, book editor, advancements, sign editor,
+    /// claims map, chat bar) *is* that screen, so losing focus with one open
+    /// must leave it alone instead of stacking a pause menu behind it — the
+    /// two-painters-at-once defect class this invariant exists to kill.
     pub(in crate::window) fn pause_for_lost_focus(&mut self) {
         if !self.input_router.debug_chords.pause_on_lost_focus
             || self.paused
             || self.singleplayer_server.is_none()
-            || self.ui.screen != Screen::InGameHud
+            || self.has_gameplay_modal()
         {
             return;
         }

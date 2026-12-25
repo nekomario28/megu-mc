@@ -187,8 +187,11 @@ impl LiveSession {
         // The local player's render mirror decays hurt/swing state the
         // packet path never delivers — refresh it on the frame clock.
         self.sync_local_player_render();
-        self.attack_cooldown = (self.attack_cooldown + dt * self.attack_speed).min(1.0);
-        self.hud.attack_cooldown = self.attack_cooldown;
+        // The attack indicator is `Player.getAttackStrengthScale(partialTick)`:
+        // the ticker advanced in the physics lane, lerped by the same partial
+        // tick the frame's pose uses. It is not advanced here — a frame must
+        // never fill the charge, and `LivingEntity.swing` never resets it.
+        self.hud.attack_cooldown = self.attack_strength_scale(self.tick_phase());
         self.hurt_flash_alpha = (self.hurt_flash_alpha - dt * 1.8).max(0.0);
         if let Some(hurt) = &mut self.local_hurt {
             hurt.elapsed_secs += dt;

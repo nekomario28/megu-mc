@@ -42,11 +42,6 @@ pub(in crate::window) struct HudEffectsCache {
     pub(in crate::window) key: Option<HudEffectsKey>,
 }
 
-/// F3 diagnostic line refresh interval: the overlay reads smoothly at
-/// 10 Hz, and a stable actionbar keeps the draw-list fingerprint — and
-/// therefore the UI mesh upload — quiet on steady frames.
-pub(in crate::window) const F3_REFRESH: Duration = Duration::from_millis(100);
-
 /// `F3 + I` entity target id: the rig registry name for a known entity id
 /// and a deterministic placeholder for a registry gap, mirroring the
 /// `unknown:item_<n>` convention on the item path.
@@ -913,15 +908,17 @@ pub(in crate::window) const COMPONENT_TRIM: i32 = 35;
 
 impl GpuApp {
     /// Snapshot the live session + renderer into the two-column F3
-    /// overlay. Runs at `F3_REFRESH` cadence; every field degrades to
-    /// `None` when its source is absent so the overlay stays honest on
-    /// title screens and headless CI. An associated fn over disjoint
-    /// fields so the `active` window borrow can stay mutable.
+    /// overlay. Rebuilt every visible frame (the readout is in-memory state);
+    /// `host` is the 500 ms shared host-metrics snapshot rather than a probe
+    /// this path samples itself. Every field degrades to `None` when its
+    /// source is absent so the overlay stays honest on title screens and
+    /// headless CI. An associated fn over disjoint fields so the `active`
+    /// window borrow can stay mutable.
     fn build_f3_overlay(
         live: Option<&LiveSession>,
         governor: &FrameBudgetGovernor,
         user_shadow_quality: BuiltinShadowQuality,
-        metrics_probe: &mut CpuSampler,
+        host: &HostMetricsSnapshot,
         active: &ActiveWindow,
         frame_work: Duration,
         acquire_wait: Duration,
@@ -984,7 +981,6 @@ impl GpuApp {
                 ),
             ];
         }
-        let host = sample_host_metrics(metrics_probe);
         overlay.memory_used_mb = host.process_rss_mib.or(host.mem_used_mib);
         overlay.memory_total_mb = host.mem_total_mib;
         overlay.frame_ms = Some(governor.frame_ms() as f32);
@@ -1517,21 +1513,32 @@ impl GpuApp {
     }
 
     pub(in crate::window) fn sync_frame_hud(&mut self) {
-        // HUD/diagnostics through the real client-ui state machine. The
-        // F3 overlay's DATA refreshes at 10 Hz (`F3_REFRESH`) — steady
-        // frames reuse the cached contents, which also keeps the
-        // draw-list fingerprint stable so the UI mesh rebuild stays
-        // skipped — and the cached overlay is re-mirrored every frame so
-        // `sync_hud_to`'s revision-gated wholesale clone can't stomp it.
-        let stale = self
-            .f3_overlay_built
-            .is_none_or(|built| built.elapsed() >= F3_REFRESH);
-        if stale {
+        // HUD/diagnostics through the real client-ui state machine.
+        //
+        // The F3 readout is an in-memory projection — FPS, frame ms, XYZ,
+        // facing, chunk, biome, entity and light counts all live in the
+        // session's own rings — so it is rebuilt every frame and moves at the
+        // frame rate instead of at the old 100 ms `F3_REFRESH` cadence. Only
+        // the host-metric rows are system facts: they come from the 500 ms
+        // snapshot `poll_host_ram_guard` publishes, never from a fresh
+        // `/proc` + `/sys/class/drm` walk on this path.
+        //
+        // `f3_overlay_built` now only distinguishes "never built" (the first
+        // visible frame, before any cached overlay exists) from a steady one.
+        let never_built = self.f3_overlay_built.is_none();
+        if self.show_diagnostics || never_built {
+            let host = host_metrics_snapshot().unwrap_or_else(|| {
+                // No publisher yet (first frame): seed the shared cache once
+                // through the overlay's own probe so both readers agree.
+                let snapshot = sample_host_metrics(&mut self.f3_metrics_probe);
+                publish_host_metrics(snapshot.clone());
+                snapshot
+            });
             self.f3_overlay = Self::build_f3_overlay(
                 self.live.as_ref(),
                 &self.governor,
                 self.user_shadow_quality,
-                &mut self.f3_metrics_probe,
+                &host,
                 self.active
                     .as_ref()
                     .expect("visible frame has an active window"),
@@ -1596,19 +1603,28 @@ impl GpuApp {
         // same value the container panel and the pointer share. Handing a
         // painter the raw framebuffer is the quarter-size-panel defect.
         let space = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h));
-        self.build_container_overlay(viewport, space);
+        // Vanilla's single active screen invariant: a container, the
+        // creative catalog, the book editor and the advancements screen are
+        // screens, so they only exist while the client is on the gameplay
+        // screen. Once the UI moved to a menu screen (pause, settings, death,
+        // disconnect) their state is host-side only and must not paint on
+        // top of the menu — the "draw two screens at once" defect class.
+        let in_gameplay_screen = self.ui.screen == Screen::InGameHud;
+        if in_gameplay_screen {
+            self.build_container_overlay(viewport, space);
+        }
         if self.live.as_ref().is_some_and(LiveSession::is_sleeping) {
             let bed = megu_ui::gameplay_screens::BedSleepOverlay { visible: true };
             if let Some(space) = space {
                 bed.render_device(space, &mut self.ui_overlay_list);
             }
         }
-        if let Some(book) = &self.book_editor {
+        if let Some(book) = self.book_editor.as_ref().filter(|_| in_gameplay_screen) {
             if let Some(space) = space {
                 book.render_device(space, &mut self.ui_overlay_list);
             }
         }
-        if self.creative_inventory.is_some() {
+        if in_gameplay_screen && self.creative_inventory.is_some() {
             if let Some(space) = space {
                 // Publish this frame's viewport, pointer, permissions and
                 // inventory into the model before it paints: the panel, its hit
@@ -1616,7 +1632,11 @@ impl GpuApp {
                 self.sync_creative_screen(space);
             }
         }
-        if let Some(creative) = &self.creative_inventory {
+        if let Some(creative) = self
+            .creative_inventory
+            .as_ref()
+            .filter(|_| in_gameplay_screen)
+        {
             if let Some(space) = space {
                 creative.render_device_with_atlas(
                     space,
@@ -1634,14 +1654,10 @@ impl GpuApp {
             let (list, _) = self.ui.shader_packs.render(w, h);
             self.ui_overlay_list.commands.extend(list.commands);
         }
-        if self.advancements_open {
-            Self::render_advancements_overlay(
-                self.live.as_ref(),
-                w as i32,
-                h as i32,
-                &mut self.ui_overlay_list,
-            );
-        }
+        // The advancements tree has exactly one painter: the `client-ui`
+        // `Screen::Advancements` screen (`UiAction::ShowAdvancements` opens
+        // it). The host-local crude panel that used to composite the same
+        // data here painted a second, non-vanilla copy over it.
     }
 
     pub(in crate::window) fn refresh_mod_overlay(&mut self, viewport: [u32; 2], font_revision: u64) -> bool {

@@ -1632,7 +1632,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     let mut chunk_ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
     connection_limits::set_chunk_feedback_window(&mut chunk_ack, window_batch(view));
     let mut chunk_delivery = connection_limits::ChunkDelivery::default();
-    let initial_window = initial_chunk_window(sx, sz);
+    let initial_window = initial_chunk_window(sx, sz, view);
     // vanilla: a returning player resumes where they logged out — the chunk window,
     // spawn teleport and authoritative pos all agree. The dimension was read above,
     // before Join Game, and is threaded through the first stream as well. The join

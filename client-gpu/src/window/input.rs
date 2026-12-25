@@ -1425,6 +1425,23 @@ impl GpuApp {
         {
             return;
         }
+        // Vanilla `AbstractContainerScreen.keyPressed` tests
+        // `options.keyInventory` *first* and closes the screen on it, before
+        // any slot hotkey and long before the gameplay-input swallow below —
+        // which is why `E` used to do nothing at all while Inventory, a
+        // container or the creative catalog was up. The text-surfaces gate
+        // above already returned for a focused search/rename field, so a
+        // typed `E` still never reaches this.
+        if pressed
+            && bound.has(VanillaAction::Inventory)
+            && !self.container_suspended_for_recipe
+            && (self.container_screen.is_some()
+                || self.own_inventory_open
+                || self.creative_inventory.is_some())
+        {
+            self.apply_window_input(WindowInputEvent::OpenInventory);
+            return;
+        }
         if pressed
             && !self.text_input_active()
             && !self

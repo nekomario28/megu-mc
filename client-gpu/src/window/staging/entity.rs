@@ -1424,7 +1424,11 @@ pub(in crate::window) fn stage_live_entity(
         // never re-filtered per frame. The `renderTrim` shells are its second
         // pass and exist independently of the armor sheets, so a trimmed piece
         // whose sheet did not resolve still splits its trim geometry out.
-        let armor_shells = if pose.armor_visible || pose.armor_trim_slots != 0 {
+        // `CapeLayer` owns the cloak quads even when the wearer has no armor:
+        // the cape sheet is a layer texture, so the split has to happen for a
+        // cloaked player too.
+        let cape_visible = spec.is_player && pose.cape_visible && !pose.elytra_equipped;
+        let armor_shells = if pose.armor_visible || pose.armor_trim_slots != 0 || cape_visible {
             crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh)
         } else {
             crate::entity_overlay_pass::EntityArmorShells::default()
@@ -1435,6 +1439,10 @@ pub(in crate::window) fn stage_live_entity(
         // painted the wearer's skin across a shell standing proud of the armor
         // — the armor-trim skin bleed. The trim overlays own those quads now.
         let mesh = crate::entity_overlay_pass::without_armor_trim_shells(mesh);
+        // The cloak leaves the base stream for the same reason: `PlayerModel`
+        // samples it from the cape sheet, never from the skin, so the skin
+        // model must not paint the cape box.
+        let mesh = crate::entity_overlay_pass::without_cape_shell(mesh);
         // `SlimeOuterLayer` (`gpa`): the rig stamps the outer gel cube with
         // `TRANSLUCENT_SHELL_TINT_INDEX`; those quads belong to the
         // `entity_translucent` lit lane, never the opaque entity stream, so

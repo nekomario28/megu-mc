@@ -286,9 +286,10 @@ pub(in crate::window) fn build_inventory_paper_doll_draw(
     let mut rig = build_entity_rig_mesh_with_pose(spec, pose);
     rig.affine(entity_rig_orientation(view.body_yaw_deg), [0.0; 3], [0.0; 3]);
     let shells = crate::entity_overlay_pass::EntityArmorShells::from_rig(&rig);
-    // `renderTrim`'s shells never ride the base draw — the same split the world
-    // lane applies, so a helmet's skin cannot bleed through its own trim.
-    let base = crate::entity_overlay_pass::without_armor_trim_shells(rig);
+    // `renderTrim`'s shells and `CapeLayer`'s cloak never ride the base draw —
+    // the same split the world lane applies, so a helmet's skin cannot bleed
+    // through its own trim and the cape sheet cannot be painted by the skin.
+    let base = crate::entity_overlay_pass::without_layer_shells(rig);
     let mut bounds = None;
     paper_doll_extend_bounds(&mut bounds, &base);
     for overlay in crate::entity_overlay_pass::lit_overlays(layers) {
