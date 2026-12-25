@@ -46,7 +46,7 @@
     "src/natural_spawner.rs": 8,
     "src/nether_spawn_rules.rs": 1,
     "src/operator_ux.rs": 29,
-    "src/play_protocol.rs": 14,
+    "src/play_protocol.rs": 1,
     "src/play_protocol_session.rs": 1,
     "src/player_mechanisms.rs": 48,
     "src/recipes_and_stats.rs": 32,

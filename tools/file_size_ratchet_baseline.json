@@ -103,7 +103,6 @@
     "src/natural_spawner.rs": 6407,
     "src/operator_ux.rs": 6701,
     "src/persistence_tests.rs": 4852,
-    "src/play_protocol.rs": 44981,
     "src/play_protocol_combat.rs": 4619,
     "src/play_protocol_inventory.rs": 3365,
     "src/play_protocol_session.rs": 3446,

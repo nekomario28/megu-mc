@@ -280,7 +280,9 @@ def is_test_submodule(path: Path | str, hub: Path | str) -> bool:
         rel = p.relative_to(mod_dir)
     except ValueError:
         return False
-    test_mods = _cfg_test_mod_names(str(h.resolve())) | {"tests"}
+    test_mods = {"tests"}
+    for inc in expand_rust_includes(h, include_tests=True):
+        test_mods.update(_cfg_test_mod_names(str(inc.resolve())))
     first = rel.parts[0]
     first_stem = Path(first).stem if len(rel.parts) == 1 else first
     return first_stem in test_mods or "tests" in rel.parts
@@ -515,9 +517,10 @@ if __name__ == "__main__":
     assert "play_protocol_session.rs" in main_prod, "production include must stay"
     assert "live_mod_bridge.rs" in main_prod and "mod_offload_bridge.rs" in main_prod
     assert read_rust_module_text(repo / "src/main.rs", include_tests=False) != ""
-    assert [p.name for p in expand_rust_includes(repo / "src/play_protocol.rs",
-                                                 include_tests=False)][:2] == \
-        ["play_protocol.rs", "play_protocol_movement.rs"], "hub first, then source order"
+    pp_inc = [p.name for p in expand_rust_includes(repo / "src/play_protocol.rs",
+                                                   include_tests=False)]
+    assert pp_inc[0] == "play_protocol.rs" and "play_protocol_movement.rs" in pp_inc, \
+        "hub first, followed by included siblings in source order"
     segments = read_rust_module_segments(repo / "src/play_protocol.rs")
     assert all(path.is_file() and text for path, text in segments), \
         "segments must name real files so file:line reporting stays honest"

@@ -1500,6 +1500,8 @@ def static_hash_globals(text, static_lines=None):
 
 def guard_unbounded_global_registries(root, files):
     """9. Unbounded session/global HashMap/HashSet registry ratchet."""
+    from rust_module_files import module_hub_relative
+
     findings = []
     remaining_unbounded = dict(UNBOUNDED_GLOBAL_BASELINE_COUNTS)
     static_rows = git_static_rows(root)
@@ -1518,13 +1520,19 @@ def guard_unbounded_global_registries(root, files):
             lines_for_file = static_rows.get(rel, set())
             if not lines_for_file:
                 continue
+        hub = module_hub_relative(rel)
         for name, type_text, static_line in static_hash_globals(text, lines_for_file):
             bounded = bounded_global_context(text, static_line)
-            identity = f"{rel}:{name}:{' '.join(type_text.split())}"
+            norm_type = " ".join(type_text.split())
+            identity = f"{rel}:{name}:{norm_type}"
+            hub_identity = f"{hub}:{name}:{norm_type}"
             if bounded:
                 continue
             if remaining_unbounded.get(identity, 0):
                 remaining_unbounded[identity] -= 1
+                continue
+            if hub_identity != identity and remaining_unbounded.get(hub_identity, 0):
+                remaining_unbounded[hub_identity] -= 1
                 continue
             findings.append(finding(
                 "unbounded-global-registry",
