@@ -2,8 +2,11 @@
 //! Small gameplay overlays whose ownership is attached to `UiState` by hosts.
 
 use crate::container_screen::GuiSpace;
-use crate::draw::{first_px, palette, text_width, UiColor, UiDrawList, UiRect};
+use crate::draw::{
+    first_px, gui_texture_ids, palette, text_width, GuiSpriteAtlas, UiColor, UiDrawList, UiRect,
+};
 use crate::state::{tr, UiLang};
+use megu_core::ui_contract::SpriteId;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BedSleepOverlay {
@@ -28,28 +31,63 @@ impl BedSleepOverlay {
     }
     /// Render into GUI units (`guiScaledWidth`/`guiScaledHeight`).
     pub fn render(&self, w: u32, h: u32, out: &mut UiDrawList) {
+        self.render_with_atlas(w, h, UiLang::En, None, out);
+    }
+    /// Render into GUI units with Vanilla button sprites and locale labels.
+    pub fn render_with_atlas(
+        &self,
+        w: u32,
+        h: u32,
+        lang: UiLang,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         if !self.visible {
             return;
         }
         out.fill_rect(UiRect::new(0, 0, w, h), UiColor::rgba(0, 0, 0, 150));
-        out.text(
-            w as i32 / 2 - 40,
-            h as i32 / 2 - 8,
+        let title = tr(lang, "Sleeping...", "就寝中...");
+        let title_w = text_width(title, 2) as i32;
+        out.text_shadowed(
+            w as i32 / 2 - title_w / 2,
+            h as i32 / 2 - 14,
             2,
             palette::TEXT,
-            "Sleeping...",
+            title,
         );
         let r = Self::button_rect(w, h);
-        out.fill_rect(r, palette::BUTTON);
-        out.border_rect(r, palette::BUTTON_BORDER, 1);
-        out.text(r.x + 17, r.y + 6, 1, palette::TEXT, "Leave Bed");
+        if atlas.is_some_and(|a| a.has(SpriteId::Button)) {
+            out.sprite_scaled(r, SpriteId::Button, 1);
+        } else {
+            out.fill_rect(r, palette::BUTTON);
+            out.border_rect(r, palette::BUTTON_BORDER, 1);
+        }
+        let leave = tr(lang, "Leave Bed", "ベッドから出る");
+        let leave_w = text_width(leave, 1) as i32;
+        out.text_shadowed(
+            r.x + ((r.w as i32 - leave_w) / 2).max(2),
+            r.y + 6,
+            1,
+            palette::TEXT,
+            leave,
+        );
     }
     /// [`Self::render`] projected to device pixels through the coordinate
     /// owner — the framebuffer never reaches the GUI-unit layout.
     pub fn render_device(&self, space: GuiSpace, out: &mut UiDrawList) {
+        self.render_device_with_atlas(space, UiLang::En, None, out);
+    }
+    /// [`Self::render_with_atlas`] projected to device pixels.
+    pub fn render_device_with_atlas(
+        &self,
+        space: GuiSpace,
+        lang: UiLang,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let mut gui = UiDrawList::new();
         let (w, h) = space.logical_size();
-        self.render(w, h, &mut gui);
+        self.render_with_atlas(w, h, lang, atlas, &mut gui);
         space.project(gui, out);
     }
 }
@@ -124,8 +162,8 @@ impl Default for BookEditorState {
 }
 
 impl BookEditorState {
-    const PANEL_W: i32 = 220;
-    const PANEL_H: i32 = 220;
+    const PANEL_W: i32 = 244;
+    const PANEL_H: i32 = 196;
 
     pub fn new(slot: i16) -> Self {
         Self {
@@ -323,26 +361,43 @@ impl BookEditorState {
     }
 
     pub fn panel_rect(&self, w: u32, h: u32) -> UiRect {
+        let pw = (w as i32 - 8).clamp(160.min(w as i32), Self::PANEL_W).max(1);
+        let ph = (h as i32 - 8).clamp(96.min(h as i32), Self::PANEL_H).max(1);
         UiRect::new(
-            w as i32 / 2 - Self::PANEL_W / 2,
-            h as i32 / 2 - Self::PANEL_H / 2,
-            Self::PANEL_W as u32,
-            Self::PANEL_H as u32,
+            (w as i32 - pw) / 2,
+            (h as i32 - ph) / 2,
+            pw as u32,
+            ph as u32,
         )
     }
 
     /// Exact rectangle shared by drawing and hit-testing for `button`.
     pub fn button_rect(&self, button: BookEditorButton, w: u32, h: u32) -> UiRect {
         let panel = self.panel_rect(w, h);
-        let y = panel.bottom() - 26;
-        let (x, width) = match button {
-            BookEditorButton::PrevPage => (panel.x + 8, 34),
-            BookEditorButton::NextPage => (panel.x + 46, 34),
-            BookEditorButton::Done => (panel.x + 84, 38),
-            BookEditorButton::Sign => (panel.x + 126, 38),
-            BookEditorButton::Cancel => (panel.x + 168, 44),
+        let y = panel.bottom() - 22;
+        let inner = (panel.w as i32 - 16).max(60);
+        let gap = 4;
+        // 5 buttons with slightly wider Cancel so Japanese "キャンセル" never clips.
+        let weights: [i32; 5] = [16, 16, 18, 18, 26];
+        let total_w: i32 = weights.iter().sum();
+        let avail = (inner - gap * 4).max(20);
+        let idx = match button {
+            BookEditorButton::PrevPage => 0,
+            BookEditorButton::NextPage => 1,
+            BookEditorButton::Done => 2,
+            BookEditorButton::Sign => 3,
+            BookEditorButton::Cancel => 4,
         };
-        UiRect::new(x, y, width, 14)
+        let mut x = panel.x + 8;
+        for &wt in &weights[..idx] {
+            x += (avail * wt) / total_w + gap;
+        }
+        let width = if idx == 4 {
+            (panel.right() - 8 - x).max(16)
+        } else {
+            ((avail * weights[idx]) / total_w).max(16)
+        };
+        UiRect::new(x, y, width as u32, 16)
     }
 
     pub fn hit_test_button(&self, x: i32, y: i32, w: u32, h: u32) -> Option<BookEditorButton> {
@@ -380,36 +435,85 @@ impl BookEditorState {
         button: BookEditorButton,
         label: &str,
         enabled: bool,
+        atlas: Option<&GuiSpriteAtlas>,
     ) {
         let r = self.button_rect(button, w, h);
-        out.fill_rect(r, if enabled { palette::BUTTON } else { palette::BUTTON_DISABLED });
-        out.border_rect(r, palette::BUTTON_BORDER, 1);
-        let width = text_width(label, 1) as i32;
-        out.text(
+        let sprite = if enabled {
+            SpriteId::Button
+        } else {
+            SpriteId::ButtonDisabled
+        };
+        if atlas.is_some_and(|a| a.has(sprite)) {
+            out.sprite_scaled(r, sprite, 1);
+        } else {
+            out.fill_rect(
+                r,
+                if enabled {
+                    palette::BUTTON
+                } else {
+                    palette::BUTTON_DISABLED
+                },
+            );
+            out.border_rect(r, palette::BUTTON_BORDER, 1);
+        }
+        let clipped = first_px(label, r.w.saturating_sub(4).max(4) as usize);
+        let width = text_width(clipped, 1) as i32;
+        out.text_shadowed(
             r.x + ((r.w as i32 - width) / 2).max(2),
-            r.y + 3,
+            r.y + 4,
             1,
-            if enabled { palette::TEXT } else { palette::BUTTON_DISABLED_TEXT },
-            label,
+            if enabled {
+                palette::TEXT
+            } else {
+                palette::BUTTON_DISABLED_TEXT
+            },
+            clipped,
         );
     }
 
     pub fn render(&self, w: u32, h: u32, out: &mut UiDrawList) {
+        self.render_with_atlas(w, h, None, out);
+    }
+
+    pub fn render_with_atlas(
+        &self,
+        w: u32,
+        h: u32,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let r = self.panel_rect(w, h);
-        out.fill_rect(UiRect::new(0, 0, w, h), UiColor::rgba(0, 0, 0, 100));
-        out.fill_rect(r, palette::PANEL);
-        out.border_rect(r, palette::PANEL_BORDER, 1);
+        out.fill_rect(UiRect::new(0, 0, w, h), UiColor::rgba(0, 0, 0, 120));
+        let book_uv = atlas.and_then(|a| a.named_sprite(gui_texture_ids::BOOK));
+        let parchment = book_uv.is_some();
+        if let Some(uv) = book_uv {
+            let page_frame = UiRect::new(r.x, r.y, r.w, r.h.saturating_sub(30));
+            out.texture_uv(page_frame, uv);
+        } else {
+            out.fill_rect(r, palette::PANEL);
+            out.border_rect(r, palette::PANEL_BORDER, 1);
+        }
+        let ink = if parchment {
+            palette::TEXT_DARK
+        } else {
+            palette::TEXT
+        };
+        let ink_dim = if parchment {
+            UiColor::rgb(96, 86, 72)
+        } else {
+            palette::TEXT_DIM
+        };
         let lang = self.lang;
 
         if self.mode == BookEditorMode::Signing {
             out.text(
-                r.x + 16,
-                r.y + 24,
+                r.x + 28,
+                r.y + 26,
                 1,
-                palette::TEXT,
+                ink,
                 tr(lang, "Enter Book Title:", "本のタイトル:"),
             );
-            let title_box = UiRect::new(r.x + 16, r.y + 44, 188, 16);
+            let title_box = UiRect::new(r.x + 28, r.y + 44, r.w.saturating_sub(56), 16);
             out.fill_rect(title_box, palette::TOOLTIP_BG);
             out.border_rect(title_box, palette::TEXT_FOCUSED, 1);
             out.text(
@@ -420,26 +524,35 @@ impl BookEditorState {
                 format!("{}|", self.title),
             );
         } else {
+            let left_margin = if parchment { 32 } else { 12 };
+            let right_margin = if parchment { 32 } else { 12 };
             if self.mode == BookEditorMode::Written {
                 let title = if self.title.is_empty() {
                     tr(lang, "Written Book", "記入済みの本")
                 } else {
                     self.title.as_str()
                 };
-                out.text(r.x + 12, r.y + 10, 1, palette::TEXT, first_px(title, 180).to_owned());
+                out.text(
+                    r.x + left_margin,
+                    r.y + 14,
+                    1,
+                    ink,
+                    first_px(title, (r.w as i32 - left_margin - right_margin).max(16) as usize)
+                        .to_owned(),
+                );
                 if !self.author.is_empty() {
                     out.text(
-                        r.x + 12,
-                        r.y + 21,
+                        r.x + left_margin,
+                        r.y + 25,
                         1,
-                        palette::TEXT_DIM,
+                        ink_dim,
                         format!("{} {}", tr(lang, "by", "作者:"), self.author),
                     );
                 }
             }
-            let body_top = r.y + if self.mode == BookEditorMode::Written { 34 } else { 12 };
-            let body_bottom = r.bottom() - 34;
-            let max_width = (r.w as i32 - 24).max(1) as usize;
+            let body_top = r.y + if self.mode == BookEditorMode::Written { 38 } else { 18 };
+            let body_bottom = r.bottom() - 46;
+            let max_width = (r.w as i32 - left_margin - right_margin).max(1) as usize;
             let mut y = body_top;
             for logical_line in self.page_text().lines().chain(std::iter::once("")) {
                 let mut rest = logical_line;
@@ -448,7 +561,7 @@ impl BookEditorState {
                     if y + 8 > body_bottom {
                         break;
                     }
-                    out.text(r.x + 12, y, 1, palette::TEXT, line.to_owned());
+                    out.text(r.x + left_margin, y, 1, ink, line.to_owned());
                     y += 10;
                     if line.len() == rest.len() || rest.is_empty() {
                         break;
@@ -459,22 +572,48 @@ impl BookEditorState {
                     break;
                 }
             }
-            let page_label = format!("{} {}/{}", tr(lang, "Page", "ページ"), self.page + 1, self.pages.len().max(1));
-            out.text(r.x + 12, r.bottom() - 43, 1, palette::TEXT_DIM, page_label);
+            let page_label = format!(
+                "{} {}/{}",
+                tr(lang, "Page", "ページ"),
+                self.page + 1,
+                self.pages.len().max(1)
+            );
+            out.text(r.x + left_margin, r.bottom() - 44, 1, ink_dim, page_label);
         }
 
         let signing = self.mode == BookEditorMode::Signing;
         let written = self.mode == BookEditorMode::Written;
-        self.draw_button(out, w, h, BookEditorButton::PrevPage, tr(lang, "Prev", "前へ"), self.page > 0);
+        self.draw_button(
+            out,
+            w,
+            h,
+            BookEditorButton::PrevPage,
+            tr(lang, "Prev", "前へ"),
+            self.page > 0,
+            atlas,
+        );
         self.draw_button(
             out,
             w,
             h,
             BookEditorButton::NextPage,
             tr(lang, "Next", "次へ"),
-            if written { self.page + 1 < self.pages.len() } else { self.page + 1 < 100 },
+            if written {
+                self.page + 1 < self.pages.len()
+            } else {
+                self.page + 1 < 100
+            },
+            atlas,
         );
-        self.draw_button(out, w, h, BookEditorButton::Done, tr(lang, "Done", "完了"), true);
+        self.draw_button(
+            out,
+            w,
+            h,
+            BookEditorButton::Done,
+            tr(lang, "Done", "完了"),
+            true,
+            atlas,
+        );
         self.draw_button(
             out,
             w,
@@ -482,16 +621,35 @@ impl BookEditorState {
             BookEditorButton::Sign,
             tr(lang, "Sign", "署名"),
             !written && (!signing || !self.title.is_empty()),
+            atlas,
         );
-        self.draw_button(out, w, h, BookEditorButton::Cancel, tr(lang, "Cancel", "キャンセル"), true);
+        self.draw_button(
+            out,
+            w,
+            h,
+            BookEditorButton::Cancel,
+            tr(lang, "Cancel", "キャンセル"),
+            true,
+            atlas,
+        );
     }
 
     /// [`Self::render`] projected to device pixels through the coordinate
     /// owner — `w`/`h` are GUI units, never the framebuffer.
     pub fn render_device(&self, space: GuiSpace, out: &mut UiDrawList) {
+        self.render_device_with_atlas(space, None, out);
+    }
+
+    /// [`Self::render_with_atlas`] projected to device pixels.
+    pub fn render_device_with_atlas(
+        &self,
+        space: GuiSpace,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
         let mut gui = UiDrawList::new();
         let (w, h) = space.logical_size();
-        self.render(w, h, &mut gui);
+        self.render_with_atlas(w, h, atlas, &mut gui);
         space.project(gui, out);
     }
 }

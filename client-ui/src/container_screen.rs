@@ -4448,24 +4448,22 @@ impl ContainerScreenState {
         for (index, tab) in book.tabs.iter().enumerate() {
             let rect = self.recipe_book_tab_rect(panel, index);
             let selected = index == book.selected_tab;
-            let key = if selected {
-                "recipe_book/tab_selected"
-            } else {
-                "recipe_book/tab"
-            };
-            if !draw_named_sprite(out, atlas, key, rect) {
-                draw_button(
-                    out,
-                    rect,
-                    if selected {
-                        palette::SLOT_HOVER
-                    } else {
-                        palette::BUTTON
-                    },
-                    selected,
-                );
-                // The sprite path carries `RecipeBookTabButton`'s category icon,
-                // which needs the `RecipeBookCategories.itemIcons` extractor.
+            let key = if selected { "recipe_book/tab_selected" } else { "recipe_book/tab" };
+            let skinned_tab = draw_named_sprite(out, atlas, key, rect);
+            if !skinned_tab {
+                let face = if selected { palette::SLOT_HOVER } else { palette::BUTTON };
+                draw_button(out, rect, face, selected);
+            }
+            // Data-driven representative icon from this tab's unlocked recipes.
+            let icon = book
+                .entries
+                .iter()
+                .find(|e| (index == 0 || e.tab == tab.id) && !e.output.is_empty());
+            if let Some(entry) = icon {
+                let icon_x = rect.x + if selected { 9 } else { 8 };
+                let icon_y = rect.y + (rect.h as i32 - 16) / 2;
+                out.item_icon_str(UiRect::new(icon_x, icon_y, 16, 16), &entry.output);
+            } else if !skinned_tab {
                 let label = clip_text(&tab.label, rect.w as i32 - 4);
                 out.text(rect.x + 2, rect.y + 8, 1, palette::TEXT_DARK, label);
             }
@@ -4532,15 +4530,9 @@ impl ContainerScreenState {
                 out.item_icon_str(UiRect::new(rect.x + 4, rect.y + 4, 16, 16), &entry.output);
             }
             if book.highlighted.contains(&entry.id) {
-                // `RecipeButton`'s "new" marker: the badge the next click spends.
-                out.border_rect(rect, palette::ACCENT, 2);
-                out.text_str(
-                    rect.x + rect.w as i32 - 6,
-                    rect.y + 1,
-                    1,
-                    palette::ACCENT,
-                    "!",
-                );
+                // `RecipeButton`'s newly unlocked marker: subtle warm rim
+                // without stamping text over the recipe's item sprite.
+                out.border_rect(rect, UiColor::rgba(255, 224, 102, 220), 1);
             }
         }
         if page.is_empty() {

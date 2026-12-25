@@ -1680,15 +1680,25 @@ impl GpuApp {
         if in_gameplay_screen {
             self.build_container_overlay(viewport, space);
         }
+        let ui_lang = self.ui.lang();
         if self.live.as_ref().is_some_and(LiveSession::is_sleeping) {
             let bed = megu_ui::gameplay_screens::BedSleepOverlay { visible: true };
             if let Some(space) = space {
-                bed.render_device(space, &mut self.ui_overlay_list);
+                bed.render_device_with_atlas(
+                    space,
+                    ui_lang,
+                    self.gui_sprites_loaded.then_some(&self.gui_sprite_atlas),
+                    &mut self.ui_overlay_list,
+                );
             }
         }
         if let Some(book) = self.book_editor.as_ref().filter(|_| in_gameplay_screen) {
             if let Some(space) = space {
-                book.render_device(space, &mut self.ui_overlay_list);
+                book.render_device_with_atlas(
+                    space,
+                    self.gui_sprites_loaded.then_some(&self.gui_sprite_atlas),
+                    &mut self.ui_overlay_list,
+                );
             }
         }
         if in_gameplay_screen && self.creative_inventory.is_some() {
@@ -1718,7 +1728,12 @@ impl GpuApp {
             }
         }
         if self.shader_options_open {
-            let (list, _) = self.ui.shader_packs.render(w, h);
+            let (list, _) = self.ui.shader_packs.render_with_atlas(
+                w,
+                h,
+                ui_lang,
+                self.gui_sprites_loaded.then_some(&self.gui_sprite_atlas),
+            );
             self.ui_overlay_list.commands.extend(list.commands);
         }
         // The advancements tree has exactly one painter: the `client-ui`

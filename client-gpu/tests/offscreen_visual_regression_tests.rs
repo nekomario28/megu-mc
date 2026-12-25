@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Automated offscreen GPU visual regression & pixel-invariant test suite.
+//!
+//! Renders real production scenes through `GpuRenderer::capture_frame_view`
+//! (without requiring a desktop window or human playtest) and asserts
+//! structural pixel invariants that catch real visual defects:
+//!
+//! 1. `offscreen_terrain_no_xray` — solid 3×3 terrain must stay 100% resident
+//!    and leak zero background-sky X-ray pixels through the solid ground cone.
+//! 2. `offscreen_stationary_camera_zero_jitter` — an alive, stationary camera
+//!    stepped across 20 Hz tick boundaries via `CameraController::tick_on_session_clock`
+//!    must keep exact FOV stability (`delta == 0.0`) and produce bit-identical
+//!    GPU frames (`changed_px == 0`, `max_channel_diff == 0`).
+//! 3. `offscreen_ui_inventory_recipe_book` — `ContainerScreenState` with
+//!    `PLAYER_INVENTORY_SCHEMA` + Recipe Book must emit a single title (never
+//!    duplicate `"Inventory"`), data-driven item icons on recipe book category
+//!    tabs, zero `"!"` text stamps over slots, and real GPU contrast.
+//! 4. `offscreen_ui_resource_packs_inworld_legibility` — in-world
+//!    `ResourcePacksState` over a bright daytime sky must darken the scrim and
+//!    maintain crisp foreground/background luma contrast.
+//! 5. `offscreen_ui_gameplay_screens_polished` — `BedSleepOverlay`,
+//!    `BookEditorState` (with `"book"` parchment sprite), `ShaderPackScreenState`,
+//!    and `Screen::CommandBlock` must render Vanilla sprites + Japanese labels
+//!    with crisp GPU contrast.
+//!
+//! When `MEGU_OFFSCREEN_QA_DIR` is set, every scene writes `<scene>.png` and
+//! `<scene>.json` (`megu-offscreen-visual-qa-scene/1`) for `tools/offscreen_visual_qa.py`
+//! to validate and diff against golden captures.
+
+use std::path::PathBuf;
+
+use megu_client::protocol::{decode_chunk_packet, ClientPlayEvent, PlayEvent, TeleportSync};
+use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
+use megu_client_gpu::live_session::LiveSession;
+use megu_client_gpu::renderer::{
+    gpu_device_for_test, CaptureFrameMeta, GpuRenderer, OFFSCREEN_FORMAT,
+};
+use megu_client_gpu::window::{CameraController, PLAYER_INVENTORY_MENU_ID, PLAYER_INVENTORY_SCHEMA};
+use megu_client_gpu::Camera;
+use megu_client_mesh::RenderBackendPreference;
+use megu_core::rev::{UiLayer, UiLayerBus};
+use megu_core::ui_contract::SpriteId;
+use megu_ui::container_screen::{
+    ContainerScreenState, GuiSpace, RecipeBookEntry, RecipeBookKind, RecipeBookTab,
+    RecipeBookUiState, UiItemStack,
+};
+use megu_ui::draw::{
+    encode_png_rgba, gui_texture_ids, GuiSpriteAtlas, GuiSpriteEntry, ItemIconAtlas,
+    ItemIconAtlasBuilder, UiCommand, UiDrawList, UiVertex,
+};
+use megu_ui::gameplay_screens::{BedSleepOverlay, BookEditorState};
+use megu_ui::resource_packs_screen::{
+    ResourcePackEntry, ResourcePacksState, UNKNOWN_PACK_SPRITE_KEY,
+};
+use megu_ui::retained_cache::UiRetainedCache;
+use megu_ui::shader_screen::{
+    ShaderOptionKind, ShaderOptionRow, ShaderPackScreenDefinition, ShaderPackScreenState,
+};
+use megu_ui::state::{CommandBlockState, Screen, UiLang, UiState};
+
+const QA_SCENE_SCHEMA: &str = "megu-offscreen-visual-qa-scene/1";
+const FRAME_W: u32 = 640;
+const FRAME_H: u32 = 360;
+const UI_FRAME_W: u32 = 854;
+const UI_FRAME_H: u32 = 480;
+
+fn qa_out_dir() -> Option<PathBuf> {
+    std::env::var_os("MEGU_OFFSCREEN_QA_DIR").map(PathBuf::from)
+}
+
+fn write_scene_artifacts(
+    scene: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    metrics: &[(&str, f64)],
+    adapter: &str,
+) {
+    let Some(dir) = qa_out_dir() else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("create MEGU_OFFSCREEN_QA_DIR");
+    let png = encode_png_rgba(width, height, rgba);
+    std::fs::write(dir.join(format!("{scene}.png")), png).expect("write scene PNG");
+
+    let mut body = String::from("{\"schema\":\"");
+    body.push_str(QA_SCENE_SCHEMA);
+    body.push_str("\",\"scene\":\"");
+    body.push_str(scene);
+    body.push_str("\",\"status\":\"pass\",\"width\":");
+    body.push_str(&width.to_string());
+    body.push_str(",\"height\":");
+    body.push_str(&height.to_string());
+    body.push_str(",\"adapter\":\"");
+    for ch in adapter.chars() {
+        match ch {
+            '"' => body.push_str("\\\""),
+            '\\' => body.push_str("\\\\"),
+            c if (c as u32) < 0x20 => body.push_str(&format!("\\u{:04x}", c as u32)),
+            c => body.push(c),
+        }
+    }
+    body.push_str("\",\"metrics\":{");
+    for (index, (key, value)) in metrics.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        assert!(value.is_finite(), "metric {key} must be finite, got {value}");
+        body.push('"');
+        body.push_str(key);
+        body.push_str("\":");
+        body.push_str(&format!("{value}"));
+    }
+    body.push_str("}}");
+    std::fs::write(dir.join(format!("{scene}.json")), body).expect("write scene JSON");
+}
+
+fn varint(bytes: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let part = (value & 0x7f) as u8;
+        value >>= 7;
+        bytes.push(part | if value == 0 { 0 } else { 0x80 });
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn solid_stone_chunk_body(cx: i32, cz: i32, stone_section: i32) -> Vec<u8> {
+    let mut sections = Vec::new();
+    for section in 0..24 {
+        let filled = section == stone_section;
+        sections.extend_from_slice(&(if filled { 4096i16 } else { 0 }).to_be_bytes());
+        sections.push(0); // single-valued block palette
+        varint(&mut sections, if filled { 1 } else { 0 });
+        varint(&mut sections, 0);
+        sections.push(0); // single-valued biome palette
+        varint(&mut sections, 0);
+        varint(&mut sections, 0);
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&cx.to_be_bytes());
+    body.extend_from_slice(&cz.to_be_bytes());
+    body.extend_from_slice(&[10, 0]); // empty heightmap NBT
+    varint(&mut body, sections.len() as u32);
+    body.extend_from_slice(&sections);
+    for _ in 0..7 {
+        varint(&mut body, 0);
+    }
+    body
+}
+
+fn session_with_3x3_stone_plateau(feet: [f64; 3]) -> LiveSession {
+    let mut live = LiveSession::offline_with_null_audio();
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::Teleport(TeleportSync {
+        x: feet[0],
+        y: feet[1],
+        z: feet[2],
+        yaw: 0.0,
+        pitch: -35.0,
+        flags: 0,
+        teleport_id: 1,
+    })))
+    .unwrap();
+    for cx in -1..=1 {
+        for cz in -1..=1 {
+            let chunk = decode_chunk_packet(&solid_stone_chunk_body(cx, cz, 4), 24, 64)
+                .expect("decode stone chunk");
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::ChunkData(Box::new(chunk))))
+                .unwrap();
+        }
+    }
+    for _ in 0..16 {
+        if live.world.pending_mesh_sections() == 0 {
+            break;
+        }
+        live.world
+            .rebuild_dirty_bounded(256, [feet[0] as f32, feet[1] as f32, feet[2] as f32])
+            .expect("mesh rebuild");
+    }
+    assert_eq!(live.world.pending_mesh_sections(), 0);
+    live
+}
+
+fn capture_rgba(
+    renderer: &mut GpuRenderer,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+) -> (Vec<u8>, CaptureFrameMeta) {
+    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    let fades = ChunkFadeTracker::new();
+    let frame = renderer
+        .capture_frame_view(width, height, camera, &atmosphere, &fades, 6000, &[], 0.0)
+        .expect("capture_frame_view must succeed");
+    assert_eq!(frame.rgba.len(), (width * height * 4) as usize);
+    (frame.rgba, frame.meta)
+}
+
+fn pixel_at(rgba: &[u8], idx: usize) -> [u8; 4] {
+    let base = idx * 4;
+    [rgba[base], rgba[base + 1], rgba[base + 2], rgba[base + 3]]
+}
+
+fn luma(px: [u8; 4]) -> u32 {
+    (u32::from(px[0]) * 299 + u32::from(px[1]) * 587 + u32::from(px[2]) * 114) / 1000
+}
+
+fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y))
+        .max()
+        .unwrap_or(0)
+}
+
+fn count_differing(a: &[u8], b: &[u8], tol: u8) -> usize {
+    (0..a.len() / 4)
+        .filter(|&i| {
+            let pa = pixel_at(a, i);
+            let pb = pixel_at(b, i);
+            pa[0].abs_diff(pb[0]) > tol
+                || pa[1].abs_diff(pb[1]) > tol
+                || pa[2].abs_diff(pb[2]) > tol
+        })
+        .count()
+}
+
+fn upload_and_capture_ui(
+    renderer: &mut GpuRenderer,
+    width: u32,
+    height: u32,
+    list: &UiDrawList,
+    icons: &ItemIconAtlas,
+    sprites: &GuiSpriteAtlas,
+) -> (Vec<u8>, CaptureFrameMeta, Vec<UiVertex>) {
+    let mut cache = UiRetainedCache::new();
+    let mut bus = UiLayerBus::new();
+    let layer = UiLayer::Screen;
+    layer.bump(&mut bus);
+    cache.begin_frame(&bus);
+    cache.update_layer(layer, list, width, height, icons, sprites);
+    let (vertices, indices) = cache.composite();
+    let verts_copy = vertices.to_vec();
+    renderer.upload_gui_sprite_atlas(sprites);
+    renderer.upload_item_icon_atlas(icons);
+    renderer.update_ui_mesh_parts(width, height, vertices, indices);
+    cache.mark_uploaded();
+    let camera = Camera {
+        position: [8.0, 24.0, 8.0],
+        yaw_deg: 0.0,
+        pitch_deg: 20.0, // bright daytime sky backdrop
+        ..Camera::default()
+    };
+    let (rgba, meta) = capture_rgba(renderer, width, height, &camera);
+    (rgba, meta, verts_copy)
+}
+
+/// Synthetic deterministic GUI sprite atlas covering buttons, inventory panel,
+/// recipe book chrome, parchment book frame, and unknown_pack icon so clean-room
+/// CI exercises the exact skinned sprite code paths without Mojang JAR assets.
+fn synthetic_gui_atlas() -> GuiSpriteAtlas {
+    const W: u32 = 256;
+    const H: u32 = 256;
+    let mut rgba = vec![0u8; (W * H * 4) as usize];
+    let mut paint_cell = |x0: u32, y0: u32, cw: u32, ch: u32, fill: [u8; 4], border: [u8; 4]| {
+        for y in y0..(y0 + ch).min(H) {
+            for x in x0..(x0 + cw).min(W) {
+                let edge = x == x0 || y == y0 || x + 1 == x0 + cw || y + 1 == y0 + ch;
+                let c = if edge { border } else { fill };
+                let idx = ((y * W + x) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&c);
+            }
+        }
+        GuiSpriteEntry {
+            uv_min: [x0 as f32 / W as f32, y0 as f32 / H as f32],
+            uv_max: [(x0 + cw) as f32 / W as f32, (y0 + ch) as f32 / H as f32],
+            width: cw,
+            height: ch,
+            nine_slice_border: [0; 4],
+        }
+    };
+
+    let mut btn = paint_cell(0, 0, 32, 20, [118, 118, 124, 255], [40, 40, 44, 255]);
+    btn.nine_slice_border = [3, 3, 3, 3];
+    let mut btn_hi = paint_cell(32, 0, 32, 20, [136, 146, 178, 255], [240, 240, 255, 255]);
+    btn_hi.nine_slice_border = [3, 3, 3, 3];
+    let mut btn_dis = paint_cell(64, 0, 32, 20, [74, 74, 78, 255], [32, 32, 36, 255]);
+    btn_dis.nine_slice_border = [3, 3, 3, 3];
+    let inv_panel = paint_cell(0, 24, 96, 96, [198, 198, 198, 255], [64, 64, 64, 255]);
+    let rb_panel = paint_cell(96, 24, 64, 64, [186, 186, 186, 255], [58, 58, 58, 255]);
+    let rb_tab = paint_cell(160, 24, 32, 24, [148, 148, 148, 255], [50, 50, 50, 255]);
+    let rb_tab_sel = paint_cell(192, 24, 32, 24, [202, 202, 202, 255], [60, 60, 60, 255]);
+    let rb_slot = paint_cell(160, 48, 24, 24, [140, 140, 140, 255], [68, 68, 68, 255]);
+    let rb_filter = paint_cell(184, 48, 24, 16, [120, 160, 120, 255], [40, 60, 40, 255]);
+    let book_uv = paint_cell(0, 124, 96, 96, [238, 224, 190, 255], [120, 92, 54, 255]);
+    let unknown_pack = paint_cell(96, 124, 32, 32, [132, 114, 98, 255], [52, 44, 38, 255]);
+    let armor_uv = paint_cell(128, 124, 16, 16, [110, 114, 122, 255], [64, 68, 76, 255]);
+
+    let entries = vec![
+        (SpriteId::Button, btn),
+        (SpriteId::ButtonHighlighted, btn_hi),
+        (SpriteId::ButtonDisabled, btn_dis),
+    ];
+    let panels = vec![(PLAYER_INVENTORY_MENU_ID, inv_panel)];
+    let mut atlas =
+        GuiSpriteAtlas::from_packed_with_container_panels(W, H, rgba, entries, panels);
+    for (k, uv) in [
+        ("recipe_book/panel", rb_panel),
+        ("recipe_book/tab", rb_tab),
+        ("recipe_book/tab_selected", rb_tab_sel),
+        ("recipe_book/slot_craftable", rb_slot),
+        ("recipe_book/slot_uncraftable", rb_slot),
+        ("recipe_book/filter_enabled", rb_filter),
+        ("recipe_book/filter_disabled", rb_filter),
+        (gui_texture_ids::BOOK, book_uv),
+        (UNKNOWN_PACK_SPRITE_KEY, unknown_pack),
+        ("item/empty_armor_slot_helmet", armor_uv),
+        ("item/empty_armor_slot_chestplate", armor_uv),
+        ("item/empty_armor_slot_leggings", armor_uv),
+        ("item/empty_armor_slot_boots", armor_uv),
+        ("item/empty_armor_slot_shield", armor_uv),
+    ] {
+        atlas.insert_named_sprite(k, uv);
+    }
+    atlas
+}
+
+fn synthetic_item_icon_atlas() -> ItemIconAtlas {
+    let mut builder = ItemIconAtlasBuilder::new();
+    for (name, color) in [
+        ("minecraft:oak_planks", [188u8, 152, 98, 255]),
+        ("minecraft:crafting_table", [156, 108, 62, 255]),
+        ("minecraft:iron_sword", [210, 218, 226, 255]),
+        ("minecraft:stone", [132, 132, 136, 255]),
+        ("minecraft:stick", [140, 102, 58, 255]),
+    ] {
+        let mut cell = vec![0u8; 16 * 16 * 4];
+        for y in 2..14 {
+            for x in 2..14 {
+                let idx = (y * 16 + x) * 4;
+                cell[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+        assert!(builder.add(name, 16, 16, &cell));
+    }
+    builder.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Scene 1: Solid terrain must leak zero background-sky X-ray pixels.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_terrain_no_xray() {
+    let live = session_with_3x3_stone_plateau([8.0, 22.0, 8.0]);
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let uploaded = renderer.update_live_terrain(&live.world);
+    assert!(uploaded >= 1, "update_live_terrain must queue section uploads");
+
+    // Looking steeply down onto the center of the 3×3 stone plateau (48×48 blocks):
+    // the entire center cone is covered by solid stone with zero sky visibility.
+    let camera = Camera {
+        position: [8.0, 24.0, 8.0],
+        yaw_deg: 0.0,
+        pitch_deg: -75.0,
+        ..Camera::default()
+    };
+    let mut drains = 0usize;
+    while renderer.live_section_count() < 9 && drains < 16 {
+        let _ = capture_rgba(&mut renderer, 160, 90, &camera);
+        drains += 1;
+    }
+    assert_eq!(
+        renderer.live_section_count(),
+        9,
+        "all 9 stone sections must stay GPU-resident"
+    );
+
+    let (terrain_px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let baseline_ctx = gpu_device_for_test(RenderBackendPreference::Auto)
+        .expect("baseline adapter must exist when primary did");
+    let mut baseline = GpuRenderer::new(baseline_ctx, OFFSCREEN_FORMAT);
+    let (sky_px, _) = capture_rgba(&mut baseline, FRAME_W, FRAME_H, &camera);
+
+    let total_px = (FRAME_W * FRAME_H) as usize;
+    let terrain_diff_px = count_differing(&terrain_px, &sky_px, 10);
+    assert!(
+        terrain_diff_px * 100 >= total_px * 35,
+        "solid plateau must cover >=35% of frame, got {terrain_diff_px}/{total_px}"
+    );
+
+    // Center 40% × 40% box looks straight into the solid stone plateau:
+    // any pixel matching the empty sky baseline indicates an X-ray hole.
+    let x0 = (FRAME_W * 30 / 100) as usize;
+    let x1 = (FRAME_W * 70 / 100) as usize;
+    let y0 = (FRAME_H * 30 / 100) as usize;
+    let y1 = (FRAME_H * 70 / 100) as usize;
+    let mut xray_sky_leak_px = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = y * FRAME_W as usize + x;
+            let tp = pixel_at(&terrain_px, idx);
+            let sp = pixel_at(&sky_px, idx);
+            if tp[0].abs_diff(sp[0]) <= 3
+                && tp[1].abs_diff(sp[1]) <= 3
+                && tp[2].abs_diff(sp[2]) <= 3
+            {
+                xray_sky_leak_px += 1;
+            }
+        }
+    }
+    assert_eq!(
+        xray_sky_leak_px, 0,
+        "solid plateau center cone must have 0 X-ray sky-leak pixels, found {xray_sky_leak_px}"
+    );
+
+    write_scene_artifacts(
+        "offscreen_terrain_no_xray",
+        FRAME_W,
+        FRAME_H,
+        &terrain_px,
+        &[
+            ("sections_resident", renderer.live_section_count() as f64),
+            ("terrain_diff_px", terrain_diff_px as f64),
+            ("xray_sky_leak_px", xray_sky_leak_px as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 2: Stationary alive camera must have 0 FOV jitter and 0 changed pixels.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_stationary_camera_zero_jitter() {
+    let mut controller = CameraController::new(70.0, 1.0, 4.0);
+    let mut fovs = Vec::with_capacity(30);
+    for frame in 0..30u32 {
+        let phase = ((frame % 3) as f32) / 3.0 + 0.05;
+        let ticks = u32::from(frame % 3 == 0);
+        let fov = controller.tick_on_session_clock(1.0 / 60.0, phase, ticks, false);
+        fovs.push(fov);
+    }
+    let min_fov = fovs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_fov = fovs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_fov_delta = f64::from(max_fov - min_fov);
+    assert!(
+        max_fov_delta < 1e-5,
+        "alive stationary camera FOV must stay flat across 20Hz ticks (min={min_fov}, max={max_fov})"
+    );
+
+    let live = session_with_3x3_stone_plateau([8.0, 22.0, 8.0]);
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.update_live_terrain(&live.world);
+    let mut camera = Camera {
+        position: [8.0, 26.0, 24.0],
+        yaw_deg: 0.0,
+        pitch_deg: -40.0,
+        fov_deg: fovs[0],
+        ..Camera::default()
+    };
+    for _ in 0..16 {
+        if renderer.live_section_count() >= 9 {
+            break;
+        }
+        let _ = capture_rgba(&mut renderer, 160, 90, &camera);
+    }
+
+    // Frame A at early tick phase (0.05) vs Frame B at late tick phase (0.85).
+    camera.fov_deg = controller.tick_on_session_clock(1.0 / 60.0, 0.05, 1, false);
+    let (frame_a, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+    camera.fov_deg = controller.tick_on_session_clock(1.0 / 60.0, 0.85, 0, false);
+    let (frame_b, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let changed_px = count_differing(&frame_a, &frame_b, 0);
+    let max_diff = max_channel_diff(&frame_a, &frame_b);
+    assert_eq!(
+        changed_px, 0,
+        "stationary alive GPU frames across 20Hz tick phases must be bit-identical \
+         (changed_px={changed_px}, max_channel_diff={max_diff})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_stationary_camera_zero_jitter",
+        FRAME_W,
+        FRAME_H,
+        &frame_a,
+        &[
+            ("max_fov_delta_deg", max_fov_delta),
+            ("changed_px", changed_px as f64),
+            ("max_channel_diff", f64::from(max_diff)),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 3: Inventory + Recipe Book — single title, tab item icons, no "!" stamp.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_ui_inventory_recipe_book() {
+    let sprites = synthetic_gui_atlas();
+    let icons = synthetic_item_icon_atlas();
+
+    let mut screen = ContainerScreenState::new(&PLAYER_INVENTORY_SCHEMA, 0, 0, "クラフト");
+    screen.set_ui_language(UiLang::Ja);
+    screen.set_slot(
+        36,
+        UiItemStack::new(1, 32)
+            .with_namespaced_id("minecraft:oak_planks")
+            .with_name("オークの板材"),
+    );
+    screen.set_slot(
+        37,
+        UiItemStack::new(2, 1)
+            .with_namespaced_id("minecraft:iron_sword")
+            .with_name("鉄の剣"),
+    );
+    let mut book = RecipeBookUiState::new(RecipeBookKind::Crafting, UiLang::Ja);
+    book.open = true;
+    book.tabs = vec![
+        RecipeBookTab::all(UiLang::Ja),
+        RecipeBookTab {
+            id: "building".to_owned(),
+            label: "建築".to_owned(),
+        },
+        RecipeBookTab {
+            id: "equipment".to_owned(),
+            label: "装備".to_owned(),
+        },
+    ];
+    book.entries = vec![
+        RecipeBookEntry {
+            id: "minecraft:crafting_table".to_owned(),
+            output: "minecraft:crafting_table".to_owned(),
+            output_name: "作業台".to_owned(),
+            output_count: 1,
+            tab: "building".to_owned(),
+            craftable: true,
+            grid: Vec::new(),
+        },
+        RecipeBookEntry {
+            id: "minecraft:iron_sword".to_owned(),
+            output: "minecraft:iron_sword".to_owned(),
+            output_name: "鉄の剣".to_owned(),
+            output_count: 1,
+            tab: "equipment".to_owned(),
+            craftable: false,
+            grid: Vec::new(),
+        },
+    ];
+    book.highlighted.insert("minecraft:crafting_table".to_owned());
+    screen.set_recipe_book(book);
+
+    let space = GuiSpace::from_physical(UI_FRAME_W as f32, UI_FRAME_H as f32, 2).expect("valid space");
+    let mut list = UiDrawList::new();
+    screen.render_device(space, None, &sprites, &mut list);
+
+    let mut duplicate_inv_label = 0usize;
+    let mut bang_markers = 0usize;
+    let mut icon_cmds = 0usize;
+    for cmd in &list.commands {
+        match cmd {
+            UiCommand::Text { text, .. } => {
+                if text == "Inventory" || text == "インベントリ" {
+                    duplicate_inv_label += 1;
+                }
+                if text == "!" {
+                    bang_markers += 1;
+                }
+            }
+            UiCommand::ItemIcon { item_id, .. } if !item_id.starts_with("@gui_uv:") => {
+                icon_cmds += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        duplicate_inv_label, 0,
+        "InventoryScreen must not stamp a second Inventory label over the paper doll"
+    );
+    assert_eq!(
+        bang_markers, 0,
+        "highlighted recipes must not stamp '!' over item sprites"
+    );
+    // 2 inventory stacks + 2 recipe grid entries + 3 category tab icons = 7 item icons.
+    assert!(
+        icon_cmds >= 7,
+        "Inventory + Recipe Book tabs must emit >=7 ItemIcon commands (2 slots + 2 grid + 3 tabs), got {icon_cmds}"
+    );
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let (rgba, meta, verts) =
+        upload_and_capture_ui(&mut renderer, UI_FRAME_W, UI_FRAME_H, &list, &icons, &sprites);
+    let icon_quads = verts
+        .chunks_exact(4)
+        .filter(|q| q.iter().all(|v| v.uv[0] < -1.0 && v.uv[0] >= -3.0))
+        .count();
+    assert!(icon_quads >= 7, "expected >=7 GPU item-icon quads, got {icon_quads}");
+
+    write_scene_artifacts(
+        "offscreen_ui_inventory_recipe_book",
+        UI_FRAME_W,
+        UI_FRAME_H,
+        &rgba,
+        &[
+            ("duplicate_inv_label", duplicate_inv_label as f64),
+            ("bang_markers", bang_markers as f64),
+            ("icon_quads", icon_quads as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 4: In-world Resource Packs screen legibility over bright daytime sky.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_ui_resource_packs_inworld_legibility() {
+    let sprites = synthetic_gui_atlas();
+    let icons = synthetic_item_icon_atlas();
+
+    let mut state = ResourcePacksState::default();
+    state.in_world = true;
+    state.available = vec![
+        ResourcePackEntry::new(
+            "high_contrast",
+            "High Contrast",
+            "Enhances the contrast of UI elements",
+        ),
+        ResourcePackEntry::new(
+            "programmer_art",
+            "Programmer Art",
+            "The classic look of Minecraft",
+        ),
+    ];
+    state.selected = vec![ResourcePackEntry::vanilla_builtin()];
+
+    let mut list = UiDrawList::new();
+    state.render_with_atlas(
+        UI_FRAME_W as f32,
+        UI_FRAME_H as f32,
+        UiLang::Ja,
+        Some(&sprites),
+        &mut list,
+    );
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let (rgba, meta, _verts) =
+        upload_and_capture_ui(&mut renderer, UI_FRAME_W, UI_FRAME_H, &list, &icons, &sprites);
+
+    // Measure header + list zone (top 75% of viewport): in-world scrim must
+    // darken bright daytime sky (mean luma < 140) while shadowed header/title/desc
+    // text supplies bright legible pixels (p99/max luma >= 190).
+    let inspect_h = (UI_FRAME_H * 75 / 100) as usize;
+    let mut sum_luma = 0u64;
+    let mut bright_text_px = 0usize;
+    let mut max_luma = 0u32;
+    let count = inspect_h * UI_FRAME_W as usize;
+    for idx in 0..count {
+        let y = luma(pixel_at(&rgba, idx));
+        sum_luma += u64::from(y);
+        if y > 180 {
+            bright_text_px += 1;
+        }
+        if y > max_luma {
+            max_luma = y;
+        }
+    }
+    let mean_luma = sum_luma as f64 / count as f64;
+    let contrast_gap = f64::from(max_luma) - mean_luma;
+    assert!(
+        mean_luma < 140.0,
+        "in-world resource pack scrim must darken daytime sky (mean_luma={mean_luma:.1})"
+    );
+    assert!(
+        bright_text_px >= 150 && contrast_gap >= 80.0,
+        "resource pack text must have crisp contrast over scrim \
+         (bright_text_px={bright_text_px}, contrast_gap={contrast_gap:.1})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_ui_resource_packs_inworld_legibility",
+        UI_FRAME_W,
+        UI_FRAME_H,
+        &rgba,
+        &[
+            ("mean_luma", mean_luma),
+            ("bright_text_px", bright_text_px as f64),
+            ("contrast_gap", contrast_gap),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 5: Polished gameplay overlays (Bed, Book parchment, Shader, CommandBlock).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_ui_gameplay_screens_polished() {
+    let sprites = synthetic_gui_atlas();
+    let icons = synthetic_item_icon_atlas();
+    let space = GuiSpace::from_physical(UI_FRAME_W as f32, UI_FRAME_H as f32, 2).expect("valid space");
+
+    // 1. BedSleepOverlay (localized JA + Vanilla button sprite)
+    let bed = BedSleepOverlay { visible: true };
+    let mut bed_list = UiDrawList::new();
+    bed.render_device_with_atlas(space, UiLang::Ja, Some(&sprites), &mut bed_list);
+    assert!(
+        bed_list.commands.iter().any(|c| matches!(c, UiCommand::Sprite { .. })),
+        "BedSleepOverlay must emit Vanilla button sprite when atlas is packed"
+    );
+    assert!(
+        bed_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "ベッドから出る")),
+        "BedSleepOverlay must emit localized Japanese leave-bed label"
+    );
+
+    // 2. BookEditorState (parchment `"book"` sprite + Vanilla buttons)
+    let mut book = BookEditorState::new(0);
+    book.set_language(UiLang::Ja);
+    book.pages = vec!["テストページ".to_owned()];
+    let mut book_list = UiDrawList::new();
+    book.render_device_with_atlas(space, Some(&sprites), &mut book_list);
+    assert!(
+        book_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::ItemIcon { item_id, .. } if item_id.starts_with("@gui_uv:"))),
+        "BookEditorState must blit the Vanilla parchment book sprite when packed"
+    );
+
+    // 3. ShaderPackScreenState (localized JA + Vanilla buttons)
+    let mut shader = ShaderPackScreenState::new(vec![ShaderPackScreenDefinition {
+        id: "demo_pack".to_owned(),
+        title: "Demo Pack".to_owned(),
+        options: vec![ShaderOptionRow {
+            key: "SHADOWS".to_owned(),
+            kind: ShaderOptionKind::Toggle { default: true },
+        }],
+        ..ShaderPackScreenDefinition::default()
+    }]);
+    shader.focused_row = 0;
+    let (shader_list, _) =
+        shader.render_with_atlas(FRAME_W, FRAME_H, UiLang::Ja, Some(&sprites));
+    assert!(
+        shader_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::Sprite { .. })),
+        "ShaderPackScreenState must emit Vanilla button sprites when atlas is packed"
+    );
+    assert!(
+        shader_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::Text { text, .. } if text.contains("シェーダーパック"))),
+        "ShaderPackScreenState must localize fallback title to Japanese"
+    );
+
+    // 4. CommandBlock screen (routes through Vanilla `advMode.*` translations)
+    let mut ui = UiState::new();
+    ui.settings.language = megu_ui::state::LanguageSetting::Japanese;
+    ui.translations
+        .insert("advMode.mode.conditional".to_owned(), "条件付き".to_owned());
+    let mut cb = CommandBlockState::default();
+    cb.command = "/say hello".to_owned();
+    cb.conditional = true;
+    ui.open_command_block(cb);
+    assert_eq!(ui.screen, Screen::CommandBlock);
+    let mut cmd_list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(UI_FRAME_W, UI_FRAME_H, &mut cmd_list, Some(&sprites));
+    assert!(
+        cmd_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "条件付き")),
+        "CommandBlock must resolve Vanilla translation 'advMode.mode.conditional'"
+    );
+
+    // Capture the skinned BookEditorState frame on the GPU as the visual artifact.
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let (rgba, meta, verts) =
+        upload_and_capture_ui(&mut renderer, UI_FRAME_W, UI_FRAME_H, &book_list, &icons, &sprites);
+    let sprite_quads = verts
+        .chunks_exact(4)
+        .filter(|q| q.iter().all(|v| v.uv[0] < -3.0))
+        .count();
+    assert!(
+        sprite_quads >= 5,
+        "skinned BookEditorState must emit >=5 GPU sprite quads (parchment + buttons), got {sprite_quads}"
+    );
+
+    write_scene_artifacts(
+        "offscreen_ui_gameplay_screens_polished",
+        UI_FRAME_W,
+        UI_FRAME_H,
+        &rgba,
+        &[
+            ("book_sprite_quads", sprite_quads as f64),
+            ("screens_verified", 4.0),
+        ],
+        meta.adapter.as_str(),
+    );
+}

@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::draw::{palette, UiColor, UiDrawList, UiRect};
+use crate::draw::{palette, GuiSpriteAtlas, UiColor, UiDrawList, UiRect};
+use crate::state::{tr, UiLang};
+use megu_core::ui_contract::SpriteId;
 
 /// A toggle, bounded slider, wrapping choice, or link to a named screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,13 +209,13 @@ impl ShaderPackScreenState {
         }
     }
 
-    fn option_text(&self, row: &ShaderOptionRow) -> String {
+    fn option_text_lang(&self, row: &ShaderOptionRow, lang: UiLang) -> String {
         match &row.kind {
             ShaderOptionKind::Toggle { .. } => {
                 if self.option_value(&row.key).flatten().is_some() {
-                    self.label("shader.on", "On").to_owned()
+                    self.label("shader.on", tr(lang, "On", "オン")).to_owned()
                 } else {
-                    self.label("shader.off", "Off").to_owned()
+                    self.label("shader.off", tr(lang, "Off", "オフ")).to_owned()
                 }
             }
             ShaderOptionKind::Slider { .. } | ShaderOptionKind::Cycle { .. } => {
@@ -451,45 +453,77 @@ impl ShaderPackScreenState {
     /// Render screen content as the existing draw-list primitives, together
     /// with hit regions. Rows scroll automatically to the keyboard focus.
     pub fn render(&self, width: u32, height: u32) -> (UiDrawList, Vec<ShaderScreenHitRegion>) {
+        self.render_with_atlas(width, height, UiLang::En, None)
+    }
+
+    /// Render screen content with localized fallback labels and Vanilla 1.21.1
+    /// button sprites when `atlas` is packed.
+    pub fn render_with_atlas(
+        &self,
+        width: u32,
+        height: u32,
+        lang: UiLang,
+        atlas: Option<&GuiSpriteAtlas>,
+    ) -> (UiDrawList, Vec<ShaderScreenHitRegion>) {
         let mut draw = UiDrawList::new();
         let mut hits = Vec::new();
         if width < 80 || height < 120 {
             return (draw, hits);
         }
+        let paint_btn = |draw: &mut UiDrawList, rect: UiRect, highlighted: bool, fallback: UiColor| {
+            let sprite = if highlighted {
+                SpriteId::ButtonHighlighted
+            } else {
+                SpriteId::Button
+            };
+            if atlas.is_some_and(|a| a.has(sprite)) {
+                draw.sprite_scaled(rect, sprite, 1);
+            } else {
+                draw.fill_rect(rect, fallback);
+                draw.border_rect(rect, palette::BUTTON_BORDER, 1);
+            }
+        };
         let w = width.min(i32::MAX as u32) as i32;
         let h = height.min(i32::MAX as u32) as i32;
         let left = 20;
         let right = w - 20;
         let panel_w = (right - left).max(1) as u32;
-        draw.fill_rect(UiRect::new(0, 0, width, height), palette::BACKGROUND_TOP);
+        draw.fill_rect(UiRect::new(0, 0, width, height), UiColor::rgba(16, 16, 16, 200));
         draw.fill_rect(
             UiRect::new(left, 12, panel_w, (h - 24) as u32),
-            palette::PANEL,
+            UiColor::rgba(24, 24, 28, 224),
         );
         draw.border_rect(
             UiRect::new(left, 12, panel_w, (h - 24) as u32),
             palette::PANEL_BORDER,
             1,
         );
-        draw.text(
+        draw.text_shadowed(
             left + 12,
             24,
             2,
             palette::TEXT,
             fit_text(
-                self.label("shader.title", "Shader Packs"),
+                self.label("shader.title", tr(lang, "Shader Packs", "シェーダーパック")),
                 (panel_w.saturating_sub(24) / 16) as usize,
             ),
         );
 
         let Some(pack) = self.selected() else {
-            draw.text(
+            draw.text_shadowed(
                 left + 12,
                 65,
                 1,
                 palette::TEXT_DIM,
                 fit_text(
-                    self.label("shader.empty", "No shader packs available"),
+                    self.label(
+                        "shader.empty",
+                        tr(
+                            lang,
+                            "No shader packs available",
+                            "利用可能なシェーダーパックがありません",
+                        ),
+                    ),
                     (panel_w.saturating_sub(24) / 8) as usize,
                 ),
             );
@@ -497,15 +531,15 @@ impl ShaderPackScreenState {
         };
 
         let strip = UiRect::new(left + 12, 55, panel_w.saturating_sub(24), 32);
-        draw.fill_rect(strip, palette::BUTTON);
+        paint_btn(&mut draw, strip, false, palette::BUTTON);
         // Cycle arrows need 68px inside the strip; below that they would
         // overlap each other or fall outside the panel.
         let show_arrows = strip.w >= 80;
         if show_arrows {
             let prev = UiRect::new(strip.x, strip.y, 34, strip.h);
             let next = UiRect::new(strip.right() - 34, strip.y, 34, strip.h);
-            draw.text(prev.x + 10, prev.y + 11, 1, palette::TEXT, "<");
-            draw.text(next.x + 10, next.y + 11, 1, palette::TEXT, ">");
+            draw.text_shadowed(prev.x + 10, prev.y + 11, 1, palette::TEXT, "<");
+            draw.text_shadowed(next.x + 10, next.y + 11, 1, palette::TEXT, ">");
             if self.packs.len() > 1 {
                 let selected = self.selected_pack.unwrap_or(0);
                 hits.push(ShaderScreenHitRegion {
@@ -521,7 +555,7 @@ impl ShaderPackScreenState {
             }
         }
         let title_x = strip.x + if show_arrows { 46 } else { 10 };
-        draw.text(
+        draw.text_shadowed(
             title_x,
             strip.y + 11,
             1,
@@ -541,17 +575,23 @@ impl ShaderPackScreenState {
                 .profile
                 .as_ref()
                 .map(|name| self.label(&format!("profile.{name}"), name))
-                .unwrap_or_else(|| self.label("shader.profile.default", "Default"));
+                .unwrap_or_else(|| {
+                    self.label("shader.profile.default", tr(lang, "Default", "デフォルト"))
+                });
             let profile_rect = UiRect::new(left + 12, y, panel_w.saturating_sub(24), 30);
-            draw.fill_rect(profile_rect, palette::BUTTON);
+            paint_btn(&mut draw, profile_rect, false, palette::BUTTON);
             let profile_arrows = profile_rect.w >= 92;
-            draw.text(
+            draw.text_shadowed(
                 profile_rect.x + 10,
                 y + 9,
                 1,
                 palette::TEXT,
                 fit_text(
-                    &format!("{}: {}", self.label("shader.profile", "Profile"), title),
+                    &format!(
+                        "{}: {}",
+                        self.label("shader.profile", tr(lang, "Profile", "プロファイル")),
+                        title
+                    ),
                     (profile_rect.w.saturating_sub(if profile_arrows { 78 } else { 20 }) / 8)
                         as usize,
                 ),
@@ -559,8 +599,8 @@ impl ShaderPackScreenState {
             if profile_arrows {
                 let prev = UiRect::new(profile_rect.right() - 68, y, 34, 30);
                 let next = UiRect::new(profile_rect.right() - 34, y, 34, 30);
-                draw.text(prev.x + 11, y + 9, 1, palette::TEXT, "<");
-                draw.text(next.x + 11, y + 9, 1, palette::TEXT, ">");
+                draw.text_shadowed(prev.x + 11, y + 9, 1, palette::TEXT, "<");
+                draw.text_shadowed(next.x + 11, y + 9, 1, palette::TEXT, ">");
                 hits.push(ShaderScreenHitRegion {
                     rect: prev,
                     target: ShaderScreenHitTarget::PreviousProfile,
@@ -575,7 +615,7 @@ impl ShaderPackScreenState {
         if pack.falls_back_to_builtin && y + 42 <= footer_y - 6 {
             let banner = UiRect::new(left + 12, y, panel_w.saturating_sub(24), 42);
             draw.fill_rect(banner, UiColor::rgb(85, 60, 23));
-            draw.text(
+            draw.text_shadowed(
                 banner.x + 8,
                 banner.y + 8,
                 1,
@@ -583,18 +623,29 @@ impl ShaderPackScreenState {
                 fit_text(
                     self.label(
                         "shader.fallback",
-                        "This pack cannot run on your graphics device.",
+                        tr(
+                            lang,
+                            "This pack cannot run on your graphics device.",
+                            "このパックはお使いのGPUでは動作しません。",
+                        ),
                     ),
                     (banner.w.saturating_sub(16) / 8) as usize,
                 ),
             );
-            draw.text(
+            draw.text_shadowed(
                 banner.x + 8,
                 banner.y + 23,
                 1,
                 palette::TEXT,
                 fit_text(
-                    self.label("shader.fallback.detail", "Using built-in graphics instead."),
+                    self.label(
+                        "shader.fallback.detail",
+                        tr(
+                            lang,
+                            "Using built-in graphics instead.",
+                            "代わりに内蔵グラフィックスを使用します。",
+                        ),
+                    ),
                     (banner.w.saturating_sub(16) / 8) as usize,
                 ),
             );
@@ -602,7 +653,7 @@ impl ShaderPackScreenState {
         }
         if self.active_screen().is_some() && y + 26 <= footer_y - 6 && right - 68 >= left + 12 {
             let screen = self.active_screen().unwrap_or_default();
-            draw.text(
+            draw.text_shadowed(
                 left + 12,
                 y + 6,
                 1,
@@ -613,13 +664,13 @@ impl ShaderPackScreenState {
                 ),
             );
             let rect = UiRect::new(right - 68, y, 56, 26);
-            draw.fill_rect(rect, palette::BUTTON);
-            draw.text(
+            paint_btn(&mut draw, rect, false, palette::BUTTON);
+            draw.text_shadowed(
                 rect.x + 8,
                 y + 9,
                 1,
                 palette::TEXT,
-                fit_text(self.label("shader.back", "Back"), 5),
+                fit_text(self.label("shader.back", tr(lang, "Back", "戻る")), 5),
             );
             hits.push(ShaderScreenHitRegion {
                 rect,
@@ -636,9 +687,12 @@ impl ShaderPackScreenState {
             .saturating_sub(visible_count.saturating_sub(1));
         for (index, row) in rows.iter().enumerate().skip(offset).take(visible_count) {
             let rect = UiRect::new(left + 12, y, panel_w.saturating_sub(24), 32);
-            draw.fill_rect(
+            let focused = index == self.focused_row;
+            paint_btn(
+                &mut draw,
                 rect,
-                if index == self.focused_row {
+                focused,
+                if focused {
                     palette::BUTTON_HOVER
                 } else {
                     palette::BUTTON
@@ -653,7 +707,7 @@ impl ShaderPackScreenState {
             // The right-side value+stepper chrome needs ~140px; on
             // narrow panels it collapses so nothing clips outside.
             let chrome = rect.w >= 160;
-            draw.text(
+            draw.text_shadowed(
                 rect.x + 10,
                 y + 12,
                 1,
@@ -664,8 +718,8 @@ impl ShaderPackScreenState {
                 ),
             );
             if chrome {
-                let value = self.option_text(row);
-                draw.text(
+                let value = self.option_text_lang(row, lang);
+                draw.text_shadowed(
                     rect.right() - 112,
                     y + 12,
                     1,
@@ -685,8 +739,8 @@ impl ShaderPackScreenState {
                     if chrome {
                         let step_left = UiRect::new(rect.right() - 128, y, 20, 32);
                         let step_right = UiRect::new(rect.right() - 22, y, 22, 32);
-                        draw.text(step_left.x + 6, y + 12, 1, palette::TEXT, "<");
-                        draw.text(step_right.x + 6, y + 12, 1, palette::TEXT, ">");
+                        draw.text_shadowed(step_left.x + 6, y + 12, 1, palette::TEXT, "<");
+                        draw.text_shadowed(step_right.x + 6, y + 12, 1, palette::TEXT, ">");
                         hits.push(ShaderScreenHitRegion {
                             rect: step_left,
                             target: ShaderScreenHitTarget::Step(row.key.clone(), -1),
@@ -718,25 +772,25 @@ impl ShaderPackScreenState {
         let half = panel_w.saturating_sub(36) / 2;
         let apply = UiRect::new(left + 12, footer_y, half, 32);
         let reset = UiRect::new(apply.right() + 12, footer_y, half, 32);
-        draw.fill_rect(apply, palette::ACCENT);
-        draw.fill_rect(reset, palette::BUTTON);
-        draw.text(
+        paint_btn(&mut draw, apply, true, palette::ACCENT);
+        paint_btn(&mut draw, reset, false, palette::BUTTON);
+        draw.text_shadowed(
             apply.x + 12,
             footer_y + 11,
             1,
             palette::TEXT,
             fit_text(
-                self.label("shader.apply", "Apply"),
+                self.label("shader.apply", tr(lang, "Apply", "適用")),
                 (half.saturating_sub(16) / 8) as usize,
             ),
         );
-        draw.text(
+        draw.text_shadowed(
             reset.x + 12,
             footer_y + 11,
             1,
             palette::TEXT,
             fit_text(
-                self.label("shader.reset", "Reset"),
+                self.label("shader.reset", tr(lang, "Reset", "リセット")),
                 (half.saturating_sub(16) / 8) as usize,
             ),
         );

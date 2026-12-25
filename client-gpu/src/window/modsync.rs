@@ -1254,12 +1254,36 @@ impl GpuApp {
             return;
         }
         self.last_mod_sync_root_fp = Some(fp);
+        let mut pending = Vec::with_capacity(
+            diff.added.len() + diff.updated.len() + diff.removed.len(),
+        );
+        for entry in &diff.added {
+            pending.push(megu_ui::state::ModSyncEntry::added(
+                &entry.file_name,
+                &entry.sha256_hex,
+            ));
+        }
+        for entry in &diff.updated {
+            pending.push(megu_ui::state::ModSyncEntry {
+                name: entry.file_name.clone(),
+                sha256_hex: entry.sha256_hex.clone(),
+                change: megu_ui::state::ModSyncChange::Updated,
+            });
+        }
+        for name in &diff.removed {
+            pending.push(megu_ui::state::ModSyncEntry {
+                name: name.clone(),
+                sha256_hex: String::new(),
+                change: megu_ui::state::ModSyncChange::Removed,
+            });
+        }
         let body = format!(
             "+{} mods / ~{} updates / -{} local mods",
             diff.added.len(),
             diff.updated.len(),
             diff.removed.len()
         );
+        self.ui.pending_mod_sync = pending;
         self.ui.push_toast(
             megu_ui::qol_helpers::ToastKind::Warning,
             if self.ui.lang() == megu_ui::state::UiLang::Ja {
@@ -1270,6 +1294,9 @@ impl GpuApp {
             &body,
         );
         self.status_line(format!("Server mod sync mismatch: {body}"));
+        if self.ui.screen == Screen::InGameHud && !self.ui.pending_mod_sync.is_empty() {
+            self.transition_to_ui_screen(Screen::ModSyncConsent);
+        }
     }
 
     /// Locale changes are immediate: vanilla language tables, the generated

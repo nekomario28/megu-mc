@@ -11,7 +11,6 @@ use super::*;
 
 pub(crate) fn command_block(ctx: &mut Ctx) {
     ctx.menu_background();
-    let lang = ctx.lang;
     let cx = ctx.w / 2;
     let state = &ctx.state.command_block;
 
@@ -20,11 +19,21 @@ pub(crate) fn command_block(ctx: &mut Ctx) {
         16,
         1,
         pal::TEXT,
-        tr(lang, "Set Console Command for Block", "コマンドブロックの設定"),
+        ctx.vtr(
+            "advMode.setCommand",
+            "Set Console Command for Block",
+            "ブロックのコンソールコマンドを設定",
+        ),
     );
     let fw = 300.min(ctx.w - 16).max(120);
     let x0 = cx - fw / 2;
-    ctx.text(x0, 38, 1, pal::TEXT_DIM, tr(lang, "Console Command", "コンソールコマンド"));
+    ctx.text(
+        x0,
+        38,
+        1,
+        pal::TEXT_DIM,
+        ctx.vtr("advMode.command", "Console Command", "コンソールコマンド"),
+    );
     ctx.textfield(
         WidgetId::CommandBlockInput,
         lr(x0, 50, fw, 20),
@@ -39,7 +48,7 @@ pub(crate) fn command_block(ctx: &mut Ctx) {
             78,
             1,
             pal::TEXT_DIM,
-            tr(lang, "Previous Output", "前回の出力"),
+            ctx.vtr("advMode.previousOutput", "Previous Output", "前回の出力"),
         );
         let out_w = (fw - 24).max(60);
         ctx.panel(x0, 90, out_w, 20);
@@ -71,15 +80,21 @@ pub(crate) fn command_block(ctx: &mut Ctx) {
     let col_w = ((fw - 8) / 3).max(40);
     let row_y = 122.min(ctx.h - 56).max(114);
     let mode_label = match state.mode {
-        crate::state::CommandBlockMode::Impulse => tr(lang, "Impulse", "インパルス"),
-        crate::state::CommandBlockMode::Chain => tr(lang, "Chain", "チェーン"),
-        crate::state::CommandBlockMode::Repeat => tr(lang, "Repeat", "リピート"),
+        crate::state::CommandBlockMode::Impulse => {
+            ctx.vtr("advMode.mode.redstone", "Impulse", "インパルス")
+        }
+        crate::state::CommandBlockMode::Chain => {
+            ctx.vtr("advMode.mode.sequence", "Chain", "チェーン")
+        }
+        crate::state::CommandBlockMode::Repeat => {
+            ctx.vtr("advMode.mode.auto", "Repeat", "リピート")
+        }
     };
     ctx.btn(WidgetId::CommandBlockMode, lr(x0, row_y, col_w, 20), mode_label);
     let cond_label = if state.conditional {
-        tr(lang, "Conditional", "じょうけんあり")
+        ctx.vtr("advMode.mode.conditional", "Conditional", "じょうけんあり")
     } else {
-        tr(lang, "Unconditional", "じょうけんなし")
+        ctx.vtr("advMode.mode.unconditional", "Unconditional", "じょうけんなし")
     };
     ctx.btn(
         WidgetId::CommandBlockConditional,
@@ -87,9 +102,13 @@ pub(crate) fn command_block(ctx: &mut Ctx) {
         cond_label,
     );
     let active_label = if state.always_active {
-        tr(lang, "Always Active", "常時実行")
+        ctx.vtr("advMode.mode.autoexec.bat", "Always Active", "常時実行")
     } else {
-        tr(lang, "Needs Redstone", "レッドストーンが必要")
+        ctx.vtr(
+            "advMode.mode.redstoneTriggered",
+            "Needs Redstone",
+            "レッドストーン",
+        )
     };
     ctx.btn(
         WidgetId::CommandBlockAlwaysActive,

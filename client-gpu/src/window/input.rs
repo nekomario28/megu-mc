@@ -1052,7 +1052,7 @@ impl GpuApp {
                 );
                 // Vanilla opens client-side editor screens directly when right-clicking
                 // operator technical blocks (Command/Structure/Jigsaw) without sneaking.
-                let opened_block_editor = if !self.keys.down {
+                let tech_block = if !self.keys.down {
                     let raw_name = live.block_name_at(hit.block_pos);
                     let base_name = raw_name
                         .split('[')
@@ -1061,45 +1061,43 @@ impl GpuApp {
                         .strip_prefix("minecraft:")
                         .unwrap_or(raw_name.as_str());
                     match base_name {
-                        "command_block" => {
+                        "command_block" => Some(0u8),
+                        "repeating_command_block" => Some(1u8),
+                        "chain_command_block" => Some(2u8),
+                        "structure_block" => Some(3u8),
+                        "jigsaw" => Some(4u8),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(kind) = tech_block {
+                    self.close_all_gameplay_modals();
+                    match kind {
+                        0 | 1 | 2 => {
                             let mut state = megu_ui::state::CommandBlockState::default();
                             state.block_pos = hit.block_pos;
-                            state.mode = megu_ui::state::CommandBlockMode::Impulse;
+                            state.mode = match kind {
+                                1 => megu_ui::state::CommandBlockMode::Repeat,
+                                2 => megu_ui::state::CommandBlockMode::Chain,
+                                _ => megu_ui::state::CommandBlockMode::Impulse,
+                            };
                             self.ui.open_command_block(state);
-                            true
+                            debug_assert_eq!(self.ui.screen, Screen::CommandBlock);
                         }
-                        "repeating_command_block" => {
-                            let mut state = megu_ui::state::CommandBlockState::default();
-                            state.block_pos = hit.block_pos;
-                            state.mode = megu_ui::state::CommandBlockMode::Repeat;
-                            self.ui.open_command_block(state);
-                            true
-                        }
-                        "chain_command_block" => {
-                            let mut state = megu_ui::state::CommandBlockState::default();
-                            state.block_pos = hit.block_pos;
-                            state.mode = megu_ui::state::CommandBlockMode::Chain;
-                            self.ui.open_command_block(state);
-                            true
-                        }
-                        "structure_block" => {
+                        3 => {
                             let mut state = megu_ui::state::StructureBlockState::default();
                             state.block_pos = hit.block_pos;
                             self.ui.open_structure_block(state);
-                            true
+                            debug_assert_eq!(self.ui.screen, Screen::StructureBlock);
                         }
-                        "jigsaw" => {
+                        _ => {
                             let mut state = megu_ui::state::JigsawBlockState::default();
                             state.block_pos = hit.block_pos;
                             self.ui.open_jigsaw_block(state);
-                            true
+                            debug_assert_eq!(self.ui.screen, Screen::JigsawBlock);
                         }
-                        _ => false,
                     }
-                } else {
-                    false
-                };
-                if opened_block_editor {
                     self.set_cursor_grab(false);
                 } else {
                     // Starts (and swings) the held-item use for this hand.

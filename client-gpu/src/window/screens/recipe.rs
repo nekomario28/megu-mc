@@ -268,7 +268,15 @@ impl GpuApp {
         let mut tabs = vec![RecipeBookTab::all(lang)];
         for id in ids {
             if book.entries.iter().any(|entry| entry.tab == id) {
-                let label = crate::recipe_ingest::humanize_id(&id);
+                let label = match (lang, id.as_str()) {
+                    (megu_ui::state::UiLang::Ja, "equipment") => "装備".to_owned(),
+                    (megu_ui::state::UiLang::Ja, "building") => "建築".to_owned(),
+                    (megu_ui::state::UiLang::Ja, "misc") => "その他".to_owned(),
+                    (megu_ui::state::UiLang::Ja, "redstone") => "レッドストーン".to_owned(),
+                    (megu_ui::state::UiLang::Ja, "food") => "食料".to_owned(),
+                    (megu_ui::state::UiLang::Ja, "blocks") => "ブロック".to_owned(),
+                    _ => crate::recipe_ingest::humanize_id(&id),
+                };
                 tabs.push(RecipeBookTab { id, label });
             }
         }

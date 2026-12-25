@@ -691,7 +691,8 @@ LIVE_CLIENT_MODULE_CONTRACTS = {
     "third_person_held_item_chain": "third-person held-item chain",
     "lightning_bolt_quads_into": "lightning bolt quad emission",
     "end_crystal_beam_quads": "end crystal beam quad emission",
-    "step_particle_20hz_with_collision": "20 Hz step particle emission",
+    "tint_terrain_particle_quads_with_world_light":
+        "world-light terrain particle tinting",
     "cape_visible": "cape visibility predicate",
     "armor_trim_slots": "armor trim slot resolution",
     "BlockEntityVisualSnapshot": "block-entity visual snapshot",

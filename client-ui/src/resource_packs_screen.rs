@@ -95,9 +95,10 @@ const MENU_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 64);
 /// `AbstractSelectionList`'s `menu_list_background` behind each column
 /// list, `rgba(0, 0, 0, 112)`.
 const LIST_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 112);
-/// `PackSelectionScreen` prints a pack's description — and the
-/// `pack.dropInfo` hint — with style `0x808080`.
-const DESCRIPTION_TEXT: UiColor = UiColor::rgb(128, 128, 128);
+/// `PackSelectionScreen` prints pack descriptions and the `pack.dropInfo`
+/// header subtitle in `0xA0A0A0` with drop shadow so text stays legible over
+/// blurred daytime skies.
+const DESCRIPTION_TEXT: UiColor = UiColor::rgb(160, 160, 160);
 
 // ---------------------------------------------------------------------------
 // Vanilla sprite ids
@@ -716,7 +717,7 @@ impl ResourcePacksState {
         // `pack.dropInfo` stays inside the header band: clipped to the frame
         // width, centred, one line above the list separators.
         let hint = clip_to_width(hint, frame.px(frame.w - 8.0).max(0) as u32, frame.scale);
-        out.text(
+        out.text_shadowed(
             frame.centered_x(&hint, frame.scale),
             frame.px(20.0),
             frame.scale,
@@ -787,7 +788,7 @@ impl ResourcePacksState {
             frame.scale,
         );
         let title_w = text_width(&title, frame.scale);
-        out.text(
+        out.text_shadowed(
             frame.px(column_x) + (frame.px(frame.col_width()) - title_w as i32) / 2,
             frame.px(frame.list_top() + 2.0),
             frame.scale,
@@ -869,7 +870,7 @@ impl ResourcePacksState {
         }
         let text_x = row.x + frame.px(TITLE_DX);
         let text_w = (row.right() - frame.px(ARROW_BOX) - text_x).max(frame.px(8.0)) as u32;
-        out.text(
+        out.text_shadowed(
             text_x,
             row.y + frame.px(TITLE_DY),
             frame.scale,
@@ -883,7 +884,7 @@ impl ResourcePacksState {
             let lines = wrap_lines(&pack.description, text_w, frame.scale, 1);
             let next_line = lines.len();
             for (line, text) in lines.into_iter().enumerate() {
-                out.text(
+                out.text_shadowed(
                     text_x,
                     row.y + frame.px(DESCRIPTION_DY + DESCRIPTION_PITCH * line as f32),
                     frame.scale,
@@ -891,7 +892,7 @@ impl ResourcePacksState {
                     text,
                 );
             }
-            out.text(
+            out.text_shadowed(
                 text_x,
                 row.y + frame.px(DESCRIPTION_DY + DESCRIPTION_PITCH * next_line as f32),
                 frame.scale,
@@ -904,7 +905,7 @@ impl ResourcePacksState {
                     .into_iter()
                     .enumerate()
             {
-                out.text(
+                out.text_shadowed(
                     text_x,
                     row.y + frame.px(DESCRIPTION_DY + DESCRIPTION_PITCH * line as f32),
                     frame.scale,

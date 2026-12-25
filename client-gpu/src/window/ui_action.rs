@@ -131,6 +131,35 @@ impl GpuApp {
             UiAction::JoinServer { address, port } => {
                 self.connect_to(address.clone(), *port);
             }
+            UiAction::ApplyModSync(entries) => {
+                let count = entries.len();
+                self.status_line(format!("Server mod sync accepted ({count} entries)"));
+                self.ui.push_toast(
+                    megu_ui::qol_helpers::ToastKind::Info,
+                    if self.ui.lang() == megu_ui::state::UiLang::Ja {
+                        "サーバーMod同期を承認しました"
+                    } else {
+                        "Server mod sync accepted"
+                    },
+                    &format!("{count} entries"),
+                );
+                if self.live.is_some() {
+                    self.ui.navigate(Screen::InGameHud);
+                    self.maybe_regrab();
+                } else {
+                    self.ui.go_title();
+                }
+            }
+            UiAction::DeclineModSync => {
+                self.ui.pending_mod_sync.clear();
+                self.status_line("Server mod sync declined");
+                if self.live.is_some() {
+                    self.ui.navigate(Screen::InGameHud);
+                    self.maybe_regrab();
+                } else {
+                    self.ui.go_title();
+                }
+            }
             UiAction::ConfirmModSyncDownload => self.start_mod_sync_download(),
             UiAction::CancelModSync => {
                 self.mod_sync_generation = self.mod_sync_generation.wrapping_add(1);
