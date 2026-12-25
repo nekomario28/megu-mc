@@ -684,6 +684,9 @@ impl LiveSession {
                     if let Err(err) = renderer.set_block_state_face_sprites(&refs) {
                         eprintln!("megu-client assets: state sprite table failed: {err}");
                     }
+                    self.lod_state_palette =
+                        extract_lod_state_palette(&pixels.atlas, &assignments);
+                    self.lod_palette_epoch = self.lod_palette_epoch.wrapping_add(1);
                     let animated = renderer.set_atlas_animations(
                         &meta.animations,
                         &pixels.atlas,
@@ -811,4 +814,120 @@ impl LiveSession {
             self.world.blocks.set_biome_colormap(map);
         }
     }
+}
+
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = f32::from(v) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_u8(x: f32) -> u8 {
+    let c = x.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Extract alpha-weighted average sRGB top & side colors for every bound block
+/// state directly from the loaded [`PackedAtlas`] pixels. Zero hardcoded block
+/// color tables — works identically across Vanilla, resource packs, and mods.
+pub(in crate::live_session) fn extract_lod_state_palette(
+    atlas: &megu_client_mesh::PackedAtlas,
+    assignments: &[(u32, [Option<String>; 6], u8)],
+) -> HashMap<u32, LodStatePaletteEntry> {
+    let mut sprite_rgb: HashMap<&str, [u8; 3]> = HashMap::with_capacity(atlas.placements.len());
+    let stride = atlas.width as usize;
+    for (name, p) in &atlas.placements {
+        if p.width == 0 || p.height == 0 {
+            continue;
+        }
+        let sample_h = p.height.min(p.width.max(1));
+        let mut r_sum = 0.0f64;
+        let mut g_sum = 0.0f64;
+        let mut b_sum = 0.0f64;
+        let mut w_sum = 0.0f64;
+        for dy in 0..sample_h {
+            let y = (p.y + dy) as usize;
+            if y >= atlas.height as usize {
+                break;
+            }
+            for dx in 0..p.width {
+                let x = (p.x + dx) as usize;
+                if x >= stride {
+                    break;
+                }
+                let idx = (y * stride + x) * 4;
+                if idx + 3 >= atlas.rgba.len() {
+                    continue;
+                }
+                let a = f64::from(atlas.rgba[idx + 3]) / 255.0;
+                if a <= 0.05 {
+                    continue;
+                }
+                r_sum += f64::from(srgb_u8_to_linear(atlas.rgba[idx])) * a;
+                g_sum += f64::from(srgb_u8_to_linear(atlas.rgba[idx + 1])) * a;
+                b_sum += f64::from(srgb_u8_to_linear(atlas.rgba[idx + 2])) * a;
+                w_sum += a;
+            }
+        }
+        if w_sum > 0.0 {
+            sprite_rgb.insert(
+                name.as_str(),
+                [
+                    linear_to_srgb_u8((r_sum / w_sum) as f32),
+                    linear_to_srgb_u8((g_sum / w_sum) as f32),
+                    linear_to_srgb_u8((b_sum / w_sum) as f32),
+                ],
+            );
+        }
+    }
+
+    let lookup = |name: &str| -> Option<[u8; 3]> {
+        if let Some(&rgb) = sprite_rgb.get(name) {
+            return Some(rgb);
+        }
+        if let Some((_, path)) = name.split_once(':') {
+            if let Some(&rgb) = sprite_rgb.get(path) {
+                return Some(rgb);
+            }
+        } else {
+            let prefixed = format!("minecraft:{name}");
+            if let Some(&rgb) = sprite_rgb.get(prefixed.as_str()) {
+                return Some(rgb);
+            }
+        }
+        None
+    };
+
+    let mut out = HashMap::with_capacity(assignments.len());
+    for (state_id, faces, flags) in assignments {
+        let face_rgb = |slot: usize| faces[slot].as_deref().and_then(lookup);
+        let fallback = (0..6).find_map(face_rgb);
+        let Some(top_rgb) = face_rgb(1).or(fallback) else {
+            continue;
+        };
+        let side_rgb = face_rgb(2)
+            .or_else(|| face_rgb(3))
+            .or_else(|| face_rgb(4))
+            .or_else(|| face_rgb(5))
+            .unwrap_or(top_rgb);
+        out.insert(
+            *state_id,
+            LodStatePaletteEntry {
+                top_rgb,
+                side_rgb,
+                side_untinted: (*flags & FACE_TINT_GRASS_TOP) != 0,
+            },
+        );
+    }
+    out
 }

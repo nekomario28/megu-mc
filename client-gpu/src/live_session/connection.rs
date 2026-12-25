@@ -436,30 +436,57 @@ pub(in crate::live_session) fn run_connection(
     // chunk-batch-ack timeout. Forwarding therefore goes through a bounded
     // overflow queue instead of a blocking channel send.
     let mut pending: VecDeque<WorkerMessage> = VecDeque::new();
-    let mut deferred_chunk_ack: Option<f32> = None;
+    let mut pending_chunks: usize = 0;
+    // Strict 1:1 queue of deferred `ChunkBatchFinished` acknowledgements:
+    // overwriting into a single `Option` would leave server `ChunkFeedback::unacked`
+    // permanently >= 1 and trigger `chunk batch acknowledgement timeout` (15 s).
+    let mut deferred_chunk_acks: VecDeque<(f32, Instant)> = VecDeque::new();
     const PENDING_CAP: usize = 32_768;
-    const CHUNK_ACK_PAUSE_THRESHOLD: usize = 64;
-    const CHUNK_ACK_RESUME_THRESHOLD: usize = 32;
-    let enqueue =
-        |pending: &mut VecDeque<WorkerMessage>, msg: WorkerMessage| -> Result<(), String> {
-            if pending.is_empty() {
-                match tx.try_send(msg) {
-                    Ok(()) => return Ok(()),
-                    Err(TrySendError::Full(msg)) => pending.push_back(msg),
-                    Err(TrySendError::Disconnected(_)) => return Ok(()),
+    const CHUNK_ACK_PAUSE_THRESHOLD: usize = 32;
+    const CHUNK_ACK_RESUME_THRESHOLD: usize = 16;
+    const CHUNK_ACK_MAX_DEFER: Duration = Duration::from_secs(2);
+    let is_chunk_msg = |msg: &WorkerMessage| {
+        matches!(
+            msg,
+            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::ChunkData(_)))
+        )
+    };
+    let enqueue = |pending: &mut VecDeque<WorkerMessage>,
+                   pending_chunks: &mut usize,
+                   msg: WorkerMessage|
+     -> Result<(), String> {
+        let chunk = is_chunk_msg(&msg);
+        if pending.is_empty() {
+            match tx.try_send(msg) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(msg)) => {
+                    pending.push_back(msg);
+                    if chunk {
+                        *pending_chunks += 1;
+                    }
                 }
-            } else {
-                pending.push_back(msg);
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
-            if pending.len() > PENDING_CAP {
-                return Err("render thread stalled: net→render backlog exceeded cap".to_string());
+        } else {
+            pending.push_back(msg);
+            if chunk {
+                *pending_chunks += 1;
             }
-            Ok(())
-        };
+        }
+        if pending.len() > PENDING_CAP {
+            return Err("render thread stalled: net→render backlog exceeded cap".to_string());
+        }
+        Ok(())
+    };
     loop {
         while let Some(msg) = pending.pop_front() {
+            let chunk = is_chunk_msg(&msg);
             match tx.try_send(msg) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if chunk {
+                        pending_chunks = pending_chunks.saturating_sub(1);
+                    }
+                }
                 Err(TrySendError::Full(msg)) => {
                     pending.push_front(msg);
                     break;
@@ -467,11 +494,18 @@ pub(in crate::live_session) fn run_connection(
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
         }
-        // True main-thread backpressure: resume a deferred chunk-batch ack once
-        // the render thread has drained the backlog below the low-water mark.
-        if pending.len() < CHUNK_ACK_RESUME_THRESHOLD {
-            if let Some(desired) = deferred_chunk_ack.take() {
+        // True main-thread backpressure: resume deferred chunk-batch acks 1:1
+        // once chunk backlog drains below the low-water mark, or before the
+        // server's 15 s `ACK_TIMEOUT` can fire (with minimum desired rate `1.0`).
+        while let Some(&(desired, queued_at)) = deferred_chunk_acks.front() {
+            if pending_chunks < CHUNK_ACK_RESUME_THRESHOLD {
+                deferred_chunk_acks.pop_front();
                 client.send_chunk_batch_received(desired)?;
+            } else if queued_at.elapsed() >= CHUNK_ACK_MAX_DEFER {
+                deferred_chunk_acks.pop_front();
+                client.send_chunk_batch_received(1.0)?;
+            } else {
+                break;
             }
         }
         loop {
@@ -776,6 +810,7 @@ pub(in crate::live_session) fn run_connection(
                 client.send_pong(id)?;
                 enqueue(
                     &mut pending,
+                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::Ping(id))),
                 )?;
             }
@@ -787,6 +822,7 @@ pub(in crate::live_session) fn run_connection(
                 client.send_cookie_response(&key)?;
                 enqueue(
                     &mut pending,
+                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::CookieRequest(key))),
                 )?;
             }
@@ -813,15 +849,15 @@ pub(in crate::live_session) fn run_connection(
                 }
                 let desired =
                     (25_000_000.0 / chunk_batch_ns_per_chunk.max(1.0)).clamp(1.0, 64.0) as f32;
-                if pending.len() >= CHUNK_ACK_PAUSE_THRESHOLD {
-                    // Render thread is already busy ingesting earlier batches:
-                    // hold the ack until backlog drains below low-water mark so
-                    // localhost singleplayer cannot flood past PENDING_CAP.
-                    deferred_chunk_ack = Some(desired.min(8.0));
+                if pending_chunks >= CHUNK_ACK_PAUSE_THRESHOLD || !deferred_chunk_acks.is_empty() {
+                    // Render thread is already busy ingesting earlier chunk batches:
+                    // queue this batch's 1:1 ack so localhost singleplayer cannot
+                    // flood past PENDING_CAP while never dropping an ack.
+                    deferred_chunk_acks.push_back((desired.min(8.0), Instant::now()));
                 } else {
-                    let pressure = 1.0 - (pending.len() as f32 / CHUNK_ACK_PAUSE_THRESHOLD as f32);
-                    let paced = (desired * pressure.clamp(0.15, 1.0)).clamp(1.0, 64.0);
-                    deferred_chunk_ack = None;
+                    let pressure =
+                        1.0 - (pending_chunks as f32 / CHUNK_ACK_PAUSE_THRESHOLD as f32);
+                    let paced = (desired * pressure.clamp(0.25, 1.0)).clamp(1.0, 64.0);
                     client.send_chunk_batch_received(paced)?;
                 }
             }
@@ -837,6 +873,7 @@ pub(in crate::live_session) fn run_connection(
                 )?;
                 enqueue(
                     &mut pending,
+                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::Teleport(
                         teleport.clone(),
                     ))),
@@ -859,6 +896,7 @@ pub(in crate::live_session) fn run_connection(
                 }
                 enqueue(
                     &mut pending,
+                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(event)),
                 )?;
             }
@@ -874,6 +912,7 @@ pub(in crate::live_session) fn run_connection(
                 }
                 enqueue(
                     &mut pending,
+                    &mut pending_chunks,
                     WorkerMessage::Respawn {
                         event: ClientPlayEvent::Play(event),
                         data_kept,
@@ -892,6 +931,7 @@ pub(in crate::live_session) fn run_connection(
                     .filter(|event| event.overlay == overlay);
                 enqueue(
                     &mut pending,
+                    &mut pending_chunks,
                     WorkerMessage::ChatLine {
                         text,
                         overlay,
@@ -899,7 +939,7 @@ pub(in crate::live_session) fn run_connection(
                     },
                 )?;
             }
-            Some(event) => enqueue(&mut pending, WorkerMessage::Play(event))?,
+            Some(event) => enqueue(&mut pending, &mut pending_chunks, WorkerMessage::Play(event))?,
             None => {}
         }
         // Any `system_chat` component whose event was consumed elsewhere (an
@@ -908,14 +948,22 @@ pub(in crate::live_session) fn run_connection(
         // stale component.
         client.chat_events.clear();
         for event in client.sound_events.drain(..) {
-            enqueue(&mut pending, WorkerMessage::Sound(event))?;
+            enqueue(&mut pending, &mut pending_chunks, WorkerMessage::Sound(event))?;
         }
         for event in client.stop_sound_events.drain(..) {
-            enqueue(&mut pending, WorkerMessage::StopSound(event))?;
+            enqueue(
+                &mut pending,
+                &mut pending_chunks,
+                WorkerMessage::StopSound(event),
+            )?;
         }
         if last_world_flat != Some(client.is_flat) {
             last_world_flat = Some(client.is_flat);
-            enqueue(&mut pending, WorkerMessage::WorldFlat(client.is_flat))?;
+            enqueue(
+                &mut pending,
+                &mut pending_chunks,
+                WorkerMessage::WorldFlat(client.is_flat),
+            )?;
         }
     }
 }
@@ -1481,6 +1529,8 @@ impl LiveSession {
             lod_frames_rejected: 0,
             lod_frames_dropped: 0,
             lod_frames_synced: 0,
+            lod_state_palette: HashMap::new(),
+            lod_palette_epoch: 0,
             defer_poll_side_effects: false,
             poll_acoustics_dirty: false,
             poll_prefetcher_dirty: false,

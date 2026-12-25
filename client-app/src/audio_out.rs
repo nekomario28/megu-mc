@@ -1771,20 +1771,17 @@ impl DecodePipeline {
             .name("megu-audio-decode".to_string())
             .spawn(move || {
                 while let Some(job) = q.pop_blocking() {
-                    let outcome = decode(&job);
-                    // A gone receiver means the runtime is finished —
-                    // exit instead of decoding a dead pipeline's backlog.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode(&job)
+                    }))
+                    .unwrap_or_else(|_| DecodeOutcome::Failed("audio decoder panicked".into()));
                     if tx.send((job, outcome)).is_err() {
                         return;
                     }
                 }
             })
             .map_err(|e| format!("cannot spawn audio decode thread: {e}"))?;
-        Ok(Self {
-            queue,
-            results: rx,
-            worker: Some(worker),
-        })
+        Ok(Self { queue, results: rx, worker: Some(worker) })
     }
 
     /// Close the queue and join the worker. Idempotent; also runs in

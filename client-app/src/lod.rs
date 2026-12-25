@@ -6,7 +6,10 @@
 
 use std::collections::HashSet;
 
-use megu_client_mesh::{summarize_column, LodCell, SectionView, LOD_COARSE, LOD_FINE};
+use megu_client_mesh::{
+    downsample_rich_coarse, summarize_column, summarize_column_rich, LodCell, LodNeighborHeights,
+    LodRichCell, SectionView, LOD_COARSE, LOD_FINE,
+};
 use megu_core::coords::CoordMap;
 use megu_core::lz4::{compress_block, decompress_block};
 
@@ -112,12 +115,43 @@ const LOD_V1_MAGIC: &[u8; 4] = b"LOD1";
 const LOD_V1_VERSION: u8 = 1;
 const LOD_V1_HEADER: usize = 16;
 const LOD_V1_CELL_BYTES: usize = 11;
+const LOD_RICH_CELL_BYTES: usize = 33;
+
+/// Cached neighbor border surface height strips for O(1) cross-chunk LOD
+/// stitching without decompressing adjacent columns.
+#[derive(Clone, Copy, Debug)]
+pub struct LodBorderStrips {
+    neg_x: Option<[i16; LOD_FINE]>,
+    pos_x: Option<[i16; LOD_FINE]>,
+    neg_z: Option<[i16; LOD_FINE]>,
+    pos_z: Option<[i16; LOD_FINE]>,
+    len: usize,
+}
+
+impl LodBorderStrips {
+    pub fn as_neighbor_heights(&self) -> LodNeighborHeights<'_> {
+        let len = self.len;
+        LodNeighborHeights {
+            neg_x: self.neg_x.as_ref().map(|a| &a[..len]),
+            pos_x: self.pos_x.as_ref().map(|a| &a[..len]),
+            neg_z: self.neg_z.as_ref().map(|a| &a[..len]),
+            pos_z: self.pos_z.as_ref().map(|a| &a[..len]),
+        }
+    }
+}
 
 struct LodEntry {
     /// LZ4 block containing the fine-resolution cells in the stable 11-byte
     /// wire representation. Decoded cells are materialized only on demand.
     compressed_cells: Vec<u8>,
     uncompressed_bytes: usize,
+    /// Optional LZ4 block containing the 33-byte multi-layer [`LodRichCell`]
+    /// summary (ground + subsurface cliff + water depth + overhead canopy).
+    compressed_rich: Option<Vec<u8>>,
+    uncompressed_rich_bytes: usize,
+    /// Surface height border strips in `[x=0, x=15, z=0, z=15]` order so
+    /// neighboring chunks stitch seamlessly without decompressing this entry.
+    border_heights: [[i16; LOD_FINE]; 4],
     last_tick: u64,
     /// Tier this column was last drawn at, or `None` before its first
     /// [`LodManager::active_lod_columns`] call. Kept with the entry so the tier
@@ -126,7 +160,102 @@ struct LodEntry {
 }
 
 fn entry_bytes(entry: &LodEntry) -> usize {
-    std::mem::size_of::<LodEntry>() + entry.compressed_cells.capacity()
+    std::mem::size_of::<LodEntry>()
+        + entry.compressed_cells.capacity()
+        + entry
+            .compressed_rich
+            .as_ref()
+            .map_or(0, |buf| buf.capacity())
+}
+
+fn border_heights_from_basic(cells: &[LodCell; LOD_FINE * LOD_FINE]) -> [[i16; LOD_FINE]; 4] {
+    let mut b = [[-1i16; LOD_FINE]; 4];
+    for i in 0..LOD_FINE {
+        b[0][i] = cells[i * LOD_FINE].top_y; // x = 0
+        b[1][i] = cells[i * LOD_FINE + (LOD_FINE - 1)].top_y; // x = 15
+        b[2][i] = cells[i].top_y; // z = 0
+        b[3][i] = cells[(LOD_FINE - 1) * LOD_FINE + i].top_y; // z = 15
+    }
+    b
+}
+
+fn border_heights_from_rich(cells: &[LodRichCell; LOD_FINE * LOD_FINE]) -> [[i16; LOD_FINE]; 4] {
+    let mut b = [[-1i16; LOD_FINE]; 4];
+    for i in 0..LOD_FINE {
+        b[0][i] = cells[i * LOD_FINE].surface.top_y;
+        b[1][i] = cells[i * LOD_FINE + (LOD_FINE - 1)].surface.top_y;
+        b[2][i] = cells[i].surface.top_y;
+        b[3][i] = cells[(LOD_FINE - 1) * LOD_FINE + i].surface.top_y;
+    }
+    b
+}
+
+fn encode_rich_cells_into(cells: &[LodRichCell], out: &mut [u8]) {
+    debug_assert_eq!(out.len(), cells.len() * LOD_RICH_CELL_BYTES);
+    for (c, dst) in cells
+        .iter()
+        .zip(out.as_chunks_mut::<LOD_RICH_CELL_BYTES>().0)
+    {
+        dst[0..4].copy_from_slice(&c.surface.state_id.to_le_bytes());
+        dst[4..8].copy_from_slice(&c.surface.tint.to_le_bytes());
+        dst[8..10].copy_from_slice(&c.surface.top_y.to_le_bytes());
+        dst[10] = c.surface.light;
+        dst[11..15].copy_from_slice(&c.sub_state_id.to_le_bytes());
+        dst[15..19].copy_from_slice(&c.sub_tint.to_le_bytes());
+        dst[19] = c.water_depth;
+        dst[20..24].copy_from_slice(&c.canopy_state_id.to_le_bytes());
+        dst[24..28].copy_from_slice(&c.canopy_tint.to_le_bytes());
+        dst[28..30].copy_from_slice(&c.canopy_top_y.to_le_bytes());
+        dst[30..32].copy_from_slice(&c.canopy_bottom_y.to_le_bytes());
+        dst[32] = c.canopy_light;
+    }
+}
+
+fn decode_rich_cells(bytes: &[u8]) -> Vec<LodRichCell> {
+    bytes
+        .as_chunks::<LOD_RICH_CELL_BYTES>()
+        .0
+        .iter()
+        .map(|d| {
+            let mut surface = LodCell::EMPTY;
+            surface.state_id = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+            surface.tint = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+            surface.top_y = i16::from_le_bytes([d[8], d[9]]);
+            surface.light = d[10];
+            LodRichCell {
+                surface,
+                sub_state_id: u32::from_le_bytes([d[11], d[12], d[13], d[14]]),
+                sub_tint: u32::from_le_bytes([d[15], d[16], d[17], d[18]]),
+                water_depth: d[19],
+                canopy_state_id: u32::from_le_bytes([d[20], d[21], d[22], d[23]]),
+                canopy_tint: u32::from_le_bytes([d[24], d[25], d[26], d[27]]),
+                canopy_top_y: i16::from_le_bytes([d[28], d[29]]),
+                canopy_bottom_y: i16::from_le_bytes([d[30], d[31]]),
+                canopy_light: d[32],
+            }
+        })
+        .collect()
+}
+
+fn downsample_edge_strip(strip: &[i16; LOD_FINE]) -> [i16; LOD_FINE] {
+    let mut out = [-1i16; LOD_FINE];
+    let foot = LOD_FINE / LOD_COARSE;
+    for i in 0..LOD_COARSE {
+        let mut vals = [0i16; 4];
+        let mut n = 0usize;
+        for b in 0..foot {
+            let h = strip[i * foot + b];
+            if h >= 0 {
+                vals[n] = h;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            vals[..n].sort_unstable();
+            out[i] = vals[n / 2];
+        }
+    }
+    out
 }
 
 fn encode_cells_into(cells: &[LodCell], out: &mut [u8]) {
@@ -458,7 +587,30 @@ impl LodManager {
     pub fn insert_column(&mut self, cx: i32, cz: i32, views: &[SectionView<'_>]) -> bool {
         let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
         summarize_column(views, LOD_FINE, &mut cells);
-        self.insert_fine_cells(cx, cz, &cells)
+        self.insert_fine_cells(cx, cz, &cells, None)
+    }
+
+    /// Summarize `views` into a multi-layer [`LodRichCell`] grid (ground +
+    /// subsurface cliff + water depth + separated tree canopy) alongside the
+    /// compatible wire summary, storing both LZ4-compressed under the strict
+    /// memory budget.
+    pub fn insert_rich_column(&mut self, cx: i32, cz: i32, views: &[SectionView<'_>]) -> bool {
+        let mut rich = [LodRichCell::EMPTY; LOD_FINE * LOD_FINE];
+        summarize_column_rich(views, LOD_FINE, &mut rich);
+        let mut basic = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
+        for (dst, src) in basic.iter_mut().zip(rich.iter()) {
+            *dst = if src.has_canopy() {
+                LodCell::new(
+                    src.canopy_state_id,
+                    src.canopy_tint,
+                    src.canopy_top_y,
+                    src.canopy_light,
+                )
+            } else {
+                src.surface
+            };
+        }
+        self.insert_fine_cells(cx, cz, &basic, Some(&rich))
     }
 
     /// Store one pre-summarized `megu:lod_v1` wire [`LodFrame`] (either
@@ -470,7 +622,7 @@ impl LodManager {
         if frame.resolution == LOD_FINE && frame.cells.len() == LOD_FINE * LOD_FINE {
             let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
             cells.copy_from_slice(&frame.cells);
-            return self.insert_fine_cells(frame.cx, frame.cz, &cells);
+            return self.insert_fine_cells(frame.cx, frame.cz, &cells, None);
         }
         if frame.resolution == LOD_COARSE && frame.cells.len() == LOD_COARSE * LOD_COARSE {
             let mut cells = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
@@ -485,7 +637,7 @@ impl LodManager {
                     }
                 }
             }
-            return self.insert_fine_cells(frame.cx, frame.cz, &cells);
+            return self.insert_fine_cells(frame.cx, frame.cz, &cells, None);
         }
         false
     }
@@ -495,17 +647,33 @@ impl LodManager {
         cx: i32,
         cz: i32,
         cells: &[LodCell; LOD_FINE * LOD_FINE],
+        rich: Option<&[LodRichCell; LOD_FINE * LOD_FINE]>,
     ) -> bool {
         self.tick += 1;
         let tick = self.tick;
         let mut encoded = [0u8; LOD_FINE * LOD_FINE * LOD_V1_CELL_BYTES];
         encode_cells_into(cells, &mut encoded);
+        let (compressed_rich, uncompressed_rich_bytes, border_heights) = match rich {
+            Some(rich_cells) => {
+                let mut rich_buf = [0u8; LOD_FINE * LOD_FINE * LOD_RICH_CELL_BYTES];
+                encode_rich_cells_into(rich_cells, &mut rich_buf);
+                (
+                    Some(compress_block(&rich_buf)),
+                    rich_buf.len(),
+                    border_heights_from_rich(rich_cells),
+                )
+            }
+            None => (None, 0, border_heights_from_basic(cells)),
+        };
         // A refresh of an already-stored column keeps its hysteresis input, so a
         // re-insert never resets the deadband by one frame.
         let last_tier = self.entries.get(&(cx, cz)).and_then(|old| old.last_tier);
         let entry = LodEntry {
             compressed_cells: compress_block(&encoded),
             uncompressed_bytes: encoded.len(),
+            compressed_rich,
+            uncompressed_rich_bytes,
+            border_heights,
             last_tick: tick,
             last_tier,
         };
@@ -559,6 +727,76 @@ impl LodManager {
     ) -> Option<[LodCell; LOD_COARSE * LOD_COARSE]> {
         self.fine_cells(cx, cz)
             .map(|cells| coarse_cells_with_mode(&cells, mode))
+    }
+
+    /// Multi-layer fine-resolution cells for a stored column, falling back
+    /// cleanly to promoted wire cells when only a `megu:lod_v1` frame was stored.
+    pub fn rich_fine_cells(&self, cx: i32, cz: i32) -> Option<Vec<LodRichCell>> {
+        let entry = self.entries.get(&(cx, cz))?;
+        if let Some(compressed) = entry.compressed_rich.as_ref() {
+            if let Ok(bytes) = decompress_block(compressed, entry.uncompressed_rich_bytes) {
+                if bytes.len() == entry.uncompressed_rich_bytes
+                    && bytes.len() % LOD_RICH_CELL_BYTES == 0
+                {
+                    return Some(decode_rich_cells(&bytes));
+                }
+            }
+        }
+        self.fine_cells(cx, cz)
+            .map(|cells| cells.into_iter().map(LodRichCell::from_basic).collect())
+    }
+
+    /// Multi-layer coarse (4x4) cells for a stored column.
+    pub fn rich_coarse_cells(&self, cx: i32, cz: i32) -> Option<[LodRichCell; LOD_COARSE * LOD_COARSE]> {
+        self.rich_fine_cells(cx, cz)
+            .map(|fine| downsample_rich_coarse(&fine))
+    }
+
+    /// O(1) cardinal neighbor border surface heights for `(cx, cz)` at `edge`
+    /// (`LOD_FINE` or `LOD_COARSE`), used to eliminate fake chunk-border skirts.
+    pub fn neighbor_border_strips(&self, cx: i32, cz: i32, edge: usize) -> LodBorderStrips {
+        let map_strip = |raw: [i16; LOD_FINE]| {
+            if edge == LOD_COARSE {
+                downsample_edge_strip(&raw)
+            } else {
+                raw
+            }
+        };
+        LodBorderStrips {
+            neg_x: self
+                .entries
+                .get(&(cx - 1, cz))
+                .map(|e| map_strip(e.border_heights[1])),
+            pos_x: self
+                .entries
+                .get(&(cx + 1, cz))
+                .map(|e| map_strip(e.border_heights[0])),
+            neg_z: self
+                .entries
+                .get(&(cx, cz - 1))
+                .map(|e| map_strip(e.border_heights[3])),
+            pos_z: self
+                .entries
+                .get(&(cx, cz + 1))
+                .map(|e| map_strip(e.border_heights[2])),
+            len: edge,
+        }
+    }
+
+    /// Live-horizon LOD selection: strictly excludes every column inside
+    /// `effective_full_radius` (so generating/streaming real chunks are never
+    /// replaced by blocky LOD stand-ins) as well as any column already backed
+    /// by full-detail meshes beyond that radius.
+    pub fn active_horizon_lod_columns(
+        &mut self,
+        camera: (i32, i32),
+        effective_full_radius: i32,
+        loaded_full: &HashSet<(i32, i32)>,
+    ) -> Vec<LodDrawColumn> {
+        let min_horizon = i64::from(effective_full_radius.max(0));
+        let mut out = self.collect_active_lod_columns_inner(camera, loaded_full, Some(min_horizon));
+        out.sort_by_cached_key(|c| (chebyshev(camera, c.cx, c.cz), c.cx, c.cz));
+        out
     }
 
     /// Columns that should be drawn as LOD this frame, sorted by ascending
@@ -625,6 +863,15 @@ impl LodManager {
         camera: (i32, i32),
         loaded_full: &HashSet<(i32, i32)>,
     ) -> Vec<LodDrawColumn> {
+        self.collect_active_lod_columns_inner(camera, loaded_full, None)
+    }
+
+    fn collect_active_lod_columns_inner(
+        &mut self,
+        camera: (i32, i32),
+        loaded_full: &HashSet<(i32, i32)>,
+        strict_full_detail_radius: Option<i64>,
+    ) -> Vec<LodDrawColumn> {
         self.camera = camera;
         self.fine_drawn = 0;
         self.coarse_drawn = 0;
@@ -635,17 +882,16 @@ impl LodManager {
         // the hysteresis read and write stay on the same map slot.
         for (&(cx, cz), entry) in self.entries.iter_mut() {
             let distance = chebyshev(camera, cx, cz);
+            if let Some(full_r) = strict_full_detail_radius {
+                if distance <= full_r {
+                    self.skipped_full_detail += 1;
+                    entry.last_tier = Some(LodTier::FullDetail);
+                    continue;
+                }
+            }
             let raw_tier = Self::tier_for_distance(config, distance);
             let mut tier =
                 Self::tier_with_hysteresis_at(config, entry.last_tier, distance, raw_tier);
-            // A column that already renders live full-detail terrain is never
-            // drawn as LOD: an opaque LOD column over real chunks double-draws
-            // and z-fights them. The hysteresis band can hold such a column in
-            // `Fine` long after the camera walked inside `full_detail_radius`,
-            // so the suppression cannot live in the `FullDetail` arm alone —
-            // promoting the tier here makes the remembered tier the one that
-            // was actually rendered, and the next frame's hysteresis starts
-            // from `FullDetail`.
             if tier != LodTier::Culled && loaded_full.contains(&(cx, cz)) {
                 tier = LodTier::FullDetail;
             }
@@ -654,7 +900,7 @@ impl LodManager {
                     entry.last_tier = Some(LodTier::Culled);
                 }
                 LodTier::FullDetail => {
-                    if loaded_full.contains(&(cx, cz)) {
+                    if loaded_full.contains(&(cx, cz)) || strict_full_detail_radius.is_some() {
                         self.skipped_full_detail += 1;
                         entry.last_tier = Some(LodTier::FullDetail);
                     } else {
@@ -1372,5 +1618,43 @@ mod tests {
         world.unload_chunk(0, 0);
         assert!(world.column_sections(0, 0).is_none());
         assert!(lod.remove_column(0, 0));
+    }
+
+    #[test]
+    fn active_horizon_lod_columns_never_draws_inside_full_detail_radius() {
+        let cfg = LodConfig {
+            full_detail_radius: 4,
+            fine_lod_radius: 8,
+            coarse_lod_radius: 16,
+            max_memory_bytes: 4 * 1024 * 1024,
+            transition_hysteresis_chunks: 1,
+        };
+        let mut lod = LodManager::new(cfg);
+        let flat = vec![LodCell::new(1, 0, 64, 0xf0); LOD_FINE * LOD_FINE];
+        for cx in 0..=10 {
+            assert!(lod.insert_frame(&LodFrame {
+                cx,
+                cz: 0,
+                resolution: LOD_FINE,
+                cells: flat.clone(),
+            }));
+        }
+        // Even with loaded_full completely empty (simulating chunks still
+        // generating/streaming), horizon LOD must NEVER draw inside radius 4.
+        let empty = HashSet::new();
+        let cols = lod.active_horizon_lod_columns((0, 0), 4, &empty);
+        assert!(
+            cols.iter().all(|c| c.cx > 4),
+            "LOD must stay strictly outside effective_full_radius: {cols:?}"
+        );
+        assert!(
+            cols.iter().any(|c| c.cx == 5 && c.tier == LodTier::Fine),
+            "horizon LOD must pick up seamlessly at effective_full_radius + 1"
+        );
+        // Neighbor border strip lookup returns adjacent column height in O(1).
+        let strips = lod.neighbor_border_strips(6, 0, LOD_FINE);
+        let nh = strips.as_neighbor_heights();
+        assert_eq!(nh.neg_x.unwrap()[0], 64);
+        assert_eq!(nh.pos_x.unwrap()[0], 64);
     }
 }

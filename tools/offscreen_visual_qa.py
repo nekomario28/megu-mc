@@ -84,6 +84,15 @@ SCENES: Dict[str, Dict[str, object]] = {
         "min": {"line_diff_px": 1200.0},
         "max": {"line_coverage_pct": 14.0},
     },
+    "offscreen_lod_horizon_voxy_quality": {
+        "min": {
+            "water_px": 1500.0,
+            "green_px": 8000.0,
+            "earth_px": 800.0,
+            "unique_luma": 45.0,
+        },
+        "max": {},
+    },
 }
 
 

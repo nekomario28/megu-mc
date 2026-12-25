@@ -1631,7 +1631,7 @@ impl LiveSession {
             };
             let views: Vec<megu_client_mesh::SectionView<'_>> =
                 sections.iter().map(|section| section.view()).collect();
-            if lod.insert_column(cx, cz, &views) {
+            if lod.insert_rich_column(cx, cz, &views) {
                 self.lod_column_revisions.insert((cx, cz), revision);
                 // Full-detail data now backs this column, so the frame
                 // revision no longer describes its content.
@@ -1790,6 +1790,62 @@ impl LiveSession {
             return [r, g, b, 1.0];
         }
         transparent
+    }
+
+    /// Epoch bumped whenever the data-driven atlas LOD palette rebuilds.
+    pub fn lod_palette_epoch(&self) -> u64 {
+        self.lod_palette_epoch
+    }
+
+    /// Data-driven top and side sRGB colors for one LOD block state, sampled
+    /// directly from the loaded block atlas and modulated by Vanilla biome
+    /// tint only on tinted faces (e.g. `grass_block` gets tinted top + untinted
+    /// earthy side). Falls back cleanly to [`Self::lod_block_color`] when no
+    /// texture atlas has uploaded yet.
+    pub fn lod_block_face_colors(
+        &self,
+        state_id: u32,
+        tint: u32,
+    ) -> megu_client_mesh::lod::LodFaceColors {
+        use megu_client_mesh::lod::LodFaceColors;
+        if state_id == 0 || self.world.blocks.is_air(state_id) {
+            return LodFaceColors::TRANSPARENT;
+        }
+        let block = self.world.blocks.mesh_block(state_id);
+        let active_tint = [tint, block.tint, block.fluid_tint]
+            .into_iter()
+            .find(|&c| c != 0)
+            .map(srgb_normalized);
+        if let Some(entry) = self.lod_state_palette.get(&state_id) {
+            let to_rgb = |raw: [u8; 3]| {
+                [
+                    f32::from(raw[0]) / 255.0,
+                    f32::from(raw[1]) / 255.0,
+                    f32::from(raw[2]) / 255.0,
+                    1.0,
+                ]
+            };
+            let mul_tint = |tex: [f32; 4], t: [f32; 4]| {
+                [
+                    (tex[0] * t[0]).clamp(0.0, 1.0),
+                    (tex[1] * t[1]).clamp(0.0, 1.0),
+                    (tex[2] * t[2]).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            };
+            let top_tex = to_rgb(entry.top_rgb);
+            let side_tex = to_rgb(entry.side_rgb);
+            let top = match active_tint {
+                Some(t) => mul_tint(top_tex, t),
+                None => top_tex,
+            };
+            let side = match active_tint {
+                Some(t) if !entry.side_untinted => mul_tint(side_tex, t),
+                _ => side_tex,
+            };
+            return LodFaceColors { top, side };
+        }
+        LodFaceColors::uniform(self.lod_block_color(state_id, tint))
     }
 
     /// Vanilla `handleRespawn` for a respawn that stayed in the same

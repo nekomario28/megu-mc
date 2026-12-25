@@ -1162,18 +1162,18 @@ impl GpuApp {
         let Some(active) = &mut self.active else {
             return;
         };
-        // Never choke streaming down to a 32 KiB / 150 µs budget (which
-        // starves dense surface/forest sections and causes missing-chunk holes).
-        // Scale down gracefully while preserving steady streaming liveness.
+        // Never choke streaming down to 2 sections / 256 KiB per frame (which
+        // starves real-chunk loading during flight and leaves visible holes).
+        // Scale down smoothly while keeping near-player chunk streaming brisk.
         let (throttled_budget, rebuild_cap) = if stage == ThrottleStage::TrimRebuilds {
             (
-                ChunkUploadBudget::with_limits(3, 512 * 1024, 1_500).with_target_frame_us(16_667),
-                4,
+                ChunkUploadBudget::with_limits(8, 1024 * 1024, 2_500).with_target_frame_us(16_667),
+                16,
             )
         } else {
             (
-                ChunkUploadBudget::with_limits(2, 256 * 1024, 1_000).with_target_frame_us(16_667),
-                2,
+                ChunkUploadBudget::with_limits(6, 768 * 1024, 1_800).with_target_frame_us(16_667),
+                10,
             )
         };
         active.renderer.set_upload_budget(throttled_budget);

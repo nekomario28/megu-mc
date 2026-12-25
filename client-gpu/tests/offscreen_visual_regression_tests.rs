@@ -893,3 +893,190 @@ fn offscreen_f3g_chunk_borders_crisp_hairlines() {
         meta.adapter.as_str(),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Scene 7: Distant-horizon Voxy/DH-grade multi-layer LOD: rolling grass hills
+// with earthy dirt/stone cliff sides, floating tree canopies over shaded forest
+// floor, and seamless depth-graded lake water across chunk boundaries.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_lod_horizon_voxy_quality() {
+    use megu_client_mesh::lod::{
+        build_lod_column_mesh_rich, LodCell, LodFaceColors, LodNeighborHeights, LodRichCell,
+        LOD_FINE,
+    };
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+
+    // Build a 4x4 chunk horizon landscape (chunks 2..=5 x 2..=5):
+    //   state 1 = grass (green top + earthy dirt side)
+    //   state 2 = stone/dirt cliff subsurface
+    //   state 3 = oak leaves canopy
+    //   state 4 = water (depth 1..=14 over sand state 5)
+    //   state 5 = sand shoreline/seabed
+    const GRASS: u32 = 1;
+    const CLIFF: u32 = 2;
+    const LEAVES: u32 = 3;
+    const WATER: u32 = 4;
+    const SAND: u32 = 5;
+
+    let mut grids: std::collections::HashMap<(i32, i32), Vec<LodRichCell>> =
+        std::collections::HashMap::new();
+    for cz in 2..=5 {
+        for cx in 2..=5 {
+            let mut cells = vec![LodRichCell::EMPTY; LOD_FINE * LOD_FINE];
+            for gz in 0..LOD_FINE {
+                for gx in 0..LOD_FINE {
+                    let wx = cx * 16 + gx as i32;
+                    let wz = cz * 16 + gz as i32;
+                    let mut cell = LodRichCell::EMPTY;
+                    // Lake basin in western half (wx < 62), forested rolling hill in eastern half.
+                    let dx = (wx - 50) as f32;
+                    let dz = (wz - 62) as f32;
+                    let basin = (dx * dx + dz * dz).sqrt();
+                    if basin < 18.0 {
+                        let depth = ((18.0 - basin) * 0.85).clamp(1.0, 14.0) as u8;
+                        cell.surface = LodCell::new(WATER, 0, 62, 0xf0);
+                        cell.water_depth = depth;
+                        cell.sub_state_id = SAND;
+                    } else {
+                        let hill = ((wx as f32 * 0.09).sin() * 7.0
+                            + (wz as f32 * 0.08).cos() * 6.0
+                            + ((wx - 64).max(0) as f32) * 0.35)
+                            .round() as i16;
+                        let top_y = (63 + hill).clamp(63, 96);
+                        let shore = basin < 21.0 && top_y <= 64;
+                        cell.surface = LodCell::new(if shore { SAND } else { GRASS }, 0, top_y, 0xf0);
+                        cell.sub_state_id = CLIFF;
+                        // Scattered multi-block tree crowns hovering 3..5 blocks above forest floor.
+                        let tx = wx.rem_euclid(7) - 3;
+                        let tz = wz.rem_euclid(7) - 3;
+                        if !shore && wx >= 56 && tx * tx + tz * tz <= 4 {
+                            cell.canopy_state_id = LEAVES;
+                            cell.canopy_bottom_y = top_y + 3;
+                            cell.canopy_top_y = top_y + 5 - ((tx.abs() + tz.abs()) as i16 / 2);
+                            cell.canopy_light = 0xf0;
+                        }
+                    }
+                    cells[gz * LOD_FINE + gx] = cell;
+                }
+            }
+            grids.insert((cx, cz), cells);
+        }
+    }
+
+    let colors_of = |sid: u32, _tint: u32| -> LodFaceColors {
+        match sid {
+            GRASS => LodFaceColors {
+                top: [0.46, 0.68, 0.30, 1.0],
+                side: [0.51, 0.38, 0.25, 1.0],
+            },
+            CLIFF => LodFaceColors::uniform([0.48, 0.47, 0.46, 1.0]),
+            LEAVES => LodFaceColors {
+                top: [0.30, 0.52, 0.20, 1.0],
+                side: [0.25, 0.44, 0.16, 1.0],
+            },
+            WATER => LodFaceColors::uniform([0.23, 0.46, 0.80, 1.0]),
+            SAND => LodFaceColors::uniform([0.84, 0.80, 0.61, 1.0]),
+            _ => LodFaceColors::TRANSPARENT,
+        }
+    };
+
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for cz in 2..=5 {
+        for cx in 2..=5 {
+            let cells = &grids[&(cx, cz)];
+            let edge_strip = |ncx: i32, ncz: i32, take_x: Option<usize>, take_z: Option<usize>| {
+                grids.get(&(ncx, ncz)).map(|g| {
+                    let mut s = [-1i16; LOD_FINE];
+                    for i in 0..LOD_FINE {
+                        let (gx, gz) = match (take_x, take_z) {
+                            (Some(x), None) => (x, i),
+                            (None, Some(z)) => (i, z),
+                            _ => unreachable!(),
+                        };
+                        s[i] = g[gz * LOD_FINE + gx].surface.top_y;
+                    }
+                    s
+                })
+            };
+            let nx = edge_strip(cx - 1, cz, Some(LOD_FINE - 1), None);
+            let px = edge_strip(cx + 1, cz, Some(0), None);
+            let nz = edge_strip(cx, cz - 1, None, Some(LOD_FINE - 1));
+            let pz = edge_strip(cx, cz + 1, None, Some(0));
+            build_lod_column_mesh_rich(
+                [cx, cz],
+                0,
+                LOD_FINE,
+                cells,
+                LodNeighborHeights {
+                    neg_x: nx.as_ref().map(|a| a.as_slice()),
+                    pos_x: px.as_ref().map(|a| a.as_slice()),
+                    neg_z: nz.as_ref().map(|a| a.as_slice()),
+                    pos_z: pz.as_ref().map(|a| a.as_slice()),
+                },
+                colors_of,
+                &mut vertices,
+                &mut indices,
+            );
+        }
+    }
+
+    renderer.stage_lod_mesh(&vertices, &indices);
+    let camera = Camera {
+        position: [26.0, 96.0, 26.0],
+        yaw_deg: 135.0,
+        pitch_deg: -28.0,
+        far: 512.0,
+        ..Camera::default()
+    };
+    let (lod_px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    // Count distinct visual material regions (water blue, foliage/grass green,
+    // earthy cliff brown/stone) to verify rich multi-material horizon output.
+    let mut water_px = 0usize;
+    let mut green_px = 0usize;
+    let mut earth_px = 0usize;
+    let mut unique_luma = std::collections::BTreeSet::new();
+    for px in lod_px.chunks_exact(4) {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        if b > r.saturating_add(25) && b > g.saturating_add(5) && g < 185 {
+            water_px += 1;
+        } else if g > r.saturating_add(12) && g > b.saturating_add(15) {
+            green_px += 1;
+        } else if r > b.saturating_add(15) && r > 50 && g > 40 && r < 220 {
+            earth_px += 1;
+        }
+        let luma = ((u32::from(r) * 54 + u32::from(g) * 183 + u32::from(b) * 19) >> 8) as u8;
+        unique_luma.insert(luma);
+    }
+
+    assert!(
+        water_px >= 1_500 && green_px >= 8_000 && earth_px >= 800,
+        "LOD horizon must render depth-shaded water ({water_px}), forest/grass ({green_px}), and earthy cliff sides ({earth_px})"
+    );
+    assert!(
+        unique_luma.len() >= 45,
+        "LOD horizon must have rich AO + micro-grain + depth luminance variation (unique_luma={})",
+        unique_luma.len()
+    );
+
+    write_scene_artifacts(
+        "offscreen_lod_horizon_voxy_quality",
+        FRAME_W,
+        FRAME_H,
+        &lod_px,
+        &[
+            ("water_px", water_px as f64),
+            ("green_px", green_px as f64),
+            ("earth_px", earth_px as f64),
+            ("unique_luma", unique_luma.len() as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}

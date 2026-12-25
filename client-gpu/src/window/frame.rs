@@ -1442,7 +1442,10 @@ impl GpuApp {
         if let Some(lod) = self.lod_manager.as_mut() {
             let columns_changed = live.sync_lod_columns(lod);
             let full_detail_epoch = live.lod_full_detail_epoch();
-            let full_detail_changed = full_detail_epoch != self.lod_full_detail_epoch_seen;
+            let palette_epoch = live.lod_palette_epoch();
+            let combined_epoch =
+                full_detail_epoch ^ palette_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let full_detail_changed = combined_epoch != self.lod_full_detail_epoch_seen;
             let cam_chunk = (
                 (camera_position[0].floor() as i32).div_euclid(16),
                 (camera_position[2].floor() as i32).div_euclid(16),
@@ -1463,7 +1466,17 @@ impl GpuApp {
                     self.lod_column_meshes.clear();
                 }
                 let loaded_full = live.active_full_detail_columns();
-                let draw_cols = lod.active_lod_columns(cam_chunk, &loaded_full);
+                // Strict horizon boundary: LOD never draws inside the player's
+                // active full-detail chunk generation radius (clamped by the
+                // server's synced chunk cache radius so horizon picks up right
+                // at the real-chunk edge).
+                let effective_full_radius = i32::from(self.ui.settings.video.view_distance).min(
+                    live.world
+                        .server_chunk_cache_radius
+                        .map_or(i32::MAX, i32::from),
+                );
+                let draw_cols =
+                    lod.active_horizon_lod_columns(cam_chunk, effective_full_radius, &loaded_full);
                 // Columns the ring no longer draws (tier change, unload) give
                 // their geometry back, so the cache tracks the live ring.
                 let drawn: BTreeSet<(i32, i32)> =
@@ -1472,12 +1485,25 @@ impl GpuApp {
                 self.lod_column_meshes
                     .retain(|coord, _| drawn.contains(coord));
                 let dropped = cached_before.saturating_sub(self.lod_column_meshes.len());
-                // Stale = no cached geometry, a moved summary revision, or a
-                // moved distance tier. Both arrive as cheap map lookups.
+                // Stale = no cached geometry, moved column/neighbor revision,
+                // newly uploaded block atlas palette, or moved distance tier.
+                let column_rev = |cx: i32, cz: i32| -> u64 {
+                    let center = live.lod_column_content_revision(cx, cz);
+                    let n_neg_x = live.lod_column_content_revision(cx - 1, cz);
+                    let n_pos_x = live.lod_column_content_revision(cx + 1, cz);
+                    let n_neg_z = live.lod_column_content_revision(cx, cz - 1);
+                    let n_pos_z = live.lod_column_content_revision(cx, cz + 1);
+                    center
+                        ^ palette_epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                        ^ n_neg_x.rotate_left(7)
+                        ^ n_pos_x.rotate_left(17)
+                        ^ n_neg_z.rotate_left(29)
+                        ^ n_pos_z.rotate_left(43)
+                };
                 let mut stale: Vec<((i32, i32), megu_client::lod::LodTier, u64)> = draw_cols
                     .iter()
                     .filter_map(|col| {
-                        let revision = live.lod_column_content_revision(col.cx, col.cz);
+                        let revision = column_rev(col.cx, col.cz);
                         let fresh = self
                             .lod_column_meshes
                             .get(&(col.cx, col.cz))
@@ -1505,30 +1531,38 @@ impl GpuApp {
                     let mut indices = Vec::new();
                     match tier {
                         megu_client::lod::LodTier::Fine => {
-                            if let Some(cells) = lod.fine_cells(coord.0, coord.1) {
-                                megu_client_mesh::lod::build_lod_column_mesh(
+                            if let Some(cells) = lod.rich_fine_cells(coord.0, coord.1) {
+                                let strips = lod.neighbor_border_strips(
+                                    coord.0,
+                                    coord.1,
+                                    megu_client_mesh::LOD_FINE,
+                                );
+                                megu_client_mesh::lod::build_lod_column_mesh_rich(
                                     [coord.0, coord.1],
                                     min_y,
                                     megu_client_mesh::LOD_FINE,
                                     &cells,
-                                    |sid, tint| live.lod_block_color(sid, tint),
+                                    strips.as_neighbor_heights(),
+                                    |sid, tint| live.lod_block_face_colors(sid, tint),
                                     &mut vertices,
                                     &mut indices,
                                 );
                             }
                         }
                         megu_client::lod::LodTier::Coarse => {
-                            if let Some(cells) = lod.coarse_cells_with_mode(
-                                coord.0,
-                                coord.1,
-                                megu_client::lod::LodDownsampleMode::Faithful,
-                            ) {
-                                megu_client_mesh::lod::build_lod_column_mesh(
+                            if let Some(cells) = lod.rich_coarse_cells(coord.0, coord.1) {
+                                let strips = lod.neighbor_border_strips(
+                                    coord.0,
+                                    coord.1,
+                                    megu_client_mesh::LOD_COARSE,
+                                );
+                                megu_client_mesh::lod::build_lod_column_mesh_rich(
                                     [coord.0, coord.1],
                                     min_y,
                                     megu_client_mesh::LOD_COARSE,
                                     &cells,
-                                    |sid, tint| live.lod_block_color(sid, tint),
+                                    strips.as_neighbor_heights(),
+                                    |sid, tint| live.lod_block_face_colors(sid, tint),
                                     &mut vertices,
                                     &mut indices,
                                 );
@@ -1568,7 +1602,7 @@ impl GpuApp {
                         .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
                 }
                 self.lod_last_camera_chunk = Some(cam_chunk);
-                self.lod_full_detail_epoch_seen = full_detail_epoch;
+                self.lod_full_detail_epoch_seen = combined_epoch;
             }
         } else if active.renderer.lod_index_count() > 0 {
             active.renderer.stage_lod_mesh(&[], &[]);

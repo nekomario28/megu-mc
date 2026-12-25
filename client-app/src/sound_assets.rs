@@ -1572,9 +1572,11 @@ fn decode_vorbis(
             Err(SymphoniaError::IoError(_)) => break,
             Err(e) => return Err(format!("{what}: decode failed: {e}")),
         };
-        let spec = *decoded.spec();
+        let (spec, frames) = (*decoded.spec(), decoded.frames());
+        if frames == 0 {
+            continue;
+        }
         let channels = spec.channels.count().max(1);
-        let frames = decoded.frames();
         let mut buf = SampleBuffer::<f32>::new(frames as u64, spec);
         buf.copy_interleaved_ref(decoded);
         let samples = buf.samples();
@@ -1586,9 +1588,7 @@ fn decode_vorbis(
                 }
             }
         } else {
-            // Once any packet decodes multi-channel the asset is stereo —
-            // earlier mono frames can never occur (channel count is fixed
-            // per Vorbis stream), so `stereo` starts empty on first use.
+            // Stereo/multi-channel Vorbis stream (`stereo` starts empty).
             stereo_mode = true;
             let l_idx = 0usize;
             let r_idx = if channels == 2 { 1 } else { channels / 2 };

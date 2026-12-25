@@ -1321,10 +1321,26 @@ pub struct LiveSession {
     pub lod_frames_rejected: u64,
     pub lod_frames_dropped: u64,
     lod_frames_synced: u64,
+    /// Data-driven per-state top/side average colors sampled directly from the
+    /// loaded block texture atlas (`upload_pending_atlas`), so distant LOD
+    /// renders every vanilla/resource-pack/mod block in its true texture color
+    /// even without `assets/map_colors_1211.json`.
+    pub(in crate::live_session) lod_state_palette: HashMap<u32, LodStatePaletteEntry>,
+    pub(in crate::live_session) lod_palette_epoch: u64,
     /// When `true` (inside [`Self::poll`]'s packet drain loop), chunk/block
     /// handlers coalesce expensive acoustic and prefetcher refreshes to run
     /// at most once after the loop instead of once per packet.
     defer_poll_side_effects: bool,
     poll_acoustics_dirty: bool,
     poll_prefetcher_dirty: bool,
+}
+
+/// Alpha-weighted average sRGB colors of one block state's top and side faces,
+/// extracted directly from the loaded [`megu_client_mesh::PackedAtlas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::live_session) struct LodStatePaletteEntry {
+    pub top_rgb: [u8; 3],
+    pub side_rgb: [u8; 3],
+    /// True when the side face must NOT be biome-tinted (e.g. `grass_block`).
+    pub side_untinted: bool,
 }

@@ -114,7 +114,9 @@ pub use gpu_pipeline::{
 pub use ffi::PackedVertex;
 pub use hiz_culler::{HiZCullStats, HiZError, HiZPyramid, MAX_DEPTH_DIMENSION};
 pub use lod::{
-    build_lod_column_mesh, summarize_column, LodCell, LodSummary, LodVertex, LOD_COARSE, LOD_FINE,
+    build_lod_column_mesh, build_lod_column_mesh_rich, downsample_rich_coarse, summarize_column,
+    summarize_column_rich, LodCell, LodFaceColors, LodNeighborHeights, LodRichCell, LodSummary,
+    LodVertex, LOD_COARSE, LOD_FINE,
 };
 pub use ambient_occlusion::{
     ao_brightness, blend, face_corners, is_full_cube, AoSample, FaceCorner, FaceSamples,

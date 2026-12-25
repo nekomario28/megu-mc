@@ -239,7 +239,9 @@ struct LodVertex {
 struct LodFragment {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec4<f32>,
-    @location(1) fog: f32,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) relative: vec3<f32>,
+    @location(3) fog: f32,
 };
 
 // sRGB -> linear: the shader twin of the CPU `srgb_rgb_to_linear` the frame
@@ -252,12 +254,23 @@ fn lod_srgb_to_linear(srgb: vec3<f32>) -> vec3<f32> {
 }
 
 // `FogShape.CYLINDRICAL`: air/terrain fog measures the horizontal
-// eye-to-fragment distance, the same metric `fog.glsl`'s terrain branch uses.
+// eye-to-fragment distance, the same metric `fog.glsl`'s terrain branch uses,
+// with a subtle distant aerial-perspective haze before the main fog edge.
 fn lod_fog_factor(relative: vec3<f32>) -> f32 {
+    let horiz = length(relative.xz);
     let span = max(frame.fog_end - frame.fog_start, 1.0e-3);
-    let linear = clamp((length(relative.xz) - frame.fog_start) / span, 0.0, 1.0);
-    // Smoothstep: a linear ramp would end the far ring on a visible edge.
-    return linear * linear * (3.0 - 2.0 * linear);
+    let linear = clamp((horiz - frame.fog_start) / span, 0.0, 1.0);
+    let smooth_fog = linear * linear * (3.0 - 2.0 * linear);
+    let aerial = clamp((horiz - frame.fog_start * 0.45) / max(frame.fog_end, 64.0), 0.0, 1.0) * 0.16;
+    return clamp(max(smooth_fog, aerial), 0.0, 1.0);
+}
+
+// Deterministic integer hash for Distant-Horizons-style per-block micro-grain,
+// breaking up flat untextured planes into crisp voxel texture.
+fn lod_voxel_noise(cell: vec3<f32>) -> f32 {
+    let p = fract(cell * vec3<f32>(0.1031, 0.1030, 0.0973));
+    let p2 = p + vec3<f32>(dot(p, p.yzx + vec3<f32>(33.33)));
+    return fract((p2.x + p2.y) * p2.z) * 2.0 - 1.0;
 }
 
 @vertex
@@ -266,13 +279,40 @@ fn lod_terrain_vs(vertex: LodVertex) -> LodFragment {
     let relative = vertex.position - frame.camera_pos;
     out.clip = frame.view_proj_rel * vec4<f32>(relative, 1.0);
     out.color = vertex.color;
+    out.world_pos = vertex.position;
+    out.relative = relative;
     out.fog = lod_fog_factor(relative);
     return out;
 }
 
 @fragment
 fn lod_terrain_fs(fragment: LodFragment) -> @location(0) vec4<f32> {
-    let albedo = lod_srgb_to_linear(fragment.color.rgb);
+    // Reconstruct geometric face normal in world space with zero extra vertex
+    // attributes; flip toward the eye because the pass is double-sided.
+    let dpx = dpdx(fragment.relative);
+    let dpy = dpdy(fragment.relative);
+    let cross_n = cross(dpx, dpy);
+    let n_len = length(cross_n);
+    var n = select(vec3<f32>(0.0, 1.0, 0.0), cross_n / max(n_len, 1.0e-6), n_len > 1.0e-6);
+    if dot(n, -fragment.relative) < 0.0 {
+        n = -n;
+    }
+
+    // Distance-attenuated voxel micro-grain (±4.5% near the LOD border, fading
+    // out smoothly past ~450 blocks to avoid far-horizon shimmer).
+    let horiz_dist = length(fragment.relative.xz);
+    let grain_fade = 1.0 - smoothstep(140.0, 520.0, horiz_dist);
+    let voxel = floor(fragment.world_pos - n * 0.01);
+    let grain = 1.0 + lod_voxel_noise(voxel) * 0.048 * grain_fade;
+
+    // Gentle directional sun/sky separation: warm sunlit slopes, cool sky fill
+    // on tops, crisper ridge contrast than flat diffuse alone.
+    let sun_dir = normalize(vec3<f32>(0.42, 0.82, 0.39));
+    let sun_lift = 0.96 + 0.08 * max(dot(n, sun_dir), 0.0);
+    let sky_tint = mix(vec3<f32>(0.97, 0.98, 1.02), vec3<f32>(1.01, 1.00, 0.98), max(n.y, 0.0));
+
+    let shaded_srgb = clamp(fragment.color.rgb * grain * sun_lift * sky_tint, vec3<f32>(0.0), vec3<f32>(1.0));
+    let albedo = lod_srgb_to_linear(shaded_srgb);
     return vec4<f32>(mix(albedo, frame.fog_color, fragment.fog), fragment.color.a);
 }
 "#;
