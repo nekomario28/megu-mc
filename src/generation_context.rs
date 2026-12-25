@@ -2269,7 +2269,7 @@ pub(crate) fn hm_dump(spec: &str, populate: fn(&mut Gen, i32, i32)) {
         // The feature layer's height a *running* world holds only exists once the chunks
         // around the column have been populated; reading before that returns terrain
         // heights and silently "proves" a difference.
-        g.ensure_populated(cx, cz, populate);
+        g.ensure_populated(cx, cz, populate, crate::worldgen::PopulateMode::Parallel);
         if g.cols(cx, cz).is_none() {
             return;
         }

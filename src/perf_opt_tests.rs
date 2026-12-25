@@ -113,3 +113,51 @@ fn worker_budget_clamps_the_default_arm_into_one_and_max() {
         assert!(jobs >= 1, "a parallel arm never reports zero workers");
     }
 }
+
+/// [`worldgen::PopulateMode`] is the whole dispatch gate now: the old
+/// `std::any::type_name_of_val(&populate).contains("feature::populate")` string
+/// match silently lost the worker-wave arm whenever the driver's type name was
+/// spelled differently, and no test could reach it without fabricating a
+/// callable. Pin the new contract from the driver's side — the batch a call
+/// arms is visible to the callback while it runs, so a driver can observe
+/// exactly which arm its caller claimed.
+///
+/// `PopulateMode::Parallel` must arm `a3a_dispatch` with the pending chunks;
+/// `PopulateMode::Serial` must leave it unarmed. Both arms still claim every
+/// chunk exactly once, so the returned decorated count is the same.
+#[cfg(megu_vanilla_data)]
+#[test]
+fn populate_mode_is_the_only_parallel_dispatch_gate() {
+    // The gate also needs a worker pool; a single-core host runs the serial arm
+    // for both modes and the difference is not observable.
+    if worldgen::terrain_jobs() <= 1 {
+        return;
+    }
+    let _guard = world_guard();
+    let _gen_guard = worldgen::lock_gen_for_tests();
+    // A 2x2 block of unpopulated chunks: `list.len() >= 2` and `pending >= 2`
+    // are both required before a batch is armed.
+    let order = [(0, 0), (1, 0), (0, 1), (1, 1)];
+    for (mode, armed) in [
+        (worldgen::PopulateMode::Parallel, true),
+        (worldgen::PopulateMode::Serial, false),
+    ] {
+        let mut g = worldgen::Gen::load(0, crate::name_to_state).expect("pinned pack");
+        let mut seen: Option<Option<usize>> = None;
+        let mut probe = |g: &mut worldgen::Gen, _: i32, _: i32| {
+            if seen.is_none() {
+                seen = Some(g.a3a_dispatch.as_ref().map(Vec::len));
+            }
+        };
+        let executed = g.populate_in_order(order, &mut probe, mode);
+        assert_eq!(executed, order.len(), "{mode:?} decorates each chunk once");
+        assert_eq!(
+            seen,
+            Some(if armed { Some(order.len()) } else { None }),
+            "{mode:?}: the worker-wave batch is {}armed",
+            if armed { "" } else { "not " }
+        );
+        // Whatever the driver did with it, the hand-off never outlives its call.
+        assert!(g.a3a_dispatch.is_none(), "{mode:?} leaves no pending batch");
+    }
+}

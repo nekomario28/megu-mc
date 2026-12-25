@@ -42,16 +42,31 @@ def _read(path):
     return Path(path).read_text(encoding="utf-8")
 
 
+@cache
+def _module_text(path):
+    """`foo.rs` + `foo/**/*.rs` + `include!` siblings as one text, cached."""
+    import sys
+
+    tools_dir = str(Path(__file__).resolve().parents[1])
+    if tools_dir not in sys.path:  # a corpus may be imported as `tools.parity_corpus`
+        sys.path.insert(0, tools_dir)
+    from rust_module_files import read_rust_module_text
+
+    return read_rust_module_text(path, include_tests=False)
+
+
 def source(relative, root=None):
-    """One source file (or Rust module tree `foo.rs` + `foo/**/*.rs`), cached."""
+    """One source file (or its whole logical Rust module), cached.
+
+    `foo.rs` also stands for its `foo/**/*.rs` tree and its `include!` siblings,
+    so a contract whose anchor moves into a split file keeps reading instead of
+    raising `ContractError` on a file that no longer holds it.
+    """
     path = _resolve(root, relative)
     if not path.is_file():
         raise ContractError(f"Megu source absent: {path}")
-    if path.suffix == ".rs" and path.with_suffix("").is_dir():
-        parts = [_read(str(path))]
-        for sub in sorted(path.with_suffix("").rglob("*.rs")):
-            parts.append(_read(str(sub)))
-        return "\n".join(parts)
+    if path.suffix == ".rs":
+        return _module_text(path)
     return _read(str(path))
 
 

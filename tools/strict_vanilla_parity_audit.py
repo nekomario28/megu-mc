@@ -130,7 +130,13 @@ def load_texts(root):
     `live` has comments and every #[cfg(test)] item blanked; `skel` is the
     same-length code skeleton used for brace matching. Missing files are
     skipped: every gate treats an absent file as "no evidence", not a crash.
+
+    Each entry is one *logical module*: `play_protocol.rs` is read together with
+    its `include!` siblings and its `foo/**/*.rs` tree, so a gate whose anchor
+    moves into a split file keeps finding it instead of reading as absent.
     """
+    from rust_module_files import read_rust_module_text
+
     src = root / "src"
     if not src.is_dir():
         raise AuditError(f"no src/ directory under root {root}")
@@ -140,7 +146,7 @@ def load_texts(root):
         if not path.is_file():
             continue
         try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
+            raw = read_rust_module_text(path, include_tests=False)
         except OSError as exc:
             raise AuditError(f"unreadable {path}: {exc}") from exc
         live, tests = vpa.mask_test_regions(
@@ -727,13 +733,46 @@ def gate10_dimension_leak(texts):
 _ARM_HEAD = r"(?m)^[ \t]*0x[0-9a-fA-F]+[ \t]*=>"
 
 
+def _enclosing_block_end(text, pos):
+    """Index just past the `{ .. }` block that encloses `pos` (or len(text))."""
+    depth = 0
+    opening = -1
+    for index in range(pos, -1, -1):
+        char = text[index]
+        if char == "}":
+            depth += 1
+        elif char == "{":
+            if depth == 0:
+                opening = index
+                break
+            depth -= 1
+    if opening < 0:
+        return len(text)
+    depth = 0
+    for index in range(opening, len(text)):
+        char = text[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return len(text)
+
+
 def _packet_arm(text, packet_id):
-    """(start, end) of a `0xNN =>` match arm in the packet dispatch."""
+    """(start, end) of a `0xNN =>` match arm in the packet dispatch.
+
+    The arm ends at the next arm head or at the closing brace of the `match`
+    that owns it — never at the end of the concatenated text, so an arm cannot
+    absorb the code that follows it in another file of the same module.
+    """
     m = re.search(r"(?m)^[ \t]*" + packet_id + r"[ \t]*=>", text)
     if not m:
         return None
     nxt = re.search(_ARM_HEAD, text[m.end():])
-    return (m.start(), m.end() + nxt.start() if nxt else len(text))
+    end = m.end() + nxt.start() if nxt else len(text)
+    return (m.start(), min(end, _enclosing_block_end(text, m.start())))
 
 
 def gate11_branch_mining(texts):

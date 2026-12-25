@@ -88,6 +88,10 @@ include!("teams_and_commands.rs");
 include!("menus_and_items.rs");
 include!("workstations_and_mounts.rs");
 include!("map_data.rs");
+// Wave 6A-4 P1-2: the sharded `0x27` `map_chunk` metadata cache and the
+// validation inputs it is keyed by. Spliced rather than `mod`-declared so the
+// composition root gains no module node for it.
+include!("chunk_cache_shard.rs");
 include!("combat_and_health.rs");
 include!("play_protocol.rs");
 include!("entity_synched_data.rs");
@@ -14283,7 +14287,7 @@ impl<G: std::ops::DerefMut + 'static> std::ops::DerefMut for TimedGuard<G> {
 
 fn timed_world_read(
     key: &DimChunkKey,
-) -> TimedGuard<RwLockReadGuard<'static, HashMap<DimChunkKey, HashMap<u32, u32>>>> {
+) -> TimedGuard<RwLockReadGuard<'static, ChunkShardMap<HashMap<u32, u32>>>> {
     let prof = lockprof::enabled();
     let t = prof.then(std::time::Instant::now);
     let guard = world().read(key);
@@ -14294,6 +14298,29 @@ fn timed_world_read(
         which: 0,
     }
 }
+
+/// One shard of a [`ShardedChunks`]: `(dim, cx, cz)` keys hashed by the seedless
+/// `CoordHasher` instead of `RandomState`'s SipHash13.
+///
+/// The key is already three integers the caller mixed before it got here, so the
+/// finalisation SipHash13 pays for buys nothing: a per-cell block read took the
+/// shard's read lock and then ~13 rounds of a keyed hash over 12 bytes. The
+/// [`megu_core::coords::CoordHasher`] multiplicative mix is one multiply-and-xor
+/// chain, has no per-process seed, and — because it is seedless — makes the
+/// shard's iteration order identical on every run and every replica, which is
+/// what deterministic replay and checksum comparison need.
+type ChunkShardMap<V> = megu_core::coords::CoordMap<DimChunkKey, V>;
+
+/// A `(i32, i32)` chunk-keyed set hashed by the seedless
+/// [`megu_core::coords::CoordHasher`] instead of SipHash13.
+///
+/// `Region::hot`/`Region::warm` are read once per block tick by `is_hot`/
+/// `is_warm`, so their membership probe is the hottest lookup in the tick. The
+/// key is two integral chunk coordinates the caller already derived; the
+/// mixer's single multiply-xor chain replaces a keyed SipHash13 over 8 bytes,
+/// and being seedless it makes the set's iteration order identical on every run
+/// — the property deterministic replay compares against.
+type CoordSet<K> = megu_core::coords::CoordSet<K>;
 
 /// Independent lock domains a `ShardedChunks` spreads its entries across.
 ///
@@ -14338,7 +14365,7 @@ fn chunk_shard_of(key: &DimChunkKey) -> usize {
 /// caller that holds no shard locks, so it cannot deadlock against a per-key
 /// `read`/`write`.
 struct ShardsRead<'a, V> {
-    guards: [RwLockReadGuard<'a, HashMap<DimChunkKey, V>>; MAP_SHARDS],
+    guards: [RwLockReadGuard<'a, ChunkShardMap<V>>; MAP_SHARDS],
 }
 
 impl<V> ShardsRead<'_, V> {
@@ -14368,7 +14395,7 @@ impl<V> ShardsRead<'_, V> {
 /// Write guards over every shard, taken in index order. The union view a
 /// whole-map mutation (bulk fixture write, snapshot restore) needs.
 struct ShardsWrite<'a, V> {
-    guards: [RwLockWriteGuard<'a, HashMap<DimChunkKey, V>>; MAP_SHARDS],
+    guards: [RwLockWriteGuard<'a, ChunkShardMap<V>>; MAP_SHARDS],
 }
 
 impl<V> ShardsWrite<'_, V> {
@@ -14429,20 +14456,20 @@ impl<V> ShardsWrite<'_, V> {
 /// shard in index order, which preserves the serialised view the single
 /// mutex provided.
 struct ShardedChunks<V> {
-    shards: Box<[Shard<HashMap<DimChunkKey, V>>; MAP_SHARDS]>,
+    shards: Box<[Shard<ChunkShardMap<V>>; MAP_SHARDS]>,
 }
 
 impl<V> ShardedChunks<V> {
     fn new() -> Self {
         Self {
             shards: Box::new(std::array::from_fn(|_| Shard {
-                lock: RwLock::new(HashMap::new()),
+                lock: RwLock::new(ChunkShardMap::default()),
             })),
         }
     }
 
     /// Shared read guard for the shard that owns `key`.
-    fn read(&self, key: &DimChunkKey) -> RwLockReadGuard<'_, HashMap<DimChunkKey, V>> {
+    fn read(&self, key: &DimChunkKey) -> RwLockReadGuard<'_, ChunkShardMap<V>> {
         self.shards[chunk_shard_of(key)]
             .lock
             .read()
@@ -14450,7 +14477,7 @@ impl<V> ShardedChunks<V> {
     }
 
     /// Exclusive write guard for the shard that owns `key`.
-    fn write(&self, key: &DimChunkKey) -> RwLockWriteGuard<'_, HashMap<DimChunkKey, V>> {
+    fn write(&self, key: &DimChunkKey) -> RwLockWriteGuard<'_, ChunkShardMap<V>> {
         self.shards[chunk_shard_of(key)]
             .lock
             .write()
@@ -14486,7 +14513,7 @@ impl<V> ShardedChunks<V> {
     /// released immediately on the first busy shard, so it cannot deadlock.
     #[cfg(all(test, megu_vanilla_data))]
     fn try_write_all(&self) -> Option<ShardsWrite<'_, V>> {
-        let mut guards: Vec<RwLockWriteGuard<'_, HashMap<DimChunkKey, V>>> =
+        let mut guards: Vec<RwLockWriteGuard<'_, ChunkShardMap<V>>> =
             Vec::with_capacity(MAP_SHARDS);
         for shard in self.shards.iter() {
             match shard.lock.try_write() {
@@ -14607,8 +14634,8 @@ fn world() -> &'static ShardedChunks<HashMap<u32, u32>> {
 /// light pass, the indexes `rebuild_derived_indexes` restores — and every one of them describes
 /// the Overworld. They ask through this name, so "which dimension does this cache belong to" has
 /// one place to answer in S3 instead of one `(DimId::Overworld, ..)` per reader.
-fn overworld_edits(
-    w: &HashMap<DimChunkKey, HashMap<u32, u32>>,
+fn overworld_edits<S: std::hash::BuildHasher>(
+    w: &HashMap<DimChunkKey, HashMap<u32, u32>, S>,
     cx: i32,
     cz: i32,
 ) -> Option<&HashMap<u32, u32>> {
@@ -17252,8 +17279,13 @@ struct HotSig {
 
 #[derive(Default)]
 pub struct Region {
-    hot: HashSet<(i32, i32)>,
-    warm: HashSet<(i32, i32)>,
+    /// `CoordSet`, not `HashSet`: every block tick, fluid tick, furnace and crop
+    /// step asks `is_hot`/`is_warm` for its own chunk, so this membership test is
+    /// the hottest hash lookup in the tick. The key is two already-integral
+    /// chunk coordinates, and the seedless `CoordHasher` mix costs one
+    /// multiply-xor chain instead of SipHash13's rounds over a per-process key.
+    hot: CoordSet<(i32, i32)>,
+    warm: CoordSet<(i32, i32)>,
     /// `None` until the first `refresh_hot`, and reset to `None` by every
     /// path that writes `hot`/`warm` directly (test fixtures, diagnostics):
     /// the next refresh must rebuild rather than trust the stored signature.
@@ -17276,7 +17308,7 @@ fn region() -> &'static Mutex<Region> {
 fn region_guard() -> TimedGuard<std::sync::MutexGuard<'static, Region>> {
     timed_region()
 }
-fn scheduled_tick_chunks() -> Arc<HashSet<(i32, i32)>> {
+fn scheduled_tick_chunks() -> Arc<CoordSet<(i32, i32)>> {
     let __t = tickprof::enabled().then(std::time::Instant::now);
     let (chunks, forced_n) = scheduled_tick_chunks_cached();
     if let Some(t) = __t {
@@ -17302,7 +17334,7 @@ struct ScheduledChunkCache {
     /// `Region::hot` content the answer was built from. Compared by value, not
     /// by a counter, so a fixture that writes the set directly still
     /// invalidates the entry.
-    hot: HashSet<(i32, i32)>,
+    hot: CoordSet<(i32, i32)>,
     /// Sorted forceloaded snapshot, same contract as `hot`.
     forced: Vec<(i32, i32)>,
     section_epoch: u64,
@@ -17311,7 +17343,7 @@ struct ScheduledChunkCache {
     /// `worldgen::enabled()` as it was. It gates the published-neighbour
     /// filter below and only changes once, when the generator comes up.
     worldgen_ready: bool,
-    chunks: Arc<HashSet<(i32, i32)>>,
+    chunks: Arc<CoordSet<(i32, i32)>>,
 }
 
 fn scheduled_tick_chunk_cache() -> &'static Mutex<Option<ScheduledChunkCache>> {
@@ -17319,7 +17351,7 @@ fn scheduled_tick_chunk_cache() -> &'static Mutex<Option<ScheduledChunkCache>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn scheduled_tick_chunks_cached() -> (Arc<HashSet<(i32, i32)>>, usize) {
+fn scheduled_tick_chunks_cached() -> (Arc<CoordSet<(i32, i32)>>, usize) {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let section_epoch = SECTION_PUBLISH_EPOCH.load(Ordering::Relaxed);
     let overlay_epoch = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Relaxed);
@@ -17395,7 +17427,14 @@ fn scheduled_tick_chunks_cached() -> (Arc<HashSet<(i32, i32)>>, usize) {
     });
     (chunks, forced_n)
 }
-fn extend_chunk_square(chunks: &mut HashSet<(i32, i32)>, (cx, cz): (i32, i32), radius: i32) {
+/// Insert the `(2r+1)²` square of chunks around `(cx, cz)`. Generic over the
+/// set's hasher so `refresh_hot`'s `CoordSet` rebuild and the plain-`HashSet`
+/// callers in `save_v2`/`natural_spawner` share one dilation.
+fn extend_chunk_square<S: std::hash::BuildHasher>(
+    chunks: &mut HashSet<(i32, i32), S>,
+    (cx, cz): (i32, i32),
+    radius: i32,
+) {
     for dx in -radius..=radius {
         for dz in -radius..=radius {
             chunks.insert((cx + dx, cz + dz));
@@ -17480,7 +17519,7 @@ fn refresh_hot() {
     // `h` becomes `hot`: the forceloaded chunks as scheduled, plus every
     // observer's radius-5 core. The signature above is built from the
     // forceloaded list before this dilation.
-    let mut h: HashSet<(i32, i32)> = forced.iter().copied().collect();
+    let mut h: CoordSet<(i32, i32)> = forced.iter().copied().collect();
     for &center in &centers {
         extend_chunk_square(&mut h, center, 5);
     }
@@ -17492,7 +17531,7 @@ fn refresh_hot() {
     // differing part: centers expanded whole, or the shared set dilated.
     let mut w;
     if centers.len().saturating_mul(warm_cells) < h.len().saturating_mul(skirt_cells) {
-        w = HashSet::new();
+        w = CoordSet::default();
         for &center in &forced {
             extend_chunk_square(&mut w, center, 3);
         }
@@ -18396,7 +18435,7 @@ impl GeneratedFluidOwner {
             }
         }
     }
-    fn tick(&mut self, now: i64, eligible: &HashSet<(i32, i32)>) -> Result<(), String> {
+    fn tick<S: std::hash::BuildHasher>(&mut self, now: i64, eligible: &HashSet<(i32, i32), S>) -> Result<(), String> {
         let due = self
             .queue
             .collect(now, 65_536, |chunk| eligible.contains(&chunk));
@@ -32020,218 +32059,17 @@ fn heightmaps_nbt_dim(tops: &[i32; 256], ws_tops: &[i32; 256], min_y: i32) -> Ve
     v
 }
 
-/// Bounded cache of `map_chunk` payloads, keyed by `(dim, cx, cz)` (M3 P5).
-///
-/// Streaming the same chunk to a second player rebuilt the entire 0x27 payload —
-/// heightmaps, the terrain encode, the sign block entities, the light arrays — per
-/// player. Because block/sky light also read the 3x3 neighborhood (`world()`,
-/// `sky_floors`, and neighbor `GenSources`), a cached entry is keyed by `(dim, cx, cz)`
-/// and validated against:
-/// 1. the 3x3 `chunk_version_dim` tuple (catches block/torch/lava edits in the chunk or
-///    any of its 8 neighbors),
-/// 2. `map_chunk_sig(dim, cx, cz, gen)` (catches sign text edits, dimension-keyed spawner
-///    changes, and differing neighbor generated-emitter sets in `gen`).
-///
-/// The entry also retains the chunk's own generated emitters (`own_emitters`) so a cache
-/// hit populates the caller's `GenSources` identically to `build_map_chunk` — required
-/// by `light_dirty_for_dim` and later `update_light_packet_dim` calls. Bounded to the
-/// last 512 chunks, like the band and section stores.
-struct MapChunkEntry {
-    versions: [u64; 9],
-    sig: u64,
-    own_emitters: Vec<((i32, i32, i32), u8)>,
-    #[cfg(not(feature = "mod-suite"))]
-    payload: Arc<[u8]>,
-}
-
-#[derive(Default)]
-struct MapChunkCache {
-    map: worldgen::CoordMap<(DimId, i32, i32, bool), MapChunkEntry>,
-    order: std::collections::VecDeque<(DimId, i32, i32, bool)>,
-    generation: u64,
-}
-
-impl MapChunkCache {
-    /// Drop everything if the generator has been replaced since the last entry was stored.
-    fn sync_generation(&mut self) {
-        let seq = current_gen_seq();
-        if self.generation != seq {
-            self.map.clear();
-            self.order.clear();
-            self.generation = seq;
-        }
-    }
-}
-
-static MAP_CHUNK_CACHE: OnceLock<Mutex<MapChunkCache>> = OnceLock::new();
-
-/// Entries retained in the `map_chunk` metadata cache; scaled down on <= 2.5 GiB hosts.
-const MAP_CHUNK_CACHE_CAP: usize = 1024;
-
-#[inline]
-fn map_chunk_cache_cap() -> usize {
-    if connection_limits::low_memory_mode() {
-        128
-    } else {
-        MAP_CHUNK_CACHE_CAP
-    }
-}
-
-fn map_chunk_cache() -> &'static Mutex<MapChunkCache> {
-    MAP_CHUNK_CACHE.get_or_init(|| Mutex::new(MapChunkCache::default()))
-}
-
-/// Canonical shared backing store for complete chunk-packet frames. The local
-/// metadata cache above decides whether the frame is valid for these exact
-/// generation/light/signature inputs; this store owns the immutable bytes and
-/// their bounded LRU/generation invalidation. `compression_threshold` is used
-/// as the lane discriminator (`-1` surface, `1` occluded), not as the network
-/// compression setting, because the payload here is the uncompressed 0x27
-/// frame before per-connection compression.
-#[cfg(feature = "mod-suite")]
-fn state_chunk_packet_cache() -> &'static Mutex<megu_state_store::chunk_packet_cache::ChunkPacketCache> {
-    static CACHE: OnceLock<Mutex<megu_state_store::chunk_packet_cache::ChunkPacketCache>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| {
-        let (max_entries, max_bytes) = if connection_limits::low_memory_mode() {
-            (64, 4 * 1024 * 1024)
-        } else {
-            (256, 16 * 1024 * 1024)
-        };
-        Mutex::new(megu_state_store::chunk_packet_cache::ChunkPacketCache::new(
-            max_entries,
-            max_bytes,
-        ))
-    })
-}
-
-#[cfg(feature = "mod-suite")]
-fn state_chunk_packet_key(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    occluded: bool,
-) -> megu_state_store::chunk_packet_cache::ChunkPacketKey {
-    megu_state_store::chunk_packet_cache::ChunkPacketKey {
-        dim: dim.raw(),
-        cx,
-        cz,
-        compression_threshold: if occluded { 1 } else { -1 },
-    }
-}
-
-/// Snapshot the center chunk's full write version plus its 8 neighbors' light
-/// (opacity/emission) versions: a neighbor write that changes neither opacity
-/// nor emission (such as a leaf `distance` tick) cannot alter `(cx, cz)`'s
-/// encoded blocks or light arrays.
-fn chunk_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
-    let center_ver = chunk_version_dim(dim, cx, cz);
-    let light_guard = chunk_opacity_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut out = [0u64; 9];
-    let mut i = 0;
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            out[i] = if dx == 0 && dz == 0 {
-                center_ver
-            } else {
-                light_guard
-                    .get(&(dim, cx + dx, cz + dz))
-                    .copied()
-                    .unwrap_or(0)
-            };
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Order-independent FNV-1a signature of the chunk's non-versioned payload inputs:
-/// signs and dimension-keyed generated spawners (position + NBT), the settled
-/// light revision — or, while light is unsettled, the 8 neighbor chunks'
-/// generated emitters in `gen`, which the fallback light arrays still read.
-fn map_chunk_sig(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> u64 {
-    const OFFSET: u64 = megu_core::hash::FNV1A64_OFFSET_BASIS;
-    const PRIME: u64 = megu_core::hash::FNV1A64_PRIME;
-    let mut sign_acc = 0u64;
-    let mut sign_count = 0u64;
-    for (k, lines) in signs_in_chunk(dim, cx, cz) {
-        let mut h = OFFSET;
-        for v in [k.1, k.2, k.3] {
-            h = (h ^ v as u64).wrapping_mul(PRIME);
-        }
-        h = (h ^ k.4 as u64).wrapping_mul(PRIME);
-        for line in lines.iter() {
-            h = (h ^ 0xff).wrapping_mul(PRIME);
-            for b in line.bytes() {
-                h = (h ^ b as u64).wrapping_mul(PRIME);
-            }
-        }
-        sign_acc = sign_acc.wrapping_add(h);
-        sign_count += 1;
-    }
-    let mut spawner_acc = 0u64;
-    let mut spawner_count = 0u64;
-    for ((px, py, pz), ty, nbt) in generated_spawner_chunk_entities(dim, cx, cz) {
-        let mut h = OFFSET;
-        for v in [px, py, pz] {
-            h = (h ^ v as u64).wrapping_mul(PRIME);
-        }
-        h = (h ^ ty as u64).wrapping_mul(PRIME);
-        for &b in &nbt {
-            h = (h ^ b as u64).wrapping_mul(PRIME);
-        }
-        spawner_acc = spawner_acc.wrapping_add(h);
-        spawner_count += 1;
-    }
-    let mut h = OFFSET;
-    let settled = settled_live_light(dim, cx, cz);
-    let light_revision = settled.as_ref().map_or(0, |light| light.revision);
-    for v in [
-        sign_acc,
-        sign_count,
-        spawner_acc,
-        spawner_count,
-        light_revision,
-    ] {
-        h = (h ^ v).wrapping_mul(PRIME);
-    }
-    // `gen` emitters only reach the emitted bytes while live light is unsettled:
-    // `block_light_sections_dim` returns the settled arrays before reading `gen`,
-    // so hashing the caller's fill state would make every shareable frame look
-    // distinct to each connection. Unsettled chunks stay connection-local —
-    // their fallback light genuinely reads `gen`.
-    if settled.is_none() {
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                if dx == 0 && dz == 0 {
-                    continue;
-                }
-                h = (h ^ ((dx + 2) as u64 * 7 + (dz + 2) as u64)).wrapping_mul(PRIME);
-                if let Some(list) = gen.get(&(cx + dx, cz + dz)) {
-                    if !list.is_empty() {
-                        h = (h ^ list.len() as u64).wrapping_mul(PRIME);
-                        for ((ex, ey, ez), lum) in list {
-                            for v in [*ex as u64, *ey as u64, *ez as u64, *lum as u64] {
-                                h = (h ^ v).wrapping_mul(PRIME);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    h
-}
-
 /// Drop every chunk-scoped cache so tests start cold.
 #[cfg(all(test, megu_vanilla_data))]
 fn clear_chunk_caches_for_tests() {
-    {
-        let mut cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.map.clear();
-        cache.order.clear();
+    // Every shard independently: the metadata cache is one `Mutex` per lock
+    // domain, so a cold start has to drain all of them.
+    if let Some(all) = MAP_CHUNK_CACHE.get() {
+        for slot in all.shards.iter() {
+            let mut shard = slot.lock.lock().unwrap_or_else(|e| e.into_inner());
+            shard.map.clear();
+            shard.order.clear();
+        }
     }
     op_bands().clear();
     section_store().clear();
@@ -32290,25 +32128,13 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
     #[cfg(feature = "mod-suite")]
     let packet_key = state_chunk_packet_key(dim, cx, cz, occluded);
     let versions = chunk_versions_3x3(dim, cx, cz);
-    let candidate_sig = {
-        let mut cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.sync_generation();
-        cache
-            .map
-            .get(&key)
-            .and_then(|e| (e.versions == versions).then_some(e.sig))
-    };
-    if let Some(want_sig) = candidate_sig {
+    // Two shard-lock round trips, each O(1) in the lock: the version probe, then —
+    // only once the signature agrees — the hit itself, whose emitter list and
+    // payload are `Arc` clones. Copying into `GenSources` happens after the unlock.
+    if let Some(want_sig) = map_chunk_cache_sig(&key, &versions) {
         let sig = map_chunk_sig(dim, cx, cz, gen);
         if sig == want_sig {
-            let hit_emitters = {
-                let mut cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache.sync_generation();
-                cache.map.get(&key).and_then(|e| {
-                    (e.versions == versions && e.sig == sig).then(|| e.own_emitters.clone())
-                })
-            };
-            if let Some(stored_emitters) = hit_emitters {
+            if let Some(hit) = map_chunk_cache_hit(&key, &versions, sig) {
                 #[cfg(feature = "mod-suite")]
                 {
                     let frame = state_chunk_packet_get_or_build(packet_key, || {
@@ -32318,19 +32144,13 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
                     // inputs, so its emitter set is authoritative even when the
                     // state-store outer entry was evicted but the encode-once
                     // backing supplied the bytes without rerunning the encoder.
-                    gen.insert((cx, cz), stored_emitters);
+                    gen.insert((cx, cz), hit.own_emitters.to_vec());
                     return frame;
                 }
                 #[cfg(not(feature = "mod-suite"))]
                 {
-                    let payload = {
-                        let cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
-                        cache.map.get(&key).map(|entry| Arc::clone(&entry.payload))
-                    };
-                    if let Some(payload) = payload {
-                        gen.insert((cx, cz), stored_emitters);
-                        return payload.to_vec();
-                    }
+                    gen.insert((cx, cz), hit.own_emitters.to_vec());
+                    return hit.payload.to_vec();
                 }
             }
         }
@@ -32358,31 +32178,18 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
     let payload = build_map_chunk_lane(cx, cz, dim, gen, occluded);
     if chunk_versions_3x3(dim, cx, cz) == versions {
         let sig = map_chunk_sig(dim, cx, cz, gen);
-        let own_emitters = gen.get(&(cx, cz)).cloned().unwrap_or_default();
-        let mut cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.sync_generation();
-        if cache
-            .map
-            .insert(
-                key,
-                MapChunkEntry {
-                    versions,
-                    sig,
-                    own_emitters,
-                    #[cfg(not(feature = "mod-suite"))]
-                    payload: Arc::from(payload.as_slice()),
-                },
-            )
-            .is_none()
-        {
-            cache.order.push_back(key);
-        }
-        let limit = map_chunk_cache_cap();
-        while cache.order.len() > limit {
-            if let Some(old) = cache.order.pop_front() {
-                cache.map.remove(&old);
-            }
-        }
+        let own_emitters: Arc<[((i32, i32, i32), u8)]> = match gen.get(&(cx, cz)) {
+            Some(list) => Arc::from(list.as_slice()),
+            None => Arc::from([]),
+        };
+        map_chunk_cache_store(MapChunkCacheInsert {
+            key,
+            versions,
+            sig,
+            own_emitters,
+            #[cfg(not(feature = "mod-suite"))]
+            payload: Arc::from(payload.as_slice()),
+        });
     }
     payload
 }
@@ -32515,7 +32322,7 @@ fn build_map_chunk_lane(
             // complete after this chunk is decorated: `ensure_populated` runs
             // the 3x3 writer box that can touch these cells, otherwise the
             // first packet build scans from `wtop` alone and misses canopies.
-            g.ensure_populated(cx, cz, crate::feature::populate);
+            g.ensure_populated(cx, cz, crate::feature::populate, worldgen::PopulateMode::Parallel);
             let mut v = [i32::MIN; 256];
             for lz in 0..16usize {
                 for lx in 0..16usize {
@@ -39680,6 +39487,18 @@ fn main() {
     // Live mod suite (mod-suite feature): scans MEGU_MODS_DIR and arms the
     // operator mod-sync/progression files. Inert unless the feature is built
     // in *and* one of its env vars names a file or directory.
+    //
+    // The runtime selection above owns this call exactly as it owns the
+    // `wasm_host_bridge::boot` arm below: with `MEGU_MOD_RUNTIME=jvm` the
+    // embedded JVM already loads every JAR, so asking the Tier-2 suite to scan
+    // `mods/` a second time would execute one JAR in two engines. Both arms ask
+    // the same predicate, so they cannot disagree. Without `mod-suite` the
+    // call is the shared-arming stub and stays unconditional.
+    #[cfg(feature = "mod-suite")]
+    if mod_runtime_wants_wasm() {
+        live_mod_suite_boot();
+    }
+    #[cfg(not(feature = "mod-suite"))]
     live_mod_suite_boot();
     // Zero-JVM Tier-2 mods: compile every discovered `mods/*.jar` to `MWC1`
     // cached `.wasm` and arm the live plugin supervisor. Inert without a mods
@@ -40234,7 +40053,9 @@ fn main() {
                 // section the dump happens to ask for first.
                 prefetch_terrain_group(&plan.order, lo, hi, dump_workers, dump_round);
                 let requested = plan.order.len();
-                let executed = worldgen::with_gen(|g| g.populate_plan(plan, feature::populate))
+                let executed = worldgen::with_gen(|g| {
+                    g.populate_plan(plan, feature::populate, worldgen::PopulateMode::Parallel)
+                })
                     .unwrap_or_else(|| fail("generator not initialized".into()));
                 if executed != requested {
                     fail(format!("{executed} of {requested} chunks executed; plan overlaps prior population (use MEGU_WG_PROFILE=0)"));
@@ -40291,7 +40112,7 @@ fn main() {
                 let sec_count = ((hi - lo).max(0) / 16 + 1) as usize;
                 let top_aligned = lo + (sec_count as i32) * 16;
                 let batches = worldgen::with_gen(|g| {
-                    g.ensure_populated_batch(chunk_group, crate::feature::populate);
+                    g.ensure_populated_batch(chunk_group, crate::feature::populate, worldgen::PopulateMode::Parallel);
                     t_pop_ns += tp1.elapsed().as_nanos();
                     let tp2 = Instant::now();
                     let b = g.take_columns_sections_batch(
@@ -40454,7 +40275,7 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .filter(|n| (0..=3).contains(n))
                     .unwrap_or(0);
-                let warm: HashSet<_> = (ox - halo..ox + n + halo)
+                let warm: CoordSet<_> = (ox - halo..ox + n + halo)
                     .flat_map(|x| (oz - halo..oz + n + halo).map(move |z| (x, z)))
                     .collect();
                 {
@@ -41357,22 +41178,31 @@ fn main() {
 
 /// Test-only access to the region snapshot. The production code reads it through
 /// `region_guard`; these exist so a fixture can save, force and restore it.
+///
+/// The fixture-facing shape stays a plain `HashSet` pair ([`RegionSets`]): dozens
+/// of call sites across `menus_and_items`, `combat_and_health`, `mob_despawn` and
+/// this file build and compare those sets, and none of them cares which hasher
+/// the live region uses. The conversion happens here, once, on the fixture path
+/// only — the production `Region::hot`/`warm` stay `CoordSet`.
 #[cfg(test)]
 pub fn test_region() -> RegionSets {
     let r = region().lock().unwrap_or_else(|e| e.into_inner());
-    (r.hot.clone(), r.warm.clone())
+    (
+        r.hot.iter().copied().collect(),
+        r.warm.iter().copied().collect(),
+    )
 }
 #[cfg(test)]
 pub fn set_test_region(hot: HashSet<(i32, i32)>, warm: HashSet<(i32, i32)>) {
     let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
-    r.hot = hot;
-    r.warm = warm;
+    r.hot = hot.into_iter().collect();
+    r.warm = warm.into_iter().collect();
     r.sig = None;
 }
 #[cfg(test)]
 pub fn set_test_region_warm(warm: HashSet<(i32, i32)>) {
     let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
-    r.warm = warm;
+    r.warm = warm.into_iter().collect();
     r.sig = None;
 }
 #[cfg(test)]
@@ -50212,13 +50042,7 @@ mod main_rs_ops_tests {
             w.entry(key).or_default().insert(cell, rod);
         }
         // The scheduled-tick drain only collects ticks in a hot chunk.
-        let saved_hot = {
-            let region = region_guard();
-            let hot = region.hot.clone();
-            let warm = region.warm.clone();
-            drop(region);
-            (hot, warm)
-        };
+        let saved_hot = test_region();
         set_test_region(HashSet::from([(x >> 4, z >> 4)]), HashSet::new());
         let saved_idx = TICK_IDX.load(Ordering::Relaxed);
         let saved_ticks = {

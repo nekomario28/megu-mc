@@ -6414,12 +6414,12 @@ fn export_anvil_world_window(
         };
         let plan = worldgen::parse_population_order(&text, ox, oz, n, allow_extra)?;
         worldgen::with_gen_dim(dim, |g| {
-            g.populate_plan(plan, crate::feature::populate);
+            g.populate_plan(plan, crate::feature::populate, worldgen::PopulateMode::Parallel);
         });
     } else {
         worldgen::with_gen_dim(dim, |g| {
             for &(cx, cz) in &window_chunks {
-                g.populate_request_box(cx, cz, cx, cz, crate::feature::populate);
+                g.populate_request_box(cx, cz, cx, cz, crate::feature::populate, worldgen::PopulateMode::Parallel);
             }
         });
     }

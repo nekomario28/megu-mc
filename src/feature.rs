@@ -16812,7 +16812,7 @@ mod a3a_tests {
         let round = super::starts_round_begin();
         b.starts_round = Some(round);
         assert_eq!(
-            b.populate_in_order(order.iter().copied(), super::populate),
+            b.populate_in_order(order.iter().copied(), super::populate, crate::worldgen::PopulateMode::Parallel),
             25
         );
         b.starts_round = None;
@@ -16846,7 +16846,7 @@ mod a3a_tests {
         let mut b = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
         // No `starts_round` on the generator: the dispatch must not need one.
         assert_eq!(
-            b.populate_in_order(order.iter().copied(), super::populate),
+            b.populate_in_order(order.iter().copied(), super::populate, crate::worldgen::PopulateMode::Parallel),
             25
         );
         assert!(b.starts_round.is_none());

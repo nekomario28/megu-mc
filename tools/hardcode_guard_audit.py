@@ -411,6 +411,8 @@ def texture_tables(visible, literals):
 
 def audit(root, baseline, trap_baseline=None, table_baseline=None,
           registry_baseline=None, texture_baseline=None, bootstrap=False):
+    from rust_module_files import module_hub_relative
+
     trap_baseline = trap_baseline or {}
     table_baseline = table_baseline or {}
     registry_baseline = registry_baseline or {}
@@ -428,7 +430,12 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
     # Texture paths are loaded by the client, so the rule reads the client crates and
     # the server's own `src/`; `*_tests.rs` and `#[cfg(test)]` fixtures stay out.
     texture_dirs = ('src/',) + clients
-    excluded = ('src/live_mod_bridge.rs', 'src/mod_offload_bridge.rs')
+    # The mod adapters exist to name the mods they adapt. The exemption follows
+    # the file's hub, so splitting `live_mod_bridge.rs` into flat
+    # `live_mod_bridge_*.rs` `include!` siblings (or into a `foo/` module tree)
+    # keeps them exempt instead of failing the spread ratchet on the mod ids
+    # they translate.
+    exempt_mod_id_hubs = ('src/live_mod_bridge.rs', 'src/mod_offload_bridge.rs')
     findings = []
     counts = {}
     trap_counts = {}
@@ -464,7 +471,8 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
                     if generic(path):
                         findings.append(dict(rule='zero_mod_id_in_generic_engine', file=path,
                                              line=line, literal=literal, hint=HINT))
-        if standards and path.startswith(spread_dirs) and path not in excluded and not in_tests:
+        if (standards and path.startswith(spread_dirs) and not in_tests
+                and module_hub_relative(path, root=root) not in exempt_mod_id_hubs):
             counts[path] = len(occurrences)
             limit = baseline.get(path, 0)
             if len(occurrences) > limit and not bootstrap:

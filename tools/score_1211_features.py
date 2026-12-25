@@ -324,7 +324,37 @@ def scan_rust_tree(root: Path):
             test_only[rel] = rf
         else:
             files[rel] = rf
-    return files, test_only, skipped
+    return fold_modules(root, files), test_only, skipped
+
+
+def fold_modules(root: Path, files: dict[str, RustFile]) -> dict[str, RustFile]:
+    """Fold every `include!` sibling and `foo/**/*.rs` member into its hub.
+
+    A hub is one logical module, so `src/play_protocol.rs` must score with its
+    `src/play_protocol_*.rs` siblings in scope — otherwise a fact only a split
+    file states reads as missing. The folded members are dropped from the map
+    so their text is never scored twice.
+    """
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:  # a test may load this module by path
+        sys.path.insert(0, tools_dir)
+    from rust_module_files import module_hub_relative  # noqa: PLC0415 (shared helper)
+
+    grouped: dict[str, list[str]] = {}
+    for rel in files:
+        grouped.setdefault(module_hub_relative(rel, root=root), []).append(rel)
+    folded: dict[str, RustFile] = {}
+    for hub, members in grouped.items():
+        if members == [hub]:
+            folded[hub] = files[hub]
+            continue
+        ordered = [hub] + sorted(member for member in members if member != hub)
+        folded[hub] = RustFile(
+            hub,
+            "\n".join(files[member].code for member in ordered if member in files),
+            "\n".join(files[member].skel for member in ordered if member in files),
+        )
+    return folded
 
 
 # ---------------------------------------------------------------------------

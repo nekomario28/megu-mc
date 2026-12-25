@@ -633,6 +633,9 @@ fn config_neo_extra_frozen_registries(
 /// `neoforge:frozen_registry_sync_start` naming the exact registries that
 /// follow, one `neoforge:frozen_registry` per registry, then the unit
 /// completion marker.
+fn encode_frozen_registry_entry(registry: &str, snapshot: &megu_proto::neoforge_negotiation::RegistrySnapshot) -> Option<Vec<u8>> {
+    megu_proto::neoforge_negotiation::FrozenRegistryPayload { registry: registry.to_owned(), snapshot: snapshot.clone() }.encode().ok()
+}
 fn config_neo_frozen_sync_frames_from(
     extra_registries: &[(String, megu_proto::neoforge_negotiation::RegistrySnapshot)],
 ) -> Vec<(&'static str, Vec<u8>)> {
@@ -641,32 +644,20 @@ fn config_neo_frozen_sync_frames_from(
         NEOFORGE_FROZEN_REGISTRY_CHANNEL, NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
         NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
     };
-
     let mut encoded: Vec<(String, Vec<u8>)> = Vec::with_capacity(1 + extra_registries.len());
-    let mut seen = std::collections::BTreeSet::new();
-
-    let item_registry = "minecraft:item".to_owned();
-    let item_snapshot = FrozenRegistryPayload {
-        registry: item_registry.clone(),
-        snapshot: vanilla_item_registry_snapshot(),
-    };
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let item_registry = "minecraft:item";
+    let item_snapshot = FrozenRegistryPayload { registry: item_registry.to_owned(), snapshot: vanilla_item_registry_snapshot() };
     if let Ok(body) = item_snapshot.encode() {
-        seen.insert(item_registry.clone());
-        encoded.push((item_registry, body));
+        seen.insert(item_registry);
+        encoded.push((item_registry.to_owned(), body));
     }
-
     for (registry, snapshot) in extra_registries {
-        if !seen.insert(registry.clone()) {
-            continue;
-        }
-        let payload = FrozenRegistryPayload {
-            registry: registry.clone(),
-            snapshot: snapshot.clone(),
-        };
-        if let Ok(body) = payload.encode() {
-            encoded.push((registry.clone(), body));
+        if !seen.insert(registry.as_str()) { continue; }
+        if let Some(body) = encode_frozen_registry_entry(registry, snapshot) {
+            encoded.push((registry.to_owned(), body));
         } else {
-            seen.remove(registry);
+            seen.remove(registry.as_str());
         }
     }
 
@@ -1113,7 +1104,7 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
             if login.is_ok() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::park_timeout(Duration::from_millis(10));
         }
     }
     let login = match login {

@@ -610,7 +610,7 @@ def non_decl_uses(arr, symbol, literal=None):
 
 
 def audit(root, baseline):
-    from rust_module_files import expand_rust_module
+    from rust_module_files import expand_rust_module, module_hub_relative
 
     masked = {}
     findings = []
@@ -630,12 +630,25 @@ def audit(root, baseline):
         if not bootstrap and (not isinstance(table, dict) or set(table) != expected[rule]):
             raise ValueError(f'baseline table {rule!r} missing or has wrong file set')
         counts[rule] = {}
+        # Scan each hub plus the files it owns — its `foo/**/*.rs` submodules and
+        # the flat `hub_*.rs` siblings it `include!`s — so splitting a hub never
+        # hides a regression. Every real file is attributed to exactly one
+        # bucket (its own hub), so a composition root that `include!`s another
+        # declared hub counts it once, under that hub's own ceiling.
+        members_by_unit = {path: [] for path in files}
+        claimed = set()
         for path in files:
-            # Scan the hub plus any `foo/**/*.rs` submodules under the hub's
-            # baseline ceiling so splitting never hides regressions.
-            members = [p.relative_to(root).as_posix() for p in expand_rust_module(root / path)]
-            if not members:
-                members = [path]
+            for member in expand_rust_module(root / path, root=root):
+                rel = member.relative_to(root).as_posix()
+                if rel in claimed:
+                    continue
+                hub = module_hub_relative(rel, root=root)
+                if hub not in members_by_unit:
+                    continue  # not an audited module: another hub's text
+                claimed.add(rel)
+                members_by_unit[hub].append(rel)
+        for path in files:
+            members = members_by_unit[path] or [path]
             total_count = 0
             all_hits = []
             for member in members:

@@ -958,15 +958,29 @@ def _flat(values):
 
 
 def read_tree(root, patterns):
-    """Concatenate every file `patterns` expands to under `root`."""
+    """Concatenate every file `patterns` expands to under `root`.
+
+    A matched `.rs` path is one *logical module*: `src/play_protocol.rs` also
+    stands for its `include!` siblings and its `foo/**/*.rs` tree, so a marker
+    that moves into a split file still counts as present (and an `absent`
+    marker is still observed wherever it declares itself).
+    """
+    from rust_module_files import expand_rust_module
+
     chunks = []
     missing = []
+    seen = set()
     for pattern in patterns:
         matches = sorted(glob.glob(str(Path(root) / pattern)))
         if not matches:
             missing.append(pattern)
         for path in matches:
-            chunks.append(Path(path).read_text(encoding="utf-8", errors="replace"))
+            members = expand_rust_module(Path(path)) or [Path(path)]
+            for member in members:
+                if member in seen:
+                    continue
+                seen.add(member)
+                chunks.append(member.read_text(encoding="utf-8", errors="replace"))
     return "\n".join(chunks), missing
 
 

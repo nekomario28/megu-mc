@@ -138,6 +138,21 @@ pub(crate) type CoordBuild = std::hash::BuildHasherDefault<CoordHasher>;
 pub(crate) type CoordMap<K, V> = HashMap<K, V, CoordBuild>;
 pub(crate) type CoordSet<K> = HashSet<K, CoordBuild>;
 
+/// Which placement arm a population pass runs.
+///
+/// A generic `FnMut` driver cannot be sent to a worker, so the schedule only splits for the one
+/// driver the feature layer owns — `crate::feature::populate`, which runs the pre-carve and the
+/// dependency-DAG waves itself. That used to come from `std::any::type_name_of_val(&populate)`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PopulateMode {
+    /// Single-threaded in caller order: diagnostics, `POP_REGION` replay, fixtures, offline
+    /// dumps, and the reference the parallel arm is measured against.
+    Serial,
+    /// `feature::populate`'s worker-wave arm: the batch goes to `a3a_dispatch`, committed in
+    /// caller order on its first invocation.
+    Parallel,
+}
+
 // ---------- worldgen datapack parse diagnostics ----------
 
 /// One worldgen datapack entry that failed to parse: the datapack directory
@@ -4296,11 +4311,11 @@ pub struct Gen {
     feat_ord: std::collections::VecDeque<(i32, i32)>,
     deep_c: CoordMap<(i32, i32, i32), u32>,
     deep_ord: std::collections::VecDeque<(i32, i32, i32)>,
-    pub(crate) pop_done: HashSet<(i32, i32)>,
+    pub(crate) pop_done: CoordSet<(i32, i32)>,
     /// Chunks that crossed `ChunkMap`'s proto -> full promotion boundary. This is
     /// deliberately independent of `pop_done`: promotion suppresses later feature writes
     /// while a completed but unpromoted proto chunk remains writable.
-    promoted_chunks: HashSet<(i32, i32)>,
+    promoted_chunks: CoordSet<(i32, i32)>,
     /// `ChunkSkyLightSources` (`eoo.a(duy)`) snapshotted when a chunk first crosses
     /// `INITIALIZE_LIGHT` (`ChunkPyramid`: when any target in its 3x3 completes `FEATURES`
     /// across its 3x3). `ProtoChunk.setBlockState` (`dvs.a`) does not update sky-light
@@ -15251,8 +15266,8 @@ impl Gen {
             feat_ord: std::collections::VecDeque::new(),
             deep_c: HashMap::default(),
             deep_ord: std::collections::VecDeque::new(),
-            pop_done: HashSet::new(),
-            promoted_chunks: HashSet::new(),
+            pop_done: CoordSet::default(),
+            promoted_chunks: CoordSet::default(),
             sky_light_sources: CoordMap::default(),
             pop_plan_window: None,
             shape_marks: HashMap::default(),
@@ -19945,6 +19960,10 @@ impl Gen {
         mut populate: impl FnMut(&mut Gen, i32, i32),
     ) -> Option<u32> {
         let (cx, cz) = (x >> 4, z >> 4);
+        // The lazy block read always arms the worker-wave batch: every production caller of this
+        // chain hands it `crate::feature::populate`, the one driver that consumes it. An
+        // unconsumed batch is dropped by `populate_in_order`, so a closure fixture is unchanged.
+        const LAZY: PopulateMode = PopulateMode::Parallel;
         // Order is an input: vanilla's ticket scheduler is not a coordinate
         // sort. POP_REGION is a legacy lexicographic scan; the default is the
         // named member of vanilla's discipline (`population_discipline`), never
@@ -19957,17 +19976,17 @@ impl Gen {
                     if (sx, sz) > (cx, cz) {
                         break;
                     }
-                    self.populate_in_order([(sx, sz)], &mut populate);
+                    self.populate_in_order([(sx, sz)], &mut populate, LAZY);
                 }
             }
-            self.populate_in_order([(cx, cz)], &mut populate);
+            self.populate_in_order([(cx, cz)], &mut populate, LAZY);
         } else {
             let nbr = env_str!("MEGU_FEAT_NBR").map(|v| v != "0").unwrap_or(true);
             if !self.pop_done.contains(&(cx, cz)) {
                 if nbr {
-                    self.populate_request_box(cx, cz, cx, cz, &mut populate);
+                    self.populate_request_box(cx, cz, cx, cz, &mut populate, LAZY);
                 } else {
-                    self.populate_in_order([(cx, cz)], &mut populate);
+                    self.populate_in_order([(cx, cz)], &mut populate, LAZY);
                 }
             }
         }
@@ -20187,20 +20206,18 @@ impl Gen {
     /// Layer A3-a keeps this the single execution owner. With more than one pending chunk the
     /// carver stage of the whole demand is pre-carved in one batch, and (for a large enough
     /// window) the feature placement loops run in dependency-DAG waves on worker generators and
-    /// are committed here, in caller order. Every diagnostic/trace mode and every small or
-    /// explicitly ordered run takes the original serial arm, which is also the reference the
-    /// parallel arm is measured against.
+    /// are committed here, in caller order. [`PopulateMode::Serial`] is the reference the
+    /// parallel arm is measured against; `mode` is the claim each `crate::feature::populate`
+    /// call site makes and nothing else does.
     pub(crate) fn populate_in_order(
         &mut self,
         order: impl IntoIterator<Item = (i32, i32)>,
         mut populate: impl FnMut(&mut Gen, i32, i32),
+        mode: PopulateMode,
     ) -> usize {
         let list: Vec<(i32, i32)> = order.into_iter().collect();
-        // The return value is the number of distinct chunks this call decorated: duplicates
-        // in `order` claim once (as in the original loop), whether the serial or the A3-a
-        // arm ran them.
-        let mut distinct: std::collections::HashSet<(i32, i32)> =
-            std::collections::HashSet::default();
+        // Duplicates in `order` claim once, whichever arm runs them.
+        let mut distinct: CoordSet<(i32, i32)> = CoordSet::default();
         for &(x, z) in &list {
             if !self.pop_done.contains(&(x, z)) {
                 distinct.insert((x, z));
@@ -20214,25 +20231,18 @@ impl Gen {
             TICK_GENERATED_CHUNKS.fetch_add(executed as u64, Ordering::Relaxed);
         }
         let jobs = terrain_jobs();
-        // A generic `FnMut` callback cannot be analysed or sent to a worker. The one driver
-        // this layer is allowed to split is `feature::populate`; every other caller (unit
-        // fixtures counting callbacks, `POP_REGION` replay) stays on the original serial arm.
-        // The type name is a dispatch gate only: a false negative costs a optimisation, never
-        // correctness, and a false positive is ruled out by the explicit call sites.
-        let is_feature_driver = std::any::type_name_of_val(&populate).contains("feature::populate");
-        // A caller that did not open a `starts_round` — the live-server delivery
-        // path — still dispatches: the workers then run round-less, sharing
-        // `data.fallback_share` and their thread-local start caches instead of a
-        // round's. Both are bounded and live for the world's lifetime, which a
-        // scoped per-call round cannot give them: measured on
-        // `load_compare.sh`, opening and dropping a round per request rebuilt
-        // the whole shared column/start set for every request and cost 3.6x the
-        // CPU of the serial arm it replaced.
+        // A generic `FnMut` driver cannot be sent to a worker; the caller states the arm instead
+        // of the removed `std::any::type_name_of_val(&populate)` string match.
+        let is_feature_driver = mode == PopulateMode::Parallel;
+        // A caller that did not open a `starts_round` — the live-server delivery path — still
+        // dispatches: the workers run round-less, sharing `data.fallback_share` and their
+        // thread-local start caches. A scoped per-call round cost 3.6x the CPU of the serial arm
+        // it replaced on `load_compare.sh`.
         let gate = jobs > 1 && self.pop_region.is_none() && is_feature_driver;
 
         if gate && list.len() >= 2 {
             let mut pending: Vec<(i32, i32)> = Vec::with_capacity(list.len());
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = CoordSet::default();
             for &(x, z) in &list {
                 if !self.pop_done.contains(&(x, z)) && seen.insert((x, z)) {
                     pending.push((x, z));
@@ -20253,6 +20263,9 @@ impl Gen {
                 self.publish_pop_done(x, z);
             }
         }
+        // A driver that did not take the batch never will: the loop above already claimed
+        // every chunk of `list`, so drop it and leave exactly the all-serial state.
+        self.a3a_dispatch = None;
         executed
     }
 
@@ -20264,9 +20277,10 @@ impl Gen {
         &mut self,
         plan: PopulationPlan,
         populate: impl FnMut(&mut Gen, i32, i32),
+        mode: PopulateMode,
     ) -> usize {
         self.pop_plan_window = Some(plan.window);
-        self.populate_in_order(plan.order, populate)
+        self.populate_in_order(plan.order, populate, mode)
     }
 
     /// `ChunkAccess.markPosForPostprocessing`, filed under the chunk that owns the cell
@@ -20335,11 +20349,11 @@ impl Gen {
     /// (`POP_DECORATION_LEVEL`) and the `FULL` region the request plus two, which is why a
     /// promotion window never leaves the decorated region.
     ///
-    /// `pop_done` is the port's `FULL` table for the chunks it models. A 3x3 neighbour
-    /// outside the plan window is *not* a chunk without a `FEATURES` pass — the recorded plan
-    /// is a narrowed input, and native's decorated region contains every promotion window —
-    /// so it counts as `FULL`. Inside the window the answer is `pop_done`, which keeps the
-    /// consumption time native's: a mark filed after the promotion is never applied.
+    /// `pop_done` is the port's `FULL` table for the chunks it models. A 3x3 neighbour outside
+    /// the plan window is *not* a chunk without a `FEATURES` pass — the recorded plan is a
+    /// narrowed input, and native's decorated region contains every promotion window — so it
+    /// counts as `FULL`. Inside the window the answer is `pop_done`, which keeps the consumption
+    /// time native's: a mark filed after the promotion is never applied.
     pub(crate) fn promotion_window_ready(&self, cx: i32, cz: i32) -> bool {
         let in_window = |c: (i32, i32)| match self.pop_plan_window {
             Some((x0, z0, x1, z1)) => x0 <= c.0 && c.0 <= x1 && z0 <= c.1 && c.1 <= z1,
@@ -20413,9 +20427,8 @@ impl Gen {
         std::mem::take(&mut self.feat_hm)
     }
 
-    /// Execute the default population order for a request box: the named member of vanilla's
-    /// order family documented on [`population_discipline`], over the box shape `MEGU_POP_REGION`
-    /// already uses. `.0` is the number of chunks this call decorated.
+    /// Execute the default population order for a request box: the named member of vanilla's order
+    /// family documented on [`population_discipline`], over `MEGU_POP_REGION`'s box shape.
     pub(crate) fn populate_request_box(
         &mut self,
         x0: i32,
@@ -20423,31 +20436,29 @@ impl Gen {
         x1: i32,
         z1: i32,
         populate: impl FnMut(&mut Gen, i32, i32),
+        mode: PopulateMode,
     ) -> usize {
         let order = population_discipline_order(&request_box(x0, z0, x1, z1));
-        self.populate_in_order(order, populate)
+        self.populate_in_order(order, populate, mode)
     }
 
     /// Populate the request a diagnostic makes, so it reads the feature-layer state a generation
-    /// loop would hold for that chunk. The driver is passed in, as at every other call site here:
-    /// the choice of placement implementation belongs to the caller's boundary, not to worldgen.
-    ///
-    /// A chunk is only complete for serialization (`ChunkStatus.FULL`) once its entire
-    /// `POP_WRITE_RADIUS` (3x3) neighbourhood has finished `FEATURES`: a chunk that landed
-    /// on ring 3 of an earlier request is in `pop_done` itself, yet its outer neighbours
-    /// have not populated or spilled cross-border features (e.g., `size=64` ore veins,
-    /// trees) into it, nor has it promoted (`promotion_window_ready`).
+    /// loop would hold for that chunk. A chunk is only `ChunkStatus.FULL` once its whole
+    /// `POP_WRITE_RADIUS` (3x3) neighbourhood has finished `FEATURES`: one that landed on ring 3
+    /// of an earlier request is in `pop_done` itself, yet its outer neighbours have not spilled
+    /// cross-border features (`size=64` ore veins, trees) into it, nor has it promoted.
     pub(crate) fn ensure_populated(
         &mut self,
         cx: i32,
         cz: i32,
         mut populate: impl FnMut(&mut Gen, i32, i32),
+        mode: PopulateMode,
     ) {
         if self.promotion_window_ready(cx, cz) {
             return;
         }
         if !self.pop_done.contains(&(cx, cz)) {
-            self.populate_request_box(cx, cz, cx, cz, &mut populate);
+            self.populate_request_box(cx, cz, cx, cz, &mut populate, mode);
         } else {
             let halo = request_box(
                 cx - POP_WRITE_RADIUS,
@@ -20455,24 +20466,23 @@ impl Gen {
                 cx + POP_WRITE_RADIUS,
                 cz + POP_WRITE_RADIUS,
             );
-            self.populate_in_order(halo, &mut populate);
+            self.populate_in_order(halo, &mut populate, mode);
         }
     }
 
-    /// Populate a contiguous batch of streamed chunks in one `populate_in_order`
-    /// pass using each chunk's exact `POP_WRITE_RADIUS` (`3x3`) promotion window
-    /// (`ChunkStatus.FULL` requirement), instead of the 3-ring (`7x7`) single-ticket
-    /// cascade used by isolated offline dumps. Every cross-border feature/tree/ore
-    /// write and post-processing mark that can reach `(cx, cz)` comes from its `3x3`
-    /// neighborhood, so every delivered chunk promotes to `FULL` with identical
-    /// Vanilla 1.21.1 block/feature parity at ~5x lower frontier cost.
+    /// Populate a contiguous batch of streamed chunks in one ordered pass, each chunk covered by
+    /// its own `POP_WRITE_RADIUS` (3x3) promotion window instead of the 3-ring (7x7) single-ticket
+    /// cascade an isolated offline dump needs: every write that can reach `(cx, cz)` comes from its
+    /// 3x3 neighbourhood, so each delivered chunk still promotes to `FULL` at ~5x lower frontier
+    /// cost.
     pub(crate) fn ensure_populated_batch(
         &mut self,
         chunks: &[(i32, i32)],
         mut populate: impl FnMut(&mut Gen, i32, i32),
+        mode: PopulateMode,
     ) {
         let mut order: Vec<(i32, i32)> = Vec::new();
-        let mut seen: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        let mut seen: CoordSet<(i32, i32)> = CoordSet::default();
         for &(cx, cz) in chunks {
             if self.promotion_window_ready(cx, cz) {
                 continue;
@@ -20489,7 +20499,7 @@ impl Gen {
             }
         }
         if !order.is_empty() {
-            self.populate_in_order(order, &mut populate);
+            self.populate_in_order(order, &mut populate, mode);
         }
     }
 
@@ -20513,36 +20523,26 @@ impl Gen {
 
     /// Whether a feature write may land in the chunk that owns `(x, z)`.
     ///
-    /// This models `WorldGenRegion.ensureCanWrite` (`arb.f_`), which rejects a chunk
-    /// further than the FEATURES step's `blockStateWriteRadius` from the decorated
-    /// chunk: the 1.21.1 `ChunkPyramid` (`dvy`) builds that step as
-    /// `features -> carvers@1 + struct_starts@8 + .a(1)`, and `arb.f_` compares the
-    /// chunk offset with that radius (Chebyshev, in chunks). Writes outside it are
-    /// dropped with only a log line, so the feature sees its own cell unchanged.
+    /// Models `WorldGenRegion.ensureCanWrite` (`arb.f_`): the 1.21.1 `ChunkPyramid` (`dvy`)
+    /// builds the FEATURES step as `features -> carvers@1 + struct_starts@8 + .a(1)`, and
+    /// `arb.f_` rejects a chunk further than that `blockStateWriteRadius` (Chebyshev, in
+    /// chunks) from the decorated chunk, dropping the write with only a log line.
     ///
-    /// The other vanilla refusal is *not* modelled, deliberately. Once a chunk is
-    /// promoted to a `LevelChunk`, `ChunkMap` installs
-    /// `new ImposterProtoChunk(levelChunk, false)` into every proto-status slot and
-    /// `ImposterProtoChunk.setBlockState` (`dvh.a(jd,dtc,Z)`) then returns `null`
-    /// without touching the chunk's blocks or heightmaps - while `arb.a(...)` still
-    /// returns true, which is why a `FCELL ... wrote=true` trace line proves nothing
-    /// about persistence (see `tools/carve-agent/README.md`). That flag flips at
-    /// promotion, not when the chunk's own FEATURES pass returns: measured on the
-    /// pinned Nether fixture (`/tmp/nat-4242-nether-fossil/world`, grid (-25,19)+3x3
-    /// with the recorded pop order), treating "its pass finished" as read-only moved
-    /// 34 diffs to 1183, because native accepted a later pass' writes into an
-    /// already-decorated neighbour that was still a writable proto chunk (blackstone
-    /// at (-385,10,304) from pop (-24,19)). The offline generator has no promotion
-    /// stage, so modeling that half would refuse writes vanilla kept.
-    /// Record `ChunkMap`'s proto -> full transition for one chunk. Returns `true` the first time
-    /// `(cx, cz)` is promoted and `false` if it was already promoted.
+    /// The *other* vanilla refusal is deliberately not modelled. After promotion `ChunkMap`
+    /// installs `new ImposterProtoChunk(levelChunk, false)`, whose `setBlockState`
+    /// (`dvh.a(jd,dtc,Z)`) returns `null` while `arb.a(...)` still returns true — so a
+    /// `FCELL ... wrote=true` trace line proves nothing about persistence
+    /// (`tools/carve-agent/README.md`). That flag flips at promotion, not when the chunk's own
+    /// FEATURES pass returns: on the pinned Nether fixture, treating "its pass finished" as
+    /// read-only moved 34 diffs to 1183, because native accepted a later pass' writes into an
+    /// already-decorated neighbour that was still a writable proto chunk.
+    /// Record `ChunkMap`'s proto -> full transition: `true` the first time `(cx, cz)` is promoted.
     pub(crate) fn mark_chunk_promoted(&mut self, cx: i32, cz: i32) -> bool {
         self.promoted_chunks.insert((cx, cz))
     }
 
-    /// Whether `(cx, cz)` crossed the proto -> full boundary: later FEATURES
-    /// passes refuse writes into it, so its feature/carve bucket can no longer
-    /// change. Promotion is permanent for the generator's lifetime.
+    /// Whether `(cx, cz)` crossed the proto -> full boundary: later FEATURES passes refuse writes
+    /// into it, so its feature/carve bucket can no longer change. Permanent per generator.
     pub(crate) fn chunk_promoted(&self, cx: i32, cz: i32) -> bool {
         self.promoted_chunks.contains(&(cx, cz))
     }
@@ -20992,7 +20992,7 @@ pub(crate) struct PopReadView {
     pub(crate) wseed: u64,
     min_y: i32,
     restored_tick_sources: HashSet<(i32, i32)>,
-    pop_done_base: HashSet<(i32, i32)>,
+    pop_done_base: CoordSet<(i32, i32)>,
     terr_c: CoordMap<(i32, i32, i32), std::sync::Arc<[u32; 4096]>>,
     carve_wg: CoordMap<(i32, i32), std::sync::Arc<[i32; 512]>>,
     col_c_base: CoordMap<(i32, i32), std::sync::Arc<ChunkCols>>,
@@ -25317,7 +25317,7 @@ mod wg_tests {
             let (x, z) = line.split_once('\t').unwrap();
             (x.parse().unwrap(), z.parse().unwrap())
         });
-        assert_eq!(g.populate_in_order(order, crate::feature::populate), 25);
+        assert_eq!(g.populate_in_order(order, crate::feature::populate, PopulateMode::Parallel), 25);
         let mut states = expected.as_chunks::<4>().0.iter();
         let mut positive_features = 0;
         for cz in cz0..cz0 + 3 {
@@ -31126,11 +31126,11 @@ mod wg_tests {
         let count = g.populate_in_order([(2, 1), (-3, 4), (2, 1)], |g, x, z| {
             assert!(g.pop_done.contains(&(x, z)), "claim precedes callback");
             seen.push((x, z));
-        });
+        }, PopulateMode::Serial);
         assert_eq!(seen, [(2, 1), (-3, 4)]);
         assert_eq!(count, 2);
         assert_eq!(
-            g.populate_in_order([(2, 1), (-3, 4)], |_, _, _| panic!("already populated")),
+            g.populate_in_order([(2, 1), (-3, 4)], |_, _, _| panic!("already populated"), PopulateMode::Serial),
             0
         );
     }
@@ -31167,14 +31167,14 @@ mod wg_tests {
             }
         }
         for (i, chunk) in order.iter().copied().enumerate() {
-            assert_eq!(g.populate_in_order([chunk], |_, _, _| {}), 1);
+            assert_eq!(g.populate_in_order([chunk], |_, _, _| {}, PopulateMode::Serial), 1);
             assert!(
                 !g.promotion_window_ready(-96, 35),
                 "still waiting for a chunk after {} of 8",
                 i + 1
             );
         }
-        assert_eq!(g.populate_in_order([(-96, 35)], |_, _, _| {}), 1);
+        assert_eq!(g.populate_in_order([(-96, 35)], |_, _, _| {}, PopulateMode::Serial), 1);
         assert!(
             g.promotion_window_ready(-96, 35),
             "the whole 3x3 has generated"
@@ -31249,7 +31249,7 @@ mod wg_tests {
             !g.promotion_window_ready(-1, -1),
             "its own chunk is not decorated"
         );
-        assert_eq!(g.populate_plan(plan, |_, _, _| {}), 9);
+        assert_eq!(g.populate_plan(plan, |_, _, _| {}, PopulateMode::Serial), 9);
         assert!(
             g.promotion_window_ready(-1, -1),
             "the out-of-plan half of the window is native's, the in-plan half is ours"
@@ -31263,7 +31263,7 @@ mod wg_tests {
         assert!(!g.promotion_region_contains(3, 3));
         // Without a plan there is no window: every neighbour is required again.
         let mut plain = Gen::load(4242, crate::name_to_state).unwrap();
-        plain.populate_in_order([(7, 7)], |_, _, _| {});
+        plain.populate_in_order([(7, 7)], |_, _, _| {}, PopulateMode::Serial);
         assert!(!plain.promotion_window_ready(7, 7));
         assert!(plain.promotion_region_contains(99, 99));
     }
@@ -31723,7 +31723,7 @@ mod wg_tests {
         // The real FEATURES entry point on the real schedule: chunk (6,7) alone. Its 3x3
         // is carved but not populated, exactly as `feature::populate` does it.
         assert_eq!(
-            g.populate_in_order([(6, 7)], crate::feature::populate),
+            g.populate_in_order([(6, 7)], crate::feature::populate, PopulateMode::Parallel),
             1,
             "the first pass must run"
         );
@@ -31737,7 +31737,7 @@ mod wg_tests {
             "the feature bucket bound really dropped this chunk's block output"
         );
         // Same entry point, same schedule, same inputs: the stage reproduces itself.
-        let reran = g.populate_in_order([(6, 7)], crate::feature::populate);
+        let reran = g.populate_in_order([(6, 7)], crate::feature::populate, PopulateMode::Parallel);
         let second = chunk_override_digest(&g, 6, 7);
         let second_wg = g.wg_after_carve_height(false, 6 * 16, 7 * 16);
         eprintln!(

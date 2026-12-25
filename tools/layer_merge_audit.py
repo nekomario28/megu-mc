@@ -272,7 +272,9 @@ def audit(root):
     found = {}
     for path in files:
         relative = path.relative_to(root).as_posix()
-        hub = module_hub_relative(relative)
+        # A declared site may name the hub while the merge itself moves into an
+        # `include!` sibling or a `foo/**/*.rs` member; both map back to the hub.
+        hub = module_hub_relative(relative, root=root)
         text = path.read_text(encoding='utf-8')
         texts[relative] = text
         hub_texts.setdefault(hub, []).append(text)
@@ -284,7 +286,7 @@ def audit(root):
     findings = []
     warnings = []
     for key, (_shape, line) in sorted(found.items()):
-        hub_key = (module_hub_relative(key[0]), key[1])
+        hub_key = (module_hub_relative(key[0], root=root), key[1])
         if key in SITES or key in EXTRAS or hub_key in SITES or hub_key in EXTRAS:
             continue
         findings.append(dict(rule='layer_merge_undeclared', file=key[0],
@@ -302,7 +304,7 @@ def audit(root):
                 match_entry = found.get(key)
                 if match_entry is None:
                     for fkey, fval in found.items():
-                        if module_hub_relative(fkey[0]) == relative and fkey[1] == name:
+                        if module_hub_relative(fkey[0], root=root) == relative and fkey[1] == name:
                             match_entry = fval
                             break
                 if match_entry is None:

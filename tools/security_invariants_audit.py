@@ -14,7 +14,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PLAY = "src/play_protocol.rs"
 SESSION = "src/play_protocol_session.rs"
-# Keep the network source scan over the code split out of play_protocol.rs.
+# Keep the network source scan over the code split out of play_protocol.rs. The
+# play module is *also* expanded from `src/play_protocol.rs` at audit time, so a
+# further split into `src/play_protocol_*.rs` `include!` siblings is covered
+# instead of being silently dropped; this tuple is the floor a stripped fixture
+# tree must still provide.
 NETWORK_FILES = (
     PLAY, SESSION,
     "src/play_protocol_movement.rs", "src/play_protocol_world.rs",
@@ -23,8 +27,7 @@ NETWORK_FILES = (
     "src/connection_limits.rs", "src/ingress_guard.rs", "src/server_reliability.rs",
     "server-files/src/claims.rs", "mod-adapter-core/src/mod_sync.rs",
 )
-FILES = (
-    *NETWORK_FILES,
+FILES_STATIC = (
     "src/server_ops.rs",
     "src/nbt.rs",
     "client-app/src/integrated.rs",
@@ -37,6 +40,22 @@ FILES = (
     "server-files/src/modrinth_sync.rs",
     "core/src/crash_report.rs",
 )
+FILES = (*NETWORK_FILES, *FILES_STATIC)
+
+
+def _play_module(root):
+    """Every production file of the play module, `src/play_protocol.rs` first."""
+    from rust_module_files import expand_rust_module
+
+    base = Path(root).resolve()
+    members = []
+    for path in expand_rust_module(base / PLAY, include_tests=False):
+        try:
+            members.append(path.resolve().relative_to(base).as_posix())
+        except ValueError:
+            continue
+    return tuple(members) or (PLAY,)
+
 # Pre-existing gameplay mutex unwraps in play_protocol.rs. Not auth/claims,
 # but these must be removed in Rust before this file can be zero-baseline.
 # Exact surrounding-code fingerprints: any *new* occurrence fails closed.
@@ -84,15 +103,22 @@ def production(text):
 
 
 def audit(root):
+    play_module = _play_module(root)
+    network_files = tuple(dict.fromkeys((*play_module, *NETWORK_FILES)))
     sources = {}
     errors = {}
-    for name in FILES:
+    for name in dict.fromkeys((*network_files, *FILES_STATIC)):
         try:
             text = (root / name).read_text(encoding="utf-8")
             sources[name] = text if name == "src/main.rs" else production(text)
         except (OSError, UnicodeError) as exc:
             sources[name] = ""
             errors[name] = str(exc)
+    # `has(play, ..)` must keep holding when the invariant's owner moves into a
+    # `src/play_protocol_*.rs` sibling: read the play module as one scope.
+    sources[PLAY] = production("\n".join(
+        (root / name).read_text(encoding="utf-8")
+        for name in play_module if name not in errors))
 
     def has(path, pattern):
         return bool(re.search(pattern, sources[path], re.S))
@@ -104,7 +130,10 @@ def audit(root):
     ops = "src/server_ops.rs"
     exec_rs = "wasm-mod-runtime/src/exec.rs"
     live_preplay = (
-        has(play, r'include!\("play_protocol_session\.rs"\);')
+        # The pre-play session is spliced into the play module, so it is one
+        # logical scope; ask the expanded module whether it is there instead of
+        # pinning one `include!("play_protocol_session.rs");` spelling.
+        SESSION in play_module
         and has(play, r"move \|\| handle_inner\(s, live_eid\)")
         and has(play, r"fn handle_inner\([^\n]*\)\s*\{\s*"
                       r"let Some\(preplay\) = negotiate_preplay_session\(s\) else\s*\{\s*return;\s*\};")
@@ -250,7 +279,7 @@ def audit(root):
             and has("core/src/crash_report.rs", r"let mut out = redact_user_paths\(input\);\s*out = redact_bearer_tokens\(&out\);\s*out = redact_rcon_password\(&out\);\s*out = redact_ipv4\(&out\);")),
     }
     forbidden = re.compile(r"\bSystemTime\s*::\s*now\s*\(\s*\)|\.lock\s*\(\s*\)\s*\.unwrap\s*\(\s*\)")
-    for name in NETWORK_FILES:
+    for name in network_files:
         text = sources[name]
         matches = list(forbidden.finditer(text))
         if name == PLAY:

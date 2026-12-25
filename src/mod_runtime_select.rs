@@ -187,10 +187,22 @@ fn mod_runtime_wants_jvm() -> bool {
     matches!(mod_runtime_selection(), Ok(ModRuntime::Jvm))
 }
 
+/// Whether the zero-JVM Tier-2 bridge owns this boot's mods.
+///
+/// Only an explicit `Wasm` decision arms the bridge. The embedded JVM runs the
+/// mod's own bytecode, so it owns every mod when it is selected and a lifted
+/// hook beside it would execute one JAR in two engines. `live_mod_suite_boot`
+/// and `main`'s `wasm_host_bridge::boot` arm both read this predicate, which is
+/// what keeps them from drifting apart.
+#[cfg(feature = "mod-suite")]
+fn mod_runtime_wasm_owns_mods(runtime: ModRuntime) -> bool {
+    matches!(runtime, ModRuntime::Wasm)
+}
+
 /// Whether this boot runs the zero-JVM Tier-2 bridge.
 #[cfg(feature = "mod-suite")]
 fn mod_runtime_wants_wasm() -> bool {
-    matches!(mod_runtime_selection(), Ok(ModRuntime::Wasm))
+    matches!(mod_runtime_selection(), Ok(runtime) if mod_runtime_wasm_owns_mods(runtime))
 }
 
 #[cfg(test)]
@@ -264,6 +276,36 @@ mod mod_runtime_select_tests {
         assert!(jvm.contains("MEGU_NEOFORGE_CLASSPATH"), "{jvm}");
         let wasm = resolve_mod_runtime(ModRuntimeChoice::Wasm, None, false).unwrap_err();
         assert!(wasm.contains("mod-suite"), "{wasm}");
+    }
+
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn only_the_tier_two_runtime_owns_the_bridge_boot() {
+        // `live_mod_suite_boot` returns on this predicate before it scans, adapts,
+        // lifts or arms anything, so `Jvm` here means one JAR never runs twice.
+        assert!(
+            !mod_runtime_wasm_owns_mods(ModRuntime::Jvm),
+            "MEGU_MOD_RUNTIME=jvm must keep live_mod_suite_boot inert"
+        );
+        assert!(mod_runtime_wasm_owns_mods(ModRuntime::Wasm));
+        assert!(
+            !mod_runtime_wasm_owns_mods(ModRuntime::None),
+            "no runtime selected means no bridge either"
+        );
+        // The predicate reads the same decision table the boot log names: an
+        // armed classpath under `auto` hands the mods to the JVM, not the bridge.
+        assert!(!mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Jvm, Some("neoforge"), true).unwrap()
+        ));
+        assert!(!mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, Some("neoforge"), true).unwrap()
+        ));
+        assert!(mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, None, true).unwrap()
+        ));
+        assert!(mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Wasm, Some("fabric"), true).unwrap()
+        ));
     }
 
     #[test]

@@ -8241,7 +8241,7 @@ fn cocoa_binds_its_four_probability_draws_to_north_east_south_west() {
 fn mark_3x3_full(g: &mut Gen, cx: i32, cz: i32) {
     g.populate_in_order(
         (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz))),
-        |_, _, _| {},
+        |_, _, _| {}, crate::worldgen::PopulateMode::Serial,
     );
 }
 

@@ -3472,13 +3472,29 @@ def _is_forbidden_owner(owner: str) -> bool:
     return _classify_symbol_security(owner) is not None
 
 
+def _vm_source_text(vm_source: Path) -> str:
+    """Read the VM as one logical module, not as one file.
+
+    `decode_insn`, the host class families and the operand widths may sit in a
+    `bytecode_subset_vm/**/*.rs` submodule or an `include!` sibling, so a raw
+    single-file read would silently empty the Tier-2 contract instead of
+    failing. `include_tests=False` keeps the VM's own `#[cfg(test)]` items out.
+    """
+    from rust_module_files import read_rust_module_text
+
+    vm_source = Path(vm_source)
+    if not vm_source.is_file():
+        raise OSError(f"VM source absent: {vm_source}")
+    return read_rust_module_text(vm_source, include_tests=False)
+
+
 def tier2_safe_owners(
     vm_source: Path = VM_SOURCE,
     surface_paths: Iterable[Path] | None = None,
 ) -> frozenset[str]:
     """Host owners a Tier-2 method may call, read from the shim + VM data."""
     owners: set[str] = set(load_tier2_host_surface(surface_paths))
-    owners |= parse_vm_host_class_families(vm_source.read_text(encoding="utf-8"))
+    owners |= parse_vm_host_class_families(_vm_source_text(vm_source))
     owners |= set(JDK_TIER2_HOST_OWNERS)
     return frozenset(o for o in owners if not _is_forbidden_owner(o))
 
@@ -3486,7 +3502,7 @@ def tier2_safe_owners(
 @lru_cache(maxsize=1)
 def tier2_allowed_opcodes(vm_source: Path = VM_SOURCE) -> frozenset[int]:
     """Opcodes a Tier-2 method may contain, read from the Rust VM decoder."""
-    return parse_vm_decoded_opcodes(vm_source.read_text(encoding="utf-8"))
+    return parse_vm_decoded_opcodes(_vm_source_text(vm_source))
 
 
 @lru_cache(maxsize=1)
@@ -7561,7 +7577,7 @@ def check_vm_sync(
     arms: list[DecodedArm] = []
     source_text = ""
     try:
-        source_text = vm_source.read_text(encoding="utf-8")
+        source_text = _vm_source_text(vm_source)
         vm_ops = parse_vm_decoded_opcodes(source_text)
         host_families = parse_vm_host_class_families(source_text)
         arms = parse_vm_decoded_arms(source_text)

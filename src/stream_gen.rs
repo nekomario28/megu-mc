@@ -777,7 +777,7 @@ impl StreamJob for WorldGenJob {
             if let Some(chunk) = prepared {
                 g.install_prefetched(vec![Some(chunk)]);
             }
-            g.ensure_populated_batch(&[(cx, cz)], crate::feature::populate);
+            g.ensure_populated_batch(&[(cx, cz)], crate::feature::populate, worldgen::PopulateMode::Parallel);
             let rows = g.terrain_column_sections_at(cx, cz, min_y, top, crate::feature::populate);
             let (cols, feature_heights) = g.snapshot_chunk_height_meta(cx, cz);
             worldgen::ColumnSectionBatch::ready(rows, cols, feature_heights)
@@ -811,7 +811,7 @@ impl StreamJob for WorldGenJob {
         }
         let batch_sections = worldgen::with_gen_dim(dim, |g| {
             g.install_prefetched(prefetched);
-            g.ensure_populated_batch(&coords, crate::feature::populate);
+            g.ensure_populated_batch(&coords, crate::feature::populate, worldgen::PopulateMode::Parallel);
             g.take_columns_sections_batch(&coords, min_y, top, crate::feature::populate)
         });
         let pool = section_pool();

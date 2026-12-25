@@ -154,14 +154,26 @@ def strip_comments_and_table_rows(src):
 def scan_live_sources(paths=LIVE_RS):
     """Build per-item mention counts over non-table lines of the live sources.
 
+    Each path is one *logical module*: `src/play_protocol.rs` also stands for
+    its `include!` siblings and its `foo/**/*.rs` tree, so an item handled in a
+    file split out of the hub still counts as handled.
+
     Returns (hits{name: {file: count}}, skipped{file: rows}, dispatch{file: n}).
     """
+    from rust_module_files import read_rust_module_segments
+
     hits, skipped_rows, dispatch = {}, {}, {}
     for path in paths:
         path = Path(path)
         if not path.exists():
             continue
-        body, skipped = strip_comments_and_table_rows(path.read_text())
+        parts = []
+        skipped = 0
+        for _member, text in read_rust_module_segments(path):
+            body, rows = strip_comments_and_table_rows(text)
+            parts.append(body)
+            skipped += rows
+        body = "\n".join(parts)
         skipped_rows[path.name] = skipped
         dispatch[path.name] = len(
             re.findall(r"dye_and_items|classify_item_use", body)
