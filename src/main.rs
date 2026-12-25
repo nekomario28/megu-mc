@@ -113,6 +113,8 @@ include!("mod_runtime_select.rs");
 // module-layer graph (a `mod` would be a new node) while the probe sites
 // below call its items unqualified like every other include.
 include!("../server-files/src/directional_shadow.rs");
+#[cfg(test)]
+mod perf_opt_tests { use super::*; include!("perf_opt_tests.rs"); }
 
 // `megu-modules.toml`: the seven official opt-in server modules, every switch
 // defaulting to `false` (`megu_server_files::modules_config` owns the parser).
@@ -32044,7 +32046,7 @@ struct MapChunkEntry {
 
 #[derive(Default)]
 struct MapChunkCache {
-    map: HashMap<(DimId, i32, i32, bool), MapChunkEntry>,
+    map: worldgen::CoordMap<(DimId, i32, i32, bool), MapChunkEntry>,
     order: std::collections::VecDeque<(DimId, i32, i32, bool)>,
     generation: u64,
 }
@@ -32226,38 +32228,22 @@ fn map_chunk_sig(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> u64 {
 /// Drop every chunk-scoped cache so tests start cold.
 #[cfg(all(test, megu_vanilla_data))]
 fn clear_chunk_caches_for_tests() {
-    map_chunk_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map
-        .clear();
-    map_chunk_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .order
-        .clear();
+    {
+        let mut cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.map.clear();
+        cache.order.clear();
+    }
     op_bands().clear();
     section_store().clear();
-    sky_floors_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map
-        .clear();
-    sky_floors_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .order
-        .clear();
+    {
+        let mut cache = sky_floors_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.map.clear();
+        cache.order.clear();
+    }
     *live_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = LiveLightCache::default();
     *gen_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = GenLightCache::default();
-    live_light_engines()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    pending_light_edits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    live_light_engines().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    pending_light_edits().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -32422,6 +32408,37 @@ fn heightmap_scan_top(
     y
 }
 
+/// Highest WorldSurface-counting cell per column that this chunk's edit overlay
+/// raised — a scan bound, not an answer, because an overlay air cell may sit above
+/// it. `i32::MIN` for a column no edit touched.
+#[inline]
+fn chunk_cell_from_snapshot(
+    dim: DimId, x: i32, y: i32, z: i32,
+    snap_sections: Option<&LiveColumn>, overlay: &HashMap<u32, u32>, snap_band: Option<&OpBand>,
+) -> u32 {
+    if let Some(sec) = section_index_dim(dim, y & !15)
+        .and_then(|idx| snap_sections?.get(idx)).and_then(|slot| slot.as_ref())
+    {
+        return sec.get((((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize));
+    }
+    if let Some(&st) = overlay.get(&local_idx(x, y, z)) { return st; }
+    if let Some(st) = snap_band.and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize)) { return st; }
+    if let Some(st) = worldgen::block_state_cached(dim, x, y, z) { return st; }
+    dim_base_state(dim, x, y, z).unwrap_or(0)
+}
+fn overlay_column_tops(reg: Option<&BReg>, overlay: &HashMap<u32, u32>) -> [i32; 256] {
+    let mut tops = [i32::MIN; 256];
+    let Some(reg) = reg else { return tops };
+    for (&cell, &st) in overlay {
+        if reg.heightmap_counts(st, HeightmapKind::WorldSurface) {
+            let (ex, ez) = ((cell & 15) as usize, ((cell >> 4) & 15) as usize);
+            let i = ez * 16 + ex;
+            tops[i] = tops[i].max(MIN_Y + (cell >> 8) as i32);
+        }
+    }
+    tops
+}
+
 /// The uncached `map_chunk` build: heightmaps, the terrain encode, the sign block
 /// entities and the light arrays, per player.
 fn build_map_chunk_lane(
@@ -32458,6 +32475,33 @@ fn build_map_chunk_lane(
     let mut tops = [0i32; 256];
     let mut ws_tops = [0i32; 256];
     let mut top_block_y: Option<i32> = None;
+    let min_y = dim.min_y();
+    let max_y = min_y + dim.height() - 1;
+    let reg = breg();
+    // `block_at_dim` re-resolved three chunk-scoped sources per cell: the section-store
+    // shard, the `WORLD` edit overlay shard and `band_for` (an `Arc` clone each call). The
+    // heightmap scan made that up to 25 600 per-cell calls per chunk encode. Pin them once
+    // for the scan and resolve each cell in `block_at_dim`'s own order — published section
+    // (authoritative for its own cells), then overlay, then band, then `dim_base_state` —
+    // so the heightmap bytes are unchanged; this is the pin `SkyFloorCells` gives the light
+    // scan. A store from an earlier generator generation snapshots as "no sections", which
+    // is what `stored_state` answers for every cell in that state.
+    let (snap_sections, snap_band) = {
+        let store = section_store();
+        let sections = if store_is_current(store) {
+            store.map.get_cloned(&(dim, cx, cz))
+        } else {
+            None
+        };
+        (sections, band_for(dim, cx, cz))
+    };
+    let scan = |x: i32, z: i32, start: i32, kind: HeightmapKind| {
+        heightmap_scan_top(reg, min_y, max_y, start, kind, |y| {
+            chunk_cell_from_snapshot(dim, x, y, z, snap_sections.as_ref(), &overlay, snap_band.as_deref())
+        })
+    };
+    let scan_ws = |x: i32, z: i32, start: i32| scan(x, z, start, HeightmapKind::WorldSurface);
+    let scan_mb = |x: i32, z: i32, start: i32| scan(x, z, start, HeightmapKind::MotionBlocking);
     let published_meta = published_chunk_height_meta(dim, cx, cz);
     if let Some((c, feature)) = published_meta.or_else(|| {
         let c = worldgen::chunk_cols_dim(dim, cx, cz)?;
@@ -32484,20 +32528,7 @@ fn build_map_chunk_lane(
         .unwrap_or([i32::MIN; 256]);
         Some((c, feature))
     }) {
-        let mut edit_tops = [i32::MIN; 256];
-        let reg = breg();
-        if let Some(reg) = reg {
-            for (&cell, &st) in &overlay {
-                if reg.heightmap_counts(st, HeightmapKind::WorldSurface) {
-                    let (ex, ez) = ((cell & 15) as usize, ((cell >> 4) & 15) as usize);
-                    let ey = MIN_Y + (cell >> 8) as i32;
-                    let i = ez * 16 + ex;
-                    edit_tops[i] = edit_tops[i].max(ey);
-                }
-            }
-        }
-        let min_y = dim.min_y();
-        let max_y = min_y + dim.height() - 1;
+        let edit_tops = overlay_column_tops(reg, &overlay);
         let mut max_ws_y = min_y;
         for lz in 0..16usize {
             for lx in 0..16usize {
@@ -32507,14 +32538,7 @@ fn build_map_chunk_lane(
                     .wtop(lx, lz)
                     .max(feature[i].saturating_sub(1))
                     .max(edit_tops[i]);
-                let ws_y = heightmap_scan_top(
-                    reg,
-                    min_y,
-                    max_y,
-                    bound,
-                    HeightmapKind::WorldSurface,
-                    |y| block_at_dim(dim, bx, y, bz),
-                );
+                let ws_y = scan_ws(bx, bz, bound);
                 ws_tops[i] = ws_y + 1;
                 max_ws_y = max_ws_y.max(ws_y);
                 // MOTION_BLOCKING gets the same live treatment WORLD_SURFACE just
@@ -32523,14 +32547,7 @@ fn build_map_chunk_lane(
                 // it. The scan bound is the WORLD_SURFACE top, which is an upper
                 // bound for every motion-blocking block (they are all non-air),
                 // so the walk finds the highest block the predicate counts.
-                let m = heightmap_scan_top(
-                    reg,
-                    min_y,
-                    max_y,
-                    bound.max(ws_tops[i] - 1),
-                    HeightmapKind::MotionBlocking,
-                    |y| block_at_dim(dim, bx, y, bz),
-                );
+                let m = scan_mb(bx, bz, bound.max(ws_tops[i] - 1));
                 tops[i] = m + 1;
             }
         }
@@ -32541,45 +32558,18 @@ fn build_map_chunk_lane(
             top_block_y = Some(max_ws_y);
         }
     } else if let Some(flat_surface) = worldgen::custom_surface_height(dim) {
-        let min_y = dim.min_y();
-        let max_y = min_y + dim.height() - 1;
         let base_top = (flat_surface - 1).clamp(min_y, max_y);
-        let mut edit_tops = [i32::MIN; 256];
-        let reg = breg();
-        if let Some(reg) = reg {
-            for (&cell, &st) in &overlay {
-                if reg.heightmap_counts(st, HeightmapKind::WorldSurface) {
-                    let (ex, ez) = ((cell & 15) as usize, ((cell >> 4) & 15) as usize);
-                    let ey = MIN_Y + (cell >> 8) as i32;
-                    let i = ez * 16 + ex;
-                    edit_tops[i] = edit_tops[i].max(ey);
-                }
-            }
-        }
+        let edit_tops = overlay_column_tops(reg, &overlay);
         let mut max_ws_y = min_y;
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let i = lz * 16 + lx;
                 let (bx, bz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
                 let bound = base_top.max(edit_tops[i]);
-                let ws_y = heightmap_scan_top(
-                    reg,
-                    min_y,
-                    max_y,
-                    bound,
-                    HeightmapKind::WorldSurface,
-                    |y| block_at_dim(dim, bx, y, bz),
-                );
+                let ws_y = scan_ws(bx, bz, bound);
                 ws_tops[i] = ws_y + 1;
                 max_ws_y = max_ws_y.max(ws_y);
-                let m = heightmap_scan_top(
-                    reg,
-                    min_y,
-                    max_y,
-                    bound.max(ws_tops[i] - 1),
-                    HeightmapKind::MotionBlocking,
-                    |y| block_at_dim(dim, bx, y, bz),
-                );
+                let m = scan_mb(bx, bz, bound.max(ws_tops[i] - 1));
                 tops[i] = m + 1;
             }
         }

@@ -1130,6 +1130,31 @@ fn seed_host_operator(cfg: &CliConfig, world_dir: &Path) -> io::Result<()> {
     )
 }
 
+/// The compression negotiation the integrated child is spawned with: none.
+///
+/// The child serves this client over loopback, so zlib deflating every chunk
+/// frame and inflating it again on the same machine is pure CPU cost on both
+/// ends. `-1` is the value `connection_limits::compression_threshold_env`
+/// resolves to "disabled" — it maps there through `usize::try_from(...).ok()`
+/// in the session, and it is what vanilla's `SetCompression` carries for "off",
+/// so the negotiated login frame stays the vanilla one. `0` would be the wrong
+/// constant to write here: the resolver folds it to `-1`, but a reader looking
+/// at the spawn env would see the "compress everything" threshold instead.
+/// A parent-env override still wins, so a profiling run can re-enable it.
+fn loopback_compression_env() -> Option<(&'static str, &'static str)> {
+    loopback_compression_env_from(
+        env::var_os("MEGU_COMPRESSION_THRESHOLD").map(|v| v.to_string_lossy().into_owned()),
+    )
+}
+
+/// [`loopback_compression_env`] with the parent's value supplied, so the
+/// override rule is testable without mutating this process's environment.
+fn loopback_compression_env_from(parent: Option<String>) -> Option<(&'static str, &'static str)> {
+    parent
+        .is_none()
+        .then_some(("MEGU_COMPRESSION_THRESHOLD", "-1"))
+}
+
 /// Launch the integrated server for `--quickPlaySingleplayer`. On success the
 /// returned guard keeps the child alive until dropped.
 pub fn launch(cfg: &CliConfig) -> Result<SingleplayerServer, String> {
@@ -1210,6 +1235,9 @@ pub fn launch_with_runtime_assets(
     // same MEGU_FAIR_PLAY* env vars and Xaero signal apply to all of
     // them.
     IntegratedServerConfig::from_settings(&cfg.client_settings).apply_env(&mut command);
+    if let Some((name, value)) = loopback_compression_env() {
+        command.env(name, value);
+    }
     let mut child = command.spawn().map_err(|e| {
         format!(
             "failed to spawn megu server '{}': {e}",
@@ -1269,6 +1297,28 @@ pub fn launch_with_runtime_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The integrated child is on the same machine as this client, so its
+    /// chunk frames must be framed with compression disabled. `-1` is the
+    /// resolver's "off"; `0` is the threshold form the resolver *folds* to
+    /// off, so writing it here would read as "compress everything".
+    #[test]
+    fn integrated_child_disables_loopback_compression_and_never_writes_zero() {
+        assert_eq!(
+            loopback_compression_env_from(None),
+            Some(("MEGU_COMPRESSION_THRESHOLD", "-1"))
+        );
+        assert_ne!(
+            loopback_compression_env_from(None).map(|(_, value)| value),
+            Some("0"),
+            "the spawn env carries the disabled value, not the 0 threshold"
+        );
+        // An explicit parent override is left alone in both directions: a
+        // profiling run can turn compression back on, and a test build that
+        // already says `-1` keeps it.
+        assert_eq!(loopback_compression_env_from(Some("256".into())), None);
+        assert_eq!(loopback_compression_env_from(Some("-1".into())), None);
+    }
 
     #[test]
     fn integrated_ops_follow_gamemode_and_preserve_existing_file() {

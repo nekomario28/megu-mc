@@ -933,12 +933,13 @@ pub(in crate::window) fn push_ambient_vfx_particle(
 }
 
 /// Vanilla `TerrainParticle.getLightColor`: block debris dims under the
-/// world's own light instead of rendering fullbright. The session's particle
-/// store advances on its own 20 Hz clock, so this is a read-only probe — a
-/// scratch [`VanillaParticleStep`] view is refreshed through
-/// [`step_particle_20hz_with_collision`] with `count = 0` (no integration,
-/// only the packed-light sample), then each emitted quad's colour is scaled
-/// by [`crate::renderer::vanilla_light_brightness`]. Quads are matched to
+/// world's own light instead of rendering fullbright. The sample is
+/// read-only — `TerrainParticle.getLightColor` asks the level at the
+/// particle's own `(floor(x), floor(y), floor(z))` and does no integration,
+/// so this reads that pair directly instead of staging a scratch particle
+/// step through a zero-tick `step_particle_20hz_with_collision` pass just to
+/// read the packed word back out. Each emitted quad's colour is scaled by
+/// [`crate::renderer::vanilla_light_brightness`]. Quads are matched to
 /// particles by replaying `append_billboard_quads_with_uvs`' skip predicate
 /// in order, so `base` must be the scratch length before the vanilla
 /// billboards staged.
@@ -964,23 +965,17 @@ pub(in crate::window) fn tint_terrain_particle_quads_with_world_light(
             continue;
         }
         if let Some(terrain) = particle.terrain.as_ref() {
-            let mut step = VanillaParticleStep {
-                ticks: terrain.ticks,
-                fullbright: false,
-                world_light: 0,
-            };
-            step_particle_20hz_with_collision(&mut step, 0, &mut |_| Vec::new(), &mut |x, y, z| {
-                let (block_light, sky_light) =
-                    live.sample_block_and_sky_light(x as f32, y as f32, z as f32);
-                Some(VanillaParticleLight {
-                    block_light,
-                    sky_light,
-                })
-            });
-            // `VanillaParticleLight::pack`: `block << 4 | sky << 20`.
-            let word = step.world_light;
-            let block_light = ((word >> 4) & 0xF) as u8;
-            let sky_light = ((word >> 20) & 0xF) as u8;
+            let [x, y, z] = terrain.ticks.pos;
+            // Floor in `f64` first, then hand the sample the same `i32` the
+            // probe's sampler used: `sample_block_and_sky_light` floors its
+            // `f32` input again, and skipping the `i32` round trip would let
+            // `f64 -> f32` rounding at extreme coordinates move the sample a
+            // block off the integer cell vanilla asks for.
+            let (block_light, sky_light) = live.sample_block_and_sky_light(
+                (x.floor() as i32) as f32,
+                (y.floor() as i32) as f32,
+                (z.floor() as i32) as f32,
+            );
             let brightness =
                 crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
             if let Some(quad) = quads.get_mut(base + emitted) {
@@ -1343,5 +1338,117 @@ pub(in crate::window) fn push_vfx_particle(
                 particle.rgba,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use megu_client::world::{ChunkColumn, StoredSection};
+    use megu_client_mesh::ber_instancing::VanillaParticleKind;
+    use megu_client_mesh::firework_particles::{
+        step_particle_20hz_with_collision, VanillaParticleLight, VanillaParticleStep,
+    };
+
+    /// Air column at `(0, 0)` whose every section carries the supplied
+    /// `(block, sky)` light pair — the terrain-particle probe reads nothing
+    /// else from the world.
+    fn session_with_light(block_light: u8, sky_light: u8) -> LiveSession {
+        let mut live = LiveSession::offline_with_null_audio();
+        let state_count = live.world.state_count;
+        let sections = (0..live.world.dimension.section_count())
+            .map(|_| StoredSection {
+                palette: megu_kernel::PalettedSection::new_single_bounded(0, state_count)
+                    .expect("the air state must fit the palette bound"),
+                block_light: megu_client_mesh::CompactLight::Uniform(block_light),
+                sky_light: megu_client_mesh::CompactLight::Uniform(sky_light),
+                biomes: [0; 64],
+                has_non_air: false,
+            })
+            .collect();
+        live.world.columns.insert(
+            (0, 0),
+            ChunkColumn {
+                cx: 0,
+                cz: 0,
+                sections,
+            },
+        );
+        live
+    }
+
+    /// `TerrainParticle.getLightColor` parity: the direct
+    /// `sample_block_and_sky_light` read the staging path now uses must match
+    /// the packed light word the zero-tick
+    /// `step_particle_20hz_with_collision` probe produced — same layers, same
+    /// `vanilla_light_brightness`, same tinted quads.
+    #[test]
+    fn terrain_particle_light_matches_the_zero_tick_step_probe() {
+        let live = session_with_light(11, 5);
+        // A `TerrainParticle` at a fixed spot inside the loaded column.
+        let mut world = VanillaParticleWorld::new();
+        assert!(world.spawn_block_particle(
+            VanillaParticleKind::Block.protocol_id(),
+            [0.5, 0.5, 0.5],
+            [0.0, 0.0, 0.0],
+            1,
+            None,
+            0xA11CE,
+        ));
+        let mut quads: Vec<VanillaParticleQuad> = Vec::new();
+        world.append_billboard_quads_with_uvs(
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            |_, _| [0.0; 4],
+            &mut quads,
+        );
+        assert_eq!(quads.len(), 1, "one block particle stages one quad");
+        let untinted = quads[0].color;
+
+        // The probe this replaced: a zero-tick `step_particle_20hz_with_collision`
+        // pass whose only effect was `world_light`, unpacked to its two layers.
+        let terrain = world.particles()[0]
+            .terrain
+            .as_ref()
+            .expect("a block spawn carries `VanillaTerrainParticle` state");
+        let mut step = VanillaParticleStep {
+            ticks: terrain.ticks,
+            fullbright: false,
+            world_light: 0,
+        };
+        step_particle_20hz_with_collision(&mut step, 0, &mut |_| Vec::new(), &mut |x, y, z| {
+            let (block_light, sky_light) =
+                live.sample_block_and_sky_light(x as f32, y as f32, z as f32);
+            Some(VanillaParticleLight {
+                block_light,
+                sky_light,
+            })
+        });
+        let word = step.world_light;
+        let block_light = ((word >> 4) & 0xF) as u8;
+        let sky_light = ((word >> 20) & 0xF) as u8;
+        assert_eq!(
+            (block_light, sky_light),
+            (11, 5),
+            "the probe must read the loaded column's own light nibbles"
+        );
+        let daylight = 1.0
+            - crate::lightmap::vanilla_sky_darken(
+                live.world_time_ticks(),
+                live.world.rain_level,
+                live.world.thunder_level,
+            );
+        let expected = crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
+
+        tint_terrain_particle_quads_with_world_light(&live, &world, &mut quads, 0);
+        for channel in 0..3 {
+            let want = (untinted[channel] * expected).clamp(0.0, 4.0);
+            assert!(
+                (quads[0].color[channel] - want).abs() < 1e-6,
+                "channel {channel}: {} != {want}",
+                quads[0].color[channel]
+            );
+        }
+        assert_eq!(quads[0].color[3], untinted[3], "alpha must not move");
     }
 }

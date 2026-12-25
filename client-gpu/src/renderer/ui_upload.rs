@@ -173,9 +173,7 @@ impl GpuRenderer {
         self.ui_quad.sprite_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.ui_quad._sprite_texture = texture;
         self.ui_quad.sprite_atlas_bound = true;
-        self.ui_quad.crosshair_uv = atlas
-            .named_sprite(megu_ui::draw::hud_sprite_ids::CROSSHAIR)
-            .map(|e| [e.uv_min[0] - 4.0, e.uv_min[1], e.uv_max[0] - 4.0, e.uv_max[1]]);
+        self.ui_quad.crosshair_uv = megu_ui::draw::crosshair_uv_of(atlas);
         self.rebuild_ui_quad_bind_group();
     }
 
@@ -232,6 +230,13 @@ impl GpuRenderer {
     /// [`megu_ui::retained_cache::UiRetainedCache::composite`] returns,
     /// so the retained UI batch uploads without materializing a
     /// `UiMesh`.
+    ///
+    /// When the slices *are* a retained composite's merged batch,
+    /// `megu_ui::retained_cache::with_composite_upload` hands back the raw
+    /// `[f32; 8]` image and the quad census the cache already built, so this
+    /// upload copies no vertex fields and classifies no quads. Any other mesh
+    /// (a `UiMesh` from `tessellate_draw_list`, a synthetic test mesh) is
+    /// described here exactly as before.
     pub fn update_ui_mesh_parts(
         &mut self,
         width: u32,
@@ -244,58 +249,67 @@ impl GpuRenderer {
             .queue
             .write_buffer(&self.ui_quad.uniform, 0, bytemuck::cast_slice(&uniforms));
         self.ui_quad.index_count = indices.len() as u32;
-        // Classify the mesh by the `u` range that picks a texture in
-        // `UI_QUAD_WGSL` — the tessellator biases sprite uvs into `[-4,-3]`
-        // (`push_sprite_quad`) and item-icon uvs into `[-2,-1]`
-        // (`push_icon_quad`), while font/fill quads never leave `[0,1]`. The
-        // census therefore describes the geometry this call actually received:
-        // an all-fallback mesh counts zero textured quads, which is the fact a
-        // capture has to be able to report.
-        let mut sprite_quads = 0u32;
-        let mut icon_quads = 0u32;
-        let mut solid_quads = 0u32;
-        let mut crosshair_index_range = None;
         let crosshair_uv = self.ui_quad.crosshair_uv;
-        for (quad_idx, quad) in vertices.as_chunks::<4>().0.iter().enumerate() {
-            let u = quad[0].uv[0];
-            if u < -3.0 {
-                sprite_quads += 1;
-                if crosshair_index_range.is_none() {
-                    if let Some(ch) = crosshair_uv {
-                        if (quad[0].uv[0] - ch[0]).abs() < 1e-5
-                            && (quad[0].uv[1] - ch[1]).abs() < 1e-5
-                            && (quad[2].uv[0] - ch[2]).abs() < 1e-5
-                            && (quad[2].uv[1] - ch[3]).abs() < 1e-5
-                        {
-                            let start = (quad_idx * 6) as u32;
-                            let end = start + 6;
-                            if end <= self.ui_quad.index_count {
-                                crosshair_index_range = Some((start, end));
-                            }
-                        }
-                    }
-                }
-            } else if u < -1.0 {
-                icon_quads += 1;
-            } else {
-                solid_quads += 1;
-            }
-        }
-        self.ui_quad.sprite_quads = sprite_quads;
-        self.ui_quad.icon_quads = icon_quads;
-        self.ui_quad.solid_quads = solid_quads;
-        self.ui_quad.crosshair_index_range = crosshair_index_range;
         if self.ui_quad.index_count == 0 {
+            let census = megu_ui::draw::census_ui_quads(vertices, crosshair_uv);
+            self.record_ui_quad_census(vertices, census);
             return;
         }
-        self.ui_quad_vertex_scratch.clear();
-        self.ui_quad_vertex_scratch
-            .extend(vertices.iter().map(|v| UiQuadVertex {
-                position: v.position,
-                uv: v.uv,
-                color: v.color,
-            }));
-        let vbytes = (self.ui_quad_vertex_scratch.len() * 32) as u64;
+        let adopted = megu_ui::retained_cache::with_composite_upload(
+            vertices,
+            indices,
+            |raw, census| {
+                self.write_ui_quad_buffers(raw, indices);
+                census
+            },
+        );
+        let census = match adopted {
+            Some(census) => census,
+            None => {
+                let census = megu_ui::draw::census_ui_quads(vertices, crosshair_uv);
+                // Reuse the retained scratch across uploads: warm buffers mean a
+                // non-retained mesh still allocates nothing per frame.
+                let mut scratch = std::mem::take(&mut self.ui_quad_vertex_scratch);
+                scratch.clear();
+                scratch.extend(
+                    vertices
+                        .iter()
+                        .map(megu_ui::retained_cache::raw_ui_vertex),
+                );
+                self.write_ui_quad_buffers(&scratch, indices);
+                self.ui_quad_vertex_scratch = scratch;
+                census
+            }
+        };
+        self.record_ui_quad_census(vertices, census);
+    }
+
+    /// Publish one mesh's quad census as the overlay's state, resolving the
+    /// crosshair slice against the atlas rect this renderer bound.
+    fn record_ui_quad_census(
+        &mut self,
+        vertices: &[megu_ui::draw::UiVertex],
+        census: megu_ui::draw::UiQuadCensus,
+    ) {
+        self.ui_quad.sprite_quads = census.sprite_quads;
+        self.ui_quad.icon_quads = census.icon_quads;
+        self.ui_quad.solid_quads = census.solid_quads;
+        self.ui_quad.crosshair_index_range = adopt_crosshair_index_range(
+            vertices,
+            self.ui_quad.crosshair_uv,
+            census.crosshair_index_range,
+            self.ui_quad.index_count,
+        );
+    }
+
+    /// Grow (never shrink) the dynamic vertex/index buffers and write one raw
+    /// `[f32; 8]` vertex image plus its index stream into them.
+    ///
+    /// `raw` is `bytemuck::cast_slice`d straight into `write_buffer`: the layout
+    /// is the pipeline's own 32-byte `UiQuadVertex`, so no vertex is decoded,
+    /// re-encoded or copied field by field on the way to the GPU.
+    fn write_ui_quad_buffers(&mut self, raw: &[[f32; 8]], indices: &[u32]) {
+        let vbytes = (raw.len() * 32) as u64;
         if vbytes > self.ui_quad.vertex_capacity {
             self.ui_quad.vertex_capacity = vbytes * 2;
             self.ui_quad.vertices = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -316,11 +330,9 @@ impl GpuRenderer {
             });
         }
         let quad = &self.ui_quad;
-        self.ctx.queue.write_buffer(
-            &quad.vertices,
-            0,
-            bytemuck::cast_slice(&self.ui_quad_vertex_scratch),
-        );
+        self.ctx
+            .queue
+            .write_buffer(&quad.vertices, 0, bytemuck::cast_slice(raw));
         self.ctx
             .queue
             .write_buffer(&quad.indices, 0, bytemuck::cast_slice(indices));
@@ -520,4 +532,33 @@ impl GpuRenderer {
             pass.draw(0..3, 0..1);
         }
     }
+}
+
+/// Validate a mesh census's crosshair slice against the `hud/crosshair` rect
+/// this renderer bound.
+///
+/// The census now resolves the slice where the quads are emitted
+/// (`megu_ui::draw`), so this only has to confirm the two facts the previous
+/// per-upload walk established: the slice lies inside the uploaded index batch,
+/// and the quad it points at really carries the bound crosshair UVs (an atlas
+/// replaced without a re-tessellation cannot leak a stale range into the
+/// inverted crosshair pass).
+fn adopt_crosshair_index_range(
+    vertices: &[megu_ui::draw::UiVertex],
+    crosshair_uv: Option<[f32; 4]>,
+    range: Option<(u32, u32)>,
+    index_count: u32,
+) -> Option<(u32, u32)> {
+    let (start, end) = range?;
+    let crosshair = crosshair_uv?;
+    if end > index_count {
+        return None;
+    }
+    let first = ((start / 6) * 4) as usize;
+    let quad = vertices.get(first..first + 4)?;
+    let matches = (quad[0].uv[0] - crosshair[0]).abs() < 1e-5
+        && (quad[0].uv[1] - crosshair[1]).abs() < 1e-5
+        && (quad[2].uv[0] - crosshair[2]).abs() < 1e-5
+        && (quad[2].uv[1] - crosshair[3]).abs() < 1e-5;
+    matches.then_some((start, end))
 }

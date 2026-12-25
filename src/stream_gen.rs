@@ -1146,14 +1146,6 @@ fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
 /// safer than queuing unbounded `PrefetchedTerrain` (~0.4 MiB per chunk).
 const STREAM_GEN_CAP: usize = 2048;
 
-fn stream_gen_jobs_for_cores(cores: usize) -> usize {
-    if cores <= 2 {
-        1
-    } else {
-        cores.saturating_sub(2).clamp(1, 14)
-    }
-}
-
 fn stream_gen_jobs() -> usize {
     if let Some(v) = std::env::var("MEGU_STREAM_GEN_JOBS")
         .ok()
@@ -1161,13 +1153,11 @@ fn stream_gen_jobs() -> usize {
     {
         return v.max(1);
     }
-    // The committer serialises the lock half; workers only feed it, so the
-    // useful range is small — clamp to 1 on <= 2-core hosts so Core 2 Duo
-    // CPUs don't thrash, and scale up to 4 on many-core hosts.
-    let cores = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
-    stream_gen_jobs_for_cores(cores)
+    // The committer serialises the lock half, so the pool only feeds it and the
+    // useful range stays small: `worldgen::worker_budget` is the one owner of the
+    // cores-minus-reserve rule (two cores reserved for the tick loop and delivery),
+    // capped at 14 here.
+    worldgen::worker_budget(14, 2).max(1)
 }
 
 fn stream_gen_enabled() -> bool {

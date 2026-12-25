@@ -1398,7 +1398,14 @@ impl LiveSession {
         self.atmosphere_blender.advance(frame_dt_sec);
         self.refresh_subtitle_hud(frame_dt_sec, &mut ui.hud);
         self.refresh_looking_at();
-        self.ensure_asset_bundle();
+        // The asset bundle compiles on the `megu-asset-bundle` worker: the
+        // first visible frame arms it, every later frame takes one
+        // non-blocking `try_recv`. World join therefore never pays the JAR
+        // decode, atlas pack or block-model parse on the frame thread — the
+        // finished bundle lands through the same
+        // `asset_bundle_pending_upload` handoff the synchronous path used.
+        self.request_asset_bundle();
+        self.poll_asset_bundle();
         self.refresh_voxel_clouds();
 
         if ui.settings.qol.compact_debug_hud_preset() == CompactDebugHudPreset::Off {

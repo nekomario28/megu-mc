@@ -7,7 +7,7 @@
 //! properties are two bytes per state, with a separate four-byte-per-state
 //! quadrant cache to preserve the exact scalar transmission predicate.
 
-use std::collections::{HashMap, HashSet};
+use megu_core::coords::{CoordMap, CoordSet};
 
 use crate::{
     light::face_occlusion_from_octants, BlockFacts, Error, LightEdit, LightFact, Registry,
@@ -359,8 +359,8 @@ const MAX_RETAINED_QUEUE_CELLS: usize = 1 << 18;
 #[derive(Clone, Debug, Default)]
 pub struct CoalescedLightQueue {
     entries: Vec<QueuedLightEdit>,
-    slots: HashMap<(i32, i32, i32), usize>,
-    chunks: HashSet<(i32, i32)>,
+    slots: CoordMap<(i32, i32, i32), usize>,
+    chunks: CoordSet<(i32, i32)>,
 }
 
 impl CoalescedLightQueue {

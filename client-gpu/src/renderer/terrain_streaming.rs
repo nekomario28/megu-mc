@@ -1195,8 +1195,13 @@ impl GpuRenderer {
     /// Coords whose latest mesh finished the VRAM upload this session —
     /// drained by the window loop so `WorldState` can release the matching
     /// CPU copies (`release_uploaded_section_cpu_copies`).
+    ///
+    /// `split_off(0)` moves the drained coords out and leaves the staging
+    /// vector in place with its capacity, so a steady upload/frame-loop
+    /// cycle reuses one buffer instead of `mem::take` handing it to the
+    /// caller and regrowing from zero every frame.
     pub fn take_uploaded_section_coords(&mut self) -> Vec<SectionCoord> {
-        std::mem::take(&mut self.uploaded_section_coords)
+        self.uploaded_section_coords.split_off(0)
     }
 
     /// Serialize `verts` into the 12-byte `CompactVoxelVertex` stream and

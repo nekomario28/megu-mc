@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// Glyph raster data: one or two adjacent 8×8 tiles, painted left-to-right.
 /// `cells` is the width class in [`crate::draw::GLYPH_SIZE`] columns (1 =
@@ -7101,7 +7101,23 @@ impl GlyphAtlas {
     }
 }
 
-static EXTERNAL_FONT: RwLock<Option<GlyphAtlas>> = RwLock::new(None);
+static EXTERNAL_FONT: RwLock<Option<Arc<GlyphAtlas>>> = RwLock::new(None);
+
+/// Snapshot of the installed pack: one `Arc` clone, so a caller resolving a
+/// whole string (`crate::glyph_cache`) takes the install lock once instead of
+/// once per codepoint. Installing or clearing replaces the `Arc`, which is why
+/// the snapshot is a stable value rather than a borrow of the lock.
+pub(crate) fn external_font_snapshot() -> Option<Arc<GlyphAtlas>> {
+    EXTERNAL_FONT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// [`external_font_snapshot`] with one `atlas → value` lookup applied.
+fn external_pack<T>(lookup: impl FnOnce(&GlyphAtlas) -> Option<T>) -> Option<T> {
+    external_font_snapshot().as_deref().and_then(lookup)
+}
 
 /// Install `atlas` as the fallback glyph source consulted for every
 /// codepoint the built-in font does not cover. Replaces any previous pack;
@@ -7109,45 +7125,31 @@ static EXTERNAL_FONT: RwLock<Option<GlyphAtlas>> = RwLock::new(None);
 /// win for covered codepoints, so installing a pack can only fill tofu gaps,
 /// never change an existing glyph.
 pub fn install_external_font(atlas: GlyphAtlas) {
-    *EXTERNAL_FONT
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = Some(atlas);
+    *EXTERNAL_FONT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(atlas));
+    crate::glyph_cache::note_font_change();
 }
 
 /// Remove the installed external font pack.
 pub fn clear_external_font() {
-    *EXTERNAL_FONT
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    *EXTERNAL_FONT.write().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::glyph_cache::note_font_change();
 }
 
 /// Bitmap for `c` from the installed external pack, if any.
 pub fn external_glyph(c: char) -> Option<GlyphBitmap> {
-    EXTERNAL_FONT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|atlas| atlas.glyph_bitmap(c))
+    external_pack(|atlas| atlas.glyph_bitmap(c))
 }
 
 /// Full 16-row un-squashed glyph for `c` from the installed external
 /// pack, if it covers `c`.
 pub fn external_unifont_glyph(c: char) -> Option<GlyphRows16> {
-    EXTERNAL_FONT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|atlas| atlas.unifont_glyph(c))
+    external_pack(|atlas| atlas.unifont_glyph(c))
 }
 
 /// Vanilla `ascii.png` 8×8 bitmap for `c` from the installed external
 /// pack, if a table was loaded.
 pub fn external_ascii_glyph(c: char) -> Option<[u8; 8]> {
-    EXTERNAL_FONT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|atlas| atlas.ascii_glyph(c))
+    external_pack(|atlas| atlas.ascii_glyph(c))
 }
 
 /// Native `bitmap` provider cell for `c` from the installed external pack.
@@ -7157,20 +7159,14 @@ pub fn external_ascii_glyph(c: char) -> Option<[u8; 8]> {
 /// time (first provider wins), so the renderers never have to choose
 /// between a provider bitmap and a Unifont `.hex` glyph.
 pub fn external_provider_cell(c: char) -> Option<ProviderCell> {
-    EXTERNAL_FONT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|atlas| atlas.provider_cell(c))
+    external_pack(|atlas| atlas.provider_cell(c))
 }
 
 /// Every `bitmap` provider cell of the installed external pack, ordered by
 /// codepoint — the input for baking the glyph sheet.
 pub fn external_provider_cells() -> Vec<(u32, ProviderCell)> {
-    EXTERNAL_FONT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
+    external_font_snapshot()
+        .as_deref()
         .map(|atlas| atlas.cells().collect())
         .unwrap_or_default()
 }

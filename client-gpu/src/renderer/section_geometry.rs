@@ -206,7 +206,10 @@ pub fn section_geometry(
     } else {
         let mut ordered_translucent = Vec::with_capacity(translucent.len());
         let mut ordered_water = Vec::with_capacity(water_quads.len());
-        let mut seen = HashSet::with_capacity(translucent_order.len());
+        // One byte per packed quad, indexed by quad index — the same
+        // duplicate rejection as a hash set without hashing an integer or
+        // building a SipHash table on every upload.
+        let mut seen = vec![false; packed.len() / 4];
         for &idx in translucent_order {
             let index = idx as usize;
             let quad =
@@ -217,10 +220,16 @@ pub fn section_geometry(
                 break;
             };
             let (layer, fluid) = packed_layer_fluid(quad[0].attributes);
-            if !seen.insert(index) {
-                ordered_translucent.clear();
-                ordered_water.clear();
-                break;
+            // Bounds and duplicate both fail closed: the `get` above already
+            // puts `index` inside the table for any surviving stream, and
+            // `get_mut` keeps a hand-built order from panicking if it does not.
+            match seen.get_mut(index) {
+                Some(slot) if !*slot => *slot = true,
+                _ => {
+                    ordered_translucent.clear();
+                    ordered_water.clear();
+                    break;
+                }
             }
             if layer == 3 && fluid == 1 {
                 if water_pass {

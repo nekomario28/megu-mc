@@ -260,50 +260,37 @@ fn with_zlib_inflate<R>(f: impl FnOnce(&mut ZlibDecompressScratch) -> R) -> R {
 }
 
 /// Frame a packet (including its packet ID) after compression is enabled.
+///
+/// The outer `VarInt` is this frame's body length and it comes *first*, but its
+/// width depends on the body it prefixes. The old shape wrote the body, then
+/// resized and `copy_within`'d the whole body right by `prefix_len` to make
+/// room — a full-frame `memmove` on every compressed packet, i.e. an extra pass
+/// over every chunk (~100 KiB) on the delivery thread. The body length is fully
+/// determined before either half is written (`1 + raw.len()` with the
+/// zero-length marker in the uncompressed arm; `varint_len(raw.len()) +
+/// compressed.len()` in the deflate arm), so the prefix is written into the
+/// frame first and the body appended after it. One allocation, no move.
 pub(crate) fn encode_compressed_frame(raw: &[u8], threshold: usize) -> Vec<u8> {
     if raw.len() < threshold {
+        // Body = `VarInt(0)` (uncompressed marker) + the raw packet.
         let mut frame = Vec::with_capacity(raw.len() + 1 + 5);
+        crate::write_varint(&mut frame, (raw.len() + 1) as i64);
         crate::write_varint(&mut frame, 0);
         frame.extend_from_slice(raw);
-        finish_compressed_frame(frame)
+        frame
     } else {
         let level = zlib_level();
         with_zlib_scratch(|scratch| {
             let compressed = scratch.compress_at(level, raw);
-            let mut frame = Vec::with_capacity(
-                compressed.len() + protocol_varint_u32_len(raw.len() as u32) + 5,
-            );
+            let data_len_prefix = protocol_varint_u32_len(raw.len() as u32);
+            let body_len = data_len_prefix + compressed.len();
+            let mut frame = Vec::with_capacity(body_len + 5);
+            crate::write_varint(&mut frame, body_len as i64);
             crate::write_varint(&mut frame, raw.len() as i64);
             frame.extend_from_slice(compressed);
-            finish_compressed_frame(frame)
+            frame
         })
     }
-}
-
-fn finish_compressed_frame(mut frame: Vec<u8>) -> Vec<u8> {
-    let body_len = frame.len();
-    let mut prefix = [0u8; 5];
-    let mut value = body_len as u32;
-    let prefix_len = protocol_varint_u32_len(value);
-    let mut index = 0;
-    while value != 0 {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        prefix[index] = byte;
-        index += 1;
-    }
-    if body_len == 0 {
-        prefix[0] = 0;
-    }
-    frame.reserve(prefix_len);
-    frame.resize(body_len + prefix_len, 0);
-    frame.copy_within(0..body_len, prefix_len);
-    frame[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
-    frame.truncate(body_len + prefix_len);
-    frame
 }
 
 fn protocol_varint_u32_len(mut value: u32) -> usize {

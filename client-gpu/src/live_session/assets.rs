@@ -60,6 +60,103 @@ pub struct PendingAtlasPixels {
     pub mipmaps: Vec<AtlasMip>,
 }
 
+/// Everything the asset-bundle compile produces, as plain owned data.
+///
+/// The compile is deliberately split from the session: the whole pipeline
+/// ([`discover_asset_layers`], the item icon atlas pack, the block-model
+/// catalog parse and [`CompiledAssetBundle::build`]) takes seconds on a cold
+/// client JAR, so it runs on the `megu-asset-bundle` worker and the frame
+/// thread only ever receives this struct.
+pub(in crate::live_session) struct CompiledAssetBundleOutcome {
+    /// Source-by-source record of the discovery pass.
+    pub discovery: AssetDiscovery,
+    /// On-disk pack roots the CEM scan still walks (zip packs contribute
+    /// none) — registered by `LiveSession::register_cem_models` on landing
+    /// because that touches `world.animations`.
+    pub cem_dirs: Vec<PathBuf>,
+    /// UI item-icon atlas packed from the same decoded sprites.
+    pub item_icon_atlas: Option<megu_ui::draw::ItemIconAtlas>,
+    /// Catalog the mesh lanes attach. `None` means no layer resolved at all
+    /// (no JAR, no pack), which keeps the procedural fallback in place.
+    pub block_model_catalog: Option<Arc<VanillaBlockModelCatalog>>,
+    /// Resident atlas metadata half of the bundle.
+    pub meta: Option<CompiledAssetMeta>,
+    /// Atlas pixels awaiting the GPU upload; dropped after `upload_block_atlas`.
+    pub pixels: Option<PendingAtlasPixels>,
+}
+
+/// Frames the post-bundle full reconcile stays armed after the off-thread
+/// bundle lands. The catalog attach dirties every world section, and the
+/// bounded per-poll mesh drain re-derives them over the following frames;
+/// this bounds how long the window keeps re-reading those meshes so a
+/// pathological drain cannot pin the full reconcile forever (a section that
+/// misses the window still re-uploads on its next real dirty event).
+pub(in crate::live_session) const ASSET_BUNDLE_REMESH_FRAMES: u32 = 300;
+
+/// The frame-thread-free half of the asset-bundle compile: every expensive
+/// step of [`LiveSession::ensure_asset_bundle`], with no session state and no
+/// GPU — callable from a worker thread. `preloaded_block_model_catalog` is
+/// the window's already-parsed vanilla catalog, reused when no pack layer
+/// contributes blockstate/model documents of its own.
+pub(in crate::live_session) fn compile_asset_bundle(
+    paths: &SessionPaths,
+    preloaded_block_model_catalog: Option<Arc<VanillaBlockModelCatalog>>,
+) -> CompiledAssetBundleOutcome {
+    let (layers, discovery, cem_dirs) = discover_asset_layers(paths);
+    if discovery.jar_path.is_none()
+        && discovery.pack_sources.is_empty()
+        && discovery.notes.is_empty()
+    {
+        // Nothing configured at all — historical env-var-only behaviour.
+    } else {
+        for note in &discovery.notes {
+            eprintln!("megu-client assets: {note}");
+        }
+    }
+    let mut outcome = CompiledAssetBundleOutcome {
+        discovery,
+        cem_dirs,
+        item_icon_atlas: None,
+        block_model_catalog: None,
+        meta: None,
+        pixels: None,
+    };
+    if layers.is_empty() {
+        return outcome;
+    }
+    // The `layers` sprites are dropped after `split_compiled_bundle` (VRAM
+    // owns the texels) — the UI icon atlas is packed here while the decoded
+    // `textures/{item,block}` payloads are still alive.
+    outcome.item_icon_atlas = Some(crate::recipe_ingest::build_item_icon_atlas(&layers));
+    let has_extra_model_layers = layers
+        .iter()
+        .skip(usize::from(outcome.discovery.jar_path.is_some()))
+        .any(|layer| !layer.blockstates.is_empty() || !layer.models.is_empty());
+    let block_model_catalog = if !has_extra_model_layers {
+        preloaded_block_model_catalog
+            .filter(|catalog| catalog.loaded_blockstates() != 0)
+            .unwrap_or_else(|| Arc::new(block_model_catalog_from_layers(&layers)))
+    } else {
+        Arc::new(block_model_catalog_from_layers(&layers))
+    };
+    match CompiledAssetBundle::build(&layers) {
+        Ok(bundle) => {
+            if !bundle.skipped_errors.is_empty() {
+                eprintln!(
+                    "megu-client assets: {} pack entries skipped",
+                    bundle.skipped_errors.len()
+                );
+            }
+            let (meta, pixels) = split_compiled_bundle(bundle);
+            outcome.meta = Some(meta);
+            outcome.pixels = Some(pixels);
+        }
+        Err(err) => eprintln!("megu-client assets: bundle build failed: {err}"),
+    }
+    outcome.block_model_catalog = Some(block_model_catalog);
+    outcome
+}
+
 /// Splits a compiled bundle into the resident [`CompiledAssetMeta`] and the
 /// [`PendingAtlasPixels`] CPU payloads that exist only until the GPU upload
 /// drops them. Placements are kept in both halves because the upload path
@@ -198,6 +295,14 @@ pub fn discover_asset_layers(
     // (Official/Flatpak `.minecraft`, Prism libraries, Modrinth meta) and
     // Megu's own cache — a user who installed the same Minecraft version
     // anywhere gets vanilla textures with zero manual steps.
+    //
+    // The JAR this loop resolves is the *one* JAR the whole pass uses: the
+    // `options.txt` built-in pack block below loads its
+    // [`VanillaOfficialExtras`] from it instead of re-enumerating every
+    // launcher cache and zip-validating the candidates a second time per
+    // startup. Two independent walks also meant the extras could resolve to
+    // a different (earlier, valid-but-unreadable) candidate than the textures.
+    let mut resolved_jar: Option<PathBuf> = None;
     for jar in crate::vanilla_bootstrap::local_vanilla_jar_candidates(paths) {
         if !crate::vanilla_bootstrap::is_valid_jar_candidate(&jar) {
             continue;
@@ -206,6 +311,7 @@ pub fn discover_asset_layers(
             Ok((layer, jar_report)) => {
                 report.jar_textures = layer.sprites.len();
                 report.jar_path = Some(jar.clone());
+                resolved_jar = Some(jar.clone());
                 report.zip_entries_seen += jar_report.entries_seen;
                 for (entry, reason) in jar_report.skipped {
                     report
@@ -260,17 +366,14 @@ pub fn discover_asset_layers(
             .clone()
             .unwrap_or_else(|| game_dir.join("resourcepacks"));
         let mut official_builtin_paths = Vec::new();
-        if let Some(jar) = crate::vanilla_bootstrap::local_vanilla_jar_candidates(paths)
-            .into_iter()
-            .find(|jar| crate::vanilla_bootstrap::is_valid_jar_candidate(jar))
-        {
+        if let Some(jar) = resolved_jar.as_deref() {
             let index_id = paths.asset_index.as_deref().unwrap_or("17");
             let assets_dir = paths
                 .assets_dir
                 .clone()
                 .or_else(|| crate::vanilla_bootstrap::discover_local_assets_dir(index_id, paths));
             let extras = crate::vanilla_official_extras::VanillaOfficialExtras::load(
-                Some(jar.as_path()),
+                Some(jar),
                 assets_dir.as_deref(),
                 index_id,
             );
@@ -406,70 +509,145 @@ impl LiveSession {
         self.preloaded_block_model_catalog = catalog;
     }
 
-    pub(in crate::live_session) fn ensure_asset_bundle(&mut self) {
+    /// Compile the bundle *now*, on the calling thread. The interactive
+    /// frame loop never uses this — it arms [`Self::request_asset_bundle`]
+    /// and collects [`Self::poll_asset_bundle`] — but a headless or test
+    /// caller that wants the atlas resident in the same statement still
+    /// gets the historical synchronous contract.
+    pub fn ensure_asset_bundle(&mut self) {
         if self.asset_bundle_tried {
             return;
         }
         self.asset_bundle_tried = true;
-        let (layers, discovery, cem_dirs) = discover_asset_layers(&self.session_paths);
-        if discovery.jar_path.is_none()
-            && discovery.pack_sources.is_empty()
-            && discovery.notes.is_empty()
-        {
-            // Nothing configured at all — historical env-var-only behaviour.
-        } else {
-            for note in &discovery.notes {
-                eprintln!("megu-client assets: {note}");
-            }
-        }
-        self.asset_discovery = discovery;
-        if layers.is_empty() {
+        let preloaded = self.preloaded_block_model_catalog.clone();
+        let outcome = compile_asset_bundle(&self.session_paths, preloaded);
+        self.land_asset_bundle(outcome);
+    }
+
+    /// Arm the off-thread asset-bundle compile, once.
+    ///
+    /// World join drives exactly this: [`discover_asset_layers`], the item
+    /// icon atlas pack, the block-model catalog parse and
+    /// [`CompiledAssetBundle::build`] together decode a client JAR and pack
+    /// a multi-MiB atlas — seconds of work that used to run inside the
+    /// first visible frame. A dedicated `megu-asset-bundle` thread does it
+    /// instead and hands the result back through an `mpsc` channel, so the
+    /// frame thread only ever pays [`Self::poll_asset_bundle`]'s
+    /// `try_recv`. Idempotent: an already-loaded or in-flight bundle keeps
+    /// this a no-op, and [`Self::refresh_asset_layers`] /
+    /// [`Self::request_atlas_reload`] re-arm it.
+    pub fn request_asset_bundle(&mut self) {
+        if self.asset_bundle_tried || self.asset_bundle_rx.is_some() {
             return;
         }
-        // The `layers` sprites are dropped after `split_compiled_bundle`
-        // (VRAM owns the texels) — the UI icon atlas is packed here while
-        // the decoded `textures/{item,block}` payloads are still alive.
-        self.item_icon_atlas = Some(crate::recipe_ingest::build_item_icon_atlas(&layers));
-        for dir in &cem_dirs {
+        self.asset_bundle_tried = true;
+        let paths = self.session_paths.clone();
+        let preloaded = self.preloaded_block_model_catalog.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("megu-asset-bundle".into())
+            .spawn(move || {
+                let outcome = compile_asset_bundle(&paths, preloaded);
+                // A dropped receiver (session torn down mid-join) just ends
+                // the thread; the compile's own notes already went to stderr.
+                let _ = tx.send(outcome);
+            });
+        match spawned {
+            Ok(_) => self.asset_bundle_rx = Some(rx),
+            Err(err) => {
+                // No thread available (exhausted resources). Compile inline
+                // instead of joining a world with no textures at all — and
+                // say so, because the hitch this path costs is the whole
+                // reason the worker exists.
+                eprintln!(
+                    "megu-client assets: bundle worker spawn failed ({err}); compiling on the frame thread"
+                );
+                let preloaded = self.preloaded_block_model_catalog.clone();
+                let outcome = compile_asset_bundle(&self.session_paths, preloaded);
+                self.land_asset_bundle(outcome);
+            }
+        }
+    }
+
+    /// Collect a finished off-thread bundle, non-blocking. Returns whether a
+    /// bundle landed this call, so the window can react (the atlas upload
+    /// itself still rides [`Self::asset_bundle_pending_upload`]).
+    pub fn poll_asset_bundle(&mut self) -> bool {
+        let Some(rx) = self.asset_bundle_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.land_asset_bundle(outcome);
+                true
+            }
+            Err(TryRecvError::Empty) => {
+                self.asset_bundle_rx = Some(rx);
+                false
+            }
+            Err(TryRecvError::Disconnected) => {
+                // The worker panicked before sending. Log it instead of
+                // spinning: re-arming here would spawn a fresh panicking
+                // worker every frame, so the retry stays on the explicit
+                // paths ([`Self::refresh_asset_layers`] /
+                // [`Self::request_atlas_reload`]) and the miss stays visible.
+                eprintln!("megu-client assets: bundle worker exited without a result");
+                false
+            }
+        }
+    }
+
+    /// Land a compiled bundle in the session: discovery record, CEM models,
+    /// icon atlas, block-model catalog, atlas metadata + pixel handoff.
+    fn land_asset_bundle(&mut self, outcome: CompiledAssetBundleOutcome) {
+        self.asset_discovery = outcome.discovery;
+        for dir in &outcome.cem_dirs {
             self.register_cem_models(dir);
         }
-        let has_extra_model_layers = layers
-            .iter()
-            .skip(usize::from(self.asset_discovery.jar_path.is_some()))
-            .any(|layer| !layer.blockstates.is_empty() || !layer.models.is_empty());
-        let block_model_catalog = if !has_extra_model_layers {
-            self.preloaded_block_model_catalog
-                .take()
-                .filter(|catalog| catalog.loaded_blockstates() != 0)
-                .unwrap_or_else(|| Arc::new(block_model_catalog_from_layers(&layers)))
-        } else {
-            self.preloaded_block_model_catalog = None;
-            Arc::new(block_model_catalog_from_layers(&layers))
+        let CompiledAssetBundleOutcome {
+            item_icon_atlas,
+            block_model_catalog,
+            meta,
+            pixels,
+            ..
+        } = outcome;
+        let Some(block_model_catalog) = block_model_catalog else {
+            // No JAR and no pack resolved: the procedural fallback *is* the
+            // vanilla-absent path, and `asset_discovery` already recorded
+            // every source that was tried.
+            return;
         };
-        match CompiledAssetBundle::build(&layers) {
-            Ok(bundle) => {
-                if !bundle.skipped_errors.is_empty() {
-                    eprintln!(
-                        "megu-client assets: {} pack entries skipped",
-                        bundle.skipped_errors.len()
-                    );
-                }
-                let (meta, pixels) = split_compiled_bundle(bundle);
-                if block_model_catalog.loaded_blockstates() != 0 {
-                    let sprite_lookup = Arc::new(
-                        meta.placements
-                            .keys()
-                            .enumerate()
-                            .map(|(index, name)| (name.clone(), index as u32))
-                            .collect::<BTreeMap<_, _>>(),
-                    );
-                    self.attach_block_model_catalog(block_model_catalog, sprite_lookup);
-                }
-                self.atlas_meta = Some(meta);
-                self.pending_atlas_pixels = Some(pixels);
-                self.asset_bundle_pending_upload = true;
-            }
-            Err(err) => eprintln!("megu-client assets: bundle build failed: {err}"),
+        // Both the preloaded and the freshly parsed catalog are consumed by
+        // the build decision above; nothing may keep the second one alive.
+        self.preloaded_block_model_catalog = None;
+        self.item_icon_atlas = item_icon_atlas;
+        let (Some(meta), Some(pixels)) = (meta, pixels) else {
+            return;
+        };
+        if block_model_catalog.loaded_blockstates() != 0 {
+            let sprite_lookup = Arc::new(
+                meta.placements
+                    .keys()
+                    .enumerate()
+                    .map(|(index, name)| (name.clone(), index as u32))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            self.attach_block_model_catalog(block_model_catalog, sprite_lookup);
+        }
+        self.atlas_meta = Some(meta);
+        self.pending_atlas_pixels = Some(pixels);
+        self.asset_bundle_pending_upload = true;
+        // A landed bundle settles the request: an earlier re-arm
+        // (`refresh_asset_layers` racing a worker that was already running)
+        // must not queue a second compile over a loaded one.
+        self.asset_bundle_tried = true;
+        // `attach_block_model_catalog` marked every world section dirty, and
+        // the bounded per-poll drain re-derives them over the next frames.
+        // The renderer already holds the fallback-geometry meshes, so arm the
+        // window's full-reconcile bridge while that drain is still working.
+        if self.world.mesh_cache.pending() != 0 {
+            self.asset_bundle_remesh_frames = ASSET_BUNDLE_REMESH_FRAMES;
+            self.asset_bundle_remesh_rebuilt = self.world.metrics.sections_rebuilt;
         }
     }
 

@@ -1408,6 +1408,29 @@ impl GpuApp {
             // takes the next batch instead of waiting for a new event.
             live.terrain_dirty = !live.dirty_terrain_coords.is_empty();
         }
+        // Post-bundle mesh replacement: the off-thread asset bundle attaches
+        // the real block-model catalog the moment it lands, which marks every
+        // world section dirty and lets the bounded per-poll drain re-derive
+        // them over the next frames. Those sections are already GPU-resident
+        // here with the procedural fallback geometry, so the digest-keyed
+        // tracked path above would never look at them again — this keeps the
+        // full reconcile running until that drain empties. It only spends the
+        // scan on frames where the drain actually published a section, and it
+        // is capped by `ASSET_BUNDLE_REMESH_FRAMES` so a pathological stream
+        // cannot pin the full reconcile.
+        if live.asset_bundle_remesh_frames > 0 && !lod_force_rebuild {
+            live.asset_bundle_remesh_frames -= 1;
+            let rebuilt = live.world.metrics.sections_rebuilt;
+            let drained = live.world.mesh_cache.pending() == 0;
+            if drained || rebuilt != live.asset_bundle_remesh_rebuilt {
+                live.asset_bundle_remesh_rebuilt = rebuilt;
+                live.asset_bundle_remesh_syncs += 1;
+                active.renderer.update_live_terrain(&live.world);
+            }
+            if drained {
+                live.asset_bundle_remesh_frames = 0;
+            }
+        }
         // Opt-in distant LOD mesh staging: `LodMode::Off` leaves `lod_manager`
         // as `None` (zero CPU/GPU work). When enabled the ring refreshes only
         // when the world resets, a column summary moved, the camera moved

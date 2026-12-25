@@ -25,7 +25,7 @@
 //! non-finite inputs. The live frame no longer reads it.
 
 use crate::Error;
-use std::collections::HashMap;
+use megu_core::coords::CoordMap;
 
 /// Upper bound on tracked entities; inserts past it fail with
 /// [`Error::OutOfRange`] instead of growing without limit.
@@ -139,7 +139,7 @@ fn finite_angles(yaw: f32, pitch: f32, head_yaw: f32) -> bool {
 /// [`Self::sample`] once per rendered frame to interpolate the pose the next
 /// tick will commit.
 pub struct EntityInterpolationTable {
-    states: HashMap<i32, InterpState>,
+    states: CoordMap<i32, InterpState>,
 }
 
 impl Default for EntityInterpolationTable {
@@ -151,7 +151,7 @@ impl Default for EntityInterpolationTable {
 impl EntityInterpolationTable {
     pub fn new() -> Self {
         Self {
-            states: HashMap::new(),
+            states: CoordMap::default(),
         }
     }
 

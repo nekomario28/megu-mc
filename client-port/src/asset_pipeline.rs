@@ -643,7 +643,11 @@ impl CompiledAssetBundle {
         let mut skipped_errors = Vec::new();
         let mut model_stack = ResourcePackModelStack::new();
         let mut blockstates: BTreeMap<String, BlockStateDef> = BTreeMap::new();
-        let mut sprites: BTreeMap<String, (u32, u32, Vec<u8>)> = BTreeMap::new();
+        // Sprites are held as a slice of the winning layer, not a copy: the
+        // atlas builder is the only thing that needs owned pixels, so a
+        // sprite that a higher-priority layer overrides costs nothing here
+        // and the winner is copied exactly once, into the atlas.
+        let mut sprites: BTreeMap<String, (u32, u32, &[u8])> = BTreeMap::new();
         let mut animations: BTreeMap<String, SpriteAnimation> = BTreeMap::new();
         let mut custom_loader_ids = BTreeMap::new();
 
@@ -684,8 +688,8 @@ impl CompiledAssetBundle {
                     Err(err) => skipped_errors.push((id.clone(), err.to_string())),
                 }
             }
-            for (id, sprite) in &layer.sprites {
-                sprites.insert(normalize_asset_id(id), sprite.clone());
+            for (id, (width, height, rgba)) in &layer.sprites {
+                sprites.insert(normalize_asset_id(id), (*width, *height, rgba.as_slice()));
             }
             for (id, animation) in &layer.animations {
                 animations.insert(normalize_asset_id(id), animation.clone());
@@ -738,9 +742,11 @@ impl CompiledAssetBundle {
         for (name, (width, height, rgba)) in sprites {
             // `from_dir` keeps undecodable `.png` files as (0, 0, bytes)
             // markers so the load itself stays alive; resolve them here so
-            // the failure is recorded with the real decode reason.
+            // the failure is recorded with the real decode reason. A PNG that
+            // decodes is already owned, so the one copy of a sprite's pixels
+            // happens here and only for the layer that actually wins.
             let (width, height, rgba) = if width == 0 && height == 0 {
-                match crate::png_decode::decode_png_rgba(&rgba) {
+                match crate::png_decode::decode_png_rgba(rgba) {
                     Ok(decoded) => decoded,
                     Err(err) => {
                         skipped_errors.push((name, err.to_string()));
@@ -748,7 +754,7 @@ impl CompiledAssetBundle {
                     }
                 }
             } else {
-                (width, height, rgba)
+                (width, height, rgba.to_vec())
             };
             let mode = sprite_padding_mode(&rgba);
             if let Err(err) =

@@ -3,6 +3,8 @@
 
 use super::*;
 
+use megu_core::coords::CoordMap;
+
 // ---------------------------------------------------------------------------
 // Seamless portal world view (`megu:portal_seamless_v1` gate family)
 // ---------------------------------------------------------------------------
@@ -182,7 +184,7 @@ pub struct SeamlessGateCrossing {
 pub(in crate::window) struct PortalGateView {
     spec: SeamlessGateSpec,
     /// `(cx, cz)` → opaque destination chunk slice.
-    chunks: HashMap<(i32, i32), PortalChunkPayload>,
+    chunks: CoordMap<(i32, i32), PortalChunkPayload>,
     /// Insertion order for [`MAX_GATE_PORTAL_CHUNKS`] FIFO eviction.
     chunk_order: VecDeque<(i32, i32)>,
 }
@@ -191,7 +193,7 @@ impl PortalGateView {
     fn new(spec: SeamlessGateSpec) -> Self {
         Self {
             spec,
-            chunks: HashMap::new(),
+            chunks: CoordMap::default(),
             chunk_order: VecDeque::new(),
         }
     }
@@ -204,7 +206,7 @@ impl PortalGateView {
 /// for portal pass configs, and walked for gate crossings.
 #[derive(Default)]
 pub struct PortalWorldView {
-    gates: HashMap<u64, PortalGateView>,
+    gates: CoordMap<u64, PortalGateView>,
     /// Registration order driving the [`MAX_PORTAL_WORLD_GATES`] cap.
     gate_order: VecDeque<u64>,
     /// Most recent crossing [`Self::detect_crossing`] resolved.

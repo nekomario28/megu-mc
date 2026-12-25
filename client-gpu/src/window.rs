@@ -88,10 +88,7 @@ use megu_client_mesh::entity_rig::{
     EntityRigPose, EntityRigSpec, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD,
     ARMOR_SLOT_LEGS, EXPERIENCE_ORB_ENTITY_TYPE_ID, PLAYER_ENTITY_TYPE_ID,
 };
-use megu_client_mesh::firework_particles::{
-    pack_vanilla_particle_light, step_particle_20hz_with_collision, VanillaParticleLight,
-    VanillaParticleStep,
-};
+use megu_client_mesh::firework_particles::pack_vanilla_particle_light;
 use megu_client_mesh::tactile_effects::{
     TactileEffectsConfig, TactileParticle, TactileParticleKind, TactilePreset,
 };

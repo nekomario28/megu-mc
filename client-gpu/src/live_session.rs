@@ -131,6 +131,7 @@ use mod_offload::portal_link::{
 pub use megu_client::protocol::ClientInformationOptions;
 pub use megu_core::{hw_adaptive_engine, sys_metrics};
 
+use megu_core::coords::CoordMap;
 use megu_core::dye_and_items::{parse_dye_family_item, DyeFamily};
 use megu_core::math::Mth;
 use megu_core::math_opt_engine::{
@@ -688,6 +689,25 @@ pub struct LiveSession {
     /// [`Self::request_atlas_reload`].
     pub pending_atlas_pixels: Option<PendingAtlasPixels>,
     asset_bundle_tried: bool,
+    /// Result channel of the off-thread `megu-asset-bundle` compile armed by
+    /// [`Self::request_asset_bundle`]. `Some` exactly while a worker is
+    /// building; [`Self::poll_asset_bundle`] drains it with a non-blocking
+    /// `try_recv`, so the frame thread never waits on the JAR decode, the
+    /// atlas pack or the block-model parse that used to run at world join.
+    asset_bundle_rx: Option<mpsc::Receiver<CompiledAssetBundleOutcome>>,
+    /// Frames the window's full-reconcile bridge stays armed after a bundle
+    /// landed. Attaching the catalog dirties every world section, and the
+    /// bounded per-poll drain re-derives their meshes over the next frames —
+    /// the renderer must re-read them or it keeps drawing the fallback
+    /// geometry it already uploaded. Capped by
+    /// `assets::ASSET_BUNDLE_REMESH_FRAMES`.
+    pub asset_bundle_remesh_frames: u32,
+    /// `WorldState::metrics.sections_rebuilt` the bridge last reconciled at —
+    /// a full reconcile runs only when the drain actually rebuilt a section,
+    /// so quiet frames cost one compare.
+    pub asset_bundle_remesh_rebuilt: u64,
+    /// Lifetime count of bridge reconciles — proves the seam ran.
+    pub asset_bundle_remesh_syncs: u64,
     /// Per-item `getUseDuration`/`getUseAnimation`, as the `item_use` section of
     /// the pinned graphics-facts artifact. The artifact has one reader,
     /// [`visual_facts`], so this is a reference into the process-wide parse
@@ -1084,19 +1104,21 @@ pub struct LiveSession {
     /// Registered kinetic parts keyed by stable part id; resolved into
     /// [`InstancedPartRecord`]s by [`Self::sync_kinetic_network_rpm`].
     kinetic_parts: BTreeMap<u32, KineticPartSpec>,
-    /// Live wire positions to their render-part ids.
-    kinetic_pos_to_id: HashMap<(i32, (i32, i32, i32)), u32>,
+    /// Live wire positions to their render-part ids. Coordinate-keyed and
+    /// touched per part per frame, so it hashes through `CoordMap`'s
+    /// zero-seeded word mixer instead of SipHash.
+    kinetic_pos_to_id: CoordMap<(i32, (i32, i32, i32)), u32>,
     /// Latest wire telemetry for the active dimension, keyed by world position.
-    kinetic_telemetry: HashMap<(i32, i32, i32), KineticSyncRecord>,
+    kinetic_telemetry: CoordMap<(i32, i32, i32), KineticSyncRecord>,
     /// Dimension-scoped telemetry mirror keyed `(dimension_id, pos)`; the
     /// legacy render map above contains only the active dimension.
-    kinetic_telemetry_dimensioned: HashMap<(i32, (i32, i32, i32)), KineticSyncRecord>,
+    kinetic_telemetry_dimensioned: CoordMap<(i32, (i32, i32, i32)), KineticSyncRecord>,
     /// Dimension/generation-aware chunked snapshot reassembler (`KNT1`).
     kinetic_reassembler: KineticSyncReassembler,
     /// Lifecycle store keyed by `(dimension_id, pos)` shared with mesh consumers.
     kinetic_sync_store: KineticSyncStore,
     /// Live angle accumulator, independent for each wire-synchronized part.
-    kinetic_live_angles: HashMap<u32, f32>,
+    kinetic_live_angles: CoordMap<u32, f32>,
     /// Per-`mesh_kind` scratch record lists retained between syncs — the
     /// swap in `sync_kinetic_network_rpm` trades the fresh list for the
     /// batch's stale one, so steady-state frames allocate nothing.
@@ -1263,10 +1285,16 @@ pub struct LiveSession {
     /// [`MAX_LOD_SERVER_COLUMNS`]. `LodManager` stores summaries built from
     /// section views (`insert_column`) and has no frame-ingest entry point
     /// yet, so server columns land here decoded until that seam exists.
+    /// Stays on `std::collections::HashMap`: the crate-private
+    /// [`Self::lod_server_columns`] accessor in `world_mirror` returns
+    /// `&HashMap<..>`, so moving this map to `CoordMap` would change an
+    /// existing signature outside this module. The two revision maps below
+    /// carry no such accessor and do move.
     lod_server_columns: HashMap<(i32, i32), megu_client::lod::LodFrame>,
     /// Per-column revision the LOD summary was last built from, so a steady
-    /// frame summarizes nothing.
-    lod_column_revisions: HashMap<(i32, i32), u64>,
+    /// frame summarizes nothing. Chunk-keyed and read once per drawn column
+    /// per frame, so it hashes through `CoordMap`.
+    lod_column_revisions: CoordMap<(i32, i32), u64>,
     /// Chunk columns whose summary input moved since the last LOD pass —
     /// block edits mark the edited column (and its face-adjacent neighbours
     /// across a chunk border) here. `lod_world_epoch` deliberately ignores
@@ -1278,7 +1306,7 @@ pub struct LiveSession {
     /// column's latest frame was stored. Renderers key cached column geometry
     /// on [`Self::lod_column_content_revision`] so a stored frame that did not
     /// change never re-meshes.
-    lod_frame_column_revisions: HashMap<(i32, i32), u64>,
+    lod_frame_column_revisions: CoordMap<(i32, i32), u64>,
     /// Moves every time the set of columns backed by full-detail geometry
     /// changes — an off-thread lane mesh published, a synchronous rebuild
     /// landed, a section/column unloaded, or the dimension reset. See

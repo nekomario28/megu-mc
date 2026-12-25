@@ -11,6 +11,12 @@
 //!   encoder ([`draw::encode_png_rgba`]).
 //! * [`font_cjk`] — the extended glyph table and the pure-`std` external
 //!   GNU Unifont `.hex` font pack loader ([`font_cjk::GlyphAtlas`]).
+//! * [`glyph_cache`] — the revision-keyed derived glyph table: one install
+//!   lock per string instead of five-to-eight per glyph, rebuilt whenever the
+//!   advance table, the baked sheet or the external pack changes.
+//! * [`retained_cache`] — the per-`UiLayer` retained tessellation cache, its
+//!   single-pass composite (fused content digest + quad census) and the raw
+//!   byte image the GPU upload seam adopts without a copy.
 //! * [`state`] — the screen state machine: title, tabbed settings
 //!   (Video/Audio/QoL/Fair-Play/Language), friends invite codes, mod-sync
 //!   consent, in-game HUD, pause, and the NotEnoughCrashes-style crash
@@ -91,6 +97,7 @@ pub mod draw;
 pub mod font_cjk;
 pub mod gamepad;
 pub mod gameplay_screens;
+pub mod glyph_cache;
 pub mod gui_bridge;
 pub mod hud_sprite_catalog;
 pub mod hud_widgets;

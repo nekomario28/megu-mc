@@ -906,6 +906,17 @@ pub(in crate::window) fn parse_component_varint(bytes: &[u8]) -> Option<u32> {
 /// `src/menus_and_items.rs`'s `slot_component` arm walks as `COMP_TRIM`.
 pub(in crate::window) const COMPONENT_TRIM: i32 = 35;
 
+/// `MEGU_F3_DIAGNOSTICS=1`, latched once.
+///
+/// The F3 overlay is rebuilt on every visible frame, and `std::env::var`
+/// allocates a `String` for a value that cannot change inside a process —
+/// so the flag is resolved exactly once and every frame after that reads a
+/// `bool`. The env var is still the single source of truth for the decision.
+pub(in crate::window) fn megu_f3_diagnostics() -> bool {
+    static LATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LATCH.get_or_init(|| std::env::var("MEGU_F3_DIAGNOSTICS").is_ok_and(|value| value == "1"))
+}
+
 impl GpuApp {
     /// Snapshot the live session + renderer into the two-column F3
     /// overlay. Rebuilt every visible frame (the readout is in-memory state);
@@ -960,7 +971,7 @@ impl GpuApp {
         ));
         // Megu-only renderer diagnostics are opt-in (`MEGU_F3_DIAGNOSTICS=1`)
         // so the default F3 overlay stays faithful to Vanilla 1.21.1.
-        let show_megu_f3 = std::env::var("MEGU_F3_DIAGNOSTICS").is_ok_and(|v| v == "1");
+        let show_megu_f3 = megu_f3_diagnostics();
         if show_megu_f3 {
             overlay.megu_debug_lines = vec![
                 format!(
@@ -1534,7 +1545,7 @@ impl GpuApp {
                 publish_host_metrics(snapshot.clone());
                 snapshot
             });
-            self.f3_overlay = Self::build_f3_overlay(
+            let mut overlay = Self::build_f3_overlay(
                 self.live.as_ref(),
                 &self.governor,
                 self.user_shadow_quality,
@@ -1545,11 +1556,19 @@ impl GpuApp {
                 self.last_frame_work,
                 self.swapchain_acquire_wait,
             );
+            overlay.enabled = self.show_diagnostics;
+            // Move the fresh overlay in and keep the previous one in
+            // `f3_overlay` — a `clone_from` here deep-copied ~15 `String`s and
+            // a `Vec` per visible frame, and the two values differ on almost
+            // every frame anyway (FPS, frame ms, position), so the equality
+            // guard never elided the copy.
+            self.f3_overlay = std::mem::replace(&mut self.ui.hud.debug_overlay, overlay);
             self.f3_overlay_built = Some(Instant::now());
-        }
-        self.f3_overlay.enabled = self.show_diagnostics;
-        if self.ui.hud.debug_overlay != self.f3_overlay {
-            self.ui.hud.debug_overlay.clone_from(&self.f3_overlay);
+        } else if self.ui.hud.debug_overlay.enabled != self.show_diagnostics {
+            // Rebuild skipped, but turning F3 off must still hide the cached
+            // overlay this same frame (the rebuilt overlay is the only other
+            // writer of `enabled`).
+            self.ui.hud.debug_overlay.enabled = self.show_diagnostics;
         }
         // Actionbar mirror: always the real game actionbar / connection
         // status — the F3 overlay lives in `hud.debug_overlay` and never
@@ -1775,7 +1794,6 @@ impl GpuApp {
         // Paint far to near.
         ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let matrix = camera.view_projection(w.max(1) as f32 / h.max(1) as f32);
-        let mut painted: Vec<HudNametag> = Vec::with_capacity(ranked.len());
         for (_, eid) in ranked.iter().rev() {
             let Some(entity) = live.world.entities.get(eid) else {
                 continue;
@@ -1799,14 +1817,18 @@ impl GpuApp {
             else {
                 continue;
             };
-            painted.push(HudNametag {
+            // Painted straight into the (already cleared) HUD list: this ran
+            // through a `Vec::with_capacity(ranked.len())` scratch and an
+            // `extend` per frame, a fresh allocation for a list that never
+            // exceeds `MAX_NAMETAGS` entries. The clear above keeps the
+            // buffer, so a steady frame allocates nothing.
+            self.ui.hud.entity_nametags.push(HudNametag {
                 anchor,
                 text: text.into_owned(),
                 color,
             });
         }
         self.nametag_candidates = ranked;
-        self.ui.hud.entity_nametags.extend(painted);
     }
 
     pub(in crate::window) fn update_frame_debug_overlay(&mut self, camera: &Camera) {

@@ -4306,7 +4306,7 @@ pub struct Gen {
     /// across its 3x3). `ProtoChunk.setBlockState` (`dvs.a`) does not update sky-light
     /// sources, so overhanging blocks written later by a neighbor chunk do not block direct
     /// skylight in the already-initialized column.
-    sky_light_sources: HashMap<(i32, i32), Box<[i16; 256]>>,
+    sky_light_sources: CoordMap<(i32, i32), Box<[i16; 256]>>,
     /// The window a recorded population plan covers (`None` outside a planned run): the
     /// chunks the input decorates. Native decorated three rings around the request and the
     /// plan keeps one (`parse_population_order`), so a chunk outside this box is one native
@@ -14980,41 +14980,13 @@ pub(crate) fn prefetch_terrain_with_cols(
     out
 }
 
-/// Build the base terrain rows of `keys` on `jobs` scratch generators, one chunk per job
-/// claim, without the world lock.
-///
-/// Lever 2 of `evidence/foundation/performance/README.md`: terrain is a pure function of
-/// the immutable data and the seed, so chunks are independent and can be filled while the
-/// owner keeps the generator. This is exactly the half vanilla runs on its background executor —
-/// `NoiseBasedChunkGenerator.fillFromNoise` is `CompletableFuture.supplyAsync(…, background
-/// executor)` per chunk, gated by `ChunkStep`'s neighbour-status requirements
-/// (`apis`, `ChunkGenerationTask`, in `dwc.a`/`apy.a`), while `FEATURES` and `CARVERS`
-/// complete synchronously on the thread that popped the task (`dwb.h`/`dwb.g` return an
-/// already-completed future). The feature layer therefore stays on the serial path: this
-/// function produces base terrain only.
-///
-/// The parallel terrain worker count.
-///
-/// `MEGU_GEN_JOBS` (0 or 1 = run inline) wins; the older name `MEGU_GEN_WORKERS`
-/// still selects a count. The default is `min(available_parallelism, TERRAIN_MAX_JOBS)`:
-/// terrain is what the whole generation costs (§"Baseline" in the performance README) and
-/// the win is wall clock, not CPU — one chunk per worker is what vanilla does, so the
-/// parallel arm is the default and the environment variable is the escape hatch.
+/// The parallel terrain worker count. See [`worker_budget`]: terrain is what a whole
+/// generation costs (§"Baseline" in the performance README), so this arm claims every core
+/// the budget allows and reserves none — each terrain chunk is independent and pure (one
+/// `fillFromNoise` per chunk on vanilla's background executor), so it feeds the feature
+/// layer rather than competing with the tick loop.
 pub fn terrain_jobs() -> usize {
-    if let Some(v) = env_str!("MEGU_GEN_JOBS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            return n;
-        }
-    }
-    if let Some(v) = env_str!("MEGU_GEN_WORKERS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            return n;
-        }
-    }
-    std::thread::available_parallelism()
-        .map(|v| v.get())
-        .unwrap_or(1)
-        .min(TERRAIN_MAX_JOBS)
+    worker_budget(TERRAIN_MAX_JOBS, 0)
 }
 
 /// Ceiling on the default worker count. Beyond this the group's serial tail (the feature
@@ -15022,29 +14994,32 @@ pub fn terrain_jobs() -> usize {
 /// `Gen`'s caches of RSS.
 pub const TERRAIN_MAX_JOBS: usize = 8;
 
-/// Parallelism for multi-chunk pre-carve and dependency-DAG feature waves on
-/// the resident background pool. Honors `MEGU_GEN_JOBS`/`MEGU_GEN_WORKERS`
-/// when set; otherwise scales with host cores (leaving 2 cores for the tick
-/// loop and network/delivery threads).
-pub(crate) fn worldgen_parallel_jobs() -> usize {
-    if let Some(v) = env_str!("MEGU_GEN_JOBS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            return n;
-        }
-    }
-    if let Some(v) = env_str!("MEGU_GEN_WORKERS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            return n;
-        }
+/// The one owner of this crate's worker budget: an explicit `MEGU_GEN_JOBS` (or the older
+/// `MEGU_GEN_WORKERS`) is the count, verbatim; otherwise `available_parallelism() -
+/// reserve`, clamped to `1..=max`.
+///
+/// `reserve` is what the tick loop and the network/delivery threads need on the same host,
+/// and `max` is the point where a parallel arm's serial tail (the feature layer, the
+/// ordered committer, the encode) is what the batch waits on while each extra worker costs
+/// one `Gen`'s caches of RSS. Every arm — terrain fill, multi-chunk pre-carve, feature
+/// waves and the streamed-generation pool — asks here, so the three can no longer drift
+/// apart the way three copies of this policy did.
+pub(crate) fn worker_budget(max: usize, reserve: usize) -> usize {
+    let explicit = env_str!("MEGU_GEN_JOBS").or_else(|| env_str!("MEGU_GEN_WORKERS"));
+    if let Some(n) = explicit.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n;
     }
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    if cores <= 2 {
-        1
-    } else {
-        cores.saturating_sub(2).clamp(1, 16)
-    }
+    cores.saturating_sub(reserve).clamp(1, max)
+}
+
+/// Parallelism for multi-chunk pre-carve and dependency-DAG feature waves on the resident
+/// background pool: [`worker_budget`] capped at 16, reserving two cores for the tick loop
+/// and network/delivery threads.
+pub(crate) fn worldgen_parallel_jobs() -> usize {
+    worker_budget(16, 2)
 }
 
 /// Is this chunk's `ChunkCols` already in the generator's cache? Diagnostic only: it
@@ -15278,7 +15253,7 @@ impl Gen {
             deep_ord: std::collections::VecDeque::new(),
             pop_done: HashSet::new(),
             promoted_chunks: HashSet::new(),
-            sky_light_sources: HashMap::default(),
+            sky_light_sources: CoordMap::default(),
             pop_plan_window: None,
             shape_marks: HashMap::default(),
             mark_pool: Vec::new(),
@@ -20004,6 +19979,15 @@ impl Gen {
         let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
         self.feat_c.get(&(cx, cz))?.get(&k).copied()
     }
+
+    /// [`Gen::feat_state`]'s last two steps without the populate it can trigger: the
+    /// FEATURES override for a cell, answered only when this generator has already
+    /// decorated its chunk. `feat_state` asks exactly this table first, so a `Some` is
+    /// the value `block_state_at` returns for the same cell (see [`block_state_cached`]).
+    pub(crate) fn feature_state_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
+        self.feat_c.get(&(x >> 4, z >> 4))?.get(&k).copied()
+    }
     /// Drop a chunk's FEATURES-layer bucket: its override map, its `pop_done` mark and
     /// the `feat_ord` slot that lists it. Both bounds go through here, so the queue and
     /// the map cannot disagree (a stale slot would make the next `feat_write` push a
@@ -22713,6 +22697,22 @@ pub fn block_state(
     }
     let mut guard = gen_lock();
     Some(guard.as_mut()?.block_state_at(x, y, z, populate))
+}
+
+/// [`block_state`] for a read lane that must never generate: the answer comes only
+/// from materialized state. `block_state_at` asks the FEATURES layer for the cell
+/// before it evaluates any terrain, and a decorated chunk's `feat_c` bucket *is* that
+/// layer's answer, so a `Some` is exactly what `block_state` returns; `None` means no
+/// materialized override exists and the caller must weigh `block_state`, which may
+/// populate. Only the active dimension is answered, the one slot `block_state` reads.
+pub fn block_state_cached(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
+    if dim != active_dim() {
+        return None;
+    }
+    if let Some(st) = custom_dim_state(dim, x, y, z) {
+        return Some(st);
+    }
+    gen_lock_dim(dim).as_ref()?.feature_state_at(x, y, z)
 }
 
 /// One 16³ section's block-state rows returned by `terrain_section_dim` / `terrain_column_batch_dim`:

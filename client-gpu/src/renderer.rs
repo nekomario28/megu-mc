@@ -783,9 +783,9 @@ pub struct GpuRenderer {
     /// Runtime `MEGU EDITION` title branding quads + splash, drawn in
     /// the UI overlay pass only on the title screen.
     title_branding: TitleBrandingGpu,
-    /// Scratch converting `UiVertex` into the Pod vertex layout — retained
-    /// so identical-size frames never reallocate.
-    ui_quad_vertex_scratch: Vec<UiQuadVertex>,
+    /// Raw `[x, y, u, v, r, g, b, a]` image of a mesh that is not a retained
+    /// composite; it uploads with one `bytemuck::cast_slice`.
+    ui_quad_vertex_scratch: Vec<[f32; 8]>,
     /// Composed frames that drew the UI via the GPU quad pipeline.
     pub ui_gpu_quad_frames: u64,
     /// Composed frames that also drew the `MEGU EDITION` title branding

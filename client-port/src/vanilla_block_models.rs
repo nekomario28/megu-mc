@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use megu_core::coords::CoordMap;
+
 use crate::model_baker::blockstate::{self, BlockStateDef, VariantGroups};
 use crate::model_baker::{
     BakedModel, BakedModelQuad, ModelError, RawModelJson, ResourcePackModelStack, TextureIdTable,
@@ -351,7 +353,7 @@ pub struct BakedModelCacheStats {
 pub struct BakedBlockStateCache {
     catalog: Arc<VanillaBlockModelCatalog>,
     state_names: Arc<[String]>,
-    baked: HashMap<u32, Option<CachedState>>,
+    baked: CoordMap<u32, Option<CachedState>>,
     variants: BakedVariants,
     greedy_material_check: Option<Box<GreedyMaterialCheck>>,
     stats: BakedModelCacheStats,
@@ -377,7 +379,7 @@ impl BakedBlockStateCache {
         Self {
             catalog,
             state_names,
-            baked: HashMap::new(),
+            baked: CoordMap::default(),
             variants: HashMap::new(),
             greedy_material_check: None,
             stats,
@@ -412,8 +414,9 @@ impl BakedBlockStateCache {
     }
 
     fn cached_state(&mut self, state_id: u32) -> Option<&CachedState> {
-        // Split field borrows so the hit path is one SipHash probe: the former
-        // `contains_key` + `get` pair hashed the same key on every meshed cell.
+        // Split field borrows so the hit path is one lookup: the former
+        // `contains_key` + `get` pair probed the same key on every meshed
+        // cell, and `CoordMap`'s integer mixer replaces SipHash on it.
         let Self {
             catalog,
             state_names,

@@ -4,6 +4,8 @@
 use super::*;
 use super::super::*;
 
+use megu_core::coords::CoordMap;
+
 /// Live entity/BER mesh rebuild cadence — the server mutates tracked
 /// entity state at 20 Hz, so faster rebuilds re-mesh identical poses.
 pub(in crate::window) const LIVE_ENTITY_REFRESH: Duration = Duration::from_millis(50);
@@ -115,11 +117,13 @@ pub(in crate::window) type TranslucentShellRef = (i32, [f32; 3], [f32; 3], u32, 
 /// throttle/staging bookkeeping that keeps uploads off the hot path.
 pub(in crate::window) struct LiveEntityRenderCache {
     /// Pose-fingerprint-keyed rig meshes; rebuilt only when an entity's
-    /// spec or pose actually changes.
-    pub(in crate::window) entity_meshes: std::collections::HashMap<i32, CachedEntityMesh>,
+    /// spec or pose actually changes. `CoordMap` mixes the `i32` entity id
+    /// with a single multiply instead of SipHash — the per-frame retain and
+    /// per-entity probe on these three tables are pure integer-key lookups.
+    pub(in crate::window) entity_meshes: CoordMap<i32, CachedEntityMesh>,
     pub(in crate::window) entity_visuals:
-        std::collections::HashMap<i32, (u64, crate::entity_appearance::EntityVisualLayers)>,
-    pub(in crate::window) entity_interpolation: std::collections::HashMap<i32, EntityInterpolation>,
+        CoordMap<i32, (u64, crate::entity_appearance::EntityVisualLayers)>,
+    pub(in crate::window) entity_interpolation: CoordMap<i32, EntityInterpolation>,
     pub(in crate::window) dynamic_ber_meshes:
         std::collections::HashMap<[i32; 3], (VanillaBerExtendedState, u64, ExtrudedMesh)>,
     pub(in crate::window) ber_animation_easing: std::collections::HashMap<[i32; 3], f32>,
@@ -228,9 +232,9 @@ pub(in crate::window) struct LiveEntityRenderCache {
 impl Default for LiveEntityRenderCache {
     fn default() -> Self {
         Self {
-            entity_meshes: std::collections::HashMap::new(),
-            entity_visuals: std::collections::HashMap::new(),
-            entity_interpolation: std::collections::HashMap::new(),
+            entity_meshes: CoordMap::default(),
+            entity_visuals: CoordMap::default(),
+            entity_interpolation: CoordMap::default(),
             dynamic_ber_meshes: std::collections::HashMap::new(),
             ber_animation_easing: std::collections::HashMap::new(),
             ber_meshes: std::array::from_fn(|_| None),

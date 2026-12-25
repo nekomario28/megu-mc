@@ -1144,11 +1144,31 @@ pub fn mip_chain_vanilla(
     rgba: &[u8],
     levels: u32,
 ) -> Result<Vec<AtlasMip>, AtlasError> {
+    validate_mip_chain(width, height, rgba.len(), levels)?;
+    let pow22 = pow22_table();
+    // `bl` in the jar is read once from `images[0]` — this image's base — and
+    // reused for every level of this image only, which is the scope a
+    // per-`SpriteContents` chain gives it.
+    let alpha_blend = has_transparent_pixel(rgba);
+    Ok(chain_levels(
+        width,
+        height,
+        rgba,
+        levels,
+        alpha_blend,
+        &pow22,
+    ))
+}
+
+/// The two fail-closed gates [`mip_chain_vanilla`] applies before any texel is
+/// read, split out so an atlas cell can be checked against its *declared* size
+/// while its pixels come from a reused scratch buffer.
+fn validate_mip_chain(width: u32, height: u32, len: usize, levels: u32) -> Result<(), AtlasError> {
     let expected = u128::from(width) * u128::from(height) * 4;
-    if width == 0 || height == 0 || rgba.len() as u128 != expected {
+    if width == 0 || height == 0 || len as u128 != expected {
         return Err(AtlasError::MalformedAtlas {
             expected: u64::try_from(expected).unwrap_or(u64::MAX),
-            actual: rgba.len(),
+            actual: len,
         });
     }
     let max = width.trailing_zeros().min(height.trailing_zeros());
@@ -1158,11 +1178,28 @@ pub fn mip_chain_vanilla(
             max,
         });
     }
-    let pow22 = pow22_table();
-    // `bl` in the jar is read once from `images[0]` — this image's base — and
-    // reused for every level of this image only, which is the scope a
-    // per-`SpriteContents` chain gives it.
-    let alpha_blend = rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
+    Ok(())
+}
+
+/// Vanilla `SpriteContents.hasTransparentPixel`: `true` when any texel is
+/// fully transparent, which is what selects `MipmapGenerator`'s alpha-aware
+/// blend branch for a whole chain.
+fn has_transparent_pixel(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0)
+}
+
+/// Downsamples one already-validated image into its chain. `alpha_blend` is
+/// [`has_transparent_pixel`] of the **base** image, decided once and reused for
+/// every level; [`mip_chain_vanilla`] is the validating public entry point and
+/// the atlas path resolves it from the fused crop instead.
+fn chain_levels(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    levels: u32,
+    alpha_blend: bool,
+    pow22: &[f32; 256],
+) -> Vec<AtlasMip> {
     let mut mips: Vec<AtlasMip> = Vec::with_capacity(levels as usize);
     for level in 1..=levels {
         let (src_w, src_h, src) = if level == 1 {
@@ -1172,7 +1209,7 @@ pub fn mip_chain_vanilla(
             (prev.width, prev.height, prev.rgba.as_slice())
         };
         let (level_w, level_h, level_rgba) =
-            mip_half_vanilla(src_w, src_h, src, &pow22, alpha_blend);
+            mip_half_vanilla(src_w, src_h, src, pow22, alpha_blend);
         mips.push(AtlasMip {
             level,
             width: level_w,
@@ -1180,7 +1217,7 @@ pub fn mip_chain_vanilla(
             rgba: level_rgba,
         });
     }
-    Ok(mips)
+    mips
 }
 
 /// Validates an atlas's pixel buffer and the requested mip depth for
@@ -1238,34 +1275,26 @@ pub fn build_mipmaps_vanilla(
 ) -> Result<Vec<AtlasMip>, AtlasError> {
     validate_mip_request(atlas, levels)?;
     // Per-cell chains first, one per sprite: the set vanilla keeps in
-    // `SpriteContents.byMipLevel`.
-    let mut chains: Vec<(u32, u32, Vec<AtlasMip>)> = Vec::with_capacity(atlas.placements.len());
-    for placement in atlas.placements.values() {
-        let cell = PackedAtlas::mip_cell_of(placement, atlas.padding, atlas.mip_levels);
-        let align = 1u32 << atlas.mip_levels.min(MAX_MIP_LEVELS);
-        debug_assert!(
-            atlas.mip_levels == 0
-                || (cell.x.is_multiple_of(align)
-                    && cell.y.is_multiple_of(align)
-                    && cell.width.is_multiple_of(align)
-                    && cell.height.is_multiple_of(align)),
-            "cell {cell:?} is off the {align}-texel slot grid"
-        );
-        let base = crop_rgba(
-            atlas.width,
-            atlas.height,
-            &atlas.rgba,
-            cell.x,
-            cell.y,
-            cell.width,
-            cell.height,
-        );
-        chains.push((
-            cell.x,
-            cell.y,
-            mip_chain_vanilla(cell.width, cell.height, &base, levels)?,
-        ));
-    }
+    // `SpriteContents.byMipLevel`. `placements` is a `BTreeMap`, so the cell
+    // order — and with it every chain and the composite below — is stable.
+    let align = 1u32 << atlas.mip_levels.min(MAX_MIP_LEVELS);
+    let cells: Vec<SpriteMipCell> = atlas
+        .placements
+        .values()
+        .map(|placement| {
+            let cell = PackedAtlas::mip_cell_of(placement, atlas.padding, atlas.mip_levels);
+            debug_assert!(
+                atlas.mip_levels == 0
+                    || (cell.x.is_multiple_of(align)
+                        && cell.y.is_multiple_of(align)
+                        && cell.width.is_multiple_of(align)
+                        && cell.height.is_multiple_of(align)),
+                "cell {cell:?} is off the {align}-texel slot grid"
+            );
+            cell
+        })
+        .collect();
+    let chains = build_sprite_chains(atlas, &cells, levels)?;
     let mut mips: Vec<AtlasMip> = Vec::with_capacity(levels as usize);
     for level in 1..=levels {
         let width = atlas.width >> level;
@@ -1296,6 +1325,146 @@ pub fn build_mipmaps_vanilla(
         });
     }
     Ok(mips)
+}
+
+/// One sprite's own chain plus the cell origin it composites at.
+type SpriteMipChain = (u32, u32, Vec<AtlasMip>);
+
+/// Below this many sprites an atlas builds its chains on the calling thread:
+/// a small atlas has too little work to pay for a thread spawn, and unit-test
+/// atlases never take the threaded path at all.
+const MIP_PARALLEL_MIN_SPRITES: usize = 16;
+
+/// Upper bound on mip workers. The kernel is memory-bound (each level is a
+/// quarter of the level above), so more workers than this stop paying for
+/// their own scheduling.
+const MIP_PARALLEL_MAX_WORKERS: usize = 8;
+
+/// Worker count for one atlas build: `available_parallelism` clamped to
+/// [`MIP_PARALLEL_MAX_WORKERS`] and to the sprite count, and `1` — the
+/// sequential path — below [`MIP_PARALLEL_MIN_SPRITES`].
+fn mip_worker_count(sprites: usize) -> usize {
+    if sprites < MIP_PARALLEL_MIN_SPRITES {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MIP_PARALLEL_MAX_WORKERS)
+        .min(sprites)
+        .max(1)
+}
+
+/// One cell's crop + chain, with the crop landing in a reused `scratch`
+/// buffer instead of a fresh `Vec` per sprite.
+///
+/// The chain is requested for the cell's **declared** size, not for the crop
+/// that `crop_rgba_into` clamped to the image: a hand-built cell that runs off
+/// the atlas edge therefore still fails closed with
+/// [`AtlasError::MalformedAtlas`] exactly as it did when the crop and the
+/// chain were two calls.
+fn mip_chain_for_cell(
+    atlas: &PackedAtlas,
+    cell: SpriteMipCell,
+    levels: u32,
+    pow22: &[f32; 256],
+    scratch: &mut Vec<u8>,
+) -> Result<SpriteMipChain, AtlasError> {
+    let alpha_blend = crop_rgba_into(
+        atlas.width,
+        atlas.height,
+        &atlas.rgba,
+        cell.x,
+        cell.y,
+        cell.width,
+        cell.height,
+        scratch,
+    );
+    validate_mip_chain(cell.width, cell.height, scratch.len(), levels)?;
+    Ok((
+        cell.x,
+        cell.y,
+        chain_levels(
+            cell.width,
+            cell.height,
+            scratch.as_slice(),
+            levels,
+            alpha_blend,
+            pow22,
+        ),
+    ))
+}
+
+/// Every cell's own mip chain, in `cells` order.
+///
+/// A chain is strictly independent — `MipmapGenerator.generateMipLevels` reads
+/// one image and `SpriteContents.byMipLevel` never sees a neighbour — so this
+/// is pure fan-out with no cross-sprite state, and the split is invisible in
+/// the result. Above [`MIP_PARALLEL_MIN_SPRITES`] sprites the cells are cut
+/// into contiguous chunks, one per worker, and each worker reuses a single
+/// crop scratch buffer across its chunk. Chunks stay contiguous and are
+/// consumed in order, so the first error a caller sees is the one the
+/// sequential path would have hit first, and every chain lands at its own
+/// index: the threaded result is the sequential result, byte for byte.
+fn build_sprite_chains(
+    atlas: &PackedAtlas,
+    cells: &[SpriteMipCell],
+    levels: u32,
+) -> Result<Vec<SpriteMipChain>, AtlasError> {
+    // One table for the whole build: vanilla's `POW22` is a static
+    // initializer, so no worker recomputes it.
+    let pow22 = pow22_table();
+    let table = &pow22;
+    let workers = mip_worker_count(cells.len());
+    let mut chains: Vec<SpriteMipChain> = Vec::with_capacity(cells.len());
+    if workers <= 1 {
+        let mut scratch = Vec::new();
+        for &cell in cells {
+            chains.push(mip_chain_for_cell(
+                atlas,
+                cell,
+                levels,
+                table,
+                &mut scratch,
+            )?);
+        }
+        return Ok(chains);
+    }
+    let chunk_len = cells.len().div_ceil(workers);
+    let mut results: Vec<Result<Vec<SpriteMipChain>, AtlasError>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cells
+            .chunks(chunk_len)
+            .map(|slice| {
+                scope.spawn(move || -> Result<Vec<SpriteMipChain>, AtlasError> {
+                    let mut scratch = Vec::new();
+                    let mut out = Vec::with_capacity(slice.len());
+                    for &cell in slice {
+                        out.push(mip_chain_for_cell(
+                            atlas,
+                            cell,
+                            levels,
+                            table,
+                            &mut scratch,
+                        )?);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        for handle in handles {
+            // A worker can only panic on a broken `debug_assert` over a
+            // hand-built atlas; surface it to the caller rather than
+            // swallowing it into a partial chain list.
+            match handle.join() {
+                Ok(result) => results.push(result),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
+    for chunk in results {
+        chains.extend(chunk?);
+    }
+    Ok(chains)
 }
 
 // ---------------------------------------------------------------------------
@@ -1897,20 +2066,48 @@ fn crop_rgba(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    crop_rgba_into(image_w, image_h, rgba, x, y, width, height, &mut out);
+    out
+}
+
+/// [`crop_rgba`] into a caller-owned buffer, reporting vanilla
+/// `SpriteContents.hasTransparentPixel` for the copied texels — the flag that
+/// picks [`mip_chain_vanilla`]'s blend branch — so vanilla's crop and its
+/// alpha scan cost one pass over the source rows instead of two.
+///
+/// `out` is cleared first and keeps its capacity, which is what lets a mip
+/// worker crop every sprite in its chunk without a fresh `Vec` per sprite.
+fn crop_rgba_into(
+    image_w: u32,
+    image_h: u32,
+    rgba: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
     if image_w == 0 || image_h == 0 || width == 0 || height == 0 {
-        return Vec::new();
+        return false;
     }
     let width = width.min(image_w);
     let height = height.min(image_h);
     let x = x.min(image_w - width);
     let y = y.min(image_h - height);
     let row_bytes = width as usize * 4;
-    let mut out = Vec::with_capacity(row_bytes * height as usize);
+    out.reserve_exact(row_bytes * height as usize);
+    let mut transparent = false;
     for row in 0..height {
         let start = (((y + row) * image_w + x) * 4) as usize;
-        out.extend_from_slice(&rgba[start..start + row_bytes]);
+        let row_pixels = &rgba[start..start + row_bytes];
+        if !transparent {
+            transparent = row_pixels.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
+        }
+        out.extend_from_slice(row_pixels);
     }
-    out
+    transparent
 }
 
 /// Vanilla `InterpolationData.uploadInterpolatedFrame`'s texel mix:
@@ -2028,4 +2225,118 @@ pub fn apply_biome_tint(rgba: [u8; 4], tint_rgb: [u8; 3]) -> [u8; 4] {
         *channel = ((u16::from(*channel) * u16::from(*tint) + 127) / 255) as u8;
     }
     out
+}
+
+#[cfg(test)]
+mod mip_parallel_tests {
+    use super::*;
+
+    /// `MIP_PARALLEL_MIN_SPRITES + 8` even-sized sprites, above the threaded
+    /// threshold: even indices are fully opaque, odd ones carry a fully
+    /// transparent texel so one atlas covers both `MipmapGenerator` blend
+    /// branches, and every alpha is distinct enough that a wrong branch shows
+    /// up as a byte difference.
+    fn mixed_sprite_atlas() -> PackedAtlas {
+        let mut builder = AtlasBuilder::new();
+        builder.set_mip_levels(2).expect("two mip levels are legal");
+        builder.set_padding(0).expect("no padding is legal");
+        for index in 0..(MIP_PARALLEL_MIN_SPRITES as u32 + 8) {
+            let mut rgba = Vec::with_capacity(8 * 8 * 4);
+            let red = (index * 9) as u8;
+            let opaque_alpha = 255 - (index % 4) as u8 * 20;
+            for y in 0..8u32 {
+                for x in 0..8u32 {
+                    let cutout = index % 2 == 1 && x == 0 && y == 0;
+                    let alpha = if cutout { 0 } else { opaque_alpha };
+                    rgba.extend_from_slice(&[red, 64, 96, alpha]);
+                }
+            }
+            builder
+                .add(format!("sprite_{index}"), 8, 8, rgba)
+                .expect("8x8 cell fits the atlas limit");
+        }
+        builder.build().expect("mixed atlas packs")
+    }
+
+    /// The threaded path must be a pure fan-out: for a multi-sprite atlas with
+    /// both opaque and cutout sprites, `build_mipmaps_vanilla` has to reproduce
+    /// the composite of every cell's own single-threaded [`mip_chain_vanilla`]
+    /// byte for byte, at every level.
+    #[test]
+    fn parallel_build_mipmaps_is_byte_identical_to_single_threaded_chains() {
+        // Small atlases — every unit-test atlas below the threshold — build
+        // in one pass and never spawn a worker thread.
+        assert_eq!(mip_worker_count(MIP_PARALLEL_MIN_SPRITES - 1), 1);
+
+        let atlas = mixed_sprite_atlas();
+        let levels = atlas.max_mip_levels();
+        assert_eq!(levels, 2, "the fixture carries a two-level chain");
+        assert!(
+            atlas.placements.len() >= MIP_PARALLEL_MIN_SPRITES,
+            "the fixture must reach the threaded path on a multi-core host"
+        );
+        let parallel = build_mipmaps_vanilla(&atlas, levels).expect("atlas mip chain");
+
+        // Reference: vanilla's `TextureAtlas` level `L` as the upload of every
+        // sprite's own chain at `(x >> L, y >> L)`, each chain built one image
+        // at a time.
+        let mut expected: Vec<Vec<u8>> = (1..=levels)
+            .map(|level| vec![0u8; ((atlas.width >> level) * (atlas.height >> level) * 4) as usize])
+            .collect();
+        let mut saw_opaque = false;
+        let mut saw_cutout = false;
+        for name in atlas.placements.keys() {
+            let cell = atlas.mip_cell(name).expect("packed sprite owns a cell");
+            let base = crop_rgba(
+                atlas.width,
+                atlas.height,
+                &atlas.rgba,
+                cell.x,
+                cell.y,
+                cell.width,
+                cell.height,
+            );
+            if has_transparent_pixel(&base) {
+                saw_cutout = true;
+            } else {
+                saw_opaque = true;
+            }
+            let chain = mip_chain_vanilla(cell.width, cell.height, &base, levels)
+                .expect("an aligned cell supports the atlas depth");
+            for mip in &chain {
+                let level = mip.level;
+                let width = atlas.width >> level;
+                let height = atlas.height >> level;
+                let dst_x = cell.x >> level;
+                let dst_y = cell.y >> level;
+                let copy_w = mip.width.min(width.saturating_sub(dst_x)) as usize * 4;
+                let copy_h = mip.height.min(height.saturating_sub(dst_y)) as usize;
+                assert!(copy_w > 0 && copy_h > 0, "cell fits level {level}");
+                let rgba = &mut expected[(level - 1) as usize];
+                for row in 0..copy_h {
+                    let src = row * mip.width as usize * 4;
+                    let dst = ((dst_y as usize + row) * width as usize + dst_x as usize) * 4;
+                    rgba[dst..dst + copy_w].copy_from_slice(&mip.rgba[src..src + copy_w]);
+                }
+            }
+        }
+        assert!(
+            saw_opaque && saw_cutout,
+            "the fixture must exercise both blend branches"
+        );
+
+        assert_eq!(parallel.len(), levels as usize);
+        for (offset, level) in parallel.iter().enumerate() {
+            let level_index = offset as u32 + 1;
+            assert_eq!(level.level, level_index);
+            assert_eq!(
+                (level.width, level.height),
+                (atlas.width >> level_index, atlas.height >> level_index)
+            );
+            assert_eq!(
+                level.rgba, expected[offset],
+                "level {level_index} differs from the single-threaded composite"
+            );
+        }
+    }
 }

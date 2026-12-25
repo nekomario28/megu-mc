@@ -24,38 +24,166 @@
 //! Steady-state contract: every buffer is a retained `Vec` cleared and
 //! refilled in place — idle frames perform 0 tessellations, 0 heap
 //! allocations and 0 GPU buffer re-uploads.
+//!
+//! Everything an upload needs is a by-product of that one merge pass:
+//!
+//! * the **content digest** ([`MeshHasher`]) is folded into the copy loop, so
+//!   the merged stream is never re-walked just to hash it;
+//! * the **quad census** ([`UiQuadCensus`]) is emitted by the tessellator per
+//!   layer and merely summed here, so the upload seam never classifies quads;
+//! * the **raw `[f32; 8]` image** ([`raw_ui_vertex`]) of the batch is published
+//!   through [`with_composite_upload`], so the GPU upload adopts it with
+//!   `bytemuck::cast_slice` instead of copying vertex fields.
 
 use megu_core::dep_graph::{IncrementalDag, NodeId};
 use megu_core::rev::{DirtyLayers, RetainedLayerTracker, UiLayer, UiLayerBus};
 
 use crate::draw::{
-    tessellate_draw_list_full_into, GuiSpriteAtlas, ItemIconAtlas, UiDrawList, UiVertex,
+    tessellate_draw_list_full_census, GuiSpriteAtlas, ItemIconAtlas, UiDrawList, UiQuadCensus,
+    UiVertex,
 };
 
 /// Number of retained layers — the 7 canonical [`UiLayer`]s.
 pub const RETAINED_LAYER_COUNT: usize = UiLayer::COUNT;
 
-/// FNV-1a over the exact bytes the GPU upload would carry — vertices
-/// (f32 bits) then indices — so [`IncrementalDag`]'s early-cutoff only
-/// ever rescues an upload when the merged stream is truly identical.
-fn mesh_digest(vertices: &[UiVertex], indices: &[u32]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |b: u64| {
-        hash = (hash ^ b).wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(vertices.len() as u64);
-    for v in vertices {
-        mix(u64::from(v.position[0].to_bits()) << 32 | u64::from(v.position[1].to_bits()));
-        mix(u64::from(v.uv[0].to_bits()) << 32 | u64::from(v.uv[1].to_bits()));
-        for c in v.color {
-            mix(u64::from(c.to_bits()));
+/// Raw `[x, y, u, v, r, g, b, a]` image of one [`UiVertex`] — byte-for-byte the
+/// 32-byte `UiQuadVertex` layout the UI pipeline reads, so an upload seam can
+/// `bytemuck::cast_slice` a run of these straight into `queue.write_buffer`
+/// with no field-by-field copy and no `unsafe`.
+#[inline]
+pub fn raw_ui_vertex(vertex: &UiVertex) -> [f32; 8] {
+    [
+        vertex.position[0],
+        vertex.position[1],
+        vertex.uv[0],
+        vertex.uv[1],
+        vertex.color[0],
+        vertex.color[1],
+        vertex.color[2],
+        vertex.color[3],
+    ]
+}
+
+/// Bit-exact identity of one vertex against a raw image word — the endpoint
+/// fingerprint the upload handoff verifies before adopting a published image.
+#[inline]
+fn raw_vertex_bits(vertex: &UiVertex) -> [u32; 8] {
+    raw_ui_vertex(vertex).map(f32::to_bits)
+}
+
+/// FNV-1a over the exact words the GPU upload would carry — vertices (f32 bits)
+/// then indices — so [`IncrementalDag`]'s early-cutoff only ever rescues an
+/// upload when the merged stream is truly identical.
+///
+/// The composite feeds it **inside** its merge walk, so the merged stream is
+/// digested and copied in one pass rather than merged and then re-walked for a
+/// digest.
+#[derive(Clone, Copy)]
+struct MeshHasher(u64);
+
+impl MeshHasher {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0 ^ word).wrapping_mul(Self::PRIME);
+    }
+
+    #[inline]
+    fn vertex(&mut self, vertex: &UiVertex) {
+        self.mix(u64::from(vertex.position[0].to_bits()) << 32 | u64::from(vertex.position[1].to_bits()));
+        self.mix(u64::from(vertex.uv[0].to_bits()) << 32 | u64::from(vertex.uv[1].to_bits()));
+        for channel in vertex.color {
+            self.mix(u64::from(channel.to_bits()));
         }
     }
-    mix(indices.len() as u64);
-    for &i in indices {
-        mix(u64::from(i));
+
+    fn finish(self) -> u64 {
+        self.0
     }
-    hash
+}
+
+/// Raw byte image and quad census of one composite — what the upload seam needs
+/// besides the borrowed slices [`UiRetainedCache::composite`] returns.
+#[derive(Default)]
+struct CompositeUpload {
+    /// `[x, y, u, v, r, g, b, a]` of every merged vertex, in stream order.
+    raw: Vec<[f32; 8]>,
+    /// Census of the merged quads, summed per layer during the merge.
+    census: UiQuadCensus,
+    /// `(address, length)` of the merged vertex slice this image describes.
+    vertices: (usize, usize),
+    /// `(address, length)` of the merged index slice this image describes.
+    indices: (usize, usize),
+}
+
+impl CompositeUpload {
+    /// `true` when `(vertices, indices)` **are** the slices this image was built
+    /// from: same addresses, same lengths, and — because an allocator may hand a
+    /// freed buffer's addresses to an unrelated mesh — the same first, middle and
+    /// last vertex bits.
+    fn describes(&self, vertices: &[UiVertex], indices: &[u32]) -> bool {
+        if self.vertices != (vertices.as_ptr() as usize, vertices.len())
+            || self.indices != (indices.as_ptr() as usize, indices.len())
+            || self.raw.len() != vertices.len()
+        {
+            return false;
+        }
+        let middle = vertices.len() / 2;
+        [0, middle, vertices.len().saturating_sub(1)]
+            .into_iter()
+            .all(|index| match (vertices.get(index), self.raw.get(index)) {
+                (Some(vertex), Some(raw)) => raw_vertex_bits(vertex) == raw.map(f32::to_bits),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+}
+
+thread_local! {
+    /// The last composite's upload payload on this thread — the UI bake and the
+    /// GPU upload run on the same window thread, and the handoff is only ever
+    /// adopted after the address + endpoint check in
+    /// [`CompositeUpload::describes`].
+    static UPLOAD_HANDOFF: std::cell::RefCell<Option<CompositeUpload>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hand `f` the raw byte image and quad census of the most recent composite
+/// **iff** `vertices`/`indices` are exactly that composite's merged slices.
+///
+/// This is the seam the GPU upload takes. `client-gpu` receives only the two
+/// borrowed slices from
+/// [`UiRetainedCache::composite`](crate::retained_cache::UiRetainedCache::composite),
+/// so the cache publishes what it already built: the `[f32; 8]` image (no
+/// field-by-field vertex copy) and the quad census (no second walk to classify
+/// the mesh). `None` means "not ours" — the caller must describe the mesh
+/// itself.
+pub fn with_composite_upload<R>(
+    vertices: &[UiVertex],
+    indices: &[u32],
+    f: impl FnOnce(&[[f32; 8]], UiQuadCensus) -> R,
+) -> Option<R> {
+    UPLOAD_HANDOFF.with(|cell| {
+        let handoff = cell.borrow();
+        let handoff = handoff.as_ref()?;
+        handoff
+            .describes(vertices, indices)
+            .then(|| f(&handoff.raw, handoff.census))
+    })
+}
+
+/// `true` when this thread currently holds a published upload image — the
+/// observable half of [`with_composite_upload`]'s adoption contract: a composite
+/// publishes one, [`UiRetainedCache::reset`](crate::retained_cache::UiRetainedCache::reset)
+/// drops it.
+pub fn upload_handoff_present() -> bool {
+    UPLOAD_HANDOFF.with(|cell| cell.borrow().is_some())
 }
 
 /// Per-layer retained tessellation buffers. `clear()`-then-refill
@@ -64,6 +192,10 @@ fn mesh_digest(vertices: &[UiVertex], indices: &[u32]) -> u64 {
 struct LayerMesh {
     vertices: Vec<UiVertex>,
     indices: Vec<u32>,
+    /// Quad census emitted by this layer's tessellation — summed by
+    /// [`UiRetainedCache::composite`] so the upload seam never classifies the
+    /// merged mesh a second time.
+    census: UiQuadCensus,
     /// Vertex count at last tessellation — diagnostic for tests.
     len_at_bake: usize,
 }
@@ -109,6 +241,8 @@ pub struct UiRetainedCache {
     pending: DirtyLayers,
     /// Merged digest at last composite — `upload`'s settled digest.
     merged_digest: u64,
+    /// Census summed from the layers during the last merge.
+    merged_census: UiQuadCensus,
     /// `composite` already ran since `begin_frame` — guards the stats.
     composited: bool,
     stats: RetainedCacheStats,
@@ -146,6 +280,7 @@ impl UiRetainedCache {
             order_scratch: Vec::new(),
             pending: DirtyLayers::NONE,
             merged_digest: 0,
+            merged_census: UiQuadCensus::default(),
             composited: false,
             stats: RetainedCacheStats::default(),
         }
@@ -195,6 +330,9 @@ impl UiRetainedCache {
     /// nothing. Call once per layer in [`begin_frame`](Self::begin_frame)'s
     /// dirty set; calling for a clean layer is correct (idempotent) but
     /// wasted work.
+    ///
+    /// The layer's quad census ([`UiQuadCensus`]) is captured here, while the
+    /// quads are emitted, so a composite only has to sum seven counters.
     pub fn update_layer(
         &mut self,
         layer: UiLayer,
@@ -205,7 +343,7 @@ impl UiRetainedCache {
         sprites: &GuiSpriteAtlas,
     ) {
         let mesh = &mut self.layers[layer.index()];
-        tessellate_draw_list_full_into(
+        tessellate_draw_list_full_census(
             list,
             viewport_w,
             viewport_h,
@@ -213,6 +351,7 @@ impl UiRetainedCache {
             sprites,
             &mut mesh.vertices,
             &mut mesh.indices,
+            &mut mesh.census,
         );
         mesh.len_at_bake = mesh.vertices.len();
         self.stats.tessellations += 1;
@@ -221,26 +360,26 @@ impl UiRetainedCache {
     /// Merge the 7 retained layers into the single upload batch.
     ///
     /// Runs the DAG's composite node with the merged mesh's content
-    /// digest: [`CutoffOutcome::EarlyCutoff`] (identical bytes) rescues
-    /// the upload node — [`gpu_upload_needed`](Self::gpu_upload_needed)
-    /// then reports `false` even though layers re-tessellated. When
-    /// nothing was dirty this frame the merge is skipped entirely and
-    /// the previous batch is returned.
+    /// digest: [`CutoffOutcome::EarlyCutoff`](megu_core::dep_graph::CutoffOutcome)
+    /// (identical bytes) rescues the upload node —
+    /// [`gpu_upload_needed`](Self::gpu_upload_needed) then reports `false` even
+    /// though layers re-tessellated. When nothing was dirty this frame the merge
+    /// is skipped entirely and the previous batch is returned.
+    ///
+    /// One pass, not two: the merge copies each layer's vertices and indices
+    /// into the batch, re-bases the indices, folds them into the content digest
+    /// and accumulates the quad census in the same walk, and writes the raw
+    /// `[f32; 8]` image the upload seam adopts
+    /// ([`with_composite_upload`]). The digest order is the one
+    /// [`MeshHasher`] used to be fed by a second walk, so the early-cutoff
+    /// decision is bit-identical.
     ///
     /// Returns `(vertices, indices)` — the buffers to upload iff
     /// `gpu_upload_needed()`.
     pub fn composite(&mut self) -> (&[UiVertex], &[u32]) {
         let merge_owed = self.order_scratch.contains(&self.composite_node);
         if !self.composited && merge_owed {
-            self.merged_vertices.clear();
-            self.merged_indices.clear();
-            for layer in &self.layers {
-                let base = self.merged_vertices.len() as u32;
-                self.merged_vertices.extend_from_slice(&layer.vertices);
-                self.merged_indices
-                    .extend(layer.indices.iter().map(|i| i + base));
-            }
-            self.merged_digest = mesh_digest(&self.merged_vertices, &self.merged_indices);
+            self.merge_once();
             let outcome = self
                 .dag
                 .recompute_with_cutoff(self.composite_node, self.merged_digest);
@@ -252,6 +391,69 @@ impl UiRetainedCache {
         }
         self.composited = true;
         (&self.merged_vertices, &self.merged_indices)
+    }
+
+    /// The single-pass merge behind [`composite`](Self::composite): layer bases,
+    /// vertices, indices, digest, census and the raw upload image, each stream
+    /// walked exactly once.
+    fn merge_once(&mut self) {
+        // Prefix sums first, so the index walk can re-base in place instead of
+        // recomputing a running vertex count per layer.
+        let mut bases = [0u32; RETAINED_LAYER_COUNT];
+        let mut total_vertices = 0usize;
+        let mut total_indices = 0usize;
+        let mut base = 0u32;
+        for (index, layer) in self.layers.iter().enumerate() {
+            bases[index] = base;
+            base += layer.vertices.len() as u32;
+            total_vertices += layer.vertices.len();
+            total_indices += layer.indices.len();
+        }
+        self.merged_vertices.clear();
+        self.merged_indices.clear();
+        let mut hasher = MeshHasher::new();
+        // Steady state allocates nothing: the handoff buffer keeps its capacity
+        // across composites, exactly like the merged streams.
+        UPLOAD_HANDOFF.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let handoff = slot.get_or_insert_with(CompositeUpload::default);
+            handoff.raw.clear();
+            handoff.raw.reserve(total_vertices);
+            hasher.mix(total_vertices as u64);
+            self.merged_vertices.reserve(total_vertices);
+            for layer in &self.layers {
+                for vertex in &layer.vertices {
+                    hasher.vertex(vertex);
+                    self.merged_vertices.push(*vertex);
+                    handoff.raw.push(raw_ui_vertex(vertex));
+                }
+            }
+            hasher.mix(total_indices as u64);
+            self.merged_indices.reserve(total_indices);
+            let mut census = UiQuadCensus::default();
+            for (index, layer) in self.layers.iter().enumerate() {
+                let base = bases[index];
+                for &index_value in &layer.indices {
+                    let shifted = index_value + base;
+                    hasher.mix(u64::from(shifted));
+                    self.merged_indices.push(shifted);
+                }
+                // Quads, not vertices: the layer contributes `base / 4` quads
+                // ahead of its own stream.
+                census.absorb(&layer.census, base / 4);
+            }
+            self.merged_census = census;
+            handoff.census = census;
+            handoff.vertices = (
+                self.merged_vertices.as_ptr() as usize,
+                self.merged_vertices.len(),
+            );
+            handoff.indices = (
+                self.merged_indices.as_ptr() as usize,
+                self.merged_indices.len(),
+            );
+        });
+        self.merged_digest = hasher.finish();
     }
 
     /// `true` when the merged batch differs from what the GPU was last
@@ -276,10 +478,15 @@ impl UiRetainedCache {
         for layer in &mut self.layers {
             layer.vertices.clear();
             layer.indices.clear();
+            layer.census = UiQuadCensus::default();
             layer.len_at_bake = 0;
         }
+        self.merged_census = UiQuadCensus::default();
         self.pending = DirtyLayers::NONE;
         self.composited = false;
+        // The published upload image describes buffers that no longer hold that
+        // geometry — drop it rather than leave it adoptable.
+        UPLOAD_HANDOFF.with(|cell| *cell.borrow_mut() = None);
         // Force composite + upload dirty so the first frame uploads.
         let _ = self
             .dag
@@ -290,6 +497,17 @@ impl UiRetainedCache {
     pub fn layer_mesh(&self, layer: UiLayer) -> (&[UiVertex], &[u32]) {
         let mesh = &self.layers[layer.index()];
         (&mesh.vertices, &mesh.indices)
+    }
+
+    /// Quad census of `layer`'s last bake — the per-layer half of
+    /// [`merged_census`](Self::merged_census).
+    pub fn layer_census(&self, layer: UiLayer) -> UiQuadCensus {
+        self.layers[layer.index()].census
+    }
+
+    /// Quad census of the merged batch the last composite produced.
+    pub fn merged_census(&self) -> UiQuadCensus {
+        self.merged_census
     }
 
     /// Layers the in-flight frame still owes `update_layer` calls for.
@@ -447,5 +665,147 @@ mod tests {
         cache.composite();
         assert!(!cache.gpu_upload_needed());
         assert_eq!(cache.stats().uploads_rescued, 1);
+    }
+
+    /// A sprite + icon + text list, so the census has to classify all three
+    /// texture branches.
+    fn mixed_list() -> UiDrawList {
+        let mut list = list_with_rect(0);
+        list.text(2, 2, 1, UiColor::rgb(255, 255, 255), "Ab");
+        list.item_icon(UiRect::new(0, 20, 16, 16), "minecraft:stone");
+        list.sprite(
+            UiRect::new(0, 40, 16, 16),
+            megu_core::ui_contract::SpriteId::Panel,
+        );
+        list
+    }
+
+    /// An atlas carrying one packed `Panel` sprite, so a `Sprite` command
+    /// actually emits quads (an absent entry emits nothing, by contract).
+    fn panel_sprites() -> GuiSpriteAtlas {
+        use crate::draw::GuiSpriteEntry;
+        GuiSpriteAtlas::from_packed(
+            4,
+            4,
+            vec![0xff; 4 * 4 * 4],
+            vec![(
+                megu_core::ui_contract::SpriteId::Panel,
+                GuiSpriteEntry {
+                    uv_min: [0.0, 0.0],
+                    uv_max: [1.0, 1.0],
+                    width: 4,
+                    height: 4,
+                    nine_slice_border: [0; 4],
+                },
+            )],
+        )
+    }
+
+    /// An atlas carrying one packed `minecraft:stone` icon, so an `ItemIcon`
+    /// command emits an icon quad rather than falling back.
+    fn stone_icons() -> ItemIconAtlas {
+        let mut builder = crate::draw::ItemIconAtlasBuilder::new();
+        assert!(builder.add("minecraft:stone", 16, 16, &[0xff; 16 * 16 * 4]));
+        builder.finish()
+    }
+
+    /// The census the composite publishes is the census a walk over the merged
+    /// mesh reports — same counts, same crosshair slice — so the upload seam can
+    /// drop its own classification walk without changing a number.
+    #[test]
+    fn composite_census_matches_a_walk_over_the_merged_mesh() {
+        let bus = UiLayerBus::new();
+        let mut cache = UiRetainedCache::new();
+        let icons = stone_icons();
+        let sprites = panel_sprites();
+        let list = mixed_list();
+        for layer in UiLayer::ALL {
+            cache.update_layer(layer, &list, 64, 64, &icons, &sprites);
+        }
+        cache.begin_frame(&bus);
+        let (vertices, _indices) = cache.composite();
+        let walked = crate::draw::census_ui_quads(vertices, None);
+        let merged = cache.merged_census();
+        assert_eq!(merged.sprite_quads, walked.sprite_quads);
+        assert_eq!(merged.icon_quads, walked.icon_quads);
+        assert_eq!(merged.solid_quads, walked.solid_quads);
+        assert_eq!(merged.crosshair_index_range, walked.crosshair_index_range);
+        assert!(
+            merged.sprite_quads >= 7,
+            "each of the seven layers contributes one sprite quad, got {}",
+            merged.sprite_quads
+        );
+        assert!(merged.icon_quads >= 7, "and one icon quad each");
+        assert!(merged.solid_quads >= 7, "and the text/fill quads");
+        // The per-layer halves add up to the merged total.
+        let summed: u32 = UiLayer::ALL
+            .iter()
+            .map(|&layer| cache.layer_census(layer).sprite_quads)
+            .sum();
+        assert_eq!(summed, merged.sprite_quads);
+    }
+
+    /// The published upload image is the merged batch: right length, right
+    /// words, and adoptable only for the slices it describes.
+    #[test]
+    fn composite_publishes_the_raw_upload_image() {
+        let bus = UiLayerBus::new();
+        let mut cache = UiRetainedCache::new();
+        let icons = empty_icons();
+        let sprites = empty_sprites();
+        let list = list_with_rect(7);
+        for layer in UiLayer::ALL {
+            cache.update_layer(layer, &list, 32, 32, &icons, &sprites);
+        }
+        cache.begin_frame(&bus);
+        let mut other = Vec::new();
+        other.push(UiVertex::default());
+        let mut other_indices = Vec::new();
+        other_indices.push(0u32);
+        let adopted = {
+            let (vertices, indices) = cache.composite();
+            let adopted = with_composite_upload(vertices, indices, |raw, census| {
+                assert_eq!(raw.len(), vertices.len(), "one raw word per vertex");
+                for (vertex, raw) in vertices.iter().zip(raw.iter()) {
+                    assert_eq!(raw_ui_vertex(vertex), *raw, "raw image is the vertex");
+                }
+                census
+            })
+            .expect("the composite's own slices must be adoptable");
+            // A different (unrelated) slice is not adoptable: the seam falls back to
+            // describing it itself instead of trusting a stale image.
+            assert!(with_composite_upload(&other, &other_indices, |_, _| ()).is_none());
+            // Nor are the merged vertices with an unrelated index slice.
+            assert!(with_composite_upload(vertices, &other_indices, |_, _| ()).is_none());
+            adopted
+        };
+        assert_eq!(adopted, cache.merged_census());
+    }
+
+    /// `reset()` clears the published census and drops the published upload
+    /// image, so geometry that was thrown away can never be adopted afterwards.
+    #[test]
+    fn reset_clears_the_published_census_and_upload_image() {
+        let bus = UiLayerBus::new();
+        let mut cache = UiRetainedCache::new();
+        let icons = empty_icons();
+        let sprites = panel_sprites();
+        let list = mixed_list();
+        for layer in UiLayer::ALL {
+            cache.update_layer(layer, &list, 16, 16, &icons, &sprites);
+        }
+        cache.begin_frame(&bus);
+        cache.composite();
+        assert!(!cache.merged_census().is_empty());
+        assert!(upload_handoff_present(), "a composite publishes its image");
+        cache.reset();
+        assert!(cache.merged_census().is_empty());
+        assert!(UiLayer::ALL
+            .iter()
+            .all(|&layer| cache.layer_census(layer).is_empty()));
+        assert!(
+            !upload_handoff_present(),
+            "reset must drop the published image"
+        );
     }
 }
