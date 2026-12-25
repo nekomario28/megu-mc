@@ -1,3 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "core",
+    "command",
+    "proto",
+    "state-store",
+    "server-files",
+    "mod-offload",
+    "mod-adapter-core",
+    "create-adapter",
+    "wasm-mod-runtime",
+    "client-kernel",
+    "client-port",
+    "client-ui",
+    "client-app",
+    "client-gpu",
+    "sdk/megu-mod-sdk",
+]
+# Keep `cargo build`/`cargo test` at repo root focused on the root server crate
+# by default (preserving CI & mutation-harness semantics) while unifying one
+# Cargo.lock and shared target cache across all 16 product crates (`-p ...` or
+# `--workspace`).
+default-members = ["."]
+exclude = [
+    "tools/palette_bench",
+    "tools/storage_bench",
+    "tools/offload_ffi_probe",
+]
+
 [package]
 name = "megu"
 version = "0.1.0-beta.21"
@@ -46,6 +77,12 @@ opt-level = 1
 [profile.fast]
 inherits = "release"
 lto = false
+codegen-units = 16
+incremental = true
+
+# Incremental dev profile for fast edit-check-test loops on modular crates
+[profile.dev-fast]
+inherits = "dev"
 codegen-units = 16
 incremental = true
 

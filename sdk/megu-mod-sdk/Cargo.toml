@@ -11,3 +11,4 @@ publish = false
 # which keeps `cargo-deny` 100% clean.
 [dependencies]
 megu_core = { package = "megu-core", path = "../../core" }
+

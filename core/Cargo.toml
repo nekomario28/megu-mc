@@ -11,17 +11,3 @@ description = "Standalone foundational primitives for megu: canonical 1.21.1/26.
 # builds on, so it must stay pure `std`.
 [dependencies]
 
-# Standalone manifest: the root `[profile.release]` is not inherited, so the
-# shipped binary opts into full optimisation, LTO and symbol stripping itself.
-[profile.release]
-opt-level = 3
-lto = true
-strip = true
-
-[profile.dev]
-debug = "line-tables-only"
-split-debuginfo = "unpacked"
-
-[profile.test]
-debug = "line-tables-only"
-split-debuginfo = "unpacked"

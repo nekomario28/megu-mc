@@ -35,34 +35,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Unified 16-crate workspace (includes client-gpu, client-app, client-ui, etc.)
           - manifest: Cargo.toml
             checks: advisories licenses bans sources
-          - manifest: core/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: command/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: proto/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: state-store/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: server-files/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: mod-offload/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: mod-adapter-core/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: create-adapter/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: client-kernel/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: client-port/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: client-ui/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: client-app/Cargo.toml
-            checks: advisories licenses bans sources
-          - manifest: client-gpu/Cargo.toml
-            checks: advisories licenses bans sources
+          # Excluded standalone tool crates with their own Cargo.lock files
           - manifest: tools/palette_bench/Cargo.toml
             checks: advisories licenses bans sources
           - manifest: tools/storage_bench/Cargo.toml

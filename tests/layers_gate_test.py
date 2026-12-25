@@ -18,7 +18,7 @@ from rust_module_graph import references, split_modules, tokens
 
 
 def local_path_deps(manifest):
-    """Every `path = "..."` dependency in a Cargo.toml, across all dep tables."""
+    """Every `path = "..."` dependency and workspace member in a Cargo.toml."""
     data = tomllib.loads(manifest.read_text())
     tables = [data.get(k, {}) for k in
               ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -26,8 +26,14 @@ def local_path_deps(manifest):
         if isinstance(cfg, dict):
             tables += [cfg.get(k, {}) for k in
                        ("dependencies", "dev-dependencies", "build-dependencies")]
-    return {spec["path"] for table in tables for spec in table.values()
+    deps = {spec["path"] for table in tables for spec in table.values()
             if isinstance(spec, dict) and "path" in spec}
+    ws = data.get("workspace", {})
+    if isinstance(ws, dict):
+        for member in ws.get("members", []):
+            if isinstance(member, str) and member not in ("", "."):
+                deps.add(member)
+    return deps
 
 
 def local_path_dep_closure(root, manifest):

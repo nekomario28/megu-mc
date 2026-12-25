@@ -428,7 +428,7 @@ def check_prod_embeds(root):
 # a CI failure. `--strict-zero-gl` enforces it; until the GPU dependency change
 # lands, the default run downgrades the same residue to a note so the gate
 # stays green on this tree.
-ZERO_GL_LOCKFILE = "client-gpu/Cargo.lock"
+ZERO_GL_LOCKFILES = ("client-gpu/Cargo.lock", "Cargo.lock")
 ZERO_GL_PACKAGES = frozenset({"glow", "glutin_wgl_sys", "khronos-egl", "khronos_api"})
 _LOCK_PACKAGE = re.compile(r"(?ms)^\[\[package\]\]\s*\n(.*?)(?=^\[|\Z)")
 _LOCK_NAME = re.compile(r'(?m)^\s*name\s*=\s*"([^"]+)"')
@@ -443,13 +443,28 @@ def lockfile_packages(text):
 
 
 def zero_gl_lockfile_findings(root):
-    """Gate G1 findings: GL/EGL packages resolved by the GPU client's lockfile."""
-    path = root / ZERO_GL_LOCKFILE
+    """Gate G1 findings: GL/EGL packages resolved by the GPU client's lockfile.
+
+    Supports both the unified workspace `Cargo.lock` and legacy standalone
+    `client-gpu/Cargo.lock` layouts.
+    """
+    chosen = None
+    for rel in ZERO_GL_LOCKFILES:
+        candidate = root / rel
+        if candidate.is_file():
+            chosen = (rel, candidate)
+            break
+    if chosen is None:
+        return [
+            f"{ZERO_GL_LOCKFILES[0]} / {ZERO_GL_LOCKFILES[1]} is missing; "
+            "the workspace/GPU client lockfile is required"
+        ]
+    rel, path = chosen
     try:
         text = path.read_text()
     except OSError:
-        return [f"{ZERO_GL_LOCKFILE} is missing; the GPU client lockfile is required"]
-    return [f"{ZERO_GL_LOCKFILE} still resolves GL/EGL package {name!r} (Gate G1)"
+        return [f"{rel} is unreadable; the GPU client lockfile is required"]
+    return [f"{rel} still resolves GL/EGL package {name!r} (Gate G1)"
             for name in sorted(set(lockfile_packages(text)) & ZERO_GL_PACKAGES)]
 
 
@@ -676,6 +691,14 @@ def selftest(root):
              strict_zero_gl=True, expect=False),
         case("strict-zero-gl fails closed on a missing lockfile",
              strict_zero_gl=True, expect=True),
+        case("strict-zero-gl rejects glow in the unified root workspace lockfile",
+             write=[("Cargo.lock",
+                     'version = 4\n\n[[package]]\nname = "glow"\nversion = "0.16.0"\n')],
+             strict_zero_gl=True, expect=True),
+        case("strict-zero-gl passes a GL-free unified root workspace lockfile",
+             write=[("Cargo.lock",
+                     'version = 4\n\n[[package]]\nname = "wgpu"\nversion = "30.0.1"\n')],
+             strict_zero_gl=True, expect=False),
         case("GL residue stays a note without the strict flag",
              write=[("client-gpu/Cargo.lock",
                      'version = 3\n\n[[package]]\nname = "glow"\nversion = "0.16.0"\n')],
