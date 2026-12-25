@@ -24,9 +24,9 @@
 //! * `cmv`/`fgq`/`btg` — the enum codecs behind `chatVisibility`,
 //!   `narrator` and `mainHand`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::state::{AudioSettings, UiLang, UiSettings, tr};
+use crate::state::{AudioSettings, UiLang, UiSettings, format_vanilla_translation, tr};
 
 /// `Options.chatVisibility` (`cmv`): `0` Shown, `1` Commands Only,
 /// `2` Hidden. Serialized as the bare enum id (`Codec.INT.xmap`).
@@ -1019,61 +1019,137 @@ impl VanillaOpt {
     /// caption function renders (`options.percent_value`,
     /// `options.pixel_value`, `options.generic_value`, `options.multiplier`).
     pub fn caption(self, s: &UiSettings, lang: UiLang) -> String {
+        self.caption_translated(s, lang, None)
+    }
+
+    /// Live-translated caption resolving official Vanilla 1.21.1 keys from
+    /// `translations` (all 145 `pack.mcmeta` languages) and falling back to
+    /// Megu's bilingual `tr(lang, en, ja)` strings when no table is loaded.
+    pub fn caption_translated(
+        self,
+        s: &UiSettings,
+        lang: UiLang,
+        translations: Option<&HashMap<String, String>>,
+    ) -> String {
         let v = &s.vanilla;
-        let label = |en: &'static str, ja: &'static str| tr(lang, en, ja);
-        let pct = |en: &'static str, ja: &'static str, value: f64| {
-            format!("{}: {}%", label(en, ja), (value * 100.0) as i32)
+        let lookup = |key: &str, en: &'static str, ja: &'static str| -> &str {
+            translations
+                .and_then(|map| map.get(key))
+                .map(String::as_str)
+                .unwrap_or_else(|| tr(lang, en, ja))
         };
-        let generic = |en: &'static str, ja: &'static str, value: String| {
-            format!("{}: {value}", label(en, ja))
+        let onoff_str = |value: bool| -> String {
+            if value {
+                lookup("options.on", "ON", "オン").to_owned()
+            } else {
+                lookup("options.off", "OFF", "オフ").to_owned()
+            }
+        };
+        let generic_fmt = |name: &str, value: &str| -> String {
+            let pat = translations
+                .and_then(|m| m.get("options.generic_value"))
+                .map(String::as_str)
+                .unwrap_or("%s: %s");
+            format_vanilla_translation(pat, &[name, value])
+        };
+        let generic = |key: &str, en: &'static str, ja: &'static str, value: String| {
+            generic_fmt(lookup(key, en, ja), &value)
+        };
+        let pct = |key: &str, en: &'static str, ja: &'static str, value: f64| {
+            let name = lookup(key, en, ja);
+            let num = ((value * 100.0) as i32).to_string();
+            let pat = translations
+                .and_then(|m| m.get("options.percent_value"))
+                .map(String::as_str)
+                .unwrap_or("%s: %s%%");
+            format_vanilla_translation(pat, &[name, &num])
+        };
+        let pixels = |key: &str, en: &'static str, ja: &'static str, px: i32| {
+            let name = lookup(key, en, ja);
+            let num = px.to_string();
+            let pat = translations
+                .and_then(|m| m.get("options.pixel_value"))
+                .map(String::as_str)
+                .unwrap_or("%s: %spx");
+            format_vanilla_translation(pat, &[name, &num])
+        };
+        let effect = |key: &str, en: &'static str, ja: &'static str, value: f64| {
+            if value == 0.0 {
+                generic(key, en, ja, lookup("options.off", "OFF", "オフ").to_owned())
+            } else {
+                pct(key, en, ja, value)
+            }
         };
         match self {
             VanillaOpt::SkinPart(i) => {
-                let (en, ja) = MODEL_PART_LABELS[i.min(6)];
-                generic(en, ja, onoff(lang, v.model_parts[i.min(6)]))
+                let idx = i.min(6);
+                let (en, ja) = MODEL_PART_LABELS[idx];
+                let key = format!("options.modelPart.{}", MODEL_PART_ORDER[idx]);
+                generic(&key, en, ja, onoff_str(v.model_parts[idx]))
             }
             VanillaOpt::MainHand => generic(
+                "options.mainHand",
                 "Main Hand",
                 "利き手",
-                if v.main_hand_right { "Right" } else { "Left" }.to_string(),
+                if v.main_hand_right {
+                    lookup("options.mainHand.right", "Right", "Right")
+                } else {
+                    lookup("options.mainHand.left", "Left", "Left")
+                }
+                .to_owned(),
             ),
             VanillaOpt::RealmsNotifications => generic(
+                "options.realmsNotifications",
                 "Realms News & Invites",
                 "Realmのニュースと招待",
-                onoff(lang, v.realms_notifications),
+                onoff_str(v.realms_notifications),
             ),
             VanillaOpt::AllowServerListing => generic(
+                "options.allowServerListing",
                 "Allow Server Listings",
                 "サーバーリストの表示を許可",
-                onoff(lang, v.allow_server_listing),
+                onoff_str(v.allow_server_listing),
             ),
             VanillaOpt::ChatVisibility => generic(
+                "options.chat.visibility",
                 "Chat",
                 "チャット",
                 match v.chat_visibility.min(2) {
-                    CHAT_VISIBILITY_COMMANDS => tr(lang, "Commands Only", "コマンドのみ"),
-                    CHAT_VISIBILITY_HIDDEN => tr(lang, "Hidden", "非表示"),
-                    _ => tr(lang, "Shown", "表示"),
+                    CHAT_VISIBILITY_COMMANDS => {
+                        lookup("options.chat.visibility.system", "Commands Only", "コマンドのみ")
+                    }
+                    CHAT_VISIBILITY_HIDDEN => {
+                        lookup("options.chat.visibility.hidden", "Hidden", "非表示")
+                    }
+                    _ => lookup("options.chat.visibility.full", "Shown", "表示"),
                 }
-                .to_string(),
+                .to_owned(),
             ),
-            VanillaOpt::ChatColors => generic("Colors", "カラー", onoff(lang, v.chat_colors)),
-            VanillaOpt::ChatLinks => {
-                generic("Web Links", "ウェブリンク", onoff(lang, v.chat_links))
+            VanillaOpt::ChatColors => {
+                generic("options.chat.color", "Colors", "カラー", onoff_str(v.chat_colors))
             }
+            VanillaOpt::ChatLinks => generic(
+                "options.chat.links",
+                "Web Links",
+                "ウェブリンク",
+                onoff_str(v.chat_links),
+            ),
             VanillaOpt::ChatLinksPrompt => generic(
+                "options.chat.links.prompt",
                 "Prompt on Links",
                 "リンクを確認",
-                onoff(lang, v.chat_links_prompt),
+                onoff_str(v.chat_links_prompt),
             ),
             // `chatOpacity` caption shows `(v * 0.9 + 0.1)` as a percent —
             // the slider's usable floor is 10% (`fgs.aG`).
             VanillaOpt::ChatOpacity => pct(
+                "options.chat.opacity",
                 "Chat Text Opacity",
                 "チャットの文字の不透明度",
                 v.chat_opacity * 0.9 + 0.1,
             ),
             VanillaOpt::TextBackgroundOpacity => pct(
+                "options.accessibility.text_background_opacity",
                 "Text Background Opacity",
                 "テキストの背景の不透明度",
                 v.text_background_opacity,
@@ -1081,96 +1157,132 @@ impl VanillaOpt {
             VanillaOpt::ChatScale => {
                 if v.chat_scale == 0.0 {
                     generic(
+                        "options.chat.scale",
                         "Chat Text Size",
                         "チャットの文字サイズ",
-                        tr(lang, "OFF", "オフ").into(),
+                        lookup("options.off", "OFF", "オフ").to_owned(),
                     )
                 } else {
-                    pct("Chat Text Size", "チャットの文字サイズ", v.chat_scale)
+                    pct(
+                        "options.chat.scale",
+                        "Chat Text Size",
+                        "チャットの文字サイズ",
+                        v.chat_scale,
+                    )
                 }
             }
-            VanillaOpt::ChatLineSpacing => pct("Line Spacing", "行間", v.chat_line_spacing),
+            VanillaOpt::ChatLineSpacing => pct(
+                "options.chat.line_spacing",
+                "Line Spacing",
+                "行間",
+                v.chat_line_spacing,
+            ),
             VanillaOpt::ChatDelay => {
                 if v.chat_delay <= 0.0 {
-                    format!(
-                        "{}: {}",
-                        label("Chat Delay", "チャットの遅延"),
-                        tr(lang, "None", "なし")
-                    )
+                    if let Some(t) = translations.and_then(|m| m.get("options.chat.delay_none")) {
+                        t.clone()
+                    } else {
+                        format!(
+                            "{}: {}",
+                            tr(lang, "Chat Delay", "チャットの遅延"),
+                            tr(lang, "None", "なし")
+                        )
+                    }
                 } else {
-                    format!(
-                        "{}: {:.1} {}",
-                        label("Chat Delay", "チャットの遅延"),
-                        v.chat_delay,
-                        tr(lang, "seconds", "秒")
-                    )
+                    let secs = format!("{:.1}", v.chat_delay);
+                    if let Some(pat) = translations.and_then(|m| m.get("options.chat.delay")) {
+                        format_vanilla_translation(pat, &[&secs])
+                    } else {
+                        format!(
+                            "{}: {} {}",
+                            tr(lang, "Chat Delay", "チャットの遅延"),
+                            secs,
+                            tr(lang, "seconds", "秒")
+                        )
+                    }
                 }
             }
-            VanillaOpt::ChatWidth => format!(
-                "{}: {}px",
-                label("Width", "幅"),
-                chat_width_px(v.chat_width)
+            VanillaOpt::ChatWidth => pixels("options.chat.width", "Width", "幅", chat_width_px(v.chat_width)),
+            VanillaOpt::ChatHeightFocused => pixels(
+                "options.chat.height.focused",
+                "Focused Height",
+                "フォーカス時の高さ",
+                chat_height_px(v.chat_height_focused),
             ),
-            VanillaOpt::ChatHeightFocused => format!(
-                "{}: {}px",
-                label("Focused Height", "フォーカス時の高さ"),
-                chat_height_px(v.chat_height_focused)
-            ),
-            VanillaOpt::ChatHeightUnfocused => format!(
-                "{}: {}px",
-                label("Unfocused Height", "非フォーカス時の高さ"),
-                chat_height_px(v.chat_height_unfocused)
+            VanillaOpt::ChatHeightUnfocused => pixels(
+                "options.chat.height.unfocused",
+                "Unfocused Height",
+                "非フォーカス時の高さ",
+                chat_height_px(v.chat_height_unfocused),
             ),
             VanillaOpt::Narrator => generic(
+                "options.narrator",
                 "Narrator",
                 "ナレーター",
                 match v.narrator.min(3) {
-                    NARRATOR_ALL => tr(lang, "Narrates All", "すべてを読み上げ"),
-                    NARRATOR_CHAT => tr(lang, "Narrates Chat", "チャットを読み上げ"),
-                    NARRATOR_SYSTEM => tr(lang, "Narrates System", "システムを読み上げ"),
-                    _ => tr(lang, "OFF", "オフ"),
+                    NARRATOR_ALL => lookup("options.narrator.all", "Narrates All", "すべてを読み上げ"),
+                    NARRATOR_CHAT => lookup("options.narrator.chat", "Narrates Chat", "チャットを読み上げ"),
+                    NARRATOR_SYSTEM => {
+                        lookup("options.narrator.system", "Narrates System", "システムを読み上げ")
+                    }
+                    _ => lookup("options.narrator.off", "OFF", "オフ"),
                 }
-                .to_string(),
+                .to_owned(),
             ),
             VanillaOpt::AutoSuggestCommands => generic(
+                "options.autoSuggestCommands",
                 "Command Suggestions",
                 "コマンド候補",
-                onoff(lang, v.auto_suggest_commands),
+                onoff_str(v.auto_suggest_commands),
             ),
             VanillaOpt::HideMatchedNames => generic(
+                "options.hideMatchedNames",
                 "Hide Matched Names",
                 "一致した名前を隠す",
-                onoff(lang, v.hide_matched_names),
+                onoff_str(v.hide_matched_names),
             ),
             VanillaOpt::ReducedDebugInfo => generic(
+                "options.reducedDebugInfo",
                 "Reduced Debug Info",
                 "デバッグ情報を簡略化",
-                onoff(lang, v.reduced_debug_info),
+                onoff_str(v.reduced_debug_info),
             ),
             VanillaOpt::OnlyShowSecureChat => generic(
+                "options.onlyShowSecureChat",
                 "Only Show Secure Chat",
                 "安全なチャットのみ表示",
-                onoff(lang, v.only_show_secure_chat),
+                onoff_str(v.only_show_secure_chat),
             ),
-            VanillaOpt::ShowSubtitles => {
-                generic("Show Subtitles", "字幕", onoff(lang, s.qol.show_subtitles))
-            }
+            VanillaOpt::ShowSubtitles => generic(
+                "options.showSubtitles",
+                "Show Subtitles",
+                "字幕",
+                onoff_str(s.qol.show_subtitles),
+            ),
             VanillaOpt::HighContrast => generic(
+                "options.accessibility.high_contrast",
                 "High Contrast",
                 "ハイコントラスト",
-                onoff(lang, v.high_contrast),
+                onoff_str(v.high_contrast),
             ),
-            VanillaOpt::AutoJump => generic("Auto-Jump", "自動ジャンプ", onoff(lang, v.auto_jump)),
+            VanillaOpt::AutoJump => generic(
+                "options.autoJump",
+                "Auto-Jump",
+                "自動ジャンプ",
+                onoff_str(v.auto_jump),
+            ),
             VanillaOpt::MenuBackgroundBlurriness => {
                 let b = s.video.menu_background_blurriness;
                 if b == 0 {
                     generic(
+                        "options.accessibility.menu_background_blurriness",
                         "Menu Background Blur",
                         "メニュー背景のぼかし",
-                        tr(lang, "OFF", "オフ").into(),
+                        lookup("options.off", "OFF", "オフ").to_owned(),
                     )
                 } else {
                     generic(
+                        "options.accessibility.menu_background_blurriness",
                         "Menu Background Blur",
                         "メニュー背景のぼかし",
                         b.to_string(),
@@ -1178,93 +1290,147 @@ impl VanillaOpt {
                 }
             }
             VanillaOpt::TextBackgroundOnly => generic(
+                "options.accessibility.text_background",
                 "Text Background",
                 "テキストの背景",
                 if v.background_for_chat_only {
-                    tr(lang, "Chat", "チャット")
+                    lookup("options.accessibility.text_background.chat", "Chat", "チャット")
                 } else {
-                    tr(lang, "Everywhere", "すべて")
+                    lookup(
+                        "options.accessibility.text_background.everywhere",
+                        "Everywhere",
+                        "すべて",
+                    )
                 }
-                .to_string(),
+                .to_owned(),
             ),
-            VanillaOpt::NotificationDisplayTime => generic(
-                "Notification Time",
-                "通知時間",
-                format!("{:.1}x", v.notifications_display_time),
-            ),
-            VanillaOpt::ViewBobbing => {
-                generic("View Bobbing", "視点の揺れ", onoff(lang, v.view_bobbing))
+            VanillaOpt::NotificationDisplayTime => {
+                let val_num = format!("{:.1}", v.notifications_display_time);
+                let mult_pat = translations
+                    .and_then(|m| m.get("options.multiplier"))
+                    .map(String::as_str)
+                    .unwrap_or("%sx");
+                let mult_str = format_vanilla_translation(mult_pat, &[&val_num]);
+                generic(
+                    "options.notifications.display_time",
+                    "Notification Time",
+                    "通知時間",
+                    mult_str,
+                )
             }
-            VanillaOpt::ToggleCrouch => generic("Sneak", "スニーク", onoff(lang, v.toggle_crouch)),
+            VanillaOpt::ViewBobbing => generic(
+                "options.viewBobbing",
+                "View Bobbing",
+                "視点の揺れ",
+                onoff_str(v.view_bobbing),
+            ),
+            VanillaOpt::ToggleCrouch => {
+                let val = if translations.is_some() {
+                    if v.toggle_crouch {
+                        lookup("options.key.toggle", "Toggle", "切り替え").to_owned()
+                    } else {
+                        lookup("options.key.hold", "Hold", "長押し").to_owned()
+                    }
+                } else {
+                    onoff(lang, v.toggle_crouch)
+                };
+                generic("key.sneak", "Sneak", "スニーク", val)
+            }
             VanillaOpt::ToggleSprint => {
-                generic("Sprint", "スプリント", onoff(lang, v.toggle_sprint))
+                let val = if translations.is_some() {
+                    if v.toggle_sprint {
+                        lookup("options.key.toggle", "Toggle", "切り替え").to_owned()
+                    } else {
+                        lookup("options.key.hold", "Hold", "長押し").to_owned()
+                    }
+                } else {
+                    onoff(lang, v.toggle_sprint)
+                };
+                generic("key.sprint", "Sprint", "スプリント", val)
             }
-            VanillaOpt::ScreenEffectScale => effect_caption(
-                lang,
-                v.screen_effect_scale,
+            VanillaOpt::ScreenEffectScale => effect(
+                "options.screenEffectScale",
                 "Distortion Effects",
                 "画面効果",
+                v.screen_effect_scale,
             ),
-            VanillaOpt::FovEffectScale => {
-                effect_caption(lang, v.fov_effect_scale, "FOV Effects", "FOV効果")
-            }
-            VanillaOpt::DarknessEffectScale => effect_caption(
-                lang,
-                v.darkness_effect_scale,
+            VanillaOpt::FovEffectScale => effect(
+                "options.fovEffectScale",
+                "FOV Effects",
+                "FOV効果",
+                v.fov_effect_scale,
+            ),
+            VanillaOpt::DarknessEffectScale => effect(
+                "options.darknessEffectScale",
                 "Darkness Pulsing",
                 "暗闇の明滅",
+                v.darkness_effect_scale,
             ),
-            VanillaOpt::DamageTiltStrength => effect_caption(
-                lang,
-                v.damage_tilt_strength,
+            VanillaOpt::DamageTiltStrength => effect(
+                "options.damageTiltStrength",
                 "Damage Tilt",
                 "ダメージの揺れ",
+                v.damage_tilt_strength,
             ),
-            VanillaOpt::GlintSpeed => {
-                effect_caption(lang, v.glint_speed, "Glint Speed", "光沢の速度")
-            }
-            VanillaOpt::GlintStrength => {
-                effect_caption(lang, v.glint_strength, "Glint Strength", "光沢の強さ")
-            }
+            VanillaOpt::GlintSpeed => effect(
+                "options.glintSpeed",
+                "Glint Speed",
+                "光沢の速度",
+                v.glint_speed,
+            ),
+            VanillaOpt::GlintStrength => effect(
+                "options.glintStrength",
+                "Glint Strength",
+                "光沢の強さ",
+                v.glint_strength,
+            ),
             VanillaOpt::HideLightningFlashes => generic(
+                "options.hideLightningFlashes",
                 "Hide Lightning Flashes",
                 "雷の閃光を隠す",
-                onoff(lang, v.hide_lightning_flashes),
+                onoff_str(v.hide_lightning_flashes),
             ),
             VanillaOpt::DarkMojangStudiosBackground => generic(
+                "options.darkMojangStudiosBackgroundColor",
                 "Monochrome Logo",
                 "モノクロロゴ",
-                onoff(lang, v.dark_mojang_studios_background),
+                onoff_str(v.dark_mojang_studios_background),
             ),
             VanillaOpt::PanoramaScrollSpeed => pct(
+                "options.accessibility.panorama_speed",
                 "Panorama Scroll Speed",
                 "パノラマのスクロール速度",
                 v.panorama_scroll_speed,
             ),
             VanillaOpt::HideSplashTexts => generic(
+                "options.hideSplashTexts",
                 "Hide Splash Texts",
                 "スプラッシュテキストを隠す",
-                onoff(lang, v.hide_splash_texts),
+                onoff_str(v.hide_splash_texts),
             ),
             VanillaOpt::NarratorHotkey => generic(
+                "options.accessibility.narrator_hotkey",
                 "Narrator Hotkey",
                 "ナレーターホットキー",
-                onoff(lang, v.narrator_hotkey),
+                onoff_str(v.narrator_hotkey),
             ),
             VanillaOpt::ForceUnicodeFont => generic(
+                "options.forceUnicodeFont",
                 "Force Unicode Font",
                 "Unicodeフォントを強制",
-                onoff(lang, v.force_unicode_font),
+                onoff_str(v.force_unicode_font),
             ),
             VanillaOpt::JapaneseGlyphVariants => generic(
+                "options.japaneseGlyphVariants",
                 "Japanese Glyph Variants",
                 "日本語の字形",
-                onoff(lang, v.japanese_glyph_variants),
+                onoff_str(v.japanese_glyph_variants),
             ),
             VanillaOpt::TelemetryOptInExtra => generic(
+                "telemetry_info.opt_in.description",
                 "Optional Telemetry",
                 "追加テレメトリー",
-                onoff(lang, v.telemetry_opt_in_extra),
+                onoff_str(v.telemetry_opt_in_extra),
             ),
         }
     }
@@ -1430,16 +1596,6 @@ fn onoff(lang: UiLang, value: bool) -> String {
         tr(lang, "ON", "オン").to_string()
     } else {
         tr(lang, "OFF", "オフ").to_string()
-    }
-}
-
-/// `fgs::b` caption for the `0.0..=1.0` effect sliders: `0` renders the
-/// vanilla `OFF` text, anything else a percent.
-fn effect_caption(lang: UiLang, value: f64, en: &'static str, ja: &'static str) -> String {
-    if value == 0.0 {
-        format!("{}: {}", tr(lang, en, ja), tr(lang, "OFF", "オフ"))
-    } else {
-        format!("{}: {}%", tr(lang, en, ja), (value * 100.0) as i32)
     }
 }
 

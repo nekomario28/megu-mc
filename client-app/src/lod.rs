@@ -563,11 +563,12 @@ impl LodManager {
 
     /// Columns that should be drawn as LOD this frame, sorted by ascending
     /// distance then coordinates for deterministic output. `loaded_full`
-    /// holds the chunk columns currently rendered at full detail; stored
-    /// columns inside `full_detail_radius` that appear there are skipped
-    /// (counted in `skipped_full_detail`) so no column is ever drawn twice.
-    /// Stored columns inside the full-detail radius but not yet meshed are
-    /// emitted as `Fine` to avoid a hole while their meshes stream in.
+    /// holds the chunk columns currently rendered at full detail; every stored
+    /// column that appears there is skipped (counted in
+    /// `skipped_full_detail`) so no column is ever drawn twice — regardless of
+    /// the tier the hysteresis band would otherwise hold it in. Stored columns
+    /// inside the full-detail radius but not yet meshed are emitted as `Fine`
+    /// to avoid a hole while their meshes stream in.
     pub fn active_lod_columns(
         &mut self,
         camera: (i32, i32),
@@ -635,7 +636,19 @@ impl LodManager {
         for (&(cx, cz), entry) in self.entries.iter_mut() {
             let distance = chebyshev(camera, cx, cz);
             let raw_tier = Self::tier_for_distance(config, distance);
-            let tier = Self::tier_with_hysteresis_at(config, entry.last_tier, distance, raw_tier);
+            let mut tier =
+                Self::tier_with_hysteresis_at(config, entry.last_tier, distance, raw_tier);
+            // A column that already renders live full-detail terrain is never
+            // drawn as LOD: an opaque LOD column over real chunks double-draws
+            // and z-fights them. The hysteresis band can hold such a column in
+            // `Fine` long after the camera walked inside `full_detail_radius`,
+            // so the suppression cannot live in the `FullDetail` arm alone —
+            // promoting the tier here makes the remembered tier the one that
+            // was actually rendered, and the next frame's hysteresis starts
+            // from `FullDetail`.
+            if tier != LodTier::Culled && loaded_full.contains(&(cx, cz)) {
+                tier = LodTier::FullDetail;
+            }
             match tier {
                 LodTier::Culled => {
                     entry.last_tier = Some(LodTier::Culled);
@@ -891,6 +904,57 @@ mod tests {
         assert_eq!(tier_at(&mut lod, 1), Some(LodTier::Fine));
         // Clearing the outward deadband finally permits coarse again.
         assert_eq!(tier_at(&mut lod, 0), Some(LodTier::Coarse));
+    }
+
+    /// A column the hysteresis band still calls `Fine` inside
+    /// `full_detail_radius` must stop being drawn the moment its full-detail
+    /// mesh exists: an opaque LOD column over real chunks double-draws and
+    /// z-fights them, whatever the deadband says.
+    #[test]
+    fn hysteresis_fine_tier_never_overlaps_a_loaded_full_detail_column() {
+        let mut lod = LodManager::new(LodConfig {
+            full_detail_radius: 2,
+            fine_lod_radius: 6,
+            coarse_lod_radius: 12,
+            max_memory_bytes: usize::MAX,
+            transition_hysteresis_chunks: 1,
+        });
+        let section = column_with_top(7, 9);
+        let views = [section.view()];
+        assert!(lod.insert_column(4, 0, &views));
+
+        let none_loaded = HashSet::new();
+        let drawn_at = |lod: &mut LodManager, camera_x, loaded: &HashSet<(i32, i32)>| {
+            lod.active_lod_columns((camera_x, 0), loaded)
+                .iter()
+                .find(|column| (column.cx, column.cz) == (4, 0))
+                .map(|column| column.tier)
+        };
+
+        // Camera at 3: distance 1 with no mesh yet, so the column is promoted
+        // from `FullDetail` to `Fine` to avoid a hole.
+        assert_eq!(drawn_at(&mut lod, 3, &none_loaded), Some(LodTier::Fine));
+        // Camera at 2: distance 2 is inside `full_detail_radius`, but the
+        // `Fine -> FullDetail` deadband (`distance > full - hysteresis`, i.e.
+        // `2 > 1`) holds the remembered tier at `Fine` — the hysteresis hole.
+        assert_eq!(drawn_at(&mut lod, 2, &none_loaded), Some(LodTier::Fine));
+
+        // The mesh arrives at that distance. The column is painted by the
+        // real chunk from now on, so the `Fine` column must disappear.
+        let loaded: HashSet<(i32, i32)> = [(4, 0)].into_iter().collect();
+        assert_eq!(drawn_at(&mut lod, 2, &loaded), None);
+        assert_eq!(lod.stats().skipped_full_detail, 1);
+        assert_eq!(lod.stats().fine_drawn, 0);
+
+        // Sticky while the mesh lives: the state was repaired to
+        // `FullDetail`, so the next frame suppresses it again.
+        assert_eq!(drawn_at(&mut lod, 2, &loaded), None);
+        assert_eq!(lod.stats().skipped_full_detail, 1);
+
+        // Dropping the mesh hands the column back to the LOD ring rather than
+        // stranding it in a suppressed tier.
+        assert_eq!(drawn_at(&mut lod, 2, &none_loaded), Some(LodTier::Fine));
+        assert_eq!(lod.stats().skipped_full_detail, 0);
     }
 
     #[test]

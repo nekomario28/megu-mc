@@ -75,9 +75,9 @@ fn build(
     (info, vertices, indices)
 }
 
-/// The off-hand pass's geometry. An empty hand draws only here (vanilla's
-/// `renderArmWithItem` has no empty-main-hand arm), so the bare-arm cases go
-/// through this entry point.
+/// The off-hand pass's geometry. It only ever draws an equipped off-hand item
+/// — vanilla's `renderArmWithItem` has no empty-off-hand arm, the bare arm is
+/// the main hand's — so the bare-arm cases go through [`build`].
 fn build_off_hand(
     vm: &FirstPersonViewmodel,
 ) -> (
@@ -144,7 +144,8 @@ fn viewmodel_wgsl_compiles_with_real_naga() {
 #[test]
 fn bare_arm_block_and_item_geometry_are_finite_indexed_cuboids() {
     for (mut vm, expected_kind, off_hand) in [
-        (viewmodel(None, false), ViewmodelGeometryKind::BareArm, true),
+        // The bare arm is the main hand's, so it goes through the main pass.
+        (viewmodel(None, false), ViewmodelGeometryKind::BareArm, false),
         (
             viewmodel(Some("minecraft:stone"), true),
             ViewmodelGeometryKind::HeldBlock,
@@ -200,19 +201,19 @@ fn bare_arm_block_and_item_geometry_are_finite_indexed_cuboids() {
 
 #[test]
 fn bare_arm_uses_neutral_directional_shade_with_its_own_hand_skin_uvs() {
-    // The empty hand is the off hand's, so its geometry comes from the
-    // off-hand pass; vanilla gives each physical arm its own sheet region —
+    // The empty hand is the main hand's, so its geometry comes from the
+    // main-hand pass; vanilla gives each physical arm its own sheet region —
     // `texOffs(40, 16)` right, `texOffs(32, 48)` left — so the expected rects
     // follow `main_hand_left`.
     for (main_hand_left, u, v) in [
-        // Right-handed: the off hand is the left arm.
-        (false, 32.0 / 64.0..=48.0 / 64.0, 48.0 / 64.0..=64.0 / 64.0),
-        // Left-handed: the off hand is the right arm.
-        (true, 40.0 / 64.0..=56.0 / 64.0, 16.0 / 64.0..=32.0 / 64.0),
+        // Right-handed: the main hand is the physical right arm.
+        (false, 40.0 / 64.0..=56.0 / 64.0, 16.0 / 64.0..=32.0 / 64.0),
+        // Left-handed: the main hand is the physical left arm.
+        (true, 32.0 / 64.0..=48.0 / 64.0, 48.0 / 64.0..=64.0 / 64.0),
     ] {
         let mut vm = viewmodel(None, false);
         vm.main_hand_left = main_hand_left;
-        let (info, vertices, _indices) = build_off_hand(&vm);
+        let (info, vertices, _indices) = build(&vm);
         let first = vertices[0];
         assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
         assert!((first.color[0] - first.color[1]).abs() < 1e-6);
@@ -779,12 +780,13 @@ fn hand_transform_pipeline_keeps_the_vanilla_operation_order() {
     assert_eq!(ops[7], HandTransformOp::Translate([0.0, 0.0, 0.0]));
 }
 
-/// Vanilla draws the empty hand from the off-hand pass only: with a sword in
-/// the main hand and an empty off hand — every player's resting state — the
-/// bare arm belongs to the *left* side, and the main-hand pass emits no arm.
+/// Vanilla draws the empty stack from the main-hand pass only:
+/// `ItemInHandRenderer.renderArmWithItem`'s `stack.isEmpty()` branch is
+/// `if (mainHand && !player.isInvisible()) renderPlayerArm(...)`, so the bare
+/// arm is the *main* hand's and the off-hand pass emits no arm at all.
 #[test]
-fn bare_arm_is_the_off_hands_and_never_the_main_hands() {
-    use megu_client_gpu::viewmodel_pass::{draws_hand, HandSide};
+fn bare_arm_is_the_main_hands_and_never_the_off_hands() {
+    use megu_client_gpu::viewmodel_pass::{build_offhand_viewmodel_geometry, draws_hand, HandSide};
 
     let main_with_item = viewmodel(Some("minecraft:iron_sword"), false);
     let main_empty = viewmodel(None, false);
@@ -794,44 +796,81 @@ fn bare_arm_is_the_off_hands_and_never_the_main_hands() {
     assert!(draws_hand(&main_with_item, HandSide::Main));
     assert!(draws_hand(&off_with_item, HandSide::Off));
     assert!(
-        !draws_hand(&main_empty, HandSide::Main),
-        "an empty main hand draws nothing at all"
+        draws_hand(&main_empty, HandSide::Main),
+        "an empty main hand draws the bare arm"
     );
     assert!(
-        draws_hand(&off_empty, HandSide::Off),
-        "an empty off hand draws the bare arm"
+        !draws_hand(&off_empty, HandSide::Off),
+        "an empty off hand draws nothing at all"
     );
 
-    // Sword in the main hand, empty off hand: the arm comes from the off-hand
-    // pass, mirrored to negative X. The main hand's own arm centre is
-    // `(0.6104, -0.6553, -0.8319)`, so the left arm is the X reflection of it.
-    let (info, _, _) = build_off_hand(&off_empty);
+    // With both hands empty the arm comes from the main-hand pass and lands on
+    // the physical right arm's `(0.6104, -0.6553, -0.8319)` camera-space
+    // centre — the right-handed default's main arm.
+    let (info, _, _) = build(&main_empty);
     assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
-    assert!((info.pose.translation[0] + 0.6104).abs() < 1e-3);
+    assert!((info.pose.translation[0] - 0.6104).abs() < 1e-3);
     assert!((info.pose.translation[1] + 0.6553).abs() < 1e-3);
     assert!((info.pose.translation[2] + 0.8319).abs() < 1e-3);
 
-    // A completely empty hand is exactly one arm, and it is the left one.
+    // The off-hand pass draws nothing for the empty stack, so the two passes
+    // can never paint two arms over each other.
     let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
     let mut indices = [0; VIEWMODEL_MAX_INDICES];
     assert!(
-        build_viewmodel_geometry(
-            &main_empty,
-            16.0 / 9.0,
-            None,
-            0.0,
-            &mut vertices,
-            &mut indices
-        )
-        .is_none(),
-        "the main-hand pass must not draw an arm for an empty hand"
+        build_offhand_viewmodel_geometry(&main_empty, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+            .is_none(),
+        "the off-hand pass must not draw an arm for an empty hand"
     );
-    let (only, _, _) = build_off_hand(&main_empty);
-    assert_eq!(only.kind, ViewmodelGeometryKind::BareArm);
 
-    // An off-hand item draws the item and no arm.
+    // An off-hand item draws the item and no arm; the empty main hand keeps
+    // its own arm next to it.
     let (torch, _, _) = build_off_hand(&off_with_item);
     assert_ne!(torch.kind, ViewmodelGeometryKind::BareArm);
+}
+
+/// The bare arm is the main hand's, so the mesh the main-hand pass emits has to
+/// sit on the side of the screen vanilla puts the main arm on: `+X`
+/// (bottom-right) for the right-handed default and `-X` (bottom-left) with
+/// `main_hand_left`. The off hand is empty in both cases and draws nothing, so
+/// the centroid is the arm's own.
+#[test]
+fn bare_arm_mesh_sits_on_the_main_hands_side_of_the_screen() {
+    use megu_client_gpu::viewmodel_pass::build_offhand_viewmodel_geometry;
+
+    for (main_hand_left, side) in [(false, 1.0f32), (true, -1.0f32)] {
+        let mut vm = viewmodel(None, false);
+        vm.main_hand_left = main_hand_left;
+        let (info, vertices, _indices) = build(&vm);
+        assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
+        assert!(
+            info.vertex_count > 0,
+            "the bare arm must reach the target with vertices"
+        );
+        let centroid_x: f32 = vertices[..info.vertex_count]
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .sum::<f32>()
+            / info.vertex_count as f32;
+        assert!(
+            centroid_x * side > 0.0,
+            "main_hand_left={main_hand_left}: the bare arm must sit on the {} side, centroid X \
+             {centroid_x}",
+            if main_hand_left { "left (-X)" } else { "right (+X)" }
+        );
+
+        // The other hand is empty too, and contributes no arm geometry.
+        let mut off_vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+        let mut off_indices = [0; VIEWMODEL_MAX_INDICES];
+        assert!(build_offhand_viewmodel_geometry(
+            &vm,
+            16.0 / 9.0,
+            0.0,
+            &mut off_vertices,
+            &mut off_indices
+        )
+        .is_none());
+    }
 }
 
 /// `Player.isScoping()` returns before any `renderArmWithItem` branch, so a
@@ -839,7 +878,7 @@ fn bare_arm_is_the_off_hands_and_never_the_main_hands() {
 /// scope overlay unobstructed.
 #[test]
 fn scoping_suppresses_both_hands_and_the_held_item() {
-    use megu_client_gpu::viewmodel_pass::{build_offhand_viewmodel_geometry, draws_hand, HandSide};
+    use megu_client_gpu::viewmodel_pass::{draws_hand, HandSide};
 
     let mut vm = viewmodel(Some("minecraft:spyglass"), false);
     assert!(draws_hand(&vm, HandSide::Main));
@@ -853,11 +892,11 @@ fn scoping_suppresses_both_hands_and_the_held_item() {
         build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices).is_none(),
         "no hand or spyglass pixels while scoping"
     );
-    // The empty off hand is suppressed too, so the scope frame has no arm.
+    // The empty main hand is suppressed too, so the scope frame has no arm.
     let mut empty = viewmodel(None, false);
     empty.scoping = true;
     assert!(
-        build_offhand_viewmodel_geometry(&empty, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+        build_viewmodel_geometry(&empty, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
             .is_none()
     );
     // Releasing the spyglass brings the hand back.

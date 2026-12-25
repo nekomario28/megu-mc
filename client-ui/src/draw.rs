@@ -468,9 +468,16 @@ pub enum UiCommand {
     /// [`megu_core::ui_contract::SpriteId`]; hosts without vanilla assets
     /// never emit this command — the widget kit draws pixel-authentic
     /// vector chrome instead — and a missing atlas entry paints nothing.
+    ///
+    /// `scale` is the GUI scale `rect` is expressed at: `1` for a rect already
+    /// in device pixels ([`UiDrawList::sprite`]), otherwise the scale the
+    /// caller laid the rect out at ([`UiDrawList::sprite_scaled`]). Vanilla
+    /// blits a 9-slice corner at `border * guiScale` device pixels, so the
+    /// scale travels with the command instead of being re-derived downstream.
     Sprite {
         rect: UiRect,
         sprite: megu_core::ui_contract::SpriteId,
+        scale: u32,
     },
 }
 
@@ -718,8 +725,32 @@ impl UiDrawList {
 
     /// Queue one GUI sprite resolved through the host's
     /// [`GuiSpriteAtlas`] — see [`UiCommand::Sprite`].
+    ///
+    /// `rect` is taken as already being in device pixels: the 9-slice corners
+    /// then come out at their source texel size, exactly like Vanilla's
+    /// `GuiGraphics.blitSprite` at GUI scale 1.
     pub fn sprite(&mut self, rect: UiRect, sprite: megu_core::ui_contract::SpriteId) {
-        self.push(UiCommand::Sprite { rect, sprite });
+        self.push(UiCommand::Sprite {
+            rect,
+            sprite,
+            scale: 1,
+        });
+    }
+
+    /// [`sprite`](Self::sprite) for a `rect` laid out at `scale` device pixels
+    /// per GUI pixel — Vanilla's `blitSprite` under a scaled pose, where a
+    /// `n`-texel 9-slice border paints `n * scale` device pixels.
+    pub fn sprite_scaled(
+        &mut self,
+        rect: UiRect,
+        sprite: megu_core::ui_contract::SpriteId,
+        scale: u32,
+    ) {
+        self.push(UiCommand::Sprite {
+            rect,
+            sprite,
+            scale: scale.max(1),
+        });
     }
 
     /// Build the native textured-quad command for a normalized GUI-atlas
@@ -3145,9 +3176,20 @@ fn push_ui_border(
 }
 
 /// Walk the quads `entry` splits into over `rect`: one stretched quad when the
-/// sprite has no 9-slice border, otherwise the up-to-nine slice cells (corners
-/// keep their full source texel span; when `rect` cannot fit both borders of an
-/// axis they shrink uniformly so the cells still tile it exactly).
+/// sprite has no 9-slice border, otherwise the up-to-nine slice cells.
+///
+/// `scale` is the GUI scale `rect` was laid out at. Vanilla
+/// `GuiGraphics.blitNineSlice` places each slice at `border * poseScale` device
+/// pixels — a sprite texel is one *GUI* pixel, not one device pixel — so the
+/// destination borders are the source texel borders times `scale`. Keeping the
+/// unscaled source span in the UVs (a corner still samples its `n` texels) is
+/// what makes the corner crisp rather than stretched: at GUI scale 4 a 3-texel
+/// button corner paints 12 device pixels of the same 3 texels.
+///
+/// When `rect` cannot fit both borders of an axis, the destination border and
+/// its source UV cut shrink by the same factor, so a thin rect keeps 1:1 texel
+/// sampling (Vanilla squashes the same way through `blitNineSlice`'s clamping)
+/// instead of stretching a corner over the whole cell.
 ///
 /// The single owner of sprite UV geometry: the tessellator
 /// ([`emit_gui_sprite`]) and the software rasterizer
@@ -3156,6 +3198,7 @@ fn push_ui_border(
 fn for_each_gui_sprite_quad(
     rect: UiRect,
     entry: &GuiSpriteEntry,
+    scale: u32,
     mut emit: impl FnMut(UiRect, [f32; 4]),
 ) {
     let [l, t, r, b] = [
@@ -3181,36 +3224,51 @@ fn for_each_gui_sprite_quad(
         );
         return;
     }
+    let s = scale.max(1);
     let src_w = entry.width.max(1) as f32;
     let src_h = entry.height.max(1) as f32;
     let du = entry.uv_max[0] - entry.uv_min[0];
     let dv = entry.uv_max[1] - entry.uv_min[1];
-    let scale_x = if border[0] + border[2] > 0 {
-        (w / (border[0] + border[2]) as f32).min(1.0)
+    // Source borders stay in source texels; the destination borders are the
+    // same span at one texel per GUI pixel.
+    let bl_src = border[0];
+    let bt_src = border[1];
+    let br_src = border[2];
+    let bb_src = border[3];
+    let bl_dst = bl_src.saturating_mul(s);
+    let bt_dst = bt_src.saturating_mul(s);
+    let br_dst = br_src.saturating_mul(s);
+    let bb_dst = bb_src.saturating_mul(s);
+    let fit_x = if bl_dst.saturating_add(br_dst) > 0 {
+        (w / bl_dst.saturating_add(br_dst) as f32).min(1.0)
     } else {
         1.0
     };
-    let scale_y = if border[1] + border[3] > 0 {
-        (h / (border[1] + border[3]) as f32).min(1.0)
+    let fit_y = if bt_dst.saturating_add(bb_dst) > 0 {
+        (h / bt_dst.saturating_add(bb_dst) as f32).min(1.0)
     } else {
         1.0
     };
-    let dl = border[0] as f32 * scale_x;
-    let dr = border[2] as f32 * scale_x;
-    let dt = border[1] as f32 * scale_y;
-    let db = border[3] as f32 * scale_y;
+    let dl = bl_dst as f32 * fit_x;
+    let dr = br_dst as f32 * fit_x;
+    let dt = bt_dst as f32 * fit_y;
+    let db = bb_dst as f32 * fit_y;
+    // The UV cut follows the clamped destination so a corner never squashes:
+    // `n * fit` source texels still map to `n * scale * fit` device pixels.
+    let cut_x = |src: u32| du * (src as f32 * fit_x / src_w);
+    let cut_y = |src: u32| dv * (src as f32 * fit_y / src_h);
     let px = [l, l + dl, r - dr, r];
     let py = [t, t + dt, b - db, b];
     let pu = [
         entry.uv_min[0],
-        entry.uv_min[0] + du * (border[0] as f32 / src_w),
-        entry.uv_max[0] - du * (border[2] as f32 / src_w),
+        entry.uv_min[0] + cut_x(bl_src),
+        entry.uv_max[0] - cut_x(br_src),
         entry.uv_max[0],
     ];
     let pv = [
         entry.uv_min[1],
-        entry.uv_min[1] + dv * (border[1] as f32 / src_h),
-        entry.uv_max[1] - dv * (border[3] as f32 / src_h),
+        entry.uv_min[1] + cut_y(bt_src),
+        entry.uv_max[1] - cut_y(bb_src),
         entry.uv_max[1],
     ];
     for row in 0..3 {
@@ -3240,9 +3298,10 @@ fn emit_gui_sprite(
     indices: &mut Vec<u32>,
     rect: UiRect,
     entry: &GuiSpriteEntry,
+    scale: u32,
     clip: Option<UiRect>,
 ) {
-    for_each_gui_sprite_quad(rect, entry, |quad, uv| {
+    for_each_gui_sprite_quad(rect, entry, scale, |quad, uv| {
         push_sprite_quad(
             vertices,
             indices,
@@ -3782,9 +3841,13 @@ pub fn tessellate_draw_list_full_into(
                     icon_fallback_quads(vertices, indices, *rect, item_id, clip);
                 }
             }
-            UiCommand::Sprite { rect, sprite } => {
+            UiCommand::Sprite {
+                rect,
+                sprite,
+                scale,
+            } => {
                 if let Some(entry) = sprites.entry(*sprite) {
-                    emit_gui_sprite(vertices, indices, *rect, entry, clip);
+                    emit_gui_sprite(vertices, indices, *rect, entry, *scale, clip);
                 }
             }
         }
@@ -3991,15 +4054,16 @@ impl Frame<'_> {
     }
 
     /// Paint one atlas-backed GUI sprite, nine-slice aware — the software twin
-    /// of [`emit_gui_sprite`]. An atlas that cannot answer for `id` keeps the
-    /// panel swatch instead of painting nothing.
-    fn gui_sprite(&mut self, rect: UiRect, entry: GuiSpriteEntry, id: &str) {
+    /// of [`emit_gui_sprite`], with the same `scale`-sized destination borders.
+    /// An atlas that cannot answer for `id` keeps the panel swatch instead of
+    /// painting nothing.
+    fn gui_sprite(&mut self, rect: UiRect, entry: GuiSpriteEntry, scale: u32, id: &str) {
         let pixels = self.atlas.map(SpritePixels::of).filter(|p| p.is_valid());
         let Some(pixels) = pixels else {
             self.sprite_fallback(rect, id);
             return;
         };
-        for_each_gui_sprite_quad(rect, &entry, |quad, uv| {
+        for_each_gui_sprite_quad(rect, &entry, scale, |quad, uv| {
             self.sprite_quad(pixels, quad, uv, UiColor::rgb(255, 255, 255));
         });
     }
@@ -4365,12 +4429,14 @@ fn rasterize_into(
                     // `icon_fallback_quads`.
                     None => frame.icon_fallback(*rect, item_id),
                 },
-                UiCommand::Sprite { rect, sprite } => {
-                    match atlas.and_then(|carrier| carrier.entry(*sprite).copied()) {
-                        Some(entry) => frame.gui_sprite(*rect, entry, sprite.as_str()),
-                        None => frame.sprite_fallback(*rect, sprite.as_str()),
-                    }
-                }
+                UiCommand::Sprite {
+                    rect,
+                    sprite,
+                    scale,
+                } => match atlas.and_then(|carrier| carrier.entry(*sprite).copied()) {
+                    Some(entry) => frame.gui_sprite(*rect, entry, *scale, sprite.as_str()),
+                    None => frame.sprite_fallback(*rect, sprite.as_str()),
+                },
             }
         }
     }
@@ -4735,6 +4801,159 @@ mod tests {
         assert_eq!(at(0, 8), pattern_texel(0, 4), "stretched left edge");
         // The stretch never smears a corner texel into the middle cell.
         assert_ne!(at(8, 8), pattern_texel(0, 0));
+    }
+
+    /// A 9-slice corner is `border` source texels — one texel per *GUI* pixel,
+    /// not per device pixel — so at GUI scale `s` it must paint `border * s`
+    /// device pixels while its UVs still span exactly those `border` texels.
+    /// Vanilla's `GuiGraphics.blitNineSlice` scales the border by the pose, so a
+    /// 3-texel button corner is 3 px at scale 1, 6 at 2, 9 at 3 and 12 at 4.
+    /// Keeping the destination border at the unscaled texel count is what left
+    /// buttons, sliders, handles and text fields 3–4× paper-thin on a scaled
+    /// GUI, so the assertions fail against that geometry.
+    #[test]
+    fn nine_slice_corners_scale_with_the_gui_scale() {
+        // A whole-atlas 16×16 sprite with a 3-texel border: a corner's UV cut is
+        // `3 / 16` of the sprite's UV span and must not move with the scale.
+        let entry = GuiSpriteEntry {
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            width: 16,
+            height: 16,
+            nine_slice_border: [3, 3, 3, 3],
+        };
+        let corner_uv = 3.0 / 16.0;
+        for scale in 1..=4u32 {
+            let mut quads: Vec<(UiRect, [f32; 4])> = Vec::new();
+            for_each_gui_sprite_quad(UiRect::new(0, 0, 64, 64), &entry, scale, |quad, uv| {
+                quads.push((quad, uv))
+            });
+            assert_eq!(
+                quads.len(),
+                9,
+                "a bordered sprite is nine slices at {scale}"
+            );
+
+            let (top_left, uv_tl) = quads[0];
+            assert_eq!(
+                (top_left.x, top_left.y, top_left.w, top_left.h),
+                (0, 0, 3 * scale, 3 * scale),
+                "the top-left corner paints border * scale at GUI scale {scale}"
+            );
+            assert!(
+                uv_tl[0].abs() < 1e-6 && (uv_tl[2] - corner_uv).abs() < 1e-6,
+                "the corner still samples its three source texels at {scale}: {uv_tl:?}"
+            );
+
+            let (bottom_right, uv_br) = quads[8];
+            let anchor = (64 - 3 * scale) as i32;
+            assert_eq!(
+                (bottom_right.x, bottom_right.y),
+                (anchor, anchor),
+                "the bottom-right corner keeps its anchor at {scale}"
+            );
+            assert_eq!(
+                (bottom_right.w, bottom_right.h),
+                (3 * scale, 3 * scale),
+                "and its border * scale size at {scale}"
+            );
+            assert!(
+                (uv_br[2] - 1.0).abs() < 1e-6 && (uv_br[0] - (1.0 - corner_uv)).abs() < 1e-6,
+                "the bottom-right corner's UVs stay source texels at {scale}: {uv_br:?}"
+            );
+        }
+
+        // The command path carries the scale: `sprite_scaled` at scale 4 tessels
+        // the same 12-px corner the geometry owner computes.
+        let atlas = GuiSpriteAtlas::from_packed(
+            16,
+            16,
+            pattern_atlas(16, 16),
+            vec![(SpriteId::Button, entry)],
+        );
+        let mut list = UiDrawList::new();
+        list.sprite_scaled(UiRect::new(0, 0, 64, 64), SpriteId::Button, 4);
+        let mesh = tessellate_draw_list_full(64, 64, &list, &ItemIconAtlas::default(), &atlas);
+        assert_eq!(mesh.vertices.len(), 9 * 4, "nine slices, one quad each");
+        let quad = &mesh.vertices[..4];
+        assert_eq!(
+            quad[2].position[0] - quad[0].position[0],
+            12.0,
+            "a 3-texel corner is 12 device px at GUI scale 4"
+        );
+        assert_eq!(
+            quad[2].position[1] - quad[0].position[1],
+            12.0,
+            "and 12 device px tall"
+        );
+        // Sprite quads bias `u` by `-4.0` so the shader samples the GUI atlas.
+        assert!((quad[0].uv[0] + 4.0).abs() < 1e-6, "corner U starts at 0");
+        assert!(
+            (quad[2].uv[0] + 4.0 - corner_uv).abs() < 1e-6,
+            "corner U ends three texels in: {}",
+            quad[2].uv[0] + 4.0
+        );
+    }
+
+    /// Vanilla `UnihexProvider$Glyph.getShadowOffset()` is `0.5` where the
+    /// `GlyphInfo` default is `1.0`, so at GUI scale 4 a CJK shadow sits 2
+    /// device px off its glyph while a Latin one sits 4. A full-pixel shift
+    /// detaches the shadow from a half-texel-wide Unifont stroke and ghosts the
+    /// text, and both painters resolve the offset through the same owner.
+    #[test]
+    fn unihex_shadow_sits_half_a_scale_step_off() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        // Pin the `ascii.png` / built-in branch for the Latin half: a sheet a
+        // sibling test installed would change the glyph's box, not its offset.
+        clear_font_atlas();
+
+        // `ascii.png` / the built-in face: one full logical pixel.
+        let mut latin = UiDrawList::new();
+        latin.text_shadowed(0, 0, 4, UiColor::rgb(255, 255, 255), "M");
+        let mesh = tessellate_draw_list(128, 64, &latin);
+        assert_eq!(
+            (quad_lefts(&mesh), quad_tops(&mesh)),
+            (vec![4, 0], vec![4, 0]),
+            "a Latin shadow sits 1.0 * scale = 4 px right and down at scale 4"
+        );
+
+        // Unihex: half a logical pixel, i.e. `0.5 * scale` = 2 px at scale 4.
+        let atlas = crate::font_cjk::GlyphAtlas::load_unifont_hex(UNIFONT_IDEOGRAPH)
+            .expect("synthetic unifont pack");
+        crate::font_cjk::install_external_font(atlas);
+        let mut cjk = UiDrawList::new();
+        cjk.text_shadowed(0, 0, 4, UiColor::rgb(255, 255, 255), "一");
+        let mesh = tessellate_draw_list(128, 64, &cjk);
+        let min_origin = |is_shadow: bool| {
+            mesh.vertices
+                .chunks_exact(4)
+                .filter(|q| (q[0].color[0] < 0.5) == is_shadow)
+                .map(|q| (q[0].position[0].round() as i32, q[0].position[1].round() as i32))
+                .fold((i32::MAX, i32::MAX), |(ax, ay), (bx, by)| (ax.min(bx), ay.min(by)))
+        };
+        assert_eq!(
+            (min_origin(true), min_origin(false)),
+            ((2, 2), (0, 0)),
+            "a CJK shadow sits 0.5 * scale = 2 px right and down at scale 4"
+        );
+
+        // The displacement owner itself, for the scales a GUI can resolve.
+        for scale in 1..=4u32 {
+            assert_eq!(
+                shadow_shift(GlyphSource::Unifont, scale),
+                (scale as f32 * 0.5).round().max(1.0) as i32,
+                "unihex 0.5 * scale at {scale}, never below one device px"
+            );
+            assert_eq!(
+                shadow_shift(GlyphSource::Ascii, scale),
+                scale as i32,
+                "bitmap 1.0 * scale at {scale}"
+            );
+        }
+
+        crate::font_cjk::clear_external_font();
+        clear_text_metrics();
     }
 
     #[test]

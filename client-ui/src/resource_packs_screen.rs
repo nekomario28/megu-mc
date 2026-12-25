@@ -601,7 +601,7 @@ impl ResourcePacksState {
         // opaque stone panel the older layout painted here.
         let bg = megu_core::ui_contract::SpriteId::MenuBackground;
         if atlas.is_some_and(|a| a.has(bg)) {
-            out.sprite(frame.whole(), bg);
+            out.sprite_scaled(frame.whole(), bg, frame.scale);
         } else {
             out.fill_rect(frame.whole(), MENU_BACKDROP);
         }
@@ -657,19 +657,19 @@ impl ResourcePacksState {
         // header rule above the list and the footer rule at its bottom.
         let list_bg = megu_core::ui_contract::SpriteId::MenuListBackground;
         if atlas.is_some_and(|a| a.has(list_bg)) {
-            out.sprite(frame.column_rect(column_x), list_bg);
+            out.sprite_scaled(frame.column_rect(column_x), list_bg, frame.scale);
         } else {
             out.fill_rect(frame.column_rect(column_x), LIST_BACKDROP);
         }
         let hdr_sep = megu_core::ui_contract::SpriteId::HeaderSeparator;
         if atlas.is_some_and(|a| a.has(hdr_sep)) {
-            out.sprite(frame.header_separator(column_x), hdr_sep);
+            out.sprite_scaled(frame.header_separator(column_x), hdr_sep, frame.scale);
         } else {
             out.fill_rect(frame.header_separator(column_x), palette::SEPARATOR);
         }
         let ftr_sep = megu_core::ui_contract::SpriteId::FooterSeparator;
         if atlas.is_some_and(|a| a.has(ftr_sep)) {
-            out.sprite(frame.footer_separator(column_x), ftr_sep);
+            out.sprite_scaled(frame.footer_separator(column_x), ftr_sep, frame.scale);
         } else {
             out.fill_rect(frame.footer_separator(column_x), palette::SEPARATOR);
         }
@@ -836,7 +836,7 @@ impl ResourcePacksState {
                 megu_core::ui_contract::SpriteId::Button
             };
             if atlas.is_some_and(|a| a.has(sprite)) {
-                out.sprite(rect, sprite);
+                out.sprite_scaled(rect, sprite, frame.scale);
             } else {
                 out.fill_rect(
                     rect,

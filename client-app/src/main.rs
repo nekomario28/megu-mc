@@ -191,6 +191,16 @@ fn main() -> ExitCode {
         .clone()
         .or_else(|| std::env::var_os("MEGU_ASSETS_DIR").map(std::path::PathBuf::from))
         .or_else(|| discover_local_assets_dir(&resolved_asset_index, cfg.game_dir.as_deref()));
+    // The probe above is the only place the asset tree is resolved, so it owns
+    // the answer for every consumer: the session reads `cfg.assets_dir` /
+    // `cfg.asset_index`, and a `--assetsDir`-less launch would otherwise hand
+    // it `None` and re-discover (or miss) the same tree a second time.
+    if cfg.assets_dir.is_none() {
+        cfg.assets_dir = resolved_assets_dir.clone();
+    }
+    if cfg.asset_index.is_none() {
+        cfg.asset_index = Some(resolved_asset_index.clone());
+    }
     megu_client::audio_out::install_session_audio_config(
         megu_client::audio_out::AudioSessionConfig {
             sink: cfg.audio_sink.clone(),

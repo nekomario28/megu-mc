@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use megu_client_gpu::vanilla_i18n_data::{
-    VanillaJarDataCatalog, VanillaLanguageTable, VanillaRecipeKind, VanillaTextsAndFonts,
+    discover_vanilla_locales, VanillaJarDataCatalog, VanillaLanguageTable, VanillaRecipeKind,
+    VanillaTextsAndFonts,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -257,4 +258,173 @@ fn loads_localization_texts_fonts_recipes_and_recursive_tags_fail_closed() {
     let malformed_table =
         VanillaLanguageTable::load(&malformed, None, None, "en_us", &[], &[]).unwrap();
     assert_eq!(malformed_table.translate("hello"), None);
+}
+
+/// `pack.mcmeta` is the only owner of the language list: Vanilla's
+/// `LanguageManager` builds one `LanguageInfo` per entry, keeps them in a
+/// `TreeMap` keyed by code (so the menu is sorted by code), and a code whose
+/// `minecraft/lang/<code>.json` the installation does not carry has nothing to
+/// load. Discovery has to reproduce exactly that from the data — a
+/// hand-maintained list drifts the moment Mojang adds a language, and offering a
+/// dead code hands the user a menu entry that translates nothing.
+#[test]
+fn discover_locales_reads_pack_mcmeta_and_skips_missing_languages() {
+    let temp = TempDir::new();
+    let root = temp.path();
+    let assets = root.join("assets");
+    // Five advertised languages; `de_de` deliberately has no lang object, and
+    // `fr_fr` carries no region so the `"<name> (<region>)"` rule has both arms.
+    let pack_mcmeta = r#"{"pack":{"pack_format":34,"description":"Megu locale fixture"},"language":{"en_us":{"name":"English","region":"US"},"ja_jp":{"name":"日本語","region":"日本"},"fr_fr":{"name":"Français"},"ar_sa":{"name":"Arabic","region":"Saudi Arabia","bidirectional":true},"de_de":{"name":"Deutsch","region":"Germany"}}}"#
+        .as_bytes();
+    let ja = r#"{"hello":"こんにちは"}"#.as_bytes();
+    let fr = r#"{"hello":"Bonjour"}"#.as_bytes();
+    let ar = r#"{"hello":"مرحبا"}"#.as_bytes();
+    let meta_hash = write_asset(&assets, pack_mcmeta);
+    let ja_hash = write_asset(&assets, ja);
+    let fr_hash = write_asset(&assets, fr);
+    let ar_hash = write_asset(&assets, ar);
+    let indexes = assets.join("indexes/17.json");
+    fs::create_dir_all(indexes.parent().unwrap()).unwrap();
+    let index = format!(
+        r#"{{"objects":{{
+            "pack.mcmeta":{{"hash":"{meta_hash}","size":{meta_size}}},
+            "minecraft/lang/ja_jp.json":{{"hash":"{ja_hash}","size":{ja_size}}},
+            "minecraft/lang/fr_fr.json":{{"hash":"{fr_hash}","size":{fr_size}}},
+            "minecraft/lang/ar_sa.json":{{"hash":"{ar_hash}","size":{ar_size}}}
+        }}}}"#,
+        meta_size = pack_mcmeta.len(),
+        ja_size = ja.len(),
+        fr_size = fr.len(),
+        ar_size = ar.len(),
+    );
+    fs::write(&indexes, index).unwrap();
+
+    let locales = discover_vanilla_locales(None, Some(&assets), Some("17"));
+    let codes: Vec<&str> = locales.iter().map(|meta| meta.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        ["ar_sa", "en_us", "fr_fr", "ja_jp"],
+        "sorted by code, and `de_de` has no lang object to load"
+    );
+    let ar_sa = locales
+        .iter()
+        .find(|meta| meta.code == "ar_sa")
+        .expect("ar_sa is advertised and installed");
+    assert_eq!(ar_sa.display_name(), "Arabic (Saudi Arabia)");
+    assert!(
+        ar_sa.bidirectional,
+        "`bidirectional` comes from pack.mcmeta, not from the code"
+    );
+    assert_eq!(
+        locales
+            .iter()
+            .find(|meta| meta.code == "en_us")
+            .expect("en_us is always available")
+            .display_name(),
+        "English (US)"
+    );
+    assert_eq!(
+        locales
+            .iter()
+            .find(|meta| meta.code == "ja_jp")
+            .expect("ja_jp is installed")
+            .display_name(),
+        "日本語 (日本)"
+    );
+    assert_eq!(
+        locales
+            .iter()
+            .find(|meta| meta.code == "fr_fr")
+            .expect("fr_fr is installed")
+            .display_name(),
+        "Français",
+        "an empty region prints the bare name, like LanguageInfo.toComponent"
+    );
+    assert!(
+        locales
+            .iter()
+            .filter(|meta| meta.code != "ar_sa")
+            .all(|meta| !meta.bidirectional),
+        "no other entry declared the flag: {:?}",
+        locales
+            .iter()
+            .filter(|meta| meta.bidirectional)
+            .map(|meta| meta.code.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // The game JAR is the other layer that owns `pack.mcmeta` and the lang
+    // files; with no assets store, only the JAR's own files count.
+    let jar = root.join("1.21.1.jar");
+    fs::write(
+        &jar,
+        stored_zip(&[
+            ("pack.mcmeta", pack_mcmeta),
+            ("assets/minecraft/lang/en_us.json", br#"{"hello":"Hello"}"#),
+            ("assets/minecraft/lang/ja_jp.json", ja),
+        ]),
+    )
+    .unwrap();
+    let from_jar = discover_vanilla_locales(Some(&jar), None, None);
+    let jar_codes: Vec<&str> = from_jar.iter().map(|meta| meta.code.as_str()).collect();
+    assert_eq!(
+        jar_codes,
+        ["en_us", "ja_jp"],
+        "`fr_fr`, `ar_sa` and `de_de` have no file in this JAR"
+    );
+    assert_eq!(
+        from_jar[0].display_name(),
+        "English (US)",
+        "the display name still comes from pack.mcmeta"
+    );
+
+    // Nothing bootstrapable: the caller keeps its own fallback list rather than
+    // an `en_us`-only menu built from nothing.
+    assert!(discover_vanilla_locales(None, None, None).is_empty());
+}
+
+/// The session translator installs the whole map, so `translations()` has to
+/// carry the English fallback keys *and* the requested locale's overrides —
+/// Vanilla's layer order, last wins. A getter that exposed only the requested
+/// locale's own file would silently drop every key that locale does not
+/// translate.
+#[test]
+fn translations_expose_the_english_fallback_under_locale_overrides() {
+    let temp = TempDir::new();
+    let root = temp.path();
+    let jar = root.join("1.21.1.jar");
+    fs::write(
+        &jar,
+        stored_zip(&[
+            (
+                "assets/minecraft/lang/en_us.json",
+                br#"{"a":"A-en","b":"B-en","c":"C-en"}"#,
+            ),
+            (
+                "assets/minecraft/lang/ja_jp.json",
+                br#"{"a":"A-ja","c":"C-ja"}"#,
+            ),
+        ]),
+    )
+    .unwrap();
+    let table = VanillaLanguageTable::load(&jar, None, None, "ja_jp", &[], &[]).unwrap();
+    assert_eq!(table.locale(), "ja_jp");
+    let map = table.translations();
+    assert_eq!(
+        map.get("a").map(String::as_str),
+        Some("A-ja"),
+        "locale wins"
+    );
+    assert_eq!(
+        map.get("c").map(String::as_str),
+        Some("C-ja"),
+        "locale wins"
+    );
+    assert_eq!(
+        map.get("b").map(String::as_str),
+        Some("B-en"),
+        "an untranslated key keeps its English fallback"
+    );
+    assert_eq!(map.len(), 3);
+    assert_eq!(table.translate("b"), Some("B-en"));
 }

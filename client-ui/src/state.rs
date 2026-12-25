@@ -1911,6 +1911,10 @@ pub struct UiSettings {
     /// compatibility — `ja_jp` maps to `Japanese`, `en_us` to
     /// `English`, every other locale reports `Auto`.
     pub locale: BuiltinLocale,
+    /// Full Vanilla locale code (covering all 145 official `pack.mcmeta`
+    /// locales such as `"en_gb"`, `"uk_ua"`, `"tok"`, `"lol_us"`). When
+    /// `None`, falls back to [`Self::locale`] / [`Self::language`].
+    pub locale_code: Option<String>,
     /// Visual-style preset and the four OFF/ON experience toggles.
     pub visual: VisualStyleSettings,
     /// The vanilla `Options` fields owned by the five options
@@ -1947,6 +1951,7 @@ impl Default for UiSettings {
             fair_play: FairPlaySettings::default(),
             language: LanguageSetting::Auto,
             locale: BuiltinLocale::EnUs,
+            locale_code: None,
             visual: VisualStyleSettings::default(),
             vanilla: VanillaOptions::default(),
             custom_skin_path: None,
@@ -2058,13 +2063,19 @@ impl UiSettings {
                     }
                 }
                 "lang" => {
-                    if let Some(locale) = megu_core::i18n::parse_locale_code(value) {
-                        self.locale = locale;
-                        self.language = match locale {
-                            BuiltinLocale::EnUs => LanguageSetting::English,
-                            BuiltinLocale::JaJp => LanguageSetting::Japanese,
-                            _ => LanguageSetting::Auto,
-                        };
+                    if let Some(code) = normalize_locale_code(value) {
+                        self.locale_code = Some(code.clone());
+                        if let Some(locale) = megu_core::i18n::parse_locale_code(&code) {
+                            self.locale = locale;
+                            self.language = match locale {
+                                BuiltinLocale::EnUs => LanguageSetting::English,
+                                BuiltinLocale::JaJp => LanguageSetting::Japanese,
+                                _ => LanguageSetting::Auto,
+                            };
+                        } else {
+                            self.locale = BuiltinLocale::EnUs;
+                            self.language = LanguageSetting::Auto;
+                        }
                         applied = true;
                     }
                 }
@@ -2113,7 +2124,20 @@ impl UiSettings {
         for (key, value) in crate::vanilla_options::megu_voice_options_txt_lines(&self.audio) {
             body = options_txt_upsert(&body, &key, &value);
         }
-        options_txt_upsert(&body, "lang", self.locale.code())
+        options_txt_upsert(&body, "lang", self.active_locale_code())
+    }
+
+    /// Canonical lowercase Vanilla locale code (`"en_us"`, `"ja_jp"`, `"uk_ua"`, ...).
+    pub fn active_locale_code(&self) -> &str {
+        if let Some(code) = self.locale_code.as_deref() {
+            if !code.is_empty() {
+                return code;
+            }
+        }
+        if self.locale == BuiltinLocale::EnUs && self.language == LanguageSetting::Japanese {
+            return "ja_jp";
+        }
+        self.locale.code()
     }
 
     pub fn set_fov_deg(&mut self, value: u16) {
@@ -2560,7 +2584,11 @@ impl SettingsTransaction {
             K::FpHostAntiFullbright => {
                 current.fair_play.host_anti_fullbright == opened.fair_play.host_anti_fullbright
             }
-            K::Language => current.language == opened.language && current.locale == opened.locale,
+            K::Language => {
+                current.language == opened.language
+                    && current.locale == opened.locale
+                    && current.locale_code == opened.locale_code
+            }
         }
     }
 
@@ -2770,6 +2798,7 @@ impl SettingsTransaction {
             K::Language => {
                 current.language = opened.language;
                 current.locale = opened.locale;
+                current.locale_code = opened.locale_code.clone();
             }
         }
     }
@@ -5550,11 +5579,102 @@ pub fn parse_server_address(text: &str) -> Option<(String, u16)> {
     }
 }
 
+/// One selectable entry in Vanilla 1.21.1 `LanguageSelectScreen`: seeded from
+/// the 16 built-in locales at boot and replaced by all installed Vanilla
+/// `pack.mcmeta` languages (145 locales) once local Minecraft assets are
+/// discovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailableLocale {
+    /// Canonical lowercase Vanilla locale code (e.g. `"en_us"`, `"ja_jp"`, `"uk_ua"`).
+    pub code: String,
+    /// Vanilla `LanguageInfo.toComponent()` display name (`"<name> (<region>)"`).
+    pub display_name: String,
+}
+
+impl AvailableLocale {
+    /// Default built-in locale entries used before local Vanilla assets load.
+    pub fn builtin_defaults() -> Vec<Self> {
+        ALL_BUILTIN_LOCALES
+            .iter()
+            .map(|locale| Self {
+                code: locale.code().to_owned(),
+                display_name: locale.native_name().to_owned(),
+            })
+            .collect()
+    }
+}
+
+/// Validate a Vanilla lowercase `lang` code (`en_us`, `ja_jp`, `zlm_arab`, `tok`, ...).
+pub fn normalize_locale_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())))
+    .then(|| trimmed.to_ascii_lowercase())
+}
+
+/// Format Vanilla `%s`, indexed `%1$s`, and escaped `%%` placeholders.
+pub fn format_vanilla_translation(pattern: &str, args: &[&str]) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let b = pattern.as_bytes();
+    let mut i = 0;
+    let mut sequential = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            let c = pattern[i..].chars().next().unwrap_or('\u{fffd}');
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'%') {
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut idx = None;
+        let digits = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digits && b.get(j) == Some(&b'$') {
+            idx = std::str::from_utf8(&b[digits..j])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|v| v.checked_sub(1));
+            j += 1;
+        }
+        if b.get(j) == Some(&b's') {
+            let a = idx.unwrap_or_else(|| {
+                let x = sequential;
+                sequential += 1;
+                x
+            });
+            if let Some(value) = args.get(a) {
+                out.push_str(value);
+            } else {
+                out.push_str(&pattern[i..=j]);
+            }
+            i = j + 1;
+        } else {
+            out.push('%');
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The whole client UI state machine.
 #[derive(Clone, Debug)]
 pub struct UiState {
     /// Runtime-provided vanilla or mod translation overrides.
     pub translations: HashMap<String, String>,
+    /// Selectable locales shown in `LanguageSelectScreen` (all 145 Vanilla
+    /// `pack.mcmeta` languages once local assets are discovered; defaults to
+    /// the 16 built-ins).
+    pub available_locales: Vec<AvailableLocale>,
     pub creative_inventory: crate::creative_screen::CreativeInventoryState,
     pub bed_sleep_overlay: Option<crate::gameplay_screens::BedSleepOverlay>,
     pub book_editor: Option<crate::gameplay_screens::BookEditorState>,
@@ -5804,6 +5924,7 @@ impl Default for UiState {
         keybinds.register_mods(&megu_keybind_descriptors());
         Self {
             translations: HashMap::new(),
+            available_locales: AvailableLocale::builtin_defaults(),
             creative_inventory: crate::creative_screen::CreativeInventoryState::default(),
             bed_sleep_overlay: None,
             book_editor: None,
@@ -5946,11 +6067,32 @@ impl UiState {
         self.translations = map;
     }
 
+    /// Replace the selectable language list (e.g. with all 145 Vanilla 1.21.1
+    /// languages discovered from `pack.mcmeta`). Ignores empty lists so the
+    /// built-in fallback never disappears.
+    pub fn set_available_locales(&mut self, locales: Vec<AvailableLocale>) {
+        if !locales.is_empty() {
+            self.available_locales = locales;
+        }
+    }
+
     pub fn translate<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
         self.translations
             .get(key)
             .map(String::as_str)
             .unwrap_or(fallback)
+    }
+
+    /// Translate `key` (falling back to `fallback`) and substitute Vanilla
+    /// `%s` / `%1$s` / `%%` placeholders.
+    pub fn translate_fmt(&self, key: &str, fallback: &str, args: &[&str]) -> String {
+        let pattern = self.translate(key, fallback);
+        format_vanilla_translation(pattern, args)
+    }
+
+    /// Active Vanilla locale code (all 145 `pack.mcmeta` languages supported).
+    pub fn active_locale_code(&self) -> &str {
+        self.settings.active_locale_code()
     }
 
     pub fn new() -> Self {
@@ -5978,6 +6120,14 @@ impl UiState {
     /// [`LanguageSetting`]: `Japanese` renders `Ja` exactly as before,
     /// and a directly selected `ja_jp` locale does too.
     pub fn lang(&self) -> UiLang {
+        if let Some(code) = self.settings.locale_code.as_deref() {
+            if code == "ja_jp" {
+                return UiLang::Ja;
+            }
+            if code != "en_us" {
+                return UiLang::En;
+            }
+        }
         if self.settings.locale == BuiltinLocale::JaJp
             || self.settings.language == LanguageSetting::Japanese
         {
@@ -5987,10 +6137,35 @@ impl UiState {
         }
     }
 
+    /// Select any Vanilla locale code (including all 145 `pack.mcmeta`
+    /// languages), keeping `settings.locale`, `settings.language`, and any
+    /// loaded `i18n_catalog` synchronized.
+    pub fn set_locale_code(&mut self, code: &str) {
+        let Some(norm) = normalize_locale_code(code) else {
+            return;
+        };
+        self.settings.locale_code = Some(norm.clone());
+        if let Some(locale) = megu_core::i18n::parse_locale_code(&norm) {
+            self.settings.locale = locale;
+            self.settings.language = match locale {
+                BuiltinLocale::EnUs => LanguageSetting::English,
+                BuiltinLocale::JaJp => LanguageSetting::Japanese,
+                _ => LanguageSetting::Auto,
+            };
+        } else {
+            self.settings.locale = BuiltinLocale::EnUs;
+            self.settings.language = LanguageSetting::Auto;
+        }
+        if let Some(catalog) = &mut self.i18n_catalog {
+            let _ = catalog.set_locale(&norm);
+        }
+    }
+
     /// Select one of the 16 built-in locales directly, keeping the
     /// legacy [`LanguageSetting`] and any external pack in sync.
     pub fn set_locale(&mut self, locale: BuiltinLocale) {
         self.settings.locale = locale;
+        self.settings.locale_code = Some(locale.code().to_owned());
         self.settings.language = match locale {
             BuiltinLocale::EnUs => LanguageSetting::English,
             BuiltinLocale::JaJp => LanguageSetting::Japanese,
@@ -6004,19 +6179,20 @@ impl UiState {
 
     /// Mirror the selected locale into `recipe_browser.active_locale`.
     ///
-    /// `BuiltinLocale::code` is already the lowercase `xx_yy` form the
+    /// `active_locale_code` is already the lowercase `xx_yy` form the
     /// browser keys its localization tables by, so the render path needs
     /// neither `to_ascii_lowercase` nor a fresh `String` every frame: a
     /// steady frame compares only, and a real locale change rewrites the
     /// existing buffer in place.
     fn sync_recipe_browser_locale(&mut self) {
-        let code = self.settings.locale.code();
+        let code = self.settings.active_locale_code();
         if self.recipe_browser.active_locale.as_str() == code {
             return;
         }
+        let code = code.to_owned();
         let active = &mut self.recipe_browser.active_locale;
         active.clear();
-        active.push_str(code);
+        active.push_str(&code);
     }
 
     /// Detect the OS locale and apply it as the player's language
@@ -6046,10 +6222,16 @@ impl UiState {
     pub fn language_display_name(&self) -> String {
         if self.settings.language == LanguageSetting::Auto
             && self.settings.locale == BuiltinLocale::EnUs
+            && self.settings.locale_code.is_none()
         {
             tr(self.lang(), "Auto", "自動").to_string()
         } else {
-            self.settings.locale.native_name().to_string()
+            let code = self.active_locale_code();
+            self.available_locales
+                .iter()
+                .find(|entry| entry.code == code)
+                .map(|entry| entry.display_name.clone())
+                .unwrap_or_else(|| self.settings.locale.native_name().to_string())
         }
     }
 
@@ -6060,9 +6242,13 @@ impl UiState {
     /// so `Auto → English → Japanese → Auto` still takes three clicks.
     fn cycle_language(&mut self, dir: i32) {
         // Step 0 is the Auto stop; steps 1..=16 index ALL_BUILTIN_LOCALES.
-        let step: i32 = match (self.settings.language, self.settings.locale) {
-            (LanguageSetting::Auto, BuiltinLocale::EnUs) => 0,
-            (_, locale) => {
+        let step: i32 = match (
+            self.settings.language,
+            self.settings.locale,
+            self.settings.locale_code.as_deref(),
+        ) {
+            (LanguageSetting::Auto, BuiltinLocale::EnUs, None) => 0,
+            (_, locale, _) => {
                 1 + ALL_BUILTIN_LOCALES
                     .iter()
                     .position(|&l| l == locale)
@@ -6073,6 +6259,7 @@ impl UiState {
         if next == 0 {
             self.settings.language = LanguageSetting::Auto;
             self.settings.locale = BuiltinLocale::EnUs;
+            self.settings.locale_code = None;
             if let Some(catalog) = &mut self.i18n_catalog {
                 let _ = catalog.set_locale("en_us");
             }
@@ -6760,7 +6947,7 @@ impl UiState {
             // Vanilla-only pages never appear in MeguTabbed; fallback bounds
             // remain safe for any programmatic state transition.
             SettingsTab::Language => {
-                let locales = ALL_BUILTIN_LOCALES.len() as i32;
+                let locales = self.available_locales.len() as i32;
                 let list_bottom = OPT_FIRST_ROW_Y + locales * OPT_LANG_ROW_H + OPT_ROW_INSET;
                 list_bottom + OPT_ROW_INSET + OPT_ROW_PITCH + line_row
             }
@@ -6813,7 +7000,7 @@ impl UiState {
             // vanilla font toggles (`forceUnicodeFont`, `japaneseGlyphVariants`).
             VanillaPage::Language => {
                 OPT_SUB_FIRST_ROW_Y
-                    + ALL_BUILTIN_LOCALES.len() as i32 * OPT_LANG_ROW_H
+                    + self.available_locales.len() as i32 * OPT_LANG_ROW_H
                     + OPT_ROW_INSET
                     + OPT_ROW_H
             }
@@ -8713,10 +8900,11 @@ impl UiState {
                     Vec::new()
                 }
             }
-            WidgetId::LanguageLocale(index) => match ALL_BUILTIN_LOCALES.get(index) {
-                Some(&locale) => {
+            WidgetId::LanguageLocale(index) => match self.available_locales.get(index) {
+                Some(entry) => {
+                    let code = entry.code.clone();
                     let prior = self.settings.clone();
-                    self.set_locale(locale);
+                    self.set_locale_code(&code);
                     if self.settings == prior {
                         Vec::new()
                     } else {

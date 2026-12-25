@@ -5365,6 +5365,12 @@ pub struct LiveSession {
     /// Pose captured by the previous `step_tactile_frame`, used to derive
     /// camera micro-physics velocities from the live pose stream.
     tactile_last_pose: Option<PlayerPose>,
+    /// Seconds since [`Self::tactile_last_pose`] last moved — the interval
+    /// the latched velocity was measured over.
+    tactile_pose_age: f32,
+    /// Velocity latched from the last pose move, held across the sub-tick
+    /// frames between physics ticks.
+    tactile_camera_velocity: (f32, f32),
     /// Landing impulse queued by `on_footstep_or_landing`, consumed by
     /// the next `step_tactile_frame` camera-dip step.
     tactile_landing_impulse: f32,
@@ -5434,6 +5440,11 @@ pub struct LiveSession {
     /// on [`Self::lod_column_content_revision`] so a stored frame that did not
     /// change never re-meshes.
     lod_frame_column_revisions: HashMap<(i32, i32), u64>,
+    /// Moves every time the set of columns backed by full-detail geometry
+    /// changes — an off-thread lane mesh published, a synchronous rebuild
+    /// landed, a section/column unloaded, or the dimension reset. See
+    /// [`Self::lod_full_detail_epoch`].
+    lod_full_detail_epoch: u64,
     /// World mutation epoch the last LOD pass ran at — the gate that makes a
     /// steady frame zero work instead of a per-column revision sweep.
     lod_sync_epoch: Option<u64>,
@@ -6545,6 +6556,8 @@ impl LiveSession {
             listener_submerged: false,
             tactile_event_tick: 0,
             tactile_last_pose: None,
+            tactile_pose_age: 0.0,
+            tactile_camera_velocity: (0.0, 0.0),
             tactile_landing_impulse: 0.0,
             last_motion_delta: [0.0; 2],
             prefetch_arrival_ring: BTreeMap::new(),
@@ -6567,6 +6580,7 @@ impl LiveSession {
             lod_column_revisions: HashMap::new(),
             lod_dirty_columns: BTreeSet::new(),
             lod_frame_column_revisions: HashMap::new(),
+            lod_full_detail_epoch: 0,
             lod_sync_epoch: None,
             lod_frames_accepted: 0,
             lod_frames_rejected: 0,
@@ -8396,33 +8410,75 @@ impl LiveSession {
 
     /// Sideways/vertical camera velocity (blocks/sec) derived from the
     /// live pose stream: sideways is the horizontal delta projected onto
-    /// the camera-right axis, vertical is `dy/dt`. `(0, 0)` on the first
-    /// frame, a degenerate `dt`, or a teleport-pop delta (> 4 blocks).
+    /// the camera-right axis, vertical is the vertical delta per second over
+    /// the tick that produced it. `(0, 0)` on the first frame, a degenerate
+    /// `dt`, or a teleport-pop delta (> 4 blocks).
+    ///
+    /// The pose only moves on a physics tick, so the velocity is measured
+    /// over the interval that produced the delta — the tick period in the
+    /// normal case — and then *latched*: a frame between ticks reports the
+    /// last tick's velocity instead of `delta / frame_dt`, which would be a
+    /// 16x spike on tick frames and zero on every other one. Past one tick of
+    /// stillness the latch decays exponentially, so a stopped player settles
+    /// instead of keeping a stale push.
     fn tactile_camera_velocities(&mut self, dt_sec: f32) -> (f32, f32) {
-        let pose = self.pose;
-        let previous = self.tactile_last_pose;
-        self.tactile_last_pose = pose;
-        let (Some(pose), Some(previous)) = (pose, previous) else {
-            return (0.0, 0.0);
-        };
-        if !dt_sec.is_finite() || dt_sec <= 1.0e-3 {
-            return (0.0, 0.0);
+        /// The 20 Hz physics period the pose advances at.
+        const TICK_SEC: f32 = 0.05;
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.tactile_camera_velocity;
         }
         let dt = dt_sec.min(0.25);
+        let Some(pose) = self.pose else {
+            self.tactile_last_pose = None;
+            self.tactile_pose_age = 0.0;
+            self.tactile_camera_velocity = (0.0, 0.0);
+            return (0.0, 0.0);
+        };
+        let previous = self.tactile_last_pose.replace(pose);
+        let age = self.tactile_pose_age;
+        let Some(previous) = previous else {
+            // First sample: nothing to differentiate against yet.
+            self.tactile_pose_age = 0.0;
+            self.tactile_camera_velocity = (0.0, 0.0);
+            return (0.0, 0.0);
+        };
         let dx = (pose.feet[0] - previous.feet[0]) as f32;
         let dy = (pose.feet[1] - previous.feet[1]) as f32;
         let dz = (pose.feet[2] - previous.feet[2]) as f32;
+        let moved = dx != 0.0 || dy != 0.0 || dz != 0.0;
+        if !moved {
+            self.tactile_pose_age = (age + dt).min(1.0);
+            // Hold the tick's velocity for one interval, then let it decay so
+            // a stationary player's camera settles.
+            let idle = (self.tactile_pose_age - TICK_SEC).max(0.0);
+            let decay = (-idle / TICK_SEC).exp();
+            self.tactile_camera_velocity = (
+                self.tactile_camera_velocity.0 * decay,
+                self.tactile_camera_velocity.1 * decay,
+            );
+            return self.tactile_camera_velocity;
+        }
         if !dx.is_finite()
             || !dy.is_finite()
             || !dz.is_finite()
             || dx * dx + dy * dy + dz * dz > 16.0
         {
+            // A teleport pop is not a velocity: drop the latch rather than
+            // turning a 30-block jump into a camera impulse.
+            self.tactile_pose_age = 0.0;
+            self.tactile_camera_velocity = (0.0, 0.0);
             return (0.0, 0.0);
         }
+        // The interval that produced the delta: the tick it landed on, or the
+        // several ticks one slow frame swallowed.
+        let interval = (age + dt).max(TICK_SEC);
         // MC yaw 0 faces +Z; the camera-right axis is (-cos(yaw), -sin(yaw)).
         let yaw = pose.yaw.to_radians();
-        let strafe_vel = -(dx * yaw.cos() + dz * yaw.sin()) / dt;
-        (strafe_vel, dy / dt)
+        let strafe_vel = -(dx * yaw.cos() + dz * yaw.sin()) / interval;
+        let vertical_vel = dy / interval;
+        self.tactile_pose_age = 0.0;
+        self.tactile_camera_velocity = (strafe_vel, vertical_vel);
+        self.tactile_camera_velocity
     }
 
     /// Deterministic event-seed counter for the `on_*` emit paths: same
@@ -8767,6 +8823,11 @@ impl LiveSession {
             Err(_) => {}
         }
         self.mesh_build_ms_last_poll = mesh_phase_start.elapsed().as_secs_f64() * 1000.0;
+        if p0_rebuilt != 0 || ordered_rebuilt != 0 {
+            // Freshly published world meshes are full-detail geometry: an LOD
+            // summary that still covers their columns has to be retired.
+            self.bump_lod_full_detail_epoch();
+        }
         if self.lazy_cave_meshing {
             // Fresh meshes carry newly measured protrusion metadata that
             // can extend the renderer's reachable set — recompute the
@@ -8883,12 +8944,23 @@ impl LiveSession {
         }
     }
 
+    /// Note that the set of columns backed by full-detail geometry moved.
+    /// Every [`Self::lod_full_detail_epoch`] reader compares the counter
+    /// against its own copy, so a producer never has to reason about which
+    /// column it just published.
+    fn bump_lod_full_detail_epoch(&mut self) {
+        self.lod_full_detail_epoch = self.lod_full_detail_epoch.wrapping_add(1);
+    }
+
     /// Record an `external_sections` insert/replace for the renderer
     /// delta stream and bump the revision the sync gates on.
     fn mark_external_upsert(&mut self, coord: SectionCoord) {
         self.external_sections_rev = self.external_sections_rev.wrapping_add(1);
         self.external_section_delta.removals.remove(&coord);
         self.external_section_delta.upserts.insert(coord);
+        // A lane-built section is full-detail geometry the world cache never
+        // sees, so an LOD summary over its column must be retired.
+        self.bump_lod_full_detail_epoch();
     }
 
     /// Record an `external_sections` removal — latest write wins, so a
@@ -8897,6 +8969,7 @@ impl LiveSession {
         self.external_sections_rev = self.external_sections_rev.wrapping_add(1);
         self.external_section_delta.upserts.remove(&coord);
         self.external_section_delta.removals.insert(coord);
+        self.bump_lod_full_detail_epoch();
     }
 
     /// Record a wholesale `external_sections` clear — supersedes every
@@ -8906,6 +8979,7 @@ impl LiveSession {
         self.external_section_delta.upserts.clear();
         self.external_section_delta.removals.clear();
         self.external_section_delta.cleared = true;
+        self.bump_lod_full_detail_epoch();
     }
 
     /// Insert or replace an external section payload, recording the
@@ -9623,12 +9697,61 @@ impl LiveSession {
     /// `Entity.walkDist` (`+= 0.6 × horizontal distance`) and
     /// `LivingEntity.strideDistance` (`+= (min(0.1, speed) - stride) × 0.4`).
     /// The hand bob keeps its own phase; this pair is the camera's.
+    ///
+    /// `LivingEntity.aiStep` gates the stride's target speed:
+    /// `f = (onGround && !isDeadOrDying && !isSwimming) ? min(0.1, speed) : 0`,
+    /// so a jumping, swimming or creative-flying tick chases `0` and the
+    /// camera bob decays out smoothly instead of swinging through the arc.
+    /// The two flying states are listed explicitly because a flyer hugging the
+    /// ground still reads `onGround` — the pose, not the contact, is what
+    /// vanilla un-bobs. `walkDist` itself is the entity's distance
+    /// accumulator: it feeds the limb swing, keeps advancing whatever the
+    /// state, and therefore stays ungated.
     fn advance_walk_bob_facts(&mut self, horizontal_distance: f32) {
         if !horizontal_distance.is_finite() || horizontal_distance < 0.0 {
             return;
         }
         self.walk_distance += horizontal_distance * 0.6;
-        self.stride_distance += (horizontal_distance.min(0.1) - self.stride_distance) * 0.4;
+        let striding = self.physics_state.on_ground
+            && !self.physics_state.swimming
+            && !self.physics_state.is_creative_flying
+            && !self.physics_state.elytra_flying;
+        let speed = if striding {
+            horizontal_distance.min(0.1)
+        } else {
+            0.0
+        };
+        self.stride_distance += (speed - self.stride_distance) * 0.4;
+    }
+
+    /// This frame's eye height: the pose value [`Self::local_eye_height`]
+    /// interpolated across the 20 Hz tick with the physics accumulator, so a
+    /// sneak/swim/crawl transition moves the eye at the rate the pose does and
+    /// a mid-tick frame never reads a stale tick boundary.
+    pub fn eye_height(&self) -> f32 {
+        if self.is_sleeping() {
+            return PlayerPoseKind::Sleeping.dimensions().eye_height;
+        }
+        const STEP: f32 = 0.05;
+        let alpha = (self.physics_accumulator / STEP).clamp(0.0, 1.0);
+        self.prev_eye_height + (self.eye_height - self.prev_eye_height) * alpha
+    }
+
+    /// Snap the frame interpolation onto `pose` — the `0x40` player-position
+    /// sync (`ClientPacketListener.handleMovePlayer` → `Entity.absMoveTo`),
+    /// which rewrites the previous tick's position and rotation so the next
+    /// frame draws the authoritative pose exactly instead of sweeping toward
+    /// it from where the server last saw the player.
+    ///
+    /// Only the pose pair moves. Vanilla leaves `walkDist`,
+    /// `strideDistance` and the pose eye height untouched on a position
+    /// packet, so a server correction must not wipe the walk-bob facts the way
+    /// [`Self::reset_physics_interpolation`] does for a fresh `LocalPlayer` or
+    /// a dimension change.
+    fn snap_pose_interpolation(&mut self, feet: [f64; 3], yaw: f32, pitch: f32) {
+        let pose = PlayerPose { feet, yaw, pitch };
+        self.pose = Some(pose);
+        self.prev_pose = Some(pose);
     }
 
     fn reset_physics_interpolation(&mut self) {
@@ -16148,7 +16271,6 @@ impl LiveSession {
                         pose.feet[2] - previous.feet[2],
                     ];
                 }
-                self.pose = Some(pose);
                 self.camera_sync = Some(pose);
                 self.physics_state.pos = pose.feet;
                 self.physics_state.vel = [0.0; 3];
@@ -16158,7 +16280,12 @@ impl LiveSession {
                 self.physics_state.eye_in_water = false;
                 self.physics_state.swimming = false;
                 self.physics_state.fall_distance = 0.0;
-                self.reset_physics_interpolation();
+                // `handleMovePlayer` → `Entity.absMoveTo`: the packet moves the
+                // pose, not the walk facts. A full
+                // `reset_physics_interpolation` here would snap `eye_height`
+                // back to standing and restart the bob on every server
+                // correction, which vanilla never does.
+                self.snap_pose_interpolation(pose.feet, pose.yaw, pose.pitch);
                 self.was_on_ground = false;
                 self.was_submerged = false;
                 self.fall_velocity_y = 0.0;
@@ -16218,6 +16345,9 @@ impl LiveSession {
                     self.offthread_candidates.remove(&coord);
                     self.remove_external_section(coord);
                 }
+                // World meshes of the unloaded column die with the chunk, so
+                // the full-detail set moved even when no external entry did.
+                self.bump_lod_full_detail_epoch();
                 self.mark_chunk_column_dirty(cx, cz);
                 self.terrain_dirty = true;
             }
@@ -18114,37 +18244,70 @@ impl LiveSession {
             ^ u64::try_from(self.world.columns.len()).unwrap_or(u64::MAX)
     }
 
-    /// One column's LOD identity: the fold of its sections' mesh revisions.
+    /// One column's LOD identity: the fold of its sections' mesh revisions
+    /// and off-thread content epochs.
+    ///
+    /// The world revision only moves when `MeshCache` rebuilds a section
+    /// itself; a section meshed on the `SectionMesh` lane publishes into
+    /// [`Self::external_sections`] and leaves it untouched, so the lane's
+    /// content epoch has to ride the same fold or a lane-meshed column would
+    /// keep reporting its pre-mesh identity.
     fn column_mesh_revision(&self, cx: i32, cz: i32, min_section: i32) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for index in 0..self.world.dimension.section_count() {
             let sy = min_section.saturating_add(i32::try_from(index).unwrap_or(i32::MAX));
-            let revision = self
-                .world
-                .section_mesh_revision(SectionCoord(cx, sy, cz))
-                .unwrap_or(0);
+            let coord = SectionCoord(cx, sy, cz);
+            let revision = self.world.section_mesh_revision(coord).unwrap_or(0);
             hash = (hash ^ revision).wrapping_mul(0x0000_0100_0000_01b3);
+            let epoch = self.section_mesh_lane.epoch_of(coord);
+            hash = (hash ^ epoch).wrapping_mul(0x0000_0100_0000_01b3);
         }
         hash
+    }
+
+    /// Whether one section already carries full-detail geometry, whatever
+    /// producer built it.
+    ///
+    /// Two lanes publish a section mesh, and each owns exactly one fact:
+    ///
+    /// * the synchronous `MeshCache` rebuild registers
+    ///   `WorldState::section_render_meta` when it writes the mesh, and the
+    ///   descriptor survives both the post-upload CPU release and a later
+    ///   dirty mark (only a full unload drops it);
+    /// * the off-thread `SectionMesh` lane publishes into
+    ///   [`Self::external_sections`] without ever touching the world cache.
+    ///
+    /// Reading only the world call every lane-meshed column unmeshed and let
+    /// its flat LOD summary draw over the real mesh.
+    fn section_has_full_detail_geometry(&self, coord: SectionCoord) -> bool {
+        self.world.section_render_meta(coord).is_some()
+            || self.external_sections.contains_key(&coord)
+    }
+
+    /// Moves every time the set of columns backed by full-detail geometry
+    /// changes: an off-thread lane mesh published, a synchronous rebuild
+    /// landed, a section or column unloaded, or the dimension reset. A renderer
+    /// that caches [`Self::active_full_detail_columns`] compares this counter
+    /// instead of re-deriving the per-column set on a steady frame.
+    pub fn lod_full_detail_epoch(&self) -> u64 {
+        self.lod_full_detail_epoch
     }
 
     /// Chunk columns the full-detail section meshes currently cover — the
     /// `loaded_full` set `LodManager::active_lod_columns` needs so a coarse
     /// summary is never drawn over terrain the regular meshes already render.
     ///
-    /// A column counts once any of its sections has a rebuilt mesh
-    /// (`WorldState::section_render_meta`, which survives the CPU-copy
-    /// release), so a fully meshed column costs one lookup per section until
-    /// the first hit.
+    /// A column counts once any of its sections carries full-detail geometry
+    /// from either mesh producer (see
+    /// [`Self::section_has_full_detail_geometry`]), so a fully meshed column
+    /// costs one lookup per section until the first hit.
     pub fn active_full_detail_columns(&self) -> HashSet<(i32, i32)> {
         let min_section = self.world.dimension.min_section_y();
         let mut columns = HashSet::with_capacity(self.world.columns.len());
         for (&(cx, cz), column) in self.world.columns.iter() {
             let meshed = column.sections.iter().enumerate().any(|(index, _)| {
                 let sy = min_section.saturating_add(i32::try_from(index).unwrap_or(i32::MAX));
-                self.world
-                    .section_render_meta(SectionCoord(cx, sy, cz))
-                    .is_some()
+                self.section_has_full_detail_geometry(SectionCoord(cx, sy, cz))
             });
             if meshed {
                 columns.insert((cx, cz));
@@ -24859,7 +25022,9 @@ mod tests {
             .step_local_player_physics(0.016, 0.0, 0.0, false, false, false, 160.0, -12.0)
             .unwrap();
         assert_eq!(snapped.pose.feet, [100.0, 64.0, 0.0]);
-        assert_eq!(snapped.eye_height, 1.62);
+        // `0x40` position sync snaps feet/look without resetting the player's
+        // crouched eye height back to standing `1.62` (Vanilla `handleMovePlayer`).
+        assert!((snapped.eye_height - 1.27).abs() < 1e-4, "{}", snapped.eye_height);
         assert_eq!(snapped.walk_bob, (0.0, 0.0));
         assert!(rx.try_recv().is_err());
     }
@@ -31650,6 +31815,143 @@ mod tests {
             "vacuum atmosphere must suppress voxel clouds"
         );
     }
+
+    /// An `ExternalSectionMesh` with no staged stream: the residency checks
+    /// only ask whether the coord has a live payload, and the live producers'
+    /// packed bytes are not what they read.
+    fn external_mesh_stub() -> ExternalSectionMesh {
+        ExternalSectionMesh {
+            packed: Arc::from(Vec::new()),
+            order: Arc::from(Vec::new()),
+            buckets: None,
+            digest: 0,
+            content_epoch: 0,
+            world_revision: 0,
+            packed_quads: 0,
+            order_digest: 0,
+            order_len: 0,
+            cpu_released: false,
+        }
+    }
+
+    /// The off-thread `SectionMesh` lane publishes into `external_sections`
+    /// and never touches the world's mesh cache, so a column it meshed used to
+    /// look unmeshed to the LOD "loaded full" set — and the flat summary drew
+    /// over the real mesh. The column identity must move with the lane's
+    /// content epoch for the same reason.
+    #[test]
+    fn active_full_detail_columns_sees_offthread_lane_sections() {
+        let (mut live, _tx) = session();
+        let state_count = live.world.state_count;
+        seed_air_column(&mut live, state_count);
+        assert!(
+            live.active_full_detail_columns().is_empty(),
+            "an unmeshed column carries no full-detail geometry"
+        );
+        let min_section = live.world.dimension.min_section_y();
+        let coord = SectionCoord(0, min_section, 0);
+        let epoch = live.lod_full_detail_epoch();
+        live.insert_external_section(coord, external_mesh_stub());
+        assert!(
+            live.lod_full_detail_epoch() > epoch,
+            "publishing a lane mesh must move the LOD full-detail epoch"
+        );
+        assert_eq!(
+            live.active_full_detail_columns(),
+            HashSet::from([(0, 0)]),
+            "a lane-meshed column is full detail"
+        );
+        // D5: the lane's content epoch rides the column identity, so a cached
+        // summary can never survive a lane completion.
+        let revision = live.column_mesh_revision(0, 0, min_section);
+        live.section_mesh_lane.mark_dirty(coord);
+        assert_ne!(
+            live.column_mesh_revision(0, 0, min_section),
+            revision,
+            "a lane dirty mark must move the column identity"
+        );
+        // Dropping the payload hands the column back to the summary.
+        assert!(live.remove_external_section(coord).is_some());
+        assert!(live.active_full_detail_columns().is_empty());
+    }
+
+    /// `LivingEntity.aiStep` asks `strideDistance` for `min(0.1, speed)` only
+    /// while the entity stands on ground and is neither swimming nor flying;
+    /// every other state asks for `0`, so the camera bob decays out through a
+    /// jump instead of swinging. `walkDist` is the entity's own distance
+    /// accumulator and keeps advancing whatever the state.
+    #[test]
+    fn walk_stride_decays_while_airborne_swimming_and_flying() {
+        let (mut live, _tx) = session();
+        live.physics_state.on_ground = true;
+        live.advance_walk_bob_facts(0.2);
+        assert!((live.stride_distance - 0.04).abs() < 1.0e-6);
+        let stepped = live.walk_distance;
+        live.physics_state.on_ground = false;
+        live.advance_walk_bob_facts(0.2);
+        assert!(
+            live.stride_distance > 0.0 && live.stride_distance < 0.04,
+            "an airborne tick chases 0 smoothly, got {}",
+            live.stride_distance
+        );
+        assert!(
+            live.walk_distance > stepped,
+            "walkDist keeps the limb swing moving in mid-air"
+        );
+        for _ in 0..24 {
+            live.advance_walk_bob_facts(0.2);
+        }
+        assert!(
+            live.stride_distance < 1.0e-6,
+            "the stride reaches rest in mid-air, got {}",
+            live.stride_distance
+        );
+        // Swimming and creative flight ask for 0 even on solid footing.
+        for (swimming, flying) in [(true, false), (false, true)] {
+            live.physics_state.on_ground = true;
+            live.physics_state.swimming = swimming;
+            live.physics_state.is_creative_flying = flying;
+            live.stride_distance = 0.1;
+            live.advance_walk_bob_facts(0.2);
+            assert!(
+                live.stride_distance < 0.1,
+                "swimming={swimming} flying={flying} must decay the stride"
+            );
+        }
+    }
+
+    /// A `0x40` position sync is `Entity.absMoveTo`: it rewrites the pose pair
+    /// so the next frame draws the authoritative position exactly, and leaves
+    /// the walk facts and the pose eye height alone. Only a fresh
+    /// `LocalPlayer`/dimension reset zeroes those.
+    #[test]
+    fn position_sync_snaps_the_pose_without_resetting_the_walk_facts() {
+        let (mut live, _tx) = session();
+        live.physics_state.on_ground = true;
+        live.advance_walk_bob_facts(0.2);
+        live.eye_height = 1.27;
+        live.snapshot_physics_pose();
+        let (walk, stride) = (live.walk_distance, live.stride_distance);
+        live.snap_pose_interpolation([8.0, 64.0, 8.0], 45.0, 10.0);
+        let pose = PlayerPose {
+            feet: [8.0, 64.0, 8.0],
+            yaw: 45.0,
+            pitch: 10.0,
+        };
+        assert_eq!(live.pose, Some(pose));
+        assert_eq!(
+            live.prev_pose,
+            Some(pose),
+            "the snap must not interpolate from the pre-sync pose"
+        );
+        assert_eq!(live.eye_height(), 1.27, "the pose eye height survives");
+        assert_eq!(live.walk_distance, walk);
+        assert_eq!(live.stride_distance, stride);
+        assert!(
+            !live.view_bob().camera.is_rest(),
+            "the camera bob survives the sync"
+        );
+    }
 }
 
 // Re-opened for the hybrid cloud deck tests — kept adjacent to the
@@ -33442,6 +33744,9 @@ mod workstation_selector_tests {
     fn walk_bob_facts_advance_and_reset_with_the_physics_ticks() {
         let mut live = LiveSession::offline_with_null_audio();
         assert!(live.view_bob().camera.is_rest());
+        // `LivingEntity.aiStep` only chases the walk speed while the player
+        // stands on ground: a walking tick, not a falling one.
+        live.physics_state.on_ground = true;
         live.advance_walk_bob_facts(0.2);
         // `Entity.walkDist += 0.6 · distance`; `strideDistance` chases the
         // `min(0.1, distance)` cap at 0.4 per tick.

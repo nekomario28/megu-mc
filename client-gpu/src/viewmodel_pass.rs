@@ -1093,11 +1093,12 @@ impl FirstPersonViewmodelPass {
 
     /// Sample the main hand's arm-skin sheet.
     ///
-    /// Vanilla draws an empty main hand nowhere, so the bare arm only ever
-    /// appears in the off-hand pass — the sheet the player's skin already
-    /// filled on the main pass has to reach it. Cloning the texture handle
-    /// keeps one upload per skin for both hands, the way the glint layer is
-    /// shared; the bind group is rebuilt because it names the view.
+    /// Vanilla draws the bare arm from the main hand's
+    /// `renderArmWithItem` empty-stack branch, so the sheet the player's skin
+    /// already filled on the main pass is the one both hands bind. Cloning the
+    /// texture handle keeps one upload per skin for both hands, the way the
+    /// glint layer is shared; the bind group is rebuilt because it names the
+    /// view.
     pub(crate) fn use_arm_skin_from(&mut self, device: &wgpu::Device, main_hand: &Self) {
         self.arm_skin_texture = main_hand.arm_skin_texture.clone();
         self.arm_skin_fallback_pending = main_hand.arm_skin_fallback_pending;
@@ -1461,9 +1462,9 @@ pub enum HandSide {
 /// * `if (player.isScoping()) return;` runs **before** the item branches, so a
 ///   scoping player draws neither hand nor held item — that is what leaves the
 ///   scope overlay unobstructed.
-/// * an empty stack draws the arm only from the off hand
-///   (`if (!mainHand && !player.isInvisible()) renderPlayerArm(...)`); an empty
-///   main hand draws nothing at all.
+/// * an empty stack draws the arm only from the main hand
+///   (`if (mainHand && !player.isInvisible()) renderPlayerArm(...)`); an empty
+///   off hand draws nothing at all.
 ///
 /// `isInvisible()` has no client input yet (audit HP-2), so the arm is drawn
 /// for an invisible player who is not scoping.
@@ -1473,8 +1474,8 @@ pub fn draws_hand(vm: &FirstPersonViewmodel, side: HandSide) -> bool {
     }
     match (side, vm.held_item_name.is_none()) {
         (_, false) => true,
-        (HandSide::Main, true) => false,
-        (HandSide::Off, true) => true,
+        (HandSide::Main, true) => true,
+        (HandSide::Off, true) => false,
     }
 }
 
@@ -2066,12 +2067,13 @@ pub fn viewmodel_transform_chain_with(
     let use_ticks = finite_or(vm.use_ticks, 0.0).max(0.0);
     let kind = classify_held_model(vm, model);
     match kind {
-        // Vanilla draws an empty hand's arm from `renderArmWithItem`'s
-        // `stack.isEmpty()` branch, which only exists for the off hand:
-        // `applyItemArmTransform` is never reached and the main hand draws
-        // nothing. [`draws_hand`] keeps the main pass away, and the off-hand
-        // pass mirrors the emitted geometry, so the chain here stays the
-        // right-arm one the mirror turns into `arm = getMainArm().getOpposite()`.
+        // Vanilla draws an empty stack's arm from `renderArmWithItem`'s
+        // `stack.isEmpty()` branch, which exists only for the main hand
+        // (`if (mainHand && !player.isInvisible())`): `applyItemArmTransform`
+        // is never reached, so the bare arm keeps `renderPlayerArm`'s own
+        // chain. [`draws_hand`] admits only the main hand here, and the chain
+        // is always composed for the right arm — a left-handed player's main
+        // hand is the physical left arm, which `hand_draws_left_arm` mirrors.
         ViewmodelGeometryKind::BareArm => {
             chain.append(&render_player_arm_chain(
                 HandArm::Right,
@@ -2243,7 +2245,9 @@ pub fn build_viewmodel_geometry_with_face_uvs(
     )
 }
 
-/// Generate the mirrored left-hand geometry for an equipped item.
+/// Generate the mirrored left-hand geometry for an item equipped in the off
+/// hand. An empty off hand returns `None`: vanilla's `renderArmWithItem` draws
+/// the bare arm from the main hand only.
 pub fn build_offhand_viewmodel_geometry(
     vm: &FirstPersonViewmodel,
     aspect: f32,
@@ -3535,19 +3539,28 @@ mod tests {
             ));
         }
 
-        // End-to-end: a left-handed player's off hand is the right arm, so the
-        // off-hand pass must emit the `(40, 16)` unwrap, not the left one.
-        let mut vm = bare_arm();
-        vm.main_hand_left = true;
-        let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
-        let mut indices = [0; VIEWMODEL_MAX_INDICES];
-        let info =
-            build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
-                .unwrap();
-        assert_eq!(info.vertex_count, 48);
-        for (face, texels) in vertices[..24].as_chunks::<4>().0.iter().zip(WIDE_ARM_UVS) {
-            for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {
-                assert_eq!(vertex.uv, uv);
+        // End-to-end through the main pass: the bare arm is the *main* hand's,
+        // and the main hand is the physical right arm for a right-handed
+        // player (`texOffs(40, 16)`) and the physical left arm
+        // (`texOffs(32, 48)`) once `main_hand_left` swaps it.
+        for (main_hand_left, expected_uvs) in [(false, WIDE_ARM_UVS), (true, LEFT_ARM_UVS)] {
+            let mut vm = bare_arm();
+            vm.main_hand_left = main_hand_left;
+            let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+            let mut indices = [0; VIEWMODEL_MAX_INDICES];
+            let info =
+                build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
+                    .unwrap();
+            assert_eq!(info.vertex_count, 48);
+            for (face, texels) in vertices[..24]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected_uvs)
+            {
+                for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {
+                    assert_eq!(vertex.uv, uv);
+                }
             }
         }
     }
@@ -3778,28 +3791,29 @@ mod tests {
         let vm = bare_arm();
         let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
         let mut indices = [0; VIEWMODEL_MAX_INDICES];
-        // The empty hand is the off hand's: the main pass draws nothing for it
-        // (`draws_hand`), so the arm geometry comes from the off-hand entry.
+        // The empty hand is the main hand's: `draws_hand` keeps the off-hand
+        // pass away from it, so the arm geometry comes from the main-hand
+        // entry.
         assert!(
-            build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
+            build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
                 .is_none(),
-            "the main-hand pass must never draw the bare arm"
+            "the off-hand pass must never draw the bare arm"
         );
         let info =
-            build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+            build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
                 .unwrap();
         assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
         // Vanilla `renderPlayerArm` emits the arm twice when the physical
         // arm's sleeve `PlayerModelPart` is shown: the base layer plus the
         // `left_sleeve` overlay cuboid, so 48 vertices / 72 indices here.
         assert_eq!((info.vertex_count, info.index_count), (48, 72));
-        // The off-hand pass of a right-handed player draws the physical left
-        // arm, whose cuboid unwraps from `texOffs(32, 48)` — not the right
-        // arm's `(40, 16)` region. Face shades come from `minecraft_mix_light`
+        // The main hand of a right-handed player draws the physical right
+        // arm, whose cuboid unwraps from `texOffs(40, 16)` — not the left
+        // arm's `(32, 48)` region. Face shades come from `minecraft_mix_light`
         // over the `renderPlayerArm` pose's transformed normals, so they are
         // derived from the same chain the geometry is posed by — not a frozen
         // per-face table.
-        let left_arm = hand_draws_left_arm(&vm, true);
+        let left_arm = hand_draws_left_arm(&vm, false);
         let mut arm_chain =
             viewmodel_transform_chain_with(&vm, ArmModel::Wide, left_arm, None).compose();
         if left_arm {
@@ -3807,12 +3821,12 @@ mod tests {
         }
         let arm_shades = FaceShade::new(&arm_chain).box_shades();
         let faces = [
-            (LEFT_ARM_UVS[0], arm_shades[0]),
-            (LEFT_ARM_UVS[1], arm_shades[1]),
-            (LEFT_ARM_UVS[2], arm_shades[2]),
-            (LEFT_ARM_UVS[3], arm_shades[3]),
-            (LEFT_ARM_UVS[4], arm_shades[4]),
-            (LEFT_ARM_UVS[5], arm_shades[5]),
+            (WIDE_ARM_UVS[0], arm_shades[0]),
+            (WIDE_ARM_UVS[1], arm_shades[1]),
+            (WIDE_ARM_UVS[2], arm_shades[2]),
+            (WIDE_ARM_UVS[3], arm_shades[3]),
+            (WIDE_ARM_UVS[4], arm_shades[4]),
+            (WIDE_ARM_UVS[5], arm_shades[5]),
         ];
         for (face, (texels, shade)) in vertices[..24].as_chunks::<4>().0.iter().zip(faces) {
             for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {
@@ -3855,17 +3869,17 @@ mod tests {
     #[test]
     fn main_hand_left_swaps_the_physical_arm_and_its_sleeve_layer() {
         // `Options.mainHand = LEFT` (`client_information.main_hand == 0`):
-        // vanilla's `renderArmWithItem` puts the main hand on the left arm
-        // and the off hand on the right, so the off-hand pass now mirrors
-        // nothing and reads the right-sleeve bit instead.
+        // vanilla's `renderArmWithItem` puts the main hand on the left arm, so
+        // the bare arm — which only the main hand ever draws — now reads the
+        // `left_sleeve` bit (`0x04`) instead of the right one.
         let mut vm = bare_arm();
         vm.main_hand_left = true;
         let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
         let mut indices = [0; VIEWMODEL_MAX_INDICES];
-        for (skin_parts, expected) in [(0x08u8, (48, 72)), (0x04, (24, 36)), (0x00, (24, 36))] {
+        for (skin_parts, expected) in [(0x08u8, (24, 36)), (0x04, (48, 72)), (0x00, (24, 36))] {
             vm.skin_parts = skin_parts;
             let info =
-                build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+                build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
                     .unwrap();
             assert_eq!(
                 (info.vertex_count, info.index_count),
@@ -4084,11 +4098,22 @@ mod tests {
             wgpu::TextureFormat::Rgba8UnormSrgb
         );
 
-        // An empty main hand draws nothing in vanilla; the bare arm reaches
-        // the target only through the off-hand encode.
-        let fallback = draw_pixels(&ctx, &mut pass, &arm, true);
-        assert!(fallback.iter().any(|p| p[3] != 0 && p[0] > p[2]));
-        assert!(fallback.iter().any(|p| p[3] != 0 && p[2] > p[0]));
+        // An empty stack draws the bare arm from the main hand's
+        // `renderArmWithItem` branch, so the main-hand encode is the one that
+        // reaches the target with the arm skin bound: right arm shows warm
+        // skin (distinct from the pure-red `[160, 0, 0]` item atlas), and
+        // switching to left-handed reaches the left arm's cuffed wrist texels
+        // (`B > R`).
+        let fallback_right = draw_pixels(&ctx, &mut pass, &arm, false);
+        assert!(fallback_right
+            .iter()
+            .any(|p| p[3] != 0 && p[0] > p[2] && p[1] > 40 && p[2] > 40));
+        let left_arm = FirstPersonViewmodel {
+            main_hand_left: true,
+            ..arm.clone()
+        };
+        let fallback_left = draw_pixels(&ctx, &mut pass, &left_arm, false);
+        assert!(fallback_left.iter().any(|p| p[3] != 0 && p[2] > p[0]));
 
         let mut skin = fallback_arm_skin();
         for pixel in skin
@@ -4102,7 +4127,7 @@ mod tests {
         assert!(pass.upload_arm_skin_texture(&ctx.device, &ctx.queue, 64, 64, &skin));
         assert!(!pass.upload_arm_skin_texture(&ctx.device, &ctx.queue, 64, 64, &skin[..4]));
         assert_eq!(pass.surface_texture_size(), (64, 64));
-        for (vm, lit_channel, offhand) in [(&arm, 1, true), (&held, 0, false)] {
+        for (vm, lit_channel, offhand) in [(&arm, 1, false), (&held, 0, false)] {
             let pixels = draw_pixels(&ctx, &mut pass, vm, offhand);
             let visible: Vec<_> = pixels.iter().filter(|p| p[3] != 0).collect();
             assert!(
@@ -4831,8 +4856,9 @@ mod tests {
             };
             assert!(stage(&item, false).is_none(), "{name} is not a BER model");
         }
-        // An empty main hand draws nothing in vanilla; a scoping player draws
-        // neither hand whatever the stack is.
+        // An empty stack has no `builtin/entity` model to stage — vanilla
+        // draws the bare arm there — and a scoping player draws neither hand
+        // whatever the stack is.
         let empty = FirstPersonViewmodel {
             visible: true,
             equip_progress: 1.0,

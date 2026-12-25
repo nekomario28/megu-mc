@@ -232,7 +232,7 @@ pub fn item_cooldown_curtain(icon: UiRect, fraction: f32) -> Option<UiRect> {
 pub fn draw_vanilla_panel(list: &mut UiDrawList, kit: &VanillaWidgets, x: i32, y: i32, w: u32, h: u32) {
     let rect = kit.rect(x, y, w, h);
     if kit.has(SpriteId::Panel) {
-        list.sprite(rect, SpriteId::Panel);
+        list.sprite_scaled(rect, SpriteId::Panel, kit.scale);
         return;
     }
     let t = kit.px(1);
@@ -274,7 +274,7 @@ pub fn draw_vanilla_button(
         VanillaButtonState::Disabled => SpriteId::ButtonDisabled,
     };
     if kit.has(sprite) {
-        list.sprite(rect, sprite);
+        list.sprite_scaled(rect, sprite, kit.scale);
     } else {
         let t = kit.px(1);
         let (face, bevel_l, bevel_d) = match state {
@@ -349,7 +349,7 @@ pub fn draw_vanilla_slot(
     let side = VanillaThemeTokens::SLOT_SIZE;
     let rect = kit.rect(x, y, side, side);
     if kit.has(SpriteId::Slot) {
-        list.sprite(rect, SpriteId::Slot);
+        list.sprite_scaled(rect, SpriteId::Slot, kit.scale);
     } else {
         let t = kit.px(1);
         // Recessed well: dark inner top/left, light inner bottom/right.
@@ -442,12 +442,12 @@ pub fn draw_vanilla_tooltip(
 ) {
     let rect = kit.rect(x, y, w, h);
     if kit.has(SpriteId::TooltipBackground) {
-        list.sprite(rect, SpriteId::TooltipBackground);
+        list.sprite_scaled(rect, SpriteId::TooltipBackground, kit.scale);
     } else {
         list.fill_rect(rect, palette::TOOLTIP_BG);
     }
     if kit.has(SpriteId::TooltipFrame) {
-        list.sprite(rect, SpriteId::TooltipFrame);
+        list.sprite_scaled(rect, SpriteId::TooltipFrame, kit.scale);
     } else {
         let t = kit.px(1);
         list.fill_rect(UiRect::new(rect.x, rect.y, rect.w, t as u32), palette::TOOLTIP_FRAME_TOP);
@@ -520,7 +520,7 @@ pub fn draw_vanilla_text_field(
         SpriteId::TextField
     };
     if kit.has(sprite) {
-        list.sprite(rect, sprite);
+        list.sprite_scaled(rect, sprite, kit.scale);
     } else {
         let t = kit.px(1);
         list.fill_rect(rect, UiColor::from_rgba8(megu_core::ui_contract::Rgba8::BLACK));
@@ -571,9 +571,9 @@ pub fn draw_vanilla_slider(
     let h = VanillaThemeTokens::BUTTON_HEIGHT;
     let rect = kit.rect(x, y, w, h);
     if kit.has(SpriteId::Slider) {
-        list.sprite(rect, SpriteId::Slider);
+        list.sprite_scaled(rect, SpriteId::Slider, kit.scale);
     } else if kit.has(SpriteId::ScrollerBackground) {
-        list.sprite(rect, SpriteId::ScrollerBackground);
+        list.sprite_scaled(rect, SpriteId::ScrollerBackground, kit.scale);
     } else {
         // Recessed track.
         list.fill_rect(rect, palette::SLOT_INNER_DARK);
@@ -586,9 +586,9 @@ pub fn draw_vanilla_slider(
     let kx = rect.x + (travel as f32 * fraction.clamp(0.0, 1.0)) as i32;
     let knob = UiRect::new(kx, rect.y, knob_w as u32, rect.h);
     if kit.has(SpriteId::SliderHandle) {
-        list.sprite(knob, SpriteId::SliderHandle);
+        list.sprite_scaled(knob, SpriteId::SliderHandle, kit.scale);
     } else if kit.has(SpriteId::Scroller) {
-        list.sprite(knob, SpriteId::Scroller);
+        list.sprite_scaled(knob, SpriteId::Scroller, kit.scale);
     } else {
         let t = kit.px(1);
         list.fill_rect(knob, palette::BUTTON);
@@ -629,7 +629,7 @@ pub fn draw_vanilla_tab(
         SpriteId::TabUnselected
     };
     if kit.has(sprite) {
-        list.sprite(rect, sprite);
+        list.sprite_scaled(rect, sprite, kit.scale);
     } else {
         let t = kit.px(1);
         list.fill_rect(
@@ -675,7 +675,7 @@ pub fn draw_vanilla_scrollbar(
 ) {
     let rect = kit.rect(x, y, w, h);
     if kit.has(SpriteId::ScrollerBackground) {
-        list.sprite(rect, SpriteId::ScrollerBackground);
+        list.sprite_scaled(rect, SpriteId::ScrollerBackground, kit.scale);
     } else {
         list.fill_rect(rect, palette::SLOT_INNER_DARK);
         list.fill_rect(
@@ -688,7 +688,7 @@ pub fn draw_vanilla_scrollbar(
     let ty = rect.y + (travel as f32 * scroll.fraction.clamp(0.0, 1.0)) as i32;
     let thumb = UiRect::new(rect.x, ty, rect.w, thumb_h.max(kit.px(4)) as u32);
     if kit.has(SpriteId::Scroller) {
-        list.sprite(thumb, SpriteId::Scroller);
+        list.sprite_scaled(thumb, SpriteId::Scroller, kit.scale);
     } else {
         let t = kit.px(1);
         list.fill_rect(thumb, palette::BUTTON);
@@ -717,7 +717,7 @@ pub fn draw_vanilla_separator(list: &mut UiDrawList, kit: &VanillaWidgets, x: i3
         SpriteId::HeaderSeparator
     };
     if kit.has(sprite) {
-        list.sprite(rect, sprite);
+        list.sprite_scaled(rect, sprite, kit.scale);
     } else {
         let t = kit.px(1).max(1) as u32;
         let top_c = if footer {

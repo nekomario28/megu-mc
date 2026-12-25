@@ -2916,6 +2916,9 @@ enum TitleBrandingFrame {
         /// splash scale changes every frame, so the cached branding mesh must
         /// re-tessellate with it instead of holding a static pose.
         splash_millis: u32,
+        /// `Options.hideSplashTexts`: hides the yellow splash overlay while
+        /// keeping the wordmark + edition banner intact.
+        hide_splash: bool,
     },
 }
 
@@ -4294,6 +4297,11 @@ pub struct GpuApp {
     rain_wetness: RainWetnessRamp,
     active: Option<ActiveWindow>,
     camera: Camera,
+    /// Double-precision eye position matching [`Self::camera`], fed into
+    /// [`GpuRenderer::set_camera_precise`] so large world coordinates keep
+    /// full sub-block precision in `camera_anchor` / `camera_frac` and the
+    /// view matrix instead of jittering at `f32` ulps.
+    camera_eye_f64: [f64; 3],
     camera_controller: CameraController,
     /// `LivingEntity.deathTime` in seconds: the window counts from the frame
     /// `is_dead()` latches, capped at the vanilla 20-tick death zoom.
@@ -4619,6 +4627,9 @@ pub struct GpuApp {
     /// keeps a display-language change from re-reading the lang document on
     /// every unrelated settings apply.
     subtitle_lang_locale: Option<String>,
+    /// Locale the UI's full Vanilla `minecraft/lang/<code>.json` table was
+    /// last loaded for (`None` until first load or after asset invalidation).
+    ui_translations_locale: Option<String>,
     /// The `subtitles.*` rows currently installed on the session, retained so a
     /// session attached after boot is seeded without re-reading the asset.
     subtitle_translations: Option<Arc<HashMap<String, String>>>,
@@ -4827,6 +4838,10 @@ pub struct GpuApp {
     /// Last camera chunk column staged into `LodTerrainPass`; `None` forces a
     /// rebuild when LOD activates or after a dimension reset.
     lod_last_camera_chunk: Option<(i32, i32)>,
+    /// Last [`LiveSession::lod_full_detail_epoch`] observed by the LOD ring:
+    /// advancing this epoch forces an immediate rebuild so newly meshed
+    /// full-detail chunks evict their flat LOD placeholders on the next frame.
+    lod_full_detail_epoch_seen: u64,
     /// Reusable distant-LOD vertex/index scratch buffers (empty when `LodMode::Off`).
     lod_vertices_scratch: Vec<megu_client_mesh::lod::LodVertex>,
     lod_indices_scratch: Vec<u32>,
@@ -6017,6 +6032,7 @@ impl GpuApp {
             live,
             rain_wetness: RainWetnessRamp::default(),
             active: None,
+            camera_eye_f64: camera.position.map(f64::from),
             camera,
             camera_controller: CameraController::new(render_config.fov_deg as f32, 1.0, 4.0),
             death_clock_secs: 0.0,
@@ -6129,6 +6145,7 @@ impl GpuApp {
             recipe_overlay_regions: Vec::new(),
             lang_ingested_locale: String::new(),
             subtitle_lang_locale: None,
+            ui_translations_locale: None,
             subtitle_translations: None,
             claims_mirror: ClaimsMirrorState::default(),
             title_branding: TitleBrandingAssets::fallback(),
@@ -6226,6 +6243,7 @@ impl GpuApp {
             fatal: None,
             lod_manager: None,
             lod_last_camera_chunk: None,
+            lod_full_detail_epoch_seen: 0,
             lod_vertices_scratch: Vec::new(),
             lod_indices_scratch: Vec::new(),
             lod_column_meshes: BTreeMap::new(),
@@ -6276,7 +6294,7 @@ impl GpuApp {
         // mixer when a session already attached at boot).
         let boot_settings = app.ui.settings.clone();
         app.apply_settings(&boot_settings);
-        app.active_ui_locale = app.ui.settings.locale.code().to_owned();
+        app.active_ui_locale = app.ui.active_locale_code().to_owned();
         // Re-derive the Key Binds rows from the settings this boot loaded, so
         // the Controls list (and its conflict check) paints the bindings the
         // input seam will actually dispatch.
@@ -6316,6 +6334,8 @@ impl GpuApp {
             jar,
             &title_mod_jars(&self.session_paths),
         );
+        self.ui_translations_locale = None;
+        self.refresh_vanilla_locales_and_translations();
         self.vanilla_official_extras = None;
         if let Some(active) = self.active.as_mut() {
             active.title_branding_frame = None;
@@ -9854,11 +9874,14 @@ impl GpuApp {
     /// `megu_auto_ja_jp` overlay and live mod display names all reload with
     /// no restart and no window recreation.
     fn reload_locale_assets_if_changed(&mut self) {
-        let locale = self.ui.settings.locale.code().to_owned();
+        let locale = self.ui.active_locale_code().to_owned();
         if locale == self.active_ui_locale {
             return;
         }
         self.active_ui_locale = locale.clone();
+        self.ui_translations_locale = None;
+        self.refresh_vanilla_locales_and_translations();
+        self.refresh_subtitle_translations();
         self.invalidate_vanilla_runtime_assets();
         self.load_gui_sprite_atlas();
         let _ = crate::recipe_ingest::ingest_lang_into_ui(
@@ -10412,16 +10435,44 @@ impl GpuApp {
         }
     }
 
-    /// The vanilla lang code of the display language (`ja_jp` / `en_us`).
+    /// Canonical Vanilla locale code of the active display language — covers
+    /// all 145 official Vanilla 1.21.1 `pack.mcmeta` languages (`en_us`,
+    /// `ja_jp`, `uk_ua`, `tok`, ...).
+    fn active_lang_locale(&self) -> String {
+        self.ui.active_locale_code().to_owned()
+    }
+
+    /// Discover all installed Vanilla 1.21.1 languages from `pack.mcmeta`
+    /// (`assets/indexes/17.json`) and load the active locale's full
+    /// `minecraft/lang/<code>.json` translation table into [`UiState`].
     ///
-    /// [`UiState::lang`](UiState::lang) is the UI's own two-value projection of
-    /// the legacy `LanguageSetting` plus the locale selector; the asset side
-    /// names a language by the stem of its `minecraft/lang/<code>.json` asset, and
-    /// this is the one mapping between the two.
-    fn active_lang_locale(&self) -> &'static str {
-        match self.ui.lang() {
-            megu_ui::state::UiLang::Ja => "ja_jp",
-            megu_ui::state::UiLang::En => "en_us",
+    /// Cheap to call on boot and settings apply: once the active locale's
+    /// translation table is loaded, subsequent calls short-circuit on the
+    /// `ui_translations_locale` latch.
+    fn refresh_vanilla_locales_and_translations(&mut self) {
+        if self.ui.available_locales.len() <= megu_core::i18n::ALL_BUILTIN_LOCALES.len() {
+            let discovered =
+                crate::vanilla_i18n_data::discover_session_vanilla_locales(&self.session_paths);
+            if !discovered.is_empty() {
+                let entries = discovered
+                    .into_iter()
+                    .map(|meta| megu_ui::state::AvailableLocale {
+                        display_name: meta.display_name(),
+                        code: meta.code,
+                    })
+                    .collect();
+                self.ui.set_available_locales(entries);
+            }
+        }
+        let locale = self.active_lang_locale();
+        if self.ui_translations_locale.as_deref() == Some(locale.as_str()) {
+            return;
+        }
+        if let Some(table) =
+            crate::vanilla_i18n_data::load_session_ui_translations(&self.session_paths, &locale)
+        {
+            self.ui.set_translations(table);
+            self.ui_translations_locale = Some(locale);
         }
     }
 
@@ -10434,13 +10485,13 @@ impl GpuApp {
     /// session attached later is seeded without re-reading it.
     fn refresh_subtitle_translations(&mut self) {
         let locale = self.active_lang_locale();
-        if self.subtitle_lang_locale.as_deref() == Some(locale) {
+        if self.subtitle_lang_locale.as_deref() == Some(locale.as_str()) {
             return;
         }
-        let Some(table) = load_subtitle_lang_table(&self.session_paths, locale) else {
+        let Some(table) = load_subtitle_lang_table(&self.session_paths, &locale) else {
             return;
         };
-        self.subtitle_lang_locale = Some(locale.to_owned());
+        self.subtitle_lang_locale = Some(locale);
         let table = Arc::new(table);
         if let Some(live) = &self.live {
             live.set_subtitle_translations(Arc::clone(&table));
@@ -10530,6 +10581,7 @@ impl GpuApp {
             None => {
                 self.lod_manager = None;
                 self.lod_last_camera_chunk = None;
+                self.lod_full_detail_epoch_seen = 0;
                 self.lod_vertices_scratch.clear();
                 self.lod_indices_scratch.clear();
                 self.lod_column_meshes.clear();
@@ -10549,6 +10601,7 @@ impl GpuApp {
                 {
                     self.lod_manager = Some(megu_client::lod::LodManager::new(cfg));
                     self.lod_last_camera_chunk = None;
+                    self.lod_full_detail_epoch_seen = 0;
                     // A re-configured manager stores different columns, so no
                     // cached ring geometry can outlive it.
                     self.lod_column_meshes.clear();
@@ -10715,9 +10768,9 @@ impl GpuApp {
         // status line exactly once, through its single consumer. Nothing the
         // renderer refused can be swallowed.
         self.surface_renderer_notice();
-        // Vanilla `SubtitleOverlay` resolves each `sounds.json` subtitle key
-        // through the loaded `LanguageManager`, so a display-language change
-        // re-loads the table the session translates through.
+        // Load all 145 Vanilla languages & the active locale's UI table, and
+        // push subtitle translations into the session.
+        self.refresh_vanilla_locales_and_translations();
         self.refresh_subtitle_translations();
         if let Some(live) = &mut self.live {
             live.set_vanilla_gameplay_options(&settings.vanilla);
@@ -15934,6 +15987,10 @@ impl GpuApp {
     }
 
     fn session_view_camera(&self) -> Camera {
+        self.session_view_camera_precise().0
+    }
+
+    fn session_view_camera_precise(&self) -> (Camera, [f64; 3]) {
         let Some(view) = self.spectator_view else {
             // Third-person distance clips against solid blocks, and the
             // `bobView`/`bobHurt` offsets ride the derived camera only — the
@@ -15941,33 +15998,53 @@ impl GpuApp {
             let mut camera = self
                 .camera_controller
                 .clip_view_camera(&self.camera, |cell| self.camera_cell_is_solid(cell));
-            // `GameRenderer.bobView` translates the whole pose stack in view
-            // space and then rotates it, so the offsets are applied on the
-            // camera's own (pre-bob) right/up basis.
+            // Keep the full `f64` eye pose when in first-person (and when
+            // `self.camera.position` wasn't mutated directly outside the pose
+            // path, e.g. in unit tests); fall back to `camera.position` when
+            // third-person clipping displaced the camera.
+            let mut eye_f64 = {
+                let first_person_unclipped = (0..3)
+                    .all(|a| (camera.position[a] - self.camera.position[a]).abs() <= 1.0e-4);
+                let eye_in_sync = (0..3)
+                    .all(|a| (self.camera_eye_f64[a] - f64::from(self.camera.position[a])).abs() <= 0.01);
+                if first_person_unclipped && eye_in_sync {
+                    self.camera_eye_f64
+                } else {
+                    camera.position.map(f64::from)
+                }
+            };
+            // `GameRenderer.bobView` applies `translate(+sway_x, +bounce_y, 0)`,
+            // `ZP(+roll)`, `XP(+pitch)` to the MODEL-VIEW (world) pose stack.
+            // Moving the camera is the inverse of moving the world, so every
+            // component is negated when applied onto `Camera`.
             let bob = self.view_bob_offsets();
             if !bob.is_rest() {
                 let right = camera.right_vector();
                 let up = camera.up_vector();
                 for axis in 0..3 {
-                    camera.position[axis] += right[axis] * bob.sway_x + up[axis] * bob.bounce_y;
+                    let delta = f64::from(right[axis]) * f64::from(bob.sway_x)
+                        + f64::from(up[axis]) * f64::from(bob.bounce_y);
+                    eye_f64[axis] -= delta;
+                    camera.position[axis] = eye_f64[axis] as f32;
                 }
-                camera.roll_rad += bob.roll_deg.to_radians();
-                camera.pitch_deg = (camera.pitch_deg + bob.pitch_deg)
+                camera.roll_rad -= bob.roll_deg.to_radians();
+                camera.pitch_deg = (camera.pitch_deg - bob.pitch_deg)
                     .clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
             }
             camera.roll_rad += self.hurt_tilt.roll_rad;
             camera.pitch_deg = (camera.pitch_deg + self.hurt_tilt.pitch_deg)
                 .clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
-            return camera;
+            return (camera, eye_f64);
         };
-        Camera {
+        let cam = Camera {
             position: view.eye.map(|axis| axis as f32),
             yaw_deg: (view.yaw + 180.0).rem_euclid(360.0),
             pitch_deg: (-view.pitch).clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG),
             fov_deg: self.camera_controller.effective_fov_deg(),
             roll_rad: 0.0,
             ..self.camera
-        }
+        };
+        (cam, view.eye)
     }
 
     /// `GameRenderer.bobView`'s offsets for this frame, gated on vanilla
@@ -17213,7 +17290,7 @@ impl GpuApp {
         // entity/BER cull is vanilla's per-entity predicate against this
         // frame's frustum, so it needs the camera the frame will draw with,
         // not last frame's.
-        let render_camera = self.prepare_frame_camera();
+        let (render_camera, render_eye_f64) = self.prepare_frame_camera();
         self.stage_live_scene_assets(frame_begin, dt, &render_camera, viewport);
 
         self.sync_frame_hud();
@@ -17234,7 +17311,7 @@ impl GpuApp {
         // the panel is about to paint, never last frame's.
         self.sync_inventory_paper_doll(viewport);
 
-        self.submit_surface_frame(viewport, &render_camera, rain_wetness);
+        self.submit_surface_frame(viewport, &render_camera, render_eye_f64, rain_wetness);
         // A post stage that failed on this frame (HDR, glowing outline, menu
         // blur) recorded its reason on the renderer; draining here publishes it
         // while the frame that refused it is still on screen.
@@ -17424,11 +17501,10 @@ impl GpuApp {
         // `live` borrow ends.
         let seamless_portal_frames = live.drain_seamless_portal_frames();
         if let Some(pose) = live.camera_sync.take() {
-            self.camera.position = [
-                pose.feet[0] as f32,
-                pose.feet[1] as f32 + 1.62,
-                pose.feet[2] as f32,
-            ];
+            let eye_h = f64::from(live.eye_height());
+            let eye = [pose.feet[0], pose.feet[1] + eye_h, pose.feet[2]];
+            self.camera_eye_f64 = eye;
+            self.camera.position = eye.map(|axis| axis as f32);
             self.camera.yaw_deg = (pose.yaw + 180.0).rem_euclid(360.0);
             self.camera.pitch_deg =
                 (-pose.pitch).clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
@@ -17480,6 +17556,7 @@ impl GpuApp {
     fn advance_frame_movement(&mut self, dt: f32, gameplay_modal_open: bool) {
         if self.live.is_none() && !self.paused {
             self.camera.apply_move(self.keys.move_input(), dt.min(0.1));
+            self.camera_eye_f64 = self.camera.position.map(f64::from);
         }
         // Vanilla `GameRenderer`'s FOV kick reads `LocalPlayer.isSprinting()`
         // — the gated sprint state — not the raw sprint key.
@@ -17525,12 +17602,14 @@ impl GpuApp {
                         movement.pose.yaw,
                         movement.pose.pitch,
                     );
+                    self.camera_eye_f64 = pose.eye;
                     self.camera.position = pose.eye.map(|axis| axis as f32);
                     live.set_render_pose(pose);
                 }
             } else {
                 if can_move {
                     self.camera.apply_move(input, dt.min(0.1));
+                    self.camera_eye_f64 = self.camera.position.map(f64::from);
                     live.send_movement(PlayerMovement {
                         pose: PlayerPose {
                             feet: [
@@ -17693,6 +17772,7 @@ impl GpuApp {
                 }
             }
             self.lod_last_camera_chunk = None;
+            self.lod_full_detail_epoch_seen = 0;
             self.lod_column_meshes.clear();
             self.lod_mesh_pending = false;
             return;
@@ -17973,6 +18053,8 @@ impl GpuApp {
         // per-column decode instead of the whole ring.
         if let Some(lod) = self.lod_manager.as_mut() {
             let columns_changed = live.sync_lod_columns(lod);
+            let full_detail_epoch = live.lod_full_detail_epoch();
+            let full_detail_changed = full_detail_epoch != self.lod_full_detail_epoch_seen;
             let cam_chunk = (
                 (camera_position[0].floor() as i32).div_euclid(16),
                 (camera_position[2].floor() as i32).div_euclid(16),
@@ -17981,7 +18063,12 @@ impl GpuApp {
                 (last.0 - cam_chunk.0).abs() >= LOD_REFRESH_CAMERA_CHUNKS
                     || (last.1 - cam_chunk.1).abs() >= LOD_REFRESH_CAMERA_CHUNKS
             });
-            if lod_force_rebuild || columns_changed || camera_moved || self.lod_mesh_pending {
+            if lod_force_rebuild
+                || columns_changed
+                || full_detail_changed
+                || camera_moved
+                || self.lod_mesh_pending
+            {
                 if lod_force_rebuild {
                     // A world/dimension reset invalidates every cached
                     // column: the section index behind them is gone.
@@ -18093,10 +18180,12 @@ impl GpuApp {
                         .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
                 }
                 self.lod_last_camera_chunk = Some(cam_chunk);
+                self.lod_full_detail_epoch_seen = full_detail_epoch;
             }
         } else if active.renderer.lod_index_count() > 0 {
             active.renderer.stage_lod_mesh(&[], &[]);
             self.lod_last_camera_chunk = None;
+            self.lod_full_detail_epoch_seen = 0;
             self.lod_column_meshes.clear();
             self.lod_mesh_pending = false;
         }
@@ -19057,6 +19146,7 @@ impl GpuApp {
             .as_ref()
             .zip(self.title_branding.edition.as_ref())
             .filter(|_| self.ui.screen == Screen::Title);
+        let hide_splash = self.ui.settings.vanilla.hide_splash_texts;
         let key = if banner.is_some() {
             self.ui_draw_list
                 .commands
@@ -19065,7 +19155,12 @@ impl GpuApp {
                 viewport,
                 gui_scale,
                 font_revision,
-                splash_millis: (splash_millis % 1000) as u32,
+                splash_millis: if hide_splash {
+                    0
+                } else {
+                    (splash_millis % 1000) as u32
+                },
+                hide_splash,
             }
         } else {
             TitleBrandingFrame::Hidden
@@ -19077,33 +19172,38 @@ impl GpuApp {
 
         if banner.is_some() {
             let layout = crate::title_branding::title_brand_layout(w, h, gui_scale);
-            let splash = self.title_branding.select_splash(self.splash_seed);
-            // `SplashRenderer.render` (`fjq.a`) draws
-            // `drawCenteredString(font, splash, 0, -8, 0xFFFF00)` inside its
-            // translate/rotate/scale pose: author the glyphs around the pose
-            // origin at the GUI scale, then bake the pose into the vertices.
-            let text_px = text_width(splash, 1);
-            let mut splash_list = UiDrawList::new();
-            splash_list.text_shadowed_str(
-                -((text_px / 2) as i32 * gui_scale as i32),
-                crate::title_branding::SPLASH_TEXT_Y_OFFSET * gui_scale as i32,
-                gui_scale,
-                UiColor::rgb(255, 255, 0),
-                splash,
-            );
-            let mut splash_mesh = tessellate_draw_list(w, h, &splash_list);
-            let transform = crate::title_branding::splash_transform(
-                [layout.splash_anchor_x as f32, layout.splash_y as f32],
-                text_px,
-                splash_millis,
-            );
-            for vertex in &mut splash_mesh.vertices {
-                vertex.position = transform.apply(vertex.position);
-            }
+            let splash_mesh = if hide_splash {
+                None
+            } else {
+                let splash = self.title_branding.select_splash(self.splash_seed);
+                // `SplashRenderer.render` (`fjq.a`) draws
+                // `drawCenteredString(font, splash, 0, -8, 0xFFFF00)` inside its
+                // translate/rotate/scale pose: author the glyphs around the pose
+                // origin at the GUI scale, then bake the pose into the vertices.
+                let text_px = text_width(splash, 1);
+                let mut splash_list = UiDrawList::new();
+                splash_list.text_shadowed_str(
+                    -((text_px / 2) as i32 * gui_scale as i32),
+                    crate::title_branding::SPLASH_TEXT_Y_OFFSET * gui_scale as i32,
+                    gui_scale,
+                    UiColor::rgb(255, 255, 0),
+                    splash,
+                );
+                let mut mesh = tessellate_draw_list(w, h, &splash_list);
+                let transform = crate::title_branding::splash_transform(
+                    [layout.splash_anchor_x as f32, layout.splash_y as f32],
+                    text_px,
+                    splash_millis,
+                );
+                for vertex in &mut mesh.vertices {
+                    vertex.position = transform.apply(vertex.position);
+                }
+                Some(mesh)
+            };
             active.renderer.update_title_branding(
                 Some(layout.logo_rect),
                 Some(layout.edition_rect),
-                Some(&splash_mesh),
+                splash_mesh.as_ref(),
             );
         } else {
             active.renderer.update_title_branding(None, None, None);
@@ -19448,8 +19548,8 @@ impl GpuApp {
         self.ui.hud.entity_nametags.extend(painted);
     }
 
-    fn prepare_frame_camera(&mut self) -> Camera {
-        let mut render_camera = self.session_view_camera();
+    fn prepare_frame_camera(&mut self) -> (Camera, [f64; 3]) {
+        let (mut render_camera, mut render_eye_f64) = self.session_view_camera_precise();
         // Tactile micro-motion: transient turn-roll + landing dip from
         // the live session's camera sim. The state machine emits an
         // exact zero offset while the setting is off, so this never
@@ -19457,7 +19557,8 @@ impl GpuApp {
         if let Some(live) = self.live.as_ref().filter(|_| self.spectator_view.is_none()) {
             let micro = live.latest_camera_micro_offset();
             render_camera.roll_rad += micro.roll_rad;
-            render_camera.position[1] -= micro.landing_dip_blocks;
+            render_eye_f64[1] -= f64::from(micro.landing_dip_blocks);
+            render_camera.position[1] = render_eye_f64[1] as f32;
         }
         // One-way End arrival comfort: while the settle is armed the frame
         // camera takes the curve's stance, which eases the vertical-fall entry
@@ -19479,7 +19580,7 @@ impl GpuApp {
             live.set_listener_submerged(submerged);
         }
         self.update_frame_debug_overlay(&render_camera);
-        render_camera
+        (render_camera, render_eye_f64)
     }
 
     fn update_frame_debug_overlay(&mut self, camera: &Camera) {
@@ -19535,7 +19636,13 @@ impl GpuApp {
         active.debug_overlay = FrameDebugOverlay::WorldLines;
     }
 
-    fn submit_surface_frame(&mut self, viewport: [u32; 2], camera: &Camera, rain_wetness: f32) {
+    fn submit_surface_frame(
+        &mut self,
+        viewport: [u32; 2],
+        camera: &Camera,
+        eye_f64: [f64; 3],
+        rain_wetness: f32,
+    ) {
         let active = self
             .active
             .as_mut()
@@ -19544,11 +19651,13 @@ impl GpuApp {
         let [w, h] = viewport;
         // `ClientLevelData.isFlat` rides the protocol client's
         // login/respawn spawn info through `LiveSession::world_is_flat`;
-        // it must land before `set_camera` resolves this frame's sky.
+        // it must land before `set_camera_precise` resolves this frame's sky.
         if let Some(live) = &self.live {
             active.renderer.set_world_is_flat(live.world_is_flat());
         }
-        let sky = active.renderer.set_camera(camera, w as f32 / h as f32);
+        let sky = active
+            .renderer
+            .set_camera_precise(camera, eye_f64, w as f32 / h as f32);
         // Vsync/Fifo backpressure parks the render thread inside this call —
         // time it separately so `observe_frame_budget` can price frame WORK
         // instead of the pacing wait.
@@ -22962,17 +23071,30 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.visual.cubic_3d_blocks = src.visual.cubic_3d_blocks;
     ui.visual.hybrid_cubic_clouds = src.visual.hybrid_cubic_clouds;
     ui.visual.stellar_night_sky = src.visual.stellar_night_sky;
-    if let Some(locale) = megu_core::i18n::parse_locale_code(&src.locale) {
-        ui.locale = locale;
-        ui.language = match locale {
-            megu_core::i18n::BuiltinLocale::JaJp => megu_ui::state::LanguageSetting::Japanese,
-            megu_core::i18n::BuiltinLocale::EnUs
-                if ui.language != megu_ui::state::LanguageSetting::Auto =>
+    if let Some(code) = megu_ui::state::normalize_locale_code(&src.locale) {
+        if let Some(locale) = megu_core::i18n::parse_locale_code(&code) {
+            ui.locale = locale;
+            ui.language = match locale {
+                megu_core::i18n::BuiltinLocale::JaJp => megu_ui::state::LanguageSetting::Japanese,
+                megu_core::i18n::BuiltinLocale::EnUs
+                    if ui.language != megu_ui::state::LanguageSetting::Auto =>
+                {
+                    megu_ui::state::LanguageSetting::English
+                }
+                _ => megu_ui::state::LanguageSetting::Auto,
+            };
+            ui.locale_code = if locale == megu_core::i18n::BuiltinLocale::EnUs
+                && ui.language == megu_ui::state::LanguageSetting::Auto
             {
-                megu_ui::state::LanguageSetting::English
-            }
-            _ => megu_ui::state::LanguageSetting::Auto,
-        };
+                None
+            } else {
+                Some(code)
+            };
+        } else {
+            ui.locale = megu_core::i18n::BuiltinLocale::EnUs;
+            ui.language = megu_ui::state::LanguageSetting::Auto;
+            ui.locale_code = Some(code);
+        }
     }
     ui.custom_skin_path = src.custom_skin_path.clone();
     ui.skin_model = src.skin_model.clone();
@@ -23045,7 +23167,7 @@ fn ui_gpu_backend(backend: GpuBackend) -> megu_client_mesh::RenderBackendPrefere
 /// The `client_information` fields the vanilla options sub-screens own,
 /// read off [`UiSettings::vanilla`] plus the active locale.
 fn client_information_options_from_ui(ui: &UiSettings) -> ClientInformationOptions {
-    let info = ui.vanilla.client_information(ui.locale.code());
+    let info = ui.vanilla.client_information(ui.active_locale_code());
     ClientInformationOptions {
         language: info.language,
         chat_visibility: info.chat_visibility,
@@ -23249,7 +23371,7 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.visual.cubic_3d_blocks = ui.visual.cubic_3d_blocks;
     out.visual.hybrid_cubic_clouds = ui.visual.hybrid_cubic_clouds;
     out.visual.stellar_night_sky = ui.visual.stellar_night_sky;
-    out.locale = ui.locale.code().to_owned();
+    out.locale = ui.active_locale_code().to_owned();
     out.custom_skin_path = ui.custom_skin_path.clone();
     out.skin_model = ui.skin_model.clone();
     out
@@ -27280,9 +27402,27 @@ fn live_map_stages(
         let vm = viewmodel.clone();
         let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, false, None).compose();
         let parent = hand_transform_mat4(&transform);
-        let offhand_map = live
-            .live_offhand_snapshot()
+        let offhand_snap = live.live_offhand_snapshot();
+        let offhand_empty = offhand_snap.is_none();
+        let offhand_map = offhand_snap
+            .as_ref()
             .is_some_and(|stack| stack.item_name.contains("map"));
+        let main_hand_map = live
+            .hud
+            .hotbar
+            .get(live.hud.selected_slot)
+            .and_then(|s| s.as_deref())
+            .is_some_and(|name| name.contains("map"));
+        let main_hand_left = live.client_information_options().main_hand == 0;
+        // Vanilla `ItemInHandRenderer.renderArmWithItem`: a main-hand map with
+        // an empty off-hand renders two-handed; otherwise it renders one-handed
+        // on whichever arm actually holds the map.
+        let two_handed = main_hand_map && offhand_empty;
+        let map_on_right_arm = if main_hand_map || !offhand_map {
+            !main_hand_left
+        } else {
+            main_hand_left
+        };
         // `MapItemRenderer` lights the held surface with the block/sky
         // light at the camera — the same probe `sample_live_entity_light`
         // uses.
@@ -27292,10 +27432,14 @@ fn live_map_stages(
             crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
         staged.push(OwnedMapStage {
             map,
-            pose_ops: if offhand_map {
+            pose_ops: if two_handed {
                 two_handed_map_pose(vm.use_ticks, 1.0 - vm.equip_progress, vm.swing_progress)
             } else {
-                one_handed_map_pose(true, 1.0 - vm.equip_progress, vm.swing_progress)
+                one_handed_map_pose(
+                    map_on_right_arm,
+                    1.0 - vm.equip_progress,
+                    vm.swing_progress,
+                )
             },
             parent,
             viewmodel_space: true,
@@ -38579,10 +38723,14 @@ mod workstation_selector_wiring_tests {
             yaw: 180.0,
             pitch: 0.0,
         });
-        // Three real 20 Hz ticks of a player strafing at yaw 180: each one
-        // advances `Entity.walkDist` and `strideDistance`, which is what
-        // `bobView` reads.
-        for _ in 0..3 {
+        // Real solid floor chunk at y=48..64 so `step_local_player_physics`
+        // walks on ground (Vanilla `Player.tick` gates `strideDistance` on
+        // `onGround`).
+        super::tests::window_test_seed_floor_column(&mut live);
+        // Five real 20 Hz ticks of a player strafing on the stone floor at yaw
+        // 180: tick 0 settles `on_ground`, then ticks 1..5 advance both
+        // `Entity.walkDist` and `strideDistance`, which `bobView` reads.
+        for _ in 0..5 {
             live.step_local_player_physics(0.05, 0.0, 1.0, false, false, false, 180.0, 0.0)
                 .expect("a playing session steps physics and walks");
         }
@@ -38592,6 +38740,7 @@ mod workstation_selector_wiring_tests {
         app.ui.settings.vanilla.view_bobbing = false;
         let level = app.session_view_camera();
         app.ui.settings.vanilla.view_bobbing = true;
+        let bob = app.view_bob_offsets();
         let bobbed = app.session_view_camera();
 
         assert!(
@@ -38603,6 +38752,16 @@ mod workstation_selector_wiring_tests {
             "bobView rolls the camera: {} vs {}",
             bobbed.roll_rad,
             level.roll_rad
+        );
+        // `GameRenderer.bobView` transforms the MODEL-VIEW matrix, so applying
+        // it to `Camera` (the inverse) must negate roll and pitch.
+        assert!(
+            ((bobbed.roll_rad - level.roll_rad) + bob.roll_deg.to_radians()).abs() < 1.0e-5,
+            "camera roll must negate model-view bobView roll"
+        );
+        assert!(
+            ((bobbed.pitch_deg - level.pitch_deg) + bob.pitch_deg).abs() < 1.0e-4,
+            "camera pitch must negate model-view bobView pitch"
         );
         assert!(
             (bobbed.pitch_deg - level.pitch_deg).abs() > 1.0e-4,

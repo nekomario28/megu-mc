@@ -207,7 +207,8 @@ impl GuiSpace {
     ///
     /// Text keeps its glyph grid: vanilla's projection scales the whole GUI, so
     /// a GUI-unit glyph becomes `scale` physical pixels wide, not a re-laid-out
-    /// string.
+    /// string. A sprite carries its 9-slice scale the same way, so a corner
+    /// that was `n` GUI pixels wide here paints `n * scale` device pixels.
     fn to_device_command(self, command: UiCommand) -> UiCommand {
         match command {
             UiCommand::FillRect { rect, color } => UiCommand::FillRect {
@@ -240,9 +241,14 @@ impl GuiSpace {
                 rect: self.to_device_rect(rect),
                 item_id,
             },
-            UiCommand::Sprite { rect, sprite } => UiCommand::Sprite {
+            UiCommand::Sprite {
+                rect,
+                sprite,
+                scale,
+            } => UiCommand::Sprite {
                 rect: self.to_device_rect(rect),
                 sprite,
+                scale: scale.saturating_mul(self.scale.max(1) as u32),
             },
             UiCommand::Text {
                 x,

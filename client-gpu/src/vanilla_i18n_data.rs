@@ -2,7 +2,7 @@
 //! Bounded in-memory readers for vanilla language, credits, fonts, recipes,
 //! and tags. Mojang asset bytes are always read from the user's installation.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::vanilla_jar::{AssetLayer, MAX_PACK_LAYERS, prioritized_packs, read_bounded_file};
@@ -184,6 +184,238 @@ fn has_unihex(root: &Path, index_id: &str) -> bool {
     })
 }
 
+/// Metadata for one Vanilla 1.21.1 language entry from `pack.mcmeta`.
+///
+/// Vanilla's `LanguageManager` builds one `LanguageInfo` per entry of
+/// `pack.mcmeta`'s `language` object and keys them by locale code in a
+/// `TreeMap`. Discovery here reads that same file, so a language Mojang adds or
+/// drops between versions moves the list with no Megu change — this struct is
+/// the data path, never a hand-maintained catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaLocaleMeta {
+    pub code: String,
+    pub name: String,
+    pub region: String,
+    pub bidirectional: bool,
+}
+
+impl VanillaLocaleMeta {
+    /// Exact Vanilla `LanguageInfo.toComponent()` display string:
+    /// `"<name> (<region>)"` when `region` is non-empty, else `"<name>"`.
+    pub fn display_name(&self) -> String {
+        if self.region.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} ({})", self.name, self.region)
+        }
+    }
+}
+
+/// Locale code of one `assets/minecraft/lang/<code>.json` layer entry.
+fn jar_lang_code(name: &str) -> Option<String> {
+    let file = name
+        .strip_prefix("assets/minecraft/lang/")?
+        .strip_suffix(".json")?;
+    normalize_locale(file)
+}
+
+/// Read `pack.mcmeta` from the game JAR plus every locale the JAR carries a
+/// `minecraft:lang` file for.
+///
+/// One central-directory pass: lang entries contribute their codes only, so the
+/// JAR's ~150 language files are never decompressed just to list them —
+/// `pack.mcmeta` is the one entry whose bytes are read.
+fn read_jar_locale_layer(jar: &Path, remaining: &mut u64) -> (Option<Vec<u8>>, BTreeSet<String>) {
+    let Ok(mut layer) = AssetLayer::open(jar, false, |name| {
+        name == "pack.mcmeta" || jar_lang_code(name).is_some()
+    }) else {
+        return (None, BTreeSet::new());
+    };
+    let names = layer.names().to_vec();
+    let mut codes = BTreeSet::new();
+    for name in &names {
+        if let Some(code) = jar_lang_code(name) {
+            codes.insert(code);
+        }
+    }
+    let mut meta = None;
+    if names.iter().any(|name| name == "pack.mcmeta") {
+        let cap = (*remaining).min(MAX_ENTRY_BYTES as u64) as usize;
+        if let Ok(bytes) = layer.read("pack.mcmeta", cap) {
+            *remaining = (*remaining).saturating_sub(bytes.len() as u64);
+            meta = Some(bytes);
+        }
+    }
+    (meta, codes)
+}
+
+/// Whether `key` names an object file this store can actually serve.
+///
+/// The same hash/size acceptance `read_object` applies, minus the read: an
+/// index entry whose object was pruned must not be offered as a locale the user
+/// can pick and then get nothing for.
+fn object_installed(root: &Path, objects: &JsonValue, key: &str) -> bool {
+    let Some((hash, size)) = object_spec(objects, key) else {
+        return false;
+    };
+    if size > MAX_ENTRY_BYTES as u64 {
+        return false;
+    }
+    root.join("objects").join(&hash[..2]).join(hash).is_file()
+}
+
+/// Every Vanilla 1.21.1 language this installation can actually load.
+///
+/// `pack.mcmeta` supplies the codes, display names, regions and the
+/// right-to-left flag; the `minecraft/lang/<code>.json` membership of the asset
+/// index and the game JAR decide which of them have content, so a locale that
+/// `pack.mcmeta` advertises but the install lacks is not offered as a dead
+/// entry. `en_us` is always present (Vanilla's own fallback layer), and the
+/// result is sorted by code — `LanguageManager`'s `TreeMap` order.
+///
+/// An unbootstrapped host (no JAR, no assets index) gets an empty `Vec` so the
+/// caller keeps its own fallback list rather than an `en_us`-only menu.
+pub fn discover_vanilla_locales(
+    jar: Option<&Path>,
+    assets_dir: Option<&Path>,
+    asset_index: Option<&str>,
+) -> Vec<VanillaLocaleMeta> {
+    let mut remaining = MAX_TOTAL_BYTES as u64;
+    let (mut mcmeta, jar_codes) = match jar {
+        Some(path) => read_jar_locale_layer(path, &mut remaining),
+        None => (None, BTreeSet::new()),
+    };
+    // The installed assets store wins over the JAR: it is the layer the client
+    // reads `pack.mcmeta` from at runtime.
+    let store_index = assets_dir
+        .zip(asset_index)
+        .and_then(|(root, index)| self::asset_index(root, index));
+    let store_objects = store_index.as_ref().and_then(|index| index.get("objects"));
+    if let (Some(root), Some(objects)) = (assets_dir, store_objects) {
+        if let Some(bytes) = read_object(root, objects, "pack.mcmeta") {
+            mcmeta = Some(bytes);
+        }
+    }
+    let bootstrapped = mcmeta.is_some() || !jar_codes.is_empty() || store_objects.is_some();
+    if !bootstrapped {
+        return Vec::new();
+    }
+    let mut by_code: BTreeMap<String, VanillaLocaleMeta> = BTreeMap::new();
+    if let Some(language) = mcmeta
+        .as_deref()
+        .and_then(parse_bounded_json)
+        .as_ref()
+        .and_then(|meta| meta.get("language"))
+        .and_then(|value| value.as_object())
+    {
+        for (raw_code, entry) in language {
+            let Some(code) = normalize_locale(raw_code) else {
+                continue;
+            };
+            let Some(name) = entry.get_str("name").filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let lang_key = format!("minecraft/lang/{code}.json");
+            let available = code == "en_us"
+                || jar_codes.contains(&code)
+                || assets_dir.is_some_and(|root| {
+                    store_objects.is_some_and(|objects| object_installed(root, objects, &lang_key))
+                });
+            if !available {
+                continue;
+            }
+            let meta = VanillaLocaleMeta {
+                code: code.clone(),
+                name: name.to_owned(),
+                region: entry.get_str("region").unwrap_or("").to_owned(),
+                bidirectional: entry
+                    .get("bidirectional")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
+            };
+            by_code.insert(code, meta);
+        }
+    }
+    // Vanilla's own fallback language: a JAR that lost the entry, or an
+    // assets-only install, still has to offer English.
+    by_code
+        .entry("en_us".to_owned())
+        .or_insert(VanillaLocaleMeta {
+            code: "en_us".to_owned(),
+            name: "English".to_owned(),
+            region: "US".to_owned(),
+            bidirectional: false,
+        });
+    by_code.into_values().collect()
+}
+
+/// The assets store one session reads: `--assetsDir` when the launcher passed
+/// it, else the one discovered beside the game directory.
+fn session_assets_dir(
+    paths: &crate::live_session::SessionPaths,
+    index_id: &str,
+) -> Option<PathBuf> {
+    paths
+        .assets_dir
+        .clone()
+        .or_else(|| crate::vanilla_bootstrap::discover_local_assets_dir(index_id, paths))
+}
+
+/// [`discover_vanilla_locales`] for a live launcher session.
+pub fn discover_session_vanilla_locales(
+    paths: &crate::live_session::SessionPaths,
+) -> Vec<VanillaLocaleMeta> {
+    let jar = crate::vanilla_bootstrap::discover_local_vanilla_jar(paths);
+    let index_id = paths.asset_index.as_deref().unwrap_or("17");
+    let assets_dir = session_assets_dir(paths, index_id);
+    discover_vanilla_locales(jar.as_deref(), assets_dir.as_deref(), Some(index_id))
+}
+
+/// Load one locale's UI translations for a live session as `key -> value`.
+///
+/// The same layered read as [`VanillaLanguageTable::load`] — JAR, then the
+/// assets store, then the session's resource packs, last layer winning — so the
+/// UI shows what Vanilla would show for that language. Without a resolved game
+/// JAR the session's asset pack chain still serves
+/// `minecraft/lang/en_us.json` followed by the requested locale, so an
+/// assets-only install translates instead of dropping to the human-readable id.
+pub fn load_session_ui_translations(
+    paths: &crate::live_session::SessionPaths,
+    locale: &str,
+) -> Option<HashMap<String, String>> {
+    let jar = crate::vanilla_bootstrap::discover_local_vanilla_jar(paths);
+    let index_id = paths.asset_index.as_deref().unwrap_or("17");
+    let assets_dir = session_assets_dir(paths, index_id);
+    let chain = crate::vanilla_bootstrap::AssetPackChain::for_session(paths);
+    let resource_packs = chain.resource_pack_paths_low_to_high();
+    if let Some(jar_path) = jar.as_deref() {
+        if let Ok(table) = VanillaLanguageTable::load(
+            jar_path,
+            assets_dir.as_deref(),
+            Some(index_id),
+            locale,
+            &[],
+            &resource_packs,
+        ) {
+            if !table.translations().is_empty() {
+                return Some(table.translations().clone().into_iter().collect());
+            }
+        }
+    }
+    let normalized = normalize_locale(locale)?;
+    let mut out = HashMap::new();
+    for code in ["en_us", normalized.as_str()] {
+        let key = format!("minecraft/lang/{code}.json");
+        if let Some(map) = chain
+            .read_asset(&key, MAX_ENTRY_BYTES)
+            .and_then(|bytes| language_map(&bytes))
+        {
+            out.extend(map);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Vanilla translation table with requested locale, then English fallback.
 #[derive(Clone, Debug, Default)]
 pub struct VanillaLanguageTable {
@@ -281,6 +513,17 @@ impl VanillaLanguageTable {
     /// Requested locale (or English fallback) translation.
     pub fn translate(&self, key: &str) -> Option<&str> {
         self.translations.get(key).map(String::as_str)
+    }
+
+    /// The normalized locale this table was loaded for.
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
+
+    /// `key -> translation`, the requested locale over the English fallback —
+    /// the whole map the session-level translator installs.
+    pub fn translations(&self) -> &BTreeMap<String, String> {
+        &self.translations
     }
 
     /// Format Vanilla `%s`, indexed `%1$s`, and escaped `%%` placeholders.

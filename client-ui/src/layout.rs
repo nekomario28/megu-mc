@@ -677,7 +677,7 @@ const fn lr(x: i32, y: i32, w: i32, h: i32) -> UiRect {
     )
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     /// Scale a logical rect to physical pixels, clipped to the
     /// framebuffer on the right/bottom. Odd dims (`ceil(w/s)` logical
     /// columns) map a fully-visible logical edge onto `w-1` overflow
@@ -968,7 +968,8 @@ impl Ctx<'_> {
         };
         let textured = self.gui_atlas.is_some_and(|atlas| atlas.has(sprite));
         if textured {
-            self.list.sprite(self.phys(lr(x, y, w, h)), sprite);
+            self.list
+                .sprite_scaled(self.phys(lr(x, y, w, h)), sprite, self.s.max(1) as u32);
         } else {
             let bg = if !enabled {
                 pal::BUTTON_DISABLED
@@ -1067,7 +1068,8 @@ impl Ctx<'_> {
 
         if self.gui_atlas.is_some_and(|a| a.has(track_sprite)) {
             if let Some(v) = self.vis(lr(x, y, w, h)) {
-                self.list.sprite(self.phys(v), track_sprite);
+                self.list
+                    .sprite_scaled(self.phys(v), track_sprite, self.s.max(1) as u32);
             }
         } else {
             // Vanilla recessed dark slider track (no colored progress bar).
@@ -1091,7 +1093,8 @@ impl Ctx<'_> {
 
         if self.gui_atlas.is_some_and(|a| a.has(handle_sprite)) {
             if let Some(v) = self.vis(lr(kx, y, knob_w, h)) {
-                self.list.sprite(self.phys(v), handle_sprite);
+                self.list
+                    .sprite_scaled(self.phys(v), handle_sprite, self.s.max(1) as u32);
             }
         } else if knob_w >= 4 && h >= 4 {
             // Vanilla 8×20 beveled stone handle.
@@ -1173,7 +1176,8 @@ impl Ctx<'_> {
         let textured = self.gui_atlas.is_some_and(|atlas| atlas.has(sprite));
         if textured {
             if let Some(v) = self.vis(lr(x, y, w, h)) {
-                self.list.sprite(self.phys(v), sprite);
+                self.list
+                    .sprite_scaled(self.phys(v), sprite, self.s.max(1) as u32);
             }
         } else {
             self.fill(x, y, w, h, UiColor::rgb(0, 0, 0));
@@ -1217,7 +1221,8 @@ impl Ctx<'_> {
         let sprite = megu_core::ui_contract::SpriteId::MenuBackground;
         if self.gui_atlas.is_some_and(|atlas| atlas.has(sprite)) {
             if let Some(r) = self.vis(lr(0, 0, self.w, self.h)) {
-                self.list.sprite(self.phys(r), sprite);
+                self.list
+                    .sprite_scaled(self.phys(r), sprite, self.s.max(1) as u32);
             }
         } else {
             self.fill(0, 0, self.w, self.h, UiColor::rgba(0, 0, 0, 64));
@@ -1235,7 +1240,8 @@ impl Ctx<'_> {
         };
         if self.gui_atlas.is_some_and(|atlas| atlas.has(sprite)) {
             if let Some(r) = self.vis(lr(0, y, self.w, 2)) {
-                self.list.sprite(self.phys(r), sprite);
+                self.list
+                    .sprite_scaled(self.phys(r), sprite, self.s.max(1) as u32);
             }
         } else {
             let (top_c, bot_c) = if footer {
@@ -1260,7 +1266,8 @@ impl Ctx<'_> {
         let sprite = megu_core::ui_contract::SpriteId::MenuListBackground;
         if self.gui_atlas.is_some_and(|atlas| atlas.has(sprite)) {
             if let Some(r) = self.vis(lr(0, list_top, self.w, list_bottom - list_top)) {
-                self.list.sprite(self.phys(r), sprite);
+                self.list
+                    .sprite_scaled(self.phys(r), sprite, self.s.max(1) as u32);
             }
         } else {
             self.fill(
@@ -1295,12 +1302,50 @@ impl Ctx<'_> {
         let sprite = megu_core::ui_contract::SpriteId::Slot;
         if self.gui_atlas.is_some_and(|atlas| atlas.has(sprite)) {
             if let Some(r) = self.vis(lr(x, y, size, size)) {
-                self.list.sprite(self.phys(r), sprite);
+                self.list
+                    .sprite_scaled(self.phys(r), sprite, self.s.max(1) as u32);
             }
             return;
         }
         self.fill(x, y, size, size, pal::SLOT);
         self.border(x, y, size, size, pal::PANEL_BORDER);
+    }
+
+    /// Resolve a Vanilla 1.21.1 translation key from the live loaded language
+    /// table (all 145 `pack.mcmeta` locales), falling back to Megu's built-in
+    /// English/Japanese string when no asset table is loaded.
+    fn vtr(&self, key: &str, en: &'a str, ja: &'a str) -> &'a str {
+        self.state.translate(key, tr(self.lang, en, ja))
+    }
+
+    /// Vanilla `options.generic_value` (`%s: %s`) formatted against the live
+    /// language table.
+    fn vopt_value(&self, key: &str, en: &str, ja: &str, value: &str) -> String {
+        let label = self.state.translate(key, tr(self.lang, en, ja));
+        self.state
+            .translate_fmt("options.generic_value", "%s: %s", &[label, value])
+    }
+
+    /// Vanilla `options.percent_value` (`%s: %s%%`) formatted against the live
+    /// language table.
+    fn vopt_percent(&self, key: &str, en: &str, ja: &str, pct: i32) -> String {
+        let label = self.state.translate(key, tr(self.lang, en, ja));
+        let pct_str = pct.to_string();
+        self.state
+            .translate_fmt("options.percent_value", "%s: %s%%", &[label, &pct_str])
+    }
+
+    /// Vanilla `options.on` / `options.off` when a live language table is
+    /// loaded; keeps bare `ON`/`OFF` when headless/untranslated so existing
+    /// layout unit tests stay byte-identical.
+    fn vonoff(&self, value: bool) -> &'a str {
+        if self.state.translations.is_empty() {
+            onoff(value)
+        } else if value {
+            self.vtr("options.on", "ON", "オン")
+        } else {
+            self.vtr("options.off", "OFF", "オフ")
+        }
     }
 }
 
@@ -1338,11 +1383,6 @@ impl Ctx<'_> {
     /// Button whose caption is one bilingual literal.
     fn tr_btn(&mut self, id: WidgetId, r: UiRect, en: &str, ja: &str) {
         self.btn(id, r, tr(self.lang, en, ja));
-    }
-
-    /// [`Ctx::tr_btn`] with an explicit enabled state.
-    fn tr_button(&mut self, id: WidgetId, r: UiRect, en: &str, ja: &str, enabled: bool) {
-        self.button(id, r, tr(self.lang, en, ja), enabled);
     }
 
     /// [`Ctx::tr_btn`] without the reserved-band check — footer chrome.
@@ -1491,6 +1531,7 @@ fn title(ctx: &mut Ctx) {
         ctx,
         WidgetId::TitleLanguage,
         lr(x - 4 - sq, y4, sq, sq),
+        "icon/language",
         if lang == UiLang::Ja { "JA" } else { "EN" },
     );
     ctx.btn(
@@ -1509,6 +1550,7 @@ fn title(ctx: &mut Ctx) {
         ctx,
         WidgetId::TitleAbout,
         lr(x + bw + 4, y4, sq, sq),
+        "icon/accessibility",
         tr(lang, "?", "？"),
     );
 
@@ -1544,16 +1586,29 @@ fn title(ctx: &mut Ctx) {
     }
 }
 
-/// A compact square icon chip (vanilla's globe/accessibility buttons):
-/// standard button chrome plus a centered caption allowed to span the
-/// whole rect — the normal 8px label margin would clip a 2-glyph tag.
-fn icon_btn(ctx: &mut Ctx, id: WidgetId, r: UiRect, label: &str) {
+/// A compact square icon chip (vanilla's `SpriteIconButton.CenteredIcon` for
+/// `icon/language` and `icon/accessibility`): standard 9-sliced button chrome
+/// plus the 15×15 JAR sprite centered inside the 20×20 button, falling back to
+/// a short text caption only when the host atlas is absent.
+fn icon_btn(
+    ctx: &mut Ctx,
+    id: WidgetId,
+    r: UiRect,
+    sprite_key: &str,
+    fallback_label: &str,
+) {
     if r.bottom() > ctx.band_top {
         return;
     }
     ctx.btn(id, r, "");
-    let (tx, ty) = ctx.centered_in(r.x + r.w as i32 / 2, r.y, r.h as i32, label, 1);
-    ctx.text(tx, ty, 1, pal::TEXT, label);
+    let sw = 15.min(r.w as i32);
+    let sh = 15.min(r.h as i32);
+    let ix = r.x + (r.w as i32 - sw) / 2;
+    let iy = r.y + (r.h as i32 - sh) / 2;
+    if !ctx.hud_sprite(sprite_key, ix, iy, sw, sh) {
+        let (tx, ty) = ctx.centered_in(r.x + r.w as i32 / 2, r.y, r.h as i32, fallback_label, 1);
+        ctx.text(tx, ty, 1, pal::TEXT, fallback_label);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,7 +1696,7 @@ fn singleplayer(ctx: &mut Ctx) {
         8,
         1,
         pal::TEXT,
-        tr(lang, "Select World", "ワールドを選択"),
+        ctx.vtr("selectWorld.title", "Select World", "ワールドを選択"),
     );
 
     // Footer chrome (status line + button row) keeps its own band.
@@ -1913,29 +1968,29 @@ fn singleplayer(ctx: &mut Ctx) {
     // row (vanilla's action row) because the list has no selection state
     // to drive Play/Edit/Delete/Re-Create. "Cancel" leaves the screen
     // (the host's historical Back action).
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::SingleplayerCreate,
         lr(cx - 154, ctx.h - 28, 150, CREATE_ROW_H),
-        "Create New World",
-        "新しいワールド",
+        ctx.vtr("selectWorld.create", "Create New World", "新しいワールド"),
+        true,
     );
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::SingleplayerEdit,
         lr(cx - 2, ctx.h - 28, 38, CREATE_ROW_H),
-        "Edit",
-        "編集",
+        ctx.vtr("selectWorld.edit", "Edit", "編集"),
+        true,
     );
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::SingleplayerDelete,
         lr(cx + 38, ctx.h - 28, 42, CREATE_ROW_H),
-        "Delete",
-        "削除",
+        ctx.vtr("selectWorld.delete", "Delete", "削除"),
+        true,
     );
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::SingleplayerBack,
         lr(cx + 82, ctx.h - 28, 72, CREATE_ROW_H),
-        "Cancel",
-        "キャンセル",
+        ctx.vtr("gui.cancel", "Cancel", "キャンセル"),
+        true,
     );
 }
 
@@ -2064,7 +2119,7 @@ fn multiplayer(ctx: &mut Ctx) {
         20,
         1,
         pal::TEXT,
-        tr(lang, "Play Multiplayer", "マルチプレイ"),
+        ctx.vtr("multiplayer.title", "Play Multiplayer", "マルチプレイ"),
     );
 
     // Footer strip (status line + Back): like Singleplayer, widgets that
@@ -2241,11 +2296,26 @@ fn multiplayer(ctx: &mut Ctx) {
     let bw = ((pw - gap * 4) / 5).max(20);
     let by = direct_top + 34;
     let actions = [
-        (WidgetId::MultiplayerJoin, tr(lang, "Join", "参加")),
-        (WidgetId::MultiplayerDirectConnect, tr(lang, "Direct", "直接接続")),
-        (WidgetId::MultiplayerAdd, tr(lang, "Add", "追加")),
-        (WidgetId::MultiplayerEdit, tr(lang, "Edit", "編集")),
-        (WidgetId::MultiplayerDelete, tr(lang, "Delete", "削除")),
+        (
+            WidgetId::MultiplayerJoin,
+            ctx.vtr("selectServer.select", "Join", "参加"),
+        ),
+        (
+            WidgetId::MultiplayerDirectConnect,
+            ctx.vtr("selectServer.direct", "Direct", "直接接続"),
+        ),
+        (
+            WidgetId::MultiplayerAdd,
+            ctx.vtr("selectServer.add", "Add", "追加"),
+        ),
+        (
+            WidgetId::MultiplayerEdit,
+            ctx.vtr("selectServer.edit", "Edit", "編集"),
+        ),
+        (
+            WidgetId::MultiplayerDelete,
+            ctx.vtr("selectServer.delete", "Delete", "削除"),
+        ),
     ];
     for (i, (id, label)) in actions.into_iter().enumerate() {
         ctx.btn(id, lr(px + i as i32 * (bw + gap), by, bw, 18), label);
@@ -2263,11 +2333,11 @@ fn multiplayer(ctx: &mut Ctx) {
     {
         ctx.hud_ctext(cx, ctx.h - 41, 1, pal::WARNING, status, 56);
     }
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::MultiplayerBack,
         lr(cx - 50, ctx.h - 30, 100, 20),
-        "Back",
-        "戻る",
+        ctx.vtr("gui.back", "Back", "戻る"),
+        true,
     );
 }
 
@@ -3233,7 +3303,6 @@ fn draw_advancement_tooltip(
 }
 
 fn disconnected(ctx: &mut Ctx) {
-    let lang = ctx.lang;
     let cx = ctx.w / 2;
     let state = &ctx.state.disconnected;
 
@@ -3250,7 +3319,7 @@ fn disconnected(ctx: &mut Ctx) {
         1,
         pal::TEXT,
         if state.title.is_empty() {
-            tr(lang, "Disconnected", "切断されました")
+            ctx.vtr("disconnect.disconnected", "Disconnected", "切断されました")
         } else {
             &state.title
         },
@@ -3262,11 +3331,10 @@ fn disconnected(ctx: &mut Ctx) {
         ty + 19
     };
     let bw = 200.min(ctx.w - 16).max(24);
-    ctx.tr_btn(
+    ctx.btn(
         WidgetId::DisconnectedBack,
         lr(cx - bw / 2, btn_y.min((ctx.h - 22).max(2)), bw, 20),
-        "Back to Title",
-        "タイトルへ戻る",
+        ctx.vtr("gui.toTitle", "Back to Title", "タイトルへ戻る"),
     );
 }
 
@@ -3386,6 +3454,25 @@ fn opt_cycle(ctx: &mut Ctx, r: UiRect, slot: OptSlot, label: (&str, &str), value
         OptSlot::Live(id, key) => {
             ctx.btn(id, r, &caption);
             ctx.dirty_dot(key, r.x + r.w as i32 + 1, r.y + 6);
+        }
+        OptSlot::Inert => ctx.inert_button(r, &caption),
+    }
+}
+
+/// Vanilla-translated `CycleButton` row (`options.generic_value`).
+fn opt_cycle_v(
+    ctx: &mut Ctx,
+    r: UiRect,
+    slot: OptSlot,
+    key: &str,
+    label: (&str, &str),
+    value: &str,
+) {
+    let caption = ctx.vopt_value(key, label.0, label.1, value);
+    match slot {
+        OptSlot::Live(id, sk) => {
+            ctx.btn(id, r, &caption);
+            ctx.dirty_dot(sk, r.x + r.w as i32 + 1, r.y + 6);
         }
         OptSlot::Inert => ctx.inert_button(r, &caption),
     }
@@ -3516,7 +3603,8 @@ fn settings_scroller(ctx: &mut Ctx, list_top: i32, band_top: i32, scroll: i32) {
         let bg_sprite = megu_core::ui_contract::SpriteId::ScrollerBackground;
         if ctx.gui_atlas.is_some_and(|a| a.has(bg_sprite)) {
             if let Some(v) = ctx.vis(track_r) {
-                ctx.list.sprite(ctx.phys(v), bg_sprite);
+                ctx.list
+                    .sprite_scaled(ctx.phys(v), bg_sprite, ctx.s.max(1) as u32);
             }
         } else {
             ctx.fill(track_x, list_top, OPT_SCROLL_W, track_h, UiColor::rgb(0, 0, 0));
@@ -3530,7 +3618,8 @@ fn settings_scroller(ctx: &mut Ctx, list_top: i32, band_top: i32, scroll: i32) {
         let sc_sprite = megu_core::ui_contract::SpriteId::Scroller;
         if ctx.gui_atlas.is_some_and(|a| a.has(sc_sprite)) {
             if let Some(v) = ctx.vis(thumb_r) {
-                ctx.list.sprite(ctx.phys(v), sc_sprite);
+                ctx.list
+                    .sprite_scaled(ctx.phys(v), sc_sprite, ctx.s.max(1) as u32);
             }
         } else {
             ctx.fill(track_x, thumb_y, OPT_SCROLL_W, thumb_h, UiColor::rgb(128, 128, 128));
@@ -3657,12 +3746,23 @@ fn settings_vanilla_sub(ctx: &mut Ctx, page: VanillaPage) {
     let lang = ctx.lang;
     let cx = ctx.w / 2;
 
+    let title_key = match page {
+        VanillaPage::Video => "options.videoTitle",
+        VanillaPage::Audio => "options.sounds.title",
+        VanillaPage::Controls => "controls.title",
+        VanillaPage::Language => "options.language.title",
+        VanillaPage::SkinCustomization => "options.skinCustomisation.title",
+        VanillaPage::Online => "options.online.title",
+        VanillaPage::ChatSettings => "options.chat.title",
+        VanillaPage::AccessibilitySettings => "options.accessibility.title",
+        VanillaPage::Telemetry => "telemetry_info.screen.title",
+    };
     ctx.ctext(
         cx,
         (OPT_HEADER_H - 8) / 2,
         1,
         pal::TEXT,
-        page.title(lang),
+        ctx.state.translate(title_key, page.title(lang)),
     );
 
     let footer_h = if page == VanillaPage::Language {
@@ -3712,17 +3812,16 @@ fn settings_vanilla_sub(ctx: &mut Ctx, page: VanillaPage) {
 fn language_footer(ctx: &mut Ctx) {
     let cx = ctx.w / 2;
     let footer_top = ctx.h - OPT_LANG_FOOTER_H;
-    ctx.ctext(
-        cx,
-        footer_top + 6,
-        1,
-        pal::WARNING,
+    let warning = ctx.state.translate_fmt(
+        "options.languageAccuracyWarning",
         tr(
             ctx.lang,
-            "(Language translations may not be 100% accurate)",
-            "(翻訳は100%正確ではない場合があります)",
+            "(Language translations may not be 100%% accurate)",
+            "(翻訳は100%%正確ではない場合があります)",
         ),
+        &[],
     );
+    ctx.ctext(cx, footer_top + 6, 1, pal::WARNING, &warning);
     settings_vanilla_done(ctx);
 }
 
@@ -3735,13 +3834,17 @@ fn accessibility_footer(ctx: &mut Ctx) {
     ctx.button_unchecked(
         WidgetId::AccessibilityLink,
         lr(x0, footer_y, OPT_W, OPT_H),
-        tr(ctx.lang, "Accessibility Guide", "ユーザー補助ガイド"),
+        ctx.vtr(
+            "options.accessibility.link",
+            "Accessibility Guide",
+            "ユーザー補助ガイド",
+        ),
         true,
     );
     ctx.button_unchecked(
         WidgetId::SettingsDone,
         lr(x0 + OPT_W + 8, footer_y, OPT_W, OPT_H),
-        tr(ctx.lang, "Done", "完了"),
+        ctx.vtr("gui.done", "Done", "完了"),
         true,
     );
 }
@@ -3750,7 +3853,7 @@ fn accessibility_footer(ctx: &mut Ctx) {
 fn settings_vanilla_done(ctx: &mut Ctx) {
     let cx = ctx.w / 2;
     let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
-    let label = tr(ctx.lang, "Done", "完了");
+    let label = ctx.vtr("gui.done", "Done", "完了");
     ctx.button_unchecked(
         WidgetId::SettingsDone,
         lr(cx - OPT_DONE_W / 2, footer_y, OPT_DONE_W, OPT_H),
@@ -3840,9 +3943,10 @@ const ACCESSIBILITY_OPTS: [VanillaOpt; 27] = [
 /// Paint `opts` as vanilla `OptionsList` cells: sequential entries fill
 /// the two 150px columns row-major on the 25px pitch (`fjj.addSmall`).
 fn vanilla_opt_rows(ctx: &mut Ctx, y0: i32, opts: &[VanillaOpt]) {
+    let translations = (!ctx.state.translations.is_empty()).then_some(&ctx.state.translations);
     for (index, &opt) in opts.iter().enumerate() {
         let r = opt_rect(ctx.w, y0, (index / 2) as i32, (index % 2) as i32);
-        let caption = opt.caption(&ctx.state.settings, ctx.lang);
+        let caption = opt.caption_translated(&ctx.state.settings, ctx.lang, translations);
         if opt.is_slider() {
             let frac = opt.slider_frac(&ctx.state.settings).unwrap_or(0.0);
             ctx.slider(WidgetId::VanillaOpt(opt), r, frac, &caption);
@@ -3859,8 +3963,8 @@ fn vanilla_opt_rows(ctx: &mut Ctx, y0: i32, opts: &[VanillaOpt]) {
 fn telemetry_rows(ctx: &mut Ctx, y0: i32) {
     let lang = ctx.lang;
     let cx = ctx.w / 2;
-    let desc = tr(
-        lang,
+    let desc = ctx.vtr(
+        "telemetry_info.screen.description",
         "Collecting this data helps us improve Minecraft by guiding us in directions that are relevant to our players.\nYou can also send in additional feedback to help us keep improving Minecraft.",
         "このデータの収集は、プレイヤーに関連する方向へMinecraftを改善する助けになります。\nMinecraftの改善を続けるため、追加のフィードバックを送ることもできます。",
     );
@@ -3873,16 +3977,26 @@ fn telemetry_rows(ctx: &mut Ctx, y0: i32) {
     ctx.btn(
         WidgetId::TelemetryPrivacy,
         lr(opt_col_x(ctx.w, 0), y, OPT_W, OPT_H),
-        tr(lang, "Privacy Statement", "プライバシー声明"),
+        ctx.vtr(
+            "telemetry_info.button.privacy_statement",
+            "Privacy Statement",
+            "プライバシー声明",
+        ),
     );
     ctx.btn(
         WidgetId::TelemetryFeedback,
         lr(opt_col_x(ctx.w, 1), y, OPT_W, OPT_H),
-        tr(lang, "Give Feedback", "フィードバックを送信"),
+        ctx.vtr(
+            "telemetry_info.button.give_feedback",
+            "Give Feedback",
+            "フィードバックを送信",
+        ),
     );
     let extra_y = y + OPT_ROW_PITCH;
     let extra_rect = lr(cx - OPT_W / 2, extra_y, OPT_W, OPT_H);
-    let extra_caption = VanillaOpt::TelemetryOptInExtra.caption(&ctx.state.settings, lang);
+    let translations = (!ctx.state.translations.is_empty()).then_some(&ctx.state.translations);
+    let extra_caption =
+        VanillaOpt::TelemetryOptInExtra.caption_translated(&ctx.state.settings, lang, translations);
     ctx.btn(
         WidgetId::VanillaOpt(VanillaOpt::TelemetryOptInExtra),
         extra_rect,
@@ -4192,7 +4306,6 @@ fn settings_footer(ctx: &mut Ctx) {
 /// cell, `Credits & Attribution...` (`fnf`), has no Megu counterpart and
 /// stays inert.
 fn settings_vanilla_options(ctx: &mut Ctx) {
-    let lang = ctx.lang;
     let cx = ctx.w / 2;
 
     // `flz(this, 61, 33)`: 61px header band, 33px footer band.
@@ -4210,7 +4323,7 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
         header_top,
         1,
         pal::TEXT,
-        tr(lang, "Options", "オプション"),
+        ctx.vtr("options.title", "Options", "オプション"),
     );
 
     // `[FOV][Online...]` — `fmd.e()` spacing 8, both default 150×20.
@@ -4219,18 +4332,24 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     let row_y = header_top + 9 + 8;
     let fov = ctx.state.settings.fov_deg.clamp(30, 110);
     let fov_frac = (f32::from(fov - 30)) / 80.0;
-    let fov_caption = opt_value(lang, "FOV", "視野角", fov);
+    let fov_val = if !ctx.state.translations.is_empty() && fov == 70 {
+        ctx.vtr("options.fov.min", "Normal", "通常").to_owned()
+    } else if !ctx.state.translations.is_empty() && fov == 110 {
+        ctx.vtr("options.fov.max", "Quake Pro", "Quake Pro").to_owned()
+    } else {
+        fov.to_string()
+    };
+    let fov_caption = ctx.vopt_value("options.fov", "FOV", "視野角", &fov_val);
     ctx.slider(
         WidgetId::OptionsFov,
         lr(row_x, row_y, CELL_W, CELL_H),
         fov_frac,
         &fov_caption,
     );
-    ctx.tr_btn(
+    ctx.btn(
         WidgetId::OptionsGridTab(SettingsTab::Online),
         lr(row_x + CELL_W + 8, row_y, CELL_W, CELL_H),
-        "Online...",
-        "オンライン...",
+        ctx.vtr("options.online", "Online...", "オンライン..."),
     );
 
     // Contents band: Vanilla `OptionsScreen` (`frg`) `GridLayout` — two
@@ -4247,28 +4366,29 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     let grid_top = (HEADER_H + 30)
         .min(ctx.h - OPT_FOOTER_H - grid_h - GRID_PAD)
         .max(HEADER_H + GRID_PAD);
-    let cell = |ctx: &mut Ctx, index: usize, id: Option<WidgetId>, en: &str, ja: &str| {
+    let cell = |ctx: &mut Ctx, index: usize, id: Option<WidgetId>, key: &str, en: &str, ja: &str| {
         let r = lr(
             grid_x + (index % 2) as i32 * (CELL_W + COL_GAP),
             grid_top + (index / 2) as i32 * (CELL_H + ROW_GAP),
             CELL_W,
             CELL_H,
         );
+        let label = ctx.vtr(key, en, ja);
         match id {
-            Some(id) => ctx.tr_btn(id, r, en, ja),
-            None => ctx.inert_button(r, tr(ctx.lang, en, ja)),
+            Some(id) => ctx.btn(id, r, label),
+            None => ctx.inert_button(r, label),
         }
     };
-    cell(ctx, 0, Some(WidgetId::OptionsGridTab(SettingsTab::SkinCustomization)), "Skin Customization...", "スキンのカスタマイズ...");
-    cell(ctx, 1, Some(WidgetId::OptionsGridTab(SettingsTab::Audio)), "Music & Sounds...", "音楽とサウンド...");
-    cell(ctx, 2, Some(WidgetId::OptionsGridTab(SettingsTab::Video)), "Video Settings...", "ビデオ設定...");
-    cell(ctx, 3, Some(WidgetId::OptionsGridTab(SettingsTab::Controls)), "Controls...", "操作設定...");
-    cell(ctx, 4, Some(WidgetId::OptionsGridTab(SettingsTab::Language)), "Language...", "言語...");
-    cell(ctx, 5, Some(WidgetId::OptionsGridTab(SettingsTab::ChatSettings)), "Chat Settings...", "チャット設定...");
-    cell(ctx, 6, Some(WidgetId::SettingsResourcePacks), "Resource Packs...", "リソースパック...");
-    cell(ctx, 7, Some(WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings)), "Accessibility Settings...", "ユーザー補助...");
-    cell(ctx, 8, Some(WidgetId::OptionsGridTab(SettingsTab::Telemetry)), "Telemetry Data...", "テレメトリーデータ...");
-    cell(ctx, 9, None, "Credits & Attribution...", "クレジットと帰属...");
+    cell(ctx, 0, Some(WidgetId::OptionsGridTab(SettingsTab::SkinCustomization)), "options.skinCustomisation", "Skin Customization...", "スキンのカスタマイズ...");
+    cell(ctx, 1, Some(WidgetId::OptionsGridTab(SettingsTab::Audio)), "options.sounds", "Music & Sounds...", "音楽とサウンド...");
+    cell(ctx, 2, Some(WidgetId::OptionsGridTab(SettingsTab::Video)), "options.video", "Video Settings...", "ビデオ設定...");
+    cell(ctx, 3, Some(WidgetId::OptionsGridTab(SettingsTab::Controls)), "options.controls", "Controls...", "操作設定...");
+    cell(ctx, 4, Some(WidgetId::OptionsGridTab(SettingsTab::Language)), "options.language", "Language...", "言語...");
+    cell(ctx, 5, Some(WidgetId::OptionsGridTab(SettingsTab::ChatSettings)), "options.chat", "Chat Settings...", "チャット設定...");
+    cell(ctx, 6, Some(WidgetId::SettingsResourcePacks), "options.resourcepack", "Resource Packs...", "リソースパック...");
+    cell(ctx, 7, Some(WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings)), "options.accessibility", "Accessibility Settings...", "ユーザー補助...");
+    cell(ctx, 8, Some(WidgetId::OptionsGridTab(SettingsTab::Telemetry)), "options.telemetry", "Telemetry Data...", "テレメトリーデータ...");
+    cell(ctx, 9, None, "options.credits_and_attribution", "Credits & Attribution...", "クレジットと帰属...");
     ctx.band_top = i32::MAX;
 
     settings_grid_footer(ctx);
@@ -4852,19 +4972,29 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
 /// 1..=12 (`list.addSmall`) ending on `Menu Background Blur`.
 fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     let lang = ctx.lang;
-    let v = &ctx.state.settings.video;
+    let v = ctx.state.settings.video.clone();
+    let vanilla = ctx.state.settings.vanilla.clone();
+    let gui_scale = ctx.state.settings.gui_scale;
+    let gamma_pct = ctx.state.settings.gamma_pct;
+    let fullscreen = ctx.state.settings.fullscreen;
     let w = ctx.w;
     let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
     let wide = |i: i32| lr(opt_col_x(w, 0), opt_row_y(y0, i), OPT_ROW_W, OPT_H);
 
     // Row 0 (`list.addBig(biomeBlendRadius)`): `0` = OFF, `r` = `(2r+1)x(2r+1)`.
-    let biome_blend_radius = ctx.state.settings.vanilla.biome_blend_radius;
+    let biome_blend_radius = vanilla.biome_blend_radius;
     let blend_text = if biome_blend_radius == 0 {
-        tr(lang, "OFF", "オフ").to_string()
+        ctx.vtr("options.off", "OFF", "オフ").to_owned()
     } else {
         let side = u32::from(biome_blend_radius) * 2 + 1;
         format!("{side}x{side}")
     };
+    let biome_cap = ctx.vopt_value(
+        "options.biomeBlendRadius",
+        "Biome Blend",
+        "バイオームの混色",
+        &blend_text,
+    );
     opt_slider_row(
         ctx,
         wide(0),
@@ -4872,39 +5002,86 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoBiomeBlendRadius,
             SettingKey::VideoBiomeBlendRadius,
         ),
-        &opt_value(lang, "Biome Blend", "バイオームの混色", blend_text),
+        &biome_cap,
         f32::from(biome_blend_radius) / 7.0,
     );
 
     // Row 1: `(Graphics, Render Distance)`.
-    opt_cycle(
+    let gfx_key = match vanilla.graphics_mode.min(2) {
+        0 => "options.graphics.fast",
+        2 => "options.graphics.fabulous",
+        _ => "options.graphics.fancy",
+    };
+    let gfx_val = ctx
+        .state
+        .translate(gfx_key, graphics_mode_label(lang, vanilla.graphics_mode))
+        .to_owned();
+    opt_cycle_v(
         ctx,
         row(1, 0),
         OptSlot::Live(WidgetId::VideoGraphicsMode, SettingKey::VideoGraphicsMode),
+        "options.graphics",
         ("Graphics", "グラフィック"),
-        graphics_mode_label(lang, ctx.state.settings.vanilla.graphics_mode),
+        &gfx_val,
+    );
+    let rd_val = if ctx.state.translations.is_empty() {
+        v.view_distance.to_string()
+    } else {
+        let n = v.view_distance.to_string();
+        ctx.state.translate_fmt("options.chunks", "%s chunks", &[&n])
+    };
+    let rd_cap = ctx.vopt_value(
+        "options.renderDistance",
+        "Render Distance",
+        "描画距離",
+        &rd_val,
     );
     opt_slider_row(
         ctx,
         row(1, 1),
         OptSlot::Live(WidgetId::VideoViewDistance, SettingKey::VideoViewDistance),
-        &opt_value(lang, "Render Distance", "描画距離", v.view_distance),
+        &rd_cap,
         v.view_distance.saturating_sub(2) as f32 / 30.0,
     );
 
     // Row 2: `(Chunk Builder, Simulation Distance)`.
-    opt_cycle(
+    let pcu_key = match vanilla.prioritize_chunk_updates.min(2) {
+        1 => "options.prioritizeChunkUpdates.byPlayer",
+        2 => "options.prioritizeChunkUpdates.nearby",
+        _ => "options.prioritizeChunkUpdates.none",
+    };
+    let pcu_val = ctx
+        .state
+        .translate(
+            pcu_key,
+            prioritize_chunk_updates_label(lang, vanilla.prioritize_chunk_updates),
+        )
+        .to_owned();
+    opt_cycle_v(
         ctx,
         row(2, 0),
         OptSlot::Live(
             WidgetId::VideoPrioritizeChunkUpdates,
             SettingKey::VideoPrioritizeChunkUpdates,
         ),
+        "options.prioritizeChunkUpdates",
         ("Chunk Builder", "チャンクビルダー"),
-        prioritize_chunk_updates_label(lang, ctx.state.settings.vanilla.prioritize_chunk_updates),
+        &pcu_val,
     );
-    let simulation_distance = ctx.state.settings.vanilla.simulation_distance;
+    let simulation_distance = vanilla.simulation_distance;
     let (sim_min, sim_max) = crate::vanilla_options::SIMULATION_DISTANCE_RANGE;
+    let sim_val = if ctx.state.translations.is_empty() {
+        simulation_distance.to_string()
+    } else {
+        let n = simulation_distance.to_string();
+        ctx.state.translate_fmt("options.chunks", "%s chunks", &[&n])
+    };
+    let sim_cap = ctx.vopt_value(
+        "options.simulationDistance",
+        "Simulation Distance",
+        "シミュレーション距離",
+        &sim_val,
+    );
     opt_slider_row(
         ctx,
         row(2, 1),
@@ -4912,132 +5089,190 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoSimulationDistance,
             SettingKey::VideoSimulationDistance,
         ),
-        &opt_value(
-            lang,
-            "Simulation Distance",
-            "シミュレーション距離",
-            simulation_distance,
-        ),
+        &sim_cap,
         (simulation_distance.saturating_sub(sim_min)) as f32
             / (sim_max.saturating_sub(sim_min)).max(1) as f32,
     );
 
     // Row 3: `(Smooth Lighting, Max Framerate)`.
-    // Vanilla 1.21.1 `Options.ambientOcclusion()` is a boolean ON/OFF cycle.
-    opt_cycle(
+    let smooth_val = ctx.vonoff(v.smooth_lighting).to_owned();
+    opt_cycle_v(
         ctx,
         row(3, 0),
         OptSlot::Live(
             WidgetId::VideoSmoothLighting,
             SettingKey::VideoSmoothLighting,
         ),
+        "options.ao",
         ("Smooth Lighting", "スムーズ照明"),
-        onoff(v.smooth_lighting),
+        &smooth_val,
     );
     let fps = if v.fps_cap == 0 {
-        v.fps_cap_label(lang)
+        if ctx.state.translations.is_empty() {
+            v.fps_cap_label(lang)
+        } else {
+            ctx.vtr("options.framerateLimit.max", "Unlimited", "無制限")
+                .to_owned()
+        }
     } else {
         format!("{} fps", v.fps_cap)
     };
+    let fps_cap = ctx.vopt_value("options.framerateLimit", "Max Framerate", "最大FPS", &fps);
     opt_slider_row(
         ctx,
         row(3, 1),
         OptSlot::Live(WidgetId::VideoFpsSlider, SettingKey::VideoFpsCap),
-        &opt_value(lang, "Max Framerate", "最大FPS", fps),
+        &fps_cap,
         v.fps_step_index() as f32 / (FPS_CAP_STEPS.len() - 1) as f32,
     );
 
     // Row 4: `(VSync, View Bobbing)`.
-    opt_cycle(
+    let vsync_val = ctx.vonoff(v.vsync).to_owned();
+    opt_cycle_v(
         ctx,
         row(4, 0),
         OptSlot::Live(WidgetId::VideoVsync, SettingKey::VideoVsync),
+        "options.vsync",
         ("VSync", "垂直同期"),
-        onoff(v.vsync),
+        &vsync_val,
     );
-    opt_cycle(
+    let bob_val = ctx.vonoff(vanilla.view_bobbing).to_owned();
+    opt_cycle_v(
         ctx,
         row(4, 1),
         OptSlot::Live(WidgetId::VideoViewBobbing, SettingKey::VideoViewBobbing),
+        "options.viewBobbing",
         ("View Bobbing", "視点の揺れ"),
-        onoff(ctx.state.settings.vanilla.view_bobbing),
+        &bob_val,
     );
 
     // Row 5: `(GUI Scale, Attack Indicator)`.
-    let scale = if ctx.state.settings.gui_scale == 0 {
-        tr(lang, "Auto", "自動").to_string()
+    let scale = if gui_scale == 0 {
+        ctx.vtr("options.guiScale.auto", "Auto", "自動").to_owned()
     } else {
-        ctx.state.settings.gui_scale.to_string()
+        gui_scale.to_string()
     };
-    opt_cycle(
+    opt_cycle_v(
         ctx,
         row(5, 0),
         OptSlot::Live(WidgetId::VideoGuiScale, SettingKey::DisplayGuiScale),
+        "options.guiScale",
         ("GUI Scale", "GUIスケール"),
         &scale,
     );
-    opt_cycle(
+    let atk_key = match vanilla.attack_indicator.min(2) {
+        0 => "options.off",
+        2 => "options.attack.hotbar",
+        _ => "options.attack.crosshair",
+    };
+    let atk_val = ctx
+        .state
+        .translate(
+            atk_key,
+            AttackIndicator::from_id(vanilla.attack_indicator).label(lang),
+        )
+        .to_owned();
+    opt_cycle_v(
         ctx,
         row(5, 1),
         OptSlot::Live(
             WidgetId::VideoAttackIndicator,
             SettingKey::VideoAttackIndicator,
         ),
+        "options.attackIndicator",
         ("Attack Indicator", "攻撃表示"),
-        AttackIndicator::from_id(ctx.state.settings.vanilla.attack_indicator).label(lang),
+        &atk_val,
     );
 
     // Row 6: `(Brightness, Clouds)`.
+    let gamma_cap = ctx.vopt_percent("options.gamma", "Brightness", "明るさ", i32::from(gamma_pct));
     opt_slider_row(
         ctx,
         row(6, 0),
         OptSlot::Live(WidgetId::VideoGamma, SettingKey::DisplayGamma),
-        &opt_percent(lang, "Brightness", "明るさ", i32::from(ctx.state.settings.gamma_pct)),
-        (ctx.state.settings.gamma_pct as f32 / 100.0).clamp(0.0, 1.0),
+        &gamma_cap,
+        (gamma_pct as f32 / 100.0).clamp(0.0, 1.0),
     );
-    opt_cycle(
+    let clouds_key = match v.clouds {
+        crate::state::CloudSetting::Off => "options.off",
+        crate::state::CloudSetting::Fast => "options.clouds.fast",
+        crate::state::CloudSetting::Fancy => "options.clouds.fancy",
+    };
+    let clouds_val = ctx
+        .state
+        .translate(clouds_key, v.clouds.label(lang))
+        .to_owned();
+    opt_cycle_v(
         ctx,
         row(6, 1),
         OptSlot::Live(WidgetId::VideoClouds, SettingKey::VideoClouds),
+        "options.renderClouds",
         ("Clouds", "雲"),
-        v.clouds.label(lang),
+        &clouds_val,
     );
 
     // Row 7: `(Fullscreen, Particles)`.
-    opt_cycle(
+    let fs_val = ctx.vonoff(fullscreen).to_owned();
+    opt_cycle_v(
         ctx,
         row(7, 0),
         OptSlot::Live(WidgetId::VideoFullscreen, SettingKey::DisplayFullscreen),
+        "options.fullscreen",
         ("Fullscreen", "フルスクリーン"),
-        onoff(ctx.state.settings.fullscreen),
+        &fs_val,
     );
-    opt_cycle(
+    let part_key = match vanilla.particles.min(2) {
+        1 => "options.particles.decreased",
+        2 => "options.particles.minimal",
+        _ => "options.particles.all",
+    };
+    let part_val = ctx
+        .state
+        .translate(part_key, particles_label(lang, vanilla.particles))
+        .to_owned();
+    opt_cycle_v(
         ctx,
         row(7, 1),
         OptSlot::Live(WidgetId::VideoParticles, SettingKey::VideoParticles),
+        "options.particles",
         ("Particles", "パーティクル"),
-        particles_label(lang, ctx.state.settings.vanilla.particles),
+        &part_val,
     );
 
     // Row 8: `(Mipmap Levels, Entity Shadows)`.
-    let mipmap_levels = ctx.state.settings.vanilla.mipmap_levels;
+    let mipmap_levels = vanilla.mipmap_levels;
+    let mip_val = mipmap_levels.to_string();
+    let mip_cap = ctx.vopt_value(
+        "options.mipmapLevels",
+        "Mipmap Levels",
+        "ミップマップレベル",
+        &mip_val,
+    );
     opt_slider_row(
         ctx,
         row(8, 0),
         OptSlot::Live(WidgetId::VideoMipmapLevels, SettingKey::VideoMipmapLevels),
-        &opt_value(lang, "Mipmap Levels", "ミップマップレベル", mipmap_levels),
+        &mip_cap,
         f32::from(mipmap_levels) / 4.0,
     );
-    opt_cycle(
+    let es_val = ctx.vonoff(v.entity_shadows).to_owned();
+    opt_cycle_v(
         ctx,
         row(8, 1),
         OptSlot::Live(WidgetId::VideoEntityShadows, SettingKey::VideoEntityShadows),
+        "options.entityShadows",
         ("Entity Shadows", "エンティティの影"),
-        onoff(v.entity_shadows),
+        &es_val,
     );
 
     // Row 9: `(Distortion Effects, Entity Distance)`.
-    let screen_effect_scale = ctx.state.settings.vanilla.screen_effect_scale;
+    let screen_effect_scale = vanilla.screen_effect_scale;
+    let screen_fx_cap = ctx.vopt_percent(
+        "options.screenEffectScale",
+        "Distortion Effects",
+        "画面のひずみ",
+        (screen_effect_scale * 100.0).round() as i32,
+    );
     opt_slider_row(
         ctx,
         row(9, 0),
@@ -5045,16 +5280,17 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoScreenEffectScale,
             SettingKey::VideoScreenEffectScale,
         ),
-        &opt_percent(
-            lang,
-            "Distortion Effects",
-            "画面のひずみ",
-            (screen_effect_scale * 100.0).round() as i32,
-        ),
+        &screen_fx_cap,
         screen_effect_scale as f32,
     );
     // `Options.entityDistanceScaling()`: `0.5..=5.0` → `50%..=500%`.
-    let entity_distance_scaling = ctx.state.settings.vanilla.entity_distance_scaling;
+    let entity_distance_scaling = vanilla.entity_distance_scaling;
+    let ed_cap = ctx.vopt_percent(
+        "options.entityDistanceScaling",
+        "Entity Distance",
+        "エンティティ距離",
+        (entity_distance_scaling * 100.0).round() as i32,
+    );
     opt_slider_row(
         ctx,
         row(9, 1),
@@ -5062,17 +5298,18 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoEntityDistanceScaling,
             SettingKey::VideoEntityDistanceScaling,
         ),
-        &opt_percent(
-            lang,
-            "Entity Distance",
-            "エンティティ距離",
-            (entity_distance_scaling * 100.0).round() as i32,
-        ),
+        &ed_cap,
         ((entity_distance_scaling - 0.5) / 4.5).clamp(0.0, 1.0) as f32,
     );
 
     // Row 10: `(FOV Effects, Autosave Indicator)`.
-    let fov_effect_scale = ctx.state.settings.vanilla.fov_effect_scale;
+    let fov_effect_scale = vanilla.fov_effect_scale;
+    let fov_fx_cap = ctx.vopt_percent(
+        "options.fovEffectScale",
+        "FOV Effects",
+        "画角エフェクト",
+        (fov_effect_scale * 100.0).round() as i32,
+    );
     opt_slider_row(
         ctx,
         row(10, 0),
@@ -5080,40 +5317,44 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoFovEffectScale,
             SettingKey::VideoFovEffectScale,
         ),
-        &opt_percent(
-            lang,
-            "FOV Effects",
-            "画角エフェクト",
-            (fov_effect_scale * 100.0).round() as i32,
-        ),
+        &fov_fx_cap,
         fov_effect_scale as f32,
     );
-    opt_cycle(
+    let autosave_val = ctx.vonoff(vanilla.show_autosave_indicator).to_owned();
+    opt_cycle_v(
         ctx,
         row(10, 1),
         OptSlot::Live(
             WidgetId::VideoAutosaveIndicator,
             SettingKey::VideoAutosaveIndicator,
         ),
+        "options.autosaveIndicator",
         ("Autosave Indicator", "オートセーブ表示"),
-        onoff(ctx.state.settings.vanilla.show_autosave_indicator),
+        &autosave_val,
     );
 
     // Row 11: `(Glint Speed, Glint Strength)`.
-    let glint_speed = ctx.state.settings.vanilla.glint_speed;
+    let glint_speed = vanilla.glint_speed;
+    let gs_cap = ctx.vopt_percent(
+        "options.glintSpeed",
+        "Glint Speed",
+        "グリントの速度",
+        (glint_speed * 100.0).round() as i32,
+    );
     opt_slider_row(
         ctx,
         row(11, 0),
         OptSlot::Live(WidgetId::VideoGlintSpeed, SettingKey::VideoGlintSpeed),
-        &opt_percent(
-            lang,
-            "Glint Speed",
-            "グリントの速度",
-            (glint_speed * 100.0).round() as i32,
-        ),
+        &gs_cap,
         glint_speed as f32,
     );
-    let glint_strength = ctx.state.settings.vanilla.glint_strength;
+    let glint_strength = vanilla.glint_strength;
+    let gst_cap = ctx.vopt_percent(
+        "options.glintStrength",
+        "Glint Strength",
+        "グリントの量",
+        (glint_strength * 100.0).round() as i32,
+    );
     opt_slider_row(
         ctx,
         row(11, 1),
@@ -5121,26 +5362,27 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoGlintStrength,
             SettingKey::VideoGlintStrength,
         ),
-        &opt_percent(
-            lang,
-            "Glint Strength",
-            "グリントの量",
-            (glint_strength * 100.0).round() as i32,
-        ),
+        &gst_cap,
         glint_strength as f32,
     );
 
     // Row 12: `(Menu Background Blur)` — `0` displays `"OFF"` like Vanilla.
     let blur_text = if v.menu_background_blurriness == 0 {
-        tr(lang, "OFF", "オフ").to_string()
+        ctx.vtr("options.off", "OFF", "オフ").to_owned()
     } else {
         v.menu_background_blurriness.to_string()
     };
+    let blur_cap = ctx.vopt_value(
+        "options.accessibility.menu_background_blurriness",
+        "Menu Background Blur",
+        "メニューのぼかし",
+        &blur_text,
+    );
     opt_slider_row(
         ctx,
         row(12, 0),
         OptSlot::Live(WidgetId::VideoMenuBlur, SettingKey::VideoMenuBlur),
-        &opt_value(lang, "Menu Background Blur", "メニューのぼかし", blur_text),
+        &blur_cap,
         v.menu_blur_frac(),
     );
 }
@@ -5744,7 +5986,6 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
 /// row 6 = wide `310×20` `Device` (`list.addBig`),
 /// row 7 = `(Show Subtitles, Directional Audio)`.
 fn audio_vanilla_rows(ctx: &mut Ctx, y0: i32) {
-    let lang = ctx.lang;
     let w = ctx.w;
     let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
     let wide = |i: i32| lr(opt_col_x(w, 0), opt_row_y(y0, i), OPT_ROW_W, OPT_H);
@@ -5752,12 +5993,13 @@ fn audio_vanilla_rows(ctx: &mut Ctx, y0: i32) {
 
     // Row 0: wide Master Volume slider.
     let master_pct = ctx.state.settings.audio.bus_percent(SoundBus::Master);
-    let (m_en, m_ja) = audio_bus_caption(SoundBus::Master);
+    let (m_key, m_en, m_ja) = audio_bus_caption_keyed(SoundBus::Master);
+    let master_cap = ctx.vopt_percent(m_key, m_en, m_ja, i32::from(master_pct));
     opt_slider_row(
         ctx,
         wide(0),
         OptSlot::Live(WidgetId::AudioMaster, SettingKey::AudioMaster),
-        &opt_percent(lang, m_en, m_ja, i32::from(master_pct)),
+        &master_cap,
         volume(master_pct),
     );
 
@@ -5777,56 +6019,60 @@ fn audio_vanilla_rows(ctx: &mut Ctx, y0: i32) {
             SoundBus::Ambient => (WidgetId::AudioAmbient, SettingKey::AudioAmbient),
             SoundBus::Voice => (WidgetId::AudioVoice, SettingKey::AudioVoice),
         };
-        let (en, ja) = audio_bus_caption(*bus);
-        opt_slider_row(
-            ctx,
-            r,
-            OptSlot::Live(id, key),
-            &opt_percent(lang, en, ja, i32::from(percent)),
-            volume(percent),
-        );
+        let (vkey, en, ja) = audio_bus_caption_keyed(*bus);
+        let cap = ctx.vopt_percent(vkey, en, ja, i32::from(percent));
+        opt_slider_row(ctx, r, OptSlot::Live(id, key), &cap, volume(percent));
     }
 
     // Row 6: wide Device cycler (`Options.soundDevice()`).
-    opt_cycle(
+    let dev_val = ctx
+        .vtr("options.audioDevice.default", "System Default", "システム標準")
+        .to_owned();
+    opt_cycle_v(
         ctx,
         wide(6),
         OptSlot::Inert,
+        "options.audioDevice",
         ("Device", "デバイス"),
-        tr(lang, "System Default", "システム標準"),
+        &dev_val,
     );
 
     // Row 7: `(Show Subtitles, Directional Audio)`.
-    opt_cycle(
+    let sub_val = ctx.vonoff(ctx.state.settings.qol.show_subtitles).to_owned();
+    opt_cycle_v(
         ctx,
         row(7, 0),
         OptSlot::Live(WidgetId::QolSubtitles, SettingKey::QolShowSubtitles),
+        "options.showSubtitles",
         ("Show Subtitles", "字幕を表示"),
-        onoff(ctx.state.settings.qol.show_subtitles),
+        &sub_val,
     );
-    opt_cycle(
+    let dir_val = ctx
+        .vonoff(ctx.state.settings.audio.directional_audio)
+        .to_owned();
+    opt_cycle_v(
         ctx,
         row(7, 1),
         OptSlot::Live(WidgetId::AudioDirectional, SettingKey::AudioDirectional),
+        "options.directionalAudio",
         ("Directional Audio", "方向性のある音"),
-        onoff(ctx.state.settings.audio.directional_audio),
+        &dir_val,
     );
 }
 
-/// `soundCategory.*` caption pair for one [`SoundBus`] — the same strings
-/// [`SoundBus::label`] returns, split so `opt_percent` can preformat.
-fn audio_bus_caption(bus: SoundBus) -> (&'static str, &'static str) {
+/// `soundCategory.*` translation key and fallback pair for one [`SoundBus`].
+fn audio_bus_caption_keyed(bus: SoundBus) -> (&'static str, &'static str, &'static str) {
     match bus {
-        SoundBus::Master => ("Master Volume", "マスター音量"),
-        SoundBus::Music => ("Music", "音楽"),
-        SoundBus::Record => ("Jukebox/Note Blocks", "音符ブロック"),
-        SoundBus::Weather => ("Weather", "天候"),
-        SoundBus::Blocks => ("Blocks", "ブロック"),
-        SoundBus::Hostile => ("Hostile Creatures", "敵対クリーチャー"),
-        SoundBus::Neutral => ("Friendly Creatures", "友好クリーチャー"),
-        SoundBus::Players => ("Players", "プレイヤー"),
-        SoundBus::Ambient => ("Ambient/Environment", "環境音"),
-        SoundBus::Voice => ("Voice/Speech", "ボイス/スピーチ"),
+        SoundBus::Master => ("soundCategory.master", "Master Volume", "マスター音量"),
+        SoundBus::Music => ("soundCategory.music", "Music", "音楽"),
+        SoundBus::Record => ("soundCategory.record", "Jukebox/Note Blocks", "音符ブロック"),
+        SoundBus::Weather => ("soundCategory.weather", "Weather", "天候"),
+        SoundBus::Blocks => ("soundCategory.block", "Blocks", "ブロック"),
+        SoundBus::Hostile => ("soundCategory.hostile", "Hostile Creatures", "敵対クリーチャー"),
+        SoundBus::Neutral => ("soundCategory.neutral", "Friendly Creatures", "友好クリーチャー"),
+        SoundBus::Players => ("soundCategory.player", "Players", "プレイヤー"),
+        SoundBus::Ambient => ("soundCategory.ambient", "Ambient/Environment", "環境音"),
+        SoundBus::Voice => ("soundCategory.voice", "Voice/Speech", "ボイス/スピーチ"),
     }
 }
 
@@ -6376,11 +6622,10 @@ fn language_locale_rows(ctx: &mut Ctx, y0: i32) -> usize {
     let w = ctx.w;
     let cx = w / 2;
 
-    let current = ctx.state.settings.locale.native_name().to_string();
-    let locales = megu_core::i18n::ALL_BUILTIN_LOCALES.len();
+    let current_code = ctx.state.active_locale_code().to_owned();
+    let locales = ctx.state.available_locales.len();
     for index in 0..locales {
-        let locale = megu_core::i18n::ALL_BUILTIN_LOCALES[index];
-        let name = locale.native_name();
+        let entry = &ctx.state.available_locales[index];
         let y = y0 + index as i32 * OPT_LANG_ROW_H;
         // Emit a row only while its whole 18px slot sits inside the
         // options viewport. `ctx.region` does not clip to `clip_top` or
@@ -6395,12 +6640,13 @@ fn language_locale_rows(ctx: &mut Ctx, y0: i32) -> usize {
             OPT_LANG_ROW_W,
             OPT_LANG_ROW_H - 2,
         );
-        if name == current.as_str() {
+        if entry.code == current_code.as_str() {
             ctx.fill(r.x, r.y, r.w as i32, r.h as i32, pal::BUTTON_HOVER);
             ctx.border(r.x, r.y, r.w as i32, r.h as i32, pal::ACCENT);
         } else if ctx.hovered(WidgetId::LanguageLocale(index)) {
             ctx.fill(r.x, r.y, r.w as i32, r.h as i32, pal::BUTTON_HOVER);
         }
+        let name = entry.display_name.as_str();
         let (tx, ty) = ctx.centered_in(cx, r.y, r.h as i32, name, 1);
         ctx.text(tx, ty, 1, pal::TEXT, name);
         ctx.region(WidgetId::LanguageLocale(index), r);
@@ -10445,14 +10691,20 @@ fn death(ctx: &mut Ctx) {
         .max(title_bottom);
     let score_y = vm::DEATH_SCORE_Y.min(text_limit - line).max(cause_y + line);
 
-    let (title_en, title_ja) = if state.hardcore {
-        ("Game over!", "ゲームオーバー")
+    let (title_key, title_en, title_ja) = if state.hardcore {
+        ("deathScreen.title.hardcore", "Game over!", "ゲームオーバー")
     } else {
         // ja: the death kanji (死亡) sit outside the built-in atlas, so
         // the hiragana form stands in — vanilla's message minus tofu.
-        ("You died!", "しにました")
+        ("deathScreen.title", "You died!", "しにました")
     };
-    ctx.ctext(cx, title_y, 2, pal::TEXT, tr(lang, title_en, title_ja));
+    ctx.ctext(
+        cx,
+        title_y,
+        2,
+        pal::TEXT,
+        ctx.vtr(title_key, title_en, title_ja),
+    );
 
     if let Some(cause) = state
         .cause_message
@@ -10461,13 +10713,14 @@ fn death(ctx: &mut Ctx) {
     {
         ctx.ctext(cx, cause_y, 1, pal::TEXT, cause);
     }
-    ctx.ctext(
-        cx,
-        score_y,
-        1,
-        pal::TEXT,
-        &format!("{}: {}", tr(lang, "Score", "スコア"), state.score),
-    );
+    let score_text = if ctx.state.translations.is_empty() {
+        format!("{}: {}", tr(lang, "Score", "スコア"), state.score)
+    } else {
+        let score_num = state.score.to_string();
+        ctx.state
+            .translate_fmt("deathScreen.score.value", "Score: %s", &[&score_num])
+    };
+    ctx.ctext(cx, score_y, 1, pal::TEXT, &score_text);
 
     // The primary button is inert until the local anti-misclick delay has
     // elapsed, exactly like vanilla's `delayTicker >= 20` gate on
@@ -10480,27 +10733,24 @@ fn death(ctx: &mut Ctx) {
         // primary slot. This client implements no spectate mode, so the
         // slot stays visible but disabled — a disabled button registers no
         // hit region, so no impossible action can be triggered from it.
-        ctx.tr_button(
+        ctx.button(
             WidgetId::DeathRespawn,
             lr(bx, first_y, bw, vm::BUTTON_H),
-            "Spectate World",
-            "スペクテイト",
+            ctx.vtr("deathScreen.spectate", "Spectate World", "スペクテイト"),
             false,
         );
     } else {
-        ctx.tr_button(
+        ctx.button(
             WidgetId::DeathRespawn,
             lr(bx, first_y, bw, vm::BUTTON_H),
-            "Respawn",
-            "リスポーン",
+            ctx.vtr("deathScreen.respawn", "Respawn", "リスポーン"),
             enabled && state.can_respawn(),
         );
     }
-    ctx.tr_button(
+    ctx.button(
         WidgetId::DeathTitleScreen,
         lr(bx, second_y, bw, vm::BUTTON_H),
-        "Title Screen",
-        "タイトル画面へ",
+        ctx.vtr("deathScreen.titleScreen", "Title Screen", "タイトル画面へ"),
         true,
     );
 }

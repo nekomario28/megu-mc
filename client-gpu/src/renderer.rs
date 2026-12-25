@@ -1354,6 +1354,30 @@ fn camera_anchor_frac(position: [f32; 3]) -> ([i32; 3], [f32; 3]) {
     (anchor, frac)
 }
 
+/// [`camera_anchor_frac`] in `f64`: the same `(anchor, frac)` split, taken
+/// from the authoritative `f64` eye.
+///
+/// The f32 path already quantizes the eye to f32 before the split, so at
+/// vanilla's far coordinates (`X = 1e6`, where one f32 step is 0.0625 blocks)
+/// the fraction is whatever the rounded position happened to be. Splitting the
+/// f64 eye instead keeps `frac` — the only part the WGSL decode reads — at full
+/// sub-block precision. Non-finite input collapses to the origin exactly like
+/// the f32 helper.
+fn camera_anchor_frac_f64(eye: [f64; 3]) -> ([i32; 3], [f32; 3]) {
+    let mut anchor = [0i32; 3];
+    let mut frac = [0.0f32; 3];
+    for axis in 0..3 {
+        let v = if eye[axis].is_finite() {
+            eye[axis]
+        } else {
+            0.0
+        };
+        anchor[axis] = v.floor() as i32;
+        frac[axis] = (v - f64::from(anchor[axis])) as f32;
+    }
+    (anchor, frac)
+}
+
 /// Byte offset of the `shadow_rel` tail appended after `ShadowUniforms`
 /// in the shadow receiver/caster uniform buffers (the Rust struct is
 /// 432 B; the WGSL decls grow by the 3-matrix array at the same offset).
@@ -2259,6 +2283,32 @@ pub(crate) fn depth_state(write: bool) -> wgpu::DepthStencilState {
     }
 }
 
+/// The distant LOD ring's depth state: test, write, and always lose.
+///
+/// The LOD pass draws after the opaque terrain and before the translucent
+/// water, and its plates are coplanar with the real terrain they summarize
+/// (a column's top face sits exactly where the summary's top quad does) plus
+/// a `y + 1.0` skirt the `y + 0.875` water surface lives under. `LessEqual`
+/// with no bias therefore let the summary overwrite real leaves and grass and
+/// hide the water beneath it. A strict `Less` never wins the equal-depth
+/// contest, and the positive bias (`constant: 2`, `slope_scale: 1.0`, no
+/// clamp) pushes every surviving LOD fragment a little further back so a real
+/// surface on either side always wins. Depth is still written, so the
+/// translucent pass keeps testing against the LOD surface.
+fn lod_terrain_depth_stencil() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::Less),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState {
+            constant: 2,
+            slope_scale: 1.0,
+            clamp: 0.0,
+        },
+    }
+}
+
 /// `RenderType.lines()` depth state: vanilla layers line geometry with
 /// `RenderStateShard.VIEW_OFFSET_Z_LAYERING` (`gfg$aF`), whose
 /// `LayeringStateShard` scales the model-view matrix by `0.99975586`
@@ -2645,10 +2695,15 @@ impl LodTerrainPass {
                 cull_mode: None,
                 ..wgpu::PrimitiveState::default()
             },
-            // The full-detail terrain's opaque depth contract: test **and**
-            // write, so a real chunk always wins a coplanar comparison and the
-            // translucent/water passes still depth-test the LOD surface.
-            depth_stencil: Some(depth_state(true)),
+            // The distant ring is a stand-in for terrain that does not exist
+            // yet, so it must never beat geometry that does. A strict `<`
+            // comparison loses every coplanar contest to the opaque terrain
+            // pass, and the positive bias pushes what survives a little
+            // further back in depth — a real leaf, grass or water surface
+            // still wins, and the `y + 1.0` LOD plate cannot occlude the
+            // `y + 0.875` water surface it overlaps. Depth is still written so
+            // the translucent/water passes test against the LOD surface.
+            depth_stencil: Some(lod_terrain_depth_stencil()),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -22683,11 +22738,40 @@ impl GpuRenderer {
     /// clear noon, and never a second producer: [`Self::frame_sky`] carries
     /// the resolved values into the composed pass, which no longer re-derives
     /// them from the biome-atmosphere blender.
+    ///
+    /// The eye is taken from `camera.position`; a caller holding the live
+    /// `f64` pose passes it to [`Self::set_camera_precise`] instead, which this
+    /// function forwards to.
     pub fn set_camera(&mut self, camera: &Camera, aspect: f32) -> SkyFogOutput {
+        self.set_camera_precise(camera, camera.position.map(f64::from), aspect)
+    }
+
+    /// [`Self::set_camera`] with the authoritative `f64` eye supplied by the
+    /// caller — the live pose is `f64`, and rounding it to `f32` before the
+    /// view matrix is built is what makes far-coordinate terrain swim.
+    ///
+    /// `Camera::position` stays `f32` (the window's frustum and cull lanes
+    /// want it), so the precise path takes the eye separately and feeds it to
+    /// [`Camera::view_projection_at_eye_f64`]; the camera-relative matrix and
+    /// the `(anchor, frac)` decode pair then stay exact at any world
+    /// coordinate, where `mat4_translate(&view_proj, camera.position)` would
+    /// re-introduce the very cancellation the relative path exists to avoid.
+    /// A non-finite `eye_f64` falls back to the camera's own position.
+    pub fn set_camera_precise(
+        &mut self,
+        camera: &Camera,
+        eye_f64: [f64; 3],
+        aspect: f32,
+    ) -> SkyFogOutput {
+        let eye = if eye_f64.iter().all(|axis| axis.is_finite()) {
+            eye_f64
+        } else {
+            camera.position.map(f64::from)
+        };
         // The window supplies the render distance in blocks; the fog and the
         // vanilla depth far both derive from it before normalization.
         let render_distance_blocks = camera.live_render_distance_blocks();
-        let eye_y = camera.position[1];
+        let eye_y = eye[1] as f32;
         let camera = camera.with_vanilla_clip_planes();
         self.window_camera.set(Some(camera));
         // Staged for `resolve_frame_sky`'s `&self` read: the dawn/dusk
@@ -22697,11 +22781,19 @@ impl GpuRenderer {
         let atmosphere = self.resolve_frame_sky(day_time, render_distance_blocks, eye_y);
         self.frame_sky = Some(atmosphere);
         let sky = frame_sky_output(&atmosphere, day_time);
-        let view_proj = camera.view_projection(aspect);
-        let (camera_anchor, camera_frac) = camera_anchor_frac(camera.position);
+        let view_proj = camera.view_projection_at_eye_f64(aspect, eye);
+        let (camera_anchor, camera_frac) = camera_anchor_frac_f64(eye);
+        // The f32 eye the WGSL decode rebuilds from `anchor + frac`, so
+        // `world = camera_pos + world_rel` and `view_proj_rel` describe the
+        // same eye.
+        let camera_pos = [
+            camera_anchor[0] as f32 + camera_frac[0],
+            camera_anchor[1] as f32 + camera_frac[1],
+            camera_anchor[2] as f32 + camera_frac[2],
+        ];
         let uniforms = FrameUniforms {
             view_proj,
-            camera_pos: camera.position,
+            camera_pos,
             fog_start: sky.fog_start,
             // `Vec3.fromRGB24` provenance: the resolved triple is sRGB-encoded
             // and every fragment mixes it against linear light.
@@ -22712,7 +22804,7 @@ impl GpuRenderer {
             _pad_anchor: 0,
             camera_frac,
             _pad_frac: 0.0,
-            view_proj_rel: mat4_translate(&view_proj, camera.position),
+            view_proj_rel: camera.view_projection_relative(aspect),
         };
         self.write_frame_ubo_dedup(&uniforms);
         sky
@@ -32688,6 +32780,21 @@ mod lod_terrain_tests {
             LOD_TERRAIN_VERTEX_BYTES,
             std::mem::size_of::<LodTerrainVertex>()
         );
+    }
+
+    /// The distant LOD ring is a stand-in for terrain that does not exist
+    /// yet, so its plates must never win depth against real geometry: a strict
+    /// `<` plus a positive bias, while still writing depth for the translucent
+    /// pass that draws after it.
+    #[test]
+    fn lod_terrain_loses_every_coplanar_depth_contest() {
+        let state = super::lod_terrain_depth_stencil();
+        assert!(state.depth_write_enabled.unwrap());
+        assert_eq!(state.depth_compare, Some(wgpu::CompareFunction::Less));
+        let bias = state.bias;
+        assert_eq!(bias.constant, 2);
+        assert_eq!(bias.slope_scale, 1.0);
+        assert_eq!(bias.clamp, 0.0);
     }
 
     /// `Options.graphicsMode` arrives as the vanilla enum id: Fancy is the

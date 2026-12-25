@@ -502,6 +502,15 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// `a · b` for a `f32` basis vector and an `f64` eye coordinate.
+///
+/// Used by [`Camera::view_matrix_at_eye_f64`]: the product is formed in `f64`
+/// so a world position of `1e7` blocks is narrowed exactly once, instead of
+/// contributing a whole-block error to the view translation.
+fn dot_f64(a: [f32; 3], b: [f64; 3]) -> f64 {
+    f64::from(a[0]) * b[0] + f64::from(a[1]) * b[1] + f64::from(a[2]) * b[2]
+}
+
 fn normalize(v: [f32; 3]) -> [f32; 3] {
     let len = dot(v, v).sqrt();
     if len > 0.0 {
@@ -672,6 +681,30 @@ impl Camera {
         ]
     }
 
+    /// [`Self::view_matrix`] for an eye position carried at `f64` precision.
+    ///
+    /// The basis stays `f32` — it is a unit rotation, where `f32` has ample
+    /// precision — while the translation column `-dot(s, eye)`,
+    /// `-dot(u, eye)`, `dot(f, eye)` is dotted in `f64` and narrowed once.
+    /// At a `1e7`-block world coordinate the narrowing error is half an `f32`
+    /// step of the result instead of the erosion the vector subtraction would
+    /// take, which is the reason to keep the eye out of [`Self::position`].
+    pub fn view_matrix_at_eye_f64(&self, eye: [f64; 3]) -> Mat4 {
+        let f = self.forward_vector();
+        let (s, u, back) = self.view_basis();
+        let translation = [
+            (-dot_f64(s, eye)) as f32,
+            (-dot_f64(u, eye)) as f32,
+            dot_f64(f, eye) as f32,
+        ];
+        [
+            [s[0], u[0], back[0], 0.0],
+            [s[1], u[1], back[1], 0.0],
+            [s[2], u[2], back[2], 0.0],
+            [translation[0], translation[1], translation[2], 1.0],
+        ]
+    }
+
     /// Perspective projection for wgpu NDC (`z in [0,1]`), right-handed.
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
         let aspect = if aspect.is_finite() && aspect > 0.0 {
@@ -692,6 +725,35 @@ impl Camera {
     /// `projection * view`, ready for the `frame.view_proj` uniform.
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
         mat4_mul(&self.projection_matrix(aspect), &self.view_matrix())
+    }
+
+    /// [`Self::view_projection`] for an eye carried at `f64` precision.
+    pub fn view_projection_at_eye_f64(&self, aspect: f32, eye: [f64; 3]) -> Mat4 {
+        mat4_mul(
+            &self.projection_matrix(aspect),
+            &self.view_matrix_at_eye_f64(eye),
+        )
+    }
+
+    /// Projection times the **rotation-only** view basis — the matrix a
+    /// camera-relative shader wants.
+    ///
+    /// The translation column is `[0.0, 0.0, 0.0, 1.0]`, so the world position
+    /// never enters the matrix at all: a vertex handed in already relative to
+    /// the eye keeps its whole `f32` budget on the small relative coordinate
+    /// instead of spending it on a `1e7` world term and cancelling it back
+    /// out. Equivalent to
+    /// [`Self::view_projection_at_eye_f64`]`(aspect, eye)` post-multiplied by
+    /// a world translation of `eye`, with the cancellation performed exactly.
+    pub fn view_projection_relative(&self, aspect: f32) -> Mat4 {
+        let (s, u, back) = self.view_basis();
+        let view_rotation_only: Mat4 = [
+            [s[0], u[0], back[0], 0.0],
+            [s[1], u[1], back[1], 0.0],
+            [s[2], u[2], back[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        mat4_mul(&self.projection_matrix(aspect), &view_rotation_only)
     }
 
     /// Render distance in blocks a live camera covers — the value the window
@@ -1331,10 +1393,15 @@ pub fn fingerprint_draw_list(width: u32, height: u32, list: &UiDrawList) -> u64 
                 fnv1a_color(&mut hash, back);
                 fnv1a_color(&mut hash, border);
             }
-            UiCommand::Sprite { rect, sprite } => {
+            UiCommand::Sprite {
+                rect,
+                sprite,
+                scale,
+            } => {
                 hash.update_u8(5);
                 fnv1a_rect(&mut hash, rect);
                 hash.update_u8(*sprite as u8);
+                hash.update_u32(*scale);
             }
             UiCommand::ItemIcon { rect, item_id } => {
                 hash.update_u8(4);
@@ -1846,6 +1913,100 @@ mod tests {
             camera.near_plane_offsets(0.0),
             camera.near_plane_offsets(1.0)
         );
+    }
+
+    /// Column-major world-space translation: the factor
+    /// [`Camera::view_projection_relative`] cancels out of
+    /// [`Camera::view_projection_at_eye_f64`].
+    fn mat4_translate(translation: [f32; 3]) -> Mat4 {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [translation[0], translation[1], translation[2], 1.0],
+        ]
+    }
+
+    #[test]
+    fn camera_relative_view_projection_cancels_the_eye_translation() {
+        let camera = Camera {
+            position: [8.0, 20.0, -3.5],
+            yaw_deg: 35.0,
+            pitch_deg: -20.0,
+            roll_rad: 0.1,
+            ..Camera::default()
+        };
+        let aspect = 16.0 / 9.0;
+        let eye = [8.0f64, 20.0, -3.5];
+
+        // `at_eye_f64(eye) * T(eye)` composes the eye away, so it reproduces
+        // the translation-free matrix the camera-relative path uses.
+        let composed = mat4_mul(
+            &camera.view_projection_at_eye_f64(aspect, eye),
+            &mat4_translate([8.0, 20.0, -3.5]),
+        );
+        let relative = camera.view_projection_relative(aspect);
+        for (col, composed_col) in composed.iter().enumerate() {
+            for (row, value) in composed_col.iter().enumerate() {
+                let expected = relative[col][row];
+                assert!(
+                    (value - expected).abs() < 1e-4,
+                    "column {col} row {row}: {value} != {expected}"
+                );
+            }
+        }
+        // An eye at the origin makes the `f64` view matrix the rotation-only
+        // one, exactly: no position term survives into the relative matrix.
+        assert_eq!(
+            camera.view_projection_at_eye_f64(aspect, [0.0, 0.0, 0.0]),
+            relative
+        );
+
+        // A vertex handed in relative to the eye projects like its world
+        // counterpart, which is the substitution the shader relies on.
+        let view_point = [0.4f32, -0.3, -2.0];
+        let world_point = [
+            view_point[0] + camera.position[0],
+            view_point[1] + camera.position[1],
+            view_point[2] + camera.position[2],
+        ];
+        let relative_clip =
+            mat4_mul_vec4(&relative, [view_point[0], view_point[1], view_point[2], 1.0]);
+        let world_clip = mat4_mul_vec4(
+            &camera.view_projection_at_eye_f64(aspect, eye),
+            [world_point[0], world_point[1], world_point[2], 1.0],
+        );
+        for axis in 0..3 {
+            let relative_ndc = relative_clip[axis] / relative_clip[3];
+            let world_ndc = world_clip[axis] / world_clip[3];
+            assert!(
+                (relative_ndc - world_ndc).abs() < 1e-3,
+                "axis {axis}: {relative_ndc} != {world_ndc}"
+            );
+        }
+
+        // At a coordinate no `f32` can hold, the `f64` dot still lands within
+        // one `f32` step of the true view-matrix translation instead of whole
+        // blocks away, and every element of `view_projection_at_eye_f64` stays
+        // finite.
+        let huge = [10_000_000.5f64, 64.25, -10_000_000.75];
+        let view_huge = camera.view_matrix_at_eye_f64(huge);
+        let vp_huge = camera.view_projection_at_eye_f64(aspect, huge);
+        assert!(vp_huge.iter().flatten().all(|value| value.is_finite()));
+        let (s, u, back) = camera.view_basis();
+        let exact = [
+            -(f64::from(s[0]) * huge[0] + f64::from(s[1]) * huge[1] + f64::from(s[2]) * huge[2]),
+            -(f64::from(u[0]) * huge[0] + f64::from(u[1]) * huge[1] + f64::from(u[2]) * huge[2]),
+            -(f64::from(back[0]) * huge[0] + f64::from(back[1]) * huge[1]
+                + f64::from(back[2]) * huge[2]),
+        ];
+        for (axis, exact) in exact.iter().enumerate() {
+            let actual = f64::from(view_huge[3][axis]);
+            assert!(
+                (actual - exact).abs() <= exact.abs() * f64::from(f32::EPSILON),
+                "axis {axis}: {actual} != {exact}"
+            );
+        }
     }
 
     #[test]
