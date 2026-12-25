@@ -20,7 +20,7 @@ impl ApplicationHandler for GpuApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.begin_graceful_exit(event_loop),
             WindowEvent::Moved(_) => self.refresh_monitor_refresh_hz(),
             WindowEvent::Resized(size) => {
                 self.refresh_monitor_refresh_hz();

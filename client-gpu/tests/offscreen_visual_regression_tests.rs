@@ -38,6 +38,7 @@ use megu_client_gpu::renderer::{
 use megu_client_gpu::window::{CameraController, PLAYER_INVENTORY_MENU_ID, PLAYER_INVENTORY_SCHEMA};
 use megu_client_gpu::Camera;
 use megu_client_mesh::RenderBackendPreference;
+use megu_kernel::debug_chords::build_chunk_border_lines;
 use megu_core::rev::{UiLayer, UiLayerBus};
 use megu_core::ui_contract::SpriteId;
 use megu_ui::container_screen::{
@@ -822,6 +823,72 @@ fn offscreen_ui_gameplay_screens_polished() {
         &[
             ("book_sprite_quads", sprite_quads as f64),
             ("screens_verified", 4.0),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 6: F3+G chunk borders inside a chunk (endpoints behind camera) must
+// clip cleanly against the near plane and render as crisp 1px Vanilla hairlines
+// without behind-camera ribbon explosions.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_f3g_chunk_borders_crisp_hairlines() {
+    let live = session_with_3x3_stone_plateau([8.0, 22.0, 8.0]);
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.update_live_terrain(&live.world);
+    // Camera stands INSIDE chunk (0, 0) looking steeply down: every vertical
+    // pillar from y=-64..=320 crosses behind the camera's near plane.
+    let camera = Camera {
+        position: [8.0, 24.0, 8.0],
+        yaw_deg: 25.0,
+        pitch_deg: -45.0,
+        ..Camera::default()
+    };
+    for _ in 0..16 {
+        if renderer.live_section_count() >= 9 {
+            break;
+        }
+        let _ = capture_rgba(&mut renderer, 160, 90, &camera);
+    }
+
+    renderer.set_debug_hairlines(&[]);
+    let (base_px, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let border_lines = build_chunk_border_lines(0, 0, -64, 319);
+    assert!(
+        border_lines.len() >= 100,
+        "chunk border grid must emit full Vanilla perimeter"
+    );
+    renderer.set_debug_hairlines(&border_lines);
+    let (border_px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let total_px = (FRAME_W * FRAME_H) as usize;
+    let line_diff_px = count_differing(&base_px, &border_px, 10);
+    let line_coverage_pct = (100.0 * line_diff_px as f64) / total_px as f64;
+    assert!(
+        line_diff_px >= 1_200,
+        "F3+G chunk borders must render visibly inside chunk (line_diff_px={line_diff_px})"
+    );
+    assert!(
+        line_coverage_pct <= 14.0,
+        "F3+G hairlines must stay crisp without behind-camera ribbon explosions \
+         (line_coverage_pct={line_coverage_pct:.2}%, line_diff_px={line_diff_px})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_f3g_chunk_borders_crisp_hairlines",
+        FRAME_W,
+        FRAME_H,
+        &border_px,
+        &[
+            ("line_diff_px", line_diff_px as f64),
+            ("line_coverage_pct", line_coverage_pct),
         ],
         meta.adapter.as_str(),
     );

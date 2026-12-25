@@ -1000,6 +1000,10 @@ pub struct GpuRenderer {
     /// stay in `pending_uploads`. Stale entries (dropped by reconcile or
     /// a P0 install) self-heal on the next drain.
     upload_ring: FramePacingUploadRing<()>,
+    /// Player chunk column `(cx, cz)` that `upload_ring` priorities were last
+    /// scored against; moving to a new chunk re-scores pending uploads so near
+    /// sections always upload before stale far ones.
+    upload_ring_anchor_chunk: Option<(i32, i32)>,
     /// Retained `drain_frame_budget` output — refilled every drain.
     upload_ring_scratch: Vec<(SectionKey, ())>,
     /// Last compiled composed-frame [`RenderGraph`]'s answer to "does a
@@ -1310,7 +1314,12 @@ pub struct GpuRenderer {
     /// target size before the draw.
     debug_line_uniform: wgpu::Buffer,
     debug_line_uniform_bg: wgpu::BindGroup,
-    debug_lines: Option<(wgpu::Buffer, u32)>,
+    /// Separate uniform for Vanilla `debugLineStrip(1.0)` hairlines (F3+G chunk
+    /// borders, F3+B hitboxes, leashes) so both widths coexist in one pass.
+    debug_hairline_uniform: wgpu::Buffer,
+    debug_hairline_uniform_bg: wgpu::BindGroup,
+    debug_lines: Option<(wgpu::Buffer, u32, usize)>,
+    debug_hairlines: Option<(wgpu::Buffer, u32, usize)>,
     debug_line_vertices: Vec<DebugLineVertex>,
     entity_ber: Option<DynamicGeometryRing>,
     entity_ber_scratch: EntityBerGeometry,
@@ -3350,25 +3359,7 @@ impl GpuRenderer {
             pass.set_bind_group(2, &gpu.env_bg, &[]);
         }
 
-        let debug_lines = &self.debug_lines;
-        if let Some((buffer, count)) = debug_lines {
-            let line = DebugLineUniforms {
-                params: [
-                    debug_line_width_px(size.0),
-                    size.0.max(1) as f32,
-                    size.1.max(1) as f32,
-                    0.0,
-                ],
-            };
-            self.ctx
-                .queue
-                .write_buffer(&self.debug_line_uniform, 0, bytemuck::bytes_of(&line));
-            pass.set_pipeline(&self.debug_line_pipeline);
-            pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
-            pass.set_bind_group(1, &self.debug_line_uniform_bg, &[]);
-            pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..*count, 0..1);
-        }
+        self.record_debug_line_draws(pass, gpu, size);
     }
 
     fn encode_composed_post_world(

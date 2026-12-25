@@ -849,6 +849,22 @@ impl GpuApp {
         }
     }
 
+    /// Graceful process exit (`Quit Game` button or OS window close):
+    /// 1. Hide the window immediately so the desktop never shows a frozen frame.
+    /// 2. Start background world/server teardown right away so server save +
+    ///    mesh-pool shutdown overlap with GPU pipeline-cache persistence on drop.
+    /// 3. Exit the winit event loop (`impl Drop for GpuApp` still joins the
+    ///    teardown handle so singleplayer saves finish durably before exit).
+    pub(in crate::window) fn begin_graceful_exit(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(active) = self.active.as_ref() {
+            active.window.set_visible(false);
+        }
+        if self.live.is_some() || self.singleplayer_server.is_some() {
+            self.leave_world_for_title();
+        }
+        event_loop.exit();
+    }
+
     /// Death-screen `Title Screen` button (also the only escape on
     /// hardcore deaths): drop the live session — and the integrated
     /// `megu` child when it hosted the world — plus every in-game

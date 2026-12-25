@@ -436,7 +436,10 @@ pub(in crate::live_session) fn run_connection(
     // chunk-batch-ack timeout. Forwarding therefore goes through a bounded
     // overflow queue instead of a blocking channel send.
     let mut pending: VecDeque<WorkerMessage> = VecDeque::new();
-    const PENDING_CAP: usize = 8192;
+    let mut deferred_chunk_ack: Option<f32> = None;
+    const PENDING_CAP: usize = 32_768;
+    const CHUNK_ACK_PAUSE_THRESHOLD: usize = 64;
+    const CHUNK_ACK_RESUME_THRESHOLD: usize = 32;
     let enqueue =
         |pending: &mut VecDeque<WorkerMessage>, msg: WorkerMessage| -> Result<(), String> {
             if pending.is_empty() {
@@ -462,6 +465,13 @@ pub(in crate::live_session) fn run_connection(
                     break;
                 }
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
+            }
+        }
+        // True main-thread backpressure: resume a deferred chunk-batch ack once
+        // the render thread has drained the backlog below the low-water mark.
+        if pending.len() < CHUNK_ACK_RESUME_THRESHOLD {
+            if let Some(desired) = deferred_chunk_ack.take() {
+                client.send_chunk_batch_received(desired)?;
             }
         }
         loop {
@@ -803,7 +813,17 @@ pub(in crate::live_session) fn run_connection(
                 }
                 let desired =
                     (25_000_000.0 / chunk_batch_ns_per_chunk.max(1.0)).clamp(1.0, 64.0) as f32;
-                client.send_chunk_batch_received(desired)?;
+                if pending.len() >= CHUNK_ACK_PAUSE_THRESHOLD {
+                    // Render thread is already busy ingesting earlier batches:
+                    // hold the ack until backlog drains below low-water mark so
+                    // localhost singleplayer cannot flood past PENDING_CAP.
+                    deferred_chunk_ack = Some(desired.min(8.0));
+                } else {
+                    let pressure = 1.0 - (pending.len() as f32 / CHUNK_ACK_PAUSE_THRESHOLD as f32);
+                    let paced = (desired * pressure.clamp(0.15, 1.0)).clamp(1.0, 64.0);
+                    deferred_chunk_ack = None;
+                    client.send_chunk_batch_received(paced)?;
+                }
             }
             Some(ClientPlayEvent::Play(PlayEvent::Teleport(ref teleport))) => {
                 let previous_pose = last_input.map(|(movement, _)| movement.pose);
@@ -1487,19 +1507,19 @@ impl LiveSession {
         // yield before main-thread packet bursts (e.g. localhost singleplayer
         // chunk waves) can stall a render frame. Coalesce per-chunk acoustics
         // and prefetcher rebuilds to run at most once after the loop.
-        const POLL_PACKET_BUDGET: Duration = Duration::from_micros(3_000);
-        const POLL_CHUNK_SOFT_BUDGET: Duration = Duration::from_micros(1_500);
+        const POLL_PACKET_BUDGET: Duration = Duration::from_micros(4_000);
+        const POLL_CHUNK_SOFT_BUDGET: Duration = Duration::from_micros(2_500);
         let packet_drain_start = Instant::now();
         let mut chunk_packets_applied = 0usize;
         self.defer_poll_side_effects = true;
         self.poll_acoustics_dirty = false;
         self.poll_prefetcher_dirty = false;
         let mut failed = false;
-        for idx in 0..32 {
+        for idx in 0..512 {
             if idx > 0 {
                 let elapsed = packet_drain_start.elapsed();
                 if elapsed >= POLL_PACKET_BUDGET
-                    || (chunk_packets_applied >= 3 && elapsed >= POLL_CHUNK_SOFT_BUDGET)
+                    || (chunk_packets_applied >= 8 && elapsed >= POLL_CHUNK_SOFT_BUDGET)
                 {
                     break;
                 }

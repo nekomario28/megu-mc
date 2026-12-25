@@ -168,14 +168,22 @@ impl Drop for SingleplayerServer {
             // Give the server up to 10s to finish `save_world()` and exit
             // cleanly on SIGTERM before falling back to SIGKILL (fast exits
             // still return on the first 25 ms poll with zero extra delay).
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(10);
             loop {
                 match self.child.try_wait() {
                     // Even an already-reaped child must fall through so the stderr
                     // tee is joined and the captured boot diagnostics are complete.
                     Ok(Some(_)) | Err(_) => break,
                     Ok(None) if Instant::now() >= deadline => break,
-                    Ok(None) => thread::sleep(Duration::from_millis(25)),
+                    Ok(None) => {
+                        let poll_ms = if started.elapsed() < Duration::from_millis(200) {
+                            2
+                        } else {
+                            10
+                        };
+                        thread::sleep(Duration::from_millis(poll_ms));
+                    }
                 }
             }
         }

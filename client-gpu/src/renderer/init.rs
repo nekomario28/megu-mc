@@ -497,6 +497,20 @@ impl GpuRenderer {
                 resource: debug_line_uniform.as_entire_binding(),
             }],
         });
+        let debug_hairline_uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("debug-hairline-uniform"),
+            size: std::mem::size_of::<DebugLineUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let debug_hairline_uniform_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("debug-hairline-uniform-bg"),
+            layout: &debug_line_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: debug_hairline_uniform.as_entire_binding(),
+            }],
+        });
         let debug_line_pipeline_layout =
             ctx.device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -767,6 +781,7 @@ impl GpuRenderer {
             cull_flood_reuses: 0,
             section_graph_partial_syncs: 0,
             upload_ring: FramePacingUploadRing::new(),
+            upload_ring_anchor_chunk: None,
             upload_ring_scratch: Vec::new(),
             graph_depth_consumed: None,
             depth_graph_key: None,
@@ -873,7 +888,10 @@ impl GpuRenderer {
             debug_line_pipeline,
             debug_line_uniform,
             debug_line_uniform_bg,
+            debug_hairline_uniform,
+            debug_hairline_uniform_bg,
             debug_lines: None,
+            debug_hairlines: None,
             debug_line_vertices: Vec::new(),
             entity_ber: None,
             entity_ber_scratch: EntityBerGeometry {

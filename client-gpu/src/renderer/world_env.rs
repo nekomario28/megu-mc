@@ -232,8 +232,39 @@ impl GpuRenderer {
     /// the corner from `vertex_index % DEBUG_LINE_QUAD_VERTICES`. `LineList`
     /// cannot carry a width on any wgpu backend, so the screen-space expansion
     /// vanilla applies on top of `glLineWidth` happens here instead.
+    /// Upload world-space debug segments expanded at `debug_line_width_px`
+    /// (block selection outline). Reuses the GPU vertex buffer in place when
+    /// capacity suffices instead of allocating a new Vulkan buffer every frame.
     pub fn set_debug_lines(&mut self, lines: &[DebugLine]) {
-        let vertices = &mut self.debug_line_vertices;
+        Self::upload_debug_line_slot(
+            &self.ctx,
+            &mut self.debug_line_vertices,
+            &mut self.debug_lines,
+            lines,
+            "debug-line-vertices",
+        );
+    }
+
+    /// Upload world-space 1.0 px hairline segments matching Vanilla
+    /// `RenderType.debugLineStrip(1.0)` (F3+G chunk borders, F3+B hitboxes,
+    /// leashes, fishing lines).
+    pub fn set_debug_hairlines(&mut self, lines: &[DebugLine]) {
+        Self::upload_debug_line_slot(
+            &self.ctx,
+            &mut self.debug_line_vertices,
+            &mut self.debug_hairlines,
+            lines,
+            "debug-hairline-vertices",
+        );
+    }
+
+    fn upload_debug_line_slot(
+        ctx: &GpuDevice,
+        vertices: &mut Vec<DebugLineVertex>,
+        slot: &mut Option<(wgpu::Buffer, u32, usize)>,
+        lines: &[DebugLine],
+        label: &'static str,
+    ) {
         vertices.clear();
         vertices.reserve(lines.len().min(MAX_DEBUG_LINES) * DEBUG_LINE_QUAD_VERTICES);
         for line in lines {
@@ -257,20 +288,73 @@ impl GpuRenderer {
                 });
             }
         }
-        self.debug_lines = if vertices.is_empty() {
-            None
-        } else {
-            let buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("debug-line-vertices"),
-                size: std::mem::size_of_val(vertices.as_slice()) as u64,
+        if vertices.is_empty() {
+            if let Some((_, count, _)) = slot.as_mut() {
+                *count = 0;
+            }
+            return;
+        }
+        let needed = vertices.len();
+        let reuse = slot
+            .as_ref()
+            .is_some_and(|(_, _, cap)| *cap >= needed);
+        if !reuse {
+            let cap = needed.next_power_of_two().max(64);
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (cap * std::mem::size_of::<DebugLineVertex>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.ctx
-                .queue
-                .write_buffer(&buffer, 0, bytemuck::cast_slice(vertices));
-            Some((buffer, vertices.len() as u32))
-        };
+            *slot = Some((buffer, needed as u32, cap));
+        }
+        if let Some((buffer, count, _)) = slot.as_mut() {
+            *count = needed as u32;
+            ctx.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(vertices));
+        }
+    }
+
+    /// Record both 1.0 px Vanilla hairlines (`F3+G`, `F3+B`, leashes) and
+    /// `debug_line_width_px` block selection outlines inside the active pass.
+    pub(super) fn record_debug_line_draws(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        gpu: &CompositeGpu,
+        size: (u32, u32),
+    ) {
+        let w = size.0.max(1) as f32;
+        let h = size.1.max(1) as f32;
+        if let Some((buffer, count, _)) = &self.debug_hairlines {
+            if *count > 0 {
+                let hairline = DebugLineUniforms { params: [1.0, w, h, 0.0] };
+                self.ctx.queue.write_buffer(
+                    &self.debug_hairline_uniform,
+                    0,
+                    bytemuck::bytes_of(&hairline),
+                );
+                pass.set_pipeline(&self.debug_line_pipeline);
+                pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
+                pass.set_bind_group(1, &self.debug_hairline_uniform_bg, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+        }
+        if let Some((buffer, count, _)) = &self.debug_lines {
+            if *count > 0 {
+                let line = DebugLineUniforms {
+                    params: [debug_line_width_px(size.0), w, h, 0.0],
+                };
+                self.ctx
+                    .queue
+                    .write_buffer(&self.debug_line_uniform, 0, bytemuck::bytes_of(&line));
+                pass.set_pipeline(&self.debug_line_pipeline);
+                pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
+                pass.set_bind_group(1, &self.debug_line_uniform_bg, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+        }
     }
 
     /// Retain first-person animation inputs for the camera-space renderer.
@@ -583,7 +667,7 @@ impl GpuRenderer {
         if let Some((pos, boxes)) = selection {
             self.set_debug_lines(&block_selection_outline_lines(pos, boxes));
         } else {
-            self.debug_lines = None;
+            self.set_debug_lines(&[]);
         }
     }
 

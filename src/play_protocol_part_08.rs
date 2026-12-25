@@ -1348,12 +1348,13 @@ fn warm_chunk_frames(
     let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
     in_window.clear();
     let mut warm = megu_core::coords::CoordSet::<(i32, i32)>::default();
-    // Shift prefetch priority ahead of a fast-moving player (elytra / flight)
-    // so the pools work the forward corridor instead of columns about to leave
-    // the window. The warm set is narrowed to this anchor, so it comes first.
+    // Modest forward lead (in chunks, capped at 2) only during rapid motion;
+    // `vel` arrives in blocks/tick, so convert to chunks before scaling.
+    // Immediate ring around `window.center` (Chebyshev <= 3) ALWAYS sorts in
+    // tier 0 ahead of velocity-led outer chunks so near ground never starves.
     let speed = vel.0.hypot(vel.1);
-    let (lead_x4, lead_z4) = if speed >= 0.75 {
-        let lead = (speed * 1.2).min((window.radius / 2).max(1) as f64);
+    let (lead_x4, lead_z4) = if speed >= 0.5 {
+        let lead = (speed / 16.0 * 10.0).min(2.0).min((window.radius / 2).max(1) as f64);
         (
             ((vel.0 / speed) * lead * 4.0).round() as i64,
             ((vel.1 / speed) * lead * 4.0).round() as i64,
@@ -1363,13 +1364,21 @@ fn warm_chunk_frames(
     };
     let anchor_x4 = i64::from(window.center.0) * 4 + lead_x4;
     let anchor_z4 = i64::from(window.center.1) * 4 + lead_z4;
-    // Quarter-chunk squared distance from the anchor plus a total tie-break: the
-    // one ordering key the warm selection and the build order share.
+    // Tier 0 = immediate ±3 chunk ring around the player's actual center
+    // (pure squared distance from `window.center`), Tier 1 = outer window
+    // ordered around the modestly velocity-led anchor.
     let warm_key = |c: &(i32, i32)| {
         let (cx, cz) = *c;
-        let dx = i64::from(cx) * 4 - anchor_x4;
-        let dz = i64::from(cz) * 4 - anchor_z4;
-        (dx * dx + dz * dz, cx, cz)
+        let cdx = i64::from(cx) - i64::from(window.center.0);
+        let cdz = i64::from(cz) - i64::from(window.center.1);
+        let near_ring = cdx.abs().max(cdz.abs()) <= 3;
+        if near_ring {
+            (0u8, (cdx * cdx + cdz * cdz) * 16, cx, cz)
+        } else {
+            let dx = i64::from(cx) * 4 - anchor_x4;
+            let dz = i64::from(cz) * 4 - anchor_z4;
+            (1u8, dx * dx + dz * dz, cx, cz)
+        }
     };
     // `in_window` still takes every unsent column — the sender's pending feed and
     // stall accounting read the whole window — but only the
@@ -1455,8 +1464,8 @@ fn warm_chunk_frames(
     let mut warm_ordered: Vec<(i32, i32)> = warm.iter().copied().collect();
     warm_ordered.sort_by_cached_key(|c| {
         let ready = warm_state.get(c).is_some_and(|e| e.ready.is_some());
-        let (dist, cx, cz) = warm_key(c);
-        (ready, dist, cx, cz)
+        let (ring, dist, cx, cz) = warm_key(c);
+        (ready, ring, dist, cx, cz)
     });
     // Seed `gen` from already-cached frames (boot spawn prewarm, peer joins) so
     // `chunk_frame_lookup` hits on the first tick instead of missing on empty
@@ -1477,8 +1486,10 @@ fn warm_chunk_frames(
             }
         }
     }
-    const WARM_MAX_INFLIGHT: usize = 192;
-    const GEN_MAX_INFLIGHT: usize = 128;
+    // Keep worker pools saturated without stuffing 100+ far chunks into the
+    // FIFO queue ahead of newly-needed near chunks when the player moves.
+    const WARM_MAX_INFLIGHT: usize = 48;
+    const GEN_MAX_INFLIGHT: usize = 32;
     let mut in_flight = warm_state
         .values()
         .filter(|e| e.ticket.is_some())

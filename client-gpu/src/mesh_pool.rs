@@ -397,7 +397,7 @@ fn worker_loop(
     // on the worker.
     let mut hiz_scratch = HiZScratch::default();
     let mut baked_scratch = BakedWorkerScratch::default();
-    const WORKER_RECV_TIMEOUT: Duration = Duration::from_millis(100);
+    const WORKER_RECV_TIMEOUT: Duration = Duration::from_millis(10);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return;

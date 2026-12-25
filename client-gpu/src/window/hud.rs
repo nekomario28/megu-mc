@@ -86,9 +86,7 @@ pub(in crate::window) fn build_debug_world_lines(
                 let chunk_x = (pose.feet[0].floor() as i32) >> 4;
                 let chunk_z = (pose.feet[2].floor() as i32) >> 4;
                 let min_y = live.world.dimension.min_y;
-                let max_y = min_y
-                    .saturating_add(live.world.dimension.height)
-                    .saturating_sub(1);
+                let max_y = min_y.saturating_add(live.world.dimension.height);
                 out.extend(build_chunk_border_lines(chunk_x, chunk_z, min_y, max_y));
             }
         }
@@ -1922,6 +1920,7 @@ impl GpuApp {
         if drama.is_none() && !show_hitboxes && !show_chunk_borders {
             let overlay = FrameDebugOverlay::BlockOutline(block_outline.clone());
             if active.debug_overlay != overlay {
+                active.renderer.set_debug_hairlines(&[]);
                 active.renderer.set_block_selection(
                     block_outline
                         .as_ref()
@@ -1932,18 +1931,26 @@ impl GpuApp {
             return;
         }
 
+        // Route Vanilla `RenderType.lines()` block selection (`2.5px+`) to
+        // `debug_lines` and Vanilla `RenderType.debugLineStrip(1.0)` overlays
+        // (`F3 + G` chunk borders, `F3 + B` hitboxes, leashes, fishing lines)
+        // to `debug_hairlines` (`1.0px`) so chunk borders render as crisp
+        // hairlines instead of thick block-outline ribbons.
+        active.renderer.set_block_selection(
+            block_outline
+                .as_ref()
+                .map(|(pos, boxes)| (*pos, boxes.as_slice())),
+        );
         build_debug_world_lines(
             self.live.as_ref(),
             drama,
             camera,
-            block_outline
-                .as_ref()
-                .map(|(pos, boxes)| (*pos, boxes.as_slice())),
+            None,
             show_hitboxes,
             show_chunk_borders,
             &mut self.debug_line_scratch,
         );
-        active.renderer.set_debug_lines(&self.debug_line_scratch);
+        active.renderer.set_debug_hairlines(&self.debug_line_scratch);
         active.debug_overlay = FrameDebugOverlay::WorldLines;
     }
 }

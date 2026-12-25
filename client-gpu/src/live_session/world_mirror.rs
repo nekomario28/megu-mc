@@ -1101,17 +1101,24 @@ impl LiveSession {
         // sections along the predicted heading drain earlier. Stale
         // (`CanceledStale`) generations and out-of-cone sections get
         // nothing — the sort stays `(in-frustum, distance)` otherwise.
+        // Immediate 3-chunk neighborhood (`48` blocks -> `dist2 <= 2304.0`)
+        // ALWAYS meshes before distant frustum sections, ordered by pure
+        // distance so chunks around the player never wait behind far trees.
+        const NEAR_PRIORITY_DIST2: f32 = 48.0 * 48.0;
         let prefetch_boosts = self.prefetch_boost_map();
         order.sort_by_key(|&coord| {
             let (outside, dist2_bits) = offthread_queue_key(coord, camera_position, frustum_planes);
             let dist2 = f32::from_bits(dist2_bits as u32);
+            if dist2 <= NEAR_PRIORITY_DIST2 {
+                return (0u8, false, dist2.to_bits() as u64);
+            }
             let boost = prefetch_boosts
                 .get(&(coord.0, coord.2))
                 .copied()
                 .unwrap_or(0.0);
             let boosted = (dist2.sqrt() - boost).max(0.0);
             let tier = self.chunk_update_priority_tier(dist2);
-            (tier, outside, (boosted * boosted).to_bits() as u64)
+            (tier.max(1), outside, (boosted * boosted).to_bits() as u64)
         });
         // The D-UCB bandit's selected drain profile bounds this poll's
         // submissions: conservative through burst, all bounded by
@@ -1285,9 +1292,10 @@ impl LiveSession {
     /// `0 = None`, `1 = Nearby` (<= 2 chunks), `2 = Player-Affected / Threaded`
     /// (<= 1 chunk).
     pub(in crate::live_session) fn chunk_update_priority_tier(&self, dist2: f32) -> u8 {
+        // `dist2` is squared block distance from the camera to the section box.
         match self.prioritize_chunk_updates {
-            1 if dist2 <= 4.0 => 0,
-            2 if dist2 <= 2.0 => 0,
+            1 if dist2 <= 48.0 * 48.0 => 0,
+            2 if dist2 <= 32.0 * 32.0 => 0,
             _ => 1,
         }
     }

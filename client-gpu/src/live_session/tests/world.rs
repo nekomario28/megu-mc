@@ -115,14 +115,14 @@ fn w17_prioritize_chunk_updates_adjusts_tier_and_submit_cap() {
 
     opts.prioritize_chunk_updates = 1;
     live.set_vanilla_gameplay_options(&opts);
-    assert_eq!(live.chunk_update_priority_tier(4.0), 0);
-    assert_eq!(live.chunk_update_priority_tier(9.0), 1);
+    assert_eq!(live.chunk_update_priority_tier(48.0 * 48.0), 0);
+    assert_eq!(live.chunk_update_priority_tier(64.0 * 64.0), 1);
     assert_eq!(live.chunk_update_submit_cap(4), 6);
 
     opts.prioritize_chunk_updates = 2;
     live.set_vanilla_gameplay_options(&opts);
-    assert_eq!(live.chunk_update_priority_tier(2.0), 0);
-    assert_eq!(live.chunk_update_priority_tier(4.0), 1);
+    assert_eq!(live.chunk_update_priority_tier(32.0 * 32.0), 0);
+    assert_eq!(live.chunk_update_priority_tier(48.0 * 48.0), 1);
     assert_eq!(live.chunk_update_submit_cap(4), 8);
 }
 

@@ -80,6 +80,10 @@ SCENES: Dict[str, Dict[str, object]] = {
         "min": {"book_sprite_quads": 5.0, "screens_verified": 4.0},
         "max": {},
     },
+    "offscreen_f3g_chunk_borders_crisp_hairlines": {
+        "min": {"line_diff_px": 1200.0},
+        "max": {"line_coverage_pct": 14.0},
+    },
 }
 
 

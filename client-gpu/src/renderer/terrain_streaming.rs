@@ -1504,29 +1504,48 @@ impl GpuRenderer {
             (self.player_position[1] / 16.0).floor() as i32,
             (self.player_position[2] / 16.0).floor() as i32,
         );
+        let player_chunk = (player_section.0, player_section.2);
+        if self.upload_ring_anchor_chunk != Some(player_chunk) && !self.pending_uploads.is_empty() {
+            self.upload_ring_anchor_chunk = Some(player_chunk);
+            self.upload_ring.clear();
+            let keys: Vec<SectionCoord> = self.pending_uploads.keys().copied().collect();
+            for coord in keys {
+                self.push_upload_ring(coord);
+            }
+        }
         let near = |coord: &SectionCoord| {
-            (coord.0 - player_section.0).abs() <= 1
-                && (coord.1 - player_section.1).abs() <= 1
-                && (coord.2 - player_section.2).abs() <= 1
+            (coord.0 - player_section.0).abs() <= 2
+                && (coord.1 - player_section.1).abs() <= 2
+                && (coord.2 - player_section.2).abs() <= 2
         };
-        // Priority-0: every resident edit within ±1 section of the player
-        // bypasses the budget immediately (no X-ray flicker), AND up to 4
-        // newly-arriving sections right around the player install promptly so
-        // the player never stands over missing foreground holes.
-        const MAX_NEW_NEAR_P0_PER_FRAME: usize = 4;
+        // Priority-0: every resident edit within ±2 sections of the player
+        // bypasses the budget immediately (no X-ray flicker), AND up to 8
+        // nearest newly-arriving sections right around the player install
+        // promptly so the player never stands over missing foreground holes.
+        const MAX_NEW_NEAR_P0_PER_FRAME: usize = 8;
         let mut coords = std::mem::take(&mut self.upload_drain_scratch);
         coords.clear();
-        let mut new_near_added = 0usize;
+        let mut new_near: Vec<(i64, SectionCoord)> = Vec::new();
         for coord in self.pending_uploads.keys() {
             if !near(coord) {
                 continue;
             }
             if self.live_sections.contains_key(coord) {
                 coords.push(*coord);
-            } else if new_near_added < MAX_NEW_NEAR_P0_PER_FRAME {
-                coords.push(*coord);
-                new_near_added += 1;
+            } else {
+                let dx = i64::from(coord.0 - player_section.0);
+                let dy = i64::from(coord.1 - player_section.1);
+                let dz = i64::from(coord.2 - player_section.2);
+                new_near.push((dx * dx + dy * dy + dz * dz, *coord));
             }
+        }
+        if new_near.len() > MAX_NEW_NEAR_P0_PER_FRAME {
+            new_near.select_nth_unstable_by_key(MAX_NEW_NEAR_P0_PER_FRAME, |&(d2, c)| (d2, c));
+            new_near.truncate(MAX_NEW_NEAR_P0_PER_FRAME);
+        }
+        new_near.sort_unstable_by_key(|&(d2, c)| (d2, c));
+        for (_, coord) in new_near {
+            coords.push(coord);
         }
         for coord in coords.drain(..) {
             if let Some(pending) = self.pending_uploads.remove(&coord) {

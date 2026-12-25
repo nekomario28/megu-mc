@@ -511,6 +511,8 @@ pub fn build_chunk_border_lines(
     let top = max_y as f32;
     let mut lines = Vec::new();
 
+    // Vanilla `ChunkBorderRenderer` (`gij.a`): translucent red (`alpha = 0.5`)
+    // corner pillars across the surrounding 3x3 chunk grid (`dx, dz in -16..=32`).
     for dx in [-16.0, 0.0, 16.0, 32.0] {
         for dz in [-16.0, 0.0, 16.0, 32.0] {
             line(
@@ -544,7 +546,10 @@ pub fn build_chunk_border_lines(
     }
 
     for y in (min_y..=max_y).step_by(2) {
-        let color = if y % 8 == 0 { DARK_CYAN } else { YELLOW };
+        if y.rem_euclid(16) == 0 {
+            continue;
+        }
+        let color = if y.rem_euclid(8) == 0 { DARK_CYAN } else { YELLOW };
         ring(&mut lines, x, z, y as f32, color);
     }
 

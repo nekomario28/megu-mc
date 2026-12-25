@@ -1962,7 +1962,7 @@ impl GpuApp {
 
     pub(in crate::window) fn apply_ui_action(&mut self, action: &UiAction, event_loop: &ActiveEventLoop) {
         match action {
-            UiAction::QuitGame => event_loop.exit(),
+            UiAction::QuitGame => self.begin_graceful_exit(event_loop),
             other => self.dispatch_ui_action(other),
         }
     }
