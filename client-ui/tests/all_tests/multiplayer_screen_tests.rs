@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! The Multiplayer server-select/direct-connect screen and the
 //! Disconnected kick-reason screen: Title `Multiplayer` opens the
-//! browser, typed `host[:port]` input wins over the selected row,
-//! Join/Add/Delete emit the matching `UiAction`s for the host's
-//! `ServerListStore`, and a dropped session lands on
+//! browser, a highlighted row or the `DirectJoinServerScreen` field joins,
+//! Join/Add/Edit/Delete/Refresh emit the matching `UiAction`s for the
+//! host's `ServerListStore`, and a dropped session lands on
 //! `Screen::Disconnected` with the verbatim reason plus a title path.
 
 use megu_client_ui::draw::UiCommand;
 use megu_client_ui::state::{
-    parse_server_address, DisconnectedScreenState, MultiplayerServerEntry, Screen, UiAction,
-    UiInputEvent, UiKey, UiState, WidgetId,
+    parse_server_address, DisconnectedScreenState, LanWorldEntry, MultiplayerServerEntry,
+    MultiplayerSubView, Screen, UiAction, UiInputEvent, UiKey, UiState, WidgetId,
 };
 
 /// Render then click the center of `id`'s hit region.
@@ -119,22 +119,27 @@ fn selected_row_join_emits_join_server() {
 }
 
 #[test]
-fn typed_direct_connect_wins_over_selection() {
+fn direct_connect_joins_the_typed_address() {
     let mut ui = UiState::new();
     ui.multiplayer.servers = vec![server("Saved", "saved.example.org", 25565)];
     ui.navigate(Screen::Multiplayer);
     click(&mut ui, WidgetId::MultiplayerServer(0), 1280, 720);
+    // `selectServer.direct` opens `DirectJoinServerScreen`; that screen's own
+    // field is the address its Join button uses.
+    click(&mut ui, WidgetId::MultiplayerDirectConnect, 1280, 720);
+    assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::DirectConnect);
     click(&mut ui, WidgetId::MultiplayerAddressField, 1280, 720);
     type_str(&mut ui, "direct.example.org:25570");
 
     assert_eq!(
-        click(&mut ui, WidgetId::MultiplayerJoin, 1280, 720),
+        click(&mut ui, WidgetId::MultiplayerDirectJoin, 1280, 720),
         vec![UiAction::JoinServer {
             address: "direct.example.org".to_string(),
             port: 25570
         }]
     );
     assert_eq!(ui.multiplayer.status, None);
+    assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::List);
 }
 
 #[test]
@@ -152,28 +157,120 @@ fn join_without_target_shows_status() {
 fn invalid_typed_address_shows_status_and_no_action() {
     let mut ui = UiState::new();
     ui.navigate(Screen::Multiplayer);
+    click(&mut ui, WidgetId::MultiplayerDirectConnect, 1280, 720);
     click(&mut ui, WidgetId::MultiplayerAddressField, 1280, 720);
     type_str(&mut ui, "host:0");
 
     assert_eq!(
-        click(&mut ui, WidgetId::MultiplayerJoin, 1280, 720),
+        click(&mut ui, WidgetId::MultiplayerDirectJoin, 1280, 720),
         Vec::<UiAction>::new()
     );
     assert!(ui.multiplayer.status.is_some());
+
+    // Cancelling discards the typed host with the screen, like vanilla's own
+    // `EditBox`, so no stale address can outlive it.
+    click(&mut ui, WidgetId::MultiplayerDirectCancel, 1280, 720);
+    assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::List);
+    assert!(ui.multiplayer.address_text.is_empty());
 }
 
 #[test]
-fn add_button_emits_save_server() {
+fn add_server_form_emits_save_server() {
     let mut ui = UiState::new();
     ui.navigate(Screen::Multiplayer);
-    click(&mut ui, WidgetId::MultiplayerAddressField, 1280, 720);
-    type_str(&mut ui, "new.example.org");
-
+    // `selectServer.add` opens `AddServerScreen`, not an inline address row.
     assert_eq!(
         click(&mut ui, WidgetId::MultiplayerAdd, 1280, 720),
+        Vec::<UiAction>::new()
+    );
+    assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::AddServer);
+    click(&mut ui, WidgetId::MultiplayerEditNameField, 1280, 720);
+    type_str(&mut ui, "Megu SMP");
+    click(&mut ui, WidgetId::MultiplayerEditAddressField, 1280, 720);
+    type_str(&mut ui, "new.example.org:25570");
+
+    assert_eq!(
+        click(&mut ui, WidgetId::MultiplayerEditSave, 1280, 720),
+        vec![UiAction::SaveServer {
+            name: "Megu SMP".to_string(),
+            address: "new.example.org".to_string(),
+            port: 25570
+        }]
+    );
+    assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::List);
+}
+
+#[test]
+fn add_server_keeps_the_address_as_the_default_name() {
+    let mut ui = UiState::new();
+    ui.navigate(Screen::Multiplayer);
+    click(&mut ui, WidgetId::MultiplayerAdd, 1280, 720);
+    click(&mut ui, WidgetId::MultiplayerEditAddressField, 1280, 720);
+    type_str(&mut ui, "new.example.org");
+
+    // A blank name falls back to the address, so the row always says what it
+    // connects to.
+    assert_eq!(
+        click(&mut ui, WidgetId::MultiplayerEditSave, 1280, 720),
         vec![UiAction::SaveServer {
             name: "new.example.org".to_string(),
             address: "new.example.org".to_string(),
+            port: 25565
+        }]
+    );
+}
+
+#[test]
+fn multiplayer_header_friends_chip_opens_the_friends_screen() {
+    let mut ui = UiState::new();
+    ui.navigate(Screen::Multiplayer);
+    assert_eq!(
+        click(&mut ui, WidgetId::MultiplayerManageFriends, 1280, 720),
+        vec![UiAction::OpenScreen(Screen::Friends)]
+    );
+    assert_eq!(ui.screen, Screen::Friends);
+}
+
+#[test]
+fn refresh_re_runs_the_host_scan_without_pushing_the_screen() {
+    let mut ui = UiState::new();
+    ui.navigate(Screen::Multiplayer);
+    let stack = ui.nav_stack.clone();
+    assert_eq!(
+        click(&mut ui, WidgetId::MultiplayerRefresh, 1280, 720),
+        vec![UiAction::OpenScreen(Screen::Multiplayer)]
+    );
+    assert_eq!(ui.screen, Screen::Multiplayer);
+    assert_eq!(ui.nav_stack, stack, "refresh must not push the screen again");
+}
+
+#[test]
+fn friends_and_lan_worlds_list_under_a_muted_vanilla_sub_header() {
+    let mut ui = UiState::new();
+    ui.multiplayer.lan_worlds = vec![LanWorldEntry {
+        name: "LAN World".to_string(),
+        address: "192.168.1.5".to_string(),
+        port: 25565,
+        motd: "A Minecraft Server".to_string(),
+    }];
+    ui.navigate(Screen::Multiplayer);
+    let list = ui.render(1280, 720);
+    let mut texts = Vec::new();
+    for cmd in &list.commands {
+        if let UiCommand::Text { text, .. } = cmd {
+            texts.push(text.clone());
+        }
+    }
+    assert!(texts.iter().any(|t| t.contains("Friends / LAN Worlds")));
+    assert!(texts.iter().any(|t| t.contains("LAN World")));
+    assert!(texts.iter().any(|t| t.contains("192.168.1.5:25565")));
+    assert!(texts.iter().any(|t| t.contains("A Minecraft Server")));
+
+    // One click on the row joins its endpoint.
+    assert_eq!(
+        click(&mut ui, WidgetId::MultiplayerLanWorld(0), 1280, 720),
+        vec![UiAction::JoinServer {
+            address: "192.168.1.5".to_string(),
             port: 25565
         }]
     );
@@ -223,10 +320,13 @@ fn multiplayer_screen_renders_rows_and_controls() {
     let list = ui.render(1280, 720);
     for id in [
         WidgetId::MultiplayerServer(0),
-        WidgetId::MultiplayerAddressField,
         WidgetId::MultiplayerJoin,
+        WidgetId::MultiplayerDirectConnect,
         WidgetId::MultiplayerAdd,
+        WidgetId::MultiplayerEdit,
         WidgetId::MultiplayerDelete,
+        WidgetId::MultiplayerRefresh,
+        WidgetId::MultiplayerManageFriends,
         WidgetId::MultiplayerBack,
     ] {
         assert!(
@@ -234,6 +334,14 @@ fn multiplayer_screen_renders_rows_and_controls() {
             "missing hit region for {id:?}"
         );
     }
+    // The inline `host:port` box moved to `DirectJoinServerScreen`; the list
+    // itself keeps vanilla's two-row footer only.
+    assert!(
+        !ui.hit_regions
+            .iter()
+            .any(|r| r.id == WidgetId::MultiplayerAddressField),
+        "the list must not carry the direct-connect field"
+    );
     // The row label renders its name + endpoint into the draw list.
     let mut texts = Vec::new();
     for cmd in &list.commands {
@@ -242,6 +350,8 @@ fn multiplayer_screen_renders_rows_and_controls() {
         }
     }
     assert!(texts.iter().any(|t| t.contains("Shown")));
+    assert!(texts.iter().any(|t| t.contains("shown.example.org:25565")));
+    assert!(texts.iter().any(|t| t.contains("Play Multiplayer")));
 }
 
 #[test]

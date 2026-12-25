@@ -65,18 +65,15 @@ fn create_world_world_tab_controls_reach_the_launch_payload() {
 #[test]
 fn create_world_scroll_limit_matches_the_painted_block() {
     let mut ui = UiState::new();
-    ui.screen = Screen::Singleplayer;
-    // 360 logical px: anchor = max(360 - 44 - 4 - 120, 36) = 192, so the
-    // form's bottom row at 192 + 120 = 312 sits 4 px above the band.
+    ui.screen = Screen::CreateWorld;
+    // 360 logical px: form fits between the 24-px header and 33-px footer.
     assert_eq!(ui.active_menu_scroll_limit(640, 360), 0);
-    // Unclamped, the anchor is `band_top - 4 - block`, so the form always
-    // fits when `h >= 44 + 4 + 168 + 36 = 252`; below that it hits the 36
-    // px floor and scrolls exactly the overflow.
-    assert_eq!(ui.active_menu_scroll_limit(640, 256), 0);
+    // Unclamped, the form fits whenever `h >= CREATE_TOP_MIN + CREATE_BLOCK_H + CREATE_FOOTER_H + CREATE_FOOTER_GAP = 281`.
+    assert_eq!(ui.active_menu_scroll_limit(640, 284), 0);
     let short = ui.active_menu_scroll_limit(640, 180);
-    let band_top = 180 - 44;
-    let anchor = (band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H).max(CREATE_TOP_MIN);
-    assert_eq!(short as i32, (anchor + CREATE_BLOCK_H - band_top).max(0));
+    let bottom = 180 - CREATE_FOOTER_H - CREATE_FOOTER_GAP;
+    let anchor = create_form_top(180);
+    assert_eq!(short as i32, (anchor + CREATE_BLOCK_H - bottom).max(0));
     assert!(short > 0, "a 180-px viewport must scroll the create form");
 }
 

@@ -465,6 +465,11 @@ impl LiveSession {
         let dt = dt_secs.min(4.0 * STEP);
         let base = self.pose?;
         self.physics_accumulator = (self.physics_accumulator + dt).min(4.0 * STEP);
+        // One 20 Hz clock: the entity-motion accumulator is this same value, so
+        // `tick_partial()` (entities, the beacon beam, the walk animation) and
+        // `tick_phase()` (the pose, the camera, the FOV) can never be sampled
+        // from two accumulators that disagree by a tick.
+        self.entity_motion_accumulator = self.physics_accumulator;
         // `Player.travel` runs its flying branch on `abilities.flying` while
         // `!this.isPassenger()`: a ridden player is moved by the vehicle, so
         // riding never turns the local player into a flyer.
@@ -563,6 +568,13 @@ impl LiveSession {
                 };
                 self.apply_local_movement(movement);
                 self.queue_movement(movement);
+                // `LivingEntity.aiStep` owns both of these on the 20 Hz game
+                // tick, never on the frame clock: the torso chase, its
+                // `yBodyRotO` snapshot, and `Player.moveCloak`'s spring. A
+                // per-frame caller would make them frame-rate dependent and
+                // resample them at the frame's partial tick.
+                self.tick_local_body_rotation(pose.yaw, dx, dz);
+                self.tick_local_move_cloak(pose.feet);
             }
         }
         self.interpolated_physics_output(yaw, pitch, ticks_advanced)
@@ -771,6 +783,13 @@ impl LiveSession {
         if !horizontal_distance.is_finite() || horizontal_distance < 0.0 {
             return;
         }
+        // `LivingEntity.calculateEntityAnimation` -> `updateWalkAnimation`:
+        // `walkAnimation.update(min(distance * 4, 1), 0.4)`, once per 20 Hz
+        // tick. This is the local player's whole `limbSwing`/`limbSwingAmount`
+        // source; the render reads it through `position_at`/`speed_at`.
+        if let Some(walk) = self.local_walk_animation_mut() {
+            walk.update((horizontal_distance * 4.0).min(1.0), STRIDE_CHASE_RATE);
+        }
         self.walk_dist += horizontal_distance;
         // `walkDist` is one accumulator and the phase is derived from it, so
         // the camera's copy and the hand lane's latch (`walk_bob_phase`)
@@ -807,6 +826,68 @@ impl LiveSession {
         }
     }
 
+    /// The local player's `WalkAnimationState` (`bup`), stored on the session's
+    /// per-entity motion facts so a dimension change or a respawn reuses the
+    /// same retention rule as `fallFlyTicks`/`swimAmount`.
+    fn local_walk_animation_mut(&mut self) -> Option<&mut WalkAnimationState> {
+        let eid = self.player_entity_id?;
+        Some(&mut self.entity_motion.entry(eid).or_default().walk)
+    }
+
+    /// One 20 Hz `LivingEntity.aiStep` head-turn step for the local player.
+    ///
+    /// Vanilla derives the body-rotation target from the tick's *position*
+    /// delta (`d0 = getX() - xo`, `d1 = getZ() - zo`) and flips it by 180° when
+    /// the heading sits in the `95..265` degree dead zone behind the head, so
+    /// `dx`/`dz` are `pose.feet - previous.feet` and not the velocity.
+    /// `yBodyRotO` is snapshotted here, once per tick, which is what the cape
+    /// and the third-person body interpolate across.
+    pub(in crate::live_session) fn tick_local_body_rotation(
+        &mut self,
+        head_yaw: f32,
+        dx: f64,
+        dz: f64,
+    ) {
+        let Some(eid) = self.player_entity_id else {
+            self.local_body_yaw_deg = None;
+            return;
+        };
+        let previous = self.local_body_yaw_deg;
+        let body_yaw = Self::tick_local_body_yaw(previous, head_yaw, dx, dz);
+        let facts = self.entity_motion.entry(eid).or_default();
+        facts.body_yaw_old = Some(previous.unwrap_or(body_yaw));
+        self.local_body_yaw_deg = Some(body_yaw);
+    }
+
+    /// One 20 Hz `Player.moveCloak` (`cmx.x`) step: the render-only cloak
+    /// anchor chases the body by a quarter of the gap, and a gap wider than ten
+    /// blocks is a teleport — both copies snap so the cape never smears across
+    /// the world. The first tick (or the tick after a `snap_pose_interpolation`)
+    /// seeds the anchor on the pose, which is what "initialized on spawn and
+    /// teleport" means for a purely client-side render fact.
+    pub(in crate::live_session) fn tick_local_move_cloak(&mut self, feet: [f64; 3]) {
+        let Some(eid) = self.player_entity_id else {
+            return;
+        };
+        let facts = self.entity_motion.entry(eid).or_default();
+        if !facts.cloak_seeded {
+            facts.cloak_pos = feet;
+            facts.prev_cloak_pos = feet;
+            facts.cloak_seeded = true;
+            return;
+        }
+        for axis in 0..3 {
+            let delta = feet[axis] - facts.cloak_pos[axis];
+            if delta.abs() > 10.0 {
+                facts.cloak_pos[axis] = feet[axis];
+                facts.prev_cloak_pos[axis] = feet[axis];
+            } else {
+                facts.prev_cloak_pos[axis] = facts.cloak_pos[axis];
+                facts.cloak_pos[axis] += delta * 0.25;
+            }
+        }
+    }
+
     /// This frame's eye height: the pose value [`Self::local_eye_height`]
     /// interpolated across the 20 Hz tick with the physics accumulator, so a
     /// sneak/swim/crawl transition moves the eye at the rate the pose does and
@@ -825,11 +906,11 @@ impl LiveSession {
     /// frame draws the authoritative pose exactly instead of sweeping toward
     /// it from where the server last saw the player.
     ///
-    /// Only the pose pair moves. Vanilla leaves `walkDist`,
-    /// `strideDistance` and the pose eye height untouched on a position
-    /// packet, so a server correction must not wipe the walk-bob facts the way
-    /// [`Self::reset_physics_interpolation`] does for a fresh `LocalPlayer` or
-    /// a dimension change.
+    /// Only the pose pair moves, plus the render-only cloak anchor. Vanilla
+    /// leaves `walkDist`, `strideDistance` and the pose eye height untouched on
+    /// a position packet, so a server correction must not wipe the walk-bob
+    /// facts the way [`Self::reset_physics_interpolation`] does for a fresh
+    /// `LocalPlayer` or a dimension change.
     pub(in crate::live_session) fn snap_pose_interpolation(
         &mut self,
         feet: [f64; 3],
@@ -839,6 +920,13 @@ impl LiveSession {
         let pose = PlayerPose { feet, yaw, pitch };
         self.pose = Some(pose);
         self.prev_pose = Some(pose);
+        // `Entity.absMoveTo` moved the body: `moveCloak`'s anchor has to land
+        // on it rather than drag the cape across the correction.
+        if let Some(eid) = self.player_entity_id {
+            if let Some(facts) = self.entity_motion.get_mut(&eid) {
+                facts.cloak_seeded = false;
+            }
+        }
     }
 
     pub(in crate::live_session) fn reset_physics_interpolation(&mut self) {
@@ -851,7 +939,24 @@ impl LiveSession {
         self.stride_distance = 0.0;
         self.prev_stride_distance = 0.0;
         self.next_step_dist = 0.0;
+        self.reset_local_render_clocks();
         self.snapshot_physics_pose();
+    }
+
+    /// Re-seed the local player's 20 Hz render clocks: the `moveCloak` anchor
+    /// snaps back onto the pose (vanilla seeds `xCloak` at spawn, and a
+    /// dimension change or respawn is a new `LocalPlayer`), and the torso
+    /// chase restarts from the head so no stale `yBodyRotO` survives.
+    pub(in crate::live_session) fn reset_local_render_clocks(&mut self) {
+        let Some(eid) = self.player_entity_id else {
+            return;
+        };
+        let Some(facts) = self.entity_motion.get_mut(&eid) else {
+            return;
+        };
+        facts.cloak_seeded = false;
+        facts.body_yaw_old = None;
+        facts.walk = WalkAnimationState::default();
     }
 
     /// Vanilla `InteractionHand` ordinals, as they ride the wire.
@@ -1911,43 +2016,51 @@ impl LiveSession {
         true
     }
 
-    /// Vanilla `LivingEntity.tickHeadTurn` (`yBodyRot` update): aligns torso yaw
-    /// with movement heading (flipping 180° when walking backward relative to
-    /// `head_yaw`) and clamps torso yaw within ±75° of `head_yaw`.
+    /// Vanilla `LivingEntity.aiStep`'s body-rotation target (`btn` offsets
+    /// 174-306) followed by `tickHeadTurn` (`btn.f`): steer `yBodyRot` at the
+    /// movement heading, flip it 180° when the heading sits in the `95..265`
+    /// degree dead zone behind the head, then clamp the head's offset.
+    ///
+    /// `dx`/`dz` are the tick's position delta (`d0 = getX() - xo`,
+    /// `d1 = getZ() - zo`), not the velocity — vanilla measures how far the
+    /// entity actually walked, so a blocked tick leaves the torso alone.
     pub(in crate::live_session) fn tick_local_body_yaw(
         prev_body_yaw: Option<f32>,
         head_yaw: f32,
-        vx: f64,
-        vz: f64,
+        dx: f64,
+        dz: f64,
     ) -> f32 {
-        fn wrap_deg(mut deg: f32) -> f32 {
-            deg %= 360.0;
-            if deg >= 180.0 {
-                deg -= 360.0;
-            }
-            if deg < -180.0 {
-                deg += 360.0;
-            }
-            deg
-        }
+        /// `aiStep`'s `f > 0.0025000002F` gate on the squared tick delta.
+        const MOVING_EPSILON_SQUARED: f64 = 0.002_500_000_2;
+        /// `95.0F < f5 && f5 < 265.0F`: the behind-the-head dead zone.
+        const BACKWARD_FLIP_START_DEG: f32 = 95.0;
+        const BACKWARD_FLIP_END_DEG: f32 = 265.0;
+        /// Debt: vanilla `LivingEntity.getMaxHeadRotationRelativeToBody()`
+        /// (`btn.fk`) is `50.0F` — `15.0F` while blocking, which `Player.fk`
+        /// overrides. The `75.0` here is a Megu invention pinned by
+        /// `tests/ride_pose_owner_tests.rs`, which owns the correction; this
+        /// lane only moved the call onto the 20 Hz tick.
+        const MAX_HEAD_ROTATION_RELATIVE_TO_BODY_DEG: f32 = 75.0;
         let mut body_yaw = prev_body_yaw.unwrap_or(head_yaw);
-        if vx.hypot(vz) > 0.001 {
-            let move_yaw = ((-vx).atan2(vz)).to_degrees() as f32;
-            let diff = wrap_deg(move_yaw - head_yaw);
-            let target_yaw = if diff.abs() > 90.0 {
-                wrap_deg(move_yaw + 180.0)
+        if dx * dx + dz * dz > MOVING_EPSILON_SQUARED {
+            // `(float)Mth.atan2(d1, d0) * 57.295776F - 90.0F`.
+            let heading = (dz.atan2(dx) as f32) * 57.295_776 - 90.0;
+            // `Mth.abs(Mth.wrapDegrees(getYRot()) - heading)`: the head yaw is
+            // wrapped on its own, exactly as the bytecode orders it.
+            let behind = (Mth::wrap_degrees_f32(head_yaw) - heading).abs();
+            let target = if behind > BACKWARD_FLIP_START_DEG && behind < BACKWARD_FLIP_END_DEG {
+                heading - 180.0
             } else {
-                move_yaw
+                heading
             };
-            body_yaw = wrap_deg(body_yaw + wrap_deg(target_yaw - body_yaw) * 0.3);
+            body_yaw += Mth::wrap_degrees_f32(target - body_yaw) * 0.3;
         }
-        let rel = wrap_deg(head_yaw - body_yaw);
-        if rel < -75.0 {
-            body_yaw = head_yaw + 75.0;
-        } else if rel > 75.0 {
-            body_yaw = head_yaw - 75.0;
+        let relative = Mth::wrap_degrees_f32(head_yaw - body_yaw);
+        if relative.abs() > MAX_HEAD_ROTATION_RELATIVE_TO_BODY_DEG {
+            // `yBodyRot += f1 - Mth.sign(f1) * maxHeadRotation`.
+            body_yaw += relative - MAX_HEAD_ROTATION_RELATIVE_TO_BODY_DEG * relative.signum();
         }
-        wrap_deg(body_yaw)
+        Mth::wrap_degrees_f32(body_yaw)
     }
 
     /// `Entity.isCrouching()`/`isShiftKeyDown` for the local player — the
@@ -2052,12 +2165,10 @@ impl LiveSession {
 
     /// Vanilla `LocalPlayer.aiStep`'s sprint decision, run once per 20 Hz
     /// physics step before `travel`. A running sprint ends on the
-    /// `shouldStopRunSprinting` gates (no forward impulse, a horizontal
-    /// collision, surface swimming, sneak, a ridden vehicle); a fresh sprint
-    /// starts on the held sprint key or on a second forward press inside the
-    /// `sprintTriggerTime` double-tap window. `canStartSprinting` requires
-    /// enough food, no blindness, no sprint-forbidding item use, the ground
-    /// or being underwater, and no surface swim.
+    /// `shouldStopRunSprinting` gates (no forward impulse, a *non-minor*
+    /// horizontal collision, surface swimming, sneak, a ridden vehicle); a
+    /// fresh sprint starts on the held sprint key or on a second forward press
+    /// inside the `sprintTriggerTime` double-tap window.
     ///
     /// `sprint_key` is the resolved sprint binding state (`Options.keySprint`
     /// down, after `toggleSprint` latching); `forward`/`strafe`/`sneak` are
@@ -2102,14 +2213,15 @@ impl LiveSession {
             .player_entity_id
             .and_then(|id| self.mob_effects.get(&id))
             .is_some_and(|effects| effects.contains_key(&BLINDNESS_EFFECT_ID));
-        // `canStartSprinting` — flying players bypass the food gate exactly
-        // like vanilla's `abilities.mayfly || isAllowedToFly()`, and the
-        // ground/underwater requirement only gates the on-foot paths.
+        // `canStartSprinting` (`geb.J`): enough food, no blindness, no
+        // sprint-forbidding item use, no surface swim, no vehicle. There is
+        // **no** ground or underwater requirement — vanilla starts a sprint in
+        // mid-air off the sprint key or a double-tapped forward, and the old
+        // `on_ground || underwater` gate here was an invented restriction.
         let can_start = (self.hud.hunger as i32 > MIN_SPRINT_FOOD
             || self.player_abilities.may_fly())
             && !blind
             && !self.item_use.active
-            && (creative_flying || self.physics_state.on_ground || underwater)
             && !surface_water
             && self.riding_vehicle.is_none();
 
@@ -2120,9 +2232,14 @@ impl LiveSession {
         }
 
         // `shouldStopRunSprinting`: the running sprint ends on any of these.
+        // The collision gate is `horizontalCollision && !minorHorizontalCollision`
+        // (`geb` offsets 580-618): a sweep the player merely brushed — grass,
+        // a leaf block, a corner — reports `minorHorizontalCollision`, and
+        // stopping there made sprint flicker off at the tick cadence.
         if self.sprinting
             && (!moving
-                || self.last_collided_horizontal
+                || (self.last_collided_horizontal
+                    && !self.physics_state.minor_horizontal_collision)
                 || surface_water
                 || sneak
                 || self.riding_vehicle.is_some())

@@ -770,9 +770,9 @@ fn local_swing_progress_follows_vanilla_attack_anim_wrap() {
     live.tick_gameplay_frame(0.05);
     // Tick 7 wraps swingTime 6→0: attackAnim 0 with oAttackAnim 5/6 —
     // the wrap delta (+1/6) climbs through the tick to exactly 1.0.
-    live.entity_motion_accumulator = 0.0;
+    live.physics_accumulator = 0.0;
     assert!((live.local_swing_progress() - 5.0 / 6.0).abs() < 1e-6);
-    live.entity_motion_accumulator = 0.03;
+    live.physics_accumulator = 0.03;
     let mid = live.local_swing_progress();
     assert!((mid - (5.0 / 6.0 + (1.0 / 6.0) * 0.6)).abs() < 1e-6);
     live.tick_gameplay_frame(0.05);

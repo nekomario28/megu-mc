@@ -175,6 +175,9 @@ fn singleplayer_edit_and_delete_require_selection_and_confirmation() {
     assert!(acts.is_empty());
     assert_eq!(ui.singleplayer.selected, Some(0));
 
+    // Re-render now that Alpha is selected so Vanilla's selection-gated Edit button activates.
+    ui.render(1280, 720);
+
     // Edit World flow -> RenameWorld action.
     let edit_r = ui
         .hit_regions

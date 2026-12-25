@@ -732,7 +732,8 @@ pub(in crate::window) fn menu_wheel_forwarding_scrolls_settings_create_world_and
     let wheel_down = winit::event::MouseScrollDelta::LineDelta(0.0, -1.0);
     let wheel_up = winit::event::MouseScrollDelta::LineDelta(0.0, 1.0);
 
-    app.ui.navigate(Screen::Settings(SettingsTab::Controls));
+    app.ui
+        .navigate(Screen::Settings(megu_ui::state::SettingsTab::Controls));
     app.ui.settings_layout = megu_ui::state::SettingsLayoutMode::MeguTabbed;
     assert!(app.scroll_menu_from_wheel(wheel_down));
     assert!(app.ui.menu_scroll.settings_controls > 0);
@@ -740,7 +741,7 @@ pub(in crate::window) fn menu_wheel_forwarding_scrolls_settings_create_world_and
     assert!(app.scroll_menu_from_wheel(wheel_up));
     assert!(app.ui.menu_scroll.settings_controls < scrolled);
 
-    app.ui.navigate(Screen::Singleplayer);
+    app.ui.navigate(Screen::CreateWorld);
     assert!(app.scroll_menu_from_wheel(wheel_down));
     assert!(app.ui.menu_scroll.singleplayer_create > 0);
 

@@ -67,7 +67,7 @@ fn create_world_allow_commands_follows_vanilla_mode_defaults() {
     let (w, h) = (1280u32, 720u32);
     // Pin the scale the full create form fits without scrolling.
     ui.ui_scale = 2;
-    ui.navigate(Screen::Singleplayer);
+    ui.navigate(Screen::CreateWorld);
 
     // Survival default: cheats OFF.
     assert_eq!(ui.singleplayer.game_mode, SingleplayerGameMode::Survival);

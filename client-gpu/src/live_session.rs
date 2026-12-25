@@ -132,6 +132,7 @@ pub use megu_client::protocol::ClientInformationOptions;
 pub use megu_core::{hw_adaptive_engine, sys_metrics};
 
 use megu_core::dye_and_items::{parse_dye_family_item, DyeFamily};
+use megu_core::math::Mth;
 use megu_core::math_opt_engine::{
     DiscountedUcbAutotuner, P2QuantileEstimator, PidBudgetController,
 };
@@ -240,9 +241,10 @@ mod render_data;
 use render_data::*;
 pub use render_data::{
     cloud_deck_spec, is_cloud_subworld_id, item_dynamic_light_spec, CloudDeckMode, CloudDeckSpec,
-    DynamicLightSpec, EntityContactShadowQuad, EntityShadowQuad, CLOUD_DECK_IDS, CLOUD_SUBWORLD_ID,
-    CLOUD_SUBWORLD_ID_ALTO, CLOUD_SUBWORLD_ID_CIRRUS, FIREWORK_EXPLODE_STATUS,
-    MAX_CONTACT_SHADOW_QUADS, MAX_DYNAMIC_LIGHTS,
+    DynamicLightSpec, EntityContactShadowQuad, EntityShadowQuad, LocalCapeInputs, LocalRenderPose,
+    WalkAnimationState, CLOUD_DECK_IDS, CLOUD_SUBWORLD_ID, CLOUD_SUBWORLD_ID_ALTO,
+    CLOUD_SUBWORLD_ID_CIRRUS, FIREWORK_EXPLODE_STATUS, MAX_CONTACT_SHADOW_QUADS,
+    MAX_DYNAMIC_LIGHTS,
 };
 mod subworld;
 use subworld::*;

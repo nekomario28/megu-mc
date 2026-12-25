@@ -57,7 +57,7 @@ pub(crate) use self::text::{
 };
 pub use self::menu_title::title_buttons_top;
 pub(crate) use self::menu_title::{about_megu, disconnected, title};
-pub(crate) use self::menu_worlds::singleplayer;
+pub(crate) use self::menu_worlds::{create_world, singleplayer};
 pub(crate) use self::menu_multiplayer::{
     embedded_mod_manager, embedded_recipe_browser, embedded_resource_packs, friends, mod_sync,
     mod_sync_prompt, multiplayer,
@@ -207,6 +207,7 @@ pub(crate) fn build_ctx<'a>(
     match state.screen {
         Screen::Title => title(&mut ctx),
         Screen::Singleplayer => singleplayer(&mut ctx),
+        Screen::CreateWorld => create_world(&mut ctx),
         Screen::Multiplayer => multiplayer(&mut ctx),
         Screen::Settings(tab) => settings(&mut ctx, tab),
         Screen::AboutMegu => about_megu(&mut ctx),

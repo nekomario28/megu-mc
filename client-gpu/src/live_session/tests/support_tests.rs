@@ -4,8 +4,8 @@
 #![allow(unused_imports)]
 
 use super::super::*;
-use super::*;
 use super::survival_wiring_tests::{flat_chunk, flat_dimension};
+use super::*;
 
 pub(super) use crate::renderer::{
     probe_adapters, request_gpu_device, section_geometry, FluidSurface, GpuRenderer, RendererError,
@@ -23,7 +23,9 @@ pub(super) use megu_client::protocol::{
     CHANNEL_MOTION_V1, CHANNEL_SEASON_V1, CHANNEL_VFX_V1, SSN1_MAGIC, SSN1_VERSION,
 };
 
-pub(super) use megu_client_mesh::tactile_effects::{FluidEntryBody, TactileParticleKind, TactilePreset};
+pub(super) use megu_client_mesh::tactile_effects::{
+    FluidEntryBody, TactileParticleKind, TactilePreset,
+};
 
 pub(super) use megu_client_mesh::vanilla_plus_nature::{ActiveSeasonKind, NatureParticleKind};
 

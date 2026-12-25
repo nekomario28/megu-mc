@@ -2670,3 +2670,119 @@ fn smoke_10_gpu_f5_player_cape_and_shadow() {
 
     dump_png("smoke_10_gpu_player_shadow.png", GPU_W, GPU_H, &with_shadow);
 }
+
+// ---------------------------------------------------------------------------
+// smoke_11 — Vanilla 1.21.1 SelectWorld, CreateWorld, Multiplayer+Friends, Mods
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smoke_11_singleplayer_multiplayer_and_mods_ja() {
+    let mut ui = UiState::new();
+    ui.set_locale_code("ja_jp");
+    let _ja_table = bind_session_ja(&mut ui);
+    let jar = client_jar();
+    let (atlas, jar_gui) = sprite_atlas(jar.as_deref());
+    let scale = ui.effective_scale(H);
+    assert_eq!(scale, SMOKE_SCALE);
+
+    let render_screen = |ui: &mut UiState| {
+        let mut list = UiDrawList::new();
+        ui.render_into_with_gui_atlas(W, H, &mut list, Some(&atlas));
+        list
+    };
+    let collect_texts = |list: &UiDrawList| -> Vec<String> {
+        list.commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                UiCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Vanilla `SelectWorldScreen`: search box + world list + 2-row footer.
+    ui.singleplayer.worlds = vec!["New World".to_owned(), "Survival Base".to_owned()];
+    ui.singleplayer.selected = Some(0);
+    ui.navigate(Screen::Singleplayer);
+    let sp_list = render_screen(&mut ui);
+    let sp_texts = collect_texts(&sp_list);
+    assert!(
+        sp_texts.iter().any(|t| t.contains("New World")),
+        "SelectWorldScreen must paint the saved world row: {sp_texts:?}"
+    );
+    assert!(
+        !ui.hit_regions
+            .iter()
+            .any(|r| r.id == WidgetId::SingleplayerSeedField),
+        "SelectWorldScreen must not cram the Create World seed form onto the list"
+    );
+    if jar_gui {
+        assert!(
+            atlas.named_sprite("misc/unknown_server").is_some(),
+            "client JAR must pack `misc/unknown_server` for world/server list rows"
+        );
+    }
+    let sp_rgba = rasterize_draw_list_with_atlas(W, H, &sp_list, &atlas);
+    assert_frame_ink(&sp_rgba, "smoke_11 singleplayer");
+    dump_png("smoke_11_singleplayer_ja.png", W, H, &sp_rgba);
+
+    // 2. Vanilla `CreateWorldScreen`: dedicated form + 2-button footer.
+    ui.navigate(Screen::CreateWorld);
+    let cw_list = render_screen(&mut ui);
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|r| r.id == WidgetId::SingleplayerSeedField),
+        "CreateWorldScreen must host the seed field"
+    );
+    let cw_rgba = rasterize_draw_list_with_atlas(W, H, &cw_list, &atlas);
+    assert_frame_ink(&cw_rgba, "smoke_11 create world");
+    dump_png("smoke_11_create_world_ja.png", W, H, &cw_rgba);
+
+    // 3. Vanilla `JoinMultiplayerScreen` + tasteful Vanilla+ Friends chip.
+    ui.multiplayer.servers = vec![megu_ui::state::MultiplayerServerEntry {
+        name: "Megu Official".to_owned(),
+        address: "play.example.com".to_owned(),
+        port: 25565,
+    }];
+    ui.multiplayer.selected = Some(0);
+    ui.navigate(Screen::Multiplayer);
+    let mp_list = render_screen(&mut ui);
+    let mp_texts = collect_texts(&mp_list);
+    assert!(
+        !mp_texts.iter().any(|t| t == "サーバーに接"),
+        "JoinMultiplayerScreen must never truncate Join Server caption: {mp_texts:?}"
+    );
+    for cmd in &mp_list.commands {
+        let color = match cmd {
+            UiCommand::FillRect { color, .. }
+            | UiCommand::BorderRect { color, .. }
+            | UiCommand::Text { color, .. } => color,
+            _ => continue,
+        };
+        assert!(
+            !(color.r == 0x55 && color.g == 0xFF && color.b == 0x55),
+            "neon-green chrome must not appear on JoinMultiplayerScreen: {cmd:?}"
+        );
+    }
+    let mp_rgba = rasterize_draw_list_with_atlas(W, H, &mp_list, &atlas);
+    assert_frame_ink(&mp_rgba, "smoke_11 multiplayer");
+    dump_png("smoke_11_multiplayer_ja.png", W, H, &mp_rgba);
+
+    // 4. `Mods & Packs` with Vanilla 1.21.1 chrome + real JAR sprites.
+    ui.navigate(Screen::ModManager);
+    let mm_list = render_screen(&mut ui);
+    for cmd in &mm_list.commands {
+        let color = match cmd {
+            UiCommand::FillRect { color, .. } | UiCommand::BorderRect { color, .. } => color,
+            _ => continue,
+        };
+        assert!(
+            !(color.r == 0x55 && color.g == 0xFF && color.b == 0x55),
+            "neon-green chrome must not appear on Mods & Packs: {cmd:?}"
+        );
+    }
+    let mm_rgba = rasterize_draw_list_with_atlas(W, H, &mm_list, &atlas);
+    assert_frame_ink(&mm_rgba, "smoke_11 mods and packs");
+    dump_png("smoke_11_mods_and_packs_ja.png", W, H, &mm_rgba);
+}

@@ -45,6 +45,14 @@ impl UiState {
             self.focus_index = None;
             return Vec::new();
         }
+        // `CreateWorldScreen.onClose` returns to the world list it was opened
+        // from — never straight to the Title (the nav stack holds
+        // `SelectWorldScreen` for exactly that hop).
+        if self.screen == Screen::CreateWorld {
+            self.unfocus_fields();
+            self.focus_index = None;
+            return self.back_action();
+        }
         if self.screen == Screen::Multiplayer
             && self.multiplayer.sub_view != MultiplayerSubView::List
         {
@@ -282,6 +290,44 @@ impl UiState {
         vec![UiAction::OpenScreen(screen)]
     }
 
+    /// Vanilla `Create New World` on `SelectWorldScreen`: push the separate
+    /// [`Screen::CreateWorld`] with a fresh form (the jar's
+    /// `selectWorld.newWorld` default name and a blank seed), never a
+    /// leftover from the previous world.
+    pub(super) fn open_create_world(&mut self) -> Vec<UiAction> {
+        let default_name = self
+            .translate("selectWorld.newWorld", "New World")
+            .to_string();
+        self.singleplayer.new_name = default_name;
+        self.singleplayer.seed_text.clear();
+        self.title_status = None;
+        self.unfocus_fields();
+        self.open_screen(Screen::CreateWorld)
+    }
+
+    /// Vanilla `AddServerScreen`'s add callback. The address parser and the
+    /// [`UiAction::SaveServer`] builder stay with `try_add_server`, so the form
+    /// only contributes the display name — and a nameless row keeps the
+    /// endpoint as its name, exactly like vanilla's own screen.
+    pub(super) fn commit_add_server(&mut self) -> Vec<UiAction> {
+        let typed_name = self.multiplayer.edit_name_text.trim().to_string();
+        self.multiplayer.address_text = self.multiplayer.edit_address_text.clone();
+        let mut actions = self.try_add_server();
+        self.multiplayer.address_text.clear();
+        let Some(UiAction::SaveServer { name, .. }) = actions.first_mut() else {
+            // `try_add_server` refused the endpoint and raised its status.
+            return Vec::new();
+        };
+        if !typed_name.is_empty() {
+            *name = typed_name;
+        }
+        self.multiplayer.edit_name_text.clear();
+        self.multiplayer.edit_address_text.clear();
+        self.multiplayer.sub_view = MultiplayerSubView::List;
+        self.unfocus_fields();
+        actions
+    }
+
     /// `go_title()` plus one follow-up action (leave-world, cancel, ...).
     pub(super) fn title_action(&mut self, action: UiAction) -> Vec<UiAction> {
         self.go_title();
@@ -393,11 +439,14 @@ impl UiState {
         Some(match id {
             WidgetId::TitleSingleplayer => {
                 self.singleplayer.scroll = 0;
+                self.singleplayer.selected = None;
+                self.singleplayer.search_text.clear();
                 self.singleplayer.sub_view = SingleplayerSubView::List;
                 self.open_screen(Screen::Singleplayer)
             }
             WidgetId::TitleMultiplayer => {
                 self.multiplayer.scroll = 0;
+                self.multiplayer.friend_lan_scroll = 0;
                 self.multiplayer.sub_view = MultiplayerSubView::List;
                 self.multiplayer.status = None;
                 self.open_screen(Screen::Multiplayer)
@@ -511,6 +560,49 @@ impl UiState {
             WidgetId::SingleplayerSeedField => {
                 self.focus_field(|s| s.singleplayer.seed_focused = true)
             }
+            WidgetId::SingleplayerSearchField => {
+                self.focus_field(|s| s.singleplayer.search_focused = true)
+            }
+            // `selectWorld.create` is one button across two screens: on the
+            // list it opens `CreateWorldScreen`, on that screen it creates and
+            // launches the world.
+            WidgetId::SingleplayerCreate | WidgetId::SingleplayerOpenCreate
+                if self.screen != Screen::CreateWorld =>
+            {
+                self.open_create_world()
+            }
+            WidgetId::SingleplayerPlay => match self.singleplayer.selected {
+                Some(i) if i < self.singleplayer.worlds.len() => vec![UiAction::PlayWorld {
+                    name: self.singleplayer.worlds[i].clone(),
+                    seed: None,
+                }],
+                _ => {
+                    self.title_status = Some(self.status_line(
+                        "Select a world to play",
+                        "遊ぶワールドを選択してください",
+                    ));
+                    Vec::new()
+                }
+            },
+            WidgetId::SingleplayerRecreate => match self.singleplayer.selected {
+                Some(i) if i < self.singleplayer.worlds.len() => {
+                    // Vanilla `SelectWorldScreen.recreateWorld`: reopen
+                    // `CreateWorldScreen` pre-filled from the highlighted
+                    // world, so creating it reuses that save folder.
+                    self.singleplayer.new_name = self.singleplayer.worlds[i].clone();
+                    self.singleplayer.seed_text.clear();
+                    self.title_status = None;
+                    self.unfocus_fields();
+                    self.open_screen(Screen::CreateWorld)
+                }
+                _ => {
+                    self.title_status = Some(self.status_line(
+                        "Select a world to re-create",
+                        "再生成するワールドを選択してください",
+                    ));
+                    Vec::new()
+                }
+            },
             WidgetId::SingleplayerCreate => self.try_create_world(),
             WidgetId::SingleplayerGameMode => {
                 self.singleplayer.game_mode = match self.singleplayer.game_mode {
@@ -562,10 +654,10 @@ impl UiState {
             }
             WidgetId::SingleplayerBack => self.back_action(),
             WidgetId::SingleplayerListUp => Self::scroll_up(&mut self.singleplayer.scroll),
-            WidgetId::SingleplayerListDown => Self::scroll_down(
-                &mut self.singleplayer.scroll,
-                self.singleplayer.worlds.len(),
-            ),
+            WidgetId::SingleplayerListDown => {
+                let len = self.singleplayer.visible_world_count();
+                Self::scroll_down(&mut self.singleplayer.scroll, len)
+            }
             _ => return None,
         })
     }
@@ -590,10 +682,28 @@ impl UiState {
             WidgetId::MultiplayerDirectCancel => {
                 self.multiplayer.sub_view = MultiplayerSubView::List;
                 self.multiplayer.status = None;
+                // Vanilla's `DirectJoinServerScreen` owns its `EditBox`; closing
+                // it discards the typed host so a stale address can never
+                // outlive the field's own screen.
+                self.multiplayer.address_text.clear();
                 self.unfocus_fields();
                 Vec::new()
             }
-            WidgetId::MultiplayerAdd => self.try_add_server(),
+            WidgetId::MultiplayerAdd => {
+                // Vanilla `selectServer.add` opens `AddServerScreen`, not an
+                // inline address row.
+                self.multiplayer.edit_name_text.clear();
+                self.multiplayer.edit_address_text.clear();
+                self.multiplayer.sub_view = MultiplayerSubView::AddServer;
+                self.multiplayer.status = None;
+                self.focus_field(|s| s.multiplayer.edit_name_focused = true)
+            }
+            WidgetId::MultiplayerRefresh => {
+                // `selectServer.refresh` re-runs the host's server-list and
+                // presence scan; `Screen::Multiplayer` is not pushed again.
+                self.multiplayer.status = None;
+                self.open_screen(Screen::Multiplayer)
+            }
             WidgetId::MultiplayerEdit => match self.multiplayer.selected {
                 Some(index) => match self.multiplayer.servers.get(index) {
                     Some(entry) => {
@@ -623,7 +733,13 @@ impl UiState {
             WidgetId::MultiplayerEditAddressField => {
                 self.focus_field(|s| s.multiplayer.edit_address_focused = true)
             }
-            WidgetId::MultiplayerEditSave => self.try_save_edit_server(),
+            WidgetId::MultiplayerEditSave => {
+                if self.multiplayer.sub_view == MultiplayerSubView::AddServer {
+                    self.commit_add_server()
+                } else {
+                    self.try_save_edit_server()
+                }
+            }
             WidgetId::MultiplayerEditCancel => {
                 self.multiplayer.sub_view = MultiplayerSubView::List;
                 self.multiplayer.status = None;

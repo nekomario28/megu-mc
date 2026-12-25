@@ -224,10 +224,18 @@ pub enum Screen {
     /// Mods & Packs / Settings / Quit (+ quiet optional corner links).
     #[default]
     Title,
-    /// Singleplayer world select + "Create New World" — reached from the
-    /// Title `Singleplayer` button; the host fills
-    /// [`UiState::singleplayer`] from `<gameDir>/saves/`.
+    /// Vanilla 1.21.1 `SelectWorldScreen`: the saved-world list plus its
+    /// two-row `Play Selected World` / `Create New World` / `Edit` /
+    /// `Delete` / `Re-Create` / `Cancel` footer — reached from the Title
+    /// `Singleplayer` button; the host fills [`UiState::singleplayer`] from
+    /// `<gameDir>/saves/`.
     Singleplayer,
+    /// Vanilla 1.21.1 `CreateWorldScreen`: the world-name, game-mode,
+    /// difficulty, seed and world-type form on its own surface, with
+    /// `Create New World` / `Cancel` in the footer. Reached from
+    /// [`Screen::Singleplayer`]'s `Create New World` (and `Re-Create`)
+    /// buttons; `Cancel`/Escape return to the world list.
+    CreateWorld,
     /// Multiplayer server list + direct-connect — reached from the Title
     /// `Multiplayer` button; the host fills [`UiState::multiplayer`] from
     /// its server-list store (`<gameDir>/megu_servers.toml`).

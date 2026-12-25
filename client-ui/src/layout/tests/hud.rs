@@ -235,7 +235,7 @@ fn singleplayer_world_tab_labels_fit_every_viewport() {
         for lang in [UiLang::En, UiLang::Ja] {
             let mut ui = UiState::default();
             ui.ui_scale = scale;
-            ui.screen = Screen::Singleplayer;
+            ui.screen = Screen::CreateWorld;
             ui.settings.locale = match lang {
                 UiLang::Ja => megu_core::i18n::BuiltinLocale::JaJp,
                 UiLang::En => megu_core::i18n::BuiltinLocale::EnUs,

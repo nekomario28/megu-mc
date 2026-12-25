@@ -2,22 +2,22 @@
 //! Title, singleplayer and multiplayer screen regressions.
 
 use crate::state::{
-    CREATE_BLOCK_H, CREATE_FOOTER_GAP, Screen, UiLang, UiState, WidgetId,
+    create_form_top, Screen, UiLang, UiState, WidgetId, CREATE_BLOCK_H,
 };
 use crate::draw::{UiColor, UiRect, palette as pal, UiCommand};
 use super::*;
-use crate::layout::menu_worlds::WorldListLayout;
+use crate::layout::menu_worlds::{MenuListLayout, WORLD_ROW_W};
 
 #[test]
 fn world_rows_match_vanilla_1211_list_geometry() {
     // WorldSelectionList: 270-px rows on a 36-px pitch, centered with
     // the 2-px getRowLeft offset, 4 px below the list top.
-    let list = WorldListLayout::new(640, 48, 208);
+    let list = MenuListLayout::new(640, 48, 208, WORLD_ROW_W);
     assert_eq!(list.visible(), 4);
     assert_eq!(list.row_rect(0), UiRect::new(187, 52, 270, 36));
     assert_eq!(list.row_rect(3), UiRect::new(187, 160, 270, 36));
     // Narrow viewports keep an 8-px gutter instead of overflowing.
-    let narrow = WorldListLayout::new(200, 48, 208);
+    let narrow = MenuListLayout::new(200, 48, 208, WORLD_ROW_W);
     assert_eq!(narrow.row_w, 184);
     assert_eq!(narrow.row_rect(0), UiRect::new(10, 52, 184, 36));
 }
@@ -42,15 +42,10 @@ fn singleplayer_renders_vanilla_1211_world_select() {
         c,
         UiCommand::Text { text, y, .. } if text == "Select World" && *y == 16
     )));
-    // Vanilla Cancel: the 72-px chip at w/2 + 82 on the h - 28 row;
-    // the 150-px create action sits on the same row's left slot.
+    // `selectWorld.search`: the 200×20 box at `(w/2 - 100, 22)`.
     assert_eq!(
-        rect(WidgetId::SingleplayerCreate),
-        UiRect::new(332, 664, 300, 40)
-    );
-    assert_eq!(
-        rect(WidgetId::SingleplayerBack),
-        UiRect::new(804, 664, 144, 40)
+        rect(WidgetId::SingleplayerSearchField),
+        UiRect::new(440, 44, 400, 40)
     );
     // Vanilla list rows: 270×36, first top at 48 + 4.
     assert_eq!(
@@ -60,6 +55,60 @@ fn singleplayer_renders_vanilla_1211_world_select() {
     assert_eq!(
         rect(WidgetId::SingleplayerWorld(1)),
         UiRect::new(374, 176, 540, 72)
+    );
+    // No highlighted world yet, so vanilla disables the four selection
+    // actions — and the create form is *not* on this screen any more.
+    for id in [
+        WidgetId::SingleplayerPlay,
+        WidgetId::SingleplayerEdit,
+        WidgetId::SingleplayerDelete,
+        WidgetId::SingleplayerRecreate,
+        WidgetId::SingleplayerNameField,
+        WidgetId::SingleplayerSeedField,
+        WidgetId::SingleplayerGameMode,
+        WidgetId::SingleplayerWorldType,
+    ] {
+        assert!(
+            !regions.iter().any(|r| r.id == id),
+            "{id:?} must not be live on SelectWorldScreen"
+        );
+    }
+    // `Create New World` (150) sits at `w/2 + 4` on the first footer row and
+    // `Cancel` (72) closes the second at `w/2 + 82`.
+    assert_eq!(
+        rect(WidgetId::SingleplayerOpenCreate),
+        UiRect::new(648, 616, 300, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerBack),
+        UiRect::new(804, 664, 144, 40)
+    );
+
+    // Highlighting a world lights up the selection actions on the same rows.
+    ui.singleplayer.selected = Some(0);
+    let (_draw, regions) = layout_screen(&ui, 1280, 720);
+    let rect = |id: WidgetId| {
+        regions
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("missing {id:?}"))
+            .rect
+    };
+    assert_eq!(
+        rect(WidgetId::SingleplayerPlay),
+        UiRect::new(332, 616, 300, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerEdit),
+        UiRect::new(332, 664, 144, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerDelete),
+        UiRect::new(488, 664, 144, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerRecreate),
+        UiRect::new(648, 664, 144, 40)
     );
     // The custom caption is gone; the vanilla labels are back.
     let texts: Vec<&str> = draw
@@ -73,16 +122,14 @@ fn singleplayer_renders_vanilla_1211_world_select() {
     assert!(!texts.iter().any(|t| t.contains("Create & Play")));
     assert!(texts.contains(&"Create New World"));
     assert!(texts.contains(&"Cancel"));
-    assert!(texts.contains(&"World Name"));
-    assert!(texts.contains(&"Game Mode"));
 }
 
 #[test]
-fn singleplayer_create_form_matches_create_world_screen() {
+fn create_world_form_matches_the_vanilla_screen() {
     let mut ui = UiState::default();
     ui.ui_scale = 2;
-    ui.screen = Screen::Singleplayer;
-    let (_draw, regions) = layout_screen(&ui, 1280, 720);
+    ui.screen = Screen::CreateWorld;
+    let (draw, regions) = layout_screen(&ui, 1280, 720);
     let rect = |id: WidgetId| {
         regions
             .iter()
@@ -90,47 +137,45 @@ fn singleplayer_create_form_matches_create_world_screen() {
             .unwrap_or_else(|| panic!("missing {id:?}"))
             .rect
     };
-    // CreateWorldScreen's Game tab: one 210-px column of 20-px rows,
-    // split into 101-px cells with an 8-px gutter, anchored above the
-    // footer at 360 - 44 - 4 - 168 = 144 logical px.
+    // `CreateWorldScreen`'s form column: 208-px edit boxes and 210-px cycle
+    // buttons, centered, starting at `create_form_top(360)` = 69.
+    assert_eq!(create_form_top(360), 69);
     assert_eq!(
         rect(WidgetId::SingleplayerNameField),
-        UiRect::new(430, 308, 202, 40)
+        UiRect::new(432, 158, 416, 40)
     );
     assert_eq!(
         rect(WidgetId::SingleplayerGameMode),
-        UiRect::new(648, 308, 202, 40)
-    );
-    assert_eq!(
-        rect(WidgetId::SingleplayerSeedField),
-        UiRect::new(430, 376, 202, 40)
+        UiRect::new(430, 206, 420, 40)
     );
     assert_eq!(
         rect(WidgetId::SingleplayerDifficulty),
-        UiRect::new(648, 376, 202, 40)
+        UiRect::new(430, 254, 420, 40)
     );
-    // The World tab's four rows span the whole 210-px column, and the
-    // Allow Commands toggle is still locked off (no hit region) in
-    // Hardcore.
+    assert_eq!(
+        rect(WidgetId::SingleplayerSeedField),
+        UiRect::new(432, 322, 416, 40)
+    );
+    // The World tab's rows share the same column width.
     assert_eq!(
         rect(WidgetId::SingleplayerWorldType),
-        UiRect::new(430, 424, 420, 40)
+        UiRect::new(430, 370, 420, 40)
     );
     assert_eq!(
         rect(WidgetId::SingleplayerGenerateStructures),
-        UiRect::new(430, 472, 420, 40)
+        UiRect::new(430, 418, 420, 40)
     );
     assert_eq!(
         rect(WidgetId::SingleplayerBonusChest),
-        UiRect::new(430, 520, 420, 40)
+        UiRect::new(430, 466, 420, 40)
     );
     assert_eq!(
         rect(WidgetId::SingleplayerAllowCommands),
-        UiRect::new(430, 568, 420, 40)
+        UiRect::new(430, 514, 420, 40)
     );
-    // Every create control stays inside the create block the scroll
-    // limit measures, so no row can be painted below the anchored box.
-    let block_top = 360 - 44 - CREATE_FOOTER_GAP - CREATE_BLOCK_H;
+    // Every create control stays inside the block `create_form_top` and
+    // `CREATE_BLOCK_H` describe — the box the wheel clamp measures too.
+    let block_top = create_form_top(360);
     for id in [
         WidgetId::SingleplayerNameField,
         WidgetId::SingleplayerGameMode,
@@ -148,6 +193,33 @@ fn singleplayer_create_form_matches_create_world_screen() {
             "{id:?} ({top}..{bottom}) escapes the {CREATE_BLOCK_H}px create block at {block_top}"
         );
     }
+    // Vanilla's 33-px footer: the create/cancel pair on one 20-px row.
+    assert_eq!(
+        rect(WidgetId::SingleplayerCreate),
+        UiRect::new(332, 666, 300, 40)
+    );
+    assert_eq!(
+        rect(WidgetId::SingleplayerBack),
+        UiRect::new(648, 666, 300, 40)
+    );
+    // The header band carries the screen title, and nothing of the world list
+    // leaks onto this surface.
+    let texts: Vec<&str> = draw
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"Create New World"));
+    assert!(texts.contains(&"Game Mode: Survival"));
+    assert!(texts.contains(&"Difficulty: Normal"));
+    assert!(texts.contains(&"World Type: Default"));
+    assert!(!regions
+        .iter()
+        .any(|r| matches!(r.id, WidgetId::SingleplayerWorld(_))));
+
     ui.singleplayer.game_mode = crate::state::SingleplayerGameMode::Hardcore;
     let (_draw, hardcore) = layout_screen(&ui, 1280, 720);
     assert!(
@@ -183,7 +255,11 @@ fn player_facing_screens_carry_no_dev_jargon() {
         })
     }
     for lang in [UiLang::En, UiLang::Ja] {
-        for (name, screen) in menu_screens() {
+        let mut screens = menu_screens();
+        // `CreateWorldScreen` is its own surface; the shared fixture list in
+        // `tests/mod.rs` predates it, so add it here.
+        screens.push(("CreateWorld".to_string(), Screen::CreateWorld));
+        for (name, screen) in screens {
             for (w, h) in [(1280u32, 720u32), (640u32, 360u32)] {
                 let ui = menu_state(lang, screen);
                 for text in rendered_texts(&ui, w, h) {

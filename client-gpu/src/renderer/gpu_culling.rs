@@ -4,6 +4,130 @@
 
 use super::*;
 
+/// The unloaded-space neighbourhood the portal flood may treat as open air.
+///
+/// The world publishes a [`SectionGraph`] only for sections it has loaded, and
+/// `bfs_visible_sections` reads an absent node as "cannot propagate". The
+/// streaming frontier therefore behaved like an opaque shell: a camera outside
+/// the loaded island — or a canopy one section above the top of a column that
+/// is still generating — was cut off from every section the flood would have
+/// reached through the empty space, and the verdict then culled the
+/// frustum-visible terrain behind that wall (whole sections vanishing while
+/// isolated upper canopies floated in midair).
+///
+/// Vanilla's `SectionOcclusionGraph` never proves occlusion from a section it
+/// does not own, so the repair is structural rather than compensatory: inside
+/// the island's own bounding box (expanded by one section) an unloaded coord is
+/// *open air* carrying [`SectionVisBits::ALL`], which can only loosen
+/// connectivity. Outside the box there is no evidence at all and an absent node
+/// still stops the flood — which is also what bounds it: the box is at most
+/// `island extent + 2` sections per axis, so the flood always terminates.
+#[derive(Clone, Copy, Debug)]
+struct SectionOpenAirBox {
+    min: [i32; 3],
+    max: [i32; 3],
+}
+
+impl SectionOpenAirBox {
+    /// The loaded island's bounding box expanded by one section, or `None`
+    /// while no graph is published.
+    fn around(graphs: &CoordMap<SectionCoord, SectionGraph>) -> Option<Self> {
+        let mut min = [i32::MAX; 3];
+        let mut max = [i32::MIN; 3];
+        for &SectionCoord(x, y, z) in graphs.keys() {
+            min[0] = min[0].min(x);
+            max[0] = max[0].max(x);
+            min[1] = min[1].min(y);
+            max[1] = max[1].max(y);
+            min[2] = min[2].min(z);
+            max[2] = max[2].max(z);
+        }
+        (min[0] != i32::MAX).then(|| Self {
+            min: [min[0] - 1, min[1] - 1, min[2] - 1],
+            max: [max[0] + 1, max[1] + 1, max[2] + 1],
+        })
+    }
+
+    /// Whether `coord` lies inside the expanded island box.
+    fn contains(self, coord: SectionCoord) -> bool {
+        let [x, y, z] = [coord.0, coord.1, coord.2];
+        x >= self.min[0]
+            && x <= self.max[0]
+            && y >= self.min[1]
+            && y <= self.max[1]
+            && z >= self.min[2]
+            && z <= self.max[2]
+    }
+}
+
+/// The portal flood's node lookup. A loaded section reports its own portal
+/// matrix; an unloaded coord inside [`SectionOpenAirBox`] reports open air, so
+/// the empty space around an island edge or above a column top carries sight
+/// instead of sealing it; everything else is absent — no evidence, so the flood
+/// stops there. The camera seed always answers (open air when no graph covers
+/// it), matching vanilla's `SectionOcclusionGraph` root node.
+fn flood_meta(
+    coord: SectionCoord,
+    camera: SectionCoord,
+    graphs: &CoordMap<SectionCoord, SectionGraph>,
+    render_meta: &CoordMap<SectionCoord, SectionRenderMetadata>,
+    open: Option<SectionOpenAirBox>,
+) -> Option<SectionRenderMetadata> {
+    if coord == camera {
+        let mut m = render_meta.get(&coord).copied().unwrap_or_default();
+        m.vis_bits = graphs
+            .get(&coord)
+            .map_or(SectionVisBits::ALL, |g| g.vis_bits());
+        return Some(m);
+    }
+    let Some(graph) = graphs.get(&coord) else {
+        return open
+            .filter(|island| island.contains(coord))
+            .map(|_| SectionRenderMetadata::new(SectionVisBits::ALL));
+    };
+    let mut m = render_meta.get(&coord).copied().unwrap_or_default();
+    m.vis_bits = graph.vis_bits();
+    Some(m)
+}
+
+/// Pack the per-slot graph-coverage mask: bit `i` marks `coords[i]` as a
+/// section whose cull verdict may come from the portal flood. Run during the
+/// revision-gated SoA resync, so the per-frame verdict walk never hashes a
+/// coord.
+fn fill_graph_cover_bits(
+    coords: &[SectionCoord],
+    graphs: &CoordMap<SectionCoord, SectionGraph>,
+    bits: &mut [u64],
+) {
+    for (slot, &coord) in coords.iter().enumerate() {
+        if graphs.contains_key(&coord) {
+            bits[slot / 64] |= 1_u64 << (slot % 64);
+        }
+    }
+}
+
+/// One word of the cull verdict over a 64-slot span:
+///
+/// ```text
+/// culled = pre_culled
+///        | (graph-covered AND NOT flood-visible)
+///        | (NOT graph-covered AND NOT frustum-visible)
+/// ```
+///
+/// `cover` is masked by the caller, so a camera the published graph does not
+/// cover hands every slot to the SIMD frustum answer instead of an occlusion
+/// verdict taken from a truncated neighbourhood.
+#[inline]
+fn cull_verdict_word(
+    pre_culled: u64,
+    cover: u64,
+    flood_visible: u64,
+    frustum_visible: u64,
+    valid: u64,
+) -> u64 {
+    (pre_culled | (cover & !flood_visible) | (!cover & !frustum_visible)) & valid
+}
+
 impl GpuRenderer {
     /// Drop the worker-built pyramid when terrain residency shifts; an
     /// embedder-installed pyramid (no `hiz_source_vp`) is the caller's
@@ -223,14 +347,20 @@ impl GpuRenderer {
             let planes = frustum_planes_from_view_proj(view_proj);
             // One zero-alloc portal BFS per flood over the mirrored
             // visibility set (`bfs_scratch`/`bfs_out` keep their
-            // allocations). Coords absent from the snapshot (mesh-only
-            // worlds) are treated as unreachable. The BFS's fail-closed
-            // protrusion scan additionally reveals any section whose
-            // declared `max_protrusion_blocks` can bridge into visible
-            // space — an overhanging model can never pop out behind
-            // sealed portals.
-            let has_graphs = !self.section_graphs.is_empty();
-            if has_graphs {
+            // allocations). The BFS's fail-closed protrusion scan
+            // additionally reveals any section whose declared
+            // `max_protrusion_blocks` can bridge into visible space — an
+            // overhanging model can never pop out behind sealed portals.
+            // Vanilla `SectionOcclusionGraph.update` only answers for a camera
+            // inside the loaded grid: its BFS is seeded from the camera's own
+            // section and `needsFullUpdate` falls back to a plain frustum walk
+            // when that section is not in the graph. Unloaded space — above the
+            // world top, below the world bottom, or past the streaming frontier
+            // — carries no occlusion evidence whatsoever, so trusting a flood
+            // rooted there culled every frustum-visible section and made the
+            // world disappear as soon as the player left it.
+            let camera_in_graph = self.section_graphs.contains_key(&camera_section);
+            if camera_in_graph {
                 let camera_key = SectionKey {
                     dim: DimIndex::OVERWORLD,
                     cx: camera_section.0,
@@ -252,32 +382,28 @@ impl GpuRenderer {
                 } else {
                     let graphs = &self.section_graphs;
                     let render_meta = &self.section_render_meta;
-                    // `meta` is the flood's node lookup: an absent graph
-                    // means unloaded, and unloaded nodes never propagate.
-                    // The frustum is deliberately *not* consulted here.
-                    // Vanilla keeps `SectionOcclusionGraph` complete for a
-                    // 360° neighbourhood and applies the frustum only while
-                    // listing (`addSectionsInFrustum`), so a section whose
-                    // only portal path leaves and re-enters the view stays
-                    // reachable. Gating expansion on the frustum instead
-                    // makes reachability view-dependent, which silently
-                    // drops that geometry from the verdict. The listing
-                    // scatter below still applies the frustum exactly once.
+                    // `meta` is the flood's node lookup (see `flood_meta`): a
+                    // loaded node reports its portal matrix, unloaded air inside
+                    // the island box is open space, and a coord with no evidence
+                    // outside that box never propagates. The frustum is
+                    // deliberately *not* consulted here. Vanilla keeps
+                    // `SectionOcclusionGraph` complete for a 360° neighbourhood
+                    // and applies the frustum only while listing
+                    // (`addSectionsInFrustum`), so a section whose only portal
+                    // path leaves and re-enters the view stays reachable. Gating
+                    // expansion on the frustum instead makes reachability
+                    // view-dependent, which silently drops that geometry from the
+                    // verdict. The listing scatter below still applies the
+                    // frustum exactly once.
+                    let open = SectionOpenAirBox::around(graphs);
                     let meta = |key: SectionKey| -> Option<SectionRenderMetadata> {
-                        let coord = SectionCoord(key.cx, key.sy, key.cz);
-                        if key == camera_key {
-                            // The camera seed expands unconditionally —
-                            // open air when no graph covers it.
-                            let mut m = render_meta.get(&coord).copied().unwrap_or_default();
-                            m.vis_bits = graphs
-                                .get(&coord)
-                                .map_or(SectionVisBits::ALL, |g| g.vis_bits());
-                            return Some(m);
-                        }
-                        let graph = graphs.get(&coord)?;
-                        let mut m = render_meta.get(&coord).copied().unwrap_or_default();
-                        m.vis_bits = graph.vis_bits();
-                        Some(m)
+                        flood_meta(
+                            SectionCoord(key.cx, key.sy, key.cz),
+                            camera_section,
+                            graphs,
+                            render_meta,
+                            open,
+                        )
                     };
                     bfs_visible_sections(
                         camera_key,
@@ -289,6 +415,10 @@ impl GpuRenderer {
                     self.cull_flood_key = Some(flood_key);
                 }
             } else {
+                // No published graph, or a camera the graph does not cover: the
+                // flood's answer is not evidence, so it is dropped instead of
+                // consulted (the retained key going stale also re-floods the
+                // moment the camera re-enters the loaded grid).
                 self.bfs_out.clear();
                 self.cull_flood_key = None;
             }
@@ -344,11 +474,7 @@ impl GpuRenderer {
                 }
                 let cover_words = soa.coords.len().div_ceil(64);
                 soa.graph_cover_bits.resize(cover_words, 0);
-                for &coord in self.section_graphs.keys() {
-                    if let Some(&i) = culled.index_of.get(&coord) {
-                        soa.graph_cover_bits[i as usize / 64] |= 1_u64 << (i % 64);
-                    }
-                }
+                fill_graph_cover_bits(&soa.coords, &self.section_graphs, &mut soa.graph_cover_bits);
                 soa.revision = Some(self.cull_world_revision);
                 self.cull_soa_resyncs += 1;
             }
@@ -463,13 +589,14 @@ impl GpuRenderer {
                     }
                 }
             }
-            // The verdict is pure word logic — no per-coord hashing:
-            //   culled = pre_culled
-            //          | (graph-covered AND not BFS-visible)
-            //          | (not graph-covered AND not frustum-visible)
-            // Graph-covered coords take the BFS verdict (a BFS-reached
-            // section survives even a frustum miss — the rescue case);
-            // coords without a graph take the kernel's frustum bit.
+            // The verdict is pure word logic — no per-coord hashing
+            // (`cull_verdict_word`). Graph-covered coords take the flood
+            // verdict (a flood-reached section survives even a frustum miss —
+            // the rescue case); coords the graph does not cover take the
+            // kernel's frustum bit. A camera outside the published graph zeroes
+            // the coverage mask, so no slot is ever culled on the strength of a
+            // flood that could not see the loaded sections anyway.
+            let graph_verdict_mask = if camera_in_graph { u64::MAX } else { 0 };
             culled.bits.resize(words, 0);
             for w in 0..words {
                 let rem = n - w * 64;
@@ -478,11 +605,14 @@ impl GpuRenderer {
                 } else {
                     (1_u64 << rem) - 1
                 };
-                let cover = soa.graph_cover_bits[w];
-                let verdict = (soa.pre_culled[w]
-                    | (cover & !soa.graph_visible_bits[w])
-                    | (!cover & !soa.visible_bits[w]))
-                    & valid;
+                let cover = soa.graph_cover_bits[w] & graph_verdict_mask;
+                let verdict = cull_verdict_word(
+                    soa.pre_culled[w],
+                    cover,
+                    soa.graph_visible_bits[w],
+                    soa.visible_bits[w],
+                    valid,
+                );
                 culled.bits[w] = verdict;
                 culled.len += verdict.count_ones() as usize;
             }
@@ -1064,5 +1194,237 @@ impl GpuRenderer {
     /// marked invisible — the same verdicts the composed pass skips.
     pub fn culled_sections(&self) -> &CullVerdicts {
         &self.cull_result
+    }
+}
+
+#[cfg(test)]
+mod section_cull_regressions {
+    use super::*;
+
+    /// A synthetic loaded island plus the retained flood state the production
+    /// verdict path consumes. Every fixture section is frustum-visible
+    /// (`frustum_visible = u64::MAX` in [`Self::culled`]), so the only thing a
+    /// test can observe is the occlusion verdict.
+    struct Island {
+        coords: Vec<SectionCoord>,
+        graphs: CoordMap<SectionCoord, SectionGraph>,
+        camera: SectionCoord,
+    }
+
+    /// A renderable section sight passes straight through — open canopy air
+    /// that still emits geometry.
+    fn open_air() -> SectionGraph {
+        SectionGraph {
+            through: SectionVisBits::ALL.0,
+            renderable: true,
+        }
+    }
+
+    impl Island {
+        fn new(camera: SectionCoord, cells: &[(SectionCoord, SectionGraph)]) -> Self {
+            let mut graphs = CoordMap::default();
+            for &(coord, graph) in cells {
+                graphs.insert(coord, graph);
+            }
+            Self {
+                coords: cells.iter().map(|(coord, _)| *coord).collect(),
+                graphs,
+                camera,
+            }
+        }
+
+        fn camera_in_graph(&self) -> bool {
+            self.graphs.contains_key(&self.camera)
+        }
+
+        fn reached(&self, flood: &[SectionKey], coord: SectionCoord) -> bool {
+            flood
+                .iter()
+                .any(|k| k.cx == coord.0 && k.sy == coord.1 && k.cz == coord.2)
+        }
+
+        /// The production flood: `bfs_visible_sections` driven by the shared
+        /// [`flood_meta`] lookup and the island's own open-air box.
+        fn flood(&self) -> Vec<SectionKey> {
+            let open = SectionOpenAirBox::around(&self.graphs);
+            let render_meta: CoordMap<SectionCoord, SectionRenderMetadata> = CoordMap::default();
+            let camera = self.camera;
+            let mut scratch = BfsScratch::default();
+            let mut out = Vec::new();
+            bfs_visible_sections(
+                SectionKey {
+                    dim: DimIndex::OVERWORLD,
+                    cx: camera.0,
+                    sy: camera.1,
+                    cz: camera.2,
+                },
+                |key| {
+                    flood_meta(
+                        SectionCoord(key.cx, key.sy, key.cz),
+                        camera,
+                        &self.graphs,
+                        &render_meta,
+                        open,
+                    )
+                },
+                BFS_PROTRUSION_SCAN_BLOCKS,
+                &mut scratch,
+                &mut out,
+            );
+            out
+        }
+
+        /// The pre-fix lookup the regression pins: a coord with no published
+        /// graph is unloaded and therefore an opaque wall.
+        fn legacy_flood(&self) -> Vec<SectionKey> {
+            let graphs = &self.graphs;
+            let camera = self.camera;
+            let empty: CoordMap<SectionCoord, SectionRenderMetadata> = CoordMap::default();
+            let mut scratch = BfsScratch::default();
+            let mut out = Vec::new();
+            bfs_visible_sections(
+                SectionKey {
+                    dim: DimIndex::OVERWORLD,
+                    cx: camera.0,
+                    sy: camera.1,
+                    cz: camera.2,
+                },
+                |key| -> Option<SectionRenderMetadata> {
+                    let coord = SectionCoord(key.cx, key.sy, key.cz);
+                    let graph = graphs.get(&coord)?;
+                    let mut meta = empty.get(&coord).copied().unwrap_or_default();
+                    meta.vis_bits = graph.vis_bits();
+                    Some(meta)
+                },
+                BFS_PROTRUSION_SCAN_BLOCKS,
+                &mut scratch,
+                &mut out,
+            );
+            out
+        }
+
+        /// The production verdict for `coord`: the revision-gated cover mask, the
+        /// camera gate `cull_live_sections` applies, the per-frame flood scatter
+        /// and [`cull_verdict_word`].
+        fn culled(&self, flood: &[SectionKey], coord: SectionCoord) -> bool {
+            self.verdict(flood, coord, self.camera_in_graph())
+        }
+
+        /// The same verdict with the camera gate removed — the pre-fix path that
+        /// trusted a flood rooted in (or cut off by) unloaded space.
+        fn culled_trusting_graph(&self, flood: &[SectionKey], coord: SectionCoord) -> bool {
+            self.verdict(flood, coord, true)
+        }
+
+        fn verdict(&self, flood: &[SectionKey], coord: SectionCoord, trust_graph: bool) -> bool {
+            let words = self.coords.len().div_ceil(64);
+            let mut cover = vec![0u64; words];
+            fill_graph_cover_bits(&self.coords, &self.graphs, &mut cover);
+            let mut flood_visible = vec![0u64; words];
+            for (slot, &c) in self.coords.iter().enumerate() {
+                let renderable = self.graphs.get(&c).is_some_and(|g| g.renderable);
+                if renderable && self.reached(flood, c) {
+                    flood_visible[slot / 64] |= 1_u64 << (slot % 64);
+                }
+            }
+            let slot = self
+                .coords
+                .iter()
+                .position(|&c| c == coord)
+                .expect("fixture coord is packed");
+            let word = slot / 64;
+            let rem = self.coords.len() - word * 64;
+            let valid = if rem >= 64 {
+                u64::MAX
+            } else {
+                (1_u64 << rem) - 1
+            };
+            let cover_mask = if trust_graph { u64::MAX } else { 0 };
+            let verdict = cull_verdict_word(
+                0,
+                cover[word] & cover_mask,
+                flood_visible[word],
+                u64::MAX,
+                valid,
+            );
+            (verdict >> (slot % 64)) & 1 != 0
+        }
+    }
+
+    /// The player walked or flew out of the loaded chunks: the camera's section
+    /// is not in the published graph, so the flood carries no evidence. Every
+    /// frustum-visible section must survive — this is the whole-terrain-vanishes
+    /// bug (unloaded air read as an opaque wall around the camera).
+    #[test]
+    fn camera_outside_loaded_island_does_not_cull_visible_sections() {
+        let cells: Vec<(SectionCoord, SectionGraph)> = (0..5)
+            .flat_map(|x| (0..5).map(move |z| (SectionCoord(x, 0, z), SectionGraph::SOLID)))
+            .collect();
+        // Three chunks past the island's minimum corner (outside the 1-section
+        // open-air halo, matching a player who flew/teleported outside loaded
+        // chunks before the streaming frontier catches up).
+        let island = Island::new(SectionCoord(-3, 0, 2), &cells);
+        assert!(!island.camera_in_graph());
+        let flood = island.flood();
+        // The defect: the graph verdict has no evidence for a camera outside the
+        // loaded grid, so trusting it culls frustum-visible island sections.
+        assert!(
+            island
+                .coords
+                .iter()
+                .any(|&c| island.culled_trusting_graph(&flood, c)),
+            "an ungated graph verdict culls frustum-visible sections here"
+        );
+        for &coord in &island.coords {
+            assert!(
+                !island.culled(&flood, coord),
+                "{coord:?} is frustum-visible with no occlusion evidence and must not be culled"
+            );
+        }
+    }
+
+    /// The camera stands on an island corner looking diagonally across an
+    /// unloaded corner cell: the lower terrain section below the camera and the
+    /// canopy section on the far side of the hole must both stay visible. The
+    /// canopy's only sight path runs through the unloaded cell, so an
+    /// unloaded-air wall leaves it — and the terrain behind it — floating.
+    #[test]
+    fn island_edge_corner_does_not_leave_floating_canopies() {
+        let canopy = SectionCoord(2, 1, 2);
+        let terrain = SectionCoord(0, 0, 0);
+        let cells = [
+            (SectionCoord(0, 1, 0), open_air()), // camera
+            (SectionCoord(1, 1, 0), open_air()),
+            (SectionCoord(1, 1, 1), open_air()),
+            (canopy, open_air()),
+            (terrain, SectionGraph::SOLID),
+            (SectionCoord(2, 0, 2), SectionGraph::SOLID),
+        ];
+        let island = Island::new(SectionCoord(0, 1, 0), &cells);
+        assert!(island.camera_in_graph());
+        // The defect: with unloaded air as a wall the canopy is unreachable, so
+        // the graph verdict culls the frustum-visible section.
+        let legacy = island.legacy_flood();
+        assert!(
+            !island.reached(&legacy, canopy),
+            "pre-fix lookup must miss the canopy across the unloaded corner cell"
+        );
+        assert!(
+            island.culled_trusting_graph(&legacy, canopy),
+            "pre-fix, the floating canopy was culled"
+        );
+        let flood = island.flood();
+        assert!(
+            island.reached(&flood, canopy),
+            "sight passes around the island edge, so the canopy is reached"
+        );
+        assert!(
+            !island.culled(&flood, terrain),
+            "the lower terrain section under the camera stays visible"
+        );
+        assert!(
+            !island.culled(&flood, canopy),
+            "the canopy across the unloaded corner cell stays visible"
+        );
     }
 }

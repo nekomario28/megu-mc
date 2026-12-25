@@ -441,8 +441,8 @@ pub(in crate::window) fn select_all_then_cut_copies_and_empties_the_chat_line() 
 pub(in crate::window) fn ime_commit_feeds_japanese_text_into_focused_inputs() {
     let mut app = GpuApp::new(GpuCliConfig::default());
 
-    // World-name field on the Singleplayer screen.
-    app.dispatch_ui_action(&UiAction::OpenScreen(Screen::Singleplayer));
+    // World-name field on the Create New World screen.
+    app.dispatch_ui_action(&UiAction::OpenScreen(Screen::CreateWorld));
     let _ = app.ui.render(1280, 720);
     let hit = app
         .ui
@@ -496,8 +496,9 @@ pub(in crate::window) fn ime_allowed_tracks_text_entry_not_gameplay() {
     app.update_ime();
     assert!(!app.ime_allowed);
 
-    // A focused UI text field also enables it.
+    // A focused UI text field (Direct Connect address box) also enables it.
     app.dispatch_ui_action(&UiAction::OpenScreen(Screen::Multiplayer));
+    app.ui.multiplayer.sub_view = megu_ui::state::MultiplayerSubView::DirectConnect;
     let _ = app.ui.render(1280, 720);
     let hit = app
         .ui
@@ -646,8 +647,9 @@ pub(in crate::window) fn ime_cursor_area_tracks_active_text_surface() {
     assert_eq!(app.ime_cursor_area(), (0, 0, 1, 1));
     app.chat_bar = None;
 
-    // A focused UI text field anchors to its own hit region.
+    // A focused UI text field (Direct Connect address box) anchors to its own hit region.
     app.dispatch_ui_action(&UiAction::OpenScreen(Screen::Multiplayer));
+    app.ui.multiplayer.sub_view = megu_ui::state::MultiplayerSubView::DirectConnect;
     let _ = app.ui.render(1280, 720);
     let hit = app
         .ui

@@ -891,19 +891,11 @@ impl GpuApp {
             self.camera_eye_f64 = self.camera.position.map(f64::from);
             self.camera_controller.set_pose_eye_precise(true);
         }
-        // Vanilla `GameRenderer`'s FOV kick reads `LocalPlayer.isSprinting()`
-        // — the gated sprint state — not the raw sprint key. A paused level
-        // reports it as stopped, because the state itself cannot advance.
-        let sprinting = !self.paused && self.live.as_ref().is_some_and(|live| live.sprinting);
         // A paused level is a stopped clock: vanilla's `Minecraft.pauseGame`
         // stops the integrated server, so `LivingEntity.tick`, the physics
         // accumulator, `GameRenderer.tick` and the pose interpolation all stand
         // still. Nothing below may advance while `self.paused`, which is what
         // keeps the idle and menu-open camera from drifting or jittering.
-        //
-        // The FOV smoother is stepped *after* this frame's physics tick and on
-        // the session's own clock (`LiveSession::tick_phase`), so the rendered
-        // FOV and the world it describes share one partial tick.
         let dt = if self.paused { 0.0 } else { dt };
         let mut ticks_advanced = 0u32;
         if let Some(live) = &mut self.live {
@@ -1027,6 +1019,13 @@ impl GpuApp {
         // already zeroed `dt`, so a paused level steps no tick here either and
         // both the smoothing and the `getFov(partialTick)` lerp hold exactly
         // where they were.
+        //
+        // `LocalPlayer.isSprinting()` — the gated sprint state, not the raw
+        // key — is sampled *after* this frame's physics tick, which is what
+        // `update_sprinting` just rewrote. Sampling it before the step cost a
+        // whole tick of FOV lag on every sprint start and stop. A paused level
+        // reports it as stopped because the state itself cannot advance.
+        let sprinting = !self.paused && self.live.as_ref().is_some_and(|live| live.sprinting);
         match self
             .live
             .as_ref()

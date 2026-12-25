@@ -13,11 +13,16 @@
 //! as device-agnostic [`UiInputEvent`]s and returns [`ModManagerAction`]s the
 //! embedding application performs. Everything is pure `std` — no client-port
 //! types, no GPU resources, no I/O.
+//!
+//! **Vanilla chrome owner:** `AbstractSelectionList` (backdrop, separators,
+//! selection outline) and `HeaderAndFooterLayout`'s 33px footer band.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::draw::{first_px, palette, text_width, UiColor, UiDrawList, UiRect};
+use megu_core::ui_contract::SpriteId;
+
+use crate::draw::{first_px, palette, text_width, GuiSpriteAtlas, UiColor, UiDrawList, UiRect};
 use crate::state::{tr, GamepadButton, UiInputEvent, UiKey, UiLang};
 
 // ---------------------------------------------------------------------------
@@ -767,11 +772,7 @@ pub fn build_modrinth_search_url(
     kind: ModrinthProjectKind,
     mc_version: &str,
 ) -> String {
-    let facets = format!(
-        "[[\"project_type:{}\"],[\"versions:{}\"]]",
-        kind.api_kind(),
-        mc_version
-    );
+    let facets = format!("[[\"project_type:{}\"],[\"versions:{}\"]]", kind.api_kind(), mc_version);
     format!(
         "https://api.modrinth.com/v2/search?query={}&facets={}",
         percent_encode_component(query),
@@ -975,10 +976,7 @@ impl PlamoTranslatorPanel {
     }
 
     pub fn auto_pack_label(&self) -> String {
-        format!(
-            "[自動翻訳パック: {}]",
-            if self.auto_pack_enabled { "ON" } else { "OFF" }
-        )
+        format!("[自動翻訳パック: {}]", if self.auto_pack_enabled { "ON" } else { "OFF" })
     }
 
     /// The primary button is active only when a translation can actually be
@@ -1296,7 +1294,7 @@ fn tag_matches(tag: Tag, entry: &ModManagerEntry, enabled: bool) -> bool {
 /// `(pill text, bg, fg)` for an adaptation tier (list pill + detail badge).
 fn tier_pill_colors(tier: ModAdaptationBadge) -> (&'static str, UiColor, UiColor) {
     match tier {
-        ModAdaptationBadge::Tier1Native => ("NATIVE", palette::ACCENT, palette::TEXT_DARK),
+        ModAdaptationBadge::Tier1Native => ("NATIVE", palette::TEXT_FOCUSED, palette::TEXT_DARK),
         ModAdaptationBadge::Tier2Shim => ("SHIM", palette::WARNING, palette::TEXT_DARK),
         ModAdaptationBadge::Tier3Fallback => ("FALLBACK", palette::DANGER, palette::TEXT),
         ModAdaptationBadge::Superseded => ("SUPER", palette::BUTTON_DISABLED, palette::TEXT_DIM),
@@ -1538,10 +1536,7 @@ impl ModManagerState {
     /// `true` while browsing a metadata-only catalog (Recommended QoL or
     /// the unified Browse view) instead of the installed list.
     pub fn browsing_catalog(&self) -> bool {
-        matches!(
-            self.filter,
-            ModManagerFilter::RecommendedQol | ModManagerFilter::Browse
-        )
+        matches!(self.filter, ModManagerFilter::RecommendedQol | ModManagerFilter::Browse)
     }
 
     /// Entry slice indexed by [`visible_indices`](Self::visible_indices).
@@ -1715,18 +1710,6 @@ impl ModManagerState {
             .iter()
             .find(|e| e.mod_id == mod_id)
             .map(|e| self.staged_enabled(e))
-    }
-
-    /// `(bg, fg)` for a stone button: hover highlight over `base`.
-    fn btn_colors(&self, id: ModManagerWidgetId, base: UiColor, fg: UiColor) -> (UiColor, UiColor) {
-        (
-            if self.hover == Some(id) {
-                palette::BUTTON_HOVER
-            } else {
-                base
-            },
-            fg,
-        )
     }
 
     fn enabled_at(&self, index: usize) -> bool {
@@ -2037,9 +2020,7 @@ impl ModManagerState {
             ModManagerWidgetId::InstallRecommended => {
                 if self.browsing_catalog() {
                     if let Some(entry) = self.selected_entry() {
-                        return Some(vec![ModManagerAction::OpenUrl(
-                            entry.modrinth_url.clone(),
-                        )]);
+                        return Some(vec![ModManagerAction::OpenUrl(entry.modrinth_url.clone())]);
                     }
                 }
             }
@@ -2123,9 +2104,7 @@ impl ModManagerState {
         };
         if let Some(plan) = &mut self.missing_dependency_consent {
             plan.decision = Some(decision);
-            return Some(vec![ModManagerAction::ResolveMissingDependencyConsent(
-                decision,
-            )]);
+            return Some(vec![ModManagerAction::ResolveMissingDependencyConsent(decision)]);
         }
         Some(Vec::new())
     }
@@ -2273,10 +2252,64 @@ impl ModManagerState {
 
     /// Rows per list page at `(width, height)` physical px (same math as render).
     fn list_page_rows(&self, width: u32, height: u32) -> usize {
-        let s = self.effective_scale(width, height) as i32;
-        let h = (height.min(i32::MAX as u32) as i32) / s;
-        let bottom = h - 4 - LIST_BOTTOM_OFF;
-        ((bottom - LIST_TOP - 4).max(0) / ROW_PITCH).max(1) as usize
+        let lay = Lay::new(self, width, height, None);
+        let chrome = self.chrome(&lay);
+        ((chrome.list_bottom(lay.h) - chrome.list_top() - 2).max(0) / ROW_PITCH).max(1) as usize
+    }
+
+    // -- chrome ---------------------------------------------------------
+
+    /// Resolve the vanilla bands for this viewport: filter/sort rows, list band, footer.
+    fn chrome(&self, lay: &Lay<'_>) -> Chrome {
+        let inner = (lay.w - 2 * MARGIN).max(24);
+        let mut pills = self.filter_pills();
+        pills.push(pill(
+            format!("{}: {}", tr(self.lang, "Sort", "並び"), self.sort.label(self.lang)),
+            ModManagerWidgetId::SortMode,
+            false,
+        ));
+        let pills = flow_wrap_buttons(pills_to_buttons(pills), inner, 12, PILL_GAP);
+        let footer = flow_wrap_buttons(self.footer_buttons(), inner, 14, FOOTER_GAP);
+        let rows = pills.len() as i32;
+        let header_h = PILL_Y + rows * PILL_H + (rows - 1).max(0) * PILL_GAP + 5;
+        let f_rows = footer.len() as i32;
+        let footer_h = FOOTER_BAND.max(
+            8 + f_rows * FOOTER_BTN_H + (f_rows - 1).max(0) * FOOTER_GAP,
+        );
+        Chrome {
+            pills,
+            footer,
+            header_h,
+            footer_h,
+        }
+    }
+
+    /// `(widget, label, live)` footer actions: Modrinth/folder entry points,
+    /// then Apply (only while changes are staged) and Done.
+    fn footer_buttons(&self) -> Vec<(ModManagerWidgetId, String, bool)> {
+        let lang = self.lang;
+        let mut buttons = vec![
+            (
+                ModManagerWidgetId::AddFromModrinth,
+                tr(lang, "+ Add from Modrinth", "Modrinthから追加").to_owned(),
+                true,
+            ),
+            (
+                ModManagerWidgetId::OpenModsFolder,
+                tr(lang, "Open Mods Folder", "Modフォルダを開く").to_owned(),
+                true,
+            ),
+        ];
+        if self.is_dirty() {
+            let label = if self.pending_requires_soft_reload() {
+                tr(lang, "Apply (Soft Reload)", "適用 (ソフト再読込)")
+            } else {
+                tr(lang, "Apply (No Restart)", "適用 (再起動不要)")
+            };
+            buttons.push((ModManagerWidgetId::ApplyChanges, label.to_owned(), true));
+        }
+        buttons.push((ModManagerWidgetId::Done, tr(lang, "Done", "完了").to_owned(), true));
+        buttons
     }
 
     // -- rendering ------------------------------------------------------
@@ -2286,46 +2319,39 @@ impl ModManagerState {
     /// on emit, so the same layout serves `640×360` through `3840×2160` and
     /// every emitted hit region is pixel-identical to its widget's visuals.
     pub fn render(&self, width: u32, height: u32) -> (UiDrawList, Vec<ModManagerHitRegion>) {
-        let mut lay = Lay::new(self, width, height);
+        self.render_with_atlas(width, height, None)
+    }
+
+    /// [`render`](Self::render) against the host's packed Vanilla 1.21.1 GUI
+    /// atlas (`menu_background`, list backdrop, separators, `widget/text_field`
+    /// and the `widget/button` trio). `None` paints the identical layout with
+    /// the exact vector tokens.
+    pub fn render_with_atlas(
+        &self,
+        width: u32,
+        height: u32,
+        atlas: Option<&GuiSpriteAtlas>,
+    ) -> (UiDrawList, Vec<ModManagerHitRegion>) {
+        let mut lay = Lay::new(self, width, height, atlas);
         let mut hits = Vec::new();
-        if lay.h < 110 {
+        let chrome = self.chrome(&lay);
+        if !chrome.fits(lay.h) || lay.w < 120 {
             return self.render_ultracompact(lay, hits);
         }
-        lay.fill(0, 0, lay.w, lay.h, palette::BACKGROUND_TOP);
-        lay.fill(
-            0,
-            lay.h / 2,
-            lay.w,
-            lay.h - lay.h / 2,
-            palette::BACKGROUND_BOTTOM,
-        );
-        lay.fill(
-            MARGIN,
-            MARGIN,
-            lay.w - 2 * MARGIN,
-            lay.h - 2 * MARGIN,
-            palette::PANEL,
-        );
-        lay.border(
-            MARGIN,
-            MARGIN,
-            lay.w - 2 * MARGIN,
-            lay.h - 2 * MARGIN,
-            palette::PANEL_BORDER,
-        );
-
-        self.render_header(&mut lay, &mut hits);
-        self.render_filter_row(&mut lay, &mut hits);
+        // `Screen.renderMenuBackground`: a 25 % black scrim over the blurred
+        // panorama — never an opaque panel slab.
+        lay.menu_background();
+        self.render_header(&mut lay, &mut hits, &chrome);
         if self.filter == ModManagerFilter::BuiltinModules {
-            self.render_builtin_modules(&mut lay, &mut hits);
+            self.render_builtin_modules(&mut lay, &mut hits, &chrome);
         } else {
-            self.render_panes(&mut lay, &mut hits);
+            self.render_panes(&mut lay, &mut hits, &chrome);
         }
-        self.render_footer(&mut lay, &mut hits);
+        self.render_footer(&mut lay, &mut hits, &chrome);
         (lay.finish(), hits)
     }
 
-    /// Ultra-short fallback surface (below ~110 logical px): the full
+    /// Ultra-short fallback surface (below the band budget): the full
     /// two-pane manager cannot physically fit, so collapse to the vanilla
     /// essentials — title, a full-width mod list, optional scroll arrows,
     /// and a guaranteed clickable Done. No chrome is allowed to overlap.
@@ -2334,18 +2360,9 @@ impl ModManagerState {
         mut lay: Lay,
         mut hits: Vec<ModManagerHitRegion>,
     ) -> (UiDrawList, Vec<ModManagerHitRegion>) {
-        lay.fill(0, 0, lay.w, lay.h, palette::BACKGROUND_TOP);
-        lay.fill(0, lay.h / 2, lay.w, lay.h - lay.h / 2, palette::BACKGROUND_BOTTOM);
-        let outer = UiRect::new(
-            MARGIN,
-            MARGIN,
-            (lay.w - 2 * MARGIN).max(8) as u32,
-            (lay.h - 2 * MARGIN).max(8) as u32,
-        );
-        lay.fill_rect(outer, palette::PANEL);
-        lay.border_rect(outer, palette::PANEL_BORDER);
+        lay.menu_background();
         let title = tr(self.lang, "Mods & Packs", "Modとパック");
-        lay.text_fit(MARGIN + 5, MARGIN + 3, 1, palette::TEXT, title, ((lay.w - 16) / 8).max(1) as usize);
+        lay.text_fit(MARGIN + 2, MARGIN, 1, palette::TEXT, title, ((lay.w - 12) / 8).max(1) as usize);
 
         let done_label = tr(self.lang, "Done", "完了");
         let done_w = (crate::draw::text_width(done_label, 1) as i32 + 20)
@@ -2353,13 +2370,11 @@ impl ModManagerState {
             .max(24);
         let done_y = lay.h - MARGIN - 16;
         let done = UiRect::new(lay.w - MARGIN - 4 - done_w, done_y, done_w as u32, 16);
-        let top = MARGIN + 13;
+        let top = MARGIN + 11;
         let bottom = (done_y - 4).max(top + 8);
-        let x = MARGIN + 4;
-        let w = (lay.w - 2 * (MARGIN + 4)).max(24);
-        let list = UiRect::new(x, top, w as u32, (bottom - top).max(1) as u32);
-        lay.fill_rect(list, DETAIL_BG);
-        lay.border_rect(list, palette::PANEL_BORDER);
+        let x = MARGIN + 2;
+        let w = (lay.w - 2 * (MARGIN + 2)).max(24);
+        lay.list_chrome(x, top, w, bottom);
 
         let visible = self.visible_indices();
         let pitch = 20;
@@ -2379,7 +2394,10 @@ impl ModManagerState {
             let y = top + 2 + (row_slot - scroll) as i32 * pitch;
             let row = UiRect::new(x + 2, y, rows_w.max(12) as u32, (pitch - 3) as u32);
             let entry = &self.browsed_entries()[entry_index];
-            lay.fill_rect(row, if row_slot == self.selected { palette::BUTTON_HOVER } else { palette::SLOT });
+            if row_slot == self.selected {
+                lay.fill_rect(row, ROW_HOVER);
+                lay.border_rect(row, SELECTION_OUTLINE);
+            }
             lay.text_fit(
                 row.x + 4, row.y + 4, 1,
                 if entry.enabled { palette::TEXT } else { palette::TEXT_DIM },
@@ -2396,68 +2414,41 @@ impl ModManagerState {
                     (up, ModManagerWidgetId::ListScrollUp, "^"),
                     (down, ModManagerWidgetId::ListScrollDown, "v"),
                 ] {
-                    lay.fill_rect(rect, palette::BUTTON);
-                    lay.ctext_in(rect, 1, palette::TEXT, glyph);
-                    lay.region(&mut hits, id, rect);
+                    lay.button(&mut hits, rect, id, Btn::Normal, glyph, true);
                 }
             }
         }
 
-        lay.button(
-            &mut hits,
-            done,
-            ModManagerWidgetId::Done,
-            self.btn_colors(ModManagerWidgetId::Done, palette::BUTTON, palette::TEXT),
-            done_label,
-            true,
-        );
+        lay.button(&mut hits, done, ModManagerWidgetId::Done, Btn::Normal, done_label, true);
         (lay.finish(), hits)
     }
 
-    fn render_header(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>) {
+    /// Vanilla header band: a scale-1 centred title with drop shadow
+    /// (`SelectWorldScreen`), the centred 200×18 `widget/text_field` search
+    /// box, and the wrapped filter/sort row of `widget/button` pills.
+    fn render_header(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>, chrome: &Chrome) {
         let lang = self.lang;
-        let visible = self.visible_indices().len();
-        let total = self.browsed_entries().len();
-        let title = format!(
-            "{} ({} / {})",
-            match self.filter {
-                ModManagerFilter::RecommendedQol => tr(lang, "Recommended QoL", "おすすめQoL"),
-                ModManagerFilter::Browse => tr(lang, "Recommended", "おすすめ Mod"),
-                _ => tr(lang, "Mods & Packs", "Modとパック"),
-            },
-            visible,
-            total
-        );
-        lay.text_fit(
-            MARGIN + 4, MARGIN + 4, 2, palette::TEXT, &title,
-            ((lay.w - 2 * MARGIN - 8) / 16).max(1) as usize,
-        );
-
-        // Search row: [search field][x][Sort: <mode>]
-        let sort_label = format!("{}: {}", tr(lang, "Sort", "並び"), self.sort.label(lang));
-        // At narrow logical widths the sort cycle shares the row with a
-        // usable search field and the clear chip; shrink the cycle button
-        // instead of letting the three hitboxes overlap.
-        let sort_w = (12 * 8 + 12).min(lay.w - 70).max(44); // "Sort: Status" is the widest label.
-        let clear_w = 18;
-        let field_x = MARGIN + 4;
-        let field_w = lay.w - field_x - MARGIN - 4 - clear_w - 4 - sort_w - MARGIN;
-        let field = UiRect::new(field_x, SEARCH_Y, field_w.max(24) as u32, 16);
-        let field_color = if self.search_focused {
-            palette::SLOT
-        } else {
-            palette::BUTTON_DISABLED
+        let title = match self.filter {
+            ModManagerFilter::RecommendedQol => tr(lang, "Recommended QoL", "おすすめQoL"),
+            ModManagerFilter::Browse => tr(lang, "Recommended", "おすすめ Mod"),
+            _ => tr(lang, "Mods & Packs", "Modとパック"),
         };
-        lay.fill_rect(field, field_color);
-        lay.border_rect(
-            field,
-            if self.search_focused {
-                palette::ACCENT
-            } else {
-                palette::BUTTON_BORDER
-            },
-        );
-        let cells = ((field.w as i32 - 10) / 8).max(1) as usize;
+        lay.text_shadowed_centered(TITLE_Y, title);
+        // The filtered/total count stays available without enlarging the
+        // vanilla title: dim, right-aligned, and only when it cannot collide
+        // with the centred title.
+        let count = format!("{} / {}", self.visible_indices().len(), self.browsed_entries().len());
+        let title_w = crate::draw::text_width(title, 1) as i32;
+        let count_w = crate::draw::text_width(&count, 1) as i32;
+        if (lay.w - title_w) / 2 > count_w + 12 {
+            lay.list_ink(lay.w - MARGIN - count_w, TITLE_Y, &count);
+        }
+
+        // Search field: vanilla `EditBox`, centred and 200 px wide.
+        let field_w = SEARCH_MAX_W.min(lay.w - 2 * MARGIN - 4).max(24);
+        let field = UiRect::new((lay.w - field_w) / 2, SEARCH_Y, field_w as u32, SEARCH_H as u32);
+        lay.text_field(field, self.search_focused);
+        let cells = ((field.w as i32 - 12) / 8).max(1) as usize;
         let query = self.active_query();
         if query.is_empty() && !self.search_focused {
             let placeholder = if self.filter == ModManagerFilter::Browse {
@@ -2465,9 +2456,7 @@ impl ModManagerState {
             } else {
                 tr(lang, "Search mods...", "Modを検索...")
             };
-            lay.text_fit(
-                field.x + 5, field.y + 4, 1, palette::TEXT_DIM, placeholder, cells,
-            );
+            lay.text_fit(field.x + 5, field.y + 5, 1, palette::TEXT_DIM, placeholder, cells);
         } else {
             let mut shown = query.to_owned();
             if self.search_focused {
@@ -2478,59 +2467,37 @@ impl ModManagerState {
             if char_cells > cells {
                 shown = format!("...{}", crate::draw::last_cells(&shown, cells - 3));
             }
-            lay.text_fit(field.x + 5, field.y + 4, 1, palette::TEXT, &shown, cells);
+            lay.text_fit(field.x + 5, field.y + 5, 1, palette::TEXT, &shown, cells);
         }
         lay.region(hits, ModManagerWidgetId::SearchField, field);
-
-        let clear = UiRect::new(field.right() + 4, SEARCH_Y, clear_w as u32, 16);
-        let clear_bg = if query.is_empty() {
-            palette::BUTTON_DISABLED
-        } else if self.hover == Some(ModManagerWidgetId::SearchClear) {
-            palette::DANGER
-        } else {
-            palette::BUTTON
-        };
-        lay.fill_rect(clear, clear_bg);
-        lay.ctext_in(
-            clear,
-            1,
-            if query.is_empty() {
-                palette::TEXT_DIM
-            } else {
-                palette::TEXT
-            },
-            "x",
-        );
-        if !query.is_empty() {
-            lay.region(hits, ModManagerWidgetId::SearchClear, clear);
+        // The clear chip is a small vanilla button beside the field, so the
+        // search box keeps its centred 200 px footprint and its own region.
+        let clear = UiRect::new(field.right() + 3, field.y, 14, SEARCH_H as u32);
+        if !query.is_empty() && clear.right() <= lay.w - MARGIN {
+            lay.button(hits, clear, ModManagerWidgetId::SearchClear, Btn::Normal, "x", true);
         }
-
-        let sort = UiRect::new(lay.w - MARGIN - sort_w, SEARCH_Y, sort_w as u32, 16);
-        lay.button(
-            hits,
-            sort,
-            ModManagerWidgetId::SortMode,
-            self.btn_colors(ModManagerWidgetId::SortMode, palette::BUTTON, palette::TEXT),
-            &fit_text(&sort_label, ((sort_w - 8) / 8).max(1) as usize),
-            true,
-        );
+        self.render_filter_row(lay, hits, chrome);
     }
 
-    fn render_filter_row(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>) {
-        let mut x = MARGIN + 4;
-        for (label, id, active) in self.filter_pills() {
-            let w = crate::draw::text_width(&label, 1) as i32 + 12;
-            if x + w > lay.w - MARGIN {
-                break;
+    /// Filter/sort pills as centred `widget/button` rows; the active mode wears
+    /// the vanilla highlighted button and the rows wrap instead of colliding.
+    fn render_filter_row(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>, chrome: &Chrome) {
+        for (row, pills) in chrome.pills.iter().enumerate() {
+            let y = PILL_Y + row as i32 * (PILL_H + PILL_GAP);
+            let row_w: i32 = pills.iter().map(|p| p.3).sum::<i32>()
+                + PILL_GAP * (pills.len() as i32 - 1).max(0);
+            let mut x = ((lay.w - row_w) / 2).max(MARGIN);
+            for (id, label, active, w) in pills {
+                let rect = lay.rect(x, y, *w, PILL_H);
+                let state = if *active { Btn::Highlighted } else { Btn::Normal };
+                lay.button(hits, rect, *id, state, label, true);
+                if *active {
+                    // A crisp white focus ring marks the live mode without
+                    // tinting the vanilla button face.
+                    lay.border_rect(rect, SELECTION_OUTLINE);
+                }
+                x += w + PILL_GAP;
             }
-            let rect = UiRect::new(x, FILTER_Y, w as u32, 14);
-            let colors = if active {
-                (palette::ACCENT, palette::TEXT_DARK)
-            } else {
-                self.btn_colors(id, palette::BUTTON, palette::TEXT)
-            };
-            lay.button(hits, rect, id, colors, &label, true);
-            x += w + 4;
         }
     }
 
@@ -2598,58 +2565,52 @@ impl ModManagerState {
         ]
     }
 
-    fn render_builtin_modules(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>) {
+    fn render_builtin_modules(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>, chrome: &Chrome) {
         let lang = self.lang;
         let x = MARGIN + 4;
-        let top = LIST_TOP;
-        let bottom = lay.h - 4 - LIST_BOTTOM_OFF;
+        let top = chrome.list_top();
+        let bottom = chrome.list_bottom(lay.h);
         let w = lay.w - 2 * (MARGIN + 4);
-        let pane = UiRect::new(x, top, w.max(24) as u32, (bottom - top).max(1) as u32);
-        lay.fill_rect(pane, DETAIL_BG);
-        lay.border_rect(pane, palette::PANEL_BORDER);
+        lay.list_chrome(x, top, w, bottom);
         let cells = ((w - 12) / 8).max(1) as usize;
         lay.text_fit(
-            x + 6, top + 5, 1, palette::ACCENT,
+            x + 6, top + 4, 1, palette::TEXT,
             tr(lang, "Built-in Modules", "内蔵モジュール"), cells,
         );
 
-        let row_pitch = if lay.w < 320 { 31 } else { 34 };
-        let first_y = top + 17;
-        let visible_rows = ((bottom - first_y - 16) / row_pitch).max(0) as usize;
+        // Pick the tallest row pitch that still shows every module; below that
+        // the rows tighten (two lines at 24px) and the list scrolls.
+        let first_y = top + 15;
+        let band = (bottom - first_y - 14).max(0);
+        let roomy = band >= BUILTIN_MODULE_COUNT as i32 * 34;
+        let row_pitch = if roomy { 34 } else { 24 };
+        let visible_rows = (band / row_pitch).max(0) as usize;
         let max_scroll = BUILTIN_MODULE_COUNT.saturating_sub(visible_rows.max(1));
         let scroll = self.scroll.min(max_scroll);
+        let (names, descs) = if lang == UiLang::Ja {
+            (BUILTIN_MODULE_NAMES_JA, BUILTIN_MODULE_DESCRIPTIONS_JA)
+        } else {
+            (BUILTIN_MODULE_NAMES_EN, BUILTIN_MODULE_DESCRIPTIONS_EN)
+        };
         for index in scroll..BUILTIN_MODULE_COUNT.min(scroll + visible_rows) {
             let y = first_y + (index - scroll) as i32 * row_pitch;
-            let row = UiRect::new(x + 3, y, (w - 6).max(20) as u32, (row_pitch - 3) as u32);
-            lay.fill_rect(row, palette::SLOT);
+            let row = UiRect::new(x + 2, y, (w - 4).max(20) as u32, (row_pitch - 2) as u32);
             if index == self.selected {
-                lay.border_rect(row, palette::ACCENT);
+                lay.border_rect(row, SELECTION_OUTLINE);
             }
-            let (names, descs) = if lang == UiLang::Ja {
-                (BUILTIN_MODULE_NAMES_JA, BUILTIN_MODULE_DESCRIPTIONS_JA)
-            } else {
-                (BUILTIN_MODULE_NAMES_EN, BUILTIN_MODULE_DESCRIPTIONS_EN)
-            };
-            let name = names[index];
-            let desc = descs[index];
             let enabled = self.builtin_module_enabled(index);
-            let compact = lay.w < 360;
-            let toggle_label = if enabled { "ON" } else { "OFF" };
-            let toggle_w = if compact { 42 } else { 54 };
-            let config_w = if compact { 58 } else { 82 };
-            let button_y = row.y + if compact { 5 } else { 7 };
-            let toggle = UiRect::new(row.right() - toggle_w - 4, button_y, toggle_w as u32, 16);
-            let config = UiRect::new(toggle.x - config_w - 4, button_y, config_w as u32, 16);
-            let text_right = if compact { config.x - 6 } else { row.right() - toggle_w - config_w - 16 };
-            lay.text_fit(
-                row.x + 5, row.y + 3, 1, palette::TEXT, name,
-                ((text_right - row.x - 5) / 8).max(1) as usize,
-            );
-            lay.text_fit(
-                row.x + 5, row.y + if compact { 14 } else { 17 }, 1, palette::TEXT_DIM, desc,
-                ((text_right - row.x - 5) / 8).max(1) as usize,
-            );
-            for (rect, id, label, accent) in [
+            let compact = lay.w < 380;
+            let toggle_w = if compact { 34 } else { 44 };
+            let config_w = if compact { 46 } else { 62 };
+            let button_y = row.y + (row.h as i32 - 14) / 2;
+            let toggle = UiRect::new(row.right() - toggle_w - 2, button_y, toggle_w as u32, 14);
+            let config = UiRect::new(toggle.x - config_w - 2, button_y, config_w as u32, 14);
+            let text_right = config.x - 4;
+            let cells = ((text_right - row.x - 5) / 8).max(1) as usize;
+            lay.text_fit(row.x + 5, row.y + 3, 1, palette::TEXT, names[index], cells);
+            let desc_y = row.y + if row_pitch > 24 { 17 } else { 11 };
+            lay.text_fit(row.x + 5, desc_y, 1, palette::TEXT_DIM, descs[index], cells);
+            for (rect, id, label, on) in [
                 (
                     config,
                     ModManagerWidgetId::BuiltinOpenSettings(index),
@@ -2659,29 +2620,22 @@ impl ModManagerState {
                 (
                     toggle,
                     ModManagerWidgetId::BuiltinToggle(index),
-                    toggle_label,
+                    if enabled { "ON" } else { "OFF" },
                     enabled,
                 ),
             ] {
-                let bg = if self.hover == Some(id) {
-                    palette::BUTTON_HOVER
-                } else if accent {
-                    palette::ACCENT
-                } else {
-                    palette::BUTTON
-                };
-                let fg = if accent { palette::TEXT_DARK } else { palette::TEXT };
-                lay.button(hits, rect, id, (bg, fg), label, true);
+                let state = if on { Btn::Highlighted } else { Btn::Normal };
+                lay.button(hits, rect, id, state, label, true);
             }
         }
         if max_scroll > 0 {
-            let (up, down) = scroll_arrow_buttons(lay, x + w - 14, top, bottom);
+            let (up, down) = scroll_arrow_buttons(lay, x + w - 12, top, bottom);
             scroll_arrow_regions(lay, hits, up, down);
         }
     }
 
-    fn render_panes(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>) {
-        let g = self.pane_layout(lay);
+    fn render_panes(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>, chrome: &Chrome) {
+        let g = self.pane_layout(lay, chrome);
         let visible = self.visible_indices();
         self.render_list_pane(lay, hits, &g, &visible);
         if g.compact {
@@ -2692,7 +2646,7 @@ impl ModManagerState {
 
     /// Two-pane geometry in logical px; `compact` collapses to one
     /// full-width list column when two useful panes cannot coexist.
-    fn pane_layout(&self, lay: &Lay) -> PaneGeom {
+    fn pane_layout(&self, lay: &Lay, chrome: &Chrome) -> PaneGeom {
         let inner_w = lay.w - 2 * MARGIN - 8;
         let compact = inner_w < 300;
         // Keep at least a sliver of detail pane at minimum-width windows.
@@ -2716,8 +2670,8 @@ impl ModManagerState {
             list_right,
             detail_x,
             detail_w,
-            top: LIST_TOP,
-            bottom: lay.h - 4 - LIST_BOTTOM_OFF,
+            top: chrome.list_top(),
+            bottom: chrome.list_bottom(lay.h),
             compact,
         }
     }
@@ -2730,11 +2684,11 @@ impl ModManagerState {
         g: &PaneGeom,
         visible: &[usize],
     ) {
-        let list_rect = UiRect::new(g.list_x, g.top, g.list_w as u32, (g.bottom - g.top) as u32);
-        lay.fill_rect(list_rect, DETAIL_BG);
-        lay.border_rect(list_rect, palette::PANEL_BORDER);
+        // Each pane is its own `AbstractSelectionList`: the translucent list
+        // backdrop between the two 2px rules, never an opaque slab.
+        lay.list_chrome(g.list_x, g.top, g.list_w, g.bottom);
 
-        let page = ((g.bottom - g.top - 4) / ROW_PITCH).max(0) as usize;
+        let page = ((g.bottom - g.top - 2) / ROW_PITCH).max(0) as usize;
         let max_scroll = visible.len().saturating_sub(page);
         let scroll = self.scroll.min(max_scroll);
         // Keep the keyboard selection inside the viewport.
@@ -2757,13 +2711,13 @@ impl ModManagerState {
                 tr(self.lang, "No matches", "一致するModがありません")
             };
             lay.text_fit(
-                g.list_x + 6, g.top + 8, 1, palette::TEXT_DIM, msg,
+                g.list_x + 6, g.top + 6, 1, palette::TEXT_DIM, msg,
                 ((g.list_w - 12) / 8).max(1) as usize,
             );
         }
 
         for (row_slot, &entry_index) in visible.iter().enumerate().skip(scroll).take(page) {
-            let y = g.top + 2 + (row_slot - scroll) as i32 * ROW_PITCH;
+            let y = g.top + 1 + (row_slot - scroll) as i32 * ROW_PITCH;
             let row = UiRect::new(g.list_x + 2, y, rows_w as u32, ROW_H as u32);
             self.render_mod_row(lay, hits, row, row_slot, entry_index, rows_w);
         }
@@ -2793,18 +2747,19 @@ impl ModManagerState {
         let enabled = self.enabled_at(entry_index);
         let catalog = self.browsing_catalog();
         let y = row.y;
-        lay.fill_rect(
-            row,
-            if row_slot == self.selected {
-                palette::BUTTON_HOVER
-            } else if self.hover == Some(ModManagerWidgetId::ModRow(row_slot)) {
-                palette::BUTTON
-            } else {
-                palette::SLOT
-            },
-        );
+        // `ObjectSelectionList`: the list backdrop shows through every row, a
+        // white veil marks the hovered row and a 1px white outline marks the
+        // selected one.
+        let selected = row_slot == self.selected;
+        if selected || self.hover == Some(ModManagerWidgetId::ModRow(row_slot)) {
+            lay.fill_rect(row, ROW_HOVER);
+        }
+        if selected {
+            lay.border_rect(row, SELECTION_OUTLINE);
+        }
         if self.pending.contains_key(&entry.mod_id) {
-            lay.fill(row.x, row.y, 2, row.h as i32, palette::ACCENT);
+            // Staged, not yet applied: vanilla's warning ink in the gutter.
+            lay.fill(row.x, row.y, 1, row.h as i32, palette::WARNING);
         }
         let pill = self.row_status_pill(entry, enabled, catalog);
         let pill_w = pill.0.len() as i32 * 8 + 8;
@@ -2830,9 +2785,7 @@ impl ModManagerState {
             None => format!("{} · {}", entry.version, entry.loader.label()),
         };
         let sub_cells = ((rows_w - 10) / 8).max(1) as usize;
-        lay.text_fit(
-            row.x + 5, y + 13, 1, palette::TEXT_DIM, &fit_text(&sub, sub_cells), sub_cells,
-        );
+        lay.text_fit(row.x + 5, y + 13, 1, DESCRIPTION_TEXT, &fit_text(&sub, sub_cells), sub_cells);
         lay.region(hits, ModManagerWidgetId::ModRow(row_slot), row);
     }
 
@@ -2855,7 +2808,7 @@ impl ModManagerState {
         tier_pill_colors(entry.tier)
     }
 
-    /// Scrollbar track, thumb, and arrow buttons for the list pane.
+    /// Scrollbar: vanilla `widget/scroller` track, thumb and arrow buttons.
     fn render_list_scrollbar(
         &self,
         lay: &mut Lay,
@@ -2866,15 +2819,26 @@ impl ModManagerState {
         let sb_x = g.list_right - 12;
         let (up, down) = scroll_arrow_buttons(lay, sb_x, g.top, g.bottom);
         // Passive track + thumb (visual only).
-        let track = UiRect::new(sb_x, g.top + 16, 10, (g.bottom - g.top - 32).max(0) as u32);
-        lay.fill_rect(track, palette::SLOT);
+        let track = UiRect::new(sb_x, g.top + 14, 10, (g.bottom - g.top - 28).max(0) as u32);
+        let track_sprite = SpriteId::ScrollerBackground;
+        if lay.atlas.is_some_and(|atlas| atlas.has(track_sprite)) {
+            lay.sprite_rect(track, track_sprite);
+        } else {
+            lay.fill_rect(track, LIST_BACKDROP);
+        }
         if s.visible_len > 0 {
             let thumb_h = ((s.page as i64 * track.h as i64) / s.visible_len as i64)
                 .clamp(8, track.h as i64) as u32;
             let travel = (track.h - thumb_h).max(1) as i64;
             let thumb_y =
                 track.y + ((s.scroll as i64 * travel) / s.max_scroll.max(1) as i64) as i32;
-            lay.fill_rect(UiRect::new(sb_x, thumb_y, 10, thumb_h), palette::TEXT_DIM);
+            let thumb = UiRect::new(sb_x, thumb_y, 10, thumb_h);
+            let thumb_sprite = SpriteId::Scroller;
+            if lay.atlas.is_some_and(|atlas| atlas.has(thumb_sprite)) {
+                lay.sprite_rect(thumb, thumb_sprite);
+            } else {
+                lay.fill_rect(thumb, palette::SEPARATOR);
+            }
         }
         scroll_arrow_regions(lay, hits, up, down);
     }
@@ -2888,8 +2852,7 @@ impl ModManagerState {
         visible: &[usize],
     ) {
         let detail = UiRect::new(g.detail_x, g.top, g.detail_w.max(1) as u32, (g.bottom - g.top) as u32);
-        lay.fill_rect(detail, DETAIL_BG);
-        lay.border_rect(detail, palette::PANEL_BORDER);
+        lay.list_chrome(detail.x, detail.y, detail.w as i32, detail.bottom());
         let Some(&sel_index) = visible.get(self.selected) else {
             // The Packs shelf holds no curated metadata — point the
             // empty view at the live Modrinth search for the selected
@@ -2925,25 +2888,11 @@ impl ModManagerState {
         );
         let kind_w = (crate::draw::text_width(&kind_label, 1) as i32 + 12).min(g.detail_w - 12);
         let kind_btn = UiRect::new(g.detail_x + 6, g.top + 16, kind_w.max(24) as u32, 14);
-        lay.button(
-            hits,
-            kind_btn,
-            ModManagerWidgetId::BrowseKind,
-            self.btn_colors(ModManagerWidgetId::BrowseKind, palette::BUTTON, palette::TEXT),
-            &kind_label,
-            true,
-        );
+        lay.button(hits, kind_btn, ModManagerWidgetId::BrowseKind, Btn::Normal, &kind_label, true);
         let label = tr(self.lang, "Search Modrinth", "Modrinthで検索");
         let btn_w = (crate::draw::text_width(label, 1) as i32 + 12).min(g.detail_w - 12);
         let btn = UiRect::new(g.detail_x + 6, g.top + 34, btn_w.max(24) as u32, 14);
-        lay.button(
-            hits,
-            btn,
-            ModManagerWidgetId::ModrinthSearch,
-            self.btn_colors(ModManagerWidgetId::ModrinthSearch, palette::BUTTON, palette::TEXT),
-            label,
-            true,
-        );
+        lay.button(hits, btn, ModManagerWidgetId::ModrinthSearch, Btn::Normal, label, true);
     }
 
     fn render_detail(
@@ -2968,11 +2917,15 @@ impl ModManagerState {
         let cells = dg.cells;
 
         // ---- action row geometry (anchored to the pane bottom) ---------
-        // Buttons: Enable/Disable + Configure + optional links.
+        // Buttons: Enable/Disable + Configure + optional links. The set is
+        // capped to the rows the pane can hold, so a small viewport clips the
+        // trailing links instead of stamping them over the header block.
         let buttons = self.detail_buttons(entry, catalog, browse, enabled);
-        let rows = flow_wrap_buttons(buttons, tw);
+        let mut rows = flow_wrap_buttons(buttons, tw, 12, ACTION_BTN_GAP);
+        let max_rows = ((pane.h as i32 - 8) / (ACTION_BTN_H + ACTION_BTN_GAP)).max(1) as usize;
+        rows.truncate(max_rows);
         let actions_h = rows.len() as i32 * (ACTION_BTN_H + ACTION_BTN_GAP) - ACTION_BTN_GAP;
-        let actions_top = pane.bottom() - 6 - actions_h;
+        let actions_top = pane.bottom() - 4 - actions_h;
 
         // ---- missing-dependencies warning box above the actions --------
         // The box has a 36px fixed cost (header + button + padding); dep
@@ -3031,56 +2984,28 @@ impl ModManagerState {
             buttons.push((id, label.to_owned(), live));
         };
         if catalog {
-            push(
-                ModManagerWidgetId::InstallRecommended,
-                tr(lang, "Get on Modrinth", "Modrinthで入手"),
-                true,
-            );
+            push(ModManagerWidgetId::InstallRecommended, tr(lang, "Get on Modrinth", "Modrinthで入手"), true);
             if browse {
-                push(
-                    ModManagerWidgetId::ModrinthSearch,
-                    tr(lang, "Search Modrinth", "Modrinthで検索"),
-                    true,
-                );
+                push(ModManagerWidgetId::ModrinthSearch, tr(lang, "Search Modrinth", "Modrinthで検索"), true);
             }
         } else {
-            let toggle_label = if enabled {
-                tr(lang, "Disable", "無効化")
-            } else {
-                tr(lang, "Enable", "有効化")
-            };
-            push(ModManagerWidgetId::ToggleEnabled, toggle_label, true);
-            push(
-                ModManagerWidgetId::ConfigureMod,
-                tr(lang, "Configure", "設定"),
-                entry.has_config,
-            );
+            let toggle = if enabled { tr(lang, "Disable", "無効化") } else { tr(lang, "Enable", "有効化") };
+            push(ModManagerWidgetId::ToggleEnabled, toggle, true);
+            push(ModManagerWidgetId::ConfigureMod, tr(lang, "Configure", "設定"), entry.has_config);
             push(
                 ModManagerWidgetId::RollbackProfile,
                 tr(lang, "Rollback to Last Known-Good Profile", "直前の正常プロファイルへ戻す"),
                 true,
             );
-            push(
-                ModManagerWidgetId::PlamoPreset,
-                self.plamo_panel.preset.label(),
-                !self.plamo_panel.busy,
-            );
-            push(
-                ModManagerWidgetId::PlamoAction,
-                self.plamo_panel.action_label(),
-                self.plamo_panel.action_enabled(),
-            );
+            push(ModManagerWidgetId::PlamoPreset, self.plamo_panel.preset.label(), !self.plamo_panel.busy);
+            push(ModManagerWidgetId::PlamoAction, self.plamo_panel.action_label(), self.plamo_panel.action_enabled());
             push(
                 ModManagerWidgetId::ToggleAutoTranslationPack,
                 &self.plamo_panel.auto_pack_label(),
                 !self.plamo_panel.busy,
             );
             if self.plamo_panel.busy {
-                push(
-                    ModManagerWidgetId::CancelPlamo,
-                    tr(lang, "Cancel Translation Work", "翻訳処理をキャンセル"),
-                    true,
-                );
+                push(ModManagerWidgetId::CancelPlamo, tr(lang, "Cancel Translation Work", "翻訳処理をキャンセル"), true);
             }
         }
         for (id, url, label) in [
@@ -3163,7 +3088,7 @@ impl ModManagerState {
             hits,
             btn,
             ModManagerWidgetId::DownloadMissingDeps,
-            self.btn_colors(ModManagerWidgetId::DownloadMissingDeps, palette::WARNING, palette::TEXT_DARK),
+            Btn::Highlighted,
             &fit_text(missing_label, ((btn_w - 8) / 8).max(1) as usize),
             true,
         );
@@ -3250,14 +3175,7 @@ impl ModManagerState {
             (approve_rect, ModManagerWidgetId::ConsentApproveAutoFetch, approve),
             (isolate_rect, ModManagerWidgetId::ConsentIsolateMods, isolate),
         ] {
-            lay.button(
-                hits,
-                rect,
-                id,
-                self.btn_colors(id, palette::WARNING, palette::TEXT_DARK),
-                label,
-                true,
-            );
+            lay.button(hits, rect, id, Btn::Normal, label, true);
         }
     }
 
@@ -3291,7 +3209,7 @@ impl ModManagerState {
                     bx,
                     y,
                     info.license_spdx,
-                    (palette::ACCENT, palette::TEXT_DARK),
+                    (palette::BUTTON_HOVER, palette::TEXT),
                     badge_right,
                 );
                 if info.gui_bridge_badge(self.extracted_menu_surface(info.slug)) {
@@ -3351,27 +3269,24 @@ impl ModManagerState {
     ) {
         let (tx, cells) = (dg.tx, dg.cells);
         let lang = self.lang;
-        self.paint_entry_badges(lay, tx, y, dg.tw, entry);
-        y += 15;
-
-        if !entry.authors.is_empty() {
-            let authors = format!(
-                "{}: {}",
-                tr(lang, "Authors", "作者"),
-                entry.authors.join(", ")
-            );
-            lay.text_fit(tx, y, 1, palette::TEXT_DIM, &authors, cells);
-            y += 10;
+        if y + 11 <= warn_bottom {
+            self.paint_entry_badges(lay, tx, y, dg.tw, entry);
+            y += 15;
         }
-        if !entry.license.is_empty() {
-            let license = format!("{}: {}", tr(lang, "License", "ライセンス"), entry.license);
-            lay.text_fit(tx, y, 1, palette::TEXT_DIM, &license, cells);
-            y += 10;
-        }
-        if entry.is_library {
-            lay.text_fit(
-                tx, y, 1, palette::TEXT_DIM, tr(lang, "Shared library", "共有ライブラリ"), cells,
-            );
+        // Metadata lines stop at the warning box / action rows: a short pane
+        // clips them instead of painting the header over the buttons.
+        let lines = [
+            (!entry.authors.is_empty())
+                .then(|| format!("{}: {}", tr(lang, "Authors", "作者"), entry.authors.join(", "))),
+            (!entry.license.is_empty())
+                .then(|| format!("{}: {}", tr(lang, "License", "ライセンス"), entry.license)),
+            entry.is_library.then(|| tr(lang, "Shared library", "共有ライブラリ").to_owned()),
+        ];
+        for line in lines.into_iter().flatten() {
+            if y + 10 > warn_bottom {
+                break;
+            }
+            lay.text_fit(tx, y, 1, palette::TEXT_DIM, &line, cells);
             y += 10;
         }
         y += 3;
@@ -3395,34 +3310,20 @@ impl ModManagerState {
         let badge_right = tx + tw;
         let mut bx = tx;
         let loader_bg = match entry.loader {
-            ModLoaderTag::MeguNative => palette::ACCENT,
+            ModLoaderTag::MeguNative => palette::TEXT_FOCUSED,
             ModLoaderTag::Datapack => palette::BUTTON_HOVER,
             ModLoaderTag::ShaderPack => palette::AIR,
             _ => palette::BUTTON,
         };
         bx += self.badge(lay, bx, y, entry.loader.label(), loader_bg, badge_right);
         let (_, tier_bg, tier_fg) = tier_pill_colors(entry.tier);
-        bx += self.badge_fg(
-            lay,
-            bx,
-            y,
-            entry.tier.label(),
-            (tier_bg, tier_fg),
-            badge_right,
-        );
+        bx += self.badge_fg(lay, bx, y, entry.tier.label(), (tier_bg, tier_fg), badge_right);
         let (reload_bg, reload_fg) = match entry.reload_mode {
-            ModReloadBadge::HotReload => (palette::ACCENT, palette::TEXT_DARK),
+            ModReloadBadge::HotReload => (palette::TEXT_FOCUSED, palette::TEXT_DARK),
             ModReloadBadge::SoftRestart => (palette::WARNING, palette::TEXT_DARK),
             ModReloadBadge::ProcessRestart => (palette::DANGER, palette::TEXT),
         };
-        self.badge_fg(
-            lay,
-            bx,
-            y,
-            entry.reload_mode.label(lang),
-            (reload_bg, reload_fg),
-            badge_right,
-        );
+        let _ = self.badge_fg(lay, bx, y, entry.reload_mode.label(lang), (reload_bg, reload_fg), badge_right);
     }
 
     /// PLaMo guidance/license notice plus live progress label. Returns the
@@ -3456,9 +3357,7 @@ impl ModManagerState {
             y += 10;
         }
         if self.plamo_panel.busy && !self.plamo_panel.progress_label.is_empty() {
-            lay.text_fit(
-                tx, y, 1, palette::WARNING, &self.plamo_panel.progress_label, cells,
-            );
+            lay.text_fit(tx, y, 1, palette::WARNING, &self.plamo_panel.progress_label, cells);
             y += 10;
         }
         y
@@ -3479,17 +3378,13 @@ impl ModManagerState {
             let mut bx = tx;
             for (id, label, live, w) in row {
                 let rect = UiRect::new(bx, top, *w as u32, ACTION_BTN_H as u32);
-                let colors = if !catalog_style && !*live {
-                    (palette::BUTTON_DISABLED, palette::TEXT_DIM)
-                } else {
-                    self.btn_colors(*id, palette::BUTTON, palette::TEXT)
-                };
+                let state = if *live { Btn::Normal } else { Btn::Disabled };
                 let text = if catalog_style {
                     label.clone()
                 } else {
                     fit_text(label, ((*w - 8) / 8).max(1) as usize)
                 };
-                lay.button(hits, rect, *id, colors, &text, *live);
+                lay.button(hits, rect, *id, state, &text, *live);
                 bx += w + ACTION_BTN_GAP;
             }
             top += ACTION_BTN_H + ACTION_BTN_GAP;
@@ -3527,91 +3422,29 @@ impl ModManagerState {
         w + 4
     }
 
-    fn render_footer(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>) {
-        let lang = self.lang;
-        // Row 1 (upper): [+ Add from Modrinth] [Open Mods Folder]
-        let y1 = lay.h - 4 - 16 - 4 - 16;
-        let mut x = MARGIN + 4;
-        for (id, label) in [
-            (
-                ModManagerWidgetId::AddFromModrinth,
-                tr(lang, "+ Add from Modrinth", "Modrinthから追加"),
-            ),
-            (
-                ModManagerWidgetId::OpenModsFolder,
-                tr(lang, "Open Mods Folder", "Modフォルダを開く"),
-            ),
-        ] {
-            // Buttons shrink to the space left; when none is left, skip.
-            let avail = lay.w - MARGIN - x;
-            let w = (crate::draw::text_width(label, 1) as i32 + 14).min(avail);
-            if w < 24 {
-                break;
+    /// Vanilla footer band: the wrapped, centred rows of `widget/button`
+    /// actions inside the 33px band the list's `footer_separator` opens.
+    fn render_footer(&self, lay: &mut Lay, hits: &mut Vec<ModManagerHitRegion>, chrome: &Chrome) {
+        let band_top = lay.h - chrome.footer_h;
+        let rows = chrome.footer.len() as i32;
+        let stack_h = rows * FOOTER_BTN_H + (rows - 1).max(0) * FOOTER_GAP;
+        let y0 = band_top + (chrome.footer_h - stack_h) / 2;
+        for (index, buttons) in chrome.footer.iter().enumerate() {
+            let y = y0 + index as i32 * (FOOTER_BTN_H + FOOTER_GAP);
+            let row_w: i32 = buttons.iter().map(|b| b.3).sum::<i32>()
+                + FOOTER_GAP * (buttons.len() as i32 - 1).max(0);
+            let mut x = ((lay.w - row_w) / 2).max(MARGIN);
+            for (id, label, live, w) in buttons {
+                let rect = lay.rect(x, y, *w, FOOTER_BTN_H);
+                let state = if *id == ModManagerWidgetId::ApplyChanges {
+                    Btn::Highlighted
+                } else {
+                    Btn::Normal
+                };
+                lay.button(hits, rect, *id, state, label, *live);
+                x += w + FOOTER_GAP;
             }
-            let rect = UiRect::new(x, y1, w as u32, 16);
-            lay.button(
-                hits,
-                rect,
-                id,
-                self.btn_colors(id, palette::BUTTON, palette::TEXT),
-                label,
-                true,
-            );
-            x += w + 6;
         }
-
-        // Row 2 (lower, right-aligned): [Apply ...] [Done]
-        let y2 = lay.h - 4 - 16;
-        let dirty = self.is_dirty();
-        let apply_label = if !dirty {
-            tr(lang, "Apply Changes", "変更を適用").to_owned()
-        } else if self.pending_requires_soft_reload() {
-            tr(lang, "Apply (Soft Reload)", "適用 (ソフト再読込)").to_owned()
-        } else {
-            tr(lang, "Apply (No Restart)", "適用 (再起動不要)").to_owned()
-        };
-        let done_label = tr(lang, "Done", "完了");
-        let done_w = (crate::draw::text_width(done_label, 1) as i32 + 20)
-            .min(lay.w - 2 * MARGIN)
-            .max(24);
-        let done = UiRect::new(lay.w - MARGIN - done_w, y2, done_w as u32, 16);
-        // Apply shrinks to the space left of Done; below ~60px it hides.
-        let apply_w =
-            (crate::draw::text_width(&apply_label, 1) as i32 + 14).min(done.x - 6 - MARGIN);
-        if apply_w >= 24 {
-            let apply = UiRect::new(done.x - 6 - apply_w, y2, apply_w as u32, 16);
-            let apply_bg = if !dirty {
-                palette::BUTTON_DISABLED
-            } else if self.hover == Some(ModManagerWidgetId::ApplyChanges) {
-                palette::BUTTON_HOVER
-            } else {
-                palette::ACCENT
-            };
-            lay.button(
-                hits,
-                apply,
-                ModManagerWidgetId::ApplyChanges,
-                (
-                    apply_bg,
-                    if dirty {
-                        palette::TEXT_DARK
-                    } else {
-                        palette::TEXT_DIM
-                    },
-                ),
-                &apply_label,
-                dirty,
-            );
-        }
-
-        lay.button(
-            hits,
-            done,
-            ModManagerWidgetId::Done,
-            self.btn_colors(ModManagerWidgetId::Done, palette::BUTTON, palette::TEXT),
-            done_label,
-            true,
-        );
     }
 }
 
@@ -3620,21 +3453,52 @@ impl ModManagerState {
 // ---------------------------------------------------------------------------
 
 const MARGIN: i32 = 4;
-const SEARCH_Y: i32 = 26;
-const FILTER_Y: i32 = 46;
-const LIST_TOP: i32 = 66;
-const LIST_BOTTOM_OFF: i32 = 40;
+/// Vanilla title baseline band: a scale-1 title at `y = 6`.
+const TITLE_Y: i32 = 6;
+/// Vanilla `EditBox` extent — `SelectWorldScreen` centres a 200×18 box under
+/// the title.
+const SEARCH_Y: i32 = 16;
+const SEARCH_H: i32 = 18;
+const SEARCH_MAX_W: i32 = 200;
+/// Filter/sort row band: vanilla 15px pill rows, wrapped when they overflow.
+const PILL_Y: i32 = 36;
+const PILL_H: i32 = 15;
+const PILL_GAP: i32 = 4;
+/// `HeaderAndFooterLayout` footer height on a title-screen menu.
+const FOOTER_BAND: i32 = 33;
+const FOOTER_BTN_H: i32 = 20;
+const FOOTER_GAP: i32 = 4;
+/// `header_separator` / `footer_separator` rule height.
+const SEP_H: i32 = 2;
+/// Narrowest list band the full chrome still leaves: below it the screen
+/// collapses to [`ModManagerState::render_ultracompact`].
+const MIN_LIST_H: i32 = 24;
 const PANE_GAP: i32 = 6;
 const ROW_H: i32 = 22;
 const ROW_PITCH: i32 = 24;
 
-/// Right detail-pane fill: a hair lighter than the main panel.
-const DETAIL_BG: UiColor = UiColor::rgba(26, 29, 38, 235);
-/// Missing-dependencies warning box fill.
-const WARN_BG: UiColor = UiColor::rgba(85, 60, 23, 235);
+/// `Screen.renderMenuBackground` — the translucent 25 % black
+/// `menu_background` scrim over the blurred panorama, as its vector token.
+const MENU_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 64);
+/// `AbstractSelectionList`'s `menu_list_background` behind the rows,
+/// `rgba(0, 0, 0, 112)`.
+const LIST_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 112);
+/// `ObjectSelectionList`'s hovered-row wash — a white veil over the list
+/// backdrop, never an opaque row.
+const ROW_HOVER: UiColor = UiColor::rgba(255, 255, 255, 32);
+/// The 1px white outline vanilla strokes around a selected list entry.
+const SELECTION_OUTLINE: UiColor = UiColor::rgba(255, 255, 255, 235);
+/// `AbstractSelectionList` description ink — vanilla's `#A0A0A0` secondary line.
+const DESCRIPTION_TEXT: UiColor = UiColor::rgb(0xA0, 0xA0, 0xA0);
+/// `header_separator.png`: top row white α0.20, bottom row black α0.75.
+const SEPARATOR_TOP: UiColor = UiColor::rgba(255, 255, 255, 51);
+const SEPARATOR_BOTTOM: UiColor = UiColor::rgba(0, 0, 0, 191);
+/// Missing-dependencies warning box fill (Megu extension, amber like
+/// vanilla's `#FFAA00` warning ink rather than a panel).
+const WARN_BG: UiColor = UiColor::rgba(85, 60, 23, 200);
 /// Detail-pane action button height / gap (logical px).
-const ACTION_BTN_H: i32 = 14;
-const ACTION_BTN_GAP: i32 = 4;
+const ACTION_BTN_H: i32 = 12;
+const ACTION_BTN_GAP: i32 = 2;
 
 /// Two-pane layout in logical px, shared by the list and detail renderers.
 struct PaneGeom {
@@ -3664,23 +3528,76 @@ struct DetailGeom {
     cells: usize,
 }
 
+/// The screen's vanilla bands, resolved once per frame: the wrapped
+/// filter/sort rows above the list, the list band between the two 2px rules,
+/// and the wrapped footer buttons inside the 33px footer band.
+struct Chrome {
+    /// `(widget, label, active, width)` per wrapped filter/sort row.
+    pills: Vec<Vec<(ModManagerWidgetId, String, bool, i32)>>,
+    /// `(widget, label, live, width)` per wrapped footer row.
+    footer: Vec<Vec<(ModManagerWidgetId, String, bool, i32)>>,
+    /// Height of the title + search + filter bands.
+    header_h: i32,
+    /// 33px vanilla footer band, taller only when the buttons must wrap.
+    footer_h: i32,
+}
+
+impl Chrome {
+    /// First list row: below the header band and its 2px `header_separator`.
+    fn list_top(&self) -> i32 {
+        self.header_h + SEP_H
+    }
+
+    /// Last list row: the `footer_separator` rule at `height - footer_h`.
+    fn list_bottom(&self, h: i32) -> i32 {
+        (h - self.footer_h).max(self.list_top())
+    }
+
+    /// Whether the bands still leave one row (else the ultra-compact surface).
+    fn fits(&self, h: i32) -> bool {
+        self.list_bottom(h) - self.list_top() >= MIN_LIST_H
+    }
+}
+
+/// Vanilla `widget/button` visual state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Btn {
+    /// `widget/button`.
+    Normal,
+    /// `widget/button_highlighted` — hovered, or the active filter/sort mode.
+    Highlighted,
+    /// `widget/button_disabled`.
+    Disabled,
+}
+
 /// Scales logical-pixel geometry to physical pixels on emit so visuals and
 /// hit regions never diverge.
-struct Lay {
+struct Lay<'a> {
     list: UiDrawList,
     w: i32,
     h: i32,
     s: i32,
+    /// Host GUI sprite atlas, when packed.
+    atlas: Option<&'a GuiSpriteAtlas>,
+    /// Widget under the pointer (the latched `hover` of the owning state).
+    hover: Option<ModManagerWidgetId>,
 }
 
-impl Lay {
-    fn new(state: &ModManagerState, width: u32, height: u32) -> Self {
+impl<'a> Lay<'a> {
+    fn new(
+        state: &ModManagerState,
+        width: u32,
+        height: u32,
+        atlas: Option<&'a GuiSpriteAtlas>,
+    ) -> Self {
         let s = state.effective_scale(width, height) as i32;
         Self {
             list: UiDrawList::new(),
             w: (width.min(i32::MAX as u32) as i32) / s,
             h: (height.min(i32::MAX as u32) as i32) / s,
             s,
+            atlas,
+            hover: state.hover,
         }
     }
 
@@ -3710,12 +3627,6 @@ impl Lay {
         self.list.fill_rect(self.phys(r), color);
     }
 
-    fn border(&mut self, x: i32, y: i32, w: i32, h: i32, color: UiColor) {
-        let r = self.rect(x, y, w, h);
-        self.list
-            .border_rect(self.phys(r), color, self.s.max(1) as u32);
-    }
-
     fn border_rect(&mut self, r: UiRect, color: UiColor) {
         self.list
             .border_rect(self.phys(r), color, self.s.max(1) as u32);
@@ -3730,6 +3641,22 @@ impl Lay {
             color,
             &fitted,
         );
+    }
+
+    /// Vanilla screen title: scale-1 white ink with the 1px drop shadow,
+    /// centred across the frame (`Screen.renderTitle`).
+    fn text_shadowed_centered(&mut self, y: i32, text: &str) {
+        let text = fit_text(text, ((self.w - 2 * MARGIN) / 8).max(1) as usize);
+        let width = text_width(&text, 1) as i32;
+        let x = ((self.w - width) / 2).max(0);
+        self.text_fit(x + 1, y + 1, 1, palette::TEXT_SHADOW, &text, usize::MAX);
+        self.text_fit(x, y, 1, palette::TEXT, &text, usize::MAX);
+    }
+
+    /// Dim scale-1 ink at `(x, y)`, clipped to the frame's right margin.
+    fn list_ink(&mut self, x: i32, y: i32, text: &str) {
+        let cells = ((self.w - MARGIN - x) / 8).max(1) as usize;
+        self.text_fit(x, y, 1, palette::TEXT_DIM, text, cells);
     }
 
     /// Horizontally centered text inside `r` at `mult`×.
@@ -3751,19 +3678,128 @@ impl Lay {
             .text_str(cx * self.s - w / 2, ty * self.s, scale, color, &text);
     }
 
-    /// Stone-button chrome plus optional hit region (`live` gates it).
+    /// Emit one atlas sprite across `r`, scaled to the resolved GUI scale.
+    fn sprite_rect(&mut self, r: UiRect, sprite: SpriteId) {
+        self.list
+            .sprite_scaled(self.phys(r), sprite, self.s.max(1) as u32);
+    }
+
+    /// `Screen.renderMenuBackground`: the 25 % black scrim over the panorama.
+    fn menu_background(&mut self) {
+        let sprite = SpriteId::MenuBackground;
+        let whole = self.rect(0, 0, self.w, self.h);
+        if self.atlas.is_some_and(|atlas| atlas.has(sprite)) {
+            self.sprite_rect(whole, sprite);
+        } else {
+            self.fill_rect(whole, MENU_BACKDROP);
+        }
+    }
+
+    /// `AbstractSelectionList.renderListBackground` plus the 2px
+    /// `header_separator` / `footer_separator` rules around it.
+    fn list_chrome(&mut self, x: i32, top: i32, w: i32, bottom: i32) {
+        if w <= 0 || bottom <= top {
+            return;
+        }
+        let sprite = SpriteId::MenuListBackground;
+        let band = self.rect(x, top, w, bottom - top);
+        if self.atlas.is_some_and(|atlas| atlas.has(sprite)) {
+            self.sprite_rect(band, sprite);
+        } else {
+            self.fill_rect(band, LIST_BACKDROP);
+        }
+        self.separator(x, top - SEP_H, w, false);
+        self.separator(x, bottom, w, true);
+    }
+
+    /// One 2px separator rule: `header_separator` reads white-then-black,
+    /// `footer_separator` the flipped pair.
+    fn separator(&mut self, x: i32, y: i32, w: i32, footer: bool) {
+        let sprite = if footer {
+            SpriteId::FooterSeparator
+        } else {
+            SpriteId::HeaderSeparator
+        };
+        if self.atlas.is_some_and(|atlas| atlas.has(sprite)) {
+            self.sprite_rect(self.rect(x, y, w, SEP_H), sprite);
+            return;
+        }
+        let (top_ink, bottom_ink) = if footer {
+            (SEPARATOR_BOTTOM, SEPARATOR_TOP)
+        } else {
+            (SEPARATOR_TOP, SEPARATOR_BOTTOM)
+        };
+        self.fill(x, y, w, 1, top_ink);
+        self.fill(x, y + 1, w, 1, bottom_ink);
+    }
+
+    /// Vanilla `widget/text_field` edit box; the focused id draws the
+    /// highlighted border, exactly like `EditBox.renderWidget`.
+    fn text_field(&mut self, r: UiRect, focused: bool) {
+        let sprite = if focused {
+            SpriteId::TextFieldHighlighted
+        } else {
+            SpriteId::TextField
+        };
+        if self.atlas.is_some_and(|atlas| atlas.has(sprite)) {
+            self.sprite_rect(r, sprite);
+            return;
+        }
+        self.fill_rect(r, if focused { palette::SLOT } else { palette::BUTTON_DISABLED });
+        self.border_rect(
+            r,
+            if focused {
+                palette::BUTTON_BORDER_HOVER
+            } else {
+                palette::PANEL_BORDER
+            },
+        );
+    }
+
+    /// Vanilla `widget/button` chrome (9-slice sprite when the host atlas is
+    /// packed, the same stone face and bevel otherwise) plus the hit region
+    /// `live` gates.
     fn button(
         &mut self,
         hits: &mut Vec<ModManagerHitRegion>,
         r: UiRect,
         id: ModManagerWidgetId,
-        colors: (UiColor, UiColor),
+        state: Btn,
         label: &str,
         live: bool,
     ) {
-        self.fill_rect(r, colors.0);
-        self.border_rect(r, palette::BUTTON_BORDER);
-        self.ctext_in(r, 1, colors.1, label);
+        let state = if !live {
+            Btn::Disabled
+        } else if self.hover == Some(id) {
+            Btn::Highlighted
+        } else {
+            state
+        };
+        let sprite = match state {
+            Btn::Normal => SpriteId::Button,
+            Btn::Highlighted => SpriteId::ButtonHighlighted,
+            Btn::Disabled => SpriteId::ButtonDisabled,
+        };
+        if self.atlas.is_some_and(|atlas| atlas.has(sprite)) {
+            self.sprite_rect(r, sprite);
+        } else {
+            let (face, edge) = match state {
+                Btn::Normal => (palette::BUTTON, palette::BUTTON_BORDER),
+                Btn::Highlighted => (palette::BUTTON_HOVER, palette::BUTTON_BORDER_HOVER),
+                Btn::Disabled => (palette::BUTTON_DISABLED, palette::BUTTON_BORDER),
+            };
+            self.fill_rect(r, face);
+            self.border_rect(r, edge);
+            // Vanilla's 3D bevel: lit top/left, shaded bottom/right.
+            let (w, h) = (r.w as i32, r.h as i32);
+            let lit = UiColor::rgba(255, 255, 255, if live { 46 } else { 24 });
+            let shade = UiColor::rgba(0, 0, 0, 70);
+            self.fill(r.x + 1, r.y + 1, w - 2, 1, lit);
+            self.fill(r.x + 1, r.y + 1, 1, h - 2, lit);
+            self.fill(r.x + 1, r.y + h - 2, w - 2, 1, shade);
+            self.fill(r.x + w - 2, r.y + 1, 1, h - 2, shade);
+        }
+        self.ctext_in(r, 1, if live { palette::TEXT } else { palette::TEXT_DIM }, label);
         if live {
             self.region(hits, id, r);
         }
@@ -3772,10 +3808,7 @@ impl Lay {
     fn region(&self, hits: &mut Vec<ModManagerHitRegion>, id: ModManagerWidgetId, r: UiRect) {
         let p = self.phys(r);
         let (x0, y0) = (p.x.max(0), p.y.max(0));
-        let (x1, y1) = (
-            p.right().min(self.w * self.s),
-            p.bottom().min(self.h * self.s),
-        );
+        let (x1, y1) = (p.right().min(self.w * self.s), p.bottom().min(self.h * self.s));
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -3786,16 +3819,18 @@ impl Lay {
     }
 }
 
-/// Flow-wrap `(widget, label, live)` buttons into rows ≤ `tw` wide.
+/// Flow-wrap `(widget, label, live)` buttons into rows ≤ `tw` wide, each
+/// button padded `pad` px wider than its label and separated by `gap`.
 fn flow_wrap_buttons(
     buttons: Vec<(ModManagerWidgetId, String, bool)>,
     tw: i32,
+    pad: i32,
+    btn_gap: i32,
 ) -> Vec<Vec<(ModManagerWidgetId, String, bool, i32)>> {
-    let btn_gap = ACTION_BTN_GAP;
     let mut rows: Vec<Vec<(ModManagerWidgetId, String, bool, i32)>> = vec![Vec::new()];
     let mut row_w = 0;
     for (id, label, live) in buttons {
-        let w = (crate::draw::text_width(&label, 1) as i32 + 12).min(tw);
+        let w = (crate::draw::text_width(&label, 1) as i32 + pad).min(tw);
         if row_w > 0 && row_w + btn_gap + w > tw {
             rows.push(Vec::new());
             row_w = 0;
@@ -3848,10 +3883,7 @@ fn consent_candidate_line(row: &MissingDependencyConsentRow) -> String {
 
 /// One consent-box unsatisfied-dependency line.
 fn consent_unsatisfied_line(row: &MissingDependencyUnsatisfiedRow) -> String {
-    format!(
-        "! {} {}: {}",
-        row.mod_id, row.required_version_range, row.reason
-    )
+    format!("! {} {}: {}", row.mod_id, row.required_version_range, row.reason)
 }
 
 /// Paint `^`/`v` scroll arrows; returns rects for hit registration.
@@ -3880,6 +3912,17 @@ fn pill(
     (label.into(), id, active)
 }
 
+/// Re-order [`pill`] triples into the `(widget, label, live)` shape the
+/// wrapping footer/pill rows share.
+fn pills_to_buttons(
+    pills: Vec<(String, ModManagerWidgetId, bool)>,
+) -> Vec<(ModManagerWidgetId, String, bool)> {
+    pills
+        .into_iter()
+        .map(|(label, id, active)| (id, label, active))
+        .collect()
+}
+
 /// Elide a label to `cells` glyph cells so text never overflows its
 /// widget. Control characters are flattened first — a hostile string
 /// must not wrap its widget into a second line.
@@ -3898,12 +3941,7 @@ fn fit_text(label: &str, cells: usize) -> String {
 
 fn single_line_text(label: &str) -> Cow<'_, str> {
     if label.chars().any(char::is_control) {
-        Cow::Owned(
-            label
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect(),
-        )
+        Cow::Owned(label .chars() .map(|c| if c.is_control() { ' ' } else { c }) .collect())
     } else {
         Cow::Borrowed(label)
     }
@@ -4021,11 +4059,7 @@ mod tests {
             assert!(slugs.insert(entry.slug), "duplicate slug {}", entry.slug);
             assert!(valid_modrinth_slug(entry.slug), "bad slug {}", entry.slug);
             assert!(!entry.name.is_empty(), "empty name for {}", entry.slug);
-            assert!(
-                !entry.author.is_empty(),
-                "missing author for {}",
-                entry.slug
-            );
+            assert!(!entry.author.is_empty(), "missing author for {}", entry.slug);
             assert!(
                 !entry.license_spdx.is_empty()
                     && entry
@@ -4055,10 +4089,7 @@ mod tests {
             "create",
             "farmers-delight-refabricated",
         ] {
-            assert!(
-                slugs.contains(slug),
-                "missing expected community mod {slug}"
-            );
+            assert!(slugs.contains(slug), "missing expected community mod {slug}");
         }
     }
 
@@ -4166,14 +4197,8 @@ mod tests {
         };
         assert!(url.starts_with("https://api.modrinth.com/v2/search?"));
         assert!(url.contains("query=create%26a"), "query not encoded: {url}");
-        assert!(
-            url.contains("project_type%3Aresourcepack"),
-            "kind facet missing: {url}"
-        );
-        assert!(
-            url.contains("versions%3A1.21.1"),
-            "version facet missing: {url}"
-        );
+        assert!(url.contains("project_type%3Aresourcepack"), "kind facet missing: {url}");
+        assert!(url.contains("versions%3A1.21.1"), "version facet missing: {url}");
         // `search` is untouched by Browse-mode typing.
         menu.handle_input(UiInputEvent::KeyPressed(UiKey::Backspace), 1280, 720);
         assert_eq!(menu.browse_query, "create&");
@@ -4240,10 +4265,7 @@ mod tests {
             tr(crate::state::UiLang::Ja, "Search Modrinth...", "Modrinthを検索..."),
         ] {
             for c in s.chars() {
-                assert!(
-                    crate::draw::glyph_is_covered(c),
-                    "uncovered glyph {c:?} in {s:?}"
-                );
+                assert!(crate::draw::glyph_is_covered(c), "uncovered glyph {c:?} in {s:?}");
             }
         }
     }
@@ -4370,27 +4392,15 @@ mod tests {
         let mut menu = ModManagerState::new(vec![]);
         // Every row starts at its vanilla default except index 1; the new
         // gate ships OFF so vanilla portal transitions stay untouched.
-        assert_eq!(
-            menu.builtin_enabled,
-            [false, true, false, false, false, false]
-        );
+        assert_eq!(menu.builtin_enabled, [false, true, false, false, false, false]);
 
         // The sixth argument lands on row 5 and nothing else.
         menu.sync_builtin_modules(true, false, true, false, true, false);
-        assert_eq!(
-            menu.builtin_enabled,
-            [true, false, true, false, true, false]
-        );
+        assert_eq!(menu.builtin_enabled, [true, false, true, false, true, false]);
         assert!(!menu.builtin_module_enabled(5));
         menu.sync_builtin_modules(false, false, false, false, false, true);
-        assert_eq!(
-            menu.builtin_enabled,
-            [false, false, false, false, false, true]
-        );
-        assert!(
-            menu.builtin_module_enabled(5),
-            "the row mirrors the setting"
-        );
+        assert_eq!(menu.builtin_enabled, [false, false, false, false, false, true]);
+        assert!(menu.builtin_module_enabled(5), "the row mirrors the setting");
 
         // Standalone activation toggles the local mirror ON then OFF.
         menu.activate(ModManagerWidgetId::BuiltinToggle(5));
@@ -4406,24 +4416,13 @@ mod tests {
             menu.activate(ModManagerWidgetId::ListScrollDown);
         }
         for (lang, name, description_prefix) in [
-            (
-                UiLang::En,
-                BUILTIN_MODULE_NAMES_EN[5],
-                "See-through dimension gates",
-            ),
-            (
-                UiLang::Ja,
-                BUILTIN_MODULE_NAMES_JA[5],
-                "ディメンションのゲート",
-            ),
+            (UiLang::En, BUILTIN_MODULE_NAMES_EN[5], "See-through dimension gates"),
+            (UiLang::Ja, BUILTIN_MODULE_NAMES_JA[5], "ディメンションのゲート"),
         ] {
             menu.lang = lang;
             let (draw, hits) = menu.render(1280, 720);
             let texts = rendered_texts(&draw);
-            assert!(
-                texts.iter().any(|t| t == name),
-                "{name:?} missing: {texts:?}"
-            );
+            assert!(texts.iter().any(|t| t == name), "{name:?} missing: {texts:?}");
             assert!(
                 texts.iter().any(|t| t.starts_with(description_prefix)),
                 "{description_prefix:?} missing: {texts:?}"

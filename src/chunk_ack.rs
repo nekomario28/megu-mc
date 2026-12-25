@@ -26,6 +26,13 @@
 //! keep-alive for dead peers; this server also disconnects a client whose
 //! acknowledged batches stop making progress for `ACK_TIMEOUT`, so a stalled
 //! loader cannot hold a slot forever.
+//!
+//! A second addition is the local-peer ramp: vanilla's integrated server asks
+//! its own player's connection `isMemoryConnection()` and, here, a loopback peer
+//! banks quota at its own ramp ([`INITIAL_CHUNKS_PER_TICK`] growing by
+//! [`LOCAL_RAMP_GROWTH`] toward `MAX_CHUNKS_PER_TICK`) instead of the seeded nine
+//! chunks per tick. `maxUnacknowledgedBatches = 10` remains the only
+//! backpressure, exactly as vanilla.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -36,6 +43,19 @@ pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Vanilla `PlayerChunkSender.START_CHUNKS_PER_TICK`.
 pub(crate) const START_CHUNKS_PER_TICK: f32 = 9.0;
+
+/// The rate a local (loopback) connection's own ramp starts from. Vanilla seeds
+/// `desiredChunksPerTick` at [`START_CHUNKS_PER_TICK`] and only the client's
+/// Chunk Batch Received moves it, so a fast peer still crawls at nine chunks a
+/// tick for its whole first window — 110 ticks at view 16 — while every frame is
+/// already built on the delivery pool. A local peer is this process's own player
+/// and pays no network latency, so its rate ramps from here instead.
+pub(crate) const INITIAL_CHUNKS_PER_TICK: f32 = START_CHUNKS_PER_TICK;
+
+/// Growth applied to a local connection's ramp each time the peer drains every
+/// outstanding batch — proof it keeps up with the whole in-flight window.
+/// `9 -> 27 -> 64` reaches [`MAX_CHUNKS_PER_TICK`] in three acknowledgements.
+const LOCAL_RAMP_GROWTH: f32 = 3.0;
 
 /// Vanilla `PlayerChunkSender.MIN_CHUNKS_PER_TICK` / `MAX_CHUNKS_PER_TICK`.
 const MIN_CHUNKS_PER_TICK: f32 = 0.01;
@@ -73,6 +93,16 @@ pub(crate) struct ChunkFeedback {
     /// tick per player, and this port has several pump call sites that can
     /// land inside the same tick.
     last_batch_tick: Option<u64>,
+    /// Whether this connection's peer is the local machine — vanilla's
+    /// `PlayerConnection.isMemoryConnection()` input. `None` until the send
+    /// path latches the peer address, which keeps every direct constructor
+    /// (tests, fixtures) on vanilla's remote-peer arithmetic.
+    local: Option<bool>,
+    /// A local peer's own per-tick rate, ramping from
+    /// [`INITIAL_CHUNKS_PER_TICK`] to [`MAX_CHUNKS_PER_TICK`]. Only consulted
+    /// while `local == Some(true)`; it never overrides the client's requested
+    /// `desired` downward.
+    ramp: f32,
 }
 
 impl ChunkFeedback {
@@ -89,6 +119,34 @@ impl ChunkFeedback {
             gated_sent: HashSet::new(),
             last_progress: Instant::now(),
             last_batch_tick: None,
+            local: None,
+            ramp: INITIAL_CHUNKS_PER_TICK,
+        }
+    }
+
+    /// Latch the peer's locality — the port's reading of vanilla
+    /// `PlayerConnection.isMemoryConnection()`, sampled from the socket once per
+    /// connection by the send pass. A loopback peer is the integrated server's
+    /// own player, so it banks quota at its own ramp instead of the client's
+    /// seeded pace; `max_unacked` (vanilla's `maxUnacknowledgedBatches = 10`)
+    /// stays the only backpressure.
+    pub(crate) fn set_local(&mut self, local: bool) {
+        self.local = Some(local);
+    }
+
+    /// Whether locality was latched yet — the send pass samples the peer address
+    /// on the first pass and re-samples after a respawn rebuilds this state.
+    pub(crate) fn local_known(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// The rate one tick's quota banks at: the client's requested pace, or a
+    /// proven-local peer's own (higher) ramp.
+    fn chunks_per_tick(&self) -> f32 {
+        if self.local == Some(true) {
+            self.desired.max(self.ramp)
+        } else {
+            self.desired
         }
     }
 
@@ -151,17 +209,18 @@ impl ChunkFeedback {
         }
         // `i = min(i + h, max(1, h))` — the bank grows by the desired rate but
         // never past one tick's worth, so a stalled client cannot hoard quota.
-        let cap = self.desired.max(1.0);
-        self.batch_quota = (self.batch_quota + self.desired).min(cap);
+        let rate = self.chunks_per_tick();
+        let cap = rate.max(1.0);
+        self.batch_quota = (self.batch_quota + rate).min(cap);
         if self.batch_quota < 1.0 || self.pending.is_empty() {
             return Vec::new();
         }
         let n = self.batch_quota.floor() as usize;
-        // `!memoryConnection && pending.size() > n` picks the n nearest;
-        // dedicated-server connections always take that arm (`memoryConnection`
-        // is the integrated-server flag). Both arms order by squared chunk
-        // distance; the port sorts deterministically where vanilla's
-        // `LongOpenHashSet` iteration order is unspecified.
+        // Vanilla's `!memoryConnection && pending.size() > n` arm: the `n`
+        // nearest by squared chunk distance. The port always takes it — a bounded
+        // batch keeps the connection thread draining — and expresses
+        // `memoryConnection` as the local peer's rate ramp instead. Vanilla's
+        // `LongOpenHashSet` order is unspecified; this sort is stable and total.
         let mut by_dist: Vec<(i32, i32)> = self.pending.iter().copied().collect();
         by_dist.sort_by_key(|&c| {
             let dx = i64::from(c.0) - i64::from(center.0);
@@ -214,6 +273,13 @@ impl ChunkFeedback {
         self.unacked -= 1;
         if self.unacked == 0 {
             self.batch_quota = 1.0;
+            // The peer answered every outstanding batch, so it consumed the
+            // whole in-flight window: a local one can take more per tick. The
+            // ramp is bounded by `MAX_CHUNKS_PER_TICK` and backpressure stays
+            // vanilla's `maxUnacknowledgedBatches`.
+            if self.local == Some(true) {
+                self.ramp = (self.ramp * LOCAL_RAMP_GROWTH).min(MAX_CHUNKS_PER_TICK);
+            }
         }
         self.max_unacked = MAX_UNACKNOWLEDGED_BATCHES;
         self.last_progress = Instant::now();
@@ -386,6 +452,52 @@ mod tests {
         assert_eq!(f.desired, 0.01);
         f.acknowledge(&0.0f32.to_be_bytes()).unwrap();
         assert_eq!(f.desired, 0.01);
+    }
+
+    #[test]
+    fn local_peer_ramps_to_full_rate_without_lifting_the_unacked_gate() {
+        let mut f = ChunkFeedback::new(9);
+        // Unlatched feedback keeps vanilla's seeded nine chunks per tick: the
+        // send path has not proven the peer is local yet.
+        assert!(!f.local_known());
+        assert_eq!(f.chunks_per_tick(), START_CHUNKS_PER_TICK);
+        feed(&mut f, &(0..40).map(|x| (x, 0)).collect::<Vec<_>>());
+        assert_eq!(f.select_batch((0, 0), 0, all_ready).len(), 9);
+        assert!(f.awaiting(), "the initial cap of one batch still gates");
+
+        // Latched local: 9 -> 27 -> 64 across three acknowledgements instead of
+        // 110 ticks at nine chunks.
+        f.set_local(true);
+        f.acknowledge(&ack(START_CHUNKS_PER_TICK)).unwrap();
+        assert_eq!(f.chunks_per_tick(), 3.0 * START_CHUNKS_PER_TICK);
+        feed(&mut f, &(0..80).map(|x| (x, 1)).collect::<Vec<_>>());
+        assert_eq!(f.select_batch((0, 0), 1, all_ready).len(), 27);
+        f.acknowledge(&ack(START_CHUNKS_PER_TICK)).unwrap();
+        assert_eq!(f.chunks_per_tick(), MAX_CHUNKS_PER_TICK);
+        feed(&mut f, &(0..200).map(|x| (x, 2)).collect::<Vec<_>>());
+        assert_eq!(
+            f.select_batch((0, 0), 2, all_ready).len(),
+            MAX_CHUNKS_PER_TICK as usize,
+            "a local peer reaches the vanilla per-tick ceiling, not past it"
+        );
+
+        // Vanilla backpressure is untouched: the ramp never advances the batch
+        // count past `maxUnacknowledgedBatches`.
+        let mut batches = 1;
+        let mut tick = 3;
+        while !f.awaiting() && tick < 64 {
+            feed(
+                &mut f,
+                &(0..200).map(|x| (x, tick as i32)).collect::<Vec<_>>(),
+            );
+            if !f.select_batch((0, 0), tick, all_ready).is_empty() {
+                batches += 1;
+            }
+            tick += 1;
+        }
+        assert!(f.awaiting());
+        assert_eq!(batches, MAX_UNACKNOWLEDGED_BATCHES);
+        assert_eq!(f.chunks_per_tick(), MAX_CHUNKS_PER_TICK);
     }
 
     #[test]

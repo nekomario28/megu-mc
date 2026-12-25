@@ -49,6 +49,47 @@ pub struct CollideResult {
     pub stepped_up: bool,
 }
 
+/// `LocalPlayer.MINOR_COLLISION_ANGLE_THRESHOLD_RADIAN` (`geb.cO`, the `#72`
+/// double constant `0.13962633907794952`): the angle between the tick's input
+/// heading and the movement the sweep actually achieved below which
+/// `Entity.move` calls the horizontal collision *minor*.
+pub const MINOR_COLLISION_ANGLE_THRESHOLD_RADIAN: f64 = 0.139_626_339_077_949_52;
+
+/// `9.999999747378752E-6` — the double value of `1.0E-5f`, the squared-length
+/// floor both `isHorizontalCollisionMinor` vectors are tested against.
+const MINOR_COLLISION_LENGTH_SQUARED_EPSILON: f64 = 1.0e-5f32 as f64;
+
+/// 1.21.1 `LocalPlayer.isHorizontalCollisionMinor(Vec3)` (`geb.d`), with the
+/// already world-space-rotated input heading standing in for `this.xxa` /
+/// `this.zza` (the rotation is the caller's, since the kernel knows the yaw).
+///
+/// `Entity.move` (`bsr.a` bytecodes 382-406) sets
+/// `minorHorizontalCollision = horizontalCollision && isHorizontalCollisionMinor(vec3)`
+/// where `vec3` is the *achieved* movement, so a sweep that only brushed a wall
+/// — deflected by less than the threshold — must not read as a blocked move.
+/// That distinction is what keeps `LocalPlayer.aiStep`'s sprint-stop gate from
+/// cancelling a sprint ten times a second against grass and leaves.
+pub fn is_horizontal_collision_minor(
+    input_horizontal: [f64; 2],
+    actual_horizontal: [f64; 2],
+) -> bool {
+    let desired =
+        input_horizontal[0] * input_horizontal[0] + input_horizontal[1] * input_horizontal[1];
+    let actual =
+        actual_horizontal[0] * actual_horizontal[0] + actual_horizontal[1] * actual_horizontal[1];
+    if desired < MINOR_COLLISION_LENGTH_SQUARED_EPSILON
+        || actual < MINOR_COLLISION_LENGTH_SQUARED_EPSILON
+    {
+        return false;
+    }
+    let dot =
+        input_horizontal[0] * actual_horizontal[0] + input_horizontal[1] * actual_horizontal[1];
+    // `Math.acos` of a ratio that rounds past ±1 is `NaN`, and vanilla's
+    // `NaN < threshold` comparison is `false` — keep that shape rather than
+    // clamping the ratio into a false "minor" verdict.
+    (dot / (desired * actual).sqrt()).acos() < MINOR_COLLISION_ANGLE_THRESHOLD_RADIAN
+}
+
 /// Minimum corner of a box in XYZ order.
 #[inline]
 pub fn min_corner(aabb: Aabb) -> [f64; 3] {
@@ -499,6 +540,35 @@ mod tests {
 
     fn overlapping(probe: Aabb, boxes: &[Aabb]) -> bool {
         boxes.iter().any(|b| probe.intersects(*b))
+    }
+
+    #[test]
+    fn horizontal_collision_minor_is_the_input_to_actual_angle() {
+        // No brush at all: the achieved heading equals the input heading.
+        assert!(is_horizontal_collision_minor([0.0, 1.0], [0.0, 0.05]));
+        // A deflection just inside the `0.13962634` rad (~8 deg) threshold.
+        let inside = (0.13f64).sin();
+        let inside_along = (0.13f64).cos();
+        assert!(is_horizontal_collision_minor(
+            [0.0, 1.0],
+            [inside, inside_along]
+        ));
+        // Sliding along a wall: a full 90 deg deflection is a real block.
+        assert!(!is_horizontal_collision_minor([0.0, 1.0], [1.0, 0.0]));
+        // Deflection past the threshold but short of a slide.
+        let outside = (0.15f64).sin();
+        let outside_along = (0.15f64).cos();
+        assert!(!is_horizontal_collision_minor(
+            [0.0, 1.0],
+            [outside, outside_along]
+        ));
+        // The `1.0E-5f` squared floor: no input or no movement is never minor.
+        assert!(!is_horizontal_collision_minor([0.0, 0.0], [0.0, 1.0]));
+        assert!(!is_horizontal_collision_minor([0.0, 1.0], [0.0, 0.0001]));
+        // The threshold only weights the *angle*, never the magnitudes: a slow
+        // tick and a fast tick deflect equally at the same heading.
+        assert!(is_horizontal_collision_minor([0.0, 0.5], [0.0, 0.02]));
+        assert!(!is_horizontal_collision_minor([0.0, 0.5], [0.5, 0.0]));
     }
 
     #[test]

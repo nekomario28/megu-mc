@@ -707,11 +707,6 @@ impl<'a> Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// Accent-colored section header above a group of rows.
-    pub(crate) fn section(&mut self, x: i32, y: i32, label: &str) {
-        self.text(x, y, 1, pal::ACCENT, label);
-    }
-
     /// Button whose caption is one bilingual literal.
     pub(crate) fn tr_btn(&mut self, id: WidgetId, r: UiRect, en: &str, ja: &str) {
         self.btn(id, r, tr(self.lang, en, ja));

@@ -20,7 +20,7 @@ use super::ui_state::{
 };
 use super::widget::{
     HitRegion, UiModal, WidgetId, CRASH_PREVIEW_MAX_BYTES, CREATE_BLOCK_H, CREATE_FOOTER_GAP,
-    CREATE_TOP_MIN, CREATE_TOP_MIN_WITH_WORLDS,
+    CREATE_FOOTER_H, create_form_top,
 };
 use crate::layout;
 use megu_core::crash_report::CrashContext;
@@ -839,7 +839,7 @@ impl UiState {
                 SettingsTab::AccessibilitySettings => &mut self.menu_scroll.settings_accessibility,
                 SettingsTab::Telemetry => &mut self.menu_scroll.settings_telemetry,
             }),
-            Screen::Singleplayer => {
+            Screen::CreateWorld => {
                 if self.singleplayer.create_expanded() {
                     Some(&mut self.menu_scroll.singleplayer_create)
                 } else {
@@ -877,18 +877,13 @@ impl UiState {
             return (self.settings_list_bottom(tab, logical_h) - footer_top).max(0) as usize;
         }
         match self.screen {
-            Screen::Singleplayer if self.singleplayer.create_expanded() => {
-                // Mirror layout.rs: the create block anchors above the footer
-                // (`band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H`, minimum
-                // y=`CREATE_TOP_MIN`) and is `CREATE_BLOCK_H` tall.
-                let band_top = logical_h - 44;
-                let min_top = if self.singleplayer.worlds.is_empty() {
-                    CREATE_TOP_MIN
-                } else {
-                    CREATE_TOP_MIN_WITH_WORLDS
-                };
-                let anchor = (band_top - CREATE_FOOTER_GAP - CREATE_BLOCK_H).max(min_top);
-                (anchor + CREATE_BLOCK_H - band_top).max(0) as usize
+            Screen::CreateWorld if self.singleplayer.create_expanded() => {
+                // Mirror `crate::layout::create_world`: the form column starts
+                // at `create_form_top` and is `CREATE_BLOCK_H` tall, and it
+                // clears the 2-px `footer_separator` band by
+                // `CREATE_FOOTER_GAP`.
+                let bottom = logical_h - CREATE_FOOTER_H - CREATE_FOOTER_GAP;
+                (create_form_top(logical_h) + CREATE_BLOCK_H - bottom).max(0) as usize
             }
             Screen::Friends => {
                 let bottom = if logical_w < 360 { 438 } else { 292 };

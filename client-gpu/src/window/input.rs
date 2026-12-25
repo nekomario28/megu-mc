@@ -706,7 +706,10 @@ impl GpuApp {
         if scroll_px == 0
             || !matches!(
                 self.ui.screen,
-                Screen::Settings(_) | Screen::Singleplayer | Screen::Friends
+                Screen::Settings(_)
+                    | Screen::Singleplayer
+                    | Screen::CreateWorld
+                    | Screen::Friends
             )
         {
             return false;

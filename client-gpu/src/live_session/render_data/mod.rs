@@ -40,8 +40,9 @@ pub(in crate::live_session) type CrackDecalCache =
 
 /// Per-entity motion facts vanilla derives locally on the game-tick
 /// accumulator instead of networking: `LivingEntity.fallFlyTicks` (the
-/// elytra body-pitch ramp input) and `Entity.swimAmount` (the `0..=1`
-/// swim blend behind `getSwimAmount`).
+/// elytra body-pitch ramp input), `Entity.swimAmount` (the `0..=1` swim
+/// blend behind `getSwimAmount`), the `WalkAnimationState` walk clock, and
+/// `Player.xCloak`/`yCloak`/`zCloak` plus `LivingEntity.yBodyRot`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::live_session) struct EntityMotionFacts {
     /// Ticks spent under the fall-flying flag/pose; `0` while not gliding.
@@ -55,6 +56,114 @@ pub(in crate::live_session) struct EntityMotionFacts {
     /// Target id the clock last advanced for; `0` before the first sync —
     /// a synced target of `0` means "no attack" and never advances anyway.
     pub(in crate::live_session) guardian_attack_clock_target: i32,
+    /// Vanilla `WalkAnimationState` (`bup`): `updateWalkAnimation` sets the
+    /// target once per 20 Hz tick and `position` accumulates it forever.
+    pub(in crate::live_session) walk: WalkAnimationState,
+    /// The position the walk clock last measured from — vanilla's
+    /// `Entity.xo`/`yo`/`zo`, reconstructed per entity.
+    pub(in crate::live_session) walk_prev_pos: Option<[f64; 3]>,
+    /// `Player.xCloak`/`yCloak`/`zCloak`, the render-only cloak anchor
+    /// `Player.moveCloak` springs toward the body.
+    pub(in crate::live_session) cloak_pos: [f64; 3],
+    /// `Player.xCloakO`/`yCloakO`/`zCloakO`.
+    pub(in crate::live_session) prev_cloak_pos: [f64; 3],
+    /// `false` until the anchor is seeded on the spawn/teleport pose.
+    pub(in crate::live_session) cloak_seeded: bool,
+    /// `LivingEntity.yBodyRotO` for the local player, snapshotted each 20 Hz
+    /// tick so `CapeLayer` and the third-person body interpolate across it.
+    pub(in crate::live_session) body_yaw_old: Option<f32>,
+}
+
+/// Vanilla `WalkAnimationState` (`bup`) — the unbounded walk clock every
+/// `HumanoidModel.setupAnim` limb cycle is a function of.
+///
+/// `LivingEntity.aiStep` -> `calculateEntityAnimation` -> `updateWalkAnimation`
+/// sets the target speed once per 20 Hz tick and `position` accumulates it
+/// forever: vanilla never wraps it, which is why the rendered limb phase wraps
+/// after the `0.6662F` multiply instead of before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WalkAnimationState {
+    /// `speedOld` (`bup.a`): the previous tick's amplitude.
+    pub speed_old: f32,
+    /// `speed` (`bup.b`): the `0..=1` amplitude.
+    pub speed: f32,
+    /// `position` (`bup.c`): the phase, unbounded.
+    pub position: f32,
+}
+
+impl WalkAnimationState {
+    /// `WalkAnimationState.update(float, float)` (`bup.a(FF)`): snapshot the
+    /// old speed, chase the target at `factor`, then advance the phase by the
+    /// speed the chase just produced.
+    pub fn update(&mut self, target_speed: f32, factor: f32) {
+        self.speed_old = self.speed;
+        self.speed += (target_speed - self.speed) * factor;
+        self.position += self.speed;
+    }
+
+    /// `WalkAnimationState.speed(float)` (`bup.b(F)`). `LivingEntityRenderer`
+    /// (`glk` 413-421) caps it at `1.0F`; the `0.0` floor is unreachable
+    /// because `updateWalkAnimation` only feeds `min(4d, 1)` from zero.
+    pub fn speed_at(&self, partial: f32) -> f32 {
+        (self.speed_old + (self.speed - self.speed_old) * partial).clamp(0.0, 1.0)
+    }
+
+    /// `WalkAnimationState.position(float)` (`bup.c(F)`): vanilla extrapolates
+    /// the phase off the current tick by one tick's speed.
+    pub fn position_at(&self, partial: f32) -> f32 {
+        self.position - self.speed * (1.0 - partial)
+    }
+}
+
+/// `Mth.rotLerp(float, float, float)` (`ayo.j(FFF)`): the shortest-arc lerp
+/// `CapeLayer` reads `yBodyRotO`/`yBodyRot` through.
+pub fn rot_lerp(partial: f32, start: f32, end: f32) -> f32 {
+    start + partial * Mth::wrap_degrees_f32(end - start)
+}
+
+/// Vanilla `CapeLayer.doRender` (`gnv`) inputs for the local player at one
+/// partial tick: the `moveCloak` lag, the interpolated `yBodyRot`, and the
+/// `walkDist`/`bob` stride flap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LocalCapeInputs {
+    /// `lerp(pt, xCloakO, xCloak) - lerp(pt, xo, x)`, per axis.
+    pub delta: [f32; 3],
+    /// `Mth.rotLerp(pt, yBodyRotO, yBodyRot)`.
+    pub body_yaw_deg: f32,
+    /// `sin(lerp(pt, walkDistO, walkDist) * 6) * 32 * lerp(pt, oBob, bob)`.
+    pub walk_bob: f32,
+}
+
+/// One `LivingEntity.calculateEntityAnimation` -> `updateWalkAnimation` batch
+/// for a remote entity: `setSpeed(min(distance * 4, 1))` chased at `0.4` per
+/// tick. The measured distance is spread over the ticks this batch covers, so
+/// a stalled frame that folds three ticks does not triple-charge the clock.
+fn advance_remote_walk(facts: &mut EntityMotionFacts, position: Option<[f64; 3]>, ticks: u32) {
+    /// `WalkAnimationState.update`'s `0.4F` chase factor, vanilla's literal.
+    const WALK_SPEED_CHASE: f32 = 0.4;
+    let Some(position) = position else {
+        return;
+    };
+    let previous = facts.walk_prev_pos.unwrap_or(position);
+    facts.walk_prev_pos = Some(position);
+    let dx = position[0] - previous[0];
+    let dz = position[2] - previous[2];
+    let distance = (dx * dx + dz * dz).sqrt() as f32;
+    let target = (distance / ticks.max(1) as f32 * 4.0).min(1.0);
+    for _ in 0..ticks {
+        facts.walk.update(target, WALK_SPEED_CHASE);
+    }
+}
+
+/// Vanilla `Mth.lerp(partial, previous, current)` sample of the local player's
+/// own render pose — the feet, `yBodyRot`, head yaw and pitch the camera is
+/// describing this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LocalRenderPose {
+    pub feet: [f64; 3],
+    pub body_yaw_deg: f32,
+    pub head_yaw_deg: f32,
+    pub pitch_deg: f32,
 }
 
 impl LiveSession {
@@ -88,6 +197,96 @@ impl LiveSession {
             .map_or(0.0, |facts| facts.swim_amount)
     }
 
+    /// The position the 20 Hz tick facts measure an entity's displacement from:
+    /// the `entity_positions` mirror the audio listener uses, then the
+    /// tracker's own accumulated `pos`.
+    fn entity_tick_position(&self, eid: i32) -> Option<[f64; 3]> {
+        self.entity_positions
+            .get(&eid)
+            .copied()
+            .or_else(|| self.world.entities.get(&eid).map(|tracked| tracked.pos))
+    }
+
+    /// `(limbSwing, limbSwingAmount)` for `eid` at the frame's partial tick —
+    /// `(walkAnimation.position(partial), walkAnimation.speed(partial))`,
+    /// exactly what `LivingEntityRenderer.render` (`glk` 379-397) hands
+    /// `setupAnim`. `None` while the entity has no walk clock yet, so a caller
+    /// falls back to its own sample instead of pinning the limbs at rest.
+    pub fn entity_walk_animation(&self, eid: i32) -> Option<(f32, f32)> {
+        let partial = self.tick_partial();
+        self.entity_motion.get(&eid).map(|facts| {
+            (
+                facts.walk.position_at(partial),
+                facts.walk.speed_at(partial),
+            )
+        })
+    }
+
+    /// The local player's render pose at this frame's partial tick — the same
+    /// `Mth.lerp(partial, xo, x)` / `Mth.rotLerp(partial, yBodyRotO, yBodyRot)`
+    /// sample `Camera` and `CapeLayer` read, taken at *render* time so the
+    /// third-person body cannot sit a frame behind its own eyes.
+    pub fn local_player_render_pose(&self) -> Option<LocalRenderPose> {
+        let eid = self.player_entity_id?;
+        let pose = self.pose?;
+        let previous = self.prev_pose.unwrap_or(pose);
+        let partial = self.tick_phase();
+        let lerp = |from: f64, to: f64| from + (to - from) * f64::from(partial);
+        let body_yaw = self
+            .entity_motion
+            .get(&eid)
+            .and_then(|facts| facts.body_yaw_old)
+            .or(self.local_body_yaw_deg)
+            .unwrap_or(pose.yaw);
+        Some(LocalRenderPose {
+            feet: std::array::from_fn(|axis| lerp(previous.feet[axis], pose.feet[axis])),
+            body_yaw_deg: rot_lerp(
+                partial,
+                body_yaw,
+                self.local_body_yaw_deg.unwrap_or(pose.yaw),
+            ),
+            head_yaw_deg: rot_lerp(partial, previous.yaw, pose.yaw),
+            pitch_deg: previous.pitch + (pose.pitch - previous.pitch) * partial,
+        })
+    }
+
+    /// Vanilla `CapeLayer.doRender` (`gnv` 70-346) inputs for the local player,
+    /// interpolated at this frame's partial tick.
+    ///
+    /// `delta` is `lerp(pt, cloak, cloakO) - lerp(pt, posO, pos)` per axis, i.e.
+    /// the cloak's own lag; `body_yaw_deg` is `Mth.rotLerp(pt, yBodyRotO,
+    /// yBodyRot)`; `walk_bob` is `sin(lerp(pt, walkDistO, walkDist) * 6) * 32 *
+    /// lerp(pt, oBob, bob)`. All three live on the 20 Hz tick, so this is the
+    /// single place their partial-tick samples are taken.
+    pub fn local_cape_inputs(&self) -> Option<LocalCapeInputs> {
+        let eid = self.player_entity_id?;
+        let facts = self.entity_motion.get(&eid)?;
+        if !facts.cloak_seeded {
+            return None;
+        }
+        let render = self.local_player_render_pose()?;
+        let partial = self.tick_phase();
+        let lerp = |from: f64, to: f64| from + (to - from) * f64::from(partial);
+        // The body term is the render pose's own `yBodyRot` sample, so the cape
+        // and the third-person torso can never disagree about the heading.
+        let delta = std::array::from_fn(|axis| {
+            (lerp(facts.prev_cloak_pos[axis], facts.cloak_pos[axis]) - render.feet[axis]) as f32
+        });
+        let walk_distance = lerp(
+            f64::from(self.prev_walk_distance),
+            f64::from(self.walk_distance),
+        ) as f32;
+        let stride_distance = lerp(
+            f64::from(self.prev_stride_distance),
+            f64::from(self.stride_distance),
+        ) as f32;
+        Some(LocalCapeInputs {
+            delta,
+            body_yaw_deg: render.body_yaw_deg,
+            walk_bob: (walk_distance * 6.0).sin() * 32.0 * stride_distance,
+        })
+    }
+
     /// Advance the client-ticked motion facts once per 20 Hz game tick.
     ///
     /// `LivingEntity.fallFlyTicks` increments while `isFallFlying()` holds
@@ -97,7 +296,9 @@ impl LiveSession {
     pub(in crate::live_session) fn tick_entity_motion_facts(&mut self, ticks: u32) {
         let mut motion = std::mem::take(&mut self.entity_motion);
         motion.retain(|eid, _| {
-            self.entity_metadata.contains_key(eid) || Some(*eid) == self.player_entity_id
+            self.entity_metadata.contains_key(eid)
+                || self.entity_rigs.contains_key(eid)
+                || Some(*eid) == self.player_entity_id
         });
         for (eid, meta) in &self.entity_metadata {
             let fall_flying =
@@ -126,6 +327,24 @@ impl LiveSession {
                 facts.guardian_attack_clock = (facts.guardian_attack_clock + ticks as i32)
                     .min(megu_client_mesh::entity_aux_visuals::GUARDIAN_BEAM_DURATION as i32);
             }
+            // `LivingEntity.calculateEntityAnimation` -> `updateWalkAnimation`:
+            // the remote walk clock steps on this same 20 Hz accumulator, from
+            // the entity's own tick displacement. The local player's clock is
+            // advanced by the physics lane instead (`step_local_player_physics`
+            // owns the exact per-tick delta), so skip its id here.
+            if Some(*eid) != self.player_entity_id {
+                advance_remote_walk(facts, self.entity_tick_position(*eid), ticks);
+            }
+        }
+        // A rig that has no `set_entity_data` yet still animates: `add_entity`
+        // alone gives the tracker a position, which is all the walk clock needs.
+        for eid in self.entity_rigs.keys() {
+            if Some(*eid) == self.player_entity_id || self.entity_metadata.contains_key(eid) {
+                continue;
+            }
+            let position = self.entity_tick_position(*eid);
+            let facts = motion.entry(*eid).or_default();
+            advance_remote_walk(facts, position, ticks);
         }
         // `LocalPlayer`'s motion facts are client-ticked from the predicted
         // physics pose — vanilla derives `fallFlyTicks`/`swimAmount` locally
@@ -368,11 +587,16 @@ impl LiveSession {
             .map(|stack| stack.item_id)
     }
 
-    /// Partial tick inside the current 20 Hz entity-motion step — the
-    /// `partialTick` vanilla feeds per-frame clocks like the beacon beam's
-    /// `beacon_beam_yaw`.
+    /// Partial tick inside the current 20 Hz step — the `partialTick` vanilla
+    /// feeds every per-frame clock (the beacon beam's `beacon_beam_yaw`, the
+    /// `WalkAnimationState` samples, the cape lag).
+    ///
+    /// This is [`Self::tick_phase`]: one clock, so an entity's animation can
+    /// never be sampled a tick away from the pose it is drawn on. The
+    /// entity-motion accumulator mirrors the physics accumulator instead of
+    /// running a second clock of its own.
     pub fn tick_partial(&self) -> f32 {
-        (self.entity_motion_accumulator / 0.05).clamp(0.0, 1.0)
+        self.tick_phase()
     }
 
     /// Iterate renderable live entities — every tracked entity that has a
@@ -414,6 +638,13 @@ impl LiveSession {
             .chain(self.local_player_render_entry())
     }
 
+    /// The local player's own entity id — `LocalPlayer.getId()` — whether or
+    /// not it also reached the render mirror. Staging compares every wire
+    /// entity against it to pick the local-player pose/clock path.
+    pub fn local_player_eid(&self) -> Option<i32> {
+        self.player_entity_id
+    }
+
     /// The entity id [`Self::entity_render_entries`] yields for the local
     /// player, or `None` while the session has no player id, no pose yet,
     /// or a wire `add_entity` already claimed the id (never on a vanilla
@@ -442,10 +673,11 @@ impl LiveSession {
         let eid = self.local_player_render_eid()?;
         let tracked = self.local_player_tracked.as_ref()?;
         let spec = classify_entity_rig(PLAYER_ENTITY_TYPE_ID)?;
-        // `tracked.pos` is `pose.feet` from this frame's mirror sync — the
-        // freshest source; `entity_positions` only refreshes on pose
-        // writes and can also be repurposed by entity-bound sound packets.
-        Some((eid, spec, tracked.pos, Some(tracked)))
+        // The interpolated feet, not `tracked.pos`: this entry is built at
+        // render time, so the body lands on the camera's own `Mth.lerp(partial,
+        // xo, x)` sample instead of the pose the last mirror sync saw.
+        let render = self.local_player_render_pose()?;
+        Some((eid, spec, render.feet, Some(tracked)))
     }
 
     /// Rebuild the local player's render mirror — the client-side half of
@@ -467,11 +699,11 @@ impl LiveSession {
             return;
         };
         let vel = self.physics_state.vel;
-        // Vanilla `LivingEntity.tickHeadTurn`: align torso to movement heading,
-        // flipping 180° when walking backward relative to `pose.yaw`, and clamp
-        // torso yaw within ±75° of head yaw so backing up never twists the neck.
-        let body_yaw = Self::tick_local_body_yaw(self.local_body_yaw_deg, pose.yaw, vel[0], vel[2]);
-        self.local_body_yaw_deg = Some(body_yaw);
+        // `yBodyRot` is advanced once per 20 Hz tick by
+        // [`Self::tick_local_body_rotation`], never on the frame clock: a
+        // per-frame chase ran 12x too fast at 240 Hz and could not be
+        // interpolated because no tick had a `yBodyRotO` sample.
+        let body_yaw = self.local_body_yaw_deg.unwrap_or(pose.yaw);
         let held_stack = |slot: i32| {
             self.player_inventory
                 .get(&slot)

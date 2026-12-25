@@ -65,11 +65,7 @@ fn world_row_click_plays_that_world() {
             seed: None
         }]
     );
-    // With the Create New World World-tab controls inline, 720p@2x reserves
-    // one row plus the pager strip; page down twice to bring Gamma (index 2)
-    // into view.
-    click(&mut ui, WidgetId::SingleplayerListDown, w, h);
-    click(&mut ui, WidgetId::SingleplayerListDown, w, h);
+    // Full-height Vanilla SelectWorldScreen shows all three rows without paging.
     assert_eq!(
         click(&mut ui, WidgetId::SingleplayerWorld(2), w, h),
         Vec::<UiAction>::new()
@@ -89,6 +85,8 @@ fn create_and_play_uses_field_name_and_parsed_seed() {
     let mut ui = UiState::new();
     let (w, h) = (1280u32, 720u32);
     ui.navigate(Screen::Singleplayer);
+    click(&mut ui, WidgetId::SingleplayerOpenCreate, w, h);
+    assert_eq!(ui.screen, Screen::CreateWorld);
 
     // Default: "New World", no seed.
     let acts = click(&mut ui, WidgetId::SingleplayerCreate, w, h);
@@ -118,6 +116,8 @@ fn fields_accept_typing_and_enter_advances_then_creates() {
     let mut ui = UiState::new();
     let (w, h) = (1280u32, 720u32);
     ui.navigate(Screen::Singleplayer);
+    click(&mut ui, WidgetId::SingleplayerOpenCreate, w, h);
+    assert_eq!(ui.screen, Screen::CreateWorld);
 
     click(&mut ui, WidgetId::SingleplayerNameField, w, h);
     assert!(ui.world_name_field_active());

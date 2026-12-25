@@ -268,7 +268,7 @@ fn friends_and_multiplayer_have_full_controls_at_ship_sizes() {
             WidgetId::MultiplayerLanWorld(0),
             WidgetId::MultiplayerManageFriends,
             WidgetId::MultiplayerServer(0),
-            WidgetId::MultiplayerAddressField,
+            WidgetId::MultiplayerDirectConnect,
             WidgetId::MultiplayerJoin,
             WidgetId::MultiplayerAdd,
             WidgetId::MultiplayerDelete,

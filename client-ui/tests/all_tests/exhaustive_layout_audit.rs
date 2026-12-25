@@ -406,6 +406,8 @@ fn all_screens(ui: &mut UiState) -> Vec<Screen> {
     screens.extend([
         Screen::Title,
         Screen::Singleplayer,
+        Screen::CreateWorld,
+        Screen::Multiplayer,
         Screen::AboutMegu,
         Screen::Friends,
         Screen::ModSyncConsent,
@@ -845,6 +847,9 @@ fn every_screen_escapes_to_a_safe_place() {
         Screen::Settings(SettingsTab::Shaders),
         Screen::AboutMegu,
         Screen::Friends,
+        Screen::Singleplayer,
+        Screen::CreateWorld,
+        Screen::Multiplayer,
         Screen::ModSyncConsent,
         Screen::ModManager,
         Screen::RecipeBrowser,
@@ -892,6 +897,15 @@ fn every_screen_has_back_or_close_widget() {
         (&[WidgetId::SettingsDone], Screen::Settings(SettingsTab::Language)),
         (&[WidgetId::AboutBack], Screen::AboutMegu),
         (&[WidgetId::FriendsBack], Screen::Friends),
+        (
+            &[WidgetId::SingleplayerBack, WidgetId::SingleplayerOpenCreate],
+            Screen::Singleplayer,
+        ),
+        (
+            &[WidgetId::SingleplayerBack, WidgetId::SingleplayerCreate],
+            Screen::CreateWorld,
+        ),
+        (&[WidgetId::MultiplayerBack], Screen::Multiplayer),
         (
             &[WidgetId::ModSyncAccept, WidgetId::ModSyncDecline],
             Screen::ModSyncConsent,

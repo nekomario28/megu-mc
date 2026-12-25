@@ -4,7 +4,8 @@
 use super::language::{tr, UiLang};
 use megu_core::i18n::ALL_BUILTIN_LOCALES;
 
-/// The [`Screen::Singleplayer`] world select & "Create New World" flow.
+/// The [`Screen::Singleplayer`] world select flow and the
+/// [`Screen::CreateWorld`] form it opens.
 ///
 /// The host fills `worlds` from `<gameDir>/saves/` (sorted
 /// deterministically) each time the screen opens; the fields are pure
@@ -13,6 +14,8 @@ use megu_core::i18n::ALL_BUILTIN_LOCALES;
 pub struct SingleplayerState {
     /// Discovered world folder names, sorted deterministically.
     pub worlds: Vec<String>,
+    /// `selectWorld.search` filter text; blank shows every world.
+    pub search_text: String,
     /// Currently highlighted world row for Play / Edit / Delete flows.
     pub selected: Option<usize>,
     /// Active sub-view (`List`, `EditWorld`, or `ConfirmDeleteWorld`).
@@ -49,12 +52,13 @@ pub struct SingleplayerState {
     pub(super) name_focused: bool,
     pub(super) seed_focused: bool,
     pub(super) edit_name_focused: bool,
+    pub(super) search_focused: bool,
 }
 
 /// Active sub-surface on [`Screen::Singleplayer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SingleplayerSubView {
-    /// Main world list + Create New World form.
+    /// The vanilla `WorldSelectionList` plus its two-row footer.
     #[default]
     List,
     /// Vanilla `EditWorldScreen` rename dialog for `worlds[index]`.
@@ -191,9 +195,32 @@ impl CreateWorldPayload {
 }
 
 impl SingleplayerState {
-    /// The Create New World form is part of the current singleplayer
-    /// surface. This predicate keeps scroll plumbing explicit and leaves
-    /// room for a future collapsed create panel without changing callers.
+    /// `true` while the `selectWorld.search` box owns typing.
+    pub fn search_field_active(&self) -> bool {
+        self.search_focused
+    }
+
+    /// `true` when `name` survives the vanilla `selectWorld.search` filter —
+    /// an empty query matches every world, and matching folds case so
+    /// `alpha` finds `Alpha`.
+    pub fn matches_search(&self, name: &str) -> bool {
+        let needle = self.search_text.trim().to_lowercase();
+        needle.is_empty() || name.to_lowercase().contains(needle.as_str())
+    }
+
+    /// Rows the filtered `WorldSelectionList` shows — the pager keys and the
+    /// painter read this one count.
+    pub fn visible_world_count(&self) -> usize {
+        self.worlds
+            .iter()
+            .filter(|name| self.matches_search(name.as_str()))
+            .count()
+    }
+
+    /// The Create New World form is the whole surface of
+    /// [`Screen::CreateWorld`]. This predicate keeps the form's scroll
+    /// plumbing explicit and leaves room for a collapsed panel without
+    /// changing callers.
     pub fn create_expanded(&self) -> bool {
         true
     }
@@ -247,6 +274,7 @@ impl Default for SingleplayerState {
     fn default() -> Self {
         Self {
             worlds: Vec::new(),
+            search_text: String::new(),
             selected: None,
             sub_view: SingleplayerSubView::List,
             edit_name_text: String::new(),
@@ -263,6 +291,7 @@ impl Default for SingleplayerState {
             name_focused: false,
             seed_focused: false,
             edit_name_focused: false,
+            search_focused: false,
         }
     }
 }
@@ -317,21 +346,21 @@ pub struct MultiplayerScreenState {
     /// LAN-discovered worlds (host-filled discovery feed). Row clicks
     /// join `address`/`port` directly ([`UiAction::JoinServer`]).
     pub lan_worlds: Vec<LanWorldEntry>,
-    /// Highlighted row — the Join button's target when the
-    /// direct-connect field is blank.
+    /// Highlighted row — the `Join Server` footer button's target.
     pub selected: Option<usize>,
-    /// Editable direct-connect / quick-add `host[:port]` text.
+    /// Editable direct-connect `host[:port]` text.
     pub address_text: String,
     /// First visible row in `servers` when the list overflows the panel.
     pub scroll: usize,
     /// First visible row across `friend_worlds` + `lan_worlds` in the
-    /// "Friends & LAN" section when it overflows its panel.
+    /// friend/LAN group when it overflows.
     pub friend_lan_scroll: usize,
-    /// Active sub-view (`List`, `DirectConnect`, `EditServer`, or `ConfirmDeleteServer`).
+    /// Active sub-view (`List`, `DirectConnect`, `AddServer`,
+    /// `EditServer`, or `ConfirmDeleteServer`).
     pub sub_view: MultiplayerSubView,
-    /// Editable server display name while [`MultiplayerSubView::EditServer`] is open.
+    /// Editable server display name while the Add/Edit Server form is open.
     pub edit_name_text: String,
-    /// Editable `host[:port]` while [`MultiplayerSubView::EditServer`] is open.
+    /// Editable `host[:port]` while the Add/Edit Server form is open.
     pub edit_address_text: String,
     /// Last inline status/error line (invalid input, store failure) —
     /// rendered as a banner so joins never fail silently.
@@ -344,11 +373,13 @@ pub struct MultiplayerScreenState {
 /// Active sub-surface on [`Screen::Multiplayer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MultiplayerSubView {
-    /// Main server list + quick direct-connect bar.
+    /// The vanilla `JoinMultiplayerScreen` list plus its two-row footer.
     #[default]
     List,
     /// Vanilla `DirectJoinServerScreen` modal.
     DirectConnect,
+    /// Vanilla `AddServerScreen`: name/address for a brand-new row.
+    AddServer,
     /// Vanilla `EditServerScreen` modal for `servers[index]`.
     EditServer(usize),
     /// Vanilla `ConfirmScreen` delete confirmation for `servers[index]`.
@@ -361,12 +392,12 @@ impl MultiplayerScreenState {
         self.address_focused
     }
 
-    /// `true` while the Edit Server name field owns typing.
+    /// `true` while the Edit/Add Server name field owns typing.
     pub fn edit_name_field_active(&self) -> bool {
         self.edit_name_focused
     }
 
-    /// `true` while the Edit Server address field owns typing.
+    /// `true` while the Edit/Add Server address field owns typing.
     pub fn edit_address_field_active(&self) -> bool {
         self.edit_address_focused
     }

@@ -47,6 +47,155 @@ fn assert_valid_mesh(mesh: &ExtrudedMesh) {
 }
 
 #[test]
+fn walk_phase_stays_continuous_across_unbounded_limb_swing() {
+    // Vanilla `WalkAnimationState.position` grows without bound and the limb
+    // pose is `cos(limbSwing * 0.6662F)`. Wrapping `limbSwing` at `2PI` before
+    // that multiply put a `TAU * 0.6662` (~120.5 deg) step in every limb, so
+    // the `2PI` boundary and the real `2PI / 0.6662` phase boundary must both
+    // be smooth. The pose goes through the production builder, which runs the
+    // same `EntityPose::sanitized` gate a live entity does.
+    let eps = 1.0e-4_f32;
+    let player = classify_entity_rig(PLAYER_ENTITY_TYPE_ID).expect("player rig");
+    let limb_vertices = |limb_swing: f32| -> Vec<[f32; 3]> {
+        build_entity_rig_mesh(
+            player,
+            EntityPose {
+                limb_swing,
+                limb_swing_amount: 1.0,
+                ..EntityPose::default()
+            },
+        )
+        .quads
+        .iter()
+        .flat_map(|quad| quad.positions)
+        .collect()
+    };
+    let boundaries = [
+        TAU,
+        TAU / 0.6662,
+        2.0 * TAU,
+        2.0 * TAU / 0.6662,
+        64.0 * TAU,
+        64.0 * TAU / 0.6662,
+    ];
+    for boundary in boundaries {
+        let before = limb_vertices(boundary - eps);
+        let after = limb_vertices(boundary + eps);
+        assert_eq!(before.len(), after.len(), "vertex count at {boundary}");
+        let worst = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| {
+                (0..3)
+                    .map(|axis| (a[axis] - b[axis]).abs())
+                    .fold(0.0, f32::max)
+            })
+            .fold(0.0, f32::max);
+        assert!(
+            worst < 1.0e-2,
+            "rig geometry snaps at limb_swing = {boundary}: {worst} blocks"
+        );
+    }
+    // The retired wrap folded `TAU + eps` back to `eps` — a `TAU * 0.6662`
+    // phase jump. Prove the samples are not trivially equal, i.e. that the
+    // phase really does keep advancing across a full period.
+    let across = limb_vertices(TAU + eps)
+        .iter()
+        .zip(limb_vertices(eps))
+        .map(|(a, b)| {
+            (0..3)
+                .map(|axis| (a[axis] - b[axis]).abs())
+                .fold(0.0, f32::max)
+        })
+        .fold(0.0, f32::max);
+    assert!(
+        across > 1.0e-2,
+        "the walk phase must advance across a period, not fold: {across}"
+    );
+}
+
+/// Vanilla `Player.moveCloak` (`cmx.x`) advance: the render-only cloak anchor
+/// chases the body by a quarter of the gap per 20 Hz tick, and a gap wider
+/// than ten blocks is a teleport rather than drag. Returns the `xCloakO`/
+/// `yCloakO`/`zCloakO` snapshot the tick started from, which is the `O` copy
+/// `CapeLayer.doRender` interpolates.
+fn move_cloak_tick(pos: [f64; 3], cloak: &mut [f64; 3]) -> [f64; 3] {
+    let previous = *cloak;
+    for axis in 0..3 {
+        let delta = pos[axis] - cloak[axis];
+        if delta.abs() > 10.0 {
+            cloak[axis] = pos[axis];
+        } else {
+            cloak[axis] += delta * 0.25;
+        }
+    }
+    previous
+}
+
+#[test]
+fn move_cloak_spring_billows_the_cape_while_sprinting() {
+    // A vanilla sprint covers ~5.612 blocks/s, i.e. `0.2806` blocks per tick.
+    const SPRINT_TICK: f64 = 0.2806;
+    // `LivingEntity.bob`'s sprint target: `min(0.1, speed)`.
+    let stride = 0.1_f32;
+    let mut pos = [0.0_f64; 3];
+    let mut cloak = [0.0_f64; 3];
+    let mut walk_distance = 0.0_f32;
+    // `CapeLayer.doRender` reads `lerp(pt, xCloakO, xCloak) - lerp(pt, xo, x)`,
+    // so `pt = 0` is the previous tick's pair: the cloak's own lag.
+    let mut delta = [0.0_f32; 3];
+    for _ in 0..400 {
+        let previous_pos = pos;
+        pos[2] += SPRINT_TICK;
+        let previous_cloak = move_cloak_tick(pos, &mut cloak);
+        walk_distance += 0.6 * SPRINT_TICK as f32;
+        delta = [
+            (previous_cloak[0] - previous_pos[0]) as f32,
+            (previous_cloak[1] - previous_pos[1]) as f32,
+            (previous_cloak[2] - previous_pos[2]) as f32,
+        ];
+    }
+    assert!(
+        (delta[2] + 0.84).abs() < 0.02,
+        "a sprint leaves a three-tick cloak lag, got {delta:?}"
+    );
+    let walk_bob = (walk_distance * 6.0).sin() * 32.0 * stride;
+    let [pitch, roll, yaw] = vanilla_cape_angles(delta, 0.0, false, walk_bob);
+    // `lean` is `-delta.z * 100` (84, far below its 150 clamp), so half of it
+    // plus the `6` base and the `±3.2` bob envelope is a natural billow —
+    // nothing like the `+0.3` deg a lag-free smoother produced.
+    assert!(
+        (40.0..56.0).contains(&pitch),
+        "sprinting cape pitch must billow, got {pitch}"
+    );
+    assert!(
+        roll.abs() < 1.0e-6,
+        "straight-line sprint has no roll: {roll}"
+    );
+    assert!((yaw - 180.0).abs() < 1.0e-6, "yaw {yaw}");
+}
+
+#[test]
+fn move_cloak_fall_lifts_the_cape_flap() {
+    // The same steady sprint, kicked into a `0.42` blocks/tick fall: the cloak
+    // keeps its altitude while the body drops, which is the `d1` term
+    // `CapeLayer` scales by ten.
+    const SPRINT_TICK: f64 = 0.2806;
+    let level = [0.0, 0.0, -3.0 * SPRINT_TICK as f32];
+    let falling = [0.0, 3.0 * 0.42, level[2]];
+    let [level_pitch, _, _] = vanilla_cape_angles(level, 0.0, false, 0.0);
+    let [fall_pitch, _, _] = vanilla_cape_angles(falling, 0.0, false, 0.0);
+    assert!(
+        fall_pitch - level_pitch > 6.0,
+        "a fall must lift the flap by more than 6 deg, got {level_pitch} -> {fall_pitch}"
+    );
+    // The flap saturates at the bytecode's `32.0` clamp, and a teleport-sized
+    // vertical gap is still only that clamp (`6 + 32`).
+    let [saturated, _, _] = vanilla_cape_angles([0.0, 20.0, 0.0], 0.0, false, 0.0);
+    assert!((saturated - 38.0).abs() < 1.0e-6, "flap clamp {saturated}");
+}
+
+#[test]
 fn fox_snow_golem_and_projectiles_classify_and_build_valid_meshes() {
     for (id, name) in [
         (42_u16, "minecraft:fox"),

@@ -548,6 +548,12 @@ impl CameraController {
     /// world's own clock. Zero ticks — a paused level, a dead or spectator
     /// pose, a menu-only frame — freezes both, which is what stops the idle
     /// and menu-open shimmer.
+    ///
+    /// `sprinting` must be `LocalPlayer.isSprinting()` sampled *after* this
+    /// frame's physics tick. `GameRenderer.tick` reads it on the tick that just
+    /// ran `aiStep`, so a caller that samples it before the step hands the
+    /// smoother a one-tick-old value and the sprint kick arrives a tick late at
+    /// both ends.
     pub fn tick_on_session_clock(
         &mut self,
         dt: f32,

@@ -1,242 +1,231 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Multiplayer server list, direct connect, friends, and mod-sync.
 
-use crate::state::{HitRegion, ModSyncChange, UiLang, WidgetId, tr};
-use crate::draw::{UiDrawList, UiRect, palette as pal, text_width};
+use crate::state::{
+    tr, HitRegion, ModSyncChange, MultiplayerSubView, UiLang, WidgetId, CREATE_ROW_H,
+};
+use crate::draw::{UiColor, UiDrawList, UiRect, palette as pal, text_width};
 use crate::mod_sync_ui::ModSyncDiffKind;
+use super::menu_worlds::{row_icon, selection_outline, MenuListLayout, SERVER_ROW_W};
 use super::*;
 
+/// Megu's one-click `Friends...` chip in the `JoinMultiplayerScreen` header
+/// band: 84×20, seated 8 px off the right edge.
+const FRIENDS_CHIP_W: i32 = 84;
+/// Narrowest header band that seats the chip clear of the centered title.
+const FRIENDS_CHIP_MIN_W: i32 = 320;
+
+/// `JoinMultiplayerScreen`: the vanilla server list over its two-row footer,
+/// with Megu's one-click Friends chip tucked into the header band.
 pub(crate) fn multiplayer(ctx: &mut Ctx) {
     match ctx.state.multiplayer.sub_view {
-        crate::state::MultiplayerSubView::DirectConnect => {
+        MultiplayerSubView::DirectConnect => {
             multiplayer_direct_connect(ctx);
             return;
         }
-        crate::state::MultiplayerSubView::EditServer(index) => {
+        MultiplayerSubView::AddServer => {
+            multiplayer_add_server(ctx);
+            return;
+        }
+        MultiplayerSubView::EditServer(index) => {
             multiplayer_edit_server(ctx, index);
             return;
         }
-        crate::state::MultiplayerSubView::ConfirmDeleteServer(index) => {
+        MultiplayerSubView::ConfirmDeleteServer(index) => {
             multiplayer_confirm_delete(ctx, index);
             return;
         }
-        crate::state::MultiplayerSubView::List => {}
+        MultiplayerSubView::List => {}
     }
     ctx.menu_background();
     let lang = ctx.lang;
     let cx = ctx.w / 2;
 
-    // Vanilla `JoinMultiplayerScreen` (`fqt`): scale-1 title at `(w/2, 20)`.
+    // Vanilla's 64-px footer band: two 20-px button rows. Set first so a short
+    // viewport drops the header widgets rather than letting them collide with
+    // the footer.
+    ctx.band_top = ctx.h - 64;
+
+    // 32-px header band: `multiplayer.title` centered at y = 12 and Megu's
+    // `Friends...` chip square against the right edge. The chip is only worth
+    // painting when the band is wide enough to seat it clear of the title.
+    if ctx.w >= FRIENDS_CHIP_MIN_W {
+        ctx.tr_btn(
+            WidgetId::MultiplayerManageFriends,
+            lr(ctx.w - FRIENDS_CHIP_W - 8, 6, FRIENDS_CHIP_W, 20),
+            "Friends...",
+            "フレンド...",
+        );
+    }
     ctx.ctext(
         cx,
-        20,
+        12,
         1,
         pal::TEXT,
-        ctx.vtr("multiplayer.title", "Play Multiplayer", "マルチプレイ"),
+        ctx.vtr("multiplayer.title", "Play Multiplayer", "マルチプレイで遊ぶ"),
     );
 
-    // Footer strip (status line + Back): like Singleplayer, widgets that
-    // would reach it are dropped instead of painting under the chrome.
-    ctx.band_top = ctx.h - 44;
-
-    let pw = 340.min(ctx.w - 8).max(40);
-    let px = cx - pw / 2;
-
-    // The direct-connect block anchors to the footer: label + field +
-    // button row = 66 logical px. Everything above it splits between the
-    // "Friends & LAN" section (top) and the saved-server list.
-    let direct_h = 66;
-    let direct_top = (ctx.band_top - 4 - direct_h).max(36);
+    // --- `ServerSelectionList` -----------------------------------------
+    // Vanilla: the list spans `32 .. h - 64`, with the 2-px `header_separator`
+    // (y = 30) and `footer_separator` (y = h - 64) rules from `list_chrome`.
     let list_top = 32;
-    let list_bottom = direct_top - 4;
-    let avail = list_bottom - list_top;
+    let list_bottom = (ctx.h - 64).max(list_top);
     ctx.list_chrome(list_top, list_bottom);
 
-    // --- Friends & LAN ------------------------------------------------
-    // Friend-hosted worlds (1-click E2EE join) and LAN-discovered worlds
-    // (direct join) share one section — friends first, then LAN rows.
-    let fl_panel_h = ((avail * 2 / 5) - 12).clamp(24, 140);
-    let fl_top = list_top + 14;
-    let saved_label_y = fl_top + fl_panel_h + 4;
-    let saved_top = saved_label_y + 10;
-    let saved_bottom = list_bottom;
-
-    ctx.section(px + 2, list_top + 2, tr(lang, "Friends & LAN", "フレンドとLAN"));
-    ctx.tr_btn(
-        WidgetId::MultiplayerManageFriends,
-        lr(px + pw - 120, list_top + 1, 120, 14),
-        "Manage Friends",
-        "フレンド管理",
-    );
-
+    let servers = &ctx.state.multiplayer.servers;
     let friend_worlds = &ctx.state.multiplayer.friend_worlds;
     let lan_worlds = &ctx.state.multiplayer.lan_worlds;
-    let fl_total = friend_worlds.len() + lan_worlds.len();
-    let fl_row_h = 18;
-    let (fl_visible, fl_scroll) = list_window(
-        (fl_panel_h - 6).max(0),
-        fl_row_h,
-        fl_total,
-        ctx.state.multiplayer.friend_lan_scroll,
-    );
-    if fl_total == 0 && fl_panel_h >= 22 {
+    let group_total = friend_worlds.len() + lan_worlds.len();
+
+    let list = MenuListLayout::new(ctx.w, list_top, list_bottom, SERVER_ROW_W);
+    let visible = list.visible();
+
+    // Row budget: the saved servers own the top of the list. When the presence
+    // feed has entries, vanilla's centered LAN sub-header row and its entries
+    // take at most half of what is left, so a busy feed can never hide every
+    // saved server.
+    let mut header_slots = 0usize;
+    let mut server_rows = visible;
+    let mut group_rows = 0usize;
+    if group_total > 0 && visible >= 3 {
+        header_slots = 1;
+        let pool = visible - header_slots - 1;
+        group_rows = group_total.min((pool / 2).max(1)).min(pool);
+        server_rows = visible - header_slots - group_rows;
+    }
+    // A group that overflows spends one of its own rows on the pager strip, so
+    // the pager can never be drawn on top of a row.
+    let server_pager = servers.len() > server_rows && server_rows >= 2;
+    if server_pager {
+        server_rows -= 1;
+    }
+    let group_pager = group_total > group_rows && group_rows >= 2;
+    if group_pager {
+        group_rows -= 1;
+    }
+
+    // --- Saved servers ------------------------------------------------
+    if servers.is_empty() && group_total == 0 {
         ctx.ctext(
             cx,
-            fl_top + 8,
+            list_top + 14,
+            1,
+            pal::TEXT_DIM,
+            tr(lang, "No servers saved yet", "サーバーはまだありません"),
+        );
+    }
+    let server_scroll = ctx
+        .state
+        .multiplayer
+        .scroll
+        .min(servers.len().saturating_sub(server_rows));
+    let selected = ctx.state.multiplayer.selected;
+    let outline = selection_outline(ctx);
+    for row in 0..server_rows {
+        let index = server_scroll + row;
+        let Some(entry) = servers.get(index) else {
+            break;
+        };
+        let rect = list.row_rect(row);
+        if rect.bottom() > ctx.band_top {
+            break;
+        }
+        if selected == Some(index) {
+            ctx.border(rect.x, rect.y, rect.w as i32, rect.h as i32, outline);
+        } else if ctx.hovered(WidgetId::MultiplayerServer(index)) {
+            ctx.fill(
+                rect.x,
+                rect.y,
+                rect.w as i32,
+                rect.h as i32,
+                UiColor::rgba(255, 255, 255, 20),
+            );
+        }
+        let label = format!("{}:{}", entry.address, entry.port);
+        list_row(ctx, rect, &entry.name, &label, None);
+        ctx.region(WidgetId::MultiplayerServer(index), rect);
+    }
+    if server_pager && list.row_w >= 128 {
+        let rect = list.row_rect(server_rows);
+        ctx.pager(
+            list.row_x,
+            list.row_w,
+            rect.y + 10,
+            WidgetId::MultiplayerListUp,
+            WidgetId::MultiplayerListDown,
+            (
+                server_scroll + 1,
+                (server_scroll + server_rows).min(servers.len()),
+            ),
+        );
+    }
+
+    // --- Friends / LAN group ------------------------------------------
+    // Vanilla's `ServerSelectionList$LANHeader`: one whole row, centered and
+    // muted, with no accent color and no border.
+    let group_base = server_rows + usize::from(server_pager);
+    if header_slots > 0 {
+        let rect = list.row_rect(group_base);
+        ctx.ctext(
+            rect.x + rect.w as i32 / 2,
+            rect.y + 14,
             1,
             pal::TEXT_DIM,
             tr(
                 lang,
-                "No friend or LAN worlds online",
-                "オンラインのフレンド/LANワールドはありません",
+                "Friends / LAN Worlds",
+                "フレンド / LAN ワールド",
             ),
         );
     }
-    let fl_chars = ((pw - 20) / 8).max(4) as usize;
-    for row in 0..fl_visible {
-        let i = fl_scroll + row;
-        let y = fl_top + 4 + row as i32 * fl_row_h;
-        let r = lr(px + 4, y, pw - 8, fl_row_h - 2);
+    let group_scroll = ctx
+        .state
+        .multiplayer
+        .friend_lan_scroll
+        .min(group_total.saturating_sub(group_rows));
+    for row in 0..group_rows {
+        let i = group_scroll + row;
+        let rect = list.row_rect(group_base + header_slots + row);
+        if rect.bottom() > ctx.band_top {
+            break;
+        }
         if i < friend_worlds.len() {
             let entry = &friend_worlds[i];
-            let label = format!(
-                "{} — {} ({}/{})",
-                entry.friend_name, entry.world_name, entry.online_players, entry.max_players
+            let players = format!(
+                "{} — {}/{}",
+                entry.friend_name, entry.online_players, entry.max_players
             );
-            ctx.btn(
-                WidgetId::MultiplayerFriendWorld(i),
-                r,
-                &hud_str(&label, fl_chars),
-            );
+            list_row(ctx, rect, &entry.world_name, &players, None);
+            ctx.region(WidgetId::MultiplayerFriendWorld(i), rect);
         } else {
-            let Some(entry) = lan_worlds.get(i - friend_worlds.len()) else {
+            let Some(index) = i.checked_sub(friend_worlds.len()) else {
                 break;
             };
-            let label = format!("LAN {} — {}:{}", entry.name, entry.address, entry.port);
-            ctx.btn(
-                WidgetId::MultiplayerLanWorld(i - friend_worlds.len()),
-                r,
-                &hud_str(&label, fl_chars),
-            );
+            let Some(entry) = lan_worlds.get(index) else {
+                break;
+            };
+            let endpoint = format!("{}:{}", entry.address, entry.port);
+            list_row(ctx, rect, &entry.name, &endpoint, Some(&entry.motd));
+            ctx.region(WidgetId::MultiplayerLanWorld(index), rect);
         }
     }
-    let fl_py = fl_top + 4 + fl_visible as i32 * fl_row_h;
-    if fl_total > fl_visible && pw >= 176 && fl_py + 16 <= fl_top + fl_panel_h {
+    if group_pager && list.row_w >= 128 {
+        let rect = list.row_rect(group_base + header_slots + group_rows);
         ctx.pager(
-            px,
-            pw,
-            fl_py,
+            list.row_x,
+            list.row_w,
+            rect.y + 10,
             WidgetId::MultiplayerFriendLanUp,
             WidgetId::MultiplayerFriendLanDown,
-            (fl_scroll + 1, (fl_scroll + fl_visible).min(fl_total)),
+            (
+                group_scroll + 1,
+                (group_scroll + group_rows).min(group_total),
+            ),
         );
     }
 
-    // --- Saved servers -----------------------------------------------
-    if saved_bottom > saved_top + 8 {
-        ctx.section(
-            px + 2,
-            saved_label_y,
-            tr(lang, "Saved Servers", "保存したサーバー"),
-        );
-        let servers = &ctx.state.multiplayer.servers;
-        let row_h = 20;
-        let (visible, scroll) = list_window(
-            (saved_bottom - saved_top - 6).max(0),
-            row_h,
-            servers.len(),
-            ctx.state.multiplayer.scroll,
-        );
-        if servers.is_empty() {
-            ctx.ctext(
-                cx,
-                saved_top + 6,
-                1,
-                pal::TEXT_DIM,
-                tr(lang, "No saved servers", "サーバーはまだありません"),
-            );
-        }
-        let selected = ctx.state.multiplayer.selected;
-        for row in 0..visible {
-            let i = scroll + row;
-            let Some(entry) = servers.get(i) else { break };
-            let r = lr(
-                px + 4,
-                saved_top + 4 + row as i32 * row_h,
-                pw - 8,
-                row_h - 2,
-            );
-            // Selected rows draw a highlight fill under the button row id.
-            if selected == Some(i) {
-                ctx.fill(r.x, r.y, r.w as i32, r.h as i32, pal::BUTTON_HOVER);
-            }
-            let label = format!("{} — {}:{}", entry.name, entry.address, entry.port);
-            ctx.btn(
-                WidgetId::MultiplayerServer(i),
-                r,
-                &hud_str(&label, ((pw - 20) / 8).max(4) as usize),
-            );
-        }
-        let py = saved_top + 4 + visible as i32 * row_h;
-        if servers.len() > visible && pw >= 176 && py + 16 <= saved_bottom {
-            ctx.pager(
-                px,
-                pw,
-                py,
-                WidgetId::MultiplayerListUp,
-                WidgetId::MultiplayerListDown,
-                (scroll + 1, (scroll + visible).min(servers.len())),
-            );
-        }
-    }
-
-    // --- Direct connect / quick-add -----------------------------------
-    ctx.ctext(
-        cx,
-        direct_top,
-        1,
-        pal::ACCENT,
-        tr(lang, "Direct Connect", "直接接続"),
-    );
-    ctx.textfield(
-        WidgetId::MultiplayerAddressField,
-        lr(px, direct_top + 12, pw, 18),
-        &ctx.state.multiplayer.address_text,
-        ctx.state.multiplayer.address_field_active(),
-        tr(lang, "host:port", "ホスト:ポート"),
-    );
-    let gap = 3;
-    let bw = ((pw - gap * 4) / 5).max(20);
-    let by = direct_top + 34;
-    let actions = [
-        (
-            WidgetId::MultiplayerJoin,
-            ctx.vtr("selectServer.select", "Join", "参加"),
-        ),
-        (
-            WidgetId::MultiplayerDirectConnect,
-            ctx.vtr("selectServer.direct", "Direct", "直接接続"),
-        ),
-        (
-            WidgetId::MultiplayerAdd,
-            ctx.vtr("selectServer.add", "Add", "追加"),
-        ),
-        (
-            WidgetId::MultiplayerEdit,
-            ctx.vtr("selectServer.edit", "Edit", "編集"),
-        ),
-        (
-            WidgetId::MultiplayerDelete,
-            ctx.vtr("selectServer.delete", "Delete", "削除"),
-        ),
-    ];
-    for (i, (id, label)) in actions.into_iter().enumerate() {
-        ctx.btn(id, lr(px + i as i32 * (bw + gap), by, bw, 18), label);
-    }
-    ctx.band_top = i32::MAX;
-
-    // Inline status (bad address, store failures, "select a server")
-    // renders right above Back — never silently dropped.
+    // Inline status (bad address, store failures, "select a server") renders in
+    // the gap between the list and the footer — never silently dropped.
     if let Some(status) = ctx
         .state
         .multiplayer
@@ -244,28 +233,107 @@ pub(crate) fn multiplayer(ctx: &mut Ctx) {
         .as_deref()
         .or(ctx.state.title_status.as_deref())
     {
-        ctx.hud_ctext(cx, ctx.h - 41, 1, pal::WARNING, status, 56);
+        ctx.hud_ctext(cx, ctx.h - 62, 1, pal::WARNING, status, 56);
     }
+
+    // --- Footer: vanilla's two 20-px rows ------------------------------
+    // Row A: `Join Server` / `Direct Connection` / `Add Server` (100 each).
+    // Row B: `Edit` / `Delete` / `Refresh` / `Back` (74 each).
+    let row_a = ctx.h - 54;
+    let row_b = ctx.h - 30;
+    ctx.button_unchecked(
+        WidgetId::MultiplayerJoin,
+        lr(cx - 154, row_a, 100, CREATE_ROW_H),
+        ctx.vtr("selectServer.select", "Join Server", "サーバーに接続"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::MultiplayerDirectConnect,
+        lr(cx - 50, row_a, 100, CREATE_ROW_H),
+        ctx.vtr("selectServer.direct", "Direct Connection", "ダイレクト接続"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::MultiplayerAdd,
+        lr(cx + 54, row_a, 100, CREATE_ROW_H),
+        ctx.vtr("selectServer.add", "Add Server", "サーバーを追加"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::MultiplayerEdit,
+        lr(cx - 154, row_b, 74, CREATE_ROW_H),
+        ctx.vtr("selectServer.edit", "Edit", "編集"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::MultiplayerDelete,
+        lr(cx - 76, row_b, 74, CREATE_ROW_H),
+        ctx.vtr("selectServer.delete", "Delete", "削除"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::MultiplayerRefresh,
+        lr(cx + 2, row_b, 74, CREATE_ROW_H),
+        ctx.vtr("selectServer.refresh", "Refresh", "更新"),
+        true,
+    );
     ctx.button_unchecked(
         WidgetId::MultiplayerBack,
-        lr(cx - 50, ctx.h - 30, 100, 20),
+        lr(cx + 80, row_b, 74, CREATE_ROW_H),
         ctx.vtr("gui.back", "Back", "戻る"),
         true,
     );
+    ctx.band_top = i32::MAX;
 }
 
+/// One 36-px `ServerSelectionList` row: the 32×32 server icon, a white name and
+/// up to two muted summary lines, painted straight on the list backdrop.
+fn list_row(ctx: &mut Ctx, rect: UiRect, name: &str, summary: &str, motd: Option<&str>) {
+    row_icon(ctx, rect.x, rect.y + 2);
+    let cells = (rect.w as i32 - 39).max(0) as usize;
+    ctx.hud_text(
+        rect.x + 35,
+        rect.y + 1,
+        1,
+        pal::TEXT,
+        crate::draw::first_px(name, cells),
+        cells,
+    );
+    ctx.hud_text(
+        rect.x + 35,
+        rect.y + 12,
+        1,
+        ADDRESS_TEXT,
+        crate::draw::first_px(summary, cells),
+        cells,
+    );
+    if let Some(line) = motd {
+        ctx.hud_text(
+            rect.x + 35,
+            rect.y + 21,
+            1,
+            pal::TEXT_DIM,
+            crate::draw::first_px(line, cells),
+            cells,
+        );
+    }
+}
+
+/// `#808080` — the gray address/status line of a `ServerSelectionList` row.
+const ADDRESS_TEXT: UiColor = UiColor::rgb(0x80, 0x80, 0x80);
+
+/// Vanilla `DirectJoinServerScreen` (`fnj`).
 pub(crate) fn multiplayer_direct_connect(ctx: &mut Ctx) {
     ctx.menu_background();
-    let lang = ctx.lang;
     let cx = ctx.w / 2;
-    // Vanilla `DirectJoinServerScreen` (`fnj`): title at 20, label at 100,
-    // 200×20 field at 116, stacked 200×20 buttons at `h/4 + 108` and `+ 132`.
+    // Title at 20, label at 100, 200×20 field at 116, stacked 200×20 buttons at
+    // `h/4 + 108` and `+ 132`.
     ctx.ctext(
         cx,
         20,
         1,
         pal::TEXT,
-        tr(lang, "Direct Connection", "直接接続"),
+        ctx.vtr("selectServer.direct", "Direct Connection", "直接接続"),
     );
     let fw = 200.min(ctx.w - 16).max(80);
     let x0 = cx - fw / 2;
@@ -277,45 +345,68 @@ pub(crate) fn multiplayer_direct_connect(ctx: &mut Ctx) {
         label_y,
         1,
         pal::TEXT_DIM,
-        tr(lang, "Server Address", "サーバーアドレス"),
+        ctx.vtr("addServer.enterIp", "Server Address", "サーバーアドレス"),
     );
     ctx.textfield(
         WidgetId::MultiplayerAddressField,
         lr(x0, field_y, fw, 20),
         &ctx.state.multiplayer.address_text,
         ctx.state.multiplayer.address_field_active(),
-        tr(lang, "host:port", "ホスト:ポート"),
+        "",
     );
     if let Some(status) = &ctx.state.multiplayer.status {
         ctx.hud_ctext(cx, field_y + 24, 1, pal::WARNING, status, 56);
     }
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::MultiplayerDirectJoin,
         lr(x0, btn1_y, fw, 20),
-        "Join Server",
-        "サーバーに接続",
+        ctx.vtr("selectServer.select", "Join Server", "サーバーに接続"),
+        true,
     );
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::MultiplayerDirectCancel,
         lr(x0, (btn1_y + 24).min((ctx.h - 22).max(btn1_y)), fw, 20),
-        "Cancel",
-        "キャンセル",
+        ctx.vtr("gui.cancel", "Cancel", "キャンセル"),
+        true,
     );
 }
 
+/// Vanilla `AddServerScreen` (`fnm`): the same form as `EditServerScreen` with
+/// an empty name box and no delete path.
+pub(crate) fn multiplayer_add_server(ctx: &mut Ctx) {
+    multiplayer_server_form(ctx, "addServer.title", "Add Server", "サーバーを追加", "");
+}
+
 pub(crate) fn multiplayer_edit_server(ctx: &mut Ctx, index: usize) {
-    ctx.menu_background();
-    let lang = ctx.lang;
-    let cx = ctx.w / 2;
-    // Vanilla `EditServerScreen` (`fnl`): title at 17, name label 53 / field 66,
-    // address label 94 / field 106, stacked 200×20 buttons at `h/4 + 108` / `+ 132`.
-    ctx.ctext(
-        cx,
-        17,
-        1,
-        pal::TEXT,
-        tr(lang, "Edit Server Info", "サーバー情報の編集"),
+    let current = ctx
+        .state
+        .multiplayer
+        .servers
+        .get(index)
+        .map(|entry| entry.name.clone())
+        .unwrap_or_default();
+    multiplayer_server_form(
+        ctx,
+        "editServer.title",
+        "Edit Server Info",
+        "サーバー情報の編集",
+        &current,
     );
+}
+
+/// Shared `AddServerScreen` / `EditServerScreen` form: title at 17, name label
+/// 53 / field 66, address label 94 / field 106, then the two stacked 200×20
+/// buttons at `h/4 + 108` and `+ 132`.
+fn multiplayer_server_form(
+    ctx: &mut Ctx,
+    title_key: &'static str,
+    title_en: &'static str,
+    title_ja: &'static str,
+    name_placeholder: &str,
+) {
+    ctx.menu_background();
+    let cx = ctx.w / 2;
+    ctx.ctext(cx, 17, 1, pal::TEXT, ctx.vtr(title_key, title_en, title_ja));
     let fw = 200.min(ctx.w - 16).max(80);
     let x0 = cx - fw / 2;
     let btn1_y = (ctx.h / 4 + 108).min((ctx.h - 48).max(114));
@@ -328,48 +419,43 @@ pub(crate) fn multiplayer_edit_server(ctx: &mut Ctx, index: usize) {
         name_label_y,
         1,
         pal::TEXT_DIM,
-        tr(lang, "Server Name", "サーバー名"),
+        ctx.vtr("addServer.enterName", "Server Name", "サーバー名"),
     );
     ctx.textfield(
         WidgetId::MultiplayerEditNameField,
         lr(x0, name_field_y, fw, 20),
         &ctx.state.multiplayer.edit_name_text,
         ctx.state.multiplayer.edit_name_field_active(),
-        ctx.state
-            .multiplayer
-            .servers
-            .get(index)
-            .map(|e| e.name.as_str())
-            .unwrap_or(""),
+        name_placeholder,
     );
     ctx.text(
         x0,
         addr_label_y,
         1,
         pal::TEXT_DIM,
-        tr(lang, "Server Address", "サーバーアドレス"),
+        ctx.vtr("addServer.enterIp", "Server Address", "サーバーアドレス"),
     );
     ctx.textfield(
         WidgetId::MultiplayerEditAddressField,
         lr(x0, addr_field_y, fw, 20),
         &ctx.state.multiplayer.edit_address_text,
         ctx.state.multiplayer.edit_address_field_active(),
-        tr(lang, "host:port", "ホスト:ポート"),
+        "",
     );
     if let Some(status) = &ctx.state.multiplayer.status {
         ctx.hud_ctext(cx, addr_field_y + 22, 1, pal::WARNING, status, 56);
     }
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::MultiplayerEditSave,
         lr(x0, btn1_y, fw, 20),
-        "Done",
-        "完了",
+        ctx.vtr("gui.done", "Done", "完了"),
+        true,
     );
-    ctx.tr_button_unchecked(
+    ctx.button_unchecked(
         WidgetId::MultiplayerEditCancel,
         lr(x0, (btn1_y + 24).min((ctx.h - 22).max(btn1_y)), fw, 20),
-        "Cancel",
-        "キャンセル",
+        ctx.vtr("gui.cancel", "Cancel", "キャンセル"),
+        true,
     );
 }
 
@@ -504,13 +590,13 @@ pub(crate) fn friends(ctx: &mut Ctx) {
     ctx.ctext(
         cx,
         8,
-        2,
+        1,
         pal::TEXT,
         tr(lang, "Play with Friends", "フレンドと遊ぶ"),
     );
 
-    // Footer strip (status line + Back): content widgets that would
-    // reach it are dropped instead of painting under the chrome.
+    // Footer strip (status line + Back): content widgets that would reach it
+    // are dropped instead of painting under the chrome.
     ctx.band_top = ctx.h - 40;
 
     let wide = ctx.w >= 620;
@@ -522,8 +608,15 @@ pub(crate) fn friends(ctx: &mut Ctx) {
     let rx = lx + col_w + 8;
     let f = &ctx.state.friends;
 
+    // Group captions are plain white vanilla labels — no accent headings.
     // --- "Your Friend ID" row (left column top) -----------------------
-    ctx.section(lx + 2, 28, tr(lang, "Your Friend ID", "あなたのフレンドID"));
+    ctx.text(
+        lx + 2,
+        28,
+        1,
+        pal::TEXT,
+        tr(lang, "Your Friend ID", "あなたのフレンドID"),
+    );
     let id_y = 40;
     let id_short = if f.my_friend_id.is_empty() {
         tr(lang, "(identity not loaded)", "(IDが読み込まれていません)").to_string()
@@ -550,7 +643,13 @@ pub(crate) fn friends(ctx: &mut Ctx) {
     let add_x = if wide { rx } else { lx };
     let add_y = if wide { 40 } else { id_y + 22 };
     if wide {
-        ctx.section(add_x + 2, 28, tr(lang, "Add Friend", "フレンド追加"));
+        ctx.text(
+            add_x + 2,
+            28,
+            1,
+            pal::TEXT,
+            tr(lang, "Add Friend", "フレンド追加"),
+        );
     }
     let name_w = (col_w * 30 / 100).max(24);
     let add_btn_w = 52.min(col_w / 5).max(24);
@@ -615,9 +714,11 @@ pub(crate) fn friends(ctx: &mut Ctx) {
     let share_x = if wide { rx } else { lx };
     let share_w = col_w;
     if want_share {
-        ctx.section(
+        ctx.text(
             share_x + 2,
             share_top,
+            1,
+            pal::TEXT,
             tr(
                 lang,
                 "Host World Sharing (1-hop only)",
@@ -681,7 +782,13 @@ pub(crate) fn friends(ctx: &mut Ctx) {
     if wide || want_invite {
         let inv_x = if wide { rx } else { lx };
         let inv_top = invite_top;
-        ctx.section(inv_x + 2, inv_top, tr(lang, "Invite Codes", "招待コード"));
+        ctx.text(
+            inv_x + 2,
+            inv_top,
+            1,
+            pal::TEXT,
+            tr(lang, "Invite Codes", "招待コード"),
+        );
         let code = ctx.state.invite_display();
         ctx.text(inv_x + 4, inv_top + 12, 1, pal::TEXT, &code);
         let by = inv_top + 24;
@@ -733,10 +840,18 @@ pub(crate) fn friends(ctx: &mut Ctx) {
     } else {
         invite_top - 4
     };
-    ctx.section(lx + 2, list_top, tr(lang, "Friends", "フレンド"));
+    ctx.text(
+        lx + 2,
+        list_top,
+        1,
+        pal::TEXT,
+        tr(lang, "Friends", "フレンド"),
+    );
     let panel_top = list_top + 10;
     let panel_h = (list_bottom - panel_top).max(0);
-    ctx.panel(lx, panel_top, col_w, panel_h);
+    // The allowlist uses vanilla's `menu_list_background` box with the 2-px
+    // header/footer separators, not a bordered panel.
+    ctx.list_chrome(panel_top, panel_top + panel_h);
     let row_h = 20;
     let (visible, scroll) = list_window((panel_h - 6).max(0), row_h, f.friends.len(), f.scroll);
     if f.friends.is_empty() && panel_h >= 22 {
@@ -1025,7 +1140,10 @@ pub(crate) fn mod_sync_prompt(ctx: &mut Ctx) {
 // browser's Done button) can sit on top.
 
 pub(crate) fn embedded_mod_manager(ctx: &mut Ctx) {
-    let (list, hits) = ctx.state.mod_manager.render(ctx.pw, ctx.ph);
+    let (list, hits) = ctx
+        .state
+        .mod_manager
+        .render_with_atlas(ctx.pw, ctx.ph, ctx.gui_atlas);
     ctx.list.commands.extend(list.commands);
     ctx.regions.extend(
         hits.into_iter()

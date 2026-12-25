@@ -8,6 +8,7 @@
 
 use crate::physics::{collide, fluid_impulse, Aabb, FluidCell, FluidKind, FluidQuery};
 use crate::Error;
+use megu_core::entity_sweep::is_horizontal_collision_minor;
 use megu_core::pose_ray::{movement_pose_for_state, PlayerPoseKind, PoseInput};
 use std::sync::LazyLock;
 
@@ -194,6 +195,13 @@ pub struct PlayerPhysicsState {
     pub step_height: f64,
     /// `Attributes.SNEAKING_SPEED` (`0.3` vanilla default, raised by Swift Sneak up to `1.0`).
     pub sneaking_speed: f32,
+    /// Vanilla `Entity.minorHorizontalCollision`, carried forward from the last
+    /// `Entity.move` (`bsr.a` bytecodes 382-406): the horizontal collision the
+    /// sweep only *brushed*, i.e. `LocalPlayer.isHorizontalCollisionMinor`
+    /// held. `LocalPlayer.aiStep`'s sprint-stop gate reads it, so a sprint
+    /// survives contact with grass, leaves and thin corners instead of
+    /// flickering off at the tick cadence.
+    pub minor_horizontal_collision: bool,
 }
 
 impl Default for PlayerPhysicsState {
@@ -222,6 +230,7 @@ impl Default for PlayerPhysicsState {
             jump_strength: JUMP_VELOCITY,
             step_height: f64::from(STEP_HEIGHT),
             sneaking_speed: SNEAKING_SPEED,
+            minor_horizontal_collision: false,
         }
     }
 }
@@ -965,6 +974,17 @@ pub fn step_player_physics(
     // player's `STEP_HEIGHT` attribute whether or not they are gliding, so an
     // elytra flight steps up a slab like a walk does.
     let col = collide(bounds, delta, was_grounded, step_height, shapes)?;
+    // `Entity.move` (`bsr.a` bytecodes 382-406) stamps `minorHorizontalCollision`
+    // from the achieved movement, so the flag describes this sweep. The input
+    // heading is `Entity.getInputVector`'s world-space rotation of
+    // `this.xxa`/`this.zza` at unit speed — the same vector `delta` was built
+    // from, so the comparison is pure heading.
+    let desired_horizontal = relative_input(strafe, forward, 1.0, yaw);
+    state.minor_horizontal_collision = col.horizontal_collision
+        && is_horizontal_collision_minor(
+            [desired_horizontal[0], desired_horizontal[2]],
+            [col.delta[0], col.delta[2]],
+        );
     for axis in 0..3 {
         state.pos[axis] += col.delta[axis];
     }

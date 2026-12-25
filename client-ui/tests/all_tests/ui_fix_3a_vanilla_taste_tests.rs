@@ -376,3 +376,83 @@ fn create_world_payload_carries_game_mode_and_difficulty() {
     assert_eq!(payload.game_mode, megu_client_ui::state::SingleplayerGameMode::Hardcore);
     assert_eq!(payload.difficulty, megu_client_ui::state::SingleplayerDifficulty::Hard);
 }
+
+/// Wave 4D: "Mods & Packs" wears the authentic Vanilla 1.21.1 screen chrome —
+/// a scale-1 centred title, a centred `widget/text_field` search box, filter
+/// pills that wrap instead of jamming one row, and zero neon-green accent.
+#[test]
+fn mods_and_packs_uses_vanilla_screen_chrome() {
+    let mut ui = UiState::new();
+    ui.screen = Screen::ModManager;
+    ui.mod_manager.entries = vec![
+        megu_client_ui::mod_manager::ModManagerEntry::new("create", "Create", "0.5.1f"),
+        megu_client_ui::mod_manager::ModManagerEntry::new("jei", "Just Enough Items", "15.3.0"),
+    ];
+    let draw = ui.render(1280, 720);
+    let scale = ui.mod_manager.effective_scale(1280, 720);
+
+    // `Screen.renderTitle`: a scale-1 centred title, never a 2× headline.
+    let title = draw
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiCommand::Text { text, scale, .. } if text.starts_with("Mods & Packs") => {
+                Some((text.clone(), *scale))
+            }
+            _ => None,
+        })
+        .expect("Mods & Packs title");
+    assert_eq!(title.1, scale, "vanilla screen titles are logical scale 1 (physical {scale}): {title:?}");
+
+    // The search box keeps vanilla's centred 200×18 `EditBox` footprint.
+    let search = region(
+        &ui.hit_regions,
+        WidgetId::ModManager(ModManagerWidgetId::SearchField),
+    );
+    assert!(
+        search.rect.w <= 200 * scale,
+        "search box must not exceed vanilla's 200 px: {search:?}"
+    );
+    assert!(
+        (search.rect.x + search.rect.w as i32 / 2 - 640).abs() <= scale as i32,
+        "search box must be centred: {search:?}"
+    );
+
+    // Zero neon green (`palette::ACCENT`, #55FF55) in any chrome fill or border.
+    for cmd in &draw.commands {
+        let color = match cmd {
+            UiCommand::FillRect { color, .. } | UiCommand::BorderRect { color, .. } => *color,
+            _ => continue,
+        };
+        assert!(
+            !(color.r == 0x55 && color.g == 0xFF && color.b == 0x55),
+            "neon-green chrome leaked into Mods & Packs: {cmd:?}"
+        );
+    }
+
+    // Every widget stays disjoint and inside the viewport at 1280x720.
+    assert_no_overlaps(&ui.hit_regions);
+    for region in &ui.hit_regions {
+        assert!(
+            region.rect.x >= 0
+                && region.rect.y >= 0
+                && region.rect.right() <= 1280
+                && region.rect.bottom() <= 720,
+            "region outside the viewport: {region:?}"
+        );
+    }
+
+    // On narrower logical widths (e.g. 640x480@2x = 320 logical px), the
+    // filter/sort pills wrap into multiple rows instead of colliding.
+    let _ = ui.render(640, 480);
+    let all = region(&ui.hit_regions, WidgetId::ModManager(ModManagerWidgetId::FilterAll));
+    let libs = region(
+        &ui.hit_regions,
+        WidgetId::ModManager(ModManagerWidgetId::ToggleLibraries),
+    );
+    assert!(
+        libs.rect.y > all.rect.y,
+        "filter pills must wrap into rows at 640x480: {all:?} vs {libs:?}"
+    );
+    assert_no_overlaps(&ui.hit_regions);
+}

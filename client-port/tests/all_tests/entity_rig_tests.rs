@@ -111,7 +111,9 @@ fn eight_archetypes_are_distinct_and_representative() {
 
 #[test]
 fn rig_proportions_control_geometry() {
-    let base = classify_entity_rig(128).unwrap();
+    // Non-player biped (Zombie, id 124) derives part sizes from `proportions`;
+    // the player (128) uses Vanilla 1.21.1's fixed `PlayerModel` pixel scale (`0.9375/16`).
+    let base = classify_entity_rig(124).unwrap();
     let mut modified = base;
     modified.proportions.head *= 0.8;
     let original_mesh = build_entity_rig_mesh(base, EntityPose::default());
@@ -378,11 +380,11 @@ fn golden_fingerprints_cover_all_eight_templates() {
     assert_eq!(
         hashes,
         // Positions, normals and the per-face Vanilla UV layout are hashed.
-        // The player (128) moved when the biped family adopted
-        // `HumanoidModel.setupAnim`: the rest pose now carries Vanilla's
-        // static `±0.005F` leg yaw/roll instead of a bare zero.
+        // The player (128) moved when PlayerModel adopted Vanilla 1.21.1's
+        // exact `PlayerRenderer.scale(0.9375F)` model-pixel geometry +
+        // `HumanoidModel.setupAnim` static `±0.005F` leg yaw/roll.
         [
-            5605357194061650037,
+            6996374252026375369,
             15085160042208170496,
             10736852550645372078,
             // Spider (100) moved when PAR-3 authored Vanilla 1.21.1's 21-part

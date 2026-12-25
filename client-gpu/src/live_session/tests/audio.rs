@@ -3,9 +3,9 @@
 
 #![allow(unused_imports)]
 
-use crate::live_session::play_events::demo_hint_line;
 use super::super::*;
 use super::*;
+use crate::live_session::play_events::demo_hint_line;
 
 #[test]
 fn sw6d_frames_drain_into_render_bank_and_interpolate() {

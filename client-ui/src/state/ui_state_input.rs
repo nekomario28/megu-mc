@@ -10,7 +10,8 @@ use super::tabs::{Screen, SettingsLayoutMode};
 use super::ui_state::{UiState, OPT_FIRST_ROW_Y, OPT_FOOTER_H, OPT_ROW_PITCH, OPT_SUB_FIRST_ROW_Y};
 use super::widget::{
     WidgetId, FPS_FIELD_MAX_LEN, FRIEND_ID_FIELD_MAX_LEN, FRIEND_NAME_FIELD_MAX_LEN,
-    JOIN_FIELD_MAX_LEN, RELAY_FIELD_MAX_LEN, WORLD_NAME_FIELD_MAX_LEN, WORLD_SEED_FIELD_MAX_LEN,
+    JOIN_FIELD_MAX_LEN, RELAY_FIELD_MAX_LEN, WORLD_NAME_FIELD_MAX_LEN, WORLD_SEARCH_FIELD_MAX_LEN,
+    WORLD_SEED_FIELD_MAX_LEN,
 };
 
 impl UiState {
@@ -361,6 +362,11 @@ impl UiState {
         if !region.id.is_text_field() {
             self.unfocus_fields();
         }
+        // `selectWorld.search` is the one field whose focus lives beside the
+        // `TextFieldId` set, so every other click releases it explicitly.
+        if region.id != WidgetId::SingleplayerSearchField {
+            self.singleplayer.search_focused = false;
+        }
         // Vanilla `AbstractSliderButton.onClick` captures the pointer: the
         // press both sets the value and arms the drag, which is why a click and
         // a drag on the same track position must produce the same value.
@@ -432,6 +438,16 @@ impl UiState {
     /// `true` while any editable text field owns typing.
     pub(super) fn any_field_focused(&self) -> bool {
         self.focused_text_field().is_some()
+    }
+
+    /// `true` while `SelectWorldScreen`'s `selectWorld.search` box owns typing.
+    ///
+    /// It is deliberately outside [`TextFieldId`]: that set is the host's IME
+    /// surface list for fields whose text is committed, while the search box
+    /// only narrows the visible world rows — so its caret is owned here and
+    /// [`Self::any_field_focused`] stays exactly `focused_text_field()`.
+    pub(super) fn world_search_owns_typing(&self) -> bool {
+        self.screen == Screen::Singleplayer && self.singleplayer.search_focused
     }
 
     /// The focused field's text — a caret-less `EditBox`'s whole-box selection,
@@ -544,6 +560,31 @@ impl UiState {
     }
 
     pub(super) fn handle_key(&mut self, key: UiKey) -> Vec<UiAction> {
+        // `selectWorld.search` is the `SelectWorldScreen` list's `EditBox`; it
+        // owns typing (Escape releases it) until another field takes focus.
+        if self.world_search_owns_typing() {
+            return match key {
+                UiKey::Backspace => {
+                    self.singleplayer.search_text.pop();
+                    self.singleplayer.scroll = 0;
+                    Vec::new()
+                }
+                UiKey::Enter => {
+                    self.singleplayer.search_focused = false;
+                    Vec::new()
+                }
+                UiKey::Escape => {
+                    self.singleplayer.search_focused = false;
+                    Vec::new()
+                }
+                UiKey::Tab => {
+                    self.singleplayer.search_focused = false;
+                    self.focus_step(1);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
         // While a text field owns typing, most keys feed the field.
         if self.any_field_focused() {
             return self.handle_key_in_field(key);
@@ -663,6 +704,16 @@ impl UiState {
                 '\u{19}' => return self.redo_settings(),
                 _ => {}
             }
+        }
+        if self.world_search_owns_typing() {
+            if !c.is_control()
+                && self.singleplayer.search_text.chars().count() < WORLD_SEARCH_FIELD_MAX_LEN
+            {
+                self.singleplayer.search_text.push(c);
+                // A narrowed list can leave the old offset past the end.
+                self.singleplayer.scroll = 0;
+            }
+            return Vec::new();
         }
         if self.fps_field_focused {
             if c.is_ascii_digit() && self.fps_field_text.len() < FPS_FIELD_MAX_LEN {

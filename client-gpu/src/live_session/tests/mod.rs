@@ -2,9 +2,7 @@
 //! Live-session regression tests: themed suites over shared fixtures.
 
 #[allow(unused_imports)]
-pub(super) use super::data::{
-    banner::*, biome_audio::*, block_mining_rows::*, jukebox::*,
-};
+pub(super) use super::data::{banner::*, biome_audio::*, block_mining_rows::*, jukebox::*};
 #[allow(unused_imports)]
 pub(super) use super::render_data::{clouds::*, entities::*, fx::*, lights::*};
 pub(super) use super::*;

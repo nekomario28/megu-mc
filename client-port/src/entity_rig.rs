@@ -1076,7 +1076,9 @@ fn finite_or_zero(value: f32) -> f32 {
 impl EntityPose {
     fn sanitized(self) -> Self {
         Self {
-            limb_swing: finite_or_zero(self.limb_swing).rem_euclid(TAU),
+            // Vanilla `WalkAnimationState.position` is unbounded; only
+            // finiteness is sanitized — see [`humanoid_setup_anim`].
+            limb_swing: finite_or_zero(self.limb_swing),
             limb_swing_amount: finite_or_zero(self.limb_swing_amount).clamp(0.0, 1.0),
             head_yaw_deg: finite_or_zero(self.head_yaw_deg).clamp(-180.0, 180.0),
             head_pitch_deg: finite_or_zero(self.head_pitch_deg).clamp(-90.0, 90.0),
@@ -3302,9 +3304,9 @@ impl HumanoidModelPose {
 /// `HumanoidModel.setupAnim` inputs, in Vanilla's own units and order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HumanoidAnim {
-    /// `limbSwing` — `WalkAnimationState.speed(partial)`.
+    /// `limbSwing` — `WalkAnimationState.position(partial)`, unbounded.
     pub limb_swing: f32,
-    /// `limbSwingAmount` — `WalkAnimationState.position(partial)`.
+    /// `limbSwingAmount` — `WalkAnimationState.speed(partial)`, `0..=1`.
     pub limb_swing_amount: f32,
     /// `netHeadYaw` degrees — `rotLerp(partial, yHeadRotO, yHeadRot)` minus the
     /// body yaw basis `LivingEntityRenderer.render` builds.
@@ -3324,26 +3326,24 @@ pub struct HumanoidAnim {
 
 /// Vanilla `HumanoidModel.setupAnim` followed by `setupAttackAnimation`.
 ///
-/// The walk cycle is `cos(limbSwing * 0.6662F)` legs at `1.4F` amplitude and
+/// The walk cycle is `cos(limbSwing * 0.6662F)` legs at `1.4F` and
 /// `cos(limbSwing * 0.6662F + π)` arms at `2.0F * 0.5F`, both divided by the
-/// elytra factor `f` (`setupAnim` offsets 175-372). The elytra factor stays
-/// `1.0` here: it needs `deltaMovement.lengthSqr()`, which the pose payload
-/// does not carry, and it is only non-zero while fall-flying — where the
-/// glide arm pose below owns the silhouette anyway.
+/// elytra factor `f` (`setupAnim` 175-372), fixed at `1.0` here.
 pub fn humanoid_setup_anim(anim: HumanoidAnim) -> HumanoidModelPose {
     let mut pose = HumanoidModelPose::default();
-    let f = 1.0_f32; // `setupAnim` offsets 175-220; see the deferral note above.
+    let f = 1.0_f32; // `setupAnim` 175-220: the elytra factor, fixed at `1.0`.
     pose.head.rotation = [
         anim.head_pitch_deg.to_radians(),
-        // `LivingEntityRenderer.render` (`glk` 126-155) hands `setupAnim` the
-        // ±85°-clamped `netHeadYaw`, never the raw wire delta.
+        // `glk` 126-155 hands `setupAnim` the ±85°-clamped `netHeadYaw`.
         vanilla_net_head_yaw_deg(anim.head_yaw_deg).to_radians(),
         0.0,
     ];
-    // `setupAnim` offsets 220-372: legs alternate on `cos(limbSwing*0.6662)`,
-    // arms run the opposite phase, and both legs carry Vanilla's static
-    // `±0.005F` yaw/roll (offsets 334-372).
-    let phase = anim.limb_swing * 0.6662;
+    // `setupAnim` 220-372: legs alternate on `cos(limbSwing*0.6662)`, arms run
+    // the opposite phase, legs carry Vanilla's static `±0.005F` yaw/roll. The
+    // wrap sits on the *multiplied* phase — `Mth.cos`'s real period — because
+    // `limbSwing` is Vanilla's unbounded `WalkAnimationState.position`: the old
+    // pre-multiply wrap stepped every limb by `TAU * 0.6662`, ~120.5 deg.
+    let phase = (anim.limb_swing * 0.6662).rem_euclid(TAU);
     let amount = anim.limb_swing_amount;
     pose.right_arm.rotation = [(phase + PI).cos() * 2.0 * amount * 0.5 / f, 0.0, 0.0];
     pose.left_arm.rotation = [phase.cos() * 2.0 * amount * 0.5 / f, 0.0, 0.0];

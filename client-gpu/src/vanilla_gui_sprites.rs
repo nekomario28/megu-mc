@@ -187,6 +187,11 @@ fn gui_texture_full_path(key: &str) -> String {
 /// icon would go — never a blank cell).
 pub const UNKNOWN_PACK_SPRITE_KEY: &str = "misc/unknown_pack";
 
+/// `ServerSelectionList`'s placeholder icon for a server entry with no
+/// `server-icon.png` (`misc/unknown_server`, the same `GuiGraphics.blit` path
+/// vanilla takes when the icon bytes are absent or malformed).
+pub const UNKNOWN_SERVER_SPRITE_KEY: &str = "misc/unknown_server";
+
 /// Archive-root icon of the client JAR: vanilla's own `pack.png`, the icon of
 /// the built-in `vanilla` pack.
 pub const JAR_PACK_ICON_ENTRY: &str = "pack.png";
@@ -221,10 +226,11 @@ pub const EMPTY_ARMOR_SLOT_SPRITES: [&str; 5] = [
 /// Sprite id one archive entry outside `textures/gui/` is painted under, or
 /// `None` for an entry no GUI painter asks for.
 ///
-/// Vanilla's GUI painters take texture *paths*, and three of them live outside
+/// Vanilla's GUI painters take texture *paths*, and four of them live outside
 /// the `textures/gui/` tree the rest of this module indexes:
 ///
 /// * `textures/misc/unknown_pack.png` — [`UNKNOWN_PACK_SPRITE_KEY`].
+/// * `textures/misc/unknown_server.png` — [`UNKNOWN_SERVER_SPRITE_KEY`].
 /// * `textures/item/empty_armor_slot_<part>.png` — the
 ///   [`EMPTY_ARMOR_SLOT_PREFIX`] family, keyed `item/empty_armor_slot_<part>`.
 /// * the archive-root `pack.png` — the client JAR *is* the default pack, so its
@@ -241,6 +247,9 @@ fn aux_sprite_key(name: &str) -> Option<String> {
     let relative = name.strip_prefix("assets/minecraft/textures/")?;
     if relative == "misc/unknown_pack.png" {
         return Some(UNKNOWN_PACK_SPRITE_KEY.to_owned());
+    }
+    if relative == "misc/unknown_server.png" {
+        return Some(UNKNOWN_SERVER_SPRITE_KEY.to_owned());
     }
     let slot = relative.strip_suffix(".png")?;
     let part = slot.strip_prefix(EMPTY_ARMOR_SLOT_PREFIX)?;
@@ -2070,10 +2079,9 @@ pub(crate) fn fixture_gui_jar() -> Vec<u8> {
             names.push((sprite.jar_entry().to_owned(), false));
         }
     }
-    names.push((
-        format!("assets/minecraft/textures/{UNKNOWN_PACK_SPRITE_KEY}.png"),
-        false,
-    ));
+    for key in [UNKNOWN_PACK_SPRITE_KEY, UNKNOWN_SERVER_SPRITE_KEY] {
+        names.push((format!("assets/minecraft/textures/{key}.png"), false));
+    }
     for sprite in EMPTY_ARMOR_SLOT_SPRITES {
         names.push((format!("assets/minecraft/textures/{sprite}.png"), false));
     }

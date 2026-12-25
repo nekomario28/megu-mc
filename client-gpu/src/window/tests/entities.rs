@@ -171,7 +171,9 @@ pub(in crate::window) fn entity_interpolation_smooths_pose_locomotion_and_hurt_f
     assert!(next.head_yaw.abs() < 1.0e-4);
     assert!((next.pitch - 15.0).abs() < 1.0e-5);
     assert!((next.hurt_ticks - 5.0).abs() < 1.0e-5);
-    assert!((next.limb_swing - 8.0f32.rem_euclid(std::f32::consts::TAU)).abs() < 1.0e-5);
+    // `limb_swing` stays unbounded (Vanilla `WalkAnimationState.position`);
+    // wrapping at `TAU` before `0.6662` multiplication caused a 120.5° leg snap.
+    assert!((next.limb_swing - 8.0).abs() < 1.0e-5);
     assert!((next.limb_swing_amount - 0.5).abs() < 1.0e-5);
     // Vanilla `getOverlayCoords` is the constant red `OverlayTexture` row
     // for the whole `hurtTime > 0` window — no 10-tick ramp — so every

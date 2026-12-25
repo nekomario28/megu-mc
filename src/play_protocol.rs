@@ -2582,6 +2582,16 @@ struct ChunkWarmEntry {
 /// is always noticed. 4 ticks = 0.2 s at the vanilla 20 TPS cadence.
 const WARM_RETRY_TICKS: u64 = 4;
 
+/// Columns one warm pass queues frame builds for — the nearest unsent ones by
+/// squared chunk distance from the player.
+///
+/// The window is still scanned whole (its unsent set feeds the sender's
+/// `pendingChunks`), but the 3x3 light halo costs nine set inserts per column:
+/// warming a view-16 window whole was ~9,800 inserts per player per tick, and
+/// the delivery pool spent that budget on the far rim. The rest re-enter as the
+/// player advances or as sent columns leave the unsent set.
+const WARM_NEAREST_COLUMNS: usize = 128;
+
 // Per-player bed occupancy: the bed position, game ticks slept so far and the
 // `last_hurt` watermark at sleep entry so damage wakes the player.
 #[derive(Clone, Copy)]
@@ -12929,25 +12939,17 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
 }
 
 /// Vanilla `ChunkMap.updateChunkTracking`'s FULL marking, run ahead of
-/// `sendNextChunks`: for every unsent window chunk and the one-chunk halo its
-/// light reads, make sure a frame build is queued on the delivery pool and —
-/// once it lands — that the chunk's own emitters are recorded in `gen`.
+/// `sendNextChunks`: for the nearest unsent window chunks and the one-chunk halo
+/// their light reads, queue a delivery-pool frame build and — once it lands —
+/// record the chunk's own emitters in `gen`.
 ///
-/// Runs without the sender locks and never waits on a build:
-/// `chunk_frame_pool` dedups repeat requests, `stream_gen` dedups generation
-/// tickets, `chunk_warm` remembers which columns already have a build in
-/// flight so a tick never recomputes a revision for queued work, and
-/// `Ticket::poll` harvests `own_emitters` into `gen` as workers finish —
-/// the same bookkeeping `stream_chunk_frames_async` does for chunks it
-/// sends, done here for chunks still waiting on their light. A build that
-/// resolves `Uncached` stored no frame, so its column re-arms on the retry
-/// cadence: emitters alone never retire a warm entry, or `select_batch`'s
-/// cache-only resolve would pend the chunk forever. A cache `Hit` leaves the
-/// same recheck tombstone: the hit proves the frame is stored *now*, not
-/// that it survives the `ChunkPacketCache` LRU until `select_batch` resolves
-/// it, so every warm column keeps a scheduled re-validation until it leaves
-/// the warm set — an eviction before first send re-arms a build instead of
-/// stranding the chunk pending.
+/// Runs without the sender locks and never waits on a build: `chunk_frame_pool`
+/// and `stream_gen` dedup repeat requests, `chunk_warm` remembers which columns
+/// already have a build in flight, and `Ticket::poll` harvests `own_emitters`. A
+/// build that resolves `Uncached` cached no frame and a cache `Hit` proves only
+/// that the frame is stored *now*, so both re-arm the column's probe until it
+/// leaves the warm set: an eviction before first send rebuilds instead of
+/// stranding the chunk pending in `select_batch`.
 fn warm_chunk_frames(
     client: &Client,
     dim: DimId,
@@ -12956,48 +12958,74 @@ fn warm_chunk_frames(
     allow_generate: bool,
     vel: (f64, f64),
     // Filled with the window's unsent chunks for the send pass that follows, so
-    // the window is scanned once per player per tick instead of once here and
-    // again under the sender locks. A [`CoordSet`](megu_core::coords::CoordSet):
-    // the chunk cell is a coordinate key probed once per window chunk per tick.
+    // the window is scanned once per player per tick rather than again under the
+    // sender locks.
     in_window: &mut megu_core::coords::CoordSet<(i32, i32)>,
 ) -> megu_core::coords::CoordMap<(i32, i32), Arc<[u8]>> {
     let tick = TICK_IDX.load(Ordering::Relaxed);
-    // `sent` is sampled and released before `gen`/`chunk_warm` are taken: the
-    // send pass holds `chunks → gen`, so nesting them here in the other order
-    // could deadlock a tick-side warm against a connection-side send.
+    // Released before `gen`/`chunk_warm` are taken: the send pass holds
+    // `chunks → gen`, so nesting them the other way could deadlock.
     let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
     in_window.clear();
-    let mut warm: megu_core::coords::CoordSet<(i32, i32)> =
-        megu_core::coords::CoordSet::default();
+    let mut warm = megu_core::coords::CoordSet::<(i32, i32)>::default();
+    // Shift prefetch priority ahead of a fast-moving player (elytra / flight)
+    // so the pools work the forward corridor instead of columns about to leave
+    // the window. The warm set is narrowed to this anchor, so it comes first.
+    let speed = vel.0.hypot(vel.1);
+    let (lead_x4, lead_z4) = if speed >= 0.75 {
+        let lead = (speed * 1.2).min((window.radius / 2).max(1) as f64);
+        (
+            ((vel.0 / speed) * lead * 4.0).round() as i64,
+            ((vel.1 / speed) * lead * 4.0).round() as i64,
+        )
+    } else {
+        (0, 0)
+    };
+    let anchor_x4 = i64::from(window.center.0) * 4 + lead_x4;
+    let anchor_z4 = i64::from(window.center.1) * 4 + lead_z4;
+    // Quarter-chunk squared distance from the anchor plus a total tie-break: the
+    // one ordering key the warm selection and the build order share.
+    let warm_key = |c: &(i32, i32)| {
+        let (cx, cz) = *c;
+        let dx = i64::from(cx) * 4 - anchor_x4;
+        let dz = i64::from(cz) * 4 - anchor_z4;
+        (dx * dx + dz * dz, cx, cz)
+    };
+    // `in_window` still takes every unsent column — the sender's pending feed and
+    // stall accounting read the whole window — but only the
+    // `WARM_NEAREST_COLUMNS` nearest are warmed: the 3x3 halo costs nine inserts
+    // per column, so warming a view-16 window whole spent the delivery budget on
+    // the far rim while the player stood on unbuilt ground.
+    let mut near_unsent: Vec<(i32, i32)> = Vec::new();
     for c in window.unsent(&sent) {
         in_window.insert(c);
-        // The halo is the 3x3 emitter neighbourhood `block_light_sections_dim`
-        // and `light_dirty_for_dim` read: a chunk's light is only final once
-        // every neighbour that can contribute has recorded emitters.
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                let n = (c.0 + dx, c.1 + dz);
-                if allow_generate || spectator_chunk_allowed(dim, n.0, n.1) {
-                    warm.insert(n);
-                }
+        near_unsent.push(c);
+    }
+    if near_unsent.len() > WARM_NEAREST_COLUMNS {
+        near_unsent.select_nth_unstable_by_key(WARM_NEAREST_COLUMNS, warm_key);
+        near_unsent.truncate(WARM_NEAREST_COLUMNS);
+    }
+    for (cx, cz) in near_unsent {
+        // The halo is the 3x3 emitter neighbourhood the light pass reads: a
+        // chunk's light is final only once every contributor has emitters.
+        for n in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz))) {
+            if allow_generate || spectator_chunk_allowed(dim, n.0, n.1) {
+                warm.insert(n);
             }
         }
     }
     drop(sent);
     let mut warm_state = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
-    // Discard any warm tickets or ready frames left over from a previous
-    // dimension so a `0x47` Respawn can never leak old-dimension section counts.
+    // Drop leftovers from a previous dimension so a `0x47` Respawn can never
+    // leak old-dimension section counts.
     warm_state.retain(|_, e| e.dim == dim);
-    /// One warm column's resolved build: `((cx, cz), the frame the ticket
-    /// produced)`.
-    type WarmResolution = ((i32, i32), Option<Arc<FrameOutcome>>);
     let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
     let compression = with_sock(&client.sock, |s| socket_compression(s));
-    // Harvest resolved builds first: `FrameOutcome::Uncached` carries the
-    // chunk's own emitters — the same insert the send loop performs — while
-    // `Cached` outcomes also carry the framed wire bytes so `select_batch`
-    // can deliver them without blocking if a live tick bumps `chunk_versions_3x3`.
-    let resolved: Vec<WarmResolution> = warm_state
+    // Harvest resolved builds first: `Uncached` carries the chunk's own emitters
+    // — the same insert the send loop performs — while `Cached` also carries the
+    // framed wire bytes, so `select_batch` can deliver them without blocking if a
+    // live tick bumps `chunk_versions_3x3`.
+    let resolved: Vec<((i32, i32), Option<Arc<FrameOutcome>>)> = warm_state
         .iter()
         .filter_map(|(c, e)| {
             e.ticket
@@ -13033,8 +13061,7 @@ fn warm_chunk_frames(
             }
         }
     }
-    // Bound the state map to the live warm set: columns that left the window
-    // (or whose lane flipped) are re-probed fresh if they ever return.
+    // Bound the state map to the live warm set; a returning column re-probes.
     let before_retain = warm_state.len();
     warm_state.retain(|c, _| warm.contains(c));
     if warm_state.len() < before_retain {
@@ -13043,42 +13070,24 @@ fn warm_chunk_frames(
     if warm.is_empty() {
         return megu_core::coords::CoordMap::default();
     }
-    // Shift prefetch priority ahead of a fast-moving player (elytra / flight)
-    // so `stream_gen` and `chunk_frame_pool` focus on the forward corridor
-    // instead of columns about to leave the window behind them.
-    let speed = vel.0.hypot(vel.1);
-    let (lead_x4, lead_z4) = if speed >= 0.75 {
-        let lead = (speed * 1.2).min((window.radius / 2).max(1) as f64);
-        (
-            ((vel.0 / speed) * lead * 4.0).round() as i64,
-            ((vel.1 / speed) * lead * 4.0).round() as i64,
-        )
-    } else {
-        (0, 0)
-    };
-    let anchor_x4 = i64::from(window.center.0) * 4 + lead_x4;
-    let anchor_z4 = i64::from(window.center.1) * 4 + lead_z4;
-    // Key each column exactly once — the readiness probe is a `chunk_warm`
-    // lookup, so a `sort_by_key` would re-probe it on every comparison
-    // (`O(n log n)` hash lookups per player per tick during a join or a
-    // flight). The tuple key is total, so an unstable sort orders identically.
+    // Key each column once: `sort_by_cached_key` probes `chunk_warm` per column,
+    // not per comparison.
     let mut warm_ordered: Vec<(i32, i32)> = warm.iter().copied().collect();
-    warm_ordered.sort_by_cached_key(|&(cx, cz)| {
-        let has_ready = warm_state.get(&(cx, cz)).is_some_and(|e| e.ready.is_some());
-        let dx = i64::from(cx) * 4 - anchor_x4;
-        let dz = i64::from(cz) * 4 - anchor_z4;
-        (has_ready, dx * dx + dz * dz, cx, cz)
+    warm_ordered.sort_by_cached_key(|c| {
+        let ready = warm_state.get(c).is_some_and(|e| e.ready.is_some());
+        let (dist, cx, cz) = warm_key(c);
+        (ready, dist, cx, cz)
     });
-    // Seed `gen` from already-cached frames (e.g. boot spawn prewarm or peer
-    // joins) so `chunk_frame_lookup` hits on the first tick instead of missing
-    // on empty neighbour emitters.
+    // Seed `gen` from already-cached frames (boot spawn prewarm, peer joins) so
+    // `chunk_frame_lookup` hits on the first tick instead of missing on empty
+    // neighbour emitters.
     chunk_packet_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .seed_emitters(current_gen_seq(), dim, occluded, &warm_ordered, &mut gen);
     // For unoccluded worldgen, also seed `gen` from emitters harvested on the
-    // `stream_gen` section workers. That lets 3x3 neighbor light settle without
-    // building throwaway preliminary frames or outer-halo wire packets.
+    // `stream_gen` workers, so 3x3 neighbour light settles without throwaway
+    // preliminary frames or outer-halo wire packets.
     let stream_emitters_mode = worldgen::enabled() && !occluded && allow_generate;
     if stream_emitters_mode {
         crate::seed_published_emitters(dim, &warm_ordered, &mut gen);
@@ -13088,8 +13097,8 @@ fn warm_chunk_frames(
             }
         }
     }
-    const WARM_MAX_INFLIGHT: usize = 96;
-    const GEN_MAX_INFLIGHT: usize = 64;
+    const WARM_MAX_INFLIGHT: usize = 192;
+    const GEN_MAX_INFLIGHT: usize = 128;
     let mut in_flight = warm_state
         .values()
         .filter(|e| e.ticket.is_some())
@@ -13215,16 +13224,12 @@ fn warm_chunk_frames(
         .collect()
 }
 
-/// Whether the warm pass owes column `(cx, cz)` a frame-cache probe this
-/// tick. An in-flight build always defers; anything else waits out
-/// `WARM_RETRY_TICKS` since the last probe. A column with NO warm record is
-/// always due: `gen` emitters are recorded on hits and builds and outlive
-/// the cache entry they were read from, so their presence can never prove
-/// the shared cache still holds the frame — "covered" must not stand in for
-/// "resolved". Every warm column therefore keeps either a live ticket or a
-/// scheduled re-validation until it leaves the warm set, which is what makes
-/// a `ChunkPacketCache` eviction before first send re-arm a build instead of
-/// stranding the chunk pending in `select_batch` forever.
+/// Whether the warm pass owes column `(cx, cz)` a frame-cache probe this tick.
+/// An in-flight build always defers; anything else waits out `WARM_RETRY_TICKS`
+/// since the last probe, and a column with NO warm record is always due: `gen`
+/// emitters are recorded on hits and builds and outlive the cache entry they
+/// were read from, so "covered" must not stand in for "resolved" — an eviction
+/// before first send re-arms a build instead of stranding the column.
 fn warm_probe_due(entry: Option<&ChunkWarmEntry>, tick: u64) -> bool {
     match entry {
         Some(entry) => {
@@ -13658,14 +13663,13 @@ mod chunk_warm_eviction_tests {
 
 /// Ticks a column may stay owed inside a player's negotiated window before the
 /// sender calls it stalled. Vanilla reaches `FULL` and streams a tracked chunk
-/// within a tick or two of the player arriving on it, so two seconds of no
-/// progress is already abnormal and worth escalating.
-const CHUNK_STALL_TICKS: u64 = 40;
+/// within a tick or two, so a second of no progress is already worth escalating.
+const CHUNK_STALL_TICKS: u64 = 20;
 
 /// Stalled columns the sender forces an inline build for in one pass. The
-/// delivery pool is the normal path; forcing more than a couple per tick would
-/// park the connection thread on a chain of builds instead of draining it.
-const CHUNK_STALL_FORCED_PER_PASS: usize = 2;
+/// delivery pool is the normal path; a handful keeps a view-16 window draining
+/// without parking the connection thread on a long build chain.
+const CHUNK_STALL_FORCED_PER_PASS: usize = 4;
 
 /// Individual stall lines one episode may print before it collapses into a
 /// count, so a full-window stall cannot flood the log.
@@ -13810,12 +13814,19 @@ fn chunk_send_pass_locked(
 ) -> bool {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let compression = sock.with(|s| socket_compression(s));
+    // Latch vanilla's `PlayerConnection.isMemoryConnection()` input from the
+    // peer address once per connection (a respawn rebuilds `ack`, so it
+    // re-latches next pass): a loopback peer is this process's own player, which
+    // banks quota at its own ramp instead of the seeded nine chunks a tick.
+    if !ack.local_known() {
+        let local = sock.with(|s| s.peer_addr().is_ok_and(|a| a.ip().is_loopback()));
+        ack.set_local(local);
+    }
     let previous = sock
         .with(|s| with_play_wire(s, |play| play.chunk_delivery.note_window(window)))
         .flatten();
-    // chunks leaving the window get an explicit unload — vanilla keeps
-    // client memory bounded and the set now means exactly "chunks the
-    // client holds" (updates must only target holders).
+    // Chunks leaving the window get an explicit unload — vanilla keeps client
+    // memory bounded and the set now means exactly "chunks the client holds".
     for c in window.leaving(previous, sent) {
         let mut p = Vec::with_capacity(8);
         p.extend_from_slice(&c.1.to_be_bytes()); // wire order: chunkZ, chunkX
@@ -13825,23 +13836,18 @@ fn chunk_send_pass_locked(
         }
         sent.remove(&c);
     }
-    // `gen` keeps the window plus a one-chunk halo: a held chunk's light
-    // still reads neighbour emitters after that neighbour leaves the send
-    // window, and dropping the entry would make the next rebuild wrong.
+    // `gen` keeps the window plus a one-chunk halo: a held chunk's light still
+    // reads neighbour emitters after that neighbour leaves the send window.
     let keep = i64::from(window.radius) + 2;
     let (wx, wz) = (i64::from(window.center.0), i64::from(window.center.1));
     gen.retain(|&(x, z), _| (i64::from(x) - wx).abs() <= keep && (i64::from(z) - wz).abs() <= keep);
-    // Defense-in-depth bound: `sent` may never hold more than one window
-    // bounding box. The prune above already enforces it exactly; this retain
-    // is the explicit invariant against any path that could insert outside
-    // the window without pruning.
+    // Defense-in-depth bound: `sent` may never hold more than one window bounding
+    // box; the prune above enforces it, this retain is the invariant.
     if sent.len() > sent_chunks_bound(window.radius) {
         sent.retain(|&c| window.contains(c));
     }
     // The centre update is not part of a batch, but it is the answer a view
-    // request waits for even when nothing new is to be sent. Same per-
-    // connection record as the initial stream: the join burst already put this
-    // chunk on the wire, so the first tick pass for it is a no-op.
+    // request waits for even when nothing new is sent.
     if (announce_center || previous.is_some_and(|old| old.center != window.center))
         && !announce_chunk_cache_center(sock, window.center)
     {
@@ -13849,16 +13855,13 @@ fn chunk_send_pass_locked(
     }
     // Feed `pendingChunks`: vanilla's `ChunkMap.updateChunkTracking` marks a
     // chunk pending the moment it reaches `FULL` — the column exists for this
-    // client — and `PlayerChunkSender.sendNextChunks` then resolves each entry
-    // through `ChunkMap.getChunk`, keeping the ones that are not there yet.
-    // Admission therefore asks about the *column*, never about the
-    // connection-local `gen`: gating it on `chunk_light_settled` (every 3x3
-    // neighbour emitter already cached, or a version-current settled live-light
-    // entry) silently withheld a generated chunk the frame builder can light on
-    // demand, so a singleplayer join streamed the login burst and then starved.
-    // A column worldsgen has not reached yet is admitted under `allow_generate`
-    // and produced by `stream_gen` on the delivery pool; without it only
-    // already-generated columns are tracked, which is the spectator rule.
+    // client — and `sendNextChunks` resolves each entry through
+    // `ChunkMap.getChunk`, keeping the ones that are not there yet. Admission
+    // therefore asks about the *column*, never the connection-local `gen`: gating
+    // it on `chunk_light_settled` silently withheld a generated chunk the frame
+    // builder can light on demand, so a join streamed the login burst and then
+    // starved. A column worldgen has not reached yet is admitted under
+    // `allow_generate`; without it only generated columns are tracked.
     for &c in window_unsent {
         if ack.pending_contains(c) {
             continue;
@@ -13871,16 +13874,13 @@ fn chunk_send_pass_locked(
     ack.retain_pending(|c| window.contains(c) && !sent.contains(&c));
     ack.retain_gated_sent(|c| window.contains(c));
     // Observable stall accounting: a column the sender picked and still cannot
-    // resolve past `CHUNK_STALL_TICKS` is reported once and escalated from a
-    // pool build to an inline one, so no window chunk can silently starve.
+    // resolve past `CHUNK_STALL_TICKS` is reported once and escalated inline.
     let stalled = chunk_stall_sweep(client.eid, window_unsent, tick);
     let mut forced_builds = 0usize;
-    // Columns whose frame an escalated inline build produced. Their light may
-    // predate a neighbour's emitters, so they must not enter the gated-sent set
-    // that suppresses the neighbour relight below.
+    // Columns an escalated inline build produced: their light may predate a
+    // neighbour's emitters, so they stay out of the gated-sent relight skip.
     let mut forced_chunks: HashSet<(i32, i32)> = HashSet::new();
-    // Picks this pass could not resolve; they open (or extend) their stall
-    // episode for the next pass to age.
+    // Picks this pass could not resolve; the next pass ages their stall episode.
     let mut unresolved: Vec<(i32, i32)> = Vec::new();
     let batch = ack.select_batch(window.center, tick, |c| {
         match chunk_frame_lookup(compression, gen, dim, c.0, c.1, occluded) {

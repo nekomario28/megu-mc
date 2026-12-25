@@ -30,6 +30,7 @@ fn menu_screens() -> Vec<(String, Screen)> {
     let mut out: Vec<(String, Screen)> = [
         Screen::Title,
         Screen::Singleplayer,
+        Screen::CreateWorld,
         Screen::Multiplayer,
         Screen::AboutMegu,
         Screen::Friends,

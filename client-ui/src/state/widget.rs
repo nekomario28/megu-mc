@@ -29,9 +29,23 @@ pub enum WidgetId {
     /// A row in the discovered-worlds list; `0` indexes
     /// `singleplayer.worlds`.
     SingleplayerWorld(usize),
+    /// `selectWorld.search` — the `SelectWorldScreen` list filter box.
+    SingleplayerSearchField,
+    /// `selectWorld.select` — play the highlighted world (vanilla's
+    /// `Play Selected World`).
+    SingleplayerPlay,
+    /// `selectWorld.create` on `SelectWorldScreen`: opens the separate
+    /// [`Screen::CreateWorld`]. The same id on that screen creates and
+    /// launches the world.
+    SingleplayerCreate,
+    /// `selectWorld.create` on `SelectWorldScreen` when nothing is
+    /// highlighted — the `Create New World` footer button.
+    SingleplayerOpenCreate,
+    /// `selectWorld.recreate` — reopen [`Screen::CreateWorld`] pre-filled
+    /// from the highlighted world.
+    SingleplayerRecreate,
     SingleplayerNameField,
     SingleplayerSeedField,
-    SingleplayerCreate,
     SingleplayerGameMode,
     SingleplayerDifficulty,
     /// "Allow Commands" toggle on Create New World — disabled (locked
@@ -75,16 +89,18 @@ pub enum WidgetId {
     MultiplayerDeleteCancel,
     MultiplayerListUp,
     MultiplayerListDown,
+    /// `selectServer.refresh` — re-runs the host's server/presence scan.
+    MultiplayerRefresh,
     MultiplayerBack,
-    /// A friend-hosted world row in the "Friends & LAN" section; `0`
+    /// A friend-hosted world row in the list's friend/LAN group; `0`
     /// indexes `multiplayer.friend_worlds`. Click = 1-click E2EE join.
     MultiplayerFriendWorld(usize),
     /// A LAN-discovered world row; `0` indexes `multiplayer.lan_worlds`.
     MultiplayerLanWorld(usize),
-    /// "Friends & LAN" section pager.
+    /// Friend/LAN group pager.
     MultiplayerFriendLanUp,
     MultiplayerFriendLanDown,
-    /// Shortcut into `Screen::Friends` from the section header.
+    /// Shortcut into `Screen::Friends` — the header band's `Friends...` chip.
     MultiplayerManageFriends,
     // Technical block screens
     CommandBlockInput,
@@ -554,6 +570,7 @@ impl WidgetId {
                 | Self::FriendsAddNameField
                 | Self::FriendsAddIdField
                 | Self::FriendsRelayField
+                | Self::SingleplayerSearchField
                 | Self::SingleplayerNameField
                 | Self::SingleplayerSeedField
                 | Self::SingleplayerEditNameField
@@ -629,29 +646,42 @@ pub(super) const FRIEND_NAME_FIELD_MAX_LEN: usize = 32;
 pub(super) const FRIEND_ID_FIELD_MAX_LEN: usize = 80;
 /// Largest accepted saved-relay `host:port` text.
 pub(super) const RELAY_FIELD_MAX_LEN: usize = 260;
-/// Largest accepted world-name field text on [`Screen::Singleplayer`].
+/// Largest accepted world-name field text on [`Screen::CreateWorld`].
 pub(super) const WORLD_NAME_FIELD_MAX_LEN: usize = 64;
-/// Largest accepted seed field text on [`Screen::Singleplayer`].
+/// Largest accepted seed field text on [`Screen::CreateWorld`].
 pub(super) const WORLD_SEED_FIELD_MAX_LEN: usize = 64;
+/// Largest accepted `selectWorld.search` filter text.
+pub(super) const WORLD_SEARCH_FIELD_MAX_LEN: usize = 48;
 /// Vanilla cycle-button / edit-box height on `CreateWorldScreen`.
 pub const CREATE_ROW_H: i32 = 20;
-/// Height of the embedded Create New World form: World Name / Game Mode,
-/// Seed / Difficulty, then the World tab's generator, structure toggle,
-/// bonus-chest toggle and Allow Commands toggle — one full-column row each,
-/// because a half-column cell cannot hold those captions in either language.
+/// `CreateWorldScreen` header band: the title strip plus its 2-px
+/// `header_separator` rule.
+pub const CREATE_HEADER_H: i32 = 24;
+/// `CreateWorldScreen` footer band: the 2-px `footer_separator` and the single
+/// 20-px button row vanilla anchors under it.
+pub const CREATE_FOOTER_H: i32 = 33;
+/// Height of the `CreateWorldScreen` form column: World Name / Game Mode /
+/// Difficulty / Seed / World Type, then the World tab's generator, structure
+/// toggle, bonus-chest toggle and Allow Commands toggle — one full-width row
+/// each, because a half-column cell cannot hold those captions in either
+/// language.
 ///
 /// `crate::layout` paints exactly this box and
 /// [`UiState::active_menu_scroll_limit`] clamps the wheel against it, so the
 /// painted form and the scroll range read one number.
-pub const CREATE_BLOCK_H: i32 = 168;
-/// Gap between the create form and the footer band it anchors above.
+pub const CREATE_BLOCK_H: i32 = 208;
+/// Gap between the create form and the footer band it clears.
 pub const CREATE_FOOTER_GAP: i32 = 4;
-/// Smallest y the create form may scroll up to when no saved worlds exist.
+/// Smallest y the create form may rise to.
 pub const CREATE_TOP_MIN: i32 = 36;
-/// Smallest y the create form may anchor to when saved worlds exist: reserves
-/// at least one 36-px world row (`48 + 4 + 36 = 88`) plus the 8-px heading gap
-/// so a short viewport (e.g. 1280×720 at Auto scale 3 = 426×240 logical px)
-/// never crushes the saved-world list to zero rows.
-pub const CREATE_TOP_MIN_WITH_WORLDS: i32 = 96;
+
+/// Top edge of [`Screen::CreateWorld`]'s centered form column, before the
+/// wheel's scroll offset: the column centers in the band between the header
+/// strip and the footer band and never rises above [`CREATE_TOP_MIN`].
+pub fn create_form_top(logical_h: i32) -> i32 {
+    let band = logical_h - CREATE_FOOTER_H - CREATE_HEADER_H - CREATE_FOOTER_GAP;
+    (CREATE_HEADER_H + (band - CREATE_BLOCK_H) / 2).max(CREATE_TOP_MIN)
+}
+
 /// Crash report preview cap: 4 KiB of already-redacted markdown.
 pub const CRASH_PREVIEW_MAX_BYTES: usize = 4096;

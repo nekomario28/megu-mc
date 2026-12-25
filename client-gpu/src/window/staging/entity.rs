@@ -376,8 +376,11 @@ pub(in crate::window) fn interpolate_entity(
             sample.limb_swing_amount = target.limb_swing_amount;
         } else {
             if stride.is_finite() {
-                sample.limb_swing =
-                    (sample.limb_swing + stride as f32 * 4.0).rem_euclid(std::f32::consts::TAU);
+                // Unbounded, like Vanilla `WalkAnimationState.position`: the
+                // limb phase is `limbSwing * 0.6662F`, so wrapping here at
+                // `TAU` folded a `TAU * 0.6662` (~120.5 deg) step into every
+                // limb. `humanoid_setup_anim` wraps the multiplied phase.
+                sample.limb_swing += stride as f32 * 4.0;
             }
             let amount = exp_decay_exact(0.0, 1.0, ENTITY_SMOOTH_RATE, step) as f32;
             for axis in 0..3 {
@@ -1281,12 +1284,38 @@ pub(in crate::window) fn stage_live_entity(
         }
         return;
     }
-    let sample = interpolate_entity(cache, eid, pos, tracked, dt);
+    let mut sample = interpolate_entity(cache, eid, pos, tracked, dt);
+    // The local player is not a remote: vanilla draws it at the exact
+    // `Mth.lerp(partial, xo, x)` pose the camera uses, so the exponential
+    // smoother must not trail the body behind its own eye. Its walk clock is
+    // the session's `WalkAnimationState` sample (`position(partial)`,
+    // `speed(partial)`) instead of this cache's frame-rate-free accumulator.
+    let is_local_player = Some(eid) == live.local_player_eid();
+    if is_local_player {
+        sample.position = pos;
+        sample.target_position = pos;
+        if let Some(render) = live.local_player_render_pose() {
+            // Body, head and pitch come from the same partial-tick sample the
+            // camera renders with, so the 3rd-person rig is not a mirror sync
+            // behind the view it belongs to.
+            sample.body_yaw = render.body_yaw_deg;
+            sample.head_yaw = render.head_yaw_deg;
+            sample.pitch = render.pitch_deg;
+        }
+        if let Some((limb_swing, limb_swing_amount)) = live.entity_walk_animation(eid) {
+            sample.limb_swing = limb_swing;
+            sample.limb_swing_amount = limb_swing_amount;
+        }
+    } else if let Some((limb_swing, limb_swing_amount)) = live.entity_walk_animation(eid) {
+        // Remote entities animate on the same 20 Hz `WalkAnimationState`, so
+        // the limb phase advances smoothly at the partial tick instead of
+        // stepping a whole stride once every few frames.
+        sample.limb_swing = limb_swing;
+        sample.limb_swing_amount = limb_swing_amount;
+    }
     let mut pose = entity_rig_pose_with_skins(live, eid, tracked, player_skins);
-    // `CapeLayer` (`gnv`): the cloak trails the body — the interpolation
-    // lag (`position − target_position`) is the same sign Vanilla's
-    // cloak-position delta produces. Visibility rides the resolved skin's
-    // cape texture; the rig itself suppresses the cape under
+    // `CapeLayer` (`gnv`): the cloak trails the body. Visibility rides the
+    // resolved skin's cape texture; the rig itself suppresses the cape under
     // `elytra_equipped`, matching Vanilla's elytra-over-cape rule.
     if spec.is_player
         && tracked.is_some_and(|entity| {
@@ -1295,14 +1324,23 @@ pub(in crate::window) fn stage_live_entity(
                 .is_some_and(|skin| skin.cape_rgba.is_some())
         })
     {
-        let delta = [
-            (sample.position[0] - sample.target_position[0]) as f32,
-            (sample.position[1] - sample.target_position[1]) as f32,
-            (sample.position[2] - sample.target_position[2]) as f32,
-        ];
-        let walk_bob = (sample.limb_swing * 6.0).sin() * 32.0 * sample.limb_swing_amount;
-        let [pitch, roll, yaw] =
-            vanilla_cape_angles(delta, sample.body_yaw, pose.base.sneaking, walk_bob);
+        // Vanilla reads `moveCloak`'s own lag, the interpolated `yBodyRot` and
+        // the `walkDist`/`bob` stride flap. For the local player those are the
+        // session's 20 Hz facts; a remote has no `moveCloak` (the server never
+        // networks it), so its interpolation lag stands in for the delta.
+        let (delta, body_yaw, walk_bob) = match live.local_cape_inputs() {
+            Some(inputs) if is_local_player => (inputs.delta, inputs.body_yaw_deg, inputs.walk_bob),
+            _ => (
+                [
+                    (sample.position[0] - sample.target_position[0]) as f32,
+                    (sample.position[1] - sample.target_position[1]) as f32,
+                    (sample.position[2] - sample.target_position[2]) as f32,
+                ],
+                sample.body_yaw,
+                (sample.limb_swing * 6.0).sin() * 32.0 * sample.limb_swing_amount,
+            ),
+        };
+        let [pitch, roll, yaw] = vanilla_cape_angles(delta, body_yaw, pose.base.sneaking, walk_bob);
         pose.cape_visible = true;
         pose.cape_pitch_deg = pitch;
         pose.cape_roll_deg = roll;

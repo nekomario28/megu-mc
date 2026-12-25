@@ -1323,6 +1323,11 @@ fn text_field_focus_and_tab_shortcuts_keep_cursor_invariants() {
     ui.render(1920, 1080);
     click_region(&mut ui, WidgetId::TitleSingleplayer);
     ui.render(1920, 1080);
+    // `Create New World` opens the separate `CreateWorldScreen`; its name field
+    // is the one that owns typing.
+    click_region(&mut ui, WidgetId::SingleplayerOpenCreate);
+    assert_eq!(ui.screen, Screen::CreateWorld);
+    ui.render(1920, 1080);
     // Clicking the name field focuses it; Escape unfocuses without
     // leaving the screen; clicking empty space also unfocuses.
     click_region(&mut ui, WidgetId::SingleplayerNameField);
@@ -1332,7 +1337,7 @@ fn text_field_focus_and_tab_shortcuts_keep_cursor_invariants() {
         vec![]
     );
     assert!(!ui.world_name_field_active());
-    assert_eq!(ui.screen, Screen::Singleplayer);
+    assert_eq!(ui.screen, Screen::CreateWorld);
     click_region(&mut ui, WidgetId::SingleplayerNameField);
     assert!(ui.world_name_field_active());
     ui.handle_input(UiInputEvent::Click { x: 3, y: 3 });
@@ -1366,12 +1371,16 @@ fn mouse_and_keyboard_replay_is_deterministic() {
         ui.render(1920, 1080);
         log.push(click_region(ui, WidgetId::TitleSingleplayer));
         ui.render(1920, 1080);
+        // `SelectWorldScreen` -> `CreateWorldScreen` (its own surface).
+        log.push(click_region(ui, WidgetId::SingleplayerOpenCreate));
+        ui.render(1920, 1080);
         log.push(click_region(ui, WidgetId::SingleplayerNameField));
         for c in "World".chars() {
             log.push(ui.handle_input(UiInputEvent::CharTyped(c)));
         }
         log.push(ui.handle_input(UiInputEvent::KeyPressed(UiKey::Backspace)));
         log.push(ui.handle_input(UiInputEvent::CharTyped('X')));
+        log.push(ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape)));
         log.push(ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape)));
         log.push(ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape)));
         ui.render(1920, 1080);
@@ -1402,13 +1411,15 @@ fn mouse_and_keyboard_replay_is_deterministic() {
     );
     // The replay is not trivially empty — spot-check the known hops.
     assert_eq!(log_a[0], vec![UiAction::OpenScreen(Screen::Singleplayer)]);
-    assert_eq!(log_a[10], vec![UiAction::Back]);
-    assert_eq!(log_a[11], vec![UiAction::OpenScreen(Screen::Multiplayer)]);
+    assert_eq!(log_a[1], vec![UiAction::OpenScreen(Screen::CreateWorld)]);
+    assert_eq!(log_a[11], vec![UiAction::Back]);
     assert_eq!(log_a[12], vec![UiAction::Back]);
-    assert_eq!(log_a[13], vec![UiAction::OpenScreen(Screen::ModManager)]);
+    assert_eq!(log_a[13], vec![UiAction::OpenScreen(Screen::Multiplayer)]);
     assert_eq!(log_a[14], vec![UiAction::Back]);
-    assert_eq!(log_a[17], vec![UiAction::OpenScreen(Screen::Pause)]);
-    assert_eq!(log_a[18], vec![UiAction::Back]);
+    assert_eq!(log_a[15], vec![UiAction::OpenScreen(Screen::ModManager)]);
+    assert_eq!(log_a[16], vec![UiAction::Back]);
+    assert_eq!(log_a[19], vec![UiAction::OpenScreen(Screen::Pause)]);
+    assert_eq!(log_a[20], vec![UiAction::Back]);
     // Final observable state is identical across replays.
     assert_eq!(a.screen, b.screen);
     assert_eq!(a.nav_stack, b.nav_stack);
@@ -1585,7 +1596,7 @@ fn ime_japanese_kana_and_romaji_input_replay_is_deterministic() {
     // identically.
     fn name_run() -> (String, Vec<UiAction>) {
         let mut ui = UiState::new();
-        ui.screen = Screen::Singleplayer;
+        ui.screen = Screen::CreateWorld;
         ui.singleplayer.new_name.clear();
         ui.render(1920, 1080);
         let mut actions = Vec::new();
