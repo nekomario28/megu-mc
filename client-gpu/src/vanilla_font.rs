@@ -1645,38 +1645,31 @@ fn load_vanilla_bitmap_fonts(
         let cell_w = image_w / cols;
         let cell_h = image_h / rows;
         if cell_w == 0 || cell_h == 0 { continue; }
+        let is_ascii_png = file.ends_with("font/ascii.png");
+        let mut ascii_table = is_ascii_png.then(|| Box::new([[0u8; 8]; 128]));
         let mut provider_inserted = 0usize;
         for (row, text) in chars.iter().enumerate() {
             for (col, c) in text.chars().enumerate() {
                 let cp = c as u32;
                 if cp == 0 { continue; }
-                let owns = metrics
-                    .and_then(|metrics| metrics.glyphs.get(&cp))
-                    .is_some_and(|metric| {
-                        metric.provider == VanillaFontMetricProvider::Bitmap
-                            && metric.provider_rank == provider_rank
-                    });
+                let owns = metrics.and_then(|m| m.glyphs.get(&cp)).is_some_and(|m| {
+                    m.provider == VanillaFontMetricProvider::Bitmap && m.provider_rank == provider_rank
+                });
                 if !owns { continue; }
                 let glyph = bitmap_cell_to_glyph(image_w, cell_w, cell_h, col as u32, row as u32, &rgba);
+                if let Some(t) = ascii_table.as_deref_mut().filter(|_| (cp as usize) < 128) {
+                    t[cp as usize] = glyph.tiles[0];
+                }
                 atlas.insert(c, glyph);
-                if let Some(cell) = bitmap_provider_cell(
-                    image_w,
-                    cell_w,
-                    cell_h,
-                    col as u32,
-                    row as u32,
-                    &rgba,
-                    *height,
-                    *ascent,
-                    provider_rank,
-                ) {
+                if let Some(cell) = bitmap_provider_cell(image_w, cell_w, cell_h, col as u32, row as u32, &rgba, *height, *ascent, provider_rank) {
                     atlas.insert_cell(c, cell);
                 }
                 provider_inserted += 1;
             }
         }
+        if let Some(table) = ascii_table.filter(|_| provider_inserted > 0) { atlas.set_ascii_bitmap(table); }
         inserted += provider_inserted;
-        ascii_loaded |= provider_inserted > 0 && file.ends_with("font/ascii.png");
+        ascii_loaded |= provider_inserted > 0 && is_ascii_png;
     }
     (inserted, ascii_loaded)
 }

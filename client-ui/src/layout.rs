@@ -1513,7 +1513,7 @@ fn title(ctx: &mut Ctx) {
     ctx.tr_btn(
         WidgetId::TitleMods,
         lr(x, y3, half, bh),
-        "Mods&Packs",
+        "Mods & Packs",
         "Modとパック",
     );
     ctx.tr_btn(
@@ -1603,8 +1603,9 @@ fn icon_btn(
     ctx.btn(id, r, "");
     let sw = 15.min(r.w as i32);
     let sh = 15.min(r.h as i32);
-    let ix = r.x + (r.w as i32 - sw) / 2;
-    let iy = r.y + (r.h as i32 - sh) / 2;
+    // Vanilla `SpriteIconButton$CenteredIcon`: `x + w/2 - sw/2` (+3 inside 20×20).
+    let ix = r.x + r.w as i32 / 2 - sw / 2;
+    let iy = r.y + r.h as i32 / 2 - sh / 2;
     if !ctx.hud_sprite(sprite_key, ix, iy, sw, sh) {
         let (tx, ty) = ctx.centered_in(r.x + r.w as i32 / 2, r.y, r.h as i32, fallback_label, 1);
         ctx.text(tx, ty, 1, pal::TEXT, fallback_label);
@@ -4433,7 +4434,6 @@ fn settings_grid_footer(ctx: &mut Ctx) {
                 label,
                 true,
             );
-            ctx.border(x, footer_y, w, OPT_H, pal::ACCENT);
         }
     }
     settings_vanilla_done(ctx);

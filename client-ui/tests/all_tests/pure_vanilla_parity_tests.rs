@@ -1290,3 +1290,25 @@ fn actionbar_sits_at_the_vanilla_h_68() {
         "the old h - 66 slot must stay empty"
     );
 }
+
+#[test]
+fn narrow_vanilla_metrics_never_push_builtin_glyphs_into_next_char() {
+    use megu_client_ui::draw::{
+        clear_text_metrics, install_text_metrics, rasterize_draw_list, TextMetrics, UiColor,
+        UiDrawList,
+    };
+    // Mojang `ascii.png` puts `'i'` and `'.'` at col 0 with advance 2, while
+    // built-in `FONT_8X8` puts them at col 2. Painting `"i."` under Vanilla
+    // metrics without an external sheet must keep `'i'` inside x=0..2 and `'.'`
+    // inside x=2..4 instead of shifting both +2 px onto the following glyph.
+    install_text_metrics(TextMetrics::vanilla().with_advance('i', 2).with_advance('.', 2));
+    let mut list = UiDrawList::new();
+    list.text(0, 0, 1, UiColor::rgb(255, 255, 255), "i.");
+    let rgba = rasterize_draw_list(8, 8, &list);
+    clear_text_metrics();
+
+    let col_lit = |x: usize| (0..8usize).any(|y| rgba[(y * 8 + x) * 4 + 3] > 0);
+    assert!(col_lit(0), "'i' must ink inside its own 0..2 advance box");
+    assert!(col_lit(2), "'.' must ink inside its own 2..4 advance box");
+    assert!(!col_lit(4), "neither narrow glyph may overflow into x >= 4");
+}

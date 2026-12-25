@@ -256,10 +256,13 @@ fn rotate_panorama_ray(camera_ray: vec3<f32>) -> vec3<f32> {
     let sin_pitch = panorama.rotation.z;
     let cos_pitch = panorama.rotation.w;
 
+    // Positive pitch tilts the forward `-Z` view ray downward toward `-Y`
+    // (matching Vanilla `CubeMap.render`'s `rotationX(PI)` + `rotateX(+10°)`
+    // downward camera view of the panorama).
     let pitched = vec3<f32>(
         camera_ray.x,
-        camera_ray.y * cos_pitch - camera_ray.z * sin_pitch,
-        camera_ray.y * sin_pitch + camera_ray.z * cos_pitch,
+        camera_ray.y * cos_pitch + camera_ray.z * sin_pitch,
+        -camera_ray.y * sin_pitch + camera_ray.z * cos_pitch,
     );
     return vec3<f32>(
         pitched.x * cos_yaw - pitched.z * sin_yaw,

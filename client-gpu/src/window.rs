@@ -6339,10 +6339,8 @@ impl GpuApp {
         self.vanilla_official_extras = None;
         if let Some(active) = self.active.as_mut() {
             active.title_branding_frame = None;
-            active.renderer.set_title_branding(
-                self.title_branding.logo.as_ref(),
-                self.title_branding.edition.as_ref(),
-            );
+            let b = &self.title_branding;
+            active.renderer.set_title_branding_filtered(b.logo.as_ref(), b.logo_blur, b.edition.as_ref(), b.edition_blur);
         }
     }
 
@@ -14587,10 +14585,8 @@ impl GpuApp {
         // textures (wordmark + patched edition strip); the CPU copies
         // stay resident in `title_branding` for a later surface loss.
         if self.title_branding.has_banner() {
-            active.renderer.set_title_branding(
-                self.title_branding.logo.as_ref(),
-                self.title_branding.edition.as_ref(),
-            );
+            let b = &self.title_branding;
+            active.renderer.set_title_branding_filtered(b.logo.as_ref(), b.logo_blur, b.edition.as_ref(), b.edition_blur);
         }
         if self.live.is_none() {
             let scene = build_demo_scene(self.camera.position);

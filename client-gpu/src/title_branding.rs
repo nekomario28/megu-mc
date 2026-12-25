@@ -42,13 +42,19 @@ use crate::vanilla_jar::{check_png_budget, read_bounded_file, MAX_DECODED_RGBA_B
 
 /// Archive member carrying the main title wordmark.
 const JAR_TITLE_LOGO: &str = "assets/minecraft/textures/gui/title/minecraft.png";
+/// Optional `.mcmeta` sidecar controlling `texture.blur` on `minecraft.png`.
+const JAR_TITLE_LOGO_MCMETA: &str = "assets/minecraft/textures/gui/title/minecraft.png.mcmeta";
 /// Archive member carrying the `* EDITION` banner strip.
 const JAR_TITLE_EDITION: &str = "assets/minecraft/textures/gui/title/edition.png";
+/// Optional `.mcmeta` sidecar controlling `texture.blur` on `edition.png`.
+const JAR_TITLE_EDITION_MCMETA: &str = "assets/minecraft/textures/gui/title/edition.png.mcmeta";
 const LOGO_SIZE: (u32, u32) = (256, 44);
 const EDITION_SIZE: (u32, u32) = (128, 14);
 
 /// Per-entry materialization cap (same bound `vanilla_jar` enforces).
 const MAX_TITLE_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+/// `.mcmeta` sidecar size cap (Vanilla sidecars are ~40 bytes).
+const MAX_MCMETA_BYTES: usize = 16 * 1024;
 /// Splash text cap — a hostile `splashes.txt` cannot stall boot.
 const MAX_SPLASH_BYTES: usize = 256 * 1024;
 /// Merged splash-pool entry cap.
@@ -74,9 +80,34 @@ fn is_splashes_entry(name: &str) -> bool {
     name.starts_with("assets/") && name.ends_with("/texts/splashes.txt") && !name.contains("..")
 }
 
-/// One of the three title members (or a namespaced splash pool).
+/// One of the title banner members (PNGs, `.mcmeta` sidecars, or splash pools).
 fn is_title_entry(name: &str) -> bool {
-    name == JAR_TITLE_LOGO || name == JAR_TITLE_EDITION || is_splashes_entry(name)
+    name == JAR_TITLE_LOGO
+        || name == JAR_TITLE_LOGO_MCMETA
+        || name == JAR_TITLE_EDITION
+        || name == JAR_TITLE_EDITION_MCMETA
+        || is_splashes_entry(name)
+}
+
+/// Parse Vanilla `TextureMetadataSection` (`{"texture":{"blur":true}}`) from a
+/// `.mcmeta` sidecar. Returns `false` when absent or malformed — matching
+/// Vanilla's default nearest filtering.
+fn parse_texture_blur_mcmeta(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_depth: 8,
+        max_nodes: 256,
+        max_bytes: MAX_MCMETA_BYTES,
+    };
+    let Ok(root) = megu_core::json::parse_json_with_limits(text, limits, true) else {
+        return false;
+    };
+    root.get("texture")
+        .and_then(|t| t.get("blur"))
+        .and_then(megu_core::json::JsonValue::as_bool)
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -818,9 +849,15 @@ pub struct TitleBrandingAssets {
     /// `minecraft.png` wordmark, decoded RGBA. `None` without a JAR or
     /// on any decode failure.
     pub logo: Option<RgbaImage>,
+    /// Vanilla `minecraft.png.mcmeta` `texture.blur` flag (`true` → linear
+    /// filtering when downscaling the 1024×176 HD wordmark).
+    pub logo_blur: bool,
     /// `edition.png` after [`patch_edition_banner_to_megu`]. `None`
     /// without a JAR or when the patch failed closed.
     pub edition: Option<RgbaImage>,
+    /// Vanilla `edition.png.mcmeta` `texture.blur` flag (`true` → linear
+    /// filtering when downscaling the 512×56 HD edition strip).
+    pub edition_blur: bool,
     /// Patching metrics for observability/tests.
     pub edition_patch: Option<EditionPatchReport>,
     /// Merged splash pool: client-JAR splashes, then mod-JAR splashes,
@@ -963,6 +1000,8 @@ fn load_client_jar_entries(index: &LazyZipIndex, out: &mut TitleBrandingAssets) 
     for meta in index.entries() {
         let cap = if is_splashes_entry(&meta.name) {
             MAX_SPLASH_BYTES
+        } else if meta.name == JAR_TITLE_LOGO_MCMETA || meta.name == JAR_TITLE_EDITION_MCMETA {
+            MAX_MCMETA_BYTES
         } else {
             MAX_TITLE_ENTRY_BYTES
         };
@@ -978,6 +1017,8 @@ fn load_client_jar_entries(index: &LazyZipIndex, out: &mut TitleBrandingAssets) 
                             .notes
                             .push(format!("{}: logo PNG rejected: {reason}", meta.name)),
                     }
+                } else if meta.name == JAR_TITLE_LOGO_MCMETA {
+                    out.logo_blur = parse_texture_blur_mcmeta(&bytes);
                 } else if meta.name == JAR_TITLE_EDITION {
                     match RgbaImage::decode_png(&bytes) {
                         Ok(mut img) => {
@@ -1006,6 +1047,8 @@ fn load_client_jar_entries(index: &LazyZipIndex, out: &mut TitleBrandingAssets) 
                             .notes
                             .push(format!("{}: edition PNG rejected: {reason}", meta.name)),
                     }
+                } else if meta.name == JAR_TITLE_EDITION_MCMETA {
+                    out.edition_blur = parse_texture_blur_mcmeta(&bytes);
                 } else {
                     parse_splashes(&bytes, &mut out.splashes, &mut out.notes, &meta.name);
                 }
@@ -1242,12 +1285,22 @@ pub fn title_brand_layout(screen_w: u32, screen_h: u32, gui_scale: u32) -> Title
     let logo_h = LOGO_SIZE.1 as f32 * scale;
     let ed_w = EDITION_SIZE.0 as f32 * scale;
     let ed_h = EDITION_SIZE.1 as f32 * scale;
-    let logo_x = (screen_w as f32 - logo_w) / 2.0;
-    let ed_x = (screen_w as f32 - ed_w) / 2.0;
+    // Vanilla `LogoRenderer.renderLogo` (`fjd.a` offsets 22–29, 67–73):
+    // integer GUI-pixel centering `guiWidth / 2 - 128` and `guiWidth / 2 - 64`
+    // so odd logical widths (e.g. 427 at 1280×720 scale 3) align with the
+    // button column `cx = guiWidth / 2`.
+    let logical_w = screen_w.div_ceil(gui_scale) as i32;
+    let (logo_x, ed_x) = if (scale - gui_px).abs() < 1e-4 {
+        (
+            (logical_w / 2 - (LOGO_SIZE.0 / 2) as i32) as f32 * gui_px,
+            (logical_w / 2 - (EDITION_SIZE.0 / 2) as i32) as f32 * gui_px,
+        )
+    } else {
+        ((screen_w as f32 - logo_w) / 2.0, (screen_w as f32 - ed_w) / 2.0)
+    };
     // `fjd.a(fhz,int,float,int)` offsets 75–83: `y = offset + 44 - 7`.
     let ed_y = top + (LOGO_SIZE.1 - EDITION_LOGO_OVERLAP) as f32 * scale;
     // `fjq.a` offsets 7–20: translate to `(guiWidth / 2 + 123, 69)` GUI px.
-    let logical_w = (screen_w / gui_scale) as i32;
     TitleBrandLayout {
         logo_rect: [logo_x, top, logo_w, logo_h],
         edition_rect: [ed_x, ed_y, ed_w, ed_h],
@@ -1342,5 +1395,13 @@ mod tests {
             .expect("AboutMegu screen produces branding summary");
         assert!(summary.contains("MEGU EDITION"));
         assert!(summary.contains("fallback-banner"));
+    }
+
+    #[test]
+    fn texture_blur_mcmeta_parses_vanilla_flag() {
+        assert!(parse_texture_blur_mcmeta(br#"{"texture":{"blur":true}}"#));
+        assert!(!parse_texture_blur_mcmeta(br#"{"texture":{"blur":false}}"#));
+        assert!(!parse_texture_blur_mcmeta(br#"{"texture":{}}"#));
+        assert!(!parse_texture_blur_mcmeta(b"not json"));
     }
 }

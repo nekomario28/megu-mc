@@ -1642,9 +1642,9 @@ fn ascii_glyph_with(c: char, metrics: Option<&TextMetrics>) -> Option<AsciiGlyph
     let external = crate::font_cjk::external_ascii_glyph(c);
     let bitmap = external.unwrap_or(FONT_8X8[c as usize - ' ' as usize]);
     let (left, width) = ascii_ink_bounds(&bitmap);
-    // A Vanilla bitmap advance counts the glyph's leading gutter plus one
-    // pixel of spacing, so its ink keeps that bearing inside the cell. Without
-    // a table the ink-derived estimate below owns both the pen and the paint.
+    // Keep leading gutter only when `left + width <= adv` so a narrower
+    // external Vanilla metric (e.g. `2` for col-0 `'i'`/`.`) cannot push
+    // built-in `FONT_8X8` ink (col 2) on top of the following glyph.
     let metric = metrics.and_then(|metrics| metrics.advance(c));
     Some(AsciiGlyph {
         bitmap,
@@ -1652,7 +1652,7 @@ fn ascii_glyph_with(c: char, metrics: Option<&TextMetrics>) -> Option<AsciiGlyph
         left,
         width,
         advance: metric.unwrap_or_else(|| estimated_ascii_advance(c, width)),
-        bearing: if metric.is_some() { left } else { 0 },
+        bearing: if metric.is_some_and(|adv| left + width <= adv) { left } else { 0 },
     })
 }
 
@@ -4926,8 +4926,7 @@ mod tests {
         cjk.text_shadowed(0, 0, 4, UiColor::rgb(255, 255, 255), "一");
         let mesh = tessellate_draw_list(128, 64, &cjk);
         let min_origin = |is_shadow: bool| {
-            mesh.vertices
-                .chunks_exact(4)
+            mesh.vertices.as_chunks::<4>().0.iter()
                 .filter(|q| (q[0].color[0] < 0.5) == is_shadow)
                 .map(|q| (q[0].position[0].round() as i32, q[0].position[1].round() as i32))
                 .fold((i32::MAX, i32::MAX), |(ax, ay), (bx, by)| (ax.min(bx), ay.min(by)))

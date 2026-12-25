@@ -60,8 +60,10 @@ use megu_client_gpu::renderer::{
     gpu_device_for_test, write_rgba_png, FirstPersonViewmodel, GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::title_branding::{
-    load_title_branding_from_jar, splash_transform, title_brand_layout,
+    load_title_branding_from_jar, load_title_panorama_assets, splash_transform, title_brand_layout,
+    SPLASH_TEXT_Y_OFFSET,
 };
+use megu_client_gpu::panorama_pass::vanilla_panorama_angles;
 use megu_client_gpu::vanilla_bootstrap::{
     discover_local_assets_dir, discover_local_vanilla_jar, is_valid_jar_candidate,
 };
@@ -74,8 +76,9 @@ use megu_client_gpu::{build_demo_scene, Camera};
 use megu_client_mesh::RenderBackendPreference;
 use megu_core::ui_contract::SpriteId;
 use megu_ui::draw::{
-    rasterize_draw_list_with_atlas, text_width, GuiSpriteAtlas, GuiSpriteEntry, UiCommand,
-    UiDrawList, UiRect,
+    build_font_atlas, font_atlas, install_font_atlas, rasterize_draw_list_with_atlas,
+    tessellate_draw_list, tessellate_draw_list_full, text_width, GuiSpriteAtlas, GuiSpriteEntry,
+    ItemIconAtlas, UiColor, UiCommand, UiDrawList, UiRect,
 };
 use megu_ui::hud_widgets::{F3DebugOverlay, DEBUG_BACK, DEBUG_EDGE, DEBUG_TEXT};
 use megu_ui::state::{
@@ -265,11 +268,8 @@ fn ensure_local_vanilla_fonts(paths: &SessionPaths) {
     INIT.call_once(|| {
         if let Some(atlas) = megu_client_gpu::vanilla_font::try_load_local_minecraft_fonts(paths) {
             megu_ui::font_cjk::install_external_font(atlas);
-        }
-        let chain = megu_client_gpu::vanilla_bootstrap::AssetPackChain::for_session(paths);
-        if let Some(def) = megu_client_gpu::vanilla_font::load_vanilla_font_definition(&chain) {
-            let metrics = megu_client_gpu::vanilla_font::compute_vanilla_font_metrics(&def, &chain);
-            let _ = metrics.install_text_metrics();
+            let sheet = build_font_atlas();
+            install_font_atlas(sheet);
         }
     });
 }
@@ -1275,4 +1275,158 @@ fn smoke_05_gpu_first_person_right_hand_and_terrain() {
     );
 
     dump_png("smoke_05_fp_hand_terrain.png", GPU_W, GPU_H, &arm_on);
+}
+
+// ---------------------------------------------------------------------------
+// smoke_06 — real GPU: full 1280×720 Title Screen (EN/JA) & Options (blurred panorama)
+// ---------------------------------------------------------------------------
+
+fn strip_builtin_title_wordmark(list: &mut UiDrawList) {
+    list.commands.retain(|cmd| {
+        !matches!(
+            cmd,
+            UiCommand::Text { text, .. }
+                if matches!(text.as_str(), "MINECRAFT" | "MEGU EDITION")
+        )
+    });
+}
+
+#[test]
+fn smoke_06_gpu_title_and_options_vanilla_parity() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let paths = session_paths();
+    let jar = client_jar();
+    let (atlas, jar_gui) = sprite_atlas(jar.as_deref());
+
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.set_visual_style(VisualStylePreset::Vanilla);
+    renderer.upload_font_atlas(&font_atlas());
+    renderer.upload_gui_sprite_atlas(&atlas);
+
+    let panorama_assets = load_title_panorama_assets(&paths, jar.as_deref(), &[]);
+    let has_panorama = panorama_assets.has_panorama()
+        && renderer.upload_title_panorama(&panorama_assets, None);
+    let (yaw, pitch) = vanilla_panorama_angles(0.0);
+    renderer.set_title_panorama_state(has_panorama, yaw, pitch, 1.0);
+
+    let branding = jar.as_deref().map_or_else(
+        megu_client_gpu::title_branding::TitleBrandingAssets::fallback,
+        |j| load_title_branding_from_jar(j, &[]),
+    );
+    if jar.is_some() {
+        assert!(
+            branding.logo_blur && branding.edition_blur,
+            "Vanilla 1.21.1 minecraft.png.mcmeta and edition.png.mcmeta declare blur=true"
+        );
+    }
+    renderer.set_title_branding_filtered(
+        branding.logo.as_ref(),
+        branding.logo_blur,
+        branding.edition.as_ref(),
+        branding.edition_blur,
+    );
+
+    let icons = ItemIconAtlas::default();
+    let camera = Camera::default();
+    let fades = ChunkFadeTracker::new();
+
+    // 1. Real GPU English Title Screen (1280×720, scale 3)
+    let mut ui = UiState::new();
+    ui.title_panorama_active = has_panorama;
+    let scale = ui.effective_scale(H);
+    let mut list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut list, Some(&atlas));
+    if branding.has_banner() {
+        strip_builtin_title_wordmark(&mut list);
+        let brand = title_brand_layout(W, H, scale);
+        let splash = branding.select_splash(7);
+        let text_px = text_width(splash, 1);
+        let mut splash_list = UiDrawList::new();
+        splash_list.text_shadowed_str(
+            -((text_px / 2) as i32 * scale as i32),
+            SPLASH_TEXT_Y_OFFSET * scale as i32,
+            scale,
+            UiColor::rgb(255, 255, 0),
+            splash,
+        );
+        let mut splash_mesh = tessellate_draw_list(W, H, &splash_list);
+        let transform =
+            splash_transform([brand.splash_anchor_x as f32, brand.splash_y as f32], text_px, 0);
+        for v in &mut splash_mesh.vertices {
+            v.position = transform.apply(v.position);
+        }
+        renderer.update_title_branding(
+            Some(brand.logo_rect),
+            Some(brand.edition_rect),
+            Some(&splash_mesh),
+        );
+    }
+    let ui_mesh = tessellate_draw_list_full(W, H, &list, &icons, &atlas);
+    renderer.update_ui_mesh(W, H, &ui_mesh);
+    renderer.set_menu_blur(false, 0);
+    let title_en = capture(&mut renderer, &camera, &fades, W, H);
+    dump_png("smoke_06_gpu_title_en.png", W, H, &title_en);
+
+    if has_panorama {
+        // Panorama must produce rich multi-tone background in the top-left sky/chamber corner.
+        let corner_tones = distinct_colors(&title_en, W, H, UiRect::new(0, 0, 200, 120));
+        assert!(
+            corner_tones >= 64,
+            "GPU title panorama corner painted only {corner_tones} distinct colours"
+        );
+    }
+    if branding.has_banner() {
+        // Yellow tilted splash pixels must appear around the splash anchor.
+        let yellow_px = count_matching(&title_en, |px| px[0] > 210 && px[1] > 210 && px[2] < 40);
+        assert!(
+            yellow_px >= 80,
+            "GPU title screen painted only {yellow_px} yellow splash pixels"
+        );
+    }
+    if jar_gui {
+        let edges = count_crisp_edges(&title_en, W, H, 60.0);
+        assert!(edges > 2_000, "GPU title screen has too few crisp edges: {edges}");
+    }
+
+    // 2. Real GPU Japanese Title Screen (1280×720)
+    ui.set_locale_code("ja_jp");
+    if let Some(table) = load_session_ui_translations(&paths, "ja_jp") {
+        ui.set_translations(table);
+    }
+    let mut ja_list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut ja_list, Some(&atlas));
+    if branding.has_banner() {
+        strip_builtin_title_wordmark(&mut ja_list);
+    }
+    let ja_mesh = tessellate_draw_list_full(W, H, &ja_list, &icons, &atlas);
+    renderer.update_ui_mesh(W, H, &ja_mesh);
+    let title_ja = capture(&mut renderer, &camera, &fades, W, H);
+    dump_png("smoke_06_gpu_title_ja.png", W, H, &title_ja);
+
+    // 3. Real GPU Japanese Options Screen with BLURRED Trial Chambers panorama
+    ui.screen = Screen::Settings(SettingsTab::Video);
+    ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
+    renderer.update_title_branding(None, None, None);
+    let mut opt_list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(W, H, &mut opt_list, Some(&atlas));
+    let opt_mesh = tessellate_draw_list_full(W, H, &opt_list, &icons, &atlas);
+    renderer.update_ui_mesh(W, H, &opt_mesh);
+
+    renderer.set_menu_blur(false, 0);
+    let opt_sharp = capture(&mut renderer, &camera, &fades, W, H);
+    renderer.set_menu_blur(true, 5);
+    let opt_blurred = capture(&mut renderer, &camera, &fades, W, H);
+    dump_png("smoke_06_gpu_options_ja.png", W, H, &opt_blurred);
+
+    if has_panorama {
+        // MenuBlur must visibly blur the Trial Chambers panorama behind Options.
+        let bg_diff = diff_in_rect(&opt_sharp, &opt_blurred, W, UiRect::new(0, 0, 180, 140), 4);
+        assert!(
+            bg_diff > 1_000,
+            "Options MenuBlur over panorama changed only {bg_diff} background pixels — \
+             panorama blur bypass regression"
+        );
+    }
 }
