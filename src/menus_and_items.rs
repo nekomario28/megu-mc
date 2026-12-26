@@ -769,6 +769,7 @@ fn tool_dig_speed(held: &Stack, block: i64) -> f32 {
     )
 }
 
+#[cfg(test)]
 fn dig_seconds(block: i64, held: &Stack) -> Option<f32> {
     let h = block_hardness(block);
     if h < 0.0 {
@@ -22783,6 +22784,7 @@ fn live_slot_click(
 /// One `PICKUP_ALL` take: `Slot.safeTake` bounded by the room left in the
 /// carried stack. The first pass skips full stacks so a gather tops up partial
 /// ones before it empties a full one, which is `doClick`'s two-pass loop.
+#[cfg(test)]
 fn pickup_all_take(target: &mut Stack, cursor: &mut Stack, full_pass: bool) -> bool {
     if target.1 == 0 || cursor.1 == 0 || target.0 != cursor.0 || target.2 != cursor.2 {
         return false;
@@ -22809,6 +22811,7 @@ fn pickup_all_take(target: &mut Stack, cursor: &mut Stack, full_pass: bool) -> b
 /// `doClick`'s `PICKUP_ALL` arm: a double-click gathers every stack matching the
 /// carried one into the cursor. `button == 0` walks the menu slots and then the
 /// player inventory forwards, `button == 1` walks both backwards.
+#[cfg(test)]
 fn pickup_all_into_cursor(
     menu_slots: &mut [&mut Stack],
     inventory: &mut HashMap<i16, Stack>,

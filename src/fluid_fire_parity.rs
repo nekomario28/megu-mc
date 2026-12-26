@@ -155,11 +155,230 @@ pub(crate) fn lava_sched_result(
             .insert((dim, x, y, z), (due, 0));
         return;
     }
-    if dim == DimId::Overworld {
-        sched_result(x, y, z, did_work);
-    } else {
-        sched_result_dim(dim, x, y, z, did_work);
+    sched_result_dim(dim, x, y, z, did_work);
+}
+
+/// Outcome of one shared fluid-cell step. The caller owns the queue loop and
+/// only needs to know whether the cell should come back on a later invocation.
+pub(crate) enum FluidStepOutcome {
+    /// The cell is no longer fluid (or decayed to air); its index entry is
+    /// already dropped and it must not be re-queued.
+    Removed,
+    /// Lava solidified on contact; the result was recorded and it must not be
+    /// re-queued.
+    Settled,
+    /// The visit finished; re-queue the cell for its next due time.
+    Requeue,
+}
+
+/// Shared Vanilla 1.21.1 water-cell tick for every dimension. The Overworld and
+/// per-dimension tickers both drain their own queues and delegate the whole
+/// `FlowingFluid.tick` cell body here, so the two copies can never drift.
+pub(crate) fn step_water_cell(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> FluidStepOutcome {
+    let solid_for = |lava: u32| {
+        let name = if fluid_cell_level(reg, lava, "minecraft:lava") == Some(0) {
+            "minecraft:obsidian"
+        } else {
+            "minecraft:cobblestone"
+        };
+        block_state_named(reg, name)
+    };
+    let read = |bx: i32, by: i32, bz: i32| block_at_dim(dim, bx, by, bz);
+    let st = block_at_dim(dim, x, y, z);
+    let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
+        unregister_fluid_cell(dim, flowing_fluid::Kind::Water, x, y, z);
+        return FluidStepOutcome::Removed;
+    };
+    if lvl > 0 {
+        match recompute_fluid_flowing_level(
+            reg,
+            flowing_fluid::Kind::Water,
+            1,
+            source_conversion_enabled(flowing_fluid::Kind::Water),
+            x,
+            y,
+            z,
+            read,
+        ) {
+            None => {
+                set_block_dim(dim, x, y, z, 0);
+                note_block_update_dim(dim, x, y, z, 0);
+                unregister_fluid_cell(dim, flowing_fluid::Kind::Water, x, y, z);
+                return FluidStepOutcome::Removed;
+            }
+            Some(next_lvl) if next_lvl != lvl => {
+                let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
+                    set_block_dim(dim, x, y, z, nst);
+                    note_block_update_dim(dim, x, y, z, nst);
+                }
+                sched_result_dim(dim, x, y, z, true);
+                if weakening {
+                    return FluidStepOutcome::Requeue;
+                }
+                lvl = next_lvl;
+            }
+            Some(_) => {}
+        }
     }
+    let below = block_at_dim(dim, x, y - 1, z);
+    if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
+        if let Some(st) = solid_for(below) {
+            set_block_dim(dim, x, y - 1, z, st);
+            note_block_update_dim(dim, x, y - 1, z, st);
+        }
+        sched_result_dim(dim, x, y, z, true);
+        return FluidStepOutcome::Requeue;
+    }
+    if water_intoable(below) {
+        // Falls downward as the level-8 falling water sheet.
+        wash_away_dim(dim, x, y - 1, z);
+        if let Some(falling) = fluid_cell_state(reg, "minecraft:water", 8) {
+            set_block_dim(dim, x, y - 1, z, falling);
+            note_block_update_dim(dim, x, y - 1, z, falling);
+        }
+        sched_result_dim(dim, x, y, z, true);
+        return FluidStepOutcome::Requeue;
+    }
+    if lvl > 0 && fluid_cell_level(reg, below, "minecraft:water").is_some() {
+        // Vanilla `FlowingFluid.spread`: flowing water over a drop/water hole
+        // pours straight down instead of spreading horizontally past the step-down.
+        sched_result_dim(dim, x, y, z, false);
+        return FluidStepOutcome::Requeue;
+    }
+    let Some(next_lvl) = fluid_side_spread_level(lvl, 1) else {
+        sched_result_dim(dim, x, y, z, false);
+        return FluidStepOutcome::Requeue;
+    };
+    let read_dim = |bx: i32, by: i32, bz: i32| block_at_dim(dim, bx, by, bz);
+    let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &read_dim);
+    let mut spread = false;
+    for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
+        let cst = block_at_dim(dim, x + dx, y, z + dz);
+        if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
+            // Water flowing into lava: source -> obsidian, flowing -> cobble.
+            if let Some(st) = solid_for(cst) {
+                set_block_dim(dim, x + dx, y, z + dz, st);
+                note_block_update_dim(dim, x + dx, y, z + dz, st);
+            }
+            spread = true;
+            continue;
+        }
+        if (dir_mask & (1 << idx)) == 0 {
+            continue;
+        }
+        if water_intoable(cst) {
+            wash_away_dim(dim, x + dx, y, z + dz);
+            if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
+                set_block_dim(dim, x + dx, y, z + dz, nst);
+                note_block_update_dim(dim, x + dx, y, z + dz, nst);
+            }
+            spread = true;
+        }
+    }
+    sched_result_dim(dim, x, y, z, spread);
+    FluidStepOutcome::Requeue
+}
+
+/// Shared Vanilla 1.21.1 lava-cell tick for every dimension. Both the
+/// Overworld and per-dimension lava tickers call this exact function; only the
+/// queue/dimension cadence lives in the caller.
+pub(crate) fn step_lava_cell(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> FluidStepOutcome {
+    let st = block_at_dim(dim, x, y, z);
+    let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
+        unregister_fluid_cell(dim, flowing_fluid::Kind::Lava, x, y, z);
+        return FluidStepOutcome::Removed;
+    };
+    if solidify_liquid_target_dim(dim, x, y, z, lvl) {
+        lava_sched_result(dim, x, y, z, true, false);
+        return FluidStepOutcome::Settled;
+    }
+    let mut self_rising = false;
+    let ultra_warm = dim_ultrawarm(dim);
+    let drop_off = u32::from(flowing_fluid::lava_drop_off(ultra_warm));
+    if lvl > 0 {
+        let read = |bx: i32, by: i32, bz: i32| block_at_dim(dim, bx, by, bz);
+        match lava_recompute_flowing_level(reg, ultra_warm, x, y, z, read) {
+            None => {
+                set_block_dim(dim, x, y, z, 0);
+                note_block_update_dim(dim, x, y, z, 0);
+                unregister_fluid_cell(dim, flowing_fluid::Kind::Lava, x, y, z);
+                return FluidStepOutcome::Removed;
+            }
+            Some(next_lvl) if next_lvl != lvl => {
+                let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
+                self_rising = lava_height_rises(lvl, next_lvl);
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
+                    set_block_dim(dim, x, y, z, nst);
+                    note_block_update_dim(dim, x, y, z, nst);
+                }
+                if weakening {
+                    lava_sched_result(dim, x, y, z, true, self_rising);
+                    return FluidStepOutcome::Requeue;
+                }
+                lvl = next_lvl;
+            }
+            Some(_) => {}
+        }
+    }
+    let below = block_at_dim(dim, x, y - 1, z);
+    if fluid_cell_level(reg, below, "minecraft:water").is_some() {
+        // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down onto
+        // a water `LiquidBlock` converts the water block into `minecraft:stone`.
+        if let Some(stone) = block_state_named(reg, "minecraft:stone") {
+            set_block_dim(dim, x, y - 1, z, stone);
+            note_block_update_dim(dim, x, y - 1, z, stone);
+        }
+        lava_sched_result(dim, x, y, z, true, self_rising);
+        return FluidStepOutcome::Requeue;
+    }
+    if water_intoable(below) {
+        if !solidify_liquid_target_dim(dim, x, y - 1, z, 8) {
+            wash_away_dim(dim, x, y - 1, z);
+            if let Some(falling) = fluid_cell_state(reg, "minecraft:lava", 8) {
+                set_block_dim(dim, x, y - 1, z, falling);
+                note_block_update_dim(dim, x, y - 1, z, falling);
+            }
+        }
+        lava_sched_result(dim, x, y, z, true, self_rising);
+        return FluidStepOutcome::Requeue;
+    }
+    if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
+        lava_sched_result(dim, x, y, z, self_rising, self_rising);
+        return FluidStepOutcome::Requeue;
+    }
+    let Some(next_lvl) = fluid_side_spread_level(lvl, drop_off) else {
+        lava_sched_result(dim, x, y, z, self_rising, self_rising);
+        return FluidStepOutcome::Requeue;
+    };
+    let read_dim = |bx: i32, by: i32, bz: i32| block_at_dim(dim, bx, by, bz);
+    let dir_mask = fluid_spread_dir_mask(
+        reg,
+        "minecraft:lava",
+        x,
+        y,
+        z,
+        flowing_fluid::lava_slope_find_distance(ultra_warm),
+        &read_dim,
+    );
+    let mut spread = false;
+    for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
+        if (dir_mask & (1 << idx)) == 0 {
+            continue;
+        }
+        if water_intoable(block_at_dim(dim, x + dx, y, z + dz)) {
+            if !solidify_liquid_target_dim(dim, x + dx, y, z + dz, next_lvl) {
+                wash_away_dim(dim, x + dx, y, z + dz);
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
+                    set_block_dim(dim, x + dx, y, z + dz, nst);
+                    note_block_update_dim(dim, x + dx, y, z + dz, nst);
+                }
+            }
+            spread = true;
+        }
+    }
+    lava_sched_result(dim, x, y, z, spread || self_rising, self_rising);
+    FluidStepOutcome::Requeue
 }
 
 /// `LiquidBlock.POSSIBLE_FLOW_DIRECTIONS` is

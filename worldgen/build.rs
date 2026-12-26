@@ -3,9 +3,7 @@
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(megu_vanilla_data)");
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir
-        .parent()
-        .expect("worldgen crate sits one directory below workspace root");
+    let root = manifest_dir.parent().unwrap_or(manifest_dir.as_path());
     println!("cargo:rustc-env=MEGU_REPO_ROOT={}", root.display());
     if root.join("assets/block_states_1211.json").is_file()
         && root.join("datapacks/vanilla").is_dir()

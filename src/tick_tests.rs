@@ -248,26 +248,6 @@ impl std::ops::Drop for RuntimeRegistrySnapshot {
 
 #[cfg(megu_vanilla_data)]
 #[test]
-fn d1_nether_crop_growth_writes_only_its_dimension() {
-    let _guard = world_guard();
-    crate::test_support::require_vanilla_data();
-    let _world = WorldSnapshot::take();
-    let _runtime = RuntimeRegistrySnapshot::take();
-    let (x, y, z) = (0, 70, 0);
-    set_block_dim(DimId::Overworld, x, y, z, 1);
-    set_block_dim(DimId::Nether, x, y, z, 4278);
-    crops().lock().unwrap_or_else(|e| e.into_inner()).insert((DimId::Nether, x, y, z), 0);
-
-    // y ^ tick is zero here, so this crop is due immediately.
-    grow_crops(y as u64, |_, _| true);
-
-    assert_eq!(block_at_dim(DimId::Nether, x, y, z), 4279);
-    assert_eq!(block_at_dim(DimId::Overworld, x, y, z), 1);
-    assert_eq!(crops().lock().unwrap_or_else(|e| e.into_inner()).get(&(DimId::Nether, x, y, z)), Some(&1));
-}
-
-#[cfg(megu_vanilla_data)]
-#[test]
 fn d1_reload_saved_drop_eid_does_not_collide_with_mob() {
     let _guard = world_guard();
     crate::test_support::require_vanilla_data();
@@ -2927,12 +2907,6 @@ fn stored_tick_durations_match_the_vanilla_game_tick_values() {
 
 #[test]
 fn per_tick_rates_keep_the_same_chance_per_real_second() {
-    // A per-tick probability is not an interval: the denominator has to scale
-    // WITH ticks per second so the chance per real second is unchanged.
-    // Crop growth keeps its current 1/30 per second at any cadence.
-    assert_eq!(CROP_GROWTH_DENOMINATOR, 600); // 120 at 4TPS, 600 at 20TPS
-    assert_eq!(CROP_GROWTH_DENOMINATOR * TICK_MS, 30 * 1000);
-    assert_eq!(TICKS_PER_SECOND as u64 * 30, CROP_GROWTH_DENOMINATOR);
     // Every recurring schedule and one-shot life that used to be a tick literal
     // now names its vanilla game-tick value. Each must keep both its previous
     // server-tick literal and its real-time spacing.

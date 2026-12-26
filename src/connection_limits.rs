@@ -23,6 +23,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 type CachedChunkLookup = (Arc<[u8]>, Vec<((i32, i32, i32), u8)>);
 
 /// A cache probe result; `Plain` means deflate it outside the cache mutex.
@@ -498,6 +499,7 @@ fn plain_frame(body: &[u8]) -> Vec<u8> {
 
 /// The body inside a `plain_frame` (the frames this cache builds; `plain` is
 /// `varint(len)` + body).
+#[cfg(test)]
 fn body_of_frame(plain: &[u8]) -> &[u8] {
     let mut rest = plain;
     let _ = crate::read_protocol_i32(&mut rest);
@@ -680,6 +682,7 @@ impl ChunkPacketCache {
     }
 
     /// Ready hits only (plain frames need [`Self::lookup_frame`] off-lock).
+    #[cfg(test)]
     pub(crate) fn frame(
         &mut self,
         generation: u64,

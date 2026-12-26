@@ -1207,7 +1207,7 @@ fn live_catchup_crops(cx: i32, cz: i32, delta: u64) {
         let grown = live_mod_lazy_catchup_growth(
             *age,
             7,
-            1.0 / CROP_GROWTH_DENOMINATOR as f64,
+            3.0 / 4096.0, // Vanilla CropBlock random-tick base probability
             delta,
             seed,
         );

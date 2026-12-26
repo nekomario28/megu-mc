@@ -366,7 +366,7 @@ is normally one-way data loss. Megu keeps the bytes:
   facades, `Vec3`/`RandomSource`/`Tag`/`CompoundTag`/`ListTag`, and NeoForge
   21.1.172 Configuration negotiation + S4 PLAY channels), verified 10/10 MATCH on
   Protocol 767 side-by-side against an official NeoForge 21.1.172 dedicated
-  server using one identical compiled pure-NeoForge JAR (`tools/neoforge_live_diff.py`).
+  server using one identical compiled pure-NeoForge JAR.
   Each class entry carries optional `super`, `interfaces`, and 4-tier `backing`
   metadata (`backed_core`, `generated_pure`, `generated_delegating`,
   `signature_only_unbacked`). On machines with a local Vanilla 1.21.1 server JAR

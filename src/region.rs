@@ -351,6 +351,7 @@ fn anvil_incremental_saves() -> &'static Mutex<IncrementalSaveQueue> {
 /// directory entry itself never reached disk; on POSIX this pins it, and where
 /// opening a directory as a file fails (Windows) the write already survives
 /// the rename, so failure is a safe no-op.
+#[cfg(test)]
 fn anvil_sync_parent_dir(path: &std::path::Path) {
     let Some(parent) = path.parent() else {
         return;

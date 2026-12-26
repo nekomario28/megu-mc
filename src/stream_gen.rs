@@ -291,6 +291,7 @@ impl<J: StreamJob> Queue<J> {
     }
 
     /// Enqueue `(dim, cx, cz)` for generation at the default priority.
+    #[cfg(test)]
     fn request(&self, key: GenKey, generation: u64) -> Option<Ticket> {
         self.request_priority(key, generation, 0)
     }

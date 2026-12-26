@@ -2228,6 +2228,7 @@ fn live_pickup_all_live(
     }
     fx
 }
+#[cfg(test)]
 fn player_has_correct_tool_for_drops(block: i64, held: &Stack) -> bool {
     let Some(reg) = block_registry::breg() else { return true; };
     if reg.can_harvest(block as u32, -1) { return true; }

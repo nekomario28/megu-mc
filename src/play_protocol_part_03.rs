@@ -1328,7 +1328,7 @@ fn player_hotbar_menu_slots() -> std::ops::RangeInclusive<i16> {
         ..=i16::from(megu_core::slot_coords::PlayerMenuSlot::HOTBAR_LAST)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
     megu_core::pose_ray::ReachPolicy::with_server_acceptance(
         megu_core::pose_ray::InteractionReach {
@@ -1339,6 +1339,7 @@ const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
         },
     );
 
+#[cfg(test)]
 fn hotbar_slot_from_menu(menu: i16) -> Option<megu_core::slot_coords::HotbarSlot> {
     let index = u8::try_from(menu).ok()?;
     let menu = megu_core::slot_coords::PlayerMenuSlot::try_from(index).ok()?;
@@ -1918,7 +1919,6 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
         // boxes stay excluded — `retire_block_entity_dim` already emitted the
         // single `DropSelfWithComponents` item. The asset `block_drops` table
         // inside the fallback is only for bare boots with no datapack/JAR.
-        crops().lock().unwrap_or_else(|e| e.into_inner()).remove(&(dim, x, y, z));
         if can_harvest(old as i64, held.0) && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0
             && !shulker_box_named(old)
         {

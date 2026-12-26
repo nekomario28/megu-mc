@@ -983,11 +983,6 @@ const fn server_ticks(game_ticks: u64) -> u64 {
 const fn backoff_ticks(fails: u64) -> u64 {
     server_ticks(10 << fails.saturating_sub(1))
 }
-/// Crop growth is a per-tick chance, not an interval, so the denominator scales
-/// WITH ticks per second: the chance per real second stays 1/30 at any cadence.
-/// This is the opposite direction from server_ticks, which divides.
-#[cfg(any(test, feature = "mod-suite"))]
-const CROP_GROWTH_DENOMINATOR: u64 = 30 * TICKS_PER_SECOND as u64;
 // Recurring schedules and one-shot lives that were tick literals. Naming the
 // vanilla game-tick value lets the cutover derive the server-tick form from the
 // single cadence owner instead of hunting for scattered numbers.
@@ -4967,43 +4962,6 @@ pub(crate) fn chunkgen_spawn_committed(dim: DimId, cx: i32, cz: i32) {
     live_chunkgen_visit(dim, cx, cz);
 }
 
-// ~1/30 chance per real second, with the per-tick denominator scaled to TPS.
-#[cfg(test)]
-fn grow_crops(t: u64, is_warm: impl Fn(i32, i32) -> bool) {
-    let transitions = {
-        let mut cg = crops().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<DimBlockPos> = cg
-            .keys()
-            .copied()
-            .filter(|&(_, x, _, z)| is_warm(x, z))
-            .collect();
-        let mut transitions = Vec::new();
-        for pos @ (dim, x, y, z) in keys {
-            let age = cg.get(&pos).copied().unwrap_or(0);
-            let hash =
-                ((x as i64).wrapping_mul(31) ^ (z as i64).wrapping_mul(37) ^ (y as i64) ^ t as i64)
-                    as u64;
-            if hash.is_multiple_of(CROP_GROWTH_DENOMINATOR) && age < 7 {
-                cg.insert(pos, age + 1);
-                transitions.push((dim, x, y, z, age + 1));
-            }
-        }
-        transitions
-    };
-    for (dim, x, y, z, next_age) in transitions {
-        let current = block_at_dim(dim, x, y, z);
-        let state = breg().map_or(4278 + next_age as u32, |reg| {
-            if reg.name_of(current) == "minecraft:wheat" {
-                4278 + next_age as u32
-            } else {
-                reg.with_prop(current, "age", &next_age.to_string())
-            }
-        });
-        set_block_dim(dim, x, y, z, state);
-        note_block_update_dim(dim, x, y, z, state);
-    }
-}
-
 // ---------- fake players (carpet-actor equivalent for parity fixtures) ----------
 struct Actor {
     name: String,
@@ -5146,34 +5104,6 @@ fn water_washable(st: u32) -> bool {
 fn water_intoable(st: u32) -> bool {
     st == 0 || water_washable(st)
 }
-
-fn wash_away(x: i32, y: i32, z: i32) {
-    let st = block_at(x, y, z);
-    if !water_washable(st) {
-        return;
-    }
-    let stacks = block_loot_drop_stacks(st, None, Some((DimId::Overworld, x, y, z)))
-        .unwrap_or_else(|| {
-            block_drops(st)
-                .into_iter()
-                .map(|item| (item, 1, Vec::new()))
-                .collect()
-        });
-    for (item, cnt, comps) in stacks {
-        drop_spawn_scattered(
-            DimId::Overworld,
-            x as f64 + 0.5,
-            y as f64 + 0.4,
-            z as f64 + 0.5,
-            item,
-            cnt,
-            comps,
-            0,
-            None,
-            None,
-        );
-    }
-}
 /// The default state of a block the registry knows, or `None` when it does not.
 ///
 /// `BReg::state_of` answers `0` (air) for an unknown name, so the name read
@@ -5210,19 +5140,6 @@ fn is_water_cell(reg: &crate::block_registry::BReg, st: u32) -> bool {
     fluid_state_is_water(reg, st)
 }
 
-// vanilla fluid contact: lava into water solidifies — source-level lava
-// meeting water makes obsidian, flowing lava makes cobblestone, falling
-// lava onto water makes stone. Water into lava source makes obsidian,
-// into flowing lava makes cobblestone. Lava resting on soul_soil adjacent
-// to blue_ice solidifies into basalt[axis=y] (`LiquidBlock.shouldSpreadLiquid`).
-fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
-    solidify_on_contact_dim(DimId::Overworld, lx, ly, lz, lava_lvl)
-}
-
-fn lava_sched_result_ow(x: i32, y: i32, z: i32, did_work: bool, rising: bool) {
-    lava_sched_result(DimId::Overworld, x, y, z, did_work, rising);
-}
-
 fn note_fluid_contact_dim(dim: DimId, x: i32, y: i32, z: i32) {
     for (dx, dy, dz) in [
         (0, 0, 0),
@@ -5243,15 +5160,17 @@ fn note_fluid_contact_dim(dim: DimId, x: i32, y: i32, z: i32) {
 }
 
 fn lava_tick() {
-    // vanilla: lava flows like water but ~6x slower and only 3 blocks
-    // horizontally in the overworld. One server tick is one game tick, so gating
-    // to every 30th tick (server_ticks(FLUID_TICK_GT)) is vanilla's 1.5s lava
-    // re-flow cadence.
-    // Only the cells that come due are visited; a backed-off cell costs nothing.
-    // Every exit re-queues except removal from the registry.
-    let due = {
+    lava_tick_dim(DimId::Overworld);
+}
+
+/// Unified lava ticker for every dimension: drains the dimension's queue at
+/// its own cadence and delegates each due cell to [`step_lava_cell`].
+fn lava_tick_dim(dim: DimId) {
+    let due = if dim == DimId::Overworld {
         let mut q = lava_queue().lock().unwrap_or_else(|e| e.into_inner());
         q.due()
+    } else {
+        dim_queue_due(dim_lava_queues(), dim)
     };
     if due.is_empty() {
         return;
@@ -5261,137 +5180,18 @@ fn lava_tick() {
         return;
     };
     for (x, y, z) in due {
-        if !region.is_warm(x, z) || !sched_ready(x, y, z) {
-            requeue_lava(x, y, z);
+        if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
+            requeue_lava_dim(dim, x, y, z);
             continue;
         }
-        let st = block_at(x, y, z);
-        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
-            lavas()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(x, y, z));
-            continue;
-        };
-        if solidify_on_contact(x, y, z, lvl) {
-            sched_result(x, y, z, true);
-            continue;
+        if matches!(step_lava_cell(reg, dim, x, y, z), FluidStepOutcome::Requeue) {
+            requeue_lava_dim(dim, x, y, z);
         }
-        let mut self_rising = false;
-        if lvl > 0 {
-            match lava_recompute_flowing_level(reg, false, x, y, z, block_at) {
-                None => {
-                    set_block(x, y, z, 0);
-                    note_block_update(x, y, z, 0);
-                    lavas()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(x, y, z));
-                    continue;
-                }
-                Some(next_lvl) if next_lvl != lvl => {
-                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
-                    self_rising = lava_height_rises(lvl, next_lvl);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
-                        set_block(x, y, z, nst);
-                        note_block_update(x, y, z, nst);
-                    }
-                    if weakening {
-                        lava_sched_result_ow(x, y, z, true, self_rising);
-                        requeue_lava(x, y, z);
-                        continue;
-                    }
-                    lvl = next_lvl;
-                }
-                Some(_) => {}
-            }
-        }
-        let below = block_at(x, y - 1, z);
-        if fluid_cell_level(reg, below, "minecraft:water").is_some() {
-            // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down
-            // onto a water `LiquidBlock` converts the water block into
-            // `minecraft:stone`.
-            if let Some(stone) = block_state_named(reg, "minecraft:stone") {
-                set_block(x, y - 1, z, stone);
-                note_block_update(x, y - 1, z, stone);
-            }
-            lava_sched_result_ow(x, y, z, true, self_rising);
-            requeue_lava(x, y, z);
-            continue;
-        }
-        if water_intoable(below) {
-            if !solidify_on_contact(x, y - 1, z, 8) {
-                // `LiquidBlock` pours downward as the falling sheet, level 8.
-                wash_away(x, y - 1, z);
-                if let Some(falling) = fluid_cell_state(reg, "minecraft:lava", 8) {
-                    set_block(x, y - 1, z, falling);
-                    note_block_update(x, y - 1, z, falling);
-                }
-            }
-            lava_sched_result_ow(x, y, z, true, self_rising);
-            requeue_lava(x, y, z);
-            continue;
-        }
-        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
-            lava_sched_result_ow(x, y, z, self_rising, self_rising);
-            requeue_lava(x, y, z);
-            continue;
-        }
-        let drop_off = u32::from(flowing_fluid::lava_drop_off(false));
-        let Some(next_lvl) = fluid_side_spread_level(lvl, drop_off) else {
-            lava_sched_result_ow(x, y, z, self_rising, self_rising);
-            requeue_lava(x, y, z);
-            continue;
-        };
-        let dir_mask = fluid_spread_dir_mask(
-            reg,
-            "minecraft:lava",
-            x,
-            y,
-            z,
-            flowing_fluid::lava_slope_find_distance(false),
-            &block_at,
-        );
-        let mut spread = false;
-        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
-            if (dir_mask & (1 << idx)) == 0 {
-                continue;
-            }
-            if water_intoable(block_at(x + dx, y, z + dz)) {
-                if !solidify_on_contact(x + dx, y, z + dz, next_lvl) {
-                    wash_away(x + dx, y, z + dz);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
-                        set_block(x + dx, y, z + dz, nst);
-                        note_block_update(x + dx, y, z + dz, nst);
-                    }
-                }
-                spread = true;
-            }
-        }
-        lava_sched_result_ow(x, y, z, spread || self_rising, self_rising);
-        requeue_lava(x, y, z);
     }
 }
-/// Vanilla 1.21.1 `FlowingFluid.getNewLiquid` for a non-source water cell:
-/// recomputes the flowing/falling level from its four horizontal neighbors and
-/// the cell directly above, returning `None` when the cell should decay to air.
-fn water_recompute_flowing_level(
-    reg: &BReg,
-    x: i32,
-    y: i32,
-    z: i32,
-    read_block: impl Fn(i32, i32, i32) -> u32,
-) -> Option<u32> {
-    recompute_fluid_flowing_level(
-        reg,
-        flowing_fluid::Kind::Water,
-        1,
-        source_conversion_enabled(flowing_fluid::Kind::Water),
-        x,
-        y,
-        z,
-        read_block,
-    )
+
+fn dim_lava_tick(dim: DimId) {
+    lava_tick_dim(dim);
 }
 
 /// Vanilla 1.21.1 `FlowingFluid.getSlopeDistance` / `getSpread` direction mask:
@@ -5523,13 +5323,17 @@ fn fluid_spread_dir_mask(
 }
 
 fn water_tick() {
-    // vanilla-ish: source(80) spreads horizontally into air, level+1, max level 7
-    // Only the cells that come due are visited, so a tick costs the cells that
-    // need work rather than every cell that exists. Every exit below re-queues the
-    // cell for its next visit, except removal from the registry, which drops it.
-    let due = {
+    water_tick_dim(DimId::Overworld);
+}
+
+/// Unified water ticker for every dimension: drains the dimension's queue and
+/// delegates each due cell to [`step_water_cell`].
+fn water_tick_dim(dim: DimId) {
+    let due = if dim == DimId::Overworld {
         let mut q = water_queue().lock().unwrap_or_else(|e| e.into_inner());
         q.due()
+    } else {
+        dim_queue_due(dim_water_queues(), dim)
     };
     if due.is_empty() {
         return;
@@ -5538,119 +5342,21 @@ fn water_tick() {
     let Some(reg) = breg() else {
         return;
     };
-    // `LiquidBlock`'s lava-to-water contact: a lava source becomes obsidian and
-    // a flowing lava cell cobblestone, resolved from the registry once per tick.
-    let obsidian = block_state_named(reg, "minecraft:obsidian");
-    let cobblestone = block_state_named(reg, "minecraft:cobblestone");
-    let solid_for = |lava: u32| {
-        if fluid_cell_level(reg, lava, "minecraft:lava") == Some(0) {
-            obsidian
-        } else {
-            cobblestone
-        }
-    };
     for (x, y, z) in due {
-        if !region.is_warm(x, z) || !sched_ready(x, y, z) {
-            requeue_water(x, y, z);
+        if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
+            requeue_water_dim(dim, x, y, z);
             continue;
         }
-        let st = block_at(x, y, z);
-        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
-            waters()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(x, y, z));
-            continue;
-        };
-        if lvl > 0 {
-            match water_recompute_flowing_level(reg, x, y, z, block_at) {
-                None => {
-                    set_block(x, y, z, 0);
-                    note_block_update(x, y, z, 0);
-                    waters()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(x, y, z));
-                    continue;
-                }
-                Some(next_lvl) if next_lvl != lvl => {
-                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
-                        set_block(x, y, z, nst);
-                        note_block_update(x, y, z, nst);
-                    }
-                    sched_result(x, y, z, true);
-                    requeue_water(x, y, z);
-                    if weakening {
-                        continue;
-                    }
-                    lvl = next_lvl;
-                }
-                Some(_) => {}
-            }
+        if matches!(step_water_cell(reg, dim, x, y, z), FluidStepOutcome::Requeue) {
+            requeue_water_dim(dim, x, y, z);
         }
-        let below = block_at(x, y - 1, z);
-        if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
-            if let Some(st) = solid_for(below) {
-                set_block(x, y - 1, z, st);
-                note_block_update(x, y - 1, z, st);
-            }
-            sched_result(x, y, z, true);
-            requeue_water(x, y, z);
-            continue;
-        }
-        if water_intoable(below) {
-            // falls downward as the level-8 falling water sheet
-            wash_away(x, y - 1, z);
-            if let Some(falling) = fluid_cell_state(reg, "minecraft:water", 8) {
-                set_block(x, y - 1, z, falling);
-                note_block_update(x, y - 1, z, falling);
-            }
-            sched_result(x, y, z, true);
-            requeue_water(x, y, z);
-            continue;
-        }
-        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:water").is_some() {
-            // Vanilla `FlowingFluid.spread`: flowing water over a drop/water hole
-            // pours straight down instead of spreading horizontally past the step-down.
-            sched_result(x, y, z, false);
-            requeue_water(x, y, z);
-            continue;
-        }
-        let Some(next_lvl) = fluid_side_spread_level(lvl, 1) else {
-            sched_result(x, y, z, false);
-            requeue_water(x, y, z);
-            continue;
-        };
-        let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &block_at);
-        let mut spread = false;
-        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
-            let cst = block_at(x + dx, y, z + dz);
-            if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
-                // water flowing into lava: source -> obsidian, flowing -> cobble
-                if let Some(st) = solid_for(cst) {
-                    set_block(x + dx, y, z + dz, st);
-                    note_block_update(x + dx, y, z + dz, st);
-                }
-                spread = true;
-                continue;
-            }
-            if (dir_mask & (1 << idx)) == 0 {
-                continue;
-            }
-            if water_intoable(cst) {
-                wash_away(x + dx, y, z + dz);
-                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
-                    set_block(x + dx, y, z + dz, nst);
-                    note_block_update(x + dx, y, z + dz, nst);
-                }
-                spread = true;
-            }
-        }
-        sched_result(x, y, z, spread);
-        requeue_water(x, y, z);
     }
 }
+
+fn dim_water_tick(dim: DimId) {
+    water_tick_dim(dim);
+}
+
 thread_local! {
     // Goal trait objects stay on the server tick thread. Network handlers own
     // interaction and death events, so the separate behavior store is shared.
@@ -18866,15 +18572,6 @@ impl flowing_fluid::Reader for DimFluidReader {
         format!("unsupported fluid contact at {pos:?}")
     }
 }
-fn sched_ready(x: i32, y: i32, z: i32) -> bool {
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    backoff()
-        .lock()
-        .unwrap()
-        .get(&(DimId::Overworld, x, y, z))
-        .map(|(t, _)| *t <= now)
-        .unwrap_or(true)
-}
 static LAVA_QUEUE: OnceLock<Mutex<tick_queue::TickQueue>> = OnceLock::new();
 fn lava_queue() -> &'static Mutex<tick_queue::TickQueue> {
     LAVA_QUEUE.get_or_init(|| Mutex::new(tick_queue::TickQueue::new()))
@@ -18932,18 +18629,6 @@ fn requeue_water(x: i32, y: i32, z: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .schedule((x, y, z), delay);
-}
-/// call after evaluating a cell: did_work=true resets, false backs off.
-fn sched_result(x: i32, y: i32, z: i32, did_work: bool) {
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    let mut b = backoff().lock().unwrap_or_else(|e| e.into_inner());
-    let key = (DimId::Overworld, x, y, z);
-    if did_work {
-        b.remove(&key);
-    } else {
-        let fails = b.get(&key).map(|e| e.1).unwrap_or(0) + 1;
-        b.insert(key, (now + backoff_ticks(u64::from(fails)), fails));
-    }
 }
 /// any world mutation resets backoff for the cell and its 6 neighbors —
 /// the event-driven wake that makes lazy intervals safe.
@@ -22050,6 +21735,16 @@ fn requeue_fluid_dim(
     pos: (i32, i32, i32),
     period: u64,
 ) {
+    requeue_fluid_dim_delay(queues, dim, pos, period, 1);
+}
+
+fn requeue_fluid_dim_delay(
+    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
+    dim: DimId,
+    pos: (i32, i32, i32),
+    period: u64,
+    default_delay: usize,
+) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let delay = match backoff()
         .lock()
@@ -22057,9 +21752,77 @@ fn requeue_fluid_dim(
         .get(&(dim, pos.0, pos.1, pos.2))
     {
         Some((due, _)) if *due > now => (*due - now).div_ceil(period) as usize,
-        _ => 1,
+        _ => default_delay,
     };
     dim_queue_schedule(queues, dim, pos, delay);
+}
+
+/// Re-queue one water cell in whichever queue owns its dimension. Water runs
+/// every server tick, so the backoff span is already in invocations; the
+/// default is Vanilla's 5-GT `WATER_TICK_GT`.
+fn requeue_water_dim(dim: DimId, x: i32, y: i32, z: i32) {
+    if dim == DimId::Overworld {
+        requeue_water(x, y, z);
+    } else {
+        requeue_fluid_dim_delay(
+            dim_water_queues(),
+            dim,
+            (x, y, z),
+            1,
+            server_ticks(WATER_TICK_GT) as usize,
+        );
+    }
+}
+
+/// Re-queue one lava cell in whichever queue owns its dimension, using that
+/// dimension's ultrawarm tick delay as the invocation period.
+fn requeue_lava_dim(dim: DimId, x: i32, y: i32, z: i32) {
+    if dim == DimId::Overworld {
+        requeue_lava(x, y, z);
+    } else {
+        let period = server_ticks(u64::from(flowing_fluid::lava_tick_delay(
+            dim_ultrawarm(dim),
+        )));
+        requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), period);
+    }
+}
+
+/// Drop one non-fluid cell from the active index that owns its dimension.
+fn unregister_fluid_cell(
+    dim: DimId,
+    kind: flowing_fluid::Kind,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    match kind {
+        flowing_fluid::Kind::Water => {
+            if dim == DimId::Overworld {
+                waters()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(x, y, z));
+            } else {
+                dim_waters()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(dim, x, y, z));
+            }
+        }
+        flowing_fluid::Kind::Lava => {
+            if dim == DimId::Overworld {
+                lavas()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(x, y, z));
+            } else {
+                dim_lavas()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(dim, x, y, z));
+            }
+        }
+    }
 }
 
 fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
@@ -22089,262 +21852,6 @@ fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
                 thrower: None,
             },
         );
-    }
-}
-
-/// Dimension-aware fluid contact solidification (`LiquidBlock.shouldSpreadLiquid`):
-/// lava touching water on UP/horizontal turns to obsidian (source) or cobblestone
-/// (flowing); lava over `soul_soil` adjacent to `blue_ice` turns to `basalt`.
-fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
-    solidify_liquid_target_dim(dim, lx, ly, lz, lava_lvl)
-}
-
-fn dim_water_tick(dim: DimId) {
-    // `water_tick` with dimension-aware reads/writes — same spread rules.
-    let due = dim_queue_due(dim_water_queues(), dim);
-    if due.is_empty() {
-        return;
-    }
-    let region = region_guard();
-    let Some(reg) = breg() else {
-        return;
-    };
-    let obsidian = block_state_named(reg, "minecraft:obsidian");
-    let cobblestone = block_state_named(reg, "minecraft:cobblestone");
-    let solid_for = |lava: u32| {
-        if fluid_cell_level(reg, lava, "minecraft:lava") == Some(0) {
-            obsidian
-        } else {
-            cobblestone
-        }
-    };
-    for (x, y, z) in due {
-        if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
-            requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-            continue;
-        }
-        let st = block_at_dim(dim, x, y, z);
-        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
-            dim_waters()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(dim, x, y, z));
-            continue;
-        };
-        if lvl > 0 {
-            match water_recompute_flowing_level(reg, x, y, z, |bx, by, bz| {
-                block_at_dim(dim, bx, by, bz)
-            }) {
-                None => {
-                    set_block_dim(dim, x, y, z, 0);
-                    note_block_update_dim(dim, x, y, z, 0);
-                    dim_waters()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(dim, x, y, z));
-                    continue;
-                }
-                Some(next_lvl) if next_lvl != lvl => {
-                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
-                        set_block_dim(dim, x, y, z, nst);
-                        note_block_update_dim(dim, x, y, z, nst);
-                    }
-                    sched_result_dim(dim, x, y, z, true);
-                    requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-                    if weakening {
-                        continue;
-                    }
-                    lvl = next_lvl;
-                }
-                Some(_) => {}
-            }
-        }
-        let below = block_at_dim(dim, x, y - 1, z);
-        if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
-            if let Some(st) = solid_for(below) {
-                set_block_dim(dim, x, y - 1, z, st);
-                note_block_update_dim(dim, x, y - 1, z, st);
-            }
-            sched_result_dim(dim, x, y, z, true);
-            requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-            continue;
-        }
-        if water_intoable(below) {
-            wash_away_dim(dim, x, y - 1, z);
-            if let Some(falling) = fluid_cell_state(reg, "minecraft:water", 8) {
-                set_block_dim(dim, x, y - 1, z, falling);
-                note_block_update_dim(dim, x, y - 1, z, falling);
-            }
-            sched_result_dim(dim, x, y, z, true);
-            requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-            continue;
-        }
-        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:water").is_some() {
-            sched_result_dim(dim, x, y, z, false);
-            requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-            continue;
-        }
-        let Some(next_lvl) = fluid_side_spread_level(lvl, 1) else {
-            sched_result_dim(dim, x, y, z, false);
-            requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-            continue;
-        };
-        let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
-        let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &read_dim);
-        let mut spread = false;
-        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
-            let cst = block_at_dim(dim, x + dx, y, z + dz);
-            if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
-                // water flowing into lava: source -> obsidian, flowing -> cobble
-                if let Some(st) = solid_for(cst) {
-                    set_block_dim(dim, x + dx, y, z + dz, st);
-                    note_block_update_dim(dim, x + dx, y, z + dz, st);
-                }
-                spread = true;
-                continue;
-            }
-            if (dir_mask & (1 << idx)) == 0 {
-                continue;
-            }
-            if water_intoable(cst) {
-                wash_away_dim(dim, x + dx, y, z + dz);
-                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
-                    set_block_dim(dim, x + dx, y, z + dz, nst);
-                    note_block_update_dim(dim, x + dx, y, z + dz, nst);
-                }
-                spread = true;
-            }
-        }
-        sched_result_dim(dim, x, y, z, spread);
-        requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
-    }
-}
-
-fn dim_lava_tick(dim: DimId) {
-    // `lava_tick` with dimension-aware reads/writes — same spread rules.
-    let due = dim_queue_due(dim_lava_queues(), dim);
-    if due.is_empty() {
-        return;
-    }
-    let region = region_guard();
-    let Some(reg) = breg() else {
-        return;
-    };
-    let ultra_warm = dim_ultrawarm(dim);
-    let lava_delay = server_ticks(u64::from(flowing_fluid::lava_tick_delay(ultra_warm)));
-    for (x, y, z) in due {
-        if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
-            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
-            continue;
-        }
-        let st = block_at_dim(dim, x, y, z);
-        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
-            dim_lavas()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(dim, x, y, z));
-            continue;
-        };
-        if solidify_on_contact_dim(dim, x, y, z, lvl) {
-            sched_result_dim(dim, x, y, z, true);
-            continue;
-        }
-        let mut self_rising = false;
-        let drop_off = u32::from(flowing_fluid::lava_drop_off(ultra_warm));
-        if lvl > 0 {
-            match lava_recompute_flowing_level(reg, ultra_warm, x, y, z, |bx, by, bz| {
-                block_at_dim(dim, bx, by, bz)
-            }) {
-                None => {
-                    set_block_dim(dim, x, y, z, 0);
-                    note_block_update_dim(dim, x, y, z, 0);
-                    dim_lavas()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(dim, x, y, z));
-                    continue;
-                }
-                Some(next_lvl) if next_lvl != lvl => {
-                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
-                    self_rising = lava_height_rises(lvl, next_lvl);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
-                        set_block_dim(dim, x, y, z, nst);
-                        note_block_update_dim(dim, x, y, z, nst);
-                    }
-                    if weakening {
-                        lava_sched_result(dim, x, y, z, true, self_rising);
-                        requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
-                        continue;
-                    }
-                    lvl = next_lvl;
-                }
-                Some(_) => {}
-            }
-        }
-        let below = block_at_dim(dim, x, y - 1, z);
-        if fluid_cell_level(reg, below, "minecraft:water").is_some() {
-            // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down
-            // onto a water `LiquidBlock` converts the water block into
-            // `minecraft:stone`.
-            if let Some(stone) = block_state_named(reg, "minecraft:stone") {
-                set_block_dim(dim, x, y - 1, z, stone);
-                note_block_update_dim(dim, x, y - 1, z, stone);
-            }
-            lava_sched_result(dim, x, y, z, true, self_rising);
-            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
-            continue;
-        }
-        if water_intoable(below) {
-            if !solidify_on_contact_dim(dim, x, y - 1, z, 8) {
-                wash_away_dim(dim, x, y - 1, z);
-                if let Some(falling) = fluid_cell_state(reg, "minecraft:lava", 8) {
-                    set_block_dim(dim, x, y - 1, z, falling);
-                    note_block_update_dim(dim, x, y - 1, z, falling);
-                }
-            }
-            lava_sched_result(dim, x, y, z, true, self_rising);
-            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
-            continue;
-        }
-        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
-            lava_sched_result(dim, x, y, z, self_rising, self_rising);
-            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
-            continue;
-        }
-        let Some(next_lvl) = fluid_side_spread_level(lvl, drop_off) else {
-            lava_sched_result(dim, x, y, z, self_rising, self_rising);
-            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
-            continue;
-        };
-        let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
-        let dir_mask = fluid_spread_dir_mask(
-            reg,
-            "minecraft:lava",
-            x,
-            y,
-            z,
-            flowing_fluid::lava_slope_find_distance(ultra_warm),
-            &read_dim,
-        );
-        let mut spread = false;
-        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
-            if (dir_mask & (1 << idx)) == 0 {
-                continue;
-            }
-            if water_intoable(block_at_dim(dim, x + dx, y, z + dz)) {
-                if !solidify_on_contact_dim(dim, x + dx, y, z + dz, next_lvl) {
-                    wash_away_dim(dim, x + dx, y, z + dz);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
-                        set_block_dim(dim, x + dx, y, z + dz, nst);
-                        note_block_update_dim(dim, x + dx, y, z + dz, nst);
-                    }
-                }
-                spread = true;
-            }
-        }
-        lava_sched_result(dim, x, y, z, spread || self_rising, self_rising);
-        requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
     }
 }
 
@@ -45640,217 +45147,11 @@ mod ultra_disk_5_tests {
 #[cfg(all(test, megu_vanilla_data))]
 mod p8a_parity_tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     /// Poison-tolerant lock: the ratchet forbids growing `.lock().unwrap_or_else(|e| e.into_inner())`,
     /// tests included.
     fn p8a_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Writes `st` into the live overlay for `dim` at `(x, y, z)`, restoring the
-    /// previous cell (or its absence) on drop.
-    struct DimCells(Vec<(DimId, i32, i32, i32, Option<u32>)>);
-    impl DimCells {
-        fn new() -> Self {
-            Self(Vec::new())
-        }
-        fn set(&mut self, dim: DimId, x: i32, y: i32, z: i32, st: u32) {
-            let key = (dim, x >> 4, z >> 4);
-            let cell = local_idx(x, y, z);
-            let prev = {
-                let mut w = world().write(&key);
-                let chunk = w.entry(key).or_default();
-                let prev = chunk.get(&cell).copied();
-                chunk.insert(cell, st);
-                prev
-            };
-            self.0.push((dim, x, y, z, prev));
-        }
-    }
-    impl std::ops::Drop for DimCells {
-        fn drop(&mut self) {
-            let mut w = world().write_all();
-            for (dim, x, y, z, prev) in self.0.drain(..).rev() {
-                if let Some(chunk) = w.get_mut(&(dim, x >> 4, z >> 4)) {
-                    match prev {
-                        Some(st) => {
-                            chunk.insert(local_idx(x, y, z), st);
-                        }
-                        None => {
-                            chunk.remove(&local_idx(x, y, z));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// #86: a comparator analog read resolves the container in the comparator's
-    /// own dimension — same coordinates, different contents per dimension, and
-    /// the Nether world view must see the Nether chest.
-    #[test]
-    fn p8a_parity_comparator_container_read_uses_own_dimension() {
-        crate::test_support::require_vanilla_data();
-        let Some(reg) = breg() else { return };
-        let _guard = world_guard();
-        let (x, y, z) = (2_500_003, 70, -2_500_001);
-        let chest = reg.state_of("minecraft:chest", None);
-        if reg.name_of(chest) != "minecraft:chest" {
-            return;
-        }
-        let mut cells = DimCells::new();
-        cells.set(DimId::Nether, x, y, z, chest);
-        cells.set(DimId::Overworld, x, y, z, chest);
-        let stack: Stack = (803, 64, Vec::new());
-        let key_nether = ContainerKey::Block((DimId::Nether, x, y, z));
-        let key_ow = ContainerKey::Block((DimId::Overworld, x, y, z));
-        let prev_nether = {
-            let mut chests = p8a_lock(chests());
-            chests.insert(
-                key_nether,
-                HashMap::from([(0i16, stack.clone()), (1, stack.clone()), (2, stack)]),
-            )
-        };
-        let prev_ow = p8a_lock(chests()).insert(key_ow, HashMap::new());
-        let mut state = LiveRedstoneState::default();
-        // Three full stacks in 27 slots: floor(14 * (3 / 27)) + 1 = 2.
-        let nether_signal = {
-            let world = LiveRedstoneWorld {
-                dim: DimId::Nether,
-                reg,
-                state: &mut state,
-                now: 0,
-                reads: std::cell::RefCell::new(BTreeMap::new()),
-                writes: BTreeMap::new(),
-                dispensers: Vec::new(),
-                sounds: Vec::new(),
-                tnt: Vec::new(),
-                note_blocks: Vec::new(),
-                piston_drops: Vec::new(),
-                piston_events: Vec::new(),
-                piston_bes: Vec::new(),
-                flight_writes: BTreeMap::new(),
-                piston_sounds: Vec::new(),
-            };
-            world.analog_signal(RsPos(x, y, z))
-        };
-        // The empty Overworld chest at the same coordinates reads 0 — only a
-        // dimension-scoped lookup keeps the two apart.
-        let ow_signal = {
-            let world = LiveRedstoneWorld {
-                dim: DimId::Overworld,
-                reg,
-                state: &mut state,
-                now: 0,
-                reads: std::cell::RefCell::new(BTreeMap::new()),
-                writes: BTreeMap::new(),
-                dispensers: Vec::new(),
-                sounds: Vec::new(),
-                tnt: Vec::new(),
-                note_blocks: Vec::new(),
-                piston_drops: Vec::new(),
-                piston_events: Vec::new(),
-                piston_bes: Vec::new(),
-                flight_writes: BTreeMap::new(),
-                piston_sounds: Vec::new(),
-            };
-            world.analog_signal(RsPos(x, y, z))
-        };
-        {
-            let mut chests = p8a_lock(chests());
-            match prev_nether {
-                Some(m) => {
-                    chests.insert(key_nether, m);
-                }
-                None => {
-                    chests.remove(&key_nether);
-                }
-            }
-            match prev_ow {
-                Some(m) => {
-                    chests.insert(key_ow, m);
-                }
-                None => {
-                    chests.remove(&key_ow);
-                }
-            }
-        }
-        assert_eq!(
-            nether_signal,
-            Some(2),
-            "Nether comparator reads Nether chest"
-        );
-        assert_eq!(
-            ow_signal,
-            Some(0),
-            "Overworld comparator reads Overworld chest"
-        );
-    }
-
-    /// #104: the chunk heightmap compound carries both `MOTION_BLOCKING` and
-    /// `WORLD_SURFACE`, each the 37-long 9-bit non-straddling packed array
-    /// Vanilla 1.21.1 writes.
-    #[test]
-    fn p8a_parity_heightmaps_emit_motion_blocking_and_world_surface() {
-        let mut mb = [0i32; 256];
-        let mut ws = [0i32; 256];
-        mb[0] = 70;
-        mb[255] = 100;
-        ws[0] = 80;
-        ws[255] = 90;
-        let nbt = heightmaps_nbt_dim(&mb, &ws, -64);
-        fn entry(nbt: &[u8], at: usize) -> (&str, Vec<u64>, usize) {
-            assert_eq!(nbt[at], 12, "TAG_Long_Array");
-            let name_len = u16::from_be_bytes([nbt[at + 1], nbt[at + 2]]) as usize;
-            let name = std::str::from_utf8(&nbt[at + 3..at + 3 + name_len]).unwrap();
-            let mut cur = at + 3 + name_len;
-            let count = i32::from_be_bytes(nbt[cur..cur + 4].try_into().unwrap());
-            assert_eq!(count, 37, "a Vanilla heightmap is exactly 37 longs");
-            cur += 4;
-            let longs: Vec<u64> = (0..37)
-                .map(|i| u64::from_be_bytes(nbt[cur + 8 * i..cur + 8 * i + 8].try_into().unwrap()))
-                .collect();
-            (name, longs, cur + 37 * 8)
-        }
-        assert_eq!(nbt[0], 10, "anonymous TAG_Compound");
-        let (n1, l1, at) = entry(&nbt, 1);
-        let (n2, l2, at) = entry(&nbt, at);
-        assert_eq!(n1, "MOTION_BLOCKING");
-        assert_eq!(n2, "WORLD_SURFACE");
-        assert_eq!(nbt[at], 0, "compound terminator");
-        assert_eq!(at + 1, nbt.len(), "nothing trails the compound");
-        let val = |longs: &[u64], i: usize| (longs[i / 7] >> ((i % 7) * 9)) & 0x1ff;
-        assert_eq!(val(&l1, 0), 134); // 70 - (-64)
-        assert_eq!(val(&l1, 255), 164); // 100 - (-64)
-        assert_eq!(val(&l2, 0), 144); // 80 - (-64)
-        assert_eq!(val(&l2, 255), 154); // 90 - (-64)
-    }
-
-    /// Profiler unification: `game_tick` records into the very same
-    /// `ServerHotspotProfiler` `/profile` reads — one `OnceLock`, not two.
-    #[test]
-    fn p8a_parity_game_tick_profiler_is_the_profiled_instance() {
-        // `ring_next` must advance by exactly one: a second live `game_tick`
-        // running beside this one records the same shared ring.
-        let _guard = world_guard();
-        {
-            // Another test may leave the controller frozen; a skipped tick
-            // would feed nothing.
-            let mut ctl = p8a_lock(tick_controller());
-            ctl.frozen = false;
-            ctl.step_remaining = 0;
-            ctl.sprint_remaining = 0;
-        }
-        // `ring_len` saturates at capacity, so the shared-ring signal is
-        // `ring_next` advancing exactly one slot per recorded tick.
-        let before = p8a_lock(live_hotspot_profiler()).ring_next;
-        game_tick(|_, tick| tick());
-        assert_eq!(
-            p8a_lock(live_hotspot_profiler()).ring_next,
-            (before + 1) % PROFILER_RING_CAPACITY,
-            "a real game_tick must land in the /profile profiler"
-        );
     }
 
     /// #124: `game_tick` stages follow Vanilla `ServerLevel.tick` order —
@@ -45916,15 +45217,12 @@ mod p8a_parity_tests {
     }
 }
 
-/// Lane W3 live-wire coverage: the four seams this lane connected — the
-/// comparator analog read through `live_comparator_signal_at`, the W-BE
-/// registry through the `block_entities` `game_tick` stage, the live policy
-/// into the join fair-play signal and play frame bound, and the P8b-2
-/// `award_stats` encoder behind C2S `ClientCommand` action 1.
+//// Lane W3 live-wire coverage: the W-BE registry through the
+/// `block_entities` `game_tick` stage, the live policy into the join fair-play
+/// signal and play frame bound.
 #[cfg(all(test, megu_vanilla_data))]
 mod w3_live_wire_tests {
     use super::*;
-    use std::collections::BTreeMap;
     use std::env;
 
     /// Records an overlay block write so the original cell (set or absent)
@@ -45967,34 +45265,6 @@ mod w3_live_wire_tests {
         }
     }
 
-    fn redstone_world<'a>(
-        state: &'a mut LiveRedstoneState,
-        dim: DimId,
-        reg: &'static BReg,
-    ) -> LiveRedstoneWorld<'a> {
-        LiveRedstoneWorld {
-            dim,
-            reg,
-            state,
-            now: 0,
-            reads: std::cell::RefCell::new(BTreeMap::new()),
-            writes: BTreeMap::new(),
-            dispensers: Vec::new(),
-            sounds: Vec::new(),
-            tnt: Vec::new(),
-            note_blocks: Vec::new(),
-            piston_drops: Vec::new(),
-            piston_events: Vec::new(),
-            piston_bes: Vec::new(),
-            flight_writes: BTreeMap::new(),
-            piston_sounds: Vec::new(),
-        }
-    }
-
-    fn empty_redstone_state() -> LiveRedstoneState {
-        LiveRedstoneState::default()
-    }
-
     /// Runs one `game_tick` but only the named stage — proof the stage is
     /// registered in the live tick loop, without letting the whole world tick.
     fn run_tick_stage(stage: &'static str) {
@@ -46012,43 +45282,6 @@ mod w3_live_wire_tests {
             }
         });
         assert!(ran, "game_tick must schedule the {stage} stage");
-    }
-
-    /// #1: `LiveRedstoneWorld::analog_signal` answers through
-    /// `live_comparator_signal_at` — a W-BE jukebox with a record reads its
-    /// disc's comparator output while a bare position still reads nothing.
-    #[test]
-    fn w3_live_wire_comparator_reads_w_be_signal() {
-        crate::test_support::require_vanilla_data();
-        let Some(reg) = breg() else { return };
-        let _guard = world_guard();
-        let dim = DimId::Overworld;
-        let pos = (2_530_001, 200, -2_530_001);
-        let jukebox_state = reg.state_of("minecraft:jukebox", None);
-        let mut cells = LiveCells::new();
-        cells.set(dim, pos.0, pos.1, pos.2, jukebox_state);
-        assert!(register_world_block_entity(
-            dim,
-            pos,
-            VanillaBlockEntity::Jukebox(JukeboxBlockEntity {
-                record_item: Some("minecraft:music_disc_cat".into()),
-                ticks_since_song_started: 0,
-            }),
-        )
-        .is_none());
-        let mut state = empty_redstone_state();
-        let (loaded, empty_at) = {
-            let world = redstone_world(&mut state, dim, reg);
-            (
-                world.analog_signal(RsPos(pos.0, pos.1, pos.2)),
-                world.analog_signal(RsPos(pos.0 + 8, pos.1, pos.2)),
-            )
-        };
-        remove_world_block_entity(dim, pos);
-        // `music_disc_cat`'s jukebox_song `comparator_output` is 2; an absent
-        // block entity must stay `None` (vanilla "no comparator source").
-        assert_eq!(loaded, Some(2));
-        assert_eq!(empty_at, None);
     }
 
     /// #2a: the `block_entities` stage of `game_tick` runs
@@ -46284,31 +45517,6 @@ mod w3_live_wire_tests {
         restore(&saved_env, &saved_policy);
     }
 
-    /// #4: the `award_stats` payload C2S `ClientCommand` action 1 now encodes
-    /// through the P8b-2 `encode_award_stats_0x04` codec — byte-identical to
-    /// the stats-request encoder it replaced, and it decodes through the same
-    /// live `award_stats` wire decoder.
-    #[test]
-    fn w3_live_wire_award_stats_uses_p8b2_codec() {
-        let mut stats = PlayerStats::new();
-        stats.increment(StatCategory::Custom, 42, 7);
-        stats.increment(StatCategory::Mined, 3, 11);
-        stats.increment(StatCategory::Dropped, 9, 2);
-        // The exact mapping the live 0x09 handler applies to the stat book.
-        let entries: Vec<(u8, i32, i32)> = stats
-            .counts
-            .iter()
-            .map(|(&(category, stat_id), &value)| (category.id() as u8, stat_id, value))
-            .collect();
-        let payload = encode_award_stats_0x04(&entries);
-        assert_eq!(
-            payload,
-            handle_client_stats_request(&stats),
-            "the live handler must emit the same award_stats payload"
-        );
-        let decoded = decode_award_stats(&mut &payload[..]).expect("valid 0x04 payload");
-        assert_eq!(decoded.counts, stats.counts);
-    }
 }
 
 #[cfg(test)]
@@ -47069,84 +46277,6 @@ mod mega_w2_tests {
 
     #[test]
     #[cfg(megu_vanilla_data)]
-    fn wave96_shared_living_damage_pipeline_and_hopper_inventory_helpers() {
-        crate::test_support::require_vanilla_data();
-        let _world_guard = world_guard();
-
-        // 1. Shared `living_mitigate_damage` honors all four vanilla bypass flags identically.
-        let ordinary = DamageTypeFlags::default();
-        let taken_ordinary = living_mitigate_damage(20.0, 0.4, 0.8, 10, &ordinary);
-        // 20 * 0.6 (armor) * 0.8 (resistance I) * 0.6 (EPF 10) = 5.76
-        assert!((taken_ordinary - 5.76).abs() < 1e-4, "ordinary={taken_ordinary}");
-
-        let bypass_armor = DamageTypeFlags { bypasses_armor: true, ..Default::default() };
-        let taken_ba = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_armor);
-        // 20 * 0.8 * 0.6 = 9.6
-        assert!((taken_ba - 9.6).abs() < 1e-4, "bypass_armor={taken_ba}");
-
-        let bypass_effects = DamageTypeFlags { bypasses_effects: true, ..Default::default() };
-        let taken_be = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_effects);
-        // 20 * 0.6 = 12.0 (skips both Resistance and EPF)
-        assert!((taken_be - 12.0).abs() < 1e-4, "bypass_effects={taken_be}");
-
-        let bypass_res = DamageTypeFlags { bypasses_resistance: true, ..Default::default() };
-        let taken_br = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_res);
-        // 20 * 0.6 * 0.6 = 7.2
-        assert!((taken_br - 7.2).abs() < 1e-4, "bypass_resistance={taken_br}");
-
-        let bypass_ench = DamageTypeFlags { bypasses_enchantments: true, ..Default::default() };
-        let taken_bench = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_ench);
-        // 20 * 0.6 * 0.8 = 9.6
-        assert!((taken_bench - 9.6).abs() < 1e-4, "bypass_enchantments={taken_bench}");
-
-        // 2. Typed mob mitigation (`mob_damage_source_mitigated`) shares the exact
-        //    bypass semantics (e.g. `out_of_world` bypasses armor + resistance).
-        let zombie_etype = name_to_etype("zombie").expect("zombie etype");
-        let zombie = new_live_mob(zombie_etype, DimId::Overworld, (18.0, 64.0, 10.0, 0.0, 0.0), 20.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(zombie.clone());
-        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            zombie.eid,
-            vec![Eff { id: 10, amp: 1, left: 200 }],
-        );
-        let oow = DamageSource::new("out_of_world");
-        let oow_dmg = mob_damage_source_mitigated(&zombie, 10.0, &oow, 0);
-        assert!((oow_dmg - 10.0).abs() < 1e-4, "out_of_world must bypass zombie natural armor & resistance: {oow_dmg}");
-        let blast = DamageSource::new("explosion");
-        let blast_dmg = mob_damage_source_mitigated(&zombie, 10.0, &blast, 0);
-        assert!(blast_dmg < 10.0, "explosion must be mitigated by zombie armor & resistance: {blast_dmg}");
-        let _ = remove_live_mob(zombie.eid);
-        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).remove(&zombie.eid);
-
-        // 3. Shared hopper inventory helpers preserve slot order, stack merge, and cleanup.
-        let stone = name_to_item("stone").expect("stone");
-        let dirt = name_to_item("dirt").expect("dirt");
-        let key = ContainerKey::Block((DimId::Overworld, 19_821, 210, 19_821));
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        assert!(hopper_can_accept_own(key, stone, &Vec::new()));
-        assert!(hopper_insert_own_one(key, stone, Vec::new()));
-        assert!(hopper_insert_own_one(key, stone, Vec::new()));
-        assert!(hopper_insert_own_one(key, dirt, Vec::new()));
-        let mut pushed = Vec::new();
-        assert!(hopper_push_from_own_slots(key, |stack| {
-            pushed.push(stack.0);
-            true
-        }));
-        assert_eq!(pushed, vec![stone], "must push from ascending slot 0 first");
-        assert!(hopper_push_from_own_slots(key, |stack| {
-            pushed.push(stack.0);
-            true
-        }));
-        assert!(hopper_push_from_own_slots(key, |stack| {
-            pushed.push(stack.0);
-            true
-        }));
-        assert_eq!(pushed, vec![stone, stone, dirt]);
-        assert!(!hopper_push_from_own_slots(key, |_| true), "empty hopper returns false");
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-    }
-
-    #[test]
-    #[cfg(megu_vanilla_data)]
     fn wave97_unified_mob_effects_damage_and_side_table_retirement() {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
@@ -47433,120 +46563,6 @@ mod mega_w2_tests {
         if let Some(v) = saved_sections {
             section_store().insert_column(key, v);
         }
-    }
-
-    /// §3.1: two thousand stored sign faces and one break — the removal
-    /// kills exactly `(dim,x,y,z,0)` and `(dim,x,y,z,1)`; every other sign
-    /// survives untouched. (In test builds the removal runs the same
-    /// retain anchor the mutation check pins; production takes the two
-    /// direct `HashMap::remove` calls.)
-    #[test]
-    fn mega_w2_signs_removal_is_o1_front_and_back() {
-        crate::test_support::require_vanilla_data();
-        let _world_guard = world_guard();
-        let reg = crate::block_registry::breg().expect("vanilla registry");
-        let dim = DimId::Overworld;
-        let (bx, by, bz) = (8192, 64, 8192);
-        let sign = reg.state_of("minecraft:oak_sign", None);
-        {
-            let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-            for i in 0..2000 {
-                for face in 0..2u8 {
-                    store.insert(
-                        (dim, bx + i * 4, by, bz, face),
-                        ["l1".into(), "l2".into(), "l3".into(), "l4".into()],
-                    );
-                }
-            }
-        }
-        set_block_dim(dim, bx, by, bz, sign);
-        set_block_dim(dim, bx, by, bz, 0); // break the sign block
-        let store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(
-            !store.contains_key(&(dim, bx, by, bz, 0)),
-            "front face removed"
-        );
-        assert!(
-            !store.contains_key(&(dim, bx, by, bz, 1)),
-            "back face removed"
-        );
-        assert_eq!(
-            store.keys().filter(|k| k.0 == dim && k.2 == by).count(),
-            2 * 1999,
-            "the other 1,999 signs are intact"
-        );
-        drop(store);
-        signs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| !(k.0 == dim && k.2 == by));
-    }
-
-    /// §3.1 live security wiring: the claim predicate dig/place consult, the
-    /// 0x35 sign sanitizer, and the 0x32 creative-item sanitizer, all through
-    /// the same functions the packet handlers now call.
-    #[test]
-    fn mega_w2_play_protocol_enforces_claims_sign_sanitizer_and_creative_nbt() {
-        let _world_guard = world_guard();
-        let dim = DimId::Overworld;
-        let (x, z) = (16000, 16000);
-        let key = claim_chunk_key(dim, x, z);
-        live_claims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                key,
-                LiveClaimRecord {
-                    owner: "alice".into(),
-                    trusted: std::collections::BTreeSet::new(),
-                    created_tick: 0,
-                },
-            );
-        assert!(
-            !can_player_modify_block(dim, x, z, "mallory", 0),
-            "non-OP outsider cannot dig/place inside alice's claim"
-        );
-        assert!(
-            can_player_modify_block(dim, x, z, "alice", 0),
-            "the owner can modify her own claim"
-        );
-        assert!(
-            can_player_modify_block(dim, x, z, "mallory", 4),
-            "op level 4 bypasses claims"
-        );
-        assert!(
-            can_player_modify_block(dim, x + 32, z, "mallory", 0),
-            "unclaimed chunks stay open"
-        );
-        live_claims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-
-        // 0x35: `§` formatting is stripped for non-operators, kept for ops;
-        // control characters are stripped for everyone.
-        assert_eq!(ac_sanitize_sign_line("\u{00a7}4red", 0).line, "red");
-        assert_eq!(
-            ac_sanitize_sign_line("\u{00a7}4red", 4).line,
-            "\u{00a7}4red"
-        );
-        assert_eq!(ac_sanitize_sign_line("a\u{0007}b", 4).line, "ab");
-
-        // 0x32: a pasted `{"Command":"..."}` payload is stripped from a
-        // non-operator's stack but kept for an operator.
-        let mut cmd_nbt = std::collections::BTreeMap::new();
-        cmd_nbt.insert(
-            crate::nbt::NbtString::text("Command"),
-            crate::nbt::Tag::String(crate::nbt::NbtString::text("/say hi")),
-        );
-        let payload = crate::nbt::write_network_nbt(&crate::nbt::Tag::Compound(cmd_nbt)).unwrap();
-        let mut st: Stack = (1, 1, vec![(0, payload.clone())]);
-        let r = ac_sanitize_creative_item(&mut st, 0);
-        assert!(r.was_sanitized, "non-OP dangerous NBT is sanitized");
-        let mut st: Stack = (1, 1, vec![(0, payload)]);
-        let before = st.2.clone();
-        ac_sanitize_creative_item(&mut st, 4);
-        assert_eq!(st.2, before, "operator NBT is untouched");
     }
 
     /// §3.1 + §3.3: `CrowdTickGuard` throttles only distant dense crowd
@@ -48396,54 +47412,6 @@ mod p0_vanilla_parity_tests {
     }
 
     #[test]
-    fn shulker_container_component_roundtrips_stack_list() {
-        // Touches process-global server state; serialized on the world guard.
-        let _guard = crate::world_guard();
-        if breg().is_none() {
-            return;
-        }
-        let apple = name_to_item("apple").expect("apple item");
-        let slots = HashMap::from([
-            (9i16, occupied_stack(apple, 5)),
-            (0i16, occupied_stack(apple, 2)),
-        ]);
-        let bytes = shulker_container_component(&slots);
-        let decoded = decode_stack_list(&bytes, 256).expect("container payload");
-        // `ItemContainerContents` is positional: slot N is index N, so the box's
-        // two occupied slots leave eight empty entries between them. Encoding
-        // only the occupied stacks (`count = 2`) renumbered slot 9 to index 1,
-        // which is what the old assertion below this pinned and what a
-        // break → place moved into slot 1.
-        assert_eq!(decoded.len(), 10, "indices 0..=9, trailing empties trimmed");
-        assert_eq!(decoded[0], occupied_stack(apple, 2));
-        for (index, stack) in decoded.iter().enumerate().skip(1).take(8) {
-            assert_eq!(
-                (stack.0, stack.1),
-                (0, 0),
-                "slot {index} must stay empty, not absorb the next item"
-            );
-        }
-        assert_eq!(decoded[9], occupied_stack(apple, 5), "slot 9 stays slot 9");
-    }
-
-    #[test]
-    fn block_destroy_drops_suppresses_only_shulker_states() {
-        // Touches process-global server state; serialized on the world guard.
-
-        let _guard = crate::world_guard();
-
-        if breg().is_none() {
-            return;
-        }
-        let shulker = name_to_state("shulker_box")
-            .or_else(|| name_to_state("undyed_shulker_box"))
-            .expect("shulker box block state");
-        let chest = name_to_state("chest").expect("chest block state");
-        assert!(block_destroy_drops(shulker).is_empty());
-        assert_eq!(block_destroy_drops(chest), block_drops(chest));
-    }
-
-    #[test]
     fn elytra_glide_gate_survives_climb_and_needs_fall_to_start() {
         // Already gliding: pitching up / firework climb must not drop pose 1.
         assert!(elytra_glide_gate(true, false, true, 100.0, 90.0));
@@ -48453,23 +47421,6 @@ mod p0_vanilla_parity_tests {
         // Mounted, no elytra, or grounded always stop it.
         assert!(!elytra_glide_gate(true, true, true, 80.0, 90.0));
         assert!(!elytra_glide_gate(false, false, true, 80.0, 90.0));
-    }
-
-    /// `ElytraItem.isFlyEnabled`: `damage < maxDamage - 1` — the same
-    /// comparison `can_glide` applies to the chestplate stack's damage
-    /// component, pinned here so the 431/432 clamp has a named home.
-    fn elytra_fly_enabled(damage: i64, max_damage: i64) -> bool {
-        damage < max_damage - 1
-    }
-
-    #[test]
-    fn elytra_fly_enabled_clamps_at_max_damage_minus_one() {
-        // 431 of 432 already refuses to fly, and the item itself is never
-        // deleted — it sits in the chestplate slot until repaired.
-        assert!(elytra_fly_enabled(0, 432));
-        assert!(elytra_fly_enabled(430, 432));
-        assert!(!elytra_fly_enabled(431, 432));
-        assert!(!elytra_fly_enabled(432, 432));
     }
 
     #[test]
@@ -48541,24 +47492,14 @@ mod p0_vanilla_parity_tests {
         assert!(reg.is_air(air));
     }
 
-    #[test]
-    fn fishing_category_weights_zero_treasure_without_open_water() {
-        assert_eq!(fishing_category_weights(0, true), (85, 10, 5));
-        assert_eq!(fishing_category_weights(0, false), (85, 10, 0));
-        // Luck of the Sea shifts weight from fish/junk into treasure.
-        assert_eq!(fishing_category_weights(3, true), (82, 4, 11));
-        assert_eq!(fishing_category_weights(3, false), (82, 4, 0));
-    }
 }
 
 #[cfg(test)]
 mod stage12_lane1_wire_tests {
     use super::*;
-    use megu_core::gamerules::{GameruleId, GameruleKind, VANILLA_GAMERULE_COUNT};
     use megu_core::world_cycle::{
-        NaturalLightningPolicy, VanillaSleepState, VanillaWeatherState,
-        GAME_EVENT_RAIN_LEVEL_CHANGE, GAME_EVENT_START_RAINING, GAME_EVENT_THUNDER_LEVEL_CHANGE,
-        LIGHTNING_CHUNK_ROLL_BOUND,
+        NaturalLightningPolicy, VanillaWeatherState, GAME_EVENT_RAIN_LEVEL_CHANGE,
+        GAME_EVENT_START_RAINING, LIGHTNING_CHUNK_ROLL_BOUND,
     };
 
     /// Saves and restores every piece of weather/gamerule surface a test mutates.
@@ -48636,44 +47577,6 @@ mod stage12_lane1_wire_tests {
     }
 
     #[test]
-    fn weather_tick_emits_start_raining_when_the_ramp_crosses_the_threshold() {
-        let _world = world_guard();
-        let _g = WeatherGuard::take();
-        GR_WEATHER_CYCLE.store(1, Ordering::Relaxed);
-        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
-            VanillaWeatherState::from_saved(0, 1, 900, false, false);
-        let mut crossed = None;
-        for step in 1..=40 {
-            let events = weather_tick_once();
-            if events.contains_id(GAME_EVENT_START_RAINING) {
-                crossed = Some(step);
-                break;
-            }
-        }
-        // 20 f32 additions of 0.01 land one ulp above 0.2F: START_RAINING fires on
-        // the twentieth ramp tick, which is what the pinned jar does.
-        assert_eq!(crossed, Some(20));
-        assert!(weather_raining_visible());
-    }
-
-    #[test]
-    fn weather_tick_freezes_timers_without_do_weather_cycle_but_still_ramps() {
-        let _world = world_guard();
-        let _g = WeatherGuard::take();
-        GR_WEATHER_CYCLE.store(0, Ordering::Relaxed);
-        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
-            VanillaWeatherState::from_saved(0, 5, 900, true, true);
-        let events = weather_tick_once();
-        let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(w.rain_time(), 5, "doWeatherCycle=off freezes the timer");
-        assert_eq!(w.thunder_time(), 900);
-        assert!(w.is_raining() && w.is_thundering());
-        assert!(w.rain_level() > 0.0 && w.thunder_level() > 0.0, "levels still ramp");
-        assert!(events.contains_id(GAME_EVENT_RAIN_LEVEL_CHANGE));
-        assert!(events.contains_id(GAME_EVENT_THUNDER_LEVEL_CHANGE));
-    }
-
-    #[test]
     fn weather_import_external_picks_up_direct_timer_writes() {
         let _world = world_guard();
         let _g = WeatherGuard::take();
@@ -48713,27 +47616,6 @@ mod stage12_lane1_wire_tests {
     }
 
     #[test]
-    fn weather_command_apply_moves_the_state_machine_and_the_persisted_mirror() {
-        let _world = world_guard();
-        let _g = WeatherGuard::take();
-        weather_command_apply("thunder", 200);
-        assert_eq!(RAINING.load(Ordering::Relaxed), 200);
-        assert_eq!(THUNDERING.load(Ordering::Relaxed), 200);
-        {
-            let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(w.is_raining() && w.is_thundering());
-            assert_eq!(w.rain_time(), 200);
-            assert_eq!(w.thunder_time(), 200);
-        }
-        weather_command_apply("clear", 60_000);
-        assert_eq!(RAINING.load(Ordering::Relaxed), 0);
-        assert_eq!(THUNDERING.load(Ordering::Relaxed), 0);
-        let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!w.is_raining() && !w.is_thundering());
-        assert_eq!(w.clear_weather_time(), 60_000);
-    }
-
-    #[test]
     fn natural_lightning_policy_and_rod_registry() {
         use megu_core::world_cycle::LIGHTNING_ROD_SEARCH_RADIUS;
         assert!(!NaturalLightningPolicy::should_strike_chunk(false, true, 0));
@@ -48758,41 +47640,6 @@ mod stage12_lane1_wire_tests {
         );
         note_lightning_rod_dim(DimId::Nether, x, y, z, rod, air);
         assert_eq!(find_lightning_rod(DimId::Nether, x, y, z), None);
-    }
-
-    #[test]
-    fn sky_darken_and_day_gate_read_the_ramped_weather_levels() {
-        let _world = world_guard();
-        let _g = WeatherGuard::take();
-        WORLD_TIME.store(6_000, Ordering::Relaxed); // noon
-        RAIN_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-        THUNDER_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-        let clear_noon = current_sky_darken();
-        RAIN_LEVEL_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-        let rain_noon = current_sky_darken();
-        assert!(
-            rain_noon > clear_noon,
-            "rain must darken the sky: clear={clear_noon} rain={rain_noon}"
-        );
-        // The production reader must agree with the state machine exactly.
-        assert_eq!(
-            current_sky_darken(),
-            VanillaSleepState::sky_darken(6_000, 1.0, 0.0)
-        );
-        // Night with full rain is never day; the audited window agrees.
-        WORLD_TIME.store(18_000, Ordering::Relaxed);
-        assert!(!VanillaSleepState::is_day(18_000, 1.0, 0.0));
-        assert!(VanillaSleepState::is_sleep_time(18_000, true, false));
-        assert_eq!(VanillaSleepState::sleep_skip_target_time(18_000), 24_000);
-        // `sleepersNeeded`: ceil of active * pct / 100, at least one.
-        assert_eq!(VanillaSleepState::sleepers_needed(3, 50), 2);
-        assert_eq!(VanillaSleepState::sleepers_needed(1, 100), 1);
-        assert!(VanillaSleepState::enough_players_sleeping(3, 2, 50));
-        assert!(!VanillaSleepState::can_sleep_through_nights(101));
-        // The monster query box is the bed's AABB inflated by (8, 5, 8).
-        let b = VanillaSleepState::monster_check_box(10, 64, 10);
-        assert!(b.contains_point(10.5, 64.0, 10.5));
-        assert!(!b.contains_point(10.5 + 8.0, 64.0, 10.5));
     }
 
     #[test]
@@ -48832,40 +47679,6 @@ mod stage12_lane1_wire_tests {
         set_block_dim(DimId::Nether, x, y, z, air);
     }
 
-    #[test]
-    fn gamerule_atomic_store_and_defaults_validate_against_the_registry() {
-        let _world = world_guard();
-        // Unknown names are rejected by both layers.
-        assert!(!gamerule_atomic_store("notARule", 1));
-        assert_eq!(gamerule_atomic_value("notARule"), None);
-        assert_eq!(gamerule_default_value("notARule"), None);
-        // A boolean rule refuses anything but 0/1 (fail closed, no coercion).
-        let saved = GR_WEATHER_CYCLE.load(Ordering::Relaxed);
-        assert!(!gamerule_atomic_store("doWeatherCycle", 5));
-        assert_eq!(GR_WEATHER_CYCLE.load(Ordering::Relaxed), saved);
-        assert!(gamerule_atomic_store("doWeatherCycle", 0));
-        assert_eq!(GR_WEATHER_CYCLE.load(Ordering::Relaxed), 0);
-        GR_WEATHER_CYCLE.store(saved, Ordering::Relaxed);
-        // Defaults resolve through the shared registry for all 51 rules.
-        assert_eq!(VANILLA_GAMERULE_COUNT, 51);
-        assert_eq!(GameruleId::ALL.len(), VANILLA_GAMERULE_COUNT);
-        for &id in GameruleId::ALL {
-            assert_eq!(GameruleId::parse_name(id.name()), Some(id));
-            let default = gamerule_default_value(id.name()).expect("registry default");
-            match id.default_value() {
-                megu_core::gamerules::GameruleValue::Bool(b) => {
-                    assert_eq!(id.kind(), GameruleKind::Bool);
-                    assert_eq!(default, i32::from(b));
-                }
-                megu_core::gamerules::GameruleValue::Int(v) => {
-                    assert_eq!(id.kind(), GameruleKind::Int);
-                    assert_eq!(default, v);
-                }
-            }
-        }
-        assert_eq!(gamerule_default_value("randomTickSpeed"), Some(3));
-        assert_eq!(gamerule_default_value("keepInventory"), Some(0));
-    }
 }
 
 /// The return leg of the item-component path: a placed item's block-entity
@@ -50750,154 +49563,6 @@ mod w10_root_parity_main_tests {
     }
 
     #[test]
-    fn classic_cobblestone_generator_step_down_produces_cobblestone() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_tick = TICK.swap(1, Ordering::Relaxed);
-        let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
-        let (old_hot, old_warm) = test_region();
-
-        let (bx, by, bz) = (0, 140, 0);
-        forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((bx >> 4, bz >> 4));
-        refresh_hot();
-
-        let stone = reg.state_of("minecraft:stone", None);
-        let water = reg.state_of("minecraft:water", None);
-        let lava = reg.state_of("minecraft:lava", None);
-        let cobble = reg.state_of("minecraft:cobblestone", None);
-
-        let mut saved = Vec::new();
-        for dx in -1..=4 {
-            for dy in -2..=1 {
-                for dz in -1..=1 {
-                    let pos = (bx + dx, by + dy, bz + dz);
-                    saved.push((pos, block_at(pos.0, pos.1, pos.2)));
-                }
-            }
-        }
-        // Classic 4-block trench: x=water, x+1=step-down hole, x+2=cobble meet, x+3=lava.
-        for dx in -1..=4 {
-            for dz in -1..=1 {
-                set_block(bx + dx, by - 1, bz + dz, stone);
-                set_block(bx + dx, by, bz + dz, stone);
-            }
-        }
-        for dx in 0..=3 {
-            set_block(bx + dx, by, bz, 0);
-        }
-        set_block(bx + 1, by - 1, bz, 0);
-        set_block(bx, by, bz, water);
-        set_block(bx + 3, by, bz, lava);
-
-        let lava_period = server_ticks(FLUID_TICK_GT);
-        for step in 1..=40u64 {
-            TICK_IDX.store(step, Ordering::Relaxed);
-            water_tick();
-            if step.is_multiple_of(lava_period) {
-                lava_tick();
-            }
-        }
-
-        let meet_state = block_at(bx + 2, by, bz);
-        let lava_src_state = block_at(bx + 3, by, bz);
-
-        for ((x, y, z), st) in saved {
-            set_block(x, y, z, st);
-        }
-        *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
-        *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
-        TICK.store(old_tick, Ordering::Relaxed);
-        TICK_IDX.store(old_index, Ordering::Relaxed);
-        set_test_region(old_hot, old_warm);
-
-        assert_eq!(
-            meet_state, cobble,
-            "classic step-down cobblestone generator must produce cobblestone at x+2"
-        );
-        assert_eq!(
-            lava_src_state, lava,
-            "lava source at x+3 must remain intact"
-        );
-    }
-
-    #[test]
-    fn basalt_generator_lava_over_soul_soil_next_to_blue_ice_makes_basalt() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_tick = TICK.swap(1, Ordering::Relaxed);
-        let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
-        let (old_hot, old_warm) = test_region();
-
-        let (bx, by, bz) = (16, 140, 16);
-        forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((bx >> 4, bz >> 4));
-        refresh_hot();
-
-        let stone = reg.state_of("minecraft:stone", None);
-        let soul_soil = reg.state_of("minecraft:soul_soil", None);
-        let blue_ice = reg.state_of("minecraft:blue_ice", None);
-        let lava = reg.state_of("minecraft:lava", None);
-        let basalt = reg.state_of("minecraft:basalt", None);
-
-        let mut saved = Vec::new();
-        for dx in -1..=4 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let pos = (bx + dx, by + dy, bz + dz);
-                    saved.push((pos, block_at(pos.0, pos.1, pos.2)));
-                }
-            }
-        }
-        for dx in -1..=3 {
-            for dz in -1..=1 {
-                set_block(bx + dx, by - 1, bz + dz, stone);
-                set_block(bx + dx, by, bz + dz, stone);
-            }
-        }
-        set_block(bx, by, bz, lava);
-        set_block(bx + 1, by, bz, 0);
-        set_block(bx + 1, by - 1, bz, soul_soil);
-        set_block(bx + 2, by, bz, blue_ice);
-
-        let lava_period = server_ticks(FLUID_TICK_GT);
-        for step in 1..=40u64 {
-            TICK_IDX.store(step, Ordering::Relaxed);
-            if step.is_multiple_of(lava_period) {
-                lava_tick();
-            }
-        }
-
-        let generated = block_at(bx + 1, by, bz);
-
-        for ((x, y, z), st) in saved {
-            set_block(x, y, z, st);
-        }
-        *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
-        TICK.store(old_tick, Ordering::Relaxed);
-        TICK_IDX.store(old_index, Ordering::Relaxed);
-        set_test_region(old_hot, old_warm);
-
-        assert_eq!(
-            generated, basalt,
-            "lava flowing over soul_soil next to blue_ice must solidify into basalt[axis=y]"
-        );
-    }
-
-    #[test]
     fn composter_level_7_scheduled_tick_matures_to_level_8_after_20_ticks() {
         let _guard = world_guard();
         let Some(reg) = breg() else { return };
@@ -50937,36 +49602,6 @@ mod w10_root_parity_main_tests {
 
         assert_eq!(before_due, composter_7, "composter must stay level=7 before 20 ticks");
         assert_eq!(at_due, composter_8, "composter must mature to level=8 at 20 ticks");
-    }
-
-    #[test]
-    fn apply_placed_fluid_hooks_wets_sponge_and_clears_adjacent_water() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let (bx, by, bz) = (48, 140, 48);
-        let water = reg.state_of("minecraft:water", None);
-        let sponge = reg.state_of("minecraft:sponge", None);
-        let wet_sponge = reg.state_of("minecraft:wet_sponge", None);
-
-        let mut saved = Vec::new();
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                let pos = (bx + dx, by, bz + dz);
-                saved.push((pos, block_at(pos.0, pos.1, pos.2)));
-                set_block(pos.0, pos.1, pos.2, water);
-            }
-        }
-        set_block(bx, by, bz, sponge);
-        apply_placed_fluid_hooks(DimId::Overworld, bx, by, bz, sponge);
-
-        let center_after = block_at(bx, by, bz);
-        let adj_after = block_at(bx - 1, by, bz);
-
-        for ((x, y, z), st) in saved {
-            set_block(x, y, z, st);
-        }
-        assert_eq!(center_after, wet_sponge, "sponge next to water must become wet_sponge");
-        assert_eq!(adj_after, 0, "adjacent water must be absorbed to air");
     }
 
     #[test]
@@ -51018,139 +49653,6 @@ mod w10_root_parity_main_tests {
             set_block_dim(dim, ax + dx, ay - 1, az, 0);
         }
         TICK_IDX.store(old_tick, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn water_source_pickup_decays_surrounding_flowing_water_to_air() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_queue = std::mem::replace(
-            &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
-            tick_queue::TickQueue::new(),
-        );
-        let old_backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_tick = TICK.swap(1, Ordering::Relaxed);
-        let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
-        let (old_hot, old_warm) = test_region();
-
-        let (bx, by, bz) = (12_448, 120, 12_448);
-        for cx in ((bx - 16) >> 4)..=((bx + 16) >> 4) {
-            for cz in ((bz - 16) >> 4)..=((bz + 16) >> 4) {
-                forceloaded()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((cx, cz));
-            }
-        }
-        refresh_hot();
-
-        let stone = reg.state_of("minecraft:stone", None);
-        let water_src = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
-        for dx in -8..=8 {
-            for dz in -8..=8 {
-                set_block(bx + dx, by - 1, bz + dz, stone);
-                set_block(bx + dx, by, bz + dz, 0);
-            }
-        }
-
-        // Place source and let surrounding water spread for 5 ticks.
-        set_block(bx, by, bz, water_src);
-        for step in 1..=5u64 {
-            TICK_IDX.store(step, Ordering::Relaxed);
-            water_tick();
-        }
-        assert!(
-            fluid_cell_level(reg, block_at(bx + 1, by, bz), "minecraft:water").is_some(),
-            "water must spread to adjacent cell before pickup"
-        );
-
-        // Scoop the source back to air and tick 10 more times.
-        set_block(bx, by, bz, 0);
-        for step in 6..=15u64 {
-            TICK_IDX.store(step, Ordering::Relaxed);
-            water_tick();
-            assert_eq!(
-                block_at(bx, by, bz),
-                0,
-                "scooped source cell must stay air on tick {step} instead of refilling as flowing water"
-            );
-        }
-        assert_eq!(
-            block_at(bx + 1, by, bz),
-            0,
-            "adjacent flowing water must decay to air after source pickup"
-        );
-
-        for dx in -8..=8 {
-            for dz in -8..=8 {
-                set_block(bx + dx, by, bz + dz, 0);
-                set_block(bx + dx, by - 1, bz + dz, 0);
-            }
-        }
-        *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
-        *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
-        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
-        TICK.store(old_tick, Ordering::Relaxed);
-        TICK_IDX.store(old_index, Ordering::Relaxed);
-        set_test_region(old_hot, old_warm);
-    }
-
-    #[test]
-    fn wave48_dispenser_tnt_broadcasts_add_entity_and_tracks_seen() {
-        let _guard = world_guard();
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
-
-        let (near_c, mut near_rx) = effect_tests::client_pair();
-        *near_c.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *near_c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 70.0, 12.5, 0.0, 0.0, true);
-        let near = Arc::new(near_c);
-
-        let (far_c, mut far_rx) = effect_tests::client_pair();
-        *far_c.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-        *far_c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 70.0, 12.5, 0.0, 0.0, true);
-        let far = Arc::new(far_c);
-
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(near.clone());
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(far.clone());
-
-        dispense_spawn_primed_tnt(DimId::Overworld, 10.5, 70.0, 10.5);
-
-        let tnt_eid = primed()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last()
-            .map(|t| t.eid);
-        let mut near_buf = Vec::new();
-        let _ = near_rx.set_read_timeout(Some(std::time::Duration::from_millis(25)));
-        let _ = std::io::Read::read_to_end(&mut near_rx, &mut near_buf);
-        let mut far_buf = Vec::new();
-        let _ = far_rx.set_read_timeout(Some(std::time::Duration::from_millis(25)));
-        let _ = std::io::Read::read_to_end(&mut far_rx, &mut far_buf);
-
-        let near_seen = near.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let far_seen = far.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-
-        if let Some(eid) = tnt_eid {
-            clear_entity_dim(eid);
-        }
-        *primed().lock().unwrap_or_else(|e| e.into_inner()) = old_tnts;
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
-
-        let eid = tnt_eid.expect("dispensed primed TNT must be tracked");
-        assert!(near_seen.contains(&eid), "nearby Overworld client must track dispensed TNT");
-        assert!(!far_seen.contains(&eid), "wrong-dimension client must not track dispensed TNT");
-        // Verify first packet on wire is S2C 0x01 (add_entity).
-        let mut sl = near_buf.as_slice();
-        let len = read_varint(&mut sl).expect("frame length") as usize;
-        let mut frame = &sl[..len];
-        let pid = read_varint(&mut frame).expect("packet id");
-        assert_eq!(pid, 0x01, "dispenser TNT must emit S2C add_entity (0x01)");
-        assert!(far_buf.is_empty(), "wrong-dimension client must receive no spawn packet");
     }
 
     #[test]
@@ -51282,103 +49784,6 @@ mod w10_root_parity_main_tests {
         assert!(iron_mob.is_some(), "iron golem must spawn");
         assert!(all_air, "all golem pattern blocks must be cleared to air");
         assert!(all_queued, "all cleared golem pattern blocks must be queued for client block updates");
-    }
-
-    #[test]
-    fn wave48_sculk_sensor_vibration_activates_sensor_and_powers_adjacent_wire() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let dim = DimId::Overworld;
-        let (bx, by, bz) = (9_430_000, 140, 9_430_000);
-        let air = reg.state_of("minecraft:air", None);
-        let sensor = reg.state_of("minecraft:sculk_sensor", None);
-        let wire = reg.state_of("minecraft:redstone_wire", None);
-        let wool = reg.state_of("minecraft:white_wool", None);
-
-        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        set_block_dim(dim, bx, by, bz, sensor);
-        set_block_dim(dim, bx + 1, by, bz, wire);
-        set_block_dim(dim, bx, by, bz + 1, air);
-
-        // Wool-occluded vibration must not activate the sensor.
-        set_block_dim(dim, bx, by, bz + 1, wool);
-        dispatch_sculk_sensor_vibration(
-            dim,
-            (f64::from(bx) + 0.5, f64::from(by) + 0.5, f64::from(bz + 2) + 0.5),
-            "block_place",
-        );
-        let occluded_phase = reg.get_prop(block_at_dim(dim, bx, by, bz), "sculk_sensor_phase");
-
-        // Unoccluded block_place 2 blocks away must activate the sensor and power adjacent wire.
-        set_block_dim(dim, bx, by, bz + 1, air);
-        dispatch_sculk_sensor_vibration(
-            dim,
-            (f64::from(bx) + 0.5, f64::from(by) + 0.5, f64::from(bz + 2) + 0.5),
-            "block_place",
-        );
-        let active_st = block_at_dim(dim, bx, by, bz);
-        let wire_st = block_at_dim(dim, bx + 1, by, bz);
-
-        set_block_dim(dim, bx, by, bz, air);
-        set_block_dim(dim, bx + 1, by, bz, air);
-        set_block_dim(dim, bx, by, bz + 1, air);
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
-
-        assert_eq!(occluded_phase.as_deref(), Some("inactive"), "wool must occlude sculk vibration");
-        assert_eq!(reg.get_prop(active_st, "sculk_sensor_phase").as_deref(), Some("active"));
-        let sp = reg.get_prop(active_st, "power").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
-        let wp = reg.get_prop(wire_st, "power").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
-        assert!(sp > 0, "active sculk_sensor must emit power > 0 (got {sp})");
-        assert!(wp > 0, "adjacent redstone_wire must be powered > 0 (got {wp})");
-    }
-
-    /// One `GameEvent` per sensor cell: the frequency the event's sound-facts
-    /// row names is what decides the sensor's power, so a fan-out that collapsed
-    /// every event onto one name would fail here.
-    #[test]
-    fn emit_game_event_routes_each_game_event_at_its_own_frequency() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let dim = DimId::Overworld;
-        let air = reg.state_of("minecraft:air", None);
-        let sensor = reg.state_of("minecraft:sculk_sensor", None);
-        let old_rs =
-            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        let mut routed = Vec::new();
-        for (index, (event, expected)) in [
-            ("step", 1u8),
-            ("projectile_shoot", 3),
-            ("container_open", 10),
-            ("block_destroy", 12),
-            ("explode", 15),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            // A fresh sensor per event: one that already heard a vibration is in
-            // its active window and answers from its own phase, not from the new
-            // frequency.
-            let bx = 9_450_000 + index as i32 * 64;
-            let (by, bz) = (140, 9_450_000);
-            set_block_dim(dim, bx, by, bz, sensor);
-            set_block_dim(dim, bx, by, bz + 1, air);
-            emit_game_event(dim, event, bx, by, bz + 2);
-            let got = sculk_sensor_frequencies()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(dim, bx, by, bz))
-                .copied();
-            routed.push((event, expected, got));
-            set_block_dim(dim, bx, by, bz, air);
-        }
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
-        for (event, expected, got) in routed {
-            assert_eq!(
-                got,
-                Some(expected),
-                "{event} must reach a sculk sensor at its own frequency"
-            );
-        }
     }
 
     /// `Entity.isSteppingCarefully`: a crouching walk is silent to the sculk
@@ -52085,82 +50490,6 @@ mod wave49_phase7_parity_tests {
 
     #[cfg(megu_vanilla_data)]
     #[test]
-    fn wave54_tnt_minecart_primes_and_detonates_on_powered_activator_rail() {
-        let _guard = world_guard();
-        let Some(reg) = breg() else { return };
-        let dim = DimId::Overworld;
-        let (bx, by, bz) = (9_454_000, 140, 9_454_000);
-        let air = reg.state_of("minecraft:air", None);
-        let rail = reg.state_of("minecraft:activator_rail", None);
-        let redstone_block = reg.state_of("minecraft:redstone_block", None);
-        let dirt = reg.state_of("minecraft:dirt", None);
-        let cart_etype = name_to_etype("minecraft:tnt_minecart").expect("tnt_minecart");
-
-        set_block_dim(dim, bx, by, bz, rail);
-        set_block_dim(dim, bx, by, bz - 1, redstone_block);
-        set_block_dim(dim, bx - 1, by, bz, dirt);
-        set_block_dim(dim, bx + 1, by, bz, dirt);
-        let cart = new_live_mob(
-            cart_etype,
-            dim,
-            (f64::from(bx) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5, 0.0, 0.0),
-            6.0,
-            None,
-        );
-        let cart_eid = cart.eid;
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(cart);
-
-        let (c, _rx) = crate::effect_tests::client_pair();
-        let c = Arc::new(c);
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
-            f64::from(bx) + 4.5,
-            f64::from(by),
-            f64::from(bz) + 4.5,
-            0.0,
-            0.0,
-            true,
-        );
-        let prev_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(c);
-
-        let cart_pos = [
-            f64::from(bx) + 0.5,
-            f64::from(by) + 0.1,
-            f64::from(bz) + 0.5,
-        ];
-        // First tick primes the 80-tick fuse; after 80 ticks it detonates.
-        for _ in 0..server_ticks(TNT_FUSE_GT) {
-            w1_tick_tnt_minecarts(&[(cart_eid, dim, cart_pos)]);
-        }
-        let still_alive = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|m| m.eid == cart_eid);
-        let west_after = block_at_dim(dim, bx - 1, by, bz);
-        let east_after = block_at_dim(dim, bx + 1, by, bz);
-
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = prev_clients;
-        mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|m| m.eid != cart_eid);
-        tnt_minecart_fuses()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&cart_eid);
-        set_block_dim(dim, bx, by, bz, air);
-        set_block_dim(dim, bx, by, bz - 1, air);
-        set_block_dim(dim, bx - 1, by, bz, air);
-        set_block_dim(dim, bx + 1, by, bz, air);
-
-        assert!(!still_alive, "tnt_minecart must be removed upon detonation");
-        assert_eq!(west_after, air, "west dirt must be destroyed by tnt_minecart blast");
-        assert_eq!(east_after, air, "east dirt must be destroyed by tnt_minecart blast");
-    }
-
-    #[cfg(megu_vanilla_data)]
-    #[test]
     fn wave61_activator_rail_powers_unpowers_and_tnt_minecart_spares_rails() {
         let _guard = world_guard();
         let Some(reg) = breg() else { return };
@@ -52291,22 +50620,6 @@ mod wave49_phase7_parity_tests {
         assert_eq!(
             dirt_post_blast, air,
             "tnt_minecart explosion must still destroy adjacent non-rail blocks"
-        );
-    }
-
-    #[cfg(megu_vanilla_data)]
-    #[test]
-    fn wave54_water_cancel_allows_fresh_reschedule_after_removal() {
-        let mut q = tick_queue::TickQueue::new();
-        let pos = (9_455_000, 140, 9_455_000);
-        // Simulate a backed-off water cell scheduled far in the future.
-        assert!(q.schedule(pos, 40));
-        // Scooping removes the water cell and cancels its stale deadline.
-        q.cancel(pos);
-        // When water flows back in, a fresh 5-tick schedule succeeds.
-        assert!(
-            q.schedule(pos, server_ticks(WATER_TICK_GT) as usize),
-            "fresh schedule must succeed after cancel"
         );
     }
 

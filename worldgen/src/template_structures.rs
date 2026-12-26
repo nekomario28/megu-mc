@@ -309,7 +309,6 @@ pub struct BlockEntityRecord {
     /// The container `Items` list as `BlockEntity.saveWithoutMetadata` writes it
     /// (for example the igloo basement brewing stand's splash potion).
     /// Runtime staging now travels through `payload`; kept for `template_structures_tests::be_lines`.
-    #[allow(dead_code)]
     pub items: Option<Tag>,
     /// The generation payload this record stages, decided where the template's tag and
     /// the placed state are both in hand (`Template::staged_payload`).

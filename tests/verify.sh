@@ -374,6 +374,7 @@ cargo test --manifest-path state-store/Cargo.toml --offline --locked -j 2
 cargo test --manifest-path server-files/Cargo.toml --offline --locked -j 2
 cargo test --manifest-path command/Cargo.toml --offline --locked -j 2
 cargo test --manifest-path core/Cargo.toml --offline --locked -j 2
+cargo test --manifest-path worldgen/Cargo.toml --offline --locked -j 2
 
 echo "== graphics test contract"
 # A focused filter that matches no test exits 0 (`running 0 tests`, "test result:
