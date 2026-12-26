@@ -1112,19 +1112,19 @@ pub(in crate::window) fn mouse_wheel_hotbar_scroll_cycles_all_nine_slots_and_spe
     let mut app = GpuApp::new(GpuCliConfig::default());
     app.live = Some(crate::live_session::LiveSession::offline_with_null_audio());
 
-    // Repeated wheel-down steps must cycle 0 -> 1 -> 2 -> ... -> 8 -> 0 rather
-    // than stalling on a stale `input_router.active_hotbar_slot`.
+    // Repeated wheel-down steps must cycle 0 -> 1 -> 2 -> ... -> 8 -> 0 through
+    // the single live authority, with the UI HUD copy kept in sync.
     for expected in [1usize, 2, 3, 4, 5, 6, 7, 8, 0] {
         app.scroll_hotbar(-1);
+        assert_eq!(app.selected_hotbar_slot(), expected);
         assert_eq!(app.ui.hud.selected_slot, expected);
-        assert_eq!(app.input_router.active_hotbar_slot as usize, expected);
         assert_eq!(app.live.as_ref().unwrap().hud.selected_slot, expected);
     }
     // Wheel-up wraps backwards 0 -> 8 -> 7.
     app.scroll_hotbar(1);
-    assert_eq!(app.ui.hud.selected_slot, 8);
+    assert_eq!(app.selected_hotbar_slot(), 8);
     app.scroll_hotbar(1);
-    assert_eq!(app.ui.hud.selected_slot, 7);
+    assert_eq!(app.selected_hotbar_slot(), 7);
 
     // Spectator wheel adjusts flying speed (`±0.005`, clamped `0.0..=0.2`) and
     // leaves the hotbar slot untouched.
@@ -1132,8 +1132,29 @@ pub(in crate::window) fn mouse_wheel_hotbar_scroll_cycles_all_nine_slots_and_spe
     live.game_mode = crate::live_session::GAME_MODE_SPECTATOR;
     live.player_abilities.flying_speed = 0.05;
     app.scroll_hotbar(2);
-    assert_eq!(app.ui.hud.selected_slot, 7);
+    assert_eq!(app.selected_hotbar_slot(), 7);
     assert!((app.live.as_ref().unwrap().player_abilities.flying_speed - 0.06).abs() < 1e-6);
+}
+
+#[test]
+pub(in crate::window) fn offhand_swing_and_use_never_override_the_mining_main_hand() {
+    let mut live = LiveSession::offline_with_null_audio();
+    live.swing(LiveSession::OFF_HAND);
+    assert_eq!(live.local_swing_hand(), LiveSession::OFF_HAND);
+    live.begin_item_use(LiveSession::OFF_HAND, false);
+    assert_eq!(
+        live.active_item_use_hand(),
+        Some(LiveSession::OFF_HAND),
+        "the active use records the acting hand inside the session"
+    );
+
+    // Mining swings the main hand; no stale window field may keep attributing
+    // the shared animation clock to the offhand.
+    live.swing(LiveSession::MAIN_HAND);
+    assert_eq!(live.local_swing_hand(), LiveSession::MAIN_HAND);
+
+    live.release_item_use();
+    assert_eq!(live.active_item_use_hand(), None);
 }
 
 #[test]

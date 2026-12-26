@@ -943,21 +943,37 @@ impl LiveSession {
     }
 
     /// Effective entity reach (`minecraft:player.entity_interaction_range`),
-    /// falling back to vanilla creative (`5.0`) / survival (`3.0`) defaults.
+    /// with the canonical registry default and Creative-mode modifier.
     pub fn entity_interaction_range(&self) -> f64 {
-        self.world
+        let base = self
+            .world
             .local_player_attribute("minecraft:player.entity_interaction_range")
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(if self.hud.game_mode == 1 { 5.0 } else { 3.0 })
+            .or_else(|| {
+                megu_core::attributes::attribute_default("player.entity_interaction_range")
+            })
+            .unwrap_or(0.0);
+        megu_core::attributes::effective_entity_interaction_range(
+            base,
+            self.hud.game_mode == 1,
+        )
     }
 
     /// Effective block reach (`minecraft:player.block_interaction_range`),
-    /// falling back to vanilla creative (`5.0`) / survival (`4.5`) defaults.
+    /// with the canonical registry default and Creative-mode modifier.
     pub fn block_interaction_range(&self) -> f64 {
-        self.world
+        let base = self
+            .world
             .local_player_attribute("minecraft:player.block_interaction_range")
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(if self.hud.game_mode == 1 { 5.0 } else { 4.5 })
+            .or_else(|| {
+                megu_core::attributes::attribute_default("player.block_interaction_range")
+            })
+            .unwrap_or(0.0);
+        megu_core::attributes::effective_block_interaction_range(
+            base,
+            self.hud.game_mode == 1,
+        )
     }
 
     /// Block under the crosshair ray (`raycast_blocks`) using the live pose's

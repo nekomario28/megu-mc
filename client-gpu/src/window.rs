@@ -382,9 +382,6 @@ pub struct GpuApp {
     /// reconciled against — a bump means a predicted click never reached the
     /// worker and the slots must be restored from authority.
     seen_container_click_drops: u64,
-    /// `L`-key advancements overlay; opening announces the tab via
-    /// `seen_advancements`, closing retracts it.
-    advancements_open: bool,
     chat_bar: Option<ZshCommandBar>,
     /// Latest `complete_suggestions` hit for the open chat bar's `/`-input.
     chat_suggestions: Vec<String>,
@@ -748,12 +745,6 @@ pub struct GpuApp {
     /// per-frame skin refresh without depending on remote-player
     /// appearance revisions.
     viewmodel_arm_skin_uploaded: Option<([u8; 16], u64, bool)>,
-    /// `InteractionHand` ordinal (`LiveSession::MAIN_HAND`/`OFF_HAND`)
-    /// of the most recent local arm swing and item use. The session keeps
-    /// one shared animation clock, so the window attributes it to the
-    /// hand that actually acted and leaves the other arm at rest.
-    viewmodel_swing_hand: i32,
-    viewmodel_item_use_hand: i32,
     player_skin_cache: Option<crate::player_skins::PlayerSkinCache>,
     /// `true` once the JAR scan for `gui_sprite_atlas` ran — bootstrap
     /// completion re-arms it.

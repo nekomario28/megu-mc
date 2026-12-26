@@ -119,7 +119,7 @@ fn mesh_job_section_mesh_executes_on_worker() {
     let mut built: Option<BuiltSectionMesh> = None;
     for _ in 0..400 {
         pool.drain(|result| {
-            if let MeshResult::SectionMesh { built: b } = result {
+            if let MeshResult::SectionMesh { built: b, .. } = result {
                 built = Some(b);
             }
         });

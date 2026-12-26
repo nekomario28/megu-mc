@@ -625,7 +625,7 @@ impl GpuApp {
             .ui
             .hud
             .hotbar
-            .get(self.ui.hud.selected_slot)
+            .get(self.selected_hotbar_slot())
             .is_some_and(|name| name.as_deref().is_some_and(|name| !name.is_empty()));
         build_inventory_paper_doll_draw(
             viewport_px,

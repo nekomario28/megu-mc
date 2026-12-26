@@ -37,14 +37,6 @@ impl GpuApp {
     /// gameplay modal from surviving underneath it), then the overlays in the
     /// order `build_gameplay_overlay` composites them.
     pub(in crate::window) fn active_gameplay_screen(&self) -> ActiveGameplayScreen {
-        // The retired host-side advancements overlay flag may only ever agree
-        // with the screen: `Screen::Advancements` is the one advancements
-        // state, so a `true` flag without that screen is the double-state
-        // defect this owner exists to make impossible.
-        debug_assert!(
-            !self.advancements_open || self.ui.screen == Screen::Advancements,
-            "`advancements_open` may not outlive `Screen::Advancements`"
-        );
         if self.ui.screen != Screen::InGameHud {
             return ActiveGameplayScreen::UiScreen(self.ui.screen);
         }
@@ -89,7 +81,6 @@ impl GpuApp {
             self.finish_end_credits_screen();
         }
         self.shader_options_open = false;
-        self.advancements_open = false;
         self.maybe_regrab();
     }
 

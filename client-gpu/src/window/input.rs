@@ -322,7 +322,6 @@ pub struct WindowInputRouter {
     pub debug_chords: DebugChordState,
     pub f3_held: bool,
     pub f3_chord_consumed: bool,
-    pub active_hotbar_slot: u8,
     pub tab_list_held: bool,
 }
 
@@ -480,9 +479,6 @@ impl WindowInputRouter {
         let Some(event) = bound_input_event(bound, ctrl) else {
             return Vec::new();
         };
-        if let WindowInputEvent::SelectHotbar(slot) = event {
-            self.active_hotbar_slot = slot;
-        }
         vec![event]
     }
 
@@ -643,6 +639,15 @@ impl GpuApp {
         self.modifiers = state;
     }
 
+    /// Single authority for the selected hotbar slot: the live session's HUD
+    /// when attached, otherwise the UI HUD copy.
+    pub(in crate::window) fn selected_hotbar_slot(&self) -> usize {
+        self.live
+            .as_ref()
+            .map_or(self.ui.hud.selected_slot, |live| live.hud.selected_slot)
+            .min(8)
+    }
+
     /// Vanilla `MouseHandler.onScroll` in-world wheel dispatch: adjusts
     /// spectator flying speed while spectating, otherwise cycles the
     /// authoritative hotbar slot (`Inventory.swapPaint`) without consulting
@@ -686,7 +691,14 @@ impl GpuApp {
     }
 
     pub(in crate::window) fn clear_gameplay_controls(&mut self) {
-        let stop_sneak = self.keys.down;
+        // The sneak *state* or the held key: toggle-crouch and server/session
+        // sneak truth can hold the pose with `keys.down` already false, so the
+        // raw key alone would miss the stop-sneak edge.
+        let stop_sneak = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.sneaking)
+            || self.keys.down;
         // The sprint *state*, not the key: a double-tap sprint runs with the
         // sprint key released, so `keys.sprint` alone would miss the stop.
         let stop_sprint = self.live.as_ref().is_some_and(|live| live.sprinting);
@@ -947,8 +959,7 @@ impl GpuApp {
                 live.reset_attack_strength_ticker();
             }
         }
-        live.swing(0);
-        self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
+        live.swing(LiveSession::MAIN_HAND);
     }
 
     /// Vanilla `Minecraft.pickBlock`: clone the hovered block or entity's item
@@ -1019,12 +1030,13 @@ impl GpuApp {
             None => false,
         };
         if picked {
-            let slot = live.hud.selected_slot.min(8);
-            self.ui.hud.selected_slot = slot;
-            self.input_router.active_hotbar_slot = slot as u8;
-            if previous_item.as_deref() != live.item_in_hand(LiveSession::MAIN_HAND) {
+            if megu_core::combat::should_reset_attack_ticker(
+                previous_item.as_deref(),
+                live.item_in_hand(LiveSession::MAIN_HAND),
+            ) {
                 live.reset_attack_strength_ticker();
             }
+            live.sync_hud_to(&mut self.ui.hud);
         }
     }
 
@@ -1041,7 +1053,6 @@ impl GpuApp {
             return;
         }
         let hand = live.use_hand();
-        self.viewmodel_swing_hand = hand;
         match live.crosshair_pick() {
             Some(CrosshairPick::Entity(hit)) => {
                 let entity_origin = live
@@ -1145,13 +1156,11 @@ impl GpuApp {
                 } else {
                     // Starts (and swings) the held-item use for this hand.
                     live.begin_item_use(hand, true);
-                    self.viewmodel_item_use_hand = hand;
                 }
             }
             None => {
                 live.begin_item_use(hand, false);
                 live.swing(hand);
-                self.viewmodel_item_use_hand = hand;
             }
         }
     }
@@ -1891,8 +1900,6 @@ impl GpuApp {
             }
             WindowInputEvent::SelectHotbar(slot) => {
                 let slot = slot.min(8);
-                self.input_router.active_hotbar_slot = slot;
-                self.ui.hud.selected_slot = usize::from(slot);
                 if let Some(live) = &mut self.live {
                     // `Player.tick`: reset the ticker only when the held item
                     // type changed (`!ItemStack.isSameItem`), not on switching
@@ -1901,18 +1908,23 @@ impl GpuApp {
                         .item_in_hand(LiveSession::MAIN_HAND)
                         .map(str::to_owned);
                     live.hud.selected_slot = usize::from(slot);
-                    if previous_item.as_deref() != live.item_in_hand(LiveSession::MAIN_HAND) {
+                    if megu_core::combat::should_reset_attack_ticker(
+                        previous_item.as_deref(),
+                        live.item_in_hand(LiveSession::MAIN_HAND),
+                    ) {
                         live.reset_attack_strength_ticker();
                     }
                     live.sync_hud_map();
                     live.hud_revision += 1;
                     live.set_carried_item(i32::from(slot));
+                    live.sync_hud_to(&mut self.ui.hud);
+                } else {
+                    self.ui.hud.selected_slot = usize::from(slot);
                 }
             }
             WindowInputEvent::SetTabListVisible(visible) => {
                 self.ui.hud.show_player_list = visible;
                 if let Some(live) = &mut self.live {
-                    live.hud.show_player_list = visible;
                     live.hud_revision += 1;
                 }
             }

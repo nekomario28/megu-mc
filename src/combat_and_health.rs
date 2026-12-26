@@ -1,3 +1,4 @@
+use megu_core::attributes::{AttributeModifier, AttributeModifierOp};
 use megu_core::ext_gate::ExtGate;
 use megu_core::projectile::{
     step_projectile_kinematics, sweep_projectile_segment, Bounds as ProjectileBounds,
@@ -1022,7 +1023,7 @@ fn fold_default_item_modifiers(
     name: &str,
     attribute_id: i32,
     equipped_in: ItemAttrSlotGroup,
-    folded: &mut (f64, f64, f64),
+    folded: &mut Vec<AttributeModifier>,
 ) -> bool {
     let Some(facts) = item_attribute_modifiers(name) else {
         return false;
@@ -1050,7 +1051,7 @@ fn fold_stack_modifiers(
     stack: &Stack,
     attribute_id: i32,
     equipped_in: ItemAttrSlotGroup,
-    folded: &mut (f64, f64, f64),
+    folded: &mut Vec<AttributeModifier>,
 ) -> bool {
     if let Some(component) = stack_attr_modifiers(&stack.2) {
         if !component.modifiers.is_empty() {
@@ -1070,6 +1071,19 @@ fn fold_stack_modifiers(
     })
 }
 
+/// Canonical `AttributeInstance.calculateValue` for a protocol attribute id;
+/// ids outside the vanilla registry fold unclamped.
+fn calculate_attribute_value(
+    base: f64,
+    attribute_id: i32,
+    modifiers: &[AttributeModifier],
+) -> f64 {
+    match megu_core::attributes::attribute_spec_by_protocol_id(attribute_id as u32) {
+        Some(spec) => megu_core::attributes::calculate_value(base, modifiers, spec),
+        None => megu_core::attributes::calculate_value_unclamped(base, modifiers),
+    }
+}
+
 /// One attribute of a single item held in `equipped_in`, resolved from the item's default
 /// modifiers onto the registry `base` the way `AttributeInstance.calculateValue` does.
 /// `None` when the item carries no modifier for that attribute at all.
@@ -1080,9 +1094,11 @@ fn item_attribute_value(
     equipped_in: ItemAttrSlotGroup,
 ) -> Option<f64> {
     let attribute_id = attr_key_id(attribute)? as i32;
-    let mut folded = (0.0, 0.0, 1.0);
-    fold_default_item_modifiers(name, attribute_id, equipped_in, &mut folded)
-        .then_some((base + folded.0) * (1.0 + folded.1) * folded.2)
+    let mut modifiers = Vec::new();
+    if !fold_default_item_modifiers(name, attribute_id, equipped_in, &mut modifiers) {
+        return None;
+    }
+    Some(calculate_attribute_value(base, attribute_id, &modifiers))
 }
 
 /// The item's own `generic.attack_speed` contribution: the bare-handed `4.0` folded with
@@ -1229,11 +1245,11 @@ fn apply_item_attribute_modifiers(
     equipped: &[(ItemAttrSlotGroup, &Stack)],
     attribute_id: i32,
 ) -> f64 {
-    let mut folded = (0.0, 0.0, 1.0);
+    let mut modifiers = Vec::new();
     for (equipped_in, stack) in equipped {
-        fold_stack_modifiers(stack, attribute_id, *equipped_in, &mut folded);
+        fold_stack_modifiers(stack, attribute_id, *equipped_in, &mut modifiers);
     }
-    (base + folded.0) * (1.0 + folded.1) * folded.2
+    calculate_attribute_value(base, attribute_id, &modifiers)
 }
 
 /// The items vanilla's `getAttributeModifiers` sees for a living player:
@@ -1280,11 +1296,10 @@ struct EquipAttributeModifier {
 /// stacks by `refresh_equip_attrs`.
 #[derive(Clone, Default)]
 struct EquipAttributeLayer {
-    /// Vanilla `AttributeInstance.calculateValue` fold of every equipped
-    /// modifier — `(base + Σ add_value) → + that × Σ multiply_base → ×
-    /// Π(1 + multiply_total)` — keyed by attribute id. This is what `attr_of`
-    /// resolves on top of the base value.
-    folded: HashMap<i32, (f64, f64, f64)>,
+    /// Canonical Vanilla modifiers of every equipped item — resolved through
+    /// `calculate_attribute_value` — keyed by attribute id. This is what
+    /// `attr_of` resolves on top of the base value.
+    folded: HashMap<i32, Vec<AttributeModifier>>,
     /// Modifiers that came from *enchantment* effects
     /// (`effects.minecraft:attributes`), keyed by attribute id and carrying the
     /// dataset's modifier id. Vanilla attaches them to the attribute instance
@@ -1295,14 +1310,14 @@ struct EquipAttributeLayer {
     enchantment: HashMap<i32, Vec<EquipAttributeModifier>>,
 }
 
-/// Fold one modifier into the `(add_value, multiply_base, multiply_total)`
-/// triple `attr_of` resolves, mirroring `AttributeInstance.calculateValue`.
-fn fold_equip_modifier(folded: &mut (f64, f64, f64), amount: f64, operation: ItemAttrOp) {
-    match operation {
-        ItemAttrOp::AddValue => folded.0 += amount,
-        ItemAttrOp::AddMultipliedBase => folded.1 += amount,
-        ItemAttrOp::AddMultipliedTotal => folded.2 *= 1.0 + amount,
-    }
+/// Fold one modifier into the list `calculate_attribute_value` resolves.
+fn fold_equip_modifier(folded: &mut Vec<AttributeModifier>, amount: f64, operation: ItemAttrOp) {
+    let operation = match operation {
+        ItemAttrOp::AddValue => AttributeModifierOp::AddValue,
+        ItemAttrOp::AddMultipliedBase => AttributeModifierOp::AddMultipliedBase,
+        ItemAttrOp::AddMultipliedTotal => AttributeModifierOp::AddMultipliedTotal,
+    };
+    folded.push(AttributeModifier::new(amount, operation));
 }
 
 type EquippedAttributes = HashMap<String, EquipAttributeLayer>;
@@ -1340,10 +1355,7 @@ fn refresh_equip_attrs(c: &Client) {
             if !md.slot.applies_to(*equipped_in) {
                 continue;
             }
-            let folded = layer
-                .folded
-                .entry(md.attribute_id)
-                .or_insert((0.0, 0.0, 1.0));
+            let folded = layer.folded.entry(md.attribute_id).or_default();
             fold_equip_modifier(folded, md.amount, md.operation);
         }
     }
@@ -1358,7 +1370,7 @@ fn refresh_equip_attrs(c: &Client) {
                     continue;
                 };
                 let id = id as i32;
-                let folded = layer.folded.entry(id).or_insert((0.0, 0.0, 1.0));
+                let folded = layer.folded.entry(id).or_default();
                 fold_equip_modifier(folded, effect.amount, effect.operation);
                 let wire = EquipAttributeModifier {
                     id: effect.modifier,
@@ -1377,9 +1389,7 @@ fn refresh_equip_attrs(c: &Client) {
             }
         }
     }
-    layer
-        .folded
-        .retain(|_, (add, mb, mt)| *add != 0.0 || *mb != 0.0 || *mt != 1.0);
+    layer.folded.retain(|_, modifiers| !modifiers.is_empty());
     lk(equip_attrs()).insert(c.name.clone(), layer);
 }
 
@@ -1493,7 +1503,7 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
         }
     });
     let speed = melee_attack_speed(me, item) * f64::from(speed_eff.max(0.001));
-    let delay_ticks = 20.0 / speed.max(0.001);
+    let attack_speed = speed.max(0.001);
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let held_slot = *lk(&me.held);
     let mut lm = lk(&me.last_melee);
@@ -1524,7 +1534,8 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
         // used to mean for callers that never touch TICK_IDX.
         _ => wall_ticks,
     };
-    let charge = ((elapsed as f64 + 0.5) / delay_ticks).clamp(0.0, 1.0) as f32;
+    let ticker = i32::try_from(elapsed).unwrap_or(i32::MAX);
+    let charge = megu_core::combat::attack_strength_scale(ticker, attack_speed, 0.5);
     *lm = Instant::now();
     map.insert(
         me.eid,
@@ -1695,7 +1706,8 @@ fn melee_hit_damage_with_bonus(
     critical: bool,
     post_scale_bonus: f32,
 ) -> f32 {
-    let scaled_base = base * (0.2 + 0.8 * charge * charge) + post_scale_bonus;
+    let scaled_base =
+        base * megu_core::combat::attack_damage_multiplier(charge) + post_scale_bonus;
     let scaled_bonus = enchant_bonus * charge;
     scaled_base * if critical { 1.5 } else { 1.0 } + scaled_bonus
 }
@@ -10287,47 +10299,8 @@ fn attrs() -> &'static Mutex<HashMap<String, HashMap<String, f64>>> {
     static R: OnceLock<Mutex<HashMap<String, HashMap<String, f64>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
-/// Attribute registry names (1.21.1), namespaced; the table index is the
-/// attribute id `attr_key_id`/`attr_key_name` exchange.
-const ATTR_KEY_NAMES: [&str; 31] = [
-    "minecraft:generic.armor",
-    "minecraft:generic.armor_toughness",
-    "minecraft:generic.attack_damage",
-    "minecraft:generic.attack_knockback",
-    "minecraft:generic.attack_speed",
-    "minecraft:player.block_break_speed",
-    "minecraft:player.block_interaction_range",
-    "minecraft:generic.burning_time",
-    "minecraft:generic.explosion_knockback_resistance",
-    "minecraft:player.entity_interaction_range",
-    "minecraft:generic.fall_damage_multiplier",
-    "minecraft:generic.flying_speed",
-    "minecraft:generic.follow_range",
-    "minecraft:generic.gravity",
-    "minecraft:generic.jump_strength",
-    "minecraft:generic.knockback_resistance",
-    "minecraft:generic.luck",
-    "minecraft:generic.max_absorption",
-    "minecraft:generic.max_health",
-    "minecraft:player.mining_efficiency",
-    "minecraft:generic.movement_efficiency",
-    "minecraft:generic.movement_speed",
-    "minecraft:generic.oxygen_bonus",
-    "minecraft:generic.safe_fall_distance",
-    "minecraft:generic.scale",
-    "minecraft:player.sneaking_speed",
-    "minecraft:zombie.spawn_reinforcements",
-    "minecraft:generic.step_height",
-    "minecraft:player.submerged_mining_speed",
-    "minecraft:player.sweeping_damage_ratio",
-    "minecraft:generic.water_movement_efficiency",
-];
-
 /// One vanilla attribute registry row: `(defaultValue, minValue, maxValue)`
-/// exactly as the `Attributes` clinit (`buw`) builds each `RangedAttribute`.
-/// Vanilla attributes are code-registered, not datapack data, so the pinned
-/// jar table is the authoritative source; the row order mirrors
-/// `ATTR_KEY_NAMES` (the registry's own declaration order, fields `a`..`E`).
+/// exactly as the shared `megu_core::attributes::ATTRIBUTE_SPECS` rows carry them.
 #[derive(Clone, Copy)]
 struct VanillaAttrSpec {
     default: f64,
@@ -10335,54 +10308,17 @@ struct VanillaAttrSpec {
     max: f64,
 }
 
-/// `buw.<clinit>`: `generic.armor` … `generic.water_movement_efficiency`.
-/// `buy.<init>(desc, default, min, max)`; `buy.a(Z)` (`setSyncable`) does not
-/// change the value or range. `minecraft:` prefix stripped for lookup.
-const VANILLA_ATTR_SPECS: [(&str, f64, f64, f64); 31] = [
-    ("generic.armor", 0.0, 0.0, 30.0),
-    ("generic.armor_toughness", 0.0, 0.0, 20.0),
-    ("generic.attack_damage", 2.0, 0.0, 2048.0),
-    ("generic.attack_knockback", 0.0, 0.0, 5.0),
-    ("generic.attack_speed", 4.0, 0.0, 1024.0),
-    ("player.block_break_speed", 1.0, 0.0, 1024.0),
-    ("player.block_interaction_range", 4.5, 0.0, 64.0),
-    ("generic.burning_time", 1.0, 0.0, 1024.0),
-    ("generic.explosion_knockback_resistance", 0.0, 0.0, 1.0),
-    ("player.entity_interaction_range", 3.0, 0.0, 64.0),
-    ("generic.fall_damage_multiplier", 1.0, 0.0, 100.0),
-    ("generic.flying_speed", 0.4, 0.0, 1024.0),
-    ("generic.follow_range", 32.0, 0.0, 2048.0),
-    ("generic.gravity", 0.08, -1.0, 1.0),
-    ("generic.jump_strength", 0.41999998688697815, 0.0, 32.0),
-    ("generic.knockback_resistance", 0.0, 0.0, 1.0),
-    ("generic.luck", 0.0, -1024.0, 1024.0),
-    ("generic.max_absorption", 0.0, 0.0, 2048.0),
-    ("generic.max_health", 20.0, 1.0, 1024.0),
-    ("player.mining_efficiency", 0.0, 0.0, 1024.0),
-    ("generic.movement_efficiency", 0.0, 0.0, 1.0),
-    ("generic.movement_speed", 0.7, 0.0, 1024.0),
-    ("generic.oxygen_bonus", 0.0, 0.0, 1024.0),
-    ("generic.safe_fall_distance", 3.0, -1024.0, 1024.0),
-    ("generic.scale", 1.0, 0.0625, 16.0),
-    ("player.sneaking_speed", 0.3, 0.0, 1.0),
-    ("zombie.spawn_reinforcements", 0.0, 0.0, 1.0),
-    ("generic.step_height", 0.6, 0.0, 10.0),
-    ("player.submerged_mining_speed", 0.2, 0.0, 20.0),
-    ("player.sweeping_damage_ratio", 0.0, 0.0, 1.0),
-    ("generic.water_movement_efficiency", 0.0, 0.0, 1.0),
-];
-
 fn vanilla_attr_spec(name: &str) -> Option<VanillaAttrSpec> {
-    let n = name.trim_start_matches("minecraft:");
-    VANILLA_ATTR_SPECS
-        .iter()
-        .find(|(key, _, _, _)| *key == n)
-        .map(|&(_, default, min, max)| VanillaAttrSpec { default, min, max })
+    megu_core::attributes::attribute_spec_by_id(name).map(|spec| VanillaAttrSpec {
+        default: spec.default_value,
+        min: spec.min_value,
+        max: spec.max_value,
+    })
 }
 
 /// The first attribute id an extension row takes: the dense table's length, so no vanilla
 /// id moves and every extension id is `>=` this one.
-const ATTR_DYNAMIC_BASE: i64 = ATTR_KEY_NAMES.len() as i64;
+const ATTR_DYNAMIC_BASE: i64 = megu_core::attributes::ATTRIBUTE_SPECS.len() as i64;
 
 /// How many extension attributes one process may register: the bound that keeps a hostile
 /// or broken pack from growing the table without limit.
@@ -10549,8 +10485,8 @@ fn mod_attribute_spec_by_id(id: i64) -> Option<ModAttributeSpec> {
 /// registered, so the dynamic lookup only ever answers extension names, and the
 /// unarmed fast path is one relaxed load.
 fn mod_attribute_clamp(name: &str, value: f64) -> f64 {
-    if let Some(spec) = vanilla_attr_spec(name) {
-        return value.clamp(spec.min, spec.max);
+    if let Some(spec) = megu_core::attributes::attribute_spec_by_id(name) {
+        return spec.sanitize_value(value);
     }
     if !DYNAMIC_ATTRIBUTE_GATE.is_armed() {
         return value;
@@ -10562,11 +10498,8 @@ fn mod_attribute_clamp(name: &str, value: f64) -> f64 {
 }
 
 fn attr_key_id(name: &str) -> Option<i64> {
-    let n = name.trim_start_matches("minecraft:");
-    ATTR_KEY_NAMES
-        .iter()
-        .position(|k| k.strip_prefix("minecraft:") == Some(n))
-        .map(|i| i as i64)
+    megu_core::attributes::attribute_spec_by_id(name)
+        .map(|spec| i64::from(spec.protocol_id))
         // An extension attribute keeps its own id above the dense table; one relaxed
         // gate load answers "no" on an unmodded server.
         .or_else(|| mod_attribute_slot(name).map(|slot| ATTR_DYNAMIC_BASE + slot as i64))
@@ -10582,11 +10515,10 @@ fn attr_default(name: &str) -> f64 {
     match name.trim_start_matches("minecraft:") {
         "generic.attack_damage" => 1.0,
         "generic.movement_speed" => 0.10000000149011612,
-        _ => vanilla_attr_spec(name).map_or_else(
+        _ => megu_core::attributes::attribute_default(name).unwrap_or_else(|| {
             // An extension attribute starts from the default its pack declared.
-            || mod_attribute_spec(name).map_or(0.0, |spec| spec.default_value),
-            |spec| spec.default,
-        ),
+            mod_attribute_spec(name).map_or(0.0, |spec| spec.default_value)
+        }),
     }
 }
 
@@ -10697,10 +10629,10 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
 }
 /// `attr_key_id`'s inverse for NBT export (`type` names are namespaced).
 fn attr_key_name(id: i64) -> Option<&'static str> {
-    usize::try_from(id)
+    u32::try_from(id)
         .ok()
-        .and_then(|i| ATTR_KEY_NAMES.get(i))
-        .copied()
+        .and_then(megu_core::attributes::attribute_spec_by_protocol_id)
+        .map(|spec| spec.id)
         .or_else(|| mod_attribute_spec_by_id(id).map(|spec| spec.name))
 }
 /// `AttributeInstance.getBaseValue` for `key`/`name`: the stored base, else the
@@ -10722,9 +10654,8 @@ fn attr_of(key: &str, name: &str) -> f64 {
         match lk(equip_attrs())
             .get(pname)
             .and_then(|layer| layer.folded.get(&(id as i32)))
-            .copied()
         {
-            Some((add, mb, mt)) => (base + add) * (1.0 + mb) * mt,
+            Some(modifiers) => calculate_attribute_value(base, id as i32, modifiers),
             None => base,
         }
     } else {
@@ -16873,7 +16804,7 @@ mod mod_extension_registry_tests {
         assert_eq!(clear_mod_attributes(), 0);
         assert!(!DYNAMIC_ATTRIBUTE_GATE.is_armed());
         // The vanilla 31 keep their ids, names and defaults.
-        assert_eq!(ATTR_DYNAMIC_BASE, ATTR_KEY_NAMES.len() as i64);
+        assert_eq!(ATTR_DYNAMIC_BASE, megu_core::attributes::ATTRIBUTE_SPECS.len() as i64);
         assert_eq!(attr_key_id("minecraft:generic.max_health"), Some(18));
         assert_eq!(attr_key_id("generic.attack_damage"), Some(2));
         assert_eq!(attr_key_name(18), Some("minecraft:generic.max_health"));

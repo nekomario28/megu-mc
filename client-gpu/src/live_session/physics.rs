@@ -76,6 +76,9 @@ pub(in crate::live_session) struct ItemUseState {
     /// `InteractionHand` this use was started on, so `is_scoping` can read the
     /// stack the player is actually using.
     pub(in crate::live_session) hand: i32,
+    /// `InteractionHand` of the most recent local arm swing (the single
+    /// animation clock's acting hand).
+    swing_hand: i32,
     /// `ItemInHandRenderer`'s equip heights and their previous-tick copies.
     pub(in crate::live_session) main_hand_height: f32,
     pub(in crate::live_session) off_hand_height: f32,
@@ -93,7 +96,8 @@ impl Default for ItemUseState {
             elapsed: 0.0,
             place_timer: 0.0,
             kind: FirstPersonUseKind::None,
-            hand: 0,
+            hand: LiveSession::MAIN_HAND,
+            swing_hand: LiveSession::MAIN_HAND,
             main_hand_height: 1.0,
             off_hand_height: 1.0,
             o_main_hand_height: 1.0,
@@ -1061,6 +1065,7 @@ impl LiveSession {
 
     /// `swing` — `LivingEntity.swing` animation plus the swing packet for `hand`.
     pub fn swing(&mut self, hand: i32) {
+        self.item_use.swing_hand = hand;
         if !self.swinging
             || self.swing_time >= i32::from(megu_client::world::ARM_SWING_TICKS) / 2
             || self.swing_time < 0
@@ -1439,26 +1444,29 @@ impl LiveSession {
         self.item_use.kind = FirstPersonUseKind::None;
     }
 
-    /// `Player.currentItemAttackStrengthDelay()` in ticks:
-    /// `1.0 / getAttributeValue(ATTACK_SPEED) * 20.0`, floored at one tick so
-    /// a pathological attribute can never divide the bar by zero.
+    /// `Player.currentItemAttackStrengthDelay()` in ticks, floored at one tick.
     pub fn attack_strength_delay_ticks(&self) -> f32 {
-        if !self.attack_speed.is_finite() || self.attack_speed <= 0.0 {
-            return 20.0 / BARE_HAND_ATTACK_SPEED;
-        }
-        (20.0 / self.attack_speed).max(1.0)
+        let speed = Self::effective_attack_speed(self.attack_speed);
+        megu_core::combat::attack_strength_delay(f64::from(speed)).max(1.0)
     }
 
-    /// `Player.getAttackStrengthScale(partialTick)`: the fraction of a full
-    /// charge, `(attackStrengthTicker + partialTick) / delay` clamped to
-    /// `0..=1`. This is the number the HUD's attack indicator draws.
+    /// `Player.getAttackStrengthScale(partialTick)` clamped to `0..=1`.
     pub fn attack_strength_scale(&self, partial_tick: f32) -> f32 {
+        let speed = Self::effective_attack_speed(self.attack_speed);
         let phase = if partial_tick.is_finite() {
             partial_tick.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        (self.attack_cooldown + phase / self.attack_strength_delay_ticks()).clamp(0.0, 1.0)
+        let ticker = (self.attack_cooldown * self.attack_strength_delay_ticks()).round();
+        let ticker = ticker.clamp(0.0, i32::MAX as f32) as i32;
+        megu_core::combat::attack_strength_scale(ticker, f64::from(speed), phase)
+    }
+    fn effective_attack_speed(speed: f32) -> f32 {
+        if !speed.is_finite() || speed <= 0.0 {
+            return BARE_HAND_ATTACK_SPEED;
+        }
+        speed.min(20.0)
     }
 
     /// Synced `Attributes.ATTACK_SPEED` for the local player; a missing row
@@ -2139,6 +2147,16 @@ impl LiveSession {
         self.o_attack_anim + delta * self.tick_partial()
     }
 
+    /// `InteractionHand` of the most recent local arm swing.
+    pub fn local_swing_hand(&self) -> i32 {
+        self.item_use.swing_hand
+    }
+
+    /// `InteractionHand` of the active item use, if one is running.
+    pub fn active_item_use_hand(&self) -> Option<i32> {
+        self.item_use.active.then_some(self.item_use.hand)
+    }
+
     /// Vanilla `Entity.noPhysics` for the local player.
     ///
     /// `Entity.noPhysics` (`bsr.ag`) is read as the first thing `Entity.move`
@@ -2217,44 +2235,35 @@ impl LiveSession {
             .player_entity_id
             .and_then(|id| self.mob_effects.get(&id))
             .is_some_and(|effects| effects.contains_key(&BLINDNESS_EFFECT_ID));
-        let can_start = (self.hud.hunger as i32 > MIN_SPRINT_FOOD
-            || self.player_abilities.may_fly())
-            && !blind
-            && !self.item_use.active
-            && !surface_water
-            && self.riding_vehicle.is_none()
-            && !self.physics_state.elytra_flying;
+        let has_food = self.hud.hunger as i32 > MIN_SPRINT_FOOD || self.player_abilities.may_fly();
+        let can_start = has_food && !blind && !self.item_use.active && !surface_water
+            && self.riding_vehicle.is_none() && !self.physics_state.elytra_flying;
         if sneak || self.item_use.active || forward < 0.0 {
             self.sprint_trigger_time = 0;
         }
         let was_sprinting = self.sprinting;
+        let blocked_horiz =
+            self.last_collided_horizontal && !self.physics_state.minor_horizontal_collision;
         if self.sprinting
-            && (!moving
-                || (self.last_collided_horizontal
-                    && !self.physics_state.minor_horizontal_collision)
-                || surface_water
-                || sneak
-                || self.riding_vehicle.is_some())
+            && (!moving || !can_start || blocked_horiz || sneak)
         {
             self.set_sprinting(false);
         }
         if was_sprinting || !can_start || !moving {
             return;
         }
-        let start_gate = (self.physics_state.on_ground || underwater)
-            && !sneak
-            && !self.physics_state.elytra_flying
-            && impulse_ok;
-        if start_gate && (self.sprint_trigger_time > 0 || sprint_key) {
-            self.set_sprinting(true);
-        } else if start_gate && forward_edge && !creative_flying {
-            self.sprint_trigger_time = SPRINT_WINDOW_TICKS;
-        } else if sprint_key
-            && creative_flying
-            && !sneak
-            && !self.physics_state.elytra_flying
-            && impulse_ok
-        {
+        // Vanilla `LocalPlayer.aiStep` (`geb.java:683-694`): double-tap forward
+        // only consumes `sprintTriggerTime` on `forward_edge`; holding `keySprint`
+        // starts sprint on any tick where `can_sprint_impulse` holds.
+        let can_sprint_impulse = !sneak && !self.physics_state.elytra_flying && impulse_ok;
+        if (self.physics_state.on_ground || underwater) && forward_edge && can_sprint_impulse {
+            if self.sprint_trigger_time > 0 || sprint_key {
+                self.set_sprinting(true);
+            } else if !creative_flying {
+                self.sprint_trigger_time = SPRINT_WINDOW_TICKS;
+            }
+        }
+        if !self.sprinting && sprint_key && can_sprint_impulse {
             self.set_sprinting(true);
         }
     }

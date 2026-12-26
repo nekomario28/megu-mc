@@ -1569,7 +1569,7 @@ pub(in crate::window) fn transition_to_ui_screen_clears_all_competing_modals() {
         );
         assert!(app.credits_screen.is_none());
         assert!(!app.shader_options_open);
-        assert!(!app.advancements_open);
+        assert_eq!(app.advancements_open(), target == Screen::Advancements);
         assert_eq!(app.ui.screen, target);
         assert_eq!(
             app.active_gameplay_screen(),

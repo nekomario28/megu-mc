@@ -3,10 +3,6 @@
 
 use crate::physics::Aabb;
 
-pub const SURVIVAL_BLOCK_REACH: f64 = 4.5;
-pub const CREATIVE_BLOCK_REACH: f64 = 5.0;
-pub const SURVIVAL_ENTITY_REACH: f64 = 3.0;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FluidClipMode {
     None,

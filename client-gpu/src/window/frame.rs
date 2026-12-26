@@ -1283,11 +1283,15 @@ impl GpuApp {
         // arm stays at rest. The offhand snapshot is built from the
         // un-gated values, then the main hand is masked below.
         let offhand_name = live.hud.offhand.clone();
+        let swing_hand = live.local_swing_hand();
+        let item_use_hand = live
+            .active_item_use_hand()
+            .unwrap_or(LiveSession::MAIN_HAND);
         let mut offhand_vm = offhand_first_person_viewmodel(
             &vm,
             offhand_name.clone(),
-            self.viewmodel_swing_hand,
-            self.viewmodel_item_use_hand,
+            swing_hand,
+            item_use_hand,
         );
         let offhand_partial = live.tick_partial();
         offhand_vm.equip_progress = live.offhand_equip_progress(offhand_partial);
@@ -1299,10 +1303,10 @@ impl GpuApp {
             vm.walk_bob_x = 0.0;
             vm.walk_bob_y = 0.0;
         }
-        if self.viewmodel_swing_hand == LiveSession::OFF_HAND {
+        if swing_hand == LiveSession::OFF_HAND {
             vm.swing_progress = 0.0;
         }
-        if self.viewmodel_item_use_hand == LiveSession::OFF_HAND {
+        if item_use_hand == LiveSession::OFF_HAND {
             vm.using_kind = FirstPersonUseKind::None;
             vm.use_ticks = 0.0;
             vm.use_duration_ticks = 0.0;

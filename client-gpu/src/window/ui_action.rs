@@ -238,7 +238,6 @@ impl GpuApp {
                 self.friend_host = None;
             }
             UiAction::ShowAdvancements => {
-                self.advancements_open = false;
                 if let Some(live) = self.live.as_ref() {
                     let nodes = live
                         .advancements

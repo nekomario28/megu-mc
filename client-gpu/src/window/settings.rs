@@ -992,6 +992,20 @@ impl GpuApp {
             VisualStylePreset::Vanilla => BuiltinShadowQuality::Off,
         };
         self.user_shadow_quality = shadow_quality;
+        // Render scale rides the same pre-renderer contract as shadow quality:
+        // record the user's intent even when no renderer exists yet, so the
+        // adaptive frame governor restores the chosen scale after activation.
+        let render_scale = match video.preset {
+            VideoPreset::Fast => RenderScalePreset::Performance67,
+            VideoPreset::Balanced | VideoPreset::High | VideoPreset::Ultra => {
+                RenderScalePreset::Native100
+            }
+            VideoPreset::Custom => self
+                .active
+                .as_ref()
+                .map_or(self.user_render_scale, |active| active.renderer.render_scale),
+        };
+        self.user_render_scale = render_scale;
         // The water tier the previous passes staged section geometry against.
         // `set_visual_style` reports a change once (the preset owns the tier
         // unless `MEGU_FLUID_SURFACE` pinned one), and the loaded sections have
@@ -1038,15 +1052,7 @@ impl GpuApp {
             self.active_shaderpack_path = desired_shaderpack;
             let builtin_shaders_yielded = self.ui.settings.visual.builtin_shaders_yielded();
             active.renderer.set_shadow_quality(shadow_quality);
-            let scale = match video.preset {
-                VideoPreset::Fast => RenderScalePreset::Performance67,
-                VideoPreset::Balanced | VideoPreset::High | VideoPreset::Ultra => {
-                    RenderScalePreset::Native100
-                }
-                VideoPreset::Custom => active.renderer.render_scale,
-            };
-            self.user_render_scale = scale;
-            active.renderer.set_render_scale(scale);
+            active.renderer.set_render_scale(render_scale);
             // Sky-dome star field + night drama ride the same toggle
             // pair: `World Effects` is the master switch, `Night Sky`
             // the sub-toggle — both must be on for stars to draw.
@@ -1292,13 +1298,28 @@ impl GpuApp {
         };
         if grab && !self.cursor_grabbed {
             let (first, second) = self.cursor_grab_order();
-            active
+            let grabbed = active
                 .window
                 .set_cursor_grab(first)
-                .or_else(|_| active.window.set_cursor_grab(second))
-                .ok();
-            active.window.set_cursor_visible(false);
-            self.cursor_grabbed = true;
+                .or_else(|_| active.window.set_cursor_grab(second));
+            match grabbed {
+                Ok(()) => {
+                    active.window.set_cursor_visible(false);
+                    self.cursor_grabbed = true;
+                }
+                Err(err) => {
+                    // Never claim the pointer is grabbed when both modes were
+                    // rejected: raw mouse deltas would spin the camera while
+                    // the OS cursor is still free. Keep the cursor visible and
+                    // log the unavailable mode once instead of per frame.
+                    static CURSOR_GRAB_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+                    active.window.set_cursor_visible(true);
+                    self.cursor_grabbed = false;
+                    if !CURSOR_GRAB_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+                        eprintln!("[megu-client] cursor grab unavailable: {err}");
+                    }
+                }
+            }
             self.last_grabbed_cursor_pos = None;
         } else if !grab && self.cursor_grabbed {
             active.window.set_cursor_grab(CursorGrabMode::None).ok();

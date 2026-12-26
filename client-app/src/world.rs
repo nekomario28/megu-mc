@@ -5173,65 +5173,35 @@ impl WorldState {
         self.unpacked_terrain.get(&coord).map(Vec::as_slice)
     }
 
-    /// `ClientPacketListener.handleRespawn` for the world side. Vanilla
+    /// Protocol 767 attribute id for a namespaced or bare Vanilla attribute name.
     pub fn vanilla_attribute_id(attr_id: &str) -> Option<i32> {
-        let name = attr_id.strip_prefix("minecraft:").unwrap_or(attr_id);
-        match name {
-            "generic.armor" => Some(0),
-            "generic.armor_toughness" => Some(1),
-            "generic.attack_damage" => Some(2),
-            "generic.attack_knockback" => Some(3),
-            "generic.attack_speed" => Some(4),
-            "player.block_break_speed" => Some(5),
-            "player.block_interaction_range" => Some(6),
-            "generic.burning_time" => Some(7),
-            "generic.explosion_knockback_resistance" => Some(8),
-            "player.entity_interaction_range" => Some(9),
-            "generic.fall_damage_multiplier" => Some(10),
-            "generic.flying_speed" => Some(11),
-            "generic.follow_range" => Some(12),
-            "generic.gravity" => Some(13),
-            "generic.jump_strength" => Some(14),
-            "generic.knockback_resistance" => Some(15),
-            "generic.luck" => Some(16),
-            "generic.max_absorption" => Some(17),
-            "generic.max_health" => Some(18),
-            "player.mining_efficiency" => Some(19),
-            "generic.movement_efficiency" => Some(20),
-            "generic.movement_speed" => Some(21),
-            "generic.oxygen_bonus" => Some(22),
-            "generic.safe_fall_distance" => Some(23),
-            "generic.scale" => Some(24),
-            "player.sneaking_speed" => Some(25),
-            "zombie.spawn_reinforcements" => Some(26),
-            "generic.step_height" => Some(27),
-            "player.submerged_mining_speed" => Some(28),
-            "player.sweeping_damage_ratio" => Some(29),
-            "generic.water_movement_efficiency" => Some(30),
-            _ => None,
-        }
+        megu_core::attributes::attribute_spec_by_id(attr_id)
+            .map(|spec| spec.protocol_id as i32)
     }
 
-    /// Evaluate a synced `WireAttribute` using vanilla 1.21.1's
-    /// `AttributeInstance.calculateValue` formula:
-    /// `(base + sum(op0)) * (1.0 + sum(op1)) * prod(1.0 + op2)`.
+    /// Evaluate a synced `WireAttribute` through the canonical Vanilla 1.21.1
+    /// `AttributeInstance.calculateValue` fold shared with the server.
     pub fn evaluate_wire_attribute(attr: &WireAttribute) -> f64 {
-        let mut add = 0.0_f64;
-        let mut mult_base = 0.0_f64;
-        let mut mult_total = 1.0_f64;
-        for modifier in &attr.modifiers {
-            if !modifier.amount.is_finite() {
-                continue;
-            }
-            match modifier.operation {
-                0 => add += modifier.amount,
-                1 => mult_base += modifier.amount,
-                2 => mult_total *= 1.0 + modifier.amount,
-                _ => {}
-            }
+        let modifiers: Vec<megu_core::attributes::AttributeModifier> = attr
+            .modifiers
+            .iter()
+            .filter_map(|modifier| {
+                let operation = u8::try_from(modifier.operation)
+                    .ok()
+                    .and_then(megu_core::attributes::AttributeModifierOp::from_id)?;
+                Some(megu_core::attributes::AttributeModifier::new(
+                    modifier.amount,
+                    operation,
+                ))
+            })
+            .collect();
+        let spec = u32::try_from(attr.attribute)
+            .ok()
+            .and_then(megu_core::attributes::attribute_spec_by_protocol_id);
+        match spec {
+            Some(spec) => megu_core::attributes::calculate_value(attr.base, &modifiers, spec),
+            None => megu_core::attributes::calculate_value_unclamped(attr.base, &modifiers),
         }
-        let value = (attr.base + add) * (1.0 + mult_base) * mult_total;
-        if value.is_finite() { value } else { attr.base }
     }
 
     /// Effective value of `attr_id` for entity `eid` from server-synced

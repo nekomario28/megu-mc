@@ -839,6 +839,17 @@ fn sprint_state_machine_gates_and_wire_flag() {
         Ok(WorkerCommand::PlayerCommand { action: 4, .. })
     ));
 
+    // Plain walking (holding W continuously without releasing or holding Ctrl)
+    // must NEVER auto-trigger sprint on tick 2 when the double-tap window is armed.
+    for tick in 0..15 {
+        live.update_sprinting(1.0, 0.0, false, false);
+        assert!(
+            !live.sprinting,
+            "holding W continuously must stay walking (failed on tick {tick})"
+        );
+    }
+    live.update_sprinting(0.0, 0.0, false, false);
+
     // Double-tap forward engages sprint with no sprint key: first press
     // arms the window, the second press inside it consumes into sprint.
     live.update_sprinting(1.0, 0.0, false, false); // press 1: arm

@@ -799,6 +799,29 @@ pub(in crate::window) fn apply_settings_scales_voxel_cloud_layers_with_the_quali
 /// preset may switch the procedural 3D block lane on: vanilla flowers and
 /// crops draw from the official baked block models, and the procedural
 /// meshes only replace them when the user asks for them.
+/// `user_render_scale` is the user's requested scale (the governor restores
+/// it after throttling), so a preset change must record it even before a
+/// renderer exists — the frame governor restores it after activation.
+#[test]
+pub(in crate::window) fn apply_settings_updates_user_render_scale_before_renderer_activation() {
+    let mut app = GpuApp::new(GpuCliConfig::default());
+    assert!(app.active.is_none(), "test fixture must be pre-renderer");
+    assert_eq!(app.user_render_scale, RenderScalePreset::Native100);
+
+    let mut settings = UiSettings::default();
+    settings.video.preset = VideoPreset::Fast;
+    app.apply_settings(&settings);
+    assert_eq!(app.user_render_scale, RenderScalePreset::Performance67);
+
+    settings.video.preset = VideoPreset::High;
+    app.apply_settings(&settings);
+    assert_eq!(app.user_render_scale, RenderScalePreset::Native100);
+
+    settings.video.preset = VideoPreset::Fast;
+    app.apply_settings(&settings);
+    assert_eq!(app.user_render_scale, RenderScalePreset::Performance67);
+}
+
 #[test]
 pub(in crate::window) fn apply_settings_keeps_the_procedural_three_d_block_lane_opt_in() {
     fn three_d(settings: &UiSettings) -> bool {

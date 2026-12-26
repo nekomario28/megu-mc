@@ -357,6 +357,16 @@
 //!   radix sorting, and [`render_cs::RenderGraph`] dead-pass culling with
 //!   linear-scan transient VRAM aliasing — all fail-closed for modded
 //!   blocks whose visuals leave the `1×1×1` cube.
+//! * [`attributes`] — the canonical Vanilla 1.21.1 attribute registry metadata
+//!   ([`attributes::AttributeSpec`] rows in `Attributes` declaration order with
+//!   protocol ids and `RangedAttribute` ranges), the
+//!   [`attributes::calculate_value`] modifier fold, and the Creative
+//!   interaction-range modifiers the server and client share.
+//! * [`combat`] — the canonical Vanilla 1.21.1 melee combat formulas:
+//!   [`combat::attack_strength_delay`], [`combat::attack_strength_scale`],
+//!   [`combat::attack_damage_multiplier`],
+//!   [`combat::should_reset_attack_ticker`], [`combat::can_sweep_attack`] and
+//!   [`combat::sweep_target_damage`].
 //! * [`break_progress`] — the canonical Vanilla `getDestroyProgress` model:
 //!   [`break_progress::destroy_progress_per_tick`]'s
 //!   `speed / hardness / (can_harvest ? 30 : 100)` formula, the
@@ -464,6 +474,7 @@
 #![deny(unsafe_code)]
 
 pub mod anticheat_v2;
+pub mod attributes;
 pub mod autostart_service;
 pub mod bits;
 pub mod bloom;
@@ -473,6 +484,7 @@ pub mod block_delta;
 pub mod block_flags_lut;
 pub mod break_progress;
 pub mod color;
+pub mod combat;
 pub mod coords;
 pub mod crash_report;
 pub mod crowd_physics;

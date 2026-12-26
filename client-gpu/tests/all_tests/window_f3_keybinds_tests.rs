@@ -101,7 +101,6 @@ fn every_vanilla_f3_chord_routes_to_debug_kernel() {
         );
         assert!(router.f3_chord_consumed);
         assert!(release(&mut router, KeyCode::F3).is_empty());
-        assert_eq!(router.active_hotbar_slot, 0);
         assert!(!router.f3_held);
     }
 
@@ -210,7 +209,6 @@ fn all_gameplay_bindings_emit_exact_events() {
             press(&mut router, key),
             vec![WindowInputEvent::SelectHotbar(slot as u8)]
         );
-        assert_eq!(router.active_hotbar_slot, slot as u8);
         assert!(release(&mut router, key).is_empty());
     }
 

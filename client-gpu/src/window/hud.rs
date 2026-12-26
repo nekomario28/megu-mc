@@ -1430,7 +1430,6 @@ impl GpuApp {
         // Revision-gated HUD sync: unchanged server state skips the
         // `HudState` clone entirely (`live.hud_sync_skips` counts hits).
         let hud_replaced = live.sync_hud_to(&mut self.ui.hud);
-        self.input_router.active_hotbar_slot = self.ui.hud.selected_slot.min(8) as u8;
         if hud_replaced {
             // Opt-in chat scroll lock: a reader scrolled up keeps their place
             // while new lines land. Vanilla pins the newest line, so with the
@@ -1466,7 +1465,7 @@ impl GpuApp {
                 .ui
                 .hud
                 .hotbar
-                .get(self.ui.hud.selected_slot)
+                .get(live.hud.selected_slot.min(8))
                 .cloned()
                 .flatten();
             if selected.is_none() {
