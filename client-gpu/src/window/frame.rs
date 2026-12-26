@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// Immediate-neighbourhood dirty sections that may be staged in one frame.
+/// A spawn burst or fast flight can mark the entire ±2-chunk column stack;
+/// cap the urgent slots themselves so they cannot bypass the frame budget.
+const MAX_URGENT_SECTIONS_PER_FRAME: usize = 48;
+
 impl GpuApp {
     /// Rebuild the live entity + block-entity draw set: articulated rig
     /// meshes keyed by entity id + pose fingerprint (rebuilt only when
@@ -1519,44 +1524,57 @@ impl GpuApp {
             // and staging every one of them synchronously was a
             // multi-hundred-millisecond frame. Each frame takes a
             // bounded nearest-first batch and leaves the remainder in
-            // the session set for the next frame, while anything inside
-            // the player's immediate neighbourhood always goes through
-            // so breaking/placing blocks stays instant.
+            // the session set for the next frame; the player's immediate
+            // neighbourhood gets a separately capped, distance-sorted
+            // urgent slice so breaking/placing blocks stays instant.
             let order_sweep = std::mem::take(&mut live.terrain_order_sweep);
             let mut deferred = std::mem::take(&mut live.dirty_terrain_coords);
             let player_chunk_x = (camera_position[0].floor() as i32).div_euclid(16);
+            let player_chunk_y = (camera_position[1].floor() as i32).div_euclid(16);
             let player_chunk_z = (camera_position[2].floor() as i32).div_euclid(16);
+            let distance_key = |coord: SectionCoord| {
+                let dx = i64::from(coord.0) - i64::from(player_chunk_x);
+                let dy = i64::from(coord.1) - i64::from(player_chunk_y);
+                let dz = i64::from(coord.2) - i64::from(player_chunk_z);
+                (dx * dx + dy * dy + dz * dz, dx.abs().max(dz.abs()), coord)
+            };
+            let is_urgent = |coord: &SectionCoord| {
+                let dx = i64::from(coord.0) - i64::from(player_chunk_x);
+                let dz = i64::from(coord.2) - i64::from(player_chunk_z);
+                dx.abs() <= i64::from(IMMEDIATE_DIRTY_CHUNK_RADIUS)
+                    && dz.abs() <= i64::from(IMMEDIATE_DIRTY_CHUNK_RADIUS)
+            };
             let mut batch: Vec<SectionCoord> = Vec::new();
-            let urgent: Vec<SectionCoord> = deferred
+            // Urgent sections are still budgeted: nearest-first ordering keeps
+            // the player's own section at the head of the batch so block
+            // break/place feedback is immediate, while the remaining urgent
+            // coords stay deferred for the next frame.
+            let mut urgent: Vec<SectionCoord> = deferred
                 .iter()
                 .copied()
-                .filter(|coord| {
-                    (coord.0 - player_chunk_x).abs() <= IMMEDIATE_DIRTY_CHUNK_RADIUS
-                        && (coord.2 - player_chunk_z).abs() <= IMMEDIATE_DIRTY_CHUNK_RADIUS
-                })
+                .filter(|coord| is_urgent(coord))
                 .collect();
-            for coord in urgent {
+            urgent.sort_by_key(|coord| distance_key(*coord));
+            let urgent_limit = MAX_URGENT_SECTIONS_PER_FRAME.min(MAX_DIRTY_SECTIONS_PER_FRAME);
+            for coord in urgent.into_iter().take(urgent_limit) {
                 deferred.remove(&coord);
                 batch.push(coord);
             }
             let budget = MAX_DIRTY_SECTIONS_PER_FRAME.saturating_sub(batch.len());
-            if deferred.len() > budget {
-                let mut rest: Vec<SectionCoord> = deferred.iter().copied().collect();
-                rest.sort_by_key(|coord| {
-                    (
-                        (coord.0 - player_chunk_x)
-                            .abs()
-                            .max((coord.2 - player_chunk_z).abs()),
-                        *coord,
-                    )
-                });
-                for coord in rest.into_iter().take(budget) {
+            if budget > 0 {
+                let mut rest: Vec<SectionCoord> = deferred
+                    .iter()
+                    .copied()
+                    .filter(|coord| !is_urgent(coord))
+                    .collect();
+                if rest.len() > budget {
+                    rest.sort_by_key(|coord| distance_key(*coord));
+                    rest.truncate(budget);
+                }
+                for coord in rest {
                     deferred.remove(&coord);
                     batch.push(coord);
                 }
-            } else {
-                batch.extend(deferred.iter().copied());
-                deferred.clear();
             }
             let dirty: BTreeSet<SectionCoord> = batch.into_iter().collect();
             active

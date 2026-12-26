@@ -4,7 +4,7 @@
 
 use super::*;
 
-use megu_client_mesh::{LAVA, WATER};
+use megu_client_mesh::{FaceVisibility, LAVA, WATER};
 
 /// `PackedVertex.attributes` bit lanes `client-port::packed::pack_quad` writes:
 /// bits 13..15 hold the quad's `Layer`, bits 15..17 its `fluid_kind`.
@@ -72,6 +72,26 @@ fn apply_fluid_state_rows_slice(rows: [Option<u32>; 2], verts: &mut [PackedVerte
 fn apply_fluid_state_rows(rows: [Option<u32>; 2], geometry: &mut LiveSectionGeometry) {
     apply_fluid_state_rows_slice(rows, &mut geometry.opaque);
     apply_fluid_state_rows_slice(rows, &mut geometry.translucent);
+}
+
+/// Visibility graph for one live section, derived from the world's public
+/// column + compressed-section snapshot. `WorldState` exposes its private
+/// visibility map only as a full-map iterator; this keeps the tracked
+/// dirty-coord graph refresh true O(dirty) while reproducing the same
+/// `SectionGraph` (`uniform_air` for loaded air sections, `compute_blocks`
+/// over the published `CompressedSection` otherwise).
+fn live_section_graph(world: &WorldState, coord: SectionCoord) -> Option<SectionGraph> {
+    let column = world.columns.get(&(coord.0, coord.2))?;
+    let index = usize::try_from(coord.1 - world.dimension.min_section_y()).ok()?;
+    let section = column.sections.get(index)?;
+    if !section.has_non_air {
+        return Some(SectionGraph::AIR);
+    }
+    let compressed = world.mesh_cache.section(coord)?;
+    Some(SectionGraph {
+        through: FaceVisibility::compute_blocks(&compressed.blocks).bits(),
+        renderable: true,
+    })
 }
 
 impl GpuRenderer {
@@ -788,22 +808,19 @@ impl GpuRenderer {
             // Incremental mirror refresh: the dirty set already covers
             // every coord whose visibility node could have changed (the
             // world only writes `visibility` under the same events that
-            // mark the coord dirty), so only those entries are
-            // re-synced — the old code dropped and re-hashed the whole
-            // 26k–101k-entry map on every dirty frame. `cull_graphs_stamp`
+            // mark the coord dirty). Each entry is rebuilt from the
+            // world's public per-section state instead of scanning the
+            // full 26k–101k-entry visibility map. `cull_graphs_stamp`
             // is maintained by delta (`section_graph_remove` /
             // `graph_key_stamp`) so this stays O(dirty), not O(map).
             if !dirty.is_empty() {
                 for &coord in dirty {
                     self.section_graph_remove(coord);
-                }
-                for (coord, graph) in world.section_graphs() {
-                    if !dirty.contains(&coord) {
-                        continue;
-                    }
-                    if self.section_graphs.insert(coord, graph).is_none() {
-                        self.cull_graphs_stamp =
-                            self.cull_graphs_stamp.wrapping_add(graph_key_stamp(coord));
+                    if let Some(graph) = live_section_graph(world, coord) {
+                        if self.section_graphs.insert(coord, graph).is_none() {
+                            self.cull_graphs_stamp =
+                                self.cull_graphs_stamp.wrapping_add(graph_key_stamp(coord));
+                        }
                     }
                     // Same O(dirty) refresh for the render-metadata mirror.
                     match world.section_render_meta(coord) {

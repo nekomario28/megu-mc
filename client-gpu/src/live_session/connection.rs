@@ -317,6 +317,318 @@ pub(in crate::live_session) fn protocol_table() -> &'static megu_proto::Protocol
 /// settings value through `connect_with_paths_and_auth` instead.
 pub const CONNECT_VIEW_DISTANCE: i8 = 10;
 
+/// Backlog entries whose newer counterpart supersedes the older queued
+/// packet. Chunk/light/unload keys are per column, entity-move keys per id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PendingKey {
+    ChunkData(i32, i32),
+    LightUpdate(i32, i32),
+    UnloadChunk(i32, i32),
+    EntityMove(i32),
+}
+
+fn pending_key(msg: &WorkerMessage) -> Option<PendingKey> {
+    match msg {
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::ChunkData(chunk))) => {
+            Some(PendingKey::ChunkData(chunk.cx, chunk.cz))
+        }
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::UpdateLight {
+            cx, cz, ..
+        })) => Some(PendingKey::LightUpdate(*cx, *cz)),
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::UnloadChunk { cx, cz })) => {
+            Some(PendingKey::UnloadChunk(*cx, *cz))
+        }
+        WorkerMessage::Play(ClientPlayEvent::Play(
+            PlayEvent::MoveEntityPos { eid, .. } | PlayEvent::MoveEntityPosRot { eid, .. },
+        )) => Some(PendingKey::EntityMove(*eid)),
+        _ => None,
+    }
+}
+
+fn is_chunk_worker_message(msg: &WorkerMessage) -> bool {
+    matches!(
+        msg,
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::ChunkData(_)))
+    )
+}
+
+fn entity_move_parts(msg: &WorkerMessage) -> Option<(i32, [f64; 3], Option<(f32, f32)>, bool)> {
+    match msg {
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {
+            eid,
+            dx,
+            dy,
+            dz,
+            on_ground,
+        })) => Some((*eid, [*dx, *dy, *dz], None, *on_ground)),
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPosRot {
+            eid,
+            dx,
+            dy,
+            dz,
+            yaw,
+            pitch,
+            on_ground,
+        })) => Some((*eid, [*dx, *dy, *dz], Some((*yaw, *pitch)), *on_ground)),
+        _ => None,
+    }
+}
+
+/// Fold a superseded relative entity move into the newer one. Relative
+/// deltas are exact multiples of 1/4096 (wire fixed point), so summing them
+/// reproduces the sequential accumulation bit-for-bit.
+fn merge_entity_move(old: WorkerMessage, new: WorkerMessage) -> WorkerMessage {
+    let Some((_, old_delta, old_rot, _)) = entity_move_parts(&old) else {
+        return new;
+    };
+    let Some((eid, new_delta, new_rot, on_ground)) = entity_move_parts(&new) else {
+        return new;
+    };
+    let delta = [
+        old_delta[0] + new_delta[0],
+        old_delta[1] + new_delta[1],
+        old_delta[2] + new_delta[2],
+    ];
+    match new_rot.or(old_rot) {
+        Some((yaw, pitch)) => WorkerMessage::Play(ClientPlayEvent::Play(
+            PlayEvent::MoveEntityPosRot {
+                eid,
+                dx: delta[0],
+                dy: delta[1],
+                dz: delta[2],
+                yaw,
+                pitch,
+                on_ground,
+            },
+        )),
+        None => WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {
+            eid,
+            dx: delta[0],
+            dy: delta[1],
+            dz: delta[2],
+            on_ground,
+        })),
+    }
+}
+
+/// Coalescing backlog between the socket worker and the render thread.
+/// Superseded entries are tombstoned in O(1) instead of scanning the deque;
+/// `keys` maps each coalescable key to its live slot index, and the vector
+/// compacts amortized-O(1) as the head advances.
+struct PendingQueue {
+    slots: Vec<Option<WorkerMessage>>,
+    head: usize,
+    keys: HashMap<PendingKey, usize>,
+    live: usize,
+    chunks: usize,
+}
+
+impl PendingQueue {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            head: 0,
+            keys: HashMap::new(),
+            live: 0,
+            chunks: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.live
+    }
+
+    fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    fn chunks(&self) -> usize {
+        self.chunks
+    }
+
+    fn take_index(&mut self, idx: usize) -> Option<WorkerMessage> {
+        let msg = self.slots.get_mut(idx)?.take()?;
+        self.live = self.live.saturating_sub(1);
+        if is_chunk_worker_message(&msg) {
+            self.chunks = self.chunks.saturating_sub(1);
+        }
+        Some(msg)
+    }
+
+    fn remove_key(&mut self, key: PendingKey) -> Option<WorkerMessage> {
+        let idx = self.keys.remove(&key)?;
+        self.take_index(idx)
+    }
+
+    fn append(&mut self, msg: WorkerMessage) {
+        let idx = self.slots.len();
+        if let Some(key) = pending_key(&msg) {
+            self.keys.insert(key, idx);
+        }
+        if is_chunk_worker_message(&msg) {
+            self.chunks += 1;
+        }
+        self.live += 1;
+        self.slots.push(Some(msg));
+    }
+
+    fn unregister_entity_move(&mut self, eid: i32) {
+        self.keys.remove(&PendingKey::EntityMove(eid));
+    }
+
+    fn note_barrier(&mut self, msg: &WorkerMessage) {
+        match msg {
+            WorkerMessage::Play(ClientPlayEvent::Play(
+                PlayEvent::AddEntity { eid, .. }
+                | PlayEvent::TeleportEntity { eid, .. }
+                | PlayEvent::MoveEntityRot { eid, .. },
+            )) => self.unregister_entity_move(*eid),
+            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::RemoveEntities {
+                eids,
+            })) => {
+                for eid in eids {
+                    self.unregister_entity_move(*eid);
+                }
+            }
+            WorkerMessage::Play(ClientPlayEvent::Play(
+                PlayEvent::JoinGame { .. } | PlayEvent::Respawn { .. },
+            ))
+            | WorkerMessage::Respawn { .. } => {
+                self.keys
+                    .retain(|key, _| !matches!(key, PendingKey::EntityMove(_)));
+            }
+            _ => {}
+        }
+    }
+
+    fn push(&mut self, mut msg: WorkerMessage) {
+        match pending_key(&msg) {
+            Some(PendingKey::ChunkData(cx, cz)) => {
+                // A fresh column supersedes earlier queued column/light
+                // payloads for the same coordinates; an intervening unload
+                // stays ordered ahead of it.
+                self.remove_key(PendingKey::ChunkData(cx, cz));
+                self.remove_key(PendingKey::LightUpdate(cx, cz));
+            }
+            Some(PendingKey::LightUpdate(cx, cz)) => {
+                self.remove_key(PendingKey::LightUpdate(cx, cz));
+            }
+            Some(PendingKey::UnloadChunk(cx, cz)) => {
+                self.remove_key(PendingKey::ChunkData(cx, cz));
+                self.remove_key(PendingKey::LightUpdate(cx, cz));
+                self.remove_key(PendingKey::UnloadChunk(cx, cz));
+            }
+            Some(PendingKey::EntityMove(eid)) => {
+                if let Some(old) = self.remove_key(PendingKey::EntityMove(eid)) {
+                    msg = merge_entity_move(old, msg);
+                }
+            }
+            None => self.note_barrier(&msg),
+        }
+        self.append(msg);
+    }
+
+    fn push_front(&mut self, msg: WorkerMessage) {
+        let key = pending_key(&msg);
+        let chunk = is_chunk_worker_message(&msg);
+        if self.head > 0 {
+            self.head -= 1;
+            let idx = self.head;
+            self.slots[idx] = Some(msg);
+            // A newer message with the same coalescing key may already own
+            // the map entry (the popped one was detached by a barrier); do
+            // not let the older packet steal it back.
+            if let Some(key) = key {
+                self.keys.entry(key).or_insert(idx);
+            }
+        } else {
+            self.slots.insert(0, Some(msg));
+            for idx in self.keys.values_mut() {
+                *idx += 1;
+            }
+            if let Some(key) = key {
+                self.keys.entry(key).or_insert(0);
+            }
+        }
+        if chunk {
+            self.chunks += 1;
+        }
+        self.live += 1;
+    }
+
+    fn pop_front(&mut self) -> Option<WorkerMessage> {
+        loop {
+            if self.head >= self.slots.len() {
+                self.slots.clear();
+                self.head = 0;
+                self.keys.clear();
+                return None;
+            }
+            let idx = self.head;
+            self.head += 1;
+            let Some(msg) = self.slots[idx].take() else {
+                continue;
+            };
+            self.live = self.live.saturating_sub(1);
+            if is_chunk_worker_message(&msg) {
+                self.chunks = self.chunks.saturating_sub(1);
+            }
+            if let Some(key) = pending_key(&msg) {
+                if self.keys.get(&key) == Some(&idx) {
+                    self.keys.remove(&key);
+                }
+            }
+            self.maybe_compact();
+            return Some(msg);
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.live == 0 {
+            self.slots.clear();
+            self.head = 0;
+            self.keys.clear();
+            return;
+        }
+        if self.head >= 128 && self.head.saturating_mul(2) >= self.slots.len() {
+            self.slots.drain(..self.head);
+            self.head = 0;
+            self.keys.clear();
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if let Some(msg) = slot {
+                    if let Some(key) = pending_key(msg) {
+                        self.keys.insert(key, idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const PENDING_CAP: usize = 32_768;
+const CHUNK_ACK_PAUSE_THRESHOLD: usize = 32;
+const CHUNK_ACK_RESUME_THRESHOLD: usize = 16;
+const CHUNK_ACK_RESUME_BACKLOG: usize = 256;
+const CHUNK_ACK_MAX_DEFER: Duration = Duration::from_secs(2);
+/// Total backlog range over which `ChunkBatchReceived` is smoothly scaled
+/// from the vanilla desired rate down to one chunk per tick.
+const CHUNK_BACKLOG_SOFT_LOW: usize = 64;
+const CHUNK_BACKLOG_SOFT_HIGH: usize = 1024;
+
+/// Real end-to-end backpressure for `ChunkBatchReceived`: keep the vanilla
+/// desired chunks/tick while the net→render backlog is quiet, then scale
+/// linearly down to one chunk/tick at the high-water mark so the server
+/// naturally throttles instead of tripping `PENDING_CAP`.
+fn chunk_batch_received_rate(desired: f32, pending_len: usize) -> f32 {
+    let desired = desired.clamp(1.0, 64.0);
+    if pending_len <= CHUNK_BACKLOG_SOFT_LOW {
+        return desired;
+    }
+    let span = (CHUNK_BACKLOG_SOFT_HIGH - CHUNK_BACKLOG_SOFT_LOW) as f32;
+    let excess = ((pending_len - CHUNK_BACKLOG_SOFT_LOW) as f32 / span).clamp(0.0, 1.0);
+    (desired * (1.0 - excess)).clamp(1.0, 64.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::live_session) fn run_worker(
     host: String,
@@ -435,43 +747,20 @@ pub(in crate::live_session) fn run_connection(
     // otherwise freeze reads long enough for the server to kick us with a
     // chunk-batch-ack timeout. Forwarding therefore goes through a bounded
     // overflow queue instead of a blocking channel send.
-    let mut pending: VecDeque<WorkerMessage> = VecDeque::new();
-    let mut pending_chunks: usize = 0;
+    let mut pending = PendingQueue::new();
     // Strict 1:1 queue of deferred `ChunkBatchFinished` acknowledgements:
     // overwriting into a single `Option` would leave server `ChunkFeedback::unacked`
     // permanently >= 1 and trigger `chunk batch acknowledgement timeout` (15 s).
     let mut deferred_chunk_acks: VecDeque<(f32, Instant)> = VecDeque::new();
-    const PENDING_CAP: usize = 32_768;
-    const CHUNK_ACK_PAUSE_THRESHOLD: usize = 32;
-    const CHUNK_ACK_RESUME_THRESHOLD: usize = 16;
-    const CHUNK_ACK_MAX_DEFER: Duration = Duration::from_secs(2);
-    let is_chunk_msg = |msg: &WorkerMessage| {
-        matches!(
-            msg,
-            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::ChunkData(_)))
-        )
-    };
-    let enqueue = |pending: &mut VecDeque<WorkerMessage>,
-                   pending_chunks: &mut usize,
-                   msg: WorkerMessage|
-     -> Result<(), String> {
-        let chunk = is_chunk_msg(&msg);
+    let enqueue = |pending: &mut PendingQueue, msg: WorkerMessage| -> Result<(), String> {
         if pending.is_empty() {
             match tx.try_send(msg) {
                 Ok(()) => return Ok(()),
-                Err(TrySendError::Full(msg)) => {
-                    pending.push_back(msg);
-                    if chunk {
-                        *pending_chunks += 1;
-                    }
-                }
+                Err(TrySendError::Full(msg)) => pending.push(msg),
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
         } else {
-            pending.push_back(msg);
-            if chunk {
-                *pending_chunks += 1;
-            }
+            pending.push(msg);
         }
         if pending.len() > PENDING_CAP {
             return Err("render thread stalled: net→render backlog exceeded cap".to_string());
@@ -480,13 +769,8 @@ pub(in crate::live_session) fn run_connection(
     };
     loop {
         while let Some(msg) = pending.pop_front() {
-            let chunk = is_chunk_msg(&msg);
             match tx.try_send(msg) {
-                Ok(()) => {
-                    if chunk {
-                        pending_chunks = pending_chunks.saturating_sub(1);
-                    }
-                }
+                Ok(()) => {}
                 Err(TrySendError::Full(msg)) => {
                     pending.push_front(msg);
                     break;
@@ -498,9 +782,12 @@ pub(in crate::live_session) fn run_connection(
         // once chunk backlog drains below the low-water mark, or before the
         // server's 15 s `ACK_TIMEOUT` can fire (with minimum desired rate `1.0`).
         while let Some(&(desired, queued_at)) = deferred_chunk_acks.front() {
-            if pending_chunks < CHUNK_ACK_RESUME_THRESHOLD {
+            if pending.chunks() < CHUNK_ACK_RESUME_THRESHOLD
+                && pending.len() < CHUNK_ACK_RESUME_BACKLOG
+            {
                 deferred_chunk_acks.pop_front();
-                client.send_chunk_batch_received(desired)?;
+                let paced = chunk_batch_received_rate(desired, pending.len());
+                client.send_chunk_batch_received(paced)?;
             } else if queued_at.elapsed() >= CHUNK_ACK_MAX_DEFER {
                 deferred_chunk_acks.pop_front();
                 client.send_chunk_batch_received(1.0)?;
@@ -810,7 +1097,6 @@ pub(in crate::live_session) fn run_connection(
                 client.send_pong(id)?;
                 enqueue(
                     &mut pending,
-                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::Ping(id))),
                 )?;
             }
@@ -822,7 +1108,6 @@ pub(in crate::live_session) fn run_connection(
                 client.send_cookie_response(&key)?;
                 enqueue(
                     &mut pending,
-                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::CookieRequest(key))),
                 )?;
             }
@@ -849,15 +1134,16 @@ pub(in crate::live_session) fn run_connection(
                 }
                 let desired =
                     (25_000_000.0 / chunk_batch_ns_per_chunk.max(1.0)).clamp(1.0, 64.0) as f32;
-                if pending_chunks >= CHUNK_ACK_PAUSE_THRESHOLD || !deferred_chunk_acks.is_empty() {
+                let paced = chunk_batch_received_rate(desired, pending.len());
+                if pending.chunks() >= CHUNK_ACK_PAUSE_THRESHOLD
+                    || pending.len() >= CHUNK_BACKLOG_SOFT_HIGH
+                    || !deferred_chunk_acks.is_empty()
+                {
                     // Render thread is already busy ingesting earlier chunk batches:
                     // queue this batch's 1:1 ack so localhost singleplayer cannot
                     // flood past PENDING_CAP while never dropping an ack.
-                    deferred_chunk_acks.push_back((desired.min(8.0), Instant::now()));
+                    deferred_chunk_acks.push_back((paced.min(8.0), Instant::now()));
                 } else {
-                    let pressure =
-                        1.0 - (pending_chunks as f32 / CHUNK_ACK_PAUSE_THRESHOLD as f32);
-                    let paced = (desired * pressure.clamp(0.25, 1.0)).clamp(1.0, 64.0);
                     client.send_chunk_batch_received(paced)?;
                 }
             }
@@ -873,7 +1159,6 @@ pub(in crate::live_session) fn run_connection(
                 )?;
                 enqueue(
                     &mut pending,
-                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::Teleport(
                         teleport.clone(),
                     ))),
@@ -896,7 +1181,6 @@ pub(in crate::live_session) fn run_connection(
                 }
                 enqueue(
                     &mut pending,
-                    &mut pending_chunks,
                     WorkerMessage::Play(ClientPlayEvent::Play(event)),
                 )?;
             }
@@ -912,7 +1196,6 @@ pub(in crate::live_session) fn run_connection(
                 }
                 enqueue(
                     &mut pending,
-                    &mut pending_chunks,
                     WorkerMessage::Respawn {
                         event: ClientPlayEvent::Play(event),
                         data_kept,
@@ -931,7 +1214,6 @@ pub(in crate::live_session) fn run_connection(
                     .filter(|event| event.overlay == overlay);
                 enqueue(
                     &mut pending,
-                    &mut pending_chunks,
                     WorkerMessage::ChatLine {
                         text,
                         overlay,
@@ -939,7 +1221,7 @@ pub(in crate::live_session) fn run_connection(
                     },
                 )?;
             }
-            Some(event) => enqueue(&mut pending, &mut pending_chunks, WorkerMessage::Play(event))?,
+            Some(event) => enqueue(&mut pending, WorkerMessage::Play(event))?,
             None => {}
         }
         // Any `system_chat` component whose event was consumed elsewhere (an
@@ -948,12 +1230,11 @@ pub(in crate::live_session) fn run_connection(
         // stale component.
         client.chat_events.clear();
         for event in client.sound_events.drain(..) {
-            enqueue(&mut pending, &mut pending_chunks, WorkerMessage::Sound(event))?;
+            enqueue(&mut pending, WorkerMessage::Sound(event))?;
         }
         for event in client.stop_sound_events.drain(..) {
             enqueue(
                 &mut pending,
-                &mut pending_chunks,
                 WorkerMessage::StopSound(event),
             )?;
         }
@@ -961,7 +1242,6 @@ pub(in crate::live_session) fn run_connection(
             last_world_flat = Some(client.is_flat);
             enqueue(
                 &mut pending,
-                &mut pending_chunks,
                 WorkerMessage::WorldFlat(client.is_flat),
             )?;
         }
@@ -1982,5 +2262,180 @@ impl LiveSession {
         status: i32,
     ) {
         let _ = self.send_cmd(WorkerCommand::ResourcePackResponse { uuid, status });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use megu_client::protocol::{DecodedChunk, DecodedLightData};
+
+    fn empty_light() -> DecodedLightData {
+        DecodedLightData {
+            sky_mask: Vec::new(),
+            block_mask: Vec::new(),
+            empty_sky_mask: Vec::new(),
+            empty_block_mask: Vec::new(),
+            sky_arrays: Vec::new(),
+            block_arrays: Vec::new(),
+        }
+    }
+
+    fn chunk_event(cx: i32, cz: i32) -> WorkerMessage {
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::ChunkData(Box::new(
+            DecodedChunk {
+                cx,
+                cz,
+                sections: Vec::new(),
+                light: empty_light(),
+                block_entities: Vec::new(),
+            },
+        ))))
+    }
+
+    fn light_event(cx: i32, cz: i32) -> WorkerMessage {
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::UpdateLight {
+            cx,
+            cz,
+            light: empty_light(),
+        }))
+    }
+
+    fn unload_event(cx: i32, cz: i32) -> WorkerMessage {
+        WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::UnloadChunk { cx, cz }))
+    }
+
+    fn is_chunk_at(msg: &WorkerMessage, want: (i32, i32)) -> bool {
+        matches!(
+            msg,
+            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::ChunkData(chunk)))
+                if (chunk.cx, chunk.cz) == want
+        )
+    }
+
+    #[test]
+    fn pending_queue_coalesces_duplicate_chunk_columns_into_latest_payload() {
+        let mut queue = PendingQueue::new();
+        queue.push(chunk_event(1, 2));
+        queue.push(light_event(1, 2));
+        queue.push(chunk_event(1, 2));
+        queue.push(chunk_event(1, 2));
+        assert_eq!(queue.len(), 1, "duplicate column updates must coalesce");
+        assert_eq!(queue.chunks(), 1);
+        let popped = queue.pop_front().expect("latest chunk payload");
+        assert!(is_chunk_at(&popped, (1, 2)));
+        assert!(queue.pop_front().is_none());
+        assert_eq!(queue.chunks(), 0);
+
+        // Another column is untouched, and unload supersedes queued
+        // chunk/light payloads for its own coordinates.
+        queue.push(chunk_event(1, 2));
+        queue.push(chunk_event(3, 4));
+        queue.push(light_event(1, 2));
+        queue.push(unload_event(1, 2));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.chunks(), 1);
+        let first = queue.pop_front().expect("other column preserved");
+        assert!(is_chunk_at(&first, (3, 4)));
+        let second = queue.pop_front().expect("unload");
+        assert!(matches!(
+            second,
+            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::UnloadChunk {
+                cx: 1,
+                cz: 2
+            }))
+        ));
+        assert_eq!(queue.chunks(), 0);
+    }
+
+    #[test]
+    fn pending_queue_merges_relative_entity_moves_across_safe_gaps() {
+        let move_msg = |dx: f64, on_ground: bool| {
+            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {
+                eid: 9,
+                dx,
+                dy: 1.0,
+                dz: 0.0,
+                on_ground,
+            }))
+        };
+        let mut queue = PendingQueue::new();
+        queue.push(move_msg(1.0, false));
+        queue.push(move_msg(2.0, true));
+        assert_eq!(queue.len(), 1);
+        match queue.pop_front().expect("merged move") {
+            WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {
+                dx,
+                dy,
+                on_ground,
+                ..
+            })) => {
+                assert_eq!(dx, 3.0);
+                assert_eq!(dy, 2.0);
+                assert!(on_ground);
+            }
+            _ => panic!("expected merged MoveEntityPos"),
+        }
+
+        // A teleport is a barrier: the pre-teleport move must stay queued
+        // ahead of it rather than folding into the post-teleport move.
+        queue.push(move_msg(1.0, false));
+        queue.push(WorkerMessage::Play(ClientPlayEvent::Play(
+            PlayEvent::TeleportEntity {
+                eid: 9,
+                x: 10.0,
+                y: 20.0,
+                z: 30.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: false,
+            },
+        )));
+        queue.push(move_msg(2.0, false));
+        assert_eq!(queue.len(), 3);
+        match queue.pop_front() {
+            Some(WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {
+                dx,
+                ..
+            }))) => assert_eq!(dx, 1.0),
+            _ => panic!("pre-teleport move must remain first"),
+        }
+        assert!(matches!(
+            queue.pop_front(),
+            Some(WorkerMessage::Play(ClientPlayEvent::Play(
+                PlayEvent::TeleportEntity { .. }
+            )))
+        ));
+        match queue.pop_front() {
+            Some(WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {
+                dx,
+                ..
+            }))) => assert_eq!(dx, 2.0),
+            _ => panic!("post-teleport move must remain separate"),
+        }
+    }
+
+    #[test]
+    fn chunk_batch_received_rate_scales_smoothly_with_pending_backlog() {
+        assert_eq!(chunk_batch_received_rate(64.0, 0), 64.0);
+        assert_eq!(
+            chunk_batch_received_rate(64.0, CHUNK_BACKLOG_SOFT_LOW),
+            64.0
+        );
+        let mid = chunk_batch_received_rate(
+            64.0,
+            (CHUNK_BACKLOG_SOFT_LOW + CHUNK_BACKLOG_SOFT_HIGH) / 2,
+        );
+        assert!(mid > 1.0 && mid < 64.0, "mid backlog rate = {mid}");
+        assert!(
+            mid < chunk_batch_received_rate(64.0, CHUNK_BACKLOG_SOFT_LOW + 16),
+            "rate must decrease monotonically as backlog grows"
+        );
+        assert_eq!(
+            chunk_batch_received_rate(64.0, CHUNK_BACKLOG_SOFT_HIGH),
+            1.0
+        );
+        assert_eq!(chunk_batch_received_rate(64.0, PENDING_CAP), 1.0);
+        assert_eq!(chunk_batch_received_rate(1.0, 0), 1.0);
     }
 }

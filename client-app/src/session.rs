@@ -1476,6 +1476,59 @@ fn acoustic_material_for_state(world: &WorldState, state: u32) -> AcousticMateri
     }
 }
 
+/// Cached one-byte acoustic class for `state`; `u8::MAX` is the untouched
+/// sentinel (valid class codes are `0..=7`).
+#[inline]
+fn acoustic_code_cached(world: &WorldState, state: u32, state_codes: &mut [u8]) -> u8 {
+    if let Some(slot) = state_codes.get_mut(state as usize) {
+        if *slot != u8::MAX {
+            return *slot;
+        }
+        let code = acoustic_material_for_state(world, state).class.code();
+        *slot = code;
+        return code;
+    }
+    acoustic_material_for_state(world, state).class.code()
+}
+
+/// Decode one stored section into its per-cell acoustic class bytes. Uniform
+/// sections (single-state palette or an all-identical indirect/direct palette)
+/// fill in one pass, while non-uniform sections classify their palette entries
+/// once and then only index the per-chunk cache per cell.
+fn section_acoustic_cells(
+    world: &WorldState,
+    section: &crate::world::StoredSection,
+    state_codes: &mut [u8],
+) -> Option<Box<[u8]>> {
+    const CELLS: usize = 4096;
+    if !section.has_non_air {
+        return None;
+    }
+    if let Some(state) = section.palette.uniform_state().or_else(|| {
+        section
+            .palette
+            .is_uniform()
+            .then(|| section.palette.get(0).ok())
+            .flatten()
+    }) {
+        let code = acoustic_code_cached(world, state, state_codes);
+        return Some(vec![code; CELLS].into_boxed_slice());
+    }
+    // `any_palette_entry` visits every Single/Indirect palette entry with
+    // an always-false predicate, so each entry is classified once up front.
+    let _ = section.palette.any_palette_entry(|state| {
+        let _ = acoustic_code_cached(world, state, state_codes);
+        false
+    });
+    let mut states = [0u32; CELLS];
+    section.palette.unpack_into(&mut states);
+    let mut cells = Vec::with_capacity(CELLS);
+    for state in states {
+        cells.push(acoustic_code_cached(world, state, state_codes));
+    }
+    Some(cells.into_boxed_slice())
+}
+
 /// Owned, shared acoustic cache of decoded real-world sections. One byte per
 /// occupied voxel keeps raytracing independent of mutable mesh/world state.
 #[derive(Clone)]
@@ -1513,21 +1566,20 @@ impl WorldAcousticSnapshot {
     /// Replace a chunk's acoustic material cells after successful decoding.
     pub fn sync_chunk(&self, world: &WorldState, cx: i32, cz: i32) {
         let sections = world.columns.get(&(cx, cz)).map(|column| {
+            // Per-chunk state→material cache: every palette entry is
+            // classified at most once, and the dense fill path below reads
+            // one byte instead of re-running the registry lookup 4,096
+            // times per section.
+            let state_count = world
+                .state_count
+                .max(world.blocks.state_count())
+                .max(1);
+            let mut state_codes = vec![u8::MAX; state_count];
             column
                 .sections
                 .iter()
                 .map(|section| {
-                    if !section.has_non_air {
-                        return None;
-                    }
-                    let cells: Box<[u8]> = (0..4096)
-                        .map(|idx| {
-                            let state = section.palette.get(idx).unwrap_or(0);
-                            acoustic_material_for_state(world, state).class.code()
-                        })
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice();
-                    Some(cells)
+                    section_acoustic_cells(world, section, &mut state_codes)
                 })
                 .collect::<Vec<_>>()
         });
@@ -1842,6 +1894,124 @@ mod tests {
         assert!(session.handle_megu_custom_payload(CHANNEL_CREATE_KINETIC_UPDATE, &payload));
         session.handle_kinetic_chunk_unload(1, -1);
         assert_eq!(session.drain_kinetic_updates().1, vec![(17, 64, -1)]);
+    }
+
+    #[test]
+    fn acoustic_sync_chunk_palette_fast_path_matches_per_cell_lookup() {
+        use crate::protocol::{DecodedChunk, DecodedLightData, DecodedSection, DimensionMeta};
+        use crate::world::BlockTable;
+
+        let table = BlockTable::from_json_bytes(
+            br##"{
+                "blocks": [
+                    ["minecraft:air", 0, 1],
+                    ["minecraft:stone", 1, 1],
+                    ["minecraft:oak_planks", 2, 1]
+                ],
+                "flags": [1, 8, 8],
+                "full_sides": [0, 63, 63],
+                "shapes": [{"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]}],
+                "collision_shapes": [[], [0], [0]]
+            }"##,
+        )
+        .expect("synthetic acoustic block table");
+        let dimension = DimensionMeta {
+            name: "megu:acoustic_fast_path".to_string(),
+            min_y: 0,
+            height: 48,
+            has_skylight: false,
+        };
+        let mut world = WorldState::new_without_registry(dimension, table);
+
+        let uniform = DecodedSection {
+            non_air: 4096,
+            states: Box::new([1; 4096]),
+            biomes: [0; 64],
+        };
+        let mut mixed_states = Box::new([0u32; 4096]);
+        for (idx, state) in mixed_states.iter_mut().enumerate() {
+            *state = match idx % 7 {
+                0 | 1 | 2 => 1,
+                3 => 2,
+                _ => 0,
+            };
+        }
+        let mixed = DecodedSection {
+            non_air: 4096 - mixed_states.iter().filter(|&&state| state == 0).count() as i16,
+            states: mixed_states,
+            biomes: [0; 64],
+        };
+        let air = DecodedSection {
+            non_air: 0,
+            states: Box::new([0; 4096]),
+            biomes: [0; 64],
+        };
+        world
+            .apply_chunk(DecodedChunk {
+                cx: 0,
+                cz: 0,
+                sections: vec![uniform, mixed, air],
+                light: DecodedLightData {
+                    sky_mask: Vec::new(),
+                    block_mask: Vec::new(),
+                    empty_sky_mask: Vec::new(),
+                    empty_block_mask: Vec::new(),
+                    sky_arrays: Vec::new(),
+                    block_arrays: Vec::new(),
+                },
+                block_entities: Vec::new(),
+            })
+            .expect("acoustic fixture chunk applies");
+
+        let snapshot = WorldAcousticSnapshot::new(&world);
+        snapshot.sync_chunk(&world, 0, 0);
+        let inner = snapshot.inner.read().unwrap_or_else(|e| e.into_inner());
+        let cached = inner.columns.get(&(0, 0)).expect("column cached");
+        let stored = world.columns.get(&(0, 0)).expect("stored column");
+        assert_eq!(cached.len(), stored.sections.len());
+        for (section_index, section) in stored.sections.iter().enumerate() {
+            match &cached[section_index] {
+                None => {
+                    assert!(!section.has_non_air);
+                }
+                Some(cells) => {
+                    assert_eq!(cells.len(), 4096);
+                    let expected: Vec<u8> = (0..4096)
+                        .map(|idx| {
+                            let state = section.palette.get(idx).unwrap_or(0);
+                            acoustic_material_for_state(&world, state).class.code()
+                        })
+                        .collect();
+                    assert_eq!(
+                        &cells[..],
+                        &expected[..],
+                        "section {section_index} fast-path bytes must match per-cell lookup"
+                    );
+                }
+            }
+        }
+        // The uniform stone section is one code broadcast without a cell walk.
+        let stone_code = acoustic_material_for_state(&world, 1).class.code();
+        assert!(cached[0]
+            .as_ref()
+            .is_some_and(|cells| cells.iter().all(|&code| code == stone_code)));
+        drop(inner);
+
+        // The public view agrees with the cached cells for representative
+        // coordinates in both sections.
+        let view = WorldAcousticView { world: &world };
+        for y in [0, 17, 33] {
+            for x in [0, 5, 15] {
+                for z in [0, 9, 15] {
+                    let state = world.get_block_state(x, y, z).unwrap_or(0);
+                    assert_eq!(
+                        view.acoustic_material(x, y, z),
+                        acoustic_material_for_state(&world, state),
+                        "state ({x},{y},{z}) = {state}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

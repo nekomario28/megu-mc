@@ -25,6 +25,12 @@ use std::time::{Duration, Instant};
 
 type CachedChunkLookup = (Arc<[u8]>, Vec<((i32, i32, i32), u8)>);
 
+/// A cache probe result; `Plain` means deflate it outside the cache mutex.
+pub(crate) enum CachedFrameLookup {
+    Ready(Arc<[u8]>, Vec<((i32, i32, i32), u8)>),
+    Plain(Arc<[u8]>, Vec<((i32, i32, i32), u8)>),
+}
+
 // ----------------------------------------------------------- protocol codecs
 
 /// Largest pre-login/status/configuration frame body admitted before play
@@ -453,27 +459,19 @@ mod chunk_delivery_tests {
 
 // -------------------------------------------------------- chunk packet frames
 
-/// The single wire form a cached chunk frame retains. Keeping both the plain
-/// and the compressed bytes doubled the entry's RAM for no benefit: chunk
-/// frames compress ~5:1, so once a compressed form exists the plain buffer is
-/// dead weight.
+/// The single wire form a cached chunk frame retains (compressed replaces
+/// plain once requested, cutting retained RAM ~5:1).
 enum CachedPayload {
-    /// `varint(len)` + `varint(0x27)` + payload — the exact bytes an
-    /// uncompressed client receives.
+    /// `varint(len)` + `varint(0x27)` + payload — uncompressed wire frame.
     Plain(Arc<[u8]>),
-    /// `encode_compressed_frame` of the same body, built on first request for
-    /// the negotiated threshold (uniform per server: one env knob).
+    /// Compressed frame for the negotiated threshold.
     Compressed { threshold: usize, frame: Arc<[u8]> },
 }
 
-/// One fully encoded `0x27` chunk packet, shared by every client that asks for
-/// the same column at the same world revision.
+/// One fully encoded `0x27` chunk packet, shared at a world revision.
 struct CachedChunkPacket {
-    /// The revision the bytes were produced under. A `frame` call whose
-    /// revision differs must miss: the revision folds in the chunk's 3x3 block
-    /// versions (bumped by every `set_block*`), its signature (signs, spawners,
-    /// neighbour generated emitters, the settled light revision — so a relit
-    /// chunk invalidates too), and the live block entities spliced on send.
+    /// Revision the bytes were produced under (3x3 block versions, chunk sig,
+    /// live block entities); a mismatch misses and the caller rebuilds.
     revision: u64,
     last_used: u64,
     /// The chunk's own generated light emitters, restored into the caller's
@@ -506,21 +504,12 @@ fn body_of_frame(plain: &[u8]) -> &[u8] {
     rest
 }
 
-/// Generation-keyed, revision-gated cache of `0x27` chunk packet frames.
-///
-/// Streaming one column to N players used to rebuild the packet per reader:
-/// `map_chunk` (itself payload-cached), the live block-entity splice, the light
-/// cull — and, when compression is on, a zlib pass per client per chunk, the
-/// most expensive step of the send. The bytes depend only on the world state
-/// the revision folds together, so every reader at the same revision receives
-/// literally the same `Arc`, and a player re-entering a column reuses it too.
-/// Entries are bounded (2048 by default) and dropped
-/// wholesale when the generator's `generation` moves, like `MapChunkCache`.
+/// Generation-keyed, revision-gated cache of `0x27` chunk packet frames:
+/// every reader at one revision shares the same `Arc`. Bounded (2048 default)
+/// and dropped wholesale when the generator's `generation` moves.
 ///
 /// The key's last field is the anti-xray occlusion lane: `false` is the real
-/// chunk (underground players, spectators), `true` the surface lane whose deep
-/// sections are masked to solid host rock. Two lanes for one column never
-/// share a frame.
+/// chunk, `true` the surface lane whose deep sections are masked.
 pub(crate) struct ChunkPacketCache {
     generation: u64,
     map: HashMap<(crate::DimId, i32, i32, bool), CachedChunkPacket>,
@@ -697,9 +686,37 @@ impl ChunkPacketCache {
         }
     }
 
-    /// The ready-to-write frame for `key` at `revision`, with the chunk's own
-    /// emitters to restore into the caller's `GenSources`. `None` when the
-    /// entry is absent or stale — the caller rebuilds and offers `insert`.
+    /// Probe `key` at `revision` without zlib under the cache mutex.
+    pub(crate) fn lookup_frame(
+        &mut self,
+        generation: u64,
+        key: (crate::DimId, i32, i32, bool),
+        revision: u64,
+        compression: Option<usize>,
+    ) -> Option<CachedFrameLookup> {
+        self.sync_generation(generation);
+        let entry = self.map.get(&key)?;
+        if entry.revision != revision {
+            return None;
+        }
+        let found = match (compression, &entry.payload) {
+            (None, CachedPayload::Plain(frame)) => CachedFrameLookup::Ready(frame.clone(), entry.own_emitters.clone()),
+            (Some(t), CachedPayload::Compressed { threshold, frame }) if *threshold == t => {
+                CachedFrameLookup::Ready(frame.clone(), entry.own_emitters.clone())
+            }
+            (Some(_), CachedPayload::Plain(frame)) => CachedFrameLookup::Plain(frame.clone(), entry.own_emitters.clone()),
+            _ => return None,
+        };
+        self.use_clock = self.use_clock.wrapping_add(1);
+        let stamp = self.use_clock;
+        let entry = self.map.get_mut(&key)?;
+        entry.last_used = stamp;
+        self.lru.push_back((key, stamp));
+        self.maybe_compact_lru();
+        Some(found)
+    }
+
+    /// Ready hits only (plain frames need [`Self::lookup_frame`] off-lock).
     pub(crate) fn frame(
         &mut self,
         generation: u64,
@@ -707,48 +724,10 @@ impl ChunkPacketCache {
         revision: u64,
         compression: Option<usize>,
     ) -> Option<CachedChunkLookup> {
-        self.sync_generation(generation);
-        let entry = self.map.get_mut(&key)?;
-        if entry.revision != revision {
-            return None;
+        match self.lookup_frame(generation, key, revision, compression)? {
+            CachedFrameLookup::Ready(frame, emitters) => Some((frame, emitters)),
+            CachedFrameLookup::Plain(..) => None,
         }
-        let frame = match compression {
-            None => match &entry.payload {
-                CachedPayload::Plain(frame) => frame.clone(),
-                // The plain buffer was dropped on the first compressed
-                // request; a mode change is a miss and the caller rebuilds.
-                CachedPayload::Compressed { .. } => return None,
-            },
-            Some(threshold) => match &entry.payload {
-                CachedPayload::Compressed {
-                    threshold: stored,
-                    frame,
-                } if *stored == threshold => frame.clone(),
-                // A different threshold needs the plain bytes, which are
-                // gone: miss so the caller rebuilds and re-inserts.
-                CachedPayload::Compressed { .. } => return None,
-                CachedPayload::Plain(plain) => {
-                    // Compress once, then swap the payload: assigning drops
-                    // the ~20-40 KiB plain buffer in the same move.
-                    let frame: Arc<[u8]> = Arc::from(encode_compressed_frame(
-                        body_of_frame(plain), threshold,
-                    ));
-                    self.encodes += 1;
-                    entry.payload = CachedPayload::Compressed {
-                        threshold,
-                        frame: frame.clone(),
-                    };
-                    frame
-                }
-            },
-        };
-        self.use_clock = self.use_clock.wrapping_add(1);
-        let stamp = self.use_clock;
-        entry.last_used = stamp;
-        let own_emitters = entry.own_emitters.clone();
-        self.lru.push_back((key, stamp));
-        self.maybe_compact_lru();
-        Some((frame, own_emitters))
     }
 
     /// Approximate live heap bytes retained: each entry's frame length, its
@@ -2003,6 +1982,20 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    fn cache_frame(
+        cache: &mut ChunkPacketCache, generation: u64, key: (crate::DimId, i32, i32, bool),
+        revision: u64, compression: Option<usize>,
+    ) -> Option<CachedChunkLookup> {
+        match cache.lookup_frame(generation, key, revision, compression)? {
+            CachedFrameLookup::Ready(frame, emitters) => Some((frame, emitters)),
+            CachedFrameLookup::Plain(plain, emitters) => {
+                let frame: Arc<[u8]> = Arc::from(encode_compressed_frame(body_of_frame(&plain), compression?));
+                let frame = cache.insert_framed(generation, key, revision, emitters.clone(), compression, frame);
+                Some((frame, emitters))
+            }
+        }
+    }
+
     impl PacketCoalescer {
         /// Bytes queued for the next `flush`.
         pub(crate) fn buffered(&self) -> usize {
@@ -2301,7 +2294,7 @@ mod tests {
         let mut cache = ChunkPacketCache::new();
         let key = (crate::DimId::Overworld, 4, -7, false);
         cache.insert(1, key, 9, Vec::new(), payload.clone());
-        let (cached, _) = cache.frame(1, key, 9, Some(256)).unwrap();
+        let (cached, _) = cache_frame(&mut cache, 1, key, 9, Some(256)).unwrap();
         let (cap, ptr) = with_zlib_scratch(|s| (s.out.capacity(), s.out.as_ptr()));
 
         // Every other in-file encoder takes the same thread-local state.
@@ -2695,10 +2688,10 @@ mod tests {
     fn chunk_packet_cache_shares_frames_until_the_revision_moves() {
         let mut cache = ChunkPacketCache::new();
         let key = (crate::DimId::Overworld, 4, -7, false);
-        assert!(cache.frame(10, key, 41, None).is_none());
+        assert!(cache_frame(&mut cache, 10, key, 41, None).is_none());
         cache.insert(10, key, 41, vec![((1, 2, 3), 15)], vec![9, 9, 9]);
-        let (f1, emitters) = cache.frame(10, key, 41, None).unwrap();
-        let (f2, _) = cache.frame(10, key, 41, None).unwrap();
+        let (f1, emitters) = cache_frame(&mut cache, 10, key, 41, None).unwrap();
+        let (f2, _) = cache_frame(&mut cache, 10, key, 41, None).unwrap();
         assert!(
             Arc::ptr_eq(&f1, &f2),
             "readers at the same revision share one frame"
@@ -2710,8 +2703,8 @@ mod tests {
         assert_eq!(crate::read_protocol_i32(&mut body), Some(0x27));
         assert_eq!(body, [9, 9, 9]);
         // Compressed readers get a lazily built, then shared, compressed frame.
-        let (c1, _) = cache.frame(10, key, 41, Some(256)).unwrap();
-        let (c2, _) = cache.frame(10, key, 41, Some(256)).unwrap();
+        let (c1, _) = cache_frame(&mut cache, 10, key, 41, Some(256)).unwrap();
+        let (c2, _) = cache_frame(&mut cache, 10, key, 41, Some(256)).unwrap();
         assert!(Arc::ptr_eq(&c1, &c2));
         assert_ne!(f1, c1);
         let mut framed = &c1[..];
@@ -2723,17 +2716,17 @@ mod tests {
         // A different compression mode is a miss: the plain buffer was
         // dropped on the first compressed request, so the caller rebuilds
         // and re-inserts instead of the cache holding two wire forms.
-        assert!(cache.frame(10, key, 41, Some(64)).is_none());
-        assert!(cache.frame(10, key, 41, None).is_none());
+        assert!(cache_frame(&mut cache, 10, key, 41, Some(64)).is_none());
+        assert!(cache_frame(&mut cache, 10, key, 41, None).is_none());
         // The matching threshold still hits the shared compressed frame.
-        let (c4, _) = cache.frame(10, key, 41, Some(256)).unwrap();
+        let (c4, _) = cache_frame(&mut cache, 10, key, 41, Some(256)).unwrap();
         assert!(Arc::ptr_eq(&c1, &c4));
         // A block/light revision bump (what set_block* produces) invalidates.
-        assert!(cache.frame(10, key, 42, None).is_none());
+        assert!(cache_frame(&mut cache, 10, key, 42, None).is_none());
         cache.insert(10, key, 42, vec![], vec![7]);
-        let (f3, _) = cache.frame(10, key, 42, None).unwrap();
+        let (f3, _) = cache_frame(&mut cache, 10, key, 42, None).unwrap();
         assert_ne!(f1, f3);
-        assert!(Arc::ptr_eq(&f3, &cache.frame(10, key, 42, None).unwrap().0));
+        assert!(Arc::ptr_eq(&f3, &cache_frame(&mut cache, 10, key, 42, None).unwrap().0));
         // frame_uncached emits identical bytes without touching the entry.
         assert_eq!(*ChunkPacketCache::frame_uncached(&[9, 9, 9], None), *f1);
     }
@@ -2748,7 +2741,7 @@ mod tests {
         // total — the second reader onward shares the stored `Arc`.
         let mut shared = None;
         for _ in 0..8 {
-            let (frame, _) = cache.frame(7, key, 55, Some(256)).unwrap();
+            let (frame, _) = cache_frame(&mut cache, 7, key, 55, Some(256)).unwrap();
             match &shared {
                 None => shared = Some(frame),
                 Some(first) => assert!(Arc::ptr_eq(first, &frame)),
@@ -2762,11 +2755,11 @@ mod tests {
         // A block/light mutation moves the revision (what `map_chunk_sig` and
         // the 3x3 versions feed `chunk_packet_revision`): the cached frame no
         // longer answers and the rebuilt entry pays its own single encode.
-        assert!(cache.frame(7, key, 56, Some(256)).is_none());
+        assert!(cache_frame(&mut cache, 7, key, 56, Some(256)).is_none());
         cache.insert(7, key, 56, vec![], vec![0xCD; 8 * 1024]);
-        let _ = cache.frame(7, key, 56, Some(256)).unwrap();
+        let _ = cache_frame(&mut cache, 7, key, 56, Some(256)).unwrap();
         for _ in 0..4 {
-            let _ = cache.frame(7, key, 56, Some(256)).unwrap();
+            let _ = cache_frame(&mut cache, 7, key, 56, Some(256)).unwrap();
         }
         assert_eq!(
             cache.encode_count(),
@@ -2780,9 +2773,9 @@ mod tests {
         let mut cache = ChunkPacketCache::new();
         let key = (crate::DimId::Overworld, 0, 0, false);
         cache.insert(10, key, 1, vec![], vec![1]);
-        assert!(cache.frame(11, key, 1, None).is_none());
+        assert!(cache_frame(&mut cache, 11, key, 1, None).is_none());
         cache.insert(11, key, 1, vec![], vec![2]);
-        let (frame, _) = cache.frame(11, key, 1, None).unwrap();
+        let (frame, _) = cache_frame(&mut cache, 11, key, 1, None).unwrap();
         let mut body = &frame[..];
         crate::read_protocol_i32(&mut body);
         crate::read_protocol_i32(&mut body);
@@ -2802,9 +2795,14 @@ mod tests {
             );
         }
         assert!(cache.map.len() <= CHUNK_PACKET_CACHE_CAP);
-        assert!(cache
-            .frame(1, (crate::DimId::Overworld, 0, 0, false), 1, None)
-            .is_none());
+        assert!(cache_frame(
+            &mut cache,
+            1,
+            (crate::DimId::Overworld, 0, 0, false),
+            1,
+            None
+        )
+        .is_none());
     }
 
     #[test]
@@ -2816,12 +2814,12 @@ mod tests {
         for (index, key) in keys.iter().copied().enumerate().take(3) {
             cache.insert(1, key, 1, vec![], vec![index as u8]);
         }
-        let (hot_before, _) = cache.frame(1, keys[0], 1, None).unwrap();
-        assert!(Arc::ptr_eq(&hot_before, &cache.frame(1, keys[0], 1, None).unwrap().0));
+        let (hot_before, _) = cache_frame(&mut cache, 1, keys[0], 1, None).unwrap();
+        assert!(Arc::ptr_eq(&hot_before, &cache_frame(&mut cache, 1, keys[0], 1, None).unwrap().0));
         cache.insert(1, keys[3], 1, vec![], vec![3]);
-        assert!(cache.frame(1, keys[0], 1, None).is_some(), "recently read entry stays cached");
-        assert!(cache.frame(1, keys[1], 1, None).is_none(), "least recently used entry is evicted");
-        let (shared, _) = cache.frame(1, keys[0], 1, None).unwrap();
+        assert!(cache_frame(&mut cache, 1, keys[0], 1, None).is_some(), "recently read entry stays cached");
+        assert!(cache_frame(&mut cache, 1, keys[1], 1, None).is_none(), "least recently used entry is evicted");
+        let (shared, _) = cache_frame(&mut cache, 1, keys[0], 1, None).unwrap();
         assert!(Arc::ptr_eq(&hot_before, &shared), "cache hits return the same Arc allocation");
     }
 
@@ -2841,7 +2839,7 @@ mod tests {
         assert_eq!(cache.encode_count(), 1);
         // Repeated hits compact the LRU queue instead of growing unboundedly.
         for _ in 0..200 {
-            let (hit, emitters) = cache.frame(3, key, 11, Some(256)).unwrap();
+            let (hit, emitters) = cache_frame(&mut cache, 3, key, 11, Some(256)).unwrap();
             assert!(Arc::ptr_eq(&stored, &hit));
             assert_eq!(emitters, [((1, 2, 3), 14)]);
         }
@@ -3018,7 +3016,7 @@ mod tests {
         let before = cache.estimated_bytes();
         assert!(before > 15 * 1024, "plain frame retained: {before}");
 
-        let (c1, _) = cache.frame(3, key, 5, Some(256)).unwrap();
+        let (c1, _) = cache_frame(&mut cache, 3, key, 5, Some(256)).unwrap();
         let after = cache.estimated_bytes();
         eprintln!("perf_net_ram cache RAM: {before} -> {after} bytes");
         assert!(
@@ -3026,11 +3024,11 @@ mod tests {
             "compressed entry must retain <50% of the plain+compressed pair: {before} -> {after}"
         );
         // Same-threshold hits share the one compressed frame.
-        let (c2, _) = cache.frame(3, key, 5, Some(256)).unwrap();
+        let (c2, _) = cache_frame(&mut cache, 3, key, 5, Some(256)).unwrap();
         assert!(Arc::ptr_eq(&c1, &c2));
         // Any other mode misses; the caller rebuilds and re-inserts.
-        assert!(cache.frame(3, key, 5, Some(64)).is_none());
-        assert!(cache.frame(3, key, 5, None).is_none());
+        assert!(cache_frame(&mut cache, 3, key, 5, Some(64)).is_none());
+        assert!(cache_frame(&mut cache, 3, key, 5, None).is_none());
         // The shared frame still decodes to the exact wire body.
         let mut framed = &c1[..];
         crate::read_protocol_i32(&mut framed);

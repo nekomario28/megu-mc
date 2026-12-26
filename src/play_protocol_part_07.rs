@@ -250,6 +250,43 @@ fn chunk_frame_entities(dim: DimId, cx: i32, cz: i32, occluded: bool) -> Vec<Chu
     entities
 }
 
+/// Probe the shared cache for `(generation, key, revision, compression)`. A
+/// cached plain frame is deflated outside the cache mutex, then re-inserted so
+/// every later compressed reader shares the stored `Arc`.
+fn lookup_cached_frame(
+    generation: u64,
+    key: ChunkFrameKey,
+    revision: u64,
+    compression: Option<usize>,
+) -> Option<(Arc<[u8]>, Vec<((i32, i32, i32), u8)>)> {
+    let found = chunk_packet_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_frame(generation, key, revision, compression)?;
+    match found {
+        connection_limits::CachedFrameLookup::Ready(frame, emitters) => Some((frame, emitters)),
+        connection_limits::CachedFrameLookup::Plain(plain, emitters) => {
+            let threshold = compression?;
+            let mut body = &plain[..];
+            let _ = read_protocol_i32(&mut body);
+            let frame: Arc<[u8]> =
+                Arc::from(connection_limits::encode_compressed_frame(body, threshold));
+            let mut cache = chunk_packet_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let frame = cache.insert_framed(
+                generation,
+                key,
+                revision,
+                emitters.clone(),
+                Some(threshold),
+                frame,
+            );
+            Some((frame, emitters))
+        }
+    }
+}
+
 /// The result of probing the shared `ChunkPacketCache` before a build.
 enum ChunkFrameLookup {
     /// The wire frame, ready to write; the chunk's own emitters are already
@@ -277,11 +314,7 @@ fn chunk_frame_lookup(
     let entities = chunk_frame_entities(dim, cx, cz, occluded);
     let versions = chunk_versions_3x3(dim, cx, cz);
     let revision = chunk_packet_revision(&versions, map_chunk_sig(dim, cx, cz, gen), &entities);
-    if let Some((frame, emitters)) = chunk_packet_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .frame(generation, key, revision, compression)
-    {
+    if let Some((frame, emitters)) = lookup_cached_frame(generation, key, revision, compression) {
         if chunk_prof_enabled() {
             static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             eprintln!("[chunk-cache] hit cx={cx} cz={cz} total={}", HITS.fetch_add(1, Ordering::Relaxed) + 1);
@@ -445,17 +478,17 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
     );
     // A racing requester's build may have landed while this job queued or
     // generated — the dedup window ends at job completion, not request.
-    {
-        let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((frame, own_emitters)) =
-            cache.frame(job.plan.generation, job.plan.key, revision, job.compression)
-        {
-            return Some(FrameOutcome::Cached {
-                frame,
-                own_emitters,
-                compression: job.compression,
-            });
-        }
+    if let Some((frame, own_emitters)) = lookup_cached_frame(
+        job.plan.generation,
+        job.plan.key,
+        revision,
+        job.compression,
+    ) {
+        return Some(FrameOutcome::Cached {
+            frame,
+            own_emitters,
+            compression: job.compression,
+        });
     }
     let built = map_chunk_lane(cx, cz, dim, &mut gen, occluded);
     let own_emitters = gen.get(&(cx, cz)).cloned().unwrap_or_default();
@@ -529,9 +562,10 @@ fn prewarm_chunk_frames(
     occluded: bool,
     compression: Option<usize>,
 ) {
+    let center = coords.first().copied().unwrap_or((0, 0));
     let gen_tickets: Vec<_> = coords
         .iter()
-        .filter_map(|&(cx, cz)| stream_gen::request(dim, cx, cz))
+        .filter_map(|&(cx, cz)| stream_gen::request_near(dim, cx, cz, center))
         .collect();
     for ticket in gen_tickets {
         let _ = ticket.wait();
@@ -730,6 +764,7 @@ fn stream_chunk_frames_async(
     gen: &mut GenSources,
     dirty: &mut std::collections::HashSet<(i32, i32)>,
     dim: DimId,
+    center: (i32, i32),
     news: &[(i32, i32)],
     compression: Option<usize>,
     occluded: bool,
@@ -755,7 +790,7 @@ fn stream_chunk_frames_async(
                     // accepts the job — an `Inline` slot waits on the same
                     // ticket the worker would have.
                     let gen_ticket = allow_generate
-                        .then(|| stream_gen::request(dim, cx, cz))
+                        .then(|| stream_gen::request_near(dim, cx, cz, center))
                         .flatten();
                     let pool_key = (dim, cx, cz, occluded, plan.revision);
                     let job = FrameJob {
@@ -783,7 +818,7 @@ fn stream_chunk_frames_async(
                     // the same live ticket phase 1 took out — the inline build
                     // keeps the synchronous arm's exact wait-then-build shape.
                     if allow_generate {
-                        if let Some(ticket) = stream_gen::request(dim, *cx, *cz) {
+                        if let Some(ticket) = stream_gen::request_near(dim, *cx, *cz, center) {
                             if streamgen_wait_or_closed(sock, &ticket).is_none() {
                                 return false;
                             }
@@ -870,6 +905,7 @@ fn stream_chunk_frames_sync(
     gen: &mut GenSources,
     dirty: &mut std::collections::HashSet<(i32, i32)>,
     dim: DimId,
+    center: (i32, i32),
     news: &[(i32, i32)],
     compression: Option<usize>,
     occluded: bool,
@@ -897,7 +933,7 @@ fn stream_chunk_frames_sync(
         let ticket_group: Vec<Option<stream_gen::Ticket>> = if allow_generate {
             chunk_group
                 .iter()
-                .map(|&(cx, cz)| stream_gen::request(dim, cx, cz))
+                .map(|&(cx, cz)| stream_gen::request_near(dim, cx, cz, center))
                 .collect()
         } else {
             chunk_group.iter().map(|_| None).collect()
@@ -1120,6 +1156,7 @@ fn stream_chunks(
             gen,
             &mut dirty,
             dim,
+            window.center,
             &news,
             compression,
             occluded,
@@ -1132,6 +1169,7 @@ fn stream_chunks(
             gen,
             &mut dirty,
             dim,
+            window.center,
             &news,
             compression,
             occluded,

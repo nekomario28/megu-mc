@@ -1411,19 +1411,51 @@ impl LiveSession {
         self.offthread_candidates.insert(coord);
     }
 
-    /// Mark every section of chunk column `(cx, cz)` — plus the four
-    /// lateral neighbor columns — for renderer re-evaluation. `MeshCache`
-    /// only invalidates a neighbor when a shared boundary actually
-    /// changed; over-marking is harmless because the renderer compares
-    /// mesh contents per coord, but under-marking would strand a changed
-    /// neighbor forever.
+    /// Mark every section of chunk column `(cx, cz)` — plus the non-empty
+    /// sections that actually exist in the four lateral neighbor columns —
+    /// for renderer re-evaluation. `MeshCache` only invalidates a neighbor
+    /// when a shared boundary actually changed; over-marking is harmless
+    /// because the renderer compares mesh contents per coord, but marking
+    /// unloaded neighbors or air-only neighbor sections wastes the bounded
+    /// per-frame dirty budget.
     pub(in crate::live_session) fn mark_chunk_column_dirty(&mut self, cx: i32, cz: i32) {
+        self.mark_chunk_column_dirty_inner(cx, cz, false);
+    }
+
+    /// Unload variant: the world column is already gone, so its own sections
+    /// must still be marked (the renderer retires resident geometry for all
+    /// of them), while neighbors follow the same loaded/non-empty rule.
+    pub(in crate::live_session) fn mark_unloaded_chunk_column_dirty(&mut self, cx: i32, cz: i32) {
+        self.mark_chunk_column_dirty_inner(cx, cz, true);
+    }
+
+    fn mark_chunk_column_dirty_inner(&mut self, cx: i32, cz: i32, own_unloaded: bool) {
         let min_sy = self.world.dimension.min_section_y();
         let section_count = self.world.dimension.section_count() as i32;
-        for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-            for sy in min_sy..min_sy + section_count {
-                self.mark_offthread_coord(SectionCoord(cx + dx, sy, cz + dz));
+        let mut coords: Vec<SectionCoord> = Vec::new();
+        if let Some(column) = self.world.columns.get(&(cx, cz)) {
+            // The received column's sections all exist; mark every one so a
+            // section that became air still retires its old resident mesh.
+            for idx in 0..column.sections.len() {
+                coords.push(SectionCoord(cx, min_sy + idx as i32, cz));
             }
+        } else if own_unloaded {
+            for sy in min_sy..min_sy + section_count {
+                coords.push(SectionCoord(cx, sy, cz));
+            }
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let Some(column) = self.world.columns.get(&(cx + dx, cz + dz)) else {
+                continue;
+            };
+            for (idx, section) in column.sections.iter().enumerate() {
+                if section.has_non_air {
+                    coords.push(SectionCoord(cx + dx, min_sy + idx as i32, cz + dz));
+                }
+            }
+        }
+        for coord in coords {
+            self.mark_offthread_coord(coord);
         }
     }
 

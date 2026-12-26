@@ -167,7 +167,7 @@ impl LiveSession {
         // World meshes of the unloaded column die with the chunk, so
         // the full-detail set moved even when no external entry did.
         self.bump_lod_full_detail_epoch();
-        self.mark_chunk_column_dirty(cx, cz);
+        self.mark_unloaded_chunk_column_dirty(cx, cz);
         self.terrain_dirty = true;
     }
 

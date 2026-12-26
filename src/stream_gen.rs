@@ -8,14 +8,16 @@
 //! `fillFromNoise` on a background executor, FEATURES serial on the task's
 //! thread. This queue mirrors that split and keeps the server's invariants:
 //!
-//! - **Ordered commits.** A request gets a ticket carrying a sequence number.
-//!   Workers run the pure half (columns + base section rows, a function of the
-//!   immutable `GenData` and seed) off-lock; a single committer thread then runs
-//!   the generator-lock half — install, `ensure_populated`, the section arrays —
-//!   strictly in request order. `pop_done`, `feat_c`, `shape_marks`, staged
-//!   payloads and generated ticks therefore append in exactly the order the
-//!   serial send loop would have produced, and `materialize_pending_generation`
-//!   still applies them on the tick in that order.
+//! - **Near-first prioritized commits.** A request gets a ticket with a
+//!   squared-distance priority key; workers pop the nearest pending chunk first
+//!   and re-requesting a live key with a closer priority promotes it. Workers
+//!   run the pure half (columns + base section rows, a function of immutable
+//!   `GenData` and seed) off-lock; the single committer thread runs the
+//!   generator-lock half — install, `ensure_populated`, section arrays — in
+//!   `(priority, sequence)` order, committing ready near chunks without waiting
+//!   behind an unprepared far one, and in small batches so ticks never stall on
+//!   a long generator-lock hold. All commits stay serialized on one thread and
+//!   order deterministically.
 //! - **Dedup under racing requests.** Tickets are keyed by `(dim, cx, cz)`:
 //!   overlapping view windows (two players, a window move) share the ticket, so
 //!   a chunk is generated once no matter who asked.
@@ -42,7 +44,8 @@ pub(crate) type GenKey = (DimId, i32, i32);
 
 /// What one queued request becomes on the generating side. `prepare` runs on a
 /// worker and must not hold the generator lock; `commit` runs on the committer
-/// in request order and is the only stage that may touch the shared generator.
+/// in deterministic `(priority, sequence)` order and is the only stage that
+/// may touch the shared generator.
 trait StreamJob: Send + Sync + 'static {
     type Prepared: Send + 'static;
     fn prepare(&self, key: GenKey) -> Result<Self::Prepared, ()>;
@@ -71,10 +74,10 @@ trait StreamJob: Send + Sync + 'static {
 
 /// How a commit leaves its ticket.
 enum CommitDisposition {
-    /// The committer writes the outcome and wakes waiters, in sequence order.
+    /// The committer writes the outcome and wakes waiters.
     Resolve(bool),
     /// The job parked the ticket on asynchronous work it owns; the committer
-    /// only advances `commit_next` and the job resolves the ticket itself.
+    /// just drops its reference and the job resolves the ticket itself.
     Deferred,
 }
 
@@ -82,6 +85,8 @@ struct TicketInner {
     seq: u64,
     generation: u64,
     key: GenKey,
+    /// Lower is nearer: squared chunk distance to the requesting player.
+    priority: AtomicU64,
     outcome: Mutex<Option<bool>>,
     ready: Condvar,
     waiters: AtomicUsize,
@@ -168,24 +173,24 @@ impl Drop for Ticket {
 
 /// Live queue state, all under one mutex. The two condvars split the waiters:
 /// workers sleep on `work_cv` for `pending`, the committer sleeps on
-/// `commit_cv` for the next-in-sequence entry of `prepared`.
+/// `commit_cv` for the nearest ready entry of `prepared`.
 struct QueueState<P> {
     /// Ticket per `(dim, cx, cz)`, keyed through [`CoordMap`]: the request path
     /// probes this table once per streamed chunk under the queue lock, so the
     /// coordinate keys hash with the zero-seed rotate-multiply mixer instead of
     /// SipHash — and the same key hashes the same on every run and every
-    /// replica, which is what the ordered-commit determinism contract wants.
+    /// replica, keeping commit tie-breaking deterministic across replicas.
     tickets: CoordMap<GenKey, Arc<TicketInner>>,
     /// Insertion order for eviction of *resolved* tickets under cap pressure;
     /// unresolved tickets are never evicted (their waiters must not hang).
     ticket_order: VecDeque<(u64, GenKey)>,
-    pending: VecDeque<Arc<TicketInner>>,
+    /// Pending work keyed by `(priority, seq)`: workers always pop the nearest
+    /// chunk first, and a closer re-request moves a live ticket's key.
+    pending: BTreeMap<(u64, u64), Arc<TicketInner>>,
+    /// Ready prepared results keyed by sequence; the committer selects the
+    /// nearest `(priority, seq)` entry without blocking behind earlier seqs.
     prepared: BTreeMap<u64, (Arc<TicketInner>, Result<P, ()>)>,
     next_seq: u64,
-    /// The next sequence the committer may apply. Because only it advances, a
-    /// ticket resolves exactly when `commit_next` passes its sequence — which is
-    /// what makes commit order identical to request order.
-    commit_next: u64,
     /// `current_gen_seq()` at request time: a worldgen re-init makes every
     /// outstanding ticket stale — prepared results built from the old generator
     /// snapshot must never land in the new one.
@@ -208,17 +213,15 @@ impl<P> QueueState<P> {
             *t.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
             t.ready.notify_all();
         }
+        for (_, (t, _)) in std::mem::take(&mut self.prepared) {
+            t.resolve(false);
+        }
         self.tickets.clear();
         self.ticket_order.clear();
-        // `pending` and `prepared` are deliberately NOT cleared: every sequence
-        // below `commit_next` must still reach the committer — dropping one
-        // would stall the ordered lane behind a seq that never arrives. Their
-        // generation tag no longer matches, so the committer resolves each as
-        // failed without running its commit, which is the cheap drain the
-        // sequence needs.
+        self.pending.clear();
         self.generation = generation;
-        // `next_seq`/`commit_next` stay monotone across the reset: a seq issued
-        // for the old generator must still sort before every new one.
+        // `next_seq` stays monotone across the reset so newer work wins ties
+        // against stale tickets that might still be draining.
     }
 }
 
@@ -266,10 +269,9 @@ impl<J: StreamJob> Queue<J> {
                 inner: Mutex::new(QueueState {
                     tickets: CoordMap::default(),
                     ticket_order: VecDeque::new(),
-                    pending: VecDeque::new(),
+                    pending: BTreeMap::new(),
                     prepared: BTreeMap::new(),
                     next_seq: 0,
-                    commit_next: 0,
                     generation: 0,
                     stopped: false,
                 }),
@@ -288,10 +290,15 @@ impl<J: StreamJob> Queue<J> {
         self.shared.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Enqueue `(dim, cx, cz)` for generation at the default priority.
+    fn request(&self, key: GenKey, generation: u64) -> Option<Ticket> {
+        self.request_priority(key, generation, 0)
+    }
+
     /// Enqueue `(dim, cx, cz)` for generation, or return the live ticket a
     /// racing requester already holds. `None` when the queue is full of
     /// unresolved work — the caller falls back to generating inline.
-    fn request(&self, key: GenKey, generation: u64) -> Option<Ticket> {
+    fn request_priority(&self, key: GenKey, generation: u64, priority: u64) -> Option<Ticket> {
         // Spawn before enqueuing: a lane that could not start would strand every
         // parked waiter, so a spawn failure declines the request instead.
         if !self.ensure_spawned() {
@@ -306,8 +313,14 @@ impl<J: StreamJob> Queue<J> {
         if st.generation != generation {
             st.clear(generation);
         }
-        if let Some(t) = st.tickets.get(&key) {
-            return Some(Ticket::from_inner(t.clone()));
+        if let Some(t) = st.tickets.get(&key).cloned() {
+            if priority < t.priority.load(Ordering::Acquire) {
+                let old = t.priority.swap(priority, Ordering::AcqRel);
+                if st.pending.remove(&(old, t.seq)).is_some() {
+                    st.pending.insert((priority, t.seq), t.clone());
+                }
+            }
+            return Some(Ticket::from_inner(t));
         }
         if st.tickets.len() >= self.cap {
             // Resolved tickets are dead weight a re-request would regenerate
@@ -344,13 +357,14 @@ impl<J: StreamJob> Queue<J> {
             seq,
             generation,
             key,
+            priority: AtomicU64::new(priority),
             outcome: Mutex::new(None),
             ready: Condvar::new(),
             waiters: AtomicUsize::new(1),
         });
         st.tickets.insert(key, inner.clone());
         st.ticket_order.push_back((seq, key));
-        st.pending.push_back(inner.clone());
+        st.pending.insert((priority, seq), inner.clone());
         drop(st);
         self.shared.work_cv.notify_one();
         STREAMGEN_REQUESTED.fetch_add(1, Ordering::Relaxed);
@@ -415,9 +429,8 @@ impl<J: StreamJob> Queue<J> {
         {
             let mut st = self.lock();
             st.stopped = true;
-            while let Some(t) = st.pending.pop_front() {
-                *t.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
-                t.ready.notify_all();
+            for (_, t) in std::mem::take(&mut st.pending) {
+                t.resolve(false);
             }
         }
         self.shared.work_cv.notify_all();
@@ -498,23 +511,17 @@ impl<J: StreamJob> QueueShared<J> {
             let ticket = {
                 let mut st = self.lock();
                 loop {
-                    if let Some(t) = st.pending.pop_front() {
+                    if let Some((_, t)) = st.pending.pop_first() {
                         // Every requester dropped its ticket (e.g. a fast-flying
-                        // player already left this column's window). Skip `prepare`
-                        // and record a failed sentinel for `commit_loop` so `commit_next`
-                        // advances without breaking sequence ordering; remove from
-                        // `st.tickets` while still holding `st` so a racing requester
-                        // cannot attach to this cancelled ticket.
+                        // player already left this column's window). Skip
+                        // `prepare`; remove from `st.tickets` while holding `st`
+                        // so a racing requester cannot attach to it.
                         if t.waiters.load(Ordering::Acquire) == 0 {
                             if st.tickets.get(&t.key).is_some_and(|e| e.seq == t.seq) {
                                 st.tickets.remove(&t.key);
                             }
                             t.resolve(false);
-                            st.prepared.insert(t.seq, (t, Err(())));
-                            drop(st);
-                            self.commit_cv.notify_one();
                             STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
-                            st = self.lock();
                             continue;
                         }
                         break t;
@@ -545,127 +552,110 @@ impl<J: StreamJob> QueueShared<J> {
         }
     }
 
-    /// Committer loop: the only thread that runs `commit`, and only ever the
-    /// next sequence in line. A stale-generation or failed prepare still
-    /// resolves its ticket (as failed) so waiters fall back instead of hanging.
-    /// A `Deferred` commit advances the sequence the same way but leaves the
-    /// outcome to the job's own asynchronous tail — populate order, the
-    /// determinism contract, is complete either way.
+    /// Committer loop: the only thread that runs `commit`, always picking the
+    /// nearest ready ticket by `(priority, seq)` so an unprepared far chunk
+    /// never head-of-line-blocks a ready near one. Each batch is deliberately
+    /// small (three chunks) so the global generator lock is released between
+    /// acquisitions instead of stalling ticks for tens of milliseconds. Failed
+    /// or stale tickets resolve false so waiters fall back instead of hanging.
     fn commit_loop(self: &Arc<Self>) {
-        // Batch ready commits so `ensure_populated_batch` feeds `precarve_order`
-        // and dependency-DAG `populate_parallel` across all background cores
-        // while keeping per-batch latency low enough for 100 b/s streaming.
-        const COMMIT_BATCH_MAX: usize = 12;
+        const COMMIT_BATCH_MAX: usize = 3;
         self.live.fetch_add(1, Ordering::Relaxed);
         let _live = LiveGuard(&self.live);
         loop {
-            let (first, extras, current, advance) = {
+            let (first_ticket, first_prepared, extras) = {
                 let mut st = self.lock();
                 loop {
-                    // Stop is checked before claiming more work: `shutdown`
-                    // resolves whatever is already in `prepared` failed, so the
-                    // ordered lane can be abandoned without stranding a waiter.
                     if st.stopped {
                         return;
                     }
-                    let next = st.commit_next;
-                    if let Some(v) = st.prepared.remove(&next) {
-                        // Abandoned before commit: skip populate/section work so
-                        // stale warmup/behind-player chunks never starve flight.
-                        if v.0.waiters.load(Ordering::Acquire) == 0 {
-                            if st.tickets.get(&v.0.key).is_some_and(|e| e.seq == v.0.seq) {
-                                st.tickets.remove(&v.0.key);
-                            }
-                            v.0.resolve(false);
-                            st.commit_next += 1;
-                            STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                    let Some(best_seq) = st
+                        .prepared
+                        .iter()
+                        .min_by_key(|(seq, (t, _))| {
+                            (t.priority.load(Ordering::Acquire), **seq)
+                        })
+                        .map(|(seq, _)| *seq)
+                    else {
+                        st = self.commit_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let Some((ticket, prepared)) = st.prepared.remove(&best_seq) else {
+                        continue;
+                    };
+                    if ticket.waiters.load(Ordering::Acquire) == 0 {
+                        if st.tickets.get(&ticket.key).is_some_and(|e| e.seq == ticket.seq) {
+                            st.tickets.remove(&ticket.key);
                         }
-                        let current = st.generation;
-                        let mut extras = Vec::new();
-                        let mut advance = 1u64;
-                        if v.0.generation == current && v.1.is_ok() {
-                            let dim = v.0.key.0;
-                            let mut seq = next + 1;
-                            while extras.len() + 1 < COMMIT_BATCH_MAX {
-                                let Some((t, res)) = st.prepared.get(&seq) else {
-                                    break;
-                                };
-                                if t.waiters.load(Ordering::Acquire) == 0 {
-                                    if let Some((ct, _)) = st.prepared.remove(&seq) {
-                                        if st.tickets.get(&ct.key).is_some_and(|e| e.seq == ct.seq) {
-                                            st.tickets.remove(&ct.key);
-                                        }
-                                        ct.resolve(false);
-                                        STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
-                                        seq += 1;
-                                        advance += 1;
-                                        continue;
-                                    }
-                                    break;
-                                }
-                                let eligible =
-                                    t.generation == current && t.key.0 == dim && res.is_ok();
-                                if !eligible {
-                                    break;
-                                }
-                                if let Some(ev) = st.prepared.remove(&seq) {
-                                    extras.push(ev);
-                                    seq += 1;
-                                    advance += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        break (v, extras, current, advance);
+                        ticket.resolve(false);
+                        STREAMGEN_CANCELLED.fetch_add(1, Ordering::Relaxed);
+                        continue;
                     }
-                    st = self.commit_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    let current = st.generation;
+                    if ticket.generation != current {
+                        ticket.resolve(false);
+                        STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Ok(p) = prepared else {
+                        ticket.resolve(false);
+                        STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let dim = ticket.key.0;
+                    let mut candidates: Vec<(u64, u64)> = st
+                        .prepared
+                        .iter()
+                        .filter_map(|(&seq, (t, res))| {
+                            (res.is_ok()
+                                && t.key.0 == dim
+                                && t.generation == current
+                                && t.waiters.load(Ordering::Acquire) > 0)
+                                .then_some((t.priority.load(Ordering::Acquire), seq))
+                        })
+                        .collect();
+                    candidates.sort_unstable();
+                    let mut extras = Vec::new();
+                    for (_, seq) in candidates
+                        .into_iter()
+                        .take(COMMIT_BATCH_MAX.saturating_sub(1))
+                    {
+                        if let Some(entry) = st.prepared.remove(&seq) {
+                            extras.push(entry);
+                        }
+                    }
+                    break (ticket, p, extras);
                 }
             };
             if extras.is_empty() {
-                let (ticket, prepared) = first;
-                let disposition = if ticket.generation != current {
-                    CommitDisposition::Resolve(false)
-                } else {
-                    match prepared {
-                        Ok(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.job.commit(ticket.key, p, Ticket::from_inner(ticket.clone()))
-                        }))
-                        .unwrap_or(CommitDisposition::Resolve(false)),
-                        Err(()) => CommitDisposition::Resolve(false),
-                    }
-                };
-                match disposition {
-                    CommitDisposition::Resolve(ok) => {
-                        {
-                            let mut st = self.lock();
-                            st.commit_next += advance;
-                        }
-                        ticket.resolve(ok);
-                        if ok {
-                            STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
-                            prof_note();
-                        } else {
-                            STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    CommitDisposition::Deferred => {
-                        // The job owns settlement from here; the sequence still
-                        // advances so the ordered lane never waits on it.
-                        let mut st = self.lock();
-                        st.commit_next += advance;
+                let ticket = first_ticket;
+                let disposition = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.job.commit(
+                        ticket.key,
+                        first_prepared,
+                        Ticket::from_inner(ticket.clone()),
+                    )
+                }))
+                .unwrap_or(CommitDisposition::Resolve(false));
+                if let CommitDisposition::Resolve(ok) = disposition {
+                    ticket.resolve(ok);
+                    if ok {
+                        STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
+                        prof_note();
+                    } else {
+                        STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             } else {
                 let batch_len = 1 + extras.len();
                 let mut tickets_fallback = Vec::with_capacity(batch_len);
                 let mut items = Vec::with_capacity(batch_len);
-                let (t0, p0) = first;
-                tickets_fallback.push(t0.clone());
-                if let Ok(p) = p0 {
-                    items.push((t0.key, p, Ticket::from_inner(t0)));
-                }
+                tickets_fallback.push(first_ticket.clone());
+                items.push((
+                    first_ticket.key,
+                    first_prepared,
+                    Ticket::from_inner(first_ticket),
+                ));
                 for (t, p) in extras {
                     tickets_fallback.push(t.clone());
                     if let Ok(p) = p {
@@ -675,10 +665,6 @@ impl<J: StreamJob> QueueShared<J> {
                 let outcomes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.job.commit_batch(items)
                 }));
-                {
-                    let mut st = self.lock();
-                    st.commit_next += advance;
-                }
                 match outcomes {
                     Ok(results) => {
                         for (ticket, disposition) in results {
@@ -701,6 +687,9 @@ impl<J: StreamJob> QueueShared<J> {
                     }
                 }
             }
+            // Let tick/connection threads waiting on the generator lock run
+            // before this committer claims the next small batch.
+            std::thread::yield_now();
         }
     }
 }
@@ -755,12 +744,12 @@ impl StreamJob for WorldGenJob {
 
     /// The lock half, split at the point where order stops mattering.
     ///
-    /// **Ordered (this thread, request sequence):** install the worker's rows
-    /// and columns, then `ensure_populated` — the FEATURES pass. `pop_done`,
-    /// `feat_c`, `shape_marks`, staged payloads and generated ticks append in
-    /// request order here, which is the determinism contract the whole queue
-    /// exists for; a chunk's feature result depends on which neighbours were
-    /// decorated first, so this half must never run concurrently.
+    /// **Ordered (this thread, `(priority, sequence)` order):** install the
+    /// worker's rows and columns, then `ensure_populated` — the FEATURES pass.
+    /// `pop_done`, `feat_c`, `shape_marks`, staged payloads and generated ticks
+    /// append serially here, nearest chunks first; a chunk's feature result
+    /// depends on which neighbours were decorated first, so this half must
+    /// never run concurrently.
     ///
     /// **Unordered (section workers):** once the chunk's own populate pass
     /// returned it is promoted — later FEATURES writes into it are refused —
@@ -1174,14 +1163,24 @@ fn queue() -> &'static Arc<Queue<WorldGenJob>> {
     Q.get_or_init(|| Arc::new(Queue::new(WorldGenJob, stream_gen_jobs(), STREAM_GEN_CAP)))
 }
 
-/// Ask the pool to generate `(dim, cx, cz)` ahead of the send loop. `None` —
-/// worldgen off, the queue switched off (`MEGU_STREAM_GEN=0`), or the ticket
-/// map at its bound — means "generate inline exactly as before".
-pub(crate) fn request(dim: DimId, cx: i32, cz: i32) -> Option<Ticket> {
+/// Ask the pool to generate `(dim, cx, cz)` ahead of the send loop,
+/// prioritized by squared chunk distance from `center` so the nearest missing
+/// terrain is prepared and committed before stale far chunks left over from a
+/// window move. `None` — worldgen off, the queue switched off
+/// (`MEGU_STREAM_GEN=0`), or the ticket map at its bound — means "generate
+/// inline exactly as before".
+pub(crate) fn request_near(dim: DimId, cx: i32, cz: i32, center: (i32, i32)) -> Option<Ticket> {
+    let dx = i128::from(cx) - i128::from(center.0);
+    let dz = i128::from(cz) - i128::from(center.1);
+    let priority = u64::try_from(dx * dx + dz * dz).unwrap_or(u64::MAX);
+    request_prioritized(dim, cx, cz, priority)
+}
+
+fn request_prioritized(dim: DimId, cx: i32, cz: i32, priority: u64) -> Option<Ticket> {
     if !worldgen::enabled() || !stream_gen_enabled() {
         return None;
     }
-    queue().request((dim, cx, cz), crate::current_gen_seq())
+    queue().request_priority((dim, cx, cz), crate::current_gen_seq(), priority)
 }
 
 /// Tickets the pool accepted.
@@ -1234,6 +1233,8 @@ mod tests {
         committed: Mutex<Vec<(GenKey, std::thread::ThreadId)>>,
         fail_prepare: HashSet<GenKey>,
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        prepare_gate: Option<(GenKey, Arc<(Mutex<bool>, Condvar)>)>,
+        commit_gate: Option<(GenKey, Arc<(Mutex<bool>, Condvar)>)>,
     }
 
     impl TestJob {
@@ -1243,6 +1244,8 @@ mod tests {
                 committed: Mutex::new(Vec::new()),
                 fail_prepare: HashSet::new(),
                 gate: None,
+                prepare_gate: None,
+                commit_gate: None,
             }
         }
         fn committed_order(&self) -> Vec<GenKey> {
@@ -1264,6 +1267,14 @@ mod tests {
                     open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
                 }
             }
+            if let Some((gate_key, gate)) = &self.prepare_gate {
+                if *gate_key == key {
+                    let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
             self.prepared_on
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1278,6 +1289,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((key, std::thread::current().id()));
+            if let Some((gate_key, gate)) = &self.commit_gate {
+                if *gate_key == key {
+                    let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
             CommitDisposition::Resolve(true)
         }
     }
@@ -1305,7 +1324,7 @@ mod tests {
         assert_eq!(
             q.shared.job.committed_order(),
             (0..8).map(key).collect::<Vec<_>>(),
-            "commit order must equal request order even when prepares race"
+            "equal priorities keep sequence order even when prepares race"
         );
         let job = &q.shared.job;
         let committed = job.committed.lock().unwrap_or_else(|e| e.into_inner());
@@ -1317,6 +1336,108 @@ mod tests {
         for (_, tid) in prepared_on.iter() {
             assert_ne!(*tid, caller, "prepares must run on worker threads");
         }
+    }
+
+    #[test]
+    fn worker_pops_nearest_pending_ticket_before_older_far_ticket() {
+        let _guard = crate::world_guard();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut job = TestJob::new();
+        job.gate = Some(gate.clone());
+        let q = Arc::new(Queue::new(job, 1, 64));
+        let blocker = q.request(key(0), 1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !q.shared.lock().pending.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "worker claims blocker");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let far = q.request_priority(key(10), 1, 1_000).unwrap();
+        let near = q.request_priority(key(1), 1, 1).unwrap();
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        assert!(blocker.wait());
+        assert!(near.wait());
+        assert!(far.wait());
+        let prepared = q
+            .shared
+            .job
+            .prepared_on
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            prepared,
+            vec![key(0), key(1), key(10)],
+            "pending pop must take the nearest ticket over an older far one"
+        );
+    }
+
+    #[test]
+    fn ready_near_ticket_commits_while_earlier_far_prepare_is_stalled() {
+        let _guard = crate::world_guard();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut job = TestJob::new();
+        job.prepare_gate = Some((key(10), gate.clone()));
+        let q = Arc::new(Queue::new(job, 2, 64));
+        let far = q.request_priority(key(10), 1, 0).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !q.shared.lock().pending.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "worker claims far ticket");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let near = q.request_priority(key(1), 1, 100).unwrap();
+        assert_eq!(
+            near.wait_timeout(std::time::Duration::from_secs(5)),
+            Some(true),
+            "a ready near ticket must not wait behind an unprepared far sequence"
+        );
+        assert_eq!(far.peek(), None, "the stalled far prepare is still unresolved");
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        assert!(far.wait());
+        assert_eq!(
+            q.shared.job.committed_order(),
+            vec![key(1), key(10)],
+            "near committed before the stalled far ticket"
+        );
+    }
+
+    #[test]
+    fn near_priority_overtakes_far_and_re_request_promotes() {
+        let _guard = crate::world_guard();
+        let commit_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut job = TestJob::new();
+        let blocker_key = key(0);
+        job.commit_gate = Some((blocker_key, commit_gate.clone()));
+        let q = Arc::new(Queue::new(job, 2, 64));
+        let blocker = q.request(blocker_key, 1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !q.shared.job.committed_order().contains(&blocker_key) {
+            assert!(std::time::Instant::now() < deadline, "committer enters blocker");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let far = q.request_priority(key(10), 1, 100).unwrap();
+        let mid = q.request_priority(key(2), 1, 50).unwrap();
+        let promoted = q.request_priority(key(1), 1, 200).unwrap();
+        while q.shared.lock().prepared.len() < 3 {
+            assert!(std::time::Instant::now() < deadline, "three tickets prepared");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let promoted_again = q.request_priority(key(1), 1, 1).unwrap();
+        *commit_gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        commit_gate.1.notify_all();
+        assert!(blocker.wait());
+        assert!(far.wait());
+        assert!(mid.wait());
+        assert!(promoted.wait());
+        assert!(promoted_again.wait());
+        assert_eq!(
+            q.shared.job.committed_order(),
+            vec![blocker_key, key(1), key(2), key(10)],
+            "committer picks nearest ready ticket and a closer re-request promotes it"
+        );
     }
 
     #[test]
@@ -1483,6 +1604,7 @@ mod tests {
             seq: 0,
             generation: 0,
             key,
+            priority: AtomicU64::new(0),
             outcome: Mutex::new(None),
             ready: Condvar::new(),
             waiters: AtomicUsize::new(1),

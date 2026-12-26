@@ -1394,7 +1394,7 @@ fn warm_chunk_frames(
         near_unsent.select_nth_unstable_by_key(WARM_NEAREST_COLUMNS, warm_key);
         near_unsent.truncate(WARM_NEAREST_COLUMNS);
     }
-    for (cx, cz) in near_unsent {
+    for &(cx, cz) in &near_unsent {
         // The halo is the 3x3 emitter neighbourhood the light pass reads: a
         // chunk's light is final only once every contributor has emitters.
         for n in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz))) {
@@ -1467,13 +1467,22 @@ fn warm_chunk_frames(
         let (ring, dist, cx, cz) = warm_key(c);
         (ready, ring, dist, cx, cz)
     });
-    // Seed `gen` from already-cached frames (boot spawn prewarm, peer joins) so
-    // `chunk_frame_lookup` hits on the first tick instead of missing on empty
-    // neighbour emitters.
-    chunk_packet_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .seed_emitters(current_gen_seq(), dim, occluded, &warm_ordered, &mut gen);
+    // Seed `gen` from already-cached frames (boot spawn prewarm, peer joins)
+    // only for near columns still missing part of their 3x3 emitter halo;
+    // already-covered columns need no cache-lock probe storm each tick.
+    let seed_targets: Vec<(i32, i32)> = near_unsent
+        .iter()
+        .copied()
+        .filter(|&(cx, cz)| {
+            (-1..=1).any(|dx| (-1..=1).any(|dz| !gen.contains_key(&(cx + dx, cz + dz))))
+        })
+        .collect();
+    if !seed_targets.is_empty() {
+        chunk_packet_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seed_emitters(current_gen_seq(), dim, occluded, &seed_targets, &mut gen);
+    }
     // For unoccluded worldgen, also seed `gen` from emitters harvested on the
     // `stream_gen` workers, so 3x3 neighbour light settles without throwaway
     // preliminary frames or outer-halo wire packets.
@@ -1498,6 +1507,7 @@ fn warm_chunk_frames(
         .values()
         .filter(|e| e.gen_ticket.as_ref().is_some_and(|gt| gt.peek().is_none()))
         .count();
+    let center = window.center;
     let ensure_gen_in_flight = |warm_state: &mut HashMap<(i32, i32), ChunkWarmEntry>,
                                 gen_in_flight: &mut usize,
                                 nx: i32,
@@ -1511,7 +1521,7 @@ fn warm_chunk_frames(
         if *gen_in_flight >= GEN_MAX_INFLIGHT {
             return true;
         }
-        if let Some(gt) = stream_gen::request(dim, nx, nz) {
+        if let Some(gt) = stream_gen::request_near(dim, nx, nz, center) {
             if gt.peek().is_none() {
                 *gen_in_flight += 1;
                 warm_state
@@ -1582,7 +1592,7 @@ fn warm_chunk_frames(
                 let prev_gen_ticket = warm_state.get(&(cx, cz)).and_then(|e| e.gen_ticket.clone());
                 let gen_ticket = (allow_generate
                     && !(stream_emitters_mode && gen.contains_key(&(cx, cz))))
-                    .then(|| stream_gen::request(dim, cx, cz))
+                    .then(|| stream_gen::request_near(dim, cx, cz, center))
                     .flatten();
                 let revision = plan.revision;
                 let job = FrameJob {

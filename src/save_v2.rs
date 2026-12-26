@@ -2784,7 +2784,7 @@ fn install_snapshot_member(
         let _ = std::fs::remove_file(&tmp);
         format!("cannot rename {} over {}: {error}", tmp.display(), final_path.display())
     })?;
-    sync_directory(generation_dir)
+    Ok(())
 }
 
 fn publish_world_snapshot(
@@ -2850,6 +2850,9 @@ fn publish_world_snapshot(
             spec.role,
         )?;
     }
+    // One durability barrier for every member directory entry rather than one
+    // fsync per member; the manifest is written only after this barrier.
+    sync_directory(&generation_dir)?;
     let members = specs
         .iter()
         .map(|spec| SnapshotMemberRecord {
@@ -3087,6 +3090,22 @@ fn lock_world_save_dirs(dirs: &[std::path::PathBuf]) -> Result<Vec<std::fs::File
     dirs.iter().map(|dir| lock_world_save_dir(dir)).collect()
 }
 
+/// Replace the `.bak` entry with a hard link to the previous live inode,
+/// falling back to a copy only when the OS/filesystem refuses a link. The new
+/// live save is written to a fresh inode and renamed into place afterwards, so
+/// the linked backup's bytes never change under a reader.
+fn replace_backup_file(source: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dest) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if std::fs::hard_link(source, dest).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(source, dest).map(|_| ())
+}
+
 /// Write `framed` to `path` via `path.tmp` (fsynced), then rename over it.
 ///
 /// Backups are `path.bak` (the previous save, so at most one autosave old),
@@ -3136,11 +3155,11 @@ fn write_world_file(
                     eprintln!("[spine] backup rotate {} failed: {e}", bak1.display());
                 }
             }
-            if let Err(e) = std::fs::copy(&bak, &bak1) {
+            if let Err(e) = std::fs::rename(&bak, &bak1) {
                 eprintln!("[spine] backup rotate {} failed: {e}", bak.display());
             }
         }
-        if let Err(e) = std::fs::copy(path, &bak) {
+        if let Err(e) = replace_backup_file(path, &bak) {
             eprintln!("[spine] backup {} failed: {e}", bak.display());
         }
     }
@@ -9509,6 +9528,34 @@ mod save_backup_tests {
         assert_eq!(read("world.bin.bak.2"), [2]);
         assert!(!dir.join("world.bin.bak.3").exists());
         assert!(!dir.join("world.bin.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_link_backup_rotation_keeps_prior_live_inodes_distinct() {
+        let dir = scratch("hardlink");
+        let world = dir.join("world.bin");
+        let bak = sibling_path(&world, ".bak");
+        write_world_file(&world, b"first", Duration::ZERO).unwrap();
+        write_world_file(&world, b"second", Duration::ZERO).unwrap();
+        assert_eq!(std::fs::read(&world).unwrap(), b"second");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                std::fs::metadata(&world).unwrap().ino(),
+                std::fs::metadata(&bak).unwrap().ino(),
+                "the replaced live save is a fresh inode, not the backup inode"
+            );
+        }
+        write_world_file(&world, b"third", Duration::ZERO).unwrap();
+        assert_eq!(std::fs::read(&world).unwrap(), b"third");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"second");
+        assert_eq!(
+            std::fs::read(sibling_path(&world, ".bak.1")).unwrap(),
+            b"first"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
