@@ -183,19 +183,156 @@ fn session_with_3x3_stone_plateau(feet: [f64; 3]) -> LiveSession {
     live
 }
 
+fn capture_rgba_at(
+    renderer: &mut GpuRenderer,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    world_time_ticks: u64,
+) -> (Vec<u8>, CaptureFrameMeta) {
+    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    let fades = ChunkFadeTracker::new();
+    let frame = renderer
+        .capture_frame_view(
+            width,
+            height,
+            camera,
+            &atmosphere,
+            &fades,
+            world_time_ticks,
+            &[],
+            0.0,
+        )
+        .expect("capture_frame_view must succeed");
+    assert_eq!(frame.rgba.len(), (width * height * 4) as usize);
+    (frame.rgba, frame.meta)
+}
+
 fn capture_rgba(
     renderer: &mut GpuRenderer,
     width: u32,
     height: u32,
     camera: &Camera,
 ) -> (Vec<u8>, CaptureFrameMeta) {
-    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
-    let fades = ChunkFadeTracker::new();
-    let frame = renderer
-        .capture_frame_view(width, height, camera, &atmosphere, &fades, 6000, &[], 0.0)
-        .expect("capture_frame_view must succeed");
-    assert_eq!(frame.rgba.len(), (width * height * 4) as usize);
-    (frame.rgba, frame.meta)
+    capture_rgba_at(renderer, width, height, camera, 6000)
+}
+
+fn render_viewmodel_offscreen(
+    ctx: &megu_client_gpu::renderer::GpuDevice,
+    pass: &mut megu_client_gpu::viewmodel_pass::FirstPersonViewmodelPass,
+    vm: &megu_client_gpu::renderer::FirstPersonViewmodel,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    assert_eq!(
+        (width * 4) % 256,
+        0,
+        "viewmodel readback row must be 256-byte aligned"
+    );
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let make_texture = |label: &str,
+                        format: wgpu::TextureFormat,
+                        usage: wgpu::TextureUsages| {
+        ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let target = make_texture(
+        "scene10-viewmodel-target",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let depth = make_texture(
+        "scene10-viewmodel-depth",
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scene10-viewmodel-readback"),
+        size: u64::from(width * height * 4),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("scene10-viewmodel-encoder"),
+        });
+    {
+        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene10-viewmodel-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    pass.encode(
+        &ctx.queue,
+        &mut encoder,
+        &target_view,
+        &depth_view,
+        vm,
+        width as f32 / height as f32,
+        [1.0; 3],
+        None,
+        false,
+        0.0,
+    );
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+        },
+        size,
+    );
+    ctx.queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        tx.send(result).expect("scene10 map callback");
+    });
+    ctx.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
+        .expect("scene10 viewmodel readback poll");
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("scene10 viewmodel map callback timed out")
+        .expect("scene10 viewmodel map failed");
+    let mapped = slice.get_mapped_range().expect("scene10 mapped range");
+    let bytes = mapped.to_vec();
+    drop(mapped);
+    readback.unmap();
+    bytes
 }
 
 fn pixel_at(rgba: &[u8], idx: usize) -> [u8; 4] {
@@ -1407,6 +1544,593 @@ fn offscreen_ber_chests_and_sign_text() {
             ("wood_px", wood_px as f64),
             ("ender_teal_px", ender_teal_px as f64),
             ("dark_glyph_px", dark_glyph_px as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 10: Real `FirstPersonViewmodelPass` on an offscreen GPU target,
+// rendering a held block with six distinct block-atlas face UVs plus the
+// ShieldBlock and TridentThrow use branches.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_first_person_multiface_hand_and_shield() {
+    use megu_client_gpu::renderer::{FirstPersonUseKind, FirstPersonViewmodel};
+    use megu_client_gpu::viewmodel_pass::{
+        FirstPersonViewmodelPass, HandUseAnim, HeldFaceUvs,
+    };
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut pass = FirstPersonViewmodelPass::new(
+        &ctx.device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Depth32Float,
+        ctx.pipeline_cache(),
+    );
+
+    // 32x32 2x2 synthetic block atlas:
+    //   (0,0) green top, (16,0) brown side, (0,16) gold side, (16,16) gray bottom
+    let mut atlas_rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let color = match (x < 16, y < 16) {
+                (true, true) => [70u8, 210, 60, 255],
+                (false, true) => [185, 115, 55, 255],
+                (true, false) => [235, 185, 45, 255],
+                (false, false) => [135, 140, 150, 255],
+            };
+            let idx = ((y * 32 + x) * 4) as usize;
+            atlas_rgba[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+    let atlas_texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene10-synthetic-block-atlas"),
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    ctx.queue.write_texture(
+        atlas_texture.as_image_copy(),
+        &atlas_rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(32 * 4),
+            rows_per_image: Some(32),
+        },
+        wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+    );
+    let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    pass.set_block_atlas_view(&ctx.device, &atlas_view);
+
+    let top_green = [0.0, 0.0, 0.5, 0.5];
+    let bottom_gray = [0.5, 0.5, 1.0, 1.0];
+    let brown = [0.5, 0.0, 1.0, 0.5];
+    let gold = [0.0, 0.5, 0.5, 1.0];
+    pass.set_pending_face_uvs(Some(HeldFaceUvs([
+        top_green,
+        bottom_gray,
+        brown,
+        brown,
+        gold,
+        gold,
+    ])));
+
+    let held = FirstPersonViewmodel {
+        visible: true,
+        held_item_name: Some("minecraft:grass_block".to_owned()),
+        held_color_rgb: [1.0, 1.0, 1.0],
+        is_block: true,
+        equip_progress: 1.0,
+        ..FirstPersonViewmodel::default()
+    };
+    let vm_px = render_viewmodel_offscreen(&ctx, &mut pass, &held, FRAME_W, FRAME_H);
+
+    let mut top_green_px = 0usize;
+    let mut side_px = 0usize;
+    for p in vm_px.chunks_exact(4) {
+        if p[3] < 128 {
+            continue;
+        }
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if g > r.saturating_add(35) && g > b.saturating_add(35) {
+            top_green_px += 1;
+        } else if r > g && g >= b && r > b.saturating_add(25) && r > 70 {
+            side_px += 1;
+        }
+    }
+    assert!(
+        top_green_px >= 200 && side_px >= 200,
+        "FirstPersonViewmodelPass must render green top ({top_green_px}) and gold/brown sides ({side_px}) from the 2x2 block atlas"
+    );
+
+    // `item_predicate_value` is private to viewmodel_pass, so exercise the
+    // public use-kind -> hand-animation mapping and render both branches.
+    assert_eq!(
+        HandUseAnim::from_using_kind(FirstPersonUseKind::ShieldBlock),
+        HandUseAnim::Block
+    );
+    assert_eq!(
+        HandUseAnim::from_using_kind(FirstPersonUseKind::TridentThrow),
+        HandUseAnim::Spear
+    );
+    let shield_vm = FirstPersonViewmodel {
+        using_kind: FirstPersonUseKind::ShieldBlock,
+        ..held.clone()
+    };
+    let shield_px = render_viewmodel_offscreen(&ctx, &mut pass, &shield_vm, FRAME_W, FRAME_H);
+    let shield_block_px = shield_px.chunks_exact(4).filter(|p| p[3] >= 128).count();
+    let trident_vm = FirstPersonViewmodel {
+        using_kind: FirstPersonUseKind::TridentThrow,
+        use_ticks: 5.0,
+        use_duration_ticks: 10.0,
+        ..held.clone()
+    };
+    let trident_px = render_viewmodel_offscreen(&ctx, &mut pass, &trident_vm, FRAME_W, FRAME_H);
+    let trident_throw_px = trident_px.chunks_exact(4).filter(|p| p[3] >= 128).count();
+    assert!(
+        shield_block_px >= 100 && trident_throw_px >= 100,
+        "ShieldBlock ({shield_block_px}) and TridentThrow ({trident_throw_px}) viewmodel frames must stay visible"
+    );
+
+    write_scene_artifacts(
+        "offscreen_first_person_multiface_hand_and_shield",
+        FRAME_W,
+        FRAME_H,
+        &vm_px,
+        &[
+            ("top_green_px", top_green_px as f64),
+            ("side_px", side_px as f64),
+            ("shield_block_px", shield_block_px as f64),
+            ("trident_throw_px", trident_throw_px as f64),
+        ],
+        ctx.report.name.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 11: Real-chunk fog preservation under a stretched LOD far plane,
+// underwater fog blue tint, and noon/midnight luminance separation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_underwater_and_night_fog_atmosphere() {
+    use megu_client_gpu::atmosphere::CameraFluid;
+    use megu_client_mesh::builtin_shadow_wgsl::compute_sun_direction;
+
+    let live = session_with_3x3_stone_plateau([8.0, 22.0, 8.0]);
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.update_live_terrain(&live.world);
+    let fog_camera = Camera {
+        position: [8.0, 24.0, 28.0],
+        yaw_deg: 0.0,
+        pitch_deg: -25.0,
+        far: 512.0,
+        ..Camera::default()
+    };
+    for _ in 0..16 {
+        if renderer.live_section_count() >= 9 {
+            break;
+        }
+        let _ = capture_rgba(&mut renderer, 160, 90, &fog_camera);
+    }
+    assert_eq!(renderer.live_section_count(), 9);
+
+    // (a) Distant-Horizon stretched camera.far must keep real-chunk fog pinned
+    // to set_fog_view_distance_blocks while no LOD is staged.
+    renderer.set_fog_view_distance_blocks(Some(32.0));
+    assert_eq!(renderer.lod_index_count(), 0);
+    let aspect = FRAME_W as f32 / FRAME_H as f32;
+    let sky_pinned = renderer.set_camera(&fog_camera, aspect);
+    assert!(
+        sky_pinned.fog_end <= 32.0 + 1e-3 && sky_pinned.fog_end > 0.0,
+        "real-chunk fog end must stay pinned to 32 blocks when camera.far=512 (got {})",
+        sky_pinned.fog_end
+    );
+    let (fog_px, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &fog_camera);
+    renderer.set_fog_view_distance_blocks(None);
+    let sky_unpinned = renderer.set_camera(&fog_camera, aspect);
+    assert!(
+        sky_unpinned.fog_end > sky_pinned.fog_end + 100.0,
+        "clearing fog view distance must restore the camera.far fog span ({:?} vs {:?})",
+        sky_unpinned.fog_end,
+        sky_pinned.fog_end
+    );
+    let (unpinned_px, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &fog_camera);
+    let fog_shift_px = count_differing(&fog_px, &unpinned_px, 3);
+    assert!(
+        fog_shift_px >= 1_000,
+        "pinned 32-block fog must visibly blend the far plateau (changed_px={fog_shift_px})"
+    );
+
+    renderer.set_fog_view_distance_blocks(Some(32.0));
+
+    // (b) Underwater fog (CameraFluid::Water).
+    renderer.set_world_env_frame(
+        0,
+        0.0,
+        0.0,
+        0,
+        CameraFluid::Water,
+        false,
+        0,
+        compute_sun_direction(6_000),
+        0.0,
+    );
+    let (water_px, water_meta) =
+        capture_rgba_at(&mut renderer, FRAME_W, FRAME_H, &fog_camera, 6_000);
+    let total = (FRAME_W * FRAME_H) as f64;
+    let mut red_sum = 0u64;
+    let mut blue_sum = 0u64;
+    for p in water_px.chunks_exact(4) {
+        red_sum += u64::from(p[0]);
+        blue_sum += u64::from(p[2]);
+    }
+    let blue_minus_red = blue_sum as f64 / total - red_sum as f64 / total;
+    assert!(
+        blue_minus_red >= 20.0,
+        "underwater fog must tint the frame blue (mean_blue - mean_red = {blue_minus_red:.2})"
+    );
+
+    // (c) Noon vs Midnight (18_000 ticks) at CameraFluid::None.
+    renderer.set_world_env_frame(
+        0,
+        0.0,
+        0.0,
+        0,
+        CameraFluid::None,
+        false,
+        0,
+        compute_sun_direction(6_000),
+        0.0,
+    );
+    let (noon_px, _) = capture_rgba_at(&mut renderer, FRAME_W, FRAME_H, &fog_camera, 6_000);
+    renderer.set_world_env_frame(
+        0,
+        0.0,
+        0.0,
+        0,
+        CameraFluid::None,
+        false,
+        0,
+        compute_sun_direction(18_000),
+        0.0,
+    );
+    let (night_px, _) = capture_rgba_at(&mut renderer, FRAME_W, FRAME_H, &fog_camera, 18_000);
+
+    let mean_luma = |rgba: &[u8]| -> f64 {
+        let sum: u64 = rgba
+            .chunks_exact(4)
+            .map(|p| u64::from(luma([p[0], p[1], p[2], p[3]])))
+            .sum();
+        sum as f64 / total
+    };
+    let noon_luma = mean_luma(&noon_px);
+    let night_luma = mean_luma(&night_px);
+    let noon_minus_night_luma = noon_luma - night_luma;
+    assert!(
+        noon_minus_night_luma >= 25.0,
+        "midnight (18000 ticks) must be darker than noon (luma {noon_luma:.1} vs {night_luma:.1})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_underwater_and_night_fog_atmosphere",
+        FRAME_W,
+        FRAME_H,
+        &water_px,
+        &[
+            ("blue_minus_red", blue_minus_red),
+            ("noon_minus_night_luma", noon_minus_night_luma),
+        ],
+        water_meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 12: Open double chest, red bed head/foot pair, and a blue standing
+// banner BER rendered together with per-material tint slots.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_double_chest_bed_and_banner_bers() {
+    use megu_client_gpu::renderer::BerMaterialSlot;
+    use megu_client_mesh::ber_instancing::{
+        build_extended_ber_mesh, BerChestKind, BerDyeColor, VanillaBerExtendedKind,
+        VanillaBerExtendedState, VanillaBerFacing,
+    };
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+
+    let double_chest = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Chest,
+        VanillaBerExtendedState::Chest {
+            lid_open: 0.5,
+            double: true,
+            facing: VanillaBerFacing::South,
+            chest: BerChestKind::Normal,
+        },
+    );
+    let bed_head = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Bed,
+        VanillaBerExtendedState::Bed {
+            is_head: true,
+            facing: VanillaBerFacing::East,
+            dye: BerDyeColor::Red,
+        },
+    );
+    let bed_foot = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Bed,
+        VanillaBerExtendedState::Bed {
+            is_head: false,
+            facing: VanillaBerFacing::East,
+            dye: BerDyeColor::Red,
+        },
+    );
+    let banner = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Banner,
+        VanillaBerExtendedState::Banner {
+            wall: false,
+            sway_rad: 0.0,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::Blue,
+        },
+    );
+    assert!(
+        double_chest.quads.len() > 6
+            && bed_head.quads.len() > 6
+            && bed_foot.quads.len() > 6
+            && banner.quads.len() > 6,
+        "chest, bed head/foot, and banner BER meshes must carry multi-part geometry"
+    );
+
+    let bed_red_material = u16::try_from(BerDyeColor::Red.tint_index()).unwrap();
+    let banner_blue_material = u16::try_from(BerDyeColor::Blue.tint_index()).unwrap();
+    let chest_slots = [
+        BerMaterialSlot {
+            material: 10,
+            uv_rect: None,
+            tint: Some([0.72, 0.52, 0.28]),
+        },
+        BerMaterialSlot {
+            material: 1,
+            uv_rect: None,
+            tint: Some([0.30, 0.22, 0.12]),
+        },
+    ];
+    let bed_slots = [
+        BerMaterialSlot {
+            material: 20,
+            uv_rect: None,
+            tint: Some([0.62, 0.45, 0.26]),
+        },
+        BerMaterialSlot {
+            material: 21,
+            uv_rect: None,
+            tint: Some([0.48, 0.34, 0.20]),
+        },
+        BerMaterialSlot {
+            material: 22,
+            uv_rect: None,
+            tint: Some([0.88, 0.84, 0.74]),
+        },
+        BerMaterialSlot {
+            material: bed_red_material,
+            uv_rect: None,
+            tint: Some([0.80, 0.12, 0.12]),
+        },
+    ];
+    let banner_slots = [
+        BerMaterialSlot {
+            material: 33,
+            uv_rect: None,
+            tint: Some([0.62, 0.47, 0.28]),
+        },
+        BerMaterialSlot {
+            material: banner_blue_material,
+            uv_rect: None,
+            tint: Some([0.12, 0.22, 0.82]),
+        },
+    ];
+
+    renderer.set_entity_and_ber_meshes_textured(
+        vec![
+            (
+                &double_chest,
+                [-2.0, 0.0, -3.2],
+                [1.0, 1.0, 1.0],
+                None,
+                Some((15, 15)),
+                Some(chest_slots.as_slice()),
+            ),
+            (
+                &bed_foot,
+                [1.2, 0.0, -3.0],
+                [1.0, 1.0, 1.0],
+                None,
+                Some((15, 15)),
+                Some(bed_slots.as_slice()),
+            ),
+            (
+                &bed_head,
+                [2.2, 0.0, -3.0],
+                [1.0, 1.0, 1.0],
+                None,
+                Some((15, 15)),
+                Some(bed_slots.as_slice()),
+            ),
+            (
+                &banner,
+                [-0.2, 0.0, -2.2],
+                [1.0, 1.0, 1.0],
+                None,
+                Some((15, 15)),
+                Some(banner_slots.as_slice()),
+            ),
+        ],
+        |_, _, _| (15, 15),
+    );
+
+    let camera = Camera {
+        position: [0.0, 1.05, 0.6],
+        yaw_deg: 0.0,
+        pitch_deg: -10.0,
+        far: 128.0,
+        ..Camera::default()
+    };
+    let (px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let mut wood_px = 0usize;
+    let mut red_bed_px = 0usize;
+    let mut blue_banner_px = 0usize;
+    for p in px.chunks_exact(4) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if r > 140 && r > g.saturating_add(60) && r > b.saturating_add(60) {
+            red_bed_px += 1;
+        } else if b > 140 && b > r.saturating_add(50) && b > g.saturating_add(40) {
+            blue_banner_px += 1;
+        } else if r > 85
+            && g > 55
+            && b < 235
+            && r > b.saturating_add(15)
+            && g > b.saturating_add(5)
+            && r <= g.saturating_add(50)
+        {
+            wood_px += 1;
+        }
+    }
+    assert!(
+        wood_px >= 2_000 && red_bed_px >= 500 && blue_banner_px >= 300,
+        "Scene 12 must render chest/bed/banner wood ({wood_px}), red bed ({red_bed_px}), and blue banner ({blue_banner_px})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_double_chest_bed_and_banner_bers",
+        FRAME_W,
+        FRAME_H,
+        &px,
+        &[
+            ("wood_px", wood_px as f64),
+            ("red_bed_px", red_bed_px as f64),
+            ("blue_banner_px", blue_banner_px as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 13: Upright living zombie vs 90-degree Z-rotated dying zombie with a
+// red hurt/death tint.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_entity_death_tilt_and_hurt_overlay() {
+    use megu_client_mesh::entity_rig::{
+        build_entity_rig_mesh_with_pose, classify_entity_rig, EntityRigPose,
+    };
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let zombie_spec = classify_entity_rig(124).expect("zombie rig (protocol id 124) must classify");
+
+    let living = build_entity_rig_mesh_with_pose(zombie_spec, EntityRigPose::default());
+    let mut dying = build_entity_rig_mesh_with_pose(zombie_spec, EntityRigPose::default());
+    dying.affine(
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        [0.0; 3],
+        [0.0; 3],
+    );
+
+    let camera = Camera {
+        position: [0.0, 1.1, 1.0],
+        yaw_deg: 0.0,
+        pitch_deg: -5.0,
+        far: 128.0,
+        ..Camera::default()
+    };
+
+    renderer.set_entity_and_ber_meshes_textured(Vec::new(), |_, _, _| (15, 15));
+    let (background_px, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    renderer.set_entity_and_ber_meshes_textured(
+        vec![
+            (
+                &living,
+                [-1.5, 0.0, -3.2],
+                [1.0, 1.0, 1.0],
+                None,
+                Some((15, 15)),
+                None,
+            ),
+            (
+                &dying,
+                [3.0, 0.4, -3.2],
+                [1.0, 0.35, 0.35],
+                None,
+                Some((15, 15)),
+                None,
+            ),
+        ],
+        |_, _, _| (15, 15),
+    );
+    let (px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let mut left_mob_px = 0usize;
+    let mut right_red_px = 0usize;
+    let mid_x = FRAME_W / 2;
+    for y in 0..FRAME_H {
+        for x in 0..FRAME_W {
+            let idx = (y * FRAME_W + x) as usize;
+            let p = pixel_at(&px, idx);
+            let b = pixel_at(&background_px, idx);
+            let differs = p[0].abs_diff(b[0]) > 8
+                || p[1].abs_diff(b[1]) > 8
+                || p[2].abs_diff(b[2]) > 8;
+            if !differs {
+                continue;
+            }
+            if x < mid_x {
+                left_mob_px += 1;
+            } else if p[0] > p[1].saturating_add(25) && p[0] > p[2].saturating_add(25) {
+                right_red_px += 1;
+            }
+        }
+    }
+    assert!(
+        left_mob_px >= 1_000 && right_red_px >= 1_000,
+        "Scene 13 must show the upright left zombie ({left_mob_px} px) and the 90-degree right dying zombie with red hurt tint ({right_red_px} px)"
+    );
+
+    write_scene_artifacts(
+        "offscreen_entity_death_tilt_and_hurt_overlay",
+        FRAME_W,
+        FRAME_H,
+        &px,
+        &[
+            ("left_mob_px", left_mob_px as f64),
+            ("right_red_px", right_red_px as f64),
         ],
         meta.adapter.as_str(),
     );

@@ -987,6 +987,55 @@ def cmd_locales(args, paths):
     return 0
 
 
+def cmd_consts(args, paths):
+    """Print de-obfuscated `static final` constants and `<clinit>` of a class."""
+    index = load_index(paths)
+    jar_path = paths.require_jar()
+    entry = index.resolve(args.class_query)
+    mojang, obf = index.name_of(entry)
+    detail = index.detail(entry)
+    javap = javap_available()
+    if not javap:
+        raise RefError("javap not found on PATH; install a JDK 21+ to read constants")
+    command = [javap, "-p", "-c", "-s", "-constants", "-cp", jar_path, obf]
+    try:
+        finished = subprocess.run(
+            command, capture_output=True, text=True, timeout=args.timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RefError("javap failed: %s" % exc) from exc
+    if finished.returncode != 0:
+        raise RefError(
+            "javap exited %d for %s\n%s" % (finished.returncode, obf, finished.stderr.strip()[:2000])
+        )
+    _preamble, blocks = split_members(finished.stdout)
+    deobf = Deobfuscator(index, JarClassIndex(open_jar(paths)))
+    needle = (args.filter or "").lower()
+    print("# %s -> %s (constants & <clinit>)" % (mojang, obf))
+    consts = []
+    clinit = None
+    for block in blocks:
+        head = block[0].strip()
+        if head.startswith("static {};"):
+            clinit = block
+            continue
+        if "static" in head and "=" in head:
+            lhs, rhs = head.split("=", 1)
+            toks = lhs.strip().split()
+            obf_field = toks[-1] if toks else ""
+            mojang_field = detail.field_by_name.get(obf_field, obf_field)
+            row = "  %s -> %s = %s" % (mojang_field, obf_field, rhs.strip().rstrip(";"))
+            if not needle or needle in row.lower():
+                consts.append(row)
+    print("  static final constants (%d)" % len(consts))
+    for row in consts:
+        print(row)
+    if clinit is not None and not args.no_clinit:
+        print("")
+        print("\n".join(annotate_bytecode(clinit, deobf, obf)))
+    return 0
+
+
 def cmd_paths(args, paths):
     print(paths.describe())
     return 0
@@ -999,6 +1048,9 @@ com.example.Baz -> xyz:
 # {"fileName":"Baz.java","id":"sourceFile"}
     int value -> a
     1:2:int read() -> a
+    3:4:void flagMethod(boolean) -> a
+com.example.SubBaz -> sub:
+    1:2:void unrelated() -> a
 com.example.q.Outer$Inner -> xyz$b:
     java.lang.String label -> a
 com.example.q.Outer -> abc:
@@ -1118,6 +1170,21 @@ def run_self_test():
         "abc",
     )
     _expect("/* Baz.read */" in annotated[0], "annotate own-class method", failures)
+    # Colon-prefixed descriptor overload disambiguation & superclass precedence.
+    class _FakeClasses:
+        def chain(self, obf):
+            return ["sub", "xyz"] if obf == "sub" else [obf]
+    deobf_hier = Deobfuscator(index, _FakeClasses())
+    _expect(
+        deobf_hier.translate("Method xyz.a:(Z)V", "abc") == "Baz.flagMethod",
+        "colon-prefixed descriptor picks exact overload",
+        failures,
+    )
+    _expect(
+        deobf_hier.translate("Method sub.a:(Z)V", "abc") == "Baz.flagMethod",
+        "superclass exact signature beats subclass same-obf-name overload",
+        failures,
+    )
     _expect("/* Outer.bar */" in annotated[1], "annotate method call", failures)
     _expect("/* Outer.held */" in annotated[2], "annotate field ref", failures)
     _expect("// String hello" in annotated[3], "keep non-symbol comments", failures)
@@ -1205,6 +1272,14 @@ def build_parser():
     method.add_argument("method_query")
     method.add_argument("--timeout", type=int, default=120, help="javap timeout in seconds")
 
+    consts = subparsers.add_parser(
+        "consts", parents=[common], help="de-obfuscated static final constants and <clinit>"
+    )
+    consts.add_argument("class_query")
+    consts.add_argument("--filter", help="only constant rows matching this substring")
+    consts.add_argument("--no-clinit", action="store_true", help="skip <clinit> bytecode")
+    consts.add_argument("--timeout", type=int, default=120, help="javap timeout in seconds")
+
     lang = subparsers.add_parser("lang", parents=[common], help="translation keys and values")
     lang.add_argument("pattern")
     lang.add_argument("--locale", default="en_us", help="locale code, e.g. en_us or ja_jp")
@@ -1237,6 +1312,7 @@ def main(argv=None):
     handlers = {
         "class": cmd_class,
         "method": cmd_method,
+        "consts": cmd_consts,
         "lang": cmd_lang,
         "sprite": cmd_sprite,
         "locales": cmd_locales,

@@ -109,6 +109,37 @@ SCENES: Dict[str, Dict[str, object]] = {
         },
         "max": {},
     },
+    "offscreen_first_person_multiface_hand_and_shield": {
+        "min": {
+            "top_green_px": 200.0,
+            "side_px": 200.0,
+            "shield_block_px": 100.0,
+            "trident_throw_px": 100.0,
+        },
+        "max": {},
+    },
+    "offscreen_underwater_and_night_fog_atmosphere": {
+        "min": {
+            "blue_minus_red": 20.0,
+            "noon_minus_night_luma": 25.0,
+        },
+        "max": {},
+    },
+    "offscreen_double_chest_bed_and_banner_bers": {
+        "min": {
+            "wood_px": 2000.0,
+            "red_bed_px": 500.0,
+            "blue_banner_px": 300.0,
+        },
+        "max": {},
+    },
+    "offscreen_entity_death_tilt_and_hurt_overlay": {
+        "min": {
+            "left_mob_px": 1000.0,
+            "right_red_px": 1000.0,
+        },
+        "max": {},
+    },
 }
 
 
