@@ -32,6 +32,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Upper bound on a single sysfs/procfs read: these files are kernel
@@ -153,6 +154,77 @@ pub fn parse_proc_meminfo(text: &str) -> MemInfoMiB {
         available_mib: available,
         used_mib: total.saturating_sub(available),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Host memory policy
+// ---------------------------------------------------------------------------
+
+/// Default RAM threshold (MiB) below which server-side caches right-size for a
+/// constrained 2 GB host.
+pub const LOW_MEMORY_RAM_MIB_THRESHOLD: u64 = 2560;
+
+/// Parse a positive `MEGU_MAX_RAM_MB` override; zero, negative or malformed
+/// values are ignored so they cannot fake a low-memory host.
+fn parse_max_ram_mib(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&mb| mb > 0)
+}
+
+/// `MEGU_LOW_MEM` truthy spellings (`1`, `true`, `yes`).
+fn env_low_memory_flag(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true") | Some("yes"))
+}
+
+/// `MemTotal` in MiB from `/proc/meminfo`-style text, or `None` when absent or
+/// malformed (preserving the absence distinction `parse_proc_meminfo` folds
+/// into zero).
+fn parse_proc_memtotal_mib(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemTotal:")?;
+        rest.split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+            .map(|kb| kb / 1024)
+    })
+}
+
+fn low_memory_ram_threshold(host_ram_mib: Option<u64>) -> bool {
+    host_ram_mib.is_some_and(|mb| mb <= LOW_MEMORY_RAM_MIB_THRESHOLD)
+}
+
+/// Host physical memory in MiB, read once from `MEGU_MAX_RAM_MB` (if set) or
+/// `/proc/meminfo` on Linux. Returns `None` when unknown so callers fall back
+/// to the standard cache caps.
+pub fn host_ram_mib() -> Option<u64> {
+    static RAM_MIB: OnceLock<Option<u64>> = OnceLock::new();
+    *RAM_MIB.get_or_init(|| {
+        if let Ok(raw) = std::env::var("MEGU_MAX_RAM_MB") {
+            if let Some(mb) = parse_max_ram_mib(&raw) {
+                return Some(mb);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(text) = read_attr_bounded(Path::new("/proc/meminfo")) {
+            if let Some(mb) = parse_proc_memtotal_mib(&text) {
+                return Some(mb);
+            }
+        }
+        None
+    })
+}
+
+/// True when running on a constrained (<= 2.5 GiB RAM) host or when
+/// `MEGU_LOW_MEM=1` is set. Used to right-size server-side LRU caches so a
+/// 2 GB / Core 2 Duo host stays well below OOM without hurting larger hosts.
+pub fn low_memory_mode() -> bool {
+    static LOW_MEM: OnceLock<bool> = OnceLock::new();
+    *LOW_MEM.get_or_init(|| {
+        if env_low_memory_flag(std::env::var("MEGU_LOW_MEM").ok().as_deref()) {
+            return true;
+        }
+        low_memory_ram_threshold(host_ram_mib())
+    })
 }
 
 /// One cumulative CPU counter reading from the first `cpu ` line of
@@ -1229,4 +1301,47 @@ pub fn format_compact_debug_hud_lines(
 #[inline]
 pub fn format_mini_hud_lines(config: &MiniHudConfig, data: &MiniHudData) -> Vec<String> {
     format_compact_debug_hud_lines(config, data)
+}
+
+#[cfg(test)]
+mod host_memory_policy_tests {
+    use super::*;
+
+    #[test]
+    fn low_memory_env_flags_match_contract() {
+        for value in ["1", "true", "yes"] {
+            assert!(env_low_memory_flag(Some(value)));
+        }
+        for value in [None, Some("0"), Some("false"), Some("no"), Some("TRUE"), Some(" on ")] {
+            assert!(!env_low_memory_flag(value));
+        }
+    }
+
+    #[test]
+    fn max_ram_override_ignores_zero_and_malformed() {
+        assert_eq!(parse_max_ram_mib("2048"), Some(2048));
+        assert_eq!(parse_max_ram_mib(" 4096 \n"), Some(4096));
+        for raw in ["0", "-1", "abc", "", "  "] {
+            assert_eq!(parse_max_ram_mib(raw), None);
+        }
+    }
+
+    #[test]
+    fn proc_memtotal_parsing_preserves_absence() {
+        assert_eq!(
+            parse_proc_memtotal_mib("MemTotal:       2048000 kB\nMemFree: 1 kB\n"),
+            Some(2000)
+        );
+        assert_eq!(parse_proc_memtotal_mib("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_proc_memtotal_mib("MemTotal: not-a-number kB\n"), None);
+        assert_eq!(parse_proc_memtotal_mib("MemTotal: 512 kB\n"), Some(0));
+    }
+
+    #[test]
+    fn low_memory_threshold_is_inclusive_at_2560_mib() {
+        assert!(low_memory_ram_threshold(Some(0)));
+        assert!(low_memory_ram_threshold(Some(2560)));
+        assert!(!low_memory_ram_threshold(Some(2561)));
+        assert!(!low_memory_ram_threshold(None));
+    }
 }

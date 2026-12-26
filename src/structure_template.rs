@@ -1055,7 +1055,7 @@ fn template_container_entry(entry: &Tag) -> Result<(i16, i64, u8), &'static str>
         Some(Tag::String(v)) => v.to_utf8().map_err(|_| "item id is not UTF-8")?,
         _ => return Err("template container item needs a string id"),
     };
-    let item = crate::name_to_item(&id).ok_or("unknown item id in template NBT")?;
+    let item = megu_proto::item_id_by_name(&id).map(i64::from).ok_or("unknown item id in template NBT")?;
     Ok((slot, item, count as u8))
 }
 
@@ -2610,7 +2610,7 @@ mod tests {
         assert_eq!(staged.len(), 1, "the generator holds the staged contents once");
         assert!(g.take_staged_payloads().is_empty(), "taking them twice yields nothing");
         crate::materialize_generation_payloads(staged);
-        let redstone = crate::name_to_item("minecraft:redstone").unwrap();
+        let redstone = megu_proto::item_id_by_name("minecraft:redstone").map(i64::from).unwrap();
         assert_eq!(
             crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow((2, 70, 2))).cloned(),
             Some([(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect()),
@@ -2636,7 +2636,7 @@ mod tests {
     fn a_placed_chest_shows_its_staged_contents_in_the_open_window() {
         use crate::effect_tests::client_pair;
         let reg = crate::block_registry::breg().unwrap();
-        let redstone = crate::name_to_item("minecraft:redstone").unwrap();
+        let redstone = megu_proto::item_id_by_name("minecraft:redstone").map(i64::from).unwrap();
         let pos = crate::ContainerKey::ow((2, 70, 2));
         crate::chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
             pos,
@@ -2881,8 +2881,8 @@ mod tests {
                 Some(GenerationPayload::Container {
                     kind: ContainerKind::Furnace,
                     slots: vec![
-                        (0, crate::name_to_item("minecraft:iron_ore").unwrap(), 2),
-                        (1, crate::name_to_item("minecraft:coal").unwrap(), 5),
+                        (0, megu_proto::item_id_by_name("minecraft:iron_ore").map(i64::from).unwrap(), 2),
+                        (1, megu_proto::item_id_by_name("minecraft:coal").map(i64::from).unwrap(), 5),
                     ],
                     record: None,
                 }),
@@ -2892,8 +2892,8 @@ mod tests {
             g.stage_payloads((0, 0), &mut staged);
         }
         crate::materialize_generation_payloads(g.take_staged_payloads());
-        let ore = crate::name_to_item("minecraft:iron_ore").unwrap();
-        let coal = crate::name_to_item("minecraft:coal").unwrap();
+        let ore = megu_proto::item_id_by_name("minecraft:iron_ore").map(i64::from).unwrap();
+        let coal = megu_proto::item_id_by_name("minecraft:coal").map(i64::from).unwrap();
         {
             let store = crate::furnaces().lock().unwrap_or_else(|e| e.into_inner());
             let f = store.get(&crate::ow_block(cell)).expect("the furnace store holds the placed furnace");
@@ -2941,7 +2941,7 @@ mod tests {
             NbtString::text("Items"),
             Tag::List(10, vec![container_entry(0, "minecraft:arrow", 1)]),
         );
-        let arrow = crate::name_to_item("minecraft:arrow").unwrap();
+        let arrow = megu_proto::item_id_by_name("minecraft:arrow").map(i64::from).unwrap();
         for (name, expected) in [
             ("minecraft:chest", ContainerKind::Chest),
             ("minecraft:barrel", ContainerKind::Chest),
@@ -3115,7 +3115,7 @@ mod tests {
                 let (count, id) = stack.split_once(' ').unwrap();
                 (
                     slot.parse().unwrap(),
-                    crate::name_to_item(id).unwrap(),
+                    megu_proto::item_id_by_name(id).map(i64::from).unwrap(),
                     count.parse().unwrap(),
                 )
             })
@@ -4551,7 +4551,7 @@ mod tests {
                 Template::staged_payload(&nbt, state, reg),
                 Ok(GenerationPayload::Container {
                     kind,
-                    slots: vec![(0, crate::name_to_item("minecraft:iron_ore").unwrap(), 3)],
+                    slots: vec![(0, megu_proto::item_id_by_name("minecraft:iron_ore").map(i64::from).unwrap(), 3)],
                     record: None,
                 }),
                 "{block} Items stage into the owning store"
@@ -5997,7 +5997,7 @@ mod tests {
         assert_eq!(kind, ContainerKind::Furnace);
         assert_eq!(
             slots,
-            vec![(2, crate::name_to_item("minecraft:deepslate").unwrap(), 24)],
+            vec![(2, megu_proto::item_id_by_name("minecraft:deepslate").map(i64::from).unwrap(), 24)],
             "the furnace store still reads its slots"
         );
         let residual = decode(&record.expect("the furnace's clock is the residual"));

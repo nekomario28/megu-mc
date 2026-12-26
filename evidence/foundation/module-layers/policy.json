@@ -620,10 +620,6 @@
     ],
     [
       "worldgen",
-      "connection_limits"
-    ],
-    [
-      "worldgen",
       "generation_math"
     ],
     [

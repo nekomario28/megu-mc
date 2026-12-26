@@ -3591,7 +3591,7 @@ const BIO_NONE_CAP: usize = 1 << 14;
 
 #[inline]
 fn sec_biome_chunks_cap() -> usize {
-    if crate::connection_limits::low_memory_mode() {
+    if megu_core::sys_metrics::low_memory_mode() {
         SEC_BIOME_CHUNKS_CAP / 2
     } else {
         SEC_BIOME_CHUNKS_CAP
@@ -3647,7 +3647,7 @@ impl SectionBiomePalette {
 
 #[inline]
 fn bio_none_cap() -> usize {
-    if crate::connection_limits::low_memory_mode() {
+    if megu_core::sys_metrics::low_memory_mode() {
         BIO_NONE_CAP / 2
     } else {
         BIO_NONE_CAP
@@ -5226,7 +5226,7 @@ const PRELIM_CACHE_CAP: usize = 4096;
 
 #[inline]
 fn base_cache_cap() -> usize {
-    if crate::connection_limits::low_memory_mode() {
+    if megu_core::sys_metrics::low_memory_mode() {
         BASE_CACHE_CAP / 2
     } else {
         BASE_CACHE_CAP
@@ -5235,7 +5235,7 @@ fn base_cache_cap() -> usize {
 
 #[inline]
 fn beard_cache_cap() -> usize {
-    if crate::connection_limits::low_memory_mode() {
+    if megu_core::sys_metrics::low_memory_mode() {
         BEARD_CACHE_CAP / 2
     } else {
         BEARD_CACHE_CAP
@@ -5244,7 +5244,7 @@ fn beard_cache_cap() -> usize {
 
 #[inline]
 fn col_cache_cap() -> usize {
-    if crate::connection_limits::low_memory_mode() {
+    if megu_core::sys_metrics::low_memory_mode() {
         COL_CACHE_CAP / 2
     } else {
         COL_CACHE_CAP
@@ -5253,7 +5253,7 @@ fn col_cache_cap() -> usize {
 
 #[inline]
 fn prelim_cache_cap() -> usize {
-    if crate::connection_limits::low_memory_mode() {
+    if megu_core::sys_metrics::low_memory_mode() {
         PRELIM_CACHE_CAP / 2
     } else {
         PRELIM_CACHE_CAP

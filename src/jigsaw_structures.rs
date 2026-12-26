@@ -4764,7 +4764,7 @@ pub(crate) mod jigsaw_structures {
             reg,
         )
         .expect("blast furnace piece places");
-        let iron = crate::name_to_item("minecraft:iron_ingot").expect("iron ingot");
+        let iron = megu_proto::item_id_by_name("minecraft:iron_ingot").map(i64::from).expect("iron ingot");
         assert_eq!(
             ctx.payloads,
             vec![(

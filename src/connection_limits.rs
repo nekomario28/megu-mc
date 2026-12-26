@@ -525,49 +525,12 @@ pub(crate) struct ChunkPacketCache {
     encodes: u64,
 }
 
-/// Host physical memory in MiB, read once from `MEGU_MAX_RAM_MB` (if set) or
-/// `/proc/meminfo` on Linux. Returns `None` when unknown so callers fall back
-/// to the standard cache caps.
-pub(crate) fn host_ram_mib() -> Option<u64> {
-    static RAM_MIB: OnceLock<Option<u64>> = OnceLock::new();
-    *RAM_MIB.get_or_init(|| {
-        if let Some(mb) = std::env::var("MEGU_MAX_RAM_MB")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|&mb| mb > 0)
-        {
-            return Some(mb);
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                if let Some(kb) = line
-                    .strip_prefix("MemTotal:")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|kb_str| kb_str.parse::<u64>().ok())
-                {
-                    return Some(kb / 1024);
-                }
-            }
-        }
-        None
-    })
-}
-
 /// True when running on a constrained (<= 2.5 GiB RAM) host or when
-/// `MEGU_LOW_MEM=1` is set. Used to right-size server-side LRU caches so a
-/// 2 GB / Core 2 Duo host stays well below OOM without hurting larger hosts.
+/// `MEGU_LOW_MEM=1` is set. The policy lives in `megu_core::sys_metrics` so
+/// the worldgen cluster shares the exact same decision without depending on
+/// this module.
 pub(crate) fn low_memory_mode() -> bool {
-    static LOW_MEM: OnceLock<bool> = OnceLock::new();
-    *LOW_MEM.get_or_init(|| {
-        if matches!(
-            std::env::var("MEGU_LOW_MEM").as_deref(),
-            Ok("1") | Ok("true") | Ok("yes")
-        ) {
-            return true;
-        }
-        host_ram_mib().is_some_and(|mb| mb <= 2560)
-    })
+    megu_core::sys_metrics::low_memory_mode()
 }
 
 /// Entries retained; each holds one wire form of a full chunk frame — the
