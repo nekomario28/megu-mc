@@ -15,7 +15,12 @@ interactive testing:
      (0x40) + ConfirmTeleportation (C2S 0x00), step movement (C2S 0x1A),
      place an oak_door + gold_block marker via console `setblock`, toggle the
      door with UseItemOn (0x38) asserting S2C BlockUpdate (0x09/0x49) and a
-     door SoundEffect (0x68), and verify the marker persists after a full
+     door SoundEffect (0x68). Then exercise cooked_beef give/UseItem (0x39),
+     zombie summon + Interact attack (0x16) damage/hurt packets, survival fall
+     damage via SetHealth (0x5D), chest slot deposit/close/reopen + crafting
+     table OpenScreen (0x33)/SetContainerContent (0x13) round-trip, and
+     Overworld -> Nether -> End -> Overworld respawn (0x47) + chunk streaming.
+     Finally verify the gold_block marker and chest slot 0 persist after a full
      server reboot on the same world directory.
   5. Save & Quit latency, durability, and zero-duplicate-save invariant:
      pause + client disconnect + SIGTERM must exit cleanly (rc == 0) well
@@ -30,6 +35,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
 import math
 import os
@@ -288,6 +294,78 @@ def parse_sound_name(data: bytes) -> str:
     return f"id:{holder}"
 
 
+def read_string_buf(buf: bytes | bytearray, i: int) -> tuple[str, int]:
+    n, i = read_varint_buf(buf, i)
+    return bytes(buf[i : i + n]).decode("utf-8", "replace"), i + n
+
+
+def parse_stack_plain(buf: bytes | bytearray, i: int) -> tuple[dict, int]:
+    """One `ItemStack` wire body for the component-free stacks this QA moves."""
+    count, i = read_varint_buf(buf, i)
+    if count == 0:
+        return {"item": 0, "count": 0, "components": False}, i
+    item, i = read_varint_buf(buf, i)
+    added, i = read_varint_buf(buf, i)
+    removed, i = read_varint_buf(buf, i)
+    if added or removed:
+        raise ValueError("item stack carries components unsupported by live QA decoder")
+    return {"item": item, "count": count, "components": False}, i
+
+
+def parse_container_content(data: bytes) -> dict:
+    window = data[0]
+    i = 1
+    state_id, i = read_varint_buf(data, i)
+    count, i = read_varint_buf(data, i)
+    slots = []
+    for _ in range(count):
+        stack, i = parse_stack_plain(data, i)
+        slots.append(stack)
+    carried, i = parse_stack_plain(data, i)
+    return {
+        "window": window,
+        "state_id": state_id,
+        "slots": slots,
+        "carried": carried,
+    }
+
+
+def parse_container_slot(data: bytes) -> dict:
+    window = data[0]
+    state_id, i = read_varint_buf(data, 1)
+    slot = struct.unpack_from(">h", data, i)[0]
+    i += 2
+    stack, i = parse_stack_plain(data, i)
+    return {"window": window, "state_id": state_id, "slot": slot, "stack": stack}
+
+
+def parse_open_screen(data: bytes) -> dict:
+    window, i = read_varint_buf(data, 0)
+    menu_type, i = read_varint_buf(data, i)
+    return {"window": window, "menu_type": menu_type}
+
+
+def parse_respawn_dimension(data: bytes) -> tuple[int, str]:
+    dim_type, i = read_varint_buf(data, 0)
+    name, i = read_string_buf(data, i)
+    return dim_type, name
+
+
+def parse_add_entity(data: bytes) -> dict:
+    eid, i = read_varint_buf(data, 0)
+    i += 16  # UUID
+    etype, i = read_varint_buf(data, i)
+    x, y, z = struct.unpack_from(">ddd", data, i)
+    return {"eid": eid, "etype": etype, "x": x, "y": y, "z": z}
+
+
+def parse_set_health(data: bytes) -> tuple[float, int, float]:
+    hp = struct.unpack_from(">f", data, 0)[0]
+    food, i = read_varint_buf(data, 4)
+    saturation = struct.unpack_from(">f", data, i)[0]
+    return hp, food, saturation
+
+
 def confirm_sync_teleport(sock: socket.socket, data: bytes):
     px, py, pz = struct.unpack_from(">ddd", data, 0)
     yaw, pitch = struct.unpack_from(">ff", data, 24)
@@ -305,9 +383,33 @@ class PlaySession:
         self.proc = proc
         self.pos: tuple[float, float, float] | None = None
         self.teleport = None
+        self.teleports: list[tuple] = []
         self.block_updates: list[tuple[tuple[int, int, int], int]] = []
         self.sounds: list[str] = []
         self.chunks: dict[tuple[int, int], list] = {}
+        self.current_dim = "minecraft:overworld"
+        self.dim_chunks: dict[str, int] = defaultdict(int)
+        self.respawns: list[dict] = []
+        self.open_screens: list[dict] = []
+        self.container_events: list[dict] = []
+        self.slot_events: list[dict] = []
+        self.window_state: dict[int, int] = {}
+        self.container_closes: list[int] = []
+        self.health_updates: list[tuple[float, int, float]] = []
+        self.damage_events = 0
+        self.hurt_animations: list[int] = []
+        self.entity_events: list[tuple[int, int]] = []
+        self.entity_data_eids: list[int] = []
+        self.add_entities: list[dict] = []
+        self.acks: list[int] = []
+        self.game_events: list[tuple[int, float]] = []
+        self.parse_errors: list[str] = []
+
+    def _parse_guard(self, pid: int, parse):
+        try:
+            parse()
+        except Exception as exc:  # keep the wire pump alive and surface the defect
+            self.parse_errors.append(f"pid=0x{pid:02x}: {exc}")
 
     def handle(self, pid: int, data: bytes) -> None:
         if pid == 0x26:
@@ -317,6 +419,7 @@ class PlaySession:
         elif pid == 0x40:
             self.teleport = confirm_sync_teleport(self.sock, data)
             self.pos = self.teleport[:3]
+            self.teleports.append(self.teleport)
         elif pid == 0x09:
             x, y, z = unpack_position(data[:8])
             st, _ = read_varint_buf(data, 8)
@@ -344,6 +447,93 @@ class PlaySession:
         elif pid == 0x27:
             cx, cz, sections, _, _, _ = decode_chunk(data)
             self.chunks[(cx, cz)] = sections
+            if any(non_air > 0 for non_air, _ in sections):
+                self.dim_chunks[self.current_dim] += 1
+        elif pid == 0x01:
+
+            def _add():
+                self.add_entities.append(parse_add_entity(data))
+
+            self._parse_guard(pid, _add)
+        elif pid == 0x13:
+
+            def _content():
+                ev = parse_container_content(data)
+                self.container_events.append(ev)
+                self.window_state[ev["window"]] = ev["state_id"]
+
+            self._parse_guard(pid, _content)
+        elif pid == 0x15:
+
+            def _slot():
+                ev = parse_container_slot(data)
+                self.slot_events.append(ev)
+                self.window_state[ev["window"]] = ev["state_id"]
+
+            self._parse_guard(pid, _slot)
+        elif pid == 0x33:
+
+            def _screen():
+                self.open_screens.append(parse_open_screen(data))
+
+            self._parse_guard(pid, _screen)
+        elif pid == 0x47:
+
+            def _respawn():
+                dim_type, name = parse_respawn_dimension(data)
+                self.respawns.append({"dim_type": dim_type, "dimension": name})
+                self.current_dim = name
+                self.chunks.clear()
+
+            self._parse_guard(pid, _respawn)
+        elif pid == 0x12:
+            self.container_closes.append(data[0] if data else -1)
+        elif pid == 0x1A:
+            self.damage_events += 1
+        elif pid == 0x1F:
+
+            def _entity_event():
+                if len(data) >= 5:
+                    eid = struct.unpack_from(">i", data, 0)[0]
+                    self.entity_events.append((eid, data[4]))
+
+            self._parse_guard(pid, _entity_event)
+        elif pid == 0x24:
+
+            def _hurt():
+                eid, _ = read_varint_buf(data, 0)
+                self.hurt_animations.append(eid)
+
+            self._parse_guard(pid, _hurt)
+        elif pid == 0x58:
+
+            def _meta():
+                eid, _ = read_varint_buf(data, 0)
+                self.entity_data_eids.append(eid)
+
+            self._parse_guard(pid, _meta)
+        elif pid == 0x5D:
+
+            def _health():
+                self.health_updates.append(parse_set_health(data))
+
+            self._parse_guard(pid, _health)
+        elif pid == 0x05:
+
+            def _ack():
+                seq, _ = read_varint_buf(data, 0)
+                self.acks.append(seq)
+
+            self._parse_guard(pid, _ack)
+        elif pid == 0x22:
+
+            def _game_event():
+                if len(data) >= 5:
+                    event = data[0]
+                    value = struct.unpack_from(">f", data, 1)[0]
+                    self.game_events.append((event, value))
+
+            self._parse_guard(pid, _game_event)
 
 
 def pump_packets(session: PlaySession, deadline: float) -> None:
@@ -428,12 +618,556 @@ def make_server_env(td: pathlib.Path, port: int, seed: int) -> dict[str, str]:
     return env
 
 
+def send_console(proc: subprocess.Popen, lines: str | list[str]) -> None:
+    if proc.stdin is None:
+        raise RuntimeError("server stdin unavailable")
+    if isinstance(lines, str):
+        lines = [lines]
+    proc.stdin.write("\n".join(lines) + "\n")
+    proc.stdin.flush()
+
+
+def send_use_item_on(sock: socket.socket, pos: tuple[int, int, int], seq: int, face: int = 1) -> None:
+    body = (
+        varint(0)
+        + pack_position(*pos)
+        + varint(face)
+        + struct.pack(">fff", 0.5, 0.5, 0.5)
+        + b"\x00"
+        + varint(seq)
+    )
+    send_pkt(sock, 0x38, body)
+
+
+def send_container_click(
+    sock: socket.socket,
+    window: int,
+    state_id: int,
+    slot: int,
+    button: int = 0,
+    mode: int = 0,
+) -> None:
+    body = (
+        bytes([window & 0xFF])
+        + varint(state_id)
+        + struct.pack(">hB", slot, button)
+        + varint(mode)
+        + varint(0)  # changed slots
+        + varint(0)  # carried stack empty
+    )
+    send_pkt(sock, 0x0E, body)
+
+
+def send_dig_status(sock: socket.socket, status: int, seq: int) -> None:
+    body = varint(status) + pack_position(0, 0, 0) + b"\x01" + varint(seq)
+    send_pkt(sock, 0x24, body)
+
+
+def run_extended_gameplay_phase(
+    session: PlaySession,
+    proc: subprocess.Popen,
+    failures: list[str],
+    info: dict,
+    spawn_pos: tuple[float, float, float],
+    login_at: float,
+) -> None:
+    """Combat, food, fall damage, containers and dimension travel (< 6s)."""
+    sock = session.sock
+    px, py, pz = spawn_pos
+    x0 = math.floor(px + 0.25)
+    y0 = math.floor(py)
+    z0 = math.floor(pz)
+    chest_pos = (x0, y0, z0 - 1)
+    table_pos = (x0, y0, z0 - 2)
+    fall_x, fall_y, fall_z = x0 - 3, y0, z0 - 3
+    info["chest"] = chest_pos
+    info["crafting_table"] = table_pos
+    info["chest_expected"] = None
+    info["combat"] = False
+    info["fall"] = False
+    info["chest_persist"] = False
+    info["nether_chunks"] = 0
+    info["end_chunks"] = 0
+
+    # Survival mode + real chest/crafting_table + controlled fall platform.
+    update_marker = len(session.block_updates)
+    try:
+        send_console(
+            proc,
+            [
+                "gamemode survival @a",
+                f"setblock {chest_pos[0]} {chest_pos[1] + 1} {chest_pos[2]} minecraft:air",
+                f"setblock {table_pos[0]} {table_pos[1] + 1} {table_pos[2]} minecraft:air",
+                f"setblock {chest_pos[0]} {chest_pos[1]} {chest_pos[2]} minecraft:chest",
+                f"setblock {table_pos[0]} {table_pos[1]} {table_pos[2]} minecraft:crafting_table",
+                f"fill {fall_x} {fall_y} {fall_z} {fall_x} {fall_y + 12} {fall_z} minecraft:air",
+                f"setblock {fall_x} {fall_y - 1} {fall_z} minecraft:diamond_block",
+            ],
+        )
+        needed = (chest_pos, table_pos, (fall_x, fall_y - 1, fall_z))
+
+        def setup_placed() -> bool:
+            updates = session.block_updates[update_marker:]
+            return all(any(pos == wanted for pos, _ in updates) for wanted in needed)
+
+        if not pump_until(session, setup_placed, 1.5):
+            failures.append(
+                "gameplay: survival setblocks for chest/crafting_table/fall platform "
+                f"produced no BlockUpdate (updates={session.block_updates[update_marker:][-8:]})"
+            )
+            return
+    except Exception as exc:
+        failures.append(f"gameplay: setup console commands failed: {exc}")
+        return
+
+    # 1. Food & Eating: give cooked_beef, verify inventory sync, UseItem flow.
+    try:
+        slot_marker = len(session.slot_events)
+        content_marker = len(session.container_events)
+        acks_marker = len(session.acks)
+        send_console(proc, "give @a minecraft:cooked_beef 4")
+
+        def got_food() -> bool:
+            return any(
+                ev["window"] == 0 and ev["slot"] >= 0 and ev["stack"]["count"] > 0
+                for ev in session.slot_events[slot_marker:]
+            ) or any(
+                ev["window"] == 0
+                and any(s["count"] > 0 for s in ev["slots"])
+                for ev in session.container_events[content_marker:]
+            )
+
+        if not pump_until(session, got_food, 1.0):
+            failures.append(
+                "gameplay: give cooked_beef produced no SetContainerSlot (0x15) "
+                "or SetContainerContent (0x13) update"
+            )
+        else:
+            food_slot = None
+            food_item = None
+            food_count = None
+            for ev in session.slot_events[slot_marker:]:
+                if ev["window"] == 0 and ev["slot"] >= 0 and ev["stack"]["count"] > 0:
+                    food_slot = ev["slot"]
+                    food_item = ev["stack"]["item"]
+                    food_count = ev["stack"]["count"]
+            if food_slot is None:
+                for ev in session.container_events[content_marker:]:
+                    if ev["window"] == 0:
+                        for index, stack in enumerate(ev["slots"]):
+                            if stack["count"] > 0:
+                                food_slot, food_item, food_count = (
+                                    index,
+                                    stack["item"],
+                                    stack["count"],
+                                )
+                                break
+            if food_slot is None or food_item is None or food_count is None:
+                failures.append("gameplay: cooked_beef inventory update lacked an item stack")
+            else:
+                info["food_slot"] = food_slot
+                info["food_item"] = food_item
+                info["food_count"] = food_count
+                hotbar_idx = food_slot - 36 if 36 <= food_slot <= 44 else 0
+                send_pkt(sock, 0x2F, struct.pack(">h", hotbar_idx))
+                use_seq = 77
+                send_pkt(sock, 0x39, varint(0) + varint(use_seq) + struct.pack(">ff", 0.0, 0.0))
+                acked = pump_until(
+                    session,
+                    lambda: use_seq in session.acks[acks_marker:],
+                    0.8,
+                )
+                send_dig_status(sock, 5, 0)  # release/cancel active item use
+                pump_packets(session, time.monotonic() + 0.03)
+                alive = proc.poll() is None
+                info["food_eat"] = bool(acked and alive)
+                if not acked:
+                    failures.append(
+                        "gameplay: UseItem (0x39) cooked_beef produced no BlockChangedAck (0x05)"
+                    )
+                if not alive:
+                    failures.append("gameplay: server died during cooked_beef UseItem flow")
+    except Exception as exc:
+        failures.append(f"gameplay: food/eating check failed: {exc}")
+
+    # 2. Chest round-trip (move cooked_beef into chest slot 0, close, reopen).
+    try:
+        screen_marker = len(session.open_screens)
+        content_marker = len(session.container_events)
+        send_use_item_on(sock, chest_pos, 201)
+
+        def chest_open() -> bool:
+            return any(
+                o["window"] == 1 and o["menu_type"] == 2
+                for o in session.open_screens[screen_marker:]
+            ) and any(
+                c["window"] == 1 for c in session.container_events[content_marker:]
+            )
+
+        if not pump_until(session, chest_open, 1.0):
+            failures.append(
+                "gameplay: UseItemOn chest produced no OpenScreen (0x33) + "
+                "SetContainerContent (0x13)"
+            )
+        else:
+            chest_window = 1
+            food_slot = info.get("food_slot")
+            if food_slot is None:
+                failures.append("gameplay: no cooked_beef slot for chest deposit")
+            else:
+                player_wslot = 27 + (food_slot - 9)
+                slot_marker = len(session.slot_events)
+                state_id = session.window_state.get(chest_window, 0)
+                send_container_click(sock, chest_window, state_id, player_wslot, 0, 0)
+
+                def picked_up() -> bool:
+                    return any(
+                        ev["window"] == chest_window
+                        and ev["slot"] == player_wslot
+                        and ev["stack"]["count"] == 0
+                        for ev in session.slot_events[slot_marker:]
+                    )
+
+                if not pump_until(session, picked_up, 1.0):
+                    failures.append(
+                        "gameplay: ClickContainer (0x0E) pickup from chest player slot "
+                        "produced no SetContainerSlot (0x15)"
+                    )
+                else:
+                    slot_marker = len(session.slot_events)
+                    state_id = session.window_state.get(chest_window, 0)
+                    send_container_click(sock, chest_window, state_id, 0, 0, 0)
+
+                    def deposited() -> bool:
+                        return any(
+                            ev["window"] == chest_window
+                            and ev["slot"] == 0
+                            and ev["stack"]["count"] > 0
+                            for ev in session.slot_events[slot_marker:]
+                        )
+
+                    if not pump_until(session, deposited, 1.0):
+                        failures.append(
+                            "gameplay: ClickContainer (0x0E) deposit into chest slot 0 "
+                            "produced no SetContainerSlot (0x15)"
+                        )
+                    else:
+                        ev = next(
+                            ev
+                            for ev in session.slot_events[slot_marker:]
+                            if ev["window"] == chest_window
+                            and ev["slot"] == 0
+                            and ev["stack"]["count"] > 0
+                        )
+                        expected = (ev["stack"]["item"], ev["stack"]["count"])
+                        info["chest_expected"] = expected
+                        send_pkt(sock, 0x0F, bytes([chest_window]))
+                        screen_marker2 = len(session.open_screens)
+                        content_marker2 = len(session.container_events)
+                        send_use_item_on(sock, chest_pos, 202)
+
+                        def chest_reopened() -> bool:
+                            return any(
+                                o["window"] == chest_window
+                                for o in session.open_screens[screen_marker2:]
+                            ) and any(
+                                c["window"] == chest_window
+                                and len(c["slots"]) > 0
+                                and c["slots"][0]["item"] == expected[0]
+                                and c["slots"][0]["count"] == expected[1]
+                                for c in session.container_events[content_marker2:]
+                            )
+
+                        reopened = pump_until(session, chest_reopened, 1.0)
+                        if not reopened:
+                            failures.append(
+                                "gameplay: chest slot 0 item did not round-trip across "
+                                "CloseContainer (0x0F) and reopen"
+                            )
+                        else:
+                            info["chest_roundtrip"] = True
+                        send_pkt(sock, 0x0F, bytes([chest_window]))
+    except Exception as exc:
+        failures.append(f"gameplay: chest round-trip failed: {exc}")
+
+    # 3. Crafting table open/close round-trip.
+    try:
+        screen_marker = len(session.open_screens)
+        content_marker = len(session.container_events)
+        send_use_item_on(sock, table_pos, 203)
+
+        def table_open() -> bool:
+            return any(
+                o["window"] == 3 and o["menu_type"] == 12
+                for o in session.open_screens[screen_marker:]
+            ) and any(
+                c["window"] == 3 for c in session.container_events[content_marker:]
+            )
+
+        if not pump_until(session, table_open, 1.0):
+            failures.append(
+                "gameplay: UseItemOn crafting_table produced no OpenScreen (0x33) "
+                "menu_type=12 + SetContainerContent (0x13)"
+            )
+        else:
+            info["crafting_table_open"] = True
+        send_pkt(sock, 0x0F, bytes([3]))
+    except Exception as exc:
+        failures.append(f"gameplay: crafting_table round-trip failed: {exc}")
+
+    # 4. Nether -> End -> Overworld dimension travel with real chunk streaming.
+    try:
+        respawn_marker = len(session.respawns)
+        send_console(proc, "execute in minecraft:the_nether run tp @a 0 70 0")
+        nether_ok = pump_until(
+            session,
+            lambda: any(
+                r["dimension"] == "minecraft:the_nether"
+                for r in session.respawns[respawn_marker:]
+            )
+            and session.dim_chunks["minecraft:the_nether"] > 0,
+            3.0,
+        )
+        info["nether_respawn"] = any(
+            r["dimension"] == "minecraft:the_nether"
+            for r in session.respawns[respawn_marker:]
+        )
+        if not nether_ok:
+            failures.append(
+                "gameplay: Nether transfer failed "
+                f"(respawns={session.respawns[respawn_marker:]}, "
+                f"chunks={session.dim_chunks['minecraft:the_nether']})"
+            )
+
+        respawn_marker = len(session.respawns)
+        send_console(proc, "execute in minecraft:the_end run tp @a 0 70 0")
+        end_ok = pump_until(
+            session,
+            lambda: any(
+                r["dimension"] == "minecraft:the_end"
+                for r in session.respawns[respawn_marker:]
+            )
+            and session.dim_chunks["minecraft:the_end"] > 0,
+            3.0,
+        )
+        info["end_respawn"] = any(
+            r["dimension"] == "minecraft:the_end"
+            for r in session.respawns[respawn_marker:]
+        )
+        if not end_ok:
+            failures.append(
+                "gameplay: End transfer failed "
+                f"(respawns={session.respawns[respawn_marker:]}, "
+                f"chunks={session.dim_chunks['minecraft:the_end']})"
+            )
+
+        respawn_marker = len(session.respawns)
+        return_tp_marker = len(session.teleports)
+        send_console(proc, f"execute in minecraft:overworld run tp @a {px} {py} {pz}")
+        back_ok = pump_until(
+            session,
+            lambda: any(
+                r["dimension"] == "minecraft:overworld"
+                for r in session.respawns[respawn_marker:]
+            )
+            and session.current_dim == "minecraft:overworld"
+            and len(session.teleports) > return_tp_marker
+            and session.pos is not None
+            and abs(session.pos[0] - px) < 0.05
+            and abs(session.pos[1] - py) < 0.05
+            and abs(session.pos[2] - pz) < 0.05,
+            3.0,
+        )
+        info["overworld_return"] = back_ok
+        if not back_ok:
+            failures.append(
+                "gameplay: return to Overworld failed "
+                f"(respawns={session.respawns[respawn_marker:]})"
+            )
+    except Exception as exc:
+        failures.append(f"gameplay: dimension travel failed: {exc}")
+    info["nether_chunks"] = int(session.dim_chunks["minecraft:the_nether"])
+    info["end_chunks"] = int(session.dim_chunks["minecraft:the_end"])
+
+    # 5. Combat & entity attack: summon zombie, capture AddEntity, hit via Interact.
+    try:
+        cur_pos = session.pos or (px, py, pz)
+        zx, zy, zz = cur_pos
+        add_marker = len(session.add_entities)
+        damage_marker = session.damage_events
+        hurt_marker = len(session.hurt_animations)
+        event_marker = len(session.entity_events)
+        meta_marker = len(session.entity_data_eids)
+        send_console(proc, f"summon minecraft:zombie {zx} {zy} {zz}")
+
+        def zombie_added() -> bool:
+            return any(
+                abs(e["x"] - zx) <= 2.0
+                and abs(e["y"] - zy) <= 3.0
+                and abs(e["z"] - zz) <= 2.0
+                for e in session.add_entities[add_marker:]
+            )
+
+        if not pump_until(session, zombie_added, 1.0):
+            failures.append(
+                "gameplay: summon zombie produced no AddEntity (0x01) near player "
+                f"(entities={session.add_entities[add_marker:]})"
+            )
+        else:
+            candidates = [
+                e
+                for e in session.add_entities[add_marker:]
+                if abs(e["x"] - zx) <= 2.0
+                and abs(e["y"] - zy) <= 3.0
+                and abs(e["z"] - zz) <= 2.0
+            ]
+            target = min(
+                candidates,
+                key=lambda e: (e["x"] - zx) ** 2
+                + (e["y"] - zy) ** 2
+                + (e["z"] - zz) ** 2,
+            )
+            eid = target["eid"]
+            info["zombie_eid"] = eid
+            send_pkt(sock, 0x16, varint(eid) + varint(1) + b"\x00")
+
+            def combat_response() -> bool:
+                if session.damage_events > damage_marker:
+                    return True
+                if any(h == eid for h in session.hurt_animations[hurt_marker:]):
+                    return True
+                if any(
+                    event == 2 for _, event in session.entity_events[event_marker:]
+                ):
+                    return True
+                if any(x == eid for x in session.entity_data_eids[meta_marker:]):
+                    return True
+                return False
+
+            fought = pump_until(session, combat_response, 1.0)
+            info["combat"] = fought
+            if not fought:
+                failures.append(
+                    "gameplay: Interact (0x16 attack=1) on zombie produced no "
+                    "DamageEvent (0x1A)/EntityEvent (0x1F)/HurtAnimation (0x24)/"
+                    "SetEntityData (0x58)"
+                )
+            send_console(proc, "kill @e[type=minecraft:zombie]")
+    except Exception as exc:
+        failures.append(f"gameplay: combat check failed: {exc}")
+
+    # 6. Fall damage: wait out login spawn invulnerability, drop >3 blocks, heal.
+    try:
+        spawn_invuln_ready = login_at + 3.25
+        if time.monotonic() < spawn_invuln_ready:
+            pump_packets(session, spawn_invuln_ready)
+
+        health_marker = len(session.health_updates)
+        send_console(proc, "effect give @a minecraft:instant_health 1 10")
+        healed = pump_until(
+            session, lambda: len(session.health_updates) > health_marker, 1.0
+        )
+        baseline = (
+            session.health_updates[-1][0]
+            if healed
+            else (session.health_updates[-1][0] if session.health_updates else 20.0)
+        )
+        info["health_baseline"] = baseline
+        if not healed:
+            failures.append("gameplay: instant_health produced no SetHealth (0x5D)")
+
+        tx, ty, tz = fall_x + 0.5, float(fall_y + 8), fall_z + 0.5
+        tp_marker = len(session.teleports)
+        send_console(proc, f"tp @a {tx} {ty} {tz}")
+        teleported = pump_until(
+            session,
+            lambda: len(session.teleports) > tp_marker
+            and session.pos is not None
+            and abs(session.pos[0] - tx) < 0.05
+            and abs(session.pos[1] - ty) < 0.05
+            and abs(session.pos[2] - tz) < 0.05,
+            1.0,
+        )
+        if not teleported:
+            failures.append(
+                f"gameplay: fall teleport to ({tx}, {ty}, {tz}) produced no 0x40"
+            )
+        else:
+            health_marker = len(session.health_updates)
+            hurt_marker = len(session.hurt_animations)
+            fall_tp_marker = len(session.teleports)
+            for y_off in range(8, 0, -1):
+                send_pkt(
+                    sock,
+                    0x1A,
+                    struct.pack(">ddd?", tx, float(fall_y + y_off), tz, False),
+                )
+            send_pkt(
+                sock,
+                0x1A,
+                struct.pack(">ddd?", tx, float(fall_y), tz, True),
+            )
+
+            def fell() -> bool:
+                return any(
+                    hp < baseline - 0.05
+                    for hp, _, _ in session.health_updates[health_marker:]
+                )
+
+            fell_ok = pump_until(session, fell, 1.2)
+            info["fall"] = fell_ok
+            if not fell_ok:
+                failures.append(
+                    f"gameplay: fall damage did not decrease SetHealth (0x5D) from "
+                    f"{baseline} (updates={session.health_updates[health_marker:]}, "
+                    f"pos={session.pos}, extra_teleports="
+                    f"{[t[:3] for t in session.teleports[fall_tp_marker:]]}, "
+                    f"hurt={session.hurt_animations[hurt_marker:]}, "
+                    f"damage_events={session.damage_events}, "
+                    f"block_below={session.block_updates[-4:]})"
+                )
+
+            heal_marker = len(session.health_updates)
+            send_console(proc, "effect give @a minecraft:instant_health 1 10")
+            rest_ok = pump_until(
+                session,
+                lambda: len(session.health_updates) > heal_marker
+                and session.health_updates[-1][0] > baseline - 0.05,
+                1.0,
+            )
+            info["fall_heal"] = rest_ok
+            if not rest_ok:
+                failures.append(
+                    "gameplay: post-fall instant_health did not restore SetHealth "
+                    f"(updates={session.health_updates[heal_marker:]})"
+                )
+
+        # Restore the original position near the chest for the saved player state.
+        tp_marker = len(session.teleports)
+        send_console(proc, f"tp @a {px} {py} {pz}")
+        pump_until(
+            session,
+            lambda: len(session.teleports) > tp_marker
+            and session.pos is not None
+            and abs(session.pos[0] - px) < 0.05
+            and abs(session.pos[1] - py) < 0.05
+            and abs(session.pos[2] - pz) < 0.05,
+            1.0,
+        )
+    except Exception as exc:
+        failures.append(f"gameplay: fall damage check failed: {exc}")
+
+    if session.parse_errors:
+        failures.append(f"gameplay: protocol parse errors: {session.parse_errors[:4]}")
+
+
 def run_gameplay_phase(
     sock: socket.socket,
     proc: subprocess.Popen,
     spawn_pos: tuple[float, float, float] | None,
+    login_at: float,
 ):
-    """Real-play survival + block mutation + door sound phase (< 3s)."""
+    """Real-play survival, combat, food, fall, containers and dimension phase."""
     failures: list[str] = []
     info: dict = {
         "pos": spawn_pos,
@@ -443,6 +1177,11 @@ def run_gameplay_phase(
         "door_toggled": False,
         "door_sound": False,
         "sounds": [],
+        "combat": False,
+        "fall": False,
+        "chest_persist": False,
+        "nether_chunks": 0,
+        "end_chunks": 0,
     }
     session = PlaySession(sock, proc)
     session.pos = spawn_pos
@@ -550,6 +1289,8 @@ def run_gameplay_phase(
             )
     except Exception as exc:
         failures.append(f"gameplay: UseItemOn door check failed: {exc}")
+
+    run_extended_gameplay_phase(session, proc, failures, info, (px, py, pz), login_at)
     return failures, info
 
 
@@ -559,9 +1300,12 @@ def check_reboot_persistence(
     seed: int,
     marker: tuple[int, int, int],
     name_of: dict[int, str],
-) -> list[str]:
-    """Restart the same world and assert the gold_block marker persisted."""
+    chest_pos: tuple[int, int, int] | None = None,
+    chest_expected: tuple[int, int] | None = None,
+) -> tuple[list[str], bool]:
+    """Restart the same world and assert the block marker + chest slot persisted."""
     failures: list[str] = []
+    chest_persisted = chest_expected is None
     proc2: subprocess.Popen | None = None
     sock2: socket.socket | None = None
     try:
@@ -573,7 +1317,7 @@ def check_reboot_persistence(
             cwd=str(td),
             env=env2,
             stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
@@ -583,7 +1327,7 @@ def check_reboot_persistence(
                 failures.append(
                     f"reboot: server exited early (rc={proc2.returncode}): {err2[-500:]}"
                 )
-                return failures
+                return failures, chest_persisted
             try:
                 sock2 = socket.create_connection(("127.0.0.1", port2), timeout=1.0)
                 break
@@ -591,7 +1335,7 @@ def check_reboot_persistence(
                 time.sleep(0.05)
         if sock2 is None:
             failures.append("reboot: server did not accept TCP within 15s")
-            return failures
+            return failures, chest_persisted
         host = b"127.0.0.1"
         send_pkt(
             sock2,
@@ -600,26 +1344,34 @@ def check_reboot_persistence(
         )
         pname = b"LiveQA"
         send_pkt(sock2, 0x00, varint(len(pname)) + pname + b"\x00" * 16)
-        sock2.settimeout(4.0)
+        sock2.settimeout(0.25)
         session2 = PlaySession(sock2, proc2)
         in_play2 = False
         mx, my, mz = marker
         cx, cz = mx >> 4, mz >> 4
         marker_name: str | None = None
+        marker_seen = False
+        use_on_sent = False
+        chest_checked = False
+        screen_marker = 0
+        content_marker = 0
+        chest_chunk = (
+            (chest_pos[0] >> 4, chest_pos[2] >> 4) if chest_pos is not None else None
+        )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if proc2.poll() is not None:
                 failures.append(
                     f"reboot: server exited during play (rc={proc2.returncode})"
                 )
-                return failures
+                return failures, chest_persisted
             try:
                 pid, data = recv_pkt(sock2)
             except socket.timeout:
                 continue
             except EOFError:
                 failures.append("reboot: connection closed before marker chunk arrived")
-                return failures
+                return failures, chest_persisted
             if not in_play2:
                 if pid == 0x02:
                     send_pkt(sock2, 0x03)
@@ -628,19 +1380,60 @@ def check_reboot_persistence(
                     in_play2 = True
                 elif pid == 0x0E:
                     send_pkt(sock2, 0x07, varint(0))
-            else:
-                session2.handle(pid, data)
+                continue
+            session2.handle(pid, data)
+            if not marker_seen:
                 chunk = session2.chunks.get((cx, cz))
                 if chunk is not None:
                     st = chunk_block_state(chunk, mx, my, mz)
                     if st is not None:
                         marker_name = name_of.get(st, str(st))
                         if marker_name == "minecraft:gold_block":
-                            break
+                            marker_seen = True
+            if (
+                marker_seen
+                and chest_pos is not None
+                and chest_expected is not None
+                and not use_on_sent
+                and session2.pos is not None
+                and chest_chunk in session2.chunks
+            ):
+                screen_marker = len(session2.open_screens)
+                content_marker = len(session2.container_events)
+                send_use_item_on(sock2, chest_pos, 301)
+                use_on_sent = True
+            if use_on_sent and not chest_checked:
+                opened = any(
+                    o["window"] == 1 and o["menu_type"] == 2
+                    for o in session2.open_screens[screen_marker:]
+                )
+                item, count = chest_expected
+                has_item = any(
+                    c["window"] == 1
+                    and len(c["slots"]) > 0
+                    and c["slots"][0]["item"] == item
+                    and c["slots"][0]["count"] == count
+                    for c in session2.container_events[content_marker:]
+                )
+                if opened and has_item:
+                    chest_checked = True
+                    chest_persisted = True
+            if marker_seen and (chest_expected is None or chest_checked):
+                break
         if marker_name != "minecraft:gold_block":
             failures.append(
                 f"reboot: marker gold_block did not persist at {marker} "
                 f"(saw {marker_name!r})"
+            )
+        if (
+            marker_seen
+            and chest_pos is not None
+            and chest_expected is not None
+            and not chest_checked
+        ):
+            failures.append(
+                f"reboot: chest item {chest_expected} did not persist in slot 0 at "
+                f"{chest_pos} (events={session2.container_events[-2:]})"
             )
     except Exception as exc:
         failures.append(f"reboot: persistence check error: {exc}")
@@ -660,7 +1453,7 @@ def check_reboot_persistence(
                     proc2.communicate()
             if proc2.returncode != 0:
                 failures.append(f"reboot: non-zero SIGTERM exit code {proc2.returncode}")
-    return failures
+    return failures, chest_persisted
 
 
 def run_qa(
@@ -725,6 +1518,7 @@ def run_qa(
             host = b"127.0.0.1"
             send_pkt(sock, 0x00, varint(767) + varint(len(host)) + host + struct.pack(">H", port) + varint(2))
             pname = b"LiveQA"
+            login_at = time.monotonic()
             send_pkt(sock, 0x00, varint(len(pname)) + pname + b"\x00" * 16)
             sock.settimeout(4.0)
 
@@ -748,6 +1542,9 @@ def run_qa(
                     elif pid == 0x03:
                         send_pkt(sock, 0x03)
                         in_play = True
+                        # Vanilla spawnInvulnerableTime is 60 ticks from play join;
+                        # re-anchor the fall-damage wait to the play transition.
+                        login_at = time.monotonic()
                     elif pid == 0x0E:
                         send_pkt(sock, 0x07, varint(0))
                 else:
@@ -814,7 +1611,7 @@ def run_qa(
             }
             if not skip_gameplay:
                 gameplay_failures, gameplay_info = run_gameplay_phase(
-                    sock, proc, spawn_pos
+                    sock, proc, spawn_pos, login_at
                 )
 
             # Simulate singleplayer Save & Quit to Title: pause -> disconnect -> SIGTERM
@@ -860,9 +1657,16 @@ def run_qa(
 
         reboot_failures: list[str] = []
         persisted = False
+        chest_persisted = False
         if not skip_gameplay and gameplay_info.get("marker") is not None:
-            reboot_failures = check_reboot_persistence(
-                server_bin, td, seed, gameplay_info["marker"], name_of
+            reboot_failures, chest_persisted = check_reboot_persistence(
+                server_bin,
+                td,
+                seed,
+                gameplay_info["marker"],
+                name_of,
+                gameplay_info.get("chest"),
+                gameplay_info.get("chest_expected"),
             )
             persisted = not reboot_failures
 
@@ -895,11 +1699,27 @@ def run_qa(
         status = "PASS" if not failures else "FAIL"
         extra = ""
         if not skip_gameplay:
+            chest_persist = bool(
+                gameplay_info.get("chest_expected")
+                and gameplay_info.get("chest_roundtrip")
+                and chest_persisted
+            )
+            gameplay_info["chest_persist"] = chest_persist
             extra = (
                 f", moved={gameplay_info.get('moved', False)}, "
                 f"door_toggled={gameplay_info.get('door_toggled', False)}, "
                 f"door_sound={gameplay_info.get('door_sound', False)}, "
-                f"persisted={persisted}"
+                f"persisted={persisted}, "
+                f"combat={gameplay_info.get('combat', False)}, "
+                f"fall={gameplay_info.get('fall', False)}, "
+                f"chest_persist={chest_persist}, "
+                f"nether_chunks={gameplay_info.get('nether_chunks', 0)}, "
+                f"end_chunks={gameplay_info.get('end_chunks', 0)}"
+            )
+        else:
+            extra = (
+                ", combat=skip, fall=skip, chest_persist=skip, "
+                "nether_chunks=0, end_chunks=0"
             )
         print(
             f"live_invariants_qa: {status} "
